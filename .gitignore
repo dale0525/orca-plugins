@@ -1,0 +1,10 @@
+node_modules/
+.pnpm-store/
+.orca/types/
+*.tgz
+.DS_Store
+.pixi/
+/.novel-workbench/
+**/.novel-workbench/cache/*
+!**/.novel-workbench/cache/zhuque/
+!**/.novel-workbench/cache/zhuque/**

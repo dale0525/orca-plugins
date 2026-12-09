@@ -1,0 +1,10 @@
+schema: novel.entity.location.v2
+id: loc_firewood_shed
+type: location
+name: 柴房
+aliases: []
+world_scope: ancient
+parent_location_id: null
+controlling_faction_id: null
+description: ""
+environment: ""

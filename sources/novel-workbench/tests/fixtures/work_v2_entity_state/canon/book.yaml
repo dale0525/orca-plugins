@@ -1,0 +1,16 @@
+schema: novel.book.v2
+title: 状态沿革示例
+subtitle: ""
+premise: 一把剑在两次事件之间换过两次状态。
+genre: 武侠
+audience: 偏好器物有来历的读者
+strategic_spine: 断剑的去向
+reader_promises:
+  - 器物状态有据可查
+selling_points:
+  - 状态沿革可追溯
+continuity_notes:
+  - 第 2 章后断剑不可再用。
+writing_constraints:
+  taboo:
+    - 不写虐主

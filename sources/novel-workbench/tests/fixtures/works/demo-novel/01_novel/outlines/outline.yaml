@@ -1,0 +1,11 @@
+schema: dsh-novel.outline.v2
+units:
+  - id: unit_v01_u01
+    volume_id: vol_demo
+    order: 1
+    title: 第一个项目
+    summary: 主角在示例网吧接到第一个项目，并决定组建团队。
+    events:
+      - 主角在示例网吧醒来，决定接下第一个交付项目。
+    excludes:
+      - 不写无代价的成功

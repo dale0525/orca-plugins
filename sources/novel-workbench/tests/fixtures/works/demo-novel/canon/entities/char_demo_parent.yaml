@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_parent
+type: character
+name: 示例父亲
+aliases: []
+role: supporting
+identity: "家人 · 主角的父亲"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 沉默
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

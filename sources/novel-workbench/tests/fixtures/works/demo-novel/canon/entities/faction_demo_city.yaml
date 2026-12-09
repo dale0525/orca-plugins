@@ -1,0 +1,11 @@
+schema: dsh-novel.entity.faction.v2
+id: faction_demo_city
+type: faction
+name: 示例商会
+aliases: []
+tier: background
+leader_id: char_demo_rival
+headquarters_id: loc_demo_market
+description: "示例商会是示例作品中的背景势力。"
+goals:
+  - 在示例故事里维持自身运转

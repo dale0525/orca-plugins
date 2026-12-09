@@ -1,0 +1,13 @@
+schema: dsh-novel.blueprint.v2
+volumes:
+  - id: vol_demo
+    order: 1
+    status: active
+    title: 第一卷 起步
+    summary: 主角从第一个项目开始，逐步建立团队与交付能力。
+    narrative_goal: 让读者看到主角靠真实工程能力完成第一次跨越。
+    ending_hook: 第一份长期合同落地，新的竞争随之出现。
+    climax_payoff:
+      promise: 在交付期限与资金压力下完成第一个关键项目。
+      stakes: 成功则获得长期合作，失败则团队解散。
+      status: active

@@ -1,0 +1,11 @@
+schema: novel.foreshadowing.v2
+id: fs_jade_pendant
+title: 玉佩之谜
+description: 玉佩微光闪烁，指向示例乙的身世。
+priority: high
+related_entity_ids:
+  - char_demo_second
+  - char_demo_lead
+target:
+  expected_before_chapter: 4
+declared_not_planted: false

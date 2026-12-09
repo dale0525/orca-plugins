@@ -1,0 +1,11 @@
+schema: novel.entity.character.v2
+id: char_li_demo-novel
+type: character
+name: 李示例作品
+aliases: []
+role: protagonist
+profile:
+  appearance: ""
+  personality: []
+  capabilities: []
+  speech_style: ""

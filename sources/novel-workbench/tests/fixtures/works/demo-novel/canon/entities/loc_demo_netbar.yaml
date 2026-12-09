@@ -1,0 +1,10 @@
+schema: dsh-novel.entity.location.v2
+id: loc_demo_netbar
+type: location
+name: 示例网吧
+aliases: []
+world_scope: modern
+parent_location_id: null
+controlling_faction_id: null
+description: 主角起步时短暂停留的中性空间。
+environment: 夜间营业的街边网吧

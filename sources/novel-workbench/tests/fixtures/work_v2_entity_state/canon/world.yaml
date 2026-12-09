@@ -1,0 +1,5 @@
+schema: novel.world.v2
+rules:
+  - id: rule_blade_decay
+    statement: 凡铁折一次便不可复原。
+    category: physics_and_magic

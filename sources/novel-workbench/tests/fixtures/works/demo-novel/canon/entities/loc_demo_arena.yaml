@@ -1,0 +1,10 @@
+schema: dsh-novel.entity.location.v2
+id: loc_demo_arena
+type: location
+name: 示例联盟会场
+aliases: []
+world_scope: modern
+parent_location_id: null
+controlling_faction_id: faction_demo_league
+description: "示例联盟会场是示例作品中的一处空间。"
+environment: 简洁的现代空间

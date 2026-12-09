@@ -1,0 +1,10 @@
+schema: novel.entity.location.v2
+id: loc_yunyin_peak
+type: location
+name: 云隐峰
+aliases: []
+world_scope: ancient
+parent_location_id: null
+controlling_faction_id: null
+description: ""
+environment: ""

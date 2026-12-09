@@ -1,0 +1,46 @@
+schema: dsh-novel.relations.v2
+relations:
+  - id: rel_demo_partner
+    from: char_demo_lead
+    to: char_demo_partner
+    type: relationship
+    direction: mutual
+    sentiment: positive
+    strength: 5
+    label: 唯一主轴
+    summary: 两位主角在第一个项目里建立长期搭档关系。
+    rationale: 示例作品需要一条稳定的合作主轴。
+    plot_function: 在技术与合规之间提供平衡视角。
+  - id: rel_demo_rival
+    from: char_demo_lead
+    to: char_demo_rival
+    type: opposes
+    direction: mutual
+    sentiment: conflict
+    strength: 5
+    label: 同级对手
+    summary: 两位创业者在同一赛道正面竞争。
+    rationale: 对手必须依靠真实能力而非降智。
+    plot_function: 推动主角在压力下完成能力升级。
+  - id: rel_demo_parent
+    from: char_demo_parent
+    to: char_demo_lead
+    type: family
+    direction: source_to_target
+    sentiment: positive
+    strength: 5
+    label: 父子
+    summary: 家庭责任是主角创业初期的现实压力来源。
+    rationale: 示例作品用家庭账单解释早期动机。
+    plot_function: 让每一次筹资都有明确的时间下限。
+  - id: rel_demo_family_member
+    from: char_demo_lead
+    to: faction_demo_family
+    type: member_of
+    direction: source_to_target
+    sentiment: positive
+    strength: 5
+    label: 家庭成员
+    summary: 主角属于示例家庭，并承担家庭责任。
+    rationale: 家庭势力需要一条明确的成员边。
+    plot_function: 让家庭线在关系图上可见。

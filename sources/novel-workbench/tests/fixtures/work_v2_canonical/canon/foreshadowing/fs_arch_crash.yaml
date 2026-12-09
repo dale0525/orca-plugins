@@ -1,0 +1,11 @@
+schema: novel.foreshadowing.v2
+id: fs_arch_crash
+title: 错误配置导致系统雪崩
+description: 示例丙强推的微服务配置将引发示例生产事故。
+priority: high
+related_entity_ids:
+  - char_demo_lead
+  - char_demo_colleague
+target:
+  expected_before_chapter: 5
+declared_not_planted: false

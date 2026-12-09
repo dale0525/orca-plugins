@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_operator
+type: character
+name: 苏禾
+aliases: []
+role: supporting
+identity: "运营 · 物流网络负责人"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 灵活
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

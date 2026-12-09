@@ -1,0 +1,11 @@
+schema: novel.entity.character.v2
+id: char_demo_second
+type: character
+name: 示例乙
+aliases: []
+role: protagonist
+profile:
+  appearance: ""
+  personality: []
+  capabilities: []
+  speech_style: ""

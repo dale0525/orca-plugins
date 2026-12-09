@@ -1,0 +1,11 @@
+schema: dsh-novel.entity.faction.v2
+id: faction_demo_league
+type: faction
+name: 示例联盟
+aliases: []
+tier: background
+leader_id: char_demo_partner
+headquarters_id: loc_demo_arena
+description: "示例联盟是示例作品中的背景势力。"
+goals:
+  - 在示例故事里维持自身运转

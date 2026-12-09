@@ -1,0 +1,11 @@
+schema: novel.entity.character.v2
+id: char_protagonist
+type: character
+name: 林主角
+aliases: []
+role: protagonist
+profile:
+  appearance: 休闲服
+  personality: []
+  capabilities: []
+  speech_style: ""

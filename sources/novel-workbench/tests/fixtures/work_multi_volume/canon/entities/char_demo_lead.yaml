@@ -1,0 +1,11 @@
+schema: novel.entity.character.v2
+id: char_demo_lead
+type: character
+name: 示例甲
+aliases: []
+role: supporting
+profile:
+  appearance: ""
+  personality: []
+  capabilities: []
+  speech_style: ""

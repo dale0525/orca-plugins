@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>网文创作工作台</title>
+</head>
+<body>
+  <script>
+    (function () {
+      try {
+        var fromUrl = new URLSearchParams(location.search).get('theme')
+        var stored = localStorage.getItem('novel-standalone-theme')
+        var dark
+        if (fromUrl === 'dark') dark = true
+        else if (fromUrl === 'light') dark = false
+        else dark = stored ? stored === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches
+        if (dark) document.body.setAttribute('data-ds-dark-theme', '')
+      } catch (error) {
+        // A blocked storage or media query must not stop the page from loading.
+      }
+    })()
+  </script>
+  <div id="dn-standalone-root"></div>
+  <script src="/assets/vendor/react.production.min.js"></script>
+  <script src="/assets/vendor/react-dom.production.min.js"></script>
+  <script src="/assets/workbench-standalone.js"></script>
+</body>
+</html>

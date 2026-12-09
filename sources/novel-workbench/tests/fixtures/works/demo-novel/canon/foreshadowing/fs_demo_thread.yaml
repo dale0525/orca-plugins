@@ -1,0 +1,11 @@
+schema: dsh-novel.foreshadowing.v2
+id: fs_demo_thread
+title: 示例伏笔
+description: 主角在第一个项目里发现一条尚未解决的行业隐患。
+priority: high
+category: mystery
+related_entity_ids:
+  - char_demo_lead
+target:
+  expected_before_volume: 3
+declared_not_planted: false

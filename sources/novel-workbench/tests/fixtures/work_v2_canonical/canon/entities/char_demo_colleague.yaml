@@ -1,0 +1,14 @@
+schema: novel.entity.character.v2
+id: char_demo_colleague
+type: character
+name: 示例丁
+aliases:
+  - 江总
+role: supporting
+profile:
+  appearance: 中年西装
+  personality:
+    - 独断
+  capabilities:
+    - 资本运作
+  speech_style: 居高临下

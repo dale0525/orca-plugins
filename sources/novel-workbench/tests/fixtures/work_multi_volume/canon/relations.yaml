@@ -1,0 +1,17 @@
+schema: novel.relations.v2
+relations:
+  - id: rel_gu_xiu
+    from: char_demo_second
+    to: char_demo_junior
+    type: relationship
+    label: 同门
+  - id: rel_lu_sect
+    from: char_demo_lead
+    to: char_demo_second
+    type: alliance
+    label: 暗中相助
+  - id: rel_gu_peak
+    from: char_demo_second
+    to: loc_yunyin_peak
+    type: base_at
+    label: 修行之地

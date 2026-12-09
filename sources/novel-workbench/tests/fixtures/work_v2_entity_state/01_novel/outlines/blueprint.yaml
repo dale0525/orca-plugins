@@ -1,0 +1,7 @@
+schema: novel.blueprint.v2
+volumes:
+  - id: vol_001
+    order: 1
+    status: active
+    title: 拾剑
+    summary: 甲在剑冢拾得残剑。

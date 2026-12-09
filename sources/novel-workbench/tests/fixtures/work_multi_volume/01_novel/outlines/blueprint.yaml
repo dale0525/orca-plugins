@@ -1,0 +1,16 @@
+schema: novel.blueprint.v2
+volumes:
+  - id: vol_yunyin_dawn
+    order: 1
+    status: active
+    title: 云隐初现
+    summary: 主角初入宗门，核心线索铺开。
+    narrative_goal: 建立宗门与主角处境。
+    ending_hook: 后山异动引出玉佩。
+  - id: vol_sect_undercurrent
+    order: 2
+    status: active
+    title: 宗门暗流
+    summary: 暗流激化，各方势力对决。
+    narrative_goal: 揭示暗流并收束主线伏笔。
+    ending_hook: 宗门危机解除，前路未定。

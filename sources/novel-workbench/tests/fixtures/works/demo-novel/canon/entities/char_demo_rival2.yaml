@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_rival2
+type: character
+name: 叶舟
+aliases: []
+role: supporting
+identity: "对手 · 学院派创业者"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 骄傲
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

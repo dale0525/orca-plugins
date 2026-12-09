@@ -1,0 +1,6 @@
+schema: novel.world.v2
+rules:
+  - id: rule_dual_gate_law
+    statement: 双界门仅示例甲血脉可感应开启，物理设备无法强行破拆。
+    category: physics_and_magic
+    boundary: 双向物流消耗灵力能量。

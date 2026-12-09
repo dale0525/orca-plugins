@@ -1,0 +1,16 @@
+schema: dsh-novel.book.v2
+title: 示例作品
+subtitle: 一部用于公开测试的中性示例
+premise: 一位年轻工程师在行业转折期创业，靠工程能力与团队协作解决一连串现实问题。
+genre: 都市 / 创业
+audience: 偏好现实商业与团队协作叙事的读者
+strategic_spine: 技术、组织与合规三条线交替推进
+reader_promises:
+  - 每一次转折都给出可核对的原因与代价
+selling_points:
+  - 以工程细节推动商业博弈
+continuity_notes:
+  - 示例作品只用于测试，不对应任何真实作品。
+writing_constraints:
+  taboo:
+    - 不写无代价的胜利

@@ -1,0 +1,6 @@
+schema: novel.project.v2
+project_id: project_incomplete_fixture
+current_stage: 01_novel
+aspect_ratio: "16:9"
+video_orientation: landscape
+default_engine: minimax-h3-ref2va

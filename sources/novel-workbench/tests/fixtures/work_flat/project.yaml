@@ -1,0 +1,6 @@
+schema: novel.project.v2
+project_id: project_flat_fixture
+current_stage: 01_novel
+aspect_ratio: "9:16"
+video_orientation: portrait
+default_engine: minimax-h3-ref2va

@@ -1,0 +1,10 @@
+schema: dsh-novel.entity.location.v2
+id: loc_demo_depot
+type: location
+name: 示例物流仓
+aliases: []
+world_scope: modern
+parent_location_id: null
+controlling_faction_id: faction_demo_logistics
+description: "示例物流仓是示例作品中的一处空间。"
+environment: 简洁的现代空间

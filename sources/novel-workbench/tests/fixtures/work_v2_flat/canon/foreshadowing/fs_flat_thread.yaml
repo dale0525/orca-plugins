@@ -1,0 +1,10 @@
+schema: novel.foreshadowing.v2
+id: fs_flat_thread
+title: 扁平线索
+description: 短篇单线线索。
+priority: medium
+related_entity_ids:
+  - char_protagonist
+target:
+  expected_before_chapter: 3
+declared_not_planted: false

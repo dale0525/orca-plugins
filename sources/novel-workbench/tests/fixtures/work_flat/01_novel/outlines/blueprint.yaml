@@ -1,0 +1,3 @@
+schema: novel.blueprint.v2
+# Flat 模式：全书章节直属于主干流，volume_id 为 null.
+volumes: []

@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_partner
+type: character
+name: 林小满
+aliases: []
+role: supporting
+identity: "搭档 · 合规与运营负责人"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 细致
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

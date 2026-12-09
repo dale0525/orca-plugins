@@ -1,0 +1,11 @@
+schema: novel.entity.character.v2
+id: char_demo_junior
+type: character
+name: 小示
+aliases: []
+role: supporting
+profile:
+  appearance: ""
+  personality: []
+  capabilities: []
+  speech_style: ""

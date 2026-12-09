@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_investor
+type: character
+name: 江白
+aliases: []
+role: supporting
+identity: "投资人 · 资本合伙人"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 审慎
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

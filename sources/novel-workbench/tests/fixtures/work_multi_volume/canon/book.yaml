@@ -1,0 +1,15 @@
+schema: novel.book.v2
+title: 云隐纪事
+subtitle: ""
+premise: 示例乙在云隐宗外门苦修三年，一次后山异动让他卷入宗门与外部势力的暗流。
+genre: 修仙 / 成长
+audience: 偏好逻辑流修炼与宗门权谋的读者。
+strategic_spine: ""
+reader_promises: []
+selling_points: []
+continuity_notes:
+  - 开篇主角处于低谷。
+writing_constraints:
+  taboo:
+    - 不写后宫
+    - 不写虐主

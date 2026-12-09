@@ -1,0 +1,15 @@
+schema: novel.book.v2
+title: 单流短篇作品
+subtitle: ""
+premise: 李示例作品过劳而死后重生回柴房，决定这一世不再替任何人兜底。
+genre: 重生 / 短篇
+audience: 偏好短篇闭环叙事的读者。
+strategic_spine: ""
+reader_promises: []
+selling_points: []
+continuity_notes:
+  - 开篇主角处于低谷。
+writing_constraints:
+  taboo:
+    - 不写后宫
+    - 不写虐主

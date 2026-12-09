@@ -1,0 +1,12 @@
+schema: novel.book.v2
+title: 扁平示例作品
+subtitle: ""
+premise: 扁平模式单卷短篇故事。
+genre: 都市 / 奇幻
+audience: 大众读者
+strategic_spine: 单卷快速叙事
+reader_promises: []
+selling_points: []
+continuity_notes: []
+writing_constraints:
+  taboo: []

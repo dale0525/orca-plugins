@@ -1,0 +1,11 @@
+schema: novel.entity.location.v2
+id: loc_demo_hq
+type: location
+name: 示例科技总部
+aliases:
+  - 示例园区
+world_scope: modern
+parent_location_id: null
+controlling_faction_id: null
+description: 现代都市科技园区总部。
+environment: 玻璃幕墙

@@ -1,0 +1,36 @@
+[
+  {
+    "bookSourceName": "Novel Workbench 本地作品",
+    "bookSourceGroup": "本地",
+    "bookSourceType": 0,
+    "bookSourceUrl": "http://<宿主地址>",
+    "bookUrlPattern": "https?://[^/]+/novels/[A-Za-z0-9_-]+",
+    "bookSourceComment": "读取同一局域网内网文创作工作台的作品正文，一个事件一章。装好后进「发现」页选这个源，全部作品直接列出来，点进去就能加书架，不用逐个添加网址。这份文件是给人看的参照；实际导入请用 Host 提供的 http://<宿主地址>/novel-source，那里的 bookSourceUrl 会按你访问的地址自动填好。",
+    "enabled": true,
+    "enabledExplore": true,
+    "customOrder": 0,
+    "exploreUrl": "[{\"title\":\"全部作品\",\"url\":\"/novels\"}]",
+    "ruleExplore": {
+      "bookList": "@CSS:ul.shelf-list > li",
+      "name": "@CSS:a.work-name@text",
+      "author": "@CSS:span.work-author@text",
+      "bookUrl": "@CSS:a.work-name@href"
+    },
+    "ruleBookInfo": {
+      "name": "@CSS:h1.book-name@text",
+      "author": "@CSS:div.book-author@text",
+      "kind": "@CSS:div.book-kind@text",
+      "intro": "@CSS:div.book-intro@html",
+      "lastChapter": "@CSS:ul.toc li:last-child a@text",
+      "tocUrl": ""
+    },
+    "ruleToc": {
+      "chapterList": "@CSS:ul.toc > li",
+      "chapterName": "@CSS:a@text",
+      "chapterUrl": "@CSS:a@href"
+    },
+    "ruleContent": {
+      "content": "@CSS:div#content@html"
+    }
+  }
+]

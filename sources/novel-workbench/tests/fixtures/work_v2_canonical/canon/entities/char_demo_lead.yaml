@@ -1,0 +1,16 @@
+schema: novel.entity.character.v2
+id: char_demo_lead
+type: character
+name: 示例甲
+aliases:
+  - 示例经理
+  - 示例工
+role: protagonist
+profile:
+  appearance: 职场正装
+  personality:
+    - 冷静
+    - 果断
+  capabilities:
+    - 微服务架构
+  speech_style: 简明扼要

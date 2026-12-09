@@ -1,0 +1,18 @@
+schema: novel.relations.v2
+relations:
+  - id: rel_lu_wanxiang
+    from: char_demo_lead
+    to: faction_demo
+    type: leads
+    direction: source_to_target
+    sentiment: positive
+    strength: 5
+    label: 创立与统领
+  - id: rel_lu_jiang
+    from: char_demo_lead
+    to: char_demo_colleague
+    type: opposes
+    direction: mutual
+    sentiment: conflict
+    strength: 4
+    label: 职场决裂

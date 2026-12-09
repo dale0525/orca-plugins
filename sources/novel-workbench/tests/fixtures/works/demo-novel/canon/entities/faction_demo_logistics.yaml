@@ -1,0 +1,11 @@
+schema: dsh-novel.entity.faction.v2
+id: faction_demo_logistics
+type: faction
+name: 示例物流
+aliases: []
+tier: background
+leader_id: char_demo_operator
+headquarters_id: loc_demo_depot
+description: "示例物流是示例作品中的背景势力。"
+goals:
+  - 在示例故事里维持自身运转

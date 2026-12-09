@@ -1,0 +1,12 @@
+schema: novel.entity.faction.v2
+id: faction_demo
+type: faction
+name: 示例商会
+aliases:
+  - 万象盟
+tier: major
+leader_id: char_demo_lead
+headquarters_id: loc_wuyou_valley
+description: 示例甲在古代建立的工商业自治联盟。
+goals:
+  - 打通双界物流

@@ -1,0 +1,11 @@
+schema: dsh-novel.entity.faction.v2
+id: faction_demo_energy
+type: faction
+name: 示例能源
+aliases: []
+tier: background
+leader_id: char_demo_engineer
+headquarters_id: loc_demo_plant
+description: "示例能源是示例作品中的背景势力。"
+goals:
+  - 在示例故事里维持自身运转

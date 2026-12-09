@@ -1,0 +1,11 @@
+schema: dsh-novel.entity.faction.v2
+id: faction_demo_tech
+type: faction
+name: 示例科技
+aliases: []
+tier: background
+leader_id: char_demo_lead
+headquarters_id: loc_demo_hq
+description: "示例科技是示例作品中的背景势力。"
+goals:
+  - 在示例故事里维持自身运转

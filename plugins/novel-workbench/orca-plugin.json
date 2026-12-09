@@ -1,0 +1,161 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "novel-workbench",
+  "publisher": "dale0525",
+  "name": "网文创作工作台",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/novel-workbench",
+  "description": "Novel Workbench 网文创作工作台桥接：托管本地工作台服务、在 Orca 内置浏览器分屏打开、桥接 Agent 派发并提供作品 MCP 工具。",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "novelWorkbench.open",
+        "title": "打开 网文创作工作台",
+        "when": "workspace"
+      },
+      {
+        "id": "novelWorkbench.restartServer",
+        "title": "重启 Novel Workbench 本地工作台服务",
+        "when": "workspace"
+      },
+      {
+        "id": "novelWorkbench.showStatus",
+        "title": "查看 网文创作工作台状态",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "novelWorkbench.open",
+        "key": "Mod+Alt+N",
+        "when": "workspace"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "workbench",
+        "text": "Novel",
+        "icon": "book",
+        "tone": "neutral",
+        "tooltip": "打开 Novel Workbench 创作工作台",
+        "command": "novelWorkbench.open"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.prompt.before", "onError": "pass" }
+    ],
+    "settings": [
+      {
+        "key": "autoStartServer",
+        "title": "进入 Novel Workbench 工作区自动启动本地服务",
+        "description": "切换到 Novel Workbench 仓库或 worktree 时，自动复用或启动对应的本地工作台 Server。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "defaultPort",
+        "title": "主检出固定端口（0 为自动分配）",
+        "description": "设为 0 由系统分配空闲端口；设为固定值（如 4173）便于收藏或外部访问，其余 worktree 仍自动分配避免冲突。",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "splitDirection",
+        "title": "内置浏览器分屏方向",
+        "type": "string",
+        "default": "right",
+        "enum": ["right", "left", "down", "up"],
+        "enumLabels": ["右侧分屏", "左侧分屏", "下方分屏", "上方分屏"]
+      },
+      {
+        "key": "defaultAgent",
+        "title": "默认派发目标 Agent",
+        "description": "当工作区存在多个空闲 Agent 或需要自动启动新 Agent 时优先选用。",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "codex", "claude", "antigravity"],
+        "enumLabels": ["自动选择当前空闲 Agent", "Codex", "Claude Code", "Antigravity"]
+      },
+      {
+        "key": "enableLanReader",
+        "title": "启用手机局域网阅读器（只读）",
+        "description": "额外启动只读 HTTP 监听暴露 /novels 与 /novel-source 给 BookReader 手机端。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "lanReaderPort",
+        "title": "局域网阅读器端口",
+        "type": "integer",
+        "default": 10000,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "injectActiveWorkHook",
+        "title": "在程序派发 Prompt 前自动注入当前浏览作品",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "novelRepoPath",
+        "title": "作品仓库根目录",
+        "description": "留空时自动探测 Orca 中包含 .novel-repo.json 或 works/ 的本地作品仓，也可填入绝对路径。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "linkedBotName",
+        "title": "关联 Bot 名称",
+        "description": "该 Bot 的窗口会被识别为工作台窗口；分屏与派发默认指向它。",
+        "type": "string",
+        "default": "白金网络作家"
+      },
+      {
+        "key": "corpusDir",
+        "title": "参考语料目录",
+        "description": "留空时若存在关联 Bot 工作区且其下有 corpus/ 目录则自动使用，也可填入绝对路径。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "dispatchTarget",
+        "title": "工作台派发目标",
+        "description": "bot 表示发送到关联 Bot 的作品专题 Chat；workspace-agent 表示发送到作品仓工作区的 Agent。",
+        "type": "string",
+        "default": "bot",
+        "enum": ["bot", "workspace-agent"],
+        "enumLabels": ["关联 Bot 作品专题 Chat", "作品仓工作区 Agent"]
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "novel-workbench",
+        "url": "http://127.0.0.1:41740/mcp"
+      }
+    ]
+  }
+}

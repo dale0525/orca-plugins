@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_lead
+type: character
+name: 沈砚
+aliases: []
+role: protagonist
+identity: "主角 · 工程师 / 创业者"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 冷静
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

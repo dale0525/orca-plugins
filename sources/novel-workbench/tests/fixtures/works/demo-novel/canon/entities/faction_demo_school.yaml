@@ -1,0 +1,11 @@
+schema: dsh-novel.entity.faction.v2
+id: faction_demo_school
+type: faction
+name: 示例学院
+aliases: []
+tier: background
+leader_id: char_demo_rival2
+headquarters_id: loc_demo_campus
+description: "示例学院是示例作品中的背景势力。"
+goals:
+  - 在示例故事里维持自身运转

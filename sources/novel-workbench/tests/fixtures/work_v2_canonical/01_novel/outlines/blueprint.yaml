@@ -1,0 +1,16 @@
+schema: novel.blueprint.v2
+volumes:
+  - id: vol_001
+    order: 1
+    status: active
+    title: 决裂与开端
+    summary: 示例甲完成交接离开示例科技。
+    narrative_goal: 抽身离职
+    ending_hook: 踏入双界门
+  - id: vol_002
+    order: 2
+    status: active
+    title: 商会立足
+    summary: 示例商会初步建立。
+    narrative_goal: 建立商路
+    ending_hook: 遭遇阻击

@@ -1,0 +1,16 @@
+schema: novel.book.v2
+title: 示例作品V2
+subtitle: ""
+premise: 讲述跨界商会崛起与科技公司博弈的连续性故事。
+genre: 穿越重生 / 建设 / 女强
+audience: 偏好逻辑流经营的读者
+strategic_spine: 商业与技术双线推进
+reader_promises:
+  - 逻辑严密
+selling_points:
+  - 双界物流
+continuity_notes:
+  - 第 1 章后示例甲离职，不再示例科技总部常驻。
+writing_constraints:
+  taboo:
+    - 不写虐主

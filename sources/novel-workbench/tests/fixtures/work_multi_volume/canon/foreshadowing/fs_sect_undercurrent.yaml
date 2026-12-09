@@ -1,0 +1,10 @@
+schema: novel.foreshadowing.v2
+id: fs_sect_undercurrent
+title: 宗门暗流
+description: 宗门内部的势力暗流逐渐浮出水面。
+priority: high
+related_entity_ids:
+  - char_demo_lead
+target:
+  expected_before_chapter: 5
+declared_not_planted: false

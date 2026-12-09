@@ -1,0 +1,10 @@
+schema: novel.foreshadowing.v2
+id: fs_mystic_sword
+title: 神秘古剑现世
+description: 后山古洞中现世的古剑来历不明。
+priority: medium
+related_entity_ids:
+  - char_demo_second
+target:
+  expected_before_chapter: 3
+declared_not_planted: false

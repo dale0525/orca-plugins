@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_editor
+type: character
+name: 程雨
+aliases: []
+role: supporting
+identity: "媒体 · 内容负责人"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 敏锐
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

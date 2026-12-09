@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_ally
+type: character
+name: 罗川
+aliases: []
+role: supporting
+identity: "盟友 · 行业公会代表"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 圆融
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

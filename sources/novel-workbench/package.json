@@ -1,0 +1,17 @@
+{
+  "name": "@orca-plugins/novel-workbench-sources",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Development sources and the full test suite for the Novel Workbench Orca plugin.",
+  "scripts": {
+    "build:standalone": "node scripts/build-standalone.mjs",
+    "test": "node scripts/build-standalone.mjs >/dev/null && node --test tests/",
+    "test:ui": "node scripts/build-standalone.mjs >/dev/null && node --test tests/"
+  },
+  "devDependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tailwindcss": "3.4.17"
+  }
+}

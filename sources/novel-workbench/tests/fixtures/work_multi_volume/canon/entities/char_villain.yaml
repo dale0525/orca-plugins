@@ -1,0 +1,11 @@
+schema: novel.entity.character.v2
+id: char_villain
+type: character
+name: 黑衣人
+aliases: []
+role: supporting
+profile:
+  appearance: ""
+  personality: []
+  capabilities: []
+  speech_style: ""

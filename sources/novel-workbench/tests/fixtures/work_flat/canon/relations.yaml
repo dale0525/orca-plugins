@@ -1,0 +1,7 @@
+schema: novel.relations.v2
+relations:
+  - id: rel_li_shed
+    from: char_li_demo-novel
+    to: loc_firewood_shed
+    type: base_at
+    label: 起点

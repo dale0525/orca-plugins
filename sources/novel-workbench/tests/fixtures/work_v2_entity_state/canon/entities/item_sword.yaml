@@ -1,0 +1,13 @@
+schema: novel.entity.item.v2
+id: item_sword
+type: item
+name: 断剑
+aliases: []
+tier: mortal
+category: weapon
+initial_owner: char_a
+faction_id: null
+status: damaged
+capabilities: []
+constraints: []
+description: 剑冢拾得的残剑。

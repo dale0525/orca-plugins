@@ -1,0 +1,26 @@
+/**
+ * The Tailwind entry for the Novel Workbench workbench.
+ *
+ * Utilities only. `preflight` stays disabled in `tailwind.config.cjs` because the
+ * workbench renders inside the host page and must not reset the host DOM.
+ *
+ * The two base defaults preflight would have installed are reinstated below, scoped
+ * to the workbench. They are not optional: `border` and `border-*` only set a
+ * WIDTH, and an element's initial `border-style` is `none`, so without the style
+ * default every framed panel, tile and capsule painted no border at all — the
+ * frames get that default from Tailwind's CDN preflight, which this build does not.
+ *
+ * `:where()` contributes no specificity, so these sit below every `dn-*` rule and
+ * every utility. That is what lets the not-yet-migrated stages keep their own
+ * borders and border colours while the migrated ones take the frame's.
+ */
+:where(.dn-root, .dn-root *, .dn-root ::before, .dn-root ::after) {
+  box-sizing: border-box;
+  border-width: 0;
+  border-style: solid;
+  /* The hairline role, not a literal: this default paints every border that does
+     not name a colour, so it has to move with the palette like any other role. */
+  border-color: var(--dn-line);
+}
+
+@tailwind utilities;

@@ -1,0 +1,14 @@
+schema: dsh-novel.entity.character.v2
+id: char_demo_rival
+type: character
+name: 韩越
+aliases: []
+role: supporting
+identity: "对手 · 同赛道创业者"
+profile:
+  appearance: 简洁利落
+  personality:
+    - 果断
+  capabilities:
+    - 专业执行
+  speech_style: 直接克制

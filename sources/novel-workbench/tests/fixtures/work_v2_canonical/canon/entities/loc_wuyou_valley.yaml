@@ -1,0 +1,11 @@
+schema: novel.entity.location.v2
+id: loc_wuyou_valley
+type: location
+name: 无忧谷
+aliases:
+  - 无忧营地
+world_scope: ancient
+parent_location_id: null
+controlling_faction_id: faction_demo
+description: 古代商会驻扎基地。
+environment: 山谷清泉
