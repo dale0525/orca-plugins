@@ -1,0 +1,87 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-catalog.v2.schema.json",
+  "catalogVersion": 2,
+  "name": "Dale's Orca Plugins",
+  "owner": "dale0525",
+  "plugins": [
+    {
+      "id": "dale0525.novel-workbench",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/dale0525/orca-plugins.git",
+        "ref": "main",
+        "path": "plugins/novel-workbench"
+      },
+      "description": "Novel Workbench 网文创作工作台桥接：托管本地工作台服务、在 Orca 内置浏览器分屏打开、桥接 Agent 派发并提供作品 MCP 工具。",
+      "categories": [
+        "writing",
+        "productivity",
+        "mcp"
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "674442b0d1cd1f8cfb0378752161b511e15f028f",
+          "contentHash": "e869c281ac5d2d671e2da460427bbd03388f48029aeed34924265b71ded5aebc",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "网文创作工作台",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "打开 网文创作工作台"
+            },
+            {
+              "kind": "commands",
+              "name": "重启 Novel Workbench 本地工作台服务"
+            },
+            {
+              "kind": "commands",
+              "name": "查看 网文创作工作台状态"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+N",
+              "detail": "novelWorkbench.open"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Novel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "novel-workbench",
+              "detail": "http://127.0.0.1:41740/mcp"
+            }
+          ],
+          "capabilities": [
+            "workspace:read",
+            "agent:read",
+            "agent:launch",
+            "terminal:send",
+            "notifications:show",
+            "settings:own",
+            "storage:own"
+          ],
+          "license": "MIT"
+        }
+      ]
+    }
+  ]
+}
