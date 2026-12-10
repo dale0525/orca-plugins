@@ -6,9 +6,36 @@ and a safe-restart queue for the changes Orca only reads at startup.
 
 ## Install
 
-Add the catalog Git URL `https://github.com/dale0525/orca-plugins.git` in
-Orca → Settings → Plugins, then install **Bot 同步管理**. Orca copies only this directory; the
-plugin has no build step, no npm runtime dependencies and no `node_modules/`.
+This plugin lives in a **catalog** (multi-plugin) repository, so install it as a catalog source —
+**not** through **Add plugin → From Git URL…**, which only accepts single-plugin repositories whose
+root contains `orca-plugin.json` and therefore fails for this repository and for this sub-directory.
+
+1. Open **Orca → Settings → Plugins**.
+2. Click the **gear icon** (plugin settings) in the top-right corner and choose **Catalog sources…**
+   (「目录来源…」).
+3. Enter the Git URL `https://github.com/dale0525/orca-plugins.git` and the Git ref `main`, then
+   click **Add source** (「添加源」).
+4. Back in the plugin list, open **All / Not installed** (「全部 / 未安装」), find
+   **Bot 同步管理** and install it.
+5. Approve the `trusted-worker` permissions it requests.
+
+中文步骤：**Orca → 设置 → 插件 → 右上角齿轮（插件设置）→ 目录来源… → 填入 Git URL
+`https://github.com/dale0525/orca-plugins.git` 与 Git 引用 `main` → 添加源**，然后回到插件列表
+「全部 / 未安装」安装「Bot 同步管理」并批准权限。
+
+### Install from the CLI
+
+```sh
+orca plugin catalog add https://github.com/dale0525/orca-plugins.git --ref main
+orca plugin install dale0525.bot-sync
+```
+
+Both `orca plugin catalog add` and `orca plugin install` answer `approval_required` with an
+`--approve <fingerprint>` command on their first run; rerun the same command with that flag to
+approve it.
+
+Orca copies only this directory; the plugin has no build step, no npm runtime dependencies and no
+`node_modules/`.
 
 Requirements: `git` on `PATH`, Orca ≥ 1.4.291.
 
@@ -67,11 +94,18 @@ Orca's Bot registry and metadata live in `profile-state.db`, which the Orca main
 changes (`SOUL.md`, `skills/`, `corpus/`, `avatar.png`, MCP config) apply immediately; registry
 changes are queued and applied by `src/helper/apply-helper.mjs`, which runs detached from Orca:
 
-1. asks Orca to quit and waits for the main PID to disappear (never force-kills),
+1. asks Orca to quit and waits for the main PID to disappear (never force-kills; a refused macOS
+   Automation request falls back to one `SIGTERM` after a 1 s confirmation instead of waiting out the
+   full 25 s timeout),
 2. backs up `profile-state.db` with `node:sqlite`'s `backup()` and verifies `integrity_check`,
-3. opens `BEGIN IMMEDIATE`, compares the `revision` / `content_hash` baseline (a mismatch rolls
-   back, keeps the queue and reports `cas_conflict`),
-4. applies the ops, bumps each domain revision and `content_hash`, then removes staged folders,
+3. opens `BEGIN IMMEDIATE` and compares the baseline. The `revision` / `content_hash` pair of `bots`
+   and `folderWorkspaces` must match, unless Orca only flushed unrelated rows while shutting down
+   (`lastActivityAt`, `isUnread`, `itemsSeen`, `chatSessionId`, ...). Then the per-op target baselines
+   decide: a queued Bot deleted, moved or edited outside bot-sync, or a target folder taken by another
+   Bot, still rolls back, keeps the queue and reports `cas_conflict`; jobs written by older versions
+   without baselines keep the strict whole-domain comparison,
+4. applies the ops in place on the rows it just read, bumps each domain revision and `content_hash`,
+   and never overwrites the flushed rows it does not own, then removes staged folders,
 5. writes `last-apply-result.json` and reopens Orca.
 
 Running agents and terminals are interrupted by the restart, and the panel says so before the

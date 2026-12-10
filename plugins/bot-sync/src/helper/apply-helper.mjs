@@ -30,6 +30,8 @@ import { fileURLToPath } from 'node:url'
 const QUIT_TIMEOUT_MS = 25_000
 const TERM_GRACE_MS = 5_000
 const POLL_MS = 250
+/** After a refused `osascript` quit, only this long confirms Orca is really still there. */
+const OSASCRIPT_FALLBACK_WAIT_MS = 1_000
 const SQLITE_LOCK_TIMEOUT_MS = 5_000
 const KEEP_BACKUPS = 5
 const FOLDER_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
@@ -199,53 +201,242 @@ async function waitForSqliteLock(dbPath, log) {
   return false
 }
 
-async function quitOrca(job, log) {
+/** The Bot fields bot-sync writes; a semantic CAS baseline watches exactly these. */
+export const SYNC_FIELDS = [
+  'name',
+  'agent',
+  'launch',
+  'itemsStale',
+  'lookAround',
+  'avatar',
+  'avatarColor',
+  'avatarOutfit',
+  'avatarRevision',
+]
+
+/** The `lookAround` sub-fields bot-sync syncs; `since` is local runtime state, never compared. */
+const LOOK_AROUND_SYNC_FIELDS = ['on', 'every', 'weekdaysOnly', 'focus']
+
+/**
+ * The Bot fields a baseline compares, normalised the same way on both sides: `null` for absent, and
+ * `lookAround` trimmed to its sync fields so a flushed `lookAround.since` cannot look like an edit.
+ */
+export function extractSyncFields(bot) {
+  const fields = {}
+  for (const field of SYNC_FIELDS) {
+    fields[field] = bot && bot[field] !== undefined ? bot[field] : null
+  }
+  const lookAround = fields.lookAround
+  if (lookAround && typeof lookAround === 'object' && !Array.isArray(lookAround)) {
+    const normalized = {}
+    for (const field of LOOK_AROUND_SYNC_FIELDS) {
+      normalized[field] = lookAround[field] === undefined ? null : lookAround[field]
+    }
+    fields.lookAround = normalized
+  }
+  return fields
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value === undefined ? null : value)
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  const entries = Object.keys(value)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+  return `{${entries.join(',')}}`
+}
+
+function describeOsascriptFailure(failure) {
+  const code = typeof failure.code === 'number' ? `exit ${failure.code}` : String(failure.code ?? 'error')
+  const stderr = failure.stderr ? String(failure.stderr).trim() : ''
+  const message = failure.message ? String(failure.message).trim() : ''
+  return [code, stderr, message].filter(Boolean).join(': ')
+}
+
+async function requestMacQuit(execFileImpl) {
+  return await new Promise((done) => {
+    try {
+      execFileImpl(
+        '/usr/bin/osascript',
+        ['-e', 'quit app id "com.stablyai.orca"'],
+        (error, _stdout, stderr) => {
+          done(error ? { code: error.code, message: error.message, stderr: stderr ?? error.stderr } : null)
+        },
+      )
+    } catch (error) {
+      done({ code: error && error.code, message: error && error.message })
+    }
+  })
+}
+
+export async function quitOrca(job, log, deps = {}) {
   const platform = job.platform || process.platform
   const pid = job.orcaMainPid
   if (!Number.isInteger(pid) || pid <= 1) {
     throw new Error(`refusing to quit: orcaMainPid ${String(pid)} is not a usable process id`)
   }
-  if (!isAlive(pid)) {
+  const execFileImpl = deps.execFile ?? execFile
+  const isAliveImpl = deps.isAlive ?? isAlive
+  const waitForExitImpl = deps.waitForExit ?? waitForExit
+  const killImpl = deps.kill ?? ((target, signal) => process.kill(target, signal))
+  const sleepImpl = deps.sleep ?? sleep
+
+  if (!isAliveImpl(pid)) {
     log(`orca main pid ${pid} is already gone`)
     return true
   }
   if (platform === 'darwin') {
     log('asking macOS to quit Orca gracefully')
-    await new Promise((done) => {
-      execFile('/usr/bin/osascript', ['-e', 'quit app id "com.stablyai.orca"'], () => done())
-    })
+    const failure = await requestMacQuit(execFileImpl)
+    if (failure) {
+      // macOS Automation can be denied (-1743) or unreachable; waiting out the full quit timeout
+      // would only delay the fallback, so confirm briefly and then ask politely with SIGTERM.
+      log(`osascript could not quit Orca (${describeOsascriptFailure(failure)}); falling back to SIGTERM`)
+      await sleepImpl(OSASCRIPT_FALLBACK_WAIT_MS)
+      if (!isAliveImpl(pid)) return true
+      log(`sending SIGTERM to pid ${pid}`)
+      try {
+        killImpl(pid, 'SIGTERM')
+      } catch (error) {
+        log(`SIGTERM failed: ${error && error.message}`)
+      }
+    }
   } else if (platform === 'win32') {
     // `/PID` only: `/IM Orca.exe` would also match this helper, and `/F`/`/T` are never used.
     log(`asking Windows to close pid ${pid}`)
     await new Promise((done) => {
-      execFile('taskkill', ['/PID', String(pid)], () => done())
+      execFileImpl('taskkill', ['/PID', String(pid)], () => done())
     })
   } else {
     log(`sending SIGTERM to pid ${pid}`)
     try {
-      process.kill(pid, 'SIGTERM')
+      killImpl(pid, 'SIGTERM')
     } catch (error) {
       log(`SIGTERM failed: ${error && error.message}`)
     }
   }
-  if (await waitForExit(pid, QUIT_TIMEOUT_MS)) return true
+  if (await waitForExitImpl(pid, QUIT_TIMEOUT_MS)) return true
   if (platform !== 'win32') {
     log('still running; sending one SIGTERM')
     try {
-      process.kill(pid, 'SIGTERM')
+      killImpl(pid, 'SIGTERM')
     } catch (error) {
       log(`SIGTERM failed: ${error && error.message}`)
     }
-    if (await waitForExit(pid, TERM_GRACE_MS)) return true
+    if (await waitForExitImpl(pid, TERM_GRACE_MS)) return true
   } else {
     // Orca's children may still hold the file; wait for the write lock instead of guessing.
     const deadline = Date.now() + TERM_GRACE_MS
     while (Date.now() < deadline) {
-      if (!isAlive(pid)) return true
-      await sleep(POLL_MS)
+      if (!isAliveImpl(pid)) return true
+      await sleepImpl(POLL_MS)
     }
   }
-  return !isAlive(pid)
+  return !isAliveImpl(pid)
+}
+
+/**
+ * A Bot that is not the queued target but already carries its `identityKey`, e.g. because Orca gave
+ * an externally created duplicate the folder `<targetFolder>-2`. Needs the Bot root to read `SOUL.md`.
+ */
+function findIdentityDuplicate(bots, deletedBotIds, botsRoot, identityKey, targetFolder) {
+  for (const bot of bots) {
+    if (!bot || typeof bot.id !== 'string' || deletedBotIds.has(bot.id)) continue
+    if (typeof bot.folder !== 'string' || !FOLDER_RE.test(bot.folder)) continue
+    // The staged folder of the queued create carries the remote SOUL.md but no Bot record.
+    if (bot.folder === targetFolder) continue
+    let soul = null
+    try {
+      soul = readFileSync(join(botsRoot, bot.folder, 'SOUL.md'), 'utf8')
+    } catch {
+      continue
+    }
+    if (identityKeyOf(bot.name, soul) === identityKey) return bot
+  }
+  return null
+}
+
+/**
+ * A whole-domain hash can never be the only gate: Orca flushes `lastActivityAt`, `isUnread` and other
+ * unrelated rows while it shuts down. With per-target baselines a flush passes and only an edit to a
+ * Bot this job actually touches is a conflict. Returns `null` when nothing conflicts.
+ *
+ * Ops are checked in queue order, so a `create-bot` may only take a folder (or an identity) that a
+ * preceding `delete-bot` in the same batch released.
+ */
+export function findTargetConflict(ops, bots, baselines, botsRoot) {
+  if (!baselines || typeof baselines !== 'object' || Array.isArray(baselines)) {
+    return 'the job carries no usable target baselines'
+  }
+  const botById = new Map()
+  for (const bot of bots) {
+    if (bot && typeof bot.id === 'string') botById.set(bot.id, bot)
+  }
+  // Only a preceding delete-bot in this batch releases a Bot; anything else is an external owner.
+  const deletedBotIds = new Set()
+  const normalized = new Map()
+  const fieldsOf = (bot) => {
+    if (!normalized.has(bot)) normalized.set(bot, extractSyncFields(bot))
+    return normalized.get(bot)
+  }
+
+  for (const op of ops) {
+    if (!Object.hasOwn(baselines, op.id)) {
+      return `no target baseline for the queued ${op.kind} of ${op.botName}`
+    }
+    const baseline = baselines[op.id]
+    if (!baseline || typeof baseline !== 'object' || baseline.kind !== op.kind) {
+      return `the target baseline of the queued ${op.kind} of ${op.botName} does not match`
+    }
+    if (op.kind === 'update-bot') {
+      const bot = op.botId ? botById.get(op.botId) : undefined
+      if (!bot) {
+        if (!baseline.fields) continue
+        return `Bot ${op.botId} was deleted outside bot-sync`
+      }
+      if (!baseline.fields) return `Bot ${op.botId} appeared outside bot-sync`
+      const actual = fieldsOf(bot)
+      for (const field of SYNC_FIELDS) {
+        const expected = baseline.fields[field] === undefined ? null : baseline.fields[field]
+        if (canonicalJson(actual[field]) !== canonicalJson(expected)) {
+          return `${field} of Bot ${op.botId} changed outside bot-sync`
+        }
+      }
+      continue
+    }
+    if (op.kind === 'create-bot') {
+      const occupant = bots.find((bot) => bot && bot.folder === baseline.targetFolder)
+      if (occupant && !deletedBotIds.has(occupant.id)) {
+        return `folder ${baseline.targetFolder} is already used by another Bot`
+      }
+      if (typeof baseline.identityKey === 'string' && baseline.identityKey && botsRoot) {
+        const duplicate = findIdentityDuplicate(
+          bots,
+          deletedBotIds,
+          botsRoot,
+          baseline.identityKey,
+          baseline.targetFolder,
+        )
+        if (duplicate) {
+          return `Bot ${duplicate.id} already has the identity of the queued create of ${op.botName}`
+        }
+      }
+      continue
+    }
+    const bot = op.botId ? botById.get(op.botId) : undefined
+    if (!bot) {
+      const occupant = bots.find(
+        (entry) => entry && entry.folder === baseline.folder && !deletedBotIds.has(entry.id),
+      )
+      if (occupant) return `folder ${baseline.folder} of Bot ${op.botId} is now used by another Bot`
+      continue
+    }
+    if (typeof baseline.folder === 'string' && bot.folder !== baseline.folder) {
+      return `folder of Bot ${op.botId} changed outside bot-sync`
+    }
+    if (typeof op.botId === 'string') deletedBotIds.add(op.botId)
+  }
+  return null
 }
 
 export function ensureBotsGroup(projectGroups, job) {
@@ -587,30 +778,53 @@ async function main() {
             'select payload, domain_version, revision, content_hash from profile_state_documents where domain = ?',
           )
           .get(domain)
-      const cas = job.casBaseline || {}
-      for (const domain of ['bots', 'folderWorkspaces']) {
-        const row = readDomain(domain)
-        const expected = cas[domain] || { revision: 0, contentHash: '' }
-        const actualRevision = row ? Number(row.revision) : 0
-        const actualHash = row ? String(row.content_hash) : ''
-        if (actualRevision !== Number(expected.revision) || actualHash !== String(expected.contentHash)) {
-          db.exec('ROLLBACK')
-          log(`CAS mismatch on ${domain}: expected ${expected.revision}/${expected.contentHash}, found ${actualRevision}/${actualHash}`)
-          db.close()
-          finish('cas_conflict', 0, [], {
-            backupPath,
-            errorMessage: `profile-state.db changed since the queue was built (${domain}); the queue is kept`,
-          })
-          return
-        }
-      }
-
       const botsRow = readDomain('bots')
       const workspacesRow = readDomain('folderWorkspaces')
       const groupsRow = readDomain('projectGroups')
       const bots = botsRow ? JSON.parse(botsRow.payload) : []
       const workspaces = workspacesRow ? JSON.parse(workspacesRow.payload) : []
       const groups = groupsRow ? JSON.parse(groupsRow.payload) : []
+
+      const cas = job.casBaseline || {}
+      const drifted = []
+      for (const domain of ['bots', 'folderWorkspaces']) {
+        const row = domain === 'bots' ? botsRow : workspacesRow
+        const expected = cas[domain] || { revision: 0, contentHash: '' }
+        const actualRevision = row ? Number(row.revision) : 0
+        const actualHash = row ? String(row.content_hash) : ''
+        if (actualRevision !== Number(expected.revision) || actualHash !== String(expected.contentHash)) {
+          drifted.push({ domain, expectedRevision: expected.revision, expectedHash: expected.contentHash, actualRevision, actualHash })
+        }
+      }
+      if (drifted.length > 0) {
+        const baselines = job.targetBaselines
+        const semantic = Boolean(baselines) && typeof baselines === 'object' && Object.keys(baselines).length > 0
+        const conflict = semantic
+          ? findTargetConflict(job.ops, bots, baselines, job.botsRoot)
+          : 'the job carries no target baselines'
+        if (conflict) {
+          db.exec('ROLLBACK')
+          log(
+            `CAS mismatch on ${drifted.map((entry) => entry.domain).join(', ')}: ${conflict}; expected ${drifted
+              .map((entry) => `${entry.domain} ${entry.expectedRevision}/${entry.expectedHash}`)
+              .join(', ')}, found ${drifted
+              .map((entry) => `${entry.domain} ${entry.actualRevision}/${entry.actualHash}`)
+              .join(', ')}`,
+          )
+          db.close()
+          finish('cas_conflict', 0, [], {
+            backupPath,
+            errorMessage: `profile-state.db changed since the queue was built (${drifted
+              .map((entry) => entry.domain)
+              .join(', ')}: ${conflict}); the queue is kept`,
+          })
+          return
+        }
+        log(
+          `whole-domain CAS drifted on ${drifted.map((entry) => entry.domain).join(', ')} but no queued target changed; applying semantically`,
+        )
+      }
+
       const botsVersion = botsRow ? Number(botsRow.domain_version) : 1
       const workspacesVersion = workspacesRow ? Number(workspacesRow.domain_version) : 1
       const groupsVersion = groupsRow ? Number(groupsRow.domain_version) : 1
@@ -654,6 +868,14 @@ async function main() {
           if (index >= 0) {
             bots.splice(index, 1)
             botsChanged = true
+          }
+          // Defence in depth: when the target Bot is already gone but another Bot took its folder, the
+          // folder workspace belongs to that other Bot. Never delete it through the folderPath fallback.
+          if (index < 0 && bots.some((entry) => entry && entry.folder === op.targetFolder)) {
+            log(
+              `delete-bot ${op.botName}: folder ${op.targetFolder} now belongs to another Bot; keeping its folder workspace`,
+            )
+            continue
           }
           const workspaceIndex = workspaces.findIndex(
             (entry) => entry && (entry.id === op.folderWorkspaceId || entry.folderPath === join(job.botsRoot, op.targetFolder)),

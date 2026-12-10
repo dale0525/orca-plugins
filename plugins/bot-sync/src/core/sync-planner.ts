@@ -60,6 +60,7 @@ import {
 } from './local-store.ts'
 import { resolveContainedPath } from './safe-path.ts'
 import {
+  buildTargetBaselines,
   cancelOp,
   dismissLastResult,
   enqueueOp,
@@ -1797,6 +1798,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       if (!existsSync(options.dbPath)) throw plannerError('invalid_params', '找不到 profile-state.db')
       const snapshot = readLocalSnapshot(options.dbPath)
       const casBaseline = readBaselineCas(snapshot)
+      const targetBaselines = buildTargetBaselines(snapshot, ops)
       const launch = options.launchHelper ?? launchSafeRestartHelper
       const result = launch({
         pluginDataDir: options.pluginDataDir,
@@ -1807,6 +1809,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         resultPath,
         ops,
         casBaseline,
+        targetBaselines,
         platform,
         ...(options.relaunchTarget ? { relaunchTarget: options.relaunchTarget } : {}),
         ...(options.orcaMainPid !== undefined ? { orcaMainPid: options.orcaMainPid } : {}),

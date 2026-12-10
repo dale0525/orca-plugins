@@ -180,6 +180,49 @@ export interface PendingOp {
   }
 }
 
+/** The Bot fields bot-sync itself writes; a semantic CAS baseline only watches these. */
+export type BotSyncFieldName =
+  | 'name'
+  | 'agent'
+  | 'launch'
+  | 'itemsStale'
+  | 'lookAround'
+  | 'avatar'
+  | 'avatarColor'
+  | 'avatarOutfit'
+  | 'avatarRevision'
+
+export interface CreateBotTargetBaseline {
+  kind: 'create-bot'
+  /** The folder the new Bot will take; a Bot created there externally is a real conflict. */
+  targetFolder: string
+  identityKey: string
+}
+
+export interface UpdateBotTargetBaseline {
+  kind: 'update-bot'
+  botId: string
+  /** Normalised sync fields of the target Bot when the queue was built; `null` when it was absent. */
+  fields: Record<BotSyncFieldName, unknown> | null
+}
+
+export interface DeleteBotTargetBaseline {
+  kind: 'delete-bot'
+  botId: string | null
+  folder: string
+  folderWorkspaceId: string | null
+  /** `false` when the Bot was already gone before the restart, which makes the delete idempotent. */
+  botExists: boolean
+}
+
+export type TargetBotBaseline = CreateBotTargetBaseline | UpdateBotTargetBaseline | DeleteBotTargetBaseline
+
+/**
+ * Semantic CAS baselines keyed by `PendingOp.id`. Jobs written before this existed have none, and the
+ * helper then falls back to the strict whole-domain revision/content-hash comparison.
+ */
+export type TargetBaselines = Record<string, TargetBotBaseline>
+
 export interface ApplyHelperResult {
   jobId: string
   status: 'succeeded' | 'cas_conflict' | 'aborted_orca_still_running' | 'failed'

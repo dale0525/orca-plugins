@@ -24,18 +24,24 @@ import {
   writeHotLayer,
 } from '../src/core/local-store.ts'
 import {
+  buildTargetBaselines,
   deriveRelaunchTarget,
   detectHelperRunner,
+  extractSyncFields,
   launchSafeRestartHelper,
   loadQueue,
   saveQueue,
   type ApplyJob,
 } from '../src/core/pending-queue.ts'
+import { soulDescription } from '../src/core/identity.ts'
 import type { PendingOp } from '../src/shared/types.ts'
 import {
   applyAvatarPatch,
   applyMetaPatch,
   botFromCreateOp,
+  extractSyncFields as extractSyncFieldsFromHelper,
+  findTargetConflict,
+  quitOrca,
   relaunch,
   safeRelaunchTarget,
   sanitizeBotName,
@@ -296,6 +302,63 @@ async function spawnDummyOrca(): Promise<{ pid: number; exited: Promise<void> }>
   return { pid: child.pid ?? 0, exited }
 }
 
+/**
+ * A whole-domain rewrite the way Orca or a person outside bot-sync would leave it: new revision, new
+ * content hash, and a bumped `meta.revision`.
+ */
+function rewriteDomain(
+  fixture: Fixture,
+  domain: string,
+  mutate: (rows: Record<string, unknown>[]) => void,
+): void {
+  const db = new DatabaseSync(fixture.dbPath)
+  try {
+    const row = db
+      .prepare('select payload, revision from profile_state_documents where domain = ?')
+      .get(domain) as { payload: string; revision: number }
+    const rows = JSON.parse(row.payload) as Record<string, unknown>[]
+    mutate(rows)
+    const payload = JSON.stringify(rows)
+    db.prepare(
+      'update profile_state_documents set payload = ?, revision = ?, content_hash = ?, updated_at = ? where domain = ?',
+    ).run(payload, row.revision + 1, sha256(payload), Date.now(), domain)
+    const meta = db.prepare("select value from profile_state_meta where key = 'revision'").get() as {
+      value: string
+    }
+    db.prepare("update profile_state_meta set value = ? where key = 'revision'").run(
+      String(Number(meta.value) + 1),
+    )
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * Orca flushes its debounced `folderWorkspaces` queue while it shuts down: an unrelated workspace
+ * gets a new `lastActivityAt` / `isUnread`, and both revisions plus the hash move with it.
+ */
+function flushUnrelatedWorkspace(fixture: Fixture, workspaceId = 'ws-beta'): void {
+  rewriteDomain(fixture, 'folderWorkspaces', (rows) => {
+    const target = rows.find((entry) => entry.id === workspaceId)
+    assert.ok(target, `the fixture has a ${workspaceId} workspace`)
+    target.lastActivityAt = 9_000_001
+    target.isUnread = true
+  })
+}
+
+/** An edit made outside bot-sync, which a semantic CAS must still refuse. */
+function editBotOutsideBotSync(
+  fixture: Fixture,
+  botId: string,
+  mutate: (bot: Record<string, unknown>) => void,
+): void {
+  rewriteDomain(fixture, 'bots', (rows) => {
+    const target = rows.find((bot) => bot.id === botId)
+    assert.ok(target, `the fixture has a ${botId} Bot`)
+    mutate(target)
+  })
+}
+
 test('readLocalSnapshot and readBaselineCas read Orca schema rows', () => {
   const fixture = makeFixture()
   try {
@@ -440,11 +503,12 @@ test('the helper applies create, update and delete in one transaction', async ()
   }
 })
 
-test('the helper refuses to apply when the database changed since the queue was built', async () => {
+test('a job without target baselines keeps the strict whole-domain CAS', async () => {
   const fixture = makeFixture()
   const orca = await spawnDummyOrca()
   try {
-    const jobPath = writeJob(fixture, orca.pid)
+    // Older versions wrote no semantic baselines; the helper must then never relax the CAS.
+    const jobPath = writeJob(fixture, orca.pid, { targetBaselines: undefined })
     saveQueue(fixture.queuePath, { schemaVersion: 1, ops: buildOps() })
 
     const db = new DatabaseSync(fixture.dbPath)
@@ -477,6 +541,573 @@ test('the helper refuses to apply when the database changed since the queue was 
     orca.exited.catch(() => undefined)
     fixture.cleanup()
   }
+})
+
+test('an unrelated workspace flush during shutdown is applied, not reported as a CAS conflict', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const ops = buildOps().filter((op) => op.kind === 'update-bot' || op.kind === 'delete-bot')
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const jobPath = writeJob(fixture, orca.pid, {
+      ops,
+      targetBaselines: buildTargetBaselines(snapshot, ops),
+    })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops })
+    const baselineWorkspaces = snapshot.domains.folderWorkspaces
+    const baselineMetaRevision = snapshot.metaRevision
+
+    flushUnrelatedWorkspace(fixture)
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as {
+      status: string
+      appliedCount: number
+      errorMessage?: string
+    }
+    assert.equal(result.status, 'succeeded', result.errorMessage)
+    assert.equal(result.appliedCount, 2)
+
+    const after = readLocalSnapshot(fixture.dbPath)
+    const betaWorkspace = after.folderWorkspaces.find((entry) => entry.id === 'ws-beta')
+    assert.ok(betaWorkspace)
+    assert.equal(betaWorkspace.lastActivityAt, 9_000_001, 'the shutdown flush is preserved verbatim')
+    assert.equal(betaWorkspace.isUnread, true, 'the shutdown flush is preserved verbatim')
+
+    assert.equal(after.bots.find((bot) => bot.id === 'bot-alpha')?.agent, 'codex')
+    assert.equal(after.bots.some((bot) => bot.id === 'bot-gamma'), false)
+    assert.equal(after.folderWorkspaces.some((entry) => entry.id === 'ws-gamma'), false)
+
+    const row = after.domains.folderWorkspaces
+    assert.ok(row.revision > baselineWorkspaces.revision, 'the changed domain is re-revisioned')
+    assert.equal(row.contentHash, sha256(row.payload), 'content_hash stays sha256(utf8(payload))')
+    assert.equal(after.domains.bots.contentHash, sha256(after.domains.bots.payload))
+    assert.ok(after.metaRevision > baselineMetaRevision, 'the helper still bumps meta.revision')
+    assert.equal(existsSync(fixture.queuePath), false)
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('an external edit to the same target Bot is still a CAS conflict', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const ops = buildOps().filter((op) => op.kind === 'update-bot')
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const jobPath = writeJob(fixture, orca.pid, {
+      ops,
+      targetBaselines: buildTargetBaselines(snapshot, ops),
+    })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops })
+
+    editBotOutsideBotSync(fixture, 'bot-alpha', (bot) => {
+      bot.agent = 'gemini'
+    })
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as {
+      status: string
+      appliedCount: number
+      errorMessage?: string
+    }
+    assert.equal(result.status, 'cas_conflict')
+    assert.equal(result.appliedCount, 0)
+    assert.match(result.errorMessage ?? '', /agent of Bot bot-alpha changed outside bot-sync/)
+
+    const after = readLocalSnapshot(fixture.dbPath)
+    const alpha = after.bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.agent, 'gemini', 'the external edit is never overwritten')
+    assert.equal(alpha.avatar, 'mascot:R3', 'no queued field was written')
+    assert.equal(alpha.avatarColor, undefined)
+    assert.equal(loadQueue(fixture.queuePath).ops.length, 1, 'the queue survives a CAS conflict')
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('a semantic baseline only relaxes the CAS, never the invariants it guards', async () => {
+  const fixture = makeFixture()
+  try {
+    const ops = buildOps()
+    const baselines = buildTargetBaselines(readLocalSnapshot(fixture.dbPath), ops)
+    const bots = readLocalSnapshot(fixture.dbPath).bots as unknown as Record<string, unknown>[]
+
+    assert.equal(findTargetConflict(ops, bots, baselines), null, 'an untouched database has no conflict')
+
+    const occupied = bots.map((bot) =>
+      bot.id === 'bot-alpha' ? { ...bot, folder: 'delta-bot' } : bot,
+    )
+    assert.match(
+      String(findTargetConflict(ops, occupied, baselines)),
+      /folder delta-bot is already used by another Bot/,
+    )
+
+    const deleted = bots.filter((bot) => bot.id !== 'bot-alpha')
+    assert.match(
+      String(findTargetConflict(ops, deleted, baselines)),
+      /Bot bot-alpha was deleted outside bot-sync/,
+    )
+
+    const moved = bots.map((bot) =>
+      bot.id === 'bot-gamma' ? { ...bot, folder: 'somewhere-else' } : bot,
+    )
+    assert.match(
+      String(findTargetConflict(ops, moved, baselines)),
+      /folder of Bot bot-gamma changed outside bot-sync/,
+    )
+
+    assert.match(
+      String(findTargetConflict(ops, bots, {})),
+      /no target baseline for the queued create-bot of Delta/,
+    )
+
+    const runtimeOnly = bots.map((bot) => ({ ...bot, itemsSeen: 7, chatSessionId: 'other' }))
+    assert.equal(
+      findTargetConflict(ops, runtimeOnly, baselines),
+      null,
+      'runtime-only fields never count as an external edit',
+    )
+
+    const missingKind = { ...baselines, 'op-update': { ...baselines['op-update'], kind: 'create-bot' } }
+    assert.match(
+      String(findTargetConflict(ops, bots, missingKind)),
+      /the target baseline of the queued update-bot of Alpha does not match/,
+    )
+    assert.match(
+      String(findTargetConflict(ops, bots, [] as unknown as Record<string, unknown>)),
+      /the job carries no usable target baselines/,
+    )
+    const inherited = Object.create(baselines) as Record<string, unknown>
+    assert.match(
+      String(findTargetConflict(ops, bots, inherited)),
+      /no target baseline for the queued create-bot of Delta/,
+      'an inherited key is never trusted',
+    )
+
+    const absentBaseline = {
+      ...baselines,
+      'op-update': { kind: 'update-bot', botId: 'bot-alpha', fields: null },
+    }
+    assert.match(
+      String(findTargetConflict(ops, bots, absentBaseline)),
+      /Bot bot-alpha appeared outside bot-sync/,
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a create-bot may only take a folder a preceding delete-bot released', () => {
+  const fixture = makeFixture()
+  try {
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const createOp: PendingOp = {
+      id: 'op-create-gamma',
+      kind: 'create-bot',
+      identityKey: 'e'.repeat(64),
+      botName: 'Gamma Again',
+      targetFolder: 'gamma-bot',
+      summary: 'recreate Gamma',
+      createdAt: 0,
+    }
+    const deleteOp: PendingOp = {
+      id: 'op-delete-gamma',
+      kind: 'delete-bot',
+      identityKey: 'c'.repeat(64),
+      botName: 'Gamma',
+      botId: 'bot-gamma',
+      folderWorkspaceId: 'ws-gamma',
+      targetFolder: 'gamma-bot',
+      summary: 'delete Gamma',
+      createdAt: 0,
+    }
+    const bots = snapshot.bots as unknown as Record<string, unknown>[]
+
+    const deleteThenCreate = [deleteOp, createOp]
+    assert.equal(
+      findTargetConflict(deleteThenCreate, bots, buildTargetBaselines(snapshot, deleteThenCreate)),
+      null,
+      'the delete runs first, so the create may take the folder it freed',
+    )
+
+    const createThenDelete = [createOp, deleteOp]
+    assert.match(
+      String(findTargetConflict(createThenDelete, bots, buildTargetBaselines(snapshot, createThenDelete))),
+      /folder gamma-bot is already used by another Bot/,
+      'a create that runs before the delete may not assume the folder is free',
+    )
+
+    const intruder = bots
+      .filter((bot) => bot.id !== 'bot-gamma')
+      .concat({ id: 'bot-intruder', name: 'Intruder', folder: 'gamma-bot', agent: 'pi' })
+    assert.match(
+      String(findTargetConflict(deleteThenCreate, intruder, buildTargetBaselines(snapshot, deleteThenCreate))),
+      /folder gamma-bot of Bot bot-gamma is now used by another Bot/,
+      'an externally created Bot in the freed folder is a real conflict',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a create-bot whose identityKey already exists on disk is a CAS conflict', () => {
+  const fixture = makeFixture()
+  try {
+    const alphaSoul = '# Alpha\n\nAlpha does a thing.\n'
+    assert.equal(readFileSync(join(fixture.botsRoot, 'alpha-bot', 'SOUL.md'), 'utf8'), alphaSoul)
+    const identityKey = sha256(JSON.stringify(['Alpha', soulDescription(alphaSoul) ?? '']))
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const ops: PendingOp[] = [
+      {
+        id: 'op-create-alpha',
+        kind: 'create-bot',
+        identityKey,
+        botName: 'Alpha',
+        targetFolder: 'delta-bot',
+        summary: 'create a second Alpha',
+        createdAt: 0,
+      },
+    ]
+    const baselines = buildTargetBaselines(snapshot, ops)
+    const bots = snapshot.bots as unknown as Record<string, unknown>[]
+
+    assert.match(
+      String(findTargetConflict(ops, bots, baselines, fixture.botsRoot)),
+      /Bot bot-alpha already has the identity of the queued create of Alpha/,
+    )
+    assert.equal(
+      findTargetConflict(ops, bots, baselines),
+      null,
+      'without a Bot root the identity scan is skipped',
+    )
+
+    // The case the folder check cannot see: the duplicate lives in a suffixed folder.
+    const suffixedDir = join(fixture.botsRoot, 'delta-bot-2')
+    mkdirSync(suffixedDir, { recursive: true })
+    writeFileSync(join(suffixedDir, 'SOUL.md'), alphaSoul)
+    const suffixed = bots.map((bot) =>
+      bot.id === 'bot-alpha' ? { ...bot, folder: 'delta-bot-2' } : bot,
+    )
+    assert.match(
+      String(findTargetConflict(ops, suffixed, baselines, fixture.botsRoot)),
+      /already has the identity of the queued create of Alpha/,
+    )
+
+    // A preceding delete of that same Bot releases its identity again.
+    const deleteOp: PendingOp = {
+      id: 'op-delete-alpha',
+      kind: 'delete-bot',
+      identityKey,
+      botName: 'Alpha',
+      botId: 'bot-alpha',
+      folderWorkspaceId: 'ws-alpha',
+      targetFolder: 'alpha-bot',
+      summary: 'delete Alpha',
+      createdAt: 0,
+    }
+    const deleteThenCreate = [deleteOp, ...ops]
+    assert.equal(
+      findTargetConflict(deleteThenCreate, bots, buildTargetBaselines(snapshot, deleteThenCreate), fixture.botsRoot),
+      null,
+      'the queued delete of the same Bot releases its identity',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a flushed lookAround.since is not an external edit', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const ops = buildOps().filter((op) => op.kind === 'update-bot')
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const baselines = buildTargetBaselines(snapshot, ops)
+    const jobPath = writeJob(fixture, orca.pid, { ops, targetBaselines: baselines })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops })
+
+    const bots = snapshot.bots as unknown as Record<string, unknown>[]
+    const lookAroundOf = (bot: Record<string, unknown>) => bot.lookAround as Record<string, unknown>
+    assert.deepEqual(
+      Object.keys(extractSyncFields(bots[0]).lookAround as object).sort(),
+      ['every', 'focus', 'on', 'weekdaysOnly'],
+      'only the synced lookAround fields are compared',
+    )
+    assert.deepEqual(
+      extractSyncFields(bots[0]),
+      extractSyncFieldsFromHelper(bots[0]),
+      'both sides normalise a Bot record the same way',
+    )
+
+    const flushed = bots.map((bot) =>
+      bot.id === 'bot-alpha' ? { ...bot, lookAround: { ...lookAroundOf(bot), since: 987_654 } } : bot,
+    )
+    assert.equal(
+      findTargetConflict(ops, flushed, baselines),
+      null,
+      'a flushed lookAround.since is runtime state, not an external edit',
+    )
+
+    const edited = bots.map((bot) =>
+      bot.id === 'bot-alpha' ? { ...bot, lookAround: { ...lookAroundOf(bot), on: true } } : bot,
+    )
+    assert.match(
+      String(findTargetConflict(ops, edited, baselines)),
+      /lookAround of Bot bot-alpha changed outside bot-sync/,
+      'a real lookAround edit is still a conflict',
+    )
+
+    editBotOutsideBotSync(fixture, 'bot-alpha', (bot) => {
+      bot.lookAround = { ...lookAroundOf(bot), since: 987_654 }
+    })
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as {
+      status: string
+      appliedCount: number
+      errorMessage?: string
+    }
+    assert.equal(result.status, 'succeeded', result.errorMessage)
+    assert.equal(result.appliedCount, 1)
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.agent, 'codex', 'the queued patch still applies')
+    assert.equal(
+      (alpha.lookAround as { since: number }).since,
+      987_654,
+      'the flushed runtime field is preserved verbatim',
+    )
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('a delete-bot whose folder was reused by another Bot is a CAS conflict', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const ops = buildOps().filter((op) => op.kind === 'delete-bot')
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const jobPath = writeJob(fixture, orca.pid, {
+      ops,
+      targetBaselines: buildTargetBaselines(snapshot, ops),
+    })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops })
+
+    // Outside bot-sync: bot-gamma is deleted and a new Bot takes the freed folder.
+    rewriteDomain(fixture, 'bots', (rows) => {
+      const index = rows.findIndex((bot) => bot.id === 'bot-gamma')
+      assert.ok(index >= 0)
+      rows.splice(index, 1)
+      rows.push({
+        id: 'bot-intruder',
+        name: 'Intruder',
+        hostId: 'local',
+        folder: 'gamma-bot',
+        folderWorkspaceId: 'ws-intruder',
+        agent: 'pi',
+        createdAt: 1,
+        updatedAt: 1,
+      })
+    })
+    rewriteDomain(fixture, 'folderWorkspaces', (rows) => {
+      const index = rows.findIndex((entry) => entry.id === 'ws-gamma')
+      assert.ok(index >= 0)
+      rows.splice(index, 1)
+      rows.push({
+        id: 'ws-intruder',
+        projectGroupId: 'group-bots',
+        name: 'Intruder',
+        folderPath: join(fixture.botsRoot, 'gamma-bot'),
+        isUnread: false,
+        lastActivityAt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      })
+    })
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as {
+      status: string
+      appliedCount: number
+      errorMessage?: string
+    }
+    assert.equal(result.status, 'cas_conflict')
+    assert.equal(result.appliedCount, 0)
+    assert.match(
+      result.errorMessage ?? '',
+      /folder gamma-bot of Bot bot-gamma is now used by another Bot/,
+    )
+
+    const after = readLocalSnapshot(fixture.dbPath)
+    assert.ok(after.bots.some((bot) => bot.id === 'bot-intruder'), 'the external Bot is untouched')
+    assert.ok(
+      after.folderWorkspaces.some((entry) => entry.id === 'ws-intruder'),
+      'the external Bot keeps its folder workspace',
+    )
+    assert.equal(loadQueue(fixture.queuePath).ops.length, 1, 'the queue survives')
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('the transaction never removes a folder workspace that another Bot took over', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    // The reuse happened before the queue was built, so the whole-domain CAS matches and the
+    // transaction itself has to refuse the folderPath fallback.
+    rewriteDomain(fixture, 'bots', (rows) => {
+      const index = rows.findIndex((bot) => bot.id === 'bot-gamma')
+      assert.ok(index >= 0)
+      rows.splice(index, 1)
+      rows.push({
+        id: 'bot-intruder',
+        name: 'Intruder',
+        hostId: 'local',
+        folder: 'gamma-bot',
+        folderWorkspaceId: 'ws-intruder',
+        agent: 'pi',
+        createdAt: 1,
+        updatedAt: 1,
+      })
+    })
+    rewriteDomain(fixture, 'folderWorkspaces', (rows) => {
+      const index = rows.findIndex((entry) => entry.id === 'ws-gamma')
+      assert.ok(index >= 0)
+      rows.splice(index, 1)
+      rows.push({
+        id: 'ws-intruder',
+        projectGroupId: 'group-bots',
+        name: 'Intruder',
+        folderPath: join(fixture.botsRoot, 'gamma-bot'),
+        isUnread: false,
+        lastActivityAt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      })
+    })
+
+    const ops = buildOps().filter((op) => op.kind === 'delete-bot')
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const jobPath = writeJob(fixture, orca.pid, {
+      ops,
+      targetBaselines: buildTargetBaselines(snapshot, ops),
+    })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops })
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as {
+      status: string
+      appliedCount: number
+    }
+    assert.equal(result.status, 'succeeded')
+    assert.equal(result.appliedCount, 0, 'the target Bot was already gone')
+
+    const after = readLocalSnapshot(fixture.dbPath)
+    assert.ok(after.bots.some((bot) => bot.id === 'bot-intruder'))
+    assert.ok(
+      after.folderWorkspaces.some((entry) => entry.id === 'ws-intruder'),
+      'the folder workspace of the Bot that took the folder is never deleted',
+    )
+    assert.equal(after.folderWorkspaces.length, 3)
+    assert.equal(after.folderWorkspaces.some((entry) => entry.id === 'ws-gamma'), false)
+    const log = readFileSync(join(fixture.pluginDataDir, 'logs', 'apply.log'), 'utf8')
+    assert.match(log, /folder gamma-bot now belongs to another Bot; keeping its folder workspace/)
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('a refused macOS Automation quit falls back to SIGTERM instead of waiting out the timeout', async () => {
+  const logs: string[] = []
+  const log = (line: string) => logs.push(line)
+
+  const refusedKills: string[] = []
+  const refusedSleeps: number[] = []
+  let refusedAlive = true
+  const refused = await quitOrca(
+    { platform: 'darwin', orcaMainPid: 4242 },
+    log,
+    {
+      execFile: (
+        _file: string,
+        _args: string[],
+        callback: (error: unknown, _stdout?: string, _stderr?: string) => void,
+      ) => {
+        callback({
+          code: 1,
+          message: 'Command failed: osascript',
+          stderr: 'execution error: Not authorized to send Apple events to Orca. (-1743)',
+        })
+      },
+      isAlive: () => refusedAlive,
+      waitForExit: async () => {
+        refusedAlive = false
+        return true
+      },
+      kill: (_pid: number, signal: string) => {
+        refusedKills.push(signal)
+      },
+      sleep: async (ms: number) => {
+        refusedSleeps.push(ms)
+      },
+    },
+  )
+  assert.equal(refused, true)
+  assert.deepEqual(refusedSleeps, [1_000], 'only the 1 s confirmation, never the 25 s quit timeout')
+  assert.deepEqual(refusedKills, ['SIGTERM'], 'exactly one graceful SIGTERM, never SIGKILL')
+  assert.ok(logs.some((line) => line.includes('-1743')), 'the Automation refusal is logged')
+  assert.ok(logs.some((line) => line.includes('falling back to SIGTERM')))
+
+  const acceptedKills: string[] = []
+  const acceptedSleeps: number[] = []
+  let acceptedAlive = true
+  const accepted = await quitOrca(
+    { platform: 'darwin', orcaMainPid: 4242 },
+    log,
+    {
+      execFile: (
+        _file: string,
+        _args: string[],
+        callback: (error: unknown, _stdout?: string, _stderr?: string) => void,
+      ) => {
+        callback(null)
+      },
+      isAlive: () => acceptedAlive,
+      waitForExit: async () => {
+        acceptedAlive = false
+        return true
+      },
+      kill: (_pid: number, signal: string) => {
+        acceptedKills.push(signal)
+      },
+      sleep: async (ms: number) => {
+        acceptedSleeps.push(ms)
+      },
+    },
+  )
+  assert.equal(accepted, true)
+  assert.deepEqual(acceptedKills, [], 'a successful osascript quit never needs SIGTERM')
+  assert.deepEqual(acceptedSleeps, [])
 })
 
 test('the helper refuses to delete a folder it cannot prove belongs to the Bot', async () => {
@@ -521,6 +1152,7 @@ test('launchSafeRestartHelper detaches the helper and the result lands on disk',
       resultPath: fixture.resultPath,
       ops,
       casBaseline: readBaselineCas(snapshot),
+      targetBaselines: buildTargetBaselines(snapshot, ops),
       platform: 'linux',
       relaunchTarget: join(fixture.root, 'Orca-never-launched'),
       orcaMainPid: orca.pid,
@@ -548,6 +1180,7 @@ test('launchSafeRestartHelper detaches the helper and the result lands on disk',
     const job = JSON.parse(readFileSync(join(fixture.pluginDataDir, 'apply-job.json'), 'utf8')) as ApplyJob
     assert.equal(job.skipRelaunch, true)
     assert.equal(job.ops.length, 1)
+    assert.equal(job.targetBaselines?.['op-update']?.kind, 'update-bot', 'the job carries semantic baselines')
     assert.ok(!job.relaunchTarget.includes('Orca.app') || job.relaunchTarget.length > 0)
     assert.ok(existsSync(join(fixture.pluginDataDir, 'logs', `apply-helper-${launched.jobId}.log`)))
   } finally {

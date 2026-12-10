@@ -5,8 +5,14 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { ApplyHelperResult, BotSyncMetaPatch, PendingOp } from '../shared/types.ts'
-import type { CasBaseline } from './local-store.ts'
+import type {
+  ApplyHelperResult,
+  BotSyncFieldName,
+  BotSyncMetaPatch,
+  PendingOp,
+  TargetBaselines,
+} from '../shared/types.ts'
+import type { CasBaseline, LocalSnapshot } from './local-store.ts'
 
 export interface PendingQueue {
   schemaVersion: 1
@@ -26,6 +32,8 @@ export interface ApplyJob {
   resultPath: string
   logPath: string
   casBaseline: CasBaseline
+  /** Semantic per-target baselines; absent on jobs written by older versions. */
+  targetBaselines?: TargetBaselines
   ops: PendingOp[]
   /** Test seam: the helper still applies everything but never opens Orca. */
   skipRelaunch?: boolean
@@ -205,6 +213,7 @@ export interface LaunchHelperOptions {
   resultPath: string
   ops: PendingOp[]
   casBaseline: CasBaseline
+  targetBaselines?: TargetBaselines
   platform?: NodeJS.Platform
   relaunchTarget?: string
   orcaMainPid?: number
@@ -225,6 +234,83 @@ export interface LaunchHelperResult {
 
 export function defaultHelperPath(): string {
   return fileURLToPath(new URL('../helper/apply-helper.mjs', import.meta.url))
+}
+
+const SYNC_FIELDS: BotSyncFieldName[] = [
+  'name',
+  'agent',
+  'launch',
+  'itemsStale',
+  'lookAround',
+  'avatar',
+  'avatarColor',
+  'avatarOutfit',
+  'avatarRevision',
+]
+
+/** The `lookAround` sub-fields bot-sync syncs; `since` is local runtime state, never compared. */
+const LOOK_AROUND_SYNC_FIELDS = ['on', 'every', 'weekdaysOnly', 'focus'] as const
+
+/**
+ * The subset of a Bot record bot-sync may write, normalised. `null` stands in for "absent" so the
+ * snapshot survives a JSON round trip unchanged, and `lookAround` is trimmed to its sync fields so a
+ * flushed `lookAround.since` cannot look like an external edit.
+ */
+export function extractSyncFields(bot: Record<string, unknown>): Record<BotSyncFieldName, unknown> {
+  const fields = {} as Record<BotSyncFieldName, unknown>
+  for (const field of SYNC_FIELDS) fields[field] = bot[field] === undefined ? null : bot[field]
+  const lookAround = fields.lookAround
+  if (lookAround && typeof lookAround === 'object' && !Array.isArray(lookAround)) {
+    const source = lookAround as Record<string, unknown>
+    const normalized: Record<string, unknown> = {}
+    for (const field of LOOK_AROUND_SYNC_FIELDS) {
+      normalized[field] = source[field] === undefined ? null : source[field]
+    }
+    fields.lookAround = normalized
+  }
+  return fields
+}
+
+/**
+ * Records what each queued op expects to find after the restart. Orca rewrites unrelated rows
+ * (`lastActivityAt`, `isUnread`, `chatSessionId`, ...) while it shuts down, so a whole-domain hash can
+ * never be the only gate; these baselines let the helper tell a flush apart from a real edit.
+ */
+export function buildTargetBaselines(snapshot: LocalSnapshot, ops: PendingOp[]): TargetBaselines {
+  const byId = new Map<string, Record<string, unknown>>()
+  for (const bot of snapshot.bots) {
+    if (bot && typeof bot.id === 'string') byId.set(bot.id, bot as unknown as Record<string, unknown>)
+  }
+  const baselines: TargetBaselines = {}
+  for (const op of ops) {
+    if (op.kind === 'create-bot') {
+      baselines[op.id] = {
+        kind: 'create-bot',
+        targetFolder: op.targetFolder,
+        identityKey: op.identityKey,
+      }
+      continue
+    }
+    const bot = op.botId ? byId.get(op.botId) : undefined
+    if (op.kind === 'update-bot') {
+      baselines[op.id] = {
+        kind: 'update-bot',
+        botId: op.botId ?? '',
+        fields: bot ? extractSyncFields(bot) : null,
+      }
+      continue
+    }
+    baselines[op.id] = {
+      kind: 'delete-bot',
+      botId: op.botId ?? null,
+      folder: bot && typeof bot.folder === 'string' ? bot.folder : op.targetFolder,
+      folderWorkspaceId:
+        op.folderWorkspaceId ??
+        (bot && typeof bot.folderWorkspaceId === 'string' ? bot.folderWorkspaceId : null),
+      botExists: Boolean(bot),
+    }
+  }
+  return baselines
 }
 
 export function launchSafeRestartHelper(options: LaunchHelperOptions): LaunchHelperResult {
@@ -252,6 +338,7 @@ export function launchSafeRestartHelper(options: LaunchHelperOptions): LaunchHel
     resultPath: options.resultPath,
     logPath: join(options.pluginDataDir, 'logs', `apply-helper-${jobId}.log`),
     casBaseline: options.casBaseline,
+    ...(options.targetBaselines ? { targetBaselines: options.targetBaselines } : {}),
     ops: options.ops,
     skipRelaunch: options.skipRelaunch ?? false,
   }
