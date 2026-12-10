@@ -21,6 +21,7 @@ import {
   type PanelState,
 } from '../src/panel/state.ts'
 import { renderPanel } from '../src/panel/render.ts'
+import { describeError } from '../src/panel/errors.ts'
 import type { AvatarDescriptor, BotListItem, FileDiffItem, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
 
 function avatar(overrides: Partial<AvatarDescriptor> = {}): AvatarDescriptor {
@@ -997,4 +998,17 @@ test('an MCP card marks the adopted and the replaced side too', () => {
   assert.match(article, /bs-meta-side bs-side-remote bs-side-overwritten/)
   assert.match(article, /将采纳/)
   assert.match(article, /将被覆盖/)
+})
+
+test('describeError turns a Push Protection rejection into an actionable Chinese hint', () => {
+  const described = describeError({ code: 'push_protection', message: 'Push Protection blocked the push' })
+  assert.equal(described.code, 'push_protection')
+  assert.equal(described.message, 'Push Protection blocked the push')
+  assert.match(described.hint ?? '', /Push Protection/)
+  assert.match(described.hint ?? '', /放行链接/)
+  assert.match(described.hint ?? '', /Code security/)
+
+  assert.equal(describeError({ message: 'no code here' }).hint, undefined)
+  assert.equal(describeError('a bare string').message, 'a bare string')
+  assert.match(describeError({ code: 'auth_failed', message: 'x' }).hint ?? '', /PAT/)
 })

@@ -9,8 +9,8 @@
 //   node plugins/bot-sync/tests/ux-preview.mjs --port 0
 //   open "http://127.0.0.1:<port>/?scenario=diff-files&theme=dark"
 //
-// Scenarios: onboarding, list, diff-soul, diff-files, diff-meta-avatar, diff-mcp,
-// pending-restart, conflict, error. Every demo value is generic: no personal paths, Bot names,
+// Scenarios: onboarding, list, diff-soul, diff-files, diff-meta-avatar, diff-mcp, pending-restart,
+// conflict, error, push-protection. Every demo value is generic: no personal paths, Bot names,
 // tokens or repository names.
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
@@ -19,6 +19,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
+import { detectPushProtection } from '../src/core/git-engine.ts'
 
 const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const srcDir = join(pluginDir, 'src')
@@ -375,16 +376,40 @@ const META_ITEMS = [
   },
 ]
 
+const LONG_BEARER =
+  'Bearer example-plaintext-token-for-ux-preview-0123456789abcdef0123456789abcdef'
+
+// A server whose credentials are long enough to test wrapping in both columns and in the preview:
+// one long `Authorization: Bearer …`, three `env` keys and an object-shaped `credential`.
+const PRIVATE_TOOLS_LOCAL = {
+  name: 'private-tools',
+  transport: 'http',
+  url: 'http://127.0.0.1:41740/mcp',
+  headers: { Authorization: LONG_BEARER, 'X-API-Key': 'example-api-key-for-ux-preview' },
+  env: {
+    GITHUB_TOKEN: 'example-github-token-for-ux-preview',
+    API_KEY: 'example-env-api-key-for-ux-preview',
+    DEBUG: '1',
+  },
+  credential: { ref: 'keychain:private-tools', scope: 'mcp', account: 'example@example.test' },
+}
+
+const PRIVATE_TOOLS_REMOTE = {
+  ...PRIVATE_TOOLS_LOCAL,
+  headers: { Authorization: `${LONG_BEARER}-remote`, 'X-API-Key': 'example-api-key-remote-for-ux-preview' },
+  env: { ...PRIVATE_TOOLS_LOCAL.env, DEBUG: '0' },
+  credential: { ...PRIVATE_TOOLS_LOCAL.credential, ref: 'keychain:private-tools-remote' },
+}
+
 const MCP_ITEMS = [
   {
     serverName: 'magpie',
     change: 'modified',
-    localLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub' },
-    remoteLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub' },
+    localLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub', headers: { Authorization: 'Bearer local-example' }, credential: 'keychain:magpie' },
+    remoteLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub', headers: { Authorization: 'Bearer local-example' }, credential: 'keychain:magpie' },
     resolvedRemotePreview: null,
     warnings: [
       { serverName: 'magpie', kind: 'magpie-unresolved', field: 'url', detail: '未探测到本机 magpie 端口，需手动指定后才能还原为 http://127.0.0.1:<port>/mcp/magpie/hub' },
-      { serverName: 'magpie', kind: 'stripped-secret', field: 'headers.Authorization', detail: '该键名匹配凭据规则，已从同步仓库中剥离，还原时保留目标机原值' },
     ],
   },
   {
@@ -405,6 +430,14 @@ const MCP_ITEMS = [
       { serverName: 'filesystem', kind: 'platform-abs-path', field: 'command', detail: '检测到 POSIX 绝对路径 /opt/custom-tools/mcp.js，跨平台设备可能不存在该路径' },
       { serverName: 'filesystem', kind: 'platform-abs-path', field: 'args[1]', detail: '检测到 Windows 盘符路径 C:\\Tools\\workspace，跨平台设备可能不存在该路径' },
     ],
+  },
+  {
+    serverName: 'private-tools',
+    change: 'modified',
+    localLogical: PRIVATE_TOOLS_LOCAL,
+    remoteLogical: PRIVATE_TOOLS_REMOTE,
+    resolvedRemotePreview: PRIVATE_TOOLS_REMOTE,
+    warnings: [],
   },
 ]
 
@@ -470,6 +503,22 @@ const LAST_APPLY_RESULT = {
   finishedAt: 1_700_000_100_000,
 }
 
+const UNBLOCK_URL =
+  'https://github.com/dale0525/example-bots/security/secret-scanning/unblock-secret/example0unblock0token0preview'
+
+// Built by the real `detectPushProtection`, so the preview can never drift from what the panel shows.
+// The unblock token above is an obvious example, never one that could bypass a real repository rule.
+const PUSH_PROTECTION_MESSAGE =
+  detectPushProtection(
+    [
+      'remote: error: GH013: Repository rule violations found for refs/heads/main.',
+      'remote: - Push cannot contain secrets',
+      `remote:   ${UNBLOCK_URL}`,
+      ' ! [remote rejected] HEAD -> main (push declined due to repository rule violations)',
+      "error: failed to push some refs to 'https://github.com/dale0525/example-bots.git'",
+    ].join('\n'),
+  )?.message ?? 'GitHub Push Protection 拦截了本次推送'
+
 const BASE_SCENARIO = {
   configured: true,
   config: { owner: 'octo-org', repo: 'bots-repo', branch: 'main', folder: 'bots' },
@@ -516,6 +565,11 @@ const SCENARIOS = {
     ...BASE_SCENARIO,
     failRefresh: '网络不可达：无法连接 github.com（演示环境不联网）',
   },
+  // The multi-line Push Protection rejection: guidance, the allow link and GitHub's own output.
+  'push-protection': {
+    ...BASE_SCENARIO,
+    failRefresh: { code: 'push_protection', message: PUSH_PROTECTION_MESSAGE },
+  },
 }
 
 const DRIVES = {
@@ -538,9 +592,11 @@ const DRIVES = {
     '[data-action="view-diff"]',
     '[data-action="tab"][data-tab="mcp"]',
     '[data-action="direction"][data-scope="mcp"][data-id="filesystem"][data-direction="local-to-remote"]',
+    '[data-action="direction"][data-scope="mcp"][data-id="private-tools"][data-direction="remote-to-local"]',
   ],
   'pending-restart': ['[data-action="restart-open"]'],
   error: ['[data-action="refresh"]'],
+  'push-protection': ['[data-action="refresh"]'],
 }
 
 const PREVIEW_DATA = {
@@ -726,7 +782,10 @@ function previewMock() {
     async 'sync.refresh'() {
       await delay(80)
       if (scenario.failRefresh) {
-        throw Object.assign(new Error(scenario.failRefresh), { code: 'network_error' })
+        const failure = scenario.failRefresh
+        const message = typeof failure === 'string' ? failure : failure.message
+        const code = typeof failure === 'string' ? 'network_error' : failure.code
+        throw Object.assign(new Error(message), { code })
       }
       await progressJob('job-refresh')
       state.lastSyncAt = Date.now()

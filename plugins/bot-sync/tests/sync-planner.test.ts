@@ -203,7 +203,11 @@ async function seedRemoteBot(engine: GitEngine, seed: RemoteBotSeed): Promise<st
   return slug
 }
 
-function makePlanner(fixture: Fixture, magpieBaseUrl: string | null = null): SyncPlanner {
+function makePlanner(
+  fixture: Fixture,
+  magpieBaseUrl: string | null = null,
+  pat: string | null = null,
+): SyncPlanner {
   return createSyncPlanner({
     botsRoot: fixture.botsRoot,
     dbPath: fixture.dbPath,
@@ -211,7 +215,7 @@ function makePlanner(fixture: Fixture, magpieBaseUrl: string | null = null): Syn
     pluginDataDir: fixture.pluginDataDir,
     cacheRoot: join(fixture.root, 'planner-cache'),
     readConfig: () => CONFIG,
-    getPat: async () => null,
+    getPat: async () => pat,
     remoteUrl: fixture.remoteDir,
     magpie: async () =>
       magpieBaseUrl
@@ -374,7 +378,7 @@ test('the diff overview, file pages and previews stay inside the response budget
     assert.equal(overview.avatar.changed, true)
     assert.equal(overview.avatar.remote.value, 'mascot:B1')
     assert.equal(overview.mcp.magpie.baseUrl, 'http://127.0.0.1:5555')
-    assert.equal(overview.mcp.items.length, 1)
+    assert.equal(overview.mcp.items.length, 2, 'the header difference and the remote-only server both show')
     assert.ok(Buffer.byteLength(JSON.stringify(overview)) < 512 * 1024)
 
     const skills = await planner.getFilePage({
@@ -486,9 +490,230 @@ test('a mixed selection writes the hot layer, pushes the repository and queues t
 
     const pushedMcp = check.readFile(`bots/${writerSlug}/bot-tools.sync.json`) ?? ''
     assert.match(pushedMcp, /magpie:\/\/local\/mcp\/magpie\/hub/)
-    assert.ok(!pushedMcp.includes('Bearer local-example'), 'credentials never reach the repository')
+    assert.ok(pushedMcp.includes('Bearer local-example'), 'MCP headers now cross machines in plain text')
 
     assert.equal(loadQueue(fixture.queuePath).ops.length, 1)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('MCP headers, env and credential reach the repository in plain text and come back from it', async () => {
+  const localHeaders = { Authorization: 'Bearer local-example', 'X-API-Key': 'api-key-example' }
+  const localEnv = { GITHUB_TOKEN: 'ghp_example_github_token', API_KEY: 'api_key_example', DEBUG: '1' }
+  const localCredential = { ref: 'keychain:ux-audit' }
+  const { fixture, planner, bot, slug } = await makeWriterPair({
+    localMcp: {
+      servers: [
+        {
+          id: 'local-mcp-id',
+          name: 'ux-audit',
+          url: 'http://127.0.0.1:41740/mcp',
+          transport: 'http',
+          headers: localHeaders,
+          env: localEnv,
+          credential: localCredential,
+        },
+        {
+          id: 'plugin-mcp-id',
+          plugin: { key: 'example.novel-workbench', server: 'novel-workbench' },
+          name: 'novel-workbench',
+          url: 'http://127.0.0.1:41740/mcp',
+          headers: { Authorization: 'Bearer plugin-example' },
+        },
+      ],
+    },
+  })
+  try {
+    const pushed = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: { 'ux-audit': 'local-to-remote' },
+    })
+    assert.equal(pushed.status, 'done')
+    assert.ok(pushed.result?.remotePushedSha)
+
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    const repoConfig = JSON.parse(check.readFile(`bots/${slug}/bot-tools.sync.json`) ?? '{}') as {
+      servers: Record<string, unknown>[]
+    }
+    assert.deepEqual(
+      repoConfig.servers.map((server) => server.name),
+      ['ux-audit'],
+      'a plugin-contributed server never enters the repository',
+    )
+    const repoServer = repoConfig.servers[0]
+    assert.deepEqual(repoServer.headers, localHeaders)
+    assert.deepEqual(repoServer.env, localEnv)
+    assert.deepEqual(repoServer.credential, localCredential)
+    assert.equal(repoServer.id, undefined, 'the machine-local id is not synced')
+
+    // Another machine holds stale local values: on restore the repository wins and the id stays.
+    writeFileSync(
+      join(fixture.botsRoot, 'writer', '.orca', 'bot-tools.json'),
+      `${JSON.stringify(
+        {
+          servers: [
+            {
+              id: 'local-mcp-id',
+              name: 'ux-audit',
+              url: 'http://127.0.0.1:41740/mcp',
+              headers: { Authorization: 'Bearer stale-example' },
+              env: { API_KEY: 'stale-env' },
+              credential: { ref: 'keychain:stale' },
+            },
+            {
+              id: 'plugin-mcp-id',
+              plugin: { key: 'example.novel-workbench', server: 'novel-workbench' },
+              name: 'novel-workbench',
+              url: 'http://127.0.0.1:41740/mcp',
+              headers: { Authorization: 'Bearer plugin-example' },
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    const pulled = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: { 'ux-audit': 'remote-to-local' },
+    })
+    assert.equal(pulled.status, 'done')
+    const localConfig = JSON.parse(
+      readFileSync(join(fixture.botsRoot, 'writer', '.orca', 'bot-tools.json'), 'utf8'),
+    ) as { servers: Record<string, unknown>[] }
+    const restored = localConfig.servers.find((server) => server.name === 'ux-audit')
+    assert.equal(restored?.id, 'local-mcp-id')
+    assert.deepEqual(restored?.headers, localHeaders)
+    assert.deepEqual(restored?.env, localEnv)
+    assert.deepEqual(restored?.credential, localCredential)
+    const pluginServers = localConfig.servers.filter((server) => server.name === 'novel-workbench')
+    assert.equal(pluginServers.length, 1, 'the plugin server is neither duplicated nor overwritten')
+    assert.deepEqual(pluginServers[0].plugin, { key: 'example.novel-workbench', server: 'novel-workbench' })
+    assert.deepEqual(pluginServers[0].headers, { Authorization: 'Bearer plugin-example' })
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a plugin-contributed MCP server is never overwritten by a remote entry', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    localMcp: {
+      servers: [
+        {
+          id: 'plugin-mcp-id',
+          plugin: { key: 'example.novel-workbench', server: 'novel-workbench' },
+          name: 'novel-workbench',
+          url: 'http://127.0.0.1:41740/mcp',
+        },
+      ],
+    },
+    remoteMcp: {
+      schemaVersion: 1,
+      servers: [
+        {
+          name: 'novel-workbench',
+          url: 'http://127.0.0.1:41740/mcp',
+          headers: { Authorization: 'Bearer remote-example' },
+        },
+      ],
+    },
+  })
+  try {
+    const localMcpFile = join(fixture.botsRoot, 'writer', '.orca', 'bot-tools.json')
+    const before = readFileSync(localMcpFile, 'utf8')
+    const applied = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: { 'novel-workbench': 'remote-to-local' },
+    })
+    assert.equal(applied.status, 'done')
+    assert.equal(readFileSync(localMcpFile, 'utf8'), before, 'the plugin server keeps its own configuration')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a push rejected by GitHub Push Protection reports push_protection and the unblock link', async () => {
+  const pat = 'ghp_example_pat_that_must_never_leak'
+  const fixture = makeFixture([
+    {
+      id: 'bot-writer',
+      name: 'Writer',
+      folder: 'writer',
+      agent: 'pi',
+      soul: WRITER_LOCAL_SOUL,
+      avatar: 'mascot:A1',
+      mcp: {
+        servers: [
+          {
+            name: 'ux-audit',
+            url: 'http://127.0.0.1:41740/mcp',
+            headers: { Authorization: 'Bearer example' },
+          },
+        ],
+      },
+    },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, {
+      name: 'Writer',
+      soul: WRITER_LOCAL_SOUL,
+      meta: { agent: 'pi' },
+      avatar: { kind: 'mascot', value: 'mascot:A1', color: null, outfit: null, revision: 1 },
+    })
+    await engine.commitAndPush('seed writer')
+
+    const unblockUrl =
+      'https://github.com/example/bots/security/secret-scanning/unblock-secret/abc123'
+    const hook = join(fixture.remoteDir, 'hooks', 'pre-receive')
+    writeFileSync(
+      hook,
+      [
+        '#!/bin/sh',
+        'cat >/dev/null',
+        'echo "remote: error: GH013: Repository rule violations found for refs/heads/main." >&2',
+        'echo "remote: - Push cannot contain secrets" >&2',
+        `echo "remote:   ${unblockUrl}" >&2`,
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+    chmodSync(hook, 0o755)
+
+    const planner = makePlanner(fixture, null, pat)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Writer')
+    assert.ok(bot)
+    const applied = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: { 'ux-audit': 'local-to-remote' },
+    })
+    assert.equal(applied.status, 'failed')
+    assert.equal(applied.error?.code, 'push_protection')
+    const message = applied.error?.message ?? ''
+    assert.match(message, /Push Protection/)
+    assert.ok(message.includes(unblockUrl), 'the unblock link survives so it can be opened')
+    assert.ok(!message.includes(pat), 'the bot-sync PAT never reaches the panel')
   } finally {
     fixture.cleanup()
   }

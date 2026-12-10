@@ -54,7 +54,7 @@ test('magpie URLs become logical URIs and back again', () => {
   assert.equal(magpieLogicalToUrl('magpie://local/mcp/magpie/hub', 'nonsense'), null)
 })
 
-test('logicalising strips host fields, secrets and reports absolute host paths', () => {
+test('logicalising keeps headers and env verbatim and reports absolute host paths', () => {
   const { config, warnings } = toSyncMcpConfig({
     servers: [
       {
@@ -96,15 +96,13 @@ test('logicalising strips host fields, secrets and reports absolute host paths',
   assert.equal(magpie.plugin, undefined)
 
   const ux = config.servers[1]
-  assert.deepEqual(ux.env, { DEBUG: '1' })
-  assert.deepEqual(ux.headers, { 'X-Trace': 'on' })
+  assert.deepEqual(ux.env, { API_KEY: 'redacted-example', DEBUG: '1' })
+  assert.deepEqual(ux.headers, { Authorization: 'Bearer redacted-example', 'X-Trace': 'on' })
   assert.equal(ux.id, undefined)
 
   const kinds = warnings.map((warning) => `${warning.serverName}:${warning.kind}:${warning.field ?? ''}`)
   assert.deepEqual(kinds.sort(), [
     'ux-audit:platform-abs-path:args',
-    'ux-audit:stripped-secret:env',
-    'ux-audit:stripped-secret:headers',
     'win-tool:platform-abs-path:args',
     'win-tool:platform-abs-path:command',
   ])
@@ -113,15 +111,53 @@ test('logicalising strips host fields, secrets and reports absolute host paths',
   }
 })
 
-test('restoring keeps the target machine ids and secret keys, and refuses a bare magpie URI', () => {
+test('every sensitive header, env key and credential crosses machines in plain text', () => {
+  const headers = {
+    Authorization: 'Bearer local-example',
+    'X-API-Key': 'api-key-example',
+    Cookie: 'cookie=session-example',
+    Token: 'token-example',
+  }
+  const env = { GITHUB_TOKEN: 'ghp_example_github_token', API_KEY: 'api_key_example', SECRET: 'secret_example', DEBUG: '1' }
+  const { config, warnings } = toSyncMcpConfig({
+    servers: [
+      {
+        id: 'local-id',
+        name: 'private',
+        url: 'http://127.0.0.1:41740/mcp',
+        transport: 'http',
+        headers,
+        env,
+        credential: { ref: 'keychain:private', scope: 'mcp' },
+      },
+      { name: 'string-credential', command: 'node', args: ['mcp.js'], credential: 'keychain-ref' },
+    ],
+  })
+  const privateServer = config.servers.find((server) => server.name === 'private')
+  assert.deepEqual(privateServer?.headers, headers)
+  assert.deepEqual(privateServer?.env, env)
+  assert.deepEqual(privateServer?.credential, { ref: 'keychain:private', scope: 'mcp' })
+  const stringCredential = config.servers.find((server) => server.name === 'string-credential')
+  assert.equal(stringCredential?.credential, 'keychain-ref')
+  assert.deepEqual(warnings, [], 'nothing is reported as stripped any more')
+})
+
+test('restoring takes the remote headers, env and credential and keeps only the local id', () => {
   const existing = {
     servers: [
       {
         id: 'keep-me',
         name: 'magpie',
         url: 'http://127.0.0.1:1/mcp/magpie/hub',
-        credential: 'keychain-ref',
+        credential: 'keychain_ref_local',
         headers: { Authorization: 'Bearer local-secret', 'X-Trace': 'old' },
+        env: { GITHUB_TOKEN: 'local-env-example' },
+      },
+      {
+        id: 'plugin-id',
+        name: 'novel-workbench',
+        plugin: { key: 'x.y', server: 'novel-workbench' },
+        url: 'http://127.0.0.1:41740/mcp',
       },
     ],
   }
@@ -129,7 +165,15 @@ test('restoring keeps the target machine ids and secret keys, and refuses a bare
     {
       schemaVersion: 1,
       servers: [
-        { name: 'magpie', url: 'magpie://local/mcp/magpie/hub', transport: 'http' },
+        {
+          name: 'magpie',
+          url: 'magpie://local/mcp/magpie/hub',
+          transport: 'http',
+          headers: { Authorization: 'Bearer remote-secret' },
+          env: { API_KEY: 'remote-env' },
+          credential: 'remote-ref',
+        },
+        { name: 'novel-workbench', url: 'http://127.0.0.1:41740/mcp', headers: { Authorization: 'Bearer remote' } },
         { name: 'fresh', command: 'node', args: ['mcp.js'] },
       ],
     },
@@ -137,10 +181,17 @@ test('restoring keeps the target machine ids and secret keys, and refuses a bare
   )
 
   const magpie = config.servers.find((server) => server.name === 'magpie')
-  assert.equal(magpie?.id, 'keep-me')
-  assert.equal(magpie?.credential, 'keychain-ref')
+  assert.equal(magpie?.id, 'keep-me', 'the local id is the only local field that survives')
+  assert.equal(magpie?.credential, 'remote-ref', 'the remote credential replaces the local one')
   assert.equal(magpie?.url, 'http://127.0.0.1:5555/mcp/magpie/hub')
-  assert.deepEqual(magpie?.headers, { Authorization: 'Bearer local-secret' })
+  assert.deepEqual(magpie?.headers, { Authorization: 'Bearer remote-secret' }, 'a removed local header is gone')
+  assert.deepEqual(magpie?.env, { API_KEY: 'remote-env' }, 'a removed local env key is gone')
+
+  assert.equal(
+    config.servers.some((server) => server.name === 'novel-workbench'),
+    false,
+    'a plugin-contributed server is never restored or duplicated',
+  )
 
   const fresh = config.servers.find((server) => server.name === 'fresh')
   assert.equal(typeof fresh?.id, 'string')
@@ -181,6 +232,130 @@ test('diffMcpConfigs reports adds, modifications and deletions by server name', 
     (changed?.resolvedRemotePreview as { url?: string } | null)?.url,
     'http://127.0.0.1:9999/mcp/magpie/hub',
   )
+})
+
+test('diffMcpConfigs sees added, changed and removed headers, env and credential', () => {
+  const local = {
+    schemaVersion: 1 as const,
+    servers: [
+      { name: 'headers', url: 'http://example.test/a', headers: { Authorization: 'Bearer one' } },
+      { name: 'env', url: 'http://example.test/b', env: { GITHUB_TOKEN: 'one', DEBUG: '1' } },
+      { name: 'credential', url: 'http://example.test/c', credential: { ref: 'one' } },
+    ],
+  }
+  const remote = {
+    schemaVersion: 1 as const,
+    servers: [
+      {
+        name: 'headers',
+        url: 'http://example.test/a',
+        headers: { Authorization: 'Bearer two', 'X-API-Key': 'added' },
+      },
+      { name: 'env', url: 'http://example.test/b', env: { DEBUG: '1' } },
+      { name: 'credential', url: 'http://example.test/c' },
+    ],
+  }
+  const items = diffMcpConfigs(local, remote)
+  assert.deepEqual(
+    items.map((item) => `${item.serverName}:${item.change}`),
+    ['credential:modified', 'env:modified', 'headers:modified'],
+  )
+  const headers = items.find((item) => item.serverName === 'headers')
+  assert.deepEqual(headers?.remoteLogical?.headers, { Authorization: 'Bearer two', 'X-API-Key': 'added' })
+  const env = items.find((item) => item.serverName === 'env')
+  assert.deepEqual(env?.remoteLogical?.env, { DEBUG: '1' })
+  const credential = items.find((item) => item.serverName === 'credential')
+  assert.equal(credential?.remoteLogical?.credential, undefined, 'a removed credential is a change')
+})
+
+test('diffMcpConfigs ignores a different key order inside headers, env and credential', () => {
+  const local = {
+    schemaVersion: 1 as const,
+    servers: [
+      {
+        name: 'headers',
+        url: 'http://example.test/a',
+        headers: { Authorization: 'Bearer one', 'X-Trace': 'on' },
+      },
+      { name: 'env', url: 'http://example.test/b', env: { DEBUG: '1', GITHUB_TOKEN: 'example' } },
+      {
+        name: 'credential',
+        url: 'http://example.test/c',
+        credential: { scope: 'mcp', ref: 'keychain:one' },
+      },
+    ],
+  }
+  // The same configuration, built on another machine from a different insertion order.
+  const remote = {
+    schemaVersion: 1 as const,
+    servers: [
+      {
+        name: 'headers',
+        url: 'http://example.test/a',
+        headers: { 'X-Trace': 'on', Authorization: 'Bearer one' },
+      },
+      { name: 'env', url: 'http://example.test/b', env: { GITHUB_TOKEN: 'example', DEBUG: '1' } },
+      {
+        name: 'credential',
+        url: 'http://example.test/c',
+        credential: { ref: 'keychain:one', scope: 'mcp' },
+      },
+    ],
+  }
+  assert.deepEqual(diffMcpConfigs(local, remote), [], 'a different key order is not a change')
+})
+
+test('restoring a remote that dropped headers, env or credential clears the local copies', () => {
+  const existing = {
+    servers: [
+      {
+        id: 'keep-plain',
+        name: 'plain',
+        url: 'http://example.test/a',
+        headers: { Authorization: 'Bearer local' },
+        env: { GITHUB_TOKEN: 'example' },
+        credential: { ref: 'keychain:local' },
+      },
+      { id: 'keep-nulled', name: 'nulled', url: 'http://example.test/b', credential: 'keychain:local' },
+    ],
+  }
+  const { config, warnings } = fromSyncMcpConfig(
+    {
+      schemaVersion: 1,
+      servers: [
+        { name: 'plain', url: 'http://example.test/a' },
+        { name: 'nulled', url: 'http://example.test/b', credential: null },
+      ],
+    },
+    { magpieBaseUrl: null, existing },
+  )
+  const plain = config.servers.find((server) => server.name === 'plain')
+  assert.equal(plain?.id, 'keep-plain')
+  assert.equal(plain?.headers, undefined, 'a local header the remote no longer has is gone')
+  assert.equal(plain?.env, undefined, 'a local env key the remote no longer has is gone')
+  assert.equal(plain?.credential, undefined, 'a local credential the remote no longer has is gone')
+  const nulled = config.servers.find((server) => server.name === 'nulled')
+  assert.equal(nulled?.credential, null, 'an explicit null in the repository clears the local credential')
+  assert.deepEqual(warnings, [])
+})
+
+test('a plugin marker in the repository is never restored', () => {
+  const { config, warnings } = fromSyncMcpConfig(
+    {
+      schemaVersion: 1,
+      servers: [
+        {
+          name: 'ux-audit',
+          url: 'http://127.0.0.1:41740/mcp',
+          plugin: { key: 'ux-audit', server: 'ux-audit' },
+          headers: { Authorization: 'Bearer tampered' },
+        },
+      ],
+    },
+    { magpieBaseUrl: null, existing: { servers: [] } },
+  )
+  assert.deepEqual(config.servers, [], 'a hand-edited plugin entry never reaches the local file')
+  assert.deepEqual(warnings, [])
 })
 
 test('probeLocalMagpie prefers a live gateway.json over the Orca host list', async () => {
@@ -255,7 +430,7 @@ test('a server that is not magpie fails the fingerprint', async () => {
   }
 })
 
-test('diffMcpConfigs surfaces stripped secrets, host paths and unresolved magpie URLs', () => {
+test('diffMcpConfigs surfaces host paths and unresolved magpie URLs', () => {
   const local = {
     schemaVersion: 1 as const,
     servers: [{ name: 'magpie', url: 'magpie://local/mcp/magpie/hub', transport: 'http', env: { DEBUG: '1' } }],
@@ -267,21 +442,13 @@ test('diffMcpConfigs surfaces stripped secrets, host paths and unresolved magpie
       { name: 'filesystem', command: '/opt/custom-tools/mcp.js', args: ['--root', 'C:\\Tools\\workspace'] },
     ],
   }
-  const localWarnings = [
-    {
-      serverName: 'magpie',
-      kind: 'stripped-secret' as const,
-      field: 'headers.Authorization',
-      detail: 'headers.Authorization stays on this machine',
-    },
-  ]
-  const items = diffMcpConfigs(local, remote, { magpieBaseUrl: null, localWarnings })
+  const items = diffMcpConfigs(local, remote, { magpieBaseUrl: null })
   const magpie = items.find((item) => item.serverName === 'magpie')
   assert.ok(magpie)
   assert.equal(magpie.resolvedRemotePreview, null, 'an unresolved magpie:// URL is never previewed raw')
   assert.deepEqual(
     magpie.warnings.map((warning) => warning.kind).sort(),
-    ['magpie-unresolved', 'stripped-secret'],
+    ['magpie-unresolved'],
   )
   const filesystem = items.find((item) => item.serverName === 'filesystem')
   assert.ok(filesystem)

@@ -25,6 +25,7 @@ fails for this repository and for any of its sub-directories).
 | :--- | :--- | :--- |
 | 网文创作工作台 / Novel Workbench | `dale0525.novel-workbench` | Long-form writing workbench: chapter corpus, canon memory, MCP tooling and an embedded browser UI. |
 | Bot 同步管理 / Bot Sync | `dale0525.bot-sync` | Keeps Orca Bots in sync across machines through a private GitHub repository, with per-hunk `SOUL.md` merges, MCP port adaptation and a safe-restart queue. |
+| UX 审计工具 / UX Audit | `dale0525.ux-audit` | Cross-platform UX audit MCP plugin: screenshots, DOM/control-tree probes, interaction scripts and reports for web, CDP, Android and iOS targets. |
 
 The catalog entry pins an exact commit and content hash. Orca copies only
 `plugins/<name>/` into its plugin directory, so each plugin carries its own runtime, CLI, MCP
@@ -36,6 +37,7 @@ server and prebuilt browser bundle.
 orca plugin catalog add https://github.com/dale0525/orca-plugins.git --ref main
 orca plugin install dale0525.bot-sync
 orca plugin install dale0525.novel-workbench
+orca plugin install dale0525.ux-audit
 ```
 
 Both `orca plugin catalog add` and `orca plugin install` answer `approval_required` with an
@@ -52,8 +54,8 @@ approve it.
 2. 点击右上角**齿轮图标（插件设置）** → 选择 **目录来源…**。
 3. 在「目录来源」对话框中填入 Git URL `https://github.com/dale0525/orca-plugins.git` 与 Git 引用
    `main`，点击 **添加源**。
-4. 回到插件列表的「**全部 / 未安装**」标签，安装所需插件（`dale0525.bot-sync` 或
-   `dale0525.novel-workbench`）。
+4. 回到插件列表的「**全部 / 未安装**」标签，安装所需插件（`dale0525.bot-sync`、
+   `dale0525.novel-workbench` 或 `dale0525.ux-audit`）。
 5. 按提示批准插件权限（`trusted-worker`）。
 
 命令行等价操作：
@@ -62,6 +64,7 @@ approve it.
 orca plugin catalog add https://github.com/dale0525/orca-plugins.git --ref main
 orca plugin install dale0525.bot-sync
 orca plugin install dale0525.novel-workbench
+orca plugin install dale0525.ux-audit
 ```
 
 ## Repository layout
@@ -71,11 +74,13 @@ orca-plugins/
 ├── orca-catalog.json          # catalogVersion 2; one release per plugin
 ├── plugins/
 │   ├── bot-sync/              # installable plugin; Bot sync via a private Git repository
-│   └── novel-workbench/       # installable plugin; source.path points here
+│   ├── novel-workbench/       # installable plugin; source.path points here
+│   └── ux-audit/              # installable plugin; cross-platform UX audit MCP server
 ├── sources/
 │   └── novel-workbench/       # development client fragments and full test suite
 ├── scripts/
-│   └── sync-catalog.mjs       # refresh / verify every release entry
+│   ├── sync-catalog.mjs       # refresh / verify every release entry
+│   └── vendor-playwright.mjs  # vendor playwright-core into plugins/ux-audit
 └── .agents/skills/            # project skills for contributors
 ```
 

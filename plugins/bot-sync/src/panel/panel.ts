@@ -11,10 +11,10 @@ import type {
   FileCategory,
   FormErrors,
   PanelAction,
-  PanelError,
   PanelState,
 } from './state.ts'
 import { createInitialState, hasFormErrors, listAvatarKey, reduce, selectManualPort, selectSubmitGate, validateConfigForm } from './state.ts'
+import { describeError } from './errors.ts'
 import { renderPanel } from './render.ts'
 
 const SOUL_PAGE_SIZE = 20
@@ -63,27 +63,6 @@ function ask<K extends keyof PluginRequests>(
     requestOptions?: { timeoutMs?: number },
   ) => Promise<PluginRequestOutput<K>>
   return call(name, input, options)
-}
-
-function describeError(error: unknown): PanelError {
-  const candidate = error as { code?: unknown; message?: unknown } | null
-  const code = typeof candidate?.code === 'string' ? candidate.code : undefined
-  const message =
-    typeof candidate?.message === 'string' && candidate.message.length > 0
-      ? candidate.message
-      : String(error ?? '未知错误')
-  const hints: Record<string, string> = {
-    auth_failed: 'PAT 无效或缺少 contents 权限，请到设置里更新令牌。',
-    repo_not_found: '仓库不存在或令牌无权访问，请检查 owner 与 repo。',
-    network_error: '网络不可达，请检查代理后重试。',
-    git_missing: '未找到 git 可执行文件，请先安装 Git。',
-    invalid_config: '同步仓库配置不完整，请先补全 owner 与 repo。',
-    invalid_params: '参数不被接受，请检查所选内容后重试。',
-    timeout: 'worker 响应超时，可稍后重试。',
-    unavailable: '插件 worker 未运行，稍后重试。',
-    unknown_method: 'worker 尚未注册该请求，请重启插件。',
-  }
-  return { code, message, hint: code ? hints[code] : undefined }
 }
 
 function dispatch(action: PanelAction): void {

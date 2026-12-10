@@ -1,0 +1,155 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "ux-audit",
+  "publisher": "dale0525",
+  "name": "UX 审计工具 (UX Audit)",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/ux-audit",
+  "description": "跨平台（macOS & Windows）UX 审计 MCP 插件：为 Orca Agent 与 Bot 提供 Web、CDP（Electron/WebView）、Android 与 iOS 模拟器的自动截屏、DOM/控件树探针、交互剧本、压测与报告生成能力。",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "mcpServers": [
+      {
+        "name": "ux-audit",
+        "url": "http://127.0.0.1:41741/mcp"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "ux-audit-status",
+        "text": "UX 审计",
+        "icon": "search",
+        "tone": "neutral",
+        "tooltip": "UX Audit MCP 服务（http://127.0.0.1:41741/mcp），点击查看状态",
+        "command": "uxAudit.showStatus"
+      }
+    ],
+    "commands": [
+      {
+        "id": "uxAudit.showStatus",
+        "title": "UX 审计：查看 MCP 服务与会话状态",
+        "when": "global"
+      },
+      {
+        "id": "uxAudit.closeSession",
+        "title": "UX 审计：关闭当前审计会话并释放浏览器",
+        "when": "global"
+      },
+      {
+        "id": "uxAudit.restartMcp",
+        "title": "UX 审计：重启本地 MCP HTTP 服务",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "browserChannel",
+        "title": "默认浏览器渠道",
+        "description": "自动模式在 macOS/Windows 上优先使用系统 Chrome，Windows 未安装 Chrome 时自动回退到 Microsoft Edge。",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "chrome", "msedge"],
+        "enumLabels": ["自动（Chrome 优先，Windows 回退 Edge）", "Google Chrome", "Microsoft Edge"]
+      },
+      {
+        "key": "browserPath",
+        "title": "浏览器可执行文件路径（可选）",
+        "description": "留空时自动探测；若系统浏览器安装在非标准路径，可填入 chrome.exe / msedge.exe / Google Chrome 的绝对路径（支持 ~ 展开）。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "留空自动探测"
+      },
+      {
+        "key": "headed",
+        "title": "显示浏览器窗口（有头模式）",
+        "description": "关闭时为无头模式，不抢占桌面焦点；需要人工扫码登录或观察交互时可开启。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultViewport",
+        "title": "默认视口预设",
+        "description": "ux_open 未指定视口时使用：desktop = 1440×900，tablet = 768×1024，mobile = 390×844。",
+        "type": "string",
+        "default": "desktop",
+        "enum": ["desktop", "tablet", "mobile"],
+        "enumLabels": ["桌面（1440×900）", "平板（768×1024）", "手机（390×844）"]
+      },
+      {
+        "key": "targetLongEdge",
+        "title": "截图长边像素上限",
+        "description": "超过该尺寸会等比缩小，不会放大；调用 ux_screenshot 时传 scale=1 可取原尺寸。",
+        "type": "integer",
+        "default": 1280,
+        "minimum": 320,
+        "maximum": 8192
+      },
+      {
+        "key": "idleTimeoutSec",
+        "title": "会话空闲自动关闭秒数（0 为不关闭）",
+        "description": "审计会话空闲超过该秒数后自动关闭浏览器并释放 profile 锁。",
+        "type": "integer",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      {
+        "key": "maxFindings",
+        "title": "单份报告最大问题条数",
+        "description": "超出上限时会在报告中显式标注已截断条数。",
+        "type": "integer",
+        "default": 200,
+        "minimum": 1,
+        "maximum": 10000
+      },
+      {
+        "key": "runRetentionDays",
+        "title": "历史审计产物保留天数（0 为不自动清理）",
+        "description": "每次新建审计会话时自动清理早于该天数的历史运行目录。",
+        "type": "integer",
+        "default": 7,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      {
+        "key": "dataDir",
+        "title": "审计数据根目录（可选）",
+        "description": "存放 runs/ 与默认 profile/ 的根目录；留空使用 ~/.ux-audit（Windows 为 %USERPROFILE%\\.ux-audit）。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "~/.ux-audit"
+      },
+      {
+        "key": "profileDir",
+        "title": "浏览器 Profile 目录（可选）",
+        "description": "用于持久化登录态的 Chrome/Edge 用户数据目录；留空使用 <数据根目录>/profile。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "留空使用 <数据根目录>/profile"
+      },
+      {
+        "key": "adbPath",
+        "title": "Android adb 路径（可选）",
+        "description": "Android 真机/模拟器或 WebView 审计用的 adb 可执行文件路径；留空从 PATH 自动查找。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "留空使用 PATH 中的 adb"
+      }
+    ]
+  }
+}

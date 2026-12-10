@@ -150,7 +150,7 @@ export interface MetaFieldDiff {
 
 export interface McpWarning {
   serverName: string
-  kind: 'stripped-secret' | 'platform-abs-path' | 'magpie-unresolved'
+  kind: 'platform-abs-path' | 'magpie-unresolved'
   field?: string
   detail: string
 }

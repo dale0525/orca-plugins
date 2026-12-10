@@ -1,8 +1,11 @@
 // MCP tools are the one part of a Bot that cannot cross machines unchanged: the magpie hub listens on
-// a different port everywhere, and `headers`/`env` can carry live credentials. Everything here
-// converts between a host-specific file and a portable, secret-free one, and says what it stripped.
+// a different port everywhere. Everything here converts between the host-specific file and the
+// portable one that lives in the repository. `headers`, `env` and `credential` cross machines in
+// plain text — the repository must therefore stay private — while plugin-contributed servers never
+// leave the machine that owns them.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { canonicalJson } from './canonical-json.ts'
 import type { MagpieProbeResult, McpServerDiff, McpWarning } from '../shared/types.ts'
 
 export const MAGPIE_URL_RE =
@@ -12,13 +15,20 @@ const MAGPIE_LOGICAL_RE = /^magpie:\/\/local(\/.*)?$/i
 
 const LOOPBACK_ADDR_RE = /^(?:127\.0\.0\.1|localhost):(\d{1,5})$/i
 
-const SENSITIVE_KEY_RE = /authorization|cookie|token|secret|api[-_]?key|password|bearer|credential/i
-
 const POSIX_ABS_RE = /^\/(?:Users|home|opt|usr|Volumes|Applications|Library)\//
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:\\/
 const UNC_RE = /^\\\\/
 
-const SYNCED_FIELDS = ['name', 'url', 'transport', 'command', 'args', 'env', 'headers'] as const
+const SYNCED_FIELDS = [
+  'name',
+  'url',
+  'transport',
+  'command',
+  'args',
+  'env',
+  'headers',
+  'credential',
+] as const
 
 export interface McpServerRecord {
   name: string
@@ -57,27 +67,11 @@ function looksLikeHostPath(value: string): boolean {
   return POSIX_ABS_RE.test(value) || WINDOWS_DRIVE_RE.test(value) || UNC_RE.test(value)
 }
 
-function stripSensitiveKeys(
-  value: unknown,
-  serverName: string,
-  field: 'headers' | 'env',
-  warnings: McpWarning[],
-): Record<string, unknown> | undefined {
+/** `headers`/`env` cross machines verbatim; an empty map is dropped so it never reads as a change. */
+function copyKeyValueMap(value: unknown): Record<string, unknown> | undefined {
   if (!isPlainObject(value)) return undefined
-  const kept: Record<string, unknown> = {}
-  for (const [key, entry] of Object.entries(value)) {
-    if (SENSITIVE_KEY_RE.test(key)) {
-      warnings.push({
-        serverName,
-        kind: 'stripped-secret',
-        field,
-        detail: `${field}.${key} stays on this machine`,
-      })
-      continue
-    }
-    kept[key] = entry
-  }
-  return kept
+  if (Object.keys(value).length === 0) return undefined
+  return { ...value }
 }
 
 export function toSyncMcpConfig(input: unknown): {
@@ -98,8 +92,8 @@ export function toSyncMcpConfig(input: unknown): {
       const value = entry[field]
       if (value === undefined) continue
       if (field === 'headers' || field === 'env') {
-        const kept = stripSensitiveKeys(value, name, field, warnings)
-        if (kept && Object.keys(kept).length > 0) logical[field] = kept
+        const copied = copyKeyValueMap(value)
+        if (copied) logical[field] = copied
         continue
       }
       if (field === 'url' && typeof value === 'string') {
@@ -138,7 +132,11 @@ export function toSyncMcpConfig(input: unknown): {
 
 export interface RestoreMcpOptions {
   magpieBaseUrl: string | null
-  /** The file already on this machine; its ids, credentials and secret keys are kept. */
+  /**
+   * The file already on this machine. Only its `id` is kept: `headers`, `env` and `credential` come
+   * from the repository so a remote change is applied instead of being masked by the local copy.
+   * A server carrying `plugin` is contributed by an installed plugin and is never overwritten.
+   */
   existing?: unknown
   newId?: () => string
 }
@@ -146,20 +144,6 @@ export interface RestoreMcpOptions {
 function existingServers(input: unknown): Record<string, unknown>[] {
   if (!isPlainObject(input) || !Array.isArray(input.servers)) return []
   return input.servers.filter(isPlainObject)
-}
-
-function restoreSensitiveKeys(
-  target: Record<string, unknown>,
-  source: Record<string, unknown>,
-  field: 'headers' | 'env',
-): void {
-  const sourceValue = source[field]
-  if (!isPlainObject(sourceValue)) return
-  const targetValue = isPlainObject(target[field]) ? { ...target[field] } : {}
-  for (const [key, value] of Object.entries(sourceValue)) {
-    if (SENSITIVE_KEY_RE.test(key)) targetValue[key] = value
-  }
-  if (Object.keys(targetValue).length > 0) target[field] = targetValue
 }
 
 export function fromSyncMcpConfig(
@@ -172,6 +156,12 @@ export function fromSyncMcpConfig(
   for (const remote of sync.servers) {
     const name = typeof remote.name === 'string' ? remote.name : ''
     if (!name) continue
+    // A hand-edited repository can carry an entry the panel would never write; a server a plugin
+    // contributes stays with that plugin and is never restored from the repository.
+    if (remote.plugin) continue
+    const current = existing.find((server) => server.name === name)
+    // A plugin-contributed server is owned by that plugin: it is neither restored nor duplicated.
+    if (current?.plugin) continue
     const local: Record<string, unknown> = {}
     for (const field of SYNCED_FIELDS) {
       if (remote[field] === undefined) continue
@@ -192,12 +182,8 @@ export function fromSyncMcpConfig(
       }
       local.url = resolved
     }
-    const current = existing.find((server) => server.name === name)
     if (current) {
       if (current.id !== undefined) local.id = current.id
-      if (current.credential !== undefined) local.credential = current.credential
-      restoreSensitiveKeys(local, current, 'headers')
-      restoreSensitiveKeys(local, current, 'env')
     } else {
       local.id = (options.newId ?? defaultNewId)()
     }
@@ -223,7 +209,7 @@ export function diffMcpConfigs(
   for (const name of names) {
     const localServer = localMap.get(name) ?? null
     const remoteServer = remoteMap.get(name) ?? null
-    if (localServer && remoteServer && JSON.stringify(localServer) === JSON.stringify(remoteServer)) continue
+    if (localServer && remoteServer && canonicalJson(localServer) === canonicalJson(remoteServer)) continue
     if (!localServer && !remoteServer) continue
     const warnings: McpWarning[] = []
     const seen = new Set<string>()

@@ -57,12 +57,56 @@ export type GitProgress = (progress: {
 export class GitError extends Error {
   readonly phase: GitProgressPhase
   readonly code: number
-  constructor(phase: GitProgressPhase, code: number, message: string) {
+  /** Set when Git failed for a reason the panel names and hints about, e.g. `push_protection`. */
+  readonly failureCode?: string
+  constructor(phase: GitProgressPhase, code: number, message: string, failureCode?: string) {
     super(message)
     this.name = 'GitError'
     this.phase = phase
     this.code = code
+    this.failureCode = failureCode
   }
+}
+
+/**
+ * GitHub reports every repository-rule violation as `GH013`, so that code alone does not mean a
+ * secret was caught: branch protection and commit-signature rules print the same line. Only the
+ * secret-scanning wording, or the unblock link itself, identifies Push Protection.
+ */
+const PUSH_PROTECTION_PATTERNS: readonly RegExp[] = [
+  /push cannot contain secrets/i,
+  /push protection/i,
+  /secret scanning/i,
+  /unblock-secret/i,
+]
+
+const UNBLOCK_URL_RE = /https:\/\/github\.com\/\S*\/security\/secret-scanning\/unblock-secret\/\S+/
+
+export interface PushProtectionInfo {
+  /** The one-click allow link GitHub prints, when the output carries it. */
+  unblockUrl: string | null
+  message: string
+}
+
+/**
+ * Recognises a GitHub Push Protection rejection and turns it into a message the panel can show.
+ * The message carries only the facts — what was blocked, the allow link, GitHub's own output —
+ * while the steps a person takes next live in the panel's `push_protection` hint. Returns `null`
+ * for every other Git failure, including a plain `GH013` repository-rule rejection.
+ */
+export function detectPushProtection(stderr: string): PushProtectionInfo | null {
+  if (!PUSH_PROTECTION_PATTERNS.some((pattern) => pattern.test(stderr))) return null
+  const unblockUrl = UNBLOCK_URL_RE.exec(stderr)?.[0].replace(/[),.;]+$/, '') ?? null
+  const lines = [
+    'GitHub Push Protection 拦截了本次推送：提交里含明文凭据（MCP 的 headers、env 或 credential）。',
+  ]
+  lines.push(
+    unblockUrl
+      ? `放行链接：${unblockUrl}`
+      : 'GitHub 输出里没有放行链接，请到仓库 Settings → Code security 查看被拦截的凭据。',
+  )
+  lines.push(`GitHub 原始输出：${stderr.trim()}`)
+  return { unblockUrl, message: lines.join('\n') }
 }
 
 /** Replaces every secret with `[REDACTED]`; used on all captured output and every thrown message. */
@@ -434,6 +478,10 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
           onProgress,
         })
         if (push.code !== 0) {
+          const protection = detectPushProtection(push.stderr)
+          if (protection) {
+            throw new GitError('pushing', push.code, protection.message, 'push_protection')
+          }
           throw new GitError('pushing', push.code, push.stderr.trim() || 'git push failed')
         }
         onProgress?.({ phase: 'pushing', message: 'pushed', percent: 100 })

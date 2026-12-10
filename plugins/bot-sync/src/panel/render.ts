@@ -367,7 +367,7 @@ function renderError(state: PanelState): string {
   const retry = error.retry
     ? `<button type="button" class="bs-btn bs-btn-sm" data-action="error-retry" data-retry="${error.retry}">重试</button>`
     : ''
-  const body = `<p>${esc(error.message)}</p>${error.hint ? `<p class="bs-hint">${esc(error.hint)}</p>` : ''}${retry ? `<div class="bs-form-actions">${retry}</div>` : ''}`
+  const body = `<p class="bs-error-message">${esc(error.message)}</p>${error.hint ? `<p class="bs-hint">${esc(error.hint)}</p>` : ''}${retry ? `<div class="bs-form-actions">${retry}</div>` : ''}`
   return callout('danger', error.code ? `同步失败（${error.code}）` : '同步失败', body)
 }
 
@@ -678,7 +678,7 @@ ${state.formNotice ? callout(state.formNotice.tone, state.formNotice.title ?? (s
 ${callout(
   'info',
   '安全提示',
-  '<p>强烈建议使用 GitHub <strong>私有仓库</strong>：Bot 的 SOUL、skills 与 corpus 会进入该仓库。访问令牌只在同步子进程的环境变量里出现，绝不写入 <code class="bs-mono">.git/config</code>、日志或设置文件。</p>',
+  '<p>强烈建议使用 GitHub <strong>私有仓库</strong>：Bot 的 SOUL、skills 与 corpus，以及 MCP 的 <code class="bs-mono">headers</code>、<code class="bs-mono">env</code> 与 <code class="bs-mono">credential</code> 都会以明文进入该仓库。访问令牌只在同步子进程的环境变量里出现，绝不写入 <code class="bs-mono">.git/config</code>、日志或设置文件。</p>',
 )}
 </div>
 </main>`
@@ -950,7 +950,6 @@ function renderAvatarSection(diff: DiffState): string {
 }
 
 const WARNING_LABELS: Record<McpWarning['kind'], string> = {
-  'stripped-secret': '凭据已剥离',
   'platform-abs-path': '跨平台绝对路径',
   'magpie-unresolved': 'Magpie 端口未解析',
 }
@@ -981,7 +980,7 @@ function renderMcpTab(diff: DiffState): string {
       const warnings = item.warnings
         .map(
           (warning) =>
-            `<li class="bs-warning bs-warning-${warning.kind === 'stripped-secret' ? 'info' : 'warning'}"><strong>${esc(WARNING_LABELS[warning.kind] ?? warning.kind)}</strong>${warning.field ? `（${esc(warning.field)}）` : ''}：${esc(warning.detail)}</li>`,
+            `<li class="bs-warning bs-warning-warning"><strong>${esc(WARNING_LABELS[warning.kind] ?? warning.kind)}</strong>${warning.field ? `（${esc(warning.field)}）` : ''}：${esc(warning.detail)}</li>`,
         )
         .join('')
       const direction = diff.mcp.choices[item.serverName] ?? 'skip'

@@ -41,6 +41,7 @@ import {
   type SyncableFile,
 } from './filter.ts'
 import { diffSoul, reconstructTarget, toPublicHunk } from './hunk-diff.ts'
+import { canonicalJson } from './canonical-json.ts'
 import { createGitEngine, type GitEngine } from './git-engine.ts'
 import {
   diffMcpConfigs,
@@ -98,27 +99,26 @@ function plannerError(code: string, message: string): PlannerError {
   return error
 }
 
+/**
+ * The panel switches on a string code, so a Git failure reports its own named code
+ * (`push_protection`) and everything else without one falls back to `action_failed`.
+ */
+function errorCodeOf(error: unknown): string {
+  const named = (error as { code?: unknown; failureCode?: unknown } | null)?.failureCode
+  if (typeof named === 'string') return named
+  const code = (error as { code?: unknown } | null)?.code
+  if (typeof code === 'string') return code
+  // A bare `GitError` carries Git's exit status; the panel has always shown it as the code.
+  if (typeof code === 'number') return String(code)
+  return 'action_failed'
+}
+
 function byteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8')
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/**
- * Key-order independent JSON, so `{ effort, model }` and `{ model, effort }` compare equal. Two
- * machines build the same options object from different insertion orders; that is not a change.
- */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  if (isObject(value)) {
-    const entries = Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
-    return `{${entries.join(',')}}`
-  }
-  return JSON.stringify(value) ?? 'null'
 }
 
 export interface RemoteFileMeta {
@@ -1091,7 +1091,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         const message = error instanceof Error ? error.message : String(error)
         envelope.status = 'failed'
         envelope.error = {
-          code: (error as PlannerError).code ?? 'action_failed',
+          code: errorCodeOf(error),
           message: engine ? engine.redact(message) : message,
           retryable: false,
         }

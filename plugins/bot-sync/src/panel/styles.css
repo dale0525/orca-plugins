@@ -407,6 +407,13 @@ body {
   margin-bottom: 0;
 }
 
+/* Push Protection arrives as several lines — the guidance, the allow link and GitHub's own output.
+   Keep every line on its own row so each one stays readable and selectable in a narrow sidebar. */
+.bs-error-message {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 .bs-callout-info {
   border-left-color: var(--orca-primary);
   background: var(--orca-muted);

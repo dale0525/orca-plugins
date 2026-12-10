@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -8,7 +8,9 @@ import {
   basicAuthToken,
   buildGitEnv,
   createGitEngine,
+  detectPushProtection,
   redactSecret,
+  GitError,
   type GitEngine,
 } from '../src/core/git-engine.ts'
 import { resolveContainedPath } from '../src/core/safe-path.ts'
@@ -340,6 +342,84 @@ test('every user-derived Git argument is separated from the options', async () =
       workspace.remoteDir,
       'refs/heads/feature/x',
     ])
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+const UNBLOCK_URL = 'https://github.com/example/bots/security/secret-scanning/unblock-secret/abc123'
+
+function pushProtectionOutput(): string {
+  return [
+    'remote: error: GH013: Repository rule violations found for refs/heads/main.',
+    'remote: - Push cannot contain secrets',
+    `remote:   ${UNBLOCK_URL}`,
+    ' ! [remote rejected] HEAD -> main (push declined due to repository rule violations)',
+    `error: failed to push some refs to '${UNBLOCK_URL}'`,
+  ].join('\n')
+}
+
+function rejectPushes(remoteDir: string): void {
+  const hook = join(remoteDir, 'hooks', 'pre-receive')
+  writeFileSync(
+    hook,
+    [
+      '#!/bin/sh',
+      'cat >/dev/null',
+      'echo "remote: error: GH013: Repository rule violations found for refs/heads/main." >&2',
+      'echo "remote: - Push cannot contain secrets" >&2',
+      `echo "remote:   ${UNBLOCK_URL}" >&2`,
+      'exit 1',
+      '',
+    ].join('\n'),
+  )
+  chmodSync(hook, 0o755)
+}
+
+test('Push Protection output is recognised and keeps its unblock link', () => {
+  const info = detectPushProtection(pushProtectionOutput())
+  assert.ok(info)
+  assert.equal(info.unblockUrl, UNBLOCK_URL)
+  assert.match(info.message, /Push Protection/)
+  assert.ok(info.message.includes(`放行链接：${UNBLOCK_URL}`))
+  assert.match(info.message, /明文凭据/)
+  assert.match(info.message, /GitHub 原始输出/)
+  assert.match(info.message, /GH013/, "GitHub's own output is kept verbatim")
+
+  assert.equal(detectPushProtection('fatal: unable to access: Could not resolve host: github.com'), null)
+  assert.equal(detectPushProtection(' ! [rejected] main -> main (non-fast-forward)'), null)
+
+  const withSecret = detectPushProtection(`${pushProtectionOutput()}\n${PAT}`)
+  assert.ok(withSecret)
+  assert.ok(!redactSecret(withSecret.message, [PAT]).includes(PAT), 'the PAT is redacted from the message')
+})
+
+test('a GH013 repository rule that is not about secrets is an ordinary push failure', () => {
+  const branchProtection = [
+    'remote: error: GH013: Repository rule violations found for refs/heads/main.',
+    'remote: - Required status check "ci" is expected.',
+    'remote: - Commits must have verified signatures.',
+    ' ! [remote rejected] HEAD -> main (push declined due to repository rule violations)',
+    "error: failed to push some refs to 'https://github.com/example/bots.git'",
+  ].join('\n')
+  assert.equal(detectPushProtection(branchProtection), null)
+})
+
+test('a push blocked by Push Protection throws a named GitError with the unblock link', async () => {
+  const workspace = makeWorkspace()
+  try {
+    rejectPushes(workspace.remoteDir)
+    const engine = engineFor(workspace, 'cache-protected', PAT)
+    await engine.ensureClone()
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n\nA bot.\n')
+    await assert.rejects(engine.commitAndPush('seed'), (error: unknown) => {
+      assert.ok(error instanceof GitError)
+      assert.equal(error.failureCode, 'push_protection')
+      assert.ok(error.message.includes(UNBLOCK_URL))
+      assert.match(error.message, /Push Protection/)
+      assert.ok(!error.message.includes(PAT), 'the token never reaches the message')
+      return true
+    })
   } finally {
     workspace.cleanup()
   }

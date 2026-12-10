@@ -61,9 +61,19 @@ saved a token when `secrets.protection` is not `os-keyring`.
 - Symlinks are never followed or copied; `MEMORY.md`, `memory/`, `AGENTS.md`, `CLAUDE.md`,
   `bot.json`, `.agents/`, `.claude/`, `.orca/`, nested `.git/` and every SQLite file are excluded
   from sync. `SOUL.md`, `avatar.png` and `.orca/bot-tools.json` use their own channels.
-- MCP credentials (headers/env whose key matches authorization/cookie/token/secret/api-key/
-  password/bearer/credential) are stripped before a server config is written to the repository,
-  and the local device keeps its own values when a server is restored.
+- MCP `headers`, `env` and `credential` are synced **in plain text**: whatever the Bot's
+  `.orca/bot-tools.json` carries (including `Authorization`, `Cookie`, `X-API-Key`, `Token` and
+  `GITHUB_TOKEN`-style `env` keys) is written to `bot-tools.sync.json` in the repository and restored
+  verbatim on the other machine. This is only safe because the sync repository is private — treat
+  that repository's access list as access to those credentials. MCP servers contributed by an
+  installed plugin (`novel-workbench`, `ux-audit`, …) carry a `plugin` marker and are skipped in both
+  directions: they never enter the repository and are never overwritten by it.
+- `bot-sync`'s own GitHub PAT is a different matter: it stays in the OS keychain, reaches Git only
+  through a `GIT_CONFIG_VALUE` extra header, and every captured stdout/stderr is redacted first.
+  GitHub may still reject a push with **Push Protection** because the repository contents now carry
+  plain-text credentials; that failure comes back as the `push_protection` code with the unblock link
+  GitHub printed (`…/security/secret-scanning/unblock-secret/…`) and a hint to open it, or to turn
+  Push Protection off in the private repository's settings and retry.
 - The panel renders only escaped values; the worker answers every request under 512 KiB (avatar
   PNGs are chunked at ≤ 300 KiB, file lists are paged).
 
@@ -120,7 +130,7 @@ second confirmation. Nothing is modified when Orca does not exit in time.
     ├── manifest.json        # schemaVersion 1, no local ids, paths or secrets
     ├── SOUL.md              # original UTF-8 bytes
     ├── avatar.png           # only when the avatar is an upload
-    ├── bot-tools.sync.json  # logical, credential-free MCP config
+    ├── bot-tools.sync.json  # logical MCP config, headers/env/credential in plain text
     └── files/               # skills/, corpus/ and other ordinary files
 ```
 
