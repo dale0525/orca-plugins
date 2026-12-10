@@ -107,6 +107,11 @@ export function resolveBotsRoot(options: {
   return known ? join(home, '.orca', 'bots') : join(options.userData, 'bots')
 }
 
+/** `<pluginDataDir>/sync-headers.json`, beside `pending-ops.json` and `last-apply-result.json`. */
+export function syncHeadersPathOf(pluginDataDir: string): string {
+  return join(pluginDataDir, 'sync-headers.json')
+}
+
 /** `orca-profile-index.json`, then its `.bak`, then Orca's own `local-default` fallback. */
 export function readActiveProfileId(userData: string): string {
   for (const name of ['orca-profile-index.json', 'orca-profile-index.json.bak']) {

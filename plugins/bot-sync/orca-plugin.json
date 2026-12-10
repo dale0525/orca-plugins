@@ -5,7 +5,7 @@
   "id": "bot-sync",
   "publisher": "dale0525",
   "name": "Bot 同步管理",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/bot-sync",
   "description": "基于 GitHub 私有仓库与原生 Git 的跨设备 Orca Bot 增量同步管理：支持按块/按文件差异选择覆盖、MCP 端口自动适配与安全重启应用。",

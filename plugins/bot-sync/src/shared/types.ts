@@ -95,6 +95,8 @@ export interface BotListItem {
   }
   pendingOpId?: string
   pendingOpKind?: PendingOpKind
+  /** How many non-plugin HTTP MCP servers this Bot has locally; 0 or absent means none. */
+  localHttpMcpCount?: number
   updatedAt?: number
 }
 
@@ -153,6 +155,19 @@ export interface McpWarning {
   kind: 'platform-abs-path' | 'magpie-unresolved'
   field?: string
   detail: string
+}
+
+/**
+ * One HTTP MCP server this machine can carry request headers for. `headers` is what the sync store
+ * holds, falling back to a plaintext block Orca has not imported yet, so the panel can show it before
+ * any diff exists.
+ */
+export interface LocalHttpMcpHeaderInfo {
+  serverName: string
+  url: string
+  /** Orca already holds a credential for this server (its own sign-in, or imported headers). */
+  hasLocalCredential: boolean
+  headers: Record<string, string>
 }
 
 export interface McpServerDiff {

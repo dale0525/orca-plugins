@@ -1,11 +1,18 @@
 // MCP tools are the one part of a Bot that cannot cross machines unchanged: the magpie hub listens on
 // a different port everywhere. Everything here converts between the host-specific file and the
-// portable one that lives in the repository. `headers`, `env` and `credential` cross machines in
-// plain text — the repository must therefore stay private — while plugin-contributed servers never
-// leave the machine that owns them.
+// portable one that lives in the repository. `env` crosses machines in plain text, and so do an HTTP
+// server's request headers — the repository must therefore stay private. A `credential` is a handle
+// into the *other* machine's keychain, so it never crosses; plugin-contributed servers never leave the
+// machine that owns them.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { canonicalJson } from './canonical-json.ts'
+import {
+  emptyKeyedObject,
+  ownValue,
+  setOwnKey,
+  validateSyncHeaders,
+} from '../shared/sync-headers-validation.ts'
 import type { MagpieProbeResult, McpServerDiff, McpWarning } from '../shared/types.ts'
 
 export const MAGPIE_URL_RE =
@@ -19,16 +26,56 @@ const POSIX_ABS_RE = /^\/(?:Users|home|opt|usr|Volumes|Applications|Library)\//
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:\\/
 const UNC_RE = /^\\\\/
 
-const SYNCED_FIELDS = [
+/**
+ * The fields that travel to the repository. `credential` is deliberately absent: Orca stores a
+ * server's secret as a handle into this machine's keychain, and restoring another machine's handle
+ * either fails its sign-in path outright or is silently dropped when the URL differs.
+ */
+const SYNCED_FIELDS = ['name', 'url', 'transport', 'command', 'args', 'env', 'headers'] as const
+
+/** Fields bot-sync owns on a local server; anything else belongs to another feature and is kept. */
+const RESERVED_LOCAL_FIELDS = new Set([
   'name',
   'url',
   'transport',
+  'headers',
+  'credential',
   'command',
   'args',
   'env',
-  'headers',
-  'credential',
-] as const
+  'plugin',
+  'id',
+])
+
+/**
+ * One server in its portable shape. Both directions go through this, so what a push writes and what a
+ * later read of that same file produces cannot drift apart into a permanent phantom diff.
+ */
+function logicalServerOf(entry: Record<string, unknown>): McpServerRecord | null {
+  const name = typeof entry.name === 'string' ? entry.name : ''
+  if (!name) return null
+  const logical: McpServerRecord = { name }
+  for (const field of SYNCED_FIELDS) {
+    if (field === 'name' || field === 'headers') continue
+    const value = entry[field]
+    if (value === undefined) continue
+    if (field === 'env') {
+      const copied = copyKeyValueMap(value)
+      if (copied) logical.env = copied
+      continue
+    }
+    if (field === 'url' && typeof value === 'string') {
+      logical.url = magpieUrlToLogical(value) ?? value
+      continue
+    }
+    logical[field] = value
+  }
+  return logical
+}
+
+function byName(a: McpServerRecord, b: McpServerRecord): number {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+}
 
 export interface McpServerRecord {
   name: string
@@ -70,11 +117,36 @@ function looksLikeHostPath(value: string): boolean {
 /** `headers`/`env` cross machines verbatim; an empty map is dropped so it never reads as a change. */
 function copyKeyValueMap(value: unknown): Record<string, unknown> | undefined {
   if (!isPlainObject(value)) return undefined
-  if (Object.keys(value).length === 0) return undefined
-  return { ...value }
+  const entries = Object.entries(value)
+  if (entries.length === 0) return undefined
+  // Prototype-free: a header named `__proto__` must survive the copy as an ordinary key.
+  const copy = emptyKeyedObject<unknown>()
+  for (const [key, entry] of entries) setOwnKey(copy, key, entry)
+  return copy
 }
 
-export function toSyncMcpConfig(input: unknown): {
+/**
+ * A header map in the one shape both sides compare: names trimmed by `validateSyncHeaders` when the
+ * map is legal. A repository whose headers Orca would reject is kept raw, so the difference stays
+ * visible (and a pull refuses to write it) instead of being silently rewritten.
+ */
+function syncHeadersOf(value: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(value)) return undefined
+  const checked = validateSyncHeaders(value)
+  if (checked.ok) {
+    return Object.keys(checked.headers).length === 0 ? undefined : checked.headers
+  }
+  return copyKeyValueMap(value)
+}
+
+/**
+ * The headers that belong to this machine: the store's managed copy wins over whatever is still left
+ * in `.orca/bot-tools.json`, because Orca erases the file's copy as soon as it has imported it.
+ */
+export function toSyncMcpConfig(
+  input: unknown,
+  options: { syncHeaders?: Record<string, Record<string, string>> } = {},
+): {
   config: SyncMcpConfig
   warnings: McpWarning[]
 } {
@@ -84,23 +156,14 @@ export function toSyncMcpConfig(input: unknown): {
   for (const entry of rawServers) {
     if (!isPlainObject(entry)) continue
     if (entry.plugin) continue
-    const name = typeof entry.name === 'string' ? entry.name : ''
-    if (!name) continue
-    const logical: McpServerRecord = { name }
-    for (const field of SYNCED_FIELDS) {
-      if (field === 'name') continue
-      const value = entry[field]
-      if (value === undefined) continue
-      if (field === 'headers' || field === 'env') {
-        const copied = copyKeyValueMap(value)
-        if (copied) logical[field] = copied
-        continue
-      }
-      if (field === 'url' && typeof value === 'string') {
-        logical.url = magpieUrlToLogical(value) ?? value
-        continue
-      }
-      logical[field] = value
+    const logical = logicalServerOf(entry)
+    if (!logical) continue
+    const name = logical.name
+    if (typeof logical.url === 'string') {
+      const headers =
+        syncHeadersOf(ownValue(options.syncHeaders, name)) ?? syncHeadersOf(entry.headers)
+      // Never an empty object: `{}` reads as a change against a server that simply has no headers.
+      if (headers) logical.headers = headers
     }
     const command = logical.command
     if (typeof command === 'string' && looksLikeHostPath(command)) {
@@ -126,18 +189,43 @@ export function toSyncMcpConfig(input: unknown): {
     }
     servers.push(logical)
   }
-  servers.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  servers.sort(byName)
   return { config: { schemaVersion: 1, servers }, warnings }
+}
+
+/**
+ * Cleans a `bot-tools.sync.json` read from the repository: a repository written by 0.2.0 still carries
+ * a `credential` handle, which must never reach this machine, and a hand-edited one may carry a
+ * `plugin` marker or empty maps. The result is exactly what a fresh push would have written.
+ */
+export function normalizeSyncMcpConfig(input: unknown): SyncMcpConfig {
+  const rawServers = isPlainObject(input) && Array.isArray(input.servers) ? input.servers : []
+  const servers: McpServerRecord[] = []
+  for (const entry of rawServers) {
+    if (!isPlainObject(entry)) continue
+    if (entry.plugin) continue
+    const logical = logicalServerOf(entry)
+    if (!logical) continue
+    if (typeof logical.url === 'string') {
+      const headers = syncHeadersOf(entry.headers)
+      if (headers) logical.headers = headers
+    }
+    servers.push(logical)
+  }
+  servers.sort(byName)
+  return { schemaVersion: 1, servers }
 }
 
 export interface RestoreMcpOptions {
   magpieBaseUrl: string | null
   /**
-   * The file already on this machine. Only its `id` is kept: `headers`, `env` and `credential` come
-   * from the repository so a remote change is applied instead of being masked by the local copy.
-   * A server carrying `plugin` is contributed by an installed plugin and is never overwritten.
+   * The file already on this machine. Only its `id` is kept, plus its `credential` when nothing about
+   * this server is managed from here: a remote change is applied instead of being masked by the local
+   * copy. A server carrying `plugin` is contributed by an installed plugin and is never overwritten.
    */
   existing?: unknown
+  /** Servers whose request headers this machine manages in `sync-headers.json`. */
+  managedHeaderServers?: ReadonlySet<string>
   newId?: () => string
 }
 
@@ -163,7 +251,16 @@ export function fromSyncMcpConfig(
     // A plugin-contributed server is owned by that plugin: it is neither restored nor duplicated.
     if (current?.plugin) continue
     const local: Record<string, unknown> = {}
+    if (current) {
+      // Keep the fields another feature put on this entry (e.g. `sharedProcess`); Orca's own schema
+      // accepts them and dropping them would silently break that feature on every pull.
+      for (const [field, value] of Object.entries(current)) {
+        if (RESERVED_LOCAL_FIELDS.has(field)) continue
+        local[field] = value
+      }
+    }
     for (const field of SYNCED_FIELDS) {
+      if (field === 'headers') continue
       if (remote[field] === undefined) continue
       local[field] = remote[field]
     }
@@ -182,6 +279,20 @@ export function fromSyncMcpConfig(
       }
       local.url = resolved
     }
+    if (typeof local.url === 'string') {
+      const remoteHeaders = syncHeadersOf(remote.headers)
+      if (remoteHeaders) {
+        // Writing headers makes Orca import them into its own credential store on the next read, so a
+        // stale local `credential` would make its sign-in path reject the server outright.
+        local.headers = remoteHeaders
+      } else {
+        const hadManaged =
+          options.managedHeaderServers?.has(name) === true ||
+          copyKeyValueMap(current?.headers) !== undefined
+        // A server this machine never managed keeps whatever native sign-in it already had.
+        if (!hadManaged && current?.credential !== undefined) local.credential = current.credential
+      }
+    }
     if (current) {
       if (current.id !== undefined) local.id = current.id
     } else {
@@ -189,7 +300,7 @@ export function fromSyncMcpConfig(
     }
     servers.push(local as McpServerRecord)
   }
-  servers.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  servers.sort(byName)
   return { config: { servers }, warnings }
 }
 

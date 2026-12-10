@@ -11,8 +11,12 @@ import { computeBotIdentity, deriveRemoteSlug } from '../src/core/identity.ts'
 import { LARGE_TEXT_THRESHOLD } from '../src/core/filter.ts'
 import { computeContentHash } from '../src/core/local-store.ts'
 import { loadQueue } from '../src/core/pending-queue.ts'
+import {
+  readSyncHeadersForFolder,
+  readSyncHeadersStore,
+} from '../src/core/sync-headers-store.ts'
 import { createSyncPlanner, type SyncPlanner } from '../src/core/sync-planner.ts'
-import type { SyncConfig } from '../src/shared/types.ts'
+import type { BotListItem, SyncConfig } from '../src/shared/types.ts'
 
 const CONFIG: SyncConfig = { owner: 'example', repo: 'bots', branch: 'main', folder: '' }
 
@@ -498,7 +502,7 @@ test('a mixed selection writes the hot layer, pushes the repository and queues t
   }
 })
 
-test('MCP headers, env and credential reach the repository in plain text and come back from it', async () => {
+test('MCP headers and env reach the repository in plain text and come back from it', async () => {
   const localHeaders = { Authorization: 'Bearer local-example', 'X-API-Key': 'api-key-example' }
   const localEnv = { GITHUB_TOKEN: 'ghp_example_github_token', API_KEY: 'api_key_example', DEBUG: '1' }
   const localCredential = { ref: 'keychain:ux-audit' }
@@ -549,7 +553,7 @@ test('MCP headers, env and credential reach the repository in plain text and com
     const repoServer = repoConfig.servers[0]
     assert.deepEqual(repoServer.headers, localHeaders)
     assert.deepEqual(repoServer.env, localEnv)
-    assert.deepEqual(repoServer.credential, localCredential)
+    assert.equal(repoServer.credential, undefined, 'a credential handle never enters the repository')
     assert.equal(repoServer.id, undefined, 'the machine-local id is not synced')
 
     // Another machine holds stale local values: on restore the repository wins and the id stays.
@@ -596,7 +600,7 @@ test('MCP headers, env and credential reach the repository in plain text and com
     assert.equal(restored?.id, 'local-mcp-id')
     assert.deepEqual(restored?.headers, localHeaders)
     assert.deepEqual(restored?.env, localEnv)
-    assert.deepEqual(restored?.credential, localCredential)
+    assert.equal(restored?.credential, undefined, 'remote headers arrive with no credential handle')
     const pluginServers = localConfig.servers.filter((server) => server.name === 'novel-workbench')
     assert.equal(pluginServers.length, 1, 'the plugin server is neither duplicated nor overwritten')
     assert.deepEqual(pluginServers[0].plugin, { key: 'example.novel-workbench', server: 'novel-workbench' })
@@ -1920,6 +1924,764 @@ test('a metadata object is compared by content, not by key order', async () => {
     assert.ok(bot)
     const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
     assert.deepEqual(overview.meta.items, [], 'the same options in another insertion order are not a change')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// ------------------------------------------------- route B: self-managed plaintext sync headers
+
+/**
+ * A second machine. It shares the Bot folder and the repository with the fixture — a test can only
+ * hold one machine's files at a time and rewrites them when it switches sides — but it has its own
+ * plugin data, and therefore its own `sync-headers.json`, which is the boundary under test.
+ */
+function makePeerPlanner(fixture: Fixture): SyncPlanner {
+  return createSyncPlanner({
+    botsRoot: fixture.botsRoot,
+    dbPath: fixture.dbPath,
+    profileDir: fixture.profileDir,
+    pluginDataDir: join(fixture.root, 'peer-plugin-data'),
+    cacheRoot: join(fixture.root, 'peer-cache'),
+    readConfig: () => CONFIG,
+    getPat: async () => null,
+    remoteUrl: fixture.remoteDir,
+    magpie: async () => ({ found: true, baseUrl: 'http://127.0.0.1:5555', source: 'gateway-live' as const }),
+    platform: 'linux',
+    skipRelaunch: true,
+  })
+}
+
+/**
+ * The plugin's header maps and store maps are prototype-free on purpose, so a folder, server or
+ * header named `__proto__` stays an ordinary key. `deepEqual` compares prototypes; content is
+ * compared through JSON instead.
+ */
+const plain = (value: unknown): unknown => JSON.parse(JSON.stringify(value))
+
+function storeFileOf(fixture: Fixture, peer = false): string {
+  return join(peer ? join(fixture.root, 'peer-plugin-data') : fixture.pluginDataDir, 'sync-headers.json')
+}
+
+function writerToolsFile(fixture: Fixture): string {
+  return join(fixture.botsRoot, 'writer', '.orca', 'bot-tools.json')
+}
+
+function readWriterTools(fixture: Fixture): Record<string, unknown>[] {
+  const parsed = JSON.parse(readFileSync(writerToolsFile(fixture), 'utf8')) as {
+    servers: Record<string, unknown>[]
+  }
+  return parsed.servers
+}
+
+function writeWriterTools(fixture: Fixture, servers: unknown[]): void {
+  mkdirSync(join(fixture.botsRoot, 'writer', '.orca'), { recursive: true })
+  writeFileSync(writerToolsFile(fixture), `${JSON.stringify({ servers }, null, 2)}\n`)
+}
+
+/** What Orca leaves behind after it imports a plaintext header block into its own credential store. */
+function simulateOrcaImport(fixture: Fixture, credential: string): void {
+  writeWriterTools(
+    fixture,
+    readWriterTools(fixture).map((server) => {
+      const next: Record<string, unknown> = { ...server }
+      delete next.headers
+      next.credential = credential
+      return next
+    }),
+  )
+}
+
+const UX_AUDIT_LOCAL = {
+  id: 'local-mcp-id',
+  name: 'ux-audit',
+  url: 'http://127.0.0.1:41740/mcp',
+  transport: 'http',
+}
+
+const HEADERS_ONE = { Authorization: 'Bearer first-example', 'X-API-Key': 'first-key-example' }
+const HEADERS_TWO = { Authorization: 'Bearer second-example' }
+
+async function writerBot(planner: SyncPlanner): Promise<BotListItem> {
+  const refreshed = await planner.refresh(false)
+  const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Writer')
+  assert.ok(bot)
+  return bot
+}
+
+async function pushHeaders(
+  planner: SyncPlanner,
+  identityKey: string,
+  serverName = 'ux-audit',
+): Promise<void> {
+  const pushed = await planner.applySelection({
+    identityKey,
+    soulChoices: {},
+    fileChoices: {},
+    metaChoices: SKIP_META,
+    avatarChoice: 'skip',
+    mcpChoices: { [serverName]: 'local-to-remote' },
+  })
+  assert.equal(pushed.status, 'done')
+}
+
+async function pullHeaders(
+  planner: SyncPlanner,
+  identityKey: string,
+  serverName = 'ux-audit',
+): Promise<void> {
+  const pulled = await planner.applySelection({
+    identityKey,
+    soulChoices: {},
+    fileChoices: {},
+    metaChoices: SKIP_META,
+    avatarChoice: 'skip',
+    mcpChoices: { [serverName]: 'remote-to-local' },
+  })
+  assert.equal(pulled.status, 'done')
+}
+
+test('a managed header set round-trips between two machines with no false diff', async () => {
+  const { fixture, planner, bot, slug } = await makeWriterPair({
+    localMcp: { servers: [{ ...UX_AUDIT_LOCAL, credential: { ref: 'keychain:stale' } }] },
+  })
+  const peer = makePeerPlanner(fixture)
+  try {
+    const saved = await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: HEADERS_ONE,
+    })
+    assert.equal(saved.ok, true)
+    assert.deepEqual(plain(saved.headers), plain(HEADERS_ONE))
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), { 'ux-audit': plain(HEADERS_ONE) })
+
+    const afterSave = readWriterTools(fixture)[0]
+    assert.deepEqual(afterSave.headers, HEADERS_ONE, 'the local file hands the headers over to Orca')
+    assert.equal(afterSave.credential, undefined, 'a stale credential is removed, not left beside headers')
+    assert.equal(afterSave.id, 'local-mcp-id', 'the machine-local id survives')
+
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(
+      overview.mcp.items.map((item) => `${item.serverName}:${item.change}`),
+      ['ux-audit:added-local'],
+    )
+    assert.deepEqual(
+      overview.mcp.localHttpServers.map((server) => server.serverName),
+      ['ux-audit'],
+      'the header editor lists every local HTTP server, diff or not',
+    )
+    assert.equal(overview.mcp.localHttpServers[0].hasLocalCredential, false)
+    assert.equal(overview.mcp.localHttpServers[0].url, 'http://127.0.0.1:41740/mcp')
+
+    await pushHeaders(planner, bot.identityKey)
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    const repoConfig = JSON.parse(check.readFile(`bots/${slug}/bot-tools.sync.json`) ?? '{}') as {
+      servers: Record<string, unknown>[]
+    }
+    assert.deepEqual(repoConfig.servers[0].headers, HEADERS_ONE, 'the repository carries the plaintext headers')
+    assert.equal(repoConfig.servers[0].credential, undefined, 'never a credential handle')
+
+    // The other machine has no such server and an empty store of its own.
+    writeWriterTools(fixture, [])
+    const onB = await writerBot(peer)
+    const beforePull = await peer.getDiffOverview({ identityKey: onB.identityKey })
+    assert.deepEqual(
+      beforePull.mcp.items.map((item) => `${item.serverName}:${item.change}`),
+      ['ux-audit:added-remote'],
+    )
+    await pullHeaders(peer, onB.identityKey)
+    const pulledServer = readWriterTools(fixture)[0]
+    assert.deepEqual(pulledServer.headers, HEADERS_ONE)
+    assert.equal(pulledServer.credential, undefined, 'no remote credential handle is written locally')
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture, true), 'writer')), {
+      'ux-audit': plain(HEADERS_ONE),
+    })
+
+    // Orca now imports the plaintext block and erases it.
+    simulateOrcaImport(fixture, 'imported-handle')
+    const afterImport = await writerBot(peer)
+    assert.equal(afterImport.diffCounts.mcpServers, 0, 'no false change once Orca erased the plaintext copy')
+    const afterOverview = await peer.getDiffOverview({ identityKey: afterImport.identityKey })
+    assert.deepEqual(afterOverview.mcp.items, [])
+    assert.deepEqual(
+      afterOverview.mcp.localHttpServers.map((server) => [server.serverName, server.hasLocalCredential]),
+      [['ux-audit', true]],
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a header change pushed from one machine is picked up exactly once on the other', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({ localMcp: { servers: [UX_AUDIT_LOCAL] } })
+  const peer = makePeerPlanner(fixture)
+  try {
+    await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: HEADERS_ONE,
+    })
+    await pushHeaders(planner, bot.identityKey)
+
+    // The other machine pulls the first set and Orca imports it.
+    writeWriterTools(fixture, [])
+    const onB = await writerBot(peer)
+    await pullHeaders(peer, onB.identityKey)
+    simulateOrcaImport(fixture, 'imported-handle')
+    assert.equal((await writerBot(peer)).diffCounts.mcpServers, 0)
+
+    // The first machine edits its headers and pushes again.
+    await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: HEADERS_TWO,
+    })
+    await pushHeaders(planner, bot.identityKey)
+    // The push wrote the first machine's own file; put the second machine's file back.
+    writeWriterTools(fixture, [{ ...UX_AUDIT_LOCAL, credential: 'imported-handle' }])
+
+    const changed = await writerBot(peer)
+    assert.equal(changed.diffCounts.mcpServers, 1, 'a real remote change is still visible')
+    await pullHeaders(peer, changed.identityKey)
+    const restored = readWriterTools(fixture)[0]
+    assert.deepEqual(restored.headers, HEADERS_TWO)
+    assert.equal(restored.credential, undefined, 'the previous credential handle is gone')
+    assert.equal(restored.id, 'local-mcp-id')
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture, true), 'writer')), {
+      'ux-audit': plain(HEADERS_TWO),
+    })
+
+    simulateOrcaImport(fixture, 'second-imported-handle')
+    assert.equal((await writerBot(peer)).diffCounts.mcpServers, 0, 'the second round trip settles with no diff')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('clearing the headers on one machine stops the other machine sending them', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({ localMcp: { servers: [UX_AUDIT_LOCAL] } })
+  const peer = makePeerPlanner(fixture)
+  try {
+    await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: HEADERS_ONE,
+    })
+    await pushHeaders(planner, bot.identityKey)
+    writeWriterTools(fixture, [])
+    const onB = await writerBot(peer)
+    await pullHeaders(peer, onB.identityKey)
+    simulateOrcaImport(fixture, 'imported-handle')
+
+    // The first machine clears every header and pushes the empty result.
+    const cleared = await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: {},
+    })
+    assert.deepEqual(plain(cleared.headers), {})
+    const localAfterClear = readWriterTools(fixture)[0]
+    assert.equal(localAfterClear.headers, undefined)
+    assert.equal(localAfterClear.credential, undefined, 'the stale handle goes with the headers')
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), {})
+    await pushHeaders(planner, bot.identityKey)
+    writeWriterTools(fixture, [{ ...UX_AUDIT_LOCAL, credential: 'imported-handle' }])
+
+    // The other machine still holds the store entry and the imported credential.
+    const changed = await writerBot(peer)
+    assert.equal(changed.diffCounts.mcpServers, 1)
+    await pullHeaders(peer, changed.identityKey)
+    const restored = readWriterTools(fixture)[0]
+    assert.equal(restored.headers, undefined)
+    assert.equal(restored.credential, undefined, 'a cleared header set never leaves a credential sending them')
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture, true), 'writer')), {})
+
+    assert.equal((await writerBot(peer)).diffCounts.mcpServers, 0)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a server with only a native credential is never pushed, cleared or overwritten', async () => {
+  const native = { ...UX_AUDIT_LOCAL, credential: { ref: 'keychain:native' } }
+  const { fixture, planner, bot, slug } = await makeWriterPair({
+    localMcp: { servers: [native] },
+    remoteMcp: {
+      schemaVersion: 1,
+      servers: [{ name: 'ux-audit', url: 'http://127.0.0.1:41740/mcp', transport: 'http' }],
+    },
+  })
+  try {
+    const refreshed = await writerBot(planner)
+    assert.equal(refreshed.diffCounts.mcpServers, 0, 'a native credential is not a difference')
+
+    // Saving an untouched, empty header set must not delete a sign-in this plugin never managed.
+    const saved = await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: {},
+    })
+    assert.deepEqual(plain(saved.headers), {})
+    assert.deepEqual(readWriterTools(fixture)[0].credential, { ref: 'keychain:native' })
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), {})
+
+    // A pull that brings no headers leaves it alone as well.
+    await pullHeaders(planner, bot.identityKey)
+    assert.deepEqual(readWriterTools(fixture)[0].credential, { ref: 'keychain:native' })
+
+    // And a push never writes it into the repository.
+    await pushHeaders(planner, bot.identityKey)
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    const repoConfig = JSON.parse(check.readFile(`bots/${slug}/bot-tools.sync.json`) ?? '{}') as {
+      servers: Record<string, unknown>[]
+    }
+    assert.equal(repoConfig.servers[0].credential, undefined)
+    assert.equal(repoConfig.servers[0].headers, undefined)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('headers still left in the local file are pushed and backfilled into the store', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    localMcp: { servers: [{ ...UX_AUDIT_LOCAL, headers: HEADERS_ONE }] },
+  })
+  try {
+    const refreshed = await writerBot(planner)
+    assert.equal(refreshed.localHttpMcpCount, 1)
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(
+      overview.mcp.items.map((item) => `${item.serverName}:${item.change}`),
+      ['ux-audit:added-local'],
+    )
+    assert.deepEqual(
+      plain(overview.mcp.localHttpServers[0].headers),
+      plain(HEADERS_ONE),
+      'the file is read until Orca erases it',
+    )
+
+    await pushHeaders(planner, bot.identityKey)
+    assert.deepEqual(
+      plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')),
+      { 'ux-audit': plain(HEADERS_ONE) },
+      'the push backfills the store so the next diff cannot report a phantom deletion',
+    )
+    simulateOrcaImport(fixture, 'imported-handle')
+    assert.equal((await writerBot(planner)).diffCounts.mcpServers, 0)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('creating a remote Bot seeds the header store, and cancelling the create clears it', async () => {
+  const headers = { Authorization: 'Bearer ghost-example' }
+  const fixture = makeFixture(baseLocalBots())
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, {
+      name: 'Ghost',
+      soul: '# Ghost\n\nOnly exists in the repository.\n',
+      mcp: {
+        schemaVersion: 1,
+        servers: [
+          { name: 'ghost-tools', url: 'http://127.0.0.1:41741/mcp', transport: 'http', headers },
+          { name: 'ghost-shell', command: 'node', args: ['mcp.js'] },
+        ],
+      },
+    })
+    await engine.commitAndPush('seed ghost')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const ghost = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Ghost')
+    assert.ok(ghost)
+    const storeFile = storeFileOf(fixture)
+
+    const first = await planner.setBotEnabled({ identityKey: ghost.identityKey, enabled: true })
+    const firstOp = first.pendingOps[0]
+    assert.equal(firstOp.kind, 'create-bot')
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFile, firstOp.targetFolder)), { 'ghost-tools': plain(headers) })
+    const stagedTools = () =>
+      JSON.parse(readFileSync(join(fixture.botsRoot, firstOp.targetFolder, '.orca', 'bot-tools.json'), 'utf8')) as {
+        servers: Record<string, unknown>[]
+      }
+    assert.deepEqual(stagedTools().servers.find((server) => server.name === 'ghost-tools')?.headers, headers)
+    assert.equal(
+      stagedTools().servers.find((server) => server.name === 'ghost-tools')?.credential,
+      undefined,
+      'the staged file hands the headers to Orca with no credential',
+    )
+
+    // Cancelling the create must not leave headers behind for a folder that never became a Bot.
+    const cancelled = await planner.cancelPending(firstOp.id)
+    assert.deepEqual(cancelled.pendingOps, [])
+    assert.equal(existsSync(join(fixture.botsRoot, firstOp.targetFolder)), false)
+    assert.deepEqual(plain(readSyncHeadersStore(storeFile).bots), {})
+
+    // Enable it again and let the restart happen: Orca imports the headers and erases them.
+    const second = await planner.setBotEnabled({ identityKey: ghost.identityKey, enabled: true })
+    const op = second.pendingOps[0]
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFile, op.targetFolder)), { 'ghost-tools': plain(headers) })
+    const stagedFile = join(fixture.botsRoot, op.targetFolder, '.orca', 'bot-tools.json')
+    const stagedServers = (
+      JSON.parse(readFileSync(stagedFile, 'utf8')) as { servers: Record<string, unknown>[] }
+    ).servers.map((server) => {
+      const next: Record<string, unknown> = { ...server }
+      delete next.headers
+      next.credential = 'imported-handle'
+      return next
+    })
+    writeFileSync(stagedFile, `${JSON.stringify({ servers: stagedServers }, null, 2)}\n`)
+    // The helper registers the new Bot and drops the staged marker.
+    simulateCreateApplied(fixture, op, 'Ghost')
+    rmSync(join(fixture.botsRoot, op.targetFolder, '.bot-sync-pending-create'), { force: true })
+
+    const afterCreate = await planner.refresh(false)
+    const ghostAfter = afterCreate.result?.bots.find((entry) => entry.name === 'Ghost')
+    assert.ok(ghostAfter)
+    assert.equal(ghostAfter.presence, 'both')
+    assert.equal(ghostAfter.diffCounts.mcpServers, 0, 'no false MCP diff after the import')
+    assert.equal(ghostAfter.localHttpMcpCount, 1)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+/** Registers a staged create the way `apply-helper.mjs` does, so a restart can be simulated. */
+function simulateCreateApplied(fixture: Fixture, op: { targetFolder: string }, name: string): void {
+  const db = new DatabaseSync(fixture.dbPath)
+  try {
+    const row = db
+      .prepare("select payload, revision from profile_state_documents where domain = 'bots'")
+      .get() as { payload: string; revision: number }
+    const bots = JSON.parse(row.payload) as Record<string, unknown>[]
+    bots.push({
+      id: 'bot-created',
+      name,
+      hostId: 'local',
+      folder: op.targetFolder,
+      folderWorkspaceId: 'ws-bot-created',
+      agent: 'pi',
+      avatar: null,
+      avatarColor: null,
+      avatarOutfit: null,
+      avatarRevision: 1,
+      paused: false,
+      members: [],
+      createdAt: 1,
+      updatedAt: 1,
+    })
+    const text = JSON.stringify(bots)
+    const revision = row.revision + 1
+    db.prepare(
+      "update profile_state_documents set payload = ?, revision = ?, content_hash = ?, updated_at = ? where domain = 'bots'",
+    ).run(text, revision, computeContentHash(text), Date.now())
+    db.prepare("update profile_state_meta set value = ? where key = 'revision'").run(String(revision))
+  } finally {
+    db.close()
+  }
+}
+
+test('the header editor refuses a server or a header it cannot manage', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    localMcp: {
+      servers: [
+        UX_AUDIT_LOCAL,
+        {
+          id: 'plugin-id',
+          plugin: { key: 'example.novel-workbench', server: 'novel-workbench' },
+          name: 'novel-workbench',
+          url: 'http://127.0.0.1:41740/mcp',
+        },
+        { id: 'shell-id', name: 'shell', command: 'node', args: ['mcp.js'] },
+      ],
+    },
+  })
+  try {
+    const list = await planner.getLocalHttpMcpHeaders({ identityKey: bot.identityKey })
+    assert.deepEqual(
+      list.servers.map((server) => server.serverName),
+      ['ux-audit'],
+      'a plugin-contributed server and a command server are not header targets',
+    )
+    assert.equal(list.botName, 'Writer')
+
+    for (const serverName of ['novel-workbench', 'shell', 'missing']) {
+      await assert.rejects(
+        () =>
+          planner.saveLocalHttpMcpHeaders({
+            identityKey: bot.identityKey,
+            serverName,
+            headers: { Authorization: 'Bearer example' },
+          }),
+        new RegExp(`本机没有名为「${serverName}」的 HTTP MCP Server`),
+      )
+    }
+    await assert.rejects(
+      () =>
+        planner.saveLocalHttpMcpHeaders({
+          identityKey: bot.identityKey,
+          serverName: 'ux-audit',
+          headers: { 'Bad Name': 'example' },
+        }),
+      /非法字符/,
+    )
+    await assert.rejects(
+      () =>
+        planner.saveLocalHttpMcpHeaders({
+          identityKey: bot.identityKey,
+          serverName: 'ux-audit',
+          headers: { Authorization: 'a\nb' },
+        }),
+      /换行符或空字节/,
+    )
+    assert.equal(
+      readWriterTools(fixture).find((server) => server.name === 'ux-audit')?.headers,
+      undefined,
+      'a refused save writes neither the file nor the store',
+    )
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), {})
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// ---------------------------------------- route B rework: failure ordering, validation, prototypes
+
+test('a refused push leaves the header store untouched', async () => {
+  const headers = { Authorization: 'Bearer example' }
+  const fixture = makeFixture([
+    {
+      id: 'bot-writer',
+      name: 'Writer',
+      folder: 'writer',
+      agent: 'pi',
+      soul: WRITER_LOCAL_SOUL,
+      avatar: 'mascot:A1',
+      mcp: {
+        servers: [{ id: 'local-mcp-id', name: 'ux-audit', url: 'http://127.0.0.1:41740/mcp', transport: 'http', headers }],
+      },
+    },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, {
+      name: 'Writer',
+      soul: WRITER_LOCAL_SOUL,
+      meta: { agent: 'pi' },
+      avatar: { kind: 'mascot', value: 'mascot:A1', color: null, outfit: null, revision: 1 },
+    })
+    await engine.commitAndPush('seed writer')
+
+    const hook = join(fixture.remoteDir, 'hooks', 'pre-receive')
+    writeFileSync(
+      hook,
+      [
+        '#!/bin/sh',
+        'cat >/dev/null',
+        'echo "remote: error: GH013: Repository rule violations found for refs/heads/main." >&2',
+        'exit 1',
+        '',
+      ].join('\n'),
+    )
+    chmodSync(hook, 0o755)
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Writer')
+    assert.ok(bot)
+    const pushed = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: { 'ux-audit': 'local-to-remote' },
+    })
+    assert.equal(pushed.status, 'failed')
+    assert.deepEqual(
+      plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')),
+      {},
+      'a push that never landed must not claim its headers locally',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('saving headers never starts a clone', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({ localMcp: { servers: [UX_AUDIT_LOCAL] } })
+  try {
+    // A clone would (re)create the cache folder; a purely local save must leave it absent.
+    const cacheDir = join(fixture.root, 'planner-cache')
+    rmSync(cacheDir, { recursive: true, force: true })
+
+    const saved = await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'ux-audit',
+      headers: HEADERS_ONE,
+    })
+    assert.equal(saved.ok, true)
+    assert.equal(existsSync(cacheDir), false, 'a local save never clones the repository')
+    assert.deepEqual(plain(saved.headers), plain(HEADERS_ONE))
+    assert.ok(saved.bots.some((entry) => entry.name === 'Writer'))
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), {
+      'ux-audit': plain(HEADERS_ONE),
+    })
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a remote header set Orca would reject is refused instead of written', async () => {
+  const invalid = { 'Bad Name': 'x' }
+  const { fixture, planner, bot } = await makeWriterPair({
+    localMcp: { servers: [UX_AUDIT_LOCAL] },
+    remoteMcp: {
+      schemaVersion: 1,
+      servers: [
+        { name: 'ux-audit', url: 'http://127.0.0.1:41740/mcp', transport: 'http', headers: invalid },
+      ],
+    },
+  })
+  try {
+    const before = readFileSync(writerToolsFile(fixture), 'utf8')
+    const pulled = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: { 'ux-audit': 'remote-to-local' },
+    })
+    assert.equal(pulled.status, 'failed')
+    assert.equal(pulled.error?.code, 'invalid_params')
+    assert.match(pulled.error?.message ?? '', /请求头不合法/)
+    assert.equal(readFileSync(writerToolsFile(fixture), 'utf8'), before, 'the tools file is untouched')
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), {})
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a remote Bot with illegal headers is never created locally', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, {
+      name: 'Ghost',
+      soul: '# Ghost\n\nOnly exists in the repository.\n',
+      mcp: {
+        schemaVersion: 1,
+        servers: [
+          {
+            name: 'ghost-tools',
+            url: 'http://127.0.0.1:41741/mcp',
+            transport: 'http',
+            headers: { 'X-Bad': 'a\r\nb' },
+          },
+        ],
+      },
+    })
+    await engine.commitAndPush('seed ghost')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const ghost = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Ghost')
+    assert.ok(ghost)
+    await assert.rejects(
+      () => planner.setBotEnabled({ identityKey: ghost.identityKey, enabled: true }),
+      /请求头不合法/,
+    )
+    assert.deepEqual(loadQueue(fixture.queuePath).ops, [], 'a refused create queues nothing')
+    assert.deepEqual(
+      plain(readSyncHeadersStore(storeFileOf(fixture)).bots),
+      {},
+      'nothing is recorded for a folder that was never created',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a server named toString is an ordinary header target, never a prototype member', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    localMcp: {
+      servers: [
+        {
+          id: 'native-id',
+          name: 'toString',
+          url: 'http://127.0.0.1:41740/mcp',
+          transport: 'http',
+          credential: { ref: 'keychain:native' },
+        },
+      ],
+    },
+    remoteMcp: {
+      schemaVersion: 1,
+      servers: [{ name: 'toString', url: 'http://127.0.0.1:41740/mcp', transport: 'http' }],
+    },
+  })
+  try {
+    const list = await planner.getLocalHttpMcpHeaders({ identityKey: bot.identityKey })
+    assert.deepEqual(list.servers.map((server) => server.serverName), ['toString'])
+    assert.deepEqual(plain(list.servers[0].headers), {}, 'no Function leaks out of Object.prototype')
+    assert.equal(list.servers[0].hasLocalCredential, true)
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(plain(overview.mcp.localHttpServers[0].headers), {})
+
+    // Saving an empty set must not treat the prototype as a managed entry and delete the sign-in.
+    const saved = await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'toString',
+      headers: {},
+    })
+    assert.equal(saved.ok, true)
+    assert.deepEqual(plain(saved.headers), {})
+    assert.deepEqual(readWriterTools(fixture)[0].credential, { ref: 'keychain:native' })
+    assert.deepEqual(plain(readSyncHeadersForFolder(storeFileOf(fixture), 'writer')), {})
+
+    await planner.saveLocalHttpMcpHeaders({
+      identityKey: bot.identityKey,
+      serverName: 'toString',
+      headers: HEADERS_ONE,
+    })
+    const store = readSyncHeadersForFolder(storeFileOf(fixture), 'writer')
+    assert.equal(Object.hasOwn(store, 'toString'), true, 'the server name is an own key in the store')
+    assert.deepEqual(plain(store.toString), plain(HEADERS_ONE))
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a server without a usable url is never offered as a header target', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    localMcp: {
+      servers: [
+        { id: 'no-url', name: 'no-url', url: '', transport: 'http' },
+        { id: 'blank-url', name: 'blank-url', url: '   ', transport: 'http' },
+        { ...UX_AUDIT_LOCAL },
+      ],
+    },
+  })
+  try {
+    const list = await planner.getLocalHttpMcpHeaders({ identityKey: bot.identityKey })
+    assert.deepEqual(
+      list.servers.map((server) => server.serverName),
+      ['ux-audit'],
+      'a server Orca cannot reach has no headers to manage',
+    )
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(
+      overview.mcp.localHttpServers.map((server) => server.serverName),
+      ['ux-audit'],
+    )
   } finally {
     fixture.cleanup()
   }

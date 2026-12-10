@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   createInitialState,
@@ -15,14 +16,16 @@ import {
   selectVisibleResult,
   hasFormErrors,
   listAvatarKey,
+  selectHeadersDirty,
   validateConfigForm,
+  validateHeaderRows,
   type Bootstrap,
   type DiffOverview,
   type PanelState,
 } from '../src/panel/state.ts'
 import { renderPanel } from '../src/panel/render.ts'
 import { describeError } from '../src/panel/errors.ts'
-import type { AvatarDescriptor, BotListItem, FileDiffItem, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
+import type { AvatarDescriptor, BotListItem, FileDiffItem, LocalHttpMcpHeaderInfo, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
 
 function avatar(overrides: Partial<AvatarDescriptor> = {}): AvatarDescriptor {
   return {
@@ -162,6 +165,7 @@ function overview(overrides: Partial<DiffOverview> = {}): DiffOverview {
     mcp: {
       items: [mcpItem()],
       magpie: { found: false, baseUrl: null, source: 'none', warning: '未探测到本机 magpie 端口' },
+      localHttpServers: [],
     },
     ...overrides,
   }
@@ -1011,4 +1015,373 @@ test('describeError turns a Push Protection rejection into an actionable Chinese
   assert.equal(describeError({ message: 'no code here' }).hint, undefined)
   assert.equal(describeError('a bare string').message, 'a bare string')
   assert.match(describeError({ code: 'auth_failed', message: 'x' }).hint ?? '', /PAT/)
+})
+
+// ---------------------------------------------------------------- sync header editor
+
+/** Header maps are prototype-free; `deepEqual` compares prototypes, so compare the JSON content. */
+const plain = (value: unknown): unknown => JSON.parse(JSON.stringify(value))
+
+function localServer(overrides: Partial<LocalHttpMcpHeaderInfo> = {}): LocalHttpMcpHeaderInfo {
+  return {
+    serverName: 'ux-audit',
+    url: 'http://127.0.0.1:41740/mcp',
+    hasLocalCredential: false,
+    headers: {},
+    ...overrides,
+  }
+}
+
+function withServers(servers: LocalHttpMcpHeaderInfo[]): PanelState {
+  return inDiff({
+    mcp: {
+      items: [mcpItem()],
+      magpie: { found: true, baseUrl: 'http://127.0.0.1:43123', source: 'gateway-live' },
+      localHttpServers: servers,
+    },
+  })
+}
+
+function openHeaders(
+  state: PanelState,
+  servers: LocalHttpMcpHeaderInfo[],
+  activeServer?: string,
+): PanelState {
+  return reduce(state, {
+    type: 'headers/open',
+    identityKey: 'k1',
+    botName: 'Review Bot',
+    servers,
+    ...(activeServer === undefined ? {} : { activeServer }),
+  })
+}
+
+test('the MCP tab lists every local HTTP server and opens its header editor', () => {
+  const state = withServers([
+    localServer({ serverName: 'alpha', headers: { Authorization: 'Bearer example' } }),
+    localServer({ serverName: 'beta' }),
+    localServer({ serverName: 'gamma', hasLocalCredential: true }),
+  ])
+  const mcp = reduce(state, { type: 'diff/tab', tab: 'mcp' })
+  const html = renderPanel(mcp)
+  assert.match(html, /HTTP MCP 同步请求头/)
+  assert.match(html, /已同步 1 项/)
+  assert.match(html, /未配置/)
+  assert.match(html, /本机已有凭据/)
+  assert.match(html, /data-action="headers-open" data-id="alpha"/)
+  assert.match(html, /title="http:\/\/127\.0\.0\.1:41740\/mcp"/)
+
+  const opened = openHeaders(state, state.diff?.mcp.localHttpServers ?? [], 'alpha')
+  assert.equal(opened.syncHeaders.open, true)
+  assert.equal(opened.syncHeaders.activeServer, 'alpha')
+  assert.deepEqual(opened.syncHeaders.rows, [
+    { key: 'Authorization', value: 'Bearer example', reveal: false },
+  ])
+  const modal = renderPanel(opened)
+  assert.match(modal, /同步请求头 · alpha/)
+  assert.match(modal, /此请求头将明文同步至私有仓库/)
+  assert.match(modal, /type="password"/)
+  assert.match(modal, /data-action="header-reveal"/)
+  assert.match(modal, /data-action="headers-save"/)
+  assert.match(modal, /role="dialog"/)
+})
+
+test('the header editor validates every row and refuses to save until it is clean', () => {
+  const state = openHeaders(withServers([localServer()]), [localServer()])
+  const saved = (current: PanelState): string => {
+    const html = renderPanel(current)
+    return html
+  }
+  assert.match(saved(state), /headers-save"/, 'an empty set is a valid save (it clears the headers)')
+  assert.doesNotMatch(saved(state), /data-action="headers-save" disabled/)
+
+  const added = reduce(state, { type: 'headers/add' })
+  assert.equal(added.syncHeaders.rows.length, 1)
+  assert.doesNotMatch(
+    renderPanel(added),
+    /data-action="headers-save" disabled/,
+    'an empty row is an unused row, not an error',
+  )
+  assert.equal(validateHeaderRows(added.syncHeaders.rows).valid, true)
+  assert.deepEqual(plain(validateHeaderRows(added.syncHeaders.rows).headers), {})
+
+  const typed = reduce(added, { type: 'headers/key', index: 0, value: 'X-API Key' })
+  const invalidKey = renderPanel(typed)
+  assert.match(invalidKey, /只能使用字母、数字和/)
+  assert.match(invalidKey, /bs-input-invalid/)
+  assert.match(invalidKey, /data-action="headers-save" disabled/)
+
+  const fixed = reduce(typed, { type: 'headers/key', index: 0, value: ' X-API-Key ' })
+  const fixedHtml = renderPanel(fixed)
+  assert.doesNotMatch(fixedHtml, /只能使用字母、数字和/)
+  assert.match(fixedHtml, /data-focus-key="header-key-0"/, 'typing keeps focus through a re-render')
+
+  const duplicated = reduce(fixed, { type: 'headers/add' })
+  const twice = reduce(duplicated, { type: 'headers/key', index: 1, value: 'x-api-key' })
+  const duplicateHtml = renderPanel(twice)
+  assert.match(duplicateHtml, /与第 1 行重复（名称不区分大小写）/)
+  assert.match(duplicateHtml, /data-action="headers-save" disabled/)
+
+  const valued = reduce(fixed, { type: 'headers/value', index: 0, value: 'a\nb' })
+  assert.match(renderPanel(valued), /不能包含换行符或空字节/)
+  const longValue = reduce(fixed, { type: 'headers/value', index: 0, value: 'a'.repeat(4097) })
+  assert.match(renderPanel(longValue), /超过 4096 个字符/)
+
+  const revealed = reduce(fixed, { type: 'headers/reveal', index: 0, reveal: true })
+  assert.match(renderPanel(revealed), /type="text"/)
+  assert.match(renderPanel(revealed), /aria-pressed="true"/)
+
+  const removed = reduce(fixed, { type: 'headers/remove', index: 0 })
+  assert.equal(removed.syncHeaders.rows.length, 0)
+
+  const crowded = Array.from({ length: 64 }, () => ({ key: '', value: '', reveal: false }))
+  const full: PanelState = { ...state, syncHeaders: { ...state.syncHeaders, rows: crowded } }
+  const atLimit = reduce(full, { type: 'headers/add' })
+  assert.equal(atLimit.syncHeaders.rows.length, 64)
+  assert.match(atLimit.syncHeaders.message ?? '', /最多只能有 64 条请求头/)
+  const overLimit: PanelState = {
+    ...state,
+    syncHeaders: {
+      ...state.syncHeaders,
+      rows: Array.from({ length: 65 }, (_, index) => ({
+        key: `X-Row-${index}`,
+        value: 'v',
+        reveal: false,
+      })),
+    },
+  }
+  assert.match(renderPanel(overLimit), /最多只能有 64 条请求头/)
+})
+
+test('switching server drops unsaved edits and closing forgets the editor', () => {
+  const servers = [
+    localServer({ serverName: 'alpha', headers: { Authorization: 'Bearer one' } }),
+    localServer({ serverName: 'beta', headers: { 'X-API-Key': 'two' } }),
+  ]
+  const state = openHeaders(withServers(servers), servers, 'alpha')
+  assert.equal(selectHeadersDirty(state), false)
+
+  const edited = reduce(state, { type: 'headers/value', index: 0, value: 'Bearer changed' })
+  assert.equal(selectHeadersDirty(edited), true)
+  assert.match(renderPanel(edited), /切换 MCP Server 会丢弃当前未保存的修改/)
+
+  const switched = reduce(edited, { type: 'headers/select', serverName: 'beta' })
+  assert.equal(switched.syncHeaders.activeServer, 'beta')
+  assert.deepEqual(switched.syncHeaders.rows, [{ key: 'X-API-Key', value: 'two', reveal: false }])
+  assert.equal(selectHeadersDirty(switched), false)
+  assert.equal(reduce(switched, { type: 'headers/select', serverName: 'nope' }), switched)
+
+  const closed = reduce(switched, { type: 'headers/close' })
+  assert.equal(closed.syncHeaders.open, false)
+  assert.deepEqual(closed.syncHeaders.rows, [])
+  assert.doesNotMatch(renderPanel(closed), /bs-modal/)
+
+  const saving = reduce(state, { type: 'headers/saving', saving: true })
+  assert.match(renderPanel(saving), /正在保存…/)
+  assert.match(renderPanel(saving), /data-action="headers-save" disabled/)
+  assert.match(renderPanel(reduce(saving, { type: 'headers/error', message: '请求头名称重复' })), /请求头名称重复/)
+  assert.equal(reduce(saving, { type: 'headers/error', message: 'x' }).syncHeaders.saving, false)
+
+  const done = reduce(state, {
+    type: 'headers/saved',
+    headers: { Authorization: 'Bearer new' },
+    bots: [bot({ name: 'Renamed Bot' })],
+  })
+  assert.equal(done.syncHeaders.open, false)
+  assert.equal(done.bots[0].name, 'Renamed Bot')
+  assert.deepEqual(done.syncHeaders.servers, [], 'a closed editor keeps no stale server list')
+  assert.deepEqual(done.syncHeaders.rows, [])
+  assert.equal(done.syncHeaders.activeServer, '')
+
+  const loading = reduce(createInitialState(), { type: 'headers/loading', identityKey: 'k1' })
+  assert.equal(loading.syncHeaders.open, true)
+  assert.equal(loading.syncHeaders.loading, true)
+  assert.match(renderPanel(loading), /bs-skeleton/)
+})
+
+test('a local-only Bot offers the header editor and hostile values never become markup', () => {
+  const hostile = '<img src=x onerror="alert(1)">'
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot({
+          presence: 'local-only',
+          status: 'local-only',
+          remoteSlug: undefined,
+          localHttpMcpCount: 2,
+          name: hostile,
+        }),
+        bot({ identityKey: 'k2', presence: 'local-only', status: 'local-only', localHttpMcpCount: 0 }),
+      ],
+    }),
+  })
+  const list = renderPanel(state)
+  assert.match(list, /data-action="headers-open-bot"/)
+  assert.equal(
+    (list.match(/data-action="headers-open-bot"/g) ?? []).length,
+    1,
+    'only a Bot that has HTTP MCP servers offers it',
+  )
+  assert.doesNotMatch(list, /<img src=x/)
+
+  const servers = [localServer({ serverName: hostile, headers: { [hostile]: hostile } })]
+  const opened = openHeaders(state, servers)
+  const html = renderPanel(opened)
+  assert.doesNotMatch(html, /<img src=x/)
+  assert.match(html, /&lt;img src=x/)
+  assert.match(html, /title="&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;"/)
+})
+
+// ------------------------------------------------ route B rework: wiring and dialog details
+
+function renderedActions(html: string): string[] {
+  return [...html.matchAll(/data-action="([^"]+)"/g)].map((match) => match[1])
+}
+
+/** Every action string `panel.ts` answers, from `case '...'` and `action === '...'`. */
+function handledActions(source: string): Set<string> {
+  const handled = new Set<string>()
+  for (const match of source.matchAll(/case '([^']+)':/g)) handled.add(match[1])
+  for (const match of source.matchAll(/action === '([^']+)'/g)) handled.add(match[1])
+  return handled
+}
+
+test('every action the views render is handled by the panel glue', () => {
+  // A read of the module source: `panel.ts` needs a DOM, so it cannot be imported here.
+  const source = readFileSync(new URL('../src/panel/panel.ts', import.meta.url), 'utf8')
+  const handled = handledActions(source)
+  assert.ok(handled.has('header-remove'), 'the delete-row case is spelled like the rendered action')
+  assert.equal(handled.has('headers-remove'), false, 'the misspelled case is gone')
+
+  const states: PanelState[] = []
+  states.push(reduce(createInitialState(), { type: 'bootstrap/loaded', bootstrap: bootstrap() }))
+  states.push(
+    reduce(createInitialState(), {
+      type: 'bootstrap/loaded',
+      bootstrap: bootstrap({ configured: false, config: { owner: '', repo: '', branch: 'main', folder: '' } }),
+    }),
+  )
+  states.push(
+    reduce(createInitialState(), {
+      type: 'bootstrap/loaded',
+      bootstrap: bootstrap({
+        bots: [
+          bot(),
+          bot({ identityKey: 'k2', presence: 'local-only', status: 'local-only', localHttpMcpCount: 1 }),
+          bot({ identityKey: 'k3', presence: 'remote-only', status: 'remote-only', localHttpMcpCount: undefined }),
+        ],
+        pendingOps: [pendingOp()],
+        lastApplyResult: {
+          jobId: 'job-1',
+          status: 'succeeded',
+          appliedCount: 1,
+          appliedSummaries: ['x'],
+          finishedAt: 1,
+        },
+        conflict: { active: true, message: 'conflict' },
+      }),
+    }),
+  )
+  states.push(reduce(configured(), { type: 'restart/open' }))
+  states.push(reduce(configured(), { type: 'delete/expand', identityKey: 'k1' }))
+  states.push(reduce(configured(), { type: 'remote-delete/expand', identityKey: 'k1' }))
+  states.push(inDiff())
+  for (const tab of ['soul', 'files', 'meta', 'mcp'] as const) {
+    states.push(reduce(inDiff(), { type: 'diff/tab', tab }))
+  }
+  states.push(
+    reduce(
+      withServers([localServer({ headers: { Authorization: 'Bearer x' } })]),
+      { type: 'headers/open', identityKey: 'k1', botName: 'Review Bot', servers: [localServer()] },
+    ),
+  )
+  states.push({ ...createInitialState(), phase: 'failed', fatal: 'boom' })
+  states.push(reduce(configured(), { type: 'job/started', job: { jobId: 'j', status: 'running' } }))
+  states.push(reduce(configured(), { type: 'error', error: { code: 'x', message: 'boom', retry: 'refresh' } }))
+
+  for (const state of states) {
+    for (const action of renderedActions(renderPanel(state))) {
+      assert.ok(
+        handled.has(action),
+        `data-action="${action}" is rendered but panel.ts has no case for it`,
+      )
+    }
+  }
+})
+
+test('deleting a header row removes exactly that row', () => {
+  const state = openHeaders(
+    withServers([localServer({ headers: { Authorization: 'Bearer x', 'X-Key': 'y' } })]),
+    [localServer({ headers: { Authorization: 'Bearer x', 'X-Key': 'y' } })],
+  )
+  assert.equal(state.syncHeaders.rows.length, 2)
+  const html = renderPanel(state)
+  assert.match(html, /data-action="header-remove" data-index="0"/, 'the row exposes the handled action')
+
+  const removed = reduce(state, { type: 'headers/remove', index: 0 })
+  assert.deepEqual(
+    removed.syncHeaders.rows.map((row) => row.key),
+    ['X-Key'],
+  )
+  const afterHtml = renderPanel(removed)
+  assert.doesNotMatch(afterHtml, /value="Authorization"/)
+  assert.match(afterHtml, /value="X-Key"/)
+})
+
+test('the header dialog describes itself, keeps its triggers focusable and locks while saving', () => {
+  const localOnly = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot({
+          identityKey: 'k2',
+          presence: 'local-only',
+          status: 'local-only',
+          remoteSlug: undefined,
+          localHttpMcpCount: 1,
+        }),
+      ],
+    }),
+  })
+  assert.match(renderPanel(localOnly), /data-focus-key="headers-open:list:k2"/)
+
+  const diffState = reduce(withServers([localServer()]), { type: 'diff/tab', tab: 'mcp' })
+  assert.match(renderPanel(diffState), /data-focus-key="headers-open:diff:ux-audit"/)
+
+  const opened = openHeaders(withServers([localServer()]), [localServer()])
+  const html = renderPanel(opened)
+  assert.match(html, /aria-describedby="bs-headers-safety"/)
+  assert.match(html, /id="bs-headers-safety"/)
+
+  const saving = reduce(opened, { type: 'headers/saving', saving: true })
+  const savingHtml = renderPanel(saving)
+  assert.match(savingHtml, /data-action="headers-close" data-autofocus="true" aria-label="关闭" disabled/)
+  assert.match(savingHtml, /data-action="headers-close" disabled>取消/)
+  assert.match(savingHtml, /data-action="headers-save" disabled/)
+  assert.match(savingHtml, /data-action="headers-add" disabled/)
+})
+
+test('reloading the overview drops a direction for a server that no longer differs', () => {
+  const state = inDiff()
+  const chosen = reduce(state, {
+    type: 'diff/direction',
+    scope: 'mcp',
+    id: 'magpie',
+    direction: 'remote-to-local',
+  })
+  assert.equal(chosen.diff?.mcp.choices.magpie, 'remote-to-local')
+
+  const reloaded = reduce(chosen, {
+    type: 'diff/overview',
+    overview: overview({
+      mcp: {
+        items: [],
+        magpie: { found: false, baseUrl: null, source: 'none' },
+        localHttpServers: [localServer()],
+      },
+    }),
+  })
+  assert.equal(Object.hasOwn(reloaded.diff?.mcp.choices ?? {}, 'magpie'), false)
+  assert.equal(selectSelectionSummary(reloaded.diff!).selected, 0)
 })

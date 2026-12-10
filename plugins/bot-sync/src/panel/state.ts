@@ -1,11 +1,21 @@
 // The panel's state machine: pure data in, pure data out, no DOM. `render.ts` turns this into HTML
 // and `panel.ts` binds it to the Orca frame, so the whole interaction flow is testable in Node.
 import type { PluginRequestOutput } from 'orca'
+import {
+  HEADER_NAME_RE,
+  MAX_SYNC_HEADERS,
+  MAX_SYNC_HEADER_NAME,
+  MAX_SYNC_HEADER_VALUE,
+  emptyKeyedObject,
+  setOwnKey,
+  validateSyncHeaders,
+} from '../shared/sync-headers-validation.ts'
 import type {
   ApplyHelperResult,
   AvatarDescriptor,
   BotListItem,
   FileDiffItem,
+  LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
   McpServerDiff,
   MetaFieldDiff,
@@ -33,6 +43,8 @@ export const DIFF_TABS: readonly DiffTab[] = ['soul', 'files', 'meta', 'mcp']
 export const FILE_CATEGORIES: readonly FileCategory[] = ['all', 'skill', 'corpus', 'other']
 export const FILE_PAGE_SIZE = 50
 export const SOUL_PAGE_SIZE = 20
+// The header limits come from the one shared declaration the worker uses too.
+export { MAX_SYNC_HEADERS, MAX_SYNC_HEADER_VALUE } from '../shared/sync-headers-validation.ts'
 
 export interface Notice {
   tone: Tone
@@ -114,6 +126,8 @@ export interface MetaState {
 export interface McpState {
   items: McpServerDiff[]
   magpie: MagpieProbeResult
+  /** Every local non-plugin HTTP MCP server, whether or not it has a diff. */
+  localHttpServers: LocalHttpMcpHeaderInfo[]
   choices: Record<string, SyncDirection>
   manualPort: string
 }
@@ -153,6 +167,39 @@ export interface RestartState {
   message: string | null
 }
 
+/** One editable row of the sync-header editor; the value is masked until revealed. */
+export interface HeaderRow {
+  key: string
+  value: string
+  reveal: boolean
+}
+
+export interface SyncHeadersState {
+  open: boolean
+  loading: boolean
+  identityKey: string
+  botName: string
+  servers: LocalHttpMcpHeaderInfo[]
+  /** The server whose rows are being edited. */
+  activeServer: string
+  rows: HeaderRow[]
+  saving: boolean
+  message: string | null
+}
+
+export interface HeaderRowError {
+  key: string | null
+  value: string | null
+}
+
+export interface HeaderRowsValidation {
+  errors: HeaderRowError[]
+  /** A problem with the whole set, not with one row. */
+  formError: string | null
+  headers: Record<string, string>
+  valid: boolean
+}
+
 export interface PanelState {
   phase: 'loading' | 'ready' | 'failed'
   fatal: string | null
@@ -188,6 +235,7 @@ export interface PanelState {
   deleteConfirm: string | null
   remoteDeleteConfirm: string | null
   restart: RestartState
+  syncHeaders: SyncHeadersState
   diff: DiffState | null
   /**
    * List avatars, keyed by content (`mascot:<id>:<color>` / `upload:<identityKey>:<side>:<sha256>`)
@@ -208,6 +256,83 @@ const EMPTY_AVATAR: AvatarDescriptor = {
 const EMPTY_CONFIG: SyncConfig = { owner: '', repo: '', branch: 'main', folder: '' }
 
 const EMPTY_FORM_ERRORS: FormErrors = { owner: null, repo: null, branch: null, folder: null }
+
+function emptySyncHeadersState(): SyncHeadersState {
+  return {
+    open: false,
+    loading: false,
+    identityKey: '',
+    botName: '',
+    servers: [],
+    activeServer: '',
+    rows: [],
+    saving: false,
+    message: null,
+  }
+}
+
+function rowsOf(headers: Record<string, string>): HeaderRow[] {
+  return Object.entries(headers).map(([key, value]) => ({ key, value, reveal: false }))
+}
+
+/**
+ * The same rules the worker applies before it writes `sync-headers.json`, so the panel never sends a
+ * request it already knows will be refused. A row with neither a name nor a value is an unused row:
+ * it is dropped silently instead of blocking the save.
+ */
+export function validateHeaderRows(rows: readonly HeaderRow[]): HeaderRowsValidation {
+  const errors: HeaderRowError[] = rows.map(() => ({ key: null, value: null }))
+  const headers = emptyKeyedObject<string>()
+  const seen = new Map<string, number>()
+  let formError: string | null = null
+  let used = 0
+  rows.forEach((row, index) => {
+    const key = row.key.trim()
+    if (key.length === 0 && row.value.length === 0) return
+    used += 1
+    let keyError: string | null = null
+    if (key.length === 0) keyError = '请填写请求头名称'
+    else if (key.length > MAX_SYNC_HEADER_NAME) keyError = `名称超过 ${MAX_SYNC_HEADER_NAME} 个字符`
+    else if (!HEADER_NAME_RE.test(key)) keyError = '只能使用字母、数字和 !#$%&\'*+.^_`|~-'
+    if (keyError === null) {
+      const previous = seen.get(key.toLowerCase())
+      if (previous !== undefined) keyError = `与第 ${previous + 1} 行重复（名称不区分大小写）`
+      else seen.set(key.toLowerCase(), index)
+    }
+    errors[index].key = keyError
+    if (row.value.length > MAX_SYNC_HEADER_VALUE) {
+      errors[index].value = `超过 ${MAX_SYNC_HEADER_VALUE} 个字符`
+    } else if (/[\0\r\n]/.test(row.value)) {
+      errors[index].value = '不能包含换行符或空字节'
+    }
+    if (keyError === null && errors[index].value === null) setOwnKey(headers, key, row.value)
+  })
+  if (used > MAX_SYNC_HEADERS) formError = `最多只能有 ${MAX_SYNC_HEADERS} 条请求头`
+  // The worker's own validator has the last word, so the panel cannot accept a set it would refuse.
+  const whole = validateSyncHeaders(headers)
+  if (formError === null && !whole.ok) formError = whole.message
+  const valid =
+    formError === null && errors.every((error) => error.key === null && error.value === null)
+  return { errors, formError, headers, valid }
+}
+
+/** Whether the editor holds edits the user would lose by switching server or closing. */
+export function selectHeadersDirty(state: PanelState): boolean {
+  const sync = state.syncHeaders
+  if (!sync.open) return false
+  const saved = sync.servers.find((server) => server.serverName === sync.activeServer)?.headers ?? {}
+  const current = validateHeaderRows(sync.rows).headers
+  return JSON.stringify(sortedEntries(current)) !== JSON.stringify(sortedEntries(saved))
+}
+
+function sortedEntries(headers: Record<string, string>): [string, string][] {
+  return Object.entries(headers).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+}
+
+export function selectActiveHeaderServer(state: PanelState): LocalHttpMcpHeaderInfo | null {
+  const sync = state.syncHeaders
+  return sync.servers.find((server) => server.serverName === sync.activeServer) ?? null
+}
 
 /** Mirrors the worker's `validateSyncConfig`; the panel refuses to send a request it knows is bad. */
 export function validateConfigForm(form: ConfigForm): FormErrors {
@@ -279,6 +404,7 @@ export function createInitialState(): PanelState {
     deleteConfirm: null,
     remoteDeleteConfirm: null,
     restart: { open: false, confirmed: false, launching: false, message: null },
+    syncHeaders: emptySyncHeadersState(),
     diff: null,
     listAvatarUrls: {},
   }
@@ -328,7 +454,13 @@ export function createDiffState(input: {
       urls: { local: null, remote: null },
       errors: { local: null, remote: null },
     },
-    mcp: { items: [], magpie: { found: false, baseUrl: null, source: 'none' }, choices: {}, manualPort: '' },
+    mcp: {
+      items: [],
+      magpie: { found: false, baseUrl: null, source: 'none' },
+      localHttpServers: [],
+      choices: {},
+      manualPort: '',
+    },
     identityConfirmed: false,
     submitting: false,
   }
@@ -366,6 +498,24 @@ export type PanelAction =
   | { type: 'remote-delete/expand'; identityKey: string | null }
   | { type: 'restart/open' }
   | { type: 'restart/close' }
+  | { type: 'headers/loading'; identityKey: string }
+  | {
+      type: 'headers/open'
+      identityKey: string
+      botName: string
+      servers: LocalHttpMcpHeaderInfo[]
+      activeServer?: string
+    }
+  | { type: 'headers/close' }
+  | { type: 'headers/select'; serverName: string }
+  | { type: 'headers/key'; index: number; value: string }
+  | { type: 'headers/value'; index: number; value: string }
+  | { type: 'headers/reveal'; index: number; reveal: boolean }
+  | { type: 'headers/remove'; index: number }
+  | { type: 'headers/add' }
+  | { type: 'headers/saving'; saving: boolean }
+  | { type: 'headers/error'; message: string | null }
+  | { type: 'headers/saved'; headers: Record<string, string>; bots: BotListItem[] }
   | { type: 'restart/confirmed'; confirmed: boolean }
   | { type: 'restart/launching'; launching: boolean; message?: string | null }
   | { type: 'job/started'; job: JobView; awaiting?: boolean }
@@ -415,6 +565,32 @@ function assignAll(ids: readonly string[], direction: SyncDirection): Record<str
   const next: Record<string, SyncDirection> = {}
   for (const id of ids) next[id] = direction
   return next
+}
+
+/** The choices that still name a live item, so a reload cannot carry a stale direction forward. */
+function keepKnownChoices(
+  choices: Record<string, SyncDirection>,
+  liveIds: readonly string[],
+): Record<string, SyncDirection> {
+  const live = new Set(liveIds)
+  const kept: Record<string, SyncDirection> = {}
+  for (const [id, direction] of Object.entries(choices)) {
+    if (live.has(id)) kept[id] = direction
+  }
+  return kept
+}
+
+function patchHeaderRow(
+  state: PanelState,
+  index: number,
+  patch: (row: HeaderRow) => HeaderRow,
+): PanelState {
+  const rows = state.syncHeaders.rows.map((row, position) => (position === index ? patch(row) : row))
+  return { ...state, syncHeaders: { ...state.syncHeaders, rows, message: null } }
+}
+
+function headersForServer(servers: LocalHttpMcpHeaderInfo[], serverName: string): Record<string, string> {
+  return servers.find((server) => server.serverName === serverName)?.headers ?? {}
 }
 
 export function reduce(state: PanelState, action: PanelAction): PanelState {
@@ -573,6 +749,97 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
     case 'restart/close':
       return { ...state, restart: { open: false, confirmed: false, launching: false, message: null } }
 
+    case 'headers/loading':
+      return {
+        ...state,
+        syncHeaders: { ...emptySyncHeadersState(), open: true, loading: true, identityKey: action.identityKey },
+      }
+
+    case 'headers/open': {
+      const activeServer =
+        action.activeServer && action.servers.some((server) => server.serverName === action.activeServer)
+          ? action.activeServer
+          : (action.servers[0]?.serverName ?? '')
+      return {
+        ...state,
+        syncHeaders: {
+          open: true,
+          loading: false,
+          identityKey: action.identityKey,
+          botName: action.botName,
+          servers: action.servers,
+          activeServer,
+          rows: rowsOf(headersForServer(action.servers, activeServer)),
+          saving: false,
+          message: null,
+        },
+      }
+    }
+
+    case 'headers/close':
+      return { ...state, syncHeaders: emptySyncHeadersState() }
+
+    case 'headers/select': {
+      const server = state.syncHeaders.servers.find((entry) => entry.serverName === action.serverName)
+      if (!server) return state
+      // Switching drops unsaved edits rather than asking a question this panel cannot ask; the modal
+      // says so next to the server chips.
+      return {
+        ...state,
+        syncHeaders: {
+          ...state.syncHeaders,
+          activeServer: server.serverName,
+          rows: rowsOf(server.headers),
+          message: null,
+        },
+      }
+    }
+
+    case 'headers/key':
+      return patchHeaderRow(state, action.index, (row) => ({ ...row, key: action.value }))
+
+    case 'headers/value':
+      return patchHeaderRow(state, action.index, (row) => ({ ...row, value: action.value }))
+
+    case 'headers/reveal':
+      return patchHeaderRow(state, action.index, (row) => ({ ...row, reveal: action.reveal }))
+
+    case 'headers/remove':
+      return {
+        ...state,
+        syncHeaders: {
+          ...state.syncHeaders,
+          rows: state.syncHeaders.rows.filter((_, position) => position !== action.index),
+          message: null,
+        },
+      }
+
+    case 'headers/add':
+      if (state.syncHeaders.rows.length >= MAX_SYNC_HEADERS) {
+        return {
+          ...state,
+          syncHeaders: { ...state.syncHeaders, message: `最多只能有 ${MAX_SYNC_HEADERS} 条请求头` },
+        }
+      }
+      return {
+        ...state,
+        syncHeaders: {
+          ...state.syncHeaders,
+          rows: [...state.syncHeaders.rows, { key: '', value: '', reveal: false }],
+          message: null,
+        },
+      }
+
+    case 'headers/saving':
+      return { ...state, syncHeaders: { ...state.syncHeaders, saving: action.saving } }
+
+    case 'headers/error':
+      return { ...state, syncHeaders: { ...state.syncHeaders, saving: false, message: action.message } }
+
+    case 'headers/saved':
+      // The modal is gone for good: keeping its server list around would only go stale.
+      return { ...state, bots: action.bots, syncHeaders: emptySyncHeadersState() }
+
     case 'restart/confirmed':
       return { ...state, restart: { ...state.restart, confirmed: action.confirmed } }
 
@@ -679,7 +946,19 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
             ...diff.mcp,
             items: overview.mcp.items,
             magpie: overview.mcp.magpie,
-            choices: { ...assignAll(overview.mcp.items.map((item) => item.serverName), 'skip'), ...diff.mcp.choices },
+            localHttpServers: overview.mcp.localHttpServers,
+            // A choice for a server that no longer differs (e.g. just synced from the header editor)
+            // would be sent as a direction for nothing; drop it instead of carrying it forward.
+            choices: {
+              ...assignAll(
+                overview.mcp.items.map((item) => item.serverName),
+                'skip',
+              ),
+              ...keepKnownChoices(
+                diff.mcp.choices,
+                overview.mcp.items.map((item) => item.serverName),
+              ),
+            },
           },
         }
       })

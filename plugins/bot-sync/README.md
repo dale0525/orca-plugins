@@ -61,13 +61,23 @@ saved a token when `secrets.protection` is not `os-keyring`.
 - Symlinks are never followed or copied; `MEMORY.md`, `memory/`, `AGENTS.md`, `CLAUDE.md`,
   `bot.json`, `.agents/`, `.claude/`, `.orca/`, nested `.git/` and every SQLite file are excluded
   from sync. `SOUL.md`, `avatar.png` and `.orca/bot-tools.json` use their own channels.
-- MCP `headers`, `env` and `credential` are synced **in plain text**: whatever the Bot's
+- MCP `env` and an HTTP server's `headers` are synced **in plain text**: whatever the Bot's
   `.orca/bot-tools.json` carries (including `Authorization`, `Cookie`, `X-API-Key`, `Token` and
   `GITHUB_TOKEN`-style `env` keys) is written to `bot-tools.sync.json` in the repository and restored
-  verbatim on the other machine. This is only safe because the sync repository is private — treat
-  that repository's access list as access to those credentials. MCP servers contributed by an
-  installed plugin (`novel-workbench`, `ux-audit`, …) carry a `plugin` marker and are skipped in both
+  on the other machine. This is only safe because the sync repository is private — treat that
+  repository's access list as access to those credentials. MCP servers contributed by an installed
+  plugin (`novel-workbench`, `ux-audit`, …) carry a `plugin` marker and are skipped in both
   directions: they never enter the repository and are never overwritten by it.
+- A `credential` never crosses machines. Orca stores it as a handle into *this* machine's
+  `~/.orca/bot-tool-credentials` store, so another machine's handle is useless there — and an old one
+  is worse than useless: writing a new `headers` block next to it makes Orca's sign-in path reject the
+  server outright. Orca also treats the plaintext `headers` block as a one-time hand-over: on the next
+  read it imports the values into that credential store and **erases them from the file**. bot-sync
+  therefore keeps its own copy in `<pluginDataDir>/sync-headers.json` (owner-only `0600`), keyed by Bot
+  folder and server name, and uses it for every diff and push. Saving headers in the panel writes them
+  back into `.orca/bot-tools.json` and deletes the stale `credential`, so Orca imports them cleanly.
+  Pulling a server whose remote headers were cleared deletes the local `credential` only when this
+  plugin managed that server; a Bot's own OAuth or native sign-in is left untouched.
 - `bot-sync`'s own GitHub PAT is a different matter: it stays in the OS keychain, reaches Git only
   through a `GIT_CONFIG_VALUE` extra header, and every captured stdout/stderr is redacted first.
   GitHub may still reject a push with **Push Protection** because the repository contents now carry
@@ -89,7 +99,9 @@ Five views, all in one isolated HTML frame (`ui: "html"`, `whenHidden: "keep"`):
 3. **差异审查** — sticky header with bulk presets, four tabs (`SOUL.md`, `文件`, `元数据与头像`,
    `MCP 工具`) with per-item `远端→本机` / `本机→远端` / `跳过` choices, an amber identity-paragraph
    confirmation, file pagination and on-demand inline diffs, and a sticky commit bar with the live
-   hot / push / restart summary.
+   hot / push / restart summary. The `MCP 工具` tab also lists every local HTTP MCP server with a
+   `管理请求头` button that opens the request-header editor (add, reveal, edit and delete rows, with
+   inline validation); a `仅本机` Bot with HTTP servers offers the same editor from its card.
 4. **待应用队列与安全重启** — every queued op with its own undo button, the restart risk statement
    and a checkbox-gated “我已知晓，立即安全重启并应用”.
 5. **同步中 / 错误 / 冲突** — throttled progress, structured error callouts with a retry action and
@@ -130,7 +142,7 @@ second confirmation. Nothing is modified when Orca does not exit in time.
     ├── manifest.json        # schemaVersion 1, no local ids, paths or secrets
     ├── SOUL.md              # original UTF-8 bytes
     ├── avatar.png           # only when the avatar is an upload
-    ├── bot-tools.sync.json  # logical MCP config, headers/env/credential in plain text
+    ├── bot-tools.sync.json  # logical MCP config: env and HTTP headers in plain text, never a credential
     └── files/               # skills/, corpus/ and other ordinary files
 ```
 

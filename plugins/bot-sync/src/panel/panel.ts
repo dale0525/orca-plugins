@@ -13,7 +13,7 @@ import type {
   PanelAction,
   PanelState,
 } from './state.ts'
-import { createInitialState, hasFormErrors, listAvatarKey, reduce, selectManualPort, selectSubmitGate, validateConfigForm } from './state.ts'
+import { createInitialState, hasFormErrors, listAvatarKey, reduce, selectManualPort, selectSubmitGate, validateConfigForm, validateHeaderRows } from './state.ts'
 import { describeError } from './errors.ts'
 import { renderPanel } from './render.ts'
 
@@ -44,7 +44,10 @@ const listAvatarUrls = new Map<string, string>()
 const listAvatarQueue: (() => Promise<void>)[] = []
 const listAvatarInFlight = new Set<string>()
 let listAvatarRunning = 0
-let restartTrigger: HTMLElement | null = null
+/** The control that opened whichever modal is open; focus returns to it when it closes. */
+let modalTrigger: HTMLElement | null = null
+/** The same control's stable `data-focus-key`, which survives the re-render that destroys the node. */
+let modalTriggerKey: string | null = null
 let noticeTimer: number | null = null
 let modalWasOpen = false
 
@@ -200,12 +203,22 @@ function syncModalFocus(): void {
   // user's focus alone, or typing in the search box would jump to the restart button.
   if (!modalWasOpen) return
   modalWasOpen = false
-  if (restartTrigger && document.contains(restartTrigger)) {
-    restartTrigger.focus()
-  } else {
-    root.querySelector<HTMLElement>('[data-action="restart-open"]')?.focus()
+  // `render()` rebuilt the DOM, so the trigger element itself is gone; its stable focus key is what
+  // brings focus back to the button that opened the dialog.
+  const restored = findFocusKey(root, modalTriggerKey)
+  if (restored) restored.focus()
+  else if (modalTrigger && document.contains(modalTrigger)) modalTrigger.focus()
+  else root.querySelector<HTMLElement>('[data-action="restart-open"]')?.focus()
+  modalTrigger = null
+  modalTriggerKey = null
+}
+
+function findFocusKey(container: HTMLElement, key: string | null): HTMLElement | null {
+  if (!key) return null
+  for (const element of Array.from(container.querySelectorAll<HTMLElement>('[data-focus-key]'))) {
+    if (element.dataset.focusKey === key) return element
   }
-  restartTrigger = null
+  return null
 }
 
 function focusKeyOf(element: Element | null): string | null {
@@ -223,10 +236,11 @@ function render(): void {
   const scrollY = window.scrollY
   root.innerHTML = renderPanel(state)
   if (key) {
-    const next = root.querySelector(`[data-focus-key="${key}"]`)
-    if (next instanceof HTMLInputElement) {
+    const next = findFocusKey(root, key)
+    // Buttons can carry a focus key too: toggling a header's visibility must not drop focus.
+    if (next) {
       next.focus()
-      if (selectionStart !== null && selectionEnd !== null) {
+      if (next instanceof HTMLInputElement && selectionStart !== null && selectionEnd !== null) {
         try {
           next.setSelectionRange(selectionStart, selectionEnd)
         } catch {
@@ -236,7 +250,19 @@ function render(): void {
     }
   }
   window.scrollTo({ top: scrollY })
+  syncToastOffset()
   syncModalFocus()
+}
+
+/**
+ * Keeps the toast above the sticky commit bar at any viewport: the bar's height depends on how many
+ * stats and how long the button label is, so it is measured rather than guessed.
+ */
+function syncToastOffset(): void {
+  if (!root) return
+  const commit = root.querySelector<HTMLElement>('.bs-commit')
+  const offset = commit ? Math.ceil(commit.getBoundingClientRect().height) + 6 : 64
+  document.documentElement.style.setProperty('--bs-toast-offset', `${offset}px`)
 }
 
 function notice(tone: 'info' | 'success' | 'warning' | 'danger', text: string): void {
@@ -642,6 +668,60 @@ async function resolveConflict(): Promise<void> {
   )
 }
 
+async function openHeadersForBot(identityKey: string): Promise<void> {
+  dispatch({ type: 'headers/loading', identityKey })
+  try {
+    const result = await ask('mcp.getSyncHeaders', { identityKey })
+    dispatch({
+      type: 'headers/open',
+      identityKey: result.identityKey,
+      botName: result.botName,
+      servers: result.servers,
+    })
+  } catch (error) {
+    dispatch({ type: 'headers/close' })
+    dispatch({ type: 'error', error: describeError(error) })
+  }
+}
+
+/** From the MCP tab: the list is already in hand, so no request is needed to open it. */
+function openHeadersForDiff(serverName: string): void {
+  const diff = state.diff
+  if (!diff) return
+  dispatch({
+    type: 'headers/open',
+    identityKey: diff.identityKey,
+    botName: diff.name,
+    servers: diff.mcp.localHttpServers,
+    activeServer: serverName,
+  })
+}
+
+async function saveHeaders(): Promise<void> {
+  const sync = state.syncHeaders
+  if (!sync.open || sync.saving) return
+  const validation = validateHeaderRows(sync.rows)
+  if (!validation.valid) {
+    dispatch({ type: 'headers/error', message: validation.formError ?? '请先修正标红的请求头' })
+    return
+  }
+  const identityKey = sync.identityKey
+  const serverName = sync.activeServer
+  dispatch({ type: 'headers/saving', saving: true })
+  try {
+    const result = await ask('mcp.saveSyncHeaders', {
+      identityKey,
+      serverName,
+      headers: validation.headers,
+    })
+    dispatch({ type: 'headers/saved', headers: result.headers, bots: result.bots })
+    notice('success', `已保存「${serverName}」的同步请求头，Orca 读取后会导入本机凭据库。`)
+    if (state.diff?.identityKey === identityKey) await loadOverview(identityKey)
+  } catch (error) {
+    dispatch({ type: 'headers/error', message: describeError(error).message })
+  }
+}
+
 async function cancelPendingOp(opId: string): Promise<void> {
   try {
     const result = await ask('pending.cancel', { opId })
@@ -786,7 +866,14 @@ function onToggleBot(target: HTMLInputElement): void {
 }
 
 function onClick(event: MouseEvent): void {
-  const element = (event.target as Element | null)?.closest<HTMLElement>('[data-action]')
+  const target = event.target instanceof Element ? event.target : null
+  // Clicking the dimmed area outside the card is a cancel; while a save is in flight it is ignored,
+  // exactly like the ✕ and 取消 buttons.
+  if (target?.classList.contains('bs-modal')) {
+    if (state.syncHeaders.open && !state.syncHeaders.saving) dispatch({ type: 'headers/close' })
+    return
+  }
+  const element = target?.closest<HTMLElement>('[data-action]')
   if (!element) return
   const action = element.dataset.action ?? ''
   const id = element.dataset.id ?? ''
@@ -853,8 +940,40 @@ function onClick(event: MouseEvent): void {
       void submitSelection()
       break
     case 'restart-open':
-      restartTrigger = element
+      modalTrigger = element
+      modalTriggerKey = element.dataset.focusKey ?? null
       dispatch({ type: 'restart/open' })
+      break
+    case 'headers-open':
+      modalTrigger = element
+      modalTriggerKey = element.dataset.focusKey ?? null
+      openHeadersForDiff(id)
+      break
+    case 'headers-open-bot':
+      modalTrigger = element
+      modalTriggerKey = element.dataset.focusKey ?? null
+      void openHeadersForBot(id)
+      break
+    case 'headers-close':
+      dispatch({ type: 'headers/close' })
+      break
+    case 'headers-select':
+      dispatch({ type: 'headers/select', serverName: id })
+      break
+    case 'headers-add':
+      dispatch({ type: 'headers/add' })
+      break
+    case 'header-remove':
+      dispatch({ type: 'headers/remove', index: Number(element.dataset.index ?? '-1') })
+      break
+    case 'header-reveal': {
+      const index = Number(element.dataset.index ?? '-1')
+      const row = state.syncHeaders.rows[index]
+      if (row) dispatch({ type: 'headers/reveal', index, reveal: !row.reveal })
+      break
+    }
+    case 'headers-save':
+      void saveHeaders()
       break
     case 'restart-close':
       dispatch({ type: 'restart/close' })
@@ -942,6 +1061,14 @@ function onInput(event: Event): void {
   }
   if (action === 'manual-port') {
     dispatch({ type: 'diff/manual-port', value: target.value })
+    return
+  }
+  if (action === 'header-key') {
+    dispatch({ type: 'headers/key', index: Number(target.dataset.index ?? '-1'), value: target.value })
+    return
+  }
+  if (action === 'header-value') {
+    dispatch({ type: 'headers/value', index: Number(target.dataset.index ?? '-1'), value: target.value })
   }
 }
 
@@ -1008,14 +1135,20 @@ function start(): void {
   root.addEventListener('click', onClick)
   root.addEventListener('input', onInput)
   root.addEventListener('change', onChange)
-  // Escape works wherever focus is, and Tab is trapped inside the restart dialog.
+  // Escape works wherever focus is, and Tab is trapped inside whichever dialog is open.
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && state.restart.open) {
+    const modalOpen = state.restart.open || state.syncHeaders.open
+    if (event.key === 'Escape' && modalOpen) {
       event.preventDefault()
-      dispatch({ type: 'restart/close' })
+      // A save in flight must not be cancelled by a stray key: the request would still land.
+      if (state.syncHeaders.open) {
+        if (!state.syncHeaders.saving) dispatch({ type: 'headers/close' })
+      } else {
+        dispatch({ type: 'restart/close' })
+      }
       return
     }
-    if (event.key !== 'Tab' || !state.restart.open || !root) return
+    if (event.key !== 'Tab' || !modalOpen || !root) return
     const modal = root.querySelector<HTMLElement>('.bs-modal')
     if (!modal) return
     const focusables = modalFocusables(modal)

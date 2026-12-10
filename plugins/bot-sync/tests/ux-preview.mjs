@@ -10,7 +10,7 @@
 //   open "http://127.0.0.1:<port>/?scenario=diff-files&theme=dark"
 //
 // Scenarios: onboarding, list, diff-soul, diff-files, diff-meta-avatar, diff-mcp, pending-restart,
-// conflict, error, push-protection. Every demo value is generic: no personal paths, Bot names,
+// conflict, error, push-protection, mcp-headers. Every demo value is generic: no personal paths, Bot names,
 // tokens or repository names.
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
@@ -195,7 +195,8 @@ const BOTS = [
     localFolder: 'code-reviewer',
     remoteSlug: 'code-reviewer-aaaaaaaa',
     avatar: MASCOT,
-    diffCounts: { soulHunks: 3, filesChanged: 6, metaFields: 2, avatarChanged: true, mcpServers: 2 },
+    diffCounts: { soulHunks: 3, filesChanged: 6, metaFields: 2, avatarChanged: true, mcpServers: 3 },
+    localHttpMcpCount: 2,
     updatedAt: 1_700_000_000_000,
   },
   {
@@ -238,6 +239,7 @@ const BOTS = [
     localFolder: 'sketch-pad',
     avatar: { kind: 'mascot', value: 'mascot:K2', color: '#fde68a', outfit: null, revision: 2 },
     diffCounts: { soulHunks: 0, filesChanged: 3, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+    localHttpMcpCount: 1,
     updatedAt: 1_700_000_000_000,
   },
   {
@@ -380,37 +382,88 @@ const LONG_BEARER =
   'Bearer example-plaintext-token-for-ux-preview-0123456789abcdef0123456789abcdef'
 
 // A server whose credentials are long enough to test wrapping in both columns and in the preview:
-// one long `Authorization: Bearer …`, three `env` keys and an object-shaped `credential`.
+// one long `Authorization: Bearer …`, three `env` keys and a managed `headers` block.
 const PRIVATE_TOOLS_LOCAL = {
   name: 'private-tools',
   transport: 'http',
-  url: 'http://127.0.0.1:41740/mcp',
+  url: 'http://127.0.0.1:41742/mcp',
   headers: { Authorization: LONG_BEARER, 'X-API-Key': 'example-api-key-for-ux-preview' },
   env: {
     GITHUB_TOKEN: 'example-github-token-for-ux-preview',
     API_KEY: 'example-env-api-key-for-ux-preview',
     DEBUG: '1',
   },
-  credential: { ref: 'keychain:private-tools', scope: 'mcp', account: 'example@example.test' },
 }
 
 const PRIVATE_TOOLS_REMOTE = {
   ...PRIVATE_TOOLS_LOCAL,
   headers: { Authorization: `${LONG_BEARER}-remote`, 'X-API-Key': 'example-api-key-remote-for-ux-preview' },
   env: { ...PRIVATE_TOOLS_LOCAL.env, DEBUG: '0' },
-  credential: { ...PRIVATE_TOOLS_LOCAL.credential, ref: 'keychain:private-tools-remote' },
 }
+
+// One HTTP server whose only difference is its managed request headers: saving the remote values
+// through the editor removes it from the diff, which is what the preview has to prove.
+const UX_AUDIT_LOCAL_HEADERS = { Authorization: 'Bearer example-local' }
+const UX_AUDIT_REMOTE_HEADERS = { Authorization: 'Bearer example-remote', 'X-API-Key': 'example-key' }
+
+// What the header editor reads: every local non-plugin HTTP MCP server, keyed by the Bot it belongs to.
+const SYNC_HEADERS_REVIEWER = [
+  {
+    serverName: 'ux-audit',
+    url: 'http://127.0.0.1:41740/mcp',
+    hasLocalCredential: true,
+    headers: { ...UX_AUDIT_LOCAL_HEADERS },
+  },
+  {
+    serverName: 'private-tools',
+    url: 'http://127.0.0.1:41742/mcp',
+    hasLocalCredential: false,
+    headers: { ...PRIVATE_TOOLS_LOCAL.headers },
+  },
+]
+
+const SYNC_HEADERS_SKETCH = [
+  {
+    serverName: 'sketch-tools',
+    url: 'http://127.0.0.1:41743/mcp',
+    hasLocalCredential: false,
+    headers: { 'X-Workspace': 'sketch' },
+  },
+]
 
 const MCP_ITEMS = [
   {
     serverName: 'magpie',
     change: 'modified',
-    localLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub', headers: { Authorization: 'Bearer local-example' }, credential: 'keychain:magpie' },
-    remoteLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub', headers: { Authorization: 'Bearer local-example' }, credential: 'keychain:magpie' },
+    localLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub', headers: { Authorization: 'Bearer local-example' } },
+    remoteLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub', headers: { Authorization: 'Bearer local-example' } },
     resolvedRemotePreview: null,
     warnings: [
       { serverName: 'magpie', kind: 'magpie-unresolved', field: 'url', detail: '未探测到本机 magpie 端口，需手动指定后才能还原为 http://127.0.0.1:<port>/mcp/magpie/hub' },
     ],
+  },
+  {
+    serverName: 'ux-audit',
+    change: 'modified',
+    localLogical: {
+      name: 'ux-audit',
+      transport: 'http',
+      url: 'http://127.0.0.1:41740/mcp',
+      headers: UX_AUDIT_LOCAL_HEADERS,
+    },
+    remoteLogical: {
+      name: 'ux-audit',
+      transport: 'http',
+      url: 'http://127.0.0.1:41740/mcp',
+      headers: UX_AUDIT_REMOTE_HEADERS,
+    },
+    resolvedRemotePreview: {
+      name: 'ux-audit',
+      transport: 'http',
+      url: 'http://127.0.0.1:41740/mcp',
+      headers: UX_AUDIT_REMOTE_HEADERS,
+    },
+    warnings: [],
   },
   {
     serverName: 'filesystem',
@@ -457,6 +510,7 @@ const OVERVIEW = {
   avatar: { changed: true, local: UPLOAD_LOCAL, remote: UPLOAD_REMOTE },
   mcp: {
     items: MCP_ITEMS,
+    localHttpServers: SYNC_HEADERS_REVIEWER,
     magpie: { found: false, baseUrl: null, source: 'none', warning: '未读取到 ~/.config/magpie/gateway.json，也未能通过 HTTP 指纹校验' },
   },
 }
@@ -553,6 +607,8 @@ const SCENARIOS = {
     ...BASE_SCENARIO,
     magpie: { found: false, baseUrl: null, source: 'none', warning: '未读取到 magpie 运行时状态文件' },
   },
+  // The MCP tab plus the request-header editor opened on a real server, so a UX audit can walk it.
+  'mcp-headers': { ...BASE_SCENARIO },
   'pending-restart': { ...BASE_SCENARIO, pendingOps: PENDING_OPS },
   conflict: {
     ...BASE_SCENARIO,
@@ -594,6 +650,11 @@ const DRIVES = {
     '[data-action="direction"][data-scope="mcp"][data-id="filesystem"][data-direction="local-to-remote"]',
     '[data-action="direction"][data-scope="mcp"][data-id="private-tools"][data-direction="remote-to-local"]',
   ],
+  'mcp-headers': [
+    '[data-action="view-diff"]',
+    '[data-action="tab"][data-tab="mcp"]',
+    '[data-action="headers-open"][data-id="ux-audit"]',
+  ],
   'pending-restart': ['[data-action="restart-open"]'],
   error: ['[data-action="refresh"]'],
   'push-protection': ['[data-action="refresh"]'],
@@ -605,6 +666,10 @@ const PREVIEW_DATA = {
   files: FILES,
   overview: OVERVIEW,
   images: IMAGES,
+  syncHeaders: {
+    ['a'.repeat(64)]: SYNC_HEADERS_REVIEWER,
+    ['d'.repeat(64)]: SYNC_HEADERS_SKETCH,
+  },
 }
 
 // ---------------------------------------------------------------------------- mock bridge
@@ -663,6 +728,11 @@ function previewMock() {
   }
   const overview = clone(data.overview)
   const files = clone(data.files)
+  const syncHeaders = clone(data.syncHeaders)
+
+  const serversFor = (identityKey) => (syncHeaders[identityKey] || []).map((server) => clone(server))
+  const sortedPairs = (map) =>
+    Object.entries(map || {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
 
   function bootstrapPayload() {
     return {
@@ -705,6 +775,7 @@ function previewMock() {
       identityKey: input.identityKey,
       soul: { ...clone(overview.soul), offset: soulOffset, hunks },
       files: { total: files.length, offset: 0, limit, items: files.slice(0, limit) },
+      mcp: { ...clone(overview.mcp), localHttpServers: serversFor(input.identityKey) },
     }
   }
 
@@ -905,6 +976,57 @@ function previewMock() {
         truncatedByByteBudget: false,
         hunks,
       }
+    },
+    async 'mcp.getSyncHeaders'(input) {
+      await delay(90)
+      const bot = findBot(input.identityKey)
+      if (!bot) throw Object.assign(new Error('unknown Bot'), { code: 'invalid_params' })
+      return { identityKey: bot.identityKey, botName: bot.name, servers: serversFor(bot.identityKey) }
+    },
+    async 'mcp.saveSyncHeaders'(input) {
+      await delay(260)
+      const bot = findBot(input.identityKey)
+      if (!bot) throw Object.assign(new Error('unknown Bot'), { code: 'invalid_params' })
+      const server = (syncHeaders[bot.identityKey] || []).find((entry) => entry.serverName === input.serverName)
+      if (!server) {
+        throw Object.assign(new Error(`本机没有名为「${input.serverName}」的 HTTP MCP Server`), {
+          code: 'invalid_params',
+        })
+      }
+      const headers = input.headers
+      if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+        throw Object.assign(new Error('请求头必须是键值对象'), { code: 'invalid_params' })
+      }
+      const normalized = {}
+      for (const [key, value] of Object.entries(headers)) {
+        const name = key.trim()
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+          throw Object.assign(new Error(`请求头名称「${key}」含非法字符`), { code: 'invalid_params' })
+        }
+        if (typeof value !== 'string' || /[\0\r\n]/.test(value)) {
+          throw Object.assign(new Error(`请求头「${name}」的值不合法`), { code: 'invalid_params' })
+        }
+        normalized[name] = value
+      }
+      server.headers = normalized
+      if (Object.keys(normalized).length > 0) server.hasLocalCredential = false
+      // The MCP diff follows what was saved, exactly like the worker recomputing it.
+      const item = overview.mcp.items.find((entry) => entry.serverName === server.serverName)
+      if (item) {
+        const remoteHeaders = (item.remoteLogical && item.remoteLogical.headers) || {}
+        const same =
+          JSON.stringify(sortedPairs(normalized)) === JSON.stringify(sortedPairs(remoteHeaders))
+        if (same) {
+          overview.mcp.items = overview.mcp.items.filter((entry) => entry !== item)
+        } else {
+          item.change = 'modified'
+          item.localLogical = { ...(item.localLogical || {}), headers: { ...normalized } }
+          if (Object.keys(normalized).length === 0) delete item.localLogical.headers
+        }
+        bot.diffCounts.mcpServers = overview.mcp.items.length
+        bot.status = bot.diffCounts.mcpServers > 0 ? 'modified' : 'synced'
+      }
+      return { ok: true, headers: { ...normalized }, bots: state.bots }
     },
     async 'avatar.getMascotSvg'(input) {
       const svg = mascotSvg(input.mascotId, input.color)

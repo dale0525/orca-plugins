@@ -98,7 +98,7 @@ export function detectPushProtection(stderr: string): PushProtectionInfo | null 
   if (!PUSH_PROTECTION_PATTERNS.some((pattern) => pattern.test(stderr))) return null
   const unblockUrl = UNBLOCK_URL_RE.exec(stderr)?.[0].replace(/[),.;]+$/, '') ?? null
   const lines = [
-    'GitHub Push Protection 拦截了本次推送：提交里含明文凭据（MCP 的 headers、env 或 credential）。',
+    'GitHub Push Protection 拦截了本次推送：提交里含明文凭据（MCP 的 headers 或 env）。',
   ]
   lines.push(
     unblockUrl

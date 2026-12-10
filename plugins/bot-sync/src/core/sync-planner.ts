@@ -12,6 +12,7 @@ import type {
   BotSyncMetaPatch,
   BotSyncStatus,
   FileDiffItem,
+  LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
   McpServerDiff,
   McpWarning,
@@ -46,8 +47,10 @@ import { createGitEngine, type GitEngine } from './git-engine.ts'
 import {
   diffMcpConfigs,
   fromSyncMcpConfig,
+  normalizeSyncMcpConfig,
   probeLocalMagpie,
   toSyncMcpConfig,
+  type McpServerRecord,
   type SyncMcpConfig,
 } from './mcp-adapter.ts'
 import {
@@ -61,6 +64,22 @@ import {
   type LocalSnapshot,
 } from './local-store.ts'
 import { isIgnoredPath, parseGitignore, readSafeGitignoreFile, type GitignoreLayer } from './gitignore.ts'
+import { syncHeadersPathOf } from './paths.ts'
+import {
+  clearSyncHeadersForFolder,
+  readSyncHeadersForFolder,
+  removeSyncHeadersForServer,
+  replaceSyncHeadersForFolder,
+  writeSyncHeadersForServer,
+  type SyncHeadersMap,
+} from './sync-headers-store.ts'
+import {
+  copyHeaders,
+  emptyKeyedObject,
+  ownValue,
+  setOwnKey,
+  validateSyncHeaders,
+} from '../shared/sync-headers-validation.ts'
 import { resolveContainedPath } from './safe-path.ts'
 import { defaultResourcesPath, resolveMascotSvg } from './mascot-assets.ts'
 import {
@@ -121,6 +140,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** One `sync-headers.json` write, collected so it can be applied only after the real write succeeded. */
+interface HeaderStoreOp {
+  serverName: string
+  headers: Record<string, string>
+}
+
 export interface RemoteFileMeta {
   relPath: string
   size: number
@@ -145,6 +170,8 @@ export interface LocalBotView {
   files: SyncableFile[]
   mcp: SyncMcpConfig
   mcpWarnings: McpWarning[]
+  /** Every non-plugin HTTP MCP server in the local tools file, for the header editor. */
+  localHttpServers: LocalHttpMcpHeaderInfo[]
 }
 
 export interface RemoteBotView {
@@ -243,7 +270,7 @@ export interface DiffOverviewPayload {
   files: { total: number; offset: number; limit: number; items: FileDiffItem[] }
   meta: { items: MetaFieldDiff[] }
   avatar: { changed: boolean; local: AvatarDescriptor; remote: AvatarDescriptor }
-  mcp: { items: McpServerDiff[]; magpie: MagpieProbeResult }
+  mcp: { items: McpServerDiff[]; magpie: MagpieProbeResult; localHttpServers: LocalHttpMcpHeaderInfo[] }
 }
 
 const EMPTY_AVATAR: AvatarDescriptor = {
@@ -374,6 +401,14 @@ function effectiveMetaOf(view: LocalBotView): BotSyncMeta {
   return meta
 }
 
+function parseJsonText(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return null
+  }
+}
+
 function readJsonFile(file: string): unknown {
   if (!existsSync(file)) return null
   try {
@@ -385,6 +420,32 @@ function readJsonFile(file: string): unknown {
 
 function isSafeRelPath(relPath: unknown): relPath is string {
   return typeof relPath === 'string' && validatePortableRelPath(relPath).ok && !isExcludedPath(relPath)
+}
+
+/**
+ * The local HTTP MCP servers the header editor may touch. `headers` prefers the store, because Orca
+ * erases the file's plaintext block as soon as it has imported it into its own credential store.
+ */
+function localHttpServersOf(input: unknown, syncHeaders: SyncHeadersMap): LocalHttpMcpHeaderInfo[] {
+  const raw = isObject(input) && Array.isArray(input.servers) ? input.servers : []
+  const servers: LocalHttpMcpHeaderInfo[] = []
+  for (const entry of raw) {
+    if (!isObject(entry) || entry.plugin) continue
+    if (typeof entry.name !== 'string' || entry.name.length === 0) continue
+    if (typeof entry.url !== 'string' || entry.url.trim().length === 0) continue
+    servers.push({
+      serverName: entry.name,
+      url: entry.url,
+      // `Object.hasOwn`: a server named `toString` has no credential, it is not a function.
+      hasLocalCredential:
+        Object.hasOwn(entry, 'credential') &&
+        entry.credential !== undefined &&
+        entry.credential !== null,
+      headers: ownValue(syncHeaders, entry.name) ?? copyHeaders(entry.headers),
+    })
+  }
+  servers.sort((a, b) => (a.serverName < b.serverName ? -1 : a.serverName > b.serverName ? 1 : 0))
+  return servers
 }
 
 function setMetaField(meta: BotSyncMeta, field: MetaFieldDiff['field'], value: unknown): void {
@@ -509,6 +570,14 @@ export interface SyncPlanner {
     mimeType?: 'image/svg+xml'
     svg?: string
   }
+  getLocalHttpMcpHeaders(input: {
+    identityKey: string
+  }): Promise<{ identityKey: string; botName: string; servers: LocalHttpMcpHeaderInfo[] }>
+  saveLocalHttpMcpHeaders(input: {
+    identityKey: string
+    serverName: string
+    headers: Record<string, string>
+  }): Promise<{ ok: true; headers: Record<string, string>; bots: BotListItem[] }>
   applySelection(input: {
     identityKey: string
     soulChoices: Record<string, SyncDirection>
@@ -579,6 +648,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
   const platform = options.platform ?? process.platform
   const queuePath = join(options.pluginDataDir, 'pending-ops.json')
   const resultPath = join(options.pluginDataDir, 'last-apply-result.json')
+  const syncHeadersFile = syncHeadersPathOf(options.pluginDataDir)
   const jobs = new Map<string, SyncJobEnvelope>()
   let activeJob: SyncJobEnvelope | null = null
   let cachedState: PlannerState | null = null
@@ -624,6 +694,48 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
   const invalidate = (): void => {
     cachedState = null
+  }
+
+  /**
+   * The plaintext headers a push publishes, as store operations to apply once the repository really
+   * holds them. The local copy in `.orca/bot-tools.json` is transient — Orca imports it and erases it
+   * — so without this the next diff would read as “this machine deleted its headers”.
+   */
+  const publishedHeaderOps = (servers: readonly McpServerRecord[]): HeaderStoreOp[] => {
+    const ops: HeaderStoreOp[] = []
+    for (const server of servers) {
+      if (typeof server.url !== 'string') continue
+      const headers = copyHeaders(server.headers)
+      if (Object.keys(headers).length === 0) continue
+      ops.push({ serverName: server.name, headers })
+    }
+    return ops
+  }
+
+  const applyHeaderOps = (
+    folder: string,
+    ops: readonly HeaderStoreOp[],
+    removals: readonly string[],
+  ): void => {
+    for (const op of ops) writeSyncHeadersForServer(syncHeadersFile, folder, op.serverName, op.headers)
+    for (const serverName of removals) removeSyncHeadersForServer(syncHeadersFile, folder, serverName)
+  }
+
+  /**
+   * A repository can be hand-edited or written by an older version. Headers Orca would reject must
+   * never reach `.orca/bot-tools.json`: one illegal row makes Orca refuse the whole tools file.
+   */
+  const assertRemoteHeaders = (servers: readonly McpServerRecord[]): void => {
+    for (const server of servers) {
+      if (server.headers === undefined) continue
+      const checked = validateSyncHeaders(server.headers)
+      if (!checked.ok) {
+        throw plannerError(
+          'invalid_params',
+          `远端 MCP「${server.name}」的请求头不合法，已拒绝写入：${checked.message}`,
+        )
+      }
+    }
   }
 
   const config = (): SyncConfig => {
@@ -691,7 +803,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       }
       const identity = computeBotIdentity(typeof bot.name === 'string' ? bot.name : bot.folder, soul)
       const mcpRaw = readJsonFile(join(botDir, '.orca', 'bot-tools.json'))
-      const mcpSync = toSyncMcpConfig(mcpRaw)
+      const syncHeaders = readSyncHeadersForFolder(syncHeadersFile, bot.folder)
+      const mcpSync = toSyncMcpConfig(mcpRaw, { syncHeaders })
       const avatar = avatarFromRecord(bot)
       const avatarFile = resolveContainedPath(botDir, 'avatar.png')
       if (avatar.kind === 'upload' && avatarFile && existsSync(avatarFile)) {
@@ -721,6 +834,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         files: await scanSyncableFiles(botDir, scanOptions),
         mcp: mcpSync.config,
         mcpWarnings: mcpSync.warnings,
+        localHttpServers: localHttpServersOf(mcpRaw, syncHeaders),
       })
     }
     return views
@@ -748,17 +862,11 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const name = typeof identityBlock.name === 'string' ? identityBlock.name : slug
       const identity = computeBotIdentity(name, soul)
       const mcpRaw = git.readFile(`${dir}/bot-tools.sync.json`)
-      let mcp: SyncMcpConfig = { schemaVersion: 1, servers: [] }
-      if (mcpRaw) {
-        try {
-          const parsed = JSON.parse(mcpRaw) as unknown
-          if (isObject(parsed) && Array.isArray(parsed.servers)) {
-            mcp = { schemaVersion: 1, servers: parsed.servers as SyncMcpConfig['servers'] }
-          }
-        } catch {
-          mcp = { schemaVersion: 1, servers: [] }
-        }
-      }
+      // A repository written by 0.2.0 still carries `credential` handles and may carry a hand-edited
+      // `plugin` entry; neither may reach this machine.
+      const mcp: SyncMcpConfig = mcpRaw
+        ? normalizeSyncMcpConfig(parseJsonText(mcpRaw))
+        : { schemaVersion: 1, servers: [] }
       const files: RemoteFileMeta[] = []
       const filesDir = `${dir}/files`
       const listed = git.listFiles(filesDir)
@@ -1041,6 +1149,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         ...(pair.remote ? { remoteSlug: pair.remote.slug } : {}),
         avatar: pair.local?.avatar ?? pair.remote?.avatar ?? { ...EMPTY_AVATAR },
         diffCounts: counts,
+        ...(pair.local ? { localHttpMcpCount: pair.local.localHttpServers.length } : {}),
         ...(pending ? { pendingOpId: pending.id, pendingOpKind: pending.kind } : {}),
       })
     }
@@ -1281,7 +1390,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           local: pair.local?.avatar ?? { ...EMPTY_AVATAR },
           remote: pair.remote?.avatar ?? { ...EMPTY_AVATAR },
         },
-        mcp: { items: mcpDiffs(pair, magpie), magpie },
+        mcp: { items: mcpDiffs(pair, magpie), magpie, localHttpServers: pair.local?.localHttpServers ?? [] },
       }
       return trimToBudget(payload, (value) => {
         if (value.files.items.length > 1) {
@@ -1447,6 +1556,67 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       return { available: true, mimeType: 'image/svg+xml' as const, svg }
     },
 
+    async getLocalHttpMcpHeaders(input) {
+      // Same rule as avatars: reading the header list must never start a clone or a fetch.
+      const pair = await findPair(input.identityKey, false)
+      if (!pair.local) throw plannerError('invalid_params', '该 Bot 还没有本机目录，无法管理请求头')
+      return {
+        identityKey: pair.identityKey,
+        botName: pair.local.name,
+        servers: pair.local.localHttpServers,
+      }
+    },
+
+    async saveLocalHttpMcpHeaders(input) {
+      const pair = await findPair(input.identityKey, false)
+      if (!pair.local) throw plannerError('invalid_params', '该 Bot 还没有本机目录，无法管理请求头')
+      const mcpFile = join(pair.local.botDir, '.orca', 'bot-tools.json')
+      const currentMcp = readJsonFile(mcpFile)
+      const servers: unknown[] =
+        isObject(currentMcp) && Array.isArray(currentMcp.servers) ? [...currentMcp.servers] : []
+      const index = servers.findIndex(
+        (server) =>
+          isObject(server) &&
+          !server.plugin &&
+          server.name === input.serverName &&
+          typeof server.url === 'string',
+      )
+      if (index < 0) {
+        throw plannerError('invalid_params', `本机没有名为「${input.serverName}」的 HTTP MCP Server`)
+      }
+      const validation = validateSyncHeaders(input.headers)
+      if (!validation.ok) throw plannerError('invalid_params', validation.message)
+      const normalized = validation.headers
+      const entry = servers[index] as Record<string, unknown>
+      const existingManaged = ownValue(
+        readSyncHeadersForFolder(syncHeadersFile, pair.local.folder),
+        input.serverName,
+      )
+      const hadManaged =
+        existingManaged !== undefined || Object.keys(copyHeaders(entry.headers)).length > 0
+
+      // The local file is only a hand-over: Orca imports `headers` into its credential store on the
+      // next read. Emptying them while this machine never managed them must not touch a native sign-in.
+      const nextEntry: Record<string, unknown> = { ...entry }
+      delete nextEntry.headers
+      if (Object.keys(normalized).length > 0) {
+        nextEntry.headers = normalized
+        delete nextEntry.credential
+      } else if (hadManaged) {
+        delete nextEntry.credential
+      }
+      const nextServers = [...servers]
+      nextServers[index] = nextEntry
+      writeHotLayer(pair.local.botDir, {
+        '.orca/bot-tools.json': `${JSON.stringify({ servers: nextServers }, null, 2)}\n`,
+      })
+      // Only a file that really changed may change the store.
+      writeSyncHeadersForServer(syncHeadersFile, pair.local.folder, input.serverName, normalized)
+      invalidate()
+      // Reading the Bot list must never start a clone: this is a purely local save.
+      return { ok: true as const, headers: normalized, bots: await buildList(await probeMagpie(), false) }
+    },
+
     async getAvatarChunk(input) {
       // The list asks for avatars before any diff is open; never let that trigger a clone or a fetch.
       const pair = await findPair(input.identityKey, false)
@@ -1606,6 +1776,10 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         const hotFiles: Record<string, string | Uint8Array> = {}
         const hotCopies: { relPath: string; sourcePath: string }[] = []
         const hotRemovals: string[] = []
+        // Store writes wait for the file writes to succeed: a failed hot layer must not leave the
+        // store claiming headers the Bot folder does not have.
+        const localHeaderOps: HeaderStoreOp[] = []
+        const localHeaderRemovals: string[] = []
         if (pair.local) {
           if (localSoul !== pair.local.soul) {
             hotFiles['SOUL.md'] = localSoul
@@ -1646,10 +1820,15 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
                 (server) =>
                   !isObject(server) || Boolean(server.plugin) || !removals.includes(String(server.name)),
               )
+              const managedHeaderServers = new Set(
+                Object.keys(readSyncHeadersForFolder(syncHeadersFile, pair.local.folder)),
+              )
+              let restoredServersApplied: SyncMcpConfig['servers'] = []
               if (restoredServers.length > 0) {
+                assertRemoteHeaders(restoredServers)
                 const restored = fromSyncMcpConfig(
                   { schemaVersion: 1, servers: restoredServers },
-                  { magpieBaseUrl: magpie.baseUrl, existing: currentMcp },
+                  { magpieBaseUrl: magpie.baseUrl, existing: currentMcp, managedHeaderServers },
                 )
                 warnings.push(...restored.warnings.map((warning) => `${warning.serverName}: ${warning.detail}`))
                 const restoredNames = new Set(restored.config.servers.map((server) => server.name))
@@ -1658,15 +1837,26 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
                     !isObject(server) || Boolean(server.plugin) || !restoredNames.has(String(server.name)),
                 )
                 nextServers.push(...restored.config.servers)
+                restoredServersApplied = restored.config.servers
               }
               nextServers.sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0))
               if (JSON.stringify(nextServers) !== JSON.stringify(existingServers)) {
                 hotFiles['.orca/bot-tools.json'] = `${JSON.stringify({ servers: nextServers }, null, 2)}\n`
                 hotAppliedCount += 1
               }
+              // Only servers that really reached the local file may change the store: one skipped for a
+              // missing magpie port keeps whatever state this machine already had.
+              for (const server of restoredServersApplied) {
+                const remoteServer = restoredServers.find((entry) => entry.name === server.name)
+                const headers = copyHeaders(remoteServer?.headers)
+                localHeaderOps.push({ serverName: server.name, headers })
+              }
+              localHeaderRemovals.push(...removals)
             }
           }
           if (Object.keys(hotFiles).length > 0) writeHotLayer(pair.local.botDir, hotFiles)
+          // The file write above is the one that can fail, so the store follows it.
+          applyHeaderOps(pair.local.folder, localHeaderOps, localHeaderRemovals)
           for (const copy of hotCopies) copyIntoBotDir(pair.local.botDir, copy.relPath, copy.sourcePath)
           for (const relPath of hotRemovals) {
             const target = resolveContainedPath(pair.local.botDir, relPath)
@@ -1716,11 +1906,14 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
           const nextRemoteMcp: SyncMcpConfig = { schemaVersion: 1, servers: [...pair.remote.mcp.servers] }
           let remoteMcpChanged = false
+          const pushedLocalServers: SyncMcpConfig['servers'] = []
+          const droppedRemoteServers: string[] = []
           for (const [serverName, direction] of Object.entries(input.mcpChoices ?? {})) {
             if (direction !== 'local-to-remote') continue
             const localServer = pair.local.mcp.servers.find((entry) => entry.name === serverName)
             const index = nextRemoteMcp.servers.findIndex((entry) => entry.name === serverName)
             if (localServer) {
+              pushedLocalServers.push(localServer)
               if (index >= 0) {
                 if (JSON.stringify(nextRemoteMcp.servers[index]) !== JSON.stringify(localServer)) {
                   nextRemoteMcp.servers[index] = localServer
@@ -1733,8 +1926,12 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             } else if (index >= 0) {
               nextRemoteMcp.servers.splice(index, 1)
               remoteMcpChanged = true
+              droppedRemoteServers.push(serverName)
             }
           }
+          // The store records the headers this push publishes only after the repository really holds
+          // them, so a refused push cannot leave a local claim the remote does not share.
+          const pushedHeaderOps = publishedHeaderOps(pushedLocalServers)
 
           const remoteSoulChosen = Object.values(input.soulChoices ?? {}).some(
             (direction) => direction === 'local-to-remote',
@@ -1776,6 +1973,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             )
             remotePushedSha = pushed.sha
           }
+          applyHeaderOps(pair.local.folder, pushedHeaderOps, droppedRemoteServers)
         }
 
         invalidate()
@@ -1822,8 +2020,10 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             copies.push({ relPath: 'avatar.png', sourcePath: avatarSource })
           }
         }
+        const restoredServers: SyncMcpConfig['servers'] = []
         if (pair.remote.mcp.servers.length > 0) {
           const magpie = await probeMagpie()
+          assertRemoteHeaders(pair.remote.mcp.servers)
           const restored = fromSyncMcpConfig(
             { schemaVersion: 1, servers: pair.remote.mcp.servers },
             { magpieBaseUrl: magpie.baseUrl },
@@ -1832,8 +2032,19 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             hotFiles['.orca/bot-tools.json'] = `${JSON.stringify({ servers: restored.config.servers }, null, 2)}\n`
           }
           warnings.push(...restored.warnings.map((warning) => `${warning.serverName}: ${warning.detail}`))
+          restoredServers.push(...restored.config.servers)
         }
         writeHotLayer(botDir, hotFiles)
+        // The new folder starts with exactly the headers this restore wrote — a same-named folder from
+        // an earlier life must not leave stale headers behind — and only after the file exists.
+        const createdHeaders = emptyKeyedObject<Record<string, string>>()
+        for (const server of restoredServers) {
+          const headers = copyHeaders(
+            pair.remote.mcp.servers.find((entry) => entry.name === server.name)?.headers,
+          )
+          if (Object.keys(headers).length > 0) setOwnKey(createdHeaders, server.name, headers)
+        }
+        replaceSyncHeadersForFolder(syncHeadersFile, folder, createdHeaders)
         for (const copy of copies) copyIntoBotDir(botDir, copy.relPath, copy.sourcePath)
         stagePendingCreate(botDir, pair.remote.name)
         const op: PendingOp = {
@@ -1922,6 +2133,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           commitMessage(`bot-sync: publish ${pair.local.name}`, input.commitMessage),
           progressReporter(jobId),
         )
+        // Only a push that really landed may claim these headers locally.
+        applyHeaderOps(pair.local.folder, publishedHeaderOps(pair.local.mcp.servers), [])
         invalidate()
         return {
           remoteSlug: slug,
@@ -1968,7 +2181,13 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     },
 
     async cancelPending(opId) {
-      saveQueue(queuePath, cancelOp(queue(), opId, { stagedDirOf }))
+      const pending = queue()
+      const cancelled = pending.ops.find((op) => op.id === opId)
+      saveQueue(queuePath, cancelOp(pending, opId, { stagedDirOf }))
+      // A staged create never became a Bot, so its managed headers must not outlive the staged folder.
+      if (cancelled?.kind === 'create-bot') {
+        clearSyncHeadersForFolder(syncHeadersFile, cancelled.targetFolder)
+      }
       invalidate()
       return { ok: true as const, pendingOps: queue().ops, bots: await buildList(await probeMagpie()) }
     },

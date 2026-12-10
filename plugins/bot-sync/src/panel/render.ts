@@ -8,6 +8,8 @@ import type {
   DirectionScope,
   FileCategory,
   FilePreview,
+  HeaderRow,
+  HeaderRowError,
   PanelState,
   PreviewEntry,
   Tone,
@@ -18,13 +20,16 @@ import {
   BOT_FILTERS,
   hasFormErrors,
   listAvatarKey,
+  selectActiveHeaderServer,
   selectDiffTabCounts,
   selectFilterCounts,
+  selectHeadersDirty,
   selectNeedsIdentityConfirmation,
   selectSelectionSummary,
   selectSubmitGate,
   selectVisibleBots,
   selectVisibleResult,
+  validateHeaderRows,
 } from './state.ts'
 
 export function escapeHtml(value: unknown): string {
@@ -144,8 +149,9 @@ function badge(tone: BadgeTone, text: string): string {
   return `<span class="bs-badge bs-badge-${tone}">${esc(text)}</span>`
 }
 
-function callout(tone: Tone, title: string, body: string): string {
-  return `<div class="bs-callout bs-callout-${tone}"><p class="bs-callout-title">${esc(title)}</p><div class="bs-callout-body">${body}</div></div>`
+function callout(tone: Tone, title: string, body: string, id?: string): string {
+  const idAttr = id ? ` id="${esc(id)}"` : ''
+  return `<div class="bs-callout bs-callout-${tone}"${idAttr}><p class="bs-callout-title">${esc(title)}</p><div class="bs-callout-body">${body}</div></div>`
 }
 
 function renderSegment(action: string, scope: DirectionScope | 'meta' | 'avatar', id: string, current: SyncDirection): string {
@@ -424,7 +430,7 @@ function renderConflictBanner(state: PanelState): string {
 function renderPendingBar(state: PanelState): string {
   const count = state.pendingOps.length
   if (count === 0) return ''
-  return `<button type="button" class="bs-pending-bar" data-action="restart-open">
+  return `<button type="button" class="bs-pending-bar" data-action="restart-open" data-focus-key="restart-open">
   <span class="bs-pending-main"><span class="bs-pending-dot" aria-hidden="true">●</span>${count} 项变更待安全重启生效</span>
   <span class="bs-pending-cta">安全重启并应用 →</span>
 </button>`
@@ -508,6 +514,11 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
     actions.push(
       `<button type="button" class="bs-btn bs-btn-sm" data-action="publish" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>发布到远端</button>`,
     )
+    if ((bot.localHttpMcpCount ?? 0) > 0) {
+      actions.push(
+        `<button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="headers-open-bot" data-id="${esc(bot.identityKey)}" data-focus-key="headers-open:list:${esc(bot.identityKey)}"${renderJobButtonState(state)}>同步请求头</button>`,
+      )
+    }
   }
   if (bot.presence === 'remote-only') {
     actions.push(
@@ -678,7 +689,7 @@ ${state.formNotice ? callout(state.formNotice.tone, state.formNotice.title ?? (s
 ${callout(
   'info',
   '安全提示',
-  '<p>强烈建议使用 GitHub <strong>私有仓库</strong>：Bot 的 SOUL、skills 与 corpus，以及 MCP 的 <code class="bs-mono">headers</code>、<code class="bs-mono">env</code> 与 <code class="bs-mono">credential</code> 都会以明文进入该仓库。访问令牌只在同步子进程的环境变量里出现，绝不写入 <code class="bs-mono">.git/config</code>、日志或设置文件。</p>',
+  '<p>强烈建议使用 GitHub <strong>私有仓库</strong>：Bot 的 SOUL、skills 与 corpus，以及 MCP 的 <code class="bs-mono">headers</code> 与 <code class="bs-mono">env</code> 都会以明文进入该仓库。访问令牌只在同步子进程的环境变量里出现，绝不写入 <code class="bs-mono">.git/config</code>、日志或设置文件。</p>',
 )}
 </div>
 </main>`
@@ -954,6 +965,36 @@ const WARNING_LABELS: Record<McpWarning['kind'], string> = {
   'magpie-unresolved': 'Magpie 端口未解析',
 }
 
+/**
+ * The HTTP MCP servers this machine can carry request headers for. It lists every one of them, not
+ * only the ones with a diff, so a header can be added, changed or cleared at any time.
+ */
+function renderSyncHeadersSection(diff: DiffState): string {
+  if (diff.mcp.localHttpServers.length === 0) return ''
+  const items = diff.mcp.localHttpServers
+    .map((server) => {
+      const count = Object.keys(server.headers).length
+      const tone: BadgeTone = count > 0 ? 'success' : server.hasLocalCredential ? 'info' : 'muted'
+      const text = count > 0 ? `已同步 ${count} 项` : server.hasLocalCredential ? '本机已有凭据' : '未配置'
+      return `<li class="bs-sync-header">
+  <div class="bs-sync-header-main">
+    <code class="bs-mono bs-truncate" title="${esc(server.serverName)}">${esc(server.serverName)}</code>
+    <span class="bs-hint bs-truncate" title="${esc(server.url)}">${esc(server.url)}</span>
+  </div>
+  ${badge(tone, text)}
+  <button type="button" class="bs-btn bs-btn-sm" data-action="headers-open" data-id="${esc(server.serverName)}" data-focus-key="headers-open:diff:${esc(server.serverName)}">管理请求头</button>
+</li>`
+    })
+    .join('')
+  return `<section class="bs-sync-headers" aria-label="HTTP MCP 同步请求头">
+  <div class="bs-sync-headers-head">
+    <span class="bs-meta-label">HTTP MCP 同步请求头</span>
+    <span class="bs-hint">本机 ${diff.mcp.localHttpServers.length} 个 HTTP MCP</span>
+  </div>
+  <ul class="bs-sync-header-list">${items}</ul>
+</section>`
+}
+
 function renderMcpTab(diff: DiffState): string {
   const magpie = diff.mcp.magpie
   const magpieBlock = magpie.found
@@ -973,7 +1014,7 @@ function renderMcpTab(diff: DiffState): string {
   <p class="bs-hint">留空则跳过 MCP 的远端→本机还原，不会写入裸 magpie:// 地址。</p>`,
       )
   if (diff.mcp.items.length === 0) {
-    return `${magpieBlock}<div class="bs-empty"><p class="bs-empty-title">MCP 工具双端一致</p><p class="bs-muted">没有需要同步的 MCP Server。</p></div>`
+    return `${magpieBlock}${renderSyncHeadersSection(diff)}<div class="bs-empty"><p class="bs-empty-title">MCP 工具双端一致</p><p class="bs-muted">没有需要同步的 MCP Server。</p></div>`
   }
   const cards = diff.mcp.items
     .map((item) => {
@@ -1009,7 +1050,7 @@ function renderMcpTab(diff: DiffState): string {
 </article>`
     })
     .join('')
-  return `${magpieBlock}${cards}`
+  return `${magpieBlock}${renderSyncHeadersSection(diff)}${cards}`
 }
 
 function renderDiffBody(diff: DiffState): string {
@@ -1123,6 +1164,92 @@ function renderRestartModal(state: PanelState): string {
 </div>`
 }
 
+function renderHeaderRow(row: HeaderRow, error: HeaderRowError, index: number): string {
+  const nameError = error.key ? `<p class="bs-field-error" role="alert">${esc(error.key)}</p>` : ''
+  const valueError = error.value ? `<p class="bs-field-error" role="alert">${esc(error.value)}</p>` : ''
+  return `<li class="bs-header-row">
+  <div class="bs-header-fields">
+    <label class="bs-field">
+      <span class="bs-label">名称</span>
+      <input class="bs-input bs-input-mono${error.key ? ' bs-input-invalid' : ''}" type="text" value="${esc(row.key)}" placeholder="Authorization" data-action="header-key" data-index="${index}" data-focus-key="header-key-${index}" autocomplete="off" spellcheck="false" aria-label="请求头名称">
+      ${nameError}
+    </label>
+    <label class="bs-field">
+      <span class="bs-label">值</span>
+      <div class="bs-header-value">
+        <input class="bs-input bs-input-mono${error.value ? ' bs-input-invalid' : ''}" type="${row.reveal ? 'text' : 'password'}" value="${esc(row.value)}" placeholder="Bearer …" data-action="header-value" data-index="${index}" data-focus-key="header-value-${index}" autocomplete="off" spellcheck="false" aria-label="请求头值">
+        <button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="header-reveal" data-index="${index}" data-focus-key="header-reveal-${index}" aria-pressed="${row.reveal ? 'true' : 'false'}">${row.reveal ? '隐藏' : '显示'}</button>
+      </div>
+      ${valueError}
+    </label>
+  </div>
+  <button type="button" class="bs-icon-btn" data-action="header-remove" data-index="${index}" aria-label="删除第 ${index + 1} 条请求头">✕</button>
+</li>`
+}
+
+/**
+ * The request-header editor. It is the only place a header can be added, changed or cleared, because
+ * Orca itself only shows the imported result and this plugin has to know what to publish.
+ */
+function renderHeadersModal(state: PanelState): string {
+  const sync = state.syncHeaders
+  if (!sync.open) return ''
+  const validation = validateHeaderRows(sync.rows)
+  const active = selectActiveHeaderServer(state)
+  const title = active ? `同步请求头 · ${active.serverName}` : '同步请求头'
+  const switcher =
+    sync.servers.length > 1
+      ? `<div class="bs-chips" role="group" aria-label="选择 MCP Server">${sync.servers
+          .map((server) => {
+            const on = server.serverName === sync.activeServer
+            return `<button type="button" class="bs-chip${on ? ' bs-chip-on' : ''}" data-action="headers-select" data-id="${esc(server.serverName)}" aria-pressed="${on ? 'true' : 'false'}">${esc(server.serverName)} <span class="bs-chip-count">${Object.keys(server.headers).length}</span></button>`
+          })
+          .join('')}</div>${
+          selectHeadersDirty(state) ? '<p class="bs-hint">切换 MCP Server 会丢弃当前未保存的修改。</p>' : ''
+        }`
+      : ''
+  const rows = sync.rows
+    .map((row, index) =>
+      renderHeaderRow(row, validation.errors[index] ?? { key: null, value: null }, index),
+    )
+    .join('')
+  const body = sync.loading
+    ? renderSkeleton(3)
+    : sync.servers.length === 0
+      ? `<div class="bs-empty"><p class="bs-empty-title">这个 Bot 还没有 HTTP MCP</p><p class="bs-muted">只有基于 URL 的 MCP Server 支持同步请求头；命令行 Server 的凭据放在 <code class="bs-mono">env</code> 里。</p></div>`
+      : `${rows.length === 0 ? '<p class="bs-hint">这个 Server 还没有请求头。添加后会随 Bot 一起同步到其他设备。</p>' : ''}<ul class="bs-header-rows">${rows}</ul>
+<div class="bs-form-actions"><button type="button" class="bs-btn bs-btn-sm" data-action="headers-add"${sync.saving ? ' disabled' : ''}>+ 添加请求头</button></div>
+${validation.formError ? `<p class="bs-field-error" role="alert">${esc(validation.formError)}</p>` : ''}`
+  const message = sync.message ? callout('danger', '无法保存请求头', `<p>${esc(sync.message)}</p>`) : ''
+  const saveDisabled = sync.saving || sync.servers.length === 0 || !validation.valid
+  return `<div class="bs-modal" role="dialog" aria-modal="true" aria-labelledby="bs-headers-title" aria-describedby="bs-headers-safety" tabindex="-1">
+  <div class="bs-modal-card bs-modal-card-wide">
+    <header class="bs-modal-head">
+      <h2 class="bs-modal-title" id="bs-headers-title">${esc(title)}</h2>
+      <button type="button" class="bs-icon-btn" data-action="headers-close" data-autofocus="true" aria-label="关闭"${sync.saving ? ' disabled' : ''}>✕</button>
+    </header>
+    <div class="bs-modal-body">
+      <p class="bs-hint">Bot：${esc(sync.botName || '—')}</p>
+      ${switcher}
+      ${callout(
+        'warning',
+        '明文同步提示',
+        '<p>此请求头将明文同步至私有仓库，并在保存及拉取到其他设备时自动写入 Orca 导入本机凭据库；请确保同步仓库为私有仓库。</p>',
+        'bs-headers-safety',
+      )}
+      ${message}
+      ${body}
+    </div>
+    <footer class="bs-modal-actions">
+      <div class="bs-form-actions">
+        <button type="button" class="bs-btn" data-action="headers-close"${sync.saving ? ' disabled' : ''}>取消</button>
+        <button type="button" class="bs-btn bs-btn-primary" data-action="headers-save"${saveDisabled ? ' disabled' : ''}>${sync.saving ? '正在保存…' : '保存'}</button>
+      </div>
+    </footer>
+  </div>
+</div>`
+}
+
 function renderToast(state: PanelState): string {
   const notice = state.notice
   if (!notice) return ''
@@ -1163,5 +1290,5 @@ export function renderPanel(state: PanelState): string {
       : state.view === 'diff'
         ? renderDiffView(state)
         : renderListView(state)
-  return `${body}${renderRestartModal(state)}${renderToast(state)}`
+  return `${body}${renderRestartModal(state)}${renderHeadersModal(state)}${renderToast(state)}`
 }

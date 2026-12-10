@@ -348,3 +348,44 @@ test('the worker serves a real Mascot SVG and refuses anything outside the white
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('the sync-header requests refuse bad input with a readable error instead of crashing', async () => {
+  const { worker, cleanup } = await mount()
+  try {
+    const unknownKey = 'f'.repeat(64)
+    const cases: [string, Record<string, unknown>, RegExp][] = [
+      ['mcp.getSyncHeaders', {}, /缺少 Bot 标识/],
+      ['mcp.getSyncHeaders', { identityKey: '   ' }, /缺少 Bot 标识/],
+      ['mcp.getSyncHeaders', { identityKey: 42 }, /缺少 Bot 标识/],
+      ['mcp.getSyncHeaders', { identityKey: unknownKey }, /unknown Bot/],
+      ['mcp.saveSyncHeaders', { serverName: 'x', headers: {} }, /缺少 Bot 标识/],
+      ['mcp.saveSyncHeaders', { identityKey: unknownKey, headers: {} }, /缺少 MCP Server 名称/],
+      [
+        'mcp.saveSyncHeaders',
+        { identityKey: unknownKey, serverName: 'x', headers: ['a'] },
+        /请求头必须是键值对象/,
+      ],
+      ['mcp.saveSyncHeaders', { identityKey: unknownKey, serverName: 'x' }, /请求头必须是键值对象/],
+      [
+        'mcp.saveSyncHeaders',
+        { identityKey: unknownKey, serverName: 'x', headers: { Authorization: 'Bearer x' } },
+        /unknown Bot/,
+      ],
+    ]
+    for (const [name, input, pattern] of cases) {
+      await assert.rejects(
+        () => worker.request(name as never, input as never),
+        (error: unknown) => {
+          const candidate = error as { code?: string; message?: string }
+          assert.equal(candidate.code, 'invalid_params', `${name} ${JSON.stringify(input)}`)
+          assert.match(candidate.message ?? '', pattern)
+          return true
+        },
+      )
+    }
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    cleanup()
+  }
+})

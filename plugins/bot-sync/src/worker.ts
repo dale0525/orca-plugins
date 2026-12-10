@@ -25,6 +25,10 @@ function configError(field: string): Error {
   })
 }
 
+function invalidParams(message: string): Error {
+  return Object.assign(new Error(message), { code: 'invalid_params' })
+}
+
 function clampText(value: string, limit: number): string {
   return value.length > limit ? `${value.slice(0, limit)}…` : value
 }
@@ -254,6 +258,28 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('diff.getAvatarChunk', async (input) => planner.getAvatarChunk(input))
 
   orca.panels.handle('avatar.getMascotSvg', async (input) => planner.getMascotSvg(input))
+
+  orca.panels.handle('mcp.getSyncHeaders', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法读取同步请求头')
+    return planner.getLocalHttpMcpHeaders({ identityKey })
+  })
+
+  orca.panels.handle('mcp.saveSyncHeaders', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    const serverName = typeof input?.serverName === 'string' ? input.serverName.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法保存同步请求头')
+    if (!serverName) throw invalidParams('缺少 MCP Server 名称，无法保存同步请求头')
+    const headers = input?.headers as unknown
+    if (typeof headers !== 'object' || headers === null || Array.isArray(headers)) {
+      throw invalidParams('请求头必须是键值对象')
+    }
+    return planner.saveLocalHttpMcpHeaders({
+      identityKey,
+      serverName,
+      headers: headers as Record<string, string>,
+    })
+  })
 
   orca.panels.handle('sync.applyDiffSelection', async (input) => {
     await refreshSettings()

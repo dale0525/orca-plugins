@@ -5,6 +5,7 @@ import type {
   AvatarDescriptor,
   BotListItem,
   FileDiffItem,
+  LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
   McpServerDiff,
   MetaFieldDiff,
@@ -124,6 +125,8 @@ declare module 'orca' {
         mcp: {
           items: McpServerDiff[]
           magpie: MagpieProbeResult
+          /** Every local non-plugin HTTP MCP server, with or without a diff. */
+          localHttpServers: LocalHttpMcpHeaderInfo[]
         }
       }
     }
@@ -198,6 +201,28 @@ declare module 'orca' {
         chunkIndex: number
         base64Chunk?: string
         sha256?: string
+      }
+    }
+
+    'mcp.getSyncHeaders': {
+      input: { identityKey: string }
+      output: {
+        identityKey: string
+        botName: string
+        servers: LocalHttpMcpHeaderInfo[]
+      }
+    }
+
+    'mcp.saveSyncHeaders': {
+      input: {
+        identityKey: string
+        serverName: string
+        headers: Record<string, string>
+      }
+      output: {
+        ok: true
+        headers: Record<string, string>
+        bots: BotListItem[]
       }
     }
 

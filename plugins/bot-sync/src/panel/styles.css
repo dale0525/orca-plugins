@@ -1570,6 +1570,99 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------------------------------------------------------------- sync headers */
+
+.bs-sync-headers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-card);
+  min-width: 0;
+}
+
+.bs-sync-headers-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-sync-header-list,
+.bs-header-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-sync-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-sync-header-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.bs-header-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-background);
+  min-width: 0;
+}
+
+.bs-header-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bs-header-value {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bs-header-value .bs-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The reveal toggle and the row's delete button keep their full width at every viewport, so
+   「显示」 never wraps into two lines while the value field takes the remaining space. */
+.bs-header-value .bs-btn,
+.bs-header-row > .bs-icon-btn {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.bs-header-row > .bs-icon-btn {
+  align-self: flex-start;
+  margin-top: 16px;
+}
+
 /* ---------------------------------------------------------------- modal */
 
 .bs-modal {
@@ -1596,6 +1689,10 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
   color: var(--orca-popover-foreground, var(--orca-card-foreground));
   box-shadow: 0 12px 32px color-mix(in srgb, var(--orca-foreground) 18%, transparent);
   overflow: hidden;
+}
+
+.bs-modal-card-wide {
+  max-width: 680px;
 }
 
 .bs-modal-head {
@@ -1682,7 +1779,8 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
   position: fixed;
   left: 12px;
   right: 12px;
-  bottom: 64px;
+  /* The panel measures the sticky commit bar after every render and leaves a 6px gap above it. */
+  bottom: var(--bs-toast-offset, 64px);
   z-index: 60;
   display: flex;
   align-items: flex-start;
@@ -1777,6 +1875,10 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
 
   .bs-avatar-compare {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bs-header-fields {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
   }
 
   .bs-commit {
