@@ -14,6 +14,7 @@ import {
   selectVisibleBots,
   selectVisibleResult,
   hasFormErrors,
+  listAvatarKey,
   validateConfigForm,
   type Bootstrap,
   type DiffOverview,
@@ -641,6 +642,11 @@ test('the config form refuses an empty or unsafe repository before any request',
   assert.match(html, /aria-invalid="true"/)
   assert.match(html, /请填写合法的 GitHub 用户名或组织名/)
   assert.match(html, /请修正表单/)
+  // The inputs stop at the same lengths the manifest declares.
+  assert.match(html, /data-field="owner"[^>]*maxlength="100"|maxlength="100"[^>]*data-field="owner"/)
+  assert.match(html, /data-field="repo"[^>]*maxlength="100"|maxlength="100"[^>]*data-field="repo"/)
+  assert.match(html, /data-field="branch"[^>]*maxlength="128"|maxlength="128"[^>]*data-field="branch"/)
+  assert.match(html, /data-field="folder"[^>]*maxlength="256"|maxlength="256"[^>]*data-field="folder"/)
 
   const unsafe = validateConfigForm({
     owner: 'example',
@@ -654,4 +660,151 @@ test('the config form refuses an empty or unsafe repository before any request',
 
   const valid = validateConfigForm({ owner: 'example', repo: 'bots', branch: 'main', folder: 'bots', token: '' })
   assert.equal(hasFormErrors(valid), false)
+})
+
+// --- avatars and line-ending previews -----------------------------------------------------------
+
+test('a list avatar is an <img> once its object URL is known and a badge until then', () => {
+  const plain = renderPanel(configured())
+  assert.doesNotMatch(plain, /bs-avatar-photo/, 'nothing is loaded on the first render')
+  assert.match(plain, /bs-avatar bs-avatar-sm bs-avatar-mascot/)
+
+  const loaded = reduce(configured(), {
+    type: 'avatar/list-urls',
+    urls: { 'mascot:R3:#b5e3d8': 'blob:demo-mascot' },
+  })
+  const html = renderPanel(loaded)
+  assert.match(html, /<img class="bs-avatar bs-avatar-sm bs-avatar-photo" src="blob:demo-mascot" alt="">/)
+  assert.doesNotMatch(html, /bs-avatar-mascot/, 'the text badge is replaced, not doubled')
+})
+
+test('the list avatar cache survives opening and closing a diff', () => {
+  const key = 'mascot:R3:#b5e3d8'
+  const loaded = reduce(configured(), { type: 'avatar/list-urls', urls: { [key]: 'blob:demo-mascot' } })
+  const opened = reduce(loaded, {
+    type: 'diff/open',
+    identityKey: 'k1',
+    name: 'Review Bot',
+    specialty: 'Reviews pull requests for correctness.',
+  })
+  assert.deepEqual(opened.listAvatarUrls, { [key]: 'blob:demo-mascot' })
+
+  const withDiffAvatar = reduce(opened, { type: 'diff/avatar-url', side: 'remote', url: 'blob:diff-remote' })
+  assert.equal(withDiffAvatar.diff?.avatar.urls.remote, 'blob:diff-remote')
+  assert.deepEqual(withDiffAvatar.listAvatarUrls, { [key]: 'blob:demo-mascot' }, 'the two caches are separate')
+
+  const closed = reduce(withDiffAvatar, { type: 'diff/close' })
+  assert.equal(closed.diff, null)
+  assert.deepEqual(closed.listAvatarUrls, { [key]: 'blob:demo-mascot' }, 'closing a diff keeps list avatars')
+})
+
+test('an upload avatar is keyed by content and side', () => {
+  const remoteOnly = bot({
+    presence: 'remote-only',
+    enabledLocally: false,
+    avatar: { kind: 'upload', value: 'upload:0123456789abcdef', color: null, outfit: null, revision: 2, sha256: 'c'.repeat(64) },
+  })
+  assert.equal(listAvatarKey(remoteOnly.identityKey, remoteOnly.presence, remoteOnly.avatar), `upload:k1:remote:${'c'.repeat(64)}`)
+  assert.equal(listAvatarKey('k2', 'both', remoteOnly.avatar), `upload:k2:local:${'c'.repeat(64)}`)
+  assert.equal(listAvatarKey('k2', 'local-only', bot().avatar), 'mascot:R3:#b5e3d8')
+  assert.equal(listAvatarKey('k2', 'both', { kind: 'emoji', value: '🚀', color: null, outfit: null, revision: 1 }), null)
+})
+
+test('a zero-hunk text preview explains the line endings instead of showing "0 个差异块"', () => {
+  const opened = reduce(inDiff(), { type: 'diff/tab', tab: 'files' })
+  const previewed = reduce(opened, {
+    type: 'diff/preview',
+    relPath: 'skills/review/SKILL.md',
+    preview: {
+      kind: 'text-diff',
+      relPath: 'skills/review/SKILL.md',
+      totalHunks: 0,
+      offset: 0,
+      hunks: [],
+      truncatedByByteBudget: false,
+      eolOnlyDifference: true,
+      localEol: 'LF',
+      remoteEol: 'LF',
+      localTrailingNewline: true,
+      remoteTrailingNewline: false,
+      localHasBom: false,
+      remoteHasBom: false,
+    },
+  })
+  const html = renderPanel(previewed)
+  assert.match(html, /没有文本内容差异/)
+  assert.match(html, /文件末尾换行符不同/)
+  assert.match(html, /本机有末尾换行 ↔ 远端无末尾换行/)
+  assert.doesNotMatch(html, /共 0 个差异块/)
+})
+
+test('a zero-hunk preview names CRLF/LF and BOM differences too', () => {
+  const opened = reduce(inDiff(), { type: 'diff/tab', tab: 'files' })
+  const previewed = reduce(opened, {
+    type: 'diff/preview',
+    relPath: 'skills/review/SKILL.md',
+    preview: {
+      kind: 'text-diff',
+      relPath: 'skills/review/SKILL.md',
+      totalHunks: 0,
+      offset: 0,
+      hunks: [],
+      truncatedByByteBudget: false,
+      eolOnlyDifference: true,
+      localEol: 'CRLF',
+      remoteEol: 'LF',
+      localTrailingNewline: true,
+      remoteTrailingNewline: true,
+      localHasBom: true,
+      remoteHasBom: false,
+    },
+  })
+  const html = renderPanel(previewed)
+  assert.match(html, /行尾换行符不同（本机 CRLF ↔ 远端 LF）/)
+  assert.match(html, /UTF-8 BOM 不同（本机有 BOM ↔ 远端无 BOM）/)
+  assert.doesNotMatch(html, /共 0 个差异块/)
+})
+
+test('a SOUL.md that differs only in line endings never falls into a skeleton', () => {
+  const opened = inDiff({
+    soul: {
+      identical: false,
+      eolOnlyDifference: true,
+      hasBareCrWarning: false,
+      totalHunks: 0,
+      offset: 0,
+      hunks: [],
+    },
+  })
+  const html = renderPanel(opened)
+  assert.doesNotMatch(html, /bs-skeleton/, 'a finished, empty diff must not look like it is still loading')
+  assert.match(html, /没有需要合并的文本差异/)
+  assert.match(html, /文件末尾换行符不同/)
+})
+
+test('a token clear is titled 已清除, not 已保存', () => {
+  const form = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      configured: false,
+      config: { owner: '', repo: '', branch: 'main', folder: '' },
+      tokenConfigured: true,
+      bots: [],
+      lastSyncAt: null,
+      repoHeadSha: null,
+    }),
+  })
+  const cleared = reduce(form, {
+    type: 'form/notice',
+    notice: { tone: 'success', title: '已清除', text: '已清除本机保存的令牌。' },
+  })
+  const html = renderPanel(cleared)
+  assert.match(html, /已清除/)
+  assert.doesNotMatch(html, /已保存/, 'clearing is not saving')
+
+  const saved = reduce(form, {
+    type: 'form/notice',
+    notice: { tone: 'success', text: '同步仓库配置已保存。' },
+  })
+  assert.match(renderPanel(saved), /已保存/)
 })

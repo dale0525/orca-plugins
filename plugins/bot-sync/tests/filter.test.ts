@@ -124,3 +124,69 @@ test('categories follow the top-level folder', () => {
   assert.equal(categoryOf('corpus/chapter.txt'), 'corpus')
   assert.equal(categoryOf('notes/n.md'), 'other')
 })
+
+test('hashFile normalises line endings without ever reading the whole file at once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-normalize-'))
+  const lf = join(dir, 'lf.md')
+  const crlf = join(dir, 'crlf.md')
+  const extra = join(dir, 'extra.md')
+  const binary = join(dir, 'binary.bin')
+  try {
+    writeFileSync(lf, '# Title\n\nBody.\n')
+    writeFileSync(crlf, '# Title\r\n\r\nBody.\r\n')
+    writeFileSync(extra, '# Title\n\nBody.\n\n')
+    writeFileSync(binary, Buffer.from([0x00, 0x0a, 0x0d, 0x0a]))
+
+    const lfDigest = await hashFile(lf)
+    const crlfDigest = await hashFile(crlf)
+    const extraDigest = await hashFile(extra)
+    const binaryDigest = await hashFile(binary)
+
+    assert.notEqual(lfDigest.sha256, crlfDigest.sha256, 'the raw bytes really do differ')
+    assert.equal(lfDigest.normalizedTextSha256, crlfDigest.normalizedTextSha256)
+    assert.notEqual(
+      lfDigest.normalizedTextSha256,
+      extraDigest.normalizedTextSha256,
+      'only ONE trailing newline is ignored',
+    )
+    assert.equal(
+      lfDigest.normalizedTextSha256,
+      createHash('sha256').update(Buffer.from('# Title\n\nBody.', 'utf8')).digest('hex'),
+    )
+    assert.equal(binaryDigest.normalizedTextSha256, undefined, 'binary files get no text hash')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a large text file keeps the streaming digest and gets no normalised hash', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-normalize-large-'))
+  const file = join(dir, 'big.md')
+  const payload = Buffer.alloc(LARGE_TEXT_THRESHOLD + 1, 0x61)
+  writeFileSync(file, payload)
+  try {
+    const digest = await hashFile(file)
+    assert.equal(digest.size, payload.length)
+    assert.equal(digest.sha256, createHash('sha256').update(payload).digest('hex'))
+    assert.equal(digest.normalizedTextSha256, undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a CRLF split across two read chunks still normalises as one newline', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-normalize-chunk-'))
+  const file = join(dir, 'boundary.md')
+  // 64 KiB is the stream's chunk size: put the CR at the last byte of the first chunk.
+  const head = 'a'.repeat(64 * 1024 - 1)
+  writeFileSync(file, `${head}\r\nb\n`)
+  try {
+    const digest = await hashFile(file)
+    assert.equal(
+      digest.normalizedTextSha256,
+      createHash('sha256').update(Buffer.from(`${head}\nb`, 'utf8')).digest('hex'),
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

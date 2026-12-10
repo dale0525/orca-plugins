@@ -208,7 +208,7 @@ const BOTS = [
     localBotId: 'bot-local-2',
     localFolder: 'docs-curator',
     remoteSlug: 'docs-curator-bbbbbbbb',
-    avatar: { kind: 'mascot', value: 'mascot:B7', color: '#c7d2fe', outfit: null, revision: 1 },
+    avatar: UPLOAD_LOCAL,
     diffCounts: { ...NO_DIFF },
     updatedAt: 1_700_000_000_000,
   },
@@ -545,6 +545,22 @@ function previewMock() {
     }
   }
   const delay = (ms) => new Promise((done) => setTimeout(done, ms))
+
+  // An original, dependency-free stand-in for Orca's Mascot artwork: a rounded tile, a face and the
+  // id, tinted with the Bot's colour. Nothing is copied from Orca's own SVG assets.
+  const mascotSvg = (mascotId, color) => {
+    if (!/^[A-Z]\d+$/.test(mascotId || '')) return null
+    const background = /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#b3dbf4'
+    return [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img">',
+      `<rect width="64" height="64" rx="14" fill="${background}"/>`,
+      '<circle cx="23" cy="27" r="4.5" fill="#18181b" opacity="0.78"/>',
+      '<circle cx="41" cy="27" r="4.5" fill="#18181b" opacity="0.78"/>',
+      '<path d="M21 41 Q32 49 43 41" fill="none" stroke="#18181b" stroke-width="3.5" stroke-linecap="round" opacity="0.78"/>',
+      `<text x="32" y="59" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9" fill="#18181b" opacity="0.8">${mascotId}</text>`,
+      '</svg>',
+    ].join('')
+  }
   const clone = (value) => JSON.parse(JSON.stringify(value === undefined ? null : value))
   const count = (choices, direction) => Object.values(choices || {}).filter((value) => value === direction).length
 
@@ -634,6 +650,11 @@ function previewMock() {
     },
     async 'config.save'(input) {
       await delay(220)
+      // Mirrors the worker: clearing the token is a security action that never needs a valid form.
+      if (input?.clearToken) {
+        state.tokenConfigured = false
+        return { ok: true, config: state.config, tokenConfigured: state.tokenConfigured }
+      }
       const owner = (input.owner || '').trim()
       const repo = (input.repo || '').trim()
       const branch = (input.branch || '').trim() || 'main'
@@ -649,8 +670,7 @@ function previewMock() {
       }
       state.config = { owner, repo, branch, folder }
       state.configured = Boolean(state.config.owner && state.config.repo)
-      if (input.clearToken) state.tokenConfigured = false
-      else if (typeof input.token === 'string' && input.token.trim()) state.tokenConfigured = true
+      if (typeof input.token === 'string' && input.token.trim()) state.tokenConfigured = true
       return { ok: true, config: state.config, tokenConfigured: state.tokenConfigured }
     },
     async 'config.testConnection'(input) {
@@ -773,6 +793,11 @@ function previewMock() {
           },
         ],
       }
+    },
+    async 'avatar.getMascotSvg'(input) {
+      const svg = mascotSvg(input.mascotId, input.color)
+      if (!svg) return { available: false }
+      return { available: true, mimeType: 'image/svg+xml', svg }
     },
     async 'diff.getAvatarChunk'(input) {
       const image = data.images[input.side]

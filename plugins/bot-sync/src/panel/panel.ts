@@ -3,7 +3,7 @@
 // long as the DOM that shows them.
 import type { OrcaFrameApi } from 'orca/frame'
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
-import type { MetaFieldDiff, SyncDirection, SyncJobEnvelope } from '../shared/types.ts'
+import type { AvatarDescriptor, BotListItem, MetaFieldDiff, SyncDirection, SyncJobEnvelope } from '../shared/types.ts'
 import type {
   ConfigForm,
   DiffTab,
@@ -14,13 +14,15 @@ import type {
   PanelError,
   PanelState,
 } from './state.ts'
-import { createInitialState, hasFormErrors, reduce, selectManualPort, selectSubmitGate, validateConfigForm } from './state.ts'
+import { createInitialState, hasFormErrors, listAvatarKey, reduce, selectManualPort, selectSubmitGate, validateConfigForm } from './state.ts'
 import { renderPanel } from './render.ts'
 
 const SOUL_PAGE_SIZE = 20
 const FILE_SEARCH_DEBOUNCE_MS = 320
 const JOB_POLL_MS = 900
 const LONG_JOB_TIMEOUT_MS = 120_000
+/** Four avatar requests at a time: enough to fill a list quickly, few enough to stay polite. */
+const LIST_AVATAR_CONCURRENCY = 4
 
 type JobKind = 'refresh' | 'apply' | 'publish' | 'delete-remote' | 'conflict'
 type JobLike = SyncJobEnvelope
@@ -35,7 +37,13 @@ let activeJob: { jobId: string; kind: JobKind | null } | null = null
 let pollTimer: number | null = null
 let fileSearchTimer: number | null = null
 const finishedJobs = new Set<string>()
+/** Object URLs of the open diff's avatar panes. Released as soon as the diff closes. */
 const avatarUrls = new Map<string, string>()
+/** Object URLs of the Bot list, keyed by avatar content; they outlive any diff view. */
+const listAvatarUrls = new Map<string, string>()
+const listAvatarQueue: (() => Promise<void>)[] = []
+const listAvatarInFlight = new Set<string>()
+let listAvatarRunning = 0
 let restartTrigger: HTMLElement | null = null
 let noticeTimer: number | null = null
 let modalWasOpen = false
@@ -80,13 +88,102 @@ function describeError(error: unknown): PanelError {
 
 function dispatch(action: PanelAction): void {
   state = reduce(state, action)
-  if (!state.diff) releaseAllAvatarUrls()
+  // Leaving the diff frees only the diff's own object URLs; the list keeps its avatars.
+  if (!state.diff) releaseDiffAvatarUrls()
   render()
+  if (
+    action.type === 'bootstrap/loaded' ||
+    action.type === 'bots/replaced' ||
+    // Enabling a Bot replaces the list too: the new cards need their avatars just as much.
+    action.type === 'pending/replaced'
+  ) {
+    pruneListAvatarUrls()
+    queueListAvatars()
+  }
 }
 
-function releaseAllAvatarUrls(): void {
+function releaseDiffAvatarUrls(): void {
   for (const url of avatarUrls.values()) URL.revokeObjectURL(url)
   avatarUrls.clear()
+}
+
+function revokeListAvatarUrls(): void {
+  for (const url of listAvatarUrls.values()) URL.revokeObjectURL(url)
+  listAvatarUrls.clear()
+  listAvatarQueue.length = 0
+  listAvatarInFlight.clear()
+}
+
+function publishListAvatarUrls(): void {
+  dispatch({ type: 'avatar/list-urls', urls: Object.fromEntries(listAvatarUrls) })
+}
+
+function setListAvatarUrl(key: string, url: string | null): void {
+  const previous = listAvatarUrls.get(key)
+  if (previous && previous !== url) URL.revokeObjectURL(previous)
+  if (url) listAvatarUrls.set(key, url)
+  else listAvatarUrls.delete(key)
+  publishListAvatarUrls()
+}
+
+/** Drops the object URLs of avatars no longer in the list; a Bot that kept its avatar keeps its URL. */
+function pruneListAvatarUrls(): void {
+  const keep = new Set<string>()
+  for (const bot of state.bots) {
+    const key = listAvatarKey(bot.identityKey, bot.presence, bot.avatar)
+    if (key) keep.add(key)
+  }
+  let changed = false
+  for (const key of [...listAvatarUrls.keys()]) {
+    if (keep.has(key)) continue
+    const url = listAvatarUrls.get(key)
+    if (url) URL.revokeObjectURL(url)
+    listAvatarUrls.delete(key)
+    changed = true
+  }
+  if (changed) publishListAvatarUrls()
+}
+
+function pumpListAvatars(): void {
+  while (listAvatarRunning < LIST_AVATAR_CONCURRENCY && listAvatarQueue.length > 0) {
+    const task = listAvatarQueue.shift()
+    if (!task) return
+    listAvatarRunning += 1
+    void task().finally(() => {
+      listAvatarRunning -= 1
+      pumpListAvatars()
+    })
+  }
+}
+
+function queueListAvatars(): void {
+  for (const bot of state.bots) {
+    const key = listAvatarKey(bot.identityKey, bot.presence, bot.avatar)
+    if (!key || listAvatarUrls.has(key) || listAvatarInFlight.has(key)) continue
+    listAvatarInFlight.add(key)
+    listAvatarQueue.push(async () => {
+      try {
+        const url = await fetchListAvatarUrl(bot)
+        if (!url) return
+        // The list may have been replaced or pruned while the request was in flight: drop the orphan.
+        const stillWanted =
+          listAvatarInFlight.has(key) &&
+          state.bots.some(
+            (entry) => listAvatarKey(entry.identityKey, entry.presence, entry.avatar) === key,
+          )
+        if (!stillWanted) {
+          URL.revokeObjectURL(url)
+          return
+        }
+        setListAvatarUrl(key, url)
+      } catch {
+        // An avatar that cannot be read is not an error worth failing the list over.
+      } finally {
+        listAvatarInFlight.delete(key)
+      }
+    })
+  }
+  pumpListAvatars()
 }
 
 function modalFocusables(modal: HTMLElement): HTMLElement[] {
@@ -320,7 +417,7 @@ function releaseAvatarUrls(identityKey: string): void {
   }
 }
 
-async function fetchAvatarUrl(identityKey: string, side: 'local' | 'remote'): Promise<string | null> {
+async function fetchUploadAvatarUrl(identityKey: string, side: 'local' | 'remote'): Promise<string | null> {
   const first = await ask('diff.getAvatarChunk', { identityKey, side, chunkIndex: 0 })
   if (!first.available || !first.base64Chunk) return null
   const parts = [first.base64Chunk]
@@ -336,10 +433,44 @@ async function fetchAvatarUrl(identityKey: string, side: 'local' | 'remote'): Pr
   return URL.createObjectURL(new Blob([bytes], { type: first.mimeType ?? 'image/png' }))
 }
 
+function mascotIdOf(value: string | null): string | null {
+  if (!value) return null
+  const id = value.includes(':') ? value.slice(value.indexOf(':') + 1) : value
+  return id.length > 0 ? id : null
+}
+
+/** Orca's own Mascot SVG, fetched as text and shown through a blob URL: never spliced into markup. */
+async function fetchMascotUrl(avatar: AvatarDescriptor): Promise<string | null> {
+  const mascotId = mascotIdOf(avatar.value)
+  if (!mascotId) return null
+  const answer = await ask('avatar.getMascotSvg', { mascotId, color: avatar.color })
+  if (!answer.available || typeof answer.svg !== 'string' || answer.svg.length === 0) return null
+  return URL.createObjectURL(new Blob([answer.svg], { type: answer.mimeType ?? 'image/svg+xml' }))
+}
+
+async function fetchAvatarUrl(
+  identityKey: string,
+  side: 'local' | 'remote',
+  avatar: AvatarDescriptor,
+): Promise<string | null> {
+  if (avatar.kind === 'mascot') return fetchMascotUrl(avatar)
+  if (avatar.kind !== 'upload') return null
+  return fetchUploadAvatarUrl(identityKey, side)
+}
+
+/** One list card's avatar; the cache key is computed from the same descriptor by `state.ts`. */
+async function fetchListAvatarUrl(bot: BotListItem): Promise<string | null> {
+  if (bot.avatar.kind === 'mascot') return fetchMascotUrl(bot.avatar)
+  if (bot.avatar.kind !== 'upload') return null
+  return fetchUploadAvatarUrl(bot.identityKey, bot.presence === 'remote-only' ? 'remote' : 'local')
+}
+
 async function loadAvatarSide(identityKey: string, side: 'local' | 'remote'): Promise<void> {
+  const avatar = state.diff?.identityKey === identityKey ? state.diff.avatar[side] : null
+  if (!avatar) return
   dispatch({ type: 'diff/avatar-loading', side, loading: true })
   try {
-    const url = await fetchAvatarUrl(identityKey, side)
+    const url = await fetchAvatarUrl(identityKey, side, avatar)
     if (state.diff?.identityKey !== identityKey) {
       if (url) URL.revokeObjectURL(url)
       return
@@ -366,8 +497,9 @@ async function loadOverview(identityKey: string): Promise<void> {
     })
     dispatch({ type: 'diff/overview', overview })
     releaseAvatarUrls(identityKey)
-    if (overview.avatar.local.kind === 'upload') void loadAvatarSide(identityKey, 'local')
-    if (overview.avatar.remote.kind === 'upload') void loadAvatarSide(identityKey, 'remote')
+    const avatarKinds: AvatarDescriptor['kind'][] = ['upload', 'mascot']
+    if (avatarKinds.includes(overview.avatar.local.kind)) void loadAvatarSide(identityKey, 'local')
+    if (avatarKinds.includes(overview.avatar.remote.kind)) void loadAvatarSide(identityKey, 'remote')
   } catch (error) {
     dispatch({ type: 'diff/failed', message: describeError(error).message })
   }
@@ -616,7 +748,11 @@ async function saveConfig(clearToken: boolean): Promise<void> {
     dispatch({ type: 'form/saving', saving: false })
     dispatch({
       type: 'form/notice',
-      notice: { tone: 'success', text: clearToken ? '已清除本机保存的令牌。' : '同步仓库配置已保存。' },
+      notice: {
+        tone: 'success',
+        ...(clearToken ? { title: '已清除' } : {}),
+        text: clearToken ? '已清除本机保存的令牌。' : '同步仓库配置已保存。',
+      },
     })
     if (clearToken) return
     const configured = result.config.owner.length > 0 && result.config.repo.length > 0
@@ -923,7 +1059,8 @@ function start(): void {
     }
   })
   window.addEventListener('pagehide', () => {
-    releaseAllAvatarUrls()
+    releaseDiffAvatarUrls()
+    revokeListAvatarUrls()
     stopPolling()
   })
   render()

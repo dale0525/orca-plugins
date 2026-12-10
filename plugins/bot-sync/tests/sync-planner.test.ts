@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { createGitEngine, type GitEngine } from '../src/core/git-engine.ts'
 import { computeBotIdentity, deriveRemoteSlug } from '../src/core/identity.ts'
+import { LARGE_TEXT_THRESHOLD } from '../src/core/filter.ts'
 import { computeContentHash } from '../src/core/local-store.ts'
 import { loadQueue } from '../src/core/pending-queue.ts'
 import { createSyncPlanner, type SyncPlanner } from '../src/core/sync-planner.ts'
@@ -1151,6 +1152,233 @@ test('bootstrap reads local state without starting a network clone', async () =>
     assert.equal(extras.bots.length, 3)
     assert.equal(extras.activeJob, null)
     assert.equal(existsSync(join(fixture.root, 'planner-cache')), false)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// --- line endings are not content ---------------------------------------------------------------
+
+const EOL_SKILL_LOCAL = '# example\n\nBody.\n'
+const EOL_SKILL_REMOTE = '# example\n\nBody.'
+
+function eolFixture(localSkill: string, remoteSkill: string): Fixture {
+  return makeFixture([
+    {
+      id: 'bot-editor',
+      name: 'Editor',
+      folder: 'editor',
+      agent: 'pi',
+      soul: '# Editor\n\nEdits text.\n',
+      avatar: 'mascot:A1',
+      files: { 'skills/example/SKILL.md': localSkill },
+    },
+  ])
+}
+
+async function eolPlanner(fixture: Fixture, remoteSkill: string): Promise<SyncPlanner> {
+  const engine = seedEngine(fixture)
+  await engine.ensureClone()
+  await seedRemoteBot(engine, {
+    name: 'Editor',
+    soul: '# Editor\n\nEdits text.\n',
+    avatar: { kind: 'mascot', value: 'mascot:A1', color: null, outfit: null, revision: 1 },
+    files: { 'skills/example/SKILL.md': remoteSkill },
+  })
+  await engine.commitAndPush('eol seed')
+  return makePlanner(fixture)
+}
+
+test('a file that differs only in its trailing newline is not a change', async () => {
+  const fixture = eolFixture(EOL_SKILL_LOCAL, EOL_SKILL_REMOTE)
+  try {
+    const planner = await eolPlanner(fixture, EOL_SKILL_REMOTE)
+    const job = await planner.refresh(false)
+    const editor = (job.result?.bots ?? []).find((bot) => bot.name === 'Editor')
+    assert.ok(editor)
+    assert.equal(editor.diffCounts.filesChanged, 0, 'skills/example/SKILL.md reads identically')
+    assert.equal(editor.status, 'synced')
+
+    const preview = await planner.getFilePreview({
+      identityKey: editor.identityKey,
+      relPath: 'skills/example/SKILL.md',
+    })
+    assert.equal(preview.kind, 'text-diff')
+    if (preview.kind !== 'text-diff') return
+    assert.equal(preview.totalHunks, 0)
+    assert.equal(preview.eolOnlyDifference, true)
+    assert.equal(preview.localEol, 'LF')
+    assert.equal(preview.remoteEol, 'LF')
+    assert.equal(preview.localTrailingNewline, true)
+    assert.equal(preview.remoteTrailingNewline, false)
+    assert.equal(preview.localHasBom, false)
+    assert.equal(preview.remoteHasBom, false)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a file that differs only in CRLF vs LF is not a change either', async () => {
+  const fixture = eolFixture('# example\r\n\r\nBody.\r\n', EOL_SKILL_LOCAL)
+  try {
+    const planner = await eolPlanner(fixture, EOL_SKILL_LOCAL)
+    const job = await planner.refresh(false)
+    const editor = (job.result?.bots ?? []).find((bot) => bot.name === 'Editor')
+    assert.ok(editor)
+    assert.equal(editor.diffCounts.filesChanged, 0)
+    assert.equal(editor.status, 'synced')
+
+    const preview = await planner.getFilePreview({
+      identityKey: editor.identityKey,
+      relPath: 'skills/example/SKILL.md',
+    })
+    assert.equal(preview.kind, 'text-diff')
+    if (preview.kind !== 'text-diff') return
+    assert.equal(preview.totalHunks, 0)
+    assert.equal(preview.eolOnlyDifference, true)
+    assert.equal(preview.localEol, 'CRLF')
+    assert.equal(preview.remoteEol, 'LF')
+    assert.equal(preview.localTrailingNewline, true)
+    assert.equal(preview.remoteTrailingNewline, true)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a UTF-8 BOM difference is a real diff and says so', async () => {
+  const local = `\uFEFF${EOL_SKILL_LOCAL}`
+  const fixture = eolFixture(local, EOL_SKILL_LOCAL)
+  try {
+    const planner = await eolPlanner(fixture, EOL_SKILL_LOCAL)
+    const job = await planner.refresh(false)
+    const editor = (job.result?.bots ?? []).find((bot) => bot.name === 'Editor')
+    assert.ok(editor)
+    assert.equal(editor.diffCounts.filesChanged, 1, 'a BOM changes the first line, so it is a diff')
+
+    const preview = await planner.getFilePreview({
+      identityKey: editor.identityKey,
+      relPath: 'skills/example/SKILL.md',
+    })
+    assert.equal(preview.kind, 'text-diff')
+    if (preview.kind !== 'text-diff') return
+    assert.ok(preview.totalHunks >= 1)
+    assert.equal(preview.localHasBom, true)
+    assert.equal(preview.remoteHasBom, false)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an extra blank line is still a change', async () => {
+  const fixture = eolFixture('# example\n\nBody.\n\n', EOL_SKILL_REMOTE)
+  try {
+    const planner = await eolPlanner(fixture, EOL_SKILL_REMOTE)
+    const job = await planner.refresh(false)
+    const editor = (job.result?.bots ?? []).find((bot) => bot.name === 'Editor')
+    assert.ok(editor)
+    assert.equal(editor.diffCounts.filesChanged, 1, 'only ONE trailing newline is ignored')
+    assert.equal(editor.status, 'modified')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// --- large and binary previews never read the file body ------------------------------------------
+
+const BIG_TEXT = 'a'.repeat(LARGE_TEXT_THRESHOLD + 1024)
+const BINARY_TEXT = 'bin\u0000ary'
+
+function largeBinaryFixture(remoteBig: string, remoteBinary: string): Fixture {
+  return makeFixture([
+    {
+      id: 'bot-bulky',
+      name: 'Bulky',
+      folder: 'bulky',
+      agent: 'pi',
+      soul: '# Bulky\n\nCarries large files.\n',
+      avatar: 'mascot:A1',
+      files: { 'corpus/big.txt': BIG_TEXT, 'corpus/blob.bin': BINARY_TEXT },
+    },
+  ])
+}
+
+async function seedLargeBinary(fixture: Fixture, big: string, binary: string): Promise<SyncPlanner> {
+  const engine = seedEngine(fixture)
+  await engine.ensureClone()
+  await seedRemoteBot(engine, {
+    name: 'Bulky',
+    soul: '# Bulky\n\nCarries large files.\n',
+    avatar: { kind: 'mascot', value: 'mascot:A1', color: null, outfit: null, revision: 1 },
+    files: { 'corpus/big.txt': big, 'corpus/blob.bin': binary },
+  })
+  await engine.commitAndPush('bulky seed')
+  return makePlanner(fixture)
+}
+
+/** Makes the local copies unreadable, so any attempt to open them fails loudly. */
+function sealLocalFiles(fixture: Fixture): () => void {
+  const paths = [join(fixture.botsRoot, 'bulky', 'corpus', 'big.txt'), join(fixture.botsRoot, 'bulky', 'corpus', 'blob.bin')]
+  for (const path of paths) chmodSync(path, 0o000)
+  return () => {
+    for (const path of paths) chmodSync(path, 0o644)
+  }
+}
+
+test('a modified large or binary file is described without opening it', async () => {
+  const fixture = largeBinaryFixture(`${BIG_TEXT}x`, 'remote\u0000blob')
+  try {
+    const planner = await seedLargeBinary(fixture, `${BIG_TEXT}x`, 'remote\u0000blob')
+    const job = await planner.refresh(false)
+    const bulky = (job.result?.bots ?? []).find((bot) => bot.name === 'Bulky')
+    assert.ok(bulky)
+    assert.equal(bulky.diffCounts.filesChanged, 2)
+
+    const unseal = sealLocalFiles(fixture)
+    try {
+      const big = await planner.getFilePreview({ identityKey: bulky.identityKey, relPath: 'corpus/big.txt' })
+      assert.equal(big.kind, 'large-summary')
+      if (big.kind === 'large-summary') {
+        assert.ok((big.localSize ?? 0) > LARGE_TEXT_THRESHOLD)
+        assert.match(big.note, /只比较摘要/)
+      }
+
+      const blob = await planner.getFilePreview({ identityKey: bulky.identityKey, relPath: 'corpus/blob.bin' })
+      assert.equal(blob.kind, 'binary')
+    } finally {
+      unseal()
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an identical large or binary file is summarised from metadata instead of throwing', async () => {
+  const fixture = largeBinaryFixture(BIG_TEXT, BINARY_TEXT)
+  try {
+    const planner = await seedLargeBinary(fixture, BIG_TEXT, BINARY_TEXT)
+    const job = await planner.refresh(false)
+    const bulky = (job.result?.bots ?? []).find((bot) => bot.name === 'Bulky')
+    assert.ok(bulky)
+    assert.equal(bulky.diffCounts.filesChanged, 0, 'identical bytes are never a diff')
+
+    const unseal = sealLocalFiles(fixture)
+    try {
+      const big = await planner.getFilePreview({ identityKey: bulky.identityKey, relPath: 'corpus/big.txt' })
+      assert.equal(big.kind, 'large-summary', 'the size metadata is enough; the body is never read')
+
+      const blob = await planner.getFilePreview({ identityKey: bulky.identityKey, relPath: 'corpus/blob.bin' })
+      assert.equal(blob.kind, 'binary')
+
+      await assert.rejects(
+        () => planner.getFilePreview({ identityKey: bulky.identityKey, relPath: 'corpus/missing.txt' }),
+        (error: unknown) => {
+          assert.equal((error as { code?: string }).code, 'invalid_params')
+          return true
+        },
+      )
+    } finally {
+      unseal()
+    }
   } finally {
     fixture.cleanup()
   }

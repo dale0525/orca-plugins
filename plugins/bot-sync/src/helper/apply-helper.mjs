@@ -650,36 +650,108 @@ export function safeRelaunchTarget(target, platform) {
   if (target.startsWith('-')) return false
   if (!existsSync(target)) return false
   if (platform === 'darwin' && !target.endsWith('.app')) return false
+  if (platform === 'win32' && !/\.exe$/i.test(target)) return false
   return true
+}
+
+/**
+ * Orca runs its plugin host with `ELECTRON_RUN_AS_NODE=1` and its own IPC channel variables. Handing
+ * those to the relaunched app makes Electron start as a headless Node script that exits at once, so
+ * every relaunch path builds its environment from here instead of inheriting `process.env`.
+ * Windows environment keys are case insensitive, so the match is too.
+ */
+export function buildRelaunchEnv(base = process.env) {
+  const env = { ...base }
+  for (const key of Object.keys(env)) {
+    if (RELAUNCH_ENV_DROP.has(key.toUpperCase())) delete env[key]
+  }
+  return env
+}
+
+const RELAUNCH_ENV_DROP = new Set([
+  'ELECTRON_RUN_AS_NODE',
+  'NODE_CHANNEL_FD',
+  'NODE_CHANNEL_SERIALIZATION_MODE',
+  'NODE_OPTIONS',
+  'ELECTRON_NO_ATTACH_CONSOLE',
+])
+
+const RELAUNCH_BACKOFF_MS = 500
+const OPEN_TIMEOUT_MS = 10_000
+const OPEN_RETRY_DELAY_MS = 1_000
+
+/** `/usr/bin/open` is awaited so its exit status can be reported instead of assumed. */
+function openOnce(execFileImpl, args, env) {
+  return new Promise((resolvePromise) => {
+    try {
+      execFileImpl('/usr/bin/open', args, { env, timeout: OPEN_TIMEOUT_MS }, (error, stdout, stderr) => {
+        if (!error) {
+          resolvePromise({ ok: true, detail: '' })
+          return
+        }
+        const detail = [error.message, typeof stderr === 'string' ? stderr.trim() : '']
+          .filter(Boolean)
+          .join('; ')
+        resolvePromise({ ok: false, detail })
+      })
+    } catch (error) {
+      resolvePromise({ ok: false, detail: error && error.message ? error.message : String(error) })
+    }
+  })
 }
 
 /**
  * `spawn` with `shell: false` on every platform. Windows gets the executable directly instead of
  * `cmd.exe /c start`, whose command interpreter would split a path such as `C:\\Users\\R&D\\...`.
+ * macOS waits for `open` and retries once with `-n`, because the old instance may still be releasing
+ * its LaunchServices registration when the relaunch is attempted.
  */
-export function relaunch(job, log, spawnImpl = spawn) {
+export async function relaunch(job, log, deps = {}) {
   const platform = job.platform || process.platform
   if (!safeRelaunchTarget(job.relaunchTarget, platform)) {
     log(`refused to relaunch an invalid target: ${String(job.relaunchTarget)}`)
     return false
   }
+  const execFileImpl = deps.execFileImpl ?? execFile
+  const spawnImpl = deps.spawnImpl ?? spawn
+  const sleepImpl = deps.sleepImpl ?? sleep
+  const env = buildRelaunchEnv()
   try {
     if (platform === 'darwin') {
-      const child = spawnImpl('/usr/bin/open', ['-a', job.relaunchTarget], {
-        detached: true,
-        stdio: 'ignore',
-      })
-      child.unref()
-    } else if (platform === 'win32') {
+      const first = await openOnce(execFileImpl, ['-a', job.relaunchTarget], env)
+      if (first.ok) {
+        log(`relaunched ${job.relaunchTarget}`)
+        return true
+      }
+      log(`open -a failed (${first.detail}); retrying with -n in ${OPEN_RETRY_DELAY_MS} ms`)
+      await sleepImpl(OPEN_RETRY_DELAY_MS)
+      const second = await openOnce(execFileImpl, ['-n', '-a', job.relaunchTarget], env)
+      if (second.ok) {
+        log(`relaunched ${job.relaunchTarget} with -n`)
+        return true
+      }
+      log(`relaunch failed: open -n -a ${job.relaunchTarget}: ${second.detail}`)
+      return false
+    }
+    if (platform === 'win32') {
+      // Never `windowsHide: true` here: on Win32 that maps to SW_HIDE and hides Orca's own window.
       const child = spawnImpl(job.relaunchTarget, [], {
         detached: true,
         stdio: 'ignore',
-        windowsHide: true,
+        windowsHide: false,
         shell: false,
+        env,
+      })
+      // A detached child cannot report through the parent's exit code; log its spawn failure instead.
+      child.on?.('error', (error) => {
+        log(`relaunch failed: ${job.relaunchTarget}: ${error && error.message ? error.message : String(error)}`)
       })
       child.unref()
     } else {
-      const child = spawnImpl(job.relaunchTarget, [], { detached: true, stdio: 'ignore' })
+      const child = spawnImpl(job.relaunchTarget, [], { detached: true, stdio: 'ignore', env })
+      child.on?.('error', (error) => {
+        log(`relaunch failed: ${job.relaunchTarget}: ${error && error.message ? error.message : String(error)}`)
+      })
       child.unref()
     }
     log(`relaunched ${job.relaunchTarget}`)
@@ -706,7 +778,7 @@ async function main() {
   const writeResult = (result) => {
     writeFileSync(job.resultPath, JSON.stringify(result, null, 2), 'utf8')
   }
-  const finish = (status, applied, summaries, extra = {}) => {
+  const finish = async (status, applied, summaries, extra = {}) => {
     writeResult({
       jobId: job.jobId,
       status,
@@ -715,7 +787,13 @@ async function main() {
       finishedAt: Date.now(),
       ...extra,
     })
-    if (!job.skipRelaunch) relaunch(job, log)
+    if (job.skipRelaunch) return
+    // Give LaunchServices (macOS) and Chromium's single-instance lock (Windows) time to clear: a
+    // relaunch that races the old instance dies before it can show a window.
+    const configured = Number(job.relaunchDelayMs)
+    const delayMs = Number.isFinite(configured) ? Math.max(0, configured) : RELAUNCH_BACKOFF_MS
+    if (delayMs > 0) await sleep(delayMs)
+    await relaunch(job, log)
   }
 
   const releaseLock = acquireLock(join(jobDir, 'apply-helper.lock'), log)
@@ -725,7 +803,7 @@ async function main() {
     const quit = await quitOrca(job, log)
     if (!quit) {
       log('Orca did not exit; nothing was written')
-      finish('aborted_orca_still_running', 0, [], {
+      await finish('aborted_orca_still_running', 0, [], {
         errorMessage: 'Orca was still running after 30 seconds; the database was left untouched',
       })
       return
@@ -733,7 +811,7 @@ async function main() {
 
     const profileDir = dirname(job.dbPath)
     if (!(await waitForSqliteLock(job.dbPath, log))) {
-      finish('aborted_orca_still_running', 0, [], {
+      await finish('aborted_orca_still_running', 0, [], {
         errorMessage: 'profile-state.db is still locked after Orca exited; the database was left untouched',
       })
       return
@@ -764,7 +842,7 @@ async function main() {
     } catch (error) {
       db.close()
       log(`backup failed: ${error && error.message}`)
-      finish('failed', 0, [], { errorMessage: `backup failed: ${error && error.message}` })
+      await finish('failed', 0, [], { errorMessage: `backup failed: ${error && error.message}` })
       return
     }
 
@@ -812,7 +890,7 @@ async function main() {
               .join(', ')}`,
           )
           db.close()
-          finish('cas_conflict', 0, [], {
+          await finish('cas_conflict', 0, [], {
             backupPath,
             errorMessage: `profile-state.db changed since the queue was built (${drifted
               .map((entry) => entry.domain)
@@ -917,7 +995,7 @@ async function main() {
       }
       db.close()
       log(`transaction failed: ${error && error.message}`)
-      finish('failed', 0, [], {
+      await finish('failed', 0, [], {
         backupPath,
         errorMessage: `transaction failed: ${error && error.message}`,
       })
@@ -928,7 +1006,7 @@ async function main() {
     finaliseDirectories(job, job.ops, log)
     // A successful transaction always drains the queue, even when every op was already applied.
     rmSync(job.pendingQueuePath, { force: true })
-    finish('succeeded', applied, summaries, { backupPath })
+    await finish('succeeded', applied, summaries, { backupPath })
   } finally {
     releaseLock()
   }

@@ -59,6 +59,7 @@ import {
   type LocalSnapshot,
 } from './local-store.ts'
 import { resolveContainedPath } from './safe-path.ts'
+import { defaultResourcesPath, resolveMascotSvg } from './mascot-assets.ts'
 import {
   buildTargetBaselines,
   cancelOp,
@@ -108,6 +109,7 @@ export interface RemoteFileMeta {
   size: number
   sha256: string
   isBinary: boolean
+  normalizedTextSha256?: string
 }
 
 export interface LocalBotView {
@@ -168,6 +170,8 @@ export interface SyncPlannerOptions {
   platform?: NodeJS.Platform
   relaunchTarget?: string
   orcaMainPid?: number
+  /** Defaults to the running Electron host's `process.resourcesPath`; test seam. */
+  resourcesPath?: string | null
   /** Test seam: never open Orca after the helper applies. */
   skipRelaunch?: boolean
   launchHelper?: (options: LaunchHelperOptions) => LaunchHelperResult
@@ -196,6 +200,13 @@ export type FilePreviewPayload =
       offset: number
       hunks: SoulHunk[]
       truncatedByByteBudget: boolean
+      eolOnlyDifference: boolean
+      localEol: 'LF' | 'CRLF'
+      remoteEol: 'LF' | 'CRLF'
+      localTrailingNewline: boolean
+      remoteTrailingNewline: boolean
+      localHasBom: boolean
+      remoteHasBom: boolean
     }
 
 export interface DiffOverviewPayload {
@@ -418,6 +429,11 @@ export interface SyncPlanner {
     base64Chunk?: string
     sha256?: string
   }>
+  getMascotSvg(input: { mascotId: string; color?: string | null }): {
+    available: boolean
+    mimeType?: 'image/svg+xml'
+    svg?: string
+  }
   applySelection(input: {
     identityKey: string
     soulChoices: Record<string, SyncDirection>
@@ -673,6 +689,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           size: digest.size,
           sha256: digest.sha256,
           isBinary: digest.isBinary,
+          ...(digest.normalizedTextSha256 ? { normalizedTextSha256: digest.normalizedTextSha256 } : {}),
         })
       }
       views.push({
@@ -763,6 +780,16 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const category = categoryOf(relPath)
       if (local && remote) {
         if (local.sha256 === remote.sha256) continue
+        // Same rule as SOUL.md: a text file whose bytes differ only in line endings or a trailing
+        // newline reads identically on both machines, so it is not a difference to resolve.
+        if (
+          !local.isBinary &&
+          !remote.isBinary &&
+          local.normalizedTextSha256 !== undefined &&
+          local.normalizedTextSha256 === remote.normalizedTextSha256
+        ) {
+          continue
+        }
         items.push({
           relPath,
           category,
@@ -902,8 +929,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     return items
   }
 
-  const findPair = async (identityKey: string): Promise<BotPair> => {
-    const state = await getState()
+  const findPair = async (identityKey: string, clone = true): Promise<BotPair> => {
+    const state = await getState(clone)
     const pair = state.pairs.find((entry) => entry.identityKey === identityKey)
     if (!pair) throw plannerError('invalid_params', `unknown Bot ${identityKey}`)
     return pair
@@ -1196,36 +1223,65 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         throw plannerError('invalid_params', `${input.relPath} is not a portable relative path`)
       }
       const item = fileDiffItems(pair).find((entry) => entry.relPath === input.relPath)
-      if (!item) throw plannerError('invalid_params', `${input.relPath} is not part of the diff`)
-      if (item.isBinary || item.isLargeText) {
+      // A file the list layer skipped (line endings only) has no `item`, but its metadata still decides
+      // whether reading it whole is allowed — resolve that before any file is opened.
+      const localMeta = pair.local?.files.find((file) => file.relPath === input.relPath) ?? null
+      const remoteMeta = pair.remote?.files.find((file) => file.relPath === input.relPath) ?? null
+      if (!item && !localMeta && !remoteMeta) {
+        throw plannerError('invalid_params', `${input.relPath} is not part of the diff`)
+      }
+      const isBinary = item?.isBinary ?? Boolean(localMeta?.isBinary || remoteMeta?.isBinary)
+      const isLargeText =
+        item?.isLargeText ??
+        (!(localMeta?.isBinary || remoteMeta?.isBinary) &&
+          Math.max(localMeta?.size ?? 0, remoteMeta?.size ?? 0) > LARGE_TEXT_THRESHOLD)
+      if (isBinary || isLargeText) {
+        // Never open a binary or oversized file just to describe it: the digest metadata is enough.
+        const localSize = item?.localSize ?? localMeta?.size
+        const remoteSize = item?.remoteSize ?? remoteMeta?.size
+        const localSha256 = item?.localSha256 ?? localMeta?.sha256
+        const remoteSha256 = item?.remoteSha256 ?? remoteMeta?.sha256
         return {
-          kind: item.isBinary ? ('binary' as const) : ('large-summary' as const),
-          relPath: item.relPath,
-          ...(item.localSize !== undefined ? { localSize: item.localSize } : {}),
-          ...(item.remoteSize !== undefined ? { remoteSize: item.remoteSize } : {}),
-          ...(item.localSha256 ? { localSha256: item.localSha256 } : {}),
-          ...(item.remoteSha256 ? { remoteSha256: item.remoteSha256 } : {}),
-          note: item.isBinary
+          kind: isBinary ? ('binary' as const) : ('large-summary' as const),
+          relPath: input.relPath,
+          ...(localSize !== undefined ? { localSize } : {}),
+          ...(remoteSize !== undefined ? { remoteSize } : {}),
+          ...(localSha256 ? { localSha256 } : {}),
+          ...(remoteSha256 ? { remoteSha256 } : {}),
+          note: isBinary
             ? '二进制文件，只比较摘要'
             : `文本超过 ${Math.round(LARGE_TEXT_THRESHOLD / 1024)} KiB，只比较摘要`,
         }
       }
-      const localFile = pair.local ? resolveContainedPath(pair.local.botDir, item.relPath) : null
-      const localText = localFile && existsSync(localFile) ? readFileSync(localFile, 'utf8') : ''
       const value = config()
       const git = await getEngine(value)
-      const remoteFile = pair.remote ? `${pair.remote.dir}/files/${item.relPath}` : null
-      const remoteText = git && remoteFile ? (git.readFile(remoteFile) ?? '') : ''
+      const localFile = pair.local ? resolveContainedPath(pair.local.botDir, input.relPath) : null
+      const remoteFile = pair.remote ? `${pair.remote.dir}/files/${input.relPath}` : null
+      const localExists = localFile !== null && existsSync(localFile)
+      const remoteBytes = git && remoteFile ? git.readFileBuffer(remoteFile) : null
+      if (!item && (!localExists || remoteBytes === null)) {
+        throw plannerError('invalid_params', `${input.relPath} is not part of the diff`)
+      }
+      const localText = localExists && localFile ? readFileSync(localFile, 'utf8') : ''
+      const remoteText = remoteBytes ? remoteBytes.toString('utf8') : ''
       const offset = Math.max(0, input.hunkOffset ?? 0)
       const limit = Math.min(MAX_PREVIEW_HUNKS, Math.max(1, input.hunkLimit ?? DEFAULT_PREVIEW_HUNKS))
       const diff = diffSoul(localText, remoteText)
       const payload = {
         kind: 'text-diff' as const,
-        relPath: item.relPath,
+        relPath: input.relPath,
         totalHunks: diff.hunks.length,
         offset,
         hunks: diff.hunks.slice(offset, offset + limit).map(toPublicHunk),
         truncatedByByteBudget: false,
+        // A zero-hunk preview must be able to say why: the panel cannot guess line endings itself.
+        eolOnlyDifference: diff.eolOnlyDifference,
+        localEol: (diff.local.eol === '\r\n' ? 'CRLF' : 'LF') as 'LF' | 'CRLF',
+        remoteEol: (diff.remote.eol === '\r\n' ? 'CRLF' : 'LF') as 'LF' | 'CRLF',
+        localTrailingNewline: diff.local.trailingNewline,
+        remoteTrailingNewline: diff.remote.trailingNewline,
+        localHasBom: localText.startsWith('\uFEFF'),
+        remoteHasBom: remoteText.startsWith('\uFEFF'),
       }
       const trimmed = trimToBudget(payload, (value2) => {
         if (value2.hunks.length > 1) {
@@ -1254,19 +1310,27 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       if (byteLength(trimmed) > RESPONSE_BUDGET_BYTES) {
         return {
           kind: 'large-summary' as const,
-          relPath: item.relPath,
-          ...(item.localSize !== undefined ? { localSize: item.localSize } : {}),
-          ...(item.remoteSize !== undefined ? { remoteSize: item.remoteSize } : {}),
-          ...(item.localSha256 ? { localSha256: item.localSha256 } : {}),
-          ...(item.remoteSha256 ? { remoteSha256: item.remoteSha256 } : {}),
+          relPath: input.relPath,
+          ...(item?.localSize !== undefined ? { localSize: item.localSize } : {}),
+          ...(item?.remoteSize !== undefined ? { remoteSize: item.remoteSize } : {}),
+          ...(item?.localSha256 ? { localSha256: item.localSha256 } : {}),
+          ...(item?.remoteSha256 ? { remoteSha256: item.remoteSha256 } : {}),
           note: '单个差异块超过应答预算，已降级为摘要',
         }
       }
       return trimmed
     },
 
+    getMascotSvg(input) {
+      const resourcesPath = options.resourcesPath ?? defaultResourcesPath()
+      const svg = resolveMascotSvg(input.mascotId, input.color ?? null, resourcesPath)
+      if (!svg) return { available: false }
+      return { available: true, mimeType: 'image/svg+xml' as const, svg }
+    },
+
     async getAvatarChunk(input) {
-      const pair = await findPair(input.identityKey)
+      // The list asks for avatars before any diff is open; never let that trigger a clone or a fetch.
+      const pair = await findPair(input.identityKey, false)
       const side = input.side === 'remote' ? pair.remote : pair.local
       if (!side) return { available: false, chunkIndex: input.chunkIndex }
       const file =

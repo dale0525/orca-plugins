@@ -2,15 +2,29 @@
 // the Node tests can import and exercise its pure functions and its relaunch seam.
 export function safeRelaunchTarget(target: unknown, platform: string): boolean
 
-export function relaunch(
-  job: { platform?: string; relaunchTarget: string },
-  log: (message: string) => void,
+/** `process.env` with Orca's own Electron/Node flags removed. */
+export function buildRelaunchEnv(base?: Record<string, string | undefined>): Record<string, string | undefined>
+
+export interface RelaunchDeps {
+  execFileImpl?: (
+    file: string,
+    args: string[],
+    options: Record<string, unknown>,
+    callback: (error: unknown, stdout?: string, stderr?: string) => void,
+  ) => unknown
   spawnImpl?: (
     command: string,
     args: string[],
     options: Record<string, unknown>,
-  ) => { unref: () => void },
-): boolean
+  ) => { unref: () => void }
+  sleepImpl?: (ms: number) => Promise<void>
+}
+
+export function relaunch(
+  job: { platform?: string; relaunchTarget: string },
+  log: (message: string) => void,
+  deps?: RelaunchDeps,
+): Promise<boolean>
 
 export function sanitizeBotName(value: unknown): string
 

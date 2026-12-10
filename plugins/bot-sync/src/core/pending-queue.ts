@@ -37,6 +37,8 @@ export interface ApplyJob {
   ops: PendingOp[]
   /** Test seam: the helper still applies everything but never opens Orca. */
   skipRelaunch?: boolean
+  /** Backoff between closing the database and opening Orca; defaults to 500 ms. */
+  relaunchDelayMs?: number
 }
 
 export function loadQueue(queuePath: string): PendingQueue {
@@ -178,6 +180,22 @@ export interface HelperRunner {
   env: NodeJS.ProcessEnv
 }
 
+/** The IPC channel descriptors that belong to this process, never to the detached helper. */
+const HELPER_ENV_DROP: readonly string[] = ['NODE_CHANNEL_FD', 'NODE_CHANNEL_SERIALIZATION_MODE']
+
+/** Windows environment keys are case insensitive, so these are matched that way. */
+function stripEnvKeys(
+  base: NodeJS.ProcessEnv,
+  names: readonly string[],
+): NodeJS.ProcessEnv {
+  const wanted = new Set(names.map((name) => name.toUpperCase()))
+  const env: NodeJS.ProcessEnv = { ...base }
+  for (const key of Object.keys(env)) {
+    if (wanted.has(key.toUpperCase())) delete env[key]
+  }
+  return env
+}
+
 /**
  * A system Node with `node:sqlite` first (a `node.exe` image on Windows, fully separate from
  * `Orca.exe`), then Orca's own Electron binary in Node mode.
@@ -194,13 +212,19 @@ export function detectHelperRunner(
     ],
     { stdio: 'ignore' },
   )
+  // The helper is a detached Node program, not a child of Orca's IPC: the channel descriptors belong
+  // to this process and must never be inherited by the Orca instance the helper will relaunch.
+  // Windows environment keys are case insensitive, so the match is too.
+  const baseEnv = stripEnvKeys(process.env, HELPER_ENV_DROP)
   if (!probe.error && probe.status === 0) {
-    return { command: 'node', args: [], env: { ...process.env } }
+    return { command: 'node', args: [], env: stripEnvKeys(baseEnv, ['ELECTRON_RUN_AS_NODE']) }
   }
+  // Falling back to Orca's own binary needs Node mode for the helper itself; `apply-helper.mjs`
+  // strips it again before it opens Orca.
   return {
     command: execPath,
     args: [],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    env: { ...stripEnvKeys(baseEnv, ['ELECTRON_RUN_AS_NODE']), ELECTRON_RUN_AS_NODE: '1' },
   }
 }
 

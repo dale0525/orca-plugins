@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -307,5 +307,44 @@ test('a safe restart without an explicit confirmation is refused', async () => {
   } finally {
     await worker.deactivate()
     cleanup()
+  }
+})
+
+test('the worker serves a real Mascot SVG and refuses anything outside the whitelist', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bot-sync-worker-mascot-'))
+  const assets = join(root, 'app.asar.unpacked', 'out', 'renderer', 'assets')
+  mkdirSync(assets, { recursive: true })
+  writeFileSync(
+    join(assets, 'R3-abc12345.svg'),
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="var(--avatar-bg,#b3dbf4)"/><circle cx="32" cy="32" r="12" stroke-width="var(--avatar-rim,0)"/></svg>',
+  )
+  const proc = process as NodeJS.Process & { resourcesPath?: string }
+  const previousResourcesPath = proc.resourcesPath
+  proc.resourcesPath = root
+  const { worker, cleanup } = await mount()
+  try {
+    const answer = await worker.request('avatar.getMascotSvg', { mascotId: 'R3', color: '#b5e3d8' })
+    assert.equal(answer.available, true)
+    assert.equal(answer.mimeType, 'image/svg+xml')
+    assert.match(answer.svg ?? '', /fill="#b5e3d8"/)
+    assert.ok(Buffer.byteLength(answer.svg ?? '') < RESPONSE_BUDGET, 'one Mascot fits the answer budget')
+
+    assert.equal((await worker.request('avatar.getMascotSvg', { mascotId: 'Z9' })).available, false)
+    for (const input of [
+      { mascotId: '../R3' },
+      { mascotId: 'r3' },
+      { mascotId: '' },
+      { mascotId: 'R3', color: 'red' },
+      { mascotId: 'R3', color: '#12345' },
+    ]) {
+      assert.equal((await worker.request('avatar.getMascotSvg', input)).available, false)
+    }
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    cleanup()
+    if (previousResourcesPath === undefined) delete proc.resourcesPath
+    else proc.resourcesPath = previousResourcesPath
+    rmSync(root, { recursive: true, force: true })
   }
 })

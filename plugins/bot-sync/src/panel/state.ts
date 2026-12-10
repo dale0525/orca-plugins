@@ -36,6 +36,8 @@ export const SOUL_PAGE_SIZE = 20
 
 export interface Notice {
   tone: Tone
+  /** Overrides the callout title, e.g. a token clear is not a save. */
+  title?: string
   text: string
 }
 
@@ -187,6 +189,12 @@ export interface PanelState {
   remoteDeleteConfirm: string | null
   restart: RestartState
   diff: DiffState | null
+  /**
+   * List avatars, keyed by content (`mascot:<id>:<color>` / `upload:<identityKey>:<side>:<sha256>`)
+   * rather than by Bot, so one Mascot SVG serves every Bot that wears it. Object URLs are owned by
+   * `panel.ts`; the diff view keeps its own cache and never touches this one.
+   */
+  listAvatarUrls: Record<string, string>
 }
 
 const EMPTY_AVATAR: AvatarDescriptor = {
@@ -272,6 +280,7 @@ export function createInitialState(): PanelState {
     remoteDeleteConfirm: null,
     restart: { open: false, confirmed: false, launching: false, message: null },
     diff: null,
+    listAvatarUrls: {},
   }
 }
 
@@ -387,6 +396,7 @@ export type PanelAction =
   | { type: 'diff/submitting'; submitting: boolean }
   | { type: 'diff/avatar-url'; side: 'local' | 'remote'; url: string | null }
   | { type: 'diff/avatar-loading'; side: 'local' | 'remote'; loading: boolean; error?: string | null }
+  | { type: 'avatar/list-urls'; urls: Record<string, string> }
 
 function withDiff(state: PanelState, patch: (diff: DiffState) => DiffState): PanelState {
   if (!state.diff) return state
@@ -825,9 +835,33 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
         },
       }))
 
+    case 'avatar/list-urls':
+      return { ...state, listAvatarUrls: action.urls }
+
     default:
       return state
   }
+}
+
+/**
+ * The list avatar cache key: the content, not the Bot, so two Bots wearing the same Mascot share one
+ * object URL. `null` means "no image": the card keeps its text badge.
+ */
+export function listAvatarKey(
+  identityKey: string,
+  presence: BotListItem['presence'],
+  avatar: AvatarDescriptor,
+): string | null {
+  if (avatar.kind === 'mascot') {
+    const raw = avatar.value ?? ''
+    const id = raw.includes(':') ? raw.slice(raw.indexOf(':') + 1) : raw
+    return id ? `mascot:${id}:${avatar.color ?? ''}` : null
+  }
+  if (avatar.kind === 'upload') {
+    const side = presence === 'remote-only' ? 'remote' : 'local'
+    return `upload:${identityKey}:${side}:${avatar.sha256 ?? ''}`
+  }
+  return null
 }
 
 function matchesFilter(bot: BotListItem, filter: BotFilter): boolean {

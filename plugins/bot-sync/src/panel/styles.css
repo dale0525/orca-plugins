@@ -5,7 +5,8 @@
   color-scheme: light;
   --bs-success: #166534;
   --bs-warning: #92400e;
-  --bs-danger: var(--orca-destructive);
+  /* Dark red on a light tint: ≥ 5:1 against the danger-soft background in the light theme. */
+  --bs-danger: #b91c1c;
   --bs-success-soft: color-mix(in srgb, var(--bs-success) 12%, transparent);
   --bs-warning-soft: color-mix(in srgb, var(--bs-warning) 12%, transparent);
   --bs-danger-soft: color-mix(in srgb, var(--bs-danger) 14%, transparent);
@@ -18,6 +19,8 @@ html.dark {
   color-scheme: dark;
   --bs-success: #4ade80;
   --bs-warning: #fbbf24;
+  /* A bright red is the only one that clears 6.5:1 on the dark danger-soft background. */
+  --bs-danger: #fca5a5;
 }
 
 *,
@@ -429,7 +432,7 @@ body {
 }
 
 .bs-callout-danger .bs-callout-title {
-  color: var(--orca-destructive);
+  color: var(--bs-danger);
 }
 
 /* ---------------------------------------------------------------- banners */
@@ -494,7 +497,7 @@ body {
 }
 
 .bs-banner-danger .bs-banner-title {
-  color: var(--orca-destructive);
+  color: var(--bs-danger);
 }
 
 /* ---------------------------------------------------------------- progress */
@@ -823,6 +826,14 @@ body {
   background: var(--orca-muted);
 }
 
+/* A real avatar picture (uploaded PNG or Orca's own Mascot SVG) inside the same rounded frame. */
+.bs-avatar-photo {
+  display: block;
+  object-fit: cover;
+  object-position: center;
+  background: var(--orca-muted);
+}
+
 /* ---------------------------------------------------------------- inline confirm */
 
 .bs-confirm {
@@ -1079,7 +1090,7 @@ body {
 }
 
 .bs-line-del .bs-mark {
-  color: var(--orca-destructive);
+  color: var(--bs-danger);
 }
 
 .bs-code {

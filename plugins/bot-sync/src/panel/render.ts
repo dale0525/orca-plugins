@@ -7,6 +7,7 @@ import type {
   DiffTab,
   DirectionScope,
   FileCategory,
+  FilePreview,
   PanelState,
   PreviewEntry,
   Tone,
@@ -16,6 +17,7 @@ import {
   FILE_CATEGORIES,
   BOT_FILTERS,
   hasFormErrors,
+  listAvatarKey,
   selectDiffTabCounts,
   selectFilterCounts,
   selectNeedsIdentityConfirmation,
@@ -185,7 +187,12 @@ function mascotLabel(avatar: AvatarDescriptor): string {
   return '?'
 }
 
-function renderAvatarBadge(avatar: AvatarDescriptor, size: 'sm' | 'lg'): string {
+function renderAvatarBadge(avatar: AvatarDescriptor, size: 'sm' | 'lg', url?: string | null): string {
+  // An avatar is always an `<img>` fed by an object URL: neither a Bot's uploaded PNG nor Orca's SVG
+  // is ever pasted into the markup.
+  if (url) {
+    return `<img class="bs-avatar bs-avatar-${size} bs-avatar-photo" src="${esc(url)}" alt="">`
+  }
   const color = safeColor(avatar.color)
   const ink = avatarInk(color)
   const style = color ? ` style="--bs-avatar-color:${color}${ink ? `;--bs-avatar-ink:${ink}` : ''}"` : ''
@@ -196,6 +203,11 @@ function renderAvatarBadge(avatar: AvatarDescriptor, size: 'sm' | 'lg'): string 
     return `<span class="bs-avatar bs-avatar-${size} bs-avatar-upload"${style} aria-hidden="true">PNG</span>`
   }
   return `<span class="bs-avatar bs-avatar-${size} bs-avatar-none" aria-hidden="true">—</span>`
+}
+
+function avatarUrlForBot(state: PanelState, bot: BotListItem): string | null {
+  const key = listAvatarKey(bot.identityKey, bot.presence, bot.avatar)
+  return key ? (state.listAvatarUrls[key] ?? null) : null
 }
 
 function renderAvatarMeta(avatar: AvatarDescriptor): string {
@@ -431,7 +443,7 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
     <label class="bs-check" title="${esc(checkLabel)}">
       <input type="checkbox" data-action="toggle-bot" data-id="${esc(bot.identityKey)}"${checkedAttr} aria-label="启用「${esc(bot.name)}」">
     </label>
-    ${renderAvatarBadge(bot.avatar, 'sm')}
+    ${renderAvatarBadge(bot.avatar, 'sm', avatarUrlForBot(state, bot))}
     <div class="bs-bot-main">
       <p class="bs-bot-name" title="${esc(bot.name)}">${esc(bot.name)}</p>
       <p class="bs-bot-specialty" title="${esc(description)}">${esc(description)}</p>
@@ -547,22 +559,22 @@ ${keychainBlock}
   <div class="bs-form-grid">
     <label class="bs-field">
       <span class="bs-label">仓库所有者 Owner</span>
-      <input class="${inputClass('owner')}" type="text" value="${esc(form.owner)}" data-action="field" data-field="owner" data-focus-key="form.owner" placeholder="your-github-username" autocomplete="off" spellcheck="false"${invalid('owner')}>
+      <input class="${inputClass('owner')}" type="text" value="${esc(form.owner)}" maxlength="100" data-action="field" data-field="owner" data-focus-key="form.owner" placeholder="your-github-username" autocomplete="off" spellcheck="false"${invalid('owner')}>
       ${fieldError('owner')}
     </label>
     <label class="bs-field">
       <span class="bs-label">仓库名 Repo</span>
-      <input class="${inputClass('repo')}" type="text" value="${esc(form.repo)}" data-action="field" data-field="repo" data-focus-key="form.repo" placeholder="my-orca-bots" autocomplete="off" spellcheck="false"${invalid('repo')}>
+      <input class="${inputClass('repo')}" type="text" value="${esc(form.repo)}" maxlength="100" data-action="field" data-field="repo" data-focus-key="form.repo" placeholder="my-orca-bots" autocomplete="off" spellcheck="false"${invalid('repo')}>
       ${fieldError('repo')}
     </label>
     <label class="bs-field">
       <span class="bs-label">分支 Branch</span>
-      <input class="${inputClass('branch')}" type="text" value="${esc(form.branch)}" data-action="field" data-field="branch" data-focus-key="form.branch" placeholder="main" autocomplete="off" spellcheck="false"${invalid('branch')}>
+      <input class="${inputClass('branch')}" type="text" value="${esc(form.branch)}" maxlength="128" data-action="field" data-field="branch" data-focus-key="form.branch" placeholder="main" autocomplete="off" spellcheck="false"${invalid('branch')}>
       ${fieldError('branch')}
     </label>
     <label class="bs-field">
       <span class="bs-label">子目录 Folder</span>
-      <input class="${inputClass('folder')}" type="text" value="${esc(form.folder)}" data-action="field" data-field="folder" data-focus-key="form.folder" placeholder="留空使用仓库根目录" autocomplete="off" spellcheck="false"${invalid('folder')}>
+      <input class="${inputClass('folder')}" type="text" value="${esc(form.folder)}" maxlength="256" data-action="field" data-field="folder" data-focus-key="form.folder" placeholder="留空使用仓库根目录" autocomplete="off" spellcheck="false"${invalid('folder')}>
       ${fieldError('folder')}
     </label>
   </div>
@@ -573,7 +585,7 @@ ${keychainBlock}
 </section>
 ${testBlock}
 ${formErrorsBlock}
-${state.formNotice ? callout(state.formNotice.tone, state.formNotice.tone === 'danger' ? '保存失败' : '已保存', `<p>${esc(state.formNotice.text)}</p>`) : ''}
+${state.formNotice ? callout(state.formNotice.tone, state.formNotice.title ?? (state.formNotice.tone === 'danger' ? '保存失败' : '已保存'), `<p>${esc(state.formNotice.text)}</p>`) : ''}
 <div class="bs-form-actions">
   <button type="button" class="bs-btn" data-action="test-connection"${state.testing ? ' disabled' : ''}>${state.testing ? '正在测试…' : '测试连接'}</button>
   <button type="button" class="bs-btn bs-btn-primary" data-action="save-config"${state.formSaving ? ' disabled' : ''}>${state.formSaving ? '正在保存…' : '保存并同步'}</button>
@@ -592,7 +604,13 @@ function renderSoulTab(diff: DiffState): string {
   if (diff.error) return callout('danger', 'SOUL.md 差异加载失败', `<p>${esc(diff.error)}</p>`)
   const notices: string[] = []
   if (diff.soul.eolOnlyDifference) {
-    notices.push(callout('info', '仅换行符不同', '<p>双端文本逐行一致，只有 CRLF / LF 换行符不同，无需同步。</p>'))
+    notices.push(
+      callout(
+        'info',
+        '仅换行符不同',
+        '<p>双端文本逐行一致，只有行尾换行符（CRLF / LF）或文件末尾换行符不同，无需同步。</p>',
+      ),
+    )
   }
   if (diff.soul.hasBareCrWarning) {
     notices.push(
@@ -607,6 +625,11 @@ function renderSoulTab(diff: DiffState): string {
     return `${notices.join('')}<div class="bs-empty"><p class="bs-empty-title">SOUL.md 双端完全一致</p><p class="bs-muted">没有需要合并的内容。</p></div>`
   }
   if (diff.soul.hunks.length === 0) {
+    // Only reachable for a pure line-ending / trailing-newline difference: an empty state, never a
+    // skeleton that would spin forever.
+    if (diff.soul.eolOnlyDifference) {
+      return `${notices.join('')}<div class="bs-empty"><p class="bs-empty-title">没有需要合并的文本差异</p><p class="bs-muted">双端逐行一致，只有行尾换行符（CRLF / LF）或文件末尾换行符不同，无需同步。</p></div>`
+    }
     return `${notices.join('')}${renderSkeleton(2)}`
   }
   if (diff.soul.truncatedByByteBudget) {
@@ -621,6 +644,34 @@ ${renderHunks(diff.soul.hunks, diff.soul.choices)}
 ${more}`
 }
 
+/** Why a text preview has no hunks: the panel must name the exact line-ending detail it was given. */
+function describeNoHunks(preview: Extract<FilePreview, { kind: 'text-diff' }>): string {
+  const parts: string[] = []
+  if (preview.localEol && preview.remoteEol && preview.localEol !== preview.remoteEol) {
+    parts.push(`行尾换行符不同（本机 ${preview.localEol} ↔ 远端 ${preview.remoteEol}）`)
+  }
+  if (
+    preview.localTrailingNewline !== undefined &&
+    preview.remoteTrailingNewline !== undefined &&
+    preview.localTrailingNewline !== preview.remoteTrailingNewline
+  ) {
+    parts.push(
+      `文件末尾换行符不同（本机${preview.localTrailingNewline ? '有' : '无'}末尾换行 ↔ 远端${preview.remoteTrailingNewline ? '有' : '无'}末尾换行）`,
+    )
+  }
+  if (
+    preview.localHasBom !== undefined &&
+    preview.remoteHasBom !== undefined &&
+    preview.localHasBom !== preview.remoteHasBom
+  ) {
+    parts.push(
+      `UTF-8 BOM 不同（本机${preview.localHasBom ? '有' : '无'} BOM ↔ 远端${preview.remoteHasBom ? '有' : '无'} BOM）`,
+    )
+  }
+  if (parts.length === 0) return '双端文本逐行一致，没有可展示的差异块。'
+  return `文本内容逐行一致，仅${parts.join('；')}。`
+}
+
 function renderFilePreview(entry: PreviewEntry | undefined): string {
   if (!entry) return ''
   if (entry.status === 'loading') return `<div class="bs-file-preview">${renderSkeleton(2)}</div>`
@@ -630,6 +681,9 @@ function renderFilePreview(entry: PreviewEntry | undefined): string {
   const preview = entry.preview
   if (!preview) return ''
   if (preview.kind === 'text-diff') {
+    if (preview.totalHunks === 0) {
+      return `<div class="bs-file-preview">${callout('info', '没有文本内容差异', `<p>${esc(describeNoHunks(preview))}</p>`)}</div>`
+    }
     const truncated = preview.truncatedByByteBudget
       ? '<p class="bs-hint">差异过大，已按应答体积预算截断。</p>'
       : ''
@@ -732,11 +786,15 @@ function renderAvatarPane(diff: DiffState, side: 'local' | 'remote', avatar: Ava
   const loading = diff.avatar.loading[side]
   const error = diff.avatar.errors[side]
   let media: string
-  if (avatar.kind === 'upload') {
-    if (url) media = `<img class="bs-avatar-img" src="${esc(url)}" alt="${side === 'local' ? '本机' : '远端'}头像预览">`
-    else if (loading) media = `<div class="bs-avatar-img bs-avatar-placeholder">加载中…</div>`
-    else if (error) media = `<div class="bs-avatar-img bs-avatar-placeholder">预览不可用</div>`
-    else media = `<div class="bs-avatar-img bs-avatar-placeholder">尚未加载</div>`
+  if (url) {
+    media = `<img class="bs-avatar bs-avatar-lg bs-avatar-photo" src="${esc(url)}" alt="${side === 'local' ? '本机' : '远端'}头像预览">`
+  } else if (avatar.kind === 'upload' || avatar.kind === 'mascot') {
+    // Nothing loaded yet: keep the round badge, with the reason when the picture cannot come.
+    media = loading
+      ? `<div class="bs-avatar-img bs-avatar-placeholder">加载中…</div>`
+      : error
+        ? `<div class="bs-avatar-img bs-avatar-placeholder">预览不可用</div>`
+        : renderAvatarBadge(avatar, 'lg')
   } else {
     media = renderAvatarBadge(avatar, 'lg')
   }

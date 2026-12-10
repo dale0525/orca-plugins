@@ -168,7 +168,20 @@ declare module 'orca' {
             offset: number
             hunks: SoulHunk[]
             truncatedByByteBudget: boolean
+            /** Text reads line for line the same: only line endings, a trailing newline or a BOM differ. */
+            eolOnlyDifference?: boolean
+            localEol?: 'LF' | 'CRLF'
+            remoteEol?: 'LF' | 'CRLF'
+            localTrailingNewline?: boolean
+            remoteTrailingNewline?: boolean
+            localHasBom?: boolean
+            remoteHasBom?: boolean
           }
+    }
+
+    'avatar.getMascotSvg': {
+      input: { mascotId: string; color?: string | null }
+      output: { available: boolean; mimeType?: 'image/svg+xml'; svg?: string }
     }
 
     'diff.getAvatarChunk': {

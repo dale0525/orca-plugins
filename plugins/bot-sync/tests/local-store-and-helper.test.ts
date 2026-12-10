@@ -39,6 +39,7 @@ import {
   applyAvatarPatch,
   applyMetaPatch,
   botFromCreateOp,
+  buildRelaunchEnv,
   extractSyncFields as extractSyncFieldsFromHelper,
   findTargetConflict,
   quitOrca,
@@ -1251,36 +1252,275 @@ test('a symlinked Bot folder is never deleted', async () => {
 })
 
 
-test('the helper relaunches Windows directly and never through cmd.exe', () => {
-  const calls: { command: string; args: string[]; options: Record<string, unknown> }[] = []
-  const fakeSpawn = (command: string, args: string[], options: Record<string, unknown>) => {
-    calls.push({ command, args, options })
-    return { unref: () => undefined }
+const POLLUTED_RELAUNCH_ENV: Record<string, string> = {
+  ELECTRON_RUN_AS_NODE: '1',
+  NODE_CHANNEL_FD: '3',
+  NODE_CHANNEL_SERIALIZATION_MODE: 'advanced',
+  NODE_OPTIONS: '--require ./polluted.js',
+  ELECTRON_NO_ATTACH_CONSOLE: '1',
+}
+
+/** Runs `body` with the flags Orca's plugin host leaks, then puts the real environment back. */
+async function withPollutedEnv(body: () => Promise<void>): Promise<void> {
+  const saved = new Map<string, string | undefined>()
+  for (const [name, value] of Object.entries(POLLUTED_RELAUNCH_ENV)) {
+    saved.set(name, process.env[name])
+    process.env[name] = value
   }
-  const logs: string[] = []
+  try {
+    await body()
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+}
+
+function assertCleanRelaunchEnv(env: Record<string, string | undefined> | undefined): void {
+  assert.ok(env, 'the relaunch must pass an explicit environment')
+  for (const name of Object.keys(POLLUTED_RELAUNCH_ENV)) {
+    assert.equal(env?.[name], undefined, `${name} must never reach the relaunched Orca`)
+  }
+}
+
+test('buildRelaunchEnv strips every flag Orca leaks into its plugin host', () => {
+  const env = buildRelaunchEnv({
+    PATH: '/usr/bin',
+    HOME: '/tmp/home',
+    ...POLLUTED_RELAUNCH_ENV,
+  })
+  assertCleanRelaunchEnv(env)
+  assert.equal(env.PATH, '/usr/bin', 'everything else is inherited untouched')
+  assert.equal(env.HOME, '/tmp/home')
+})
+
+test('the helper relaunches macOS by waiting for open and retrying once with -n', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bot-sync-relaunch-'))
+  const target = join(root, 'Orca.app')
+  mkdirSync(target)
+  try {
+    await withPollutedEnv(async () => {
+      const calls: { file: string; args: string[]; options: Record<string, unknown> }[] = []
+      const sleeps: number[] = []
+      const logs: string[] = []
+      let attempt = 0
+      const fakeExecFile = (
+        file: string,
+        args: string[],
+        options: Record<string, unknown>,
+        callback: (error: unknown, stdout?: string, stderr?: string) => void,
+      ) => {
+        calls.push({ file, args, options })
+        attempt += 1
+        if (attempt === 1) callback(Object.assign(new Error('exit 1'), {}), '', 'LaunchServices refused')
+        else callback(null, '', '')
+      }
+
+      const relaunched = await relaunch(
+        { platform: 'darwin', relaunchTarget: target },
+        (line) => logs.push(line),
+        {
+          execFileImpl: fakeExecFile,
+          sleepImpl: async (ms: number) => {
+            sleeps.push(ms)
+          },
+        },
+      )
+
+      assert.equal(relaunched, true)
+      assert.equal(calls.length, 2, 'a failed open is retried exactly once')
+      assert.equal(calls[0].file, '/usr/bin/open')
+      assert.deepEqual(calls[0].args, ['-a', target])
+      assert.deepEqual(calls[1].args, ['-n', '-a', target])
+      assert.equal(calls[0].options.timeout, 10_000)
+      for (const call of calls) assertCleanRelaunchEnv(call.options.env as Record<string, string | undefined>)
+      assert.deepEqual(sleeps, [1000], 'the retry waits for the old instance to release LaunchServices')
+      assert.ok(logs.some((line) => line.includes('retrying with -n')))
+      assert.ok(logs.some((line) => line.includes(`relaunched ${target} with -n`)))
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the helper reports a macOS relaunch that fails twice instead of claiming success', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bot-sync-relaunch-fail-'))
+  const target = join(root, 'Orca.app')
+  mkdirSync(target)
+  try {
+    await withPollutedEnv(async () => {
+      const logs: string[] = []
+      const relaunched = await relaunch(
+        { platform: 'darwin', relaunchTarget: target },
+        (line) => logs.push(line),
+        {
+          execFileImpl: (_file, _args, _options, callback) => {
+            callback(new Error('nope'), '', 'not registered')
+          },
+          sleepImpl: async () => undefined,
+        },
+      )
+      assert.equal(relaunched, false)
+      assert.ok(logs.some((line) => line.includes('relaunch failed')))
+      assert.ok(!logs.some((line) => line === `relaunched ${target}`), 'never logs a success it did not get')
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the helper relaunches Windows directly, never through cmd.exe, and never hides the window', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bot-sync-relaunch-win-'))
+  const target = join(root, 'Orca.exe')
+  writeFileSync(target, '')
+  // A real file that simply is not an .exe: `process.execPath` is `node.exe` on Windows, so it
+  // cannot prove the extension check on every platform.
+  const notExe = join(root, 'Orca.cmd')
+  writeFileSync(notExe, '')
+  try {
+    await withPollutedEnv(async () => {
+      const calls: { command: string; args: string[]; options: Record<string, unknown> }[] = []
+      const spawnErrors: ((error: unknown) => void)[] = []
+      const fakeSpawn = (command: string, args: string[], options: Record<string, unknown>) => {
+        calls.push({ command, args, options })
+        return {
+          unref: () => undefined,
+          on: (event: string, handler: (error: unknown) => void) => {
+            if (event === 'error') spawnErrors.push(handler)
+          },
+        }
+      }
+      const logs: string[] = []
+
+      assert.equal(
+        await relaunch({ platform: 'win32', relaunchTarget: target }, (m) => logs.push(m), {
+          spawnImpl: fakeSpawn,
+        }),
+        true,
+      )
+      assert.equal(spawnErrors.length, 1, 'a detached spawn failure must be observable')
+      spawnErrors[0](new Error('EACCES'))
+      assert.ok(logs.some((line) => line.includes('relaunch failed') && line.includes('EACCES')))
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].command, target)
+      assert.deepEqual(calls[0].args, [])
+      assert.equal(calls[0].options.shell, false)
+      assert.notEqual(calls[0].options.windowsHide, true, 'SW_HIDE would hide Orca itself')
+      assertCleanRelaunchEnv(calls[0].options.env as Record<string, string | undefined>)
+      assert.ok(!calls.some((call) => call.command.toLowerCase().includes('cmd.exe')))
+
+      const refused = await relaunch(
+        { platform: 'win32', relaunchTarget: 'relative/Orca.exe' },
+        (m) => logs.push(m),
+        { spawnImpl: fakeSpawn },
+      )
+      assert.equal(refused, false)
+      assert.equal(calls.length, 1, 'an invalid target never reaches spawn')
+      assert.ok(logs.some((line) => line.includes('refused to relaunch')))
+
+      const notAnExe = await relaunch(
+        { platform: 'win32', relaunchTarget: notExe },
+        (m) => logs.push(m),
+        { spawnImpl: fakeSpawn },
+      )
+      assert.equal(notAnExe, false, 'Windows only relaunches an .exe')
+      assert.equal(calls.length, 1)
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the helper relaunches Linux with a clean environment', async () => {
+  await withPollutedEnv(async () => {
+    const calls: { command: string; args: string[]; options: Record<string, unknown> }[] = []
+    const logs: string[] = []
+    const spawnErrors: ((error: unknown) => void)[] = []
+    const target = process.execPath
+    const relaunched = await relaunch({ platform: 'linux', relaunchTarget: target }, (m) => logs.push(m), {
+      spawnImpl: (command, args, options) => {
+        calls.push({ command, args, options })
+        return {
+          unref: () => undefined,
+          on: (event: string, handler: (error: unknown) => void) => {
+            if (event === 'error') spawnErrors.push(handler)
+          },
+        }
+      },
+    })
+    assert.equal(relaunched, true)
+    assert.equal(spawnErrors.length, 1, 'a detached spawn failure must be observable')
+    spawnErrors[0](new Error('ENOENT'))
+    assert.ok(logs.some((line) => line.includes('relaunch failed') && line.includes('ENOENT')))
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].command, target)
+    assert.deepEqual(calls[0].args, [])
+    assert.equal(calls[0].options.detached, true)
+    assertCleanRelaunchEnv(calls[0].options.env as Record<string, string | undefined>)
+  })
+
   const target = process.execPath
+  const root = mkdtempSync(join(tmpdir(), 'bot-sync-relaunch-linux-'))
+  const notExe = join(root, 'Orca.cmd')
+  writeFileSync(notExe, '')
+  try {
+    assert.equal(safeRelaunchTarget(target, 'linux'), true)
+    assert.equal(safeRelaunchTarget('relative/Orca', 'linux'), false)
+    assert.equal(safeRelaunchTarget(`-${target}`, 'linux'), false)
+    assert.equal(safeRelaunchTarget('/definitely/missing/Orca', 'linux'), false)
+    assert.equal(safeRelaunchTarget(target, 'darwin'), false, 'macOS needs a real .app bundle')
+    assert.equal(safeRelaunchTarget(notExe, 'win32'), false, 'Windows needs an .exe')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
-  assert.equal(relaunch({ platform: 'win32', relaunchTarget: target }, (m) => logs.push(m), fakeSpawn), true)
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0].command, target)
-  assert.deepEqual(calls[0].args, [])
-  assert.equal(calls[0].options.shell, false)
-  assert.ok(!calls.some((call) => call.command.toLowerCase().includes('cmd.exe')))
+test('the relaunch environment is cleaned case-insensitively', () => {
+  const env = buildRelaunchEnv({
+    PATH: '/usr/bin',
+    electron_run_as_node: '1',
+    Node_Channel_Fd: '3',
+    node_channel_serialization_mode: 'advanced',
+    node_options: '--require ./polluted.js',
+    Electron_No_Attach_Console: '1',
+  })
+  assert.deepEqual(Object.keys(env), ['PATH'], 'Windows env keys are case insensitive')
+})
 
-  const refused = relaunch(
-    { platform: 'win32', relaunchTarget: 'relative/Orca.exe' },
-    (m) => logs.push(m),
-    fakeSpawn,
-  )
-  assert.equal(refused, false)
-  assert.equal(calls.length, 1, 'an invalid target never reaches spawn')
-  assert.ok(logs.some((line) => line.includes('refused to relaunch')))
+test('the helper runner strips mixed-case IPC variables too', async () => {
+  const saved: Record<string, string | undefined> = {
+    Node_Channel_FD: process.env.Node_Channel_FD,
+    electron_run_as_node: process.env.electron_run_as_node,
+  }
+  process.env.Node_Channel_FD = '3'
+  process.env.electron_run_as_node = '1'
+  try {
+    const runner = detectHelperRunner(() => ({ status: 0, error: undefined }) as never)
+    assert.equal(runner.command, 'node')
+    assert.ok(!Object.keys(runner.env).some((key) => key.toUpperCase() === 'NODE_CHANNEL_FD'))
+    assert.ok(!Object.keys(runner.env).some((key) => key.toUpperCase() === 'ELECTRON_RUN_AS_NODE'))
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+})
 
-  assert.equal(safeRelaunchTarget(target, 'linux'), true)
-  assert.equal(safeRelaunchTarget('relative/Orca', 'linux'), false)
-  assert.equal(safeRelaunchTarget(`-${target}`, 'linux'), false)
-  assert.equal(safeRelaunchTarget('/definitely/missing/Orca', 'linux'), false)
-  assert.equal(safeRelaunchTarget(target, 'darwin'), false, 'macOS needs a real .app bundle')
+test('the helper runner never inherits the Orca IPC channel', async () => {
+  await withPollutedEnv(async () => {
+    const runner = detectHelperRunner(() => ({ status: 0, error: undefined }) as never)
+    assert.equal(runner.command, 'node')
+    assert.equal(runner.env.ELECTRON_RUN_AS_NODE, undefined, 'a system node needs no Electron flag')
+    assert.equal(runner.env.NODE_CHANNEL_FD, undefined, 'the IPC descriptor belongs to Orca')
+    assert.equal(runner.env.NODE_CHANNEL_SERIALIZATION_MODE, undefined)
+
+    const fallback = detectHelperRunner(() => ({ status: 1, error: undefined }) as never)
+    assert.equal(fallback.env.ELECTRON_RUN_AS_NODE, '1', 'the Electron fallback still needs Node mode')
+    assert.equal(fallback.env.NODE_CHANNEL_FD, undefined)
+    assert.equal(fallback.env.NODE_CHANNEL_SERIALIZATION_MODE, undefined)
+  })
 })
 
 test('changing only the avatar colour still increments avatarRevision', () => {

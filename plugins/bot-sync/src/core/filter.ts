@@ -68,12 +68,19 @@ export interface SyncableFile {
   size: number
   sha256: string
   isBinary: boolean
+  /** Text files only, see `FileDigest.normalizedTextSha256`. */
+  normalizedTextSha256?: string
 }
 
 export interface FileDigest {
   size: number
   sha256: string
   isBinary: boolean
+  /**
+   * Text files at or below `LARGE_TEXT_THRESHOLD` only: the same bytes with `\r\n` folded to `\n` and
+   * one trailing `\n` dropped. Two machines that disagree only about line endings are not a change.
+   */
+  normalizedTextSha256?: string
 }
 
 function sniffBinary(head: Buffer): boolean {
@@ -88,6 +95,45 @@ export function hashFile(filePath: string): Promise<FileDigest> {
   return new Promise((resolvePromise, reject) => {
     const stat = lstatSync(filePath)
     const hash = createHash('sha256')
+    // Line endings are a property of the editing machine, not of the text: the same document saved
+    // with CRLF, or with one more trailing newline, reads identically and must not count as a change.
+    // Only small text can be normalised without holding the file in memory; the streaming shape stays.
+    const textHash = stat.size <= LARGE_TEXT_THRESHOLD ? createHash('sha256') : null
+    let pendingCr = false
+    let carry: Buffer = Buffer.alloc(0)
+    const feedNormalized = (normalized: Buffer): void => {
+      if (!textHash || normalized.length === 0) return
+      const joined = carry.length > 0 ? Buffer.concat([carry, normalized]) : normalized
+      textHash.update(joined.subarray(0, joined.length - 1))
+      carry = Buffer.from(joined.subarray(joined.length - 1))
+    }
+    const normalize = (chunk: Buffer): void => {
+      if (!textHash) return
+      let buffer = chunk
+      if (pendingCr) {
+        buffer = Buffer.concat([Buffer.from('\r'), buffer])
+        pendingCr = false
+      }
+      // A CRLF pair split across two chunks is still one newline.
+      if (buffer.length > 0 && buffer[buffer.length - 1] === 0x0d) {
+        pendingCr = true
+        buffer = buffer.subarray(0, buffer.length - 1)
+      }
+      if (buffer.length === 0) return
+      if (buffer.indexOf(0x0d) < 0) {
+        feedNormalized(buffer)
+        return
+      }
+      const folded = Buffer.allocUnsafe(buffer.length)
+      let out = 0
+      for (let index = 0; index < buffer.length; index += 1) {
+        const byte = buffer[index]
+        if (byte === 0x0d && buffer[index + 1] === 0x0a) continue
+        folded[out] = byte
+        out += 1
+      }
+      feedNormalized(folded.subarray(0, out))
+    }
     let head = Buffer.alloc(0)
     let size = 0
     const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 })
@@ -98,13 +144,20 @@ export function hashFile(filePath: string): Promise<FileDigest> {
         head = Buffer.concat([head, buffer.subarray(0, BINARY_SNIFF_BYTES - head.length)])
       }
       hash.update(buffer)
+      normalize(buffer)
     })
     stream.on('error', reject)
     stream.on('end', () => {
+      // A file that ends in a bare CR is still text: fold the held byte back in before closing.
+      if (pendingCr) feedNormalized(Buffer.from('\r'))
+      if (textHash && carry.length > 0 && carry[0] !== 0x0a) textHash.update(carry)
+      const isBinary = sniffBinary(head)
+      const normalizedTextSha256 = textHash && !isBinary ? textHash.digest('hex') : undefined
       resolvePromise({
         size: size || stat.size,
         sha256: hash.digest('hex'),
-        isBinary: sniffBinary(head),
+        isBinary,
+        ...(normalizedTextSha256 ? { normalizedTextSha256 } : {}),
       })
     })
   })

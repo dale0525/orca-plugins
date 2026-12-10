@@ -253,6 +253,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('diff.getAvatarChunk', async (input) => planner.getAvatarChunk(input))
 
+  orca.panels.handle('avatar.getMascotSvg', async (input) => planner.getMascotSvg(input))
+
   orca.panels.handle('sync.applyDiffSelection', async (input) => {
     await refreshSettings()
     const job = await planner.applySelection(input)
