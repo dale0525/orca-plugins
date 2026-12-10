@@ -18,6 +18,43 @@
       ],
       "releases": [
         {
+          "version": "0.1.1",
+          "commit": "f0df30a287b8b489ab33f82a4394cc54d9990ee3",
+          "contentHash": "f8feb74ecc492ecb7181524ba500f44f132147aaf849327902c4cf69b9bfbad7",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Bot 同步管理",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Bot 同步管理"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：刷新远端与本机差异"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：查看同步与待应用状态"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：检查 Git 与 Magpie 环境"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Bot 同步"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "secrets:own",
+            "notifications:show"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.1.0",
           "commit": "d5ecca42ac5ef0493e878d1d77ea61efd828cf64",
           "contentHash": "f93ae5787cf5b9778f5e69c471d21b5da0bab72dd277f0225fa3ab44b0631088",
