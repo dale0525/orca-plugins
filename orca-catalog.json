@@ -5,6 +5,58 @@
   "owner": "dale0525",
   "plugins": [
     {
+      "id": "dale0525.bot-sync",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/dale0525/orca-plugins.git",
+        "ref": "main",
+        "path": "plugins/bot-sync"
+      },
+      "description": "基于 GitHub 私有仓库与原生 Git 的跨设备 Orca Bot 增量同步管理：支持按块/按文件差异选择覆盖、MCP 端口自动适配与安全重启应用。",
+      "categories": [
+        "community"
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "d5ecca42ac5ef0493e878d1d77ea61efd828cf64",
+          "contentHash": "f93ae5787cf5b9778f5e69c471d21b5da0bab72dd277f0225fa3ab44b0631088",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Bot 同步管理",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Bot 同步管理"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：刷新远端与本机差异"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：查看同步与待应用状态"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：检查 Git 与 Magpie 环境"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Bot 同步"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "secrets:own",
+            "notifications:show"
+          ],
+          "license": "MIT"
+        }
+      ]
+    },
+    {
       "id": "dale0525.novel-workbench",
       "source": {
         "kind": "git",
