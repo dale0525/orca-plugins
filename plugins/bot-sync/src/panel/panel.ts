@@ -1,0 +1,933 @@
+// The glue: binds the pure state machine to the Orca frame. Nothing here decides layout; it only
+// translates DOM events into actions, runs worker requests and keeps object URLs alive exactly as
+// long as the DOM that shows them.
+import type { OrcaFrameApi } from 'orca/frame'
+import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
+import type { MetaFieldDiff, SyncDirection, SyncJobEnvelope } from '../shared/types.ts'
+import type {
+  ConfigForm,
+  DiffTab,
+  DirectionScope,
+  FileCategory,
+  FormErrors,
+  PanelAction,
+  PanelError,
+  PanelState,
+} from './state.ts'
+import { createInitialState, hasFormErrors, reduce, selectManualPort, selectSubmitGate, validateConfigForm } from './state.ts'
+import { renderPanel } from './render.ts'
+
+const SOUL_PAGE_SIZE = 20
+const FILE_SEARCH_DEBOUNCE_MS = 320
+const JOB_POLL_MS = 900
+const LONG_JOB_TIMEOUT_MS = 120_000
+
+type JobKind = 'refresh' | 'apply' | 'publish' | 'delete-remote' | 'conflict'
+type JobLike = SyncJobEnvelope
+type ApplyResult = { hotAppliedCount?: number; remotePushedSha?: string | null; queuedColdOpsCount?: number; warnings?: string[] }
+
+const frame = (globalThis as { orca?: OrcaFrameApi }).orca
+const root = document.getElementById('app')
+
+let state: PanelState = createInitialState()
+/** `kind` is null for a job resumed from bootstrap: its kind is not part of the envelope. */
+let activeJob: { jobId: string; kind: JobKind | null } | null = null
+let pollTimer: number | null = null
+let fileSearchTimer: number | null = null
+const finishedJobs = new Set<string>()
+const avatarUrls = new Map<string, string>()
+let restartTrigger: HTMLElement | null = null
+let noticeTimer: number | null = null
+let modalWasOpen = false
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+function ask<K extends keyof PluginRequests>(
+  name: K,
+  input?: PluginRequestInput<K>,
+  options?: { timeoutMs?: number },
+): Promise<PluginRequestOutput<K>> {
+  if (!frame) return Promise.reject(new Error('Orca 面板 API 不可用'))
+  const call = frame.plugin.request as unknown as (
+    requestName: K,
+    requestInput?: PluginRequestInput<K>,
+    requestOptions?: { timeoutMs?: number },
+  ) => Promise<PluginRequestOutput<K>>
+  return call(name, input, options)
+}
+
+function describeError(error: unknown): PanelError {
+  const candidate = error as { code?: unknown; message?: unknown } | null
+  const code = typeof candidate?.code === 'string' ? candidate.code : undefined
+  const message =
+    typeof candidate?.message === 'string' && candidate.message.length > 0
+      ? candidate.message
+      : String(error ?? '未知错误')
+  const hints: Record<string, string> = {
+    auth_failed: 'PAT 无效或缺少 contents 权限，请到设置里更新令牌。',
+    repo_not_found: '仓库不存在或令牌无权访问，请检查 owner 与 repo。',
+    network_error: '网络不可达，请检查代理后重试。',
+    git_missing: '未找到 git 可执行文件，请先安装 Git。',
+    invalid_config: '同步仓库配置不完整，请先补全 owner 与 repo。',
+    invalid_params: '参数不被接受，请检查所选内容后重试。',
+    timeout: 'worker 响应超时，可稍后重试。',
+    unavailable: '插件 worker 未运行，稍后重试。',
+    unknown_method: 'worker 尚未注册该请求，请重启插件。',
+  }
+  return { code, message, hint: code ? hints[code] : undefined }
+}
+
+function dispatch(action: PanelAction): void {
+  state = reduce(state, action)
+  if (!state.diff) releaseAllAvatarUrls()
+  render()
+}
+
+function releaseAllAvatarUrls(): void {
+  for (const url of avatarUrls.values()) URL.revokeObjectURL(url)
+  avatarUrls.clear()
+}
+
+function modalFocusables(modal: HTMLElement): HTMLElement[] {
+  return Array.from(modal.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (element) => element.getClientRects().length > 0,
+  )
+}
+
+/**
+ * Keeps the restart dialog a real modal: the background is inert and hidden from assistive tech,
+ * focus enters the dialog when it opens and returns to the trigger when it closes.
+ */
+function syncModalFocus(): void {
+  if (!root) return
+  const modal = root.querySelector<HTMLElement>('.bs-modal')
+  const background = root.querySelector<HTMLElement>('.bs-app')
+  if (modal) {
+    modalWasOpen = true
+    if (background) {
+      background.setAttribute('inert', '')
+      background.setAttribute('aria-hidden', 'true')
+    }
+    if (!modal.contains(document.activeElement)) {
+      const target =
+        modal.querySelector<HTMLElement>('[data-autofocus="true"]') ?? modalFocusables(modal)[0] ?? modal
+      target.focus()
+    }
+    return
+  }
+  if (background) {
+    background.removeAttribute('inert')
+    background.removeAttribute('aria-hidden')
+  }
+  // Restore focus only on the open -> closed transition; every other render must leave the
+  // user's focus alone, or typing in the search box would jump to the restart button.
+  if (!modalWasOpen) return
+  modalWasOpen = false
+  if (restartTrigger && document.contains(restartTrigger)) {
+    restartTrigger.focus()
+  } else {
+    root.querySelector<HTMLElement>('[data-action="restart-open"]')?.focus()
+  }
+  restartTrigger = null
+}
+
+function focusKeyOf(element: Element | null): string | null {
+  if (!(element instanceof HTMLElement)) return null
+  return element.dataset.focusKey ?? null
+}
+
+function render(): void {
+  if (!root) return
+  const active = document.activeElement
+  const key = focusKeyOf(active)
+  const input = active instanceof HTMLInputElement ? active : null
+  const selectionStart = input && input.type !== 'number' ? input.selectionStart : null
+  const selectionEnd = input && input.type !== 'number' ? input.selectionEnd : null
+  const scrollY = window.scrollY
+  root.innerHTML = renderPanel(state)
+  if (key) {
+    const next = root.querySelector(`[data-focus-key="${key}"]`)
+    if (next instanceof HTMLInputElement) {
+      next.focus()
+      if (selectionStart !== null && selectionEnd !== null) {
+        try {
+          next.setSelectionRange(selectionStart, selectionEnd)
+        } catch {
+          // number and email inputs reject selection ranges; focus is enough
+        }
+      }
+    }
+  }
+  window.scrollTo({ top: scrollY })
+  syncModalFocus()
+}
+
+function notice(tone: 'info' | 'success' | 'warning' | 'danger', text: string): void {
+  dispatch({ type: 'notice', notice: { tone, text } })
+  if (noticeTimer !== null) {
+    window.clearTimeout(noticeTimer)
+    noticeTimer = null
+  }
+  // Success and info toasts fade on their own; warnings and errors stay until dismissed.
+  if (tone === 'success' || tone === 'info') {
+    noticeTimer = window.setTimeout(() => {
+      noticeTimer = null
+      dispatch({ type: 'notice', notice: null })
+    }, 4000)
+  }
+}
+
+async function loadBootstrap(initial: boolean): Promise<void> {
+  try {
+    const bootstrap = await ask('sync.getBootstrap', undefined)
+    dispatch({ type: 'bootstrap/loaded', bootstrap })
+    if (!initial) dispatch({ type: 'error', error: null })
+    // A job started before this panel was (re)opened keeps reporting progress in the worker; pick
+    // the polling back up instead of showing a frozen bar or a stale "running" state.
+    const running = bootstrap.activeJob
+    if (
+      running &&
+      running.status === 'running' &&
+      activeJob?.jobId !== running.jobId &&
+      !finishedJobs.has(running.jobId)
+    ) {
+      startPolling(null, running.jobId)
+    }
+  } catch (error) {
+    if (initial) dispatch({ type: 'bootstrap/failed', message: describeError(error).message })
+    else dispatch({ type: 'error', error: { ...describeError(error), retry: 'bootstrap' } })
+  }
+}
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function startPolling(kind: JobKind | null, jobId: string): void {
+  stopPolling()
+  activeJob = { jobId, kind }
+  const tick = async (): Promise<void> => {
+    pollTimer = null
+    try {
+      const job = await ask('sync.getJobStatus', { jobId })
+      if (job.status === 'running') {
+        dispatch({
+          type: 'job/progress',
+          jobId,
+          ...(job.phase ? { phase: job.phase } : {}),
+          ...(job.percent !== undefined ? { percent: job.percent } : {}),
+          ...(job.message ? { message: job.message } : {}),
+        })
+        pollTimer = window.setTimeout(tick, JOB_POLL_MS)
+        return
+      }
+      await settleJob(kind, job)
+    } catch (error) {
+      stopPolling()
+      dispatch({ type: 'job/finished', jobId, status: 'failed', message: describeError(error).message })
+      dispatch({ type: 'error', error: describeError(error) })
+    }
+  }
+  pollTimer = window.setTimeout(tick, JOB_POLL_MS)
+}
+
+async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
+  if (finishedJobs.has(job.jobId)) return
+  finishedJobs.add(job.jobId)
+  stopPolling()
+  activeJob = null
+  dispatch({ type: 'job/finished', jobId: job.jobId, status: job.status === 'done' ? 'done' : 'failed' })
+  if (job.status !== 'done') {
+    const failure = job.error ?? { code: undefined, message: job.message ?? '同步任务失败' }
+    dispatch({
+      type: 'error',
+      error: { code: failure.code, message: failure.message, hint: describeError({ code: failure.code }).hint },
+    })
+    if (kind === 'apply') dispatch({ type: 'diff/submitting', submitting: false })
+    return
+  }
+  if (kind === 'apply') {
+    const result = job.result as ApplyResult | undefined
+    dispatch({ type: 'diff/submitting', submitting: false })
+    closeDiff()
+    const hot = result?.hotAppliedCount ?? 0
+    const pushed = result?.remotePushedSha ? '已推送远端' : '未产生远端提交'
+    const cold = result?.queuedColdOpsCount ?? 0
+    notice('success', `已应用所选变更：热生效 ${hot} 项 · ${pushed} · 待重启 ${cold} 项。`)
+    if (result?.warnings && result.warnings.length > 0) {
+      notice('warning', result.warnings.join('；'))
+    }
+    await loadBootstrap(false)
+    return
+  }
+  const messages: Record<JobKind, string> = {
+    refresh: '已刷新远端与本机差异。',
+    apply: '已应用所选变更。',
+    publish: '已把本机 Bot 发布到远端仓库。',
+    'delete-remote': '已从远端仓库移除该 Bot。',
+    conflict: '已重新拉取远端最新状态。',
+  }
+  notice('success', kind ? messages[kind] : '后台同步任务已完成。')
+  await loadBootstrap(false)
+}
+
+async function runJob(
+  kind: JobKind,
+  run: () => Promise<JobLike>,
+  label: string,
+): Promise<void> {
+  dispatch({ type: 'error', error: null })
+  dispatch({ type: 'job/started', job: { jobId: `${kind}-pending`, status: 'running', message: label }, awaiting: true })
+  try {
+    const job = await run()
+    dispatch({
+      type: 'job/started',
+      job: {
+        jobId: job.jobId,
+        status: job.status,
+        ...(job.phase ? { phase: job.phase } : {}),
+        ...(job.percent !== undefined ? { percent: job.percent } : {}),
+        ...(job.message ? { message: job.message } : {}),
+      },
+    })
+    if (job.status === 'running') startPolling(kind, job.jobId)
+    else await settleJob(kind, job)
+  } catch (error) {
+    stopPolling()
+    dispatch({ type: 'job/finished', jobId: `${kind}-pending`, status: 'failed' })
+    const described = describeError(error)
+    dispatch({ type: 'error', error: { ...described, retry: kind === 'refresh' ? 'refresh' : undefined } })
+    if (kind === 'apply') dispatch({ type: 'diff/submitting', submitting: false })
+  }
+}
+
+async function refresh(forceFetch: boolean): Promise<void> {
+  await runJob('refresh', () => ask('sync.refresh', { forceFetch }), '正在刷新远端与本机差异…')
+}
+
+function releaseAvatarUrls(identityKey: string): void {
+  for (const side of ['local', 'remote'] as const) {
+    const key = `${identityKey}:${side}`
+    const url = avatarUrls.get(key)
+    if (url) {
+      URL.revokeObjectURL(url)
+      avatarUrls.delete(key)
+    }
+  }
+}
+
+async function fetchAvatarUrl(identityKey: string, side: 'local' | 'remote'): Promise<string | null> {
+  const first = await ask('diff.getAvatarChunk', { identityKey, side, chunkIndex: 0 })
+  if (!first.available || !first.base64Chunk) return null
+  const parts = [first.base64Chunk]
+  const total = first.totalChunks ?? 1
+  for (let index = 1; index < total; index += 1) {
+    const next = await ask('diff.getAvatarChunk', { identityKey, side, chunkIndex: index })
+    if (!next.available || !next.base64Chunk) return null
+    parts.push(next.base64Chunk)
+  }
+  const binary = atob(parts.join(''))
+  const bytes = new Uint8Array(binary.length)
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+  return URL.createObjectURL(new Blob([bytes], { type: first.mimeType ?? 'image/png' }))
+}
+
+async function loadAvatarSide(identityKey: string, side: 'local' | 'remote'): Promise<void> {
+  dispatch({ type: 'diff/avatar-loading', side, loading: true })
+  try {
+    const url = await fetchAvatarUrl(identityKey, side)
+    if (state.diff?.identityKey !== identityKey) {
+      if (url) URL.revokeObjectURL(url)
+      return
+    }
+    const key = `${identityKey}:${side}`
+    const previous = avatarUrls.get(key)
+    if (previous) URL.revokeObjectURL(previous)
+    if (url) avatarUrls.set(key, url)
+    else avatarUrls.delete(key)
+    dispatch({ type: 'diff/avatar-url', side, url })
+  } catch (error) {
+    dispatch({ type: 'diff/avatar-loading', side, loading: false, error: describeError(error).message })
+  }
+}
+
+async function loadOverview(identityKey: string): Promise<void> {
+  dispatch({ type: 'diff/loading', loading: true })
+  try {
+    const overview = await ask('diff.getOverview', {
+      identityKey,
+      soulHunkOffset: 0,
+      soulHunkLimit: SOUL_PAGE_SIZE,
+      fileLimit: state.diff?.files.limit ?? 50,
+    })
+    dispatch({ type: 'diff/overview', overview })
+    releaseAvatarUrls(identityKey)
+    if (overview.avatar.local.kind === 'upload') void loadAvatarSide(identityKey, 'local')
+    if (overview.avatar.remote.kind === 'upload') void loadAvatarSide(identityKey, 'remote')
+  } catch (error) {
+    dispatch({ type: 'diff/failed', message: describeError(error).message })
+  }
+}
+
+async function openDiff(identityKey: string): Promise<void> {
+  const bot = state.bots.find((entry) => entry.identityKey === identityKey)
+  if (!bot) return
+  dispatch({
+    type: 'diff/open',
+    identityKey,
+    name: bot.name,
+    specialty: bot.specialty ?? bot.description ?? null,
+  })
+  await loadOverview(identityKey)
+}
+
+function closeDiff(): void {
+  const identityKey = state.diff?.identityKey
+  if (identityKey) releaseAvatarUrls(identityKey)
+  dispatch({ type: 'diff/close' })
+}
+
+async function loadMoreSoul(): Promise<void> {
+  const diff = state.diff
+  if (!diff || diff.soul.loadingMore) return
+  dispatch({ type: 'diff/soul-more', loading: true })
+  try {
+    const overview = await ask('diff.getOverview', {
+      identityKey: diff.identityKey,
+      soulHunkOffset: diff.soul.hunks.length,
+      soulHunkLimit: SOUL_PAGE_SIZE,
+      fileLimit: diff.files.limit,
+    })
+    dispatch({
+      type: 'diff/soul-page',
+      offset: diff.soul.hunks.length,
+      hunks: overview.soul.hunks,
+      totalHunks: overview.soul.totalHunks,
+    })
+  } catch (error) {
+    dispatch({ type: 'diff/soul-more', loading: false })
+    notice('danger', describeError(error).message)
+  }
+}
+
+async function loadFilePage(offset: number, overrides?: { category?: FileCategory; query?: string }): Promise<void> {
+  const diff = state.diff
+  if (!diff) return
+  dispatch({ type: 'diff/file-page-loading', loading: true })
+  try {
+    const page = await ask('diff.getFilePage', {
+      identityKey: diff.identityKey,
+      offset,
+      limit: diff.files.limit,
+      category: overrides?.category ?? diff.files.category,
+      query: overrides?.query ?? diff.files.query,
+    })
+    dispatch({ type: 'diff/file-page', page })
+  } catch (error) {
+    dispatch({ type: 'diff/file-page-loading', loading: false })
+    notice('danger', describeError(error).message)
+  }
+}
+
+function scheduleFilePage(): void {
+  if (fileSearchTimer !== null) window.clearTimeout(fileSearchTimer)
+  fileSearchTimer = window.setTimeout(() => {
+    fileSearchTimer = null
+    void loadFilePage(0)
+  }, FILE_SEARCH_DEBOUNCE_MS)
+}
+
+async function togglePreview(relPath: string): Promise<void> {
+  const diff = state.diff
+  if (!diff) return
+  if (diff.files.expanded[relPath]) {
+    dispatch({ type: 'diff/preview-toggle', relPath })
+    return
+  }
+  dispatch({ type: 'diff/preview-loading', relPath })
+  try {
+    const preview = await ask('diff.getFilePreview', { identityKey: diff.identityKey, relPath })
+    dispatch({ type: 'diff/preview', relPath, preview })
+  } catch (error) {
+    dispatch({ type: 'diff/preview-failed', relPath, message: describeError(error).message })
+  }
+}
+
+async function submitSelection(): Promise<void> {
+  const diff = state.diff
+  if (!diff) return
+  const gate = selectSubmitGate(state)
+  if (!gate.ok) {
+    notice('warning', gate.reason ?? '当前不能提交所选变更')
+    return
+  }
+  const manualPort = selectManualPort(state)
+  dispatch({ type: 'diff/submitting', submitting: true })
+  await runJob(
+    'apply',
+    () =>
+      ask(
+        'sync.applyDiffSelection',
+        {
+          identityKey: diff.identityKey,
+          soulChoices: diff.soul.choices,
+          fileChoices: diff.fileChoices,
+          metaChoices: diff.meta.choices as Record<MetaFieldDiff['field'], SyncDirection>,
+          avatarChoice: diff.avatar.choice,
+          mcpChoices: diff.mcp.choices,
+          ...(manualPort === null ? {} : { manualMagpiePort: manualPort }),
+          ...(diff.identityConfirmed ? { confirmIdentityChange: true } : {}),
+        },
+        { timeoutMs: LONG_JOB_TIMEOUT_MS },
+      ),
+    '正在应用所选变更…',
+  )
+}
+
+async function setBotEnabled(identityKey: string, enabled: boolean, confirmDelete: boolean): Promise<void> {
+  try {
+    const result = await ask('sync.setBotEnabled', {
+      identityKey,
+      enabled,
+      ...(confirmDelete ? { confirmDelete: true } : {}),
+    })
+    dispatch({ type: 'pending/replaced', pendingOps: result.pendingOps, bots: result.bots })
+    dispatch({ type: 'delete/expand', identityKey: null })
+    if (result.warnings.length > 0) notice('warning', result.warnings.join('；'))
+    else if (enabled) notice('success', '已加入待创建队列，安全重启后在本机生效。')
+    else notice('success', '已加入删除队列，安全重启后从本机移除。')
+  } catch (error) {
+    dispatch({ type: 'error', error: describeError(error) })
+  }
+}
+
+async function publishLocalBot(identityKey: string): Promise<void> {
+  await runJob(
+    'publish',
+    () => ask('sync.publishLocalBot', { identityKey }, { timeoutMs: LONG_JOB_TIMEOUT_MS }),
+    '正在发布到远端仓库…',
+  )
+}
+
+async function deleteRemoteBot(identityKey: string): Promise<void> {
+  dispatch({ type: 'remote-delete/expand', identityKey: null })
+  await runJob(
+    'delete-remote',
+    () =>
+      ask('sync.deleteRemoteBot', { identityKey, confirmDeleteRemote: true }, { timeoutMs: LONG_JOB_TIMEOUT_MS }),
+    '正在从远端仓库移除…',
+  )
+}
+
+async function resolveConflict(): Promise<void> {
+  await runJob(
+    'conflict',
+    () => ask('sync.resolveConflict', { strategy: 'reset-to-remote' }, { timeoutMs: LONG_JOB_TIMEOUT_MS }),
+    '正在重新拉取远端最新状态…',
+  )
+}
+
+async function cancelPendingOp(opId: string): Promise<void> {
+  try {
+    const result = await ask('pending.cancel', { opId })
+    dispatch({ type: 'pending/replaced', pendingOps: result.pendingOps, bots: result.bots })
+    notice('success', '已撤销该项待应用变更。')
+  } catch (error) {
+    dispatch({ type: 'error', error: describeError(error) })
+  }
+}
+
+async function dismissResult(): Promise<void> {
+  dispatch({ type: 'result/dismissed' })
+  try {
+    await ask('pending.dismissLastResult', undefined)
+  } catch {
+    // the banner is already hidden locally; a failed acknowledgement is not worth a callout
+  }
+}
+
+async function triggerSafeRestart(): Promise<void> {
+  if (!state.restart.confirmed) return
+  dispatch({ type: 'restart/launching', launching: true, message: null })
+  try {
+    const result = await ask('pending.triggerSafeRestart', { confirm: true })
+    dispatch({ type: 'restart/launching', launching: false })
+    dispatch({ type: 'restart/close' })
+    notice(
+      'success',
+      `已启动安全重启 helper（PID ${result.helperPid}），${result.opCount} 项变更将在 Orca 重启后生效。`,
+    )
+  } catch (error) {
+    dispatch({ type: 'restart/launching', launching: false, message: describeError(error).message })
+  }
+}
+
+async function testConnection(): Promise<void> {
+  const form = state.form
+  const errors = validateConfigForm(form)
+  if (hasFormErrors(errors)) {
+    dispatch({ type: 'form/errors', errors })
+    dispatch({ type: 'form/notice', notice: { tone: 'danger', text: '请先修正表单中标红的字段。' } })
+    return
+  }
+  dispatch({ type: 'connection/testing', testing: true })
+  try {
+    const result = await ask('config.testConnection', {
+      owner: form.owner,
+      repo: form.repo,
+      branch: form.branch,
+      ...(form.token.trim() ? { token: form.token.trim() } : {}),
+    })
+    dispatch({ type: 'connection/result', result })
+  } catch (error) {
+    dispatch({
+      type: 'connection/result',
+      result: { ok: false, message: describeError(error).message },
+    })
+  }
+}
+
+async function saveConfig(clearToken: boolean): Promise<void> {
+  const form = state.form
+  // Clearing the stored token is a security action: an incomplete owner/repo must never block it.
+  const errors: FormErrors = clearToken
+    ? { owner: null, repo: null, branch: null, folder: null }
+    : validateConfigForm(form)
+  if (hasFormErrors(errors)) {
+    dispatch({ type: 'form/errors', errors })
+    dispatch({ type: 'form/notice', notice: { tone: 'danger', text: '请先修正表单中标红的字段。' } })
+    return
+  }
+  dispatch({ type: 'form/saving', saving: true })
+  try {
+    const result = await ask('config.save', {
+      owner: form.owner,
+      repo: form.repo,
+      branch: form.branch,
+      folder: form.folder,
+      ...(clearToken ? { clearToken: true } : {}),
+      ...(!clearToken && form.token.trim() ? { token: form.token.trim() } : {}),
+    })
+    dispatch({ type: 'form/saved', config: result.config, tokenConfigured: result.tokenConfigured })
+    dispatch({ type: 'form/saving', saving: false })
+    dispatch({
+      type: 'form/notice',
+      notice: { tone: 'success', text: clearToken ? '已清除本机保存的令牌。' : '同步仓库配置已保存。' },
+    })
+    if (clearToken) return
+    const configured = result.config.owner.length > 0 && result.config.repo.length > 0
+    if (configured) {
+      dispatch({ type: 'view/open', view: 'list' })
+      await refresh(true)
+    }
+  } catch (error) {
+    dispatch({ type: 'form/saving', saving: false })
+    dispatch({ type: 'form/notice', notice: { tone: 'danger', text: describeError(error).message } })
+  }
+}
+
+function handleRetry(kind: string | undefined): void {
+  dispatch({ type: 'error', error: null })
+  if (kind === 'diff') {
+    const identityKey = state.diff?.identityKey
+    if (identityKey) void loadOverview(identityKey)
+    return
+  }
+  if (kind === 'refresh') {
+    void refresh(true)
+    return
+  }
+  void loadBootstrap(true)
+}
+
+function onToggleBot(target: HTMLInputElement): void {
+  const identityKey = target.dataset.id ?? ''
+  const bot = state.bots.find((entry) => entry.identityKey === identityKey)
+  if (!bot) return
+  if (target.checked) {
+    if (bot.pendingOpKind === 'delete-bot' && bot.pendingOpId) {
+      void cancelPendingOp(bot.pendingOpId)
+      return
+    }
+    if (bot.presence === 'remote-only' && bot.pendingOpKind !== 'create-bot') {
+      void setBotEnabled(identityKey, true, false)
+      return
+    }
+    render()
+    return
+  }
+  render()
+  if (bot.pendingOpKind === 'create-bot' && bot.pendingOpId) {
+    void cancelPendingOp(bot.pendingOpId)
+    return
+  }
+  if (bot.presence === 'local-only' || bot.presence === 'both') {
+    dispatch({ type: 'delete/expand', identityKey })
+  }
+}
+
+function onClick(event: MouseEvent): void {
+  const element = (event.target as Element | null)?.closest<HTMLElement>('[data-action]')
+  if (!element) return
+  const action = element.dataset.action ?? ''
+  const id = element.dataset.id ?? ''
+  switch (action) {
+    case 'refresh':
+      void refresh(true)
+      break
+    case 'settings':
+      dispatch({ type: 'view/open', view: 'onboarding' })
+      break
+    case 'back-to-list':
+      dispatch({ type: 'view/open', view: 'list' })
+      break
+    case 'filter':
+      dispatch({ type: 'filter', filter: (element.dataset.filter ?? 'all') as PanelState['filter'] })
+      break
+    case 'view-diff':
+      void openDiff(id)
+      break
+    case 'back':
+      closeDiff()
+      break
+    case 'tab':
+      dispatch({ type: 'diff/tab', tab: (element.dataset.tab ?? 'soul') as DiffTab })
+      break
+    case 'direction':
+      dispatch({
+        type: 'diff/direction',
+        scope: (element.dataset.scope ?? 'soul') as DirectionScope,
+        id: element.dataset.id ?? '',
+        direction: (element.dataset.direction ?? 'skip') as SyncDirection,
+      })
+      break
+    case 'meta-direction':
+      dispatch({
+        type: 'diff/meta-direction',
+        field: (element.dataset.id ?? 'agent') as MetaFieldDiff['field'],
+        direction: (element.dataset.direction ?? 'skip') as SyncDirection,
+      })
+      break
+    case 'avatar-direction':
+      dispatch({
+        type: 'diff/avatar-direction',
+        direction: (element.dataset.direction ?? 'skip') as SyncDirection,
+      })
+      break
+    case 'preset':
+      dispatch({ type: 'diff/preset', preset: (element.dataset.preset ?? 'skip') as SyncDirection })
+      break
+    case 'soul-more':
+      void loadMoreSoul()
+      break
+    case 'file-category':
+      dispatch({ type: 'diff/file-filter', category: (element.dataset.category ?? 'all') as FileCategory })
+      void loadFilePage(0, { category: (element.dataset.category ?? 'all') as FileCategory })
+      break
+    case 'file-page':
+      void loadFilePage(Number(element.dataset.offset ?? '0'))
+      break
+    case 'preview-toggle':
+      void togglePreview(element.dataset.path ?? '')
+      break
+    case 'submit':
+      void submitSelection()
+      break
+    case 'restart-open':
+      restartTrigger = element
+      dispatch({ type: 'restart/open' })
+      break
+    case 'restart-close':
+      dispatch({ type: 'restart/close' })
+      break
+    case 'restart-confirm':
+      void triggerSafeRestart()
+      break
+    case 'cancel-op':
+      void cancelPendingOp(element.dataset.op ?? '')
+      break
+    case 'dismiss-result':
+      void dismissResult()
+      break
+    case 'resolve-conflict':
+      void resolveConflict()
+      break
+    case 'dismiss-conflict':
+      dispatch({ type: 'conflict/dismiss' })
+      break
+    case 'delete-confirm':
+      void setBotEnabled(id, false, true)
+      break
+    case 'delete-cancel':
+      dispatch({ type: 'delete/expand', identityKey: null })
+      break
+    case 'remote-delete-open':
+      dispatch({ type: 'remote-delete/expand', identityKey: id })
+      break
+    case 'remote-delete-confirm':
+      void deleteRemoteBot(id)
+      break
+    case 'remote-delete-cancel':
+      dispatch({ type: 'remote-delete/expand', identityKey: null })
+      break
+    case 'publish':
+      void publishLocalBot(id)
+      break
+    case 'enable-pull':
+      void setBotEnabled(id, true, false)
+      break
+    case 'test-connection':
+      void testConnection()
+      break
+    case 'save-config':
+      void saveConfig(false)
+      break
+    case 'clear-token':
+      void saveConfig(true)
+      break
+    case 'error-retry':
+      handleRetry(element.dataset.retry)
+      break
+    case 'reload':
+      dispatch({ type: 'bootstrap/loading' })
+      void loadBootstrap(true)
+      break
+    case 'notice-close':
+      if (noticeTimer !== null) {
+        window.clearTimeout(noticeTimer)
+        noticeTimer = null
+      }
+      dispatch({ type: 'notice', notice: null })
+      break
+    default:
+      break
+  }
+}
+
+function onInput(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  const action = target.dataset.action ?? ''
+  if (action === 'field') {
+    dispatch({ type: 'form/field', field: (target.dataset.field ?? 'owner') as keyof ConfigForm, value: target.value })
+    return
+  }
+  if (action === 'search') {
+    dispatch({ type: 'query', query: target.value })
+    return
+  }
+  if (action === 'file-search') {
+    dispatch({ type: 'diff/file-filter', query: target.value })
+    scheduleFilePage()
+    return
+  }
+  if (action === 'manual-port') {
+    dispatch({ type: 'diff/manual-port', value: target.value })
+  }
+}
+
+function onChange(event: Event): void {
+  const target = event.target
+  if (!(target instanceof HTMLInputElement)) return
+  const action = target.dataset.action ?? ''
+  if (action === 'toggle-bot') {
+    onToggleBot(target)
+    return
+  }
+  if (action === 'identity-confirm') {
+    dispatch({ type: 'diff/identity-confirm', confirmed: target.checked })
+    return
+  }
+  if (action === 'restart-confirmed') {
+    dispatch({ type: 'restart/confirmed', confirmed: target.checked })
+  }
+}
+
+function applyTheme(scheme: 'light' | 'dark'): void {
+  const html = document.documentElement
+  html.classList.toggle('dark', scheme === 'dark')
+  html.classList.toggle('light', scheme === 'light')
+  html.dataset.theme = scheme
+}
+
+function wireEvents(): void {
+  if (!frame) return
+  frame.on('theme', (payload) => applyTheme(payload.colorScheme))
+  frame.plugin.on('sync.progress', (payload) => {
+    dispatch({
+      type: 'job/progress',
+      jobId: payload.jobId,
+      phase: payload.phase,
+      ...(payload.percent !== undefined ? { percent: payload.percent } : {}),
+      ...(payload.message ? { message: payload.message } : {}),
+    })
+  })
+  frame.plugin.on('sync.jobCompleted', (payload) => {
+    const job = payload
+    if (!job || typeof job.jobId !== 'string') return
+    if (activeJob && activeJob.jobId === job.jobId) {
+      void settleJob(activeJob.kind, job)
+      return
+    }
+    if (job.status !== 'running') void loadBootstrap(false)
+  })
+  frame.plugin.on('sync.stateChanged', (payload) => {
+    dispatch({ type: 'state/changed', lastSyncAt: payload.lastSyncAt })
+  })
+}
+
+function start(): void {
+  if (!root) return
+  if (!frame) {
+    state = { ...createInitialState(), phase: 'failed', fatal: 'Orca 面板 API 不可用，请重新打开该面板。' }
+    render()
+    return
+  }
+  const scheme = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
+  applyTheme(scheme)
+  wireEvents()
+  root.addEventListener('click', onClick)
+  root.addEventListener('input', onInput)
+  root.addEventListener('change', onChange)
+  // Escape works wherever focus is, and Tab is trapped inside the restart dialog.
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && state.restart.open) {
+      event.preventDefault()
+      dispatch({ type: 'restart/close' })
+      return
+    }
+    if (event.key !== 'Tab' || !state.restart.open || !root) return
+    const modal = root.querySelector<HTMLElement>('.bs-modal')
+    if (!modal) return
+    const focusables = modalFocusables(modal)
+    if (focusables.length === 0) {
+      event.preventDefault()
+      modal.focus()
+      return
+    }
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    const active = document.activeElement
+    if (event.shiftKey) {
+      if (active === first || !modal.contains(active)) {
+        event.preventDefault()
+        last.focus()
+      }
+    } else if (active === last || !modal.contains(active)) {
+      event.preventDefault()
+      first.focus()
+    }
+  })
+  window.addEventListener('pagehide', () => {
+    releaseAllAvatarUrls()
+    stopPolling()
+  })
+  render()
+  void loadBootstrap(true)
+}
+
+start()

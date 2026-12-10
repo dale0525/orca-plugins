@@ -1,0 +1,958 @@
+// The panel's state machine: pure data in, pure data out, no DOM. `render.ts` turns this into HTML
+// and `panel.ts` binds it to the Orca frame, so the whole interaction flow is testable in Node.
+import type { PluginRequestOutput } from 'orca'
+import type {
+  ApplyHelperResult,
+  AvatarDescriptor,
+  BotListItem,
+  FileDiffItem,
+  MagpieProbeResult,
+  McpServerDiff,
+  MetaFieldDiff,
+  PendingOp,
+  SoulHunk,
+  SyncConfig,
+  SyncDirection,
+} from '../shared/types.ts'
+
+export type Bootstrap = PluginRequestOutput<'sync.getBootstrap'>
+export type DiffOverview = PluginRequestOutput<'diff.getOverview'>
+export type FilePage = PluginRequestOutput<'diff.getFilePage'>
+export type FilePreview = PluginRequestOutput<'diff.getFilePreview'>
+export type TestConnectionResult = PluginRequestOutput<'config.testConnection'>
+
+export type PanelView = 'onboarding' | 'list' | 'diff'
+export type BotFilter = 'all' | 'diff' | 'remote-only' | 'local-only' | 'pending'
+export type DiffTab = 'soul' | 'files' | 'meta' | 'mcp'
+export type FileCategory = 'all' | 'skill' | 'corpus' | 'other'
+export type DirectionScope = 'soul' | 'file' | 'mcp'
+export type Tone = 'info' | 'success' | 'warning' | 'danger'
+
+export const BOT_FILTERS: readonly BotFilter[] = ['all', 'diff', 'remote-only', 'local-only', 'pending']
+export const DIFF_TABS: readonly DiffTab[] = ['soul', 'files', 'meta', 'mcp']
+export const FILE_CATEGORIES: readonly FileCategory[] = ['all', 'skill', 'corpus', 'other']
+export const FILE_PAGE_SIZE = 50
+export const SOUL_PAGE_SIZE = 20
+
+export interface Notice {
+  tone: Tone
+  text: string
+}
+
+export interface PanelError {
+  code?: string
+  message: string
+  hint?: string
+  retry?: 'bootstrap' | 'refresh' | 'diff'
+}
+
+export interface JobView {
+  jobId: string
+  status: 'running' | 'done' | 'failed'
+  phase?: string
+  percent?: number
+  message?: string
+}
+
+export interface ConfigForm {
+  owner: string
+  repo: string
+  branch: string
+  folder: string
+  token: string
+}
+
+export interface FormErrors {
+  owner: string | null
+  repo: string | null
+  branch: string | null
+  folder: string | null
+}
+
+const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
+const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
+const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
+const BRANCH_FORBIDDEN = ['..', '@{', '\\', '~', '^', ':', '?', '*', '[', '//', '/.']
+const FOLDER_FORBIDDEN_RE = /[*:?"<>|\\]/
+
+export interface PreviewEntry {
+  status: 'loading' | 'ready' | 'error'
+  preview?: FilePreview
+  message?: string
+}
+
+export interface SoulState {
+  identical: boolean
+  eolOnlyDifference: boolean
+  hasBareCrWarning: boolean
+  totalHunks: number
+  hunks: SoulHunk[]
+  choices: Record<string, SyncDirection>
+  loadingMore: boolean
+  truncatedByByteBudget: boolean
+}
+
+export interface FilesState {
+  total: number
+  offset: number
+  limit: number
+  items: FileDiffItem[]
+  category: FileCategory
+  query: string
+  loading: boolean
+  previews: Record<string, PreviewEntry>
+  expanded: Record<string, boolean>
+}
+
+export interface MetaState {
+  items: MetaFieldDiff[]
+  choices: Record<string, SyncDirection>
+}
+
+export interface McpState {
+  items: McpServerDiff[]
+  magpie: MagpieProbeResult
+  choices: Record<string, SyncDirection>
+  manualPort: string
+}
+
+export interface AvatarState {
+  changed: boolean
+  local: AvatarDescriptor
+  remote: AvatarDescriptor
+  choice: SyncDirection
+  loading: { local: boolean; remote: boolean }
+  /** Object URLs owned by `panel.ts`; rendered as `<img src>` when present. */
+  urls: { local: string | null; remote: string | null }
+  errors: { local: string | null; remote: string | null }
+}
+
+export interface DiffState {
+  identityKey: string
+  name: string
+  specialty: string | null
+  loading: boolean
+  error: string | null
+  tab: DiffTab
+  soul: SoulState
+  files: FilesState
+  fileChoices: Record<string, SyncDirection>
+  meta: MetaState
+  avatar: AvatarState
+  mcp: McpState
+  identityConfirmed: boolean
+  submitting: boolean
+}
+
+export interface RestartState {
+  open: boolean
+  confirmed: boolean
+  launching: boolean
+  message: string | null
+}
+
+export interface PanelState {
+  phase: 'loading' | 'ready' | 'failed'
+  fatal: string | null
+  view: PanelView
+  configured: boolean
+  config: SyncConfig
+  tokenConfigured: boolean
+  secretProtection: 'os-keyring' | 'unavailable'
+  git: { available: boolean; version: string | null }
+  magpie: MagpieProbeResult
+  lastSyncAt: number | null
+  repoHeadSha: string | null
+  bots: BotListItem[]
+  pendingOps: PendingOp[]
+  lastApplyResult: ApplyHelperResult | null
+  dismissedResultJobId: string | null
+  conflict: { active: boolean; message?: string }
+  job: JobView | null
+  /** True while a request is in flight: the worker's job id is not known yet, so progress that
+   *  carries any job id belongs to this request. */
+  jobAwaitingRequest: boolean
+  notice: Notice | null
+  error: PanelError | null
+  form: ConfigForm
+  formErrors: FormErrors
+  formDirty: boolean
+  formSaving: boolean
+  formNotice: Notice | null
+  testing: boolean
+  testResult: TestConnectionResult | null
+  filter: BotFilter
+  query: string
+  deleteConfirm: string | null
+  remoteDeleteConfirm: string | null
+  restart: RestartState
+  diff: DiffState | null
+}
+
+const EMPTY_AVATAR: AvatarDescriptor = {
+  kind: 'none',
+  value: null,
+  color: null,
+  outfit: null,
+  revision: 0,
+}
+
+const EMPTY_CONFIG: SyncConfig = { owner: '', repo: '', branch: 'main', folder: '' }
+
+const EMPTY_FORM_ERRORS: FormErrors = { owner: null, repo: null, branch: null, folder: null }
+
+/** Mirrors the worker's `validateSyncConfig`; the panel refuses to send a request it knows is bad. */
+export function validateConfigForm(form: ConfigForm): FormErrors {
+  const owner = form.owner.trim()
+  const repo = form.repo.trim()
+  const branch = form.branch.trim() || 'main'
+  const folder = form.folder.trim().replace(/^\/+|\/+$/g, '')
+  const errors: FormErrors = { owner: null, repo: null, branch: null, folder: null }
+  if (!OWNER_RE.test(owner)) errors.owner = '请填写合法的 GitHub 用户名或组织名'
+  if (!REPO_RE.test(repo) || repo === '.' || repo === '..' || repo.includes('..')) {
+    errors.repo = '请填写合法的仓库名'
+  }
+  if (
+    !BRANCH_RE.test(branch) ||
+    branch.startsWith('-') ||
+    BRANCH_FORBIDDEN.some((fragment) => branch.includes(fragment)) ||
+    branch.endsWith('.lock')
+  ) {
+    errors.branch = '请填写合法的分支名'
+  }
+  if (folder !== '') {
+    const segments = folder.split('/')
+    const invalid =
+      folder.startsWith('-') ||
+      FOLDER_FORBIDDEN_RE.test(folder) ||
+      /[\u0000-\u001f\u007f]/.test(folder) ||
+      segments.some((segment) => segment === '' || segment === '.' || segment === '..') ||
+      segments.some((segment) => segment.endsWith('.') || segment.endsWith(' '))
+    if (invalid) errors.folder = '请填写合法的子目录（不能包含 .. 或非法字符）'
+  }
+  return errors
+}
+
+export function hasFormErrors(errors: FormErrors): boolean {
+  return errors.owner !== null || errors.repo !== null || errors.branch !== null || errors.folder !== null
+}
+
+export function createInitialState(): PanelState {
+  return {
+    phase: 'loading',
+    fatal: null,
+    view: 'onboarding',
+    configured: false,
+    config: EMPTY_CONFIG,
+    tokenConfigured: false,
+    secretProtection: 'os-keyring',
+    git: { available: true, version: null },
+    magpie: { found: false, baseUrl: null, source: 'none' },
+    lastSyncAt: null,
+    repoHeadSha: null,
+    bots: [],
+    pendingOps: [],
+    lastApplyResult: null,
+    dismissedResultJobId: null,
+    conflict: { active: false },
+    job: null,
+    jobAwaitingRequest: false,
+    notice: null,
+    error: null,
+    form: { owner: '', repo: '', branch: 'main', folder: '', token: '' },
+    formErrors: { ...EMPTY_FORM_ERRORS },
+    formDirty: false,
+    formSaving: false,
+    formNotice: null,
+    testing: false,
+    testResult: null,
+    filter: 'all',
+    query: '',
+    deleteConfirm: null,
+    remoteDeleteConfirm: null,
+    restart: { open: false, confirmed: false, launching: false, message: null },
+    diff: null,
+  }
+}
+
+export function createDiffState(input: {
+  identityKey: string
+  name: string
+  specialty: string | null
+}): DiffState {
+  return {
+    identityKey: input.identityKey,
+    name: input.name,
+    specialty: input.specialty,
+    loading: true,
+    error: null,
+    tab: 'soul',
+    soul: {
+      identical: true,
+      eolOnlyDifference: false,
+      hasBareCrWarning: false,
+      totalHunks: 0,
+      hunks: [],
+      choices: {},
+      loadingMore: false,
+      truncatedByByteBudget: false,
+    },
+    files: {
+      total: 0,
+      offset: 0,
+      limit: FILE_PAGE_SIZE,
+      items: [],
+      category: 'all',
+      query: '',
+      loading: false,
+      previews: {},
+      expanded: {},
+    },
+    fileChoices: {},
+    meta: { items: [], choices: {} },
+    avatar: {
+      changed: false,
+      local: EMPTY_AVATAR,
+      remote: EMPTY_AVATAR,
+      choice: 'skip',
+      loading: { local: false, remote: false },
+      urls: { local: null, remote: null },
+      errors: { local: null, remote: null },
+    },
+    mcp: { items: [], magpie: { found: false, baseUrl: null, source: 'none' }, choices: {}, manualPort: '' },
+    identityConfirmed: false,
+    submitting: false,
+  }
+}
+
+export type PanelAction =
+  | { type: 'bootstrap/loading' }
+  | { type: 'bootstrap/loaded'; bootstrap: Bootstrap }
+  | { type: 'bootstrap/failed'; message: string }
+  | { type: 'form/field'; field: keyof ConfigForm; value: string }
+  | { type: 'form/errors'; errors: FormErrors }
+  | { type: 'form/saving'; saving: boolean }
+  | { type: 'form/saved'; config: SyncConfig; tokenConfigured: boolean }
+  | { type: 'form/notice'; notice: Notice | null }
+  | { type: 'connection/testing'; testing: boolean }
+  | { type: 'connection/result'; result: TestConnectionResult }
+  | { type: 'view/open'; view: PanelView }
+  | { type: 'notice'; notice: Notice | null }
+  | { type: 'error'; error: PanelError | null }
+  | { type: 'conflict/dismiss' }
+  | { type: 'filter'; filter: BotFilter }
+  | { type: 'query'; query: string }
+  | {
+      type: 'bots/replaced'
+      bots: BotListItem[]
+      pendingOps?: PendingOp[]
+      repoHeadSha?: string | null
+      lastSyncAt?: number | null
+      conflict?: { active: boolean; message?: string }
+    }
+  | { type: 'pending/replaced'; pendingOps: PendingOp[]; bots?: BotListItem[] }
+  | { type: 'result/replaced'; result: ApplyHelperResult | null }
+  | { type: 'result/dismissed' }
+  | { type: 'delete/expand'; identityKey: string | null }
+  | { type: 'remote-delete/expand'; identityKey: string | null }
+  | { type: 'restart/open' }
+  | { type: 'restart/close' }
+  | { type: 'restart/confirmed'; confirmed: boolean }
+  | { type: 'restart/launching'; launching: boolean; message?: string | null }
+  | { type: 'job/started'; job: JobView; awaiting?: boolean }
+  | { type: 'job/progress'; jobId: string; phase?: string; percent?: number; message?: string }
+  | { type: 'job/finished'; jobId: string; status: 'done' | 'failed'; message?: string }
+  | { type: 'state/changed'; lastSyncAt: number | null }
+  | { type: 'diff/open'; identityKey: string; name: string; specialty: string | null }
+  | { type: 'diff/close' }
+  | { type: 'diff/loading'; loading: boolean }
+  | { type: 'diff/failed'; message: string }
+  | { type: 'diff/overview'; overview: DiffOverview }
+  | { type: 'diff/tab'; tab: DiffTab }
+  | { type: 'diff/direction'; scope: DirectionScope; id: string; direction: SyncDirection }
+  | { type: 'diff/meta-direction'; field: MetaFieldDiff['field']; direction: SyncDirection }
+  | { type: 'diff/avatar-direction'; direction: SyncDirection }
+  | { type: 'diff/preset'; preset: SyncDirection }
+  | { type: 'diff/identity-confirm'; confirmed: boolean }
+  | { type: 'diff/manual-port'; value: string }
+  | { type: 'diff/file-filter'; category?: FileCategory; query?: string }
+  | { type: 'diff/file-page-loading'; loading: boolean }
+  | { type: 'diff/file-page'; page: FilePage }
+  | { type: 'diff/preview-loading'; relPath: string }
+  | { type: 'diff/preview'; relPath: string; preview: FilePreview }
+  | { type: 'diff/preview-failed'; relPath: string; message: string }
+  | { type: 'diff/preview-toggle'; relPath: string }
+  | { type: 'diff/soul-page'; offset: number; hunks: SoulHunk[]; totalHunks: number }
+  | { type: 'diff/soul-more'; loading: boolean }
+  | { type: 'diff/submitting'; submitting: boolean }
+  | { type: 'diff/avatar-url'; side: 'local' | 'remote'; url: string | null }
+  | { type: 'diff/avatar-loading'; side: 'local' | 'remote'; loading: boolean; error?: string | null }
+
+function withDiff(state: PanelState, patch: (diff: DiffState) => DiffState): PanelState {
+  if (!state.diff) return state
+  return { ...state, diff: patch(state.diff) }
+}
+
+function setDirection(
+  choices: Record<string, SyncDirection>,
+  id: string,
+  direction: SyncDirection,
+): Record<string, SyncDirection> {
+  return { ...choices, [id]: direction }
+}
+
+function assignAll(ids: readonly string[], direction: SyncDirection): Record<string, SyncDirection> {
+  const next: Record<string, SyncDirection> = {}
+  for (const id of ids) next[id] = direction
+  return next
+}
+
+export function reduce(state: PanelState, action: PanelAction): PanelState {
+  switch (action.type) {
+    case 'bootstrap/loading':
+      return { ...state, phase: 'loading', fatal: null, error: null }
+
+    case 'bootstrap/loaded': {
+      const boot = action.bootstrap
+      // A job that is still running in the worker keeps its progress bar across panel reloads.
+      const running = boot.activeJob && boot.activeJob.status === 'running' ? boot.activeJob : null
+      const next: PanelState = {
+        ...state,
+        phase: 'ready',
+        fatal: null,
+        configured: boot.configured,
+        config: boot.config,
+        tokenConfigured: boot.tokenConfigured,
+        secretProtection: boot.secretProtection,
+        git: boot.git,
+        magpie: boot.magpie,
+        lastSyncAt: boot.lastSyncAt,
+        repoHeadSha: boot.repoHeadSha,
+        bots: boot.bots,
+        pendingOps: boot.pendingOps,
+        lastApplyResult: boot.lastApplyResult,
+        conflict: boot.conflict,
+        ...(running
+          ? {
+              job: {
+                jobId: running.jobId,
+                status: 'running' as const,
+                ...(running.phase ? { phase: running.phase } : {}),
+                ...(running.percent !== undefined ? { percent: running.percent } : {}),
+                ...(running.message ? { message: running.message } : {}),
+              },
+              jobAwaitingRequest: false,
+            }
+          : {}),
+        form: state.formDirty
+          ? state.form
+          : {
+              owner: boot.config.owner,
+              repo: boot.config.repo,
+              branch: boot.config.branch,
+              folder: boot.config.folder,
+              token: '',
+            },
+      }
+      if (!boot.configured) return { ...next, view: 'onboarding', diff: null }
+      const wanted: PanelView = state.view === 'onboarding' ? 'list' : state.view
+      const keepDiff =
+        wanted === 'diff' &&
+        state.diff !== null &&
+        boot.bots.some((bot) => bot.identityKey === state.diff?.identityKey)
+      if (keepDiff) return { ...next, view: 'diff' }
+      return { ...next, view: wanted === 'diff' ? 'list' : wanted, diff: wanted === 'diff' ? null : state.diff }
+    }
+
+    case 'bootstrap/failed':
+      return { ...state, phase: 'failed', fatal: action.message }
+
+    case 'form/field':
+      return {
+        ...state,
+        formDirty: true,
+        formErrors: { ...state.formErrors, [action.field]: null },
+        form: { ...state.form, [action.field]: action.value },
+      }
+
+    case 'form/errors':
+      return { ...state, formErrors: action.errors }
+
+    case 'form/saving':
+      return { ...state, formSaving: action.saving }
+
+    case 'form/saved':
+      return {
+        ...state,
+        configured: action.config.owner.length > 0 && action.config.repo.length > 0,
+        config: action.config,
+        tokenConfigured: action.tokenConfigured,
+        formDirty: false,
+        formErrors: { ...EMPTY_FORM_ERRORS },
+        form: { ...state.form, token: '' },
+      }
+
+    case 'form/notice':
+      return { ...state, formNotice: action.notice }
+
+    case 'connection/testing':
+      return { ...state, testing: action.testing, testResult: action.testing ? null : state.testResult }
+
+    case 'connection/result':
+      return { ...state, testing: false, testResult: action.result }
+
+    case 'view/open':
+      return { ...state, view: action.view }
+
+    case 'notice':
+      return { ...state, notice: action.notice }
+
+    case 'error':
+      return { ...state, error: action.error }
+
+    case 'conflict/dismiss':
+      return { ...state, conflict: { active: false } }
+
+    case 'filter':
+      return { ...state, filter: action.filter }
+
+    case 'query':
+      return { ...state, query: action.query }
+
+    case 'bots/replaced': {
+      const next: PanelState = { ...state, bots: action.bots }
+      if (action.pendingOps) next.pendingOps = action.pendingOps
+      if (action.repoHeadSha !== undefined) next.repoHeadSha = action.repoHeadSha
+      if (action.lastSyncAt !== undefined) next.lastSyncAt = action.lastSyncAt
+      if (action.conflict) next.conflict = action.conflict
+      const diff = next.diff
+      if (diff && !action.bots.some((bot) => bot.identityKey === diff.identityKey)) {
+        return { ...next, view: 'list', diff: null }
+      }
+      return next
+    }
+
+    case 'pending/replaced': {
+      const next: PanelState = { ...state, pendingOps: action.pendingOps }
+      if (action.bots) next.bots = action.bots
+      if (action.pendingOps.length === 0) {
+        next.restart = { ...next.restart, open: false, confirmed: false }
+      }
+      return next
+    }
+
+    case 'result/replaced':
+      return { ...state, lastApplyResult: action.result }
+
+    case 'result/dismissed':
+      return {
+        ...state,
+        dismissedResultJobId: state.lastApplyResult?.jobId ?? null,
+      }
+
+    case 'delete/expand':
+      return { ...state, deleteConfirm: action.identityKey, remoteDeleteConfirm: null }
+
+    case 'remote-delete/expand':
+      return { ...state, remoteDeleteConfirm: action.identityKey, deleteConfirm: null }
+
+    case 'restart/open':
+      if (state.pendingOps.length === 0) return state
+      return { ...state, restart: { open: true, confirmed: false, launching: false, message: null } }
+
+    case 'restart/close':
+      return { ...state, restart: { open: false, confirmed: false, launching: false, message: null } }
+
+    case 'restart/confirmed':
+      return { ...state, restart: { ...state.restart, confirmed: action.confirmed } }
+
+    case 'restart/launching':
+      return {
+        ...state,
+        restart: {
+          ...state.restart,
+          launching: action.launching,
+          message: action.message === undefined ? state.restart.message : action.message,
+        },
+      }
+
+    case 'job/started':
+      return { ...state, job: action.job, jobAwaitingRequest: action.awaiting === true, error: null }
+
+    case 'job/progress': {
+      const current = state.job
+      if (!current) return state
+      if (!state.jobAwaitingRequest && current.jobId !== action.jobId) return state
+      return {
+        ...state,
+        job: {
+          ...current,
+          jobId: action.jobId,
+          status: 'running',
+          ...(action.phase ? { phase: action.phase } : {}),
+          ...(action.percent !== undefined ? { percent: action.percent } : {}),
+          ...(action.message ? { message: action.message } : {}),
+        },
+      }
+    }
+
+    case 'job/finished':
+      if (!state.job || state.job.jobId !== action.jobId) return state
+      return {
+        ...state,
+        job: { ...state.job, status: action.status, ...(action.message ? { message: action.message } : {}) },
+        jobAwaitingRequest: false,
+      }
+
+    case 'state/changed':
+      return { ...state, lastSyncAt: action.lastSyncAt ?? state.lastSyncAt }
+
+    case 'diff/open':
+      return {
+        ...state,
+        view: 'diff',
+        notice: null,
+        deleteConfirm: null,
+        remoteDeleteConfirm: null,
+        diff: createDiffState(action),
+      }
+
+    case 'diff/close':
+      return { ...state, view: 'list', diff: null }
+
+    case 'diff/loading':
+      return withDiff(state, (diff) => ({ ...diff, loading: action.loading, error: null }))
+
+    case 'diff/failed':
+      return withDiff(state, (diff) => ({ ...diff, loading: false, error: action.message }))
+
+    case 'diff/overview':
+      return withDiff(state, (diff) => {
+        const overview = action.overview
+        return {
+          ...diff,
+          loading: false,
+          error: null,
+          name: overview.name || diff.name,
+          soul: {
+            ...diff.soul,
+            identical: overview.soul.identical,
+            eolOnlyDifference: overview.soul.eolOnlyDifference,
+            hasBareCrWarning: overview.soul.hasBareCrWarning,
+            totalHunks: overview.soul.totalHunks,
+            hunks: overview.soul.hunks,
+            truncatedByByteBudget: overview.soul.truncatedByByteBudget ?? false,
+            choices: { ...assignAll(overview.soul.hunks.map((hunk) => hunk.id), 'skip'), ...diff.soul.choices },
+          },
+          files: {
+            ...diff.files,
+            total: overview.files.total,
+            offset: overview.files.offset,
+            limit: overview.files.limit,
+            items: overview.files.items,
+          },
+          fileChoices: {
+            ...diff.fileChoices,
+            ...assignAll(overview.files.items.map((item) => item.relPath), 'skip'),
+          },
+          meta: {
+            items: overview.meta.items,
+            choices: { ...assignAll(overview.meta.items.map((item) => item.field), 'skip'), ...diff.meta.choices },
+          },
+          avatar: {
+            ...diff.avatar,
+            changed: overview.avatar.changed,
+            local: overview.avatar.local,
+            remote: overview.avatar.remote,
+          },
+          mcp: {
+            ...diff.mcp,
+            items: overview.mcp.items,
+            magpie: overview.mcp.magpie,
+            choices: { ...assignAll(overview.mcp.items.map((item) => item.serverName), 'skip'), ...diff.mcp.choices },
+          },
+        }
+      })
+
+    case 'diff/tab':
+      return withDiff(state, (diff) => ({ ...diff, tab: action.tab }))
+
+    case 'diff/direction':
+      return withDiff(state, (diff) => {
+        if (action.scope === 'soul') {
+          return { ...diff, soul: { ...diff.soul, choices: setDirection(diff.soul.choices, action.id, action.direction) } }
+        }
+        if (action.scope === 'file') {
+          return { ...diff, fileChoices: setDirection(diff.fileChoices, action.id, action.direction) }
+        }
+        return { ...diff, mcp: { ...diff.mcp, choices: setDirection(diff.mcp.choices, action.id, action.direction) } }
+      })
+
+    case 'diff/meta-direction':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        meta: { ...diff.meta, choices: setDirection(diff.meta.choices, action.field, action.direction) },
+      }))
+
+    case 'diff/avatar-direction':
+      return withDiff(state, (diff) => ({ ...diff, avatar: { ...diff.avatar, choice: action.direction } }))
+
+    case 'diff/preset':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        soul: { ...diff.soul, choices: assignAll(diff.soul.hunks.map((hunk) => hunk.id), action.preset) },
+        fileChoices: assignAll(diff.files.items.map((item) => item.relPath), action.preset),
+        meta: { ...diff.meta, choices: assignAll(diff.meta.items.map((item) => item.field), action.preset) },
+        mcp: { ...diff.mcp, choices: assignAll(diff.mcp.items.map((item) => item.serverName), action.preset) },
+        avatar: { ...diff.avatar, choice: action.preset },
+      }))
+
+    case 'diff/identity-confirm':
+      return withDiff(state, (diff) => ({ ...diff, identityConfirmed: action.confirmed }))
+
+    case 'diff/manual-port':
+      return withDiff(state, (diff) => ({ ...diff, mcp: { ...diff.mcp, manualPort: action.value } }))
+
+    case 'diff/file-filter':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        files: {
+          ...diff.files,
+          category: action.category ?? diff.files.category,
+          query: action.query === undefined ? diff.files.query : action.query,
+        },
+      }))
+
+    case 'diff/file-page-loading':
+      return withDiff(state, (diff) => ({ ...diff, files: { ...diff.files, loading: action.loading } }))
+
+    case 'diff/file-page':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        files: {
+          ...diff.files,
+          loading: false,
+          total: action.page.total,
+          offset: action.page.offset,
+          limit: action.page.limit,
+          items: action.page.items,
+        },
+        fileChoices: {
+          ...assignAll(action.page.items.map((item) => item.relPath), 'skip'),
+          ...diff.fileChoices,
+        },
+      }))
+
+    case 'diff/preview-loading':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        files: {
+          ...diff.files,
+          previews: { ...diff.files.previews, [action.relPath]: { status: 'loading' } },
+          expanded: { ...diff.files.expanded, [action.relPath]: true },
+        },
+      }))
+
+    case 'diff/preview':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        files: {
+          ...diff.files,
+          previews: { ...diff.files.previews, [action.relPath]: { status: 'ready', preview: action.preview } },
+          expanded: { ...diff.files.expanded, [action.relPath]: true },
+        },
+      }))
+
+    case 'diff/preview-failed':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        files: {
+          ...diff.files,
+          previews: { ...diff.files.previews, [action.relPath]: { status: 'error', message: action.message } },
+        },
+      }))
+
+    case 'diff/preview-toggle':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        files: {
+          ...diff.files,
+          expanded: { ...diff.files.expanded, [action.relPath]: !diff.files.expanded[action.relPath] },
+        },
+      }))
+
+    case 'diff/soul-page':
+      return withDiff(state, (diff) => {
+        const hunks = action.offset === 0 ? action.hunks : [...diff.soul.hunks, ...action.hunks]
+        return {
+          ...diff,
+          soul: {
+            ...diff.soul,
+            totalHunks: action.totalHunks,
+            hunks,
+            loadingMore: false,
+            choices: {
+              ...assignAll(action.hunks.map((hunk) => hunk.id), 'skip'),
+              ...diff.soul.choices,
+            },
+          },
+        }
+      })
+
+    case 'diff/soul-more':
+      return withDiff(state, (diff) => ({ ...diff, soul: { ...diff.soul, loadingMore: action.loading } }))
+
+    case 'diff/submitting':
+      return withDiff(state, (diff) => ({ ...diff, submitting: action.submitting }))
+
+    case 'diff/avatar-url':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        avatar: {
+          ...diff.avatar,
+          urls: { ...diff.avatar.urls, [action.side]: action.url },
+          loading: { ...diff.avatar.loading, [action.side]: false },
+        },
+      }))
+
+    case 'diff/avatar-loading':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        avatar: {
+          ...diff.avatar,
+          loading: { ...diff.avatar.loading, [action.side]: action.loading },
+          errors: { ...diff.avatar.errors, [action.side]: action.error ?? null },
+        },
+      }))
+
+    default:
+      return state
+  }
+}
+
+function matchesFilter(bot: BotListItem, filter: BotFilter): boolean {
+  switch (filter) {
+    case 'diff':
+      return bot.status === 'modified' || bot.status === 'conflict'
+    case 'remote-only':
+      return bot.presence === 'remote-only'
+    case 'local-only':
+      return bot.presence === 'local-only'
+    case 'pending':
+      return bot.status.startsWith('pending') || bot.pendingOpId !== undefined
+    default:
+      return true
+  }
+}
+
+export function selectVisibleBots(state: PanelState): BotListItem[] {
+  const query = state.query.trim().toLowerCase()
+  return state.bots.filter((bot) => {
+    if (!matchesFilter(bot, state.filter)) return false
+    if (!query) return true
+    const haystack = [bot.name, bot.description ?? '', bot.specialty ?? '', bot.localFolder ?? '', bot.remoteSlug ?? '']
+    return haystack.some((value) => value.toLowerCase().includes(query))
+  })
+}
+
+export function selectFilterCounts(state: PanelState): Record<BotFilter, number> {
+  const counts = { all: 0, diff: 0, 'remote-only': 0, 'local-only': 0, pending: 0 } as Record<BotFilter, number>
+  for (const bot of state.bots) {
+    for (const filter of BOT_FILTERS) if (matchesFilter(bot, filter)) counts[filter] += 1
+  }
+  return counts
+}
+
+export function selectVisibleResult(state: PanelState): ApplyHelperResult | null {
+  const result = state.lastApplyResult
+  if (!result) return null
+  if (result.dismissed) return null
+  if (state.dismissedResultJobId === result.jobId) return null
+  return result
+}
+
+export function selectDiffTabCounts(diff: DiffState): Record<DiffTab, number> {
+  return {
+    soul: diff.soul.totalHunks,
+    files: diff.files.total,
+    meta: diff.meta.items.length + (diff.avatar.changed ? 1 : 0),
+    mcp: diff.mcp.items.length,
+  }
+}
+
+function countDirections(choices: Record<string, SyncDirection>, direction: SyncDirection): number {
+  let total = 0
+  for (const value of Object.values(choices)) if (value === direction) total += 1
+  return total
+}
+
+export interface SelectionSummary {
+  hot: number
+  push: number
+  cold: number
+  selected: number
+}
+
+export function selectSelectionSummary(diff: DiffState): SelectionSummary {
+  const soulRemote = countDirections(diff.soul.choices, 'remote-to-local')
+  const soulLocal = countDirections(diff.soul.choices, 'local-to-remote')
+  const fileRemote = countDirections(diff.fileChoices, 'remote-to-local')
+  const fileLocal = countDirections(diff.fileChoices, 'local-to-remote')
+  const metaRemote = countDirections(diff.meta.choices, 'remote-to-local')
+  const metaLocal = countDirections(diff.meta.choices, 'local-to-remote')
+  const mcpRemote = countDirections(diff.mcp.choices, 'remote-to-local')
+  const mcpLocal = countDirections(diff.mcp.choices, 'local-to-remote')
+  const avatarRemote = diff.avatar.changed && diff.avatar.choice === 'remote-to-local' ? 1 : 0
+  const avatarLocal = diff.avatar.changed && diff.avatar.choice === 'local-to-remote' ? 1 : 0
+  const hot = (soulRemote > 0 ? 1 : 0) + fileRemote + avatarRemote + mcpRemote
+  const push = soulLocal + fileLocal + metaLocal + avatarLocal + mcpLocal
+  const cold = (metaRemote > 0 ? 1 : 0) + avatarRemote
+  const selected =
+    soulRemote +
+    soulLocal +
+    fileRemote +
+    fileLocal +
+    metaRemote +
+    metaLocal +
+    mcpRemote +
+    mcpLocal +
+    avatarRemote +
+    avatarLocal
+  return { hot, push, cold, selected }
+}
+
+export function selectNeedsIdentityConfirmation(diff: DiffState): boolean {
+  return diff.soul.hunks.some(
+    (hunk) => hunk.touchesIdentityParagraph && (diff.soul.choices[hunk.id] ?? 'skip') !== 'skip',
+  )
+}
+
+export interface SubmitGate {
+  ok: boolean
+  reason: string | null
+}
+
+export function selectSubmitGate(state: PanelState): SubmitGate {
+  const diff = state.diff
+  if (!diff) return { ok: false, reason: '尚未选择要审查的 Bot' }
+  if (diff.loading) return { ok: false, reason: '差异仍在加载' }
+  if (diff.error) return { ok: false, reason: '差异加载失败，请重试' }
+  if (state.job?.status === 'running') return { ok: false, reason: '另一个同步任务正在进行，请等待其完成' }
+  if (selectNeedsIdentityConfirmation(diff) && !diff.identityConfirmed) {
+    return { ok: false, reason: '本次选择会改动 Bot 的一句话定位，请先勾选确认' }
+  }
+  if (diff.submitting) return { ok: false, reason: '正在提交所选变更…' }
+  if (selectSelectionSummary(diff).selected === 0) return { ok: false, reason: '请至少选择一项变更方向' }
+  return { ok: true, reason: null }
+}
+
+export function selectCanTriggerRestart(state: PanelState): boolean {
+  return state.pendingOps.length > 0 && state.job?.status !== 'running' && !state.restart.launching
+}
+
+export function selectManualPort(state: PanelState): number | null {
+  const raw = state.diff?.mcp.manualPort.trim() ?? ''
+  if (!/^\d{1,5}$/.test(raw)) return null
+  const port = Number(raw)
+  return port >= 1 && port <= 65535 ? port : null
+}

@@ -1,0 +1,522 @@
+// The Git side: one persistent clone per repository/branch, serialized so two syncs can never fight
+// over `.git/index.lock`, and a PAT that only ever exists inside a child process environment.
+import { spawn } from 'node:child_process'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { sha256Hex, validateSyncConfig } from './identity.ts'
+import { resolveContainedPath } from './safe-path.ts'
+
+export interface GitCommandResult {
+  code: number
+  stdout: string
+  stderr: string
+}
+
+export type GitRunner = (
+  args: string[],
+  options: {
+    cwd?: string
+    env: NodeJS.ProcessEnv
+    onStderr?: (chunk: string) => void
+  },
+) => Promise<GitCommandResult>
+
+/** `spawn` with `shell: false`: no shell quoting, no injection through a repository name. */
+export const defaultGitRunner: GitRunner = (args, options) =>
+  new Promise((resolve, reject) => {
+    const child = spawn('git', args, {
+      cwd: options.cwd,
+      env: options.env,
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk
+    })
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk
+      options.onStderr?.(chunk)
+    })
+    child.on('error', reject)
+    child.on('close', (code) => resolve({ code: code ?? 1, stdout, stderr }))
+  })
+
+export type GitProgressPhase = 'cloning' | 'fetching' | 'committing' | 'pushing'
+export type GitProgress = (progress: {
+  phase: GitProgressPhase
+  message: string
+  percent?: number
+}) => void
+
+export class GitError extends Error {
+  readonly phase: GitProgressPhase
+  readonly code: number
+  constructor(phase: GitProgressPhase, code: number, message: string) {
+    super(message)
+    this.name = 'GitError'
+    this.phase = phase
+    this.code = code
+  }
+}
+
+/** Replaces every secret with `[REDACTED]`; used on all captured output and every thrown message. */
+export function redactSecret(text: string, secrets: (string | null | undefined)[]): string {
+  let output = text
+  for (const secret of secrets) {
+    if (!secret || secret.length < 6) continue
+    output = output.split(secret).join('[REDACTED]')
+  }
+  return output
+}
+
+export function basicAuthToken(pat: string): string {
+  return Buffer.from(`x-access-token:${pat}`, 'utf8').toString('base64')
+}
+
+/**
+ * The PAT reaches Git through `GIT_CONFIG_*` environment entries only: never argv, never
+ * `.git/config`, and scoped to `https://github.com/` so a redirect cannot leak it elsewhere.
+ */
+export function buildGitEnv(
+  pat: string | null,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+  }
+  env.GIT_CONFIG_KEY_0 = 'credential.helper'
+  env.GIT_CONFIG_VALUE_0 = ''
+  if (pat) {
+    env.GIT_CONFIG_COUNT = '2'
+    env.GIT_CONFIG_KEY_1 = 'http.https://github.com/.extraHeader'
+    env.GIT_CONFIG_VALUE_1 = `Authorization: Basic ${basicAuthToken(pat)}`
+  } else {
+    env.GIT_CONFIG_COUNT = '1'
+    delete env.GIT_CONFIG_KEY_1
+    delete env.GIT_CONFIG_VALUE_1
+  }
+  return env
+}
+
+class AsyncMutex {
+  private tail: Promise<unknown> = Promise.resolve()
+
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(task, task)
+    this.tail = next.catch(() => undefined)
+    return next
+  }
+}
+
+export interface GitEngineConfig {
+  owner: string
+  repo: string
+  branch: string
+  pat: string | null
+  cacheRoot: string
+  /** Test seam: a local bare repository in place of GitHub. */
+  remoteUrl?: string
+  authorName?: string
+  authorEmail?: string
+  run?: GitRunner
+}
+
+export interface GitEngine {
+  readonly cacheDir: string
+  readonly remoteUrl: string
+  redact(text: string): string
+  checkGit(): Promise<{ available: boolean; version: string | null }>
+  testRemote(): Promise<{
+    ok: boolean
+    branchExists: boolean
+    remoteHeadSha: string | null
+    errorCode?: 'auth_failed' | 'repo_not_found' | 'network_error'
+    message: string
+  }>
+  ensureClone(onProgress?: GitProgress): Promise<{ head: string | null }>
+  syncPull(onProgress?: GitProgress): Promise<{
+    status: 'up-to-date' | 'fast-forwarded' | 'conflict'
+    head: string | null
+    message?: string
+  }>
+  commitAndPush(
+    message: string,
+    onProgress?: GitProgress,
+  ): Promise<{ pushed: boolean; sha: string | null; committed: boolean }>
+  resolveConflict(
+    strategy: 'abort' | 'reset-to-remote' | 'force-rebase-local',
+    onProgress?: GitProgress,
+  ): Promise<{ head: string | null }>
+  headSha(): Promise<string | null>
+  readFile(relPath: string): string | null
+  readFileBuffer(relPath: string): Buffer | null
+  writeFile(relPath: string, content: string | Uint8Array): void
+  copyFileTo(relPath: string, sourcePath: string): boolean
+  removePath(relPath: string): void
+  movePath(fromRelPath: string, toRelPath: string): Promise<void>
+  listFiles(relPrefix: string): string[]
+  ensureGitattributes(): void
+}
+
+const PERCENT_RE = /(\d{1,3})%/
+
+export function createGitEngine(config: GitEngineConfig): GitEngine {
+  const validation = validateSyncConfig({
+    owner: config.owner,
+    repo: config.repo,
+    branch: config.branch,
+    folder: '',
+  })
+  if (!validation.ok) {
+    const error = new Error(`invalid Git configuration: ${validation.reason}`) as Error & { code: string }
+    error.code = 'invalid_config'
+    throw error
+  }
+  const run = config.run ?? defaultGitRunner
+  const mutex = new AsyncMutex()
+  const secrets = [config.pat, config.pat ? basicAuthToken(config.pat) : null]
+  const cacheDir = join(config.cacheRoot, sha256Hex(`${config.owner}/${config.repo}#${config.branch}`).slice(0, 12))
+  const remoteUrl = config.remoteUrl ?? `https://github.com/${config.owner}/${config.repo}.git`
+
+  const redact = (text: string): string => redactSecret(text, secrets)
+
+  const exec = async (
+    args: string[],
+    options: { cwd?: string; env?: NodeJS.ProcessEnv; phase?: GitProgressPhase; onProgress?: GitProgress } = {},
+  ): Promise<GitCommandResult> => {
+    const result = await run(args, {
+      cwd: options.cwd,
+      env: options.env ?? buildGitEnv(config.pat),
+      onStderr: (chunk) => {
+        if (!options.onProgress || !options.phase) return
+        const clean = redact(chunk)
+        const match = PERCENT_RE.exec(clean)
+        if (!match) return
+        const percent = Math.min(100, Number(match[1]))
+        options.onProgress({ phase: options.phase, message: clean.trim().split('\n').pop() ?? '', percent })
+      },
+    })
+    return {
+      code: result.code,
+      stdout: redact(result.stdout),
+      stderr: redact(result.stderr),
+    }
+  }
+
+  const gitDir = join(cacheDir, '.git')
+
+  const configureRepo = async (): Promise<void> => {
+    for (const [key, value] of [
+      ['core.autocrlf', 'false'],
+      ['core.quotepath', 'false'],
+      ['core.longpaths', 'true'],
+    ]) {
+      await exec(['config', key, value], { cwd: cacheDir })
+    }
+  }
+
+  const ensureGitattributes = (): void => {
+    const file = join(cacheDir, '.gitattributes')
+    const wanted = '* -text'
+    const current = existsSync(file) ? readFileSync(file, 'utf8') : null
+    if (current !== null && current.split(/\r?\n/).some((line) => line.trim() === wanted)) return
+    writeFileSync(file, current === null ? `${wanted}\n` : `${current.replace(/\r?\n$/, '')}\n${wanted}\n`, 'utf8')
+  }
+
+  const headSha = async (): Promise<string | null> => {
+    if (!existsSync(gitDir)) return null
+    const result = await exec(['rev-parse', 'HEAD'], { cwd: cacheDir })
+    return result.code === 0 ? result.stdout.trim() || null : null
+  }
+
+  const ensureClone = async (onProgress?: GitProgress): Promise<{ head: string | null }> =>
+    mutex.run(async () => {
+      if (existsSync(gitDir)) {
+        await configureRepo()
+        ensureGitattributes()
+        return { head: await headSha() }
+      }
+      mkdirSync(dirname(cacheDir), { recursive: true })
+      rmSync(cacheDir, { recursive: true, force: true })
+      onProgress?.({ phase: 'cloning', message: `cloning ${config.owner}/${config.repo}`, percent: 0 })
+      const clone = await exec(
+        ['clone', '--branch', config.branch, '--single-branch', '--progress', '--', remoteUrl, cacheDir],
+        { phase: 'cloning', onProgress },
+      )
+      if (clone.code !== 0) {
+        // An empty repository (or a branch nobody pushed yet) cannot be cloned; start one instead.
+        rmSync(cacheDir, { recursive: true, force: true })
+        mkdirSync(cacheDir, { recursive: true })
+        const init = await exec(['init', '-b', config.branch], { cwd: cacheDir })
+        if (init.code !== 0) {
+          throw new GitError('cloning', init.code, redact(init.stderr.trim() || 'git init failed'))
+        }
+        const remote = await exec(['remote', 'add', 'origin', remoteUrl], { cwd: cacheDir })
+        if (remote.code !== 0) {
+          throw new GitError('cloning', remote.code, redact(remote.stderr.trim() || 'git remote add failed'))
+        }
+      }
+      await configureRepo()
+      ensureGitattributes()
+      onProgress?.({ phase: 'cloning', message: 'clone complete', percent: 100 })
+      return { head: await headSha() }
+    })
+
+  return {
+    cacheDir,
+    remoteUrl,
+    redact,
+    ensureGitattributes,
+
+    async checkGit() {
+      try {
+        const result = await exec(['--version'])
+        if (result.code !== 0) return { available: false, version: null }
+        const version = /git version (\S+)/.exec(result.stdout)?.[1] ?? null
+        return { available: true, version }
+      } catch {
+        return { available: false, version: null }
+      }
+    },
+
+    async testRemote() {
+      try {
+        const result = await exec(['ls-remote', '--heads', '--', remoteUrl, `refs/heads/${config.branch}`])
+        if (result.code !== 0) {
+          const text = `${result.stderr}\n${result.stdout}`
+          if (/authentication failed|could not read username|could not read password|terminal prompts disabled|403/i.test(text)) {
+            return { ok: false, branchExists: false, remoteHeadSha: null, errorCode: 'auth_failed', message: 'GitHub rejected the token' }
+          }
+          if (/repository not found|does not appear to be a git repository|not found|404/i.test(text)) {
+            return { ok: false, branchExists: false, remoteHeadSha: null, errorCode: 'repo_not_found', message: 'the repository is not reachable' }
+          }
+          return { ok: false, branchExists: false, remoteHeadSha: null, errorCode: 'network_error', message: redact(text.trim()) || 'git ls-remote failed' }
+        }
+        const line = result.stdout.split('\n').map((entry) => entry.trim()).find(Boolean)
+        const sha = line ? line.split(/\s+/)[0] : null
+        return { ok: true, branchExists: sha !== null, remoteHeadSha: sha, message: sha ? 'branch found' : 'branch does not exist yet' }
+      } catch (error) {
+        return {
+          ok: false,
+          branchExists: false,
+          remoteHeadSha: null,
+          errorCode: 'network_error',
+          message: redact(error instanceof Error ? error.message : String(error)),
+        }
+      }
+    },
+
+    ensureClone,
+
+    async syncPull(onProgress) {
+      await ensureClone(onProgress)
+      return mutex.run(async () => {
+        onProgress?.({ phase: 'fetching', message: 'fetching', percent: 0 })
+        const fetch = await exec(['fetch', '--progress', 'origin', '--', `refs/heads/${config.branch}`], {
+          cwd: cacheDir,
+          phase: 'fetching',
+          onProgress,
+        })
+        if (fetch.code !== 0) {
+          throw new GitError('fetching', fetch.code, fetch.stderr.trim() || 'git fetch failed')
+        }
+        const remoteSha = await exec(['rev-parse', 'FETCH_HEAD'], { cwd: cacheDir })
+        const localSha = await headSha()
+        if (remoteSha.code !== 0 || !remoteSha.stdout.trim()) {
+          return { status: 'up-to-date' as const, head: localSha }
+        }
+        if (!localSha) {
+          await exec(['reset', '--hard', 'FETCH_HEAD'], { cwd: cacheDir })
+          onProgress?.({ phase: 'fetching', message: 'checked out remote', percent: 100 })
+          return { status: 'fast-forwarded' as const, head: await headSha() }
+        }
+        if (localSha === remoteSha.stdout.trim()) {
+          onProgress?.({ phase: 'fetching', message: 'already up to date', percent: 100 })
+          return { status: 'up-to-date' as const, head: localSha }
+        }
+        const ahead = await exec(['rev-list', '--count', 'FETCH_HEAD..HEAD'], { cwd: cacheDir })
+        const aheadCount = Number(ahead.stdout.trim() || '0')
+        if (aheadCount === 0) {
+          await exec(['reset', '--hard', 'FETCH_HEAD'], { cwd: cacheDir })
+          onProgress?.({ phase: 'fetching', message: 'fast-forwarded', percent: 100 })
+          return { status: 'fast-forwarded' as const, head: await headSha() }
+        }
+        const ancestor = await exec(['merge-base', '--is-ancestor', 'FETCH_HEAD', 'HEAD'], { cwd: cacheDir })
+        if (ancestor.code === 0) {
+          onProgress?.({ phase: 'fetching', message: 'local cache is ahead', percent: 100 })
+          return { status: 'up-to-date' as const, head: localSha }
+        }
+        return {
+          status: 'conflict' as const,
+          head: localSha,
+          message: 'the local cache and the remote branch have diverged',
+        }
+      })
+    },
+
+    async commitAndPush(message, onProgress) {
+      await ensureClone(onProgress)
+      return mutex.run(async () => {
+        const add = await exec(['add', '-A'], { cwd: cacheDir })
+        if (add.code !== 0) throw new GitError('committing', add.code, add.stderr.trim() || 'git add failed')
+        const status = await exec(['status', '--porcelain'], { cwd: cacheDir })
+        let committed = false
+        if (status.stdout.trim()) {
+          onProgress?.({ phase: 'committing', message: 'committing', percent: 0 })
+          const env = buildGitEnv(config.pat)
+          const configured = await exec(['config', 'user.email'], { cwd: cacheDir })
+          if (!configured.stdout.trim()) {
+            const name = config.authorName ?? 'bot-sync'
+            const email = config.authorEmail ?? 'bot-sync@orca.local'
+            env.GIT_AUTHOR_NAME = name
+            env.GIT_AUTHOR_EMAIL = email
+            env.GIT_COMMITTER_NAME = name
+            env.GIT_COMMITTER_EMAIL = email
+          }
+          const commit = await exec(['commit', '-m', message], { cwd: cacheDir, env })
+          if (commit.code !== 0) {
+            throw new GitError('committing', commit.code, commit.stderr.trim() || 'git commit failed')
+          }
+          committed = true
+          onProgress?.({ phase: 'committing', message: 'committed', percent: 100 })
+        }
+        onProgress?.({ phase: 'pushing', message: 'pushing', percent: 0 })
+        const push = await exec(['push', '--progress', 'origin', '--', `HEAD:refs/heads/${config.branch}`], {
+          cwd: cacheDir,
+          phase: 'pushing',
+          onProgress,
+        })
+        if (push.code !== 0) {
+          throw new GitError('pushing', push.code, push.stderr.trim() || 'git push failed')
+        }
+        onProgress?.({ phase: 'pushing', message: 'pushed', percent: 100 })
+        return { pushed: true, sha: await headSha(), committed }
+      })
+    },
+
+    async resolveConflict(strategy, onProgress) {
+      await ensureClone(onProgress)
+      return mutex.run(async () => {
+        if (strategy === 'abort') {
+          await exec(['reset', '--hard', 'HEAD'], { cwd: cacheDir })
+          return { head: await headSha() }
+        }
+        await exec(['fetch', '--progress', 'origin', '--', `refs/heads/${config.branch}`], {
+          cwd: cacheDir,
+          phase: 'fetching',
+          onProgress,
+        })
+        if (strategy === 'reset-to-remote') {
+          await exec(['reset', '--hard', 'FETCH_HEAD'], { cwd: cacheDir })
+          return { head: await headSha() }
+        }
+        // Keep the local cache's content and replay it on top of the remote branch.
+        await exec(['reset', '--soft', 'FETCH_HEAD'], { cwd: cacheDir })
+        return { head: await headSha() }
+      })
+    },
+
+    headSha,
+
+    readFile(relPath) {
+      const file = resolveContainedPath(cacheDir, relPath)
+      if (!file || !existsSync(file)) return null
+      try {
+        return readFileSync(file, 'utf8')
+      } catch {
+        return null
+      }
+    },
+
+    readFileBuffer(relPath) {
+      const file = resolveContainedPath(cacheDir, relPath)
+      if (!file || !existsSync(file)) return null
+      try {
+        return readFileSync(file)
+      } catch {
+        return null
+      }
+    },
+
+    writeFile(relPath, content) {
+      const file = resolveContainedPath(cacheDir, relPath)
+      if (!file) throw new Error('refusing to write outside the repository cache')
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, content)
+    },
+
+    copyFileTo(relPath, sourcePath) {
+      const file = resolveContainedPath(cacheDir, relPath)
+      if (!file) throw new Error('refusing to copy outside the repository cache')
+      mkdirSync(dirname(file), { recursive: true })
+      const temp = `${file}.bot-sync.tmp`
+      copyFileSync(sourcePath, temp)
+      renameSync(temp, file)
+      return true
+    },
+
+    removePath(relPath) {
+      const file = resolveContainedPath(cacheDir, relPath)
+      if (!file) throw new Error('refusing to remove outside the repository cache')
+      rmSync(file, { recursive: true, force: true })
+    },
+
+    async movePath(fromRelPath, toRelPath) {
+      const from = resolveContainedPath(cacheDir, fromRelPath)
+      const to = resolveContainedPath(cacheDir, toRelPath)
+      if (!from || !to) throw new Error('refusing to move outside the repository cache')
+      if (!existsSync(from)) return
+      mkdirSync(dirname(to), { recursive: true })
+      if (existsSync(gitDir)) {
+        const moved = await exec(['mv', '--', fromRelPath, toRelPath], { cwd: cacheDir })
+        if (moved.code === 0) return
+      }
+      renameSync(from, to)
+    },
+
+    listFiles(relPrefix) {
+      let root = cacheDir
+      if (relPrefix !== '') {
+        const contained = resolveContainedPath(cacheDir, relPrefix)
+        if (!contained) return []
+        root = contained
+      }
+      const found: string[] = []
+      const walk = (dir: string, prefix: string): void => {
+        let entries
+        try {
+          entries = readdirSync(dir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (const entry of entries) {
+          if (entry.name === '.git') continue
+          const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
+          const fullPath = join(dir, entry.name)
+          let stat
+          try {
+            stat = lstatSync(fullPath)
+          } catch {
+            continue
+          }
+          if (stat.isSymbolicLink()) continue
+          if (stat.isDirectory()) {
+            walk(fullPath, relPath)
+            continue
+          }
+          if (stat.isFile()) found.push(relPath)
+        }
+      }
+      if (!existsSync(root)) return []
+      walk(root, relPrefix ? relPrefix : '')
+      return found.sort()
+    },
+  }
+}

@@ -1,0 +1,158 @@
+// What may cross machines and what never may. Two rules dominate: no symbolic link is ever followed
+// (Orca's `.agents/skills/*` mirrors point at absolute host paths), and Orca's own derived files stay
+// home. Everything else is hashed by streaming so a 24 MB corpus file never lands in memory whole.
+import { createHash } from 'node:crypto'
+import { createReadStream, lstatSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { validatePortableRelPath } from './identity.ts'
+
+/** Top-level names that never sync, whatever their content. */
+export const TOP_LEVEL_EXCLUDED: ReadonlySet<string> = new Set([
+  'MEMORY.md',
+  'memory',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'bot.json',
+  '.agents',
+  '.claude',
+  '.orca',
+  '.bot-sync-pending-create',
+])
+
+/** Names excluded at any depth: junk, nested Git metadata and live SQLite files. */
+const ANY_LEVEL_EXCLUDED_NAMES: ReadonlySet<string> = new Set([
+  '.git',
+  '.DS_Store',
+  'Thumbs.db',
+  'desktop.ini',
+])
+
+const ANY_LEVEL_EXCLUDED_SUFFIX_RE = /\.(?:sqlite|sqlite-wal|sqlite-shm|db|db-wal|db-shm)$/i
+
+/** Handled by their own channel (hunk diff / avatar transfer / MCP adapter), never by the file scan. */
+export const DEDICATED_CHANNEL_PATHS: ReadonlySet<string> = new Set([
+  'SOUL.md',
+  'avatar.png',
+  '.orca/bot-tools.json',
+])
+
+const BINARY_SNIFF_BYTES = 8 * 1024
+/** Text above this is reported as a large file instead of a line diff. */
+export const LARGE_TEXT_THRESHOLD = 512 * 1024
+/** A 528-file Bot must never open 528 descriptors at once (macOS defaults to 256). */
+const HASH_CONCURRENCY = 8
+
+export function isExcludedPath(relPath: string): boolean {
+  if (typeof relPath !== 'string' || relPath.length === 0) return true
+  const segments = relPath.replace(/\\/g, '/').split('/').filter((segment) => segment !== '')
+  if (segments.length === 0) return true
+  if (TOP_LEVEL_EXCLUDED.has(segments[0])) return true
+  if (segments.length === 1 && DEDICATED_CHANNEL_PATHS.has(segments[0])) return true
+  for (const segment of segments) {
+    if (ANY_LEVEL_EXCLUDED_NAMES.has(segment)) return true
+    if (ANY_LEVEL_EXCLUDED_SUFFIX_RE.test(segment)) return true
+  }
+  return false
+}
+
+export type FileCategory = 'skill' | 'corpus' | 'other'
+
+export function categoryOf(relPath: string): FileCategory {
+  if (relPath === 'skills' || relPath.startsWith('skills/')) return 'skill'
+  if (relPath === 'corpus' || relPath.startsWith('corpus/')) return 'corpus'
+  return 'other'
+}
+
+export interface SyncableFile {
+  relPath: string
+  size: number
+  sha256: string
+  isBinary: boolean
+}
+
+export interface FileDigest {
+  size: number
+  sha256: string
+  isBinary: boolean
+}
+
+function sniffBinary(head: Buffer): boolean {
+  for (let index = 0; index < head.length; index += 1) {
+    if (head[index] === 0) return true
+  }
+  return false
+}
+
+/** Streams the file once for the digest and once (at most 8 KiB) for the binary sniff. */
+export function hashFile(filePath: string): Promise<FileDigest> {
+  return new Promise((resolvePromise, reject) => {
+    const stat = lstatSync(filePath)
+    const hash = createHash('sha256')
+    let head = Buffer.alloc(0)
+    let size = 0
+    const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 })
+    stream.on('data', (chunk) => {
+      const buffer = chunk as Buffer
+      size += buffer.length
+      if (head.length < BINARY_SNIFF_BYTES) {
+        head = Buffer.concat([head, buffer.subarray(0, BINARY_SNIFF_BYTES - head.length)])
+      }
+      hash.update(buffer)
+    })
+    stream.on('error', reject)
+    stream.on('end', () => {
+      resolvePromise({
+        size: size || stat.size,
+        sha256: hash.digest('hex'),
+        isBinary: sniffBinary(head),
+      })
+    })
+  })
+}
+
+/** Walks the Bot folder, skipping symlinks, excluded names and the dedicated-channel files. */
+export async function scanSyncableFiles(botDir: string): Promise<SyncableFile[]> {
+  const found: string[] = []
+  const walk = (dir: string, prefix: string): void => {
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (isExcludedPath(relPath)) continue
+      const fullPath = join(dir, entry.name)
+      let stat
+      try {
+        stat = lstatSync(fullPath)
+      } catch {
+        continue
+      }
+      if (stat.isSymbolicLink()) continue
+      if (stat.isDirectory()) {
+        walk(fullPath, relPath)
+        continue
+      }
+      if (!stat.isFile()) continue
+      if (!validatePortableRelPath(relPath).ok) continue
+      found.push(relPath)
+    }
+  }
+  walk(botDir, '')
+  found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const files: SyncableFile[] = []
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(HASH_CONCURRENCY, found.length) }, async () => {
+    while (cursor < found.length) {
+      const relPath = found[cursor]
+      cursor += 1
+      const digest = await hashFile(join(botDir, relPath))
+      files.push({ relPath, ...digest })
+    }
+  })
+  await Promise.all(workers)
+  files.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+  return files
+}

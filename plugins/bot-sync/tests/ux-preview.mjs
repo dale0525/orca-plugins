@@ -1,0 +1,1165 @@
+#!/usr/bin/env node
+// UX preview server for the Bot 同步管理 panel.
+//
+// Zero npm dependencies: it serves the real production panel (`src/panel/index.html`,
+// `src/panel/styles.css` and the `.ts` modules with their types stripped by Node itself), plus an
+// in-memory `window.orca` mock and Orca's `--orca-*` theme tokens, so a Playwright `ux-audit` run can
+// walk all five views in both themes against the same code Orca loads.
+//
+//   node plugins/bot-sync/tests/ux-preview.mjs --port 0
+//   open "http://127.0.0.1:<port>/?scenario=diff-files&theme=dark"
+//
+// Scenarios: onboarding, list, diff-soul, diff-files, diff-meta-avatar, diff-mcp,
+// pending-restart, conflict, error. Every demo value is generic: no personal paths, Bot names,
+// tokens or repository names.
+import { createHash } from 'node:crypto'
+import { readFile, stat } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { stripTypeScriptTypes } from 'node:module'
+import { dirname, join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { deflateSync } from 'node:zlib'
+
+const pluginDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const srcDir = join(pluginDir, 'src')
+const panelDir = join(srcDir, 'panel')
+
+// ---------------------------------------------------------------------------- theme tokens
+
+const THEME_TOKENS = {
+  light: {
+    background: '#ffffff',
+    foreground: '#18181b',
+    card: '#ffffff',
+    'card-foreground': '#18181b',
+    popover: '#ffffff',
+    'popover-foreground': '#18181b',
+    primary: '#2563eb',
+    'primary-foreground': '#f8fafc',
+    secondary: '#f4f4f5',
+    'secondary-foreground': '#18181b',
+    muted: '#f4f4f5',
+    'muted-foreground': '#52525b',
+    accent: '#e4e4e7',
+    'accent-foreground': '#18181b',
+    destructive: '#b91c1c',
+    'destructive-foreground': '#fef2f2',
+    border: '#e4e4e7',
+    input: '#d4d4d8',
+    ring: '#2563eb',
+    radius: '8px',
+    'font-sans': 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif',
+    'font-mono': 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+  },
+  dark: {
+    background: '#1b1b1f',
+    foreground: '#f4f4f5',
+    card: '#232327',
+    'card-foreground': '#f4f4f5',
+    popover: '#26262b',
+    'popover-foreground': '#f4f4f5',
+    primary: '#3b82f6',
+    'primary-foreground': '#0b1120',
+    secondary: '#2a2a30',
+    'secondary-foreground': '#f4f4f5',
+    muted: '#2a2a30',
+    'muted-foreground': '#a1a1aa',
+    accent: '#35353c',
+    'accent-foreground': '#f4f4f5',
+    destructive: '#f87171',
+    'destructive-foreground': '#1b1b1f',
+    border: '#3a3a42',
+    input: '#44444d',
+    ring: '#60a5fa',
+    radius: '8px',
+    'font-sans': 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif',
+    'font-mono': 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace',
+  },
+}
+
+function themeStyle(scheme) {
+  const tokens = THEME_TOKENS[scheme]
+  const lines = Object.entries(tokens).map(([name, value]) => `        --orca-${name}: ${value};`)
+  return `    <style>\n      html.${scheme} {\n${lines.join('\n')}\n        color-scheme: ${scheme};\n      }\n    </style>`
+}
+
+// ---------------------------------------------------------------------------- generated PNG
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index
+    for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    table[index] = value >>> 0
+  }
+  return table
+})()
+
+function crc32(buffer) {
+  let crc = 0xffffffff
+  for (const byte of buffer) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length, 0)
+  const typeBuffer = Buffer.from(type, 'latin1')
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])), 0)
+  return Buffer.concat([length, typeBuffer, data, crc])
+}
+
+/** A real, valid PNG so `diff.getAvatarChunk` assembly is proven against an actual image. */
+function makePng(width, height, from, to) {
+  const raw = Buffer.alloc((width * 3 + 1) * height)
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (width * 3 + 1)
+    raw[row] = 0
+    for (let x = 0; x < width; x += 1) {
+      const ratio = (x + y) / (width + height)
+      const pixel = row + 1 + x * 3
+      for (let channel = 0; channel < 3; channel += 1) {
+        raw[pixel + channel] = Math.round(from[channel] + (to[channel] - from[channel]) * ratio)
+      }
+    }
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = 2
+  return Buffer.concat([
+    PNG_SIGNATURE,
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+function imagePayload(buffer) {
+  const base64 = buffer.toString('base64')
+  const chunks = []
+  const chunkSize = 8192
+  for (let index = 0; index < base64.length; index += chunkSize) {
+    chunks.push(base64.slice(index, index + chunkSize))
+  }
+  return {
+    chunks,
+    bytes: buffer.length,
+    sha256: createHash('sha256').update(buffer).digest('hex'),
+  }
+}
+
+const IMAGES = {
+  local: imagePayload(makePng(96, 96, [181, 227, 216], [37, 99, 235])),
+  remote: imagePayload(makePng(96, 96, [251, 191, 36], [180, 83, 9])),
+}
+
+// ---------------------------------------------------------------------------- demo data
+
+const MASCOT = { kind: 'mascot', value: 'mascot:R3', color: '#b5e3d8', outfit: 'detective', revision: 3 }
+const UPLOAD_LOCAL = {
+  kind: 'upload',
+  value: 'upload:0123456789abcdef',
+  color: '#b5e3d8',
+  outfit: null,
+  revision: 2,
+  byteLength: IMAGES.local.bytes,
+  sha256: IMAGES.local.sha256,
+}
+const UPLOAD_REMOTE = {
+  kind: 'upload',
+  value: 'upload:fedcba9876543210',
+  color: '#fbbf24',
+  outfit: null,
+  revision: 4,
+  byteLength: IMAGES.remote.bytes,
+  sha256: IMAGES.remote.sha256,
+}
+
+const NO_DIFF = { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 }
+
+const BOTS = [
+  {
+    identityKey: 'a'.repeat(64),
+    name: 'Code Reviewer',
+    description: 'Reviews pull requests for correctness and maintainability.',
+    specialty: 'Reviews pull requests for correctness and maintainability.',
+    presence: 'both',
+    enabledLocally: true,
+    status: 'modified',
+    localBotId: 'bot-local-1',
+    localFolder: 'code-reviewer',
+    remoteSlug: 'code-reviewer-aaaaaaaa',
+    avatar: MASCOT,
+    diffCounts: { soulHunks: 3, filesChanged: 6, metaFields: 2, avatarChanged: true, mcpServers: 2 },
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    identityKey: 'b'.repeat(64),
+    name: 'Docs Curator',
+    description: 'Keeps long-form documentation tidy and cross-linked.',
+    specialty: 'Keeps long-form documentation tidy and cross-linked.',
+    presence: 'both',
+    enabledLocally: true,
+    status: 'synced',
+    localBotId: 'bot-local-2',
+    localFolder: 'docs-curator',
+    remoteSlug: 'docs-curator-bbbbbbbb',
+    avatar: { kind: 'mascot', value: 'mascot:B7', color: '#c7d2fe', outfit: null, revision: 1 },
+    diffCounts: { ...NO_DIFF },
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    identityKey: 'c'.repeat(64),
+    name: 'Release Notes',
+    description: 'Turns merged pull requests into release notes.',
+    specialty: 'Turns merged pull requests into release notes.',
+    presence: 'remote-only',
+    enabledLocally: false,
+    status: 'remote-only',
+    remoteSlug: 'release-notes-cccccccc',
+    avatar: { kind: 'emoji', value: '🚀', color: null, outfit: null, revision: 1 },
+    diffCounts: { soulHunks: 0, filesChanged: 12, metaFields: 3, avatarChanged: false, mcpServers: 0 },
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    identityKey: 'd'.repeat(64),
+    name: 'Sketch Pad',
+    description: 'Drafts rough ideas before they become specs.',
+    specialty: 'Drafts rough ideas before they become specs.',
+    presence: 'local-only',
+    enabledLocally: true,
+    status: 'local-only',
+    localBotId: 'bot-local-4',
+    localFolder: 'sketch-pad',
+    avatar: { kind: 'mascot', value: 'mascot:K2', color: '#fde68a', outfit: null, revision: 2 },
+    diffCounts: { soulHunks: 0, filesChanged: 3, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    identityKey: 'e'.repeat(64),
+    name: 'Market Scout',
+    description: 'Collects competitive signals from public sources.',
+    specialty: 'Collects competitive signals from public sources.',
+    presence: 'remote-only',
+    enabledLocally: false,
+    status: 'pending-create',
+    remoteSlug: 'market-scout-eeeeeeee',
+    avatar: { kind: 'mascot', value: 'mascot:S9', color: '#bfdbfe', outfit: null, revision: 1 },
+    diffCounts: { soulHunks: 1, filesChanged: 4, metaFields: 0, avatarChanged: false, mcpServers: 1 },
+    pendingOpId: 'op-create-1',
+    pendingOpKind: 'create-bot',
+    updatedAt: 1_700_000_000_000,
+  },
+]
+
+const FILES = (() => {
+  const items = []
+  const push = (relPath, category, change, localSize, remoteSize, flags = {}) => {
+    items.push({
+      relPath,
+      category,
+      change,
+      localSize,
+      remoteSize,
+      localSha256: createHash('sha256').update(`local:${relPath}`).digest('hex'),
+      remoteSha256: createHash('sha256').update(`remote:${relPath}`).digest('hex'),
+      isBinary: flags.isBinary === true,
+      isLargeText: flags.isLargeText === true,
+    })
+  }
+  for (let index = 1; index <= 8; index += 1) {
+    push(`skills/review-${index}/SKILL.md`, 'skill', index % 3 === 0 ? 'added-remote' : 'modified', 1800 + index * 120, 2400 + index * 160)
+  }
+  for (let index = 1; index <= 92; index += 1) {
+    push(
+      `corpus/notes/entry-${String(index).padStart(3, '0')}.md`,
+      'corpus',
+      index % 7 === 0 ? 'added-local' : 'modified',
+      3200 + index * 40,
+      3000 + index * 60,
+    )
+  }
+  push('corpus/datasets/handbook.pdf', 'corpus', 'modified', 12_582_912, 12_582_912, { isBinary: true })
+  push('corpus/datasets/transcript.txt', 'corpus', 'modified', 786_432, 1_048_576, { isLargeText: true })
+  push('notes/scratch.md', 'other', 'added-local', 512, undefined)
+  push('notes/old-plan.md', 'other', 'deleted-remote', undefined, 2048)
+  push('templates/report.html', 'other', 'modified', 4096, 4608)
+  return items
+})()
+
+const SOUL_HUNKS = [
+  {
+    id: 'h0:1a2b3c4d',
+    oldStart: 1,
+    oldCount: 3,
+    newStart: 1,
+    newCount: 3,
+    header: '@@ -1,3 +1,3 @@',
+    touchesIdentityParagraph: true,
+    lines: [
+      { kind: 'remove', oldLine: 1, text: 'Reviews pull requests for correctness.' },
+      { kind: 'add', newLine: 1, text: 'Reviews pull requests for correctness and maintainability.' },
+      { kind: 'context', oldLine: 2, newLine: 2, text: '' },
+      { kind: 'context', oldLine: 3, newLine: 3, text: '# Rules' },
+    ],
+  },
+  {
+    id: 'h1:5e6f7a8b',
+    oldStart: 8,
+    oldCount: 6,
+    newStart: 8,
+    newCount: 7,
+    header: '@@ -8,6 +8,7 @@',
+    touchesIdentityParagraph: false,
+    lines: [
+      { kind: 'context', oldLine: 8, newLine: 8, text: '- Read the diff before the description.' },
+      { kind: 'context', oldLine: 9, newLine: 9, text: '- Prefer fewer, sharper comments.' },
+      { kind: 'remove', oldLine: 10, text: '- Never approve without a test.' },
+      { kind: 'add', newLine: 10, text: '- Never approve without a test.' },
+      { kind: 'add', newLine: 11, text: '- Call out missing migrations explicitly.' },
+      { kind: 'context', oldLine: 11, newLine: 12, text: '' },
+      { kind: 'context', oldLine: 12, newLine: 13, text: '## Tone' },
+    ],
+  },
+  {
+    id: 'h2:9c0d1e2f',
+    oldStart: 21,
+    oldCount: 4,
+    newStart: 22,
+    newCount: 4,
+    header: '@@ -21,4 +22,4 @@',
+    touchesIdentityParagraph: false,
+    lines: [
+      { kind: 'context', oldLine: 21, newLine: 22, text: 'Be brief.' },
+      { kind: 'remove', oldLine: 22, text: 'Avoid em dashes.' },
+      { kind: 'add', newLine: 23, text: 'Avoid em dashes and exclamation marks.' },
+      { kind: 'context', oldLine: 23, newLine: 24, text: '' },
+      { kind: 'context', oldLine: 24, newLine: 25, text: 'Never invent file paths.' },
+    ],
+  },
+]
+
+const META_ITEMS = [
+  { field: 'agent', label: 'Agent 运行时', localValue: 'pi', remoteValue: 'pi', requiresRestart: true },
+  { field: 'launch.model', label: '模型', localValue: 'example-provider/model-a', remoteValue: 'example-provider/model-b', requiresRestart: true },
+  {
+    field: 'launch.options',
+    label: '启动参数',
+    localValue: { effort: 'medium' },
+    remoteValue: { effort: 'high', temperature: '0.2' },
+    requiresRestart: true,
+  },
+  { field: 'itemsStale', label: 'itemsStale', localValue: 7, remoteValue: 'never', requiresRestart: true },
+  {
+    field: 'lookAround',
+    label: 'lookAround',
+    localValue: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+    remoteValue: { on: true, every: 'mornings', weekdaysOnly: false, focus: 'changelog' },
+    requiresRestart: true,
+  },
+]
+
+const MCP_ITEMS = [
+  {
+    serverName: 'magpie',
+    change: 'modified',
+    localLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub' },
+    remoteLogical: { name: 'magpie', transport: 'http', url: 'magpie://local/mcp/magpie/hub' },
+    resolvedRemotePreview: null,
+    warnings: [
+      { serverName: 'magpie', kind: 'magpie-unresolved', field: 'url', detail: '未探测到本机 magpie 端口，需手动指定后才能还原为 http://127.0.0.1:<port>/mcp/magpie/hub' },
+      { serverName: 'magpie', kind: 'stripped-secret', field: 'headers.Authorization', detail: '该键名匹配凭据规则，已从同步仓库中剥离，还原时保留目标机原值' },
+    ],
+  },
+  {
+    serverName: 'filesystem',
+    change: 'added-remote',
+    localLogical: null,
+    remoteLogical: {
+      name: 'filesystem',
+      command: '/opt/custom-tools/mcp.js',
+      args: ['--root', 'C:\\Tools\\workspace'],
+    },
+    resolvedRemotePreview: {
+      name: 'filesystem',
+      command: '/opt/custom-tools/mcp.js',
+      args: ['--root', 'C:\\Tools\\workspace'],
+    },
+    warnings: [
+      { serverName: 'filesystem', kind: 'platform-abs-path', field: 'command', detail: '检测到 POSIX 绝对路径 /opt/custom-tools/mcp.js，跨平台设备可能不存在该路径' },
+      { serverName: 'filesystem', kind: 'platform-abs-path', field: 'args[1]', detail: '检测到 Windows 盘符路径 C:\\Tools\\workspace，跨平台设备可能不存在该路径' },
+    ],
+  },
+]
+
+const OVERVIEW = {
+  identityKey: 'a'.repeat(64),
+  name: 'Code Reviewer',
+  soul: {
+    identical: false,
+    eolOnlyDifference: false,
+    hasBareCrWarning: true,
+    totalHunks: SOUL_HUNKS.length,
+    offset: 0,
+    hunks: SOUL_HUNKS,
+  },
+  files: { total: FILES.length, offset: 0, limit: 50, items: FILES.slice(0, 50) },
+  meta: { items: META_ITEMS },
+  avatar: { changed: true, local: UPLOAD_LOCAL, remote: UPLOAD_REMOTE },
+  mcp: {
+    items: MCP_ITEMS,
+    magpie: { found: false, baseUrl: null, source: 'none', warning: '未读取到 ~/.config/magpie/gateway.json，也未能通过 HTTP 指纹校验' },
+  },
+}
+
+const PENDING_OPS = [
+  {
+    id: 'op-create-1',
+    kind: 'create-bot',
+    identityKey: 'e'.repeat(64),
+    botName: 'Market Scout',
+    targetFolder: 'market-scout',
+    summary: '在本机创建 Bot「Market Scout」',
+    createdAt: 1_700_000_000_000,
+  },
+  {
+    id: 'op-update-2',
+    kind: 'update-bot',
+    identityKey: 'a'.repeat(64),
+    botName: 'Code Reviewer',
+    botId: 'bot-local-1',
+    targetFolder: 'code-reviewer',
+    summary: '更新「Code Reviewer」的元数据与头像',
+    createdAt: 1_700_000_050_000,
+  },
+  {
+    id: 'op-delete-3',
+    kind: 'delete-bot',
+    identityKey: 'f'.repeat(64),
+    botName: 'Draft Bot',
+    botId: 'bot-local-9',
+    folderWorkspaceId: 'ws-local-9',
+    targetFolder: 'draft-bot',
+    summary: '从本机删除 Bot「Draft Bot」',
+    createdAt: 1_700_000_090_000,
+  },
+]
+
+const LAST_APPLY_RESULT = {
+  jobId: 'job-demo-previous',
+  status: 'succeeded',
+  appliedCount: 2,
+  appliedSummaries: ['在本机创建 Bot「Market Scout」', '更新「Code Reviewer」的元数据与头像'],
+  backupPath: '/opt/orca/profiles/default/profile-state.db.backup.1700000100000-bot-sync-job-demo.db',
+  finishedAt: 1_700_000_100_000,
+}
+
+const BASE_SCENARIO = {
+  configured: true,
+  config: { owner: 'octo-org', repo: 'bots-repo', branch: 'main', folder: 'bots' },
+  tokenConfigured: true,
+  secretProtection: 'os-keyring',
+  git: { available: true, version: 'git version 2.45.1' },
+  magpie: { found: true, baseUrl: 'http://127.0.0.1:43123', source: 'gateway-live' },
+  lastSyncAt: 1_700_000_000_000,
+  repoHeadSha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+  bots: BOTS,
+  pendingOps: [],
+  lastApplyResult: null,
+  conflict: { active: false },
+  failRefresh: null,
+}
+
+const SCENARIOS = {
+  onboarding: {
+    ...BASE_SCENARIO,
+    configured: false,
+    config: { owner: '', repo: '', branch: 'main', folder: '' },
+    tokenConfigured: false,
+    lastSyncAt: null,
+    repoHeadSha: null,
+    magpie: { found: false, baseUrl: null, source: 'none', warning: '尚未探测到本机 magpie 端口' },
+  },
+  list: { ...BASE_SCENARIO, lastApplyResult: LAST_APPLY_RESULT },
+  'diff-soul': { ...BASE_SCENARIO },
+  'diff-files': { ...BASE_SCENARIO },
+  'diff-meta-avatar': { ...BASE_SCENARIO },
+  'diff-mcp': {
+    ...BASE_SCENARIO,
+    magpie: { found: false, baseUrl: null, source: 'none', warning: '未读取到 magpie 运行时状态文件' },
+  },
+  'pending-restart': { ...BASE_SCENARIO, pendingOps: PENDING_OPS },
+  conflict: {
+    ...BASE_SCENARIO,
+    conflict: {
+      active: true,
+      message: '远端分支 bots 与本地缓存分叉：远端有 2 个未合并提交，本地缓存有 1 个未推送提交。',
+    },
+  },
+  error: {
+    ...BASE_SCENARIO,
+    failRefresh: '网络不可达：无法连接 github.com（演示环境不联网）',
+  },
+}
+
+const DRIVES = {
+  'diff-soul': ['[data-action="view-diff"]'],
+  'diff-files': ['[data-action="view-diff"]', '[data-action="tab"][data-tab="files"]'],
+  'diff-meta-avatar': ['[data-action="view-diff"]', '[data-action="tab"][data-tab="meta"]'],
+  'diff-mcp': ['[data-action="view-diff"]', '[data-action="tab"][data-tab="mcp"]'],
+  'pending-restart': ['[data-action="restart-open"]'],
+  error: ['[data-action="refresh"]'],
+}
+
+const PREVIEW_DATA = {
+  scenarios: SCENARIOS,
+  drives: DRIVES,
+  files: FILES,
+  overview: OVERVIEW,
+  images: IMAGES,
+}
+
+// ---------------------------------------------------------------------------- mock bridge
+// Serialized with `toString()` and run as a classic script before the panel module, so it must stay
+// self-contained: only `window`, `document`, `location` and timers.
+
+function previewMock() {
+  'use strict'
+  const data = window.__BS_PREVIEW_DATA__
+  const params = new URLSearchParams(window.location.search)
+  const scenarioName = params.get('scenario') || 'list'
+  const scenario = data.scenarios[scenarioName] || data.scenarios.list
+
+  const listeners = { progress: [], completed: [], state: [], theme: [] }
+  const emit = (kind, payload) => {
+    for (const handler of listeners[kind].slice()) {
+      try {
+        handler(payload)
+      } catch (error) {
+        console.error('[preview] listener failed', error)
+      }
+    }
+  }
+  const delay = (ms) => new Promise((done) => setTimeout(done, ms))
+  const clone = (value) => JSON.parse(JSON.stringify(value === undefined ? null : value))
+  const count = (choices, direction) => Object.values(choices || {}).filter((value) => value === direction).length
+
+  const state = {
+    configured: scenario.configured,
+    config: clone(scenario.config),
+    tokenConfigured: scenario.tokenConfigured,
+    secretProtection: scenario.secretProtection,
+    magpie: clone(scenario.magpie),
+    lastSyncAt: scenario.lastSyncAt,
+    repoHeadSha: scenario.repoHeadSha,
+    bots: clone(scenario.bots),
+    pendingOps: clone(scenario.pendingOps),
+    lastApplyResult: scenario.lastApplyResult ? clone(scenario.lastApplyResult) : null,
+    conflict: clone(scenario.conflict),
+  }
+  const overview = clone(data.overview)
+  const files = clone(data.files)
+
+  function bootstrapPayload() {
+    return {
+      configured: state.configured,
+      config: state.config,
+      tokenConfigured: state.tokenConfigured,
+      secretProtection: state.secretProtection,
+      git: scenario.git,
+      magpie: state.magpie,
+      lastSyncAt: state.lastSyncAt,
+      repoHeadSha: state.repoHeadSha,
+      bots: state.bots,
+      pendingOps: state.pendingOps,
+      lastApplyResult: state.lastApplyResult,
+      activeJob: null,
+      conflict: state.conflict,
+    }
+  }
+
+  function findBot(identityKey) {
+    return state.bots.find((bot) => bot.identityKey === identityKey) || null
+  }
+
+  function filteredFiles(category, query) {
+    const needle = (query || '').toLowerCase()
+    return files.filter((item) => {
+      if (category && category !== 'all' && item.category !== category) return false
+      if (needle && !item.relPath.toLowerCase().includes(needle)) return false
+      return true
+    })
+  }
+
+  function overviewPayload(input) {
+    const limit = Math.min(Math.max(Number(input.fileLimit) || 50, 1), 100)
+    const soulOffset = Math.max(Number(input.soulHunkOffset) || 0, 0)
+    const soulLimit = Math.min(Math.max(Number(input.soulHunkLimit) || 20, 1), 50)
+    const hunks = overview.soul.hunks.slice(soulOffset, soulOffset + soulLimit)
+    return {
+      ...clone(overview),
+      identityKey: input.identityKey,
+      soul: { ...clone(overview.soul), offset: soulOffset, hunks },
+      files: { total: files.length, offset: 0, limit, items: files.slice(0, limit) },
+    }
+  }
+
+  async function progressJob(jobId) {
+    const steps = [
+      ['fetching', '正在拉取远端', 18],
+      ['scanning', '正在扫描本机', 46],
+      ['committing', '正在提交', 72],
+      ['pushing', '正在推送远端', 91],
+    ]
+    for (const [phase, message, percent] of steps) {
+      emit('progress', { jobId, phase, message, percent })
+      await delay(140)
+    }
+  }
+
+  function finishJob(job) {
+    emit('completed', job)
+    emit('state', { pendingCount: state.pendingOps.length, syncStatus: 'idle', lastSyncAt: state.lastSyncAt })
+    return job
+  }
+
+  const requests = {
+    async 'sync.getBootstrap'() {
+      await delay(60)
+      return bootstrapPayload()
+    },
+    async 'config.save'(input) {
+      await delay(220)
+      const owner = (input.owner || '').trim()
+      const repo = (input.repo || '').trim()
+      const branch = (input.branch || '').trim() || 'main'
+      const folder = (input.folder || '').trim().replace(/^\/+|\/+$/g, '')
+      if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(repo) || repo.includes('..')) {
+        throw Object.assign(new Error('GitHub 仓库配置不合法：请填写合法的所有者与仓库名'), { code: 'invalid_params' })
+      }
+      if (branch.startsWith('-') || branch.includes('..') || branch.includes('@')) {
+        throw Object.assign(new Error('Git 分支名不合法'), { code: 'invalid_params' })
+      }
+      if (folder.startsWith('-') || folder.split('/').some((segment) => segment === '..' || segment === '.')) {
+        throw Object.assign(new Error('子目录路径不合法'), { code: 'invalid_params' })
+      }
+      state.config = { owner, repo, branch, folder }
+      state.configured = Boolean(state.config.owner && state.config.repo)
+      if (input.clearToken) state.tokenConfigured = false
+      else if (typeof input.token === 'string' && input.token.trim()) state.tokenConfigured = true
+      return { ok: true, config: state.config, tokenConfigured: state.tokenConfigured }
+    },
+    async 'config.testConnection'(input) {
+      await delay(420)
+      const owner = (input.owner || '').trim()
+      const repo = (input.repo || '').trim()
+      const branch = (input.branch || '').trim() || 'main'
+      if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(repo) || repo.includes('..')) {
+        return {
+          ok: false,
+          errorCode: 'invalid_config',
+          message: '请填写合法的仓库所有者与仓库名（演示数据不会返回假的连接成功）',
+        }
+      }
+      if (branch.startsWith('-') || branch.includes('..') || branch.includes('@')) {
+        return { ok: false, errorCode: 'invalid_config', message: 'Git 分支名不合法' }
+      }
+      return {
+        ok: true,
+        branchExists: true,
+        remoteHeadSha: state.repoHeadSha,
+        message: '已连通远端仓库，分支存在（演示数据，未真正联网）',
+      }
+    },
+    async 'sync.refresh'() {
+      await delay(80)
+      if (scenario.failRefresh) {
+        throw Object.assign(new Error(scenario.failRefresh), { code: 'network_error' })
+      }
+      await progressJob('job-refresh')
+      state.lastSyncAt = Date.now()
+      return finishJob({
+        jobId: 'job-refresh',
+        status: 'done',
+        result: {
+          bots: state.bots,
+          repoHeadSha: state.repoHeadSha,
+          lastSyncAt: state.lastSyncAt,
+          pendingOps: state.pendingOps,
+          warnings: [],
+          conflict: state.conflict,
+        },
+      })
+    },
+    async 'sync.getJobStatus'(input) {
+      return { jobId: input.jobId, status: 'done' }
+    },
+    async 'diff.getOverview'(input) {
+      await delay(120)
+      return overviewPayload(input)
+    },
+    async 'diff.getFilePage'(input) {
+      await delay(90)
+      const matched = filteredFiles(input.category, input.query)
+      const offset = Math.max(Number(input.offset) || 0, 0)
+      const limit = Math.min(Math.max(Number(input.limit) || 50, 1), 100)
+      return { total: matched.length, offset, limit, items: matched.slice(offset, offset + limit) }
+    },
+    async 'diff.getFilePreview'(input) {
+      await delay(110)
+      const item = files.find((entry) => entry.relPath === input.relPath)
+      if (!item) throw Object.assign(new Error('没有该文件的差异'), { code: 'invalid_params' })
+      if (item.isBinary) {
+        return {
+          kind: 'binary',
+          relPath: item.relPath,
+          localSize: item.localSize,
+          remoteSize: item.remoteSize,
+          localSha256: item.localSha256,
+          remoteSha256: item.remoteSha256,
+          note: '二进制文件按整文件替换，不展示逐行差异。',
+        }
+      }
+      if (item.isLargeText) {
+        return {
+          kind: 'large-summary',
+          relPath: item.relPath,
+          localSize: item.localSize,
+          remoteSize: item.remoteSize,
+          localSha256: item.localSha256,
+          remoteSha256: item.remoteSha256,
+          note: '超过 512 KiB 的大文本只展示体积与摘要，避免撑爆面板应答预算。',
+        }
+      }
+      return {
+        kind: 'text-diff',
+        relPath: item.relPath,
+        totalHunks: 2,
+        offset: 0,
+        truncatedByByteBudget: false,
+        hunks: [
+          {
+            id: `p0:${item.relPath}`,
+            oldStart: 3,
+            oldCount: 3,
+            newStart: 3,
+            newCount: 3,
+            header: '@@ -3,3 +3,3 @@',
+            touchesIdentityParagraph: false,
+            lines: [
+              { kind: 'context', oldLine: 3, newLine: 3, text: '## Checklist' },
+              { kind: 'remove', oldLine: 4, text: '- Run the tests once.' },
+              { kind: 'add', newLine: 4, text: '- Run the full test suite once, at the end.' },
+              { kind: 'context', oldLine: 5, newLine: 5, text: '' },
+            ],
+          },
+          {
+            id: `p1:${item.relPath}`,
+            oldStart: 12,
+            oldCount: 2,
+            newStart: 12,
+            newCount: 2,
+            header: '@@ -12,2 +12,2 @@',
+            touchesIdentityParagraph: false,
+            lines: [
+              { kind: 'remove', oldLine: 12, text: '- Mention the diff.' },
+              { kind: 'add', newLine: 12, text: '- Mention the diff and the verification command.' },
+              { kind: 'context', oldLine: 13, newLine: 13, text: '  ' },
+            ],
+          },
+        ],
+      }
+    },
+    async 'diff.getAvatarChunk'(input) {
+      const image = data.images[input.side]
+      if (!image) return { available: false, chunkIndex: input.chunkIndex }
+      const index = Number(input.chunkIndex) || 0
+      if (index < 0 || index >= image.chunks.length) return { available: false, chunkIndex: index }
+      return {
+        available: true,
+        mimeType: 'image/png',
+        totalBytes: image.bytes,
+        totalChunks: image.chunks.length,
+        chunkIndex: index,
+        base64Chunk: image.chunks[index],
+        sha256: image.sha256,
+      }
+    },
+    async 'sync.applyDiffSelection'(input) {
+      const identityTouched = overview.soul.hunks.some(
+        (hunk) => hunk.touchesIdentityParagraph && (input.soulChoices || {})[hunk.id] && input.soulChoices[hunk.id] !== 'skip',
+      )
+      if (identityTouched && !input.confirmIdentityChange) {
+        throw Object.assign(new Error('这次选择会改变 Bot 的一句话定位，需要先确认身份变更'), {
+          code: 'invalid_params',
+        })
+      }
+      await progressJob('job-apply')
+      const hot =
+        (count(input.soulChoices, 'remote-to-local') > 0 ? 1 : 0) +
+        count(input.fileChoices, 'remote-to-local') +
+        (input.avatarChoice === 'remote-to-local' && overview.avatar.changed ? 1 : 0) +
+        count(input.mcpChoices, 'remote-to-local')
+      const cold =
+        (count(input.metaChoices, 'remote-to-local') > 0 ? 1 : 0) +
+        (input.avatarChoice === 'remote-to-local' && overview.avatar.changed ? 1 : 0)
+      const bot = findBot(input.identityKey)
+      if (bot) {
+        bot.status = 'synced'
+        bot.diffCounts = { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 }
+      }
+      if (cold > 0) {
+        state.pendingOps.push({
+          id: `op-update-${Date.now()}`,
+          kind: 'update-bot',
+          identityKey: input.identityKey,
+          botName: bot ? bot.name : 'Bot',
+          targetFolder: bot && bot.localFolder ? bot.localFolder : 'bot',
+          summary: '更新元数据与头像',
+          createdAt: Date.now(),
+        })
+      }
+      return finishJob({
+        jobId: 'job-apply',
+        status: 'done',
+        result: {
+          hotAppliedCount: hot,
+          remotePushedSha: 'd1e2f3a4b5c6d7e8',
+          queuedColdOpsCount: cold,
+          pendingOps: state.pendingOps,
+          warnings: [],
+        },
+      })
+    },
+    async 'sync.setBotEnabled'(input) {
+      await delay(160)
+      const bot = findBot(input.identityKey)
+      if (!bot) throw Object.assign(new Error('this Bot is not on either side'), { code: 'invalid_params' })
+      if (input.enabled) {
+        if (bot.presence === 'remote-only') {
+          bot.presence = 'both'
+          bot.enabledLocally = true
+          bot.status = 'pending-create'
+          bot.localFolder = bot.remoteSlug ? bot.remoteSlug.replace(/-[0-9a-f]{8}$/, '') : 'bot'
+          bot.pendingOpId = `op-create-${Date.now()}`
+          bot.pendingOpKind = 'create-bot'
+          state.pendingOps.push({
+            id: bot.pendingOpId,
+            kind: 'create-bot',
+            identityKey: bot.identityKey,
+            botName: bot.name,
+            targetFolder: bot.localFolder,
+            summary: `在本机创建 Bot「${bot.name}」`,
+            createdAt: Date.now(),
+          })
+        }
+        return { ok: true, pendingOps: state.pendingOps, bots: state.bots, warnings: [] }
+      }
+      if (!input.confirmDelete) {
+        throw Object.assign(new Error('取消勾选会删除本机目录与注册项，需要二次确认'), { code: 'invalid_params' })
+      }
+      bot.presence = 'remote-only'
+      bot.enabledLocally = false
+      bot.status = 'pending-delete'
+      bot.localFolder = undefined
+      bot.pendingOpId = `op-delete-${Date.now()}`
+      bot.pendingOpKind = 'delete-bot'
+      state.pendingOps.push({
+        id: bot.pendingOpId,
+        kind: 'delete-bot',
+        identityKey: bot.identityKey,
+        botName: bot.name,
+        targetFolder: 'deleted-bot',
+        summary: `从本机删除 Bot「${bot.name}」`,
+        createdAt: Date.now(),
+      })
+      return { ok: true, pendingOps: state.pendingOps, bots: state.bots, warnings: [] }
+    },
+    async 'sync.publishLocalBot'(input) {
+      await progressJob('job-publish')
+      const bot = findBot(input.identityKey)
+      if (bot) {
+        bot.presence = 'both'
+        bot.status = 'synced'
+        bot.remoteSlug = `${(bot.localFolder || 'bot').toLowerCase()}-01234567`
+        bot.diffCounts = { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 }
+      }
+      return finishJob({
+        jobId: 'job-publish',
+        status: 'done',
+        result: { remoteSlug: bot ? bot.remoteSlug : 'bot-01234567', pushedSha: 'b1c2d3e4f5061728', bots: state.bots, warnings: [] },
+      })
+    },
+    async 'sync.deleteRemoteBot'(input) {
+      await progressJob('job-delete-remote')
+      const bot = findBot(input.identityKey)
+      if (bot) {
+        if (bot.presence === 'local-only') {
+          state.bots = state.bots.filter((entry) => entry.identityKey !== bot.identityKey)
+        } else {
+          bot.presence = 'local-only'
+          bot.status = 'local-only'
+          bot.remoteSlug = undefined
+        }
+      }
+      return finishJob({ jobId: 'job-delete-remote', status: 'done', result: { pushedSha: 'c1d2e3f405162738', bots: state.bots } })
+    },
+    async 'sync.resolveConflict'() {
+      await progressJob('job-conflict')
+      state.conflict = { active: false }
+      return finishJob({ jobId: 'job-conflict', status: 'done', result: { bots: state.bots, repoHeadSha: state.repoHeadSha } })
+    },
+    async 'pending.cancel'(input) {
+      await delay(120)
+      const op = state.pendingOps.find((entry) => entry.id === input.opId)
+      state.pendingOps = state.pendingOps.filter((entry) => entry.id !== input.opId)
+      if (op) {
+        const bot = findBot(op.identityKey)
+        if (bot) {
+          bot.pendingOpId = undefined
+          bot.pendingOpKind = undefined
+          if (op.kind === 'create-bot') {
+            bot.presence = 'remote-only'
+            bot.enabledLocally = false
+            bot.status = 'remote-only'
+            bot.localFolder = undefined
+          } else if (op.kind === 'delete-bot') {
+            bot.presence = 'both'
+            bot.enabledLocally = true
+            bot.status = 'modified'
+          }
+        }
+      }
+      return { ok: true, pendingOps: state.pendingOps, bots: state.bots }
+    },
+    async 'pending.dismissLastResult'() {
+      state.lastApplyResult = null
+      return { ok: true }
+    },
+    async 'pending.triggerSafeRestart'() {
+      await delay(320)
+      return { launched: true, jobId: `job-restart-${Date.now()}`, helperPid: 4242, opCount: state.pendingOps.length }
+    },
+  }
+
+  window.orca = {
+    api: { major: 1, minor: 10 },
+    locale: 'zh-CN',
+    on(event, handler) {
+      if (event === 'theme' && typeof handler === 'function') listeners.theme.push(handler)
+      return { dispose() {} }
+    },
+    plugin: {
+      on(event, handler) {
+        if (event === 'sync.progress') listeners.progress.push(handler)
+        else if (event === 'sync.jobCompleted') listeners.completed.push(handler)
+        else if (event === 'sync.stateChanged') listeners.state.push(handler)
+        return { dispose() {} }
+      },
+      async request(name, input) {
+        const handler = requests[name]
+        if (!handler) throw Object.assign(new Error(`unknown_method: ${name}`), { code: 'unknown_method' })
+        return handler(input || {})
+      },
+    },
+    settings: {
+      async get() {
+        return { ...state.config }
+      },
+      async set() {},
+      onDidChange() {
+        return { dispose() {} }
+      },
+    },
+    secrets: {
+      async get() {
+        return state.tokenConfigured ? 'demo-token-not-real' : null
+      },
+      async set() {},
+      async delete() {},
+    },
+    storage: {
+      async get() {
+        return null
+      },
+      async set() {},
+      async delete() {},
+      async keys() {
+        return []
+      },
+      onDidChange() {
+        return { dispose() {} }
+      },
+    },
+    host: {
+      async call() {
+        throw Object.assign(new Error('host.call is not part of this preview'), { code: 'unknown_method' })
+      },
+      has() {
+        return false
+      },
+    },
+  }
+
+  const selectors = data.drives[scenarioName] || []
+  let step = 0
+  const runStep = () => {
+    if (step >= selectors.length) return
+    const selector = selectors[step]
+    step += 1
+    const deadline = Date.now() + 5000
+    const attempt = () => {
+      const element = document.querySelector(selector)
+      if (element) {
+        element.click()
+        setTimeout(runStep, 180)
+        return
+      }
+      if (Date.now() > deadline) {
+        console.warn(`[preview] scenario "${scenarioName}" could not find ${selector}`)
+        return
+      }
+      setTimeout(attempt, 80)
+    }
+    attempt()
+  }
+  setTimeout(runStep, 140)
+}
+
+const MOCK_SOURCE = `window.__BS_PREVIEW_DATA__ = ${JSON.stringify(PREVIEW_DATA)};\n(${previewMock.toString()})();\n`
+
+// ---------------------------------------------------------------------------- http server
+
+const CONTENT_TYPES = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.ts': 'application/javascript; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+}
+
+function send(res, status, contentType, body) {
+  res.writeHead(status, {
+    'content-type': contentType,
+    'cache-control': 'no-store',
+  })
+  res.end(body)
+}
+
+async function resolveSource(pathname) {
+  const candidates = [join(panelDir, pathname), join(srcDir, pathname)]
+  for (const candidate of candidates) {
+    const absolute = resolve(candidate)
+    if (!absolute.startsWith(panelDir + sep) && !absolute.startsWith(srcDir + sep)) continue
+    try {
+      const info = await stat(absolute)
+      if (info.isFile()) return absolute
+    } catch {
+      // try the next root
+    }
+  }
+  return null
+}
+
+async function renderIndex(url) {
+  const theme = url.searchParams.get('theme') === 'dark' ? 'dark' : 'light'
+  const html = await readFile(join(panelDir, 'index.html'), 'utf8')
+  return html
+    .replace('<html lang="zh-CN">', `<html lang="zh-CN" class="${theme}" data-theme="${theme}">`)
+    .replace('</head>', `${themeStyle(theme)}\n    <script src="/__preview-mock.js"></script>\n  </head>`)
+}
+
+async function handle(req, res) {
+  // Collapse a leading `//` first: `new URL('//', base)` is an authority, not a path.
+  const raw = (req.url || '/').replace(/^\/+/, '/')
+  const url = new URL(raw, 'http://127.0.0.1')
+  const pathname = decodeURIComponent(url.pathname)
+  if (pathname === '/' || pathname === '/index.html') {
+    send(res, 200, CONTENT_TYPES['.html'], await renderIndex(url))
+    return
+  }
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204)
+    res.end()
+    return
+  }
+  if (pathname === '/__preview-mock.js') {
+    send(res, 200, CONTENT_TYPES['.js'], MOCK_SOURCE)
+    return
+  }
+  const extension = pathname.slice(pathname.lastIndexOf('.'))
+  if (extension === '.css') {
+    const file = await resolveSource(pathname)
+    if (!file) {
+      send(res, 404, 'text/plain; charset=utf-8', `not found: ${pathname}\n`)
+      return
+    }
+    send(res, 200, CONTENT_TYPES['.css'], await readFile(file, 'utf8'))
+    return
+  }
+  if (extension === '.ts') {
+    const file = await resolveSource(pathname)
+    if (!file) {
+      send(res, 404, 'text/plain; charset=utf-8', `not found: ${pathname}\n`)
+      return
+    }
+    const source = await readFile(file, 'utf8')
+    try {
+      const javascript = stripTypeScriptTypes(source, { mode: 'strip', sourceUrl: pathname })
+      send(res, 200, CONTENT_TYPES['.ts'], javascript)
+    } catch (error) {
+      send(res, 500, 'text/plain; charset=utf-8', `cannot strip ${pathname}: ${String(error)}\n`)
+    }
+    return
+  }
+  send(res, 404, 'text/plain; charset=utf-8', `not found: ${pathname}\n`)
+}
+
+function parsePort(argv) {
+  const index = argv.indexOf('--port')
+  if (index === -1) return 0
+  const raw = argv[index + 1]
+  const port = Number(raw)
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error(`--port expects an integer between 0 and 65535, got ${raw ?? '(missing)'}`)
+    process.exit(2)
+  }
+  return port
+}
+
+const argv = process.argv.slice(2)
+if (argv.includes('--help') || argv.includes('-h')) {
+  console.log('用法: node plugins/bot-sync/tests/ux-preview.mjs [--port <n>]')
+  console.log('场景: ' + Object.keys(SCENARIOS).join(', '))
+  console.log('主题: ?theme=light | ?theme=dark')
+  process.exit(0)
+}
+
+const server = createServer((req, res) => {
+  handle(req, res).catch((error) => {
+    send(res, 500, 'text/plain; charset=utf-8', `preview error: ${String(error)}\n`)
+  })
+})
+
+server.on('error', (error) => {
+  console.error(`preview server failed: ${String(error)}`)
+  process.exit(1)
+})
+
+server.listen(parsePort(argv), '127.0.0.1', () => {
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  console.log(`URL=http://127.0.0.1:${port}/`)
+  console.log(`场景: ${Object.keys(SCENARIOS).join(', ')}`)
+  console.log(`示例: http://127.0.0.1:${port}/?scenario=diff-files&theme=dark`)
+})
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    server.close(() => process.exit(0))
+    setTimeout(() => process.exit(0), 500).unref()
+  })
+}

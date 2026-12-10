@@ -1,0 +1,100 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "bot-sync",
+  "publisher": "dale0525",
+  "name": "Bot 同步管理",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/bot-sync",
+  "description": "基于 GitHub 私有仓库与原生 Git 的跨设备 Orca Bot 增量同步管理：支持按块/按文件差异选择覆盖、MCP 端口自动适配与安全重启应用。",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "bot-sync",
+        "title": "Bot 同步管理",
+        "icon": "bot",
+        "entry": "src/panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "botSync.refresh",
+        "title": "Bot 同步管理：刷新远端与本机差异",
+        "when": "global"
+      },
+      {
+        "id": "botSync.showStatus",
+        "title": "Bot 同步管理：查看同步与待应用状态",
+        "when": "global"
+      },
+      {
+        "id": "botSync.checkHealth",
+        "title": "Bot 同步管理：检查 Git 与 Magpie 环境",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "owner",
+        "title": "GitHub 仓库所有者（Owner）",
+        "description": "必填。存放 Bot 同步数据的私有仓库所属 GitHub 用户名或组织名。",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "your-github-username"
+      },
+      {
+        "key": "repo",
+        "title": "GitHub 仓库名（Repo）",
+        "description": "必填。强烈建议使用私有仓库，避免私人资料泄露。",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "my-orca-bots"
+      },
+      {
+        "key": "branch",
+        "title": "同步分支（Branch）",
+        "description": "可选，默认 main。",
+        "type": "string",
+        "default": "main",
+        "maxLength": 128,
+        "placeholder": "main"
+      },
+      {
+        "key": "folder",
+        "title": "仓库子目录（Folder）",
+        "description": "可选。留空表示使用仓库根目录；填写如 bots 则同步到仓库内 bots/ 目录。",
+        "type": "string",
+        "default": "",
+        "maxLength": 256,
+        "placeholder": "留空使用仓库根目录"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bot-sync-status",
+        "text": "Bot 同步",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Bot 同步管理状态（点击查看详情）",
+        "command": "botSync.showStatus"
+      }
+    ]
+  }
+}

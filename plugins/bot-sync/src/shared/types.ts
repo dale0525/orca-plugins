@@ -1,0 +1,202 @@
+// Domain model shared by the worker and the panel. Types only: no Node and no DOM imports, so the
+// same file type-checks in both processes.
+
+export type SyncDirection = 'remote-to-local' | 'local-to-remote' | 'skip'
+
+export type BotPresence = 'both' | 'local-only' | 'remote-only'
+
+export type BotSyncStatus =
+  | 'synced'
+  | 'modified'
+  | 'local-only'
+  | 'remote-only'
+  | 'pending-create'
+  | 'pending-update'
+  | 'pending-delete'
+  | 'conflict'
+
+export interface SyncConfig {
+  owner: string
+  repo: string
+  branch: string
+  folder: string
+}
+
+export interface MagpieProbeResult {
+  found: boolean
+  /** e.g. "http://127.0.0.1:43123" */
+  baseUrl: string | null
+  source: 'gateway-live' | 'gateway-stale' | 'orca-host-config' | 'none'
+  warning?: string
+}
+
+export interface AvatarDescriptor {
+  kind: 'mascot' | 'upload' | 'emoji' | 'none'
+  /** "mascot:R3" | "upload:<16hex>" | emoji | null */
+  value: string | null
+  /** "#rrggbb" | null */
+  color: string | null
+  /** "detective" | null */
+  outfit: string | null
+  revision: number
+  /** upload PNG size */
+  byteLength?: number
+  /** upload PNG full sha256 */
+  sha256?: string
+}
+
+export interface BotSyncMeta {
+  agent: string
+  launch?: {
+    model?: string
+    options?: Record<string, string>
+  }
+  itemsStale?: 3 | 5 | 7 | 14 | 'never'
+  lookAround?: {
+    on: boolean
+    every: 'every-4h' | 'every-2h' | 'twice-daily' | 'mornings'
+    weekdaysOnly: boolean
+    focus: string
+  }
+}
+
+/**
+ * Only the fields a person actually chose. `null` means "remove this field from the Bot record", so
+ * a helper never has to write `null` into Orca's `.strict()` schema.
+ */
+export interface BotSyncMetaPatch {
+  agent?: string
+  launch?: { model?: string | null; options?: Record<string, string> | null } | null
+  itemsStale?: BotSyncMeta['itemsStale'] | null
+  lookAround?: BotSyncMeta['lookAround'] | null
+}
+
+export interface BotListItem {
+  /** sha256(JSON.stringify([name.trim(), description ?? ''])) */
+  identityKey: string
+  name: string
+  /** exact soulDescription() */
+  description: string | null
+  /** exact soulSpecialty() (matches `orca bot list` For:) */
+  specialty: string | null
+  presence: BotPresence
+  enabledLocally: boolean
+  status: BotSyncStatus
+  localBotId?: string
+  localFolder?: string
+  remoteSlug?: string
+  avatar: AvatarDescriptor
+  diffCounts: {
+    soulHunks: number
+    filesChanged: number
+    metaFields: number
+    avatarChanged: boolean
+    mcpServers: number
+  }
+  pendingOpId?: string
+  pendingOpKind?: PendingOpKind
+  updatedAt?: number
+}
+
+export interface SoulDiffLine {
+  kind: 'context' | 'remove' | 'add'
+  oldLine?: number
+  newLine?: number
+  text: string
+}
+
+export interface SoulHunk {
+  /** deterministic: `h${index}:${shortHash}` */
+  id: string
+  oldStart: number
+  oldCount: number
+  newStart: number
+  newCount: number
+  /** `@@ -a,b +c,d @@` */
+  header: string
+  /** true when hunk overlaps first non-# paragraph */
+  touchesIdentityParagraph: boolean
+  lines: SoulDiffLine[]
+}
+
+export interface FileDiffItem {
+  /** POSIX relative path under bot root, e.g. "skills/review/SKILL.md" */
+  relPath: string
+  category: 'skill' | 'corpus' | 'other'
+  change: 'added-remote' | 'added-local' | 'modified' | 'deleted-remote' | 'deleted-local'
+  localSize?: number
+  remoteSize?: number
+  localSha256?: string
+  remoteSha256?: string
+  isBinary: boolean
+  /** > 512 KiB */
+  isLargeText: boolean
+}
+
+export interface MetaFieldDiff {
+  field: 'agent' | 'launch.model' | 'launch.options' | 'itemsStale' | 'lookAround'
+  label: string
+  localValue: unknown
+  remoteValue: unknown
+  requiresRestart: true
+}
+
+export interface McpWarning {
+  serverName: string
+  kind: 'stripped-secret' | 'platform-abs-path' | 'magpie-unresolved'
+  field?: string
+  detail: string
+}
+
+export interface McpServerDiff {
+  serverName: string
+  change: 'added-remote' | 'added-local' | 'modified' | 'deleted-remote' | 'deleted-local'
+  localLogical: Record<string, unknown> | null
+  remoteLogical: Record<string, unknown> | null
+  resolvedRemotePreview: Record<string, unknown> | null
+  warnings: McpWarning[]
+}
+
+export type PendingOpKind = 'create-bot' | 'update-bot' | 'delete-bot'
+
+export interface PendingOp {
+  id: string
+  kind: PendingOpKind
+  identityKey: string
+  botName: string
+  /** update/delete */
+  botId?: string
+  /** delete */
+  folderWorkspaceId?: string
+  /** kebab-case folder name */
+  targetFolder: string
+  summary: string
+  createdAt: number
+  metaPatch?: BotSyncMetaPatch
+  avatarPatch?: Partial<AvatarDescriptor>
+  fullCreateSpec?: {
+    meta: BotSyncMeta
+    avatar: AvatarDescriptor
+  }
+}
+
+export interface ApplyHelperResult {
+  jobId: string
+  status: 'succeeded' | 'cas_conflict' | 'aborted_orca_still_running' | 'failed'
+  appliedCount: number
+  appliedSummaries: string[]
+  backupPath?: string
+  errorMessage?: string
+  finishedAt: number
+  dismissed?: boolean
+}
+
+export interface SyncJobEnvelope<T = unknown> {
+  jobId: string
+  status: 'running' | 'done' | 'failed'
+  phase?: string
+  percent?: number
+  message?: string
+  result?: T
+  error?: { code: string; message: string; retryable?: boolean }
+}

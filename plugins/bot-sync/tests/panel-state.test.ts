@@ -1,0 +1,657 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  createInitialState,
+  createDiffState,
+  reduce,
+  selectCanTriggerRestart,
+  selectDiffTabCounts,
+  selectFilterCounts,
+  selectManualPort,
+  selectNeedsIdentityConfirmation,
+  selectSelectionSummary,
+  selectSubmitGate,
+  selectVisibleBots,
+  selectVisibleResult,
+  hasFormErrors,
+  validateConfigForm,
+  type Bootstrap,
+  type DiffOverview,
+  type PanelState,
+} from '../src/panel/state.ts'
+import { renderPanel } from '../src/panel/render.ts'
+import type { AvatarDescriptor, BotListItem, FileDiffItem, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
+
+function avatar(overrides: Partial<AvatarDescriptor> = {}): AvatarDescriptor {
+  return {
+    kind: 'mascot',
+    value: 'mascot:R3',
+    color: '#b5e3d8',
+    outfit: 'detective',
+    revision: 1,
+    ...overrides,
+  }
+}
+
+function bot(overrides: Partial<BotListItem> = {}): BotListItem {
+  return {
+    identityKey: 'k1',
+    name: 'Review Bot',
+    description: 'Reviews pull requests for correctness.',
+    specialty: 'Reviews pull requests for correctness.',
+    presence: 'both',
+    enabledLocally: true,
+    status: 'modified',
+    localFolder: 'review-bot',
+    remoteSlug: 'review-bot-01234567',
+    avatar: avatar(),
+    diffCounts: { soulHunks: 1, filesChanged: 2, metaFields: 1, avatarChanged: false, mcpServers: 1 },
+    ...overrides,
+  }
+}
+
+function pendingOp(overrides: Partial<PendingOp> = {}): PendingOp {
+  return {
+    id: 'op-1',
+    kind: 'create-bot',
+    identityKey: 'k2',
+    botName: 'Remote Bot',
+    targetFolder: 'remote-bot',
+    summary: '在本机创建 Bot「Remote Bot」',
+    createdAt: 1_700_000_000_000,
+    ...overrides,
+  }
+}
+
+function bootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
+  return {
+    configured: true,
+    config: { owner: 'octo-org', repo: 'bots-repo', branch: 'main', folder: '' },
+    tokenConfigured: true,
+    secretProtection: 'os-keyring',
+    git: { available: true, version: 'git version 2.45.0' },
+    magpie: { found: true, baseUrl: 'http://127.0.0.1:43123', source: 'gateway-live' },
+    lastSyncAt: 1_700_000_000_000,
+    repoHeadSha: 'abcdef0123456789',
+    bots: [bot()],
+    pendingOps: [],
+    lastApplyResult: null,
+    activeJob: null,
+    conflict: { active: false },
+    ...overrides,
+  }
+}
+
+function hunk(overrides: Partial<SoulHunk> = {}): SoulHunk {
+  return {
+    id: 'h0:abc12345',
+    oldStart: 1,
+    oldCount: 2,
+    newStart: 1,
+    newCount: 2,
+    header: '@@ -1,2 +1,2 @@',
+    touchesIdentityParagraph: true,
+    lines: [
+      { kind: 'remove', oldLine: 1, text: 'Old description' },
+      { kind: 'add', newLine: 1, text: 'New description' },
+      { kind: 'context', oldLine: 2, newLine: 2, text: 'Body text' },
+    ],
+    ...overrides,
+  }
+}
+
+function fileItem(overrides: Partial<FileDiffItem> = {}): FileDiffItem {
+  return {
+    relPath: 'skills/review/SKILL.md',
+    category: 'skill',
+    change: 'modified',
+    localSize: 2048,
+    remoteSize: 4096,
+    localSha256: 'a'.repeat(64),
+    remoteSha256: 'b'.repeat(64),
+    isBinary: false,
+    isLargeText: false,
+    ...overrides,
+  }
+}
+
+function metaItem(overrides: Partial<MetaFieldDiff> = {}): MetaFieldDiff {
+  return {
+    field: 'launch.model',
+    label: '模型',
+    localValue: 'provider/model-a',
+    remoteValue: 'provider/model-b',
+    requiresRestart: true,
+    ...overrides,
+  }
+}
+
+function mcpItem(overrides: Partial<McpServerDiff> = {}): McpServerDiff {
+  return {
+    serverName: 'magpie',
+    change: 'modified',
+    localLogical: { url: 'magpie://local/mcp/magpie/hub' },
+    remoteLogical: { url: 'magpie://local/mcp/magpie/hub' },
+    resolvedRemotePreview: null,
+    warnings: [{ serverName: 'magpie', kind: 'magpie-unresolved', detail: '未探测到本机 magpie 端口' }],
+    ...overrides,
+  }
+}
+
+function overview(overrides: Partial<DiffOverview> = {}): DiffOverview {
+  return {
+    identityKey: 'k1',
+    name: 'Review Bot',
+    soul: {
+      identical: false,
+      eolOnlyDifference: false,
+      hasBareCrWarning: false,
+      totalHunks: 1,
+      offset: 0,
+      hunks: [hunk()],
+    },
+    files: { total: 1, offset: 0, limit: 50, items: [fileItem()] },
+    meta: { items: [metaItem()] },
+    avatar: {
+      changed: true,
+      local: avatar(),
+      remote: avatar({ kind: 'upload', value: 'upload:0123456789abcdef', revision: 2, byteLength: 48_000, sha256: 'c'.repeat(64) }),
+    },
+    mcp: {
+      items: [mcpItem()],
+      magpie: { found: false, baseUrl: null, source: 'none', warning: '未探测到本机 magpie 端口' },
+    },
+    ...overrides,
+  }
+}
+
+function configured(): PanelState {
+  return reduce(createInitialState(), { type: 'bootstrap/loaded', bootstrap: bootstrap() })
+}
+
+function inDiff(overrides: Partial<DiffOverview> = {}): PanelState {
+  const opened = reduce(configured(), {
+    type: 'diff/open',
+    identityKey: 'k1',
+    name: 'Review Bot',
+    specialty: 'Reviews pull requests for correctness.',
+  })
+  return reduce(opened, { type: 'diff/overview', overview: overview(overrides) })
+}
+
+test('a fresh install opens on onboarding until a repository is saved', () => {
+  const fresh = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      configured: false,
+      config: { owner: '', repo: '', branch: 'main', folder: '' },
+      tokenConfigured: false,
+      bots: [],
+      lastSyncAt: null,
+      repoHeadSha: null,
+    }),
+  })
+  assert.equal(fresh.phase, 'ready')
+  assert.equal(fresh.view, 'onboarding')
+  assert.equal(fresh.form.owner, '')
+  const onboarding = renderPanel(fresh)
+  assert.match(onboarding, /同步仓库/)
+  assert.match(onboarding, /测试连接/)
+  assert.match(onboarding, /保存并同步/)
+  assert.match(onboarding, /私有仓库/)
+
+  const typed = reduce(fresh, { type: 'form/field', field: 'owner', value: 'octo-org' })
+  assert.equal(typed.form.owner, 'octo-org')
+  assert.equal(typed.formDirty, true)
+
+  const saved = reduce(typed, {
+    type: 'form/saved',
+    config: { owner: 'octo-org', repo: 'bots-repo', branch: 'main', folder: 'bots' },
+    tokenConfigured: true,
+  })
+  assert.equal(saved.configured, true)
+  assert.equal(saved.formDirty, false)
+  assert.equal(saved.form.token, '', 'the typed PAT is never kept in the form after saving')
+
+  const listed = reduce(saved, { type: 'bootstrap/loaded', bootstrap: bootstrap() })
+  assert.equal(listed.view, 'list')
+  assert.match(renderPanel(listed), /Review Bot/)
+})
+
+test('a bootstrap that reports a running job restores its progress bar', () => {
+  const resumed = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      activeJob: { jobId: 'refresh-42', status: 'running', phase: 'fetching', percent: 42, message: '正在拉取远端' },
+    }),
+  })
+  assert.deepEqual(resumed.job, {
+    jobId: 'refresh-42',
+    status: 'running',
+    phase: 'fetching',
+    percent: 42,
+    message: '正在拉取远端',
+  })
+  assert.equal(resumed.jobAwaitingRequest, false)
+  assert.match(renderPanel(resumed), /正在拉取远端 42%/, 'the progress bar comes back after a reload')
+
+  const idle = reduce(createInitialState(), { type: 'bootstrap/loaded', bootstrap: bootstrap() })
+  assert.equal(idle.job, null)
+})
+
+test('the master list filters by status and keyword', () => {
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot(),
+        bot({
+          identityKey: 'k2',
+          name: 'Remote Only',
+          presence: 'remote-only',
+          enabledLocally: false,
+          status: 'remote-only',
+          localFolder: undefined,
+          diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+        }),
+        bot({
+          identityKey: 'k3',
+          name: 'Local Only',
+          presence: 'local-only',
+          status: 'local-only',
+          remoteSlug: undefined,
+          diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+        }),
+      ],
+    }),
+  })
+  assert.deepEqual(selectFilterCounts(state), { all: 3, diff: 1, 'remote-only': 1, 'local-only': 1, pending: 0 })
+  assert.equal(selectVisibleBots(state).length, 3)
+
+  const searched = reduce(state, { type: 'query', query: 'local' })
+  assert.deepEqual(
+    selectVisibleBots(searched).map((entry) => entry.name),
+    ['Local Only'],
+  )
+
+  const remoteOnly = reduce(state, { type: 'filter', filter: 'remote-only' })
+  assert.deepEqual(
+    selectVisibleBots(remoteOnly).map((entry) => entry.name),
+    ['Remote Only'],
+  )
+  const rendered = renderPanel(remoteOnly)
+  assert.match(rendered, /Remote Only/)
+  assert.doesNotMatch(rendered, /Local Only/)
+
+  const empty = renderPanel(reduce(remoteOnly, { type: 'query', query: 'nothing-matches' }))
+  assert.match(empty, /没有匹配的 Bot/)
+})
+
+test('the diff view keeps four tabs with their own counts and directions', () => {
+  const state = inDiff()
+  assert.equal(state.view, 'diff')
+  assert.ok(state.diff)
+  assert.deepEqual(selectDiffTabCounts(state.diff), { soul: 1, files: 1, meta: 2, mcp: 1 })
+  assert.deepEqual(selectSelectionSummary(state.diff), { hot: 0, push: 0, cold: 0, selected: 0 })
+  assert.equal(selectSubmitGate(state).ok, false, 'nothing selected yet')
+  assert.equal(selectSubmitGate(state).reason, '请至少选择一项变更方向')
+
+  const soulPulled = reduce(state, { type: 'diff/direction', scope: 'soul', id: 'h0:abc12345', direction: 'remote-to-local' })
+  assert.ok(soulPulled.diff)
+  assert.equal(soulPulled.diff.soul.choices['h0:abc12345'], 'remote-to-local')
+  assert.equal(selectSelectionSummary(soulPulled.diff).hot, 1)
+
+  const allLocal = reduce(state, { type: 'diff/preset', preset: 'local-to-remote' })
+  assert.ok(allLocal.diff)
+  assert.deepEqual(selectSelectionSummary(allLocal.diff), { hot: 0, push: 5, cold: 0, selected: 5 })
+  assert.equal(allLocal.diff.avatar.choice, 'local-to-remote')
+
+  const skipped = reduce(allLocal, { type: 'diff/preset', preset: 'skip' })
+  assert.ok(skipped.diff)
+  assert.deepEqual(selectSelectionSummary(skipped.diff), { hot: 0, push: 0, cold: 0, selected: 0 })
+
+  const files = reduce(state, { type: 'diff/tab', tab: 'files' })
+  const filesHtml = renderPanel(files)
+  assert.match(filesHtml, /skills\/review\/SKILL\.md/)
+  assert.match(filesHtml, /展开 Diff/)
+  assert.match(filesHtml, /data-action="direction"/)
+
+  const meta = reduce(state, { type: 'diff/tab', tab: 'meta' })
+  const metaHtml = renderPanel(meta)
+  assert.match(metaHtml, /需重启/)
+  assert.match(metaHtml, /data-action="meta-direction"/)
+  assert.match(metaHtml, /data-action="avatar-direction"/)
+
+  const mcp = reduce(state, { type: 'diff/tab', tab: 'mcp' })
+  const mcpHtml = renderPanel(mcp)
+  assert.match(mcpHtml, /未探测到本机 Magpie 端口/)
+  assert.match(mcpHtml, /data-action="manual-port"/)
+
+  const withPort = reduce(reduce(mcp, { type: 'diff/manual-port', value: '43123' }), {
+    type: 'diff/direction',
+    scope: 'mcp',
+    id: 'magpie',
+    direction: 'remote-to-local',
+  })
+  assert.equal(selectManualPort(withPort), 43123)
+  assert.equal(selectManualPort(reduce(withPort, { type: 'diff/manual-port', value: '70000' })), null)
+})
+
+test('a selection that rewrites the identity paragraph needs an explicit confirmation', () => {
+  const state = inDiff()
+  const pulled = reduce(state, { type: 'diff/direction', scope: 'soul', id: 'h0:abc12345', direction: 'remote-to-local' })
+  assert.ok(pulled.diff)
+  assert.equal(selectNeedsIdentityConfirmation(pulled.diff), true)
+  const blocked = selectSubmitGate(pulled)
+  assert.equal(blocked.ok, false)
+  assert.match(blocked.reason ?? '', /一句话定位/)
+
+  const confirmed = reduce(pulled, { type: 'diff/identity-confirm', confirmed: true })
+  assert.equal(selectSubmitGate(confirmed).ok, true)
+  assert.match(renderPanel(confirmed), /我已确认接受该身份描述变更/)
+
+  const unrelated = inDiff({
+    soul: {
+      identical: false,
+      eolOnlyDifference: false,
+      hasBareCrWarning: false,
+      totalHunks: 1,
+      offset: 0,
+      hunks: [hunk({ id: 'h1:def67890', touchesIdentityParagraph: false })],
+    },
+  })
+  const pushed = reduce(unrelated, { type: 'diff/direction', scope: 'soul', id: 'h1:def67890', direction: 'local-to-remote' })
+  assert.ok(pushed.diff)
+  assert.equal(selectNeedsIdentityConfirmation(pushed.diff), false)
+  assert.equal(selectSubmitGate(pushed).ok, true)
+})
+
+test('deleting a local bot and restarting Orca both need a second confirmation', () => {
+  const state = configured()
+  const asked = reduce(state, { type: 'delete/expand', identityKey: 'k1' })
+  assert.equal(asked.deleteConfirm, 'k1')
+  const confirmHtml = renderPanel(asked)
+  assert.match(confirmHtml, /确认从本机删除「Review Bot」/)
+  assert.match(confirmHtml, /不会<\/strong>删除远端仓库/)
+  assert.match(confirmHtml, /data-action="delete-confirm"/)
+
+  const cancelled = reduce(asked, { type: 'delete/expand', identityKey: null })
+  assert.equal(cancelled.deleteConfirm, null)
+
+  const remote = reduce(state, { type: 'remote-delete/expand', identityKey: 'k1' })
+  assert.equal(remote.remoteDeleteConfirm, 'k1')
+  assert.match(renderPanel(remote), /确认从远端仓库移除「Review Bot」/)
+
+  assert.equal(reduce(state, { type: 'restart/open' }).restart.open, false, 'no queued change, no restart dialog')
+
+  const queued = reduce(state, { type: 'pending/replaced', pendingOps: [pendingOp()] })
+  assert.equal(selectCanTriggerRestart(queued), true)
+  assert.match(renderPanel(queued), /1 项变更待安全重启生效/)
+
+  const opened = reduce(queued, { type: 'restart/open' })
+  assert.equal(opened.restart.open, true)
+  const modal = renderPanel(opened)
+  assert.match(modal, /role="dialog"/)
+  assert.match(modal, /安全重启会优雅关闭 Orca/)
+  assert.match(modal, /我已知晓，立即安全重启并应用/)
+  assert.match(modal, /data-action="restart-confirm" disabled/)
+
+  const armed = reduce(opened, { type: 'restart/confirmed', confirmed: true })
+  assert.doesNotMatch(renderPanel(armed), /data-action="restart-confirm" disabled/)
+
+  const drained = reduce(armed, { type: 'pending/replaced', pendingOps: [] })
+  assert.equal(drained.restart.open, false, 'an emptied queue closes the dialog')
+  assert.equal(selectCanTriggerRestart(drained), false)
+})
+
+test('job progress is deduplicated by job id and failures surface as errors', () => {
+  const awaiting = reduce(configured(), {
+    type: 'job/started',
+    job: { jobId: 'refresh-pending', status: 'running', message: '正在刷新…' },
+    awaiting: true,
+  })
+  const adopted = reduce(awaiting, { type: 'job/progress', jobId: 'job-real', phase: 'fetching', percent: 18 })
+  assert.equal(adopted.job?.jobId, 'job-real', 'progress from the in-flight request is adopted')
+  assert.equal(adopted.job?.percent, 18)
+
+  const started = reduce(configured(), {
+    type: 'job/started',
+    job: { jobId: 'job-1', status: 'running', message: '正在刷新远端与本机差异…' },
+  })
+  assert.match(renderPanel(started), /role="progressbar"/)
+
+  const other = reduce(started, { type: 'job/progress', jobId: 'job-2', phase: 'pushing', percent: 90 })
+  assert.equal(other.job?.percent, undefined, 'progress from another job is ignored')
+
+  const mine = reduce(started, { type: 'job/progress', jobId: 'job-1', phase: 'pushing', percent: 64 })
+  assert.equal(mine.job?.percent, 64)
+  assert.equal(mine.job?.phase, 'pushing')
+  assert.match(renderPanel(mine), /正在推送远端 64%/)
+
+  const ignoredFinish = reduce(mine, { type: 'job/finished', jobId: 'job-2', status: 'done' })
+  assert.equal(ignoredFinish.job?.status, 'running')
+
+  const done = reduce(mine, { type: 'job/finished', jobId: 'job-1', status: 'done' })
+  assert.equal(done.job?.status, 'done')
+  assert.doesNotMatch(renderPanel(done), /role="progressbar"/)
+
+  const failed = reduce(
+    reduce(done, { type: 'error', error: { code: 'auth_failed', message: 'PAT 无效' } }),
+    { type: 'job/started', job: { jobId: 'job-3', status: 'running' } },
+  )
+  const withFailure = reduce(failed, { type: 'job/finished', jobId: 'job-3', status: 'failed' })
+  assert.equal(withFailure.job?.status, 'failed')
+
+  const errored = reduce(configured(), {
+    type: 'error',
+    error: { code: 'network_error', message: '网络不可达', retry: 'refresh' },
+  })
+  const html = renderPanel(errored)
+  assert.match(html, /同步失败（network_error）/)
+  assert.match(html, /网络不可达/)
+  assert.match(html, /data-action="error-retry"/)
+})
+
+test('a conflict and the last apply result are shown once and can be dismissed', () => {
+  const conflicted = reduce(configured(), {
+    type: 'bots/replaced',
+    bots: [bot()],
+    conflict: { active: true, message: '远端分支与本地缓存分叉' },
+  })
+  const conflictHtml = renderPanel(conflicted)
+  assert.match(conflictHtml, /检测到 Git 冲突/)
+  assert.match(conflictHtml, /data-action="resolve-conflict"/)
+  assert.doesNotMatch(renderPanel(reduce(conflicted, { type: 'conflict/dismiss' })), /检测到 Git 冲突/)
+
+  const result = {
+    jobId: 'apply-1',
+    status: 'succeeded' as const,
+    appliedCount: 2,
+    appliedSummaries: ['在本机创建 Bot「Remote Bot」'],
+    backupPath: '/tmp/profile-state.db.backup.1-bot-sync-apply-1.db',
+    finishedAt: 1_700_000_100_000,
+  }
+  const applied = reduce(configured(), { type: 'result/replaced', result })
+  assert.deepEqual(selectVisibleResult(applied), result)
+  assert.match(renderPanel(applied), /上次安全重启应用成功 · 2 项/)
+
+  const dismissed = reduce(applied, { type: 'result/dismissed' })
+  assert.equal(selectVisibleResult(dismissed), null)
+  assert.doesNotMatch(renderPanel(dismissed), /上次安全重启应用成功/)
+})
+
+test('a running job blocks a second submission', () => {
+  const state = reduce(inDiff(), { type: 'diff/preset', preset: 'remote-to-local' })
+  assert.equal(selectSubmitGate(state).ok, false, 'the identity paragraph is part of this preset')
+  const confirmed = reduce(state, { type: 'diff/identity-confirm', confirmed: true })
+  assert.equal(selectSubmitGate(confirmed).ok, true)
+  const busy = reduce(confirmed, { type: 'job/started', job: { jobId: 'job-9', status: 'running' } })
+  const gate = selectSubmitGate(busy)
+  assert.equal(gate.ok, false)
+  assert.match(gate.reason ?? '', /另一个同步任务/)
+})
+
+test('every view renders and hostile text never becomes markup', () => {
+  const hostile = '<img src=x onerror="alert(1)"><script>alert(2)</script>'
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [bot({ name: hostile, description: hostile, specialty: hostile })],
+      pendingOps: [pendingOp({ botName: hostile, summary: hostile })],
+    }),
+  })
+  const listHtml = renderPanel(state)
+  assert.doesNotMatch(listHtml, /<img src=x/)
+  assert.doesNotMatch(listHtml, /<script>alert/)
+  assert.match(listHtml, /&lt;img src=x/)
+  assert.match(listHtml, /&lt;script&gt;alert/)
+
+  const opened = reduce(state, { type: 'restart/open' })
+  const modalHtml = renderPanel(opened)
+  assert.match(modalHtml, /&lt;script&gt;alert/)
+  assert.doesNotMatch(modalHtml, /<script>alert/)
+
+  const diffState = createDiffState({ identityKey: 'k1', name: hostile, specialty: hostile })
+  const diffHtml = renderPanel({ ...state, view: 'diff', diff: diffState })
+  assert.doesNotMatch(diffHtml, /<script>alert/)
+  assert.match(diffHtml, /&lt;script&gt;alert/)
+
+  const onboarding = renderPanel(
+    reduce(createInitialState(), {
+      type: 'bootstrap/loaded',
+      bootstrap: bootstrap({ configured: false, config: { owner: '', repo: '', branch: 'main', folder: '' } }),
+    }),
+  )
+  assert.match(onboarding, /已安全存入系统钥匙串/)
+  assert.match(onboarding, /GitHub 访问令牌/)
+
+  const failed = renderPanel({ ...createInitialState(), phase: 'failed', fatal: 'boom' })
+  assert.match(failed, /无法读取同步状态/)
+
+  const loading = renderPanel(createInitialState())
+  assert.match(loading, /正在读取同步状态/)
+})
+
+test('the meta tab keeps the avatar section when only the avatar changed', () => {
+  const state = inDiff({
+    meta: { items: [] },
+    avatar: {
+      changed: true,
+      local: avatar(),
+      remote: avatar({ kind: 'upload', value: 'upload:0123456789abcdef', revision: 2 }),
+    },
+  })
+  assert.ok(state.diff)
+  assert.deepEqual(selectDiffTabCounts(state.diff), { soul: 1, files: 1, meta: 1, mcp: 1 })
+  const meta = reduce(state, { type: 'diff/tab', tab: 'meta' })
+  const html = renderPanel(meta)
+  assert.match(html, /data-action="avatar-direction"/)
+  assert.match(html, /元数据双端一致/)
+  assert.match(html, /头像/)
+})
+
+test('a local-to-remote metadata choice counts towards the push summary', () => {
+  const state = inDiff()
+  const pushed = reduce(state, {
+    type: 'diff/meta-direction',
+    field: 'launch.model',
+    direction: 'local-to-remote',
+  })
+  assert.ok(pushed.diff)
+  const summary = selectSelectionSummary(pushed.diff)
+  assert.equal(summary.push, 1)
+  assert.equal(summary.selected, 1)
+  assert.equal(selectSubmitGate(pushed).ok, true)
+})
+
+test('the master checkbox follows the pending queue instead of presence alone', () => {
+  const create = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot({
+          presence: 'remote-only',
+          enabledLocally: false,
+          status: 'pending-create',
+          localFolder: undefined,
+          pendingOpKind: 'create-bot',
+          pendingOpId: 'op-create',
+        }),
+      ],
+    }),
+  })
+  const createHtml = renderPanel(create)
+  const createBox = createHtml.match(/<input type="checkbox" data-action="toggle-bot"[^>]*>/)?.[0]
+  assert.ok(createBox)
+  assert.match(createBox, /checked/, 'a queued create is shown as checked')
+
+  const pendingDelete = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot({
+          presence: 'both',
+          enabledLocally: true,
+          status: 'pending-delete',
+          pendingOpKind: 'delete-bot',
+          pendingOpId: 'op-delete',
+        }),
+      ],
+    }),
+  })
+  const deleteHtml = renderPanel(pendingDelete)
+  const deleteBox = deleteHtml.match(/<input type="checkbox" data-action="toggle-bot"[^>]*>/)?.[0]
+  assert.ok(deleteBox)
+  assert.doesNotMatch(deleteBox, /checked/, 'a queued delete is shown as unchecked')
+
+  const localOnly = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot({
+          presence: 'local-only',
+          status: 'local-only',
+          remoteSlug: undefined,
+          diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+        }),
+      ],
+    }),
+  })
+  const localHtml = renderPanel(localOnly)
+  assert.doesNotMatch(localHtml, /data-action="view-diff"/, 'local-only Bots offer publish, not a diff')
+  assert.match(localHtml, /data-action="publish"/)
+})
+
+test('the config form refuses an empty or unsafe repository before any request', () => {
+  const empty = validateConfigForm({ owner: '', repo: '', branch: 'main', folder: '', token: '' })
+  assert.equal(hasFormErrors(empty), true)
+  const onboarding = reduce(
+    reduce(createInitialState(), {
+      type: 'bootstrap/loaded',
+      bootstrap: bootstrap({
+        configured: false,
+        config: { owner: '', repo: '', branch: 'main', folder: '' },
+        bots: [],
+        tokenConfigured: false,
+      }),
+    }),
+    { type: 'form/errors', errors: empty },
+  )
+  const html = renderPanel(onboarding)
+  assert.match(html, /aria-invalid="true"/)
+  assert.match(html, /请填写合法的 GitHub 用户名或组织名/)
+  assert.match(html, /请修正表单/)
+
+  const unsafe = validateConfigForm({
+    owner: 'example',
+    repo: 'bots',
+    branch: '--upload-pack=evil',
+    folder: '../../outside',
+    token: '',
+  })
+  assert.ok(unsafe.branch)
+  assert.ok(unsafe.folder)
+
+  const valid = validateConfigForm({ owner: 'example', repo: 'bots', branch: 'main', folder: 'bots', token: '' })
+  assert.equal(hasFormErrors(valid), false)
+})

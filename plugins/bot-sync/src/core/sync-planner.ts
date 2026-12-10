@@ -1,0 +1,1875 @@
+// The orchestration layer: merge both sides into one Bot list, compute what differs, then apply the
+// person's choices in three layers — files that take effect immediately, the repository, and the
+// cold queue that needs a restart.
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type {
+  ApplyHelperResult,
+  AvatarDescriptor,
+  BotListItem,
+  BotSyncMeta,
+  BotSyncMetaPatch,
+  BotSyncStatus,
+  FileDiffItem,
+  MagpieProbeResult,
+  McpServerDiff,
+  McpWarning,
+  MetaFieldDiff,
+  PendingOp,
+  SoulHunk,
+  SyncConfig,
+  SyncDirection,
+  SyncJobEnvelope,
+} from '../shared/types.ts'
+import {
+  BOT_FOLDER_RE,
+  allocateUniqueFolder,
+  computeBotIdentity,
+  deriveRemoteSlug,
+  sha256Hex,
+  soulDescription,
+  validatePortableRelPath,
+  validateSyncConfig,
+} from './identity.ts'
+import {
+  LARGE_TEXT_THRESHOLD,
+  categoryOf,
+  hashFile,
+  isExcludedPath,
+  scanSyncableFiles,
+  type SyncableFile,
+} from './filter.ts'
+import { diffSoul, reconstructTarget, toPublicHunk } from './hunk-diff.ts'
+import { createGitEngine, type GitEngine } from './git-engine.ts'
+import {
+  diffMcpConfigs,
+  fromSyncMcpConfig,
+  probeLocalMagpie,
+  toSyncMcpConfig,
+  type SyncMcpConfig,
+} from './mcp-adapter.ts'
+import {
+  readBaselineCas,
+  copyIntoBotDir,
+  readLocalSnapshot,
+  stagePendingCreate,
+  writeHotLayer,
+  type BotRecord,
+  type LocalSnapshot,
+} from './local-store.ts'
+import { resolveContainedPath } from './safe-path.ts'
+import {
+  cancelOp,
+  dismissLastResult,
+  enqueueOp,
+  launchSafeRestartHelper,
+  loadQueue,
+  readLastApplyResult,
+  saveQueue,
+  type LaunchHelperOptions,
+  type LaunchHelperResult,
+  type PendingQueue,
+} from './pending-queue.ts'
+
+const RESPONSE_BUDGET_BYTES = 500 * 1024
+const AVATAR_CHUNK_BYTES = 300_000
+const DEFAULT_SOUL_HUNK_LIMIT = 20
+const MAX_SOUL_HUNK_LIMIT = 50
+const DEFAULT_FILE_LIMIT = 50
+const MAX_FILE_LIMIT = 100
+const DEFAULT_PREVIEW_HUNKS = 10
+const MAX_PREVIEW_HUNKS = 30
+const LONG_JOB_MS = 10_000
+
+type GitProgressEvent = { phase: string; message: string; percent?: number }
+
+export interface PlannerError extends Error {
+  code: string
+}
+
+function plannerError(code: string, message: string): PlannerError {
+  const error = new Error(message) as PlannerError
+  error.code = code
+  return error
+}
+
+function byteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8')
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export interface RemoteFileMeta {
+  relPath: string
+  size: number
+  sha256: string
+  isBinary: boolean
+}
+
+export interface LocalBotView {
+  identityKey: string
+  name: string
+  description: string | null
+  specialty: string | null
+  botId: string
+  folder: string
+  botDir: string
+  soul: string
+  meta: BotSyncMeta
+  avatar: AvatarDescriptor
+  files: SyncableFile[]
+  mcp: SyncMcpConfig
+  mcpWarnings: McpWarning[]
+}
+
+export interface RemoteBotView {
+  identityKey: string
+  name: string
+  description: string | null
+  specialty: string | null
+  slug: string
+  dir: string
+  soul: string
+  meta: BotSyncMeta
+  avatar: AvatarDescriptor
+  files: RemoteFileMeta[]
+  mcp: SyncMcpConfig
+}
+
+export interface BotPair {
+  identityKey: string
+  local: LocalBotView | null
+  remote: RemoteBotView | null
+}
+
+export interface PlannerState {
+  pairs: BotPair[]
+  repoHeadSha: string | null
+  conflict: { active: boolean; message?: string }
+  warnings: string[]
+}
+
+export interface SyncPlannerOptions {
+  botsRoot: string
+  dbPath: string
+  profileDir: string
+  pluginDataDir: string
+  cacheRoot: string
+  readConfig: () => SyncConfig
+  getPat: () => Promise<string | null>
+  /** Test seam: a local bare repository instead of GitHub. */
+  remoteUrl?: string
+  magpie?: () => Promise<MagpieProbeResult>
+  now?: () => number
+  platform?: NodeJS.Platform
+  relaunchTarget?: string
+  orcaMainPid?: number
+  /** Test seam: never open Orca after the helper applies. */
+  skipRelaunch?: boolean
+  launchHelper?: (options: LaunchHelperOptions) => LaunchHelperResult
+  /** Defaults to `<userData>`, derived from `profileDir`. */
+  userData?: string
+  homeDir?: string
+  onProgress?: (progress: { jobId: string; phase: string; message: string; percent?: number }) => void
+  onJobCompleted?: (job: SyncJobEnvelope) => void
+  onStateChanged?: () => void
+}
+
+export type FilePreviewPayload =
+  | {
+      kind: 'binary' | 'large-summary'
+      relPath: string
+      localSize?: number
+      remoteSize?: number
+      localSha256?: string
+      remoteSha256?: string
+      note: string
+    }
+  | {
+      kind: 'text-diff'
+      relPath: string
+      totalHunks: number
+      offset: number
+      hunks: SoulHunk[]
+      truncatedByByteBudget: boolean
+    }
+
+export interface DiffOverviewPayload {
+  identityKey: string
+  name: string
+  soul: {
+    identical: boolean
+    eolOnlyDifference: boolean
+    hasBareCrWarning: boolean
+    totalHunks: number
+    offset: number
+    hunks: SoulHunk[]
+    truncatedByByteBudget?: boolean
+  }
+  files: { total: number; offset: number; limit: number; items: FileDiffItem[] }
+  meta: { items: MetaFieldDiff[] }
+  avatar: { changed: boolean; local: AvatarDescriptor; remote: AvatarDescriptor }
+  mcp: { items: McpServerDiff[]; magpie: MagpieProbeResult }
+}
+
+const EMPTY_AVATAR: AvatarDescriptor = {
+  kind: 'none',
+  value: null,
+  color: null,
+  outfit: null,
+  revision: 0,
+}
+
+const EMPTY_META: BotSyncMeta = { agent: 'pi' }
+
+const META_FIELDS: {
+  field: MetaFieldDiff['field']
+  label: string
+  read: (meta: BotSyncMeta) => unknown
+}[] = [
+  { field: 'agent', label: 'Agent', read: (meta) => meta.agent ?? null },
+  { field: 'launch.model', label: '启动模型', read: (meta) => meta.launch?.model ?? null },
+  { field: 'launch.options', label: '启动参数', read: (meta) => meta.launch?.options ?? null },
+  { field: 'itemsStale', label: '条目过期阈值', read: (meta) => meta.itemsStale ?? null },
+  { field: 'lookAround', label: '四处看看', read: (meta) => meta.lookAround ?? null },
+]
+
+function avatarFromRecord(bot: BotRecord): AvatarDescriptor {
+  const raw = typeof bot.avatar === 'string' ? bot.avatar : null
+  let kind: AvatarDescriptor['kind'] = 'none'
+  if (raw && raw.startsWith('mascot:')) kind = 'mascot'
+  else if (raw && raw.startsWith('upload:')) kind = 'upload'
+  else if (raw) kind = 'emoji'
+  return {
+    kind,
+    value: raw,
+    color: typeof bot.avatarColor === 'string' ? bot.avatarColor : null,
+    outfit: typeof bot.avatarOutfit === 'string' ? bot.avatarOutfit : null,
+    revision: Number(bot.avatarRevision) || 0,
+  }
+}
+
+function avatarFromManifest(value: unknown): AvatarDescriptor {
+  if (!isObject(value)) return { ...EMPTY_AVATAR }
+  const kind = value.kind
+  return {
+    kind: kind === 'mascot' || kind === 'upload' || kind === 'emoji' ? kind : 'none',
+    value: typeof value.value === 'string' ? value.value : null,
+    color: typeof value.color === 'string' ? value.color : null,
+    outfit: typeof value.outfit === 'string' ? value.outfit : null,
+    revision: Number(value.revision) || 0,
+    ...(typeof value.sha256 === 'string' ? { sha256: value.sha256 } : {}),
+  }
+}
+
+function metaFromRecord(bot: BotRecord): BotSyncMeta {
+  const meta: BotSyncMeta = { agent: typeof bot.agent === 'string' ? bot.agent : 'pi' }
+  if (isObject(bot.launch)) {
+    const launch: BotSyncMeta['launch'] = {}
+    if (typeof bot.launch.model === 'string') launch.model = bot.launch.model
+    if (isObject(bot.launch.options)) launch.options = bot.launch.options as Record<string, string>
+    meta.launch = launch
+  }
+  if (bot.itemsStale !== undefined) meta.itemsStale = bot.itemsStale as BotSyncMeta['itemsStale']
+  if (isObject(bot.lookAround)) meta.lookAround = bot.lookAround as BotSyncMeta['lookAround']
+  return meta
+}
+
+function metaFromManifest(value: unknown): BotSyncMeta {
+  if (!isObject(value)) return { ...EMPTY_META }
+  const meta: BotSyncMeta = { agent: typeof value.agent === 'string' ? value.agent : 'pi' }
+  if (isObject(value.launch)) meta.launch = value.launch as BotSyncMeta['launch']
+  if (value.itemsStale !== undefined) meta.itemsStale = value.itemsStale as BotSyncMeta['itemsStale']
+  if (isObject(value.lookAround)) meta.lookAround = value.lookAround as BotSyncMeta['lookAround']
+  return meta
+}
+
+function readJsonFile(file: string): unknown {
+  if (!existsSync(file)) return null
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as unknown
+  } catch {
+    return null
+  }
+}
+
+function isSafeRelPath(relPath: unknown): relPath is string {
+  return typeof relPath === 'string' && validatePortableRelPath(relPath).ok && !isExcludedPath(relPath)
+}
+
+function setMetaField(meta: BotSyncMeta, field: MetaFieldDiff['field'], value: unknown): void {
+  if (field === 'agent') {
+    meta.agent = typeof value === 'string' && value ? value : 'pi'
+    return
+  }
+  if (field === 'launch.model') {
+    const launch = { ...(meta.launch ?? {}) }
+    if (typeof value === 'string' && value) launch.model = value
+    else delete launch.model
+    if (Object.keys(launch).length > 0) meta.launch = launch
+    else delete meta.launch
+    return
+  }
+  if (field === 'launch.options') {
+    const launch = { ...(meta.launch ?? {}) }
+    if (value && typeof value === 'object') launch.options = value as Record<string, string>
+    else delete launch.options
+    if (Object.keys(launch).length > 0) meta.launch = launch
+    else delete meta.launch
+    return
+  }
+  if (field === 'itemsStale') {
+    if (value === null || value === undefined) delete meta.itemsStale
+    else meta.itemsStale = value as BotSyncMeta['itemsStale']
+    return
+  }
+  if (value === null || value === undefined) delete meta.lookAround
+  else meta.lookAround = value as BotSyncMeta['lookAround']
+}
+
+/** Only the fields this selection actually changed; `null` is the explicit "remove" marker. */
+function metaPatchOf(base: BotSyncMeta, next: BotSyncMeta): BotSyncMetaPatch {
+  const patch: BotSyncMetaPatch = {}
+  if (base.agent !== next.agent) patch.agent = next.agent
+  if (JSON.stringify(base.launch ?? null) !== JSON.stringify(next.launch ?? null)) {
+    const baseLaunch = base.launch ?? {}
+    const nextLaunch = next.launch ?? {}
+    const launch: NonNullable<BotSyncMetaPatch['launch']> = {}
+    if ((baseLaunch.model ?? null) !== (nextLaunch.model ?? null)) launch.model = nextLaunch.model ?? null
+    if (JSON.stringify(baseLaunch.options ?? null) !== JSON.stringify(nextLaunch.options ?? null)) {
+      launch.options = nextLaunch.options ?? null
+    }
+    patch.launch = Object.keys(launch).length > 0 ? launch : null
+  }
+  if (JSON.stringify(base.itemsStale ?? null) !== JSON.stringify(next.itemsStale ?? null)) {
+    patch.itemsStale = next.itemsStale ?? null
+  }
+  if (JSON.stringify(base.lookAround ?? null) !== JSON.stringify(next.lookAround ?? null)) {
+    patch.lookAround = next.lookAround ?? null
+  }
+  return patch
+}
+
+function syncRootOf(config: SyncConfig): string {
+  return config.folder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+}
+
+function remoteBotDirOf(config: SyncConfig, slug: string): string {
+  const root = syncRootOf(config)
+  return root ? `${root}/bots/${slug}` : `bots/${slug}`
+}
+
+export interface SyncPlanner {
+  probeMagpie(): Promise<MagpieProbeResult>
+  getState(): Promise<PlannerState>
+  getBootstrapExtras(): Promise<{
+    bots: BotListItem[]
+    repoHeadSha: string | null
+    pendingOps: PendingOp[]
+    lastApplyResult: ApplyHelperResult | null
+    activeJob: SyncJobEnvelope | null
+    conflict: { active: boolean; message?: string }
+  }>
+  refresh(forceFetch?: boolean): Promise<
+    SyncJobEnvelope<{
+      bots: BotListItem[]
+      repoHeadSha: string | null
+      lastSyncAt: number
+      pendingOps: PendingOp[]
+      warnings: string[]
+      conflict: { active: boolean; message?: string }
+    }>
+  >
+  getJobStatus(jobId: string): SyncJobEnvelope
+  getActiveJob(): SyncJobEnvelope | null
+  getDiffOverview(input: {
+    identityKey: string
+    soulHunkOffset?: number
+    soulHunkLimit?: number
+    fileLimit?: number
+  }): Promise<DiffOverviewPayload>
+  getFilePage(input: {
+    identityKey: string
+    offset: number
+    limit: number
+    category?: 'all' | 'skill' | 'corpus' | 'other'
+    query?: string
+  }): Promise<{ total: number; offset: number; limit: number; items: FileDiffItem[] }>
+  getFilePreview(input: {
+    identityKey: string
+    relPath: string
+    hunkOffset?: number
+    hunkLimit?: number
+  }): Promise<FilePreviewPayload>
+  getAvatarChunk(input: {
+    identityKey: string
+    side: 'local' | 'remote'
+    chunkIndex: number
+  }): Promise<{
+    available: boolean
+    mimeType?: 'image/png'
+    totalBytes?: number
+    totalChunks?: number
+    chunkIndex: number
+    base64Chunk?: string
+    sha256?: string
+  }>
+  applySelection(input: {
+    identityKey: string
+    soulChoices: Record<string, SyncDirection>
+    fileChoices: Record<string, SyncDirection>
+    metaChoices: Record<MetaFieldDiff['field'], SyncDirection>
+    avatarChoice: SyncDirection
+    mcpChoices: Record<string, SyncDirection>
+    manualMagpiePort?: number
+    confirmIdentityChange?: boolean
+    commitMessage?: string
+  }): Promise<
+    SyncJobEnvelope<{
+      hotAppliedCount: number
+      remotePushedSha: string | null
+      queuedColdOpsCount: number
+      pendingOps: PendingOp[]
+      warnings: string[]
+    }>
+  >
+  setBotEnabled(input: {
+    identityKey: string
+    enabled: boolean
+    confirmDelete?: boolean
+  }): Promise<{ ok: true; pendingOps: PendingOp[]; bots: BotListItem[]; warnings: string[] }>
+  publishLocalBot(input: {
+    identityKey: string
+    commitMessage?: string
+  }): Promise<
+    SyncJobEnvelope<{
+      remoteSlug: string
+      pushedSha: string
+      bots: BotListItem[]
+      warnings: string[]
+    }>
+  >
+  deleteRemoteBot(input: {
+    identityKey: string
+    confirmDeleteRemote: true
+  }): Promise<SyncJobEnvelope<{ pushedSha: string; bots: BotListItem[] }>>
+  resolveConflict(input: {
+    strategy: 'abort' | 'reset-to-remote' | 'force-rebase-local'
+  }): Promise<SyncJobEnvelope<{ bots: BotListItem[]; repoHeadSha: string | null }>>
+  cancelPending(opId: string): Promise<{ ok: true; pendingOps: PendingOp[]; bots: BotListItem[] }>
+  dismissLastResult(): Promise<{ ok: true }>
+  triggerSafeRestart(): Promise<{
+    launched: true
+    jobId: string
+    helperPid: number
+    opCount: number
+  }>
+  testConnection(input: {
+    owner?: string
+    repo?: string
+    branch?: string
+    token?: string
+  }): Promise<{
+    ok: boolean
+    branchExists?: boolean
+    remoteHeadSha?: string | null
+    errorCode?: 'git_missing' | 'auth_failed' | 'repo_not_found' | 'network_error' | 'invalid_config'
+    message: string
+  }>
+  checkGit(): Promise<{ available: boolean; version: string | null }>
+}
+
+export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
+  const now = options.now ?? (() => Date.now())
+  const platform = options.platform ?? process.platform
+  const queuePath = join(options.pluginDataDir, 'pending-ops.json')
+  const resultPath = join(options.pluginDataDir, 'last-apply-result.json')
+  const jobs = new Map<string, SyncJobEnvelope>()
+  let activeJob: SyncJobEnvelope | null = null
+  let cachedState: PlannerState | null = null
+  let lastSyncAt: number | null = null
+  let engine: GitEngine | null = null
+  let engineKey = ''
+
+  const rememberJob = (jobId: string, envelope: SyncJobEnvelope): void => {
+    jobs.set(jobId, envelope)
+    while (jobs.size > 20) {
+      const oldest = jobs.keys().next().value
+      if (oldest === undefined || oldest === jobId) break
+      jobs.delete(oldest)
+    }
+  }
+
+  /**
+   * The staged create folder is only ever removed when it is provably the one this queue entry
+   * wrote: a kebab-case folder directly under the Bot root, not a symlink, and carrying the marker.
+   */
+  const stagedDirOf = (entry: PendingOp): string | null => {
+    if (entry.kind !== 'create-bot' || !BOT_FOLDER_RE.test(entry.targetFolder)) return null
+    const target = join(options.botsRoot, entry.targetFolder)
+    let stat
+    try {
+      stat = lstatSync(target)
+    } catch {
+      return null
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return null
+    let realTarget: string
+    let realRoot: string
+    try {
+      realTarget = realpathSync(target)
+      realRoot = realpathSync(options.botsRoot)
+    } catch {
+      return null
+    }
+    if (dirname(realTarget) !== realRoot) return null
+    if (!existsSync(join(target, '.bot-sync-pending-create'))) return null
+    return target
+  }
+
+  const invalidate = (): void => {
+    cachedState = null
+  }
+
+  const config = (): SyncConfig => {
+    const raw = options.readConfig()
+    return {
+      owner: (raw.owner ?? '').trim(),
+      repo: (raw.repo ?? '').trim(),
+      branch: (raw.branch ?? 'main').trim() || 'main',
+      folder: (raw.folder ?? '').trim(),
+    }
+  }
+
+  const isConfigured = (value: SyncConfig): boolean =>
+    value.owner.length > 0 && value.repo.length > 0 && validateSyncConfig(value).ok
+
+  const getEngine = async (value: SyncConfig): Promise<GitEngine | null> => {
+    if (!isConfigured(value)) return null
+    const pat = await options.getPat()
+    const key = `${value.owner}/${value.repo}#${value.branch}#${pat ? sha256Hex(pat).slice(0, 12) : 'nopat'}#${options.remoteUrl ?? ''}`
+    if (engine && engineKey === key) return engine
+    engine = createGitEngine({
+      owner: value.owner,
+      repo: value.repo,
+      branch: value.branch,
+      pat,
+      cacheRoot: options.cacheRoot,
+      ...(options.remoteUrl ? { remoteUrl: options.remoteUrl } : {}),
+    })
+    engineKey = key
+    return engine
+  }
+
+  const userData = options.userData ?? dirname(dirname(options.profileDir))
+  const homeDir = options.homeDir ?? homedir()
+
+  const probeMagpie = async (): Promise<MagpieProbeResult> => {
+    if (options.magpie) return options.magpie()
+    return probeLocalMagpie({ homeDir, userData })
+  }
+
+  const readLocalBots = async (snapshot: LocalSnapshot, warnings: string[]): Promise<LocalBotView[]> => {
+    const views: LocalBotView[] = []
+    for (const bot of snapshot.bots) {
+      if (!bot || typeof bot.folder !== 'string') continue
+      if (!BOT_FOLDER_RE.test(bot.folder)) {
+        warnings.push(`跳过文件夹名不合法的本机 Bot：${bot.folder}`)
+        continue
+      }
+      const botDir = join(options.botsRoot, bot.folder)
+      const soulFile = join(botDir, 'SOUL.md')
+      if (!existsSync(soulFile)) continue
+      let soul: string
+      try {
+        soul = readFileSync(soulFile, 'utf8')
+      } catch {
+        continue
+      }
+      const identity = computeBotIdentity(typeof bot.name === 'string' ? bot.name : bot.folder, soul)
+      const mcpRaw = readJsonFile(join(botDir, '.orca', 'bot-tools.json'))
+      const mcpSync = toSyncMcpConfig(mcpRaw)
+      const avatar = avatarFromRecord(bot)
+      const avatarFile = resolveContainedPath(botDir, 'avatar.png')
+      if (avatar.kind === 'upload' && avatarFile && existsSync(avatarFile)) {
+        try {
+          const digest = await hashFile(avatarFile)
+          avatar.byteLength = digest.size
+          avatar.sha256 = digest.sha256
+        } catch {
+          // a missing avatar.png only means the preview is unavailable
+        }
+      }
+      views.push({
+        identityKey: identity.identityKey,
+        name: identity.name,
+        description: identity.description,
+        specialty: identity.specialty,
+        botId: String(bot.id),
+        folder: bot.folder,
+        botDir,
+        soul,
+        meta: metaFromRecord(bot),
+        avatar,
+        files: await scanSyncableFiles(botDir),
+        mcp: mcpSync.config,
+        mcpWarnings: mcpSync.warnings,
+      })
+    }
+    return views
+  }
+
+  const readRemoteBots = async (
+    git: GitEngine,
+    value: SyncConfig,
+  ): Promise<RemoteBotView[]> => {
+    const root = syncRootOf(value)
+    const botsPrefix = root ? `${root}/bots` : 'bots'
+    const views: RemoteBotView[] = []
+    for (const file of git.listFiles(botsPrefix)) {
+      if (!file.endsWith('/manifest.json')) continue
+      if (!validatePortableRelPath(file).ok) continue
+      const dir = file.slice(0, file.length - '/manifest.json'.length)
+      const slug = dir.split('/').pop() ?? ''
+      const manifestFile = resolveContainedPath(git.cacheDir, file)
+      if (!manifestFile) continue
+      const manifest = readJsonFile(manifestFile)
+      if (!isObject(manifest)) continue
+      const soul = git.readFile(`${dir}/SOUL.md`)
+      if (soul === null) continue
+      const identityBlock = isObject(manifest.identity) ? manifest.identity : {}
+      const name = typeof identityBlock.name === 'string' ? identityBlock.name : slug
+      const identity = computeBotIdentity(name, soul)
+      const mcpRaw = git.readFile(`${dir}/bot-tools.sync.json`)
+      let mcp: SyncMcpConfig = { schemaVersion: 1, servers: [] }
+      if (mcpRaw) {
+        try {
+          const parsed = JSON.parse(mcpRaw) as unknown
+          if (isObject(parsed) && Array.isArray(parsed.servers)) {
+            mcp = { schemaVersion: 1, servers: parsed.servers as SyncMcpConfig['servers'] }
+          }
+        } catch {
+          mcp = { schemaVersion: 1, servers: [] }
+        }
+      }
+      const files: RemoteFileMeta[] = []
+      for (const relPath of git.listFiles(`${dir}/files`)) {
+        const relative = relPath.slice(`${dir}/files/`.length)
+        if (!isSafeRelPath(relative)) continue
+        const absolute = resolveContainedPath(git.cacheDir, relPath)
+        if (!absolute || !existsSync(absolute)) continue
+        let digest
+        try {
+          digest = await hashFile(absolute)
+        } catch {
+          continue
+        }
+        files.push({
+          relPath: relative,
+          size: digest.size,
+          sha256: digest.sha256,
+          isBinary: digest.isBinary,
+        })
+      }
+      views.push({
+        identityKey: identity.identityKey,
+        name: identity.name,
+        description: identity.description,
+        specialty: identity.specialty,
+        slug,
+        dir,
+        soul,
+        meta: metaFromManifest(manifest.meta),
+        avatar: avatarFromManifest(manifest.avatar),
+        files,
+        mcp,
+      })
+    }
+    return views
+  }
+
+  const loadState = async (git: GitEngine | null, value: SyncConfig): Promise<PlannerState> => {
+    const warnings: string[] = []
+    let snapshot: LocalSnapshot | null = null
+    if (existsSync(options.dbPath)) {
+      try {
+        snapshot = readLocalSnapshot(options.dbPath)
+      } catch (error) {
+        warnings.push(`无法读取本机 Bot 注册表：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const localViews = snapshot ? await readLocalBots(snapshot, warnings) : []
+    const remoteViews = git ? await readRemoteBots(git, value) : []
+    const pairs: BotPair[] = []
+    const byKey = new Map<string, BotPair>()
+    for (const local of localViews) {
+      const pair: BotPair = { identityKey: local.identityKey, local, remote: null }
+      byKey.set(local.identityKey, pair)
+      pairs.push(pair)
+    }
+    for (const remote of remoteViews) {
+      const existing = byKey.get(remote.identityKey)
+      if (existing) {
+        existing.remote = remote
+        continue
+      }
+      const pair: BotPair = { identityKey: remote.identityKey, local: null, remote }
+      byKey.set(remote.identityKey, pair)
+      pairs.push(pair)
+    }
+    let repoHeadSha: string | null = null
+    if (git) {
+      try {
+        repoHeadSha = await git.headSha()
+      } catch {
+        repoHeadSha = null
+      }
+    }
+    return {
+      pairs,
+      repoHeadSha,
+      conflict: { active: false },
+      warnings,
+    }
+  }
+
+  const getState = async (clone = true): Promise<PlannerState> => {
+    if (cachedState) return cachedState
+    const value = config()
+    const git = await getEngine(value)
+    if (git && clone) await git.ensureClone()
+    const state = await loadState(git, value)
+    cachedState = state
+    return state
+  }
+
+  const queue = (): PendingQueue => loadQueue(queuePath)
+
+  const pendingFor = (pendingOps: PendingOp[], identityKey: string): PendingOp | undefined =>
+    pendingOps.find((op) => op.identityKey === identityKey)
+
+  const fileDiffItems = (pair: BotPair): FileDiffItem[] => {
+    const items: FileDiffItem[] = []
+    const localMap = new Map((pair.local?.files ?? []).map((file) => [file.relPath, file]))
+    const remoteMap = new Map((pair.remote?.files ?? []).map((file) => [file.relPath, file]))
+    const names = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort()
+    for (const relPath of names) {
+      const local = localMap.get(relPath)
+      const remote = remoteMap.get(relPath)
+      const category = categoryOf(relPath)
+      if (local && remote) {
+        if (local.sha256 === remote.sha256) continue
+        items.push({
+          relPath,
+          category,
+          change: 'modified',
+          localSize: local.size,
+          remoteSize: remote.size,
+          localSha256: local.sha256,
+          remoteSha256: remote.sha256,
+          isBinary: local.isBinary || remote.isBinary,
+          isLargeText: !(local.isBinary || remote.isBinary) && Math.max(local.size, remote.size) > LARGE_TEXT_THRESHOLD,
+        })
+        continue
+      }
+      if (local) {
+        items.push({
+          relPath,
+          category,
+          change: 'added-local',
+          localSize: local.size,
+          localSha256: local.sha256,
+          isBinary: local.isBinary,
+          isLargeText: !local.isBinary && local.size > LARGE_TEXT_THRESHOLD,
+        })
+        continue
+      }
+      if (!remote) continue
+      items.push({
+        relPath,
+        category,
+        change: 'added-remote',
+        remoteSize: remote.size,
+        remoteSha256: remote.sha256,
+        isBinary: remote.isBinary,
+        isLargeText: !remote.isBinary && remote.size > LARGE_TEXT_THRESHOLD,
+      })
+    }
+    return items
+  }
+
+  const metaDiffs = (pair: BotPair): MetaFieldDiff[] => {
+    if (!pair.local || !pair.remote) return []
+    const items: MetaFieldDiff[] = []
+    for (const entry of META_FIELDS) {
+      const localValue = entry.read(pair.local.meta)
+      const remoteValue = entry.read(pair.remote.meta)
+      if (JSON.stringify(localValue) === JSON.stringify(remoteValue)) continue
+      items.push({
+        field: entry.field,
+        label: entry.label,
+        localValue,
+        remoteValue,
+        requiresRestart: true,
+      })
+    }
+    return items
+  }
+
+  const avatarChanged = (pair: BotPair): boolean => {
+    if (!pair.local || !pair.remote) return false
+    const a = pair.local.avatar
+    const b = pair.remote.avatar
+    return (
+      (a.value ?? '') !== (b.value ?? '') ||
+      (a.color ?? '') !== (b.color ?? '') ||
+      (a.outfit ?? '') !== (b.outfit ?? '') ||
+      (a.sha256 ?? '') !== (b.sha256 ?? '')
+    )
+  }
+
+  const mcpDiffs = (pair: BotPair, magpie: MagpieProbeResult): McpServerDiff[] => {
+    if (!pair.local && !pair.remote) return []
+    return diffMcpConfigs(pair.local?.mcp ?? null, pair.remote?.mcp ?? null, {
+      magpieBaseUrl: magpie.baseUrl,
+      localWarnings: pair.local?.mcpWarnings ?? [],
+    })
+  }
+
+  const statusOf = (
+    pair: BotPair,
+    pendingOps: PendingOp[],
+    counts: { soulHunks: number; filesChanged: number; metaFields: number; avatarChanged: boolean; mcpServers: number },
+    conflictActive: boolean,
+  ): BotSyncStatus => {
+    const pending = pendingFor(pendingOps, pair.identityKey)
+    if (pending) {
+      if (pending.kind === 'create-bot') return 'pending-create'
+      if (pending.kind === 'delete-bot') return 'pending-delete'
+      return 'pending-update'
+    }
+    if (conflictActive) return 'conflict'
+    if (pair.local && pair.remote) {
+      const anyDiff =
+        counts.soulHunks > 0 ||
+        counts.filesChanged > 0 ||
+        counts.metaFields > 0 ||
+        counts.avatarChanged ||
+        counts.mcpServers > 0
+      return anyDiff ? 'modified' : 'synced'
+    }
+    return pair.local ? 'local-only' : 'remote-only'
+  }
+
+  const buildList = async (magpie: MagpieProbeResult, clone = true): Promise<BotListItem[]> => {
+    const state = await getState(clone)
+    const pendingOps = queue().ops
+    const items: BotListItem[] = []
+    for (const pair of state.pairs) {
+      const name = pair.local?.name ?? pair.remote?.name ?? ''
+      const description = pair.local?.description ?? pair.remote?.description ?? null
+      const specialty = pair.local?.specialty ?? pair.remote?.specialty ?? null
+      const soulHunks =
+        pair.local && pair.remote ? diffSoul(pair.local.soul, pair.remote.soul).hunks.length : 0
+      const counts = {
+        soulHunks,
+        filesChanged: fileDiffItems(pair).length,
+        metaFields: metaDiffs(pair).length,
+        avatarChanged: avatarChanged(pair),
+        mcpServers: mcpDiffs(pair, magpie).length,
+      }
+      const pending = pendingFor(pendingOps, pair.identityKey)
+      items.push({
+        identityKey: pair.identityKey,
+        name,
+        description,
+        specialty,
+        presence: pair.local && pair.remote ? 'both' : pair.local ? 'local-only' : 'remote-only',
+        enabledLocally: pair.local !== null,
+        status: statusOf(pair, pendingOps, counts, state.conflict.active),
+        ...(pair.local ? { localBotId: pair.local.botId, localFolder: pair.local.folder } : {}),
+        ...(pair.remote ? { remoteSlug: pair.remote.slug } : {}),
+        avatar: pair.local?.avatar ?? pair.remote?.avatar ?? { ...EMPTY_AVATAR },
+        diffCounts: counts,
+        ...(pending ? { pendingOpId: pending.id, pendingOpKind: pending.kind } : {}),
+      })
+    }
+    items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    return items
+  }
+
+  const findPair = async (identityKey: string): Promise<BotPair> => {
+    const state = await getState()
+    const pair = state.pairs.find((entry) => entry.identityKey === identityKey)
+    if (!pair) throw plannerError('invalid_params', `unknown Bot ${identityKey}`)
+    return pair
+  }
+
+  const trimToBudget = <T>(payload: T, trim: (value: T) => boolean): T => {
+    let current = payload
+    let guard = 0
+    while (byteLength(current) > RESPONSE_BUDGET_BYTES && guard < 500) {
+      if (!trim(current)) break
+      guard += 1
+    }
+    return current
+  }
+
+  const nextJobId = (): string => globalThis.crypto.randomUUID()
+
+  const runJob = async <T>(
+    jobId: string,
+    task: () => Promise<T>,
+  ): Promise<SyncJobEnvelope<T>> => {
+    const envelope: SyncJobEnvelope<T> = { jobId, status: 'running' }
+    rememberJob(jobId, envelope as SyncJobEnvelope)
+    activeJob = envelope as SyncJobEnvelope
+    const settle = (): void => {
+      if (activeJob === (envelope as SyncJobEnvelope)) activeJob = null
+    }
+    const promise = task()
+      .then((result) => {
+        envelope.status = 'done'
+        envelope.result = result
+        rememberJob(jobId, envelope as SyncJobEnvelope)
+        settle()
+        options.onJobCompleted?.(envelope as SyncJobEnvelope)
+        options.onStateChanged?.()
+        return envelope
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        envelope.status = 'failed'
+        envelope.error = {
+          code: (error as PlannerError).code ?? 'action_failed',
+          message: engine ? engine.redact(message) : message,
+          retryable: false,
+        }
+        rememberJob(jobId, envelope as SyncJobEnvelope)
+        settle()
+        options.onJobCompleted?.(envelope as SyncJobEnvelope)
+        return envelope
+      })
+    const timer = new Promise<null>((resolvePromise) => {
+      const handle = setTimeout(() => resolvePromise(null), LONG_JOB_MS)
+      handle.unref?.()
+    })
+    const raced = await Promise.race([promise, timer])
+    return raced ?? envelope
+  }
+
+  const progressReporter = (jobId: string) => (progress: GitProgressEvent): void => {
+    options.onProgress?.({
+      jobId,
+      phase: progress.phase,
+      message: engine ? engine.redact(progress.message) : progress.message,
+      ...(progress.percent !== undefined ? { percent: progress.percent } : {}),
+    })
+  }
+
+  const manifestFor = (
+    pair: BotPair,
+    soul: string,
+    meta: BotSyncMeta,
+    avatar: AvatarDescriptor,
+    avatarSha: string | null,
+  ): Record<string, unknown> => {
+    const identity = computeBotIdentity(pair.local?.name ?? pair.remote?.name ?? '', soul)
+    return {
+      schemaVersion: 1,
+      identity: {
+        name: identity.name,
+        description: identity.description,
+        specialty: identity.specialty,
+        identityKey: identity.identityKey,
+      },
+      meta,
+      avatar: {
+        kind: avatar.kind,
+        value: avatar.value,
+        color: avatar.color,
+        outfit: avatar.outfit,
+        revision: avatar.revision,
+        ...(avatar.kind === 'upload' && avatarSha ? { file: 'avatar.png', sha256: avatarSha } : {}),
+      },
+      updatedAt: new Date(now()).toISOString(),
+    }
+  }
+
+  const writeRemoteBot = (
+    git: GitEngine,
+    pair: BotPair,
+    dir: string,
+    soul: string,
+    meta: BotSyncMeta,
+    avatar: AvatarDescriptor,
+    mcp: SyncMcpConfig,
+    avatarSource: string | null,
+    avatarSha: string | null,
+    keepAvatarFile: boolean,
+  ): void => {
+    git.writeFile(`${dir}/SOUL.md`, soul)
+    git.writeFile(
+      `${dir}/manifest.json`,
+      `${JSON.stringify(manifestFor(pair, soul, meta, avatar, avatar.kind === 'upload' ? avatarSha : null), null, 2)}\n`,
+    )
+    if (avatarSource) git.copyFileTo(`${dir}/avatar.png`, avatarSource)
+    else if (!keepAvatarFile) git.removePath(`${dir}/avatar.png`)
+    const servers = [...mcp.servers].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    if (servers.length > 0) {
+      git.writeFile(
+        `${dir}/bot-tools.sync.json`,
+        `${JSON.stringify({ schemaVersion: 1, servers }, null, 2)}\n`,
+      )
+    } else {
+      git.removePath(`${dir}/bot-tools.sync.json`)
+    }
+    const root = syncRootOf(config())
+    const markerPath = root ? `${root}/.bot-sync-repo.json` : '.bot-sync-repo.json'
+    git.writeFile(markerPath, `${JSON.stringify({ schemaVersion: 1, managedBy: 'bot-sync' }, null, 2)}\n`)
+    git.ensureGitattributes()
+  }
+
+  const commitMessage = (fallback: string, provided?: string): string =>
+    provided && provided.trim() ? provided.trim() : fallback
+
+  return {
+    probeMagpie,
+    getState,
+
+    async getBootstrapExtras() {
+      const magpie = await probeMagpie()
+      // Bootstrap must answer inside the IPC deadline even on a first run: read the snapshot and any
+      // existing clone, but never start a network clone here. The panel triggers `sync.refresh`.
+      const bots = await buildList(magpie, false)
+      const state = await getState(false)
+      return {
+        bots,
+        repoHeadSha: state.repoHeadSha,
+        pendingOps: queue().ops,
+        lastApplyResult: readLastApplyResult(resultPath),
+        activeJob,
+        conflict: state.conflict,
+      }
+    },
+
+    async refresh() {
+      const jobId = nextJobId()
+      const value = config()
+      const git = await getEngine(value)
+      return runJob(jobId, async () => {
+        let conflict: { active: boolean; message?: string } = { active: false }
+        const warnings: string[] = []
+        if (git) {
+          await git.ensureClone(progressReporter(jobId))
+          const pull = await git.syncPull(progressReporter(jobId))
+          if (pull.status === 'conflict') {
+            conflict = { active: true, message: pull.message }
+          }
+        }
+        invalidate()
+        const state = await getState(false)
+        state.conflict = conflict
+        state.warnings = warnings
+        const magpie = await probeMagpie()
+        const bots = await buildList(magpie, false)
+        lastSyncAt = now()
+        return {
+          bots,
+          repoHeadSha: state.repoHeadSha,
+          lastSyncAt,
+          pendingOps: queue().ops,
+          warnings,
+          conflict,
+        }
+      })
+    },
+
+    getJobStatus(jobId) {
+      return jobs.get(jobId) ?? {
+        jobId,
+        status: 'failed',
+        error: { code: 'unknown_method', message: `unknown job ${jobId}` },
+      }
+    },
+
+    getActiveJob() {
+      return activeJob
+    },
+
+    async getDiffOverview(input) {
+      const pair = await findPair(input.identityKey)
+      const magpie = await probeMagpie()
+      const offset = Math.max(0, input.soulHunkOffset ?? 0)
+      const limit = Math.min(MAX_SOUL_HUNK_LIMIT, Math.max(1, input.soulHunkLimit ?? DEFAULT_SOUL_HUNK_LIMIT))
+      const fileLimit = Math.min(MAX_FILE_LIMIT, Math.max(1, input.fileLimit ?? DEFAULT_FILE_LIMIT))
+      const soul =
+        pair.local && pair.remote
+          ? diffSoul(pair.local.soul, pair.remote.soul)
+          : { identical: true, eolOnlyDifference: false, hasBareCrWarning: false, hunks: [] }
+      const files = fileDiffItems(pair)
+      const payload: DiffOverviewPayload = {
+        identityKey: pair.identityKey,
+        name: pair.local?.name ?? pair.remote?.name ?? '',
+        soul: {
+          identical: soul.identical,
+          eolOnlyDifference: soul.eolOnlyDifference,
+          hasBareCrWarning: soul.hasBareCrWarning,
+          totalHunks: soul.hunks.length,
+          offset,
+          hunks: soul.hunks.slice(offset, offset + limit).map(toPublicHunk),
+        },
+        files: {
+          total: files.length,
+          offset: 0,
+          limit: fileLimit,
+          items: files.slice(0, fileLimit),
+        },
+        meta: { items: metaDiffs(pair) },
+        avatar: {
+          changed: avatarChanged(pair),
+          local: pair.local?.avatar ?? { ...EMPTY_AVATAR },
+          remote: pair.remote?.avatar ?? { ...EMPTY_AVATAR },
+        },
+        mcp: { items: mcpDiffs(pair, magpie), magpie },
+      }
+      return trimToBudget(payload, (value) => {
+        if (value.files.items.length > 1) {
+          value.files.items = value.files.items.slice(0, Math.floor(value.files.items.length / 2))
+          value.files.limit = value.files.items.length
+          return true
+        }
+        if (value.soul.hunks.length > 1) {
+          value.soul.hunks = value.soul.hunks.slice(0, Math.floor(value.soul.hunks.length / 2))
+          return true
+        }
+        if (value.soul.hunks.length === 1) {
+          const hunk = value.soul.hunks[0]
+          if (hunk.lines.length > 1) {
+            value.soul.hunks = [{ ...hunk, lines: hunk.lines.slice(0, Math.max(1, Math.floor(hunk.lines.length / 2))) }]
+            value.soul.truncatedByByteBudget = true
+            return true
+          }
+          const line = hunk.lines[0]
+          if (line && line.text.length > 64) {
+            value.soul.hunks = [
+              { ...hunk, lines: [{ ...line, text: line.text.slice(0, Math.floor(line.text.length / 2)) }] },
+            ]
+            value.soul.truncatedByByteBudget = true
+            return true
+          }
+        }
+        return false
+      })
+    },
+
+    async getFilePage(input) {
+      const pair = await findPair(input.identityKey)
+      const offset = Math.max(0, input.offset ?? 0)
+      const limit = Math.min(MAX_FILE_LIMIT, Math.max(1, input.limit ?? DEFAULT_FILE_LIMIT))
+      let items = fileDiffItems(pair)
+      if (input.category && input.category !== 'all') {
+        items = items.filter((item) => item.category === input.category)
+      }
+      if (input.query && input.query.trim()) {
+        const needle = input.query.trim().toLowerCase()
+        items = items.filter((item) => item.relPath.toLowerCase().includes(needle))
+      }
+      const page = items.slice(offset, offset + limit)
+      return trimToBudget(
+        { total: items.length, offset, limit, items: page },
+        (value) => {
+          if (value.items.length <= 1) return false
+          value.items = value.items.slice(0, Math.floor(value.items.length / 2))
+          return true
+        },
+      )
+    },
+
+    async getFilePreview(input) {
+      const pair = await findPair(input.identityKey)
+      if (!isSafeRelPath(input.relPath)) {
+        throw plannerError('invalid_params', `${input.relPath} is not a portable relative path`)
+      }
+      const item = fileDiffItems(pair).find((entry) => entry.relPath === input.relPath)
+      if (!item) throw plannerError('invalid_params', `${input.relPath} is not part of the diff`)
+      if (item.isBinary || item.isLargeText) {
+        return {
+          kind: item.isBinary ? ('binary' as const) : ('large-summary' as const),
+          relPath: item.relPath,
+          ...(item.localSize !== undefined ? { localSize: item.localSize } : {}),
+          ...(item.remoteSize !== undefined ? { remoteSize: item.remoteSize } : {}),
+          ...(item.localSha256 ? { localSha256: item.localSha256 } : {}),
+          ...(item.remoteSha256 ? { remoteSha256: item.remoteSha256 } : {}),
+          note: item.isBinary
+            ? '二进制文件，只比较摘要'
+            : `文本超过 ${Math.round(LARGE_TEXT_THRESHOLD / 1024)} KiB，只比较摘要`,
+        }
+      }
+      const localFile = pair.local ? resolveContainedPath(pair.local.botDir, item.relPath) : null
+      const localText = localFile && existsSync(localFile) ? readFileSync(localFile, 'utf8') : ''
+      const value = config()
+      const git = await getEngine(value)
+      const remoteFile = pair.remote ? `${pair.remote.dir}/files/${item.relPath}` : null
+      const remoteText = git && remoteFile ? (git.readFile(remoteFile) ?? '') : ''
+      const offset = Math.max(0, input.hunkOffset ?? 0)
+      const limit = Math.min(MAX_PREVIEW_HUNKS, Math.max(1, input.hunkLimit ?? DEFAULT_PREVIEW_HUNKS))
+      const diff = diffSoul(localText, remoteText)
+      const payload = {
+        kind: 'text-diff' as const,
+        relPath: item.relPath,
+        totalHunks: diff.hunks.length,
+        offset,
+        hunks: diff.hunks.slice(offset, offset + limit).map(toPublicHunk),
+        truncatedByByteBudget: false,
+      }
+      const trimmed = trimToBudget(payload, (value2) => {
+        if (value2.hunks.length > 1) {
+          value2.hunks = value2.hunks.slice(0, Math.floor(value2.hunks.length / 2))
+          value2.truncatedByByteBudget = true
+          return true
+        }
+        if (value2.hunks.length === 1) {
+          const hunk = value2.hunks[0]
+          if (hunk.lines.length > 1) {
+            value2.hunks = [{ ...hunk, lines: hunk.lines.slice(0, Math.max(1, Math.floor(hunk.lines.length / 2))) }]
+            value2.truncatedByByteBudget = true
+            return true
+          }
+          const line = hunk.lines[0]
+          if (line && line.text.length > 64) {
+            value2.hunks = [
+              { ...hunk, lines: [{ ...line, text: line.text.slice(0, Math.floor(line.text.length / 2)) }] },
+            ]
+            value2.truncatedByByteBudget = true
+            return true
+          }
+        }
+        return false
+      })
+      if (byteLength(trimmed) > RESPONSE_BUDGET_BYTES) {
+        return {
+          kind: 'large-summary' as const,
+          relPath: item.relPath,
+          ...(item.localSize !== undefined ? { localSize: item.localSize } : {}),
+          ...(item.remoteSize !== undefined ? { remoteSize: item.remoteSize } : {}),
+          ...(item.localSha256 ? { localSha256: item.localSha256 } : {}),
+          ...(item.remoteSha256 ? { remoteSha256: item.remoteSha256 } : {}),
+          note: '单个差异块超过应答预算，已降级为摘要',
+        }
+      }
+      return trimmed
+    },
+
+    async getAvatarChunk(input) {
+      const pair = await findPair(input.identityKey)
+      const side = input.side === 'remote' ? pair.remote : pair.local
+      if (!side) return { available: false, chunkIndex: input.chunkIndex }
+      const file =
+        input.side === 'remote'
+          ? pair.remote && engine
+            ? resolveContainedPath(engine.cacheDir, `${pair.remote.dir}/avatar.png`)
+            : null
+          : pair.local
+            ? resolveContainedPath(pair.local.botDir, 'avatar.png')
+            : null
+      if (!file || !existsSync(file)) return { available: false, chunkIndex: input.chunkIndex }
+      const bytes = readFileSync(file)
+      const totalChunks = Math.max(1, Math.ceil(bytes.length / AVATAR_CHUNK_BYTES))
+      if (input.chunkIndex < 0 || input.chunkIndex >= totalChunks) {
+        throw plannerError('invalid_params', `chunk ${input.chunkIndex} is out of range`)
+      }
+      const start = input.chunkIndex * AVATAR_CHUNK_BYTES
+      const slice = bytes.subarray(start, start + AVATAR_CHUNK_BYTES)
+      return {
+        available: true,
+        mimeType: 'image/png' as const,
+        totalBytes: bytes.length,
+        totalChunks,
+        chunkIndex: input.chunkIndex,
+        base64Chunk: slice.toString('base64'),
+        sha256: sha256Hex(bytes),
+      }
+    },
+
+    async applySelection(input) {
+      const jobId = nextJobId()
+      const value = config()
+      return runJob(jobId, async () => {
+        const pair = await findPair(input.identityKey)
+        const git = await getEngine(value)
+        const warnings: string[] = []
+        let hotAppliedCount = 0
+        const report = progressReporter(jobId)
+
+        for (const relPath of Object.keys(input.fileChoices ?? {})) {
+          if (!isSafeRelPath(relPath)) {
+            throw plannerError('invalid_params', `${relPath} is not a portable relative path`)
+          }
+        }
+
+        const fileItems = new Map(fileDiffItems(pair).map((item) => [item.relPath, item]))
+
+        let localSoul = pair.local?.soul ?? ''
+        let remoteSoul = pair.remote?.soul ?? ''
+        if (pair.local && pair.remote) {
+          const diff = diffSoul(pair.local.soul, pair.remote.soul)
+          const identityTouched = diff.hunks.some(
+            (hunk) => hunk.touchesIdentityParagraph && (input.soulChoices[hunk.id] ?? 'skip') !== 'skip',
+          )
+          const localCandidate = reconstructTarget(diff.local, diff.remote, diff.hunks, input.soulChoices, 'local')
+          const remoteCandidate = reconstructTarget(diff.local, diff.remote, diff.hunks, input.soulChoices, 'remote')
+          const localDescriptionChanged = soulDescription(pair.local.soul) !== soulDescription(localCandidate)
+          const remoteDescriptionChanged = soulDescription(pair.remote.soul) !== soulDescription(remoteCandidate)
+          if (identityTouched || localDescriptionChanged || remoteDescriptionChanged) {
+            if (!input.confirmIdentityChange) {
+              throw plannerError('invalid_params', '这次选择会改变 Bot 的一句话定位，需要先确认身份变更')
+            }
+            if (localDescriptionChanged) {
+              warnings.push(`本机身份描述将变为「${soulDescription(localCandidate) ?? '未设置'}」`)
+            }
+            if (remoteDescriptionChanged) {
+              warnings.push(`远端身份描述将变为「${soulDescription(remoteCandidate) ?? '未设置'}」`)
+            }
+            if (identityTouched) warnings.push('已包含首段身份段落的改动')
+          }
+          localSoul = localCandidate
+          remoteSoul = remoteCandidate
+        }
+
+        const magpie = await probeMagpie()
+        if (input.manualMagpiePort) {
+          const port = Math.trunc(input.manualMagpiePort)
+          if (port < 1 || port > 65535) throw plannerError('invalid_params', 'magpie 端口必须在 1–65535 之间')
+          magpie.found = true
+          magpie.baseUrl = `http://127.0.0.1:${port}`
+        }
+
+        const localMeta: BotSyncMeta = { ...(pair.local?.meta ?? EMPTY_META) }
+        const remoteMeta: BotSyncMeta = { ...(pair.remote?.meta ?? EMPTY_META) }
+        if (pair.local && pair.remote) {
+          for (const entry of META_FIELDS) {
+            const direction = input.metaChoices?.[entry.field] ?? 'skip'
+            if (direction === 'remote-to-local') setMetaField(localMeta, entry.field, entry.read(pair.remote.meta))
+            else if (direction === 'local-to-remote') setMetaField(remoteMeta, entry.field, entry.read(pair.local.meta))
+          }
+        }
+        const localMetaChanged = !!pair.local && JSON.stringify(localMeta) !== JSON.stringify(pair.local.meta)
+        const remoteMetaChanged = !!pair.remote && JSON.stringify(remoteMeta) !== JSON.stringify(pair.remote.meta)
+
+        const localAvatar: AvatarDescriptor = { ...(pair.local?.avatar ?? EMPTY_AVATAR) }
+        let localAvatarSource: string | null = null
+        if (pair.local && pair.remote && input.avatarChoice === 'remote-to-local') {
+          const remoteAvatarFile = git ? resolveContainedPath(git.cacheDir, `${pair.remote.dir}/avatar.png`) : null
+          const hasRemoteFile =
+            pair.remote.avatar.kind === 'upload' && remoteAvatarFile && existsSync(remoteAvatarFile)
+          localAvatar.kind = pair.remote.avatar.kind
+          localAvatar.value = pair.remote.avatar.value
+          localAvatar.color = pair.remote.avatar.color
+          localAvatar.outfit = pair.remote.avatar.outfit
+          localAvatar.revision = pair.remote.avatar.revision
+          if (hasRemoteFile && remoteAvatarFile) {
+            localAvatarSource = remoteAvatarFile
+            localAvatar.sha256 = pair.remote.avatar.sha256
+            localAvatar.byteLength = pair.remote.avatar.byteLength
+          } else if (pair.remote.avatar.kind === 'upload') {
+            localAvatar.kind = 'none'
+            localAvatar.value = null
+            delete localAvatar.sha256
+            delete localAvatar.byteLength
+          }
+        }
+        const localAvatarChanged = !!pair.local && avatarChanged(pair) && input.avatarChoice === 'remote-to-local'
+
+        const remoteAvatar: AvatarDescriptor = { ...(pair.remote?.avatar ?? EMPTY_AVATAR) }
+        let remoteAvatarSource: string | null = null
+        let remoteAvatarSha: string | null = pair.remote?.avatar.sha256 ?? null
+        let keepRemoteAvatarFile = pair.remote?.avatar.kind === 'upload'
+        if (pair.local && pair.remote && input.avatarChoice === 'local-to-remote') {
+          const localAvatarFile = resolveContainedPath(pair.local.botDir, 'avatar.png')
+          const hasLocalFile =
+            pair.local.avatar.kind === 'upload' && localAvatarFile && existsSync(localAvatarFile)
+          remoteAvatar.kind = pair.local.avatar.kind
+          remoteAvatar.value = pair.local.avatar.value
+          remoteAvatar.color = pair.local.avatar.color
+          remoteAvatar.outfit = pair.local.avatar.outfit
+          remoteAvatar.revision = pair.local.avatar.revision
+          if (hasLocalFile && localAvatarFile) {
+            remoteAvatarSource = localAvatarFile
+            const digest = await hashFile(localAvatarFile)
+            remoteAvatarSha = digest.sha256
+            remoteAvatar.byteLength = digest.size
+            keepRemoteAvatarFile = true
+          } else {
+            remoteAvatarSha = null
+            keepRemoteAvatarFile = false
+            if (pair.local.avatar.kind === 'upload') {
+              remoteAvatar.kind = 'none'
+              remoteAvatar.value = null
+            }
+          }
+        }
+        const remoteAvatarChanged =
+          !!pair.remote && input.avatarChoice === 'local-to-remote' && avatarChanged(pair)
+
+        // Hot layer: files that Orca reads straight from the Bot folder.
+        const hotFiles: Record<string, string | Uint8Array> = {}
+        const hotCopies: { relPath: string; sourcePath: string }[] = []
+        const hotRemovals: string[] = []
+        if (pair.local) {
+          if (localSoul !== pair.local.soul) {
+            hotFiles['SOUL.md'] = localSoul
+            hotAppliedCount += 1
+          }
+          if (pair.remote && localAvatarChanged) {
+            if (localAvatarSource) hotCopies.push({ relPath: 'avatar.png', sourcePath: localAvatarSource })
+            else hotRemovals.push('avatar.png')
+            hotAppliedCount += 1
+          }
+          if (pair.remote && git) {
+            for (const [relPath, direction] of Object.entries(input.fileChoices ?? {})) {
+              if (direction !== 'remote-to-local') continue
+              const remoteFile = resolveContainedPath(git.cacheDir, `${pair.remote.dir}/files/${relPath}`)
+              if (remoteFile && existsSync(remoteFile)) {
+                hotCopies.push({ relPath, sourcePath: remoteFile })
+              } else {
+                hotRemovals.push(relPath)
+              }
+              hotAppliedCount += 1
+            }
+            const mcpChoices = Object.entries(input.mcpChoices ?? {}).filter(
+              ([, direction]) => direction === 'remote-to-local',
+            )
+            if (mcpChoices.length > 0) {
+              const mcpFile = join(pair.local.botDir, '.orca', 'bot-tools.json')
+              const currentMcp = readJsonFile(mcpFile)
+              const existingServers =
+                isObject(currentMcp) && Array.isArray(currentMcp.servers) ? [...currentMcp.servers] : []
+              const restoredServers: SyncMcpConfig['servers'] = []
+              const removals: string[] = []
+              for (const [serverName] of mcpChoices) {
+                const remoteServer = pair.remote.mcp.servers.find((entry) => entry.name === serverName)
+                if (remoteServer) restoredServers.push(remoteServer)
+                else removals.push(serverName)
+              }
+              let nextServers = existingServers.filter(
+                (server) =>
+                  !isObject(server) || Boolean(server.plugin) || !removals.includes(String(server.name)),
+              )
+              if (restoredServers.length > 0) {
+                const restored = fromSyncMcpConfig(
+                  { schemaVersion: 1, servers: restoredServers },
+                  { magpieBaseUrl: magpie.baseUrl, existing: currentMcp },
+                )
+                warnings.push(...restored.warnings.map((warning) => `${warning.serverName}: ${warning.detail}`))
+                const restoredNames = new Set(restored.config.servers.map((server) => server.name))
+                nextServers = nextServers.filter(
+                  (server) =>
+                    !isObject(server) || Boolean(server.plugin) || !restoredNames.has(String(server.name)),
+                )
+                nextServers.push(...restored.config.servers)
+              }
+              nextServers.sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0))
+              if (JSON.stringify(nextServers) !== JSON.stringify(existingServers)) {
+                hotFiles['.orca/bot-tools.json'] = `${JSON.stringify({ servers: nextServers }, null, 2)}\n`
+                hotAppliedCount += 1
+              }
+            }
+          }
+          if (Object.keys(hotFiles).length > 0) writeHotLayer(pair.local.botDir, hotFiles)
+          for (const copy of hotCopies) copyIntoBotDir(pair.local.botDir, copy.relPath, copy.sourcePath)
+          for (const relPath of hotRemovals) {
+            const target = resolveContainedPath(pair.local.botDir, relPath)
+            if (target) rmSync(target, { force: true })
+          }
+        }
+
+        // Cold layer: registry and metadata changes need the helper.
+        let queuedColdOpsCount = 0
+        if (pair.local && (localMetaChanged || localAvatarChanged)) {
+          const metaPatch = localMetaChanged ? metaPatchOf(pair.local.meta, localMeta) : undefined
+          const avatarPatch = localAvatarChanged
+            ? { value: localAvatar.value, color: localAvatar.color, outfit: localAvatar.outfit }
+            : undefined
+          const ops = queue()
+          const op: PendingOp = {
+            id: globalThis.crypto.randomUUID(),
+            kind: 'update-bot',
+            identityKey: pair.identityKey,
+            botName: pair.local.name,
+            botId: pair.local.botId,
+            targetFolder: pair.local.folder,
+            summary: `更新「${pair.local.name}」的元数据与头像`,
+            createdAt: now(),
+            ...(metaPatch ? { metaPatch } : {}),
+            ...(avatarPatch ? { avatarPatch } : {}),
+          }
+          saveQueue(queuePath, enqueueOp(ops, op))
+          queuedColdOpsCount += 1
+        }
+
+        // Remote layer: only explicit local-to-remote choices may touch the repository.
+        let remotePushedSha: string | null = null
+        if (git && pair.local && pair.remote) {
+          const remoteFileOps: { relPath: string; sourcePath: string | null }[] = []
+          for (const [relPath, direction] of Object.entries(input.fileChoices ?? {})) {
+            if (direction !== 'local-to-remote') continue
+            const item = fileItems.get(relPath)
+            if (!item) continue
+            const localFile = resolveContainedPath(pair.local.botDir, relPath)
+            if (localFile && existsSync(localFile) && (item.change === 'modified' || item.change === 'added-local')) {
+              remoteFileOps.push({ relPath, sourcePath: localFile })
+            } else if (!localFile || !existsSync(localFile)) {
+              remoteFileOps.push({ relPath, sourcePath: null })
+            }
+          }
+
+          const nextRemoteMcp: SyncMcpConfig = { schemaVersion: 1, servers: [...pair.remote.mcp.servers] }
+          let remoteMcpChanged = false
+          for (const [serverName, direction] of Object.entries(input.mcpChoices ?? {})) {
+            if (direction !== 'local-to-remote') continue
+            const localServer = pair.local.mcp.servers.find((entry) => entry.name === serverName)
+            const index = nextRemoteMcp.servers.findIndex((entry) => entry.name === serverName)
+            if (localServer) {
+              if (index >= 0) {
+                if (JSON.stringify(nextRemoteMcp.servers[index]) !== JSON.stringify(localServer)) {
+                  nextRemoteMcp.servers[index] = localServer
+                  remoteMcpChanged = true
+                }
+              } else {
+                nextRemoteMcp.servers.push(localServer)
+                remoteMcpChanged = true
+              }
+            } else if (index >= 0) {
+              nextRemoteMcp.servers.splice(index, 1)
+              remoteMcpChanged = true
+            }
+          }
+
+          const remoteSoulChosen = Object.values(input.soulChoices ?? {}).some(
+            (direction) => direction === 'local-to-remote',
+          )
+          const remoteChanged =
+            (remoteSoulChosen && remoteSoul !== pair.remote.soul) ||
+            remoteMetaChanged ||
+            remoteAvatarChanged ||
+            remoteFileOps.length > 0 ||
+            remoteMcpChanged
+          if (remoteChanged) {
+            const name = pair.local.name || pair.remote.name
+            const nextIdentity = computeBotIdentity(name, remoteSoul)
+            const slug = deriveRemoteSlug(nextIdentity.name, nextIdentity.identityKey)
+            const dir = remoteBotDirOf(value, slug)
+            if (dir !== pair.remote.dir) {
+              await git.movePath(pair.remote.dir, dir)
+            }
+            writeRemoteBot(
+              git,
+              pair,
+              dir,
+              remoteSoul,
+              remoteMeta,
+              remoteAvatar,
+              nextRemoteMcp,
+              remoteAvatarSource,
+              remoteAvatarSha,
+              keepRemoteAvatarFile,
+            )
+            for (const operation of remoteFileOps) {
+              if (operation.sourcePath) git.copyFileTo(`${dir}/files/${operation.relPath}`, operation.sourcePath)
+              else git.removePath(`${dir}/files/${operation.relPath}`)
+            }
+            report({ phase: 'pushing', message: 'pushing' })
+            const pushed = await git.commitAndPush(
+              commitMessage(`bot-sync: update ${name}`, input.commitMessage),
+              report,
+            )
+            remotePushedSha = pushed.sha
+          }
+        }
+
+        invalidate()
+        return {
+          hotAppliedCount,
+          remotePushedSha,
+          queuedColdOpsCount,
+          pendingOps: queue().ops,
+          warnings,
+        }
+      })
+    },
+
+    async setBotEnabled(input) {
+      const pair = await findPair(input.identityKey)
+      const warnings: string[] = []
+      const ops = queue()
+      if (input.enabled) {
+        if (pair.local) {
+          return { ok: true as const, pendingOps: ops.ops, bots: await buildList(await probeMagpie()), warnings }
+        }
+        if (!pair.remote) throw plannerError('invalid_params', 'this Bot is not on either side')
+        const snapshot = existsSync(options.dbPath) ? readLocalSnapshot(options.dbPath) : null
+        const taken = (snapshot?.bots ?? []).map((bot) => bot.folder)
+        const existingDirs = existsSync(options.botsRoot) ? readdirSync(options.botsRoot) : []
+        const folder = allocateUniqueFolder(deriveRemoteSlug(pair.remote.name, pair.remote.identityKey), {
+          taken,
+          existingDirs,
+        })
+        const botDir = join(options.botsRoot, folder)
+        const git = await getEngine(config())
+        const hotFiles: Record<string, string | Uint8Array> = { 'SOUL.md': pair.remote.soul }
+        const copies: { relPath: string; sourcePath: string }[] = []
+        for (const file of pair.remote.files) {
+          if (!isSafeRelPath(file.relPath)) continue
+          const source = git
+            ? resolveContainedPath(git.cacheDir, `${pair.remote.dir}/files/${file.relPath}`)
+            : null
+          if (source && existsSync(source)) copies.push({ relPath: file.relPath, sourcePath: source })
+        }
+        if (pair.remote.avatar.kind === 'upload' && git) {
+          const avatarSource = resolveContainedPath(git.cacheDir, `${pair.remote.dir}/avatar.png`)
+          if (avatarSource && existsSync(avatarSource)) {
+            copies.push({ relPath: 'avatar.png', sourcePath: avatarSource })
+          }
+        }
+        if (pair.remote.mcp.servers.length > 0) {
+          const magpie = await probeMagpie()
+          const restored = fromSyncMcpConfig(
+            { schemaVersion: 1, servers: pair.remote.mcp.servers },
+            { magpieBaseUrl: magpie.baseUrl },
+          )
+          if (restored.config.servers.length > 0) {
+            hotFiles['.orca/bot-tools.json'] = `${JSON.stringify({ servers: restored.config.servers }, null, 2)}\n`
+          }
+          warnings.push(...restored.warnings.map((warning) => `${warning.serverName}: ${warning.detail}`))
+        }
+        writeHotLayer(botDir, hotFiles)
+        for (const copy of copies) copyIntoBotDir(botDir, copy.relPath, copy.sourcePath)
+        stagePendingCreate(botDir, pair.remote.name)
+        const op: PendingOp = {
+          id: globalThis.crypto.randomUUID(),
+          kind: 'create-bot',
+          identityKey: pair.identityKey,
+          botName: pair.remote.name,
+          targetFolder: folder,
+          summary: `在本机创建 Bot「${pair.remote.name}」`,
+          createdAt: now(),
+          fullCreateSpec: { meta: pair.remote.meta, avatar: pair.remote.avatar },
+        }
+        saveQueue(queuePath, enqueueOp(ops, op))
+        invalidate()
+        return {
+          ok: true as const,
+          pendingOps: queue().ops,
+          bots: await buildList(await probeMagpie()),
+          warnings,
+        }
+      }
+      if (!pair.local) {
+        return { ok: true as const, pendingOps: ops.ops, bots: await buildList(await probeMagpie()), warnings }
+      }
+      if (!input.confirmDelete) {
+        throw plannerError('invalid_params', '取消勾选会删除本机目录与注册项，需要二次确认')
+      }
+      const op: PendingOp = {
+        id: globalThis.crypto.randomUUID(),
+        kind: 'delete-bot',
+        identityKey: pair.identityKey,
+        botName: pair.local.name,
+        botId: pair.local.botId,
+        targetFolder: pair.local.folder,
+        summary: `从本机删除 Bot「${pair.local.name}」`,
+        createdAt: now(),
+      }
+      const snapshot = existsSync(options.dbPath) ? readLocalSnapshot(options.dbPath) : null
+      const record = snapshot?.bots.find((bot) => bot.id === pair.local?.botId)
+      if (record && typeof record.folderWorkspaceId === 'string') op.folderWorkspaceId = record.folderWorkspaceId
+      saveQueue(queuePath, enqueueOp(ops, op, { stagedDirOf }))
+      invalidate()
+      return {
+        ok: true as const,
+        pendingOps: queue().ops,
+        bots: await buildList(await probeMagpie()),
+        warnings,
+      }
+    },
+
+    async publishLocalBot(input) {
+      const jobId = nextJobId()
+      const value = config()
+      return runJob(jobId, async () => {
+        const pair = await findPair(input.identityKey)
+        if (!pair.local) throw plannerError('invalid_params', 'this Bot only exists on the remote side')
+        const git = await getEngine(value)
+        if (!git) throw plannerError('invalid_params', 'GitHub 仓库尚未配置')
+        await git.ensureClone(progressReporter(jobId))
+        const slug = deriveRemoteSlug(pair.local.name, pair.local.identityKey)
+        const dir = remoteBotDirOf(value, slug)
+        const localAvatarFile = resolveContainedPath(pair.local.botDir, 'avatar.png')
+        const avatarSource =
+          pair.local.avatar.kind === 'upload' && localAvatarFile && existsSync(localAvatarFile)
+            ? localAvatarFile
+            : null
+        const avatarSha = avatarSource ? (await hashFile(avatarSource)).sha256 : null
+        writeRemoteBot(
+          git,
+          pair,
+          dir,
+          pair.local.soul,
+          pair.local.meta,
+          pair.local.avatar,
+          pair.local.mcp,
+          avatarSource,
+          avatarSha,
+          false,
+        )
+        for (const file of pair.local.files) {
+          if (!isSafeRelPath(file.relPath)) continue
+          const source = resolveContainedPath(pair.local.botDir, file.relPath)
+          if (source && existsSync(source)) git.copyFileTo(`${dir}/files/${file.relPath}`, source)
+        }
+        const pushed = await git.commitAndPush(
+          commitMessage(`bot-sync: publish ${pair.local.name}`, input.commitMessage),
+          progressReporter(jobId),
+        )
+        invalidate()
+        return {
+          remoteSlug: slug,
+          pushedSha: pushed.sha ?? '',
+          bots: await buildList(await probeMagpie()),
+          warnings: [] as string[],
+        }
+      })
+    },
+
+    async deleteRemoteBot(input) {
+      const jobId = nextJobId()
+      const value = config()
+      return runJob(jobId, async () => {
+        if (!input.confirmDeleteRemote) throw plannerError('invalid_params', '需要二次确认才能删除远端 Bot')
+        const pair = await findPair(input.identityKey)
+        if (!pair.remote) throw plannerError('invalid_params', 'this Bot does not exist on the remote side')
+        const git = await getEngine(value)
+        if (!git) throw plannerError('invalid_params', 'GitHub 仓库尚未配置')
+        await git.ensureClone(progressReporter(jobId))
+        git.removePath(pair.remote.dir)
+        const pushed = await git.commitAndPush(
+          `bot-sync: remove ${pair.remote.name} from the repository`,
+          progressReporter(jobId),
+        )
+        invalidate()
+        return { pushedSha: pushed.sha ?? '', bots: await buildList(await probeMagpie()) }
+      })
+    },
+
+    async resolveConflict(input) {
+      const jobId = nextJobId()
+      const value = config()
+      return runJob(jobId, async () => {
+        const git = await getEngine(value)
+        if (!git) throw plannerError('invalid_params', 'GitHub 仓库尚未配置')
+        await git.ensureClone(progressReporter(jobId))
+        await git.resolveConflict(input.strategy, progressReporter(jobId))
+        invalidate()
+        const state = await getState()
+        state.conflict = { active: false }
+        return { bots: await buildList(await probeMagpie()), repoHeadSha: state.repoHeadSha }
+      })
+    },
+
+    async cancelPending(opId) {
+      saveQueue(queuePath, cancelOp(queue(), opId, { stagedDirOf }))
+      invalidate()
+      return { ok: true as const, pendingOps: queue().ops, bots: await buildList(await probeMagpie()) }
+    },
+
+    async dismissLastResult() {
+      dismissLastResult(resultPath)
+      return { ok: true as const }
+    },
+
+    async triggerSafeRestart() {
+      const ops = queue().ops
+      if (ops.length === 0) throw plannerError('invalid_params', '待应用队列为空')
+      if (!existsSync(options.dbPath)) throw plannerError('invalid_params', '找不到 profile-state.db')
+      const snapshot = readLocalSnapshot(options.dbPath)
+      const casBaseline = readBaselineCas(snapshot)
+      const launch = options.launchHelper ?? launchSafeRestartHelper
+      const result = launch({
+        pluginDataDir: options.pluginDataDir,
+        profileDir: options.profileDir,
+        dbPath: options.dbPath,
+        botsRoot: options.botsRoot,
+        queuePath,
+        resultPath,
+        ops,
+        casBaseline,
+        platform,
+        ...(options.relaunchTarget ? { relaunchTarget: options.relaunchTarget } : {}),
+        ...(options.orcaMainPid !== undefined ? { orcaMainPid: options.orcaMainPid } : {}),
+        skipRelaunch: options.skipRelaunch ?? false,
+      })
+      return { launched: true as const, jobId: result.jobId, helperPid: result.helperPid, opCount: result.opCount }
+    },
+
+    async testConnection(input) {
+      const value = {
+        owner: (input.owner ?? config().owner).trim(),
+        repo: (input.repo ?? config().repo).trim(),
+        branch: (input.branch ?? config().branch).trim() || 'main',
+        folder: '',
+      }
+      const validation = validateSyncConfig(value)
+      if (!validation.ok) {
+        const messages: Record<string, string> = {
+          owner: 'GitHub 用户名或组织名不合法',
+          repo: 'GitHub 仓库名不合法',
+          branch: 'Git 分支名不合法',
+          folder: '子目录路径不合法',
+        }
+        return {
+          ok: false,
+          errorCode: 'invalid_config' as const,
+          message: messages[validation.field] ?? '同步仓库配置不合法',
+        }
+      }
+      const pat = input.token ?? (await options.getPat())
+      const git = createGitEngine({
+        owner: value.owner,
+        repo: value.repo,
+        branch: value.branch,
+        pat,
+        cacheRoot: options.cacheRoot,
+        ...(options.remoteUrl ? { remoteUrl: options.remoteUrl } : {}),
+      })
+      const available = await git.checkGit()
+      if (!available.available) {
+        return { ok: false, errorCode: 'git_missing' as const, message: '未找到 git 命令' }
+      }
+      const remote = await git.testRemote()
+      return {
+        ok: remote.ok,
+        branchExists: remote.branchExists,
+        remoteHeadSha: remote.remoteHeadSha,
+        ...(remote.errorCode ? { errorCode: remote.errorCode } : {}),
+        message: remote.message,
+      }
+    },
+
+    async checkGit() {
+      // Probing the Git binary must never depend on the saved settings, which may be half-typed or
+      // dirty; a throwaway valid configuration is enough to spawn `git --version`.
+      const git = createGitEngine({
+        owner: 'owner',
+        repo: 'repo',
+        branch: 'main',
+        pat: null,
+        cacheRoot: options.cacheRoot,
+      })
+      return git.checkGit()
+    },
+  }
+}

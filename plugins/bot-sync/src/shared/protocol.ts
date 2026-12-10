@@ -1,0 +1,293 @@
+// The panel <-> worker contract, declared once. Both sides import these types through `orca`, so a
+// request name and its answer are checked end to end. Nothing here is executed.
+import type {
+  ApplyHelperResult,
+  AvatarDescriptor,
+  BotListItem,
+  FileDiffItem,
+  MagpieProbeResult,
+  McpServerDiff,
+  MetaFieldDiff,
+  PendingOp,
+  SoulHunk,
+  SyncConfig,
+  SyncDirection,
+  SyncJobEnvelope,
+} from './types.ts'
+
+declare module 'orca' {
+  interface PluginRequests {
+    'sync.getBootstrap': {
+      input?: Record<string, never>
+      output: {
+        configured: boolean
+        config: SyncConfig
+        tokenConfigured: boolean
+        secretProtection: 'os-keyring' | 'unavailable'
+        git: { available: boolean; version: string | null }
+        magpie: MagpieProbeResult
+        lastSyncAt: number | null
+        repoHeadSha: string | null
+        bots: BotListItem[]
+        pendingOps: PendingOp[]
+        lastApplyResult: ApplyHelperResult | null
+        activeJob: SyncJobEnvelope | null
+        conflict: { active: boolean; message?: string }
+      }
+    }
+
+    'config.save': {
+      input: {
+        owner: string
+        repo: string
+        branch: string
+        folder: string
+        token?: string
+        clearToken?: boolean
+      }
+      output: {
+        ok: true
+        config: SyncConfig
+        tokenConfigured: boolean
+      }
+    }
+
+    'config.testConnection': {
+      input: {
+        owner?: string
+        repo?: string
+        branch?: string
+        token?: string
+      } | undefined
+      output: {
+        ok: boolean
+        branchExists?: boolean
+        remoteHeadSha?: string | null
+        errorCode?:
+          | 'git_missing'
+          | 'auth_failed'
+          | 'repo_not_found'
+          | 'network_error'
+          | 'invalid_config'
+        message: string
+      }
+    }
+
+    'sync.refresh': {
+      input: { forceFetch?: boolean } | undefined
+      output: SyncJobEnvelope<{
+        bots: BotListItem[]
+        repoHeadSha: string | null
+        lastSyncAt: number
+        pendingOps: PendingOp[]
+        warnings: string[]
+        conflict: { active: boolean; message?: string }
+      }>
+    }
+
+    'sync.getJobStatus': {
+      input: { jobId: string }
+      output: SyncJobEnvelope
+    }
+
+    'diff.getOverview': {
+      input: {
+        identityKey: string
+        soulHunkOffset?: number
+        soulHunkLimit?: number
+        fileLimit?: number
+      }
+      output: {
+        identityKey: string
+        name: string
+        soul: {
+          identical: boolean
+          eolOnlyDifference: boolean
+          hasBareCrWarning: boolean
+          totalHunks: number
+          offset: number
+          hunks: SoulHunk[]
+          truncatedByByteBudget?: boolean
+        }
+        files: {
+          total: number
+          offset: number
+          limit: number
+          items: FileDiffItem[]
+        }
+        meta: { items: MetaFieldDiff[] }
+        avatar: {
+          changed: boolean
+          local: AvatarDescriptor
+          remote: AvatarDescriptor
+        }
+        mcp: {
+          items: McpServerDiff[]
+          magpie: MagpieProbeResult
+        }
+      }
+    }
+
+    'diff.getFilePage': {
+      input: {
+        identityKey: string
+        offset: number
+        limit: number
+        category?: 'all' | 'skill' | 'corpus' | 'other'
+        query?: string
+      }
+      output: {
+        total: number
+        offset: number
+        limit: number
+        items: FileDiffItem[]
+      }
+    }
+
+    'diff.getFilePreview': {
+      input: {
+        identityKey: string
+        relPath: string
+        hunkOffset?: number
+        hunkLimit?: number
+      }
+      output:
+        | {
+            kind: 'binary' | 'large-summary'
+            relPath: string
+            localSize?: number
+            remoteSize?: number
+            localSha256?: string
+            remoteSha256?: string
+            note: string
+          }
+        | {
+            kind: 'text-diff'
+            relPath: string
+            totalHunks: number
+            offset: number
+            hunks: SoulHunk[]
+            truncatedByByteBudget: boolean
+          }
+    }
+
+    'diff.getAvatarChunk': {
+      input: {
+        identityKey: string
+        side: 'local' | 'remote'
+        chunkIndex: number
+      }
+      output: {
+        available: boolean
+        mimeType?: 'image/png'
+        totalBytes?: number
+        totalChunks?: number
+        chunkIndex: number
+        base64Chunk?: string
+        sha256?: string
+      }
+    }
+
+    'sync.applyDiffSelection': {
+      input: {
+        identityKey: string
+        soulChoices: Record<string, SyncDirection>
+        fileChoices: Record<string, SyncDirection>
+        metaChoices: Record<MetaFieldDiff['field'], SyncDirection>
+        avatarChoice: SyncDirection
+        mcpChoices: Record<string, SyncDirection>
+        manualMagpiePort?: number
+        confirmIdentityChange?: boolean
+        commitMessage?: string
+      }
+      output: SyncJobEnvelope<{
+        hotAppliedCount: number
+        remotePushedSha: string | null
+        queuedColdOpsCount: number
+        pendingOps: PendingOp[]
+        warnings: string[]
+      }>
+    }
+
+    'sync.setBotEnabled': {
+      input: {
+        identityKey: string
+        enabled: boolean
+        confirmDelete?: boolean
+      }
+      output: {
+        ok: true
+        pendingOps: PendingOp[]
+        bots: BotListItem[]
+        warnings: string[]
+      }
+    }
+
+    'sync.publishLocalBot': {
+      input: {
+        identityKey: string
+        commitMessage?: string
+      }
+      output: SyncJobEnvelope<{
+        remoteSlug: string
+        pushedSha: string
+        bots: BotListItem[]
+        warnings: string[]
+      }>
+    }
+
+    'sync.deleteRemoteBot': {
+      input: {
+        identityKey: string
+        confirmDeleteRemote: true
+      }
+      output: SyncJobEnvelope<{
+        pushedSha: string
+        bots: BotListItem[]
+      }>
+    }
+
+    'sync.resolveConflict': {
+      input: { strategy: 'abort' | 'reset-to-remote' | 'force-rebase-local' }
+      output: SyncJobEnvelope<{ bots: BotListItem[]; repoHeadSha: string | null }>
+    }
+
+    'pending.cancel': {
+      input: { opId: string }
+      output: { ok: true; pendingOps: PendingOp[]; bots: BotListItem[] }
+    }
+
+    'pending.dismissLastResult': {
+      input?: Record<string, never>
+      output: { ok: true }
+    }
+
+    'pending.triggerSafeRestart': {
+      input: { confirm: true }
+      output: {
+        launched: true
+        jobId: string
+        helperPid: number
+        opCount: number
+      }
+    }
+  }
+
+  interface PluginPanelEvents {
+    'sync.progress': {
+      jobId: string
+      phase: 'cloning' | 'fetching' | 'scanning' | 'committing' | 'pushing'
+      message: string
+      percent?: number
+    }
+    'sync.jobCompleted': SyncJobEnvelope
+    'sync.stateChanged': {
+      pendingCount: number
+      syncStatus: 'idle' | 'syncing' | 'error' | 'conflict'
+      lastSyncAt: number | null
+    }
+  }
+}
+
+export type ProtocolMarker = 'bot-sync-protocol'
+export const PROTOCOL_MARKER: ProtocolMarker = 'bot-sync-protocol'
