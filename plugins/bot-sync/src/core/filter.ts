@@ -5,6 +5,13 @@ import { createHash } from 'node:crypto'
 import { createReadStream, lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { validatePortableRelPath } from './identity.ts'
+import {
+  isIgnoredPath,
+  parseGitignore,
+  readSafeGitignoreFile,
+  shouldPruneIgnoredDir,
+  type GitignoreLayer,
+} from './gitignore.ts'
 
 /** Top-level names that never sync, whatever their content. */
 export const TOP_LEVEL_EXCLUDED: ReadonlySet<string> = new Set([
@@ -19,15 +26,43 @@ export const TOP_LEVEL_EXCLUDED: ReadonlySet<string> = new Set([
   '.bot-sync-pending-create',
 ])
 
-/** Names excluded at any depth: junk, nested Git metadata and live SQLite files. */
+/**
+ * Names excluded at any depth: junk, nested Git metadata, live SQLite files, and the run-time caches
+ * a Skill creates by merely being used. A cache that only this machine can produce is never a Bot
+ * difference. Project-specific build output (`dist`, `build`, `.env`) is deliberately absent: only
+ * the Bot's own `.gitignore` may exclude those.
+ */
 const ANY_LEVEL_EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   '.git',
   '.DS_Store',
   'Thumbs.db',
   'desktop.ini',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  '.nox',
+  '.hypothesis',
+  'node_modules',
+  '.venv',
+  'venv',
+  '.cache',
+  '.parcel-cache',
+  '.turbo',
+  '.next',
+  '.nuxt',
+  '.pixi',
+  '.ipynb_checkpoints',
+  '.AppleDouble',
+  '__MACOSX',
 ])
 
-const ANY_LEVEL_EXCLUDED_SUFFIX_RE = /\.(?:sqlite|sqlite-wal|sqlite-shm|db|db-wal|db-shm)$/i
+const ANY_LEVEL_EXCLUDED_SUFFIX_RE =
+  /\.(?:sqlite|sqlite-wal|sqlite-shm|db|db-wal|db-shm|pyc|pyo|pyd|swp|swo|swn|tmp|bak|orig)$/i
+
+/** Editor leftovers: `notes.md~` and Emacs lock files `.#notes.md`. */
+const ANY_LEVEL_EXCLUDED_NAME_RES: readonly RegExp[] = [/~$/, /^\.#/]
 
 /** Handled by their own channel (hunk diff / avatar transfer / MCP adapter), never by the file scan. */
 export const DEDICATED_CHANNEL_PATHS: ReadonlySet<string> = new Set([
@@ -51,6 +86,7 @@ export function isExcludedPath(relPath: string): boolean {
   for (const segment of segments) {
     if (ANY_LEVEL_EXCLUDED_NAMES.has(segment)) return true
     if (ANY_LEVEL_EXCLUDED_SUFFIX_RE.test(segment)) return true
+    if (ANY_LEVEL_EXCLUDED_NAME_RES.some((re) => re.test(segment))) return true
   }
   return false
 }
@@ -163,9 +199,29 @@ export function hashFile(filePath: string): Promise<FileDigest> {
   })
 }
 
-/** Walks the Bot folder, skipping symlinks, excluded names and the dedicated-channel files. */
-export async function scanSyncableFiles(botDir: string): Promise<SyncableFile[]> {
+export interface ScanSyncableOptions {
+  /**
+   * An extra rule layer parsed before the Bot folder's own `.gitignore` files, for example the
+   * sync repository's root `.gitignore`, so both sides of a diff judge the same paths the same way.
+   */
+  rootGitignore?: string
+}
+
+/**
+ * Walks the Bot folder, skipping symlinks, excluded names, the dedicated-channel files and every
+ * path a `.gitignore` along the way excludes. Rules are stacked per directory, so a Skill can
+ * re-include a file inside an otherwise ignored folder with `!`.
+ */
+export async function scanSyncableFiles(
+  botDir: string,
+  options: ScanSyncableOptions = {},
+): Promise<SyncableFile[]> {
   const found: string[] = []
+  const layers: GitignoreLayer[] = []
+  if (options.rootGitignore) {
+    const root = parseGitignore(options.rootGitignore, '')
+    if (root.rules.length > 0) layers.push(root)
+  }
   const walk = (dir: string, prefix: string): void => {
     let entries
     try {
@@ -173,24 +229,42 @@ export async function scanSyncableFiles(botDir: string): Promise<SyncableFile[]>
     } catch {
       return
     }
-    for (const entry of entries) {
-      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
-      if (isExcludedPath(relPath)) continue
-      const fullPath = join(dir, entry.name)
-      let stat
-      try {
-        stat = lstatSync(fullPath)
-      } catch {
-        continue
+    let pushed: GitignoreLayer | null = null
+    // Never follow a `.gitignore` symlink: it would let a Bot read (and obey) a rule file outside its
+    // own folder, and the scan contract is that no symlink is ever followed.
+    const gitignoreText = readSafeGitignoreFile(join(dir, '.gitignore'))
+    if (gitignoreText !== null) {
+      const layer = parseGitignore(gitignoreText, prefix)
+      if (layer.rules.length > 0) {
+        layers.push(layer)
+        pushed = layer
       }
-      if (stat.isSymbolicLink()) continue
-      if (stat.isDirectory()) {
-        walk(fullPath, relPath)
-        continue
+    }
+    try {
+      for (const entry of entries) {
+        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (isExcludedPath(relPath)) continue
+        const fullPath = join(dir, entry.name)
+        let stat
+        try {
+          stat = lstatSync(fullPath)
+        } catch {
+          continue
+        }
+        if (stat.isSymbolicLink()) continue
+        if (stat.isDirectory()) {
+          // A huge `node_modules` is never opened; a `!` that could re-include something below keeps
+          // the walk going so the negation is still honoured.
+          if (!shouldPruneIgnoredDir(layers, relPath)) walk(fullPath, relPath)
+          continue
+        }
+        if (!stat.isFile()) continue
+        if (isIgnoredPath(layers, relPath, false)) continue
+        if (!validatePortableRelPath(relPath).ok) continue
+        found.push(relPath)
       }
-      if (!stat.isFile()) continue
-      if (!validatePortableRelPath(relPath).ok) continue
-      found.push(relPath)
+    } finally {
+      if (pushed) layers.pop()
     }
   }
   walk(botDir, '')

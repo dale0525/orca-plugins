@@ -274,6 +274,13 @@ const FILES = (() => {
   for (let index = 1; index <= 8; index += 1) {
     push(`skills/review-${index}/SKILL.md`, 'skill', index % 3 === 0 ? 'added-remote' : 'modified', 1800 + index * 120, 2400 + index * 160)
   }
+  // The single-side and summary demos sit inside the first page, so a preview can be opened from the
+  // default file list without paging.
+  push('notes/scratch.md', 'other', 'added-local', 512, undefined)
+  push('notes/old-plan.md', 'other', 'deleted-remote', undefined, 2048)
+  push('templates/report.html', 'other', 'modified', 4096, 4608)
+  push('corpus/datasets/handbook.pdf', 'corpus', 'modified', 12_582_912, 12_582_912, { isBinary: true })
+  push('corpus/datasets/transcript.txt', 'corpus', 'modified', 786_432, 1_048_576, { isLargeText: true })
   for (let index = 1; index <= 92; index += 1) {
     push(
       `corpus/notes/entry-${String(index).padStart(3, '0')}.md`,
@@ -283,11 +290,6 @@ const FILES = (() => {
       3000 + index * 60,
     )
   }
-  push('corpus/datasets/handbook.pdf', 'corpus', 'modified', 12_582_912, 12_582_912, { isBinary: true })
-  push('corpus/datasets/transcript.txt', 'corpus', 'modified', 786_432, 1_048_576, { isLargeText: true })
-  push('notes/scratch.md', 'other', 'added-local', 512, undefined)
-  push('notes/old-plan.md', 'other', 'deleted-remote', undefined, 2048)
-  push('templates/report.html', 'other', 'modified', 4096, 4608)
   return items
 })()
 
@@ -345,15 +347,25 @@ const SOUL_HUNKS = [
 
 const META_ITEMS = [
   { field: 'agent', label: 'Agent 运行时', localValue: 'pi', remoteValue: 'pi', requiresRestart: true },
-  { field: 'launch.model', label: '模型', localValue: 'example-provider/model-a', remoteValue: 'example-provider/model-b', requiresRestart: true },
+  {
+    field: 'launch.model',
+    label: '模型',
+    // The Bot has no `bot.launch.model`, so Orca starts it on the `pi` Agent default.
+    localValue: 'example-provider/model-a',
+    remoteValue: 'example-provider/model-b',
+    requiresRestart: true,
+    localSource: 'agent-default',
+    localAgent: 'pi',
+  },
   {
     field: 'launch.options',
     label: '启动参数',
     localValue: { effort: 'medium' },
     remoteValue: { effort: 'high', temperature: '0.2' },
     requiresRestart: true,
+    localSource: 'bot',
   },
-  { field: 'itemsStale', label: 'itemsStale', localValue: 7, remoteValue: 'never', requiresRestart: true },
+  { field: 'itemsStale', label: 'itemsStale', localValue: null, remoteValue: 'never', requiresRestart: true },
   {
     field: 'lookAround',
     label: 'lookAround',
@@ -507,10 +519,26 @@ const SCENARIOS = {
 }
 
 const DRIVES = {
-  'diff-soul': ['[data-action="view-diff"]'],
-  'diff-files': ['[data-action="view-diff"]', '[data-action="tab"][data-tab="files"]'],
-  'diff-meta-avatar': ['[data-action="view-diff"]', '[data-action="tab"][data-tab="meta"]'],
-  'diff-mcp': ['[data-action="view-diff"]', '[data-action="tab"][data-tab="mcp"]'],
+  'diff-soul': [
+    '[data-action="view-diff"]',
+    '[data-action="direction"][data-id="h1:5e6f7a8b"][data-direction="remote-to-local"]',
+  ],
+  'diff-files': [
+    '[data-action="view-diff"]',
+    '[data-action="tab"][data-tab="files"]',
+    '[data-action="preview-toggle"][data-path="notes/scratch.md"]',
+    '[data-action="preview-toggle"][data-path="skills/review-1/SKILL.md"]',
+  ],
+  'diff-meta-avatar': [
+    '[data-action="view-diff"]',
+    '[data-action="tab"][data-tab="meta"]',
+    '[data-action="meta-direction"][data-id="launch.model"][data-direction="remote-to-local"]',
+  ],
+  'diff-mcp': [
+    '[data-action="view-diff"]',
+    '[data-action="tab"][data-tab="mcp"]',
+    '[data-action="direction"][data-scope="mcp"][data-id="filesystem"][data-direction="local-to-remote"]',
+  ],
   'pending-restart': ['[data-action="restart-open"]'],
   error: ['[data-action="refresh"]'],
 }
@@ -755,43 +783,68 @@ function previewMock() {
           note: '超过 512 KiB 的大文本只展示体积与摘要，避免撑爆面板应答预算。',
         }
       }
+      // A file only one side has is rendered as a one-sided diff: every line is red (`added-local`)
+      // or green (`added-remote`), which is exactly what the single-side badge has to explain.
+      const singleSide = item.change === 'added-local' || item.change === 'added-remote'
+      const sideLine = (index, text) =>
+        item.change === 'added-local'
+          ? { kind: 'remove', oldLine: index, text }
+          : { kind: 'add', newLine: index, text }
+      const hunks = singleSide
+        ? [
+            {
+              id: `p0:${item.relPath}`,
+              oldStart: 1,
+              oldCount: 3,
+              newStart: 1,
+              newCount: 3,
+              header: '@@ -1,3 +1,3 @@',
+              touchesIdentityParagraph: false,
+              lines: [
+                sideLine(1, '## Checklist'),
+                sideLine(2, '- Run the tests once.'),
+                sideLine(3, '- Mention the diff.'),
+              ],
+            },
+          ]
+        : [
+            {
+              id: `p0:${item.relPath}`,
+              oldStart: 3,
+              oldCount: 3,
+              newStart: 3,
+              newCount: 3,
+              header: '@@ -3,3 +3,3 @@',
+              touchesIdentityParagraph: false,
+              lines: [
+                { kind: 'context', oldLine: 3, newLine: 3, text: '## Checklist' },
+                { kind: 'remove', oldLine: 4, text: '- Run the tests once.' },
+                { kind: 'add', newLine: 4, text: '- Run the full test suite once, at the end.' },
+                { kind: 'context', oldLine: 5, newLine: 5, text: '' },
+              ],
+            },
+            {
+              id: `p1:${item.relPath}`,
+              oldStart: 12,
+              oldCount: 2,
+              newStart: 12,
+              newCount: 2,
+              header: '@@ -12,2 +12,2 @@',
+              touchesIdentityParagraph: false,
+              lines: [
+                { kind: 'remove', oldLine: 12, text: '- Mention the diff.' },
+                { kind: 'add', newLine: 12, text: '- Mention the diff and the verification command.' },
+                { kind: 'context', oldLine: 13, newLine: 13, text: '  ' },
+              ],
+            },
+          ]
       return {
         kind: 'text-diff',
         relPath: item.relPath,
-        totalHunks: 2,
+        totalHunks: hunks.length,
         offset: 0,
         truncatedByByteBudget: false,
-        hunks: [
-          {
-            id: `p0:${item.relPath}`,
-            oldStart: 3,
-            oldCount: 3,
-            newStart: 3,
-            newCount: 3,
-            header: '@@ -3,3 +3,3 @@',
-            touchesIdentityParagraph: false,
-            lines: [
-              { kind: 'context', oldLine: 3, newLine: 3, text: '## Checklist' },
-              { kind: 'remove', oldLine: 4, text: '- Run the tests once.' },
-              { kind: 'add', newLine: 4, text: '- Run the full test suite once, at the end.' },
-              { kind: 'context', oldLine: 5, newLine: 5, text: '' },
-            ],
-          },
-          {
-            id: `p1:${item.relPath}`,
-            oldStart: 12,
-            oldCount: 2,
-            newStart: 12,
-            newCount: 2,
-            header: '@@ -12,2 +12,2 @@',
-            touchesIdentityParagraph: false,
-            lines: [
-              { kind: 'remove', oldLine: 12, text: '- Mention the diff.' },
-              { kind: 'add', newLine: 12, text: '- Mention the diff and the verification command.' },
-              { kind: 'context', oldLine: 13, newLine: 13, text: '  ' },
-            ],
-          },
-        ],
+        hunks,
       }
     },
     async 'avatar.getMascotSvg'(input) {

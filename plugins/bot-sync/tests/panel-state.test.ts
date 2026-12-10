@@ -808,3 +808,193 @@ test('a token clear is titled 已清除, not 已保存', () => {
   })
   assert.match(renderPanel(saved), /已保存/)
 })
+
+// ---------------------------------------------------------------- 0.1.3: local vs remote is explicit
+
+const TEXT_PREVIEW = {
+  kind: 'text-diff' as const,
+  relPath: 'skills/review/SKILL.md',
+  totalHunks: 1,
+  offset: 0,
+  hunks: [hunk()],
+  truncatedByByteBudget: false,
+  eolOnlyDifference: false,
+  localEol: 'LF' as const,
+  remoteEol: 'LF' as const,
+  localTrailingNewline: true,
+  remoteTrailingNewline: true,
+  localHasBom: false,
+  remoteHasBom: false,
+}
+
+test('a text diff names both sides in a legend and in a column header', () => {
+  const html = renderPanel(inDiff())
+  assert.match(html, /bs-diff-legend/)
+  assert.match(html, /bs-legend-local[\s\S]*?−[\s\S]*?本机/)
+  assert.match(html, /bs-legend-remote[\s\S]*?\+[\s\S]*?远端/)
+  assert.match(html, /远端→本机 = 采纳绿\(\+\)行 · 本机→远端 = 采纳红\(−\)行/)
+  assert.match(html, /bs-line-cols[\s\S]*?本机[\s\S]*?远端[\s\S]*?内容/)
+  assert.match(html, /本机 L1–2 ↔ 远端 L1–2/)
+  assert.match(html, /@@ -1,2 \+1,2 @@/, 'the raw Git range stays available')
+})
+
+test('an expanded file diff gets the same legend and column header', () => {
+  const opened = reduce(inDiff(), { type: 'diff/tab', tab: 'files' })
+  const previewed = reduce(opened, {
+    type: 'diff/preview',
+    relPath: 'skills/review/SKILL.md',
+    preview: TEXT_PREVIEW,
+  })
+  const html = renderPanel(previewed)
+  assert.match(html, /bs-file-preview[\s\S]*bs-diff-legend/)
+  assert.match(html, /bs-line-cols[\s\S]*?本机[\s\S]*?远端/)
+})
+
+test('a chosen hunk says which side survives', () => {
+  const pulled = reduce(inDiff(), {
+    type: 'diff/direction',
+    scope: 'soul',
+    id: 'h0:abc12345',
+    direction: 'remote-to-local',
+  })
+  const pulledHtml = renderPanel(pulled)
+  assert.match(pulledHtml, /bs-hunk-pick-remote/)
+  assert.match(pulledHtml, /将保留远端\(\+\)/)
+
+  const pushed = reduce(inDiff(), {
+    type: 'diff/direction',
+    scope: 'soul',
+    id: 'h0:abc12345',
+    direction: 'local-to-remote',
+  })
+  const pushedHtml = renderPanel(pushed)
+  assert.match(pushedHtml, /bs-hunk-pick-local/)
+  assert.match(pushedHtml, /将保留本机\(−\)/)
+  assert.doesNotMatch(pushedHtml, /bs-hunk-pick-remote/)
+})
+
+test('the file list labels every size and hash with the side it belongs to', () => {
+  const state = reduce(
+    inDiff({
+      files: {
+        total: 2,
+        offset: 0,
+        limit: 50,
+        items: [
+          fileItem(),
+          fileItem({
+            relPath: 'notes/scratch.md',
+            change: 'added-local',
+            localSize: 512,
+            localSha256: 'd'.repeat(64),
+            remoteSize: undefined,
+            remoteSha256: undefined,
+          }),
+        ],
+      },
+    }),
+    { type: 'diff/tab', tab: 'files' },
+  )
+  const html = renderPanel(state)
+  assert.match(html, /本机 2\.0 KiB · 远端 4\.0 KiB/)
+  assert.match(html, /本机 aaaaaaaa · 远端 bbbbbbbb/)
+  assert.match(html, /本机 512 B/)
+  assert.match(html, /本机 dddddddd/)
+  assert.doesNotMatch(html, /↔/, 'no bare A ↔ B without a side label')
+  assert.match(html, /bs-badge-warning">双端修改/)
+  assert.match(html, /bs-badge-info">本机新增/)
+  assert.match(html, /bs-file-sep/, 'the size group and the hash group are visibly separated')
+})
+
+test('a single-sided file preview explains which side the reader is looking at', () => {
+  const state = reduce(
+    inDiff({
+      files: {
+        total: 2,
+        offset: 0,
+        limit: 50,
+        items: [
+          fileItem({
+            relPath: 'notes/scratch.md',
+            change: 'added-local',
+            localSize: 512,
+            localSha256: 'd'.repeat(64),
+            remoteSize: undefined,
+            remoteSha256: undefined,
+          }),
+          fileItem({ relPath: 'corpus/extra.txt', change: 'added-remote', localSize: undefined, localSha256: undefined }),
+        ],
+      },
+    }),
+    { type: 'diff/tab', tab: 'files' },
+  )
+  const localOnly = reduce(state, {
+    type: 'diff/preview',
+    relPath: 'notes/scratch.md',
+    preview: {
+      ...TEXT_PREVIEW,
+      relPath: 'notes/scratch.md',
+      hunks: [{ ...hunk({ id: 'p0', touchesIdentityParagraph: false, lines: [{ kind: 'remove', oldLine: 1, text: '## Checklist' }] }) }],
+    },
+  })
+  const localHtml = renderPanel(localOnly)
+  assert.match(localHtml, /仅本机存在/)
+  assert.match(localHtml, /以下为本机内容/)
+  assert.match(localHtml, /本机 L1–2/, 'a local-only preview names only the local range')
+  assert.doesNotMatch(localHtml, /本机 L1–2 ↔ 远端/, 'the missing side is not given a range')
+
+  const remoteOnly = reduce(state, {
+    type: 'diff/preview',
+    relPath: 'corpus/extra.txt',
+    preview: { ...TEXT_PREVIEW, relPath: 'corpus/extra.txt' },
+  })
+  const remoteHtml = renderPanel(remoteOnly)
+  assert.match(remoteHtml, /仅远端存在/)
+  assert.match(remoteHtml, /远端 L1–2/)
+  assert.doesNotMatch(remoteHtml, /本机 L1–2 ↔ 远端/)
+})
+
+test('a metadata value that follows the Agent default is named, not blanked out', () => {
+  const state = reduce(
+    inDiff({
+      meta: {
+        items: [
+          metaItem({ localSource: 'agent-default', localAgent: 'pi' }),
+          metaItem({ field: 'itemsStale', label: 'itemsStale', localValue: null, remoteValue: 'never' }),
+        ],
+      },
+    }),
+    { type: 'diff/tab', tab: 'meta' },
+  )
+  const html = renderPanel(state)
+  assert.match(html, /跟随 pi 默认/)
+  assert.match(html, /provider\/model-a/)
+  assert.match(html, /未设置（跟随默认）/)
+  assert.match(html, /bs-meta-side bs-side-local/)
+  assert.match(html, /bs-meta-side bs-side-remote/)
+
+  // 远端→本机 keeps the REMOTE value: the remote side is adopted, the local one is replaced.
+  const pulled = reduce(state, { type: 'diff/meta-direction', field: 'launch.model', direction: 'remote-to-local' })
+  const pulledArticle = renderPanel(pulled).match(/<article class="bs-meta-row">[\s\S]*?<\/article>/)?.[0] ?? ''
+  assert.match(pulledArticle, /bs-meta-side bs-side-local bs-side-overwritten/)
+  assert.match(pulledArticle, /bs-meta-side bs-side-remote bs-side-adopted/)
+  assert.match(pulledArticle, /将采纳/)
+  assert.match(pulledArticle, /将被覆盖/)
+
+  // 本机→远端 keeps the LOCAL value, which is the mirror image.
+  const pushed = reduce(state, { type: 'diff/meta-direction', field: 'launch.model', direction: 'local-to-remote' })
+  const pushedArticle = renderPanel(pushed).match(/<article class="bs-meta-row">[\s\S]*?<\/article>/)?.[0] ?? ''
+  assert.match(pushedArticle, /bs-meta-side bs-side-local bs-side-adopted/)
+  assert.match(pushedArticle, /bs-meta-side bs-side-remote bs-side-overwritten/)
+})
+
+test('an MCP card marks the adopted and the replaced side too', () => {
+  const state = reduce(inDiff(), { type: 'diff/tab', tab: 'mcp' })
+  const pushed = reduce(state, { type: 'diff/direction', scope: 'mcp', id: 'magpie', direction: 'local-to-remote' })
+  // 本机→远端 keeps the LOCAL value: the local side is adopted, the remote one is replaced.
+  const article = renderPanel(pushed).match(/<article class="bs-mcp">[\s\S]*?<\/article>/)?.[0] ?? ''
+  assert.match(article, /bs-meta-side bs-side-local bs-side-adopted/)
+  assert.match(article, /bs-meta-side bs-side-remote bs-side-overwritten/)
+  assert.match(article, /将采纳/)
+  assert.match(article, /将被覆盖/)
+})

@@ -27,6 +27,7 @@ import {
   buildTargetBaselines,
   deriveRelaunchTarget,
   detectHelperRunner,
+  enqueueOp,
   extractSyncFields,
   launchSafeRestartHelper,
   loadQueue,
@@ -139,7 +140,7 @@ interface Fixture {
   cleanup: () => void
 }
 
-function makeFixture(): Fixture {
+function makeFixture(settings?: unknown): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'bot-sync-helper-'))
   const botsRoot = join(root, 'bots')
   const profileDir = join(root, 'profiles', 'local-default')
@@ -193,6 +194,7 @@ function makeFixture(): Fixture {
       folderPath: join(botsRoot, BOTS.find((bot) => bot.folderWorkspaceId === workspace.id)?.folder ?? ''),
     })),
   )
+  if (settings !== undefined) write('settings', settings)
   db.prepare("update profile_state_meta set value = ? where key = 'revision'").run(String(revision))
   db.close()
 
@@ -1696,4 +1698,136 @@ test('a live lock makes the helper leave the running helper result alone', async
     orca.exited.catch(() => undefined)
     fixture.cleanup()
   }
+})
+
+// ---------------------------------------------------------------- 0.1.3: Agent launch defaults
+
+test('readLocalSnapshot reads settings.agentLaunchChoices and keeps only well-formed values', () => {
+  const fixture = makeFixture({
+    agentLaunchChoices: {
+      pi: { model: 'm1', options: { effort: 'high', bogus: 5 } },
+      claude: { model: 7 },
+      codex: { options: {} },
+      goose: 'not-an-object',
+    },
+    theme: 'dark',
+  })
+  try {
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    assert.deepEqual(JSON.parse(JSON.stringify(snapshot.agentLaunchChoices)), {
+      pi: { model: 'm1', options: { effort: 'high' } },
+    })
+    assert.equal(Object.getPrototypeOf(snapshot.agentLaunchChoices), null, 'the map has no prototype')
+    assert.equal(snapshot.agentLaunchChoices['constructor'], undefined)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an agentLaunchChoices payload cannot pollute the prototype chain', () => {
+  const fixture = makeFixture({
+    agentLaunchChoices: JSON.parse(
+      '{"__proto__":{"model":"evil"},"constructor":{"model":"evil"},"pi":{"model":"m1"}}',
+    ),
+  })
+  try {
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    assert.equal(Object.getPrototypeOf(snapshot.agentLaunchChoices), null)
+    assert.deepEqual(
+      snapshot.agentLaunchChoices['constructor'],
+      { model: 'evil' },
+      'a payload key named constructor stays plain data, never Object.prototype.constructor',
+    )
+    assert.equal(snapshot.agentLaunchChoices['toString'], undefined, 'inherited names are not resolvable')
+    assert.equal(({} as Record<string, unknown>).model, undefined, 'Object.prototype stays untouched')
+    assert.deepEqual(Object.keys(snapshot.agentLaunchChoices), ['__proto__', 'constructor', 'pi'])
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a missing or corrupt settings payload is an empty launch map', () => {
+  const fixture = makeFixture()
+  try {
+    assert.deepEqual(readLocalSnapshot(fixture.dbPath).agentLaunchChoices, {})
+    const db = new DatabaseSync(fixture.dbPath)
+    const payload = '{not json'
+    db.prepare(
+      'insert into profile_state_documents (domain, payload, domain_version, revision, updated_at, content_hash) values (?, ?, ?, ?, ?, ?)',
+    ).run('settings', payload, 1, 999, Date.now(), computeContentHash(payload))
+    db.close()
+    assert.deepEqual(readLocalSnapshot(fixture.dbPath).agentLaunchChoices, {})
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('switching the agent drops the other half of the launch picks too', () => {
+  const bot: Record<string, unknown> = { agent: 'pi', launch: { model: 'pi-model', options: { piOnly: '1' } } }
+  applyMetaPatch(bot, { agent: 'claude', launch: { model: 'claude-sonnet' } })
+  assert.deepEqual(bot.launch, { model: 'claude-sonnet' }, 'the pi options do not follow the Bot to claude')
+
+  const optionsOnly: Record<string, unknown> = {
+    agent: 'pi',
+    launch: { model: 'pi-model', options: { piOnly: '1' } },
+  }
+  applyMetaPatch(optionsOnly, { agent: 'claude', launch: { options: { effort: 'high' } } })
+  assert.deepEqual(optionsOnly.launch, { options: { effort: 'high' } })
+
+  const sameAgent: Record<string, unknown> = {
+    agent: 'pi',
+    launch: { model: 'pi-model', options: { piOnly: '1' } },
+  }
+  applyMetaPatch(sameAgent, { launch: { model: 'pi-model-2' } })
+  assert.deepEqual(
+    sameAgent.launch,
+    { model: 'pi-model-2', options: { piOnly: '1' } },
+    'the same agent keeps its other field',
+  )
+})
+
+test('a queued agent switch never carries the previous launch into the new agent', () => {
+  const update = (id: string, metaPatch: PendingOp['metaPatch']): PendingOp => ({
+    id,
+    kind: 'update-bot',
+    identityKey: 'k'.repeat(64),
+    botName: 'Alpha',
+    targetFolder: 'alpha-bot',
+    summary: 'update',
+    createdAt: 1,
+    ...(metaPatch ? { metaPatch } : {}),
+  })
+  const switched = enqueueOp(
+    { schemaVersion: 1, ops: [update('op-1', { launch: { model: 'pi-model', options: { piOnly: '1' } } })] },
+    update('op-2', { agent: 'claude', launch: { model: 'claude-sonnet' } }),
+  )
+  assert.equal(switched.ops.length, 1, 'the two updates merge into one queued op')
+  assert.deepEqual(switched.ops[0].metaPatch, { agent: 'claude', launch: { model: 'claude-sonnet' } })
+
+  const dropped = enqueueOp(
+    { schemaVersion: 1, ops: [update('op-1', { launch: { model: 'pi-model' } })] },
+    update('op-2', { agent: 'claude' }),
+  )
+  assert.deepEqual(dropped.ops[0].metaPatch, { agent: 'claude' }, 'an agent switch without a launch drops it')
+
+  const merged = enqueueOp(
+    { schemaVersion: 1, ops: [update('op-1', { launch: { model: 'a' } })] },
+    update('op-2', { launch: { options: { effort: 'high' } } }),
+  )
+  assert.deepEqual(merged.ops[0].metaPatch, { launch: { model: 'a', options: { effort: 'high' } } })
+})
+
+test('switching the agent without a launch patch clears the old launch picks', () => {
+  const switched: Record<string, unknown> = { agent: 'pi', launch: { model: 'm1', options: { effort: 'high' } } }
+  applyMetaPatch(switched, { agent: 'claude' })
+  assert.equal(switched.agent, 'claude')
+  assert.equal('launch' in switched, false, "the old agent's model never follows the Bot to a new agent")
+
+  const kept: Record<string, unknown> = { agent: 'pi', launch: { model: 'm1' } }
+  applyMetaPatch(kept, { agent: 'claude', launch: { model: 'm2' } })
+  assert.deepEqual(kept.launch, { model: 'm2' }, 'an explicit launch in the same patch wins')
+
+  const untouched: Record<string, unknown> = { agent: 'pi', launch: { model: 'm1' } }
+  applyMetaPatch(untouched, { itemsStale: 7 })
+  assert.deepEqual(untouched.launch, { model: 'm1' }, 'an unchanged agent keeps its launch')
 })

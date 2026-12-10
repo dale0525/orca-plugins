@@ -71,10 +71,18 @@ function mergeMetaPatches(
   base: BotSyncMetaPatch | undefined,
   patch: BotSyncMetaPatch | undefined,
 ): BotSyncMetaPatch | undefined {
-  const merged = mergePatches(base, patch)
-  if (!merged) return merged
-  const baseLaunch = base?.launch
-  const patchLaunch = patch?.launch
+  if (!base) return patch
+  if (!patch) return base
+  const merged: BotSyncMetaPatch = { ...base, ...patch }
+  // A new agent brings its own launch picks: the previous agent's model and options must not follow
+  // it, even when the incoming patch only sets one of the two fields.
+  if (typeof patch.agent === 'string' && patch.agent !== base.agent) {
+    if (patch.launch === undefined) delete merged.launch
+    else merged.launch = patch.launch
+    return merged
+  }
+  const baseLaunch = base.launch
+  const patchLaunch = patch.launch
   if (
     baseLaunch &&
     patchLaunch &&

@@ -139,6 +139,13 @@ export interface MetaFieldDiff {
   localValue: unknown
   remoteValue: unknown
   requiresRestart: true
+  /**
+   * Where the local value comes from: the Bot's own `launch` override, or the Agent-wide default in
+   * `settings.agentLaunchChoices`. Absent for fields that have no inheritance.
+   */
+  localSource?: 'bot' | 'agent-default'
+  /** The Agent whose default is being followed, when `localSource` is `agent-default`. */
+  localAgent?: string
 }
 
 export interface McpWarning {

@@ -50,6 +50,16 @@ export interface LocalSnapshot {
   bots: BotRecord[]
   folderWorkspaces: FolderWorkspaceRecord[]
   projectGroups: ProjectGroupRecord[]
+  /**
+   * `settings.agentLaunchChoices`: the per-Agent default model and session options Orca falls back
+   * to when a Bot has no explicit `bot.launch.model`. Read-only; never written back by this plugin.
+   */
+  agentLaunchChoices: Record<string, AgentLaunchChoice>
+}
+
+export interface AgentLaunchChoice {
+  model?: string
+  options?: Record<string, string>
 }
 
 export interface CasBaseline {
@@ -70,6 +80,43 @@ function parsePayload<T>(payload: string): T[] {
   } catch {
     return []
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The second layer of Orca's launch model: a Bot without `launch.model` runs on the default of its
+ * Agent, which lives in `settings.agentLaunchChoices`. Only well-formed strings are kept, and a
+ * missing or corrupt payload is silently an empty map: the panel then simply shows no default.
+ */
+export function parseAgentLaunchChoices(payload: string | undefined): Record<string, AgentLaunchChoice> {
+  if (!payload) return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(payload) as unknown
+  } catch {
+    return {}
+  }
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.agentLaunchChoices)) return {}
+  // A prototype-less map: a Bot whose agent is named `constructor` or `__proto__` must not resolve to
+  // something on `Object.prototype`.
+  const choices: Record<string, AgentLaunchChoice> = Object.create(null)
+  for (const [agent, raw] of Object.entries(parsed.agentLaunchChoices)) {
+    if (!isPlainObject(raw)) continue
+    const choice: AgentLaunchChoice = {}
+    if (typeof raw.model === 'string' && raw.model) choice.model = raw.model
+    if (isPlainObject(raw.options)) {
+      const options: Record<string, string> = Object.create(null)
+      for (const [key, value] of Object.entries(raw.options)) {
+        if (typeof value === 'string') options[key] = value
+      }
+      if (Object.keys(options).length > 0) choice.options = options
+    }
+    if (Object.keys(choice).length > 0) choices[agent] = choice
+  }
+  return choices
 }
 
 export function readLocalSnapshot(dbPath: string): LocalSnapshot {
@@ -117,6 +164,7 @@ export function readLocalSnapshot(dbPath: string): LocalSnapshot {
       projectGroups: domains.projectGroups
         ? parsePayload<ProjectGroupRecord>(domains.projectGroups.payload)
         : [],
+      agentLaunchChoices: parseAgentLaunchChoices(domains.settings?.payload),
     }
   } finally {
     db.close()

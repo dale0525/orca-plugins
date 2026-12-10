@@ -38,9 +38,11 @@ interface LocalBotSeed {
   files?: Record<string, string>
   mcp?: unknown
   avatarPng?: Buffer
+  launch?: Record<string, unknown>
+  lookAround?: Record<string, unknown>
 }
 
-function makeFixture(localBots: LocalBotSeed[]): Fixture {
+function makeFixture(localBots: LocalBotSeed[], settings?: unknown): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'bot-sync-planner-'))
   const botsRoot = join(root, 'bots')
   const profileDir = join(root, 'profiles', 'local-default')
@@ -76,6 +78,8 @@ function makeFixture(localBots: LocalBotSeed[]): Fixture {
     linear: null,
     github: null,
     chatSessionId: `chat-${seed.id}`,
+    ...(seed.launch ? { launch: seed.launch } : {}),
+    ...(seed.lookAround ? { lookAround: seed.lookAround } : {}),
     createdAt: 1,
     updatedAt: 1,
   }))
@@ -109,6 +113,10 @@ function makeFixture(localBots: LocalBotSeed[]): Fixture {
   write('bots', bots, 52)
   write('folderWorkspaces', workspaces, 53)
   db.prepare("update profile_state_meta set value = ? where key = 'revision'").run('53')
+  if (settings !== undefined) {
+    write('settings', settings, 54)
+    db.prepare("update profile_state_meta set value = ? where key = 'revision'").run('54')
+  }
   db.close()
 
   for (const seed of localBots) {
@@ -1379,6 +1387,314 @@ test('an identical large or binary file is summarised from metadata instead of t
     } finally {
       unseal()
     }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------- 0.1.3: caches and launch inheritance
+
+test('a repository that once committed run-time caches never shows them as a diff', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    remoteFiles: {
+      'skills/writing/SKILL.md': '# writing\n\nRemote skill text.\n',
+      'skills/writing/scripts/__pycache__/run.cpython-314.pyc': 'byte code stand-in',
+      'skills/writing/.pytest_cache/v/cache/lastfailed': '{}\n',
+      'skills/writing/notes.swp': 'swap',
+    },
+  })
+  try {
+    const page = await planner.getFilePage({ identityKey: bot.identityKey, offset: 0, limit: 100 })
+    assert.deepEqual(
+      page.items.map((item) => item.relPath),
+      ['skills/writing/SKILL.md'],
+      'the historical cache files are filtered before they become added-remote noise',
+    )
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.ok(!overview.files.items.some((item) => item.relPath.includes('__pycache__')))
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a .gitignore committed in the repository governs the remote scan', async () => {
+  const { fixture, planner, bot } = await makeWriterPair({
+    remoteFiles: {
+      'skills/writing/SKILL.md': '# writing\n',
+      'skills/writing/.gitignore': '*.log\n!keep.log\n',
+      'skills/writing/debug.log': 'noise\n',
+      'skills/writing/keep.log': 'kept\n',
+    },
+  })
+  try {
+    const page = await planner.getFilePage({ identityKey: bot.identityKey, offset: 0, limit: 100 })
+    assert.deepEqual(page.items.map((item) => item.relPath), [
+      'skills/writing/.gitignore',
+      'skills/writing/SKILL.md',
+      'skills/writing/keep.log',
+    ])
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+const INHERIT_SOUL = '# Inherit\n\nRuns on the Agent default.\n'
+
+test('the inherited Agent default model is compared, pushed and queued like a real value', async () => {
+  const fixture = makeFixture(
+    [
+      {
+        id: 'bot-inherit',
+        name: 'Inherit',
+        folder: 'inherit',
+        agent: 'pi',
+        soul: INHERIT_SOUL,
+        avatar: 'mascot:A1',
+        launch: { options: { effort: 'high' } },
+      },
+    ],
+    { agentLaunchChoices: { pi: { model: 'm1', options: { effort: 'high' } } } },
+  )
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    const slug = await seedRemoteBot(engine, {
+      name: 'Inherit',
+      soul: INHERIT_SOUL,
+      meta: { agent: 'pi', launch: { model: 'm1', options: { effort: 'high' } } },
+    })
+    await engine.commitAndPush('seed inherit')
+
+    const planner = makePlanner(fixture)
+    let refreshed = await planner.refresh(false)
+    let bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Inherit')
+    assert.ok(bot)
+    let overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(overview.meta.items, [], 'the inherited default equals the remote model: no fake diff')
+
+    const manifestPath = `bots/${slug}/manifest.json`
+    const moveRemote = async (model: string, message: string): Promise<void> => {
+      await engine.syncPull()
+      const manifest = JSON.parse(engine.readFile(manifestPath) ?? '{}') as {
+        meta?: { launch?: Record<string, unknown> }
+      }
+      manifest.meta = { ...(manifest.meta ?? {}), launch: { ...(manifest.meta?.launch ?? {}), model } }
+      engine.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+      await engine.commitAndPush(message)
+    }
+
+    await moveRemote('m2', 'remote moves to m2')
+    refreshed = await planner.refresh(false)
+    bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Inherit')
+    assert.ok(bot)
+    overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    const modelDiff = overview.meta.items.find((item) => item.field === 'launch.model')
+    assert.ok(modelDiff)
+    assert.equal(modelDiff.localValue, 'm1')
+    assert.equal(modelDiff.remoteValue, 'm2')
+    assert.equal(modelDiff.localSource, 'agent-default')
+    assert.equal(modelDiff.localAgent, 'pi')
+
+    const pushed = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: { ...SKIP_META, 'launch.model': 'local-to-remote' },
+      avatarChoice: 'skip',
+      mcpChoices: {},
+    })
+    assert.equal(pushed.status, 'done')
+    assert.ok(pushed.result?.remotePushedSha)
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    const pushedManifest = JSON.parse(check.readFile(`bots/${slug}/manifest.json`) ?? '{}') as {
+      meta?: { launch?: { model?: string } }
+    }
+    assert.equal(pushedManifest.meta?.launch?.model, 'm1', 'the effective model reaches the other machine')
+
+    await moveRemote('m2', 'remote moves back to m2')
+    refreshed = await planner.refresh(false)
+    bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Inherit')
+    assert.ok(bot)
+    const pulled = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: { ...SKIP_META, 'launch.model': 'remote-to-local' },
+      avatarChoice: 'skip',
+      mcpChoices: {},
+    })
+    assert.equal(pulled.status, 'done')
+    assert.equal(pulled.result?.queuedColdOpsCount, 1)
+    const op = loadQueue(fixture.queuePath).ops[0]
+    assert.deepEqual(op.metaPatch?.launch, { model: 'm2' })
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an explicit bot.launch.model beats the Agent default', async () => {
+  const fixture = makeFixture(
+    [
+      {
+        id: 'bot-explicit',
+        name: 'Explicit',
+        folder: 'explicit',
+        agent: 'pi',
+        soul: INHERIT_SOUL,
+        avatar: 'mascot:A1',
+        launch: { model: 'm-explicit' },
+      },
+    ],
+    { agentLaunchChoices: { pi: { model: 'm1' } } },
+  )
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, {
+      name: 'Explicit',
+      soul: INHERIT_SOUL,
+      meta: { agent: 'pi', launch: { model: 'm1' } },
+    })
+    await engine.commitAndPush('seed explicit')
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Explicit')
+    assert.ok(bot)
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    const modelDiff = overview.meta.items.find((item) => item.field === 'launch.model')
+    assert.ok(modelDiff)
+    assert.equal(modelDiff.localValue, 'm-explicit')
+    assert.equal(modelDiff.localSource, 'bot')
+    assert.equal(modelDiff.localAgent, undefined)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('publishing a Bot writes the effective model into the manifest', async () => {
+  const fixture = makeFixture(
+    [
+      {
+        id: 'bot-publish',
+        name: 'Publisher',
+        folder: 'publisher',
+        agent: 'pi',
+        soul: '# Publisher\n\nLives only here.\n',
+        avatar: 'mascot:A1',
+        launch: { options: { effort: 'high' } },
+      },
+    ],
+    { agentLaunchChoices: { pi: { model: 'm1', options: { effort: 'high' } } } },
+  )
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, { name: 'Ghost', soul: '# Ghost\n\nOnly in the repository.\n' })
+    await engine.commitAndPush('seed ghost')
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Publisher')
+    assert.ok(bot)
+    const published = await planner.publishLocalBot({ identityKey: bot.identityKey })
+    assert.equal(published.status, 'done')
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    const manifest = JSON.parse(check.readFile(`bots/${published.result?.remoteSlug}/manifest.json`) ?? '{}') as {
+      meta?: { launch?: { model?: string; options?: Record<string, string> } }
+    }
+    assert.equal(manifest.meta?.launch?.model, 'm1')
+    assert.deepEqual(manifest.meta?.launch?.options, { effort: 'high' })
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------- 0.1.3 review round 2
+
+test('the repository .gitignore is judged in the same frame on both sides', async () => {
+  const soul = '# Frames\n\nSame frame on both sides.\n'
+  const fixture = makeFixture([
+    {
+      id: 'bot-frames',
+      name: 'Frames',
+      folder: 'frames',
+      agent: 'pi',
+      soul,
+      avatar: 'mascot:A1',
+      files: {
+        'draft.txt': 'only here\n',
+        'corpus/keep.md': 'keep\n',
+        'corpus/tmp/local.md': 'inside an ignored folder\n',
+        'corpus/local-only.md': 'local only\n',
+      },
+    },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    engine.writeFile('.gitignore', '/draft.txt\ncorpus/tmp/\n')
+    const slug = await seedRemoteBot(engine, {
+      name: 'Frames',
+      soul,
+      files: {
+        'corpus/keep.md': 'keep\n',
+        'corpus/tmp/remote.md': 'inside an ignored folder\n',
+        'corpus/remote-only.md': 'remote only\n',
+      },
+    })
+    await engine.commitAndPush('seed frames')
+    assert.ok(slug)
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Frames')
+    assert.ok(bot)
+    const page = await planner.getFilePage({ identityKey: bot.identityKey, offset: 0, limit: 100 })
+    assert.deepEqual(
+      page.items.map((item) => `${item.relPath}:${item.change}`),
+      ['corpus/local-only.md:added-local', 'corpus/remote-only.md:added-remote'],
+      'the anchored /draft.txt and corpus/tmp/ rules drop the same paths locally and remotely',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a metadata object is compared by content, not by key order', async () => {
+  const soul = '# Ordered\n\nSame content, different key order.\n'
+  const fixture = makeFixture([
+    {
+      id: 'bot-ordered',
+      name: 'Ordered',
+      folder: 'ordered',
+      agent: 'pi',
+      soul,
+      avatar: 'mascot:A1',
+      launch: { model: 'm1', options: { effort: 'high', temperature: '0.2' } },
+      lookAround: { on: true, every: 'every-4h', weekdaysOnly: false, focus: 'log' },
+    },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, {
+      name: 'Ordered',
+      soul,
+      meta: {
+        agent: 'pi',
+        launch: { model: 'm1', options: { temperature: '0.2', effort: 'high' } },
+        lookAround: { focus: 'log', weekdaysOnly: false, on: true, every: 'every-4h' },
+      },
+    })
+    await engine.commitAndPush('seed ordered')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Ordered')
+    assert.ok(bot)
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(overview.meta.items, [], 'the same options in another insertion order are not a change')
   } finally {
     fixture.cleanup()
   }

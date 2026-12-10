@@ -995,6 +995,71 @@ body {
   gap: 10px;
 }
 
+/* ---------------------------------------------------------------- diff legend */
+
+.bs-diff-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-muted);
+  font-size: 10px;
+  color: var(--orca-muted-foreground);
+  min-width: 0;
+}
+
+.bs-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--orca-foreground);
+}
+
+.bs-legend-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.bs-legend-local .bs-legend-mark {
+  background: var(--bs-danger-soft);
+  border: 1px solid color-mix(in srgb, var(--bs-danger) 45%, transparent);
+  color: var(--bs-danger);
+}
+
+.bs-legend-remote .bs-legend-mark {
+  background: var(--bs-success-soft);
+  border: 1px solid color-mix(in srgb, var(--bs-success) 45%, transparent);
+  color: var(--bs-success);
+}
+
+.bs-legend-hint {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+/*
+ * The two smallest greys in the panel: the legend's direction note and the side a choice replaces.
+ * In the dark theme they are raised to 11px and #b4b4bb (≈7.5:1 on the card background), which keeps
+ * antialiased pixels of 10px text above the 4.5:1 floor as well.
+ */
+html.dark .bs-legend-hint,
+html.dark .bs-side-overwritten .bs-value,
+html.dark .bs-side-overwritten .bs-meta-side-title {
+  font-size: 11px;
+  color: #b4b4bb;
+}
+
 .bs-hunk {
   border: 1px solid var(--orca-border);
   border-radius: var(--bs-radius-sm);
@@ -1024,6 +1089,50 @@ body {
   font-size: 11px;
   color: var(--orca-muted-foreground);
   white-space: nowrap;
+}
+
+.bs-hunk-range {
+  font-size: 10px;
+  color: var(--orca-muted-foreground);
+  white-space: nowrap;
+}
+
+.bs-hunk-result {
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bs-hunk-result-remote {
+  color: var(--bs-success);
+}
+
+.bs-hunk-result-local {
+  color: var(--bs-danger);
+}
+
+/* A chosen hunk marks its own border, so the picked direction is visible without re-reading the head. */
+.bs-hunk-pick-remote {
+  border-color: color-mix(in srgb, var(--bs-success) 60%, transparent);
+}
+
+.bs-hunk-pick-local {
+  border-color: color-mix(in srgb, var(--bs-danger) 60%, transparent);
+}
+
+/*
+ * The side a pick throws away loses its tint and its bar, never its text colour: the code keeps
+ * `--orca-foreground` and the line numbers keep `--orca-muted-foreground`, both well above AA.
+ */
+.bs-hunk-pick-remote .bs-line-del,
+.bs-hunk-pick-local .bs-line-add {
+  background: transparent;
+  border-left-color: var(--orca-border);
+}
+
+.bs-hunk-pick-remote .bs-line-del .bs-code,
+.bs-hunk-pick-local .bs-line-add .bs-code {
+  color: var(--orca-muted-foreground);
 }
 
 .bs-diff-lines {
@@ -1069,6 +1178,22 @@ body {
 
 .bs-line-ctx {
   background: transparent;
+}
+
+/* The fixed column header sits inside the same 4-column grid as every diff line. */
+.bs-line-cols {
+  background: var(--orca-muted);
+  border-bottom: 1px solid var(--orca-border);
+  color: var(--orca-muted-foreground);
+  font-weight: 600;
+}
+
+.bs-line-cols .bs-ln {
+  text-align: center;
+}
+
+.bs-line-cols .bs-mark {
+  text-align: center;
 }
 
 .bs-ln {
@@ -1215,6 +1340,13 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Keeps the size group and the hash group visibly apart once the row wraps at 520px. */
+.bs-file-sep {
+  font-size: 10px;
+  color: var(--orca-muted-foreground);
+  user-select: none;
+}
+
 .bs-file-preview {
   display: flex;
   flex-direction: column;
@@ -1273,11 +1405,37 @@ body {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  padding-left: 7px;
+  border-left: 3px solid transparent;
   min-width: 0;
+}
+
+/* Same red/green language as the text diff: red is 本机, green is 远端. */
+.bs-side-local {
+  border-left-color: color-mix(in srgb, var(--bs-danger) 70%, transparent);
+}
+
+.bs-side-remote {
+  border-left-color: color-mix(in srgb, var(--bs-success) 70%, transparent);
+}
+
+.bs-side-adopted {
+  padding: 4px 6px 4px 7px;
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-accent);
+}
+
+.bs-side-overwritten .bs-value {
+  border-style: dashed;
+  color: var(--orca-muted-foreground);
 }
 
 .bs-meta-side-title {
   margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;

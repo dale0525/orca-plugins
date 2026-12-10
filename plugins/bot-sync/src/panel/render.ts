@@ -93,6 +93,15 @@ const CHANGE_LABELS: Record<FileDiffItem['change'], string> = {
   'deleted-local': '本机删除',
 }
 
+/** A direction is a colour too: a local-only file is not the same event as a remote-only one. */
+const CHANGE_TONES: Record<FileDiffItem['change'], BadgeTone> = {
+  'added-remote': 'success',
+  'added-local': 'info',
+  modified: 'warning',
+  'deleted-remote': 'muted',
+  'deleted-local': 'muted',
+}
+
 const PENDING_KIND_LABELS: Record<PendingOp['kind'], string> = {
   'create-bot': '创建',
   'update-bot': '更新',
@@ -229,6 +238,40 @@ function jsonText(value: unknown): string {
   }
 }
 
+/** In a metadata card a `null` is a real answer: nothing is set, so Orca follows the default. */
+function metaValueText(value: unknown): string {
+  if (value === undefined || value === null) return '未设置（跟随默认）'
+  return jsonText(value)
+}
+
+type SideState = 'adopted' | 'overwritten' | null
+
+/** Which side of a two-sided card a direction keeps, and which one it replaces. */
+function sideStateOf(direction: SyncDirection, side: 'local' | 'remote'): SideState {
+  if (direction === 'remote-to-local') return side === 'remote' ? 'adopted' : 'overwritten'
+  if (direction === 'local-to-remote') return side === 'local' ? 'adopted' : 'overwritten'
+  return null
+}
+
+function renderMetaSide(input: {
+  side: 'local' | 'remote'
+  title: string
+  body: string
+  state: SideState
+  flags?: readonly string[]
+}): string {
+  const classes = ['bs-meta-side', input.side === 'local' ? 'bs-side-local' : 'bs-side-remote']
+  if (input.state === 'adopted') classes.push('bs-side-adopted')
+  else if (input.state === 'overwritten') classes.push('bs-side-overwritten')
+  const stateFlag =
+    input.state === 'adopted'
+      ? badge('success', '将采纳')
+      : input.state === 'overwritten'
+        ? badge('muted', '将被覆盖')
+        : ''
+  return `<div class="${classes.join(' ')}"><p class="bs-meta-side-title">${esc(input.title)}${stateFlag}${(input.flags ?? []).join('')}</p>${input.body}</div>`
+}
+
 function renderDiffLine(line: SoulDiffLine): string {
   const tone = line.kind === 'add' ? 'add' : line.kind === 'remove' ? 'del' : 'ctx'
   const mark = line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '
@@ -236,25 +279,67 @@ function renderDiffLine(line: SoulDiffLine): string {
   return `<div class="bs-line bs-line-${tone}"><span class="bs-ln">${line.oldLine ?? ''}</span><span class="bs-ln">${line.newLine ?? ''}</span><span class="bs-mark">${mark}</span><code class="bs-code">${text}</code></div>`
 }
 
+/**
+ * One legend for every text diff: `diffSoul(local, remote)` paints the local lines red (`-`) and the
+ * remote lines green (`+`), which is the opposite of what a developer expects from Git, so the two
+ * sides are named once, above the hunks, and again in the column header of every hunk.
+ */
+function renderDiffLegend(): string {
+  return `<div class="bs-diff-legend">
+  <span class="bs-legend-item bs-legend-local"><span class="bs-legend-mark" aria-hidden="true">−</span>本机</span>
+  <span class="bs-legend-item bs-legend-remote"><span class="bs-legend-mark" aria-hidden="true">+</span>远端</span>
+  <span class="bs-legend-hint">远端→本机 = 采纳绿(+)行 · 本机→远端 = 采纳红(−)行</span>
+</div>`
+}
+
+const DIFF_COLUMN_HEADER = `<div class="bs-line bs-line-cols" aria-hidden="true"><span class="bs-ln">本机</span><span class="bs-ln">远端</span><span class="bs-mark">±</span><code class="bs-code">内容</code></div>`
+
+const HUNK_PICK_LABELS: Record<'remote-to-local' | 'local-to-remote', string> = {
+  'remote-to-local': '将保留远端(+)',
+  'local-to-remote': '将保留本机(−)',
+}
+
+/** `本机 L12–16 ↔ 远端 L12–18`, so the Git range syntax never has to be decoded. */
+function renderHunkRange(hunk: SoulHunk, side: 'both' | 'local' | 'remote' = 'both'): string {
+  const span = (start: number, count: number): string =>
+    count > 1 ? `L${start}–${start + count - 1}` : `L${start}`
+  if (side === 'local') return `本机 ${span(hunk.oldStart, hunk.oldCount)}`
+  if (side === 'remote') return `远端 ${span(hunk.newStart, hunk.newCount)}`
+  return `本机 ${span(hunk.oldStart, hunk.oldCount)} ↔ 远端 ${span(hunk.newStart, hunk.newCount)}`
+}
+
 function renderHunks(
   hunks: readonly SoulHunk[],
   choices: Record<string, SyncDirection>,
   withSegments = true,
+  rangeSide: 'both' | 'local' | 'remote' = 'both',
 ): string {
   return hunks
     .map((hunk) => {
       const identity = hunk.touchesIdentityParagraph
         ? `<span class="bs-badge bs-badge-warning">身份段落</span>`
         : ''
+      const direction: SyncDirection = withSegments ? (choices[hunk.id] ?? 'skip') : 'skip'
+      const pick =
+        direction === 'remote-to-local'
+          ? { className: ' bs-hunk-pick-remote', tone: 'remote' as const }
+          : direction === 'local-to-remote'
+            ? { className: ' bs-hunk-pick-local', tone: 'local' as const }
+            : null
+      const result = pick
+        ? `<span class="bs-hunk-result bs-hunk-result-${pick.tone}">${esc(HUNK_PICK_LABELS[direction as 'remote-to-local' | 'local-to-remote'])}</span>`
+        : ''
       const lines = hunk.lines.map(renderDiffLine).join('')
-      const segment = withSegments ? renderSegment('direction', 'soul', hunk.id, choices[hunk.id] ?? 'skip') : ''
-      return `<section class="bs-hunk${hunk.touchesIdentityParagraph ? ' bs-hunk-identity' : ''}">
+      const segment = withSegments ? renderSegment('direction', 'soul', hunk.id, direction) : ''
+      return `<section class="bs-hunk${hunk.touchesIdentityParagraph ? ' bs-hunk-identity' : ''}${pick ? pick.className : ''}">
   <div class="bs-hunk-head">
     <code class="bs-hunk-header">${esc(hunk.header)}</code>
+    <span class="bs-hunk-range">${esc(renderHunkRange(hunk, rangeSide))}</span>
     ${identity}
+    ${result}
     ${segment}
   </div>
-  <div class="bs-diff-lines">${lines}</div>
+  <div class="bs-diff-lines">${DIFF_COLUMN_HEADER}${lines}</div>
 </section>`
     })
     .join('')
@@ -639,7 +724,7 @@ function renderSoulTab(diff: DiffState): string {
     diff.soul.hunks.length < diff.soul.totalHunks
       ? `<button type="button" class="bs-btn bs-btn-sm" data-action="soul-more"${diff.soul.loadingMore ? ' disabled' : ''}>${diff.soul.loadingMore ? '正在加载…' : `加载更多差异块（${diff.soul.hunks.length}/${diff.soul.totalHunks}）`}</button>`
       : ''
-  return `${notices.join('')}<p class="bs-hint">共 ${diff.soul.totalHunks} 个差异块，已加载 ${diff.soul.hunks.length} 个。左侧行号为本机、右侧为远端。</p>
+  return `${renderDiffLegend()}${notices.join('')}<p class="bs-hint">共 ${diff.soul.totalHunks} 个差异块，已加载 ${diff.soul.hunks.length} 个。</p>
 ${renderHunks(diff.soul.hunks, diff.soul.choices)}
 ${more}`
 }
@@ -672,7 +757,7 @@ function describeNoHunks(preview: Extract<FilePreview, { kind: 'text-diff' }>): 
   return `文本内容逐行一致，仅${parts.join('；')}。`
 }
 
-function renderFilePreview(entry: PreviewEntry | undefined): string {
+function renderFilePreview(entry: PreviewEntry | undefined, item?: FileDiffItem): string {
   if (!entry) return ''
   if (entry.status === 'loading') return `<div class="bs-file-preview">${renderSkeleton(2)}</div>`
   if (entry.status === 'error') {
@@ -680,23 +765,49 @@ function renderFilePreview(entry: PreviewEntry | undefined): string {
   }
   const preview = entry.preview
   if (!preview) return ''
+  // A file that only one side has is rendered as a one-sided diff, so every line is red (`added-local`)
+  // or green (`added-remote`). Say that out loud, or the red lines read as "about to be deleted".
+  const singleSide =
+    item?.change === 'added-local'
+      ? callout('info', '仅本机存在', '<p>以下为本机内容，远端还没有这个文件。</p>')
+      : item?.change === 'added-remote'
+        ? callout('info', '仅远端存在', '<p>以下为远端内容，本机还没有这个文件。</p>')
+        : ''
+  const rangeSide =
+    item?.change === 'added-local' ? 'local' : item?.change === 'added-remote' ? 'remote' : 'both'
   if (preview.kind === 'text-diff') {
     if (preview.totalHunks === 0) {
-      return `<div class="bs-file-preview">${callout('info', '没有文本内容差异', `<p>${esc(describeNoHunks(preview))}</p>`)}</div>`
+      return `<div class="bs-file-preview">${singleSide}${callout('info', '没有文本内容差异', `<p>${esc(describeNoHunks(preview))}</p>`)}</div>`
     }
     const truncated = preview.truncatedByByteBudget
       ? '<p class="bs-hint">差异过大，已按应答体积预算截断。</p>'
       : ''
     return `<div class="bs-file-preview">
+  ${singleSide}${renderDiffLegend()}
   <p class="bs-hint">共 ${preview.totalHunks} 个差异块</p>
-  ${renderHunks(preview.hunks, {}, false)}
+  ${renderHunks(preview.hunks, {}, false, rangeSide)}
   ${truncated}
 </div>`
   }
   return `<div class="bs-file-preview">
+  ${singleSide}
   <p class="bs-hint">${esc(preview.note)}</p>
   <p class="bs-hint">本机 ${esc(formatBytes(preview.localSize))} · 远端 ${esc(formatBytes(preview.remoteSize))} · 本机 sha <code class="bs-mono">${esc(shortSha(preview.localSha256))}</code> · 远端 sha <code class="bs-mono">${esc(shortSha(preview.remoteSha256))}</code></p>
 </div>`
+}
+
+function renderFileSizes(item: FileDiffItem): string {
+  const parts: string[] = []
+  if (item.localSize !== undefined) parts.push(`本机 ${formatBytes(item.localSize)}`)
+  if (item.remoteSize !== undefined) parts.push(`远端 ${formatBytes(item.remoteSize)}`)
+  return parts.join(' · ')
+}
+
+function renderFileShas(item: FileDiffItem): string {
+  const parts: string[] = []
+  if (item.localSha256) parts.push(`本机 ${shortSha(item.localSha256)}`)
+  if (item.remoteSha256) parts.push(`远端 ${shortSha(item.remoteSha256)}`)
+  return parts.join(' · ')
 }
 
 function renderFileRow(diff: DiffState, item: FileDiffItem): string {
@@ -712,15 +823,16 @@ function renderFileRow(diff: DiffState, item: FileDiffItem): string {
   <div class="bs-file-head">
     <code class="bs-file-path" title="${esc(item.relPath)}">${esc(item.relPath)}</code>
     <div class="bs-file-meta">
-      ${badge('muted', CHANGE_LABELS[item.change] ?? item.change)}
+      ${badge(CHANGE_TONES[item.change] ?? 'muted', CHANGE_LABELS[item.change] ?? item.change)}
       ${flags.join('')}
-      <span class="bs-file-sizes">${esc(formatBytes(item.localSize))} ↔ ${esc(formatBytes(item.remoteSize))}</span>
-      <span class="bs-file-sha bs-mono" title="本机 / 远端短哈希">${esc(shortSha(item.localSha256))} / ${esc(shortSha(item.remoteSha256))}</span>
+      <span class="bs-file-sizes">${esc(renderFileSizes(item))}</span>
+      <span class="bs-file-sep" aria-hidden="true">·</span>
+      <span class="bs-file-sha bs-mono">${esc(renderFileShas(item))}</span>
     </div>
     ${toggle}
     ${renderSegment('direction', 'file', item.relPath, diff.fileChoices[item.relPath] ?? 'skip')}
   </div>
-  ${expanded ? renderFilePreview(diff.files.previews[item.relPath]) : ''}
+  ${expanded ? renderFilePreview(diff.files.previews[item.relPath], item) : ''}
 </article>`
 }
 
@@ -763,17 +875,33 @@ function renderMetaTab(diff: DiffState): string {
       ? `<div class="bs-empty"><p class="bs-empty-title">元数据双端一致</p><p class="bs-muted">agent、模型、itemsStale 与 lookAround 均无差异。</p></div>`
       : diff.meta.items
           .map((item) => {
-            const localText = jsonText(item.localValue)
-            const remoteText = jsonText(item.remoteValue)
+            const localText = metaValueText(item.localValue)
+            const remoteText = metaValueText(item.remoteValue)
+            const direction = diff.meta.choices[item.field] ?? 'skip'
+            const localFlags: string[] = []
+            if (item.localSource === 'agent-default') {
+              localFlags.push(badge('info', `跟随 ${item.localAgent || 'Agent'} 默认`))
+            }
             return `<article class="bs-meta-row">
   <div class="bs-meta-head">
     <span class="bs-meta-label">${esc(item.label)}</span>
     ${badge('warning', '需重启')}
-    ${renderSegment('meta-direction', 'meta', item.field, diff.meta.choices[item.field] ?? 'skip')}
+    ${renderSegment('meta-direction', 'meta', item.field, direction)}
   </div>
   <div class="bs-meta-cols">
-    <div class="bs-meta-side"><p class="bs-meta-side-title">本机</p><pre class="bs-value" title="${esc(localText)}">${esc(localText)}</pre></div>
-    <div class="bs-meta-side"><p class="bs-meta-side-title">远端</p><pre class="bs-value" title="${esc(remoteText)}">${esc(remoteText)}</pre></div>
+    ${renderMetaSide({
+      side: 'local',
+      title: '本机',
+      body: `<pre class="bs-value" title="${esc(localText)}">${esc(localText)}</pre>`,
+      state: sideStateOf(direction, 'local'),
+      flags: localFlags,
+    })}
+    ${renderMetaSide({
+      side: 'remote',
+      title: '远端',
+      body: `<pre class="bs-value" title="${esc(remoteText)}">${esc(remoteText)}</pre>`,
+      state: sideStateOf(direction, 'remote'),
+    })}
   </div>
 </article>`
           })
@@ -856,15 +984,26 @@ function renderMcpTab(diff: DiffState): string {
             `<li class="bs-warning bs-warning-${warning.kind === 'stripped-secret' ? 'info' : 'warning'}"><strong>${esc(WARNING_LABELS[warning.kind] ?? warning.kind)}</strong>${warning.field ? `（${esc(warning.field)}）` : ''}：${esc(warning.detail)}</li>`,
         )
         .join('')
+      const direction = diff.mcp.choices[item.serverName] ?? 'skip'
       return `<article class="bs-mcp">
   <div class="bs-mcp-head">
     <code class="bs-mono bs-truncate" title="${esc(item.serverName)}">${esc(item.serverName)}</code>
-    ${badge('muted', CHANGE_LABELS[item.change] ?? item.change)}
-    ${renderSegment('direction', 'mcp', item.serverName, diff.mcp.choices[item.serverName] ?? 'skip')}
+    ${badge(CHANGE_TONES[item.change] ?? 'muted', CHANGE_LABELS[item.change] ?? item.change)}
+    ${renderSegment('direction', 'mcp', item.serverName, direction)}
   </div>
   <div class="bs-meta-cols">
-    <div class="bs-meta-side"><p class="bs-meta-side-title">本机逻辑配置</p><pre class="bs-value">${esc(jsonText(item.localLogical))}</pre></div>
-    <div class="bs-meta-side"><p class="bs-meta-side-title">远端逻辑配置</p><pre class="bs-value">${esc(jsonText(item.remoteLogical))}</pre></div>
+    ${renderMetaSide({
+      side: 'local',
+      title: '本机逻辑配置',
+      body: `<pre class="bs-value">${esc(jsonText(item.localLogical))}</pre>`,
+      state: sideStateOf(direction, 'local'),
+    })}
+    ${renderMetaSide({
+      side: 'remote',
+      title: '远端逻辑配置',
+      body: `<pre class="bs-value">${esc(jsonText(item.remoteLogical))}</pre>`,
+      state: sideStateOf(direction, 'remote'),
+    })}
   </div>
   <div class="bs-meta-side"><p class="bs-meta-side-title">目标机还原预览</p><pre class="bs-value">${esc(jsonText(item.resolvedRemotePreview))}</pre></div>
   ${warnings ? `<ul class="bs-warnings">${warnings}</ul>` : ''}

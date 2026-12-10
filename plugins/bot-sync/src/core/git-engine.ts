@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { sha256Hex, validateSyncConfig } from './identity.ts'
+import { MAX_GITIGNORE_BYTES, readSafeGitignoreFile } from './gitignore.ts'
 import { resolveContainedPath } from './safe-path.ts'
 
 export interface GitCommandResult {
@@ -163,7 +164,18 @@ export interface GitEngine {
   movePath(fromRelPath: string, toRelPath: string): Promise<void>
   listFiles(relPrefix: string): string[]
   ensureGitattributes(): void
+  ensureGitignore(): void
+  /** The repository root `.gitignore`, or `null` when it is missing, a symlink or oversized. */
+  readGitignore(): string | null
 }
+
+/** The cache-only run-time artefacts that must never be committed from any machine. */
+export const GITIGNORE_BASELINE_LINES: readonly string[] = [
+  '__pycache__/',
+  '*.py[cod]',
+  '.DS_Store',
+  'Thumbs.db',
+]
 
 const PERCENT_RE = /(\d{1,3})%/
 
@@ -230,6 +242,27 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
     writeFileSync(file, current === null ? `${wanted}\n` : `${current.replace(/\r?\n$/, '')}\n${wanted}\n`, 'utf8')
   }
 
+  /** Idempotent: the baseline block is appended once and every line the user wrote is kept as is. */
+  const ensureGitignore = (): void => {
+    const file = join(cacheDir, '.gitignore')
+    let stat
+    try {
+      stat = lstatSync(file)
+    } catch {
+      stat = null
+    }
+    // Never write through a symlink or into a special/oversized file: that would edit a path outside
+    // the repository cache, or rewrite a file this plugin deliberately does not own.
+    if (stat && (!stat.isFile() || stat.size > MAX_GITIGNORE_BYTES)) return
+    const current = stat ? readSafeGitignoreFile(file) : null
+    if (stat && current === null) return
+    const present = new Set((current ?? '').split(/\r?\n/).map((line) => line.trim()))
+    const missing = GITIGNORE_BASELINE_LINES.filter((line) => !present.has(line))
+    if (missing.length === 0) return
+    const head = current === null || current.trim() === '' ? '' : `${current.replace(/\r?\n$/, '')}\n`
+    writeFileSync(file, `${head}${missing.map((line) => `${line}\n`).join('')}`, 'utf8')
+  }
+
   const headSha = async (): Promise<string | null> => {
     if (!existsSync(gitDir)) return null
     const result = await exec(['rev-parse', 'HEAD'], { cwd: cacheDir })
@@ -241,6 +274,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       if (existsSync(gitDir)) {
         await configureRepo()
         ensureGitattributes()
+        ensureGitignore()
         return { head: await headSha() }
       }
       mkdirSync(dirname(cacheDir), { recursive: true })
@@ -265,6 +299,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       }
       await configureRepo()
       ensureGitattributes()
+      ensureGitignore()
       onProgress?.({ phase: 'cloning', message: 'clone complete', percent: 100 })
       return { head: await headSha() }
     })
@@ -274,6 +309,11 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
     remoteUrl,
     redact,
     ensureGitattributes,
+    ensureGitignore,
+
+    readGitignore() {
+      return readSafeGitignoreFile(join(cacheDir, '.gitignore'))
+    },
 
     async checkGit() {
       try {

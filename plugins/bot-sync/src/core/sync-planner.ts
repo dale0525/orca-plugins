@@ -55,9 +55,11 @@ import {
   readLocalSnapshot,
   stagePendingCreate,
   writeHotLayer,
+  type AgentLaunchChoice,
   type BotRecord,
   type LocalSnapshot,
 } from './local-store.ts'
+import { isIgnoredPath, parseGitignore, readSafeGitignoreFile, type GitignoreLayer } from './gitignore.ts'
 import { resolveContainedPath } from './safe-path.ts'
 import { defaultResourcesPath, resolveMascotSvg } from './mascot-assets.ts'
 import {
@@ -104,6 +106,21 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/**
+ * Key-order independent JSON, so `{ effort, model }` and `{ model, effort }` compare equal. Two
+ * machines build the same options object from different insertion orders; that is not a change.
+ */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (isObject(value)) {
+    const entries = Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+    return `{${entries.join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
 export interface RemoteFileMeta {
   relPath: string
   size: number
@@ -122,6 +139,8 @@ export interface LocalBotView {
   botDir: string
   soul: string
   meta: BotSyncMeta
+  /** `settings.agentLaunchChoices[meta.agent]`: the Agent default a Bot without `launch` inherits. */
+  inheritedLaunch: AgentLaunchChoice | null
   avatar: AvatarDescriptor
   files: SyncableFile[]
   mcp: SyncMcpConfig
@@ -296,6 +315,62 @@ function metaFromManifest(value: unknown): BotSyncMeta {
   if (isObject(value.launch)) meta.launch = value.launch as BotSyncMeta['launch']
   if (value.itemsStale !== undefined) meta.itemsStale = value.itemsStale as BotSyncMeta['itemsStale']
   if (isObject(value.lookAround)) meta.lookAround = value.lookAround as BotSyncMeta['lookAround']
+  return meta
+}
+
+export interface EffectiveLaunch {
+  model: string | null
+  modelSource: 'bot' | 'agent-default' | null
+  options: Record<string, string> | null
+  optionsSource: 'bot' | 'agent-default' | null
+}
+
+/**
+ * Orca's two-layer launch model: an explicit `bot.launch` wins, and whatever it leaves out falls
+ * back to the Agent default in `settings.agentLaunchChoices`. This is the value a person sees in the
+ * Bot settings page, so it is the value a diff must compare and a push must publish.
+ */
+function effectiveLaunchOf(meta: BotSyncMeta, inherited: AgentLaunchChoice | null): EffectiveLaunch {
+  const explicitModel =
+    typeof meta.launch?.model === 'string' && meta.launch.model ? meta.launch.model : null
+  const inheritedModel =
+    typeof inherited?.model === 'string' && inherited.model ? inherited.model : null
+  const model = explicitModel ?? inheritedModel
+  const modelSource: EffectiveLaunch['modelSource'] = explicitModel
+    ? 'bot'
+    : inheritedModel
+      ? 'agent-default'
+      : null
+  const explicitOptions =
+    meta.launch?.options && Object.keys(meta.launch.options).length > 0 ? meta.launch.options : null
+  const inheritedOptions =
+    inherited?.options && Object.keys(inherited.options).length > 0 ? inherited.options : null
+  let options: Record<string, string> | null = null
+  let optionsSource: EffectiveLaunch['optionsSource'] = null
+  if (explicitOptions) {
+    options = inheritedOptions ? { ...inheritedOptions, ...explicitOptions } : { ...explicitOptions }
+    const borrowed = inheritedOptions
+      ? Object.keys(inheritedOptions).some((key) => !(key in explicitOptions))
+      : false
+    optionsSource = borrowed ? 'agent-default' : 'bot'
+  } else if (inheritedOptions) {
+    options = { ...inheritedOptions }
+    optionsSource = 'agent-default'
+  }
+  return { model, modelSource, options, optionsSource }
+}
+
+/** The Bot's metadata with its launch fields resolved to what Orca would really start it with. */
+function effectiveMetaOf(view: LocalBotView): BotSyncMeta {
+  const effective = effectiveLaunchOf(view.meta, view.inheritedLaunch)
+  const launch: NonNullable<BotSyncMeta['launch']> = { ...(view.meta.launch ?? {}) }
+  if (effective.model) launch.model = effective.model
+  else delete launch.model
+  if (effective.options) launch.options = effective.options
+  else delete launch.options
+  const meta: BotSyncMeta = { ...view.meta }
+  if (Object.keys(launch).length > 0) meta.launch = launch
+  else delete meta.launch
   return meta
 }
 
@@ -589,7 +664,15 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     return probeLocalMagpie({ homeDir, userData })
   }
 
-  const readLocalBots = async (snapshot: LocalSnapshot, warnings: string[]): Promise<LocalBotView[]> => {
+  const readLocalBots = async (
+    snapshot: LocalSnapshot,
+    warnings: string[],
+    git: GitEngine | null,
+  ): Promise<LocalBotView[]> => {
+    // The repository's own `.gitignore` is the one both machines share, so it also governs the local
+    // scan; a Bot's own `.gitignore` files are picked up by the walk itself.
+    const rootGitignore = git?.readGitignore() ?? null
+    const scanOptions = rootGitignore ? { rootGitignore } : {}
     const views: LocalBotView[] = []
     for (const bot of snapshot.bots) {
       if (!bot || typeof bot.folder !== 'string') continue
@@ -620,6 +703,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           // a missing avatar.png only means the preview is unavailable
         }
       }
+      const meta = metaFromRecord(bot)
       views.push({
         identityKey: identity.identityKey,
         name: identity.name,
@@ -629,9 +713,12 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         folder: bot.folder,
         botDir,
         soul,
-        meta: metaFromRecord(bot),
+        meta,
+        inheritedLaunch: Object.hasOwn(snapshot.agentLaunchChoices, meta.agent)
+          ? (snapshot.agentLaunchChoices[meta.agent] ?? null)
+          : null,
         avatar,
-        files: await scanSyncableFiles(botDir),
+        files: await scanSyncableFiles(botDir, scanOptions),
         mcp: mcpSync.config,
         mcpWarnings: mcpSync.warnings,
       })
@@ -673,9 +760,31 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         }
       }
       const files: RemoteFileMeta[] = []
-      for (const relPath of git.listFiles(`${dir}/files`)) {
-        const relative = relPath.slice(`${dir}/files/`.length)
+      const filesDir = `${dir}/files`
+      const listed = git.listFiles(filesDir)
+      // A history that once committed `__pycache__/*.pyc` must stop polluting the diff. The very same
+      // rule stack the local scan uses is applied here, and both sides are evaluated in the same
+      // frame — a path relative to the Bot's file root — so `/draft.txt` or `corpus/tmp/` in the
+      // repository `.gitignore` means the same thing on the two machines.
+      const layers: GitignoreLayer[] = []
+      const rootGitignore = git.readGitignore()
+      if (rootGitignore) {
+        const root = parseGitignore(rootGitignore, '')
+        if (root.rules.length > 0) layers.push(root)
+      }
+      for (const entry of listed) {
+        if (!entry.endsWith('/.gitignore')) continue
+        const absolute = resolveContainedPath(git.cacheDir, entry)
+        const text = absolute ? readSafeGitignoreFile(absolute) : null
+        if (!text) continue
+        const base = entry.slice(filesDir.length + 1, entry.length - '/.gitignore'.length)
+        const layer = parseGitignore(text, base)
+        if (layer.rules.length > 0) layers.push(layer)
+      }
+      for (const relPath of listed) {
+        const relative = relPath.slice(`${filesDir}/`.length)
         if (!isSafeRelPath(relative)) continue
+        if (isIgnoredPath(layers, relative, false)) continue
         const absolute = resolveContainedPath(git.cacheDir, relPath)
         if (!absolute || !existsSync(absolute)) continue
         let digest
@@ -719,7 +828,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         warnings.push(`无法读取本机 Bot 注册表：${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    const localViews = snapshot ? await readLocalBots(snapshot, warnings) : []
+    const localViews = snapshot ? await readLocalBots(snapshot, warnings, git) : []
     const remoteViews = git ? await readRemoteBots(git, value) : []
     const pairs: BotPair[] = []
     const byKey = new Map<string, BotPair>()
@@ -831,17 +940,27 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
   const metaDiffs = (pair: BotPair): MetaFieldDiff[] => {
     if (!pair.local || !pair.remote) return []
+    const effective = effectiveLaunchOf(pair.local.meta, pair.local.inheritedLaunch)
+    const localMeta = effectiveMetaOf(pair.local)
     const items: MetaFieldDiff[] = []
     for (const entry of META_FIELDS) {
-      const localValue = entry.read(pair.local.meta)
+      const localValue = entry.read(localMeta)
       const remoteValue = entry.read(pair.remote.meta)
-      if (JSON.stringify(localValue) === JSON.stringify(remoteValue)) continue
+      if (canonicalJson(localValue) === canonicalJson(remoteValue)) continue
+      const source =
+        entry.field === 'launch.model'
+          ? effective.modelSource
+          : entry.field === 'launch.options'
+            ? effective.optionsSource
+            : null
       items.push({
         field: entry.field,
         label: entry.label,
         localValue,
         remoteValue,
         requiresRestart: true,
+        ...(source ? { localSource: source } : {}),
+        ...(source === 'agent-default' ? { localAgent: pair.local.meta.agent } : {}),
       })
     }
     return items
@@ -1416,10 +1535,13 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         const localMeta: BotSyncMeta = { ...(pair.local?.meta ?? EMPTY_META) }
         const remoteMeta: BotSyncMeta = { ...(pair.remote?.meta ?? EMPTY_META) }
         if (pair.local && pair.remote) {
+          // A push carries the effective model and options, so a machine whose Agent defaults differ
+          // still receives the model this Bot really runs on.
+          const localEffective = effectiveMetaOf(pair.local)
           for (const entry of META_FIELDS) {
             const direction = input.metaChoices?.[entry.field] ?? 'skip'
             if (direction === 'remote-to-local') setMetaField(localMeta, entry.field, entry.read(pair.remote.meta))
-            else if (direction === 'local-to-remote') setMetaField(remoteMeta, entry.field, entry.read(pair.local.meta))
+            else if (direction === 'local-to-remote') setMetaField(remoteMeta, entry.field, entry.read(localEffective))
           }
         }
         const localMetaChanged = !!pair.local && JSON.stringify(localMeta) !== JSON.stringify(pair.local.meta)
@@ -1784,7 +1906,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           pair,
           dir,
           pair.local.soul,
-          pair.local.meta,
+          effectiveMetaOf(pair.local),
           pair.local.avatar,
           pair.local.mcp,
           avatarSource,

@@ -532,11 +532,17 @@ export function botFromCreateOp(op, job, group, existingBots) {
 
 export function applyMetaPatch(bot, patch) {
   if (!patch || typeof patch !== 'object') return
+  const previousAgent = bot.agent
   if (typeof patch.agent === 'string' && BOT_AGENTS.has(patch.agent)) bot.agent = patch.agent
+  // Orca drops a Bot's launch picks when its agent changes: the old agent's model and options do not
+  // exist on the new one. Only an explicit `launch` in the same patch may keep or replace them.
+  if (patch.launch === undefined && previousAgent !== bot.agent) delete bot.launch
   if (patch.launch === null) {
     delete bot.launch
   } else if (patch.launch && typeof patch.launch === 'object') {
-    const launch = { ...(bot.launch || {}) }
+    // A new agent starts from an empty base: only what this patch states may survive, never the old
+    // agent's other half of `launch`.
+    const launch = previousAgent === bot.agent ? { ...(bot.launch || {}) } : {}
     if (patch.launch.model === null) delete launch.model
     else if (patch.launch.model !== undefined) launch.model = patch.launch.model
     if (patch.launch.options === null) delete launch.options

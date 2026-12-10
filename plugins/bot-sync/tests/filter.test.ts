@@ -12,6 +12,7 @@ import {
   isExcludedPath,
   scanSyncableFiles,
 } from '../src/core/filter.ts'
+import { MAX_GITIGNORE_BYTES } from '../src/core/gitignore.ts'
 
 function makeBotDir(): string {
   const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-filter-'))
@@ -188,5 +189,137 @@ test('a CRLF split across two read chunks still normalises as one newline', asyn
     )
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------- 0.1.3: run-time caches
+
+test('run-time caches, dependency folders and editor leftovers never sync', () => {
+  for (const relPath of [
+    'skills/a/scripts/__pycache__',
+    'skills/a/scripts/__pycache__/run.cpython-314.pyc',
+    'skills/a/.venv/bin/python',
+    'skills/a/venv/pyvenv.cfg',
+    'skills/a/node_modules/pkg/index.js',
+    'skills/a/.pytest_cache/v/cache/lastfailed',
+    'skills/a/.mypy_cache/x.json',
+    'skills/a/.ruff_cache/y',
+    'skills/a/.tox/z',
+    'skills/a/.nox/z',
+    'skills/a/.hypothesis/z',
+    'skills/a/.cache/z',
+    'skills/a/.parcel-cache/z',
+    'skills/a/.turbo/z',
+    'skills/a/.next/z',
+    'skills/a/.nuxt/z',
+    'skills/a/.pixi/z',
+    'corpus/.ipynb_checkpoints/z.ipynb',
+    'skills/a/.AppleDouble/z',
+    'skills/a/__MACOSX/z',
+    'skills/a/foo.swp',
+    'skills/a/foo.swo',
+    'skills/a/foo.swn',
+    'skills/a/run.pyc',
+    'skills/a/run.pyo',
+    'skills/a/run.pyd',
+    'corpus/draft.tmp',
+    'corpus/draft.bak',
+    'corpus/draft.orig',
+    'skills/a/foo~',
+    'skills/a/.#lock',
+  ]) {
+    assert.equal(isExcludedPath(relPath), true, `${relPath} is a run-time artefact`)
+  }
+  for (const relPath of [
+    'skills/a/run.py',
+    'skills/a/README.md',
+    'corpus/data.json',
+    'skills/a/.gitignore',
+    '.gitignore',
+    'skills/a/dist/app.js',
+    'skills/a/build/app.js',
+    '.env',
+  ]) {
+    assert.equal(isExcludedPath(relPath), false, `${relPath} may legitimately cross machines`)
+  }
+})
+
+test('scanSyncableFiles stacks .gitignore rules per directory and keeps the file itself', async () => {
+  const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-gitignore-scan-'))
+  try {
+    mkdirSync(join(botDir, 'skills', 'a', 'generated'), { recursive: true })
+    mkdirSync(join(botDir, 'skills', 'b'), { recursive: true })
+    writeFileSync(
+      join(botDir, 'skills', 'a', '.gitignore'),
+      ['*.log', 'generated/', '!generated/keep.txt'].join('\n'),
+    )
+    writeFileSync(join(botDir, 'skills', 'a', 'SKILL.md'), '# a\n')
+    writeFileSync(join(botDir, 'skills', 'a', 'debug.log'), 'noise\n')
+    writeFileSync(join(botDir, 'skills', 'a', 'generated', 'drop.txt'), 'dropped\n')
+    writeFileSync(join(botDir, 'skills', 'a', 'generated', 'keep.txt'), 'kept\n')
+    writeFileSync(join(botDir, 'skills', 'b', 'debug.log'), 'a sibling folder is not governed\n')
+
+    const files = await scanSyncableFiles(botDir)
+    assert.deepEqual(files.map((file) => file.relPath), [
+      'skills/a/.gitignore',
+      'skills/a/SKILL.md',
+      'skills/a/generated/keep.txt',
+      'skills/b/debug.log',
+    ])
+
+    const withRoot = await scanSyncableFiles(botDir, { rootGitignore: '*.log\n' })
+    assert.deepEqual(withRoot.map((file) => file.relPath), [
+      'skills/a/.gitignore',
+      'skills/a/SKILL.md',
+      'skills/a/generated/keep.txt',
+    ], 'a repository-level layer applies before the Bot folder rules')
+  } finally {
+    rmSync(botDir, { recursive: true, force: true })
+  }
+})
+
+test('a symlinked or oversized .gitignore never governs the local scan', async () => {
+  const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-gitignore-safety-'))
+  const outside = join(tmpdir(), `bot-sync-outside-rules-${process.pid}-${Date.now()}`)
+  try {
+    writeFileSync(outside, 'secret.txt\n')
+    writeFileSync(join(botDir, 'secret.txt'), 'kept\n')
+    symlinkSync(outside, join(botDir, '.gitignore'))
+    const linked = await scanSyncableFiles(botDir)
+    assert.deepEqual(
+      linked.map((file) => file.relPath),
+      ['secret.txt'],
+      'a symlinked rule file is skipped by the walk and never read',
+    )
+
+    rmSync(join(botDir, '.gitignore'))
+    writeFileSync(join(botDir, '.gitignore'), `secret.txt\n${'#'.repeat(MAX_GITIGNORE_BYTES)}\n`)
+    const oversized = await scanSyncableFiles(botDir)
+    assert.deepEqual(
+      oversized.map((file) => file.relPath),
+      ['.gitignore', 'secret.txt'],
+      'an oversized rule file is skipped whole instead of being obeyed',
+    )
+  } finally {
+    rmSync(outside, { force: true })
+    rmSync(botDir, { recursive: true, force: true })
+  }
+})
+
+test('a repository-root .gitignore is matched in the same frame as the Bot folder', async () => {
+  const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-gitignore-root-'))
+  try {
+    mkdirSync(join(botDir, 'corpus', 'tmp'), { recursive: true })
+    writeFileSync(join(botDir, 'draft.txt'), 'draft\n')
+    writeFileSync(join(botDir, 'corpus', 'tmp', 'x.md'), 'x\n')
+    writeFileSync(join(botDir, 'corpus', 'keep.md'), 'keep\n')
+    const files = await scanSyncableFiles(botDir, { rootGitignore: '/draft.txt\ncorpus/tmp/\n' })
+    assert.deepEqual(
+      files.map((file) => file.relPath),
+      ['corpus/keep.md'],
+      'anchored rules of the repository ignore file are relative to the Bot file root',
+    )
+  } finally {
+    rmSync(botDir, { recursive: true, force: true })
   }
 })
