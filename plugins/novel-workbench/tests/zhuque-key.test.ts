@@ -24,6 +24,8 @@ function harness(options: {
   env?: string
   debounceMs?: number
   restartFails?: boolean
+  /** Answers every `readSecret` with this, instead of the `secrets` map. */
+  rawSecret?: unknown
 } = {}) {
   const settings: Record<string, any> = { ...options.settings }
   const secrets: Record<string, string> = { ...options.secrets }
@@ -38,7 +40,10 @@ function harness(options: {
       writes.push(name)
       settings[name] = value
     },
-    readSecret: async (name) => (Object.hasOwn(secrets, name) ? secrets[name] : null),
+    readSecret: async (name) => {
+      if (Object.hasOwn(options, 'rawSecret')) return options.rawSecret as never
+      return Object.hasOwn(secrets, name) ? secrets[name] : null
+    },
     writeSecret: async (name, value) => {
       secrets[name] = value
     },
@@ -117,6 +122,20 @@ test('the effective key is the stored secret, and the ambient variable only when
   assert.equal(neither.restarts(), 0, 'nothing changed, so nothing restarted')
   await settle()
   neither.key.dispose()
+})
+
+test('a stored key read back as { value } is the effective key too, not a fall back to the variable', async () => {
+  // `secrets.get` answers with the string through the worker wrapper and with `{ value }` as the
+  // host method's own result. Reading only the string would make a stored key look absent, and
+  // the key would then never take effect — so both shapes must land here.
+  const h: Harness = harness({ rawSecret: { value: ' sk-wrapped ' }, env: 'env-key' })
+  await h.key.migrate()
+  assert.equal(h.lastEffective(), 'sk-wrapped', 'the wrapped value is unwrapped, not treated as absent')
+  assert.deepEqual(h.notifications, [], 'reading a stored key needs no warning')
+  assert.deepEqual(h.writes, [], 'nothing had to be migrated')
+  await settle()
+  assert.equal(h.restarts(), 1, 'the key appearing restarts the servers once, and that is all')
+  h.key.dispose()
 })
 
 test('a changed key restarts the running servers once, however many events it causes', async () => {

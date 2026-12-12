@@ -33,7 +33,10 @@ export type ZhuqueKeyDeps = {
   settings: () => Record<string, any>
   /** Writes one plugin setting; used to blank the plaintext one. */
   writeSetting: (key: string, value: string) => Promise<unknown>
-  readSecret: (key: string) => Promise<string | null>
+  /** What `secrets.get` answers: the worker wrapper's unwrapped string, or the host result's
+   *  `{ value }` shape. Accepting both is deliberate — see `readEffective`.
+   */
+  readSecret: (key: string) => Promise<string | { value?: string | null } | null>
   writeSecret: (key: string, value: string) => Promise<unknown>
   /** `os-keyring` when the secrets file is protected; anything else counts as unavailable. */
   protection: () => Promise<{ status?: string } | null>
@@ -78,13 +81,18 @@ export function createZhuqueKey(deps: ZhuqueKeyDeps): ZhuqueKey {
   }
 
   async function readEffective(): Promise<string> {
-    let stored: string | null = null
+    let stored: string | { value?: string | null } | null = null
     try {
       stored = await deps.readSecret(ZHUQUE_SECRET_KEY)
     } catch (error) {
       deps.log(`could not read the Zhuque secret: ${String(error)}`)
     }
-    const trimmed = typeof stored === 'string' ? stored.trim() : ''
+    // `secrets.get` has two shapes in the wild: the worker wrapper hands back the string, while
+    // the host method's own result is `{ value }`. Reading only the string would make a stored
+    // key look absent on the other shape — the key would then silently fall back to the
+    // variable and never take effect, which is the worst way for this to fail.
+    const raw = typeof stored === 'string' ? stored : stored?.value
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
     if (trimmed !== '') return trimmed
     const env = deps.env()
     return typeof env === 'string' ? env.trim() : ''
