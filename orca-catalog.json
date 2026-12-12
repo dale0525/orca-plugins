@@ -258,8 +258,8 @@
       "releases": [
         {
           "version": "0.1.4",
-          "commit": "6c46a9ff9f447003ac5c98a5197cb2be30e1447d",
-          "contentHash": "ba4b4c950e32cfea4be652cd887411d2b29928c1f60465835abe783c79934c74",
+          "commit": "cbdad128917f26e49b1659c8724aa2135f13cb11",
+          "contentHash": "3ee6db261a2f56430726e181fc43419102ab0656cbe4a389f11b52e43b2618fa",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.276",
           "name": "网文创作工作台",
