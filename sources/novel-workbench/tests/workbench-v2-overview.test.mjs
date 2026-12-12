@@ -396,15 +396,15 @@ test('every per-work stage is reachable from the overview without a nav column',
   assert.ok(text(mini, main[0]).includes('卷与章'), 'and the panel names it')
   assert.equal(byAttr(mini, result.tree, 'data-dn-main-open').length, 1, '打开卷与章 is the way in')
   assert.equal(byAttr(mini, result.tree, 'data-dn-main-continue').length, 1, '继续执笔 is the way back to the prose')
-  // 小说 draws no tile of its own: a second doorway to the same chapter editor only
-  // asked the writer to know which one they had come through. 卷与章 likewise appears
-  // once, in the main entry, rather than a second time in the demoted row.
-  assert.ok(labels.some((label) => label.includes('设定')), 'the row still offers 设定')
+  // Frame 02 draws one tile per remaining stage, 小说 included: it is the reading
+  // doorway (open the manuscript), distinct from 卷与章 which lists what to read.
+  // 卷与章 appears once, in the main entry, rather than a second time in the row.
+  assert.ok(labels.some((label) => label.includes('设定')), 'the row offers 设定')
   assert.ok(!labels.some((label) => label.includes('卷与章')), 'and 卷与章 is not repeated in the row')
-  for (const stage of ['关系画布', '伏笔画布', '剧本', '镜头板', '音色库']) {
+  for (const stage of ['关系画布', '伏笔画布', '小说', '剧本', '镜头板', '音色库', '设定']) {
     assert.ok(labels.some((label) => label.includes(stage)), 'the overview offers ' + stage)
   }
-  assert.ok(!labels.some((label) => label.includes('小说')), '小说 draws no tile: 卷与章 is the way in')
+  assert.equal(labels.length, 7, 'the 其他工作区 row draws exactly the frame\'s seven stages')
 })
 
 test('V2 overview shows the work information from its own project.yaml', async () => {
@@ -412,13 +412,17 @@ test('V2 overview shows the work information from its own project.yaml', async (
   const overview = byAttr(mini, tree, 'data-dn-overview')[0]
   assert.ok(overview, 'the overview renders')
   const shown = text(mini, overview)
-  for (const expected of ['测试作品', 'p1', '1 章', '16:9', 'minimax-h3-ref2va']) {
+  // Frame 02 states the work by its authored shape: its title, its premise, and the
+  // 已切分章节 count of the main entry.
+  for (const expected of ['测试作品', '1 章']) {
     assert.ok(shown.includes(expected), `overview must show ${expected}`)
   }
-  // 目录 is plumbing, not a fact about the work: the top bar's chain and the
-  // library card both reach the work without it, so the page does not restate the
-  // file-system path the writer neither types nor navigates.
-  assert.ok(!shown.includes('works/01_测试作品'), 'the overview does not restate the work directory')
+  // The page states the work, not its plumbing: the internal project id, the video
+  // frame ratio and the default engine are machine fields a writer neither reads nor
+  // edits, so frame 02 does not print them. 目录 is plumbing for the same reason.
+  for (const plumbing of ['p1', '16:9', 'minimax-h3-ref2va', 'works/01_测试作品']) {
+    assert.ok(!shown.includes(plumbing), `overview must not print the plumbing field ${plumbing}`)
+  }
 })
 
 test('V2 the 正在执笔锚点 truncation keeps the full outline text in its title', async () => {
@@ -471,14 +475,14 @@ test('V2 the overview states the work and links to its stages, and edits nothing
 
   // It does state the work, and it does reach every stage.
   const shown = text(mini, tree)
-  for (const expected of ['测试作品', 'p1', '1 章', '16:9', 'minimax-h3-ref2va']) {
+  for (const expected of ['测试作品', '1 章']) {
     assert.ok(shown.includes(expected), 'the overview must state ' + expected)
   }
   // 卷与章 is the main entry rather than a tile, so it is asserted through its own
-  // panel; every other stage stays a row tile.
+  // panel; every other stage (小说 included) stays a row tile.
   assert.ok(text(mini, byAttr(mini, tree, 'data-dn-main-entry')[0]).includes('卷与章'), 'the overview offers 卷与章 as its main entry')
   const entries = byAttr(mini, tree, 'data-dn-stage-action')
-  for (const stage of ['关系画布', '伏笔画布', '剧本', '镜头板', '音色库', '设定']) {
+  for (const stage of ['关系画布', '伏笔画布', '小说', '剧本', '镜头板', '音色库', '设定']) {
     assert.ok(entries.map((node) => text(mini, node)).some((label) => label.includes(stage)), 'the overview offers ' + stage)
   }
 
@@ -1590,13 +1594,16 @@ test('V2 a row from an older Host still renders, stating only the facts it carri
   // 未标注: that row states a fact about the work ("the orientation is unmarked"),
   // which this page cannot know — the work may be landscape, and the older row
   // simply never carried the field.
-  assert.ok(!shown.includes('画幅方向'), 'the orientation draws no row rather than claiming 未标注')
-  assert.ok(!shown.includes('默认引擎'), 'and neither does the engine')
+  // Frame 02 states the work by its authored shape (title, premise, counts), not by
+  // the project.yaml plumbing (画幅 / 引擎 / 项目 ID). None of those machine fields is
+  // printed, so an older row that never carried one loses nothing on screen.
+  assert.ok(!shown.includes('画幅'), 'the frame prints no 画幅 field')
+  assert.ok(!shown.includes('16:9'), 'nor its value')
+  assert.ok(!shown.includes('默认引擎'), 'and neither does it print the engine')
   assert.ok(!shown.includes('未标注'), 'nothing on the page invents an unmarked state')
-  // The facts the row does carry still render, so the page degrades by omission
-  // rather than by dropping the work.
-  assert.match(shown, /画幅/, 'the aspect ratio the row does carry is stated')
-  assert.match(shown, /16:9/, 'with its value')
+  // The work the row carries still renders, so the page degrades by omission rather
+  // than by dropping the work.
+  assert.match(shown, /1 章/, 'the 已切分章节 count the row does carry is stated')
 })
 
 test('V2 the chapter page has one writable surface, not a preview and an editor', async () => {

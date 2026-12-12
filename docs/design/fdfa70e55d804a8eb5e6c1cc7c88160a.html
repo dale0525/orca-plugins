@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>作品总览 — 星海归途 | 网文创作工作台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-fixed-dim": "#c8c6c5",
+            "tertiary-container": "#1c1b1a",
+            "on-primary-container": "#171717",
+            "tertiary-fixed-dim": "#cac6c4",
+            "on-background": "#F0F0F0",
+            "inverse-primary": "#c8c6c5",
+            "outline": "#ACACAC",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-container": "#868382",
+            "on-secondary": "#171717",
+            "on-error": "#ffffff",
+            "background": "#0A0A0A",
+            "primary-container": "#D4D4D4",
+            "secondary": "#4ADE80",
+            "on-primary-fixed-variant": "#474746",
+            "surface-tint": "#5f5e5e",
+            "outline-variant": "rgba(255, 255, 255, 0.08)",
+            "on-surface-variant": "#D4D4D4",
+            "error-container": "#ffdad6",
+            "on-primary-fixed": "#1c1b1b",
+            "tertiary": "#000000",
+            "on-secondary-fixed-variant": "#005320",
+            "surface": "#0A0A0A",
+            "surface-dim": "#0A0A0A",
+            "on-tertiary-fixed-variant": "#484645",
+            "on-primary": "#171717",
+            "primary-fixed": "#e5e2e1",
+            "inverse-surface": "#303031",
+            "inverse-on-surface": "#f2f0f0",
+            "surface-container-highest": "#333333",
+            "surface-container": "#262626",
+            "primary": "#E5E5E5",
+            "surface-bright": "#171717",
+            "on-surface": "#F0F0F0",
+            "tertiary-fixed": "#e6e2df",
+            "secondary-fixed": "#7ffc97",
+            "surface-container-lowest": "#171717",
+            "error": "#ba1a1a",
+            "on-tertiary-fixed": "#1c1b1a",
+            "surface-container-high": "#262626",
+            "surface-container-low": "#171717",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-variant": "#262626",
+            "on-error-container": "#93000a",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#4ADE80",
+            "on-tertiary": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "gutter": "1rem",
+            "margin": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "body-lg": ["Geist"],
+            "headline-md": ["Geist"],
+            "label-md": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-sm": ["Geist"],
+            "body-md": ["Geist"],
+            "headline-sm": ["Geist"],
+            "headline-lg": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Geist"]
+          },
+          "fontSize": {
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col">
+<!-- TopNavBar: 固定高度 40px -->
+<header class="sticky top-0 z-40 w-full h-10 bg-surface-container-low border-b border-outline-variant flex items-center justify-between px-6">
+<div class="flex items-center gap-3">
+<button class="flex items-center justify-center w-6 h-6 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="返回作品库" type="button">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+</button>
+<div class="h-3.5 w-[1px] bg-outline-variant"></div>
+<nav class="flex items-center gap-1.5 font-label-md text-label-md">
+<a class="text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">作品库</a>
+<span class="text-outline-variant">›</span>
+<a class="text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">星海归途</a>
+<span class="text-outline-variant">›</span>
+<span class="text-on-surface font-medium">作品总览</span>
+</nav>
+</div>
+<div class="flex items-center gap-3">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-secondary/10 text-secondary font-label-sm text-label-sm" style="color: #4ADE80; background-color: rgba(74, 222, 128, 0.14);">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+        已就绪
+      </span>
+<button class="flex items-center justify-center w-6 h-6 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="收起侧栏" type="button">
+<span class="material-symbols-outlined text-[16px]">view_sidebar</span>
+</button>
+</div>
+</header>
+<!-- 主内容区 -->
+<main class="flex-1 w-full max-w-[1120px] mx-auto px-6 pt-8 pb-14 space-y-6">
+<!-- 1. 作品头区 -->
+<section class="flex flex-col md:flex-row md:items-start justify-between gap-4">
+<div class="space-y-2 max-w-3xl">
+<div class="flex flex-wrap items-center gap-2.5">
+<h1 class="font-headline-lg text-headline-lg text-on-surface">星海归途</h1>
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm">硬核科幻</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm">小说</span>
+</div>
+<p class="font-body-lg text-body-lg text-on-surface-variant leading-relaxed">
+          人类远征舰队在猎户座悬臂迷失百年后，年轻导航员破译旧时代星图，带领残存殖民船寻找归乡航道。
+        </p>
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm text-outline pt-0.5" style="color: #ACACAC;">
+<span>更新于 2 小时前</span>
+</div>
+</div>
+<div class="shrink-0">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] bg-surface-container-high border border-[rgba(255,255,255,0.12)] text-on-surface font-label-md text-label-md hover:bg-surface-container-highest transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">edit</span>
+          编辑作品信息
+        </button>
+</div>
+</section>
+<!-- 2. 核心主卡：卷与章 · 当前创作坐标 -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<div class="px-5 py-4 space-y-4">
+<div class="flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">卷与章 · 当前创作坐标</h2>
+</div>
+<!-- 正在执笔锚点行 -->
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-3.5 rounded-[6px] bg-surface-container-high border border-outline-variant">
+<div class="flex flex-wrap items-center gap-2 font-body-md text-body-md text-on-surface">
+<span class="inline-flex items-center gap-1.5 text-on-surface-variant">
+<span class="material-symbols-outlined text-[16px]">menu_book</span>
+              第三卷 沉星回廊
+            </span>
+<span class="text-outline-variant">/</span>
+<span class="text-on-surface-variant">第二单元 孤舰余火</span>
+<span class="text-outline-variant">/</span>
+<span class="font-medium text-on-surface">第四十二章 星港余烬</span>
+<span class="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-secondary/10 text-secondary font-label-sm text-label-sm" style="color: #4ADE80; background-color: rgba(74, 222, 128, 0.14);">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+              当前执笔
+            </span>
+</div>
+<div class="flex items-center gap-2.5 shrink-0">
+<button class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[6px] bg-primary text-on-primary font-label-md text-label-md hover:bg-primary-container transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[16px]">edit_note</span>
+              继续执笔
+            </button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] bg-surface-container-high border border-[rgba(255,255,255,0.12)] text-on-surface font-label-md text-label-md hover:bg-surface-container-highest transition-colors duration-150" type="button">
+              打开卷与章
+            </button>
+</div>
+</div>
+</div>
+<!-- 下方 4 列指标条 -->
+<div class="grid grid-cols-2 lg:grid-cols-4 border-t border-outline-variant divide-y lg:divide-y-0 lg:divide-x divide-outline-variant bg-surface-container-lowest">
+<div class="px-5 py-3.5 space-y-1">
+<div class="font-label-sm text-label-sm text-on-surface-variant">结构体量</div>
+<div class="font-mono-md text-mono-md text-on-surface font-medium">3 卷 / 14 单元 / 48 事件</div>
+</div>
+<div class="px-5 py-3.5 space-y-1">
+<div class="font-label-sm text-label-sm text-on-surface-variant">正文撰写</div>
+<div class="font-mono-md text-mono-md text-on-surface font-medium">12.8 万字</div>
+</div>
+<div class="px-5 py-3.5 space-y-1">
+<div class="font-label-sm text-label-sm text-on-surface-variant">事件完稿进度</div>
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface font-medium">42 / 48 事件已完稿</span>
+<span class="font-mono-sm text-mono-sm text-secondary font-medium" style="color: #4ADE80;">87.5%</span>
+</div>
+</div>
+<div class="px-5 py-3.5 space-y-1">
+<div class="font-label-sm text-label-sm text-on-surface-variant">已切分章节</div>
+<div class="font-mono-md text-mono-md text-on-surface font-medium">42 章</div>
+</div>
+</div>
+</section>
+<!-- 3. 其他工作区：紧凑 7 列入口网格 -->
+<section class="space-y-3">
+<div class="flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">其他工作区</h2>
+</div>
+<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+<!-- 设定 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">category</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">设定</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">角色与世界</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">55 项</div>
+</div>
+</a>
+<!-- 关系画布 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">hub</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">关系画布</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">人物关系网</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">24 条</div>
+</div>
+</a>
+<!-- 伏笔画布 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">timeline</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">伏笔画布</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">伏笔时间线</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">9 条</div>
+</div>
+</a>
+<!-- 小说 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">article</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">小说</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">正文阅读</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">42 章</div>
+</div>
+</a>
+<!-- 剧本 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">theaters</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">剧本</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">分集改编</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">12 集</div>
+</div>
+</a>
+<!-- 镜头板 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">view_carousel</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">镜头板</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">分镜生产</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">86 镜</div>
+</div>
+</a>
+<!-- 音色库 -->
+<a class="group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center justify-between mb-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant group-hover:text-on-surface transition-colors">graphic_eq</span>
+<span class="material-symbols-outlined text-[14px] text-outline group-hover:text-on-surface-variant transition-colors">arrow_forward</span>
+</div>
+<div>
+<div class="font-label-md text-label-md text-on-surface">音色库</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">角色配音</div>
+<div class="font-mono-sm text-mono-sm text-outline mt-2" style="color: #ACACAC;">14 音色</div>
+</div>
+</a>
+</div>
+</section>
+<!-- 4. 下方两列信息区 -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+<!-- 左列：设定资产摘要 -->
+<div class="lg:col-span-6 bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden flex flex-col">
+<div class="px-5 py-3.5 border-b border-outline-variant flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">设定资产摘要</h2>
+<a class="font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" href="#">查看全部</a>
+</div>
+<div class="grid grid-cols-2 sm:grid-cols-3 divide-x divide-y divide-outline-variant flex-1">
+<div class="p-4 flex flex-col justify-between hover:bg-surface-container-high transition-colors duration-150">
+<span class="font-body-sm text-body-sm text-on-surface-variant">角色谱系</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium mt-2">18 项</span>
+</div>
+<div class="p-4 flex flex-col justify-between hover:bg-surface-container-high transition-colors duration-150">
+<span class="font-body-sm text-body-sm text-on-surface-variant">势力与空间</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium mt-2">18 项</span>
+</div>
+<div class="p-4 flex flex-col justify-between hover:bg-surface-container-high transition-colors duration-150">
+<span class="font-body-sm text-body-sm text-on-surface-variant">宝物与功法</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium mt-2">11 项</span>
+</div>
+<div class="p-4 flex flex-col justify-between hover:bg-surface-container-high transition-colors duration-150">
+<span class="font-body-sm text-body-sm text-on-surface-variant">世界与法则</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium mt-2">8 条</span>
+</div>
+<div class="p-4 flex flex-col justify-between hover:bg-surface-container-high transition-colors duration-150">
+<span class="font-body-sm text-body-sm text-on-surface-variant">伏笔资产</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium mt-2">9 条</span>
+</div>
+<div class="p-4 flex flex-col justify-between hover:bg-surface-container-high transition-colors duration-150">
+<span class="font-body-sm text-body-sm text-on-surface-variant">人物关系</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium mt-2">24 条</span>
+</div>
+</div>
+</div>
+<!-- 右列：最近编辑 -->
+<div class="lg:col-span-6 bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden flex flex-col">
+<div class="px-5 py-3.5 border-b border-outline-variant flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">最近编辑</h2>
+<span class="font-mono-sm text-mono-sm text-outline" style="color: #ACACAC;">4 条记录</span>
+</div>
+<div class="divide-y divide-outline-variant">
+<a class="px-5 py-3 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">description</span>
+<span class="font-body-md text-body-md text-on-surface truncate">第四十二章 星港余烬</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm shrink-0">小说</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline shrink-0 ml-4" style="color: #ACACAC;">今天 21:40</span>
+</a>
+<a class="px-5 py-3 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">person</span>
+<span class="font-body-md text-body-md text-on-surface truncate">角色：林澈</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm shrink-0">设定</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline shrink-0 ml-4" style="color: #ACACAC;">今天 19:15</span>
+</a>
+<a class="px-5 py-3 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">account_tree</span>
+<span class="font-body-md text-body-md text-on-surface truncate">第三卷大纲</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm shrink-0">小说</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline shrink-0 ml-4" style="color: #ACACAC;">昨天 23:05</span>
+</a>
+<a class="px-5 py-3 flex items-center justify-between hover:bg-surface-container-high transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">description</span>
+<span class="font-body-md text-body-md text-on-surface truncate">第十九章 雨夜钟楼</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm shrink-0">小说</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline shrink-0 ml-4" style="color: #ACACAC;">昨天 16:30</span>
+</a>
+</div>
+</div>
+</section>
+</main>
+<!-- 底部状态栏：固定高度 28px -->
+<footer class="fixed bottom-0 left-0 w-full z-50 h-7 bg-surface-container-low border-t border-outline-variant flex items-center justify-between px-6">
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm text-on-surface-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>已加载 · 42 章 · 12.8 万字 · 已连 Orca · 派发：白金网络作家</span>
+</div>
+</footer>
+</body></html>

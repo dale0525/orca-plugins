@@ -106,35 +106,13 @@ function projectCanonLabel(summary) {
 }
 
 /**
- * The card's tally slots as label/value pairs, for the phone card's boxed strip.
+ * One work in the library gallery (frame 01).
  *
- * Same rule as projectCanonLabel: a category the Host never measured is omitted
- * rather than printed as 0, because 0 for a field that was never read is the
- * false claim "this work has none".
- *
- * @param {object} summary - the work's bible_summary.
- * @returns {Array<{label: string, value: number}>} measured slots, in frame order.
- */
-function projectCanonSlots(summary) {
-  const counts = (summary && summary.counts) || {}
-  const slots = [
-    ['角色', counts.characters],
-    ['势力', counts.factions],
-    ['地点', counts.locations],
-    ['伏笔', counts.foreshadowing],
-  ]
-  return slots
-    .filter((slot) => Number.isFinite(Number(slot[1])) && Number(slot[1]) > 0)
-    .map((slot) => ({ label: slot[0], value: Number(slot[1]) }))
-}
-
-/**
- * One work in the library gallery.
- *
- * The card is the work's whole representation on the landing page, so it states
- * the work rather than its address: its kind, how much of it exists, who it is
- * for, what it is about, and what it already contains. The file-system path is
- * plumbing the writer neither types nor navigates, so it stays off the card.
+ * The card states the work rather than its address: its kind, how much of it
+ * exists, who it is for, what it is about, and what it already contains. The
+ * file-system path is plumbing the writer neither types nor navigates, so it stays
+ * off the card. Opening the card is the whole click target, so the card has one
+ * button and no separate link.
  *
  * @param {{project: object, selected: boolean, onOpen: Function}} props - card inputs.
  * @returns {object} React element.
@@ -156,64 +134,49 @@ function ProjectCard({ project, selected, onOpen }) {
 
   return h('article', {
     'data-dn-card': 'true',
-    className: 'bg-panel border border-borderHairline rounded-lg p-4 md:p-5 flex flex-col justify-between '
-      + 'hover:border-tertiaryText transition-colors group'
-      + (selected ? ' border-accent' : ''),
+    className: 'group bg-surface-container-lowest border rounded-lg p-4 flex flex-col justify-between '
+      + 'transition-colors hover:bg-surface-container-low '
+      + (selected ? 'border-ink ring-1 ring-ink' : 'border-outline-variant'),
   },
     h('button', {
       type: 'button',
-      // The frame draws this as a plain block, and preflight is off, so the UA button
-      // face has to be cleared or its grey fill and padding paint over the card.
-      className: 'appearance-none bg-transparent border-0 p-0 m-0 w-full text-left cursor-pointer',
+      // The frame draws this as a plain article, and preflight is off, so the UA
+      // button face has to be cleared or its grey fill and padding paint over the card.
+      className: 'appearance-none bg-transparent border-0 p-0 m-0 w-full text-left cursor-pointer flex flex-col justify-between h-full',
       onClick: onOpen,
       'aria-label': '打开 ' + project.title,
       'aria-current': selected ? 'true' : undefined,
     },
-    h('div', { className: 'space-y-3.5' },
-      h('div', { className: 'flex flex-wrap items-start justify-between gap-2 md:flex-nowrap md:gap-3' },
-        h('h2', { className: 'text-lg font-bold text-primaryText tracking-tight group-hover:text-accent transition-colors' }, project.title),
+    h('div', null,
+      h('div', { className: 'flex items-start justify-between gap-2 mb-1.5' },
+        h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface break-words min-w-0' }, project.title),
         genre
-          ? h('span', { className: 'inline-block px-2.5 py-0.5 rounded bg-raised border border-borderHairline text-xs text-accent font-medium' }, genre)
+          ? h('span', { className: 'inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant shrink-0' }, genre)
           : null,
       ),
       meta
-        ? h('div', { className: 'text-xs text-secondaryText font-mono tracking-tight flex items-center flex-wrap gap-1.5 pb-2.5 mb-3 border-b border-borderHairline md:pb-0 md:mb-0 md:border-b-0' }, h('span', null, meta))
+        ? h('p', { className: 'font-mono-sm text-mono-sm text-on-surface-variant mb-2' }, meta)
         : null,
-      // The phone frame labels these two blocks; the desktop card left them unlabelled
-      // because its own column already names them. The label is phone-only so the
-      // desktop card keeps the shape it was drawn with.
       book.audience
-        ? h('div', null,
-            h('div', { className: 'text-[10px] text-tertiaryText mb-1 md:hidden' }, '受众与定位'),
-            h('div', { className: 'text-xs text-secondaryText line-clamp-1 leading-relaxed' }, book.audience))
+        ? h('p', { className: 'font-body-sm text-body-sm text-on-surface-variant mb-3 truncate' }, book.audience)
         : null,
-      // The clamp sits on an inner span, not on the padded box: clamped on the box the
-      // 2-line limit is measured against the content box while overflow clips at the
-      // padding box, so a third line bleeds into the bottom padding. The box keeps the
-      // mockup's own classes; only the clamp moves inward.
+      // The clamp sits on an inner paragraph, not on the padded box: clamped on the
+      // box the 2-line limit is measured against the content box while overflow
+      // clips at the padding box, so a third line bleeds into the bottom padding.
       book.premise
-        ? h('div', null,
-            h('div', { className: 'text-[10px] text-tertiaryText mb-1 md:hidden' }, '核心梗概'),
-            h('div', { className: 'bg-raised/50 p-2.5 rounded border border-borderHairline/60' },
-              h('span', { className: 'text-xs text-primaryText/90 line-clamp-2 leading-relaxed' }, book.premise)))
+        ? h('div', { className: 'bg-surface-container-low rounded p-2.5 mb-3.5 border border-outline-variant/40' },
+            h('p', { className: 'font-body-sm text-body-sm text-on-surface-variant line-clamp-2' }, book.premise))
+        : null,
+      canon
+        ? h('p', { className: 'font-mono-sm text-mono-sm text-on-surface-variant mb-4' }, canon)
         : null,
     ),
-    h('div', { className: 'mt-4 pt-3.5 border-t border-borderHairline space-y-3' },
-      canon
-        ? h('div', { className: 'grid grid-cols-4 gap-2 md:hidden' },
-            projectCanonSlots(summary).map((slot) => h('div', {
-              key: slot.label,
-              className: 'bg-raised/50 border border-borderHairline/60 rounded py-1.5 text-center',
-            },
-            h('div', { className: 'text-[10px] text-tertiaryText' }, slot.label),
-            h('div', { className: 'text-sm font-semibold text-primaryText' }, String(slot.value)),
-            )))
-        : null,
-      canon ? h('div', { className: 'hidden md:flex text-[11px] text-tertiaryText font-mono items-center justify-between px-1' }, h('span', null, canon)) : null,
-      h('div', { className: 'flex items-center justify-between text-xs pt-1' },
-        updated ? h('span', { className: 'text-tertiaryText' }, '更新于 ' + updated) : null,
-        h('span', { className: 'text-accent group-hover:translate-x-0.5 transition-transform flex items-center gap-0.5 font-medium', 'aria-hidden': 'true' }, '进入作品 ›'),
-      ),
+    h('div', { className: 'pt-3 border-t border-outline-variant/60 flex items-center justify-between' },
+      updated
+        ? h('span', { className: 'font-body-sm text-body-sm text-on-surface-variant' }, '更新于 ' + updated)
+        : h('span', { className: 'font-body-sm text-body-sm text-on-surface-variant' }),
+      h('span', { className: 'font-label-md text-label-md text-on-surface group-hover:underline inline-flex items-center gap-0.5', 'aria-hidden': 'true' },
+        h('span', null, '进入作品'), h('span', { className: 'text-ink-2' }, '›')),
     ),
     ),
   )
@@ -254,14 +217,14 @@ function recentStageChip(stage) {
 }
 
 /**
- * The 最近编辑 panel (frame 04).
+ * The 最近编辑 panel (frame 01).
  *
  * It renders what the Host scanned — the four newest authoring files — as a
- * two-column table with a header, file glyph, Chinese work/chapter name,
- * muted timestamp, and stage chip. It never sorts or truncates on its own, so the
- * panel and the payload cannot disagree. It renders nothing at all when the Host
- * reported no rows: an empty panel asserts "you have edited nothing", which is a
- * claim this view cannot make.
+ * two-column table with a header, file glyph, Chinese work/chapter name, a stage
+ * chip and a muted timestamp. The raw project-relative path is plumbing (a machine
+ * address the writer does not type), so the frame shows the name alone. It renders
+ * nothing when the Host reported no rows: an empty panel would assert "you have
+ * edited nothing", which this view cannot know.
  *
  * @param {{project?: object, entries?: Array}} props - the selected work, or
  *   rows already merged across works for the landing state.
@@ -272,44 +235,44 @@ function RecentEditsPanel({ project }) {
     .map((row) => ({ key: row.path, row, title: '' }))
   if (merged.length === 0) return null
   return h('section', {
-    className: 'bg-panel border border-borderHairline rounded-lg overflow-hidden',
+    className: 'bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden',
     'data-dn-recent-edits': 'true',
     'aria-label': '最近编辑',
   },
-    h('div', { className: 'px-5 py-3 border-b border-borderHairline bg-panel' },
-      h('h2', { className: 'text-xs font-semibold text-primaryText tracking-wide' }, '最近编辑'),
+    h('div', { className: 'px-4 py-3 border-b border-outline-variant flex items-center justify-between' },
+      h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface' }, '最近编辑'),
     ),
-    h('table', { className: 'w-full text-left border-collapse text-xs' },
-      h('thead', null,
-        h('tr', { className: 'border-b border-borderHairline text-tertiaryText bg-raised/30 font-medium' },
-          h('th', { className: 'py-2.5 px-5 font-normal' }, '名称'),
-          h('th', { className: 'py-2.5 px-5 text-right font-normal' }, '更新时间'),
+    h('div', { className: 'w-full overflow-x-auto' },
+      h('table', { className: 'w-full text-left border-collapse' },
+        h('thead', null,
+          h('tr', { className: 'border-b border-outline-variant bg-surface-container-low/50' },
+            h('th', { className: 'px-4 py-2 font-label-sm text-label-sm text-on-surface-variant', scope: 'col' }, '名称'),
+            h('th', { className: 'px-4 py-2 font-label-sm text-label-sm text-on-surface-variant text-right', scope: 'col' }, '更新时间'),
+          ),
         ),
-      ),
-      h('tbody', { className: 'divide-y divide-borderHairline font-sans' },
-        merged.map((entry) => {
-          const row = entry.row
-          const isChapter = typeof row.path === 'string' && row.path.startsWith('01_novel/chapters/')
-          return h('tr', {
-            key: entry.key,
-            className: 'hover:bg-raised/40 transition-colors',
-            'data-dn-recent-row': row.path,
-          },
-          h('td', { className: 'py-2.5 px-5' },
-            h('div', { className: 'flex items-center gap-2.5' },
-              h('span', { className: 'text-secondaryText flex-shrink-0 flex' }, h(Icon, { name: 'reference', size: 14 })),
-              h('span', { className: 'text-primaryText font-medium', 'data-dn-recent-name': 'true' }, recentEditLabel(row)),
-              !isChapter && row.path ? h('span', { className: 'font-mono text-tertiaryText text-[11px]' }, row.path) : null,
+        h('tbody', { className: 'divide-y divide-outline-variant' },
+          merged.map((entry) => {
+            const row = entry.row
+            return h('tr', {
+              key: entry.key,
+              className: 'hover:bg-surface-container-low transition-colors',
+              'data-dn-recent-row': row.path,
+            },
+            h('td', { className: 'px-4 py-2.5' },
+              h('div', { className: 'flex items-center gap-2.5' },
+                h('span', { className: 'text-on-surface-variant flex-shrink-0 flex' }, h(Icon, { name: 'reference', size: 16 })),
+                h('span', { className: 'font-body-md text-body-md text-on-surface truncate', 'data-dn-recent-name': 'true' }, recentEditLabel(row)),
+              ),
             ),
-          ),
-          h('td', { className: 'py-2.5 px-5 text-right' },
-            h('div', { className: 'inline-flex items-center justify-end gap-3' },
-              h('span', { className: 'text-secondaryText font-mono' }, recentEditStamp(row.mtime_ms)),
-              h('span', { className: 'px-2 py-0.5 rounded bg-raised border border-borderHairline text-[11px] text-secondaryText' }, recentStageChip(row.stage)),
+            h('td', { className: 'px-4 py-2.5 text-right' },
+              h('div', { className: 'inline-flex items-center gap-2.5' },
+                h('span', { className: 'font-mono-sm text-mono-sm text-on-surface-variant' }, recentEditStamp(row.mtime_ms)),
+                h('span', { className: 'inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant' }, recentStageChip(row.stage)),
+              ),
             ),
-          ),
-          )
-        }),
+            )
+          }),
+        ),
       ),
     ),
   )
@@ -351,6 +314,18 @@ function recentEditStamp(mtimeMs, now) {
 function LibraryView({ sessionId, projects, selectedProject, onOpenProject, onCatalogChanged, onCreated, onLaunch, onStatus }) {
   const list = Array.isArray(projects) ? projects : []
   const [creating, setCreating] = React.useState(false)
+  // Frame 01 filters the gallery by name or genre as the writer types.
+  const [query, setQuery] = React.useState('')
+  // Case-insensitive: a title or genre may carry Latin letters (Sci-Fi / Cyberpunk),
+  // and the writer types them in whatever case comes to hand.
+  const needle = query.trim().toLowerCase()
+  const filtered = needle === ''
+    ? list
+    : list.filter((project) => {
+      const book = ((project && project.bible_summary) || {}).book || {}
+      return String(project && project.title || '').toLowerCase().includes(needle)
+        || String(book.genre || '').toLowerCase().includes(needle)
+    })
 
   // Delegate creation to InceptionWizard.
   // LibraryView performs the scaffold request and surfaces reports to the parent.
@@ -397,63 +372,78 @@ function LibraryView({ sessionId, projects, selectedProject, onOpenProject, onCa
     if (typeof onStatus === 'function') onStatus({ label: message, tone: 'danger' })
   }, [onStatus])
 
-  // The page's own head carries the stage's controls: the gallery is a document
-  // rather than a pane, so its count, its re-read and its create action sit on the
-  // heading row the writer reads first, not in a footer below the fold.
-  const head = h('section', { className: 'flex flex-col md:flex-row md:items-end justify-between gap-4 pb-2 border-b border-borderHairline' },
-    h('div', { className: 'space-y-1.5' },
-      h('h1', { className: 'text-2xl font-bold tracking-tight text-primaryText' }, '进入创作现场'),
-      h('p', { className: 'text-xs text-secondaryText leading-relaxed' }, '工作台占据中间区域，Orca 对话保留在右侧列；两侧都可以随时收起。'),
+  // Frame 01's document head: the title and its count on the left, the search field
+  // and the create action on the right. The gallery is a document rather than a pane,
+  // so its controls sit on the heading row the writer reads first.
+  const head = h('div', { className: 'flex flex-col sm:flex-row sm:items-end justify-between gap-4' },
+    h('div', null,
+      h('h1', { className: 'font-headline-lg text-headline-lg text-on-surface' }, '作品库'),
+      h('p', { className: 'font-body-sm text-body-sm text-on-surface-variant mt-1' }, '共 ' + list.length + ' 部作品'),
     ),
-    h('div', { className: 'flex items-center flex-wrap gap-2.5 md:flex-shrink-0' },
-      list.length > 0
-        ? h('div', { className: 'px-2.5 py-1.5 rounded bg-raised border border-borderHairline text-xs font-mono text-secondaryText' }, list.length + ' 个作品')
-        : null,
-      // D8: the Agent writes the project to disk from the conversation, so
-      // the library needs an explicit way to re-read the catalogue. Without it a
-      // finished project stays invisible until the page is reloaded.
+    h('div', { className: 'flex items-center gap-2.5 w-full sm:w-auto' },
+      h('div', { className: 'relative w-full sm:w-64' },
+        h('span', { className: 'absolute left-2.5 top-1/2 -translate-y-1/2 text-on-surface-variant pointer-events-none flex', 'aria-hidden': 'true' }, h(Icon, { name: 'search', size: 16 })),
+        h('input', {
+          type: 'text',
+          value: query,
+          onChange: (event) => setQuery(event.target.value),
+          placeholder: '搜索作品名或题材…',
+          'aria-label': '搜索作品',
+          className: 'w-full h-8 pl-8 pr-3 bg-surface-container-lowest border border-outline-variant rounded-md font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none focus:border-ink transition-colors',
+        }),
+      ),
+      // D8: the Agent writes the project to disk from the conversation, so the
+      // library needs an explicit way to re-read the catalogue. Without it a finished
+      // project stays invisible until the page is reloaded.
       h('button', {
         type: 'button',
-        className: 'px-3 py-1.5 rounded bg-panel border border-borderHairline text-xs text-secondaryText '
-          + 'hover:text-primaryText hover:bg-raised transition-colors flex items-center gap-1.5',
+        className: 'inline-flex items-center justify-center w-8 h-8 rounded-md bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors flex-none',
         onClick: () => { if (typeof onCatalogChanged === 'function') onCatalogChanged() },
         'aria-label': '刷新目录',
-      }, '刷新目录'),
+        title: '刷新目录',
+      }, h(Icon, { name: 'refresh', size: 15 })),
       h('button', {
         type: 'button',
-        className: 'px-3.5 py-1.5 rounded bg-accent text-accent-ink font-medium text-xs hover:bg-accent-hover transition-colors flex items-center gap-1.5',
+        className: 'inline-flex items-center justify-center gap-1.5 h-8 px-3.5 bg-accent text-accent-ink rounded-md font-label-md text-label-md whitespace-nowrap hover:bg-accent-hover transition-colors flex-none',
         'aria-expanded': creating ? 'true' : 'false',
         'aria-controls': 'dn-inception-wizard',
         onClick: () => setCreating((open) => !open),
-      }, creating ? '收起新建向导' : '新建作品'),
+      }, creating ? '收起新建向导' : '+ 新建作品'),
     ),
   )
 
-  const body = list.length === 0 && !creating
-    ? h(Empty, {
-      icon: 'library',
-      title: '目录中暂无作品',
-      hint: '在下方新建一部作品，或把已有的合规作品放到 works/ 目录下再刷新。',
-    })
-    : h('section', { className: 'grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-5', 'data-dn-gallery': 'true' },
-      list.map((project) => h(ProjectCard, {
-        key: project.project_id,
-        project,
-        selected: Boolean(selectedProject && selectedProject.project_id === project.project_id),
-        onOpen: () => onOpenProject(project),
-      })),
-    )
+  // An empty catalogue is its own state, not an empty search result: while the
+  // wizard is open it draws nothing underneath (the wizard IS the content), and
+  // otherwise it shows the "no works yet" prompt. Only a real, non-empty catalogue
+  // that the search filtered down to nothing shows "没有匹配".
+  const body = list.length === 0
+    ? (creating
+      ? null
+      : h(Empty, {
+        icon: 'library',
+        title: '目录中暂无作品',
+        hint: '在下方新建一部作品，或把已有的合规作品放到 works/ 目录下再刷新。',
+      }))
+    : filtered.length === 0
+      ? h('div', { className: 'py-16 text-center font-body-sm text-body-sm text-on-surface-variant' }, '没有匹配「' + query + '」的作品。')
+      : h('section', { className: 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4', 'data-dn-gallery': 'true' },
+        filtered.map((project) => h(ProjectCard, {
+          key: project.project_id,
+          project,
+          selected: Boolean(selectedProject && selectedProject.project_id === project.project_id),
+          onOpen: () => onOpenProject(project),
+        })),
+      )
 
   return h('div', {
-    className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain px-4 py-6 md:px-8 md:py-7',
+    className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain',
     'aria-label': '作品库工作区',
   },
-    h('div', { className: 'flex flex-col gap-7 min-w-0 max-w-7xl mx-auto' },
+    h('div', { className: 'w-full max-w-[1120px] mx-auto px-6 pt-8 pb-14 space-y-6' },
       head,
-      // The wizard opens directly under the button that opened it. Rendering it
-      // after the gallery put it 1325px down a 860px viewport, so the click looked
-      // like it did nothing. This also keeps the button's label and expanded state
-      // as the visible confirmation that the panel is open.
+      // The wizard opens directly under the button that opened it. Rendering it after
+      // the gallery put it far down the viewport, so the click looked like it did
+      // nothing. This also keeps the button's label as the visible confirmation.
       creating
         ? h('div', { id: 'dn-inception-wizard', 'data-dn-inception-wizard': 'true' },
           h(InceptionWizard, {

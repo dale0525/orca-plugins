@@ -2,12 +2,12 @@
 //
 // Everything is expressed with host theme tokens, so the workbench follows the
 // deployment's light/dark and community themes instead of hardcoding a palette.
-// Class names are `dn-`-prefixed and only ever applied inside the workbench root.
+// Class names are dn-prefixed and only ever applied inside the workbench root.
 
 const WORKBENCH_STYLE_ID = 'novel-workbench-v2'
 
-// The Tailwind utility sheet, generated from `tailwind.config.cjs` and injected
-// into this exact slot by `build.mjs`.
+// The Tailwind utility sheet, generated from tailwind.config.cjs and injected
+// into this exact slot by build-standalone.mjs.
 //
 // It stays a placeholder in the committed source so the tree reads without a build
 // and the structural tests can parse this file directly; the built bundle carries
@@ -23,77 +23,84 @@ const WORKBENCH_CSS = `
    theme may fill any role by setting --novel-workbench-theme-* on body; the
    workbench's own value is the fallback, so the plugin still renders standalone.
 
-   Two blocks, not one: the fallbacks differ per colour scheme. The dark block
-   keys off body[data-ds-dark-theme], which is the attribute the host's own
-   palette is keyed to, so the workbench flips with the rest of the window rather
-   than on a media query of its own.
+   The palette is Orca's own: a flat neutral ladder (surface / card / muted /
+   border) plus one high-contrast monochrome action colour, with colour kept for
+   semantics only (ok / warn / danger / entity kinds). No teal, no slate: the
+   earlier DSH palette was a second design language inside the host window.
 
-   Why roles rather than the host's --dsw-alias-* directly: measured in this
-   deployment, --dsw-alias-brand-primary resolves to a near-white neutral in
-   both schemes, so every accent surface painted the same colour as the text on
-   it. Roles keep the theme at arm's length: the theme says what a role *is*,
-   the workbench says where it *goes*. */
+   Two blocks, not one: the fallbacks differ per colour scheme. The dark block
+   keys off html.dark — the class Orca puts on the document element, and the same
+   one its own dark palette hangs from — so the workbench flips with the rest of
+   the window rather than on a query of its own. body[data-ds-dark-theme] stays in
+   the selector list because the standalone preview page drives that attribute.
+
+   Why roles rather than host tokens directly: a role is what the workbench says
+   it paints, and the value behind it is a value. Every role reads
+   var(--novel-workbench-theme-<role>, <default>), where the default is the Orca
+   value for that scheme (see --orca-* in the host theme), so a theme fills the
+   workbench by naming roles and nothing here has to move. */
 .dn-root {
   /* The radius ladder, four steps from a pill-adjacent chip to a panel. Theme-
      fillable because it is a value, not a layout decision: a host theme with a
      rounder or squarer language moves all 137 rounded* classes at once. The
-     spacing steps below stay literal — how much room a row needs is structure. */
+     spacing steps below stay literal — how much room a row needs is structure.
+     The top step is 10px, which is Orca's own --radius (0.625rem). */
   --dn-radius-xs: var(--novel-workbench-theme-radius-xs, 4px);
   --dn-radius-sm: var(--novel-workbench-theme-radius-sm, 6px);
   --dn-radius-md: var(--novel-workbench-theme-radius-md, 8px);
-  --dn-radius-lg: var(--novel-workbench-theme-radius-lg, 12px);
+  --dn-radius-lg: var(--novel-workbench-theme-radius-lg, 10px);
   --dn-gap-xs: 4px;
   --dn-gap-sm: 8px;
   --dn-gap-md: 12px;
   --dn-gap-lg: 16px;
   --dn-gap-xl: 24px;
 
-  /* The light palette. */
-  --dn-line: var(--novel-workbench-theme-line, #E2E8F0);
-  --dn-line-soft: var(--novel-workbench-theme-line-soft, #EDF1F6);
-  --dn-line-strong: var(--novel-workbench-theme-line-strong, #CBD5E1);
-  --dn-surface: var(--novel-workbench-theme-surface, #F8FAFC);
-  --dn-surface-1: var(--novel-workbench-theme-surface-1, #FFFFFF);
-  --dn-surface-2: var(--novel-workbench-theme-surface-2, #F1F5F9);
-  --dn-ink: var(--novel-workbench-theme-ink, #0F172A);
-  --dn-ink-2: var(--novel-workbench-theme-ink-2, #475569);
-  --dn-ink-3: var(--novel-workbench-theme-ink-3, #64748B);
-  --dn-ink-4: var(--novel-workbench-theme-ink-4, #94A3B8);
-  --dn-accent: var(--novel-workbench-theme-accent, #0F766E);
-  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #115E59);
-  /* Text on the accent fill. This is the one role that inverts between schemes:
-     the dark palette's teal takes the page's own near-black as its label, while
-     the light palette's deeper teal takes white. */
-  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, #FFFFFF);
-  --dn-ok: var(--novel-workbench-theme-ok, #047857);
-  --dn-warn: var(--novel-workbench-theme-warn, #B45309);
-  --dn-danger: var(--novel-workbench-theme-danger, #DC2626);
-  --dn-kind-character: var(--novel-workbench-theme-kind-character, #4F46E5);
-  --dn-kind-location: var(--novel-workbench-theme-kind-location, #059669);
-  --dn-node-canon: var(--novel-workbench-theme-node-canon, #0F766E);
-  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #4F46E5);
+  /* The light palette: Orca light. Surfaces are white on white with a hairline
+     between them, so depth comes from the 1px line rather than from a tint. */
+  --dn-line: var(--novel-workbench-theme-line, var(--orca-border, #E5E5E5));
+  --dn-line-soft: var(--novel-workbench-theme-line-soft, #F0F0F0);
+  --dn-line-strong: var(--novel-workbench-theme-line-strong, var(--orca-input, #D4D4D4));
+  --dn-surface: var(--novel-workbench-theme-surface, var(--orca-background, #FFFFFF));
+  --dn-surface-1: var(--novel-workbench-theme-surface-1, var(--orca-card, #FFFFFF));
+  --dn-surface-2: var(--novel-workbench-theme-surface-2, var(--orca-muted, #F5F5F5));
+  --dn-ink: var(--novel-workbench-theme-ink, var(--orca-foreground, #0A0A0A));
+  --dn-ink-2: var(--novel-workbench-theme-ink-2, #404040);
+  --dn-ink-3: var(--novel-workbench-theme-ink-3, var(--orca-muted-foreground, #525252));
+  --dn-ink-4: var(--novel-workbench-theme-ink-4, #A3A3A3);
+  /* The action colour is the page's own ink: Orca's primary is a near-black
+     fill with a near-white label, and it inverts in the dark scheme. There is no
+     brand hue to paint a button with, which is what keeps one emphasised control
+     per screen reading as the only emphasised control. */
+  --dn-accent: var(--novel-workbench-theme-accent, var(--orca-primary, #171717));
+  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #404040);
+  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, var(--orca-primary-foreground, #FAFAFA));
+  --dn-ok: var(--novel-workbench-theme-ok, #166534);
+  --dn-warn: var(--novel-workbench-theme-warn, #854D0E);
+  --dn-danger: var(--novel-workbench-theme-danger, var(--orca-destructive, #B91C1C));
+  /* Entity kinds keep one hue each: a chip must say which kind it points at. */
+  --dn-kind-character: var(--novel-workbench-theme-kind-character, #1D4ED8);
+  --dn-kind-location: var(--novel-workbench-theme-kind-location, #047857);
+  --dn-node-canon: var(--novel-workbench-theme-node-canon, #404040);
+  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #1D4ED8);
   --dn-node-volume: var(--novel-workbench-theme-node-volume, #6D28D9);
-  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #9333EA);
-  --dn-node-shot: var(--novel-workbench-theme-node-shot, #B45309);
-  --dn-node-video: var(--novel-workbench-theme-node-video, #059669);
-  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #F8FAFC);
-  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #CBD5E1);
-  --dn-wire: var(--novel-workbench-theme-wire, #CBD5E1);
-  --dn-hover: var(--novel-workbench-theme-hover, #F1F5F9);
-  --dn-active: var(--novel-workbench-theme-active, #E2E8F0);
+  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #7C3AED);
+  --dn-node-shot: var(--novel-workbench-theme-node-shot, #854D0E);
+  --dn-node-video: var(--novel-workbench-theme-node-video, #047857);
+  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #FAFAFA);
+  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #E5E5E5);
+  --dn-wire: var(--novel-workbench-theme-wire, #D4D4D4);
+  --dn-hover: var(--novel-workbench-theme-hover, var(--orca-accent, #F5F5F5));
+  --dn-active: var(--novel-workbench-theme-active, #EBEBEB);
   /* The two things a shadow can mean here. A scrim darkens what is behind an
      overlay; an overlay shadow lifts the overlay off the page. Both are roles
      because a light palette cannot borrow a dark one's: black at 55% over a white
      panel reads as a hole, not as depth. */
-  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(15, 23, 42, 0.42));
-  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(15, 23, 42, 0.18));
-  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(15, 23, 42, 0.14));
-  /* The smallest lift in the system: the header toggle that floats over the host's
-     own conversation column. It needs its own role because it sits on a surface the
-     workbench does not paint. */
+  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(10, 10, 10, 0.42));
+  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(10, 10, 10, 0.12));
+  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(10, 10, 10, 0.10));
   /* Tints derived from the roles above rather than from a literal, so a theme
      that moves the accent moves the wash with it. */
-  --dn-accent-subtle: var(--novel-workbench-theme-accent-subtle, color-mix(in srgb, var(--dn-accent) 14%, transparent));
+  --dn-accent-subtle: var(--novel-workbench-theme-accent-subtle, color-mix(in srgb, var(--dn-accent) 10%, transparent));
   --dn-accent-ring: var(--novel-workbench-theme-accent-ring, color-mix(in srgb, var(--dn-accent) 25%, transparent));
   /* The two states an AI-detection highlight can be in.
      dn-flag is a current verdict from the detector and has to be visible enough to
@@ -102,13 +109,13 @@ const WORKBENCH_CSS = `
      "this used to be". Both are derived from --dn-danger so a theme that moves the
      danger colour moves them, and both are washed rather than solid: a solid fill
      behind 17px serif prose is unreadable. */
-  --dn-flag: var(--novel-workbench-theme-flag, color-mix(in srgb, var(--dn-danger) 15%, transparent));
+  --dn-flag: var(--novel-workbench-theme-flag, color-mix(in srgb, var(--dn-danger) 12%, transparent));
   --dn-flag-line: var(--novel-workbench-theme-flag-line, color-mix(in srgb, var(--dn-danger) 40%, transparent));
-  --dn-flag-past: var(--novel-workbench-theme-flag-past, color-mix(in srgb, var(--dn-ink-3) 22%, transparent));
+  --dn-flag-past: var(--novel-workbench-theme-flag-past, color-mix(in srgb, var(--dn-ink-3) 18%, transparent));
   --dn-flag-past-line: var(--novel-workbench-theme-flag-past-line, color-mix(in srgb, var(--dn-ink-3) 45%, transparent));
-  --dn-warn-subtle: var(--novel-workbench-theme-warn-subtle, color-mix(in srgb, var(--dn-warn) 14%, transparent));
-  /* The canon sections' own accent. Frame 06 draws all four panel heads — the glyph
-     and the path pill — in the same teal, which is the accent in this design. */
+  --dn-warn-subtle: var(--novel-workbench-theme-warn-subtle, color-mix(in srgb, var(--dn-warn) 12%, transparent));
+  /* The canon sections' own accent. Frame 05 heads each form section the same way
+     the rest of the workbench heads a panel: the ink colour, not a hue. */
   --dn-canon-accent: var(--novel-workbench-theme-canon-accent, var(--dn-accent));
   /* Semantic aliases the views reach for by intent rather than by layer number:
      --dn-fg (radar axis labels) and --dn-border / --dn-bg-subtle / --dn-bg-surface
@@ -118,7 +125,7 @@ const WORKBENCH_CSS = `
   --dn-border: var(--dn-line-soft);
   --dn-bg-subtle: var(--dn-surface-1);
   --dn-bg-surface: var(--dn-surface);
-  --dn-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --dn-font: var(--orca-font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
   /* The manuscript's face, and only the manuscript's. Chinese prose is dense in
      horizontal strokes, and a serif's thin-horizontal / thick-vertical contrast keeps
      the interior of each character open, which is what makes a long paragraph readable;
@@ -137,7 +144,7 @@ const WORKBENCH_CSS = `
      gets it, and the 宋体 stack behind them keeps the page readable where neither is
      present. */
   --dn-font-serif: "LXGW WenKai Mono", "LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", STSong, SimSun, serif;
-  --dn-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --dn-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 
   position: absolute;
   z-index: 20;
@@ -161,48 +168,49 @@ const WORKBENCH_CSS = `
   container-name: dn-workbench;
 }
 /* The dark palette. Same roles, different values: this is not the light block
-   inverted, it is the same design language resolved for a dark window. Surfaces
-   go deepest-to-lifted (#0B0E14 page, #111827 panel, #1A2233 raised), lines are a
-   navy hairline rather than a grey one, and the accent brightens because a dark
-   ground needs the lighter teal to read as a fill. */
-body[data-ds-dark-theme] .dn-root {
-  --dn-line: var(--novel-workbench-theme-line, #1F2937);
-  --dn-line-soft: var(--novel-workbench-theme-line-soft, #1F2937);
-  --dn-line-strong: var(--novel-workbench-theme-line-strong, #374151);
-  --dn-surface: var(--novel-workbench-theme-surface, #0B0E14);
-  --dn-surface-1: var(--novel-workbench-theme-surface-1, #111827);
-  --dn-surface-2: var(--novel-workbench-theme-surface-2, #1A2233);
-  --dn-ink: var(--novel-workbench-theme-ink, #E5E7EB);
-  --dn-ink-2: var(--novel-workbench-theme-ink-2, #94A3B8);
-  /* #64748B was the light palette's tertiary ink and measured 3.73:1 on #111827
-     and 3.18:1 on #1E2636 — below AA for the 10-11px labels it paints. #8796AB
-     clears 5.04:1 on the lightest dark surface while staying a step below
-     --dn-ink-2 (#94A3B8), so the three ink levels still read as a hierarchy. */
-  --dn-ink-3: var(--novel-workbench-theme-ink-3, #8796AB);
-  --dn-ink-4: var(--novel-workbench-theme-ink-4, #475569);
-  --dn-accent: var(--novel-workbench-theme-accent, #14B8A6);
-  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #0D9488);
-  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, #0B0E14);
-  --dn-ok: var(--novel-workbench-theme-ok, #10B981);
-  --dn-warn: var(--novel-workbench-theme-warn, #F59E0B);
-  --dn-danger: var(--novel-workbench-theme-danger, #EF4444);
-  --dn-kind-character: var(--novel-workbench-theme-kind-character, #6366F1);
-  --dn-kind-location: var(--novel-workbench-theme-kind-location, #10B981);
-  --dn-node-canon: var(--novel-workbench-theme-node-canon, #14B8A6);
-  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #6366F1);
-  --dn-node-volume: var(--novel-workbench-theme-node-volume, #7C3AED);
-  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #A855F7);
-  --dn-node-shot: var(--novel-workbench-theme-node-shot, #F59E0B);
-  --dn-node-video: var(--novel-workbench-theme-node-video, #10B981);
-  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #0B0E14);
-  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #1F2937);
-  --dn-wire: var(--novel-workbench-theme-wire, #1F2937);
-  --dn-hover: var(--novel-workbench-theme-hover, #1A2233);
-  --dn-active: var(--novel-workbench-theme-active, #1F2937);
-  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(0, 0, 0, 0.55));
-  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(0, 0, 0, 0.55));
-  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(0, 0, 0, 0.35));
+   inverted, it is the same neutral ladder resolved for a dark window. Surfaces go
+   deepest-to-lifted (#0A0A0A page, #171717 card, #262626 raised), the hairline
+   becomes white at 8% instead of a grey, and the action colour inverts to the
+   near-white fill with a near-black label. */
+body[data-ds-dark-theme] .dn-root,
+html.dark .dn-root {
+  --dn-line: var(--novel-workbench-theme-line, var(--orca-border, rgba(255, 255, 255, 0.08)));
+  --dn-line-soft: var(--novel-workbench-theme-line-soft, rgba(255, 255, 255, 0.05));
+  --dn-line-strong: var(--novel-workbench-theme-line-strong, var(--orca-input, rgba(255, 255, 255, 0.15)));
+  --dn-surface: var(--novel-workbench-theme-surface, var(--orca-background, #0A0A0A));
+  --dn-surface-1: var(--novel-workbench-theme-surface-1, var(--orca-card, #171717));
+  --dn-surface-2: var(--novel-workbench-theme-surface-2, var(--orca-muted, #262626));
+  --dn-ink: var(--novel-workbench-theme-ink, var(--orca-foreground, #F0F0F0));
+  --dn-ink-2: var(--novel-workbench-theme-ink-2, #D4D4D4);
+  /* #ACACAC measures 6.7:1 on #262626 and 7.6:1 on #171717, which is the margin
+     10-11px labels need, while staying a step below --dn-ink-2 (#D4D4D4) so the
+     three ink levels still read as a hierarchy. */
+  --dn-ink-3: var(--novel-workbench-theme-ink-3, var(--orca-muted-foreground, #ACACAC));
+  --dn-ink-4: var(--novel-workbench-theme-ink-4, #737373);
+  --dn-accent: var(--novel-workbench-theme-accent, var(--orca-primary, #E5E5E5));
+  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #F5F5F5);
+  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, var(--orca-primary-foreground, #171717));
+  --dn-ok: var(--novel-workbench-theme-ok, #4ADE80);
+  --dn-warn: var(--novel-workbench-theme-warn, #FBBF24);
+  --dn-danger: var(--novel-workbench-theme-danger, var(--orca-destructive, #F87171));
+  --dn-kind-character: var(--novel-workbench-theme-kind-character, #60A5FA);
+  --dn-kind-location: var(--novel-workbench-theme-kind-location, #34D399);
+  --dn-node-canon: var(--novel-workbench-theme-node-canon, #D4D4D4);
+  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #60A5FA);
+  --dn-node-volume: var(--novel-workbench-theme-node-volume, #A78BFA);
+  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #C4B5FD);
+  --dn-node-shot: var(--novel-workbench-theme-node-shot, #FBBF24);
+  --dn-node-video: var(--novel-workbench-theme-node-video, #34D399);
+  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #0A0A0A);
+  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #262626);
+  --dn-wire: var(--novel-workbench-theme-wire, #404040);
+  --dn-hover: var(--novel-workbench-theme-hover, var(--orca-accent, #404040));
+  --dn-active: var(--novel-workbench-theme-active, #333333);
+  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(0, 0, 0, 0.65));
+  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(0, 0, 0, 0.6));
+  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(0, 0, 0, 0.45));
 }
+
 /* The root itself is included: excluding it leaves the root's own 1px border
    outside the inline width, so the workbench renders 2px wider than reserved. */
 .dn-root, .dn-root *, .dn-root *::before, .dn-root *::after { box-sizing: border-box; }

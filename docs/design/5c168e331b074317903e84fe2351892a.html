@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>关系画布 · 星海归途 — 网文创作工作台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-tint": "#5f5e5e",
+            "primary": "#000000",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-variant": "#e3e2e2",
+            "inverse-surface": "#303031",
+            "tertiary-fixed-dim": "#cac6c4",
+            "surface-container-lowest": "#ffffff",
+            "inverse-primary": "#c8c6c5",
+            "outline": "#747878",
+            "on-secondary": "#ffffff",
+            "primary-container": "#1c1b1b",
+            "on-error": "#ffffff",
+            "surface-container-low": "#f5f3f3",
+            "surface": "#fbf9f9",
+            "on-secondary-fixed": "#002109",
+            "surface-dim": "#dbdad9",
+            "on-background": "#1b1c1c",
+            "error-container": "#ffdad6",
+            "tertiary-container": "#1c1b1a",
+            "error": "#ba1a1a",
+            "on-primary-container": "#858383",
+            "on-primary-fixed": "#1c1b1b",
+            "on-primary-fixed-variant": "#474746",
+            "on-tertiary-container": "#868382",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-tertiary-fixed-variant": "#484645",
+            "surface-container-highest": "#e3e2e2",
+            "inverse-on-surface": "#f2f0f0",
+            "on-tertiary-fixed": "#1c1b1a",
+            "secondary-container": "#7cf994",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-bright": "#fbf9f9",
+            "surface-container": "#efeded",
+            "on-tertiary": "#ffffff",
+            "tertiary-fixed": "#e6e2df",
+            "on-surface": "#1b1c1c",
+            "on-error-container": "#93000a",
+            "on-secondary-container": "#007230",
+            "on-surface-variant": "#444748",
+            "surface-container-high": "#e9e8e7",
+            "outline-variant": "#c4c7c7",
+            "tertiary": "#000000",
+            "primary-fixed": "#e5e2e1",
+            "secondary": "#006e2d",
+            "on-primary": "#ffffff",
+            "background": "#fbf9f9",
+            "secondary-fixed": "#7ffc97"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "gutter": "1rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "headline-sm": ["Geist"],
+            "headline-lg": ["Geist"],
+            "label-sm": ["Geist"],
+            "body-sm": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-lg": ["Geist"],
+            "headline-md": ["Geist"],
+            "body-md": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "label-md": ["Geist"]
+          },
+          "fontSize": {
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    };
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      user-select: none;
+    }
+    .canvas-dot-grid {
+      background-color: #FAFAFA;
+      background-image: radial-gradient(#E5E5E5 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .node-card {
+      transition: border-color 150ms ease, background-color 150ms ease, opacity 150ms ease;
+    }
+    .edge-group {
+      transition: opacity 150ms ease;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body-md text-body-md antialiased h-screen w-screen overflow-hidden flex flex-col">
+<!-- 顶部栏 (40px) -->
+<header class="bg-surface-container-low dark:bg-surface-container-low border-b border-outline-variant dark:border-outline-variant docked full-width top-0 h-10 flex justify-between items-center w-full px-6 shrink-0 z-30">
+<!-- 左侧：返回箭头 + 竖线分隔 + 面包屑 -->
+<div class="flex items-center gap-3">
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="返回" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<span class="h-3.5 w-px bg-outline-variant"></span>
+<nav aria-label="面包屑" class="flex items-center gap-1.5 font-label-md text-label-md">
+<a class="text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">作品库</a>
+<span class="text-on-surface-variant/60">›</span>
+<a class="text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">星海归途</a>
+<span class="text-on-surface-variant/60">›</span>
+<span class="text-on-surface font-semibold">关系画布</span>
+</nav>
+</div>
+<!-- 右侧：已就绪状态胶囊 + 收起侧边栏图标按钮 -->
+<div class="flex items-center gap-3">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-secondary/10 text-secondary font-label-sm text-label-sm" style="color: #166534;">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary" style="background-color: #166534;"></span>
+<span>已就绪</span>
+</div>
+<button class="w-7 h-7 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" id="toggle-drawer-btn" title="收起/展开关系详情" type="button">
+<span class="material-symbols-outlined">view_sidebar</span>
+</button>
+</div>
+</header>
+<!-- 主体双栏布局 -->
+<main class="flex-1 flex min-h-0 w-full overflow-hidden">
+<!-- 左侧画布主区 (~72% 宽) -->
+<section class="relative flex-1 canvas-dot-grid overflow-hidden select-none" id="canvas-pane">
+<!-- 左上角轻量浮动筛选条 -->
+<div class="absolute top-4 left-4 z-20 flex flex-wrap items-center gap-2 bg-surface-container-lowest border border-outline-variant rounded-lg p-1.5">
+<div class="flex items-center gap-1" id="filter-tabs">
+<button class="filter-tab px-2.5 py-1 rounded font-label-sm text-label-sm bg-primary-container text-on-primary transition-colors duration-150" data-filter="all" type="button">全部关系</button>
+<button class="filter-tab px-2.5 py-1 rounded font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" data-filter="ally" type="button">同盟</button>
+<button class="filter-tab px-2.5 py-1 rounded font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" data-filter="conflict" type="button">对抗</button><button class="filter-tab px-2.5 py-1 rounded font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" data-filter="kin" type="button">师承</button>
+<button class="filter-tab px-2.5 py-1 rounded font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" data-filter="secret" type="button">隐秘</button>
+</div>
+<span class="h-4 w-px bg-outline-variant mx-0.5"></span>
+<div class="relative flex items-center">
+<span class="material-symbols-outlined absolute left-2 text-on-surface-variant pointer-events-none" style="font-size: 14px;">search</span>
+<input class="w-36 pl-7 pr-2.5 py-1 bg-surface-container-lowest border border-outline-variant rounded text-body-sm font-body-sm text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none focus:border-primary transition-colors duration-150" id="search-input" placeholder="搜索角色..." type="text"/>
+</div>
+</div>
+<!-- 画布缩放容器 -->
+<div class="w-full h-full relative transition-transform duration-150 origin-center flex items-center justify-center" id="graph-viewport"><div style="width: 860px; height: 520px; position: relative; margin: auto;"><svg class="absolute inset-0 pointer-events-none" height="520" viewbox="0 0 860 520" width="860"><g class="edge-group" data-nodes="linche,suyan" data-type="ally"><path d="M 365 205 C 315 180, 275 160, 225 138" fill="none" stroke="#166534" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#166534" stroke-width="1" width="64" x="263" y="161"></rect><text fill="#166534" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="295" y="175">生死搭档</text></g><g class="edge-group" data-nodes="linche,zhoumingyuan" data-type="conflict"><path d="M 495 205 C 545 180, 585 160, 635 138" fill="none" stroke="#B91C1C" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#B91C1C" stroke-width="1" width="64" x="533" y="161"></rect><text fill="#B91C1C" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="565" y="175">理念分歧</text></g><g class="edge-group" data-nodes="linche,shenli" data-type="secret"><path d="M 405 260 C 385 310, 355 355, 335 400" fill="none" stroke="#6D28D9" stroke-dasharray="4 3" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#6D28D9" stroke-width="1" width="64" x="338" y="320"></rect><text fill="#6D28D9" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="370" y="334">秘密线人</text></g><g class="edge-group" data-nodes="guhan,shenli" data-type="secret"><path d="M 580 425 C 510 432, 445 432, 375 430" fill="none" stroke="#6D28D9" stroke-dasharray="4 3" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#6D28D9" stroke-width="1" width="64" x="446" y="418"></rect><text fill="#6D28D9" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="478" y="432">暗中监视</text></g><g class="edge-group" data-nodes="suyan,ajiu" data-type="kin"><path d="M 155 140 C 145 210, 142 280, 142 350" fill="none" stroke="#1D4ED8" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#1D4ED8" stroke-width="1" width="64" x="116" y="235"></rect><text fill="#1D4ED8" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="148" y="249">师徒传承</text></g><g class="edge-group" data-nodes="linche,ajiu" data-type="ally"><path d="M 360 245 C 305 280, 255 320, 210 360" fill="none" stroke="#166534" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#166534" stroke-width="1" width="64" x="253" y="292"></rect><text fill="#166534" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="285" y="306">后勤支援</text></g><g class="edge-group" data-nodes="zhoumingyuan,guhan" data-type="conflict"><path d="M 695 140 C 690 225, 675 310, 655 390" fill="none" stroke="#B91C1C" stroke-width="1.5"></path><rect fill="#FFFFFF" height="20" rx="10" stroke="#B91C1C" stroke-width="1" width="64" x="643" y="255"></rect><text fill="#B91C1C" font-family="Geist, sans-serif" font-size="11" font-weight="500" text-anchor="middle" x="675" y="269">权力制衡</text></g></svg><div class="absolute inset-0 w-full h-full"><button class="node-card absolute -translate-x-1/2 -translate-y-1/2 bg-surface-container-lowest border-[1.5px] border-[#171717] rounded-lg px-3.5 py-2.5 text-left min-w-[144px] cursor-pointer hover:bg-surface-container-low" data-name="林澈" data-node="linche" style="left: 430px; top: 230px;" type="button"><div class="flex items-center justify-between gap-2"><span class="font-headline-sm text-headline-sm text-on-surface">林澈 · 主角</span></div><p class="font-body-sm text-body-sm mt-0.5" style="color: #525252;">领航员 · 4 条关联</p></button><button class="node-card absolute -translate-x-1/2 -translate-y-1/2 bg-surface-container-lowest border border-outline-variant rounded-lg px-3.5 py-2.5 text-left min-w-[144px] cursor-pointer hover:bg-surface-container-low" data-name="苏砚" data-node="suyan" style="left: 160px; top: 110px;" type="button"><div class="flex items-center justify-between gap-2"><span class="font-headline-sm text-headline-sm text-on-surface">苏砚 · 轮机长</span></div><p class="font-body-sm text-body-sm mt-0.5" style="color: #525252;">核心船员 · 2 条关联</p></button><button class="node-card absolute -translate-x-1/2 -translate-y-1/2 bg-surface-container-lowest border border-outline-variant rounded-lg px-3.5 py-2.5 text-left min-w-[144px] cursor-pointer hover:bg-surface-container-low" data-name="周明远" data-node="zhoumingyuan" style="left: 700px; top: 110px;" type="button"><div class="flex items-center justify-between gap-2"><span class="font-headline-sm text-headline-sm text-on-surface">周明远 · 舰长</span></div><p class="font-body-sm text-body-sm mt-0.5" style="color: #525252;">指挥官 · 2 条关联</p></button><button class="node-card absolute -translate-x-1/2 -translate-y-1/2 bg-surface-container-lowest border border-outline-variant rounded-lg px-3.5 py-2.5 text-left min-w-[144px] cursor-pointer hover:bg-surface-container-low" data-name="沈璃" data-node="shenli" style="left: 310px; top: 430px;" type="button"><div class="flex items-center justify-between gap-2"><span class="font-headline-sm text-headline-sm text-on-surface">沈璃 · 档案官</span></div><p class="font-body-sm text-body-sm mt-0.5" style="color: #525252;">情报线人 · 2 条关联</p></button><button class="node-card absolute -translate-x-1/2 -translate-y-1/2 bg-surface-container-lowest border border-outline-variant rounded-lg px-3.5 py-2.5 text-left min-w-[144px] cursor-pointer hover:bg-surface-container-low" data-name="顾寒" data-node="guhan" style="left: 650px; top: 420px;" type="button"><div class="flex items-center justify-between gap-2"><span class="font-headline-sm text-headline-sm text-on-surface">顾寒 · 议会特使</span></div><p class="font-body-sm text-body-sm mt-0.5" style="color: #525252;">外部势力 · 2 条关联</p></button><button class="node-card absolute -translate-x-1/2 -translate-y-1/2 bg-surface-container-lowest border border-outline-variant rounded-lg px-3.5 py-2.5 text-left min-w-[144px] cursor-pointer hover:bg-surface-container-low" data-name="阿九" data-node="ajiu" style="left: 140px; top: 380px;" type="button"><div class="flex items-center justify-between gap-2"><span class="font-headline-sm text-headline-sm text-on-surface">阿九 · 维修工</span></div><p class="font-body-sm text-body-sm mt-0.5" style="color: #525252;">工程学徒 · 2 条关联</p></button></div></div></div>
+<!-- 左下角轻量浮动控制条 -->
+<div class="absolute bottom-4 left-4 z-20 flex items-center gap-3 bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-1.5" style="bottom: 48px;">
+<!-- 缩放控制 -->
+<div class="flex items-center gap-1">
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" id="zoom-out-btn" title="缩小" type="button">
+<span class="material-symbols-outlined" style="font-size: 15px;">remove</span>
+</button>
+<span class="font-mono-sm text-mono-sm text-on-surface w-10 text-center" id="zoom-label">100%</span>
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" id="zoom-in-btn" title="放大" type="button">
+<span class="material-symbols-outlined" style="font-size: 15px;">add</span>
+</button>
+<button class="ml-1 px-2 py-0.5 rounded border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low font-label-sm text-label-sm text-on-surface transition-colors duration-150" id="zoom-fit-btn" type="button">适应画布</button>
+</div>
+<span class="h-4 w-px bg-outline-variant"></span>
+<!-- 紧凑图例 -->
+<div class="flex items-center gap-3 font-label-sm text-label-sm text-on-surface-variant"><span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background-color: #15803D;"></span>同盟</span><span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background-color: #B91C1C;"></span>对抗</span><span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background-color: #1D4ED8;"></span>师承</span><span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background-color: #6D28D9;"></span>隐秘</span></div>
+</div>
+</section>
+<!-- 右侧关系详情抽屉 (~28% 宽) -->
+<aside class="w-[28%] min-w-[300px] max-w-[380px] bg-surface-container-lowest border-l border-outline-variant flex flex-col overflow-y-auto shrink-0" id="detail-drawer">
+<!-- 选中角色头部 -->
+<div class="p-4 border-b border-outline-variant flex items-center justify-between gap-2">
+<div>
+<h2 class="font-headline-md text-headline-md text-on-surface" id="drawer-title">林澈 · 领航员</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5" id="drawer-subtitle" style="color: #525252;">主角 · 远航号核心成员</p>
+</div>
+<button class="px-2.5 py-1.5 rounded border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low font-label-sm text-label-sm text-on-surface transition-colors duration-150 shrink-0" type="button">
+          打开设定卡
+        </button>
+</div>
+<!-- 当前关联 (4) -->
+<div class="p-4 border-b border-outline-variant">
+<h3 class="font-label-md text-label-md text-on-surface mb-3" id="relations-heading">当前关联（4）</h3>
+<div class="flex flex-col gap-2" id="relations-list"><div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low transition-colors duration-150"><div class="flex items-center justify-between gap-2"><span class="font-label-md text-label-md text-on-surface">苏砚 · 轮机长</span><span class="px-2 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(22,163,74,0.10); color: #166534;">同盟 · 生死搭档</span></div><p class="font-body-sm text-body-sm mt-1" style="color: #525252;">在动力舱事故后建立绝对信任，负责关键航段协同。</p></div><div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low transition-colors duration-150"><div class="flex items-center justify-between gap-2"><span class="font-label-md text-label-md text-on-surface">周明远 · 舰长</span><span class="px-2 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(185,28,28,0.1); color: #B91C1C;">对抗 · 理念分歧</span></div><p class="font-body-sm text-body-sm mt-1" style="color: #525252;">围绕是否绕行暗星带产生激烈冲突，指挥权暗流涌动。</p></div><div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low transition-colors duration-150"><div class="flex items-center justify-between gap-2"><span class="font-label-md text-label-md text-on-surface">沈璃 · 档案官</span><span class="px-2 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(109,40,217,0.1); color: #6D28D9;">隐秘 · 秘密线人</span></div><p class="font-body-sm text-body-sm mt-1" style="color: #525252;">暗中向林澈提供加密航道日志，真实立场尚未完全明朗。</p></div><div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low transition-colors duration-150"><div class="flex items-center justify-between gap-2"><span class="font-label-md text-label-md text-on-surface">阿九 · 维修工</span><span class="px-2 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(22,163,74,0.10); color: #166534;">同盟 · 后勤支援</span></div><p class="font-body-sm text-body-sm mt-1" style="color: #525252;">负责维护领航仪核心部件，多次在紧急维修中提供援助。</p></div></div>
+</div>
+<!-- 关系演变记录 -->
+<div class="p-4">
+<h3 class="font-label-md text-label-md text-on-surface mb-3">关系演变记录</h3>
+<div class="relative pl-4 border-l border-outline-variant flex flex-col gap-3.5">
+<!-- 时间线 1 -->
+<div class="relative flex items-start justify-between gap-2">
+<span class="absolute -left-[21px] top-1.5 w-2 h-2 rounded-full bg-primary-container border border-surface-container-lowest"></span>
+<div>
+<p class="font-body-md text-body-md text-on-surface">第 8 章 · 与苏砚确立信任</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5" style="color: #525252;">反应堆过载危机中并肩排险</p>
+</div>
+<button class="px-2 py-0.5 rounded border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors duration-150 shrink-0" type="button">
+              跳转章节
+            </button>
+</div>
+<!-- 时间线 2 -->
+<div class="relative flex items-start justify-between gap-2">
+<span class="absolute -left-[21px] top-1.5 w-2 h-2 rounded-full bg-primary-container border border-surface-container-lowest"></span>
+<div>
+<p class="font-body-md text-body-md text-on-surface">第 24 章 · 与周明远航线分歧</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5" style="color: #525252;">舰桥会议公开否决强行跃迁方案</p>
+</div>
+<button class="px-2 py-0.5 rounded border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors duration-150 shrink-0" type="button">
+              跳转章节
+            </button>
+</div>
+<!-- 时间线 3 -->
+<div class="relative flex items-start justify-between gap-2">
+<span class="absolute -left-[21px] top-1.5 w-2 h-2 rounded-full bg-primary-container border border-surface-container-lowest"></span>
+<div>
+<p class="font-body-md text-body-md text-on-surface">第 39 章 · 获知沈璃隐秘身份</p>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5" style="color: #525252;">破译旧档案库权限密钥后发现异常</p>
+</div>
+<button class="px-2 py-0.5 rounded border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors duration-150 shrink-0" type="button">
+              跳转章节
+            </button>
+</div>
+</div>
+</div>
+</aside>
+</main>
+<!-- 底部状态栏 (28px) -->
+<footer class="bg-surface-container-low dark:bg-surface-container-low border-t border-outline-variant dark:border-outline-variant docked full-width bottom-0 h-7 fixed bottom-0 left-0 w-full z-50 flex justify-between items-center px-6">
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm text-on-surface-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>已加载 · 6 个节点 · 7 条关系 · 已连 Orca</span>
+</div>
+</footer>
+<script>
+    (function () {
+      const filterTabs = document.querySelectorAll('.filter-tab');
+      const edgeGroups = document.querySelectorAll('.edge-group');
+      const nodeCards = document.querySelectorAll('.node-card');
+      const searchInput = document.getElementById('search-input');
+      const toggleDrawerBtn = document.getElementById('toggle-drawer-btn');
+      const detailDrawer = document.getElementById('detail-drawer');
+      const zoomInBtn = document.getElementById('zoom-in-btn');
+      const zoomOutBtn = document.getElementById('zoom-out-btn');
+      const zoomFitBtn = document.getElementById('zoom-fit-btn');
+      const zoomLabel = document.getElementById('zoom-label');
+      const graphViewport = document.getElementById('graph-viewport');
+
+      let currentScale = 100;
+
+      // 筛选视角切换
+      filterTabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const filter = tab.getAttribute('data-filter');
+          filterTabs.forEach((t) => {
+            t.classList.remove('bg-primary-container', 'text-on-primary');
+            t.classList.add('text-on-surface-variant', 'hover:bg-surface-container-low', 'hover:text-on-surface');
+          });
+          tab.classList.add('bg-primary-container', 'text-on-primary');
+          tab.classList.remove('text-on-surface-variant', 'hover:bg-surface-container-low', 'hover:text-on-surface');
+
+          edgeGroups.forEach((edge) => {
+            const type = edge.getAttribute('data-type');
+            if (filter === 'all' || type === filter) {
+              edge.style.opacity = '1';
+            } else {
+              edge.style.opacity = '0.12';
+            }
+          });
+        });
+      });
+
+      // 角色搜索高亮
+      searchInput.addEventListener('input', (e) => {
+        const query = e.target.value.trim();
+        nodeCards.forEach((card) => {
+          const name = card.getAttribute('data-name') || '';
+          if (!query || name.includes(query)) {
+            card.style.opacity = '1';
+          } else {
+            card.style.opacity = '0.25';
+          }
+        });
+      });
+
+      // 节点点击选中态切换
+      nodeCards.forEach((card) => {
+        card.addEventListener('click', () => {
+          nodeCards.forEach((c) => {
+            c.classList.remove('border-[1.5px]', 'border-[#171717]');
+            c.classList.add('border', 'border-outline-variant');
+          });
+          card.classList.remove('border', 'border-outline-variant');
+          card.classList.add('border-[1.5px]', 'border-[#171717]');
+        });
+      });
+
+      // 缩放控制
+      function updateZoom(nextScale) {
+        currentScale = Math.min(140, Math.max(70, nextScale));
+        zoomLabel.textContent = currentScale + '%';
+        graphViewport.style.transform = `scale(${currentScale / 100})`;
+      }
+
+      zoomInBtn.addEventListener('click', () => updateZoom(currentScale + 10));
+      zoomOutBtn.addEventListener('click', () => updateZoom(currentScale - 10));
+      zoomFitBtn.addEventListener('click', () => updateZoom(100));
+
+      // 收起/展开右侧详情抽屉
+      toggleDrawerBtn.addEventListener('click', () => {
+        detailDrawer.classList.toggle('hidden');
+      });
+    })();
+  </script>
+</body></html>

@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>网文创作工作台 — 卷与章</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface": "#fbf9f9",
+            "tertiary-fixed-dim": "#cac6c4",
+            "on-tertiary-container": "#868382",
+            "primary-fixed-dim": "#c8c6c5",
+            "background": "#fbf9f9",
+            "on-primary-fixed-variant": "#474746",
+            "on-secondary-fixed-variant": "#005320",
+            "on-primary-container": "#858383",
+            "on-secondary-fixed": "#002109",
+            "surface-tint": "#5f5e5e",
+            "tertiary": "#000000",
+            "surface-container-high": "#e9e8e7",
+            "outline": "#747878",
+            "secondary": "#006e2d",
+            "surface-variant": "#e3e2e2",
+            "on-tertiary": "#ffffff",
+            "on-secondary": "#ffffff",
+            "on-background": "#1b1c1c",
+            "primary-container": "#1c1b1b",
+            "secondary-fixed": "#7ffc97",
+            "on-surface-variant": "#444748",
+            "tertiary-fixed": "#e6e2df",
+            "error-container": "#ffdad6",
+            "surface-bright": "#fbf9f9",
+            "secondary-fixed-dim": "#62df7d",
+            "outline-variant": "#c4c7c7",
+            "surface-container-low": "#f5f3f3",
+            "surface-container": "#efeded",
+            "on-surface": "#1b1c1c",
+            "inverse-on-surface": "#f2f0f0",
+            "surface-dim": "#dbdad9",
+            "on-primary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "inverse-primary": "#c8c6c5",
+            "on-primary-fixed": "#1c1b1b",
+            "on-tertiary-fixed": "#1c1b1a",
+            "tertiary-container": "#1c1b1a",
+            "primary-fixed": "#e5e2e1",
+            "surface-container-highest": "#e3e2e2",
+            "surface-container-lowest": "#ffffff",
+            "inverse-surface": "#303031",
+            "on-error": "#ffffff",
+            "primary": "#000000",
+            "secondary-container": "#7cf994",
+            "error": "#ba1a1a",
+            "on-error-container": "#93000a",
+            "on-tertiary-fixed-variant": "#484645"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "margin": "1.5rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "gutter": "1rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Geist"],
+            "headline-lg": ["Geist"],
+            "label-sm": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "body-lg": ["Geist"],
+            "body-md": ["Geist"],
+            "headline-sm": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["Geist"],
+            "body-sm": ["Geist"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col">
+<!-- TopNavBar (40px height) -->
+<header class="sticky top-0 z-40 w-full h-10 bg-surface-container-low border-b border-outline-variant flex justify-between items-center px-6">
+<div class="flex items-center gap-3">
+<button aria-label="返回" class="p-1 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center justify-center" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<div class="h-3.5 w-px bg-outline-variant"></div>
+<nav aria-label="面包屑导航" class="flex items-center gap-1.5 font-label-md text-label-md">
+<a class="text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">作品库</a>
+<span class="text-outline">›</span>
+<a class="text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">星海归途</a>
+<span class="text-outline">›</span>
+<span class="text-on-surface font-semibold">卷与章</span>
+</nav>
+</div>
+<div class="flex items-center gap-2.5">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(22,163,74,0.10); color: #166534;"><span class="w-1.5 h-1.5 rounded-full" style="background-color: #166534;"></span><span>已就绪</span></div>
+<button aria-label="收起右侧栏" class="p-1 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center justify-center" id="toggle-sidebar-btn" title="收起或展开右侧栏" type="button">
+<span class="material-symbols-outlined">view_sidebar</span>
+</button>
+</div>
+</header>
+<!-- Main Workspace Canvas -->
+<main class="flex-1 w-full max-w-[1440px] mx-auto px-6 pt-5 pb-12">
+<!-- Toolbar Control Row -->
+<div class="flex flex-wrap items-center justify-between gap-4 mb-5">
+<!-- Left: Segmented Control -->
+<div class="inline-flex items-center p-0.5 bg-surface-container-low border border-outline-variant rounded-lg">
+<button class="view-tab px-3 py-1 rounded font-label-md text-label-md bg-surface-container-lowest text-on-surface border border-outline-variant transition-colors duration-150" data-view="tree" type="button">
+          大纲树
+        </button>
+<button class="view-tab px-3 py-1 rounded font-label-md text-label-md text-on-surface-variant hover:text-on-surface border border-transparent transition-colors duration-150" data-view="list" type="button">
+          章节列表
+        </button>
+</div>
+<!-- Right: Filter Pills & Primary CTA -->
+<div class="flex items-center gap-3">
+<div class="inline-flex items-center gap-1.5">
+<button class="filter-pill px-3 py-1 rounded-full font-label-sm text-label-sm bg-primary text-on-primary transition-colors duration-150" data-filter="all" type="button">
+            全部
+          </button>
+<button class="filter-pill px-3 py-1 rounded-full font-label-sm text-label-sm bg-surface-container-low text-on-surface-variant border border-outline-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" data-filter="done" type="button">
+            已完稿
+          </button>
+<button class="filter-pill px-3 py-1 rounded-full font-label-sm text-label-sm bg-surface-container-low text-on-surface-variant border border-outline-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" data-filter="todo" type="button">
+            待写作
+          </button>
+</div>
+<button class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-primary text-on-primary hover:bg-primary-container font-label-md text-label-md transition-colors duration-150" type="button">
+<span>+ 新建卷</span>
+</button>
+</div>
+</div>
+<!-- Two-Column Body -->
+<div class="flex flex-col lg:flex-row items-start gap-4">
+<!-- Left Main Column (~68% width) -->
+<section class="w-full lg:w-[68%] flex flex-col gap-3 transition-all duration-150" id="main-outline-col">
+<!-- Volume 1 (Collapsed State) -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<button class="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-surface-container-low transition-colors duration-150" id="vol1-toggle" type="button">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-on-surface-variant" id="vol1-chevron">chevron_right</span>
+<span class="font-headline-sm text-headline-sm text-on-surface">第一卷 荒星启航</span>
+<span class="font-body-sm text-body-sm" style="color: #525252;">· 4 单元 · 16 事件</span>
+</div>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(22,163,74,0.10); color: #166534;"><span class="w-1.5 h-1.5 rounded-full" style="background-color: #166534;"></span><span>已完稿</span></span>
+</button>
+<div class="hidden border-t border-outline-variant px-4 py-3 bg-surface-container-low text-on-surface-variant font-body-sm text-body-sm" id="vol1-body">
+            第一卷包含 4 个叙事单元与 16 个已完稿事件，总计 54,200 字。
+          </div>
+</div>
+<!-- Volume 3 (Expanded State) -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<!-- Volume Header -->
+<div class="px-4 py-3 border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-on-surface-variant">expand_more</span>
+<h2 class="font-headline-sm text-headline-sm text-on-surface">第三卷 沉星回廊</h2>
+</div>
+<button class="px-3 py-1 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-md text-label-md transition-colors duration-150" type="button">
+              编辑卷纲
+            </button>
+</div>
+<!-- Expanded Unit -->
+<div class="bg-surface-container-lowest">
+<div class="px-4 py-2.5 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2 pl-2">
+<span class="material-symbols-outlined text-on-surface-variant">expand_more</span>
+<span class="font-label-md text-label-md text-on-surface font-semibold">第二单元 孤舰余火</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant" style="color: #525252;">· 4 事件</span>
+</div>
+</div>
+<!-- Event Rows -->
+<div class="divide-y divide-outline-variant" id="event-list">
+<!-- Event 40 -->
+<div class="event-row px-4 py-3 pl-8 flex items-center justify-between gap-4 cursor-pointer hover:bg-surface-container-low transition-colors duration-150" data-id="40" data-status="done" role="button" tabindex="0">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2 mb-0.5">
+<span class="font-label-md text-label-md text-on-surface font-semibold">事件 40 · 跃迁引擎失压</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate" style="color: #525252;">
+                    远航舰穿过碎星带时主引擎冷却管路破裂，林澈在零重力舱室完成紧急封堵。
+                  </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant" style="color: #525252;">3,240 字</span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(22,163,74,0.10); color: #166534;"><span class="w-1.5 h-1.5 rounded-full" style="background-color: #166534;"></span><span>已完稿</span></span>
+</div>
+</div>
+<!-- Event 41 -->
+<div class="event-row px-4 py-3 pl-8 flex items-center justify-between gap-4 cursor-pointer hover:bg-surface-container-low transition-colors duration-150" data-id="41" data-status="done" role="button" tabindex="0">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2 mb-0.5">
+<span class="font-label-md text-label-md text-on-surface font-semibold">事件 41 · 旧时代星图残片</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate" style="color: #525252;">
+                    苏砚从废弃信标中解析出残缺的旧纪元航线坐标，指向沉星回廊深处的未知星港。
+                  </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant" style="color: #525252;">3,510 字</span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(22,163,74,0.10); color: #166534;"><span class="w-1.5 h-1.5 rounded-full" style="background-color: #166534;"></span><span>已完稿</span></span>
+</div>
+</div>
+<!-- Event 42 (Selected State) -->
+<div class="event-row px-4 py-3 pl-8 flex items-center justify-between gap-4 cursor-pointer bg-surface-container-low transition-colors duration-150" data-id="42" data-status="writing" role="button" tabindex="0">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2 mb-0.5">
+<span class="font-label-md text-label-md text-on-surface font-semibold">事件 42 · 星港余烬</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate" style="color: #525252;">
+                    孤舰停靠在半毁的补给星港，周舰长带队搜寻反应堆残余燃料并遭遇自动防御哨戒。
+                  </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant" style="color: #525252;">2,180 字</span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm" style="background-color: rgba(217,119,6,0.12); color: #854D0E;"><span class="w-1.5 h-1.5 rounded-full" style="background-color: #B45309;"></span><span>写作中</span></span>
+</div>
+</div>
+<!-- Event 43 -->
+<div class="event-row px-4 py-3 pl-8 flex items-center justify-between gap-4 cursor-pointer hover:bg-surface-container-low transition-colors duration-150" data-id="43" data-status="todo" role="button" tabindex="0">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2 mb-0.5">
+<span class="font-label-md text-label-md text-on-surface font-semibold">事件 43 · 静默航道抉择</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate" style="color: #525252;">
+                    面对前方高辐射静默区与绕行方案的燃料赤字，舰桥必须在黎明前做出最终航向决断。
+                  </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm bg-surface-container-low text-on-surface-variant border border-outline-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-outline"></span>
+<span>计划中</span>
+</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- Right Event Quick View Panel (~32% width) -->
+<aside class="w-full lg:w-[32%] bg-surface-container-lowest border border-outline-variant rounded-lg p-4 flex flex-col gap-4" id="event-detail-panel">
+<div class="flex items-start justify-between gap-2 pb-3 border-b border-outline-variant">
+<div>
+<h3 class="font-headline-sm text-headline-sm text-on-surface" id="detail-title">事件 42 · 星港余烬</h3>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5" id="detail-location" style="color: #525252;">第三卷 沉星回廊 · 第二单元 孤舰余火</p>
+</div>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label-sm text-label-sm shrink-0" id="detail-status-badge" style="background-color: rgba(217,119,6,0.12); color: #854D0E;"><span class="w-1.5 h-1.5 rounded-full" style="background-color: #B45309;"></span><span>写作中</span></span>
+</div>
+<div class="flex flex-col gap-3">
+<div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1.5" style="color: #525252;">出场角色</div>
+<div class="flex flex-wrap gap-1.5" id="detail-characters">
+<span class="px-2.5 py-0.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant">林澈</span>
+<span class="px-2.5 py-0.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant">苏砚</span>
+<span class="px-2.5 py-0.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant">周舰长</span>
+</div>
+</div>
+<div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1.5" style="color: #525252;">关联伏笔</div>
+<div class="flex flex-wrap gap-1.5" id="detail-foreshadowing">
+<span class="px-2.5 py-0.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant">星图校验码</span>
+</div>
+</div>
+<div>
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1.5" style="color: #525252;">简要剧情目标</div>
+<p class="font-body-md text-body-md text-on-surface leading-relaxed" id="detail-goal">
+              借星港补给与旧型自动防御系统的交锋，完成燃料回收并引出旧时代星图校验码的异常信号，为下一章静默航道的抉择埋下时间压力。
+            </p>
+</div>
+</div>
+<div class="pt-3 border-t border-outline-variant flex items-center gap-2">
+<button class="flex-1 px-3 py-1.5 rounded bg-primary text-on-primary hover:bg-primary-container font-label-md text-label-md transition-colors duration-150 text-center" type="button">
+            打开正文编辑
+          </button>
+<button class="flex-1 px-3 py-1.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-md text-label-md transition-colors duration-150 text-center" type="button">
+            派发 AI 续写
+          </button>
+</div>
+</aside>
+</div>
+</main>
+<!-- Bottom Status Bar (28px height) -->
+<footer class="fixed bottom-0 left-0 w-full z-50 h-7 bg-surface-container-low border-t border-outline-variant flex justify-between items-center px-6">
+<div class="flex items-center gap-2 font-mono-sm text-mono-sm text-on-surface-variant">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: #16A34A;"></span>
+<span>已加载 · 42 章 · 12.8 万字 · 已连 Orca · 派发：白金网络作家</span>
+</div>
+</footer>
+<script>
+    const eventData = {
+      "40": {
+        title: "40 · 跃迁引擎失压",
+        location: "第三卷 沉星回廊 · 第二单元 孤舰余火",
+        statusText: "已完稿",
+        statusType: "done",
+        characters: ["林澈", "周舰长"],
+        foreshadowing: ["冷却管路暗伤"],
+        goal: "通过突发的跃迁引擎失压危机，确立孤舰在深空中的脆弱处境，展现林澈在极端环境下的工程决断力。"
+      },
+      "41": {
+        title: "41 · 旧时代星图残片",
+        location: "第三卷 沉星回廊 · 第二单元 孤舰余火",
+        statusText: "已完稿",
+        statusType: "done",
+        characters: ["苏砚", "林澈"],
+        foreshadowing: ["星图校验码"],
+        goal: "苏砚完成旧纪元信标解码，揭示沉星回廊深处存在未被记录的补给星港，推动舰队改变原定航线。"
+      },
+      "42": {
+        title: "42 · 星港余烬",
+        location: "第三卷 沉星回廊 · 第二单元 孤舰余火",
+        statusText: "写作中",
+        statusType: "writing",
+        characters: ["林澈", "苏砚", "周舰长"],
+        foreshadowing: ["星图校验码"],
+        goal: "借星港补给与旧型自动防御系统的交锋，完成燃料回收并引出旧时代星图校验码的异常信号，为下一章静默航道的抉择埋下时间压力。"
+      },
+      "43": {
+        title: "43 · 静默航道抉择",
+        location: "第三卷 沉星回廊 · 第二单元 孤舰余火",
+        statusText: "计划中",
+        statusType: "todo",
+        characters: ["周舰长", "林澈", "苏砚"],
+        foreshadowing: ["静默区辐射异常"],
+        goal: "在燃料赤字与高辐射静默区之间做出最终航向决断，收束第二单元并开启沉星回廊核心篇章。"
+      }
+    };
+
+    // Toggle Volume 1
+    const vol1Toggle = document.getElementById("vol1-toggle");
+    const vol1Body = document.getElementById("vol1-body");
+    const vol1Chevron = document.getElementById("vol1-chevron");
+    vol1Toggle.addEventListener("click", () => {
+      const isHidden = vol1Body.classList.contains("hidden");
+      vol1Body.classList.toggle("hidden", !isHidden);
+      vol1Chevron.textContent = isHidden ? "expand_more" : "chevron_right";
+    });
+
+    // Segmented Control
+    document.querySelectorAll(".view-tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".view-tab").forEach(b => {
+          b.classList.remove("bg-surface-container-lowest", "text-on-surface", "border-outline-variant");
+          b.classList.add("text-on-surface-variant", "border-transparent");
+        });
+        btn.classList.add("bg-surface-container-lowest", "text-on-surface", "border-outline-variant");
+        btn.classList.remove("text-on-surface-variant", "border-transparent");
+      });
+    });
+
+    // Filter Pills
+    document.querySelectorAll(".filter-pill").forEach(pill => {
+      pill.addEventListener("click", () => {
+        const filter = pill.dataset.filter;
+        document.querySelectorAll(".filter-pill").forEach(p => {
+          p.classList.remove("bg-primary", "text-on-primary");
+          p.classList.add("bg-surface-container-low", "text-on-surface-variant", "border", "border-outline-variant");
+        });
+        pill.classList.add("bg-primary", "text-on-primary");
+        pill.classList.remove("bg-surface-container-low", "text-on-surface-variant", "border", "border-outline-variant");
+
+        document.querySelectorAll(".event-row").forEach(row => {
+          const status = row.dataset.status;
+          if (filter === "all") {
+            row.classList.remove("hidden");
+          } else if (filter === "done") {
+            row.classList.toggle("hidden", status !== "done");
+          } else if (filter === "todo") {
+            row.classList.toggle("hidden", status === "done");
+          }
+        });
+      });
+    });
+
+    // Event Row Selection
+    document.querySelectorAll(".event-row").forEach(row => {
+      row.addEventListener("click", () => {
+        document.querySelectorAll(".event-row").forEach(r => r.classList.remove("bg-surface-container-low"));
+        row.classList.add("bg-surface-container-low");
+
+        const data = eventData[row.dataset.id];
+        if (!data) return;
+
+        document.getElementById("detail-title").textContent = data.title;
+        document.getElementById("detail-location").textContent = data.location;
+        document.getElementById("detail-goal").textContent = data.goal;
+
+        const badge = document.getElementById("detail-status-badge");
+        if (data.statusType === "done") {
+          badge.style.backgroundColor = "rgba(22, 163, 74, 0.10)";
+          badge.style.color = "#16A34A";
+          badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full" style="background-color: #16A34A;"></span><span>${data.statusText}</span>`;
+        } else if (data.statusType === "writing") {
+          badge.style.backgroundColor = "rgba(212, 163, 0, 0.12)";
+          badge.style.color = "#D4A300";
+          badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full" style="background-color: #D4A300;"></span><span>${data.statusText}</span>`;
+        } else {
+          badge.style.backgroundColor = "#f5f3f3";
+          badge.style.color = "#444748";
+          badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-outline"></span><span>${data.statusText}</span>`;
+        }
+
+        const charEl = document.getElementById("detail-characters");
+        charEl.innerHTML = data.characters.map(c =>
+          `<span class="px-2.5 py-0.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant">${c}</span>`
+        ).join("");
+
+        const foreEl = document.getElementById("detail-foreshadowing");
+        foreEl.innerHTML = data.foreshadowing.map(f =>
+          `<span class="px-2.5 py-0.5 rounded-full bg-surface-container-low text-on-surface font-label-sm text-label-sm border border-outline-variant">${f}</span>`
+        ).join("");
+      });
+    });
+
+    // Toggle Right Sidebar
+    const toggleSidebarBtn = document.getElementById("toggle-sidebar-btn");
+    const detailPanel = document.getElementById("event-detail-panel");
+    const mainCol = document.getElementById("main-outline-col");
+    toggleSidebarBtn.addEventListener("click", () => {
+      const isHidden = detailPanel.classList.contains("hidden");
+      detailPanel.classList.toggle("hidden", !isHidden);
+      mainCol.classList.toggle("lg:w-[68%]", isHidden);
+      mainCol.classList.toggle("lg:w-full", !isHidden);
+    });
+  </script>
+</body></html>

@@ -108,7 +108,9 @@ test('V3 the dark palette tertiary ink clears WCAG AA on every dark surface', ()
   // at 3.73:1 on #111827 and 3.18:1 on #1E2636 — below the 4.5:1 AA floor.
   const darkAt = styles.indexOf('body[data-ds-dark-theme] .dn-root')
   const dark = styles.slice(darkAt, styles.indexOf('/* The root itself is included', darkAt))
-  const fallback = /--novel-workbench-theme-ink-3,\s*(#[0-9A-Fa-f]{6})/.exec(dark)
+  // The dark ink-3 may route through the Orca host fallback
+  // var(--orca-muted-foreground, #HEX); the regex reads the hex either way.
+  const fallback = /--novel-workbench-theme-ink-3,\s*(?:var\(--orca-[a-z-]+,\s*)?(#[0-9A-Fa-f]{6})/.exec(dark)
   assert.ok(fallback, 'the dark palette must declare an ink-3 fallback')
 
   const luminance = (hex) => {
@@ -126,12 +128,14 @@ test('V3 the dark palette tertiary ink clears WCAG AA on every dark surface', ()
   const ink = fallback[1]
   // The lightest surfaces the audit measured behind these labels. 5.0 is the
   // target rather than the bare 4.5 floor: 10px text needs margin.
-  for (const surface of ['#181E2B', '#1E2636']) {
+  // The real dark surfaces this palette paints 10-11px labels on (#171717 card,
+  // #262626 raised) plus the two the earlier audit measured.
+  for (const surface of ['#0A0A0A', '#171717', '#262626']) {
     assert.ok(contrast(ink, surface) >= 5.0,
       `dark ink-3 ${ink} must reach 5.0:1 on ${surface}, got ${contrast(ink, surface).toFixed(2)}`)
   }
   // It must remain a step below ink-2, or the three ink levels collapse into one.
-  const ink2 = /--novel-workbench-theme-ink-2,\s*(#[0-9A-Fa-f]{6})/.exec(dark)
+  const ink2 = /--novel-workbench-theme-ink-2,\s*(?:var\(--orca-[a-z-]+,\s*)?(#[0-9A-Fa-f]{6})/.exec(dark)
   assert.ok(ink2, 'the dark palette must declare ink-2')
   assert.ok(luminance(ink) < luminance(ink2[1]), 'ink-3 stays dimmer than ink-2')
 })
@@ -404,7 +408,10 @@ test('V3 the overview scrolls inside its own gutters', () => {
   // clipped at the fold and the content ran edge to edge. The container belongs on
   // the view's own root because index.js mounts it with no wrapper.
   const view = readFileSync(resolve(CLIENT_DIR, 'views/overview.js'), 'utf8')
-  assert.match(view, /className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain px-4 py-6 space-y-5 md:px-8 md:py-7 md:space-y-6'/, 'the overview root is the scroll container, with the frame gutters restored at md')
+  // Frame 02 draws the page inside a centred 1120px measure with its own padding, so
+  // the view's root is the scroll container and an inner column owns the gutters.
+  assert.match(view, /className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain'/, 'the overview root is the scroll container')
+  assert.match(view, /className: 'w-full max-w-\[1120px\] mx-auto px-6 pt-8 pb-14 space-y-6'/, 'and the frame measure owns the page gutters')
 })
 
 test('V3 the base layer clears the platform button fill', () => {
@@ -462,8 +469,10 @@ test('V3 the phone reflow of 卷与章 and the chapter page is backed by generat
   // styles.js now, not Tailwind breakpoints (see the stacking test below).
   const REQUIRED = [
     'md:flex-row', 'md:items-center', 'md:justify-between',
-    'md:flex-none', 'md:pl-0', 'md:px-6', 'md:gap-3',
-    'sm:grid-cols-3', 'lg:grid-cols-6', 'sm:grid-cols-2',
+    'md:flex-none', 'md:pl-0', 'md:px-6',
+    // The overview's frame-02 folds (设定资产摘要 six-up, 其他工作区 seven-up, the
+    // 12-column info row) and the phone stacks that go with them.
+    'sm:grid-cols-3', 'sm:grid-cols-4', 'lg:grid-cols-7', 'lg:grid-cols-12',
   ]
   // Tailwind escapes a class's punctuation in the selector, so the sheet is searched
   // for the escaped form rather than the class as written.
@@ -503,15 +512,15 @@ test('V3 the overview states the frame 02 palette rather than the host theme', (
   // The overview was the last stage still drawing its shell from --dn-* tokens. It now
   // copies frame 02's classes, whose colours are declared in tailwind.config.cjs.
   const view = readFileSync(resolve(CLIENT_DIR, 'views/overview.js'), 'utf8')
-  assert.match(view, /border border-border rounded-lg bg-panel/, 'the hero uses the frame panel')
-  assert.match(view, /text-2xl font-bold text-primary tracking-tight/, 'the title uses the frame type')
-  // 卷与章 became the page's single main entry, so the frame's one emphasised panel
-  // is what carries the page; the other stages are the demoted row beneath it.
+  // Frame 02 opens with the work's title and premise as plain type (no bordered hero
+  // panel), so the palette lands through the type roles, not a frame surface.
+  assert.match(view, /font-headline-lg text-headline-lg text-on-surface/, 'the title uses the frame type')
+  assert.match(view, /font-body-lg text-body-lg text-on-surface-variant leading-relaxed line-clamp-4 md:line-clamp-none/, 'the premise is the frame body, clamped on a phone and open on the desktop')
+  // 卷与章 is the page's single main entry; the other stages are the row beneath it.
   assert.match(view, /'data-dn-main-entry': 'true'/, '卷与章 is the overview’s main entry')
-  assert.match(view, /grid grid-cols-1 gap-2\.5 sm:grid-cols-2 md:grid-cols-4/, 'the main entry states its four metrics')
-  assert.match(view, /grid grid-cols-2 gap-2\.5 sm:grid-cols-3 lg:grid-cols-6/, '次级功能模块 is one flat six-up row, folded on a phone')
-  assert.match(view, /grid grid-cols-1 gap-4 md:grid-cols-2/, '作品信息 and 设定进度 share the frame two-column row, stacked on a phone')
-  assert.match(view, /line-clamp-4 md:line-clamp-none/, 'the premise is clamped on a phone so the hero stays a summary, and unclamped on the desktop frame')
+  assert.match(view, /grid grid-cols-2 lg:grid-cols-4 border-t border-outline-variant/, 'the main entry states its four metrics')
+  assert.match(view, /grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3/, '其他工作区 is the frame seven-up row, folded on a phone')
+  assert.match(view, /grid grid-cols-1 lg:grid-cols-12 gap-4/, '设定资产摘要 and 最近编辑 share the frame two-column row, stacked on a phone')
 })
 
 

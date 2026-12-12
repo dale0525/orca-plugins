@@ -1,15 +1,15 @@
-// Novel Workbench workbench V2 — shell chrome: top bar, left navigation, status line.
+// Novel Workbench workbench V2 — shell chrome: top bar and status line.
 // These components render the workbench frame only; every stage's content lives
 // under views/ and receives its data from the root component.
 
 /**
  * The single workbench top bar: the navigation chain, live status, and pane controls.
  *
- * The chain IS the navigation now that the left 工作区导航 column is gone. It is a
- * hierarchy rather than a list of equals, so it is separated by '›' and read from
- * the left: 作品库 › 作品 › 阶段 › 文件. Every ancestor is a control and the last
- * crumb is the page the writer is already on, which is why it is stated rather than
- * offered.
+ * Frame 01/02/03/04/05/06 draw the same 40px bar: a book glyph (or a way back),
+ * a hairline, the breadcrumb chain read left to right, then a status pill and the
+ * collapse control at the right. The bar is deliberately thin — it is chrome
+ * around the workbench, not a second header — so it states location and state and
+ * gets out of the way.
  *
  * @param {{project: object|null, stageLabelText: string, fileLabel: string, status: object|null,
  *   chatCollapsed: boolean, canToggleChat: boolean, onToggleChat: Function,
@@ -20,39 +20,28 @@
 function crumbSeparator(key) {
   return h('span', {
     key,
-    className: 'w-3 h-3 text-muted flex-none flex items-center justify-center',
+    className: 'text-ink-3 flex-none flex items-center justify-center',
     'data-dn-crumb-sep': 'true',
     'aria-hidden': 'true',
   }, h(Icon, { name: 'chevronRight', size: 12 }))
 }
 
 function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatCollapsed, canToggleChat, onToggleChat, onCollapse, onOpenLibrary, onOpenOverview, onOpenStage, back, mobile, extraActions = null }) {
-  // Frame 01 draws the capsule with a leading dot and a short label, and band 3
-  // specs the resting text as 已就绪. The capsule used to disappear whenever no
-  // stage had reported anything, which left the top bar's right cluster looking
-  // like it had lost a control; the idle wording is a statement about the
-  // workbench being mounted and readable, not a claim about a save.
+  // The capsule always states something: the idle wording is a statement that the
+  // workbench is mounted and readable, not a claim about a save.
   const statusLabel = status && status.label ? status.label : '已就绪'
   const statusTone = status && status.tone ? status.tone : 'ok'
 
-  // Without a work the chain is the gallery alone: naming a work the writer has not
-  // opened would be misleading.
-  // Frame 02 writes the chain as spans in a `space-x-1.5 text-xs text-secondary` nav:
-  // an ancestor is `hover:text-primary cursor-pointer transition-colors` and the page
-  // the writer is on is `text-primary font-medium`.
-  // The frame draws every crumb as a span, so a crumb that has to be a control (the
-  // ancestors, and 作品库 when it is the only one) sheds the UA button face first.
-  // `truncate` is what keeps a deep chain from wrapping the bar into two lines at
-  // mobile width. Without it every crumb is `white-space: normal`, and the longest
-  // chain renders 53px of content into a 48px bar, where `.dn-root`'s
-  // `overflow: hidden` clips it silently.
-  const CRUMB_BTN = 'appearance-none bg-transparent border-0 p-0 m-0 text-xs truncate '
+  // Frame 02's chain: an ancestor is `text-on-surface-variant hover:text-on-surface`
+  // and the page the writer is on is `text-on-surface font-medium`. The frame draws
+  // every crumb as a span, so a crumb that has to be a control sheds the UA button
+  // face first. `truncate` is what keeps a deep chain from wrapping the bar into two
+  // lines at mobile width.
+  const CRUMB_BTN = 'appearance-none bg-transparent border-0 p-0 m-0 text-label-md font-label-md truncate '
     + 'cursor-pointer transition-colors'
-  const CRUMB = CRUMB_BTN + ' text-secondary hover:text-primary'
-  // The crumb the writer is on is drawn as a span, not a button, so it does not
-  // inherit CRUMB_BTN and needs the same treatment on its own.
-  const CRUMB_CURRENT = 'text-primary font-medium truncate'
-  const CRUMB_CURRENT_BTN = CRUMB_BTN + ' ' + CRUMB_CURRENT
+  const CRUMB = CRUMB_BTN + ' text-ink-2 hover:text-ink'
+  const CRUMB_CURRENT = 'text-label-md font-label-md text-ink font-medium truncate'
+  const CRUMB_CURRENT_BTN = CRUMB_BTN + ' text-ink font-medium'
   const crumbs = [h('button', {
     key: 'library',
     type: 'button',
@@ -64,8 +53,6 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
 
   if (project) {
     crumbs.push(crumbSeparator('sep-1'))
-    // The work's own name opens its overview: that page is the work's front page,
-    // and it is the one route every other stage can return to.
     crumbs.push(h('button', {
       key: 'project',
       type: 'button',
@@ -76,13 +63,8 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
     }, project.title))
     crumbs.push(crumbSeparator('sep-2'))
     if (fileLabel) {
-      // A file is one layer below its stage, so the stage names where the writer is
-      // and the file names which document, and only the file is the page itself.
-      //
-      // The stage crumb is a control, not a label: opening a chapter used to be a
-      // one-way trip, because the only route back to the list was the left
-      // navigation and the chapter row had already moved the writer off 卷与章. The
-      // ancestor that owns the list has to be clickable or the list is unreachable.
+      // A file is one layer below its stage, so the stage is a control that returns
+      // to the list it owns, and the file is the page the writer is on.
       crumbs.push(h('button', {
         key: 'stage',
         type: 'button',
@@ -98,62 +80,54 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
     }
   }
 
-  // The mobile form has room for roughly one character per level — the back control
-  // beside the chain is what navigates — so the bar names the page the writer is on
-  // and nothing else. The last crumb is that page by construction, so collapsing to
-  // it cannot drift from what the desktop chain names.
+  // The mobile form has room for roughly one character per level, so the bar names
+  // the page the writer is on and nothing else; the back control beside it navigates.
   const chain = mobile ? crumbs.slice(-1) : crumbs
 
   // Frame 02's capsule is one shape; the workbench keeps three tones on it, so the
   // tone swaps the colour triple and nothing else.
   const CAPSULE_TONE = {
-    ok: 'bg-teal-glow border-teal/30 text-teal',
-    warn: 'bg-amber-500/10 border-amber-500/30 text-amber-500',
-    error: 'bg-red-500/10 border-red-500/30 text-red-500',
+    ok: 'border-ok/25 bg-ok/10 text-ok',
+    warn: 'border-warn/30 bg-warn/10 text-warn',
+    danger: 'border-danger/30 bg-danger/10 text-danger',
+    error: 'border-danger/30 bg-danger/10 text-danger',
   }
-  const ICON_BTN = 'p-1.5 border border-border hover:border-slate-600 rounded bg-raised '
-    + 'text-secondary hover:text-primary transition-colors'
+  const ICON_BTN = 'w-6 h-6 rounded flex items-center justify-center flex-none '
+    + 'text-ink-2 hover:text-ink hover:bg-hover transition-colors'
 
-  return h('header', { className: 'h-12 border-b border-border bg-panel flex-none flex items-center justify-between px-4 z-50' },
-    h('div', { className: 'flex items-center space-x-3 min-w-0 flex-1' },
-      // The identity mark's slot carries the way back. At mobile width the chain
-      // truncates, so the writer can tell there are ancestors above without always
-      // being able to read them; navigation must not depend on reading the chain.
-      // The gallery is the root, so there the mark states who this is instead.
+  return h('header', { className: 'h-10 flex-none flex items-center justify-between gap-3 px-6 border-b border-line bg-raised z-50' },
+    h('div', { className: 'flex items-center gap-3 min-w-0 flex-1' },
+      // Frame 02 gives the identity slot to the way back whenever there is a parent
+      // to return to; the gallery is the root, so there it states who this is with
+      // the open-book glyph the frames draw. 导航不能依赖读面包屑,所以返回键常驻.
       back
         ? h('button', {
           type: 'button',
-          className: 'w-6 h-6 border border-border rounded flex items-center justify-center '
-            + 'text-secondary hover:text-primary hover:border-slate-600 transition-colors flex-none',
+          className: ICON_BTN,
           'data-dn-back': 'true',
           'aria-label': back.label,
           title: back.label,
           onClick: back.onClick,
-        }, h(Icon, { name: 'back', size: 14 }))
-        : h('div', {
-          className: 'w-6 h-6 border border-border rounded flex items-center justify-center '
-            + 'font-bold text-xs text-primary font-mono bg-raised flex-none',
+        }, h(Icon, { name: 'back', size: 16 }))
+        : h('span', {
+          className: 'w-6 h-6 flex items-center justify-center text-ink-2 flex-none',
           'aria-hidden': 'true',
-        }, 'DN'),
-      // The design separates the identity mark from the chain with a hairline, so the
-      // bar reads as identity | location | state | controls rather than one run.
-      h('div', { className: 'h-4 w-[1px] bg-border', 'aria-hidden': 'true' }),
-      h('nav', { className: 'flex items-center space-x-1.5 text-xs text-secondary min-w-0', 'aria-label': '当前位置' }, chain),
+          'data-dn-mark': 'book',
+        }, h(Icon, { name: 'library', size: 17 })),
+      h('span', { className: 'h-3.5 w-px bg-line flex-none', 'aria-hidden': 'true' }),
+      h('nav', { className: 'flex items-center gap-1.5 min-w-0 truncate', 'aria-label': '当前位置' }, chain),
     ),
-    h('div', { className: 'flex items-center space-x-3' },
+    h('div', { className: 'flex items-center gap-2.5 flex-none' },
       extraActions,
-      h('div', {
-        className: 'flex items-center space-x-1.5 px-2.5 py-1 border rounded-full text-xs font-medium '
+      h('span', {
+        className: 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-label-sm text-label-sm '
           + (CAPSULE_TONE[statusTone] || CAPSULE_TONE.ok),
       },
         h('span', { className: 'w-1.5 h-1.5 rounded-full bg-current', 'aria-hidden': 'true' }),
         h('span', null, statusLabel),
       ),
-      // On the mobile form the two panes never share the screen, so "收起对话列"
-      // has nothing to collapse — the workbench already owns the whole column and
-      // the chat is not beside it. The control that returns to the conversation is
-      // the collapse button below, and the way back in is the composer entry, so
-      // this toggle is drawn only where a split actually exists.
+      // On the mobile form the two panes never share the screen, so "收起对话列" has
+      // nothing to collapse; the collapse button below is the way back to the chat.
       canToggleChat && !mobile
         ? h('button', {
           type: 'button',
@@ -161,7 +135,7 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
           onClick: onToggleChat,
           'aria-label': chatCollapsed ? '展开对话列' : '收起对话列',
           title: chatCollapsed ? '展开对话列' : '收起对话列（把宽度让给工作台）',
-        }, h(Icon, { name: 'chat', size: 14 }))
+        }, h(Icon, { name: 'chat', size: 15 }))
         : null,
       typeof onCollapse === 'function'
         ? h('button', {
@@ -170,7 +144,7 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
           onClick: onCollapse,
           'aria-label': '收起 网文创作工作台',
           title: '收起工作台，返回 Orca 默认界面',
-        }, h(Icon, { name: 'collapse', size: 14 }))
+        }, h(Icon, { name: 'collapse', size: 15 }))
         : null,
     ),
   )
@@ -180,23 +154,18 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
 /**
  * The bottom status line; the caller renders it only when there is real state.
  *
- * Frame 01 band 3 draws this as ONE left-aligned monospace run led by a state
- * dot and joined by interpuncts — 已加载 · 12 章 · 34 200 字. It used to spread
- * the items across the full width by giving the last one `margin-left: auto`,
- * which broke the run apart and left the separator semantics to the reader.
+ * Frames 01–06 draw this as ONE 28px left-aligned monospace run led by a state
+ * dot and joined by interpuncts — 已加载 · 42 章 · 12.8 万字 · 已连 Orca. It is a
+ * read, not a control row, so it holds nothing at the right edge; the old
+ * trailing English ("Synced") was a DSH leftover with no meaning here.
  *
  * @param {{items: Array}} props - status inputs; items are strings.
  * @returns {object} React element.
  */
 function WorkbenchStatus({ items }) {
   const list = Array.isArray(items) ? items.filter(Boolean) : []
-  const parts = []
-  list.forEach((item, index) => {
-    if (index > 0) parts.push(h('span', { key: 'sep-' + index, className: 'text-border' }, '·'))
-    parts.push(h('span', { key: String(item) + index }, item))
-  })
-  return h('footer', { className: 'flex items-center space-x-2 px-4 py-2 text-[11px] text-muted font-mono border-t border-border bg-panel' },
-    h('span', { className: 'w-1.5 h-1.5 rounded-full bg-teal', 'aria-hidden': 'true' }),
-    parts,
+  return h('footer', { className: 'h-7 flex-none flex items-center gap-2 px-6 border-t border-line bg-raised font-mono-sm text-mono-sm text-ink-2' },
+    h('span', { className: 'w-1.5 h-1.5 rounded-full bg-ok flex-none', 'aria-hidden': 'true' }),
+    h('span', { className: 'truncate' }, list.join(' · ')),
   )
 }

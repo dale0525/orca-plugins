@@ -49,6 +49,8 @@ const colors = {
   bg: role('--dn-surface'),
   panel: role('--dn-surface-1'),
   raised: role('--dn-surface-2'),
+  hover: role('--dn-hover'),
+  active: role('--dn-active'),
   line: role('--dn-line'),
   'line-soft': role('--dn-line-soft'),
   'line-strong': role('--dn-line-strong'),
@@ -84,6 +86,34 @@ const colors = {
   amber: role('--dn-warn'),
   emerald: role('--dn-ok'),
   red: role('--dn-danger'),
+  // Frame 01/02/03/04/05/06 (the Orca-aligned mockups) speak Material-3 role
+  // names. Each resolves to the same --dn-* role the workbench's own vocabulary
+  // uses, so a frame's class can be copied verbatim and still follow the palette.
+  // `primary` and `secondary` are deliberately left out: this file already binds
+  // those two to the workbench's own meanings (ink, muted text), and the views
+  // translate the frame's few uses of them by hand. `background` is added below as
+  // a synonym for `surface` (both read --dn-surface).
+  surface: role('--dn-surface'),
+  background: role('--dn-surface'),
+  'on-surface': role('--dn-ink'),
+  'on-background': role('--dn-ink'),
+  'on-surface-variant': role('--dn-ink-2'),
+  'surface-container-lowest': role('--dn-surface-1'),
+  'surface-container-low': role('--dn-surface-2'),
+  'surface-container': role('--dn-active'),
+  'surface-container-high': role('--dn-hover'),
+  'surface-container-highest': role('--dn-active'),
+  'inverse-surface': role('--dn-accent-hover'),
+  'inverse-on-surface': role('--dn-accent-ink'),
+  outline: role('--dn-ink-3'),
+  'outline-variant': role('--dn-line'),
+  'primary-container': role('--dn-accent'),
+  'on-primary': role('--dn-accent-ink'),
+  'secondary-container': role('--dn-ok'),
+  error: role('--dn-danger'),
+  'error-container': role('--dn-danger'),
+  'on-error-container': role('--dn-danger'),
+
   // Frames 10/13's grouped names.
   workbench: {
     bg: role('--dn-surface'),
@@ -141,13 +171,43 @@ const systemMono = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
  * token in styles.js for why. */
 const systemSerif = '"LXGW WenKai Mono", "LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", STSong, SimSun, serif'
 const fontFamily = {
-  headline: ['Inter', systemSans],
+  headline: ['Geist', systemSans],
   display: ['"Public Sans"', systemSans],
-  body: ['Inter', systemSans],
-  label: ['"Public Sans"', systemSans],
+  body: ['Geist', systemSans],
+  label: ['Geist', systemSans],
   mono: ['"JetBrains Mono"', systemMono],
   sans: [systemSans],
   serif: [systemSerif],
+  // The mockups name one family per type step (font-headline-lg, font-body-sm,
+  // …). Each is the same two stacks; the split only exists so a frame's class can
+  // be copied as written.
+  'headline-lg': ['Geist', systemSans],
+  'headline-md': ['Geist', systemSans],
+  'headline-sm': ['Geist', systemSans],
+  'body-lg': ['Geist', systemSans],
+  'body-md': ['Geist', systemSans],
+  'body-sm': ['Geist', systemSans],
+  'label-md': ['Geist', systemSans],
+  'label-sm': ['Geist', systemSans],
+  'mono-md': ['"JetBrains Mono"', systemMono],
+  'mono-sm': ['"JetBrains Mono"', systemMono],
+}
+
+/* The mockups' type scale, copied from the frames' own className sizes. A step
+ * carries size, line height, tracking and weight together, which is why a view
+ * that copies text-headline-sm gets the frame's exact type instead of Tailwind's
+ * stock 15px with no line height. */
+const fontSize = {
+  'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0em', fontWeight: '400' }],
+  'body-md': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '400' }],
+  'headline-md': ['18px', { lineHeight: '26px', letterSpacing: '-0.015em', fontWeight: '600' }],
+  'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.02em', fontWeight: '500' }],
+  'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0em', fontWeight: '400' }],
+  'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.02em', fontWeight: '600' }],
+  'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '400' }],
+  'label-md': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+  'body-lg': ['14px', { lineHeight: '20px', letterSpacing: '0em', fontWeight: '400' }],
+  'headline-sm': ['15px', { lineHeight: '22px', letterSpacing: '-0.01em', fontWeight: '600' }],
 }
 
 module.exports = {
@@ -156,5 +216,5 @@ module.exports = {
   content: [
     require('node:path').join(__dirname, 'client/**/*.js'),
   ],
-  theme: { extend: { colors, borderRadius, fontFamily } },
+  theme: { extend: { colors, borderRadius, fontFamily, fontSize } },
 }

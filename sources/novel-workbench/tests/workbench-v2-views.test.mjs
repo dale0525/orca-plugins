@@ -113,7 +113,7 @@ test('V2 library stage renders one card per work and a count badge', async () =>
   const cards = find(mini, tree, (node) => propsOf(node)['data-dn-card'] !== undefined)
   assert.equal(cards.length, 1, 'one card per project')
   assert.match(text(mini, cards[0]), /测试作品/)
-  assert.match(text(mini, tree), /1 个作品/)
+  assert.match(text(mini, tree), /共 1 部作品/)
   assert.equal(byClass(mini, tree, 'dn-empty').length, 0, 'a populated library shows no empty state')
 })
 
@@ -165,8 +165,8 @@ test('V2 新建作品 opens the wizard above the gallery, with visible feedback 
   // with the button unchanged. The click looked like it did nothing. It now opens
   // directly under the head, and the button itself reports the open state.
   const { tree, mini, element } = await renderStage('library')
-  const opener = buttonWith(mini, tree, '新建作品')[0]
-  assert.ok(opener, 'the library offers 新建作品')
+  const opener = buttonWith(mini, tree, '+ 新建作品')[0]
+  assert.ok(opener, 'the library offers + 新建作品')
   assert.equal(opener.props['aria-expanded'], 'false')
 
   opener.props.onClick()
@@ -187,7 +187,57 @@ test('V2 新建作品 opens the wizard above the gallery, with visible feedback 
   closer.props.onClick()
   const closed = await mini.render(element)
   assert.equal(find(mini, closed, (node) => propsOf(node)['data-dn-inception-wizard'] === 'true').length, 0)
-  assert.ok(buttonWith(mini, closed, '新建作品')[0], 'the button returns to its closed label')
+  assert.ok(buttonWith(mini, closed, '+ 新建作品')[0], 'the button returns to its closed label')
+})
+
+test('V2 an empty catalogue with the wizard open shows no "no match" prompt', async () => {
+  // When the catalogue is empty AND the writer has opened the create wizard, the
+  // page must not fall through to the "no search match" branch: there is no search
+  // in play, and the wizard is the content. The bug rendered 没有匹配「」的作品
+  // under an empty gallery the moment the wizard opened.
+  const { tree, mini, element } = await renderStage('library', { catalog: { schema_version: 1, projects: [], voices: [] } })
+  assert.match(text(mini, tree), /目录中暂无作品/, 'the empty prompt shows before the wizard opens')
+  const opener = buttonWith(mini, tree, '+ 新建作品')[0]
+  assert.ok(opener, 'the empty library still offers + 新建作品')
+  opener.props.onClick()
+  const opened = await mini.render(element)
+  assert.doesNotMatch(text(mini, opened), /没有匹配/, 'an empty catalogue is not an empty search result')
+  assert.equal(find(mini, opened, (node) => propsOf(node)['data-dn-inception-wizard'] === 'true').length, 1,
+    'the wizard is what the empty page shows')
+})
+
+test('V2 library search matches title and genre case-insensitively', async () => {
+  // Titles and genres can carry Latin letters (Starfall / Hard Sci-Fi), and the
+  // writer types them in whatever case comes to hand, so the filter lowercases both
+  // sides before comparing.
+  const sci = {
+    project_id: 'p1',
+    title: 'Starfall',
+    path: 'works/starfall',
+    current_stage: '01_novel',
+    chapter_count: 1,
+    chapters: [],
+    bible_summary: { book: { genre: 'Hard Sci-Fi', audience: '星际读者' } },
+  }
+  const { tree, mini, element } = await renderStage('library', { catalog: { schema_version: 1, projects: [sci], voices: [] } })
+  const input = find(mini, tree, (node) => propsOf(node)['aria-label'] === '搜索作品')[0]
+  assert.ok(input, 'the search field renders')
+
+  input.props.onChange({ target: { value: 'STAR' } })
+  let after = await mini.render(element)
+  assert.ok(find(mini, after, (node) => propsOf(node)['data-dn-card'] !== undefined).length === 1,
+    'an uppercase needle matches the Latin title')
+
+  const input2 = find(mini, after, (node) => propsOf(node)['aria-label'] === '搜索作品')[0]
+  input2.props.onChange({ target: { value: 'hard SCI-FI' } })
+  after = await mini.render(element)
+  assert.ok(find(mini, after, (node) => propsOf(node)['data-dn-card'] !== undefined).length === 1,
+    'a mixed-case genre needle matches too')
+
+  const input3 = find(mini, after, (node) => propsOf(node)['aria-label'] === '搜索作品')[0]
+  input3.props.onChange({ target: { value: 'zzz' } })
+  after = await mini.render(element)
+  assert.match(text(mini, after), /没有匹配/, 'a real non-match still says so')
 })
 
 test('V2-3 novel stage loads the chapter through the file route', async () => {

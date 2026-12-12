@@ -9249,19 +9249,19 @@ function StoryRoutingPanel({
 //
 // Everything is expressed with host theme tokens, so the workbench follows the
 // deployment's light/dark and community themes instead of hardcoding a palette.
-// Class names are `dn-`-prefixed and only ever applied inside the workbench root.
+// Class names are dn-prefixed and only ever applied inside the workbench root.
 
 const WORKBENCH_STYLE_ID = 'novel-workbench-v2'
 
-// The Tailwind utility sheet, generated from `tailwind.config.cjs` and injected
-// into this exact slot by `build.mjs`.
+// The Tailwind utility sheet, generated from tailwind.config.cjs and injected
+// into this exact slot by build-standalone.mjs.
 //
 // It stays a placeholder in the committed source so the tree reads without a build
 // and the structural tests can parse this file directly; the built bundle carries
 // the real CSS. One sheet is what keeps the workbench a single style source instead
 // of two competing ones: the utilities land in the same <style> tag as the rules
 // below, so nothing depends on which stylesheet the browser happened to apply first.
-const WORKBENCH_TAILWIND_CSS = ":where(.dn-root,.dn-root *,.dn-root :before,.dn-root :after){box-sizing:border-box;border-width:0;border-style:solid;border-color:var(--dn-line)}.dn-root .pointer-events-none{pointer-events:none}.dn-root .visible{visibility:visible}.dn-root .invisible{visibility:hidden}.dn-root .collapse{visibility:collapse}.dn-root .static{position:static}.dn-root .fixed{position:fixed}.dn-root .absolute{position:absolute}.dn-root .relative{position:relative}.dn-root .sticky{position:sticky}.dn-root .left-0{left:0}.dn-root .right-0{right:0}.dn-root .right-2{right:.5rem}.dn-root .top-0{top:0}.dn-root .top-1\\/2{top:50%}.dn-root .top-2{top:.5rem}.dn-root .isolate{isolation:isolate}.dn-root .z-50{z-index:50}.dn-root .m-0{margin:0}.dn-root .mx-auto{margin-left:auto;margin-right:auto}.dn-root .my-1{margin-top:.25rem;margin-bottom:.25rem}.dn-root .my-2{margin-top:.5rem;margin-bottom:.5rem}.dn-root .my-3{margin-top:.75rem;margin-bottom:.75rem}.dn-root .my-4{margin-top:1rem;margin-bottom:1rem}.dn-root .mb-1{margin-bottom:.25rem}.dn-root .mb-1\\.5{margin-bottom:.375rem}.dn-root .mb-2{margin-bottom:.5rem}.dn-root .mb-3{margin-bottom:.75rem}.dn-root .ml-3{margin-left:.75rem}.dn-root .ml-auto{margin-left:auto}.dn-root .mr-1\\.5{margin-right:.375rem}.dn-root .mr-2{margin-right:.5rem}.dn-root .mt-0\\.5{margin-top:.125rem}.dn-root .mt-1{margin-top:.25rem}.dn-root .mt-1\\.5{margin-top:.375rem}.dn-root .mt-2{margin-top:.5rem}.dn-root .mt-3{margin-top:.75rem}.dn-root .mt-4{margin-top:1rem}.dn-root .mt-auto{margin-top:auto}.dn-root .box-border{box-sizing:border-box}.dn-root .line-clamp-1{-webkit-line-clamp:1}.dn-root .line-clamp-1,.dn-root .line-clamp-2{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical}.dn-root .line-clamp-2{-webkit-line-clamp:2}.dn-root .line-clamp-4{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4}.dn-root .\\!block{display:block!important}.dn-root .block{display:block}.dn-root .inline-block{display:inline-block}.dn-root .inline{display:inline}.dn-root .flex{display:flex}.dn-root .inline-flex{display:inline-flex}.dn-root .table{display:table}.dn-root .grid{display:grid}.dn-root .contents{display:contents}.dn-root .hidden{display:none}.dn-root .h-1\\.5{height:.375rem}.dn-root .h-10{height:2.5rem}.dn-root .h-11{height:2.75rem}.dn-root .h-12{height:3rem}.dn-root .h-16{height:4rem}.dn-root .h-2\\.5{height:.625rem}.dn-root .h-20{height:5rem}.dn-root .h-3{height:.75rem}.dn-root .h-3\\.5{height:.875rem}.dn-root .h-4{height:1rem}.dn-root .h-5{height:1.25rem}.dn-root .h-6{height:1.5rem}.dn-root .h-7{height:1.75rem}.dn-root .h-8{height:2rem}.dn-root .h-9{height:2.25rem}.dn-root .h-\\[18px\\]{height:18px}.dn-root .h-\\[1px\\]{height:1px}.dn-root .h-full{height:100%}.dn-root .min-h-0{min-height:0}.dn-root .min-h-16{min-height:4rem}.dn-root .w-1{width:.25rem}.dn-root .w-1\\.5{width:.375rem}.dn-root .w-12{width:3rem}.dn-root .w-14{width:3.5rem}.dn-root .w-2\\.5{width:.625rem}.dn-root .w-20{width:5rem}.dn-root .w-3{width:.75rem}.dn-root .w-3\\.5{width:.875rem}.dn-root .w-4{width:1rem}.dn-root .w-5{width:1.25rem}.dn-root .w-6{width:1.5rem}.dn-root .w-8{width:2rem}.dn-root .w-\\[1px\\]{width:1px}.dn-root .w-auto{width:auto}.dn-root .w-full{width:100%}.dn-root .min-w-0{min-width:0}.dn-root .max-w-3xl{max-width:48rem}.dn-root .max-w-5xl{max-width:64rem}.dn-root .max-w-7xl{max-width:80rem}.dn-root .max-w-\\[13rem\\]{max-width:13rem}.dn-root .max-w-\\[22em\\]{max-width:22em}.dn-root .max-w-\\[70\\%\\]{max-width:70%}.dn-root .flex-1{flex:1 1 0%}.dn-root .flex-none{flex:none}.dn-root .flex-shrink-0{flex-shrink:0}.dn-root .shrink{flex-shrink:1}.dn-root .shrink-0{flex-shrink:0}.dn-root .grow{flex-grow:1}.dn-root .basis-\\[7rem\\]{flex-basis:7rem}.dn-root .border-collapse{border-collapse:collapse}.dn-root .-translate-x-1\\/2{--tw-translate-x:-50%}.dn-root .-translate-x-1\\/2,.dn-root .-translate-y-1\\/2{transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root .-translate-y-1\\/2{--tw-translate-y:-50%}.dn-root .transform{transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root .cursor-not-allowed{cursor:not-allowed}.dn-root .cursor-pointer{cursor:pointer}.dn-root .select-none{-webkit-user-select:none;-moz-user-select:none;user-select:none}.dn-root .select-text{-webkit-user-select:text;-moz-user-select:text;user-select:text}.dn-root .resize{resize:both}.dn-root .list-none{list-style-type:none}.dn-root .appearance-none{-webkit-appearance:none;-moz-appearance:none;appearance:none}.dn-root .grid-cols-1{grid-template-columns:repeat(1,minmax(0,1fr))}.dn-root .grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.dn-root .grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}.dn-root .flex-col{flex-direction:column}.dn-root .flex-wrap{flex-wrap:wrap}.dn-root .items-start{align-items:flex-start}.dn-root .items-center{align-items:center}.dn-root .items-baseline{align-items:baseline}.dn-root .items-stretch{align-items:stretch}.dn-root .justify-start{justify-content:flex-start}.dn-root .justify-end{justify-content:flex-end}.dn-root .justify-center{justify-content:center}.dn-root .justify-between{justify-content:space-between}.dn-root .gap-0\\.5{gap:.125rem}.dn-root .gap-1{gap:.25rem}.dn-root .gap-1\\.5{gap:.375rem}.dn-root .gap-2{gap:.5rem}.dn-root .gap-2\\.5{gap:.625rem}.dn-root .gap-3{gap:.75rem}.dn-root .gap-4{gap:1rem}.dn-root .gap-5{gap:1.25rem}.dn-root .gap-7{gap:1.75rem}.dn-root .gap-x-2{-moz-column-gap:.5rem;column-gap:.5rem}.dn-root .gap-y-0\\.5{row-gap:.125rem}.dn-root .gap-y-1\\.5{row-gap:.375rem}.dn-root :is(.space-x-1>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.25rem*var(--tw-space-x-reverse));margin-left:calc(.25rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-1\\.5>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.375rem*var(--tw-space-x-reverse));margin-left:calc(.375rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-2>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.5rem*var(--tw-space-x-reverse));margin-left:calc(.5rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-2\\.5>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.625rem*var(--tw-space-x-reverse));margin-left:calc(.625rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-3>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.75rem*var(--tw-space-x-reverse));margin-left:calc(.75rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-3\\.5>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.875rem*var(--tw-space-x-reverse));margin-left:calc(.875rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-4>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(1rem*var(--tw-space-x-reverse));margin-left:calc(1rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-y-0\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.125rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.125rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-1>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.25rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.25rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-1\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.375rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.375rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-2>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.5rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.5rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-2\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.625rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.625rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-3>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.75rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.75rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-3\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.875rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.875rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-4>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1.25rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-6>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1.5rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.5rem*var(--tw-space-y-reverse))}.dn-root :is(.divide-y>:not([hidden])~:not([hidden])){--tw-divide-y-reverse:0;border-top-width:calc(1px*(1 - var(--tw-divide-y-reverse)));border-bottom-width:calc(1px*var(--tw-divide-y-reverse))}.dn-root :is(.divide-border\\/60>:not([hidden])~:not([hidden])){border-color:color-mix(in srgb,var(--dn-line) 60%,transparent)}.dn-root :is(.divide-borderHairline>:not([hidden])~:not([hidden])){--tw-divide-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-divide-opacity, 1)*100%),transparent)}.dn-root :is(.divide-line\\/30>:not([hidden])~:not([hidden])){border-color:color-mix(in srgb,var(--dn-line) 30%,transparent)}.dn-root :is(.divide-line\\/40>:not([hidden])~:not([hidden])){border-color:color-mix(in srgb,var(--dn-line) 40%,transparent)}.dn-root .overflow-hidden{overflow:hidden}.dn-root .overflow-x-auto{overflow-x:auto}.dn-root .overflow-y-auto{overflow-y:auto}.dn-root .overscroll-contain{overscroll-behavior:contain}.dn-root .truncate{overflow:hidden;white-space:nowrap}.dn-root .text-ellipsis,.dn-root .truncate{text-overflow:ellipsis}.dn-root .whitespace-nowrap{white-space:nowrap}.dn-root .rounded{border-radius:var(--dn-radius-xs)}.dn-root .rounded-\\[6px\\]{border-radius:6px}.dn-root .rounded-\\[8px\\]{border-radius:8px}.dn-root .rounded-full{border-radius:9999px}.dn-root .rounded-lg{border-radius:var(--dn-radius-md)}.dn-root .rounded-md{border-radius:var(--dn-radius-sm)}.dn-root .border{border-width:1px}.dn-root .border-0{border-width:0}.dn-root .border-2{border-width:2px}.dn-root .border-b{border-bottom-width:1px}.dn-root .border-b-2{border-bottom-width:2px}.dn-root .border-l-2{border-left-width:2px}.dn-root .border-l-4{border-left-width:4px}.dn-root .border-t{border-top-width:1px}.dn-root .border-dashed{border-style:dashed}.dn-root .border-accent{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-accent\\/20{border-color:color-mix(in srgb,var(--dn-accent) 20%,transparent)}.dn-root .border-accent\\/30{border-color:color-mix(in srgb,var(--dn-accent) 30%,transparent)}.dn-root .border-accent\\/40{border-color:color-mix(in srgb,var(--dn-accent) 40%,transparent)}.dn-root .border-accent\\/50{border-color:color-mix(in srgb,var(--dn-accent) 50%,transparent)}.dn-root .border-accent\\/60{border-color:color-mix(in srgb,var(--dn-accent) 60%,transparent)}.dn-root .border-amber\\/40{border-color:color-mix(in srgb,var(--dn-warn) 40%,transparent)}.dn-root .border-border{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-border\\/50{border-color:color-mix(in srgb,var(--dn-line) 50%,transparent)}.dn-root .border-border\\/60{border-color:color-mix(in srgb,var(--dn-line) 60%,transparent)}.dn-root .border-borderHairline{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-borderHairline\\/60{border-color:color-mix(in srgb,var(--dn-line) 60%,transparent)}.dn-root .border-danger\\/40{border-color:color-mix(in srgb,var(--dn-danger) 40%,transparent)}.dn-root .border-ink-3{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-kind-character\\/20{border-color:color-mix(in srgb,var(--dn-kind-character) 20%,transparent)}.dn-root .border-line{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-line\\/40{border-color:color-mix(in srgb,var(--dn-line) 40%,transparent)}.dn-root .border-line\\/60{border-color:color-mix(in srgb,var(--dn-line) 60%,transparent)}.dn-root .border-ok\\/20{border-color:color-mix(in srgb,var(--dn-ok) 20%,transparent)}.dn-root .border-ok\\/30{border-color:color-mix(in srgb,var(--dn-ok) 30%,transparent)}.dn-root .border-teal\\/30{border-color:color-mix(in srgb,var(--dn-accent) 30%,transparent)}.dn-root .border-teal\\/40{border-color:color-mix(in srgb,var(--dn-accent) 40%,transparent)}.dn-root .border-transparent{border-color:transparent}.dn-root .border-violet\\/20{border-color:color-mix(in srgb,var(--dn-node-volume) 20%,transparent)}.dn-root .border-warn\\/20{border-color:color-mix(in srgb,var(--dn-warn) 20%,transparent)}.dn-root .border-warn\\/40{border-color:color-mix(in srgb,var(--dn-warn) 40%,transparent)}.dn-root .border-workbench-border{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-l-accent{--tw-border-opacity:1;border-left-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .bg-accent{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-accent\\/10{background-color:color-mix(in srgb,var(--dn-accent) 10%,transparent)}.dn-root .bg-accent\\/15{background-color:color-mix(in srgb,var(--dn-accent) 15%,transparent)}.dn-root .bg-accent\\/20{background-color:color-mix(in srgb,var(--dn-accent) 20%,transparent)}.dn-root .bg-accent\\/5{background-color:color-mix(in srgb,var(--dn-accent) 5%,transparent)}.dn-root .bg-amber\\/10{background-color:color-mix(in srgb,var(--dn-warn) 10%,transparent)}.dn-root .bg-bg{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-bg\\/50{background-color:color-mix(in srgb,var(--dn-surface) 50%,transparent)}.dn-root .bg-bg\\/60{background-color:color-mix(in srgb,var(--dn-surface) 60%,transparent)}.dn-root .bg-bg\\/70{background-color:color-mix(in srgb,var(--dn-surface) 70%,transparent)}.dn-root .bg-border{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-current{background-color:currentColor}.dn-root .bg-danger\\/10{background-color:color-mix(in srgb,var(--dn-danger) 10%,transparent)}.dn-root .bg-ink-2{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-kind-character\\/10{background-color:color-mix(in srgb,var(--dn-kind-character) 10%,transparent)}.dn-root .bg-line{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-ok\\/10{background-color:color-mix(in srgb,var(--dn-ok) 10%,transparent)}.dn-root .bg-panel{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-1) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-panel\\/60{background-color:color-mix(in srgb,var(--dn-surface-1) 60%,transparent)}.dn-root .bg-panel\\/70{background-color:color-mix(in srgb,var(--dn-surface-1) 70%,transparent)}.dn-root .bg-raised{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-raised\\/30{background-color:color-mix(in srgb,var(--dn-surface-2) 30%,transparent)}.dn-root .bg-raised\\/40{background-color:color-mix(in srgb,var(--dn-surface-2) 40%,transparent)}.dn-root .bg-raised\\/50{background-color:color-mix(in srgb,var(--dn-surface-2) 50%,transparent)}.dn-root .bg-raised\\/80{background-color:color-mix(in srgb,var(--dn-surface-2) 80%,transparent)}.dn-root .bg-teal{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-teal-glow{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent-subtle) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-teal\\/10{background-color:color-mix(in srgb,var(--dn-accent) 10%,transparent)}.dn-root .bg-transparent{background-color:transparent}.dn-root .bg-violet\\/10{background-color:color-mix(in srgb,var(--dn-node-volume) 10%,transparent)}.dn-root .bg-warn\\/10{background-color:color-mix(in srgb,var(--dn-warn) 10%,transparent)}.dn-root .bg-workbench-bg{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-workbench-teal{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .p-0{padding:0}.dn-root .p-0\\.5{padding:.125rem}.dn-root .p-1{padding:.25rem}.dn-root .p-1\\.5{padding:.375rem}.dn-root .p-2{padding:.5rem}.dn-root .p-2\\.5{padding:.625rem}.dn-root .p-3{padding:.75rem}.dn-root .p-3\\.5{padding:.875rem}.dn-root .p-4{padding:1rem}.dn-root .p-5{padding:1.25rem}.dn-root .px-0\\.5{padding-left:.125rem;padding-right:.125rem}.dn-root .px-1{padding-left:.25rem;padding-right:.25rem}.dn-root .px-1\\.5{padding-left:.375rem;padding-right:.375rem}.dn-root .px-2{padding-left:.5rem;padding-right:.5rem}.dn-root .px-2\\.5{padding-left:.625rem;padding-right:.625rem}.dn-root .px-3{padding-left:.75rem;padding-right:.75rem}.dn-root .px-3\\.5{padding-left:.875rem;padding-right:.875rem}.dn-root .px-4{padding-left:1rem;padding-right:1rem}.dn-root .px-5{padding-left:1.25rem;padding-right:1.25rem}.dn-root .px-6{padding-left:1.5rem;padding-right:1.5rem}.dn-root .py-0\\.5{padding-top:.125rem;padding-bottom:.125rem}.dn-root .py-1{padding-top:.25rem;padding-bottom:.25rem}.dn-root .py-1\\.5{padding-top:.375rem;padding-bottom:.375rem}.dn-root .py-2{padding-top:.5rem;padding-bottom:.5rem}.dn-root .py-2\\.5{padding-top:.625rem;padding-bottom:.625rem}.dn-root .py-3{padding-top:.75rem;padding-bottom:.75rem}.dn-root .py-4{padding-top:1rem;padding-bottom:1rem}.dn-root .py-6{padding-top:1.5rem;padding-bottom:1.5rem}.dn-root .py-px{padding-top:1px;padding-bottom:1px}.dn-root .pb-1{padding-bottom:.25rem}.dn-root .pb-1\\.5{padding-bottom:.375rem}.dn-root .pb-2{padding-bottom:.5rem}.dn-root .pb-2\\.5{padding-bottom:.625rem}.dn-root .pl-2{padding-left:.5rem}.dn-root .pl-6{padding-left:1.5rem}.dn-root .pl-7{padding-left:1.75rem}.dn-root .pt-1{padding-top:.25rem}.dn-root .pt-1\\.5{padding-top:.375rem}.dn-root .pt-2{padding-top:.5rem}.dn-root .pt-3{padding-top:.75rem}.dn-root .pt-3\\.5{padding-top:.875rem}.dn-root .pt-4{padding-top:1rem}.dn-root .pt-5{padding-top:1.25rem}.dn-root .text-left{text-align:left}.dn-root .text-center{text-align:center}.dn-root .text-right{text-align:right}.dn-root .font-mono{font-family:JetBrains Mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.dn-root .font-sans{font-family:system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif}.dn-root .text-2xl{font-size:1.5rem;line-height:2rem}.dn-root .text-\\[10px\\]{font-size:10px}.dn-root .text-\\[11px\\]{font-size:11px}.dn-root .text-base{font-size:1rem;line-height:1.5rem}.dn-root .text-lg{font-size:1.125rem;line-height:1.75rem}.dn-root .text-sm{font-size:.875rem;line-height:1.25rem}.dn-root .text-xs{font-size:.75rem;line-height:1rem}.dn-root .font-bold{font-weight:700}.dn-root .font-medium{font-weight:500}.dn-root .font-normal{font-weight:400}.dn-root .font-semibold{font-weight:600}.dn-root .uppercase{text-transform:uppercase}.dn-root .italic{font-style:italic}.dn-root .ordinal{--tw-ordinal:ordinal;font-variant-numeric:var(--tw-ordinal) var(--tw-slashed-zero) var(--tw-numeric-figure) var(--tw-numeric-spacing) var(--tw-numeric-fraction)}.dn-root .leading-5{line-height:1.25rem}.dn-root .leading-none{line-height:1}.dn-root .leading-normal{line-height:1.5}.dn-root .leading-relaxed{line-height:1.625}.dn-root .leading-snug{line-height:1.375}.dn-root .leading-tight{line-height:1.25}.dn-root .tracking-tight{letter-spacing:-.025em}.dn-root .tracking-wide{letter-spacing:.025em}.dn-root .tracking-wider{letter-spacing:.05em}.dn-root .text-accent{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-accent-ink{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-amber{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-warn) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-bg{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-border{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-line) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-danger{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-danger) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink-2{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink-3{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink-4{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-4) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-kind-character{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-kind-character) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-muted{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ok{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ok) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-primary,.dn-root .text-primaryText{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-primaryText\\/90{color:color-mix(in srgb,var(--dn-ink) 90%,transparent)}.dn-root .text-secondary,.dn-root .text-secondaryText{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-teal{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-tertiaryText{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-violet{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-node-volume) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-warn{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-warn) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-workbench-bg{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-workbench-dim{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .underline{text-decoration-line:underline}.dn-root .opacity-0{opacity:0}.dn-root .opacity-100{opacity:1}.dn-root .opacity-50{opacity:.5}.dn-root .opacity-80{opacity:.8}.dn-root .shadow{--tw-shadow:0 1px 3px 0 rgba(0,0,0,.1),0 1px 2px -1px rgba(0,0,0,.1);--tw-shadow-colored:0 1px 3px 0 var(--tw-shadow-color),0 1px 2px -1px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow,0 0 #0000),var(--tw-ring-shadow,0 0 #0000),var(--tw-shadow)}.dn-root .outline-none{outline:2px solid transparent;outline-offset:2px}.dn-root .outline{outline-style:solid}.dn-root .ring{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(3px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow,0 0 #0000)}.dn-root .blur{--tw-blur:blur(8px)}.dn-root .blur,.dn-root .invert{filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.dn-root .invert{--tw-invert:invert(100%)}.dn-root .filter{filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.dn-root .backdrop-filter{-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.dn-root .transition{transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,-webkit-backdrop-filter;transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,backdrop-filter;transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,backdrop-filter,-webkit-backdrop-filter;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .transition-colors{transition-property:color,background-color,border-color,text-decoration-color,fill,stroke;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .transition-opacity{transition-property:opacity;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .transition-transform{transition-property:transform;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .duration-100{transition-duration:.1s}.dn-root .duration-150{transition-duration:.15s}.dn-root .first\\:border-t-0:first-child{border-top-width:0}.dn-root .first\\:pt-0:first-child{padding-top:0}.dn-root .last\\:border-b-0:last-child{border-bottom-width:0}.dn-root .hover\\:border-accent:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:border-danger\\/40:hover{border-color:color-mix(in srgb,var(--dn-danger) 40%,transparent)}.dn-root .hover\\:border-line:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:border-line-strong:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line-strong) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:border-slate-600:hover{--tw-border-opacity:1;border-color:rgb(71 85 105/var(--tw-border-opacity,1))}.dn-root .hover\\:border-tertiaryText:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-accent-hover:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent-hover) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-accent\\/10:hover{background-color:color-mix(in srgb,var(--dn-accent) 10%,transparent)}.dn-root .hover\\:bg-accent\\/20:hover{background-color:color-mix(in srgb,var(--dn-accent) 20%,transparent)}.dn-root .hover\\:bg-amber\\/20:hover{background-color:color-mix(in srgb,var(--dn-warn) 20%,transparent)}.dn-root .hover\\:bg-danger\\/10:hover{background-color:color-mix(in srgb,var(--dn-danger) 10%,transparent)}.dn-root .hover\\:bg-panel:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-1) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-raised:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-raised\\/40:hover{background-color:color-mix(in srgb,var(--dn-surface-2) 40%,transparent)}.dn-root .hover\\:bg-raised\\/70:hover{background-color:color-mix(in srgb,var(--dn-surface-2) 70%,transparent)}.dn-root .hover\\:text-accent:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-danger:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-danger) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-ink:hover,.dn-root .hover\\:text-primary:hover,.dn-root .hover\\:text-primaryText:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-workbench-primary:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:opacity-90:hover{opacity:.9}.dn-root .focus\\:border-accent:focus{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .focus\\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.dn-root .disabled\\:opacity-50:disabled{opacity:.5}.dn-root :is(.group:hover .group-hover\\:-translate-x-0\\.5){--tw-translate-x:-0.125rem;transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root :is(.group:hover .group-hover\\:translate-x-0\\.5){--tw-translate-x:0.125rem;transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root :is(.group:hover .group-hover\\:border-accent){--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:text-accent){--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:text-ink){--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:text-secondary){--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:text-teal){--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:opacity-100){opacity:1}@media (min-width:640px){.dn-root .sm\\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.dn-root .sm\\:grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}}@media (min-width:768px){.dn-root .md\\:mb-0{margin-bottom:0}.dn-root .md\\:line-clamp-none{overflow:visible;display:block;-webkit-box-orient:horizontal;-webkit-line-clamp:none}.dn-root .md\\:inline-block{display:inline-block}.dn-root .md\\:inline{display:inline}.dn-root .md\\:flex{display:flex}.dn-root .md\\:hidden{display:none}.dn-root .md\\:min-h-0{min-height:0}.dn-root .md\\:flex-1{flex:1 1 0%}.dn-root .md\\:flex-none{flex:none}.dn-root .md\\:flex-shrink-0{flex-shrink:0}.dn-root .md\\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.dn-root .md\\:grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}.dn-root .md\\:grid-cols-\\[68fr_32fr\\]{grid-template-columns:68fr 32fr}.dn-root .md\\:flex-row{flex-direction:row}.dn-root .md\\:flex-nowrap{flex-wrap:nowrap}.dn-root .md\\:items-end{align-items:flex-end}.dn-root .md\\:items-center{align-items:center}.dn-root .md\\:justify-between{justify-content:space-between}.dn-root .md\\:gap-3{gap:.75rem}.dn-root .md\\:gap-5{gap:1.25rem}.dn-root .md\\:gap-6{gap:1.5rem}.dn-root :is(.md\\:space-x-3>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.75rem*var(--tw-space-x-reverse));margin-left:calc(.75rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.md\\:space-y-6>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1.5rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.5rem*var(--tw-space-y-reverse))}.dn-root .md\\:overflow-hidden{overflow:hidden}.dn-root .md\\:overflow-y-auto{overflow-y:auto}.dn-root .md\\:border-b-0{border-bottom-width:0}.dn-root .md\\:p-5{padding:1.25rem}.dn-root .md\\:px-12{padding-left:3rem;padding-right:3rem}.dn-root .md\\:px-6{padding-left:1.5rem;padding-right:1.5rem}.dn-root .md\\:px-8{padding-left:2rem;padding-right:2rem}.dn-root .md\\:py-10{padding-top:2.5rem;padding-bottom:2.5rem}.dn-root .md\\:py-7{padding-top:1.75rem;padding-bottom:1.75rem}.dn-root .md\\:pb-0{padding-bottom:0}.dn-root .md\\:pl-0{padding-left:0}}@media (min-width:1024px){.dn-root .lg\\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.dn-root .lg\\:grid-cols-6{grid-template-columns:repeat(6,minmax(0,1fr))}.dn-root .lg\\:flex-row{flex-direction:row}.dn-root .lg\\:items-center{align-items:center}.dn-root .lg\\:justify-between{justify-content:space-between}}"
+const WORKBENCH_TAILWIND_CSS = ":where(.dn-root,.dn-root *,.dn-root :before,.dn-root :after){box-sizing:border-box;border-width:0;border-style:solid;border-color:var(--dn-line)}.dn-root .pointer-events-none{pointer-events:none}.dn-root .visible{visibility:visible}.dn-root .invisible{visibility:hidden}.dn-root .collapse{visibility:collapse}.dn-root .static{position:static}.dn-root .fixed{position:fixed}.dn-root .absolute{position:absolute}.dn-root .relative{position:relative}.dn-root .sticky{position:sticky}.dn-root .left-0{left:0}.dn-root .left-2\\.5{left:.625rem}.dn-root .right-0{right:0}.dn-root .right-2{right:.5rem}.dn-root .top-0{top:0}.dn-root .top-1\\/2{top:50%}.dn-root .top-2{top:.5rem}.dn-root .isolate{isolation:isolate}.dn-root .z-50{z-index:50}.dn-root .m-0{margin:0}.dn-root .mx-auto{margin-left:auto;margin-right:auto}.dn-root .my-1{margin-top:.25rem;margin-bottom:.25rem}.dn-root .my-2{margin-top:.5rem;margin-bottom:.5rem}.dn-root .my-3{margin-top:.75rem;margin-bottom:.75rem}.dn-root .my-4{margin-top:1rem;margin-bottom:1rem}.dn-root .mb-1\\.5{margin-bottom:.375rem}.dn-root .mb-2{margin-bottom:.5rem}.dn-root .mb-3{margin-bottom:.75rem}.dn-root .mb-3\\.5{margin-bottom:.875rem}.dn-root .mb-4{margin-bottom:1rem}.dn-root .ml-1{margin-left:.25rem}.dn-root .ml-3{margin-left:.75rem}.dn-root .ml-4{margin-left:1rem}.dn-root .ml-auto{margin-left:auto}.dn-root .mr-1\\.5{margin-right:.375rem}.dn-root .mr-2{margin-right:.5rem}.dn-root .mt-0\\.5{margin-top:.125rem}.dn-root .mt-1{margin-top:.25rem}.dn-root .mt-1\\.5{margin-top:.375rem}.dn-root .mt-2{margin-top:.5rem}.dn-root .mt-3{margin-top:.75rem}.dn-root .mt-auto{margin-top:auto}.dn-root .box-border{box-sizing:border-box}.dn-root .line-clamp-2{-webkit-line-clamp:2}.dn-root .line-clamp-2,.dn-root .line-clamp-4{overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical}.dn-root .line-clamp-4{-webkit-line-clamp:4}.dn-root .\\!block{display:block!important}.dn-root .block{display:block}.dn-root .inline-block{display:inline-block}.dn-root .inline{display:inline}.dn-root .flex{display:flex}.dn-root .inline-flex{display:inline-flex}.dn-root .table{display:table}.dn-root .grid{display:grid}.dn-root .contents{display:contents}.dn-root .hidden{display:none}.dn-root .h-1{height:.25rem}.dn-root .h-1\\.5{height:.375rem}.dn-root .h-10{height:2.5rem}.dn-root .h-11{height:2.75rem}.dn-root .h-12{height:3rem}.dn-root .h-16{height:4rem}.dn-root .h-2\\.5{height:.625rem}.dn-root .h-3{height:.75rem}.dn-root .h-3\\.5{height:.875rem}.dn-root .h-4{height:1rem}.dn-root .h-5{height:1.25rem}.dn-root .h-6{height:1.5rem}.dn-root .h-7{height:1.75rem}.dn-root .h-8{height:2rem}.dn-root .h-9{height:2.25rem}.dn-root .h-\\[18px\\]{height:18px}.dn-root .h-\\[1px\\]{height:1px}.dn-root .h-full{height:100%}.dn-root .min-h-0{min-height:0}.dn-root .min-h-16{min-height:4rem}.dn-root .w-1\\.5{width:.375rem}.dn-root .w-12{width:3rem}.dn-root .w-14{width:3.5rem}.dn-root .w-2\\.5{width:.625rem}.dn-root .w-20{width:5rem}.dn-root .w-3{width:.75rem}.dn-root .w-3\\.5{width:.875rem}.dn-root .w-4{width:1rem}.dn-root .w-5{width:1.25rem}.dn-root .w-6{width:1.5rem}.dn-root .w-8{width:2rem}.dn-root .w-auto{width:auto}.dn-root .w-full{width:100%}.dn-root .w-px{width:1px}.dn-root .min-w-0{min-width:0}.dn-root .max-w-3xl{max-width:48rem}.dn-root .max-w-\\[1120px\\]{max-width:1120px}.dn-root .max-w-\\[13rem\\]{max-width:13rem}.dn-root .max-w-\\[22em\\]{max-width:22em}.dn-root .max-w-\\[70\\%\\]{max-width:70%}.dn-root .flex-1{flex:1 1 0%}.dn-root .flex-none{flex:none}.dn-root .flex-shrink-0{flex-shrink:0}.dn-root .shrink{flex-shrink:1}.dn-root .shrink-0{flex-shrink:0}.dn-root .grow{flex-grow:1}.dn-root .basis-\\[7rem\\]{flex-basis:7rem}.dn-root .border-collapse{border-collapse:collapse}.dn-root .-translate-x-1\\/2{--tw-translate-x:-50%}.dn-root .-translate-x-1\\/2,.dn-root .-translate-y-1\\/2{transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root .-translate-y-1\\/2{--tw-translate-y:-50%}.dn-root .transform{transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root .cursor-not-allowed{cursor:not-allowed}.dn-root .cursor-pointer{cursor:pointer}.dn-root .select-none{-webkit-user-select:none;-moz-user-select:none;user-select:none}.dn-root .select-text{-webkit-user-select:text;-moz-user-select:text;user-select:text}.dn-root .resize{resize:both}.dn-root .appearance-none{-webkit-appearance:none;-moz-appearance:none;appearance:none}.dn-root .grid-cols-1{grid-template-columns:repeat(1,minmax(0,1fr))}.dn-root .grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.dn-root .flex-col{flex-direction:column}.dn-root .flex-wrap{flex-wrap:wrap}.dn-root .items-start{align-items:flex-start}.dn-root .items-center{align-items:center}.dn-root .items-baseline{align-items:baseline}.dn-root .items-stretch{align-items:stretch}.dn-root .justify-start{justify-content:flex-start}.dn-root .justify-end{justify-content:flex-end}.dn-root .justify-center{justify-content:center}.dn-root .justify-between{justify-content:space-between}.dn-root .gap-0\\.5{gap:.125rem}.dn-root .gap-1{gap:.25rem}.dn-root .gap-1\\.5{gap:.375rem}.dn-root .gap-2{gap:.5rem}.dn-root .gap-2\\.5{gap:.625rem}.dn-root .gap-3{gap:.75rem}.dn-root .gap-4{gap:1rem}.dn-root .gap-5{gap:1.25rem}.dn-root .gap-x-2{-moz-column-gap:.5rem;column-gap:.5rem}.dn-root .gap-y-0\\.5{row-gap:.125rem}.dn-root .gap-y-1\\.5{row-gap:.375rem}.dn-root :is(.space-x-1>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.25rem*var(--tw-space-x-reverse));margin-left:calc(.25rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-1\\.5>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.375rem*var(--tw-space-x-reverse));margin-left:calc(.375rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-2>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.5rem*var(--tw-space-x-reverse));margin-left:calc(.5rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-2\\.5>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.625rem*var(--tw-space-x-reverse));margin-left:calc(.625rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-3>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.75rem*var(--tw-space-x-reverse));margin-left:calc(.75rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-x-3\\.5>:not([hidden])~:not([hidden])){--tw-space-x-reverse:0;margin-right:calc(.875rem*var(--tw-space-x-reverse));margin-left:calc(.875rem*(1 - var(--tw-space-x-reverse)))}.dn-root :is(.space-y-0\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.125rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.125rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-1>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.25rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.25rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-1\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.375rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.375rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-2>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.5rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.5rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-2\\.5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.625rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.625rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-3>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(.75rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(.75rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-4>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-5>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1.25rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem*var(--tw-space-y-reverse))}.dn-root :is(.space-y-6>:not([hidden])~:not([hidden])){--tw-space-y-reverse:0;margin-top:calc(1.5rem*(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.5rem*var(--tw-space-y-reverse))}.dn-root :is(.divide-x>:not([hidden])~:not([hidden])){--tw-divide-x-reverse:0;border-right-width:calc(1px*var(--tw-divide-x-reverse));border-left-width:calc(1px*(1 - var(--tw-divide-x-reverse)))}.dn-root :is(.divide-y>:not([hidden])~:not([hidden])){--tw-divide-y-reverse:0;border-top-width:calc(1px*(1 - var(--tw-divide-y-reverse)));border-bottom-width:calc(1px*var(--tw-divide-y-reverse))}.dn-root :is(.divide-line\\/30>:not([hidden])~:not([hidden])){border-color:color-mix(in srgb,var(--dn-line) 30%,transparent)}.dn-root :is(.divide-line\\/40>:not([hidden])~:not([hidden])){border-color:color-mix(in srgb,var(--dn-line) 40%,transparent)}.dn-root :is(.divide-outline-variant>:not([hidden])~:not([hidden])){--tw-divide-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-divide-opacity, 1)*100%),transparent)}.dn-root .overflow-hidden{overflow:hidden}.dn-root .overflow-x-auto{overflow-x:auto}.dn-root .overflow-y-auto{overflow-y:auto}.dn-root .overscroll-contain{overscroll-behavior:contain}.dn-root .truncate{overflow:hidden;white-space:nowrap}.dn-root .text-ellipsis,.dn-root .truncate{text-overflow:ellipsis}.dn-root .whitespace-nowrap{white-space:nowrap}.dn-root .break-words{overflow-wrap:break-word}.dn-root .rounded{border-radius:var(--dn-radius-xs)}.dn-root .rounded-\\[6px\\]{border-radius:6px}.dn-root .rounded-\\[8px\\]{border-radius:8px}.dn-root .rounded-full{border-radius:9999px}.dn-root .rounded-lg{border-radius:var(--dn-radius-md)}.dn-root .rounded-md{border-radius:var(--dn-radius-sm)}.dn-root .border{border-width:1px}.dn-root .border-0{border-width:0}.dn-root .border-2{border-width:2px}.dn-root .border-b{border-bottom-width:1px}.dn-root .border-b-2{border-bottom-width:2px}.dn-root .border-l-2{border-left-width:2px}.dn-root .border-l-4{border-left-width:4px}.dn-root .border-t{border-top-width:1px}.dn-root .border-dashed{border-style:dashed}.dn-root .border-accent{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-accent\\/20{border-color:color-mix(in srgb,var(--dn-accent) 20%,transparent)}.dn-root .border-accent\\/30{border-color:color-mix(in srgb,var(--dn-accent) 30%,transparent)}.dn-root .border-accent\\/40{border-color:color-mix(in srgb,var(--dn-accent) 40%,transparent)}.dn-root .border-accent\\/50{border-color:color-mix(in srgb,var(--dn-accent) 50%,transparent)}.dn-root .border-accent\\/60{border-color:color-mix(in srgb,var(--dn-accent) 60%,transparent)}.dn-root .border-amber\\/40{border-color:color-mix(in srgb,var(--dn-warn) 40%,transparent)}.dn-root .border-border{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-danger\\/30{border-color:color-mix(in srgb,var(--dn-danger) 30%,transparent)}.dn-root .border-danger\\/40{border-color:color-mix(in srgb,var(--dn-danger) 40%,transparent)}.dn-root .border-ink{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-ink-3{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-kind-character\\/20{border-color:color-mix(in srgb,var(--dn-kind-character) 20%,transparent)}.dn-root .border-line{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-line\\/40{border-color:color-mix(in srgb,var(--dn-line) 40%,transparent)}.dn-root .border-line\\/60{border-color:color-mix(in srgb,var(--dn-line) 60%,transparent)}.dn-root .border-ok\\/20{border-color:color-mix(in srgb,var(--dn-ok) 20%,transparent)}.dn-root .border-ok\\/25{border-color:color-mix(in srgb,var(--dn-ok) 25%,transparent)}.dn-root .border-ok\\/30{border-color:color-mix(in srgb,var(--dn-ok) 30%,transparent)}.dn-root .border-outline-variant{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-outline-variant\\/40{border-color:color-mix(in srgb,var(--dn-line) 40%,transparent)}.dn-root .border-outline-variant\\/60{border-color:color-mix(in srgb,var(--dn-line) 60%,transparent)}.dn-root .border-transparent{border-color:transparent}.dn-root .border-violet\\/20{border-color:color-mix(in srgb,var(--dn-node-volume) 20%,transparent)}.dn-root .border-warn\\/20{border-color:color-mix(in srgb,var(--dn-warn) 20%,transparent)}.dn-root .border-warn\\/30{border-color:color-mix(in srgb,var(--dn-warn) 30%,transparent)}.dn-root .border-warn\\/40{border-color:color-mix(in srgb,var(--dn-warn) 40%,transparent)}.dn-root .border-workbench-border{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .border-l-accent{--tw-border-opacity:1;border-left-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .bg-accent{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-accent\\/10{background-color:color-mix(in srgb,var(--dn-accent) 10%,transparent)}.dn-root .bg-accent\\/15{background-color:color-mix(in srgb,var(--dn-accent) 15%,transparent)}.dn-root .bg-accent\\/20{background-color:color-mix(in srgb,var(--dn-accent) 20%,transparent)}.dn-root .bg-accent\\/5{background-color:color-mix(in srgb,var(--dn-accent) 5%,transparent)}.dn-root .bg-amber\\/10{background-color:color-mix(in srgb,var(--dn-warn) 10%,transparent)}.dn-root .bg-bg{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-bg\\/50{background-color:color-mix(in srgb,var(--dn-surface) 50%,transparent)}.dn-root .bg-bg\\/60{background-color:color-mix(in srgb,var(--dn-surface) 60%,transparent)}.dn-root .bg-bg\\/70{background-color:color-mix(in srgb,var(--dn-surface) 70%,transparent)}.dn-root .bg-current{background-color:currentColor}.dn-root .bg-danger\\/10{background-color:color-mix(in srgb,var(--dn-danger) 10%,transparent)}.dn-root .bg-ink-2{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-kind-character\\/10{background-color:color-mix(in srgb,var(--dn-kind-character) 10%,transparent)}.dn-root .bg-line{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-ok{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-ok) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-ok\\/10{background-color:color-mix(in srgb,var(--dn-ok) 10%,transparent)}.dn-root .bg-panel{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-1) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-panel\\/70{background-color:color-mix(in srgb,var(--dn-surface-1) 70%,transparent)}.dn-root .bg-raised{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-raised\\/40{background-color:color-mix(in srgb,var(--dn-surface-2) 40%,transparent)}.dn-root .bg-surface-container{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-active) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-surface-container-high{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-hover) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-surface-container-low{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-surface-container-low\\/50{background-color:color-mix(in srgb,var(--dn-surface-2) 50%,transparent)}.dn-root .bg-surface-container-lowest{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-1) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-transparent{background-color:transparent}.dn-root .bg-violet\\/10{background-color:color-mix(in srgb,var(--dn-node-volume) 10%,transparent)}.dn-root .bg-warn\\/10{background-color:color-mix(in srgb,var(--dn-warn) 10%,transparent)}.dn-root .bg-workbench-bg{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .bg-workbench-teal{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .p-0{padding:0}.dn-root .p-0\\.5{padding:.125rem}.dn-root .p-1{padding:.25rem}.dn-root .p-1\\.5{padding:.375rem}.dn-root .p-2{padding:.5rem}.dn-root .p-2\\.5{padding:.625rem}.dn-root .p-3{padding:.75rem}.dn-root .p-3\\.5{padding:.875rem}.dn-root .p-4{padding:1rem}.dn-root .p-5{padding:1.25rem}.dn-root .px-1\\.5{padding-left:.375rem;padding-right:.375rem}.dn-root .px-2{padding-left:.5rem;padding-right:.5rem}.dn-root .px-2\\.5{padding-left:.625rem;padding-right:.625rem}.dn-root .px-3{padding-left:.75rem;padding-right:.75rem}.dn-root .px-3\\.5{padding-left:.875rem;padding-right:.875rem}.dn-root .px-4{padding-left:1rem;padding-right:1rem}.dn-root .px-5{padding-left:1.25rem;padding-right:1.25rem}.dn-root .px-6{padding-left:1.5rem;padding-right:1.5rem}.dn-root .py-0\\.5{padding-top:.125rem;padding-bottom:.125rem}.dn-root .py-1{padding-top:.25rem;padding-bottom:.25rem}.dn-root .py-1\\.5{padding-top:.375rem;padding-bottom:.375rem}.dn-root .py-16{padding-top:4rem;padding-bottom:4rem}.dn-root .py-2{padding-top:.5rem;padding-bottom:.5rem}.dn-root .py-2\\.5{padding-top:.625rem;padding-bottom:.625rem}.dn-root .py-3{padding-top:.75rem;padding-bottom:.75rem}.dn-root .py-3\\.5{padding-top:.875rem;padding-bottom:.875rem}.dn-root .py-4{padding-top:1rem;padding-bottom:1rem}.dn-root .py-6{padding-top:1.5rem;padding-bottom:1.5rem}.dn-root .py-8{padding-top:2rem;padding-bottom:2rem}.dn-root .py-px{padding-top:1px;padding-bottom:1px}.dn-root .pb-1{padding-bottom:.25rem}.dn-root .pb-1\\.5{padding-bottom:.375rem}.dn-root .pb-14{padding-bottom:3.5rem}.dn-root .pb-2\\.5{padding-bottom:.625rem}.dn-root .pl-2{padding-left:.5rem}.dn-root .pl-6{padding-left:1.5rem}.dn-root .pl-7{padding-left:1.75rem}.dn-root .pl-8{padding-left:2rem}.dn-root .pr-3{padding-right:.75rem}.dn-root .pt-0\\.5{padding-top:.125rem}.dn-root .pt-1{padding-top:.25rem}.dn-root .pt-1\\.5{padding-top:.375rem}.dn-root .pt-2{padding-top:.5rem}.dn-root .pt-3{padding-top:.75rem}.dn-root .pt-3\\.5{padding-top:.875rem}.dn-root .pt-4{padding-top:1rem}.dn-root .pt-5{padding-top:1.25rem}.dn-root .pt-8{padding-top:2rem}.dn-root .text-left{text-align:left}.dn-root .text-center{text-align:center}.dn-root .text-right{text-align:right}.dn-root .font-body-lg,.dn-root .font-body-md,.dn-root .font-body-sm,.dn-root .font-headline-lg,.dn-root .font-headline-sm,.dn-root .font-label-md,.dn-root .font-label-sm{font-family:Geist,system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif}.dn-root .font-mono,.dn-root .font-mono-md,.dn-root .font-mono-sm{font-family:JetBrains Mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.dn-root .text-\\[10px\\]{font-size:10px}.dn-root .text-\\[11px\\]{font-size:11px}.dn-root .text-base{font-size:1rem;line-height:1.5rem}.dn-root .text-body-lg{font-size:14px;line-height:20px;letter-spacing:0;font-weight:400}.dn-root .text-body-md{font-size:13px;line-height:18px;letter-spacing:0;font-weight:400}.dn-root .text-body-sm{font-size:12px;line-height:16px;letter-spacing:0;font-weight:400}.dn-root .text-headline-lg{font-size:24px;line-height:32px;letter-spacing:-.02em;font-weight:600}.dn-root .text-headline-sm{font-size:15px;line-height:22px;letter-spacing:-.01em;font-weight:600}.dn-root .text-label-md{font-size:13px;line-height:18px;letter-spacing:0;font-weight:500}.dn-root .text-label-sm{font-size:11px;line-height:16px;letter-spacing:.02em;font-weight:500}.dn-root .text-mono-md{font-size:13px;line-height:18px;letter-spacing:0;font-weight:400}.dn-root .text-mono-sm{font-size:11px;line-height:16px;letter-spacing:0;font-weight:400}.dn-root .text-sm{font-size:.875rem;line-height:1.25rem}.dn-root .text-xs{font-size:.75rem;line-height:1rem}.dn-root .font-bold{font-weight:700}.dn-root .font-medium{font-weight:500}.dn-root .font-normal{font-weight:400}.dn-root .font-semibold{font-weight:600}.dn-root .uppercase{text-transform:uppercase}.dn-root .italic{font-style:italic}.dn-root .ordinal{--tw-ordinal:ordinal;font-variant-numeric:var(--tw-ordinal) var(--tw-slashed-zero) var(--tw-numeric-figure) var(--tw-numeric-spacing) var(--tw-numeric-fraction)}.dn-root .leading-5{line-height:1.25rem}.dn-root .leading-none{line-height:1}.dn-root .leading-normal{line-height:1.5}.dn-root .leading-relaxed{line-height:1.625}.dn-root .leading-snug{line-height:1.375}.dn-root .leading-tight{line-height:1.25}.dn-root .tracking-tight{letter-spacing:-.025em}.dn-root .tracking-wide{letter-spacing:.025em}.dn-root .tracking-wider{letter-spacing:.05em}.dn-root .text-accent{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-accent-ink{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-amber{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-warn) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-danger{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-danger) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink-2{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink-3{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ink-4{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-4) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-kind-character{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-kind-character) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-ok{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ok) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-on-surface{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-on-surface-variant,.dn-root .text-secondary{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-2) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-violet{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-node-volume) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-warn{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-warn) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-workbench-bg{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-surface) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .text-workbench-dim{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink-3) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .underline{text-decoration-line:underline}.dn-root .opacity-0{opacity:0}.dn-root .opacity-100{opacity:1}.dn-root .opacity-50{opacity:.5}.dn-root .opacity-80{opacity:.8}.dn-root .shadow{--tw-shadow:0 1px 3px 0 rgba(0,0,0,.1),0 1px 2px -1px rgba(0,0,0,.1);--tw-shadow-colored:0 1px 3px 0 var(--tw-shadow-color),0 1px 2px -1px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow,0 0 #0000),var(--tw-ring-shadow,0 0 #0000),var(--tw-shadow)}.dn-root .outline-none{outline:2px solid transparent;outline-offset:2px}.dn-root .outline{outline-style:solid}.dn-root .ring{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(3px + var(--tw-ring-offset-width)) var(--tw-ring-color)}.dn-root .ring,.dn-root .ring-1{box-shadow:var(--tw-ring-offset-shadow),var(--tw-ring-shadow),var(--tw-shadow,0 0 #0000)}.dn-root .ring-1{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(1px + var(--tw-ring-offset-width)) var(--tw-ring-color)}.dn-root .ring-ink{--tw-ring-opacity:1;--tw-ring-color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-ring-opacity, 1)*100%),transparent)}.dn-root .blur{--tw-blur:blur(8px)}.dn-root .blur,.dn-root .invert{filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.dn-root .invert{--tw-invert:invert(100%)}.dn-root .filter{filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.dn-root .backdrop-filter{-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.dn-root .transition{transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,-webkit-backdrop-filter;transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,backdrop-filter;transition-property:color,background-color,border-color,text-decoration-color,fill,stroke,opacity,box-shadow,transform,filter,backdrop-filter,-webkit-backdrop-filter;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .transition-colors{transition-property:color,background-color,border-color,text-decoration-color,fill,stroke;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .transition-transform{transition-property:transform;transition-timing-function:cubic-bezier(.4,0,.2,1);transition-duration:.15s}.dn-root .duration-100{transition-duration:.1s}.dn-root .duration-150{transition-duration:.15s}.dn-root .placeholder\\:text-on-surface-variant\\/70::-moz-placeholder{color:color-mix(in srgb,var(--dn-ink-2) 70%,transparent)}.dn-root .placeholder\\:text-on-surface-variant\\/70::placeholder{color:color-mix(in srgb,var(--dn-ink-2) 70%,transparent)}.dn-root .first\\:border-t-0:first-child{border-top-width:0}.dn-root .first\\:pt-0:first-child{padding-top:0}.dn-root .hover\\:border-accent:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:border-danger\\/40:hover{border-color:color-mix(in srgb,var(--dn-danger) 40%,transparent)}.dn-root .hover\\:border-line:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:border-line-strong:hover{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-line-strong) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-accent-hover:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-accent-hover) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-accent\\/10:hover{background-color:color-mix(in srgb,var(--dn-accent) 10%,transparent)}.dn-root .hover\\:bg-accent\\/20:hover{background-color:color-mix(in srgb,var(--dn-accent) 20%,transparent)}.dn-root .hover\\:bg-amber\\/20:hover{background-color:color-mix(in srgb,var(--dn-warn) 20%,transparent)}.dn-root .hover\\:bg-danger\\/10:hover{background-color:color-mix(in srgb,var(--dn-danger) 10%,transparent)}.dn-root .hover\\:bg-hover:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-hover) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-panel:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-1) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-raised:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-raised\\/70:hover{background-color:color-mix(in srgb,var(--dn-surface-2) 70%,transparent)}.dn-root .hover\\:bg-surface-container-high:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-hover) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:bg-surface-container-low:hover{--tw-bg-opacity:1;background-color:color-mix(in srgb,var(--dn-surface-2) calc(var(--tw-bg-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-accent:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-danger:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-danger) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-ink:hover,.dn-root .hover\\:text-on-surface:hover,.dn-root .hover\\:text-primary:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .hover\\:text-workbench-primary:hover{--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root .focus\\:border-accent:focus{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .focus\\:border-ink:focus{--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root .focus\\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.dn-root .disabled\\:opacity-50:disabled{opacity:.5}.dn-root :is(.group:hover .group-hover\\:-translate-x-0\\.5){--tw-translate-x:-0.125rem;transform:translate(var(--tw-translate-x),var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.dn-root :is(.group:hover .group-hover\\:border-accent){--tw-border-opacity:1;border-color:color-mix(in srgb,var(--dn-accent) calc(var(--tw-border-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:text-ink){--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:text-on-surface){--tw-text-opacity:1;color:color-mix(in srgb,var(--dn-ink) calc(var(--tw-text-opacity, 1)*100%),transparent)}.dn-root :is(.group:hover .group-hover\\:underline){text-decoration-line:underline}.dn-root :is(.group:hover .group-hover\\:opacity-100){opacity:1}@media (min-width:640px){.dn-root .sm\\:w-64{width:16rem}.dn-root .sm\\:w-auto{width:auto}.dn-root .sm\\:grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}.dn-root .sm\\:grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}.dn-root .sm\\:flex-row{flex-direction:row}.dn-root .sm\\:items-end{align-items:flex-end}}@media (min-width:768px){.dn-root .md\\:line-clamp-none{overflow:visible;display:block;-webkit-box-orient:horizontal;-webkit-line-clamp:none}.dn-root .md\\:inline-block{display:inline-block}.dn-root .md\\:inline{display:inline}.dn-root .md\\:min-h-0{min-height:0}.dn-root .md\\:flex-1{flex:1 1 0%}.dn-root .md\\:flex-none{flex:none}.dn-root .md\\:grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.dn-root .md\\:grid-cols-\\[68fr_32fr\\]{grid-template-columns:68fr 32fr}.dn-root .md\\:flex-row{flex-direction:row}.dn-root .md\\:items-start{align-items:flex-start}.dn-root .md\\:items-center{align-items:center}.dn-root .md\\:justify-between{justify-content:space-between}.dn-root .md\\:gap-6{gap:1.5rem}.dn-root .md\\:overflow-hidden{overflow:hidden}.dn-root .md\\:overflow-y-auto{overflow-y:auto}.dn-root .md\\:px-12{padding-left:3rem;padding-right:3rem}.dn-root .md\\:px-6{padding-left:1.5rem;padding-right:1.5rem}.dn-root .md\\:py-10{padding-top:2.5rem;padding-bottom:2.5rem}.dn-root .md\\:pl-0{padding-left:0}}@media (min-width:1024px){.dn-root .lg\\:col-span-6{grid-column:span 6/span 6}.dn-root .lg\\:grid-cols-12{grid-template-columns:repeat(12,minmax(0,1fr))}.dn-root .lg\\:grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}.dn-root .lg\\:grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}.dn-root .lg\\:grid-cols-7{grid-template-columns:repeat(7,minmax(0,1fr))}.dn-root .lg\\:flex-row{flex-direction:row}.dn-root .lg\\:items-center{align-items:center}.dn-root :is(.lg\\:divide-x>:not([hidden])~:not([hidden])){--tw-divide-x-reverse:0;border-right-width:calc(1px*var(--tw-divide-x-reverse));border-left-width:calc(1px*(1 - var(--tw-divide-x-reverse)))}.dn-root :is(.lg\\:divide-y-0>:not([hidden])~:not([hidden])){--tw-divide-y-reverse:0;border-top-width:calc(0px*(1 - var(--tw-divide-y-reverse)));border-bottom-width:calc(0px*var(--tw-divide-y-reverse))}}"
 
 const WORKBENCH_CSS = `
 /* ── The value contract ──────────────────────────────────────────────────────
@@ -9270,77 +9270,84 @@ const WORKBENCH_CSS = `
    theme may fill any role by setting --novel-workbench-theme-* on body; the
    workbench's own value is the fallback, so the plugin still renders standalone.
 
-   Two blocks, not one: the fallbacks differ per colour scheme. The dark block
-   keys off body[data-ds-dark-theme], which is the attribute the host's own
-   palette is keyed to, so the workbench flips with the rest of the window rather
-   than on a media query of its own.
+   The palette is Orca's own: a flat neutral ladder (surface / card / muted /
+   border) plus one high-contrast monochrome action colour, with colour kept for
+   semantics only (ok / warn / danger / entity kinds). No teal, no slate: the
+   earlier DSH palette was a second design language inside the host window.
 
-   Why roles rather than the host's --dsw-alias-* directly: measured in this
-   deployment, --dsw-alias-brand-primary resolves to a near-white neutral in
-   both schemes, so every accent surface painted the same colour as the text on
-   it. Roles keep the theme at arm's length: the theme says what a role *is*,
-   the workbench says where it *goes*. */
+   Two blocks, not one: the fallbacks differ per colour scheme. The dark block
+   keys off html.dark — the class Orca puts on the document element, and the same
+   one its own dark palette hangs from — so the workbench flips with the rest of
+   the window rather than on a query of its own. body[data-ds-dark-theme] stays in
+   the selector list because the standalone preview page drives that attribute.
+
+   Why roles rather than host tokens directly: a role is what the workbench says
+   it paints, and the value behind it is a value. Every role reads
+   var(--novel-workbench-theme-<role>, <default>), where the default is the Orca
+   value for that scheme (see --orca-* in the host theme), so a theme fills the
+   workbench by naming roles and nothing here has to move. */
 .dn-root {
   /* The radius ladder, four steps from a pill-adjacent chip to a panel. Theme-
      fillable because it is a value, not a layout decision: a host theme with a
      rounder or squarer language moves all 137 rounded* classes at once. The
-     spacing steps below stay literal — how much room a row needs is structure. */
+     spacing steps below stay literal — how much room a row needs is structure.
+     The top step is 10px, which is Orca's own --radius (0.625rem). */
   --dn-radius-xs: var(--novel-workbench-theme-radius-xs, 4px);
   --dn-radius-sm: var(--novel-workbench-theme-radius-sm, 6px);
   --dn-radius-md: var(--novel-workbench-theme-radius-md, 8px);
-  --dn-radius-lg: var(--novel-workbench-theme-radius-lg, 12px);
+  --dn-radius-lg: var(--novel-workbench-theme-radius-lg, 10px);
   --dn-gap-xs: 4px;
   --dn-gap-sm: 8px;
   --dn-gap-md: 12px;
   --dn-gap-lg: 16px;
   --dn-gap-xl: 24px;
 
-  /* The light palette. */
-  --dn-line: var(--novel-workbench-theme-line, #E2E8F0);
-  --dn-line-soft: var(--novel-workbench-theme-line-soft, #EDF1F6);
-  --dn-line-strong: var(--novel-workbench-theme-line-strong, #CBD5E1);
-  --dn-surface: var(--novel-workbench-theme-surface, #F8FAFC);
-  --dn-surface-1: var(--novel-workbench-theme-surface-1, #FFFFFF);
-  --dn-surface-2: var(--novel-workbench-theme-surface-2, #F1F5F9);
-  --dn-ink: var(--novel-workbench-theme-ink, #0F172A);
-  --dn-ink-2: var(--novel-workbench-theme-ink-2, #475569);
-  --dn-ink-3: var(--novel-workbench-theme-ink-3, #64748B);
-  --dn-ink-4: var(--novel-workbench-theme-ink-4, #94A3B8);
-  --dn-accent: var(--novel-workbench-theme-accent, #0F766E);
-  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #115E59);
-  /* Text on the accent fill. This is the one role that inverts between schemes:
-     the dark palette's teal takes the page's own near-black as its label, while
-     the light palette's deeper teal takes white. */
-  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, #FFFFFF);
-  --dn-ok: var(--novel-workbench-theme-ok, #047857);
-  --dn-warn: var(--novel-workbench-theme-warn, #B45309);
-  --dn-danger: var(--novel-workbench-theme-danger, #DC2626);
-  --dn-kind-character: var(--novel-workbench-theme-kind-character, #4F46E5);
-  --dn-kind-location: var(--novel-workbench-theme-kind-location, #059669);
-  --dn-node-canon: var(--novel-workbench-theme-node-canon, #0F766E);
-  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #4F46E5);
+  /* The light palette: Orca light. Surfaces are white on white with a hairline
+     between them, so depth comes from the 1px line rather than from a tint. */
+  --dn-line: var(--novel-workbench-theme-line, var(--orca-border, #E5E5E5));
+  --dn-line-soft: var(--novel-workbench-theme-line-soft, #F0F0F0);
+  --dn-line-strong: var(--novel-workbench-theme-line-strong, var(--orca-input, #D4D4D4));
+  --dn-surface: var(--novel-workbench-theme-surface, var(--orca-background, #FFFFFF));
+  --dn-surface-1: var(--novel-workbench-theme-surface-1, var(--orca-card, #FFFFFF));
+  --dn-surface-2: var(--novel-workbench-theme-surface-2, var(--orca-muted, #F5F5F5));
+  --dn-ink: var(--novel-workbench-theme-ink, var(--orca-foreground, #0A0A0A));
+  --dn-ink-2: var(--novel-workbench-theme-ink-2, #404040);
+  --dn-ink-3: var(--novel-workbench-theme-ink-3, var(--orca-muted-foreground, #525252));
+  --dn-ink-4: var(--novel-workbench-theme-ink-4, #A3A3A3);
+  /* The action colour is the page's own ink: Orca's primary is a near-black
+     fill with a near-white label, and it inverts in the dark scheme. There is no
+     brand hue to paint a button with, which is what keeps one emphasised control
+     per screen reading as the only emphasised control. */
+  --dn-accent: var(--novel-workbench-theme-accent, var(--orca-primary, #171717));
+  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #404040);
+  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, var(--orca-primary-foreground, #FAFAFA));
+  --dn-ok: var(--novel-workbench-theme-ok, #166534);
+  --dn-warn: var(--novel-workbench-theme-warn, #854D0E);
+  --dn-danger: var(--novel-workbench-theme-danger, var(--orca-destructive, #B91C1C));
+  /* Entity kinds keep one hue each: a chip must say which kind it points at. */
+  --dn-kind-character: var(--novel-workbench-theme-kind-character, #1D4ED8);
+  --dn-kind-location: var(--novel-workbench-theme-kind-location, #047857);
+  --dn-node-canon: var(--novel-workbench-theme-node-canon, #404040);
+  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #1D4ED8);
   --dn-node-volume: var(--novel-workbench-theme-node-volume, #6D28D9);
-  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #9333EA);
-  --dn-node-shot: var(--novel-workbench-theme-node-shot, #B45309);
-  --dn-node-video: var(--novel-workbench-theme-node-video, #059669);
-  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #F8FAFC);
-  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #CBD5E1);
-  --dn-wire: var(--novel-workbench-theme-wire, #CBD5E1);
-  --dn-hover: var(--novel-workbench-theme-hover, #F1F5F9);
-  --dn-active: var(--novel-workbench-theme-active, #E2E8F0);
+  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #7C3AED);
+  --dn-node-shot: var(--novel-workbench-theme-node-shot, #854D0E);
+  --dn-node-video: var(--novel-workbench-theme-node-video, #047857);
+  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #FAFAFA);
+  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #E5E5E5);
+  --dn-wire: var(--novel-workbench-theme-wire, #D4D4D4);
+  --dn-hover: var(--novel-workbench-theme-hover, var(--orca-accent, #F5F5F5));
+  --dn-active: var(--novel-workbench-theme-active, #EBEBEB);
   /* The two things a shadow can mean here. A scrim darkens what is behind an
      overlay; an overlay shadow lifts the overlay off the page. Both are roles
      because a light palette cannot borrow a dark one's: black at 55% over a white
      panel reads as a hole, not as depth. */
-  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(15, 23, 42, 0.42));
-  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(15, 23, 42, 0.18));
-  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(15, 23, 42, 0.14));
-  /* The smallest lift in the system: the header toggle that floats over the host's
-     own conversation column. It needs its own role because it sits on a surface the
-     workbench does not paint. */
+  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(10, 10, 10, 0.42));
+  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(10, 10, 10, 0.12));
+  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(10, 10, 10, 0.10));
   /* Tints derived from the roles above rather than from a literal, so a theme
      that moves the accent moves the wash with it. */
-  --dn-accent-subtle: var(--novel-workbench-theme-accent-subtle, color-mix(in srgb, var(--dn-accent) 14%, transparent));
+  --dn-accent-subtle: var(--novel-workbench-theme-accent-subtle, color-mix(in srgb, var(--dn-accent) 10%, transparent));
   --dn-accent-ring: var(--novel-workbench-theme-accent-ring, color-mix(in srgb, var(--dn-accent) 25%, transparent));
   /* The two states an AI-detection highlight can be in.
      dn-flag is a current verdict from the detector and has to be visible enough to
@@ -9349,13 +9356,13 @@ const WORKBENCH_CSS = `
      "this used to be". Both are derived from --dn-danger so a theme that moves the
      danger colour moves them, and both are washed rather than solid: a solid fill
      behind 17px serif prose is unreadable. */
-  --dn-flag: var(--novel-workbench-theme-flag, color-mix(in srgb, var(--dn-danger) 15%, transparent));
+  --dn-flag: var(--novel-workbench-theme-flag, color-mix(in srgb, var(--dn-danger) 12%, transparent));
   --dn-flag-line: var(--novel-workbench-theme-flag-line, color-mix(in srgb, var(--dn-danger) 40%, transparent));
-  --dn-flag-past: var(--novel-workbench-theme-flag-past, color-mix(in srgb, var(--dn-ink-3) 22%, transparent));
+  --dn-flag-past: var(--novel-workbench-theme-flag-past, color-mix(in srgb, var(--dn-ink-3) 18%, transparent));
   --dn-flag-past-line: var(--novel-workbench-theme-flag-past-line, color-mix(in srgb, var(--dn-ink-3) 45%, transparent));
-  --dn-warn-subtle: var(--novel-workbench-theme-warn-subtle, color-mix(in srgb, var(--dn-warn) 14%, transparent));
-  /* The canon sections' own accent. Frame 06 draws all four panel heads — the glyph
-     and the path pill — in the same teal, which is the accent in this design. */
+  --dn-warn-subtle: var(--novel-workbench-theme-warn-subtle, color-mix(in srgb, var(--dn-warn) 12%, transparent));
+  /* The canon sections' own accent. Frame 05 heads each form section the same way
+     the rest of the workbench heads a panel: the ink colour, not a hue. */
   --dn-canon-accent: var(--novel-workbench-theme-canon-accent, var(--dn-accent));
   /* Semantic aliases the views reach for by intent rather than by layer number:
      --dn-fg (radar axis labels) and --dn-border / --dn-bg-subtle / --dn-bg-surface
@@ -9365,7 +9372,7 @@ const WORKBENCH_CSS = `
   --dn-border: var(--dn-line-soft);
   --dn-bg-subtle: var(--dn-surface-1);
   --dn-bg-surface: var(--dn-surface);
-  --dn-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --dn-font: var(--orca-font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
   /* The manuscript's face, and only the manuscript's. Chinese prose is dense in
      horizontal strokes, and a serif's thin-horizontal / thick-vertical contrast keeps
      the interior of each character open, which is what makes a long paragraph readable;
@@ -9384,7 +9391,7 @@ const WORKBENCH_CSS = `
      gets it, and the 宋体 stack behind them keeps the page readable where neither is
      present. */
   --dn-font-serif: "LXGW WenKai Mono", "LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", STSong, SimSun, serif;
-  --dn-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --dn-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 
   position: absolute;
   z-index: 20;
@@ -9408,48 +9415,49 @@ const WORKBENCH_CSS = `
   container-name: dn-workbench;
 }
 /* The dark palette. Same roles, different values: this is not the light block
-   inverted, it is the same design language resolved for a dark window. Surfaces
-   go deepest-to-lifted (#0B0E14 page, #111827 panel, #1A2233 raised), lines are a
-   navy hairline rather than a grey one, and the accent brightens because a dark
-   ground needs the lighter teal to read as a fill. */
-body[data-ds-dark-theme] .dn-root {
-  --dn-line: var(--novel-workbench-theme-line, #1F2937);
-  --dn-line-soft: var(--novel-workbench-theme-line-soft, #1F2937);
-  --dn-line-strong: var(--novel-workbench-theme-line-strong, #374151);
-  --dn-surface: var(--novel-workbench-theme-surface, #0B0E14);
-  --dn-surface-1: var(--novel-workbench-theme-surface-1, #111827);
-  --dn-surface-2: var(--novel-workbench-theme-surface-2, #1A2233);
-  --dn-ink: var(--novel-workbench-theme-ink, #E5E7EB);
-  --dn-ink-2: var(--novel-workbench-theme-ink-2, #94A3B8);
-  /* #64748B was the light palette's tertiary ink and measured 3.73:1 on #111827
-     and 3.18:1 on #1E2636 — below AA for the 10-11px labels it paints. #8796AB
-     clears 5.04:1 on the lightest dark surface while staying a step below
-     --dn-ink-2 (#94A3B8), so the three ink levels still read as a hierarchy. */
-  --dn-ink-3: var(--novel-workbench-theme-ink-3, #8796AB);
-  --dn-ink-4: var(--novel-workbench-theme-ink-4, #475569);
-  --dn-accent: var(--novel-workbench-theme-accent, #14B8A6);
-  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #0D9488);
-  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, #0B0E14);
-  --dn-ok: var(--novel-workbench-theme-ok, #10B981);
-  --dn-warn: var(--novel-workbench-theme-warn, #F59E0B);
-  --dn-danger: var(--novel-workbench-theme-danger, #EF4444);
-  --dn-kind-character: var(--novel-workbench-theme-kind-character, #6366F1);
-  --dn-kind-location: var(--novel-workbench-theme-kind-location, #10B981);
-  --dn-node-canon: var(--novel-workbench-theme-node-canon, #14B8A6);
-  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #6366F1);
-  --dn-node-volume: var(--novel-workbench-theme-node-volume, #7C3AED);
-  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #A855F7);
-  --dn-node-shot: var(--novel-workbench-theme-node-shot, #F59E0B);
-  --dn-node-video: var(--novel-workbench-theme-node-video, #10B981);
-  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #0B0E14);
-  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #1F2937);
-  --dn-wire: var(--novel-workbench-theme-wire, #1F2937);
-  --dn-hover: var(--novel-workbench-theme-hover, #1A2233);
-  --dn-active: var(--novel-workbench-theme-active, #1F2937);
-  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(0, 0, 0, 0.55));
-  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(0, 0, 0, 0.55));
-  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(0, 0, 0, 0.35));
+   inverted, it is the same neutral ladder resolved for a dark window. Surfaces go
+   deepest-to-lifted (#0A0A0A page, #171717 card, #262626 raised), the hairline
+   becomes white at 8% instead of a grey, and the action colour inverts to the
+   near-white fill with a near-black label. */
+body[data-ds-dark-theme] .dn-root,
+html.dark .dn-root {
+  --dn-line: var(--novel-workbench-theme-line, var(--orca-border, rgba(255, 255, 255, 0.08)));
+  --dn-line-soft: var(--novel-workbench-theme-line-soft, rgba(255, 255, 255, 0.05));
+  --dn-line-strong: var(--novel-workbench-theme-line-strong, var(--orca-input, rgba(255, 255, 255, 0.15)));
+  --dn-surface: var(--novel-workbench-theme-surface, var(--orca-background, #0A0A0A));
+  --dn-surface-1: var(--novel-workbench-theme-surface-1, var(--orca-card, #171717));
+  --dn-surface-2: var(--novel-workbench-theme-surface-2, var(--orca-muted, #262626));
+  --dn-ink: var(--novel-workbench-theme-ink, var(--orca-foreground, #F0F0F0));
+  --dn-ink-2: var(--novel-workbench-theme-ink-2, #D4D4D4);
+  /* #ACACAC measures 6.7:1 on #262626 and 7.6:1 on #171717, which is the margin
+     10-11px labels need, while staying a step below --dn-ink-2 (#D4D4D4) so the
+     three ink levels still read as a hierarchy. */
+  --dn-ink-3: var(--novel-workbench-theme-ink-3, var(--orca-muted-foreground, #ACACAC));
+  --dn-ink-4: var(--novel-workbench-theme-ink-4, #737373);
+  --dn-accent: var(--novel-workbench-theme-accent, var(--orca-primary, #E5E5E5));
+  --dn-accent-hover: var(--novel-workbench-theme-accent-hover, #F5F5F5);
+  --dn-accent-ink: var(--novel-workbench-theme-accent-ink, var(--orca-primary-foreground, #171717));
+  --dn-ok: var(--novel-workbench-theme-ok, #4ADE80);
+  --dn-warn: var(--novel-workbench-theme-warn, #FBBF24);
+  --dn-danger: var(--novel-workbench-theme-danger, var(--orca-destructive, #F87171));
+  --dn-kind-character: var(--novel-workbench-theme-kind-character, #60A5FA);
+  --dn-kind-location: var(--novel-workbench-theme-kind-location, #34D399);
+  --dn-node-canon: var(--novel-workbench-theme-node-canon, #D4D4D4);
+  --dn-node-chapter: var(--novel-workbench-theme-node-chapter, #60A5FA);
+  --dn-node-volume: var(--novel-workbench-theme-node-volume, #A78BFA);
+  --dn-node-screenplay: var(--novel-workbench-theme-node-screenplay, #C4B5FD);
+  --dn-node-shot: var(--novel-workbench-theme-node-shot, #FBBF24);
+  --dn-node-video: var(--novel-workbench-theme-node-video, #34D399);
+  --dn-canvas-bg: var(--novel-workbench-theme-canvas-bg, #0A0A0A);
+  --dn-canvas-dot: var(--novel-workbench-theme-canvas-dot, #262626);
+  --dn-wire: var(--novel-workbench-theme-wire, #404040);
+  --dn-hover: var(--novel-workbench-theme-hover, var(--orca-accent, #404040));
+  --dn-active: var(--novel-workbench-theme-active, #333333);
+  --dn-scrim: var(--novel-workbench-theme-scrim, rgba(0, 0, 0, 0.65));
+  --dn-shadow-overlay: var(--novel-workbench-theme-shadow-overlay, 0 18px 48px rgba(0, 0, 0, 0.6));
+  --dn-shadow-float: var(--novel-workbench-theme-shadow-float, 0 8px 24px rgba(0, 0, 0, 0.45));
 }
+
 /* The root itself is included: excluding it leaves the root's own 1px border
    outside the inline width, so the workbench renders 2px wider than reserved. */
 .dn-root, .dn-root *, .dn-root *::before, .dn-root *::after { box-sizing: border-box; }
@@ -13442,18 +13450,18 @@ function Table({ columns, rows, ariaLabel = '表格', empty = '暂无数据', se
 
 
 // ── shell.js ────────────────────────────────────────────────────
-// Novel Workbench workbench V2 — shell chrome: top bar, left navigation, status line.
+// Novel Workbench workbench V2 — shell chrome: top bar and status line.
 // These components render the workbench frame only; every stage's content lives
 // under views/ and receives its data from the root component.
 
 /**
  * The single workbench top bar: the navigation chain, live status, and pane controls.
  *
- * The chain IS the navigation now that the left 工作区导航 column is gone. It is a
- * hierarchy rather than a list of equals, so it is separated by '›' and read from
- * the left: 作品库 › 作品 › 阶段 › 文件. Every ancestor is a control and the last
- * crumb is the page the writer is already on, which is why it is stated rather than
- * offered.
+ * Frame 01/02/03/04/05/06 draw the same 40px bar: a book glyph (or a way back),
+ * a hairline, the breadcrumb chain read left to right, then a status pill and the
+ * collapse control at the right. The bar is deliberately thin — it is chrome
+ * around the workbench, not a second header — so it states location and state and
+ * gets out of the way.
  *
  * @param {{project: object|null, stageLabelText: string, fileLabel: string, status: object|null,
  *   chatCollapsed: boolean, canToggleChat: boolean, onToggleChat: Function,
@@ -13464,39 +13472,28 @@ function Table({ columns, rows, ariaLabel = '表格', empty = '暂无数据', se
 function crumbSeparator(key) {
   return h('span', {
     key,
-    className: 'w-3 h-3 text-muted flex-none flex items-center justify-center',
+    className: 'text-ink-3 flex-none flex items-center justify-center',
     'data-dn-crumb-sep': 'true',
     'aria-hidden': 'true',
   }, h(Icon, { name: 'chevronRight', size: 12 }))
 }
 
 function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatCollapsed, canToggleChat, onToggleChat, onCollapse, onOpenLibrary, onOpenOverview, onOpenStage, back, mobile, extraActions = null }) {
-  // Frame 01 draws the capsule with a leading dot and a short label, and band 3
-  // specs the resting text as 已就绪. The capsule used to disappear whenever no
-  // stage had reported anything, which left the top bar's right cluster looking
-  // like it had lost a control; the idle wording is a statement about the
-  // workbench being mounted and readable, not a claim about a save.
+  // The capsule always states something: the idle wording is a statement that the
+  // workbench is mounted and readable, not a claim about a save.
   const statusLabel = status && status.label ? status.label : '已就绪'
   const statusTone = status && status.tone ? status.tone : 'ok'
 
-  // Without a work the chain is the gallery alone: naming a work the writer has not
-  // opened would be misleading.
-  // Frame 02 writes the chain as spans in a `space-x-1.5 text-xs text-secondary` nav:
-  // an ancestor is `hover:text-primary cursor-pointer transition-colors` and the page
-  // the writer is on is `text-primary font-medium`.
-  // The frame draws every crumb as a span, so a crumb that has to be a control (the
-  // ancestors, and 作品库 when it is the only one) sheds the UA button face first.
-  // `truncate` is what keeps a deep chain from wrapping the bar into two lines at
-  // mobile width. Without it every crumb is `white-space: normal`, and the longest
-  // chain renders 53px of content into a 48px bar, where `.dn-root`'s
-  // `overflow: hidden` clips it silently.
-  const CRUMB_BTN = 'appearance-none bg-transparent border-0 p-0 m-0 text-xs truncate '
+  // Frame 02's chain: an ancestor is `text-on-surface-variant hover:text-on-surface`
+  // and the page the writer is on is `text-on-surface font-medium`. The frame draws
+  // every crumb as a span, so a crumb that has to be a control sheds the UA button
+  // face first. `truncate` is what keeps a deep chain from wrapping the bar into two
+  // lines at mobile width.
+  const CRUMB_BTN = 'appearance-none bg-transparent border-0 p-0 m-0 text-label-md font-label-md truncate '
     + 'cursor-pointer transition-colors'
-  const CRUMB = CRUMB_BTN + ' text-secondary hover:text-primary'
-  // The crumb the writer is on is drawn as a span, not a button, so it does not
-  // inherit CRUMB_BTN and needs the same treatment on its own.
-  const CRUMB_CURRENT = 'text-primary font-medium truncate'
-  const CRUMB_CURRENT_BTN = CRUMB_BTN + ' ' + CRUMB_CURRENT
+  const CRUMB = CRUMB_BTN + ' text-ink-2 hover:text-ink'
+  const CRUMB_CURRENT = 'text-label-md font-label-md text-ink font-medium truncate'
+  const CRUMB_CURRENT_BTN = CRUMB_BTN + ' text-ink font-medium'
   const crumbs = [h('button', {
     key: 'library',
     type: 'button',
@@ -13508,8 +13505,6 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
 
   if (project) {
     crumbs.push(crumbSeparator('sep-1'))
-    // The work's own name opens its overview: that page is the work's front page,
-    // and it is the one route every other stage can return to.
     crumbs.push(h('button', {
       key: 'project',
       type: 'button',
@@ -13520,13 +13515,8 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
     }, project.title))
     crumbs.push(crumbSeparator('sep-2'))
     if (fileLabel) {
-      // A file is one layer below its stage, so the stage names where the writer is
-      // and the file names which document, and only the file is the page itself.
-      //
-      // The stage crumb is a control, not a label: opening a chapter used to be a
-      // one-way trip, because the only route back to the list was the left
-      // navigation and the chapter row had already moved the writer off 卷与章. The
-      // ancestor that owns the list has to be clickable or the list is unreachable.
+      // A file is one layer below its stage, so the stage is a control that returns
+      // to the list it owns, and the file is the page the writer is on.
       crumbs.push(h('button', {
         key: 'stage',
         type: 'button',
@@ -13542,62 +13532,54 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
     }
   }
 
-  // The mobile form has room for roughly one character per level — the back control
-  // beside the chain is what navigates — so the bar names the page the writer is on
-  // and nothing else. The last crumb is that page by construction, so collapsing to
-  // it cannot drift from what the desktop chain names.
+  // The mobile form has room for roughly one character per level, so the bar names
+  // the page the writer is on and nothing else; the back control beside it navigates.
   const chain = mobile ? crumbs.slice(-1) : crumbs
 
   // Frame 02's capsule is one shape; the workbench keeps three tones on it, so the
   // tone swaps the colour triple and nothing else.
   const CAPSULE_TONE = {
-    ok: 'bg-teal-glow border-teal/30 text-teal',
-    warn: 'bg-amber-500/10 border-amber-500/30 text-amber-500',
-    error: 'bg-red-500/10 border-red-500/30 text-red-500',
+    ok: 'border-ok/25 bg-ok/10 text-ok',
+    warn: 'border-warn/30 bg-warn/10 text-warn',
+    danger: 'border-danger/30 bg-danger/10 text-danger',
+    error: 'border-danger/30 bg-danger/10 text-danger',
   }
-  const ICON_BTN = 'p-1.5 border border-border hover:border-slate-600 rounded bg-raised '
-    + 'text-secondary hover:text-primary transition-colors'
+  const ICON_BTN = 'w-6 h-6 rounded flex items-center justify-center flex-none '
+    + 'text-ink-2 hover:text-ink hover:bg-hover transition-colors'
 
-  return h('header', { className: 'h-12 border-b border-border bg-panel flex-none flex items-center justify-between px-4 z-50' },
-    h('div', { className: 'flex items-center space-x-3 min-w-0 flex-1' },
-      // The identity mark's slot carries the way back. At mobile width the chain
-      // truncates, so the writer can tell there are ancestors above without always
-      // being able to read them; navigation must not depend on reading the chain.
-      // The gallery is the root, so there the mark states who this is instead.
+  return h('header', { className: 'h-10 flex-none flex items-center justify-between gap-3 px-6 border-b border-line bg-raised z-50' },
+    h('div', { className: 'flex items-center gap-3 min-w-0 flex-1' },
+      // Frame 02 gives the identity slot to the way back whenever there is a parent
+      // to return to; the gallery is the root, so there it states who this is with
+      // the open-book glyph the frames draw. 导航不能依赖读面包屑,所以返回键常驻.
       back
         ? h('button', {
           type: 'button',
-          className: 'w-6 h-6 border border-border rounded flex items-center justify-center '
-            + 'text-secondary hover:text-primary hover:border-slate-600 transition-colors flex-none',
+          className: ICON_BTN,
           'data-dn-back': 'true',
           'aria-label': back.label,
           title: back.label,
           onClick: back.onClick,
-        }, h(Icon, { name: 'back', size: 14 }))
-        : h('div', {
-          className: 'w-6 h-6 border border-border rounded flex items-center justify-center '
-            + 'font-bold text-xs text-primary font-mono bg-raised flex-none',
+        }, h(Icon, { name: 'back', size: 16 }))
+        : h('span', {
+          className: 'w-6 h-6 flex items-center justify-center text-ink-2 flex-none',
           'aria-hidden': 'true',
-        }, 'DN'),
-      // The design separates the identity mark from the chain with a hairline, so the
-      // bar reads as identity | location | state | controls rather than one run.
-      h('div', { className: 'h-4 w-[1px] bg-border', 'aria-hidden': 'true' }),
-      h('nav', { className: 'flex items-center space-x-1.5 text-xs text-secondary min-w-0', 'aria-label': '当前位置' }, chain),
+          'data-dn-mark': 'book',
+        }, h(Icon, { name: 'library', size: 17 })),
+      h('span', { className: 'h-3.5 w-px bg-line flex-none', 'aria-hidden': 'true' }),
+      h('nav', { className: 'flex items-center gap-1.5 min-w-0 truncate', 'aria-label': '当前位置' }, chain),
     ),
-    h('div', { className: 'flex items-center space-x-3' },
+    h('div', { className: 'flex items-center gap-2.5 flex-none' },
       extraActions,
-      h('div', {
-        className: 'flex items-center space-x-1.5 px-2.5 py-1 border rounded-full text-xs font-medium '
+      h('span', {
+        className: 'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-label-sm text-label-sm '
           + (CAPSULE_TONE[statusTone] || CAPSULE_TONE.ok),
       },
         h('span', { className: 'w-1.5 h-1.5 rounded-full bg-current', 'aria-hidden': 'true' }),
         h('span', null, statusLabel),
       ),
-      // On the mobile form the two panes never share the screen, so "收起对话列"
-      // has nothing to collapse — the workbench already owns the whole column and
-      // the chat is not beside it. The control that returns to the conversation is
-      // the collapse button below, and the way back in is the composer entry, so
-      // this toggle is drawn only where a split actually exists.
+      // On the mobile form the two panes never share the screen, so "收起对话列" has
+      // nothing to collapse; the collapse button below is the way back to the chat.
       canToggleChat && !mobile
         ? h('button', {
           type: 'button',
@@ -13605,7 +13587,7 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
           onClick: onToggleChat,
           'aria-label': chatCollapsed ? '展开对话列' : '收起对话列',
           title: chatCollapsed ? '展开对话列' : '收起对话列（把宽度让给工作台）',
-        }, h(Icon, { name: 'chat', size: 14 }))
+        }, h(Icon, { name: 'chat', size: 15 }))
         : null,
       typeof onCollapse === 'function'
         ? h('button', {
@@ -13614,7 +13596,7 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
           onClick: onCollapse,
           'aria-label': '收起 网文创作工作台',
           title: '收起工作台，返回 Orca 默认界面',
-        }, h(Icon, { name: 'collapse', size: 14 }))
+        }, h(Icon, { name: 'collapse', size: 15 }))
         : null,
     ),
   )
@@ -13624,24 +13606,19 @@ function WorkbenchTopBar({ project, stageLabelText, fileLabel, status, chatColla
 /**
  * The bottom status line; the caller renders it only when there is real state.
  *
- * Frame 01 band 3 draws this as ONE left-aligned monospace run led by a state
- * dot and joined by interpuncts — 已加载 · 12 章 · 34 200 字. It used to spread
- * the items across the full width by giving the last one `margin-left: auto`,
- * which broke the run apart and left the separator semantics to the reader.
+ * Frames 01–06 draw this as ONE 28px left-aligned monospace run led by a state
+ * dot and joined by interpuncts — 已加载 · 42 章 · 12.8 万字 · 已连 Orca. It is a
+ * read, not a control row, so it holds nothing at the right edge; the old
+ * trailing English ("Synced") was a DSH leftover with no meaning here.
  *
  * @param {{items: Array}} props - status inputs; items are strings.
  * @returns {object} React element.
  */
 function WorkbenchStatus({ items }) {
   const list = Array.isArray(items) ? items.filter(Boolean) : []
-  const parts = []
-  list.forEach((item, index) => {
-    if (index > 0) parts.push(h('span', { key: 'sep-' + index, className: 'text-border' }, '·'))
-    parts.push(h('span', { key: String(item) + index }, item))
-  })
-  return h('footer', { className: 'flex items-center space-x-2 px-4 py-2 text-[11px] text-muted font-mono border-t border-border bg-panel' },
-    h('span', { className: 'w-1.5 h-1.5 rounded-full bg-teal', 'aria-hidden': 'true' }),
-    parts,
+  return h('footer', { className: 'h-7 flex-none flex items-center gap-2 px-6 border-t border-line bg-raised font-mono-sm text-mono-sm text-ink-2' },
+    h('span', { className: 'w-1.5 h-1.5 rounded-full bg-ok flex-none', 'aria-hidden': 'true' }),
+    h('span', { className: 'truncate' }, list.join(' · ')),
   )
 }
 
@@ -21924,35 +21901,13 @@ function projectCanonLabel(summary) {
 }
 
 /**
- * The card's tally slots as label/value pairs, for the phone card's boxed strip.
+ * One work in the library gallery (frame 01).
  *
- * Same rule as projectCanonLabel: a category the Host never measured is omitted
- * rather than printed as 0, because 0 for a field that was never read is the
- * false claim "this work has none".
- *
- * @param {object} summary - the work's bible_summary.
- * @returns {Array<{label: string, value: number}>} measured slots, in frame order.
- */
-function projectCanonSlots(summary) {
-  const counts = (summary && summary.counts) || {}
-  const slots = [
-    ['角色', counts.characters],
-    ['势力', counts.factions],
-    ['地点', counts.locations],
-    ['伏笔', counts.foreshadowing],
-  ]
-  return slots
-    .filter((slot) => Number.isFinite(Number(slot[1])) && Number(slot[1]) > 0)
-    .map((slot) => ({ label: slot[0], value: Number(slot[1]) }))
-}
-
-/**
- * One work in the library gallery.
- *
- * The card is the work's whole representation on the landing page, so it states
- * the work rather than its address: its kind, how much of it exists, who it is
- * for, what it is about, and what it already contains. The file-system path is
- * plumbing the writer neither types nor navigates, so it stays off the card.
+ * The card states the work rather than its address: its kind, how much of it
+ * exists, who it is for, what it is about, and what it already contains. The
+ * file-system path is plumbing the writer neither types nor navigates, so it stays
+ * off the card. Opening the card is the whole click target, so the card has one
+ * button and no separate link.
  *
  * @param {{project: object, selected: boolean, onOpen: Function}} props - card inputs.
  * @returns {object} React element.
@@ -21974,64 +21929,49 @@ function ProjectCard({ project, selected, onOpen }) {
 
   return h('article', {
     'data-dn-card': 'true',
-    className: 'bg-panel border border-borderHairline rounded-lg p-4 md:p-5 flex flex-col justify-between '
-      + 'hover:border-tertiaryText transition-colors group'
-      + (selected ? ' border-accent' : ''),
+    className: 'group bg-surface-container-lowest border rounded-lg p-4 flex flex-col justify-between '
+      + 'transition-colors hover:bg-surface-container-low '
+      + (selected ? 'border-ink ring-1 ring-ink' : 'border-outline-variant'),
   },
     h('button', {
       type: 'button',
-      // The frame draws this as a plain block, and preflight is off, so the UA button
-      // face has to be cleared or its grey fill and padding paint over the card.
-      className: 'appearance-none bg-transparent border-0 p-0 m-0 w-full text-left cursor-pointer',
+      // The frame draws this as a plain article, and preflight is off, so the UA
+      // button face has to be cleared or its grey fill and padding paint over the card.
+      className: 'appearance-none bg-transparent border-0 p-0 m-0 w-full text-left cursor-pointer flex flex-col justify-between h-full',
       onClick: onOpen,
       'aria-label': '打开 ' + project.title,
       'aria-current': selected ? 'true' : undefined,
     },
-    h('div', { className: 'space-y-3.5' },
-      h('div', { className: 'flex flex-wrap items-start justify-between gap-2 md:flex-nowrap md:gap-3' },
-        h('h2', { className: 'text-lg font-bold text-primaryText tracking-tight group-hover:text-accent transition-colors' }, project.title),
+    h('div', null,
+      h('div', { className: 'flex items-start justify-between gap-2 mb-1.5' },
+        h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface break-words min-w-0' }, project.title),
         genre
-          ? h('span', { className: 'inline-block px-2.5 py-0.5 rounded bg-raised border border-borderHairline text-xs text-accent font-medium' }, genre)
+          ? h('span', { className: 'inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant shrink-0' }, genre)
           : null,
       ),
       meta
-        ? h('div', { className: 'text-xs text-secondaryText font-mono tracking-tight flex items-center flex-wrap gap-1.5 pb-2.5 mb-3 border-b border-borderHairline md:pb-0 md:mb-0 md:border-b-0' }, h('span', null, meta))
+        ? h('p', { className: 'font-mono-sm text-mono-sm text-on-surface-variant mb-2' }, meta)
         : null,
-      // The phone frame labels these two blocks; the desktop card left them unlabelled
-      // because its own column already names them. The label is phone-only so the
-      // desktop card keeps the shape it was drawn with.
       book.audience
-        ? h('div', null,
-            h('div', { className: 'text-[10px] text-tertiaryText mb-1 md:hidden' }, '受众与定位'),
-            h('div', { className: 'text-xs text-secondaryText line-clamp-1 leading-relaxed' }, book.audience))
+        ? h('p', { className: 'font-body-sm text-body-sm text-on-surface-variant mb-3 truncate' }, book.audience)
         : null,
-      // The clamp sits on an inner span, not on the padded box: clamped on the box the
-      // 2-line limit is measured against the content box while overflow clips at the
-      // padding box, so a third line bleeds into the bottom padding. The box keeps the
-      // mockup's own classes; only the clamp moves inward.
+      // The clamp sits on an inner paragraph, not on the padded box: clamped on the
+      // box the 2-line limit is measured against the content box while overflow
+      // clips at the padding box, so a third line bleeds into the bottom padding.
       book.premise
-        ? h('div', null,
-            h('div', { className: 'text-[10px] text-tertiaryText mb-1 md:hidden' }, '核心梗概'),
-            h('div', { className: 'bg-raised/50 p-2.5 rounded border border-borderHairline/60' },
-              h('span', { className: 'text-xs text-primaryText/90 line-clamp-2 leading-relaxed' }, book.premise)))
+        ? h('div', { className: 'bg-surface-container-low rounded p-2.5 mb-3.5 border border-outline-variant/40' },
+            h('p', { className: 'font-body-sm text-body-sm text-on-surface-variant line-clamp-2' }, book.premise))
+        : null,
+      canon
+        ? h('p', { className: 'font-mono-sm text-mono-sm text-on-surface-variant mb-4' }, canon)
         : null,
     ),
-    h('div', { className: 'mt-4 pt-3.5 border-t border-borderHairline space-y-3' },
-      canon
-        ? h('div', { className: 'grid grid-cols-4 gap-2 md:hidden' },
-            projectCanonSlots(summary).map((slot) => h('div', {
-              key: slot.label,
-              className: 'bg-raised/50 border border-borderHairline/60 rounded py-1.5 text-center',
-            },
-            h('div', { className: 'text-[10px] text-tertiaryText' }, slot.label),
-            h('div', { className: 'text-sm font-semibold text-primaryText' }, String(slot.value)),
-            )))
-        : null,
-      canon ? h('div', { className: 'hidden md:flex text-[11px] text-tertiaryText font-mono items-center justify-between px-1' }, h('span', null, canon)) : null,
-      h('div', { className: 'flex items-center justify-between text-xs pt-1' },
-        updated ? h('span', { className: 'text-tertiaryText' }, '更新于 ' + updated) : null,
-        h('span', { className: 'text-accent group-hover:translate-x-0.5 transition-transform flex items-center gap-0.5 font-medium', 'aria-hidden': 'true' }, '进入作品 ›'),
-      ),
+    h('div', { className: 'pt-3 border-t border-outline-variant/60 flex items-center justify-between' },
+      updated
+        ? h('span', { className: 'font-body-sm text-body-sm text-on-surface-variant' }, '更新于 ' + updated)
+        : h('span', { className: 'font-body-sm text-body-sm text-on-surface-variant' }),
+      h('span', { className: 'font-label-md text-label-md text-on-surface group-hover:underline inline-flex items-center gap-0.5', 'aria-hidden': 'true' },
+        h('span', null, '进入作品'), h('span', { className: 'text-ink-2' }, '›')),
     ),
     ),
   )
@@ -22072,14 +22012,14 @@ function recentStageChip(stage) {
 }
 
 /**
- * The 最近编辑 panel (frame 04).
+ * The 最近编辑 panel (frame 01).
  *
  * It renders what the Host scanned — the four newest authoring files — as a
- * two-column table with a header, file glyph, Chinese work/chapter name,
- * muted timestamp, and stage chip. It never sorts or truncates on its own, so the
- * panel and the payload cannot disagree. It renders nothing at all when the Host
- * reported no rows: an empty panel asserts "you have edited nothing", which is a
- * claim this view cannot make.
+ * two-column table with a header, file glyph, Chinese work/chapter name, a stage
+ * chip and a muted timestamp. The raw project-relative path is plumbing (a machine
+ * address the writer does not type), so the frame shows the name alone. It renders
+ * nothing when the Host reported no rows: an empty panel would assert "you have
+ * edited nothing", which this view cannot know.
  *
  * @param {{project?: object, entries?: Array}} props - the selected work, or
  *   rows already merged across works for the landing state.
@@ -22090,44 +22030,44 @@ function RecentEditsPanel({ project }) {
     .map((row) => ({ key: row.path, row, title: '' }))
   if (merged.length === 0) return null
   return h('section', {
-    className: 'bg-panel border border-borderHairline rounded-lg overflow-hidden',
+    className: 'bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden',
     'data-dn-recent-edits': 'true',
     'aria-label': '最近编辑',
   },
-    h('div', { className: 'px-5 py-3 border-b border-borderHairline bg-panel' },
-      h('h2', { className: 'text-xs font-semibold text-primaryText tracking-wide' }, '最近编辑'),
+    h('div', { className: 'px-4 py-3 border-b border-outline-variant flex items-center justify-between' },
+      h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface' }, '最近编辑'),
     ),
-    h('table', { className: 'w-full text-left border-collapse text-xs' },
-      h('thead', null,
-        h('tr', { className: 'border-b border-borderHairline text-tertiaryText bg-raised/30 font-medium' },
-          h('th', { className: 'py-2.5 px-5 font-normal' }, '名称'),
-          h('th', { className: 'py-2.5 px-5 text-right font-normal' }, '更新时间'),
+    h('div', { className: 'w-full overflow-x-auto' },
+      h('table', { className: 'w-full text-left border-collapse' },
+        h('thead', null,
+          h('tr', { className: 'border-b border-outline-variant bg-surface-container-low/50' },
+            h('th', { className: 'px-4 py-2 font-label-sm text-label-sm text-on-surface-variant', scope: 'col' }, '名称'),
+            h('th', { className: 'px-4 py-2 font-label-sm text-label-sm text-on-surface-variant text-right', scope: 'col' }, '更新时间'),
+          ),
         ),
-      ),
-      h('tbody', { className: 'divide-y divide-borderHairline font-sans' },
-        merged.map((entry) => {
-          const row = entry.row
-          const isChapter = typeof row.path === 'string' && row.path.startsWith('01_novel/chapters/')
-          return h('tr', {
-            key: entry.key,
-            className: 'hover:bg-raised/40 transition-colors',
-            'data-dn-recent-row': row.path,
-          },
-          h('td', { className: 'py-2.5 px-5' },
-            h('div', { className: 'flex items-center gap-2.5' },
-              h('span', { className: 'text-secondaryText flex-shrink-0 flex' }, h(Icon, { name: 'reference', size: 14 })),
-              h('span', { className: 'text-primaryText font-medium', 'data-dn-recent-name': 'true' }, recentEditLabel(row)),
-              !isChapter && row.path ? h('span', { className: 'font-mono text-tertiaryText text-[11px]' }, row.path) : null,
+        h('tbody', { className: 'divide-y divide-outline-variant' },
+          merged.map((entry) => {
+            const row = entry.row
+            return h('tr', {
+              key: entry.key,
+              className: 'hover:bg-surface-container-low transition-colors',
+              'data-dn-recent-row': row.path,
+            },
+            h('td', { className: 'px-4 py-2.5' },
+              h('div', { className: 'flex items-center gap-2.5' },
+                h('span', { className: 'text-on-surface-variant flex-shrink-0 flex' }, h(Icon, { name: 'reference', size: 16 })),
+                h('span', { className: 'font-body-md text-body-md text-on-surface truncate', 'data-dn-recent-name': 'true' }, recentEditLabel(row)),
+              ),
             ),
-          ),
-          h('td', { className: 'py-2.5 px-5 text-right' },
-            h('div', { className: 'inline-flex items-center justify-end gap-3' },
-              h('span', { className: 'text-secondaryText font-mono' }, recentEditStamp(row.mtime_ms)),
-              h('span', { className: 'px-2 py-0.5 rounded bg-raised border border-borderHairline text-[11px] text-secondaryText' }, recentStageChip(row.stage)),
+            h('td', { className: 'px-4 py-2.5 text-right' },
+              h('div', { className: 'inline-flex items-center gap-2.5' },
+                h('span', { className: 'font-mono-sm text-mono-sm text-on-surface-variant' }, recentEditStamp(row.mtime_ms)),
+                h('span', { className: 'inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant' }, recentStageChip(row.stage)),
+              ),
             ),
-          ),
-          )
-        }),
+            )
+          }),
+        ),
       ),
     ),
   )
@@ -22169,6 +22109,18 @@ function recentEditStamp(mtimeMs, now) {
 function LibraryView({ sessionId, projects, selectedProject, onOpenProject, onCatalogChanged, onCreated, onLaunch, onStatus }) {
   const list = Array.isArray(projects) ? projects : []
   const [creating, setCreating] = React.useState(false)
+  // Frame 01 filters the gallery by name or genre as the writer types.
+  const [query, setQuery] = React.useState('')
+  // Case-insensitive: a title or genre may carry Latin letters (Sci-Fi / Cyberpunk),
+  // and the writer types them in whatever case comes to hand.
+  const needle = query.trim().toLowerCase()
+  const filtered = needle === ''
+    ? list
+    : list.filter((project) => {
+      const book = ((project && project.bible_summary) || {}).book || {}
+      return String(project && project.title || '').toLowerCase().includes(needle)
+        || String(book.genre || '').toLowerCase().includes(needle)
+    })
 
   // Delegate creation to InceptionWizard.
   // LibraryView performs the scaffold request and surfaces reports to the parent.
@@ -22215,63 +22167,78 @@ function LibraryView({ sessionId, projects, selectedProject, onOpenProject, onCa
     if (typeof onStatus === 'function') onStatus({ label: message, tone: 'danger' })
   }, [onStatus])
 
-  // The page's own head carries the stage's controls: the gallery is a document
-  // rather than a pane, so its count, its re-read and its create action sit on the
-  // heading row the writer reads first, not in a footer below the fold.
-  const head = h('section', { className: 'flex flex-col md:flex-row md:items-end justify-between gap-4 pb-2 border-b border-borderHairline' },
-    h('div', { className: 'space-y-1.5' },
-      h('h1', { className: 'text-2xl font-bold tracking-tight text-primaryText' }, '进入创作现场'),
-      h('p', { className: 'text-xs text-secondaryText leading-relaxed' }, '工作台占据中间区域，Orca 对话保留在右侧列；两侧都可以随时收起。'),
+  // Frame 01's document head: the title and its count on the left, the search field
+  // and the create action on the right. The gallery is a document rather than a pane,
+  // so its controls sit on the heading row the writer reads first.
+  const head = h('div', { className: 'flex flex-col sm:flex-row sm:items-end justify-between gap-4' },
+    h('div', null,
+      h('h1', { className: 'font-headline-lg text-headline-lg text-on-surface' }, '作品库'),
+      h('p', { className: 'font-body-sm text-body-sm text-on-surface-variant mt-1' }, '共 ' + list.length + ' 部作品'),
     ),
-    h('div', { className: 'flex items-center flex-wrap gap-2.5 md:flex-shrink-0' },
-      list.length > 0
-        ? h('div', { className: 'px-2.5 py-1.5 rounded bg-raised border border-borderHairline text-xs font-mono text-secondaryText' }, list.length + ' 个作品')
-        : null,
-      // D8: the Agent writes the project to disk from the conversation, so
-      // the library needs an explicit way to re-read the catalogue. Without it a
-      // finished project stays invisible until the page is reloaded.
+    h('div', { className: 'flex items-center gap-2.5 w-full sm:w-auto' },
+      h('div', { className: 'relative w-full sm:w-64' },
+        h('span', { className: 'absolute left-2.5 top-1/2 -translate-y-1/2 text-on-surface-variant pointer-events-none flex', 'aria-hidden': 'true' }, h(Icon, { name: 'search', size: 16 })),
+        h('input', {
+          type: 'text',
+          value: query,
+          onChange: (event) => setQuery(event.target.value),
+          placeholder: '搜索作品名或题材…',
+          'aria-label': '搜索作品',
+          className: 'w-full h-8 pl-8 pr-3 bg-surface-container-lowest border border-outline-variant rounded-md font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none focus:border-ink transition-colors',
+        }),
+      ),
+      // D8: the Agent writes the project to disk from the conversation, so the
+      // library needs an explicit way to re-read the catalogue. Without it a finished
+      // project stays invisible until the page is reloaded.
       h('button', {
         type: 'button',
-        className: 'px-3 py-1.5 rounded bg-panel border border-borderHairline text-xs text-secondaryText '
-          + 'hover:text-primaryText hover:bg-raised transition-colors flex items-center gap-1.5',
+        className: 'inline-flex items-center justify-center w-8 h-8 rounded-md bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors flex-none',
         onClick: () => { if (typeof onCatalogChanged === 'function') onCatalogChanged() },
         'aria-label': '刷新目录',
-      }, '刷新目录'),
+        title: '刷新目录',
+      }, h(Icon, { name: 'refresh', size: 15 })),
       h('button', {
         type: 'button',
-        className: 'px-3.5 py-1.5 rounded bg-accent text-accent-ink font-medium text-xs hover:bg-accent-hover transition-colors flex items-center gap-1.5',
+        className: 'inline-flex items-center justify-center gap-1.5 h-8 px-3.5 bg-accent text-accent-ink rounded-md font-label-md text-label-md whitespace-nowrap hover:bg-accent-hover transition-colors flex-none',
         'aria-expanded': creating ? 'true' : 'false',
         'aria-controls': 'dn-inception-wizard',
         onClick: () => setCreating((open) => !open),
-      }, creating ? '收起新建向导' : '新建作品'),
+      }, creating ? '收起新建向导' : '+ 新建作品'),
     ),
   )
 
-  const body = list.length === 0 && !creating
-    ? h(Empty, {
-      icon: 'library',
-      title: '目录中暂无作品',
-      hint: '在下方新建一部作品，或把已有的合规作品放到 works/ 目录下再刷新。',
-    })
-    : h('section', { className: 'grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-5', 'data-dn-gallery': 'true' },
-      list.map((project) => h(ProjectCard, {
-        key: project.project_id,
-        project,
-        selected: Boolean(selectedProject && selectedProject.project_id === project.project_id),
-        onOpen: () => onOpenProject(project),
-      })),
-    )
+  // An empty catalogue is its own state, not an empty search result: while the
+  // wizard is open it draws nothing underneath (the wizard IS the content), and
+  // otherwise it shows the "no works yet" prompt. Only a real, non-empty catalogue
+  // that the search filtered down to nothing shows "没有匹配".
+  const body = list.length === 0
+    ? (creating
+      ? null
+      : h(Empty, {
+        icon: 'library',
+        title: '目录中暂无作品',
+        hint: '在下方新建一部作品，或把已有的合规作品放到 works/ 目录下再刷新。',
+      }))
+    : filtered.length === 0
+      ? h('div', { className: 'py-16 text-center font-body-sm text-body-sm text-on-surface-variant' }, '没有匹配「' + query + '」的作品。')
+      : h('section', { className: 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4', 'data-dn-gallery': 'true' },
+        filtered.map((project) => h(ProjectCard, {
+          key: project.project_id,
+          project,
+          selected: Boolean(selectedProject && selectedProject.project_id === project.project_id),
+          onOpen: () => onOpenProject(project),
+        })),
+      )
 
   return h('div', {
-    className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain px-4 py-6 md:px-8 md:py-7',
+    className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain',
     'aria-label': '作品库工作区',
   },
-    h('div', { className: 'flex flex-col gap-7 min-w-0 max-w-7xl mx-auto' },
+    h('div', { className: 'w-full max-w-[1120px] mx-auto px-6 pt-8 pb-14 space-y-6' },
       head,
-      // The wizard opens directly under the button that opened it. Rendering it
-      // after the gallery put it 1325px down a 860px viewport, so the click looked
-      // like it did nothing. This also keeps the button's label and expanded state
-      // as the visible confirmation that the panel is open.
+      // The wizard opens directly under the button that opened it. Rendering it after
+      // the gallery put it far down the viewport, so the click looked like it did
+      // nothing. This also keeps the button's label as the visible confirmation.
       creating
         ? h('div', { id: 'dn-inception-wizard', 'data-dn-inception-wizard': 'true' },
           h(InceptionWizard, {
@@ -22306,20 +22273,6 @@ function LibraryView({ sessionId, projects, selectedProject, onOpenProject, onCa
 // this page unreadable.
 
 /**
- * Drop the placeholder rows a facts array contributes when it does not apply.
- *
- * A panel builds its rows inline and uses null for a row that has nothing to
- * say. Both fact arrays on this stage share one predicate so a new optional row
- * cannot be added to one of them behind a weaker guard than the other's.
- *
- * @param {{key: string, value: *}|null} fact - one candidate row.
- * @returns {boolean} true when the row has something to show.
- */
-function isPresentFact(fact) {
-  return fact !== null && fact !== undefined && fact.value !== undefined && fact.value !== null && fact.value !== ''
-}
-
-/**
  * The work's authored length, as a stamp.
  *
  * `chapters[].word_count` is recomputed by the Host from the chapter body on every
@@ -22345,117 +22298,74 @@ function overviewWordLabel(project) {
 }
 
 /**
- * The digest: the counts the Host already computed, as one row per category.
+ * The digest: the counts the Host already computed, as cells of the frame's
+ * 设定资产摘要 grid (frame 02).
  *
- * `bible_summary.counts` is the one place the work's tallies exist,
- * so the strip reads it rather than counting anything itself. A category the Host
- * did not report draws no row at all: a 0 for a field that was never measured reads
- * as "this work has none", which is a different and false claim. A category the
- * Host measured as 0 does draw — 0 items is a real, useful answer.
+ * `bible_summary.counts` is the one place the work's tallies exist, so the grid
+ * reads it rather than counting anything itself. A category the Host did not report
+ * draws no cell at all: a 0 for a field that was never measured reads as "this work
+ * has none", which is a different and false claim. A category the Host measured as
+ * 0 does draw — 0 items is a real answer.
  *
- * The bar is the count's share of the largest count shown. It is a true proportion
- * of what was measured, never an invented completion percentage: there is no
- * target the work is being measured against, so a percentage would be fabricated.
+ * Each cell also carries a thin proportional bar: the count's share of the largest
+ * count shown. It is a true proportion of what was measured, never an invented
+ * completion percentage — there is no target the work is being measured against.
  *
  * @param {{summary: object}} props - summary inputs.
  * @returns {object|null} React element, or null when nothing was measured.
  */
 function OverviewDigest({ summary }) {
   const counts = (summary && summary.counts) || {}
-  // 势力与空间 and 宝物与功法 each fold two Host counts into one row. A row whose
-  // both fields are unmeasured is dropped; a row with one measured field uses it.
+  // 势力与空间 and 宝物与功法 each fold two Host counts into one cell. A cell whose
+  // both fields are unmeasured is dropped; a cell with one measured field uses it.
   const sum = (left, right) => {
     const a = Number.isFinite(left) ? left : null
     const b = Number.isFinite(right) ? right : null
     if (a === null && b === null) return null
     return (a || 0) + (b || 0)
   }
-  const rows = [
+  const cells = [
     { key: 'characters', label: '角色谱系', value: counts.characters, unit: '项' },
     { key: 'factions_locations', label: '势力与空间', value: sum(counts.factions, counts.locations), unit: '项' },
     { key: 'items_arts', label: '宝物与功法', value: sum(counts.items, counts.techniques), unit: '项' },
     { key: 'world_rules', label: '世界与法则', value: counts.worldRules, unit: '条' },
     { key: 'foreshadowing', label: '伏笔资产', value: counts.foreshadowing, unit: '条' },
     { key: 'relations', label: '人物关系', value: counts.relations, unit: '条' },
-  ].filter((row) => Number.isFinite(row.value))
-  if (rows.length === 0) return null
-  const largest = rows.reduce((max, row) => (row.value > max ? row.value : max), 0)
-  return h('dl', { className: 'space-y-3 text-xs', 'data-dn-overview-digest': 'true' },
-    rows.map((row) => {
-      const pct = largest > 0 ? Math.round((row.value / largest) * 100) : 0
-      // The 伏笔资产 row states where its threads stand in place of the share: a count
-      // alone cannot tell a planted thread from a paid-off one, and the frame gives
-      // that row's trailing slot to the breakdown.
-      const note = row.key === 'foreshadowing' && summary
+  ].filter((cell) => Number.isFinite(cell.value))
+  // With nothing measured the left card would otherwise be a bare header beside a
+  // populated 最近编辑 card. State the absence neutrally and fill the card, so the
+  // two columns stay level.
+  if (cells.length === 0) {
+    return h('div', { className: 'flex-1 flex items-center justify-center px-5 py-8 font-body-sm text-body-sm text-on-surface-variant', 'data-dn-overview-digest': 'true' },
+      '这部作品的设定尚未统计。')
+  }
+  const largest = cells.reduce((max, cell) => (cell.value > max ? cell.value : max), 0)
+  return h('div', { className: 'grid grid-cols-2 sm:grid-cols-3 divide-x divide-y divide-outline-variant flex-1', 'data-dn-overview-digest': 'true' },
+    cells.map((cell) => {
+      const pct = largest > 0 ? Math.round((cell.value / largest) * 100) : 0
+      // The 伏笔资产 cell states where its threads stand in place of the share: a
+      // count alone cannot tell a planted thread from a paid-off one.
+      const note = cell.key === 'foreshadowing' && summary
         ? [
           Number.isFinite(counts.resolved) ? '已回收 ' + counts.resolved : '',
           Number.isFinite(counts.advancing) ? '推进中 ' + counts.advancing : '',
         ].filter(Boolean).join(' · ')
         : ''
-      return h('div', { key: row.key, className: 'space-y-1' },
-        h('div', { className: 'flex justify-between items-center text-xs' },
-          h('dt', { className: 'text-secondary' }, row.label),
-          h('div', { className: 'space-x-2' },
-            note
-              ? h('span', { className: 'text-secondary font-mono' }, note)
-              : h('span', { className: 'font-mono text-secondary' }, pct + '%'),
-            h('dd', { className: 'text-primary font-medium' }, String(row.value) + ' ' + row.unit),
+      return h('div', { key: cell.key, className: 'p-4 flex flex-col justify-between hover:bg-surface-container-low transition-colors duration-150' },
+        h('span', { className: 'font-body-sm text-body-sm text-on-surface-variant' }, cell.label),
+        h('span', { className: 'font-mono-md text-mono-md text-on-surface font-medium mt-2' }, String(cell.value) + ' ' + cell.unit),
+        note
+          ? h('span', { className: 'font-mono-sm text-mono-sm text-on-surface-variant mt-1' }, note)
+          : h('div', { className: 'mt-2 h-1 w-full bg-surface-container rounded-full overflow-hidden', 'aria-hidden': 'true' },
+            h('div', { className: 'h-full bg-accent rounded-full', 'data-dn-overview-bar-fill': 'true', style: { width: pct + '%' } }),
           ),
-        ),
-        h('div', { className: 'h-1.5 w-full bg-raised rounded-full overflow-hidden' },
-          h('div', { className: 'h-full bg-teal rounded-full', 'data-dn-overview-bar-fill': 'true', style: { width: pct + '%' } }),
-        ),
       )
     }),
   )
 }
 
 /**
- * One folded contract list: 读者承诺 / 卖点 / 连续性备注 / 写作禁区.
- *
- * The four lists are what the author committed to before writing, so they belong on
- * the work's front page. They are folded because four lists of five to six long
- * sentences is a wall of prose; the summary line states how many there are, which is
- * the fact the writer needs at a glance.
- *
- * @param {{title: string, items: Array<string>, open?: boolean}} props - row inputs.
- * @returns {object|null} React element, or null when the list is empty.
- */
-function ContractRow({ title, items, open }) {
-  const list = Array.isArray(items) ? items.filter((item) => typeof item === 'string' && item.trim() !== '') : []
-  if (list.length === 0) return null
-  return h('details', {
-    className: 'border border-border rounded-md bg-raised overflow-hidden',
-    'data-dn-contract-row': title,
-    open: Boolean(open),
-  },
-    h('summary', {
-      className: 'flex items-center justify-between px-3.5 py-2.5 cursor-pointer '
-        + 'bg-raised/80 hover:bg-raised transition-colors list-none '
-        + (open ? 'border-b border-border/60' : ''),
-    },
-      h('div', { className: 'flex items-center space-x-2' },
-        h('span', { className: 'w-3.5 h-3.5 text-secondary flex-none flex' }, h(Icon, { name: open ? 'chevronDown' : 'chevronRight', size: 14 })),
-        h('span', { className: 'font-medium text-primary' }, title),
-      ),
-      h('span', { className: 'text-secondary font-mono' }, list.length + ' 条'),
-    ),
-    h('div', { className: 'p-3.5 space-y-2.5 bg-panel/60' },
-      h('ul', { className: 'space-y-2.5' },
-        list.map((item, index) => h('li', {
-          key: index,
-          className: 'flex items-start space-x-2.5 text-secondary leading-relaxed',
-        },
-          h('span', { className: 'w-1.5 h-1.5 rounded-full bg-teal flex-none mt-1.5' }),
-          h('span', null, item),
-        )),
-      ),
-    ),
-  )
-}
-
-/**
- * The volume/unit/event the writer is at, as a breadcrumb of three chips.
+ * The volume/unit/event the writer is at, as the frame's breadcrumb trail.
  *
  * The overview's job is "where am I and what do I do next". A work is authored
  * volume → unit → event, so the deepest place that exists is the place to resume;
@@ -22473,8 +22383,6 @@ function overviewAnchorTarget(project) {
   const units = projection && Array.isArray(projection.units) ? projection.units : []
   const volumes = Array.isArray(project && project.volumes) ? project.volumes : []
   if (units.length === 0) return null
-  // The deepest written event is where writing left off; with nothing written yet,
-  // the first planned event is where it starts. Both are real outline entries.
   const ordered = [...units].sort((a, b) => {
     const volumeOf = (unit) => {
       const volume = volumes.find((row) => row && row.id === unit.volume_id)
@@ -22491,27 +22399,26 @@ function overviewAnchorTarget(project) {
     volume: volumes.find((row) => row && row.id === unit.volume_id) || null,
     unit,
     event,
-    // The chip and the button resolve through this one function, so the trail the
-    // writer reads and the document 继续执笔 opens cannot disagree.
     written: Boolean(writtenUnit),
   }
 }
 
 function OverviewAnchor({ project }) {
   const target = overviewAnchorTarget(project)
-  if (!target) return null
+  if (!target) return h('div', { className: 'flex flex-wrap items-center gap-2 font-body-md text-body-md text-on-surface-variant', 'data-dn-overview-anchor': 'true' }, '这本作品还没有排定大纲。')
   const { volume, unit, event } = target
-  return h('div', { className: 'flex flex-wrap items-center gap-2 text-xs', 'data-dn-overview-anchor': 'true' },
-    h('span', { className: 'text-ink-3' }, '当前所在：'),
-    volume
-      ? h('span', { className: 'px-2 py-0.5 rounded border border-line bg-raised text-ink-2' }, volume.title)
-      : null,
-    h('span', { className: 'text-ink-3' }, '/'),
-    h('span', { className: 'px-2 py-0.5 rounded border border-line bg-raised text-ink-2' }, unit.title),
-    h('span', { className: 'text-ink-3' }, '/'),
-    h('span', { className: 'px-2 py-0.5 rounded border border-accent/40 bg-accent/10 text-accent font-medium flex items-center gap-1.5' },
-      h('span', { className: 'w-1.5 h-1.5 rounded-full bg-accent flex-none' }),
-      h('span', { className: 'truncate max-w-[22em]', title: event.outline_text }, event.outline_text),
+  // A fresh span per slot: rendering one element instance twice is a reconciliation
+  // hazard, and the two slashes are two different separators anyway.
+  const separator = (key) => h('span', { key, className: 'text-ink-3', 'aria-hidden': 'true' }, '/')
+  return h('div', { className: 'flex flex-wrap items-center gap-2 font-body-md text-body-md min-w-0', 'data-dn-overview-anchor': 'true' },
+    volume ? h('span', { className: 'text-on-surface-variant' }, volume.title) : null,
+    volume ? separator('sep-v') : null,
+    h('span', { className: 'text-on-surface-variant' }, unit.title),
+    separator('sep-u'),
+    h('span', { className: 'font-medium text-on-surface truncate max-w-[22em]', title: event.outline_text }, event.outline_text),
+    h('span', { className: 'ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-ok/10 text-ok font-label-sm text-label-sm flex-none' },
+      h('span', { className: 'w-1.5 h-1.5 rounded-full bg-ok', 'aria-hidden': 'true' }),
+      h('span', null, target.written ? '当前执笔' : '起始事件'),
     ),
   )
 }
@@ -22519,24 +22426,23 @@ function OverviewAnchor({ project }) {
 /**
  * One metric cell of the main entry's strip.
  *
- * @param {{label: string, children?: *, accent?: boolean}} props - cell inputs.
+ * @param {{label: string, children?: *}} props - cell inputs.
  * @returns {object} React element.
  */
-function OverviewMetric({ label, children, accent }) {
-  return h('div', { className: 'p-3 rounded border border-line bg-bg space-y-1' },
-    h('div', { className: 'text-[11px] text-ink-3' }, label),
-    h('div', { className: 'text-sm font-semibold flex items-baseline gap-1.5 ' + (accent ? 'text-accent' : 'text-ink') }, children),
+function OverviewMetric({ label, children }) {
+  return h('div', { className: 'px-5 py-3.5 space-y-1' },
+    h('div', { className: 'font-label-sm text-label-sm text-on-surface-variant' }, label),
+    h('div', { className: 'font-mono-md text-mono-md text-on-surface font-medium flex items-baseline gap-1.5 flex-wrap' }, children),
   )
 }
 
 /**
- * 卷与章 as the work's single main entry.
+ * 卷与章 as the work's single main entry (frame 02).
  *
  * Selecting a work used to land on seven equal tiles, which said "pick a stage"
  * while the writer's next action is nearly always the same one: go back to the
  * chapter or event they were writing. The main entry states where writing stands,
- * offers the two ways back into it, and demotes the other stages to one row below —
- * which is what the frame draws and what the page's own purpose asks for.
+ * offers the two ways back into it, and demotes the other stages to one row below.
  *
  * @param {{project: object, onOpenVolumes: Function, onContinue: Function}} props -
  *   the work and the two destinations.
@@ -22549,70 +22455,56 @@ function OverviewMainEntry({ project, onOpenVolumes, onContinue }) {
   const eventCount = Number(projection.event_count) || 0
   const writtenCount = Number(projection.written_count) || 0
   const words = overviewWordLabel(project)
+  const chapterCount = Number(project && project.chapter_count) || 0
   const pct = eventCount > 0 ? Math.round((writtenCount / eventCount) * 1000) / 10 : 0
+  // Resolve the resume target once; both the anchor and the button's disabled state
+  // read this single result, so they cannot disagree.
+  const target = overviewAnchorTarget(project)
   const anchor = OverviewAnchor({ project })
-  return h('section', { className: 'border border-accent/40 rounded-lg bg-panel overflow-hidden', 'aria-label': '卷与章', 'data-dn-main-entry': 'true' },
-    h('div', { className: 'flex items-center justify-between px-4 py-2.5 bg-accent/5 border-b border-accent/20' },
-      h('div', { className: 'flex items-center gap-2 text-sm font-bold text-ink' },
-        h('span', { className: 'w-1 h-3.5 bg-accent rounded-full' }),
-        h('span', null, '卷与章'),
-        h('span', { className: 'px-1.5 py-0.5 rounded border border-accent/40 bg-accent/10 text-accent text-[10px] font-medium' }, '核心创作坐标'),
+  return h('section', { className: 'bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden', 'aria-label': '卷与章', 'data-dn-main-entry': 'true' },
+    h('div', { className: 'px-5 py-4 space-y-4' },
+      h('div', { className: 'flex items-center justify-between' },
+        h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface' }, '卷与章 · 当前创作坐标'),
       ),
-    ),
-    h('div', { className: 'p-4 space-y-4' },
-      h('div', { className: 'border border-line rounded bg-bg p-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between' },
-        h('div', { className: 'space-y-2 min-w-0' },
-          h('div', { className: 'text-xs text-ink-3 flex items-center gap-1.5' },
-            h('span', { className: 'w-3.5 h-3.5 flex-none flex text-accent' }, h(Icon, { name: 'outline', size: 14 })),
-            h('span', null, '正在执笔锚点'),
-          ),
-          anchor || h('div', { className: 'text-xs text-ink-3' }, '这本作品还没有排定大纲。'),
-        ),
-        h('div', { className: 'flex items-center gap-2 flex-none' },
+      h('div', { className: 'flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-3.5 rounded-md bg-surface-container-low border border-outline-variant' },
+        h('div', { className: 'min-w-0' }, anchor),
+        h('div', { className: 'flex items-center gap-2.5 shrink-0' },
           h('button', {
             type: 'button',
-            className: 'appearance-none h-9 px-4 rounded bg-accent text-bg font-bold text-xs flex items-center gap-2 '
-              + 'hover:opacity-90 transition-opacity cursor-pointer select-none disabled:opacity-50',
+            className: 'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-accent-ink font-label-md text-label-md hover:bg-accent-hover transition-colors cursor-pointer select-none disabled:opacity-50',
             'data-dn-main-continue': 'true',
-            disabled: !anchor,
+            disabled: !target,
             onClick: onContinue,
-          }, h(Icon, { name: 'quill', size: 14 }), h('span', null, '继续执笔')),
+          }, h(Icon, { name: 'quill', size: 16 }), h('span', null, '继续执笔')),
           h('button', {
             type: 'button',
-            className: 'appearance-none h-9 px-3.5 rounded border border-line bg-raised text-ink text-xs font-medium '
-              + 'flex items-center gap-2 hover:bg-panel transition-colors cursor-pointer select-none',
+            className: 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-high transition-colors cursor-pointer select-none',
             'data-dn-main-open': 'true',
             onClick: onOpenVolumes,
-          }, h(Icon, { name: 'book', size: 14 }), h('span', null, '打开卷与章')),
+          }, h(Icon, { name: 'book', size: 16 }), h('span', null, '打开卷与章')),
         ),
       ),
-      h('div', { className: 'grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-4' },
-        h(OverviewMetric, { label: '结构体量' },
-          h('span', null, volumes.length + ' 卷'),
-          h('span', { className: 'text-ink-3 text-xs font-normal' }, '/'),
-          h('span', null, units.length + ' 单元'),
-          h('span', { className: 'text-ink-3 text-xs font-normal' }, '/'),
-          h('span', null, eventCount + ' 事件'),
-        ),
-        h(OverviewMetric, { label: '正文撰写', accent: true },
-          h('span', { className: 'text-base font-bold' }, words || '0 字'),
-        ),
-        h(OverviewMetric, { label: '事件完稿进度' },
-          h('span', null, writtenCount),
-          h('span', { className: 'text-ink-3 text-xs font-normal' }, '/ ' + eventCount + ' 事件已完稿'),
-          h('span', { className: 'text-[11px] text-ink-3 font-normal ml-auto' }, pct + '%'),
-        ),
-        h(OverviewMetric, { label: '章节' },
-          h('span', null, (Number(project && project.chapter_count) || 0) + ' 章'),
-          h('span', { className: 'text-ink-3 text-xs font-normal' }, words ? '· ' + words : ''),
-        ),
+    ),
+    h('div', { className: 'grid grid-cols-2 lg:grid-cols-4 border-t border-outline-variant divide-y lg:divide-y-0 lg:divide-x divide-outline-variant' },
+      h(OverviewMetric, { label: '结构体量' },
+        h('span', null, volumes.length + ' 卷 / ' + units.length + ' 单元 / ' + eventCount + ' 事件'),
+      ),
+      h(OverviewMetric, { label: '正文撰写' },
+        h('span', null, words || '0 字'),
+      ),
+      h(OverviewMetric, { label: '事件完稿进度' },
+        h('span', null, writtenCount + ' / ' + eventCount + ' 事件已完稿'),
+        h('span', { className: 'font-mono-sm text-mono-sm text-ok font-medium' }, pct + '%'),
+      ),
+      h(OverviewMetric, { label: '已切分章节' },
+        h('span', null, chapterCount + ' 章'),
       ),
     ),
   )
 }
 
 /**
- * The 作品总览 stage.
+ * The 作品总览 stage (frame 02).
  *
  * @param {{project: object, onSelectStage: Function}} props - the work and the
  *   stage navigation.
@@ -22621,198 +22513,124 @@ function OverviewMainEntry({ project, onOpenVolumes, onContinue }) {
 function OverviewView({ project, onSelectStage, onEditBook, onOpenVolumes, onContinue }) {
   const bibleSummary = (project && project.bible_summary) || null
   const book = (bibleSummary && bibleSummary.book) || {}
-  const config = (project && project.config) || {}
-  const edits = Array.isArray(project && project.recent_edits) ? project.recent_edits : []
   const updated = projectUpdatedStamp(project)
-  const words = overviewWordLabel(project)
-  const volumes = Array.isArray(project && project.volumes) ? project.volumes : []
+  const edits = Array.isArray(project && project.recent_edits) ? project.recent_edits : []
 
-  // 作品信息 states the work's own configuration. 分集 is not repeated here: the
-  // 章节 row already carries the work's extent, and the catalogue's episode count is
-  // the same number the 剧本 stage opens on. 目录 is not repeated either — it is
-  // plumbing, and the card and this page both reach the work without it.
-  const facts = [
-    { key: '作品 ID', value: project.project_id, mono: true },
-    { key: '当前阶段', value: stageTitle(project.current_stage) },
-    { key: '章节', value: [project.chapter_count + ' 章', words].filter(Boolean).join(' · ') },
-    { key: '分卷', value: volumes.length > 0 ? volumes.length + ' 卷' : '' },
-    { key: '画幅', value: [project.aspect_ratio || '', config.video_orientation === 'portrait' ? '竖屏' : (config.video_orientation ? '横屏' : '')].filter(Boolean).join(' · ') },
-    { key: '默认引擎', value: config.default_engine || '', mono: true },
-  ].filter(isPresentFact)
-
-  // One entry per remaining stage, each naming the stage and what it opens. Only the
-  // counts the catalogue actually carries are shown — the frame's Matrix / 6 场 / 8 音
-  // have no field behind them, and a tile that printed a made-up number would be worse
-  // than one that prints none.
+  // Frame 02's 其他工作区 row: one tile per remaining stage. 卷与章 is the main entry
+  // above, so it is not repeated here. 小说 is a tile: it is the reading doorway,
+  // distinct from 卷与章 which lists what to read.
   const STAGE_ENTRY_META = {
-    volumes: '卷与章的结构与时间线',
-    canon: '世界、法则与角色',
-    relations: '实体关系网络',
-    foreshadowing: '伏笔的埋设与回收',
-    screenplay: project.episode_count > 0 ? project.episode_count + ' 集' : '改编与场次',
-    production: '分镜与生成',
-    voices: '音色与绑定',
+    canon: '角色与世界',
+    relations: '人物关系网',
+    foreshadowing: '伏笔时间线',
+    novel: '正文阅读',
+    screenplay: project.episode_count > 0 ? project.episode_count + ' 集' : '分集改编',
+    production: '分镜生产',
+    voices: '角色配音',
   }
+  const STAGE_ENTRY_TILE = WORK_STAGE_ITEMS
+    .filter((item) => item.id !== 'overview' && item.id !== 'volumes')
 
-  return h('div', { className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain px-4 py-6 space-y-5 md:px-8 md:py-7 md:space-y-6', 'data-dn-overview': 'true' },
-    h('section', { className: 'border border-border rounded-lg bg-panel p-4 md:p-5 space-y-3', 'aria-label': '作品概要' },
-      h('div', { className: 'flex flex-wrap items-start justify-between gap-2' },
-        h('div', { className: 'flex flex-wrap items-center gap-2 md:space-x-3' },
-          h('h1', { className: 'text-2xl font-bold text-primary tracking-tight' }, project.title),
-          book.genre
-            ? h('span', { className: 'px-2 py-0.5 border border-teal/40 bg-teal/10 text-teal text-xs rounded font-medium' }, book.genre)
-            : null,
-          book.audience
-            ? h('span', { className: 'px-2 py-0.5 border border-border bg-raised text-secondary text-xs rounded' }, book.audience)
-            : null,
-        ),
-        updated ? h('div', { className: 'text-xs text-secondary' }, '更新于 ' + updated) : null,
-      ),
-      // The desktop frame runs the premise the full height of the hero, and it has the
-      // width for that. A phone does not: the same paragraph pushed the stage grid and
-      // everything under it below the fold, so the hero stops being a summary. Clamped
-      // only under `md`, which leaves the desktop frame exactly as drawn.
-      book.premise
-        ? h('p', { className: 'text-sm text-secondary leading-relaxed max-w-5xl line-clamp-4 md:line-clamp-none' }, book.premise)
-        : null,
-    ),
-
-    // 卷与章 leads the page as its own panel, and the other stages are demoted to one
-    // flat row below it. Seven equal tiles said "pick a stage"; what the writer
-    // actually does on arriving is go back to where they were writing, so that
-    // destination gets the page's only emphasised panel.
-    h(OverviewMainEntry, {
-      project,
-      onOpenVolumes: () => onSelectStage('volumes'),
-      // 继续执笔 opens the event the anchor names, through the same two routes the
-      // stage itself uses — a written event's prose, or 卷与章 when nothing is
-      // written yet. The callback comes from the workbench because only it owns the
-      // document slots.
-      onContinue: () => (onContinue ? onContinue(overviewAnchorTarget(project)) : null),
-    }),
-
-    h('section', { className: 'space-y-2', 'aria-label': '次级功能模块' },
-      h('div', { className: 'text-xs text-ink-3 px-0.5' }, '次级功能模块'),
-      h('div', { className: 'grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6' },
-        // 卷与章 is not in this row: it is the page's main entry above, so repeating
-        // it here would draw the same doorway twice with different weights.
-        //
-        // 小说 draws no tile either: a chapter is opened from 卷与章, which is where
-        // chapters are listed, so a second doorway to the same editor only asked the
-        // writer to know which one they had come through. The stage itself is still
-        // reachable — the review queue's 查看章节 opens a chapter in it.
-        WORK_STAGE_ITEMS
-          .filter((item) => item.id !== 'overview' && item.id !== 'novel' && item.id !== 'volumes')
-          .map((item) => h('button', {
-          key: item.id,
-          type: 'button',
-          className: 'border border-border rounded bg-panel hover:bg-raised hover:border-line p-3 flex flex-col '
-            + 'justify-between h-20 cursor-pointer transition-colors group text-left',
-          'data-dn-stage-action': item.id,
-          onClick: () => onSelectStage(item.id),
-        },
-          h('div', { className: 'flex items-center justify-between w-full' },
-            h('div', { className: 'flex items-center gap-1.5' },
-              h('span', { className: 'w-3.5 h-3.5 text-muted group-hover:text-teal transition-colors flex-none flex' }, h(Icon, { name: item.icon, size: 14 })),
-              h('span', { className: 'text-xs font-medium text-primary group-hover:text-teal transition-colors' }, item.label),
-            ),
-            h('span', {
-              className: 'w-3 h-3 text-muted group-hover:text-secondary transition-colors flex-none flex',
-              'aria-hidden': 'true',
-            }, h(Icon, { name: 'chevronRight', size: 12 })),
+  return h('div', { className: 'flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain', 'data-dn-overview': 'true' },
+    h('div', { className: 'w-full max-w-[1120px] mx-auto px-6 pt-8 pb-14 space-y-6' },
+      // 1. 作品头区
+      h('section', { className: 'flex flex-col md:flex-row md:items-start justify-between gap-4', 'aria-label': '作品概要' },
+        h('div', { className: 'space-y-2 max-w-3xl min-w-0' },
+          h('div', { className: 'flex flex-wrap items-center gap-2.5' },
+            h('h1', { className: 'font-headline-lg text-headline-lg text-on-surface break-words min-w-0' }, project.title),
+            book.genre
+              ? h('span', { className: 'px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm' }, book.genre)
+              : null,
+            h('span', { className: 'px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm' }, stageTitle(project.current_stage)),
           ),
-          STAGE_ENTRY_META[item.id]
-            ? h('div', { className: 'text-[11px] text-ink-3 truncate' }, STAGE_ENTRY_META[item.id])
+          book.premise
+            ? h('p', { className: 'font-body-lg text-body-lg text-on-surface-variant leading-relaxed line-clamp-4 md:line-clamp-none' }, book.premise)
             : null,
-        )),
-      ),
-    ),
-
-    h('div', { className: 'grid grid-cols-1 gap-4 md:grid-cols-2' },
-      h('section', {
-        className: 'border border-border rounded-lg bg-panel p-4 flex flex-col justify-between space-y-4',
-        'aria-label': '作品信息',
-      },
-        h('div', { className: 'flex items-center space-x-2 text-xs font-semibold text-primary' },
-          h('span', { className: 'w-1 h-3.5 bg-teal rounded-full' }),
-          h('span', null, '作品信息'),
-        ),
-        h('dl', { className: 'space-y-2.5 text-xs' },
-          facts.map((fact) => h('div', {
-            key: fact.key,
-            className: 'flex items-center justify-between py-1 border-b border-border/50 last:border-b-0',
-            'data-dn-fact': fact.key,
-          },
-            h('dt', { className: 'text-secondary' }, fact.key),
-            h('dd', {
-              className: fact.mono
-                ? 'font-mono text-primary bg-raised px-2 py-0.5 rounded border border-border'
-                : 'text-primary',
-            }, fact.value),
-          )),
-        ),
-      ),
-      h('section', {
-        className: 'border border-border rounded-lg bg-panel p-4 flex flex-col justify-between space-y-4',
-        'aria-label': '设定进度',
-      },
-        h('div', { className: 'flex items-center space-x-2 text-xs font-semibold text-primary' },
-          h('span', { className: 'w-1 h-3.5 bg-teal rounded-full' }),
-          h('span', null, '设定进度'),
-        ),
-        h(OverviewDigest, { summary: bibleSummary }),
-      ),
-    ),
-
-    h('section', { className: 'border border-border rounded-lg bg-panel p-4 space-y-4', 'aria-label': '创作契约' },
-      // The four contract lists live in book.yaml, so the panel's own head is where
-      // the frame puts the way into that record.
-      h('div', { className: 'flex items-center justify-between' },
-        h('div', { className: 'flex items-center space-x-2 text-xs font-semibold text-primary' },
-          h('span', { className: 'w-1 h-3.5 bg-teal rounded-full' }),
-          h('span', null, '创作契约'),
+          updated
+            ? h('div', { className: 'flex items-center gap-2 font-mono-sm text-mono-sm text-ink-3 pt-0.5' }, h('span', null, '更新于 ' + updated))
+            : null,
         ),
         typeof onEditBook === 'function'
-          ? h('button', {
-            type: 'button',
-            className: 'px-2.5 py-1 text-xs text-secondary hover:text-primary border border-border '
-              + 'hover:border-slate-600 rounded-[6px] bg-raised transition-colors flex items-center space-x-1.5',
-            'data-dn-overview-edit-book': 'true',
-            onClick: onEditBook,
-          }, h('span', null, '编辑作品信息'))
+          ? h('div', { className: 'shrink-0' },
+            h('button', {
+              type: 'button',
+              className: 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low transition-colors',
+              'data-dn-overview-edit-book': 'true',
+              onClick: onEditBook,
+            }, h(Icon, { name: 'book', size: 16 }), h('span', null, '编辑作品信息')),
+          )
           : null,
       ),
-      h('div', { className: 'space-y-2 text-xs' },
-        h(ContractRow, { title: '读者承诺', items: book.reader_promises, open: true }),
-        h(ContractRow, { title: '卖点', items: book.selling_points }),
-        h(ContractRow, { title: '连续性备注', items: bibleSummary && bibleSummary.continuityNotes }),
-        h(ContractRow, { title: '写作禁区', items: book.writing_constraints && book.writing_constraints.taboo }),
-      ),
-    ),
 
-    h('section', { className: 'border border-border rounded-lg bg-panel p-4 space-y-3', 'aria-label': '最近编辑' },
-      h('div', { className: 'flex items-center space-x-2 text-xs font-semibold text-primary' },
-        h('span', { className: 'w-1 h-3.5 bg-teal rounded-full' }),
-        h('span', null, '最近编辑'),
-      ),
-      edits.length === 0
-        ? h('div', { className: 'text-xs text-secondary' }, '这个作品还没有编辑记录。')
-        : h('div', { className: 'divide-y divide-border/60 text-xs', 'data-dn-overview-edits': 'true' },
-          edits.map((row) => h('div', {
-            key: row.path,
-            className: 'flex items-center justify-between py-2.5 hover:bg-raised/40 px-2 rounded transition-colors',
+      // 2. 卷与章 · 当前创作坐标
+      h(OverviewMainEntry, {
+        project,
+        onOpenVolumes: () => onSelectStage('volumes'),
+        onContinue: () => (onContinue ? onContinue(overviewAnchorTarget(project)) : null),
+      }),
+
+      // 3. 其他工作区
+      h('section', { className: 'space-y-3', 'aria-label': '其他工作区' },
+        h('div', { className: 'flex items-center justify-between' },
+          h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface' }, '其他工作区'),
+        ),
+        h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3' },
+          STAGE_ENTRY_TILE.map((item) => h('button', {
+            key: item.id,
+            type: 'button',
+            className: 'group flex flex-col justify-between p-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low transition-colors text-left',
+            'data-dn-stage-action': item.id,
+            onClick: () => onSelectStage(item.id),
           },
-            h('div', { className: 'flex items-center space-x-3' },
-              h('span', { className: 'w-4 h-4 text-secondary flex-none flex' }, h(Icon, { name: 'reference', size: 14 })),
-              h('span', { className: 'font-bold text-primary' }, recentEditLabel(row)),
-              h('span', { className: 'font-mono text-secondary' }, row.path),
+            h('div', { className: 'flex items-center justify-between mb-3' },
+              h('span', { className: 'text-on-surface-variant group-hover:text-on-surface transition-colors flex-none flex' }, h(Icon, { name: item.icon, size: 18 })),
+              h('span', { className: 'text-ink-3 group-hover:text-on-surface transition-colors flex-none flex', 'aria-hidden': 'true' }, h(Icon, { name: 'chevronRight', size: 14 })),
             ),
-            h('div', { className: 'flex items-center space-x-4' },
-              h('span', { className: 'text-secondary' }, recentEditStamp(row.mtime_ms)),
-              h('span', { className: 'px-2 py-0.5 border border-border bg-raised text-secondary rounded text-[11px]' }, recentStageChip(row.stage)),
+            h('div', null,
+              h('div', { className: 'font-label-md text-label-md text-on-surface' }, item.label),
+              STAGE_ENTRY_META[item.id]
+                ? h('div', { className: 'font-body-sm text-body-sm text-on-surface-variant mt-0.5 truncate' }, STAGE_ENTRY_META[item.id])
+                : null,
             ),
           )),
         ),
+      ),
+
+      // 4. 下方两列信息区
+      h('section', { className: 'grid grid-cols-1 lg:grid-cols-12 gap-4' },
+        h('div', { className: 'lg:col-span-6 bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden flex flex-col', 'aria-label': '设定资产摘要' },
+          h('div', { className: 'px-5 py-3.5 border-b border-outline-variant flex items-center justify-between' },
+            h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface' }, '设定资产摘要'),
+            h('button', {
+              type: 'button',
+              className: 'font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors',
+              onClick: () => onSelectStage('canon'),
+            }, '查看全部'),
+          ),
+          h(OverviewDigest, { summary: bibleSummary }),
+        ),
+        h('div', { className: 'lg:col-span-6 bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden flex flex-col', 'aria-label': '最近编辑' },
+          h('div', { className: 'px-5 py-3.5 border-b border-outline-variant flex items-center justify-between' },
+            h('h2', { className: 'font-headline-sm text-headline-sm text-on-surface' }, '最近编辑'),
+            edits.length > 0 ? h('span', { className: 'font-mono-sm text-mono-sm text-ink-3' }, edits.length + ' 条记录') : null,
+          ),
+          edits.length === 0
+            ? h('div', { className: 'px-5 py-6 font-body-sm text-body-sm text-on-surface-variant' }, '这个作品还没有编辑记录。')
+            : h('div', { className: 'divide-y divide-outline-variant', 'data-dn-overview-edits': 'true' },
+              edits.map((row) => h('div', {
+                key: row.path,
+                className: 'px-5 py-3 flex items-center justify-between hover:bg-surface-container-low transition-colors',
+              },
+                h('div', { className: 'flex items-center gap-2.5 min-w-0' },
+                  h('span', { className: 'text-on-surface-variant flex-none flex' }, h(Icon, { name: row.stage === 'canon' ? 'character' : 'reference', size: 16 })),
+                  h('span', { className: 'font-body-md text-body-md text-on-surface truncate' }, recentEditLabel(row)),
+                  h('span', { className: 'px-2 py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label-sm text-label-sm shrink-0' }, recentStageChip(row.stage)),
+                ),
+                h('span', { className: 'font-mono-sm text-mono-sm text-ink-3 shrink-0 ml-4' }, recentEditStamp(row.mtime_ms)),
+              )),
+            ),
+        ),
+      ),
     ),
   )
 }
@@ -33693,11 +33511,17 @@ function persistStandaloneLayout(layout, workspaceId) {
 }
 
 function standaloneIsDark() {
-  return typeof document !== 'undefined' && document.body.hasAttribute('data-ds-dark-theme')
+  // Either signal means dark: the class Orca puts on <html>, or the attribute the
+  // standalone preview page writes. The workbench's dark palette keys off both.
+  if (typeof document === 'undefined') return false
+  return document.documentElement.classList.contains('dark')
+    || document.body.hasAttribute('data-ds-dark-theme')
 }
 
 function standaloneSetDark(dark) {
   if (typeof document === 'undefined') return
+  document.documentElement.classList.toggle('dark', dark)
+  document.documentElement.classList.toggle('light', !dark)
   document.body.toggleAttribute('data-ds-dark-theme', dark)
   try {
     localStorage.setItem(STANDALONE_THEME_KEY, dark ? 'dark' : 'light')
@@ -34374,7 +34198,7 @@ function StandaloneWorkbench() {
     extraActions: h(React.Fragment, null,
       readOnly
         ? h('span', {
-          className: 'px-2 py-1 rounded border border-amber-500/30 bg-amber-500/10 text-amber-500 text-[11px] font-medium',
+          className: 'px-2 py-1 rounded border border-warn/30 bg-warn/10 text-warn text-[11px] font-medium',
           'data-dn-read-only': 'true',
           title: '当前工作台以只读模式启动，写操作不会发起',
         }, '只读模式')

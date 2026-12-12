@@ -106,9 +106,12 @@ test('V2 client keeps one colour source, in two palettes, fillable by a theme', 
   // near-white neutral, so every accent surface painted the same colour as the
   // label on it.
   assert.doesNotMatch(clientSource, /var\(--dsw-alias-/)
-  // Both palettes, and the dark one keyed to the attribute the host's own palette
-  // uses — so the workbench flips with the window rather than on a query of its own.
-  assert.match(clientSource, /body\[data-ds-dark-theme\] \.dn-root \{/)
+  // Both palettes, and the dark one keyed to BOTH signals that can mean "dark
+  // window": html.dark is the class Orca puts on the document element (the same
+  // one its own dark palette hangs from), and body[data-ds-dark-theme] is what the
+  // standalone preview page drives. Both selectors must be present, so the
+  // workbench flips with the host window and still renders standalone.
+  assert.match(clientSource, /body\[data-ds-dark-theme\] \.dn-root,\s*html\.dark \.dn-root \{/)
   // No view may paint a colour of its own. A literal in a view is a surface that
   // ignores the palette: it stays put when the user switches schemes and it cannot
   // be filled by a theme. Every value lives in `styles.js`, in its two palettes.

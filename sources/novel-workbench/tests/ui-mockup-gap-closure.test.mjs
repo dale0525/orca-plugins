@@ -360,7 +360,10 @@ test('frame 04 renders 最近编辑 as a four-row table of real files', async ()
   const text = mini.text(tree)
   assert.match(text, /最近编辑/)
   assert.match(text, /chapter_007/, 'the file name is shown')
-  assert.match(text, /canon\/book\.yaml/, 'the project-relative path is shown')
+  // Frame 01 draws the file NAME and its stage chip, not the raw project-relative
+  // path: the path is a machine address the writer neither types nor navigates.
+  assert.match(text, /book/, 'a canon file is named by its title')
+  assert.doesNotMatch(text, /canon\/book\.yaml/, 'the raw project-relative path is not printed')
 
   // An empty scan must render nothing: an empty panel would assert "you have
   // edited nothing", which this view cannot know.

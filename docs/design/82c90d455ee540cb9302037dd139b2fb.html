@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+
+<html class="light" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>作品库 — 网文创作工作台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-container": "#1c1b1b",
+            "secondary-fixed": "#7ffc97",
+            "surface-container-high": "#e9e8e7",
+            "inverse-surface": "#303031",
+            "surface-tint": "#5f5e5e",
+            "tertiary-container": "#1c1b1a",
+            "on-error-container": "#93000a",
+            "on-secondary": "#ffffff",
+            "primary-fixed": "#e5e2e1",
+            "surface-container-highest": "#e3e2e2",
+            "on-secondary-fixed": "#002109",
+            "tertiary": "#000000",
+            "surface-container-lowest": "#ffffff",
+            "on-tertiary-fixed": "#1c1b1a",
+            "tertiary-fixed": "#e6e2df",
+            "inverse-on-surface": "#f2f0f0",
+            "surface-container-low": "#f5f3f3",
+            "inverse-primary": "#c8c6c5",
+            "surface-bright": "#fbf9f9",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-error": "#ffffff",
+            "surface": "#fbf9f9",
+            "on-primary-fixed-variant": "#474746",
+            "surface-variant": "#e3e2e2",
+            "on-surface-variant": "#444748",
+            "on-primary-container": "#858383",
+            "secondary-fixed-dim": "#62df7d",
+            "outline-variant": "#c4c7c7",
+            "error-container": "#ffdad6",
+            "surface-dim": "#dbdad9",
+            "on-secondary-fixed-variant": "#005320",
+            "secondary": "#006e2d",
+            "on-tertiary-fixed-variant": "#484645",
+            "on-primary-fixed": "#1c1b1b",
+            "on-primary": "#ffffff",
+            "background": "#fbf9f9",
+            "secondary-container": "#7cf994",
+            "surface-container": "#efeded",
+            "primary": "#000000",
+            "on-surface": "#1b1c1c",
+            "on-background": "#1b1c1c",
+            "on-tertiary-container": "#868382",
+            "error": "#ba1a1a",
+            "tertiary-fixed-dim": "#cac6c4",
+            "on-tertiary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "outline": "#747878"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "mono-sm": [
+              "JetBrains Mono"
+            ],
+            "body-md": [
+              "Geist"
+            ],
+            "headline-md": [
+              "Geist"
+            ],
+            "label-sm": [
+              "Geist"
+            ],
+            "body-sm": [
+              "Geist"
+            ],
+            "headline-lg": [
+              "Geist"
+            ],
+            "mono-md": [
+              "JetBrains Mono"
+            ],
+            "label-md": [
+              "Geist"
+            ],
+            "body-lg": [
+              "Geist"
+            ],
+            "headline-sm": [
+              "Geist"
+            ]
+          },
+          "fontSize": {
+            "mono-sm": [
+              "11px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-md": [
+              "18px",
+              {
+                "lineHeight": "26px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0.02em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg": [
+              "24px",
+              {
+                "lineHeight": "32px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "mono-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "label-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "letterSpacing": "0em",
+                "fontWeight": "500"
+              }
+            ],
+            "body-lg": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "0em",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "15px",
+              {
+                "lineHeight": "22px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    body {
+      font-family: "Geist", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+    .font-mono-sm, .font-mono-md {
+      font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface min-h-screen flex flex-col">
+<!-- TopNavBar -->
+<header class="bg-surface-container-low dark:bg-surface-container-low docked full-width top-0 h-10 border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-6 fixed left-0 z-50">
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="menu_book">menu_book</span>
+<span aria-hidden="true" class="h-3.5 w-px bg-outline-variant"></span>
+<nav aria-label="面包屑">
+<span class="text-label-md font-label-md font-semibold text-on-surface dark:text-inverse-on-surface tracking-tight">作品库</span>
+</nav>
+</div>
+<div class="flex items-center gap-2">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-secondary-container/30 text-secondary">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span class="text-label-sm font-label-sm">已就绪</span>
+</div>
+<button aria-label="收起工作台" class="inline-flex items-center justify-center w-7 h-7 rounded text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-inverse-surface hover:text-on-surface dark:hover:text-inverse-on-surface transition-colors duration-150" title="收起工作台" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="view_sidebar">view_sidebar</span>
+</button>
+</div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 w-full max-w-[1120px] mx-auto px-6 pt-16 pb-16">
+<!-- Page Header Row -->
+<div class="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mt-4 mb-6">
+<div>
+<h1 class="text-headline-lg font-headline-lg text-on-surface">作品库</h1>
+<p class="text-body-sm font-body-sm text-on-surface-variant mt-1">共 3 部作品</p>
+</div>
+<div class="flex items-center gap-2.5">
+<div class="relative w-full sm:w-64">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" data-icon="search">search</span>
+<input class="w-full h-8 pl-8 pr-3 bg-surface-container-lowest border border-outline-variant rounded-md text-body-md font-body-md text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none focus:border-primary focus:ring-0 transition-colors duration-150" placeholder="搜索作品名或题材…" type="text"/>
+</div>
+<button class="inline-flex items-center justify-center gap-1.5 h-8 px-3.5 bg-primary-container text-on-primary rounded-md text-label-md font-label-md whitespace-nowrap hover:bg-inverse-surface transition-colors duration-150" type="button">
+<span>+ 新建作品</span>
+</button>
+</div>
+</div>
+<!-- Works Grid (3 Columns) -->
+<section aria-label="作品列表" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mb-8">
+<!-- Card 1: 星海归途 -->
+<article class="group bg-surface-container-lowest border border-outline-variant rounded-lg p-4 flex flex-col justify-between hover:bg-surface-container-low transition-colors duration-150">
+<div>
+<div class="flex items-start justify-between gap-2 mb-1.5">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">星海归途</h2>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant shrink-0">硬核科幻</span>
+</div>
+<p class="text-mono-sm font-mono-sm text-on-surface-variant mb-2">小说 · 42 章 · 12.8 万字 · 3 卷</p>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-3">面向硬核科幻与星际探索读者</p>
+<div class="bg-surface-container-low rounded p-2.5 mb-3.5 border border-outline-variant/40">
+<p class="text-body-sm font-body-sm text-on-surface-variant line-clamp-2">
+              人类远征舰队在猎户座悬臂迷失百年后，年轻导航员破译旧时代星图，带领残存殖民船寻找归乡航道。
+            </p>
+</div>
+<p class="text-mono-sm font-mono-sm text-on-surface-variant mb-4">角色 18 · 势力 6 · 地点 12 · 伏笔 9</p>
+</div>
+<div class="pt-3 border-t border-outline-variant/60 flex items-center justify-between">
+<span class="text-body-sm font-body-sm text-on-surface-variant">更新于 2 小时前</span>
+<a class="text-label-md font-label-md text-on-surface hover:underline inline-flex items-center gap-0.5" href="#">
+<span>进入作品</span>
+<span aria-hidden="true">›</span>
+</a>
+</div>
+</article>
+<!-- Card 2: 长夜孤灯 -->
+<article class="group bg-surface-container-lowest border border-outline-variant rounded-lg p-4 flex flex-col justify-between hover:bg-surface-container-low transition-colors duration-150">
+<div>
+<div class="flex items-start justify-between gap-2 mb-1.5">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">长夜孤灯</h2>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant shrink-0">悬疑推理</span>
+</div>
+<p class="text-mono-sm font-mono-sm text-on-surface-variant mb-2">小说 · 19 章 · 5.4 万字 · 2 卷</p>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-3">本格推理与民国群像读者</p>
+<div class="bg-surface-container-low rounded p-2.5 mb-3.5 border border-outline-variant/40">
+<p class="text-body-sm font-body-sm text-on-surface-variant line-clamp-2">
+              1934 年冬夜，沪上老钟楼接连发生密室奇案，归国法医与报社女记者循着残缺怀表揭开尘封十年的旧案真相。
+            </p>
+</div>
+<p class="text-mono-sm font-mono-sm text-on-surface-variant mb-4">角色 14 · 势力 4 · 地点 9 · 伏笔 15</p>
+</div>
+<div class="pt-3 border-t border-outline-variant/60 flex items-center justify-between">
+<span class="text-body-sm font-body-sm text-on-surface-variant">更新于 昨天</span>
+<a class="text-label-md font-label-md text-on-surface hover:underline inline-flex items-center gap-0.5" href="#">
+<span>进入作品</span>
+<span aria-hidden="true">›</span>
+</a>
+</div>
+</article>
+<!-- Card 3: 青云问道录 -->
+<article class="group bg-surface-container-lowest border border-outline-variant rounded-lg p-4 flex flex-col justify-between hover:bg-surface-container-low transition-colors duration-150">
+<div>
+<div class="flex items-start justify-between gap-2 mb-1.5">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">青云问道录</h2>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant shrink-0">古典仙侠</span>
+</div>
+<p class="text-mono-sm font-mono-sm text-on-surface-variant mb-2">剧本 · 86 章 · 28.6 万字 · 5 卷</p>
+<p class="text-body-sm font-body-sm text-on-surface-variant mb-3">传统修真与宗门成长读者</p>
+<div class="bg-surface-container-low rounded p-2.5 mb-3.5 border border-outline-variant/40">
+<p class="text-body-sm font-body-sm text-on-surface-variant line-clamp-2">
+              青云宗外门杂役弟子偶得残缺古玉简，于灵气枯竭之世重修上古剑道，在宗门倾轧与妖域危机中砥砺问道。
+            </p>
+</div>
+<p class="text-mono-sm font-mono-sm text-on-surface-variant mb-4">角色 32 · 势力 11 · 地点 24 · 伏笔 21</p>
+</div>
+<div class="pt-3 border-t border-outline-variant/60 flex items-center justify-between">
+<span class="text-body-sm font-body-sm text-on-surface-variant">更新于 3 天前</span>
+<a class="text-label-md font-label-md text-on-surface hover:underline inline-flex items-center gap-0.5" href="#">
+<span>进入作品</span>
+<span aria-hidden="true">›</span>
+</a>
+</div>
+</article>
+</section>
+<!-- Recent Edits Table Card -->
+<section aria-label="最近编辑" class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<div class="px-4 py-3 border-b border-outline-variant flex items-center justify-between">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">最近编辑</h2>
+</div>
+<div class="w-full overflow-x-auto">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="border-b border-outline-variant bg-surface-container-low/50">
+<th class="px-4 py-2 text-label-sm font-label-sm text-on-surface-variant" scope="col">名称</th>
+<th class="px-4 py-2 text-label-sm font-label-sm text-on-surface-variant text-right" scope="col">更新时间</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant">
+<tr class="hover:bg-surface-container-low transition-colors duration-150 cursor-pointer">
+<td class="px-4 py-2.5">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant" data-icon="description">description</span>
+<span class="text-body-md font-body-md text-on-surface">第四十二章 星港余烬</span>
+</div>
+</td>
+<td class="px-4 py-2.5 text-right">
+<div class="inline-flex items-center gap-2.5">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">今天 21:40</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant">小说</span>
+</div>
+</td>
+</tr>
+<tr class="hover:bg-surface-container-low transition-colors duration-150 cursor-pointer">
+<td class="px-4 py-2.5">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant" data-icon="description">description</span>
+<span class="text-body-md font-body-md text-on-surface">角色：林澈</span>
+</div>
+</td>
+<td class="px-4 py-2.5 text-right">
+<div class="inline-flex items-center gap-2.5">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">今天 19:15</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant">设定</span>
+</div>
+</td>
+</tr>
+<tr class="hover:bg-surface-container-low transition-colors duration-150 cursor-pointer">
+<td class="px-4 py-2.5">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant" data-icon="description">description</span>
+<span class="text-body-md font-body-md text-on-surface">第三卷大纲</span>
+</div>
+</td>
+<td class="px-4 py-2.5 text-right">
+<div class="inline-flex items-center gap-2.5">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">昨天 23:05</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant">小说</span>
+</div>
+</td>
+</tr>
+<tr class="hover:bg-surface-container-low transition-colors duration-150 cursor-pointer">
+<td class="px-4 py-2.5">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant" data-icon="description">description</span>
+<span class="text-body-md font-body-md text-on-surface">第十九章 雨夜钟楼</span>
+</div>
+</td>
+<td class="px-4 py-2.5 text-right">
+<div class="inline-flex items-center gap-2.5">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">昨天 16:30</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant/60 text-label-sm font-label-sm text-on-surface-variant">小说</span>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</main>
+<!-- Footer Status Bar -->
+<footer class="bg-surface-container-low dark:bg-surface-container-low border-t border-outline-variant dark:border-outline-variant fixed bottom-0 left-0 w-full z-50 flex justify-between items-center px-6 h-7">
+<div class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary shrink-0"></span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">已加载 · 3 部作品 · 已连 Orca · 派发：白金网络作家</span>
+</div>
+</footer>
+</body></html>

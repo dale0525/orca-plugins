@@ -73,11 +73,17 @@ function persistStandaloneLayout(layout, workspaceId) {
 }
 
 function standaloneIsDark() {
-  return typeof document !== 'undefined' && document.body.hasAttribute('data-ds-dark-theme')
+  // Either signal means dark: the class Orca puts on <html>, or the attribute the
+  // standalone preview page writes. The workbench's dark palette keys off both.
+  if (typeof document === 'undefined') return false
+  return document.documentElement.classList.contains('dark')
+    || document.body.hasAttribute('data-ds-dark-theme')
 }
 
 function standaloneSetDark(dark) {
   if (typeof document === 'undefined') return
+  document.documentElement.classList.toggle('dark', dark)
+  document.documentElement.classList.toggle('light', !dark)
   document.body.toggleAttribute('data-ds-dark-theme', dark)
   try {
     localStorage.setItem(STANDALONE_THEME_KEY, dark ? 'dark' : 'light')
@@ -754,7 +760,7 @@ function StandaloneWorkbench() {
     extraActions: h(React.Fragment, null,
       readOnly
         ? h('span', {
-          className: 'px-2 py-1 rounded border border-amber-500/30 bg-amber-500/10 text-amber-500 text-[11px] font-medium',
+          className: 'px-2 py-1 rounded border border-warn/30 bg-warn/10 text-warn text-[11px] font-medium',
           'data-dn-read-only': 'true',
           title: '当前工作台以只读模式启动，写操作不会发起',
         }, '只读模式')
