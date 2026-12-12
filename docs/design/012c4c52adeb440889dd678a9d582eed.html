@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Task Flow — IDE Kanban</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-variant": "#32353b",
+            "on-tertiary-fixed-variant": "#5516be",
+            "tertiary-fixed-dim": "#d0bcff",
+            "on-surface-variant": "#c2c6d6",
+            "secondary-fixed": "#6bff8f",
+            "on-tertiary-container": "#340080",
+            "on-background": "#e1e2e9",
+            "surface-dim": "#111319",
+            "tertiary": "#d0bcff",
+            "on-error": "#690005",
+            "inverse-surface": "#e1e2e9",
+            "surface-bright": "#36393f",
+            "outline": "#8c909f",
+            "on-surface": "#e1e2e9",
+            "secondary": "#4ae176",
+            "on-error-container": "#ffdad6",
+            "on-secondary-fixed-variant": "#005321",
+            "on-primary-fixed-variant": "#004395",
+            "surface": "#111319",
+            "secondary-container": "#00b954",
+            "surface-tint": "#adc6ff",
+            "on-primary-container": "#00285d",
+            "surface-container": "#1d2025",
+            "inverse-on-surface": "#2e3036",
+            "on-secondary": "#003915",
+            "primary-fixed": "#d8e2ff",
+            "primary-container": "#4d8eff",
+            "tertiary-fixed": "#e9ddff",
+            "primary-fixed-dim": "#adc6ff",
+            "tertiary-container": "#a078ff",
+            "surface-container-lowest": "#0b0e13",
+            "on-primary-fixed": "#001a42",
+            "inverse-primary": "#005ac2",
+            "error": "#ffb4ab",
+            "on-secondary-fixed": "#002109",
+            "surface-container-highest": "#32353b",
+            "on-tertiary-fixed": "#23005c",
+            "primary": "#adc6ff",
+            "surface-container-low": "#191c21",
+            "outline-variant": "#424754",
+            "error-container": "#93000a",
+            "on-primary": "#002e6a",
+            "secondary-fixed-dim": "#4ae176",
+            "background": "#111319",
+            "surface-container-high": "#272a30",
+            "on-tertiary": "#3c0091",
+            "on-secondary-container": "#004119"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "headline-sm": [
+              "Inter"
+            ],
+            "title-md": [
+              "Inter"
+            ],
+            "headline-md": [
+              "Inter"
+            ],
+            "mono-sm": [
+              "JetBrains Mono"
+            ],
+            "label-sm": [
+              "Inter"
+            ],
+            "mono-md": [
+              "JetBrains Mono"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "label-md": [
+              "Inter"
+            ],
+            "title-sm": [
+              "Inter"
+            ],
+            "body-sm": [
+              "Inter"
+            ]
+          },
+          "fontSize": {
+            "headline-sm": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "title-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-md": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "mono-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.02em",
+                "fontWeight": "500"
+              }
+            ],
+            "mono-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "500"
+              }
+            ],
+            "title-sm": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "500"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      user-select: none;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0b0e13;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #272a30;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #424754;
+    }
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .animate-pulse-dot {
+      animation: pulse-dot 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-primary-container h-screen flex flex-col overflow-hidden">
+<!-- TopNavBar -->
+<header class="docked full-width top-0 bg-surface-container-low dark:bg-surface-container-low border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-4 py-2 shrink-0 z-20">
+<!-- Left: Brand + Orchestrator Switcher -->
+<div class="flex items-center gap-3 shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary dark:text-primary" style="font-size: 18px;">view_kanban</span>
+<h1 class="text-headline-sm font-headline-sm text-on-surface dark:text-on-surface tracking-tight">Task Flow</h1>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<button class="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-surface-container border border-outline-variant text-label-md font-label-md text-on-surface hover:bg-surface-container-high dark:hover:bg-surface-container-high transition-colors duration-150" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>Orchestrator</span>
+<span class="material-symbols-outlined text-on-surface-variant" style="font-size: 14px;">expand_more</span>
+</button>
+</div>
+<!-- Center: Search + 3 Compact Filters -->
+<div class="flex items-center gap-2 mx-4 flex-1 max-w-3xl justify-center">
+<div class="relative flex-1 max-w-xs">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-outline pointer-events-none" style="font-size: 15px;">search</span>
+<input class="w-full h-[30px] pl-8 pr-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-0 transition-colors duration-150" id="search-input" placeholder="搜索任务、Bot、分支…" type="text"/>
+</div>
+<div class="relative">
+<select class="h-[30px] pl-2.5 pr-7 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-md font-label-md text-on-surface-variant focus:outline-none focus:border-primary-container focus:ring-0 appearance-none cursor-pointer hover:bg-surface-container transition-colors duration-150" id="bot-filter">
+<option value="all">全部 Bot</option>
+<option value="QA Bot">QA Bot</option>
+<option value="Infra Bot">Infra Bot</option>
+<option value="PM Bot">PM Bot</option>
+<option value="FE Bot">FE Bot</option>
+<option value="UX Auditor">UX Auditor</option>
+<option value="API Bot">API Bot</option>
+</select>
+<span class="material-symbols-outlined absolute right-1.5 top-1/2 -translate-y-1/2 text-outline pointer-events-none" style="font-size: 14px;">expand_more</span>
+</div>
+<div class="relative">
+<select class="h-[30px] pl-2.5 pr-7 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-md font-label-md text-on-surface-variant focus:outline-none focus:border-primary-container focus:ring-0 appearance-none cursor-pointer hover:bg-surface-container transition-colors duration-150" id="repo-filter">
+<option value="all">全部仓库</option>
+<option value="acme-api">acme-api</option>
+<option value="acme-infra">acme-infra</option>
+<option value="acme-web">acme-web</option>
+<option value="acme-pay">acme-pay</option>
+</select>
+<span class="material-symbols-outlined absolute right-1.5 top-1/2 -translate-y-1/2 text-outline pointer-events-none" style="font-size: 14px;">expand_more</span>
+</div>
+<button aria-pressed="false" class="flex items-center gap-1.5 h-[30px] px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 shrink-0" id="drift-toggle" type="button">
+<span class="material-symbols-outlined text-error" style="font-size: 14px;">warning</span>
+<span>仅看异常漂移</span>
+</button>
+</div>
+<!-- Right: Refresh, Collapse 24h Toggle, Unfold/Settings -->
+<div class="flex items-center gap-2 shrink-0">
+<button class="flex items-center justify-center w-7 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150" id="refresh-btn" title="手动刷新" type="button">
+<span class="material-symbols-outlined" style="font-size: 17px;">refresh</span>
+</button>
+<label class="flex items-center gap-2 cursor-pointer px-2 py-1 rounded-lg hover:bg-surface-container-high transition-colors duration-150">
+<span class="text-label-md font-label-md text-on-surface-variant select-none">折叠 24h 前已回收</span>
+<div class="relative inline-flex items-center">
+<input checked="" class="sr-only peer" id="collapse-toggle" type="checkbox"/>
+<div class="w-7 h-4 bg-surface-container-highest border border-outline-variant rounded-full peer peer-checked:bg-primary-container peer-checked:border-primary-container transition-colors duration-150"></div>
+<div class="absolute left-0.5 top-0.5 w-3 h-3 bg-on-surface rounded-full transition-transform duration-150 peer-checked:translate-x-3"></div>
+</div>
+</label>
+<button class="flex items-center justify-center w-7 h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-colors duration-150" title="配置" type="button">
+<span class="material-symbols-outlined" style="font-size: 17px;">settings</span>
+</button>
+</div>
+</header>
+<!-- Main 5-Column Kanban Workspace -->
+<main class="flex-1 overflow-x-auto overflow-y-hidden p-margin bg-surface-container-lowest">
+<div class="grid grid-cols-5 gap-gutter h-full w-full">
+<!-- Column 1: 待分配 -->
+<section class="flex flex-col h-full bg-surface-dim border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant bg-surface-dim shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-fixed-dim"></span>
+<h2 class="font-title-md text-title-md text-on-surface">待分配</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-mono-sm font-mono-sm text-on-surface-variant tabular-nums">2</span>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto p-space-sm space-y-space-sm">
+<!-- Card 1 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="QA Bot" data-drift="false" data-repo="acme-api">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-fixed-dim mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">补充 Webhook 签名校验单测</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">QA Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-api · test/webhook-sig</div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-outline"></span>
+<span class="font-mono-sm text-mono-sm truncate whitespace-nowrap">idle · --</span>
+</div>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">18m ago</span>
+</div>
+</article>
+<!-- Card 2 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="Infra Bot" data-drift="false" data-repo="acme-infra">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-fixed-dim mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">升级 Node 22 运行时镜像</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">Infra Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-infra · chore/node-22</div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-outline"></span>
+<span class="font-mono-sm text-mono-sm truncate whitespace-nowrap">idle · --</span>
+</div>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">1h ago</span>
+</div>
+</article>
+</div>
+</section>
+<!-- Column 2: 进行中 -->
+<section class="flex flex-col h-full bg-surface-dim border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant bg-surface-dim shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<h2 class="font-title-md text-title-md text-on-surface">进行中</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-mono-sm font-mono-sm text-on-surface-variant tabular-nums">2</span>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto p-space-sm flex flex-col gap-space-sm">
+<!-- Card 1 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="PM Bot" data-drift="false" data-repo="acme-web">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">重构 OAuth 登录与会话刷新流程</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">PM Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-web · feat/auth-flow</div>
+<div class="flex flex-col gap-1 pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm"><div class="flex items-center gap-1.5 min-w-0"><span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse-dot shrink-0"></span><span class="font-mono-sm text-mono-sm text-on-surface-variant truncate" title="pi · deepseek-flash">pi · deepseek-flash</span></div><div class="flex items-center justify-between gap-2"><span class="font-mono-sm text-mono-sm text-secondary whitespace-nowrap">运行 3m</span><span class="font-mono-sm text-mono-sm text-outline whitespace-nowrap shrink-0">2m ago</span></div></div>
+</article>
+<!-- Card 2 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="FE Bot" data-drift="true" data-repo="acme-web">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">排查列表页虚拟滚动白屏</h3>
+<span class="material-symbols-outlined text-error shrink-0 mt-0.5" style="font-size: 14px;" title="异常漂移告警">warning</span>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">FE Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-web · fix/virtual-list</div>
+<div class="flex flex-col gap-1 pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm"><div class="flex items-center gap-1.5 min-w-0"><span class="w-1.5 h-1.5 rounded-full bg-secondary shrink-0"></span><span class="font-mono-sm text-mono-sm text-on-surface-variant truncate" title="codex · gpt-5">codex · gpt-5</span></div><div class="flex items-center justify-between gap-2"><span class="font-mono-sm text-mono-sm text-secondary whitespace-nowrap">运行 8m</span><span class="font-mono-sm text-mono-sm text-outline whitespace-nowrap shrink-0">5m ago</span></div></div>
+</article>
+<!-- Dropzone Highlight -->
+<div class="border border-dashed border-primary-container bg-primary-container/10 rounded-xl p-3 flex items-center justify-center gap-2 text-primary font-label-md text-label-md mt-3">
+<span class="material-symbols-outlined" style="font-size: 16px;">move_to_inbox</span>
+<span>释放以移入进行中</span>
+</div>
+</div>
+</section>
+<!-- Column 3: 等待 / 阻塞 -->
+<section class="flex flex-col h-full bg-surface-dim border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant bg-surface-dim shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-error"></span>
+<h2 class="font-title-md text-title-md text-on-surface">等待 / 阻塞</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-mono-sm font-mono-sm text-on-surface-variant tabular-nums">2</span>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto p-space-sm space-y-space-sm">
+<!-- Card 1 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="UX Auditor" data-drift="false" data-repo="acme-api">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-error mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">等待 CI 镜像构建完成</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">UX Auditor</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-api · fix/webhook-retry</div>
+<div class="flex flex-col gap-1 pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm"><div class="flex items-center gap-1.5 min-w-0"><span class="w-1.5 h-1.5 rounded-full bg-error shrink-0"></span><span class="font-mono-sm text-mono-sm text-on-surface-variant truncate" title="codex · gpt-5">codex · gpt-5</span></div><div class="flex items-center justify-between gap-2"><span class="font-mono-sm text-mono-sm text-error whitespace-nowrap">已阻塞 14m</span><span class="font-mono-sm text-mono-sm text-outline whitespace-nowrap shrink-0">14m ago</span></div></div>
+</article>
+<!-- Card 2 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="QA Bot" data-drift="true" data-repo="acme-pay">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-error mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">验证第三方支付沙箱回调超时</h3>
+<span class="material-symbols-outlined text-error shrink-0 mt-0.5" style="font-size: 14px;" title="异常漂移告警">warning</span>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">QA Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-pay · fix/sandbox-timeout</div>
+<div class="flex flex-col gap-1 pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm"><div class="flex items-center gap-1.5 min-w-0"><span class="w-1.5 h-1.5 rounded-full bg-error shrink-0"></span><span class="font-mono-sm text-mono-sm text-on-surface-variant truncate" title="pi · deepseek-flash">pi · deepseek-flash</span></div><div class="flex items-center justify-between gap-2"><span class="font-mono-sm text-mono-sm text-error whitespace-nowrap">已阻塞 27m</span><span class="font-mono-sm text-mono-sm text-outline whitespace-nowrap shrink-0">27m ago</span></div></div>
+</article>
+</div>
+</section>
+<!-- Column 4: 待确认 -->
+<section class="flex flex-col h-full bg-surface-dim border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant bg-surface-dim shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<h2 class="font-title-md text-title-md text-on-surface">待确认</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-mono-sm font-mono-sm text-on-surface-variant tabular-nums">2</span>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto p-space-sm space-y-space-sm">
+<!-- Card 1 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="PM Bot" data-drift="false" data-repo="acme-web">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">多租户 OAuth 回调域名校验策略</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">PM Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2 truncate">acme-web · feat/oauth-domains</div>
+<div class="px-2 py-1.5 mb-2.5 rounded bg-tertiary-container/15 border border-tertiary/30 font-body-sm text-body-sm text-tertiary">
+              待拍板：OAuth 回调是否支持多域名白名单？
+            </div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+<span class="font-mono-sm text-mono-sm text-tertiary truncate whitespace-nowrap">idle · 等待确认</span>
+</div>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">9m ago</span>
+</div>
+</article>
+<!-- Card 2 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="API Bot" data-drift="false" data-repo="acme-api">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">废弃 v1 鉴权中间件兼容开关</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">API Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2 truncate">acme-api · refactor/v1-auth</div>
+<div class="px-2 py-1.5 mb-2.5 rounded bg-tertiary-container/15 border border-tertiary/30 font-body-sm text-body-sm text-tertiary">
+              待确认：是否允许跳过旧版接口兼容层？
+            </div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+<span class="font-mono-sm text-mono-sm text-tertiary truncate whitespace-nowrap">idle · 等待确认</span>
+</div>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">32m ago</span>
+</div>
+</article>
+</div>
+</section>
+<!-- Column 5: 已完成 -->
+<section class="flex flex-col h-full bg-surface-dim border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant bg-surface-dim shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary-fixed-dim"></span>
+<h2 class="font-title-md text-title-md text-on-surface">已完成</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-mono-sm font-mono-sm text-on-surface-variant tabular-nums">3</span>
+</div>
+</div>
+<div class="flex-1 overflow-y-auto p-space-sm space-y-space-sm">
+<!-- Card 1 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="Infra Bot" data-drift="false" data-repo="acme-infra">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary-fixed-dim mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">优化构建缓存命中率</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">Infra Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-infra · perf/build-cache</div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline mb-2 gap-2">
+<span class="font-mono-sm text-mono-sm min-w-0 truncate whitespace-nowrap">pi · deepseek-flash</span>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">4m ago</span>
+</div>
+<div class="flex items-center justify-between px-2 py-1 rounded bg-primary-container/10 border border-primary-container/30 font-label-sm text-label-sm text-primary">
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse-dot"></span>
+<span>收尾提交中…</span>
+</div>
+</div>
+</article>
+<!-- Card 2 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="FE Bot" data-drift="false" data-repo="acme-web">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">修复暗色模式下代码高亮对比度</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">FE Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-web · fix/prism-dark</div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline mb-2 gap-2">
+<span class="font-mono-sm text-mono-sm min-w-0 truncate whitespace-nowrap">codex · gpt-5</span>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">1h ago</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-1 rounded bg-surface-container-low border border-outline-variant/70 font-label-sm text-label-sm text-outline">
+<span class="material-symbols-outlined text-secondary" style="font-size: 13px;">check_circle</span>
+<span>已回收</span>
+</div>
+</article>
+<!-- Card 3 -->
+<article class="task-card bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150 cursor-pointer" data-bot="API Bot" data-drift="false" data-repo="acme-api">
+<div class="flex items-start justify-between gap-2 mb-2">
+<div class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full mt-1.5 shrink-0 bg-secondary-fixed-dim"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">迁移用户偏好设置存储结构</h3>
+</div>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">API Bot</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline mb-2.5 truncate">acme-api · feat/user-prefs</div>
+<div class="flex items-center justify-between pt-2 border-t border-outline-variant/60 font-label-sm text-label-sm text-outline mb-2 gap-2">
+<span class="font-mono-sm text-mono-sm min-w-0 truncate whitespace-nowrap">pi · deepseek-flash</span>
+<span class="font-mono-sm text-mono-sm whitespace-nowrap shrink-0">3h ago</span>
+</div>
+<div class="flex items-center justify-between px-2 py-1 rounded bg-error-container/25 border border-error/40 font-label-sm text-label-sm text-error">
+<span class="truncate">清理异常：存在未推送提交</span>
+<a class="shrink-0 ml-2 underline hover:text-on-error-container" href="#">查看</a>
+</div>
+</article>
+</div>
+</section>
+</div>
+</main>
+<script>
+    const searchInput = document.getElementById('search-input');
+    const botFilter = document.getElementById('bot-filter');
+    const repoFilter = document.getElementById('repo-filter');
+    const driftToggle = document.getElementById('drift-toggle');
+    const refreshBtn = document.getElementById('refresh-btn');
+    const cards = document.querySelectorAll('.task-card');
+
+    let driftOnly = false;
+
+    function applyFilters() {
+      const q = searchInput.value.trim().toLowerCase();
+      const bot = botFilter.value;
+      const repo = repoFilter.value;
+
+      cards.forEach(card => {
+        const text = card.innerText.toLowerCase();
+        const cardBot = card.dataset.bot;
+        const cardRepo = card.dataset.repo;
+        const isDrift = card.dataset.drift === 'true';
+
+        const matchSearch = !q || text.includes(q);
+        const matchBot = bot === 'all' || cardBot === bot;
+        const matchRepo = repo === 'all' || cardRepo === repo;
+        const matchDrift = !driftOnly || isDrift;
+
+        card.style.display = (matchSearch && matchBot && matchRepo && matchDrift) ? '' : 'none';
+      });
+    }
+
+    searchInput.addEventListener('input', applyFilters);
+    botFilter.addEventListener('change', applyFilters);
+    repoFilter.addEventListener('change', applyFilters);
+
+    driftToggle.addEventListener('click', () => {
+      driftOnly = !driftOnly;
+      driftToggle.setAttribute('aria-pressed', String(driftOnly));
+      if (driftOnly) {
+        driftToggle.classList.add('border-error', 'text-error', 'bg-error-container/20');
+        driftToggle.classList.remove('border-outline-variant', 'text-on-surface-variant', 'bg-surface-container-lowest');
+      } else {
+        driftToggle.classList.remove('border-error', 'text-error', 'bg-error-container/20');
+        driftToggle.classList.add('border-outline-variant', 'text-on-surface-variant', 'bg-surface-container-lowest');
+      }
+      applyFilters();
+    });
+
+    refreshBtn.addEventListener('click', () => {
+      const icon = refreshBtn.querySelector('.material-symbols-outlined');
+      icon.classList.add('animate-spin');
+      setTimeout(() => icon.classList.remove('animate-spin'), 500);
+    });
+  </script>
+</body></html>

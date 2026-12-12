@@ -1,0 +1,130 @@
+// A throw-away preview host for the two Task Flow surfaces, for pixel review in a real browser.
+// It serves the plugin's own HTML/CSS/TS unchanged (types stripped on the fly with node:module) and
+// injects a mock `orca` frame API with the design's sample data, so nothing here ships at runtime.
+//
+//   node plugins/task-flow/preview/server.mjs
+//   open http://127.0.0.1:7788/
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { stripTypeScriptTypes } from 'node:module'
+import { extname, join, normalize, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const PLUGIN_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const PORT = Number(process.env.PORT ?? 7788)
+const HOST = process.env.HOST ?? '127.0.0.1'
+
+const MOCK_TAG = '<script src="/preview/mock.js"></script>'
+const ACTIONS_TAG = '<script src="/preview/actions.js" defer></script>'
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.ts': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+}
+
+function landingPage() {
+  const rows = [
+    ['视图 A · 右侧面板（暗色 360px）', '/src/panel/index.html?theme=dark&width=360'],
+    ['视图 A · 右侧面板（亮色 360px）', '/src/panel/index.html?theme=light&width=360'],
+    ['视图 A · 空状态', '/src/panel/index.html?theme=dark&scenario=empty'],
+    ['视图 A · 首次加载骨架', '/src/panel/index.html?theme=dark&scenario=loading'],
+    ['视图 A · 拉取失败', '/src/panel/index.html?theme=dark&scenario=error'],
+    ['视图 A · 配置抽屉', '/src/panel/index.html?theme=dark&open=drawer'],
+    ['视图 B · 5 列看板（暗色 1440px）', '/src/editor/index.html?theme=dark&width=1440'],
+    ['视图 B · 5 列看板（亮色 1280px）', '/src/editor/index.html?theme=light&width=1280'],
+    ['视图 B · 看板（暗色 1280px）', '/src/editor/index.html?theme=dark&width=1280'],
+    ['视图 B · 筛选无命中 / 空态', '/src/editor/index.html?theme=dark&scenario=empty'],
+    ['视图 B · 配置抽屉', '/src/editor/index.html?theme=dark&open=drawer'],
+    ['视图 C · 收尾保护确认弹窗（暗色）', '/src/editor/index.html?theme=dark&open=modal&width=1440'],
+    ['视图 C · 收尾保护确认弹窗（亮色）', '/src/editor/index.html?theme=light&open=modal&width=1280'],
+  ]
+  const items = rows
+    .map(([label, href]) => `<li><a href="${href}" target="_blank" rel="noreferrer">${label}</a><code>${href}</code></li>`)
+    .join('\n')
+  return `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Task Flow 预览</title>
+    <style>
+      body { margin: 0; padding: 24px 28px; background: #0b0e13; color: #e6edf3;
+        font: 13px/1.6 Inter, system-ui, sans-serif; }
+      h1 { font-size: 18px; margin: 0 0 4px; }
+      p { color: #8b949e; margin: 0 0 18px; }
+      ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; max-width: 900px; }
+      li { display: flex; align-items: center; gap: 12px; padding: 8px 12px;
+        border: 1px solid #262c38; border-radius: 8px; background: #181d27; }
+      a { color: #60a5fa; text-decoration: none; min-width: 300px; }
+      a:hover { text-decoration: underline; }
+      code { color: #8b949e; font: 11px/1.4 'JetBrains Mono', ui-monospace, monospace; }
+      .hint { margin-top: 20px; color: #8b949e; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <h1>Task Flow 预览</h1>
+    <p>真实浏览器渲染，数据来自 <code>preview/mock.js</code>；<code>&amp;width=</code> 只用于说明目标视口宽度，请自行调整窗口或设备模拟。</p>
+    <ul>
+      ${items}
+    </ul>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=drawer 会打开配置抽屉；?scenario=empty|loading|error 切换边界态。</p>
+  </body>
+</html>`
+}
+
+function injectMock(html) {
+  let output = html
+  if (!output.includes(MOCK_TAG)) {
+    output = output.replace('</head>', `  ${MOCK_TAG}\n  </head>`)
+  }
+  if (!output.includes(ACTIONS_TAG)) {
+    output = output.replace('</body>', `  ${ACTIONS_TAG}\n  </body>`)
+  }
+  return output
+}
+
+async function serveFile(response, filePath, inject) {
+  const extension = extname(filePath)
+  const raw = await readFile(filePath, 'utf8')
+  const body = extension === '.ts' ? stripTypeScriptTypes(raw, { mode: 'strip' }) : inject ? injectMock(raw) : raw
+  response.writeHead(200, {
+    'content-type': MIME[extension] ?? 'application/octet-stream',
+    'cache-control': 'no-store',
+  })
+  response.end(body)
+}
+
+const server = createServer(async (request, response) => {
+  try {
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
+    const pathname = decodeURIComponent(url.pathname)
+    if (pathname === '/favicon.ico') {
+      response.writeHead(204).end()
+      return
+    }
+    if (pathname === '/' || pathname === '/index.html') {
+      response.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store' })
+      response.end(landingPage())
+      return
+    }
+    const target = normalize(join(PLUGIN_ROOT, pathname))
+    if (!target.startsWith(PLUGIN_ROOT + sep)) {
+      response.writeHead(403).end('forbidden')
+      return
+    }
+    await serveFile(response, target, pathname.endsWith('index.html'))
+  } catch (error) {
+    const code = error && error.code === 'ENOENT' ? 404 : 500
+    response.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' })
+    response.end(code === 404 ? 'not found' : String(error))
+  }
+})
+
+server.listen(PORT, HOST, () => {
+  process.stdout.write(`Task Flow preview: http://${HOST}:${PORT}/\n`)
+})

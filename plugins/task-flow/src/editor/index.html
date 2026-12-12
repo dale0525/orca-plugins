@@ -4,12 +4,71 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Task Flow 看板</title>
+    <link rel="stylesheet" href="../ui/base.css" />
+    <link rel="stylesheet" href="../ui/drawer.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <div id="board" class="tf-board">
-      <p class="tf-muted">正在加载 Task Flow 看板…</p>
+    <div class="tf-board" id="board">
+      <header class="tf-boardbar">
+        <div class="tf-boardbar__left">
+          <div class="tf-brand">
+            <span id="brand-icon"></span>
+            <h1 class="tf-headline-sm tf-brand__title">Task Flow</h1>
+          </div>
+          <span class="tf-divider"></span>
+          <button class="tf-orch-pill" id="orchestrator-pill" type="button" title="配置编排 Bot">
+            <span class="tf-dot" id="orchestrator-dot"></span>
+            <span class="tf-orch-pill__label" id="orchestrator-label">未配置编排 Bot</span>
+            <span class="tf-orch-pill__chevron" id="orchestrator-chevron"></span>
+          </button>
+        </div>
+        <div class="tf-boardbar__center">
+          <div class="tf-search">
+            <span class="tf-search__icon" id="search-icon"></span>
+            <input
+              class="tf-search__input"
+              id="search"
+              type="search"
+              autocomplete="off"
+              placeholder="搜索任务、Bot、分支…"
+              aria-label="搜索任务、Bot、分支"
+            />
+          </div>
+          <div class="tf-select-wrap">
+            <select class="tf-filter-select" id="bot-filter" aria-label="按目标 Bot 筛选"></select>
+            <span class="tf-select-wrap__chevron" id="bot-filter-chevron"></span>
+          </div>
+          <div class="tf-select-wrap">
+            <select class="tf-filter-select" id="repo-filter" aria-label="按项目仓库筛选"></select>
+            <span class="tf-select-wrap__chevron" id="repo-filter-chevron"></span>
+          </div>
+          <button class="tf-filter-toggle" id="drift-toggle" type="button" aria-pressed="false">
+            <span id="drift-icon"></span>
+            <span>仅看异常漂移</span>
+          </button>
+        </div>
+        <div class="tf-boardbar__right">
+          <button class="tf-icon-btn tf-icon-btn--28" id="refresh" type="button" title="手动刷新" aria-label="手动刷新"></button>
+          <label class="tf-collapse-toggle">
+            <span class="tf-label-md tf-muted">折叠 24h 前已回收</span>
+            <span class="tf-switch">
+              <input class="tf-switch__input" id="collapse-toggle" type="checkbox" checked />
+              <span class="tf-switch__track"></span>
+              <span class="tf-switch__knob"></span>
+            </span>
+          </label>
+          <button class="tf-icon-btn tf-icon-btn--28" id="open-settings" type="button" title="配置" aria-label="配置"></button>
+        </div>
+      </header>
+      <div class="tf-board-error tf-hidden" id="board-error"></div>
+      <main class="tf-board-main tf-scroll tf-scroll--wide" id="board-main">
+        <div class="tf-columns" id="columns"></div>
+      </main>
+      <div class="tf-toast tf-hidden" id="toast" role="status" aria-live="polite"></div>
     </div>
+    <div id="modal-root"></div>
+    <div id="drawer-root" class="tf-hidden"></div>
     <script type="module" src="./editor.ts"></script>
   </body>
 </html>

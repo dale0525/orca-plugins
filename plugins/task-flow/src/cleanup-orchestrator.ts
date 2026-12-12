@@ -18,7 +18,10 @@ import {
 } from './protocol.ts'
 import type { HandoffInput } from './orca-cli.ts'
 
-export const RECLAIM_TIMEOUT_MS = 45_000
+/** Waiting for downstream chats to be reclaimed. Past this we hint at a foreground tab and keep polling. */
+export const CLEANING_TIMEOUT_MS = 45_000
+/** Waiting for the closeout bot's precise commit/PR. A real closeout needs minutes, not seconds. */
+export const CLOSEOUT_TIMEOUT_MS: Record<CloseoutTier, number> = { A: 600_000, B: 1_200_000 }
 
 const CLEANUP_HINT =
   '部分会话可能正停留在前台标签页，请切离该标签页以触发 Orca 自动回收'
@@ -105,6 +108,24 @@ function worktreeReasons(worktree: CloseoutInspection['worktrees'][number]): str
   return reasons
 }
 
+const ITEM_PRIORITY = ['blocked', 'needs_you', 'in_progress', 'waiting', 'planned']
+
+/** The item the confirmation modal names for a session: the most urgent open one, else the first. */
+function primaryItemOf(
+  items: SessionRelationTree['root']['items'],
+): DownstreamSession['primaryItem'] {
+  const open = items.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
+  const pool = open.length > 0 ? open : items
+  if (pool.length === 0) return null
+  const ranked = [...pool].sort((left, right) => {
+    const leftRank = ITEM_PRIORITY.indexOf(left.status)
+    const rightRank = ITEM_PRIORITY.indexOf(right.status)
+    return (leftRank < 0 ? ITEM_PRIORITY.length : leftRank) - (rightRank < 0 ? ITEM_PRIORITY.length : rightRank)
+  })
+  const item = ranked[0]!
+  return { number: item.number, status: item.status }
+}
+
 /** Bottom-up: the deepest expert bots first, the first-level executor last. */
 function downstreamSessionsOf(tree: SessionRelationTree): DownstreamSession[] {
   return tree.nodes
@@ -121,6 +142,7 @@ function downstreamSessionsOf(tree: SessionRelationTree): DownstreamSession[] {
       openItemCount: node.items.filter(
         (item) => item.status !== 'done' && item.status !== 'cancelled',
       ).length,
+      primaryItem: primaryItemOf(node.items),
     }))
 }
 
@@ -247,6 +269,7 @@ function cleanupStateOf(
   message: string,
   pendingChatIds: string[],
   closeoutChatId?: string,
+  closeoutTier?: CloseoutTier,
 ): NonNullable<StoredCardState['cleanup']> {
   return {
     state,
@@ -256,6 +279,7 @@ function cleanupStateOf(
     message,
     pendingChatIds,
     ...(closeoutChatId ? { closeoutChatId } : {}),
+    ...(closeoutTier ? { closeoutTier } : {}),
   }
 }
 
@@ -313,6 +337,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
         message,
         [],
         sent.message || undefined,
+        tier,
       ),
       warnings,
     }
@@ -338,6 +363,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       depth: 99,
       closed: false,
       openItemCount: 0,
+      primaryItem: null,
     }))
 
   const pendingChatIds: string[] = []
@@ -381,7 +407,6 @@ export type AdvanceInput = {
   /** Whether the closeout chat replied or went idle since the delegation. */
   closeoutReplyObserved: boolean
   now: number
-  timeoutMs?: number
 }
 
 export type AdvanceResult = {
@@ -418,7 +443,6 @@ function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): str
 
 /** One poll step of the cleanup state machine. Pure: the caller persists what it returns. */
 export function advanceCleanup(input: AdvanceInput): AdvanceResult {
-  const timeoutMs = input.timeoutMs ?? RECLAIM_TIMEOUT_MS
   const pendingChatIds = input.state.pendingChatIds ?? []
 
   if (input.state.state === 'reclaimed' || input.state.state === 'blocked') {
@@ -440,7 +464,8 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         pendingChatIds: [],
       }
     }
-    if (input.now - input.state.startedAt > timeoutMs) {
+    // Cleaning only waits for chats to close: past the window it hints, but never blocks.
+    if (input.now - input.state.startedAt > CLEANING_TIMEOUT_MS) {
       return {
         state: 'cleaning',
         actions: ['none'],
@@ -457,8 +482,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
   }
 
   // closing_out: wait for the closeout bot, then re-probe Git before touching any session.
+  // A real precise commit/PR takes minutes, so tier A gets 10 minutes and tier B 20.
   if (!input.closeoutReplyObserved) {
-    if (input.now - input.state.startedAt > timeoutMs) {
+    const closeoutTimeoutMs = CLOSEOUT_TIMEOUT_MS[input.state.closeoutTier === 'B' ? 'B' : 'A']
+    if (input.now - input.state.startedAt > closeoutTimeoutMs) {
       return {
         state: 'blocked',
         actions: ['blocked'],

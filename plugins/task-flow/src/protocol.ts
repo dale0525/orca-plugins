@@ -9,7 +9,7 @@ export type LaneId = (typeof LANES)[number]
 export const LANE_TITLES: Record<LaneId, string> = {
   unassigned: '待分配',
   in_progress: '进行中',
-  blocked: '阻塞',
+  blocked: '等待 / 阻塞',
   needs_confirm: '待确认',
   done: '已完成',
 }
@@ -51,6 +51,8 @@ export type ChangedFile = { code: string; path: string }
 
 export type WorktreeNode = {
   path: string
+  /** The session whose workers (or own home) this worktree belongs to. */
+  chatId?: string
   repo: string | null
   branch: string | null
   pr: string | null
@@ -118,6 +120,8 @@ export type BoardCard = {
   projects: string[]
   branches: string[]
   activeWorkerCount: number
+  /** Every worker in the card's tree, active first, so a card can name its agent and runtime. */
+  workers: WorkerNode[]
   confirmSummary: string
   cleanupState: CleanupState
   cleanupMessage: string | null
@@ -134,6 +138,8 @@ export type DownstreamSession = {
   depth: number
   closed: boolean
   openItemCount: number
+  /** The item the confirmation modal names for this session (`#104 · 进行中`). */
+  primaryItem: { number: number | null; status: string } | null
 }
 
 export type CloseoutInspection = {
@@ -174,6 +180,8 @@ export type StoredCardState = {
     message?: string
     pendingChatIds: string[]
     closeoutChatId?: string
+    /** Which closeout tier was delegated; it decides how long the closeout may take. */
+    closeoutTier?: CloseoutTier
   }
 }
 
@@ -400,6 +408,10 @@ declare module 'orca' {
     }
     'taskflow.openNode': {
       input: { chatId?: string; botId?: string }
+      output: { ok: boolean; message: string }
+    }
+    'taskflow.openBoard': {
+      input: Record<string, never> | undefined
       output: { ok: boolean; message: string }
     }
     'taskflow.archiveCard': {

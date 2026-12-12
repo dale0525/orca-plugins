@@ -1,303 +1,472 @@
-// A deliberately small shell: it proves the whole RPC contract end to end (snapshot, session
-// switching, settings, drag-to-done inspection, cleanup modes, node jump, archive) and is meant to
-// be replaced by the Stitch-designed panel. No framework, no build step.
-import { LANES, LANE_TITLES, type BoardCard, type CleanupActionMode, type CloseoutInspection, type LaneId, type Snapshot } from '../protocol.ts'
+// The right-docked panel: one orchestrator session's local relation tree. No overview, no tabs —
+// the root chat, its downstream bots, their workers and the code context underneath, plus the two
+// jump actions the design offers (focus a node, open the full board).
+import {
+  LANE_TITLES,
+  type DriftAlert,
+  type SessionNode,
+  type Snapshot,
+  type WorkerNode,
+  type WorktreeNode,
+} from '../protocol.ts'
+import { mountSettingsDrawer } from '../ui/drawer.ts'
+import { escapeHtml, formatDuration, itemStatusLabel, laneDotClass, relativeTime } from '../ui/format.ts'
+import { icon } from '../ui/icons.ts'
 
-function mount(): HTMLElement {
-  const element = document.getElementById('app')
-  if (!element) throw new Error('Task Flow panel: #app is missing')
-  return element
+function must<T extends HTMLElement>(id: string): T {
+  const element = document.getElementById(id)
+  if (!element) throw new Error(`Task Flow panel: #${id} is missing`)
+  return element as T
 }
 
-const app = mount()
+const select = must<HTMLSelectElement>('session-select')
+const chevron = must('session-chevron')
+const settingsButton = must<HTMLButtonElement>('open-settings')
+const openBoardButton = must<HTMLButtonElement>('open-board')
+const driftBanner = must('drift-banner')
+const errorBanner = must('error-banner')
+const main = must('panel-main')
+const syncStatus = must('sync-status')
+const refreshButton = must<HTMLButtonElement>('manual-refresh')
+const drawerRoot = must('drawer-root')
+
+chevron.innerHTML = icon('chevron-down', 16)
+settingsButton.innerHTML = icon('settings', 16)
+refreshButton.innerHTML = icon('refresh', 14)
 
 let snapshot: Snapshot | null = null
-let selectedChatId: string | null = null
-let inspection: CloseoutInspection | null = null
-let inspectionCardId: string | null = null
-let busy = false
+let loading = true
+let syncing = false
+let error: string | null = null
+let lastSyncAt = 0
+let timer: ReturnType<typeof setTimeout> | null = null
 
-function escapeText(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
+const drawer = mountSettingsDrawer(drawerRoot, {
+  snapshot: () => snapshot,
+  background: document.querySelector<HTMLElement>('.tf-panel') ?? undefined,
+  onSaved: () => {
+    void load(true)
+  },
+})
 
-function laneOf(card: BoardCard): LaneId {
-  return card.lane
-}
+type SessionState = { label: string; dot: string; text: string }
 
-async function load(force = false): Promise<void> {
-  try {
-    const input: { selectedChatId?: string; refresh?: boolean } = {}
-    if (selectedChatId) input.selectedChatId = selectedChatId
-    if (force) input.refresh = true
-    snapshot = await orca.plugin.request('taskflow.getSnapshot', input)
-    selectedChatId = snapshot.focus.chatId
-  } catch (error) {
-    app.innerHTML = `<p class="tf-danger">读取快照失败：${escapeText(String(error))}</p>`
-    return
+/** The one state the design's dot column shows for a session: closed > working > blocked > planned > idle. */
+function sessionState(node: SessionNode): SessionState {
+  if (node.closed) return { label: 'Closed', dot: 'tf-dot--idle', text: 'tf-muted' }
+  if (node.workers.some((worker) => worker.active)) {
+    return { label: 'Working', dot: 'tf-dot--success tf-pulse', text: 'tf-success' }
   }
-  render()
-}
-
-async function selectChat(chatId: string): Promise<void> {
-  const answer = await orca.plugin.request('taskflow.selectChat', { chatId })
-  selectedChatId = answer.focus.chatId
-  await load()
-}
-
-async function saveSettings(patch: Record<string, string | number | boolean>): Promise<void> {
-  await orca.plugin.request('taskflow.saveSettings', patch)
-  await load()
-}
-
-async function moveCard(cardId: string, toLane: LaneId): Promise<void> {
-  if (busy) return
-  busy = true
-  try {
-    const answer = await orca.plugin.request('taskflow.moveCard', { cardId, toLane })
-    if (answer.requiresInspection && answer.inspection) {
-      inspection = answer.inspection
-      inspectionCardId = cardId
-    }
-    await load()
-  } catch (error) {
-    app.insertAdjacentHTML(
-      'afterbegin',
-      `<p class="tf-danger">拖拽变更失败：${escapeText(String(error))}</p>`,
-    )
-  } finally {
-    busy = false
+  if (
+    node.workers.some((worker) => worker.state === 'blocked' || worker.state === 'failed') ||
+    node.items.some((item) => item.status === 'blocked')
+  ) {
+    return { label: 'Blocked', dot: 'tf-dot--danger', text: 'tf-danger' }
   }
-}
-
-async function runCleanup(cardId: string, mode: CleanupActionMode, tier?: 'A' | 'B'): Promise<void> {
-  busy = true
-  try {
-    const answer = await orca.plugin.request('taskflow.executeCleanup', {
-      cardId,
-      mode,
-      ...(tier ? { closeoutTier: tier } : {}),
-    })
-    inspection = null
-    inspectionCardId = null
-    app.insertAdjacentHTML(
-      'afterbegin',
-      `<p class="tf-muted">${escapeText(answer.message)}</p>`,
-    )
-    await load()
-  } catch (error) {
-    app.insertAdjacentHTML('afterbegin', `<p class="tf-danger">清理失败：${escapeText(String(error))}</p>`)
-  } finally {
-    busy = false
+  if (node.items.some((item) => item.status === 'planned')) {
+    return { label: 'Planned', dot: 'tf-dot--planned', text: 'tf-planned' }
   }
+  return { label: 'Idle', dot: 'tf-dot--idle', text: 'tf-muted' }
 }
 
-function renderInspection(): string {
-  if (!inspection || !inspectionCardId) return ''
-  const cardId = inspectionCardId
-  const reasons = inspection.reasons.length
-    ? `<ul>${inspection.reasons.map((reason) => `<li class="tf-warn">${escapeText(reason)}</li>`).join('')}</ul>`
-    : '<p class="tf-muted">预检干净。</p>'
+const ITEM_PRIORITY = ['blocked', 'needs_you', 'in_progress', 'waiting', 'planned']
+
+function primaryItem(node: SessionNode): { number: number | null; status: string } | null {
+  const open = node.items.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
+  const pool = open.length > 0 ? open : node.items
+  if (pool.length === 0) return null
+  const ranked = [...pool].sort((left, right) => {
+    const leftRank = ITEM_PRIORITY.indexOf(left.status)
+    const rightRank = ITEM_PRIORITY.indexOf(right.status)
+    return (leftRank < 0 ? 99 : leftRank) - (rightRank < 0 ? 99 : rightRank)
+  })
+  const item = ranked[0]!
+  return { number: item.number, status: item.status }
+}
+
+function workerLabel(worker: WorkerNode): string {
+  const parts = [worker.agent && worker.agent !== 'unknown' ? worker.agent : 'agent']
+  if (worker.model) parts.push(worker.model)
+  const elapsed = formatDuration(worker.elapsedMs)
+  if (elapsed !== '—') parts.push(elapsed)
+  return parts.join(' · ')
+}
+
+function workerBadge(worker: WorkerNode): string {
+  if (worker.state === 'blocked' || worker.state === 'failed') {
+    return `<span class="tf-chip tf-chip--danger tf-label-sm">已阻塞</span>`
+  }
+  if (worker.state === 'waiting') return `<span class="tf-chip tf-label-sm">等待</span>`
+  return ''
+}
+
+function workerRow(worker: WorkerNode, chatId: string): string {
+  const target = worker.chatId ?? chatId
   return `
-    <div class="tf-card" data-role="inspection">
-      <strong>完成前预检：不干净</strong>
-      ${reasons}
-      <div class="tf-muted">活跃 Worker ${inspection.activeWorkers.length} · 下游会话 ${inspection.downstreamSessions.length} · worktree ${inspection.worktrees.length}</div>
-      <div class="tf-row">
-        <button data-action="cleanup" data-card="${escapeText(cardId)}" data-mode="auto_clean">自动清理</button>
-        <button data-action="cleanup" data-card="${escapeText(cardId)}" data-mode="delegate_closeout_then_clean" data-tier="A">委派收尾（档位 A）</button>
-        <button data-action="cleanup" data-card="${escapeText(cardId)}" data-mode="delegate_closeout_then_clean" data-tier="B">委派收尾（档位 B）</button>
-        <button data-action="cleanup" data-card="${escapeText(cardId)}" data-mode="keep_changes_close_sessions">保留改动只关会话</button>
-        <button data-action="cancel-inspection">取消</button>
+    <div class="tf-tree__item">
+      <span class="tf-tree__elbow tf-tree__elbow--worker"></span>
+      <div class="tf-worker" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(target)}" aria-label="Worker ${escapeHtml(workerLabel(worker))}">
+        <div class="tf-worker__main">
+          <span class="tf-dot ${worker.active ? 'tf-dot--success tf-pulse' : worker.state === 'blocked' || worker.state === 'failed' ? 'tf-dot--danger' : 'tf-dot--idle'}"></span>
+          <span class="tf-worker__label${worker.active ? '' : ' tf-muted'}" title="${escapeHtml(workerLabel(worker))}">${escapeHtml(workerLabel(worker))}</span>
+        </div>
+        <div class="tf-bot__side">
+          ${workerBadge(worker)}
+          <button class="tf-icon-btn tf-jump" type="button" data-action="focus" data-chat-id="${escapeHtml(target)}" title="聚焦跳转" aria-label="聚焦跳转到该 Worker 会话">
+            ${icon('arrow-right', 15)}
+          </button>
+        </div>
       </div>
     </div>
   `
 }
 
-function renderTree(): string {
-  const tree = snapshot?.tree
-  if (!tree) return '<p class="tf-muted">没有锁定到任何会话树。</p>'
-  const nodes = tree.nodes
-    .map((node) => {
-      const items = node.items
-        .map(
-          (item) =>
-            `<div class="tf-muted">· Item ${escapeText(item.status)}：${escapeText(item.title)}${
-              item.activeWorkerCount > 0 ? `（${item.activeWorkerCount} 个活跃 Worker）` : ''
-            }</div>`,
-        )
-        .join('')
-      const workers = node.workers
-        .map(
-          (worker) =>
-            `<div class="tf-muted">· Worker ${escapeText(worker.agent)} ${escapeText(worker.state)}${
-              worker.active ? '（活跃）' : ''
-            } ${escapeText(worker.dispatchId)}</div>`,
-        )
-        .join('')
-      const worktrees = node.worktrees
-        .map(
-          (worktree) =>
-            `<div class="tf-muted">· Worktree ${escapeText(worktree.branch ?? '(无分支)')}${
-              worktree.isDirty ? ` 脏 ${worktree.changedFiles.length} 个文件` : ' 干净'
-            }${worktree.aheadCount > 0 ? ` · 未推送 ${worktree.aheadCount}` : ''}</div>`,
-        )
-        .join('')
-      const drift = node.driftAlerts
-        .map((alert) => `<div class="tf-warn">⚠ ${escapeText(alert.detail)}</div>`)
-        .join('')
-      return `
-        <div class="tf-card" style="margin-left:${Math.min(node.depth, 6) * 10}px">
-          <div><strong>${escapeText(node.botName ?? node.chatId.slice(0, 8))}</strong> ${
-            node.closed ? '<span class="tf-badge">已关闭</span>' : ''
-          }</div>
-          <div class="tf-muted">${escapeText(node.chatTitle)}</div>
-          ${items}${workers}${worktrees}${drift}
-          <div class="tf-row">
-            <button data-action="open" data-chat="${escapeText(node.chatId)}">打开会话</button>
-          </div>
+function botNode(node: SessionNode, nested: boolean): string {
+  const state = sessionState(node)
+  const item = primaryItem(node)
+  const chip = item
+    ? `<span class="tf-item-chip">${item.number !== null ? `#${item.number} · ` : ''}${escapeHtml(itemStatusLabel(item.status))}</span>`
+    : ''
+  const name = node.botName ?? node.chatTitle
+  const workers = node.workers.map((worker) => workerRow(worker, node.chatId)).join('')
+  const children = node.children.map((child) => botNode(child, true)).join('')
+  const nestedContent =
+    workers || children
+      ? `<div class="tf-tree tf-tree--nested" role="group">${workers}${children}</div>`
+      : ''
+  return `
+    <div class="tf-tree__item">
+      <span class="tf-tree__elbow ${nested ? 'tf-tree__elbow--nested-bot' : 'tf-tree__elbow--bot'}"></span>
+      <div class="tf-bot" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(node.chatId)}" aria-label="${escapeHtml(`${name} ${state.label}`)}">
+        <div class="tf-bot__main">
+          <span class="tf-dot tf-dot--7 ${state.dot}"></span>
+          <span class="tf-bot__name tf-title-sm" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+          <span class="tf-bot__state ${state.text}">${escapeHtml(state.label)}</span>
         </div>
+        <div class="tf-bot__side">
+          ${chip}
+          <button class="tf-icon-btn tf-jump" type="button" data-action="focus" data-chat-id="${escapeHtml(node.chatId)}" title="聚焦跳转" aria-label="聚焦跳转到 ${escapeHtml(name)}">
+            ${icon('arrow-right', 15)}
+          </button>
+        </div>
+      </div>
+      ${nestedContent}
+    </div>
+  `
+}
+
+function worktreeBadges(worktree: WorktreeNode): string {
+  const badges: string[] = []
+  if (worktree.pr) {
+    badges.push(
+      `<span class="tf-chip tf-chip--md tf-chip--success tf-mono-sm"><span class="tf-dot tf-dot--success"></span>PR ${escapeHtml(worktree.pr)}</span>`,
+    )
+  }
+  if (worktree.isDirty || worktree.aheadCount > 0) {
+    const files = `${worktree.changedFiles.length} files modified`
+    const ahead = worktree.aheadCount > 0 ? ` · ${worktree.aheadCount} unpushed` : ''
+    badges.push(`<span class="tf-chip tf-chip--md tf-chip--warning tf-mono-sm">${escapeHtml(files + ahead)}</span>`)
+  } else if (worktree.hasUpstream) {
+    badges.push(`<span class="tf-chip tf-chip--md tf-mono-sm">工作区干净</span>`)
+  }
+  return badges.join('')
+}
+
+function projectSection(tree: Snapshot['tree']): string {
+  if (!tree) return ''
+  const byPath = new Map<string, WorktreeNode>()
+  for (const node of tree.nodes) {
+    for (const worktree of node.worktrees) {
+      if (!byPath.has(worktree.path)) byPath.set(worktree.path, worktree)
+    }
+  }
+  if (byPath.size === 0) return ''
+  const rows = [...byPath.values()]
+    .map((worktree) => {
+      const repo = worktree.repo ?? worktree.path.split('/').filter(Boolean).pop() ?? '—'
+      const branch = worktree.branch ?? '（无分支）'
+      return `
+        <div class="tf-projects__row">
+          ${icon('tree', 15)}
+          <span class="tf-projects__path" title="${escapeHtml(`${repo} / ${branch}`)}">${escapeHtml(repo)} <span class="tf-projects__sep">/</span> ${escapeHtml(branch)}</span>
+        </div>
+        <div class="tf-projects__badges">${worktreeBadges(worktree)}</div>
       `
     })
     .join('')
-  return `<div class="tf-lane-title">会话关联树（${tree.nodes.length} 个会话）</div>${nodes}`
+  return `<section class="tf-projects">${rows}</section>`
 }
 
-function renderCard(card: BoardCard): string {
-  const drift = card.driftAlerts
-    .map((alert) => `<div class="tf-warn">⚠ ${escapeText(alert.detail)}</div>`)
-    .join('')
-  const bots = card.targetBots.map((bot) => escapeText(bot.botName)).join('、')
-  return `
-    <div class="tf-card">
-      <div><strong>${escapeText(card.title)}</strong></div>
-      <div class="tf-row">
-        <span class="tf-badge">${escapeText(card.subStatus)}</span>
-        ${card.activeWorkerCount > 0 ? `<span class="tf-badge">Worker ${card.activeWorkerCount}</span>` : ''}
-        ${card.cleanupState !== 'idle' ? `<span class="tf-badge">${escapeText(card.cleanupState)}</span>` : ''}
-        ${card.archived ? '<span class="tf-badge">已折叠</span>' : ''}
+function laneTitleOf(chatId: string): string | null {
+  const session = snapshot?.sessions.find((candidate) => candidate.chatId === chatId)
+  return session ? LANE_TITLES[session.lane] : null
+}
+
+function renderMain(): void {
+  if (loading) {
+    main.innerHTML = `<div class="tf-skeleton"><div class="tf-skeleton__row"></div><div class="tf-skeleton__row"></div><div class="tf-skeleton__row"></div></div>`
+    return
+  }
+  const tree = snapshot?.tree
+  if (!tree) {
+    main.innerHTML = `
+      <div class="tf-empty">
+        <p class="tf-title-md tf-empty__title">还没有锁定的编排会话</p>
+        <p class="tf-empty__hint">在顶栏选择一个编排会话，或直接打开全宽看板查看全部 5 条泳道。</p>
+        <button class="tf-primary-btn" type="button" data-action="open-board">打开看板</button>
       </div>
-      ${bots ? `<div class="tf-muted">下游：${bots}</div>` : ''}
-      ${card.branches.length ? `<div class="tf-muted">分支：${escapeText(card.branches.join('、'))}</div>` : ''}
-      ${card.confirmSummary ? `<div class="tf-warn">${escapeText(card.confirmSummary)}</div>` : ''}
-      ${drift}
-      <div class="tf-row">
-        <button data-action="open" data-chat="${escapeText(card.orchestratorChatId)}">打开编排会话</button>
-        <button data-action="done" data-card="${escapeText(card.cardId)}">标记完成</button>
-        <button data-action="archive" data-card="${escapeText(card.cardId)}" data-archived="${card.archived ? '0' : '1'}">
-          ${card.archived ? '取消折叠' : '折叠'}
-        </button>
+    `
+    return
+  }
+
+  const root = tree.root
+  const lane = laneTitleOf(root.chatId)
+  const rootWorkers = root.workers.map((worker) => workerRow(worker, root.chatId)).join('')
+  const children = root.children.map((child) => botNode(child, false)).join('')
+  const treeBody =
+    rootWorkers || children ? `<div class="tf-tree" role="tree" aria-label="会话关联树">${rootWorkers}${children}</div>` : ''
+  const emptyHint =
+    rootWorkers || children
+      ? ''
+      : `<p class="tf-hint">${icon('robot', 14)}<span>暂无下游 Bot 或 Worker</span></p>`
+
+  main.innerHTML = `
+    <div class="tf-root-card">
+      <h1 class="tf-title-md tf-root-card__title" title="${escapeHtml(root.chatTitle)}">${escapeHtml(root.chatTitle)}</h1>
+      <div class="tf-root-card__meta">
+        ${
+          lane
+            ? `<span class="tf-chip tf-chip--md tf-chip--success tf-label-sm"><span class="tf-dot ${laneDotClass(snapshot?.sessions.find((s) => s.chatId === root.chatId)?.lane ?? 'in_progress')}"></span>${escapeHtml(lane)}</span>`
+            : `<span class="tf-chip tf-chip--md tf-label-sm">未进入泳道</span>`
+        }
+        <span class="tf-mono-sm tf-muted">${escapeHtml(relativeTime(root.lastActivityAt, Date.now()))}</span>
       </div>
-      ${card.cleanupMessage ? `<div class="tf-muted">${escapeText(card.cleanupMessage)}</div>` : ''}
     </div>
+    ${treeBody}
+    ${emptyHint}
+    ${projectSection(tree)}
   `
+}
+
+function renderDrift(): void {
+  const alerts: DriftAlert[] = snapshot?.tree?.driftAlerts ?? []
+  if (alerts.length === 0) {
+    driftBanner.classList.add('tf-hidden')
+    driftBanner.innerHTML = ''
+    return
+  }
+  const first = alerts[0]!
+  const more = alerts.length > 1 ? `（另有 ${alerts.length - 1} 条）` : ''
+  const detail = `${first.detail}${more}`
+  const target = first.chatId
+  driftBanner.classList.remove('tf-hidden')
+  driftBanner.innerHTML = `
+    <div class="tf-driftbar__text">
+      ${icon('warning', 14)}
+      <span class="tf-truncate" title="${escapeHtml(detail)}">${escapeHtml(detail)}</span>
+    </div>
+    ${
+      target
+        ? `<button class="tf-driftbar__action" type="button" data-action="focus" data-chat-id="${escapeHtml(target)}" title="跳转到告警会话">跳转定位</button>`
+        : ''
+    }
+  `
+}
+
+function renderError(): void {
+  if (!error) {
+    errorBanner.classList.add('tf-hidden')
+    errorBanner.innerHTML = ''
+    return
+  }
+  errorBanner.classList.remove('tf-hidden')
+  errorBanner.innerHTML = `
+    <div class="tf-errorbar__text">
+      ${icon('warning', 14)}
+      <span class="tf-truncate" title="${escapeHtml(error)}">${escapeHtml(error)}</span>
+    </div>
+    <button class="tf-errorbar__retry" type="button" data-action="retry">重试</button>
+  `
+}
+
+function renderSwitcher(): void {
+  const sessions = snapshot?.sessions ?? []
+  const current = snapshot?.focus.chatId ?? ''
+  const options: string[] = []
+  if (sessions.length === 0) {
+    options.push('<option value="">未选择会话</option>')
+  } else {
+    options.push(`<option value="">未选择会话</option>`)
+    for (const session of sessions) {
+      const label = session.title || session.botName || session.chatId.slice(0, 8)
+      options.push(
+        `<option value="${escapeHtml(session.chatId)}"${session.chatId === current ? ' selected' : ''}>${escapeHtml(label)}</option>`,
+      )
+    }
+  }
+  select.innerHTML = options.join('')
+  const selectedLabel = sessions.find((session) => session.chatId === current)?.title ?? '未选择会话'
+  select.title = selectedLabel
+}
+
+function renderFooter(): void {
+  if (syncing) {
+    syncStatus.textContent = '同步中…'
+    refreshButton.innerHTML = icon('refresh', 14, 'tf-spin')
+    refreshButton.disabled = true
+    return
+  }
+  refreshButton.disabled = false
+  refreshButton.innerHTML = icon('refresh', 14)
+  syncStatus.textContent = lastSyncAt > 0 ? `已同步 · ${relativeTime(lastSyncAt, Date.now())}` : '尚未同步'
 }
 
 function render(): void {
-  if (!snapshot) return
-  const { focus, cards, bots, settings, sessions, warnings } = snapshot
-  const options = [
-    ...focus.botChatOptions.map(
-      (option) => `<option value="${escapeText(option.chatId)}"${option.chatId === focus.chatId ? ' selected' : ''}>${escapeText(`${option.botName} · ${option.chatId.slice(0, 8)}`)}</option>`,
-    ),
-    ...sessions
-      .filter((session) => !focus.botChatOptions.some((option) => option.chatId === session.chatId))
-      .map(
-        (session) => `<option value="${escapeText(session.chatId)}"${session.chatId === focus.chatId ? ' selected' : ''}>${escapeText(`${session.botName ?? ''} ${session.title}`.trim())}</option>`,
-      ),
-  ].join('')
-
-  const botOptions = (selected: string): string =>
-    [
-      '<option value="">（未配置）</option>',
-      ...bots.map(
-        (bot) =>
-          `<option value="${escapeText(bot.name)}"${bot.name === selected || bot.id === selected ? ' selected' : ''}>${escapeText(bot.name)}</option>`,
-      ),
-    ].join('')
-
-  const lanes = LANES.map((lane) => {
-    const laneCards = cards.filter((card) => laneOf(card) === lane)
-    return `
-      <div class="tf-lane" data-lane="${lane}">
-        <div class="tf-lane-title">${LANE_TITLES[lane]} (${laneCards.length})</div>
-        ${laneCards.map(renderCard).join('') || '<p class="tf-muted">—</p>'}
-      </div>
-    `
-  }).join('')
-
-  app.innerHTML = `
-    <div class="tf-row">
-      <strong>Task Flow</strong>
-      <span class="tf-muted">${escapeText(focus.note)}</span>
-      <button data-action="refresh">刷新</button>
-    </div>
-    <div class="tf-row">
-      <select data-role="session">${options || '<option value="">（没有可选会话）</option>'}</select>
-    </div>
-    <div class="tf-row">
-      <label class="tf-muted">编排 Bot <select data-role="orchestrator">${botOptions(settings.orchestratorBot)}</select></label>
-      <label class="tf-muted">收尾 Bot <select data-role="closeout">${botOptions(settings.closeoutBot)}</select></label>
-    </div>
-    ${warnings.length ? `<div class="tf-warn">${warnings.map((warning) => escapeText(warning)).join('<br />')}</div>` : ''}
-    ${renderInspection()}
-    ${renderTree()}
-    <div class="tf-lane-title">看板</div>
-    ${lanes}
-  `
+  renderSwitcher()
+  renderDrift()
+  renderError()
+  renderMain()
+  renderFooter()
+  drawer.refresh()
 }
 
-app.addEventListener('click', (event) => {
-  const target = (event.target as HTMLElement | null)?.closest('button')
-  if (!target) return
-  const action = target.dataset.action
-  if (action === 'refresh') void load(true)
-  else if (action === 'open' && target.dataset.chat) {
-    void orca.plugin.request('taskflow.openNode', { chatId: target.dataset.chat })
-  } else if (action === 'done' && target.dataset.card) {
-    void moveCard(target.dataset.card, 'done')
-  } else if (action === 'archive' && target.dataset.card) {
-    void orca.plugin
-      .request('taskflow.archiveCard', { cardId: target.dataset.card, archived: target.dataset.archived === '1' })
-      .then(() => load())
-  } else if (action === 'cleanup' && target.dataset.card && target.dataset.mode) {
-    void runCleanup(
-      target.dataset.card,
-      (target.dataset.mode === 'delegate_closeout_then_clean'
-        ? 'delegate_closeout_then_clean'
-        : target.dataset.mode === 'keep_changes_close_sessions'
-          ? 'keep_changes_close_sessions'
-          : 'auto_clean') as CleanupActionMode,
-      target.dataset.tier === 'B' ? 'B' : target.dataset.tier === 'A' ? 'A' : undefined,
-    )
-  } else if (action === 'cancel-inspection') {
-    inspection = null
-    inspectionCardId = null
+async function load(force = false): Promise<void> {
+  const input: { selectedChatId?: string; refresh?: boolean } = {}
+  const selected = snapshot?.focus.chatId
+  if (selected) input.selectedChatId = selected
+  if (force) input.refresh = true
+  try {
+    snapshot = await orca.plugin.request('taskflow.getSnapshot', input)
+    error = null
+    lastSyncAt = Date.now()
+  } catch (failure) {
+    error = `读取快照失败：${failure instanceof Error ? failure.message : String(failure)}`
+  } finally {
+    loading = false
     render()
+    schedule()
+  }
+}
+
+function schedule(): void {
+  if (timer) clearTimeout(timer)
+  const seconds = snapshot?.settings.refreshSeconds ?? 15
+  timer = setTimeout(() => {
+    void load()
+  }, Math.max(5, seconds) * 1000)
+}
+
+async function refreshNow(): Promise<void> {
+  if (syncing) return
+  syncing = true
+  renderFooter()
+  await load(true)
+  syncing = false
+  renderFooter()
+}
+
+async function selectSession(chatId: string): Promise<void> {
+  loading = true
+  renderMain()
+  try {
+    await orca.plugin.request('taskflow.selectChat', { chatId: chatId || null })
+    snapshot = await orca.plugin.request('taskflow.getSnapshot', {})
+    error = null
+    lastSyncAt = Date.now()
+  } catch (failure) {
+    error = `切换会话失败：${failure instanceof Error ? failure.message : String(failure)}`
+  } finally {
+    loading = false
+    render()
+  }
+}
+
+async function openNode(chatId: string): Promise<void> {
+  try {
+    const answer = await orca.plugin.request('taskflow.openNode', { chatId })
+    if (!answer.ok) {
+      error = answer.message
+      renderError()
+    }
+  } catch (failure) {
+    error = `打开会话失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
+  }
+}
+
+async function openBoard(): Promise<void> {
+  try {
+    const answer = await orca.plugin.request('taskflow.openBoard', {})
+    if (!answer.ok) {
+      error = answer.message
+      renderError()
+    }
+  } catch (failure) {
+    error = `打开看板失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
+  }
+}
+
+document.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement | null
+  const actionElement = target?.closest<HTMLElement>('[data-action]')
+  const action = actionElement?.dataset.action
+  if (action === 'focus') {
+    const chatId = actionElement?.dataset.chatId
+    if (chatId) void openNode(chatId)
+    return
+  }
+  if (action === 'open-board') {
+    void openBoard()
+    return
+  }
+  if (action === 'retry') {
+    error = null
+    loading = true
+    render()
+    void load(true)
+    return
+  }
+  // A tree node's body is itself the jump target.
+  const node = target?.closest<HTMLElement>('.tf-bot, .tf-worker')
+  if (node && !target?.closest('button')) {
+    const chatId = node.dataset.chatId
+    if (chatId) void openNode(chatId)
   }
 })
 
-app.addEventListener('change', (event) => {
-  const target = event.target as HTMLElement | null
-  if (!(target instanceof HTMLSelectElement)) return
-  const role = target.dataset.role
-  if (role === 'session' && target.value) void selectChat(target.value)
-  else if (role === 'orchestrator') void saveSettings({ orchestratorBot: target.value })
-  else if (role === 'closeout') void saveSettings({ closeoutBot: target.value })
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  const node = (event.target as HTMLElement | null)?.closest<HTMLElement>('.tf-bot, .tf-worker')
+  if (!node || (event.target as HTMLElement).closest('button')) return
+  event.preventDefault()
+  const chatId = node.dataset.chatId
+  if (chatId) void openNode(chatId)
 })
+
+select.addEventListener('change', () => {
+  void selectSession(select.value)
+})
+
+settingsButton.addEventListener('click', () => drawer.open())
+openBoardButton.addEventListener('click', () => void openBoard())
+refreshButton.addEventListener('click', () => void refreshNow())
 
 orca.plugin.on('taskflow.snapshot', (next) => {
   snapshot = next
-  selectedChatId = next.focus.chatId
+  loading = false
+  error = null
+  lastSyncAt = Date.now()
   render()
 })
 
 orca.plugin.on('taskflow.cleanupProgress', () => {
   void load()
 })
+
+// The relative clocks ("2m ago") are recomputed on the same cadence as the snapshot.
+setInterval(() => {
+  if (!loading) render()
+}, 30_000)
 
 void load()

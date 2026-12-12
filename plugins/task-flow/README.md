@@ -62,6 +62,18 @@ orca plugin test plugins/task-flow
 orca plugin check plugins/task-flow
 ```
 
+## 设计稿与本地预览
+
+- 三张 Stitch 定稿 HTML 在仓库根 `docs/design/`（`ca163f…` 右侧面板 / `012c4c…` 5 列看板 / `26c32d…` 收尾保护弹窗），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。
+- 两个界面都是**无构建的原生 CSS**（无 `node_modules/`、安装期不构建）：颜色只来自 Orca 注入的 `--orca-*` 变量，语义状态色在 `src/ui/base.css` 里按明暗双主题各定义一次；几何、字号、圆角与间距逐像素对齐定稿稿。
+- 真实浏览器预览（数据来自 `preview/mock.js`，只在本地跑，不进入插件运行时）：
+
+```sh
+node plugins/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
+```
+
+预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error`、`?open=modal|drawer`。
+
 ## 已知边界
 
 - 没有上游分支的 worktree 会被判为「无法确认是否已推送」，因此预检不干净；这是保守判断，避免把未推送的提交当成已交付。

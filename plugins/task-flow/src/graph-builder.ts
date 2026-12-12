@@ -593,6 +593,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       const pr = worktree?.linkedPR?.url ?? (worktree?.linkedPR?.number ? `#${worktree.linkedPR.number}` : null)
       nodes.push({
         path,
+        chatId,
         repo: worktree?.repo ?? null,
         branch: probe?.branch ?? worktree?.branch ?? null,
         pr,
@@ -768,6 +769,16 @@ export function buildGraph(input: GraphInput): GraphResult {
 
     const worktrees = nodes.flatMap((candidate) => candidate.worktrees)
     const projects = [...new Set(worktrees.map((worktree) => worktree.repo).filter((repo): repo is string => Boolean(repo)))]
+    const cardWorkers: WorkerNode[] = []
+    const seenDispatch = new Set<string>()
+    for (const candidate of nodes) {
+      for (const worker of candidate.workers) {
+        if (seenDispatch.has(worker.dispatchId)) continue
+        seenDispatch.add(worker.dispatchId)
+        cardWorkers.push(worker)
+      }
+    }
+    cardWorkers.sort((left, right) => Number(right.active) - Number(left.active))
     const branches = [...new Set(worktrees.map((worktree) => worktree.branch).filter((branch): branch is string => Boolean(branch)))]
 
     cards.push({
@@ -781,6 +792,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       projects,
       branches,
       activeWorkerCount: stats.activeWorkerCount,
+      workers: cardWorkers,
       confirmSummary: confirmSummaryOf(node, stats.descendants, driftAlerts, bindingsBySession.get(rootId) ?? []),
       cleanupState,
       cleanupMessage: stored.cleanup?.message ?? null,

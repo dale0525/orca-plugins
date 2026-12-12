@@ -1,0 +1,476 @@
+/* Task Flow shared surface.
+   Every colour comes from Orca's injected `--orca-*` theme variables; only the semantic state
+   colours are defined here, once per theme, so light/dark both clear WCAG AA (≥ 4.5:1).
+   Geometry (spacing, radii, font sizes) mirrors the Stitch design in docs/design/ pixel for pixel. */
+
+:root {
+  color-scheme: light;
+
+  /* surfaces, mapped onto the host theme */
+  --tf-canvas: var(--orca-background);
+  --tf-lane: var(--orca-muted);
+  --tf-surface: var(--orca-card);
+  --tf-surface-raised: color-mix(in srgb, var(--orca-card) 92%, var(--orca-foreground) 8%);
+  --tf-hover: var(--orca-accent);
+  --tf-border: var(--orca-border);
+  --tf-text: var(--orca-foreground);
+  --tf-text-muted: var(--orca-muted-foreground);
+  --tf-accent: var(--orca-primary);
+  --tf-accent-text: var(--orca-primary-foreground);
+  --tf-ring: var(--orca-ring);
+
+  /* semantic state colours (light) */
+  --tf-success: #166534;
+  --tf-warning: #92400e;
+  --tf-danger: #b91c1c;
+  --tf-planned: #1d4ed8;
+  --tf-confirm: #5b21b6;
+  --tf-idle: var(--orca-muted-foreground);
+
+  --tf-success-soft: color-mix(in srgb, var(--tf-success) 12%, transparent);
+  --tf-success-line: color-mix(in srgb, var(--tf-success) 32%, transparent);
+  --tf-warning-soft: color-mix(in srgb, var(--tf-warning) 12%, transparent);
+  --tf-warning-line: color-mix(in srgb, var(--tf-warning) 32%, transparent);
+  --tf-danger-soft: color-mix(in srgb, var(--tf-danger) 12%, transparent);
+  --tf-danger-line: color-mix(in srgb, var(--tf-danger) 34%, transparent);
+  --tf-planned-soft: color-mix(in srgb, var(--tf-planned) 12%, transparent);
+  --tf-planned-line: color-mix(in srgb, var(--tf-planned) 32%, transparent);
+  --tf-confirm-soft: color-mix(in srgb, var(--tf-confirm) 12%, transparent);
+  --tf-confirm-line: color-mix(in srgb, var(--tf-confirm) 32%, transparent);
+  --tf-accent-soft: color-mix(in srgb, var(--tf-accent) 12%, transparent);
+  --tf-accent-line: color-mix(in srgb, var(--tf-accent) 34%, transparent);
+
+  /* Stitch radii: DEFAULT 2px · lg 4px · xl 8px · full 12px */
+  --tf-r-xs: 2px;
+  --tf-r-sm: 4px;
+  --tf-r-md: 8px;
+  --tf-r-full: 12px;
+
+  --tf-font-sans: Inter, var(--orca-font-sans, system-ui), -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --tf-font-mono: 'JetBrains Mono', var(--orca-font-mono, ui-monospace), SFMono-Regular, Menlo, monospace;
+}
+
+html.dark {
+  color-scheme: dark;
+  --tf-success: #4ade80;
+  --tf-warning: #fbbf24;
+  --tf-danger: #f87171;
+  --tf-planned: #60a5fa;
+  --tf-confirm: #c4b5fd;
+  --tf-idle: #94a3b8;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  background: var(--tf-canvas);
+  color: var(--tf-text);
+  font-family: var(--tf-font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* ---------------------------------------------------------------- typography */
+
+.tf-headline-sm {
+  font-size: 15px;
+  line-height: 20px;
+  letter-spacing: -0.01em;
+  font-weight: 600;
+}
+
+.tf-title-md {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.tf-title-sm {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.tf-body-md {
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.tf-body-sm {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-label-md {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.tf-label-sm {
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.02em;
+  font-weight: 500;
+}
+
+.tf-mono-sm {
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-mono-md {
+  font-family: var(--tf-font-mono);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-muted {
+  color: var(--tf-text-muted);
+}
+
+.tf-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.tf-icon {
+  display: inline-block;
+  flex: 0 0 auto;
+  vertical-align: -2px;
+}
+
+.tf-success {
+  color: var(--tf-success);
+}
+
+.tf-warning {
+  color: var(--tf-warning);
+}
+
+.tf-danger {
+  color: var(--tf-danger);
+}
+
+.tf-planned {
+  color: var(--tf-planned);
+}
+
+.tf-confirm {
+  color: var(--tf-confirm);
+}
+
+/* ---------------------------------------------------------------- primitives */
+
+.tf-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-nowrap {
+  white-space: nowrap;
+}
+
+.tf-clamp-2 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.tf-hidden {
+  display: none !important;
+}
+
+.tf-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+button,
+select,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  max-width: 100%;
+}
+
+button {
+  cursor: pointer;
+}
+
+:where(button, select, input, a, [tabindex], [role='treeitem']):focus-visible {
+  outline: 2px solid var(--tf-ring);
+  outline-offset: 1px;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* icon-only button, 24×24 minimum hit area */
+.tf-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text-muted);
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-icon-btn:hover:not(:disabled) {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+.tf-icon-btn--outline {
+  border-color: var(--tf-border);
+}
+
+.tf-icon-btn--28 {
+  width: 28px;
+  height: 28px;
+}
+
+.tf-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-accent);
+  color: var(--tf-accent-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: filter 0.15s ease, opacity 0.15s ease;
+}
+
+.tf-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.tf-secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease;
+}
+
+.tf-secondary-btn:hover:not(:disabled) {
+  background: var(--tf-hover);
+}
+
+.tf-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tf-ghost-btn:hover:not(:disabled) {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+/* status dot, 6–8px per the design */
+.tf-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--tf-idle);
+}
+
+.tf-dot--7 {
+  width: 7px;
+  height: 7px;
+}
+
+.tf-dot--8 {
+  width: 8px;
+  height: 8px;
+}
+
+.tf-dot--success {
+  background: var(--tf-success);
+}
+
+.tf-dot--warning {
+  background: var(--tf-warning);
+}
+
+.tf-dot--danger {
+  background: var(--tf-danger);
+}
+
+.tf-dot--planned {
+  background: var(--tf-planned);
+}
+
+.tf-dot--confirm {
+  background: var(--tf-confirm);
+}
+
+.tf-dot--accent {
+  background: var(--tf-accent);
+}
+
+.tf-dot--idle {
+  background: var(--tf-idle);
+}
+
+/* small status chip: 18–20px tall, 2–4px radius */
+.tf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  white-space: nowrap;
+}
+
+.tf-chip--md {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--tf-r-sm);
+}
+
+.tf-chip--success {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+  color: var(--tf-success);
+}
+
+.tf-chip--warning {
+  border-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+}
+
+.tf-chip--danger {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+/* ---------------------------------------------------------------- motion */
+
+@keyframes tf-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes tf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tf-pulse {
+  animation: tf-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.tf-spin {
+  animation: tf-spin 0.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tf-pulse,
+  .tf-spin {
+    animation: none;
+  }
+}
+
+/* ---------------------------------------------------------------- scrollbars */
+
+.tf-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--tf-border) transparent;
+}
+
+.tf-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.tf-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tf-scroll::-webkit-scrollbar-thumb {
+  background: var(--tf-border);
+  border-radius: 2px;
+}
+
+.tf-scroll--wide::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.tf-scroll--wide::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+}

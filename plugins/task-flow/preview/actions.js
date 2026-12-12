@@ -1,0 +1,51 @@
+/* Preview-only helpers: open the settings drawer or walk a card from「进行中」into「已完成」 so the
+   confirmation modal (view C) can be reviewed at a stable URL. Injected by preview/server.mjs. */
+;(function () {
+  const params = new URLSearchParams(location.search)
+  const open = params.get('open')
+  if (!open) return
+
+  function waitFor(find, timeoutMs, done) {
+    const started = Date.now()
+    const tick = function () {
+      const found = find()
+      if (found) return done(found)
+      if (Date.now() - started > timeoutMs) return
+      setTimeout(tick, 50)
+    }
+    tick()
+  }
+
+  window.addEventListener('load', function () {
+    if (open === 'drawer') {
+      waitFor(
+        function () {
+          return document.getElementById('open-settings')
+        },
+        3000,
+        function (button) {
+          button.click()
+        },
+      )
+      return
+    }
+    if (open !== 'modal') return
+    waitFor(
+      function () {
+        return document.querySelector('.tf-column[data-lane="in_progress"] .tf-card')
+      },
+      4000,
+      function (card) {
+        const target = document.querySelector('[data-lane-body="done"]')
+        if (!target) return
+        const fire = function (type, node) {
+          node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true }))
+        }
+        fire('dragstart', card)
+        fire('dragover', target)
+        fire('drop', target)
+        fire('dragend', card)
+      },
+    )
+  })
+})()

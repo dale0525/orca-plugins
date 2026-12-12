@@ -1,115 +1,490 @@
-/* Task Flow panel: colours come only from Orca's injected `--orca-*` variables, so light/dark and
-   the narrow right sidebar both follow the host theme. This is the pre-design shell. */
-:root {
-  color-scheme: light;
-  --tf-warn: #92400e;
-  --tf-danger: #b91c1c;
-  --tf-border: var(--orca-border, #d0d7de);
-  --tf-radius: var(--orca-radius, 8px);
-}
-
-html.dark {
-  color-scheme: dark;
-  --tf-warn: #fbbf24;
-  --tf-danger: #fca5a5;
-}
-
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html,
-body {
-  margin: 0;
-  padding: 0;
-  min-height: 100%;
-}
+/* Right-docked Task Flow panel (340–380px). One session's local relation tree only: the root
+   orchestrator chat, its downstream bots, their workers, and the code context underneath.
+   Geometry mirrors docs/design/ca163fff87814e8c98b0dd82bacb0d1d.html. */
 
 body {
-  background: var(--orca-background, transparent);
-  color: var(--orca-foreground, #1f2328);
-  font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
-  font-size: 12px;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
+  height: 100vh;
+  overflow: hidden;
 }
 
-.tf-root {
+.tf-panel.tf-locked {
+  pointer-events: none;
+  user-select: none;
+}
+
+.tf-panel {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px;
-  min-width: 0;
+  height: 100%;
+  width: 100%;
+  min-height: 0;
+  background: var(--tf-canvas);
+  overflow: hidden;
 }
 
-.tf-row {
+/* ---------------------------------------------------------------- 1. top bar (40px) */
+
+.tf-topbar {
   display: flex;
-  gap: 8px;
   align-items: center;
-  flex-wrap: wrap;
-  min-width: 0;
+  justify-content: space-between;
+  gap: 8px;
+  height: 40px;
+  flex: 0 0 auto;
+  padding: 0 12px;
+  background: var(--tf-lane);
+  border-bottom: 1px solid var(--tf-border);
 }
 
-.tf-muted {
-  color: var(--orca-muted-foreground, #6a737d);
-}
-
-.tf-card {
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-radius);
-  padding: 8px;
+.tf-switcher {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
-  overflow-wrap: anywhere;
 }
 
-.tf-lane-title {
-  font-weight: 600;
-  margin: 8px 0 4px;
-}
-
-.tf-badge {
+.tf-switcher__select {
+  width: 100%;
+  height: 28px;
+  padding: 0 24px 0 8px;
+  appearance: none;
   border: 1px solid var(--tf-border);
-  border-radius: 999px;
-  padding: 0 6px;
-  font-size: 11px;
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: border-color 0.15s ease;
 }
 
-.tf-warn {
-  color: var(--tf-warn);
+.tf-switcher__select:hover {
+  border-color: var(--tf-text-muted);
 }
 
-.tf-danger {
+.tf-switcher__chevron {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  color: var(--tf-text-muted);
+  pointer-events: none;
+}
+
+.tf-topbar__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.tf-open-board {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-accent);
+  color: var(--tf-accent-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: filter 0.15s ease;
+}
+
+.tf-open-board:hover {
+  filter: brightness(1.08);
+}
+
+/* ---------------------------------------------------------------- 2. conditional bars */
+
+.tf-driftbar,
+.tf-errorbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-bottom: 1px solid;
+}
+
+.tf-driftbar {
+  border-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+}
+
+.tf-driftbar__text {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--tf-warning);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-driftbar__action,
+.tf-errorbar__retry {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid;
+  border-radius: var(--tf-r-xs);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+.tf-driftbar__action {
+  border-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+}
+
+.tf-driftbar__action:hover {
+  background: color-mix(in srgb, var(--tf-warning) 22%, transparent);
+}
+
+.tf-errorbar {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+}
+
+.tf-errorbar__text {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--tf-danger);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-errorbar__retry {
+  border-color: var(--tf-danger-line);
+  background: transparent;
   color: var(--tf-danger);
 }
 
-button,
-select,
-input {
-  font: inherit;
-  color: inherit;
-  max-width: 100%;
+.tf-errorbar__retry:hover {
+  background: color-mix(in srgb, var(--tf-danger) 20%, transparent);
 }
 
-button {
+/* ---------------------------------------------------------------- 3. tree body */
+
+.tf-panel__main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.tf-root-card {
+  padding: 12px;
   border: 1px solid var(--tf-border);
-  border-radius: calc(var(--tf-radius) / 2);
-  background: transparent;
-  padding: 2px 8px;
+  border-radius: var(--tf-r-md);
+  background: var(--tf-surface);
+}
+
+.tf-root-card__title {
+  margin: 0;
+  line-height: 1.375;
+  overflow-wrap: anywhere;
+}
+
+.tf-root-card__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* tree: 16px left rail + 1px connector per level, matching the design's indentation */
+.tf-tree {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  padding-left: 16px;
+  margin-left: 14px;
+  border-left: 1px solid var(--tf-border);
+}
+
+.tf-tree--nested {
+  margin-left: 12px;
+}
+
+.tf-tree__item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-tree__elbow {
+  position: absolute;
+  left: -16px;
+  width: 16px;
+  height: 1px;
+  background: var(--tf-border);
+  pointer-events: none;
+}
+
+.tf-tree__elbow--bot {
+  top: 16px;
+}
+
+.tf-tree__elbow--nested-bot {
+  top: 15px;
+}
+
+.tf-tree__elbow--worker {
+  top: 12px;
+}
+
+/* downstream bot node */
+.tf-bot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-surface-raised);
   cursor: pointer;
+  transition: background-color 0.15s ease;
 }
 
-button:hover {
-  border-color: var(--orca-accent, #0969da);
+.tf-bot:hover {
+  background: var(--tf-hover);
 }
 
-select {
-  background: var(--orca-input, transparent);
+.tf-bot__main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-bot__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-bot__state {
+  flex: 0 0 auto;
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-bot__side {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.tf-item-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
   border: 1px solid var(--tf-border);
-  border-radius: calc(var(--tf-radius) / 2);
-  padding: 2px 4px;
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+/* worker row */
+.tf-worker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface);
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.tf-worker:hover {
+  background: var(--tf-hover);
+}
+
+.tf-worker__main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-worker__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+/* the focus/jump arrow: the design shows it only on the hovered/focused node, so it takes space
+   only then and the chip stays flush with the node edge at rest */
+.tf-jump {
+  display: none;
+  width: 24px;
+  height: 24px;
+  margin: -4px -2px -4px 0;
+  flex: 0 0 auto;
+  color: var(--tf-accent);
+}
+
+.tf-bot:hover .tf-jump,
+.tf-bot:focus-within .tf-jump,
+.tf-worker:hover .tf-jump,
+.tf-worker:focus-within .tf-jump {
+  display: inline-flex;
+}
+
+.tf-jump:hover {
+  background: var(--tf-accent-soft);
+  color: var(--tf-accent);
+}
+
+/* ---------------------------------------------------------------- project & branch context */
+
+.tf-projects {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-projects__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--tf-text-muted);
+}
+
+.tf-projects__path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--tf-font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--tf-text);
+}
+
+.tf-projects__sep {
+  color: var(--tf-text-muted);
+}
+
+.tf-projects__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------------------------------------------------------------- 4. footer (28px) */
+
+.tf-panel__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 0 12px;
+  background: var(--tf-lane);
+  border-top: 1px solid var(--tf-border);
+}
+
+/* ---------------------------------------------------------------- boundary states */
+
+.tf-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tf-skeleton__row {
+  height: 44px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-surface);
+  animation: tf-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.tf-skeleton__row:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.tf-skeleton__row:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+.tf-empty {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--tf-text-muted);
+}
+
+.tf-empty__title {
+  margin: 0;
+  color: var(--tf-text);
+}
+
+.tf-empty__hint {
+  margin: 0;
+  max-width: 260px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
 }

@@ -4,12 +4,43 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Task Flow</title>
+    <link rel="stylesheet" href="../ui/base.css" />
+    <link rel="stylesheet" href="../ui/drawer.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <div id="app" class="tf-root">
-      <p class="tf-muted">正在加载 Task Flow…</p>
-    </div>
+    <aside class="tf-panel">
+      <header class="tf-topbar">
+        <div class="tf-switcher">
+          <select class="tf-switcher__select" id="session-select" aria-label="当前会话" title="当前会话"></select>
+          <span class="tf-switcher__chevron" id="session-chevron"></span>
+        </div>
+        <div class="tf-topbar__actions">
+          <button
+            class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28"
+            id="open-settings"
+            type="button"
+            title="插件设置"
+            aria-label="插件设置"
+          ></button>
+          <button class="tf-open-board" id="open-board" type="button">打开看板</button>
+        </div>
+      </header>
+      <div class="tf-driftbar tf-hidden" id="drift-banner"></div>
+      <div class="tf-errorbar tf-hidden" id="error-banner"></div>
+      <main class="tf-panel__main tf-scroll" id="panel-main">
+        <div class="tf-skeleton">
+          <div class="tf-skeleton__row"></div>
+          <div class="tf-skeleton__row"></div>
+          <div class="tf-skeleton__row"></div>
+        </div>
+      </main>
+      <footer class="tf-panel__footer">
+        <span class="tf-label-sm tf-muted" id="sync-status">正在同步…</span>
+        <button class="tf-icon-btn" id="manual-refresh" type="button" title="手动刷新" aria-label="手动刷新"></button>
+      </footer>
+    </aside>
+    <div class="tf-hidden" id="drawer-root"></div>
     <script type="module" src="./panel.ts"></script>
   </body>
 </html>

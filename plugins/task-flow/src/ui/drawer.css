@@ -1,0 +1,223 @@
+/* Settings drawer shared by the right panel and the board's top bar: the same carbon-grey form
+   controls and 1px grouped cards the confirmation modal uses. */
+
+.tf-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  justify-content: flex-end;
+  background: color-mix(in srgb, var(--tf-canvas) 68%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.tf-drawer {
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--tf-surface);
+  border-left: 1px solid var(--tf-border);
+  box-shadow: -8px 0 24px color-mix(in srgb, #000 28%, transparent);
+}
+
+.tf-drawer__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+  flex: 0 0 auto;
+}
+
+.tf-drawer__title {
+  margin: 0;
+}
+
+.tf-drawer__sub {
+  margin: 2px 0 0;
+}
+
+.tf-drawer__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.tf-drawer__error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--tf-danger-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-drawer__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+  flex: 0 0 auto;
+}
+
+.tf-field-group {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  overflow: hidden;
+}
+
+.tf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+}
+
+.tf-field + .tf-field {
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-field__label {
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.02em;
+  font-weight: 500;
+  color: var(--tf-text-muted);
+}
+
+.tf-field__hint {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--tf-text-muted);
+}
+
+.tf-field--inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tf-field__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tf-input,
+.tf-select {
+  height: 30px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  transition: border-color 0.15s ease;
+}
+
+.tf-input:hover,
+.tf-select:hover {
+  border-color: var(--tf-text-muted);
+}
+
+.tf-select {
+  appearance: none;
+  cursor: pointer;
+  padding-right: 26px;
+  background-image: none;
+}
+
+.tf-select-wrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.tf-select-wrap .tf-select {
+  width: 100%;
+}
+
+.tf-select-wrap__chevron {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  color: var(--tf-text-muted);
+  pointer-events: none;
+}
+
+/* switch: 28×16 track, 12×12 knob */
+.tf-switch {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  cursor: pointer;
+}
+
+.tf-switch__input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+
+.tf-switch__track {
+  display: block;
+  width: 28px;
+  height: 16px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-full);
+  background: var(--tf-surface-raised);
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-switch__knob {
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--tf-text);
+  transition: transform 0.15s ease;
+  pointer-events: none;
+}
+
+.tf-switch__input:checked ~ .tf-switch__track {
+  background: var(--tf-accent);
+  border-color: var(--tf-accent);
+}
+
+.tf-switch__input:checked ~ .tf-switch__knob {
+  transform: translateX(12px);
+}
+
+.tf-switch__input:focus-visible ~ .tf-switch__track {
+  outline: 2px solid var(--tf-ring);
+  outline-offset: 2px;
+}

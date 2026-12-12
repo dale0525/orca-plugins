@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Task Flow - 收尾保护确认</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error-container": "#93000a",
+            "on-secondary-fixed-variant": "#005321",
+            "surface": "#111319",
+            "tertiary-container": "#a078ff",
+            "primary-container": "#4d8eff",
+            "surface-tint": "#adc6ff",
+            "inverse-primary": "#005ac2",
+            "on-tertiary-fixed": "#23005c",
+            "on-error": "#690005",
+            "surface-container-highest": "#32353b",
+            "on-tertiary-fixed-variant": "#5516be",
+            "on-primary-container": "#00285d",
+            "secondary-fixed-dim": "#4ae176",
+            "surface-dim": "#111319",
+            "on-surface": "#e1e2e9",
+            "outline": "#8c909f",
+            "on-primary": "#002e6a",
+            "tertiary-fixed": "#e9ddff",
+            "on-primary-fixed": "#001a42",
+            "on-error-container": "#ffdad6",
+            "on-secondary": "#003915",
+            "surface-container-lowest": "#0b0e13",
+            "surface-bright": "#36393f",
+            "surface-container-low": "#191c21",
+            "outline-variant": "#424754",
+            "surface-variant": "#32353b",
+            "primary-fixed": "#d8e2ff",
+            "background": "#111319",
+            "primary-fixed-dim": "#adc6ff",
+            "inverse-surface": "#e1e2e9",
+            "on-surface-variant": "#c2c6d6",
+            "on-tertiary-container": "#340080",
+            "on-primary-fixed-variant": "#004395",
+            "secondary-fixed": "#6bff8f",
+            "secondary-container": "#00b954",
+            "surface-container": "#1d2025",
+            "on-background": "#e1e2e9",
+            "on-secondary-container": "#004119",
+            "surface-container-high": "#272a30",
+            "secondary": "#4ae176",
+            "tertiary": "#d0bcff",
+            "inverse-on-surface": "#2e3036",
+            "error": "#ffb4ab",
+            "primary": "#adc6ff",
+            "tertiary-fixed-dim": "#d0bcff",
+            "on-tertiary": "#3c0091",
+            "on-secondary-fixed": "#002109"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "title-sm": ["Inter"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #32353b;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #424754;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden h-screen w-screen relative">
+<!-- Background Layer: 5-Column Task Flow Kanban (Non-interactive) -->
+<div aria-hidden="true" class="flex flex-col h-full w-full pointer-events-none select-none">
+<!-- TopNavBar -->
+<header class="bg-surface-container-low dark:bg-surface-container-low docked full-width top-0 flex justify-between items-center w-full px-4 py-2">
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]" data-icon="view_kanban">view_kanban</span>
+<span class="text-headline-sm font-headline-sm text-on-surface dark:text-on-surface">Task Flow</span>
+</div>
+<div class="flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 h-[28px] w-64 gap-2">
+<span class="material-symbols-outlined text-outline text-[15px]" data-icon="search">search</span>
+<span class="font-body-sm text-body-sm text-outline">筛选任务、分支或模型...</span>
+</div>
+</div>
+<div class="flex items-center gap-1">
+<button class="p-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant">
+<span class="material-symbols-outlined text-[18px]" data-icon="refresh">refresh</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant">
+<span class="material-symbols-outlined text-[18px]" data-icon="unfold_less">unfold_less</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- 5-Column Swimlane Grid -->
+<main class="flex-1 grid grid-cols-5 gap-gutter p-margin overflow-hidden bg-surface-container-lowest">
+<!-- Column 1: 待分配 -->
+<section class="flex flex-col bg-surface-container-low border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">待分配</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant">3</span>
+</div>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="add">add</span>
+</div>
+<div class="p-space-sm flex flex-col gap-space-sm">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md flex flex-col gap-1.5">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">重构鉴权中间件异常捕获</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-api · fix/auth-err</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span>#112</span>
+<span>14m 前</span>
+</div>
+</div>
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md flex flex-col gap-1.5">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">补充 PKCE 单元测试覆盖</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-web · feat/pkce-test</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span>#115</span>
+<span>32m 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 2: 进行中 -->
+<section class="flex flex-col bg-surface-container-low border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">进行中</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant">2</span>
+</div>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="add">add</span>
+</div>
+<div class="p-space-sm flex flex-col gap-space-sm">
+<div class="bg-surface-container border border-primary/50 rounded-xl p-space-md flex flex-col gap-1.5">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">OAuth2 登录态持久化与刷新</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-web · feat/auth-flow</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span class="text-secondary">pi · deepseek-flash</span>
+<span>3m</span>
+</div>
+</div>
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md flex flex-col gap-1.5">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">Webhook 签名重放校验</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-api · fix/webhook-retry</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span>#104 · PM Bot</span>
+<span>11m 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 3: 等待/阻塞 -->
+<section class="flex flex-col bg-surface-container-low border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">等待/阻塞</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant">1</span>
+</div>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="add">add</span>
+</div>
+<div class="p-space-sm flex flex-col gap-space-sm">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md flex flex-col gap-1.5">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-error"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">等待上游网关限流配置</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-api · chore/rate-limit</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span>#98</span>
+<span>1h 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 4: 待确认 -->
+<section class="flex flex-col bg-surface-container-low border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">待确认</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant">2</span>
+</div>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="add">add</span>
+</div>
+<div class="p-space-sm flex flex-col gap-space-sm">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md flex flex-col gap-1.5">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">审计会话超时弹窗交互</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-web · ui/session-modal</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span>#108 · UX Auditor</span>
+<span>25m 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 5: 已完成 -->
+<section class="flex flex-col bg-surface-container-low border border-outline-variant rounded-xl overflow-hidden">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">已完成</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant">4</span>
+</div>
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="add">add</span>
+</div>
+<div class="p-space-sm flex flex-col gap-space-sm">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md flex flex-col gap-1.5 opacity-75">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-primary"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">初始化多仓库 Worktree 索引</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-outline truncate">acme-web · main</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline mt-1">
+<span>#91</span>
+<span>2h 前</span>
+</div>
+</div>
+</div>
+</section>
+</main>
+</div>
+<!-- Dimmed Backdrop Overlay -->
+<div class="fixed inset-0 bg-surface-container-lowest/80 backdrop-blur-[2px] flex items-center justify-center p-4 z-50">
+<!-- Foreground Confirmation Modal (~580px) -->
+<div aria-labelledby="modal-title" aria-modal="true" class="w-[580px] max-w-full bg-surface-container border border-outline-variant rounded-xl flex flex-col overflow-hidden" role="dialog">
+<!-- 1. 弹窗顶栏 -->
+<div class="px-4 pt-3.5 pb-3 border-b border-outline-variant bg-surface-container-low">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-tertiary text-[20px]" data-icon="warning" style="color: #fbbf24;">warning</span>
+<h2 class="font-headline-sm text-headline-sm text-on-surface" id="modal-title">收尾保护确认</h2>
+</div>
+<button aria-label="关闭" class="p-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+<div class="mt-2 border border-outline-variant/60 bg-surface-container-high/50 rounded px-3 py-1.5 text-xs text-on-surface">即将移入「已完成」：重构 OAuth 登录与会话刷新流程 · #104</div><p class="mt-1.5 font-body-sm text-body-sm text-on-surface-variant">
+          检测到 1 个活跃 Worker 及未提交/未推送的 Git 改动，直接移入「已完成」可能导致未保存工作丢失。
+        </p>
+</div>
+<!-- Modal Body -->
+<div class="p-4 flex flex-col gap-3.5">
+<!-- 2. 区块一「受影响会话与 Worker」 -->
+<section class="flex flex-col gap-1.5">
+<h3 class="font-label-md text-label-md text-on-surface-variant">受影响会话与 Worker</h3>
+<div class="bg-surface-container-low border border-outline-variant rounded-lg divide-y divide-outline-variant">
+<!-- Row 1: PM Bot -->
+<div class="flex items-center justify-between px-3 py-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="smart_toy">smart_toy</span>
+<span class="font-title-sm text-title-sm text-on-surface">PM Bot</span>
+<span class="font-mono-sm text-mono-sm text-outline">#104 · 进行中</span>
+</div>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant">将关闭</span>
+</div>
+<!-- Row 2: UX Auditor -->
+<div class="flex items-center justify-between px-3 py-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-outline text-[16px]" data-icon="smart_toy">smart_toy</span>
+<span class="font-title-sm text-title-sm text-on-surface">UX Auditor</span>
+<span class="font-mono-sm text-mono-sm text-outline">#108 · Planned</span>
+</div>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant">将解除保活</span>
+</div>
+<!-- Row 3: Active Worker -->
+<div class="flex items-center justify-between px-3 py-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<span class="font-mono-md text-mono-md text-on-surface truncate">pi · deepseek-flash · 运行 3m</span>
+</div>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-error-container/40 text-error border border-error/30">将停止</span>
+</div>
+</div>
+</section>
+<!-- 3. 区块二「Git 脏状态明细」 -->
+<section class="flex flex-col gap-1.5">
+<h3 class="font-label-md text-label-md text-on-surface-variant">Git 脏状态明细</h3>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg max-h-[184px] overflow-y-auto divide-y divide-outline-variant" style="max-height: 220px; padding-bottom: 6px;">
+<!-- Group 1: acme-web -->
+<div class="flex flex-col">
+<div class="flex items-center justify-between px-3 py-1.5 bg-surface-container-low border-b border-outline-variant sticky top-0">
+<div class="flex items-center gap-1.5 font-mono-sm text-mono-sm text-on-surface">
+<span class="material-symbols-outlined text-outline text-[14px]" data-icon="folder_open">folder_open</span>
+<span>acme-web</span>
+<span class="text-outline">·</span>
+<span class="text-primary">feat/auth-flow</span>
+</div>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary border border-tertiary/30" style="color: #fbbf24; background-color: rgba(251, 191, 36, 0.1); border-color: rgba(251, 191, 36, 0.25);">1 unpushed commit · 4 files</span>
+</div>
+<div class="px-3 py-1.5 flex flex-col gap-1 font-mono-sm text-mono-sm">
+<div class="flex items-center gap-2.5 py-0.5">
+<span class="w-4 text-center font-medium text-tertiary" style="color: #fbbf24;">M</span>
+<span class="text-on-surface-variant">src/auth/oauth-client.ts</span>
+</div>
+<div class="flex items-center gap-2.5 py-0.5">
+<span class="w-4 text-center font-medium text-tertiary" style="color: #fbbf24;">M</span>
+<span class="text-on-surface-variant">src/auth/session-store.ts</span>
+</div>
+<div class="flex items-center gap-2.5 py-0.5">
+<span class="w-4 text-center font-medium text-secondary" style="color: #4ade80;">A</span>
+<span class="text-on-surface-variant">src/auth/pkce.ts</span>
+</div>
+<div class="flex items-center gap-2.5 py-0.5">
+<span class="w-4 text-center font-medium text-primary" style="color: #94a3b8;">??</span>
+<span class="text-on-surface-variant">src/auth/__tests__/oauth.spec.ts</span>
+</div>
+</div>
+</div>
+<!-- Group 2: acme-api -->
+<div class="flex flex-col">
+<div class="flex items-center justify-between px-3 py-1.5 bg-surface-container-low border-b border-outline-variant sticky top-0">
+<div class="flex items-center gap-1.5 font-mono-sm text-mono-sm text-on-surface">
+<span class="material-symbols-outlined text-outline text-[14px]" data-icon="folder_open">folder_open</span>
+<span>acme-api</span>
+<span class="text-outline">·</span>
+<span class="text-primary">fix/webhook-retry</span>
+</div>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant">1 modified</span>
+</div>
+<div class="px-3 py-1.5 flex flex-col gap-1 font-mono-sm text-mono-sm">
+<div class="flex items-center gap-2.5 py-0.5">
+<span class="w-4 text-center font-medium text-tertiary" style="color: #fbbf24;">M</span>
+<span class="text-on-surface-variant">src/webhooks/verify.ts</span>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 4. 可选复选框区（默认未勾选） -->
+<section class="pt-0.5">
+<label class="flex items-start gap-2.5 cursor-pointer group">
+<input class="mt-0.5 w-3.5 h-3.5 rounded bg-surface-container-lowest border border-outline-variant text-primary-container focus:ring-0 focus:ring-offset-0 focus:border-primary-container cursor-pointer" type="checkbox"/>
+<div class="flex flex-col gap-0.5">
+<span class="font-title-sm text-title-sm text-on-surface group-hover:text-primary transition-colors duration-150">顺便合并 PR 并清理已合并分支与 Worktree（档位 B）</span>
+<span class="font-label-sm text-label-sm text-outline">不勾选时默认仅执行档位 A：精准提交并推送改动，保留分支与工作区。</span>
+</div>
+</label>
+</section>
+</div>
+<!-- 5. 底部 3 选 1 动作栏 -->
+<div class="px-4 py-3 bg-surface-container-low border-t border-outline-variant flex items-center justify-between gap-2">
+<button class="h-[30px] px-2.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+          取消并跳转工作区
+        </button>
+<div class="flex items-center gap-2">
+<button class="h-[30px] px-3 rounded-lg font-label-md text-label-md text-on-surface bg-transparent border border-outline-variant hover:bg-surface-container-high transition-colors duration-150" type="button">
+            保留改动，仅关闭会话
+          </button>
+<button class="h-[30px] px-3.5 rounded-lg font-label-md text-label-md bg-primary-container text-on-primary-fixed hover:bg-primary transition-colors duration-150" type="button">委派收尾 Bot 精准提交并关闭会话</button>
+</div>
+</div>
+</div>
+</div>
+</body></html>

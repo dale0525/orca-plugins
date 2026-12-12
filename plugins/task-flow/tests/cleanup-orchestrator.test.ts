@@ -8,7 +8,8 @@ import {
   executeCleanup,
   inspectCleanup,
   planStandardCleanup,
-  RECLAIM_TIMEOUT_MS,
+  CLEANING_TIMEOUT_MS,
+  CLOSEOUT_TIMEOUT_MS,
   type CleanupIo,
 } from '../src/cleanup-orchestrator.ts'
 import type { GitProbe, SessionNode, SessionRelationTree, StoredCardState, WorkerNode } from '../src/protocol.ts'
@@ -183,6 +184,7 @@ test('the cleanup handoff carries the marker and the close-out instructions', ()
     depth: 1,
     closed: false,
     openItemCount: 2,
+    primaryItem: { number: 12, status: 'in_progress' },
   })
   assert.ok(body.includes('[task-flow:cleanup]'))
   assert.match(body, /orca bot item done/)
@@ -381,7 +383,7 @@ test('a session stuck in a foreground tab gets the friendly hint after the windo
     gitProbes: {},
     worktreePaths: [],
     closeoutReplyObserved: false,
-    now: NOW + RECLAIM_TIMEOUT_MS + 1,
+    now: NOW + CLEANING_TIMEOUT_MS + 1,
   })
   assert.equal(late.state, 'cleaning')
   assert.match(late.message, /前台标签页/)
@@ -414,7 +416,7 @@ test('closing_out waits, then continues only when Git is clean again', () => {
     gitProbes: {},
     worktreePaths: [],
     closeoutReplyObserved: false,
-    now: NOW + RECLAIM_TIMEOUT_MS + 1,
+    now: NOW + CLOSEOUT_TIMEOUT_MS.A + 1,
   })
   assert.equal(timedOut.state, 'blocked')
 
@@ -449,6 +451,79 @@ test('closing_out waits, then continues only when Git is clean again', () => {
   assert.equal(stillDirty.state, 'blocked')
   assert.deepEqual(stillDirty.actions, ['blocked'])
   assert.match(stillDirty.message, /src\/a\.ts/)
+})
+
+test('a closeout waits minutes, not the 45s reclaim window, before it is called blocked', () => {
+  const base: NonNullable<StoredCardState['cleanup']> = {
+    state: 'closing_out',
+    mode: 'delegate_closeout_then_clean',
+    startedAt: NOW,
+    updatedAt: NOW,
+    pendingChatIds: [],
+    closeoutChatId: 'chat-closeout',
+    closeoutTier: 'A',
+  }
+
+  // Past the cleaning window but well inside a real precise commit: still waiting, never blocked.
+  const tierAWaiting = advanceCleanup({
+    state: base,
+    chatsClosed: {},
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_TIMEOUT_MS + 1,
+  })
+  assert.equal(tierAWaiting.state, 'closing_out')
+  assert.deepEqual(tierAWaiting.actions, ['none'])
+  assert.match(tierAWaiting.message, /等待收尾 Bot 回报/)
+
+  // Tier A expires at 10 minutes.
+  const tierAExpired = advanceCleanup({
+    state: base,
+    chatsClosed: {},
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLOSEOUT_TIMEOUT_MS.A + 1,
+  })
+  assert.equal(tierAExpired.state, 'blocked')
+
+  // Tier B also merges the PR and cleans branches/worktrees, so it gets 20 minutes.
+  const tierB: NonNullable<StoredCardState['cleanup']> = { ...base, closeoutTier: 'B' }
+  const tierBStillWaiting = advanceCleanup({
+    state: tierB,
+    chatsClosed: {},
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLOSEOUT_TIMEOUT_MS.A + 1,
+  })
+  assert.equal(tierBStillWaiting.state, 'closing_out')
+
+  const tierBExpired = advanceCleanup({
+    state: tierB,
+    chatsClosed: {},
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLOSEOUT_TIMEOUT_MS.B + 1,
+  })
+  assert.equal(tierBExpired.state, 'blocked')
+  assert.deepEqual(tierBExpired.actions, ['blocked'])
+})
+
+test('a delegation stores the tier the poll window is measured against', async () => {
+  const rec = recorder()
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean', closeoutTier: 'B' },
+    tree: tree(),
+    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.equal(result.state.closeoutTier, 'B')
+  assert.equal(result.state.state, 'closing_out')
 })
 
 test('a settled cleanup state is never re-entered', () => {

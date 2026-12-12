@@ -7,7 +7,6 @@ import {
   advanceCleanup,
   executeCleanup,
   inspectCleanup,
-  RECLAIM_TIMEOUT_MS,
   type BotTarget,
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
@@ -439,7 +438,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         worktreePaths,
         closeoutReplyObserved,
         now: now(),
-        timeoutMs: RECLAIM_TIMEOUT_MS,
       })
 
       let nextState: StoredCardState = {
@@ -732,6 +730,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       message: [result.message, ...result.warnings].join('；'),
       pendingChatIds: result.pendingChatIds,
       ...(result.closeoutChatId ? { closeoutChatId: result.closeoutChatId } : {}),
+    }
+  }))
+
+  handle('taskflow.openBoard', (async () => {
+    try {
+      return { ok: true as const, message: await openBoard() }
+    } catch (error) {
+      return {
+        ok: false as const,
+        message: `打开看板失败：${error instanceof Error ? error.message : String(error)}`,
+      }
     }
   }))
 
