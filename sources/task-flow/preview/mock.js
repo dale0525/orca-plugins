@@ -1,4 +1,4 @@
-/* Preview-only stand-in for Orca's frame API (`window.orca`), with the design's sample data.
+/* Preview-only stand-in for Orca's frame API (`window.orca`), with the 0.3.0 design's sample data.
    It is injected by preview/server.mjs and never part of the installed plugin. */
 ;(function () {
   const params = new URLSearchParams(location.search)
@@ -99,16 +99,41 @@
     }
   }
 
-  function item(number, title, status) {
+  /* ---- avatar shapes ------------------------------------------------------- */
+  const A = {
+    initials: (value, tone) => ({ kind: 'initials', value: value, tone: tone || 'tone-0' }),
+    mascot: (value) => ({ kind: 'mascot', value: value }),
+    emoji: (value) => ({ kind: 'emoji', value: value }),
+    agent: (agent) => ({ kind: 'agent', agent: agent }),
+  }
+
+  /* ---- flow card node ------------------------------------------------------ */
+  function flowNode(patch) {
     return {
-      itemId: `item-${number}`,
-      number,
-      title,
-      status,
-      chatId: null,
-      workerCount: 0,
-      activeWorkerCount: 0,
+      nodeId: '',
+      kind: 'bot',
+      parentNodeId: null,
+      avatar: A.initials('?'),
+      botName: '',
+      title: '',
+      agent: null,
+      model: null,
+      startedAt: NOW - 10 * MINUTE,
+      lastActivityAt: NOW - 10 * MINUTE,
+      status: 'idle',
+      projectName: null,
+      branch: null,
+      worktreePath: null,
+      pr: null,
+      gitDirty: false,
+      primaryItem: null,
+      focusTarget: { kind: 'chat', chatId: '' },
+      ...patch,
     }
+  }
+
+  function todo(id, title, description, minutesAgo) {
+    return { id: id, title: title, description: description, createdAt: NOW - minutesAgo * MINUTE, updatedAt: NOW - minutesAgo * MINUTE }
   }
 
   function card(patch) {
@@ -116,6 +141,7 @@
       cardId: 'chat-root',
       orchestratorChatId: 'chat-root',
       orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR'),
       title: '未命名任务',
       lane: 'unassigned',
       subStatus: '待分配',
@@ -135,87 +161,112 @@
     }
   }
 
-  const rootWorkers = []
-  const pmWorkers = [worker('pi', 'deepseek-flash', 'working', 3 * MINUTE, true)]
-  const uxWorkers = [worker('codex', 'gpt-5', 'blocked', 14 * MINUTE, false)]
+  function todoCard(entry) {
+    return card({
+      cardId: entry.id,
+      orchestratorChatId: entry.id,
+      orchestratorBotId: null,
+      avatar: A.initials(entry.title.slice(0, 2)),
+      title: entry.title,
+      lane: 'unassigned',
+      subStatus: entry.starting ? '创建编排会话中…' : '待分配',
+      projects: [],
+      branches: [],
+      updatedAt: entry.updatedAt,
+      todo: entry,
+    })
+  }
 
-  const root = {
-    chatId: 'chat-root',
-    botId: 'bot-orchestrator',
+  /* ---- 待分配 local todos -------------------------------------------------- */
+  let todos = [
+    todo('todo-pkce', '补齐 OAuth2 PKCE 降级单测', '覆盖无 PKCE 场景与过期回调的降级路径', 25),
+    todo('todo-virtual', '优化看板长列表虚拟滚动', '超 50 条会话时保持 60fps 平滑滚动', 80),
+    todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155),
+  ]
+
+  /* ---- flow nodes for the panel (multi-hop, mixed avatar types) ------------ */
+  const nRoot = flowNode({
+    nodeId: 'session:chat-root',
+    kind: 'orchestrator',
+    parentNodeId: null,
+    avatar: A.initials('OR', 'tone-0'),
     botName: 'Orchestrator',
-    chatTitle: '重构 OAuth 登录与会话刷新流程',
-    closed: false,
-    home: true,
-    depth: 0,
-    lastActivityAt: NOW - 2 * MINUTE,
-    items: [item(104, '重构 OAuth 登录与会话刷新流程', 'in_progress')],
-    workers: rootWorkers,
-    worktrees: [
-      worktree({
-        isDirty: true,
-        aheadCount: 1,
-        pr: '#42',
-        changedFiles: [
-          { code: 'M', path: 'src/auth/oauth-client.ts' },
-          { code: 'M', path: 'src/auth/session-store.ts' },
-          { code: 'A', path: 'src/auth/pkce.ts' },
-        ],
-      }),
-    ],
-    driftAlerts: [],
-    children: [],
-  }
-
-  const pmNode = {
-    chatId: 'chat-pm',
-    botId: 'bot-pm',
+    title: '实现 OAuth2 登录与会话刷新',
+    agent: 'pi',
+    model: 'deepseek-flash',
+    status: 'working',
+    projectName: 'acme-web',
+    branch: 'feat/auth-flow',
+    focusTarget: { kind: 'chat', chatId: 'chat-root' },
+  })
+  const nPm = flowNode({
+    nodeId: 'session:chat-pm',
+    kind: 'bot',
+    parentNodeId: 'session:chat-root',
+    avatar: A.mascot('pm'),
     botName: 'PM Bot',
-    chatTitle: 'PM Bot · 重构 OAuth 登录与会话刷新流程',
-    closed: false,
-    home: false,
-    depth: 1,
-    lastActivityAt: NOW - 2 * MINUTE,
-    items: [item(104, '重构 OAuth 登录与会话刷新流程', 'in_progress')],
-    workers: pmWorkers,
-    worktrees: [],
-    driftAlerts: [],
-    children: [],
-  }
-
-  const uxNode = {
-    chatId: 'chat-ux',
-    botId: 'bot-ux',
+    title: '拆解认证模块接口契约与单测清单',
+    agent: 'antigravity',
+    model: 'gemini-4-neon',
+    status: 'working',
+    projectName: 'acme-web',
+    branch: 'feat/auth-flow',
+    focusTarget: { kind: 'chat', chatId: 'chat-pm' },
+  })
+  const nCodex = flowNode({
+    nodeId: 'worker:ctx-codex',
+    kind: 'worker',
+    parentNodeId: 'session:chat-pm',
+    avatar: A.agent('codex'),
+    botName: 'codex',
+    title: '实现 token 刷新拦截器与单元测试',
+    agent: 'codex',
+    model: 'gpt-5-codex',
+    status: 'working',
+    projectName: 'acme-web',
+    branch: 'feat/auth-flow',
+    focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+  })
+  const nUx = flowNode({
+    nodeId: 'session:chat-ux',
+    kind: 'bot',
+    parentNodeId: 'session:chat-root',
+    avatar: A.emoji('🧐'),
     botName: 'UX Auditor',
-    chatTitle: 'UX Auditor · 交互审计',
-    closed: false,
-    home: false,
-    depth: 2,
-    lastActivityAt: NOW - 14 * MINUTE,
-    items: [item(108, '审计会话超时弹窗交互', 'blocked')],
-    workers: uxWorkers,
-    worktrees: [],
-    driftAlerts: [],
-    children: [],
-  }
-
-  const closeoutNode = {
-    chatId: 'chat-closeout',
-    botId: 'bot-closeout',
+    title: '静态稿挑刺：登录弹窗与错误提示',
+    agent: 'codex',
+    model: 'gpt-5-codex',
+    status: 'blocked',
+    focusTarget: { kind: 'chat', chatId: 'chat-ux' },
+  })
+  const nCloseout = flowNode({
+    nodeId: 'session:chat-closeout',
+    kind: 'bot',
+    parentNodeId: 'session:chat-root',
+    avatar: A.initials('CL', 'tone-3'),
     botName: 'Closeout Bot',
-    chatTitle: 'Closeout Bot · 收尾待命',
-    closed: false,
-    home: false,
-    depth: 1,
-    lastActivityAt: NOW - 6 * MINUTE,
-    items: [item(112, '收尾待命', 'planned')],
-    workers: [],
-    worktrees: [],
-    driftAlerts: [],
-    children: [],
-  }
+    title: '收尾验证与工作树回收待命',
+    agent: 'pi',
+    model: 'deepseek-flash',
+    status: 'planned',
+    projectName: 'acme-web',
+    branch: 'feat/auth-flow',
+    focusTarget: { kind: 'chat', chatId: 'chat-closeout' },
+  })
+  const nCloseoutWorker = flowNode({
+    nodeId: 'worker:ctx-closeout',
+    kind: 'worker',
+    parentNodeId: 'session:chat-closeout',
+    avatar: A.agent('pi'),
+    botName: 'pi',
+    title: '校验收尾脚本的幂等性与回滚路径',
+    agent: 'pi',
+    model: 'deepseek-flash',
+    status: 'idle',
+    focusTarget: { kind: 'worker', terminalId: 'term-pi' },
+  })
 
-  pmNode.children = [uxNode]
-  root.children = [pmNode, closeoutNode]
+  const treeFlowNodes = [nRoot, nPm, nCodex, nUx, nCloseout, nCloseoutWorker]
 
   const drift = {
     kind: 'target_chat_closed_but_bound',
@@ -223,171 +274,242 @@
     targetChatId: 'chat-legacy',
     detail: '绑定表仍指向已关闭会话 chat-legacy（OAuth 回调复核）',
   }
-  const virtualListDrift = {
-    kind: 'item_in_progress_without_worker',
-    chatId: 'chat-web',
-    detail: 'Item「排查列表页虚拟滚动白屏」处于 in_progress 但没有任何活跃 Worker',
+
+  /* ---- embedded downstream nodes reused by the board cards ----------------- */
+  function embPm() {
+    return flowNode({
+      nodeId: 'session:chat-pm',
+      kind: 'bot',
+      parentNodeId: 'session:chat-root',
+      avatar: A.mascot('pm'),
+      botName: 'PM Bot',
+      title: '拆解认证模块接口契约与单测清单',
+      agent: 'antigravity',
+      model: 'gemini-4-neon',
+      status: 'working',
+      projectName: 'acme-web',
+      branch: 'feat/auth-flow',
+      focusTarget: { kind: 'chat', chatId: 'chat-pm' },
+    })
   }
-  const payDrift = {
-    kind: 'reply_arrived_unrelayed',
-    chatId: 'chat-pay',
-    detail: 'chat-qa 的回信未转达：沙箱回调超时复现',
+  function embCodex() {
+    return flowNode({
+      nodeId: 'worker:ctx-codex',
+      kind: 'worker',
+      parentNodeId: 'session:chat-pm',
+      avatar: A.agent('codex'),
+      botName: 'codex',
+      title: '实现 token 刷新拦截器与单元测试',
+      agent: 'codex',
+      model: 'gpt-5-codex',
+      status: 'working',
+      projectName: 'acme-web',
+      branch: 'feat/auth-flow',
+      focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+    })
+  }
+  function embUx() {
+    return flowNode({
+      nodeId: 'session:chat-ux',
+      kind: 'bot',
+      parentNodeId: 'session:chat-root',
+      avatar: A.emoji('🧐'),
+      botName: 'UX Auditor',
+      title: '静态稿挑刺：登录弹窗与错误提示',
+      agent: 'codex',
+      model: 'gpt-5-codex',
+      status: 'blocked',
+      focusTarget: { kind: 'chat', chatId: 'chat-ux' },
+    })
   }
 
-  const cards = [
+  /* ---- orchestrator session cards (one per lane) -------------------------- */
+  const sessionCards = [
     card({
-      cardId: 'chat-qa-sig',
-      orchestratorChatId: 'chat-qa-sig',
-      title: '补充 Webhook 签名校验单测',
-      lane: 'unassigned',
-      subStatus: '待分配',
-      targetBots: [{ botId: 'bot-qa', botName: 'QA Bot', chatId: 'chat-qa', closed: false }],
-      projects: ['acme-api'],
-      branches: ['test/webhook-sig'],
-      updatedAt: NOW - 18 * MINUTE,
-    }),
-    card({
-      cardId: 'chat-infra-node',
-      orchestratorChatId: 'chat-infra-node',
-      title: '升级 Node 22 运行时镜像',
-      lane: 'unassigned',
-      subStatus: '待分配',
-      targetBots: [{ botId: 'bot-infra', botName: 'Infra Bot', chatId: 'chat-infra', closed: false }],
-      projects: ['acme-infra'],
-      branches: ['chore/node-22'],
-      updatedAt: NOW - HOUR,
-    }),
-    card({
-      title: '重构 OAuth 登录与会话刷新流程',
+      cardId: 'chat-root',
+      orchestratorChatId: 'chat-root',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-0'),
+      title: '实现 OAuth2 登录与会话刷新',
       lane: 'in_progress',
       subStatus: '进行中',
       targetBots: [{ botId: 'bot-pm', botName: 'PM Bot', chatId: 'chat-pm', closed: false }],
+      projects: ['acme-web'],
+      branches: ['feat/auth-flow'],
       activeWorkerCount: 1,
-      workers: pmWorkers,
+      workers: [worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true)],
+      embeddedNodes: [embPm(), embCodex(), embUx()],
       updatedAt: NOW - 2 * MINUTE,
     }),
     card({
-      cardId: 'chat-web-virtual',
-      orchestratorChatId: 'chat-web-virtual',
-      title: '排查列表页虚拟滚动白屏',
+      cardId: 'chat-cli',
+      orchestratorChatId: 'chat-cli',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-1'),
+      title: '升级 CLI 插件配置热加载',
       lane: 'in_progress',
       subStatus: '进行中',
-      targetBots: [{ botId: 'bot-fe', botName: 'FE Bot', chatId: 'chat-fe', closed: false }],
-      projects: ['acme-web'],
-      branches: ['fix/virtual-list'],
+      targetBots: [{ botId: 'bot-infra', botName: 'Infra Bot', chatId: 'chat-cli', closed: false }],
+      projects: ['acme-infra'],
+      branches: ['chore/node-22'],
       activeWorkerCount: 1,
-      workers: [worker('codex', 'gpt-5', 'working', 8 * MINUTE, true)],
-      driftAlerts: [virtualListDrift],
+      workers: [worker('pi', 'deepseek-flash', 'working', 12 * MINUTE, true)],
+      embeddedNodes: [
+        flowNode({
+          nodeId: 'worker:ctx-watch',
+          kind: 'worker',
+          parentNodeId: 'session:chat-cli',
+          avatar: A.agent('pi'),
+          botName: 'pi',
+          title: '监听 .taskflowrc 文件变更事件',
+          agent: 'pi',
+          model: 'deepseek-flash',
+          status: 'working',
+          projectName: 'acme-infra',
+          branch: 'chore/node-22',
+          focusTarget: { kind: 'worker', terminalId: 'term-pi' },
+        }),
+        flowNode({
+          nodeId: 'worker:ctx-rollback',
+          kind: 'worker',
+          parentNodeId: 'session:chat-cli',
+          avatar: A.agent('codex'),
+          botName: 'codex',
+          title: '补充配置校验失败回滚逻辑',
+          agent: 'codex',
+          model: 'gpt-5-codex',
+          status: 'planned',
+          focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+        }),
+      ],
       updatedAt: NOW - 5 * MINUTE,
-    }),
-    card({
-      cardId: 'chat-api-ci',
-      orchestratorChatId: 'chat-api-ci',
-      title: '等待 CI 镜像构建完成',
-      lane: 'blocked',
-      subStatus: '阻塞',
-      targetBots: [{ botId: 'bot-ux', botName: 'UX Auditor', chatId: 'chat-ux', closed: false }],
-      projects: ['acme-api'],
-      branches: ['fix/webhook-retry'],
-      activeWorkerCount: 1,
-      workers: [worker('codex', 'gpt-5', 'blocked', 14 * MINUTE, false)],
-      updatedAt: NOW - 14 * MINUTE,
-    }),
-    card({
-      cardId: 'chat-pay-sandbox',
-      orchestratorChatId: 'chat-pay-sandbox',
-      title: '验证第三方支付沙箱回调超时',
-      lane: 'blocked',
-      subStatus: '阻塞',
-      targetBots: [{ botId: 'bot-qa', botName: 'QA Bot', chatId: 'chat-pay', closed: false }],
-      projects: ['acme-pay'],
-      branches: ['fix/sandbox-timeout'],
-      activeWorkerCount: 1,
-      workers: [worker('pi', 'deepseek-flash', 'blocked', 27 * MINUTE, false)],
-      driftAlerts: [payDrift],
-      updatedAt: NOW - 27 * MINUTE,
     }),
     card({
       cardId: 'chat-oauth-domains',
       orchestratorChatId: 'chat-oauth-domains',
-      title: '多租户 OAuth 回调域名校验策略',
-      lane: 'needs_confirm',
-      subStatus: '等待你确认',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-4'),
+      title: '接入第三方 OAuth 回调域名白名单',
+      lane: 'blocked',
+      subStatus: '阻塞',
       targetBots: [{ botId: 'bot-pm', botName: 'PM Bot', chatId: 'chat-oauth', closed: false }],
       projects: ['acme-web'],
-      branches: ['feat/oauth-domains'],
-      confirmSummary: '待拍板：OAuth 回调是否支持多域名白名单？',
+      branches: ['fix/oauth-whitelist'],
+      activeWorkerCount: 1,
+      workers: [worker('codex', 'gpt-5-codex', 'blocked', 34 * MINUTE, false)],
+      confirmSummary: '等待 owner 配置生产回调 URL',
+      embeddedNodes: [
+        flowNode({
+          nodeId: 'worker:ctx-verify',
+          kind: 'worker',
+          parentNodeId: 'session:chat-oauth-domains',
+          avatar: A.agent('codex'),
+          botName: 'codex',
+          title: '校验回调域名签名参数',
+          agent: 'codex',
+          model: 'gpt-5-codex',
+          status: 'blocked',
+          projectName: 'acme-web',
+          branch: 'fix/oauth-whitelist',
+          focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+        }),
+      ],
+      updatedAt: NOW - 14 * MINUTE,
+    }),
+    card({
+      cardId: 'chat-worktree-gc',
+      orchestratorChatId: 'chat-worktree-gc',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-2'),
+      title: '重构多工作树并发清理策略',
+      lane: 'needs_confirm',
+      subStatus: '等待你确认',
+      targetBots: [{ botId: 'bot-pm', botName: 'PM Bot', chatId: 'chat-wt', closed: false }],
+      projects: ['taskflow-ide'],
+      branches: ['docs/worktree-lock'],
+      confirmSummary: '方案已交付，待 owner 确认落地',
+      embeddedNodes: [
+        embPm(),
+        flowNode({
+          nodeId: 'worker:ctx-orphan',
+          kind: 'worker',
+          parentNodeId: 'session:chat-worktree-gc',
+          avatar: A.agent('codex'),
+          botName: 'codex',
+          title: '实现孤儿 worktree 自动回收',
+          agent: 'codex',
+          model: 'gpt-5-codex',
+          status: 'done',
+          projectName: 'taskflow-ide',
+          branch: 'feat/gc-worktree',
+          focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+        }),
+      ],
       updatedAt: NOW - 9 * MINUTE,
     }),
     card({
-      cardId: 'chat-v1-auth',
-      orchestratorChatId: 'chat-v1-auth',
-      title: '废弃 v1 鉴权中间件兼容开关',
-      lane: 'needs_confirm',
-      subStatus: '等待你确认',
-      targetBots: [{ botId: 'bot-api', botName: 'API Bot', chatId: 'chat-v1', closed: false }],
-      projects: ['acme-api'],
-      branches: ['refactor/v1-auth'],
-      confirmSummary: '待确认：是否允许跳过旧版接口兼容层？',
-      updatedAt: NOW - 32 * MINUTE,
-    }),
-    card({
-      cardId: 'chat-build-cache',
-      orchestratorChatId: 'chat-build-cache',
-      title: '优化构建缓存命中率',
+      cardId: 'chat-contrast',
+      orchestratorChatId: 'chat-contrast',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-5'),
+      title: '修复插件面板暗色主题对比度',
       lane: 'done',
-      subStatus: '收尾提交中',
-      targetBots: [{ botId: 'bot-infra', botName: 'Infra Bot', chatId: 'chat-cache', closed: false }],
-      projects: ['acme-infra'],
-      branches: ['perf/build-cache'],
-      activeWorkerCount: 0,
-      workers: [worker('pi', 'deepseek-flash', 'done', 4 * MINUTE, false)],
-      cleanupState: 'closing_out',
-      cleanupMessage: '已把档位 A 收尾请求委派给 Closeout Bot',
+      subStatus: '清理中',
+      targetBots: [{ botId: 'bot-ux', botName: 'UX Auditor', chatId: 'chat-contrast-ux', closed: false }],
+      projects: ['taskflow-ide'],
+      branches: ['fix/contrast'],
+      cleanupState: 'cleaning',
+      cleanupMessage: '正在关闭下游会话',
+      embeddedNodes: [
+        flowNode({
+          nodeId: 'session:chat-contrast-ux',
+          kind: 'bot',
+          parentNodeId: 'session:chat-contrast',
+          avatar: A.emoji('🧐'),
+          botName: 'UX Auditor',
+          title: '验证 WCAG AA 文本对比度',
+          agent: 'codex',
+          model: 'gpt-5-codex',
+          status: 'done',
+          projectName: 'taskflow-ide',
+          branch: 'fix/contrast',
+          focusTarget: { kind: 'chat', chatId: 'chat-contrast-ux' },
+        }),
+      ],
       updatedAt: NOW - 4 * MINUTE,
     }),
     card({
-      cardId: 'chat-prism-dark',
-      orchestratorChatId: 'chat-prism-dark',
-      title: '修复暗色模式下代码高亮对比度',
+      cardId: 'chat-shortcuts',
+      orchestratorChatId: 'chat-shortcuts',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-6'),
+      title: '新增任务流快捷键导航',
       lane: 'done',
       subStatus: '已回收',
-      targetBots: [{ botId: 'bot-fe', botName: 'FE Bot', chatId: 'chat-prism', closed: true }],
+      targetBots: [{ botId: 'bot-fe', botName: 'FE Bot', chatId: 'chat-shortcuts-fe', closed: true }],
       projects: ['acme-web'],
-      branches: ['fix/prism-dark'],
-      workers: [worker('codex', 'gpt-5', 'done', 12 * MINUTE, false)],
+      branches: ['feat/shortcuts'],
       cleanupState: 'reclaimed',
       cleanupMessage: '全部下游会话已回收',
-      updatedAt: NOW - HOUR,
+      embeddedNodes: [],
+      updatedAt: NOW - 2 * HOUR,
     }),
-    card({
-      cardId: 'chat-user-prefs',
-      orchestratorChatId: 'chat-user-prefs',
-      title: '迁移用户偏好设置存储结构',
-      lane: 'done',
-      subStatus: '已回收',
-      targetBots: [{ botId: 'bot-api', botName: 'API Bot', chatId: 'chat-prefs', closed: true }],
-      projects: ['acme-api'],
-      branches: ['feat/user-prefs'],
-      workers: [worker('pi', 'deepseek-flash', 'done', 20 * MINUTE, false)],
-      cleanupState: 'blocked',
-      cleanupMessage: '存在未推送提交',
-      updatedAt: NOW - 3 * HOUR,
-    }),
-    // Older than the default 24h fold window: hidden while「折叠 24h 前已回收」is on.
+    // Older than the default 24h fold window: hidden while「折叠 24h」is on.
     card({
       cardId: 'chat-billing-export',
       orchestratorChatId: 'chat-billing-export',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-7'),
       title: '导出账单对账明细',
       lane: 'done',
       subStatus: '已回收',
-      targetBots: [{ botId: 'bot-api', botName: 'API Bot', chatId: 'chat-billing', closed: true }],
+      targetBots: [{ botId: 'bot-api', botName: 'API Bot', chatId: 'chat-billing-api', closed: true }],
       projects: ['acme-api'],
       branches: ['feat/billing-export'],
-      workers: [worker('pi', 'deepseek-flash', 'done', 26 * MINUTE, false)],
       cleanupState: 'reclaimed',
       cleanupMessage: '全部下游会话已回收',
       archived: true,
+      embeddedNodes: [],
       updatedAt: NOW - 30 * HOUR,
     }),
   ]
@@ -400,7 +522,7 @@
         chatId: 'chat-pm',
         botId: 'bot-pm',
         botName: 'PM Bot',
-        title: 'PM Bot · 重构 OAuth 登录与会话刷新流程',
+        title: 'PM Bot · 拆解认证模块接口契约与单测清单',
         depth: 1,
         closed: false,
         openItemCount: 1,
@@ -410,15 +532,15 @@
         chatId: 'chat-ux',
         botId: 'bot-ux',
         botName: 'UX Auditor',
-        title: 'UX Auditor · 交互审计',
+        title: 'UX Auditor · 静态稿挑刺',
         depth: 2,
         closed: false,
         openItemCount: 1,
         primaryItem: { number: 108, status: 'planned' },
       },
     ],
-    activeWorkers: pmWorkers,
-    settledWorkers: uxWorkers,
+    activeWorkers: [worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true)],
+    settledWorkers: [],
     worktrees: [
       worktree({
         path: '/workspace/acme-web',
@@ -432,18 +554,9 @@
           { code: '??', path: 'src/auth/__tests__/oauth.spec.ts' },
         ],
       }),
-      worktree({
-        path: '/workspace/acme-api',
-        chatId: 'chat-ux',
-        repo: 'acme-api',
-        branch: 'fix/webhook-retry',
-        isDirty: true,
-        aheadCount: 0,
-        changedFiles: [{ code: 'M', path: 'src/webhooks/verify.ts' }],
-      }),
     ],
     reasons: [
-      '仍有 1 个活跃 Worker：pi(ctx-pi-180)',
+      '仍有 1 个活跃 Worker：codex(ctx-codex-480)',
       '/workspace/acme-web 有未提交改动：M src/auth/oauth-client.ts',
       '/workspace/acme-web 有 1 个未推送提交',
     ],
@@ -560,6 +673,72 @@
     }
   }
 
+  const tree = {
+    root: { chatId: 'chat-root', botId: 'bot-orchestrator', botName: 'Orchestrator', chatTitle: '实现 OAuth2 登录与会话刷新', closed: false, home: true, depth: 0 },
+    nodes: [],
+    flowNodes: treeFlowNodes,
+    driftAlerts: [drift],
+    generatedAt: NOW,
+  }
+
+  function buildCards() {
+    const cards = todos.map(todoCard).concat(sessionCards)
+    return cards
+  }
+
+  function buildSessions() {
+    return sessionCards
+      .filter((c) => c.lane !== 'done')
+      .map((c) => ({
+        chatId: c.orchestratorChatId,
+        botId: c.orchestratorBotId,
+        botName: 'Orchestrator',
+        title: c.title,
+        lane: c.lane,
+        closed: false,
+      }))
+  }
+
+  const snapshot = {
+    generatedAt: NOW,
+    focus: {
+      mode: 'selected',
+      chatId: 'chat-root',
+      botId: 'bot-orchestrator',
+      botName: 'Orchestrator',
+      botChatOptions: [],
+      note: '已锁定所选会话',
+      highlightedNodeId: 'session:chat-pm',
+    },
+    tree: tree,
+    cards: buildCards(),
+    sessions: buildSessions(),
+    bots,
+    todos: todos,
+    orchestratorConfigured: true,
+    settings,
+    statusBar: { needsConfirm: 1, blocked: 1 },
+    watchdog: watchdogView(),
+    warnings: [],
+  }
+
+  function noOrchestratorSnapshot() {
+    return {
+      generatedAt: NOW,
+      focus: { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '尚未配置编排 Bot', highlightedNodeId: null },
+      tree: null,
+      cards: todos.map(todoCard),
+      sessions: [],
+      bots,
+      todos: todos,
+      orchestratorConfigured: false,
+      settings: { ...settings, orchestratorBot: '' },
+      statusBar: { needsConfirm: 0, blocked: 0 },
+      watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+      warnings: [],
+    }
+  }
+
   const emptySnapshot = {
     generatedAt: NOW,
     focus: { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '还没有拿到任何数据', highlightedNodeId: null },
@@ -575,41 +754,19 @@
     warnings: [],
   }
 
-  const snapshot = {
-    generatedAt: NOW,
-    focus: {
-      mode: 'selected',
-      chatId: 'chat-root',
-      botId: 'bot-orchestrator',
-      botName: 'Orchestrator',
-      botChatOptions: [],
-      note: '已锁定所选会话',
-      highlightedNodeId: null,
-    },
-    tree: { root, nodes: [root, pmNode, uxNode, closeoutNode], driftAlerts: [drift], generatedAt: NOW },
-    cards,
-    sessions: [
-      { chatId: 'chat-root', botId: 'bot-orchestrator', botName: 'Orchestrator', title: '重构 OAuth 登录与会话刷新流程', lane: 'in_progress', closed: false },
-      { chatId: 'chat-web-virtual', botId: 'bot-fe', botName: 'FE Bot', title: '排查列表页虚拟滚动白屏', lane: 'in_progress', closed: false },
-      { chatId: 'chat-oauth-domains', botId: 'bot-pm', botName: 'PM Bot', title: '多租户 OAuth 回调域名校验策略', lane: 'needs_confirm', closed: false },
-    ],
-    bots,
-    todos: [],
-    orchestratorConfigured: true,
-    settings,
-    statusBar: { needsConfirm: 2, blocked: 2 },
-    watchdog: watchdogView(),
-    warnings: [],
-  }
+  let todoSeq = 0
 
   function respond(name, input) {
     switch (name) {
       case 'taskflow.getSnapshot':
-        return scenario === 'empty' ? emptySnapshot : snapshot
+        if (scenario === 'empty') return emptySnapshot
+        if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
+        return snapshot
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
       case 'taskflow.saveSettings':
         Object.assign(settings, input ?? {})
+        Object.assign(snapshot.settings, input ?? {})
         return { ok: true, settings, warnings: [] }
       case 'taskflow.moveCard':
         if (input && input.toLane === 'done') {
@@ -632,8 +789,62 @@
         return { ok: true, message: '已打开全宽看板' }
       case 'taskflow.archiveCard':
         return { ok: true }
+      case 'taskflow.focusNode': {
+        snapshot.focus.highlightedNodeId = input?.nodeId ?? null
+        return { ok: true, message: '已切换中间栏会话', highlightedNodeId: input?.nodeId ?? null }
+      }
+      case 'taskflow.createTodo': {
+        const title = (input?.title ?? '').trim()
+        if (!title) return { ok: false, message: '待办标题不能为空' }
+        todoSeq += 1
+        const entry = todo('todo-new-' + todoSeq, title, input?.description ?? '', 0)
+        todos.push(entry)
+        snapshot.todos = todos
+        snapshot.cards = buildCards()
+        return { ok: true, todo: entry }
+      }
+      case 'taskflow.updateTodo': {
+        const entry = todos.find((t) => t.id === input?.id)
+        if (!entry) return { ok: false, message: '找不到该待办' }
+        if (input.title !== undefined) entry.title = input.title.trim()
+        if (input.description !== undefined) entry.description = input.description
+        entry.updatedAt = Date.now()
+        snapshot.todos = todos
+        snapshot.cards = buildCards()
+        return { ok: true, todo: entry }
+      }
+      case 'taskflow.deleteTodo': {
+        todos = todos.filter((t) => t.id !== input?.id)
+        snapshot.todos = todos
+        snapshot.cards = buildCards()
+        return { ok: true, message: '已删除待办' }
+      }
+      case 'taskflow.startTodo': {
+        const entry = todos.find((t) => t.id === input?.id)
+        if (!entry) return { ok: false, message: '找不到该待办' }
+        if (!settings.orchestratorBot) {
+          return { ok: false, message: '尚未配置编排 Bot，无法创建编排会话' }
+        }
+        todos = todos.filter((t) => t.id !== input.id)
+        snapshot.todos = todos
+        const newCard = card({
+          cardId: 'chat-started-' + entry.id,
+          orchestratorChatId: 'chat-started-' + entry.id,
+          orchestratorBotId: 'bot-orchestrator',
+          avatar: A.initials('OR', 'tone-1'),
+          title: entry.title,
+          lane: 'in_progress',
+          subStatus: '进行中',
+          projects: [],
+          branches: [],
+          updatedAt: Date.now(),
+        })
+        sessionCards.unshift(newCard)
+        snapshot.cards = buildCards()
+        snapshot.sessions = buildSessions()
+        return { ok: true, message: '已创建编排会话', newChatId: newCard.orchestratorChatId }
+      }
       case 'taskflow.clearStaleBinding': {
-        // The mock has no binding table to rewrite: dropping the alert is the visible effect.
         snapshot.tree.driftAlerts = snapshot.tree.driftAlerts.filter(
           (alert) => alert.kind !== 'target_chat_closed_but_bound',
         )

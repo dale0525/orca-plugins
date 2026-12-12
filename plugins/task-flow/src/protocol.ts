@@ -105,6 +105,8 @@ export type SessionRelationTree = {
   root: SessionNode
   /** Every node in the tree, root first, depth-first. */
   nodes: SessionNode[]
+  /** Every conversation card (orchestrator root, downstream bot, worker) as a flat flow graph. */
+  flowNodes: FlowCardNode[]
   driftAlerts: DriftAlert[]
   generatedAt: number
 }
@@ -185,6 +187,8 @@ export type BoardCard = {
   cardId: string
   orchestratorChatId: string
   orchestratorBotId: string | null
+  /** The orchestrator bot's resolved face, so a top-level card can show its own avatar. */
+  avatar: AvatarInfo
   title: string
   lane: LaneId
   subStatus: string
@@ -650,7 +654,7 @@ declare module 'orca' {
       output: { ok: boolean; message: string; watchdog: WatchdogView }
     }
     'taskflow.focusNode': {
-      input: { nodeId: string }
+      input: { nodeId: string; focusTarget?: FocusTarget }
       output: { ok: boolean; message: string; highlightedNodeId: string | null }
     }
     'taskflow.createTodo': {

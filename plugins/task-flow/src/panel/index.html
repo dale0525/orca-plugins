@@ -21,8 +21,8 @@
             class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28"
             id="open-settings"
             type="button"
-            title="插件设置"
-            aria-label="插件设置"
+            title="面板设置"
+            aria-label="面板设置"
           ></button>
           <button class="tf-open-board" id="open-board" type="button">打开看板</button>
         </div>
@@ -30,10 +30,13 @@
       <div class="tf-driftbar tf-hidden" id="drift-banner"></div>
       <div class="tf-errorbar tf-hidden" id="error-banner"></div>
       <main class="tf-panel__main tf-scroll" id="panel-main">
-        <div class="tf-skeleton">
-          <div class="tf-skeleton__row"></div>
-          <div class="tf-skeleton__row"></div>
-          <div class="tf-skeleton__row"></div>
+        <svg class="tf-flow-connectors" id="flow-connectors" aria-hidden="true" focusable="false"></svg>
+        <div class="tf-flow-tree" id="flow-tree">
+          <div class="tf-skeleton">
+            <div class="tf-skeleton__row"></div>
+            <div class="tf-skeleton__row"></div>
+            <div class="tf-skeleton__row"></div>
+          </div>
         </div>
       </main>
       <footer class="tf-panel__footer">

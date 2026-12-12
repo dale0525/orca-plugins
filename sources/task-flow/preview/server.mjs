@@ -34,6 +34,7 @@ function landingPage() {
   const rows = [
     ['视图 A · 右侧面板（暗色 360px）', '/src/panel/index.html?theme=dark&width=360'],
     ['视图 A · 右侧面板（亮色 360px）', '/src/panel/index.html?theme=light&width=360'],
+    ['视图 A · 右侧面板（窄 340px）', '/src/panel/index.html?theme=dark&width=340'],
     ['视图 A · 空状态', '/src/panel/index.html?theme=dark&scenario=empty'],
     ['视图 A · 首次加载骨架', '/src/panel/index.html?theme=dark&scenario=loading'],
     ['视图 A · 拉取失败', '/src/panel/index.html?theme=dark&scenario=error'],
@@ -43,12 +44,15 @@ function landingPage() {
     ['视图 B · 5 列看板（暗色 1440px）', '/src/editor/index.html?theme=dark&width=1440'],
     ['视图 B · 5 列看板（亮色 1280px）', '/src/editor/index.html?theme=light&width=1280'],
     ['视图 B · 看板（暗色 1280px）', '/src/editor/index.html?theme=dark&width=1280'],
+    ['视图 B · 未配置编排 Bot 引导', '/src/editor/index.html?theme=dark&scenario=no-orchestrator&width=1440'],
     ['视图 B · 筛选无命中 / 空态', '/src/editor/index.html?theme=dark&scenario=empty'],
     ['视图 B · 配置抽屉', '/src/editor/index.html?theme=dark&open=drawer'],
     ['视图 B · 健康巡检抽屉（暗色）', '/src/editor/index.html?theme=dark&open=watchdog&width=1440'],
     ['视图 B · 健康巡检抽屉（亮色）', '/src/editor/index.html?theme=light&open=watchdog&width=1280'],
     ['视图 C · 收尾保护确认弹窗（暗色）', '/src/editor/index.html?theme=dark&open=modal&width=1440'],
     ['视图 C · 收尾保护确认弹窗（亮色）', '/src/editor/index.html?theme=light&open=modal&width=1280'],
+    ['视图 D · 创建待办弹窗（暗色）', '/src/editor/index.html?theme=dark&open=todo&width=1440'],
+    ['视图 D · 创建待办弹窗（亮色）', '/src/editor/index.html?theme=light&open=todo&width=1280'],
   ]
   const items = rows
     .map(([label, href]) => `<li><a href="${href}" target="_blank" rel="noreferrer">${label}</a><code>${href}</code></li>`)
@@ -78,7 +82,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error 切换边界态。</p>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error|no-orchestrator 切换边界态。</p>
   </body>
 </html>`
 }

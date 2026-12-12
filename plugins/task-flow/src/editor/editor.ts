@@ -1,19 +1,33 @@
 // The full-width five-lane board. It reads live state from the worker and never writes to the
-// anchor `.taskflow` document: the file only gives this tab a place to live. Dragging a card to
+// anchor `.taskflow` document: the file only gives this tab a place to live.「待分配」is the local
+// todo list (create / edit / delete / start), while the other four lanes hold exactly one card per
+// orchestrator session with its downstream bots and workers nested inside. Dragging a card to
 // 「已完成」goes through the worker's inspection first, and only a dirty tree opens the modal.
 import {
   LANES,
   LANE_TITLES,
   type BoardCard,
   type CloseoutInspection,
+  type FlowCardNode,
+  type FlowCardStatus,
   type LaneId,
   type Snapshot,
-  type WorkerNode,
   type WorktreeNode,
 } from '../protocol.ts'
+import { avatarHtml } from '../ui/avatar.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
-import { escapeHtml, itemStatusLabel, laneDotClass, relativeTime, workerLabel, workerLine } from '../ui/format.ts'
+import {
+  escapeHtml,
+  flowStatusMeta,
+  itemStatusLabel,
+  laneDotClass,
+  relativeTime,
+  todoClock,
+  workerLabel,
+  workerLine,
+  type FlowStatusTone,
+} from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 
 function must<T extends HTMLElement>(id: string): T {
@@ -25,9 +39,7 @@ function must<T extends HTMLElement>(id: string): T {
 const board = must('board')
 const columns = must('columns')
 const searchInput = must<HTMLInputElement>('search')
-const botFilter = must<HTMLSelectElement>('bot-filter')
 const repoFilter = must<HTMLSelectElement>('repo-filter')
-const driftToggle = must<HTMLButtonElement>('drift-toggle')
 const refreshButton = must<HTMLButtonElement>('refresh')
 const collapseToggle = must<HTMLInputElement>('collapse-toggle')
 const settingsButton = must<HTMLButtonElement>('open-settings')
@@ -36,18 +48,19 @@ const orchestratorLabel = must('orchestrator-label')
 const orchestratorDot = must('orchestrator-dot')
 const errorBar = must('board-error')
 const noteBar = must('board-note')
+const orchestratorBanner = must('orchestrator-banner')
 const toastElement = must('toast')
 const modalRoot = must('modal-root')
+const todoModalRoot = must('todo-modal-root')
 const drawerRoot = must('drawer-root')
 const watchdogRoot = must('watchdog-drawer-root')
 const watchdogPill = must<HTMLButtonElement>('watchdog-pill')
 
 must('brand-icon').innerHTML = icon('kanban', 18)
 must('search-icon').innerHTML = icon('search', 15)
-must('bot-filter-chevron').innerHTML = icon('chevron-down', 14)
 must('repo-filter-chevron').innerHTML = icon('chevron-down', 14)
-must('drift-icon').innerHTML = icon('warning', 14)
 must('orchestrator-chevron').innerHTML = icon('chevron-down', 14)
+must('collapse-icon').innerHTML = icon('unfold-less', 15)
 refreshButton.innerHTML = icon('refresh', 17)
 settingsButton.innerHTML = icon('settings', 17)
 
@@ -56,9 +69,7 @@ let loading = true
 let syncing = false
 let error: string | null = null
 let query = ''
-let botFilterValue = 'all'
 let repoFilterValue = 'all'
-let driftOnly = false
 let collapseOld = true
 let draggingCardId: string | null = null
 let dragSourceLane: LaneId | null = null
@@ -66,12 +77,23 @@ let dropLane: LaneId | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
+/** Todo ids a start request is already running for, so a double click cannot create two chats. */
+const startingTodoIds = new Set<string>()
+/** Embedded downstream items the person expanded; survives the 15s poll because it is module state. */
+const expandedNodes = new Set<string>()
+
 type ModalState = { cardId: string; inspection: CloseoutInspection }
 let modal: ModalState | null = null
 let modalBusy = false
 let modalError: string | null = null
 let modalTierB = false
 let modalLastFocus: HTMLElement | null = null
+
+type TodoModalState = { mode: 'create' | 'edit'; id?: string; title: string; description: string }
+let todoModal: TodoModalState | null = null
+let todoBusy = false
+let todoError: string | null = null
+let todoLastFocus: HTMLElement | null = null
 
 const drawer = mountSettingsDrawer(drawerRoot, {
   snapshot: () => snapshot,
@@ -118,24 +140,17 @@ function renderWatchdogPill(): void {
 
 /* ------------------------------------------------------------------ derived data */
 
-function primaryWorker(card: BoardCard): WorkerNode | undefined {
-  const workers = card.workers ?? []
-  return workers.find((worker) => worker.active) ?? workers.find((worker) => worker.state === 'blocked') ?? workers[0]
-}
-
 function matches(card: BoardCard): boolean {
-  if (driftOnly && card.driftAlerts.length === 0) return false
-  if (botFilterValue !== 'all' && !card.targetBots.some((bot) => bot.botName === botFilterValue)) return false
   if (repoFilterValue !== 'all' && !card.projects.includes(repoFilterValue)) return false
   const needle = query.trim().toLowerCase()
   if (needle.length > 0) {
     const haystack = [
       card.title,
       card.subStatus,
+      card.todo?.description ?? '',
       ...card.projects,
       ...card.branches,
-      ...card.targetBots.map((bot) => bot.botName),
-      ...(card.workers ?? []).flatMap((worker) => [worker.agent, worker.model ?? '']),
+      ...card.embeddedNodes.flatMap((node) => [node.title, node.botName, node.agent ?? '']),
     ]
       .join(' ')
       .toLowerCase()
@@ -149,16 +164,50 @@ function matches(card: BoardCard): boolean {
 }
 
 function anyFilterActive(): boolean {
-  return query.trim().length > 0 || botFilterValue !== 'all' || repoFilterValue !== 'all' || driftOnly
+  return query.trim().length > 0 || repoFilterValue !== 'all'
+}
+
+function dotForTone(tone: FlowStatusTone): string {
+  switch (tone) {
+    case 'success':
+      return 'tf-dot--success'
+    case 'danger':
+      return 'tf-dot--danger'
+    case 'warning':
+      return 'tf-dot--warning'
+    case 'planned':
+      return 'tf-dot--planned'
+    case 'confirm':
+      return 'tf-dot--confirm'
+    default:
+      return 'tf-dot--idle'
+  }
+}
+
+/** The orchestrator card's own status, derived from its lane and cleanup progress. */
+function orchStatus(card: BoardCard): FlowCardStatus {
+  switch (card.lane) {
+    case 'in_progress':
+      return 'working'
+    case 'blocked':
+      return 'blocked'
+    case 'needs_confirm':
+      return 'needs_you'
+    case 'done':
+      if (card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning') return 'working'
+      if (card.cleanupState === 'blocked') return 'failed'
+      return 'done'
+    default:
+      return 'idle'
+  }
+}
+
+function statusBadge(status: FlowCardStatus): string {
+  const meta = flowStatusMeta(status)
+  return `<span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>`
 }
 
 /* ------------------------------------------------------------------ card rendering */
-
-function repoBranchOf(card: BoardCard): string {
-  const repo = card.projects[0] ?? '（无仓库）'
-  const branch = card.branches[0] ?? '（无分支）'
-  return `${repo} · ${branch}`
-}
 
 function cleanupStrip(card: BoardCard): string {
   switch (card.cleanupState) {
@@ -180,78 +229,81 @@ function cleanupStrip(card: BoardCard): string {
   }
 }
 
-function workerBlock(card: BoardCard): string {
-  const worker = primaryWorker(card)
-  const time = `<span class="tf-card__time">${escapeHtml(relativeTime(card.updatedAt, Date.now()))}</span>`
-  // A single quiet row when nothing is running: `idle · --` (or `idle · 等待确认`) plus the clock.
-  const singleRow = (label: string, tone: string, dot: string): string =>
-    `<div class="tf-card__worker">
-      <div class="tf-card__meta-row">
-        <div class="tf-card__worker-row">
-          <span class="tf-dot ${dot}"></span>
-          <span class="tf-card__worker-label tf-nowrap ${tone}">${escapeHtml(label)}</span>
-        </div>
-        ${time}
+function todoCardHtml(card: BoardCard): string {
+  const todo = card.todo
+  if (!todo) return ''
+  const starting = todo.starting === true || startingTodoIds.has(todo.id)
+  const description = todo.description
+    ? `<div class="tf-todo-card__desc tf-clamp-2" title="${escapeHtml(todo.description)}">${escapeHtml(todo.description)}</div>`
+    : ''
+  return `<article class="tf-card tf-todo-card${draggingCardId === card.cardId ? ' is-dragging' : ''}"
+      data-card-id="${escapeHtml(card.cardId)}"
+      data-lane="unassigned"
+      draggable="true"
+      tabindex="0"
+      role="button"
+      aria-label="${escapeHtml(todo.title)}"
+      aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}">
+    <div class="tf-todo-card__head">
+      <h3 class="tf-todo-card__title tf-title-sm tf-clamp-2" title="${escapeHtml(todo.title)}">${escapeHtml(todo.title)}</h3>
+      <div class="tf-todo-card__actions">
+        <button class="tf-icon-btn" type="button" data-action="edit-todo" data-todo-id="${escapeHtml(todo.id)}" title="编辑" aria-label="编辑待办">${icon('edit', 14)}</button>
+        <button class="tf-icon-btn" type="button" data-action="delete-todo" data-todo-id="${escapeHtml(todo.id)}" title="删除" aria-label="删除待办">${icon('trash', 14)}</button>
       </div>
-    </div>`
-  if (!worker) {
-    return card.lane === 'needs_confirm'
-      ? singleRow('idle · 等待确认', 'tf-confirm', 'tf-dot--confirm')
-      : singleRow('idle · --', '', 'tf-dot--idle')
-  }
-  const line = workerLine(worker)
-  if (line.state === 'idle') return singleRow(workerLabel(worker), '', 'tf-dot--idle')
-  const stateClass =
-    line.state === 'running'
-      ? 'tf-success'
-      : line.state === 'blocked'
-        ? 'tf-danger'
-        : line.state === 'waiting'
-          ? 'tf-warning'
-          : 'tf-muted'
-  const dotClass =
-    line.state === 'running'
-      ? 'tf-dot--success tf-pulse'
-      : line.state === 'blocked'
-        ? 'tf-dot--danger'
-        : line.state === 'waiting'
-          ? 'tf-dot--warning'
-          : 'tf-dot--idle'
-  return `<div class="tf-card__worker">
-    <div class="tf-card__worker-row">
-      <span class="tf-dot ${dotClass}"></span>
-      <span class="tf-card__worker-label" title="${escapeHtml(workerLabel(worker))}">${escapeHtml(workerLabel(worker))}</span>
     </div>
-    <div class="tf-card__meta-row">
-      <span class="tf-card__state ${stateClass}">${escapeHtml(line.text)}</span>
-      ${time}
+    ${description}
+    <div class="tf-todo-card__foot">
+      <span class="tf-todo-card__time" title="${escapeHtml(todoClock(todo.createdAt, Date.now()))}">${escapeHtml(todoClock(todo.createdAt, Date.now()))}</span>
+      <button class="tf-todo-card__start" type="button" data-action="start-todo" data-card-id="${escapeHtml(card.cardId)}"${starting ? ' disabled' : ''}>${starting ? '启动中…' : '开始'}</button>
     </div>
+  </article>`
+}
+
+function embeddedBody(node: FlowCardNode, agentLabel: string, project: string, time: string): string {
+  const projectLine = project
+    ? `<div class="tf-embedded__project tf-mono-sm tf-truncate" title="${escapeHtml(project)}">${escapeHtml(project)}</div>`
+    : ''
+  return `<div class="tf-embedded__body">
+    <div class="tf-embedded__full" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</div>
+    <div class="tf-embedded__meta tf-mono-sm" title="${escapeHtml(agentLabel || '—')}">${escapeHtml(agentLabel || '—')}</div>
+    <div class="tf-embedded__meta tf-mono-sm tf-muted">${escapeHtml(time)}</div>
+    ${projectLine}
+    <button class="tf-embedded__open" type="button" data-action="open-node" data-node-id="${escapeHtml(node.nodeId)}">${icon('arrow-right', 13)}打开对话</button>
   </div>`
 }
 
-function cardHtml(card: BoardCard): string {
+function embeddedRow(node: FlowCardNode): string {
+  const expanded = expandedNodes.has(node.nodeId)
+  const meta = flowStatusMeta(node.status)
+  const agentLabel = node.agent && node.model ? `${node.agent} · ${node.model}` : node.agent ?? node.model ?? ''
+  const project = [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ')
+  const time = relativeTime(node.startedAt ?? node.lastActivityAt, Date.now())
+  return `<div class="tf-embedded__item" data-node-id="${escapeHtml(node.nodeId)}">
+    <button class="tf-embedded__row" type="button" data-action="toggle-node" data-node-id="${escapeHtml(node.nodeId)}" aria-expanded="${expanded ? 'true' : 'false'}" title="${escapeHtml(node.title)}">
+      ${avatarHtml(node.avatar, 'sm')}
+      <span class="tf-embedded__title tf-truncate">${escapeHtml(node.title)}</span>
+      <span class="tf-dot tf-dot--7 ${dotForTone(meta.tone)}"></span>
+      <span class="tf-embedded__caret">${icon(expanded ? 'chevron-down' : 'chevron-right', 14)}</span>
+    </button>
+    ${expanded ? embeddedBody(node, agentLabel, project, time) : ''}
+  </div>`
+}
+
+function embeddedList(card: BoardCard): string {
+  if (card.embeddedNodes.length === 0) return ''
+  return `<div class="tf-embedded">${card.embeddedNodes.map(embeddedRow).join('')}</div>`
+}
+
+function orchidCardHtml(card: BoardCard): string {
   const selected = snapshot?.focus.chatId === card.orchestratorChatId
-  const drift = card.driftAlerts[0]
-  const driftIcon = drift
-    ? `<span class="tf-card__warning" title="${escapeHtml(drift.detail)}">${icon('warning', 14)}</span>`
+  const summaryText =
+    card.lane === 'needs_confirm' || card.lane === 'blocked' ? card.confirmSummary || card.subStatus : ''
+  const summaryTone = card.lane === 'blocked' ? 'danger' : 'confirm'
+  const summary = summaryText
+    ? `<div class="tf-orch-summary tf-orch-summary--${summaryTone} tf-clamp-2" title="${escapeHtml(summaryText)}">${escapeHtml(summaryText)}</div>`
     : ''
-  const bot = card.targetBots[0]
-  const botPill = bot
-    ? `<span class="tf-card__bot" title="${escapeHtml(card.targetBots.map((target) => target.botName).join('、'))}">${escapeHtml(bot.botName)}</span>`
-    : ''
-  const summary =
-    card.lane === 'needs_confirm' && card.confirmSummary
-      ? `<div class="tf-card__summary" title="${escapeHtml(card.confirmSummary)}">${escapeHtml(card.confirmSummary)}</div>`
-      : ''
-  // A local todo「待分配」card carries a one-click start that creates an orchestrator chat.
-  const todo = card.todo
-  const todoBlock = todo
-    ? `<div class="tf-card__todo">
-        ${todo.description ? `<div class="tf-card__summary" title="${escapeHtml(todo.description)}">${escapeHtml(todo.description)}</div>` : ''}
-        <button class="tf-primary-btn" type="button" data-action="start-todo" data-card-id="${escapeHtml(card.cardId)}"${todo.starting ? ' disabled' : ''}>${todo.starting ? '创建会话中…' : icon('arrow-right', 14) + ' 开始'}</button>
-      </div>`
-    : ''
-  return `<article class="tf-card${selected ? ' is-selected' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}${todo ? ' tf-card--todo' : ''}"
+  const cleanup = card.lane === 'done' ? cleanupStrip(card) : ''
+  return `<article class="tf-card tf-orch-card${selected ? ' is-selected' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}"
       data-card-id="${escapeHtml(card.cardId)}"
       data-lane="${card.lane}"
       data-chat-id="${escapeHtml(card.orchestratorChatId)}"
@@ -260,35 +312,74 @@ function cardHtml(card: BoardCard): string {
       role="button"
       aria-label="${escapeHtml(`${card.title}，${card.subStatus}`)}"
       aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}">
-    <div class="tf-card__head">
-      <div class="tf-card__title-row">
-        <span class="tf-dot ${laneDotClass(card.lane)}"></span>
-        <h3 class="tf-title-sm tf-card__title tf-clamp-2" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</h3>
-        ${driftIcon}
-      </div>
-      ${botPill}
+    <div class="tf-orch-card__head">
+      ${avatarHtml(card.avatar, 'lg')}
+      <h3 class="tf-title-sm tf-orch-card__title tf-clamp-2" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</h3>
+      ${statusBadge(orchStatus(card))}
     </div>
-    ${todo ? '' : `<div class="tf-card__repo" title="${escapeHtml(repoBranchOf(card))}">${escapeHtml(repoBranchOf(card))}</div>`}
     ${summary}
-    ${todoBlock}
-    ${todo ? '' : workerBlock(card)}
-    ${cleanupStrip(card)}
+    ${cleanup}
+    ${embeddedList(card)}
   </article>`
 }
 
+/* ------------------------------------------------------------------ columns */
+
 function dropzoneHtml(lane: LaneId): string {
   const restoring = dragSourceLane === 'done' && lane !== 'done'
-  const label = restoring ? `释放以恢复为${LANE_TITLES[lane]}` : `释放以移入${LANE_TITLES[lane]}`
+  const creating = dragSourceLane === 'unassigned' && lane === 'in_progress'
+  const label = creating
+    ? '释放以创建编排会话并开始'
+    : restoring
+      ? `释放以恢复为${LANE_TITLES[lane]}`
+      : `释放以移入${LANE_TITLES[lane]}`
   return `<div class="tf-dropzone" data-dropzone="${lane}">${icon('move-in', 16)}<span>${escapeHtml(label)}</span></div>`
 }
 
-function columnHtml(lane: LaneId): string {
-  const all = (snapshot?.cards ?? []).filter((card) => card.lane === lane)
-  const visible = all.filter(matches)
-  const cards = visible.map(cardHtml).join('')
-  const empty = visible.length === 0
-    ? `<div class="tf-column__empty"><span>${all.length === 0 ? `暂无${LANE_TITLES[lane]}任务` : '没有匹配的任务'}</span></div>`
-    : ''
+function columnIndicator(lane: LaneId): string {
+  switch (lane) {
+    case 'in_progress':
+      return `<span class="tf-dot tf-dot--8 tf-dot--success tf-pulse"></span>`
+    case 'blocked':
+      return `<span class="tf-dot tf-dot--8 tf-dot--danger"></span>`
+    case 'needs_confirm':
+      return `<span class="tf-dot tf-dot--8 tf-dot--confirm"></span>`
+    case 'done':
+      return `<span class="tf-column__check">${icon('check-circle', 16)}</span>`
+    default:
+      return ''
+  }
+}
+
+function unassignedColumn(visible: BoardCard[]): string {
+  const cards = visible.map(todoCardHtml).join('')
+  const empty =
+    visible.length === 0
+      ? `<div class="tf-column__empty tf-column__empty--dashed"><span>暂无待办，点击上方按钮创建</span></div>`
+      : ''
+  return `<section class="tf-column tf-column--unassigned" data-lane="unassigned">
+    <div class="tf-column__head">
+      <div class="tf-column__title">
+        <span class="tf-dot tf-dot--8 tf-dot--idle"></span>
+        <h2 class="tf-title-md tf-column__name">${escapeHtml(LANE_TITLES.unassigned)}</h2>
+        <span class="tf-column__count">${visible.length}</span>
+      </div>
+      <span class="tf-column__sub">本地 Todo</span>
+    </div>
+    <div class="tf-column__body tf-scroll" data-lane-body="unassigned">
+      <button class="tf-create-todo" type="button" data-action="create-todo">${icon('plus', 16)}<span>创建待办</span></button>
+      <div class="tf-column__list">${cards}${empty}</div>
+    </div>
+  </section>`
+}
+
+function sessionColumn(lane: LaneId, visible: BoardCard[]): string {
+  const showEmpty = snapshot?.orchestratorConfigured !== false
+  const cards = visible.map(orchidCardHtml).join('')
+  const empty =
+    visible.length === 0 && showEmpty
+      ? `<div class="tf-column__empty"><span>暂无${escapeHtml(LANE_TITLES[lane])}任务</span></div>`
+      : ''
   return `<section class="tf-column" data-lane="${lane}">
     <div class="tf-column__head">
       <div class="tf-column__title">
@@ -296,11 +387,18 @@ function columnHtml(lane: LaneId): string {
         <h2 class="tf-title-md tf-column__name">${escapeHtml(LANE_TITLES[lane])}</h2>
         <span class="tf-column__count">${visible.length}</span>
       </div>
+      ${columnIndicator(lane)}
     </div>
     <div class="tf-column__body tf-scroll" data-lane-body="${lane}">
       ${loading && !snapshot ? '<div class="tf-skeleton-card"></div><div class="tf-skeleton-card"></div>' : `${cards}${empty}`}
     </div>
   </section>`
+}
+
+function columnHtml(lane: LaneId): string {
+  const all = (snapshot?.cards ?? []).filter((card) => card.lane === lane)
+  const visible = all.filter(matches)
+  return lane === 'unassigned' ? unassignedColumn(visible) : sessionColumn(lane, visible)
 }
 
 function renderColumns(): void {
@@ -310,21 +408,13 @@ function renderColumns(): void {
 
 function renderFilters(): void {
   const cards = snapshot?.cards ?? []
-  const botNames = [...new Set(cards.flatMap((card) => card.targetBots.map((bot) => bot.botName)))].sort()
   const repos = [...new Set(cards.flatMap((card) => card.projects))].sort()
-  const previousBot = botFilterValue
-  const previousRepo = repoFilterValue
-  botFilter.innerHTML = ['<option value="all">全部 Bot</option>']
-    .concat(botNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`))
-    .join('')
-  repoFilter.innerHTML = ['<option value="all">全部仓库</option>']
+  const previous = repoFilterValue
+  repoFilter.innerHTML = ['<option value="all">全部项目</option>']
     .concat(repos.map((repo) => `<option value="${escapeHtml(repo)}">${escapeHtml(repo)}</option>`))
     .join('')
-  botFilterValue = botNames.includes(previousBot) ? previousBot : 'all'
-  repoFilterValue = repos.includes(previousRepo) ? previousRepo : 'all'
-  botFilter.value = botFilterValue
+  repoFilterValue = repos.includes(previous) ? previous : 'all'
   repoFilter.value = repoFilterValue
-  driftToggle.setAttribute('aria-pressed', driftOnly ? 'true' : 'false')
 }
 
 function renderTopbar(): void {
@@ -334,6 +424,18 @@ function renderTopbar(): void {
   orchestratorPill.title = name && name.length > 0 ? `编排 Bot：${name}（点击配置）` : '未配置编排 Bot（点击配置）'
   orchestratorDot.className = `tf-dot ${name && name.length > 0 ? 'tf-dot--success' : 'tf-dot--idle'}`
   collapseToggle.checked = collapseOld
+}
+
+/** When no orchestrator is configured, a calm banner replaces four cluttered bot lanes. */
+function renderOrchestratorBanner(): void {
+  if (snapshot?.orchestratorConfigured === false) {
+    orchestratorBanner.classList.remove('tf-hidden')
+    orchestratorBanner.innerHTML = `<span class="tf-orch-banner__text">${icon('robot', 16)} 请先在配置中选择编排 Bot，以按编排会话组织任务流</span>
+      <button class="tf-primary-btn" type="button" data-action="config-orchestrator">立即配置</button>`
+  } else {
+    orchestratorBanner.classList.add('tf-hidden')
+    orchestratorBanner.innerHTML = ''
+  }
 }
 
 function renderError(): void {
@@ -369,12 +471,14 @@ function renderRefresh(): void {
 function render(): void {
   renderTopbar()
   renderFilters()
+  renderOrchestratorBanner()
   renderColumns()
   renderError()
   renderNote()
   renderRefresh()
   renderWatchdogPill()
   renderModal()
+  renderTodoModal()
   drawer.refresh()
   watchdogDrawer.refresh()
 }
@@ -388,6 +492,19 @@ function showToast(message: string, ms = 3000): void {
   toastTimer = setTimeout(() => {
     toastElement.classList.add('tf-hidden')
   }, ms)
+}
+
+/* ------------------------------------------------------------------ board lock */
+
+function refreshBoardLock(): void {
+  const locked = Boolean(modal || todoModal)
+  if (locked) {
+    board.setAttribute('aria-hidden', 'true')
+    board.classList.add('tf-locked')
+  } else {
+    board.removeAttribute('aria-hidden')
+    board.classList.remove('tf-locked')
+  }
 }
 
 /* ------------------------------------------------------------------ modal (view C) */
@@ -501,8 +618,7 @@ function sessionsSection(inspection: CloseoutInspection): string {
 function renderModal(): void {
   if (!modal) {
     modalRoot.innerHTML = ''
-    board.removeAttribute('aria-hidden')
-    board.classList.remove('tf-locked')
+    refreshBoardLock()
     return
   }
   // A re-render (a poll, a failed cleanup) must not drop keyboard focus out of the dialog.
@@ -556,8 +672,7 @@ function renderModal(): void {
       </div>
     </div>
   `
-  board.setAttribute('aria-hidden', 'true')
-  board.classList.add('tf-locked')
+  refreshBoardLock()
   if (focusedRole) modalRoot.querySelector<HTMLElement>(`[data-role="${focusedRole}"]`)?.focus()
 }
 
@@ -602,6 +717,125 @@ async function runCleanup(mode: 'delegate_closeout_then_clean' | 'keep_changes_c
     modalBusy = false
     modalError = `清理失败：${failure instanceof Error ? failure.message : String(failure)}`
     renderModal()
+  }
+}
+
+/* ------------------------------------------------------------------ modal (view D: todo) */
+
+function updateTodoSubmitState(): void {
+  const submit = todoModalRoot.querySelector<HTMLButtonElement>('[data-role="todo-submit"]')
+  const titleInput = todoModalRoot.querySelector<HTMLInputElement>('[data-role="todo-title-input"]')
+  if (!submit || !titleInput) return
+  submit.disabled = todoBusy || titleInput.value.trim().length === 0
+}
+
+function renderTodoModal(): void {
+  if (!todoModal) {
+    todoModalRoot.innerHTML = ''
+    refreshBoardLock()
+    return
+  }
+  const isEdit = todoModal.mode === 'edit'
+  const dialogTitle = isEdit ? '编辑待办事项' : '创建待办事项'
+  const primary = isEdit ? '保存修改' : '创建待办'
+  todoModalRoot.innerHTML = `
+    <div class="tf-modal-backdrop" data-role="todo-backdrop">
+      <div class="tf-modal tf-todo-modal" role="dialog" aria-modal="true" aria-labelledby="tf-todo-heading">
+        <div class="tf-modal__head">
+          <div class="tf-modal__title-row">
+            <h2 class="tf-headline-sm tf-modal__title" id="tf-todo-heading">${dialogTitle}</h2>
+            <button class="tf-icon-btn" type="button" data-role="todo-close" aria-label="关闭" title="关闭"${todoBusy ? ' disabled' : ''}>${icon('close', 18)}</button>
+          </div>
+        </div>
+        <form class="tf-todo-form" data-role="todo-form" novalidate>
+          <div class="tf-field">
+            <label class="tf-field__label" for="tf-todo-title-input">要做什么 <span class="tf-danger">*</span></label>
+            <input id="tf-todo-title-input" class="tf-input" type="text" data-role="todo-title-input" value="${escapeHtml(todoModal.title)}" placeholder="补齐 OAuth2 PKCE 降级单测" autocomplete="off" />
+            <p class="tf-todo-validation tf-hidden" data-role="todo-validation">请输入待办标题</p>
+          </div>
+          <div class="tf-field">
+            <label class="tf-field__label" for="tf-todo-desc-input">补充说明与验收目标（可选）</label>
+            <textarea id="tf-todo-desc-input" class="tf-input tf-todo-textarea" rows="4" data-role="todo-desc-input" placeholder="填写背景、约束条件或期望验收标准…">${escapeHtml(todoModal.description)}</textarea>
+          </div>
+          <p class="tf-todo-hint">创建后将加入「待分配」列，点击「开始」或拖入「进行中」列即可自动创建编排会话。</p>
+          ${todoError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(todoError)}</span></div>` : ''}
+          <div class="tf-todo-foot">
+            <button class="tf-ghost-btn" type="button" data-role="todo-cancel"${todoBusy ? ' disabled' : ''}>取消</button>
+            <button class="tf-primary-btn" type="submit" data-role="todo-submit"${todoBusy ? ' disabled' : ''}>${todoBusy ? (isEdit ? '保存中…' : '创建中…') : primary}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `
+  refreshBoardLock()
+  updateTodoSubmitState()
+}
+
+function openTodoModal(mode: 'create' | 'edit', card?: BoardCard): void {
+  todoModal = {
+    mode,
+    ...(mode === 'edit' && card?.todo ? { id: card.todo.id, title: card.todo.title, description: card.todo.description } : { title: '', description: '' }),
+  }
+  todoBusy = false
+  todoError = null
+  todoLastFocus = document.activeElement as HTMLElement | null
+  renderTodoModal()
+  const input = todoModalRoot.querySelector<HTMLInputElement>('[data-role="todo-title-input"]')
+  input?.focus()
+  input?.setSelectionRange(input.value.length, input.value.length)
+}
+
+function closeTodoModal(): void {
+  todoModal = null
+  todoBusy = false
+  todoError = null
+  renderTodoModal()
+  todoLastFocus?.focus()
+  todoLastFocus = null
+}
+
+async function submitTodo(): Promise<void> {
+  if (!todoModal || todoBusy) return
+  const titleInput = todoModalRoot.querySelector<HTMLInputElement>('[data-role="todo-title-input"]')
+  const descInput = todoModalRoot.querySelector<HTMLTextAreaElement>('[data-role="todo-desc-input"]')
+  const title = titleInput?.value.trim() ?? ''
+  const description = descInput?.value ?? ''
+  if (title.length === 0) {
+    const validation = todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')
+    validation?.classList.remove('tf-hidden')
+    titleInput?.focus()
+    return
+  }
+  todoBusy = true
+  todoError = null
+  const submit = todoModalRoot.querySelector<HTMLButtonElement>('[data-role="todo-submit"]')
+  if (submit) {
+    submit.disabled = true
+    submit.textContent = todoModal.mode === 'edit' ? '保存中…' : '创建中…'
+  }
+  try {
+    const answer =
+      todoModal.mode === 'edit' && todoModal.id
+        ? await orca.plugin.request('taskflow.updateTodo', { id: todoModal.id, title, description })
+        : await orca.plugin.request('taskflow.createTodo', { title, description })
+    if (!answer.ok) {
+      todoBusy = false
+      todoError = answer.message ?? '保存失败'
+      todoModal.title = title
+      todoModal.description = description
+      renderTodoModal()
+      return
+    }
+    const message = todoModal.mode === 'edit' ? '已保存待办' : '已创建待办'
+    closeTodoModal()
+    showToast(message)
+    await load(true)
+  } catch (failure) {
+    todoBusy = false
+    todoError = `保存失败：${failure instanceof Error ? failure.message : String(failure)}`
+    todoModal.title = title
+    todoModal.description = description
+    renderTodoModal()
   }
 }
 
@@ -660,20 +894,60 @@ async function inspectCard(cardId: string): Promise<void> {
 async function startTodo(cardId: string): Promise<void> {
   const card = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
   const todo = card?.todo
-  if (!todo) return
+  if (!todo || startingTodoIds.has(todo.id)) return
+  startingTodoIds.add(todo.id)
+  renderColumns()
   try {
-    const answer = await orca.plugin.request(
-      'taskflow.startTodo',
-      { id: todo.id },
-      { timeoutMs: 120_000 },
-    )
+    const answer = await orca.plugin.request('taskflow.startTodo', { id: todo.id }, { timeoutMs: 120_000 })
+    startingTodoIds.delete(todo.id)
     showToast(answer.ok ? answer.message || '已创建编排会话' : answer.message)
     await load(true)
   } catch (failure) {
+    startingTodoIds.delete(todo.id)
     error = `创建编排会话失败：${failure instanceof Error ? failure.message : String(failure)}`
     renderError()
     await load(true)
   }
+}
+
+async function deleteTodo(todoId: string): Promise<void> {
+  try {
+    const answer = await orca.plugin.request('taskflow.deleteTodo', { id: todoId })
+    showToast(answer.ok ? '已删除待办' : answer.message ?? '删除失败')
+    await load(true)
+  } catch (failure) {
+    error = `删除待办失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
+  }
+}
+
+async function focusFlowNode(nodeId: string): Promise<void> {
+  try {
+    const answer = await orca.plugin.request('taskflow.focusNode', { nodeId })
+    if (answer.ok && answer.highlightedNodeId) {
+      if (snapshot) snapshot = { ...snapshot, focus: { ...snapshot.focus, highlightedNodeId: answer.highlightedNodeId } }
+      showToast('已打开对话')
+    } else if (!answer.ok) {
+      showToast(answer.message || '打开对话失败')
+    }
+  } catch (failure) {
+    error = `打开对话失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
+  }
+}
+
+function toggleNode(nodeId: string): void {
+  if (expandedNodes.has(nodeId)) expandedNodes.delete(nodeId)
+  else expandedNodes.add(nodeId)
+  // Replace just this item, so expanding never resets the column's scroll position.
+  const item = columns.querySelector<HTMLElement>(`.tf-embedded__item[data-node-id="${CSS.escape(nodeId)}"]`)
+  if (!item) return
+  const node = snapshot?.cards.flatMap((card) => card.embeddedNodes).find((entry) => entry.nodeId === nodeId)
+  if (!node) return
+  const holder = document.createElement('div')
+  holder.innerHTML = embeddedRow(node)
+  const replacement = holder.firstElementChild
+  if (replacement) item.replaceWith(replacement)
 }
 
 async function moveToDone(cardId: string): Promise<void> {
@@ -718,7 +992,9 @@ function showDropzone(lane: LaneId): void {
   holder.innerHTML = dropzoneHtml(lane)
   const node = holder.firstElementChild
   if (!node) return
-  body.appendChild(node)
+  const list = body.querySelector<HTMLElement>('.tf-column__list')
+  if (list) list.prepend(node)
+  else body.prepend(node)
   body.closest('.tf-column')?.classList.add('is-drop-target')
   dropLane = lane
 }
@@ -756,7 +1032,6 @@ columns.addEventListener('dragover', (event) => {
   if (!body || !draggingCardId) return
   const lane = body.dataset.laneBody as LaneId | undefined
   if (!lane) return
-  // The drop must be accepted even for a derived lane, so the person gets the gentle explanation.
   event.preventDefault()
   if (event.dataTransfer) event.dataTransfer.dropEffect = allowedDrop(lane) ? 'move' : 'none'
   if (allowedDrop(lane)) showDropzone(lane)
@@ -805,37 +1080,85 @@ columns.addEventListener('drop', (event) => {
 
 /* ------------------------------------------------------------------ events */
 
+function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
+  const focusable = [...container.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter(
+    (element) => element.offsetParent !== null,
+  )
+  if (focusable.length === 0) return
+  const first = focusable[0]!
+  const last = focusable[focusable.length - 1]!
+  const active = document.activeElement as HTMLElement | null
+  if (event.shiftKey && (active === first || !container.contains(active))) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
 document.addEventListener('click', (event) => {
   const target = event.target as HTMLElement | null
+  if (target?.closest('#todo-modal-root')) return // handled by the todo modal's own listeners
+
   const actionElement = target?.closest<HTMLElement>('[data-action]')
   const action = actionElement?.dataset.action
-  if (action === 'clear-filters') {
-    query = ''
-    searchInput.value = ''
-    botFilterValue = 'all'
-    repoFilterValue = 'all'
-    driftOnly = false
-    botFilter.value = 'all'
-    repoFilter.value = 'all'
-    render()
-    return
+  if (action) {
+    if (action === 'clear-filters') {
+      query = ''
+      searchInput.value = ''
+      repoFilterValue = 'all'
+      repoFilter.value = 'all'
+      render()
+      return
+    }
+    if (action === 'retry') {
+      error = null
+      renderError()
+      void load(true)
+      return
+    }
+    if (action === 'inspect') {
+      const cardId = actionElement?.dataset.cardId
+      if (cardId) void inspectCard(cardId)
+      return
+    }
+    if (action === 'start-todo') {
+      const cardId = actionElement?.dataset.cardId
+      if (cardId) void startTodo(cardId)
+      return
+    }
+    if (action === 'create-todo') {
+      openTodoModal('create')
+      return
+    }
+    if (action === 'edit-todo') {
+      const todoId = actionElement?.dataset.todoId
+      const card = snapshot?.cards.find((candidate) => candidate.todo?.id === todoId)
+      if (card) openTodoModal('edit', card)
+      return
+    }
+    if (action === 'delete-todo') {
+      const todoId = actionElement?.dataset.todoId
+      if (todoId) void deleteTodo(todoId)
+      return
+    }
+    if (action === 'toggle-node') {
+      const nodeId = actionElement?.dataset.nodeId
+      if (nodeId) toggleNode(nodeId)
+      return
+    }
+    if (action === 'open-node') {
+      const nodeId = actionElement?.dataset.nodeId
+      if (nodeId) void focusFlowNode(nodeId)
+      return
+    }
+    if (action === 'config-orchestrator') {
+      drawer.open()
+      return
+    }
   }
-  if (action === 'retry') {
-    error = null
-    renderError()
-    void load(true)
-    return
-  }
-  if (action === 'inspect') {
-    const cardId = actionElement?.dataset.cardId
-    if (cardId) void inspectCard(cardId)
-    return
-  }
-  if (action === 'start-todo') {
-    const cardId = actionElement?.dataset.cardId
-    if (cardId) void startTodo(cardId)
-    return
-  }
+
   const modalRole = target?.closest<HTMLElement>('[data-role]')?.dataset.role
   if (modalRole) {
     if (modalRole === 'modal-close') {
@@ -872,6 +1195,23 @@ document.addEventListener('click', (event) => {
 })
 
 document.addEventListener('keydown', (event) => {
+  if (todoModal) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (!todoBusy) closeTodoModal()
+      return
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault()
+      void submitTodo()
+      return
+    }
+    if (event.key === 'Tab') {
+      trapFocus(todoModalRoot, event)
+      return
+    }
+    return
+  }
   if (modal) {
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -879,18 +1219,8 @@ document.addEventListener('keydown', (event) => {
       return
     }
     if (event.key === 'Tab') {
-      const focusable = [...modalRoot.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)')]
-      if (focusable.length === 0) return
-      const first = focusable[0]!
-      const last = focusable[focusable.length - 1]!
-      const active = document.activeElement as HTMLElement | null
-      if (event.shiftKey && (active === first || !modalRoot.contains(active))) {
-        event.preventDefault()
-        last.focus()
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault()
-        first.focus()
-      }
+      trapFocus(modalRoot, event)
+      return
     }
     return
   }
@@ -899,7 +1229,44 @@ document.addEventListener('keydown', (event) => {
   if (!card) return
   event.preventDefault()
   const found = snapshot?.cards.find((candidate) => candidate.cardId === card.dataset.cardId)
-  if (found) void selectCard(found)
+  if (found && !found.todo) void selectCard(found)
+})
+
+// Todo modal interactions: it lives outside the board, so it gets its own delegated listeners.
+todoModalRoot.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement | null
+  const roleElement = target?.closest<HTMLElement>('[data-role]')
+  const role = roleElement?.dataset.role
+  if (role === 'todo-close' || role === 'todo-cancel') {
+    if (!todoBusy) closeTodoModal()
+    return
+  }
+  if (role === 'todo-backdrop') {
+    const backdrop = target?.closest<HTMLElement>('[data-role="todo-backdrop"]')
+    if (!todoBusy && backdrop && event.target === backdrop) closeTodoModal()
+  }
+})
+
+// Enable / disable the primary button live; reveal the "required" hint on blur.
+todoModalRoot.addEventListener('input', (event) => {
+  const target = event.target as HTMLElement | null
+  if (target?.dataset.role !== 'todo-title-input') return
+  const validation = todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')
+  if (validation && (target as HTMLInputElement).value.trim().length > 0) validation.classList.add('tf-hidden')
+  updateTodoSubmitState()
+})
+
+todoModalRoot.addEventListener('focusout', (event) => {
+  const target = event.target as HTMLElement | null
+  if (target?.dataset.role !== 'todo-title-input') return
+  if ((target as HTMLInputElement).value.trim().length === 0) {
+    todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')?.classList.remove('tf-hidden')
+  }
+})
+
+todoModalRoot.addEventListener('submit', (event) => {
+  event.preventDefault()
+  void submitTodo()
 })
 
 modalRoot.addEventListener('change', (event) => {
@@ -914,19 +1281,8 @@ searchInput.addEventListener('input', () => {
   renderColumns()
 })
 
-botFilter.addEventListener('change', () => {
-  botFilterValue = botFilter.value
-  renderColumns()
-})
-
 repoFilter.addEventListener('change', () => {
   repoFilterValue = repoFilter.value
-  renderColumns()
-})
-
-driftToggle.addEventListener('click', () => {
-  driftOnly = !driftOnly
-  driftToggle.setAttribute('aria-pressed', driftOnly ? 'true' : 'false')
   renderColumns()
 })
 
@@ -939,6 +1295,10 @@ refreshButton.addEventListener('click', () => void refreshNow())
 settingsButton.addEventListener('click', () => drawer.open())
 watchdogPill.addEventListener('click', () => watchdogDrawer.open(watchdogPill))
 orchestratorPill.addEventListener('click', () => drawer.open())
+orchestratorBanner.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('[data-action="config-orchestrator"]')) drawer.open()
+})
 
 orca.plugin.on('taskflow.snapshot', (next) => {
   snapshot = next

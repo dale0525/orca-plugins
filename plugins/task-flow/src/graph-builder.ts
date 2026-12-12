@@ -289,10 +289,12 @@ function flowStatusOfWorkState(state: WorkerState): FlowCardStatus {
 
 /** A local todo as a「待分配」card; it carries the todo so the board can start it. */
 export function buildTodoCard(todo: LocalTodo, now: number): BoardCard {
+  const initials = initialsAvatar(todo.title)
   return {
     cardId: todo.id,
     orchestratorChatId: todo.id,
     orchestratorBotId: null,
+    avatar: { kind: 'initials', value: initials.value, tone: initials.tone },
     title: todo.title,
     lane: 'unassigned',
     subStatus: todo.starting ? '创建编排会话中…' : '待分配',
@@ -1057,9 +1059,8 @@ export function buildGraph(input: GraphInput): GraphResult {
     const { node, stats } = built
     const nodes = [node, ...stats.descendants]
     const driftAlerts = nodes.flatMap((candidate) => candidate.driftAlerts)
-    trees.push({ root: node, nodes, driftAlerts, generatedAt: input.now })
-
     const treeFlowNodes = buildFlowNodesForTree(node)
+    trees.push({ root: node, nodes, flowNodes: treeFlowNodes, driftAlerts, generatedAt: input.now })
     for (const flowNode of treeFlowNodes) {
       flowNodes.push(flowNode)
       flowNodeCard[flowNode.nodeId] = rootId
@@ -1126,6 +1127,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       cardId: rootId,
       orchestratorChatId: rootId,
       orchestratorBotId: node.botId,
+      avatar: botAvatarFor(node.botId, node.botName),
       title: node.chatTitle,
       lane,
       subStatus,
@@ -1208,6 +1210,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       trees.unshift({
         root: built.node,
         nodes,
+        flowNodes: buildFlowNodesForTree(built.node),
         driftAlerts: nodes.flatMap((candidate) => candidate.driftAlerts),
         generatedAt: input.now,
       })

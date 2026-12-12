@@ -942,3 +942,345 @@ body {
   opacity: 0.6;
   animation: tf-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
+
+/* ================================================================ 0.3.0 board */
+
+.tf-collapse-toggle__icon {
+  display: inline-flex;
+  color: var(--tf-text-muted);
+}
+
+.tf-column__sub {
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.02em;
+  font-weight: 500;
+  color: var(--tf-text-muted);
+  white-space: nowrap;
+}
+
+.tf-column__check {
+  display: inline-flex;
+  color: var(--tf-success);
+}
+
+.tf-orch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-accent-soft);
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-orch-banner__text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--tf-accent);
+}
+
+/* 「待分配」sticky create-todo primary button, pinned to the top while the column scrolls */
+.tf-create-todo {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 32px;
+  flex: 0 0 auto;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  transition: filter 0.15s ease;
+}
+
+.tf-create-todo:hover {
+  filter: brightness(1.08);
+}
+
+.tf-column__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-column__empty--dashed {
+  border-style: dashed;
+}
+
+/* ---------------------------------------------------------------- todo card */
+
+.tf-todo-card {
+  gap: 0;
+}
+
+.tf-todo-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-todo-card__title {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--tf-text);
+  overflow-wrap: anywhere;
+}
+
+.tf-todo-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.tf-todo-card__desc {
+  margin-top: 6px;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.tf-todo-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.tf-todo-card__time {
+  flex: 0 0 auto;
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.tf-todo-card__start {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.02em;
+  font-weight: 600;
+  transition: filter 0.15s ease;
+}
+
+.tf-todo-card__start:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+/* ---------------------------------------------------------------- orchestrator card */
+
+.tf-orch-card__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-orch-card__title {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--tf-text);
+  overflow-wrap: anywhere;
+  align-self: center;
+}
+
+.tf-orch-card__head .tf-flow-status {
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.tf-orch-summary {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.tf-orch-summary--danger {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+.tf-orch-summary--confirm {
+  border-color: var(--tf-confirm-line);
+  background: var(--tf-confirm-soft);
+  color: var(--tf-confirm);
+}
+
+/* ---------------------------------------------------------------- embedded downstream list */
+
+.tf-embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.tf-embedded__item {
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  overflow: hidden;
+}
+
+.tf-embedded__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--tf-text);
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.tf-embedded__row:hover {
+  background: var(--tf-hover);
+}
+
+.tf-embedded__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--tf-text);
+}
+
+.tf-embedded__caret {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--tf-text-muted);
+}
+
+.tf-embedded__body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--tf-border);
+  background: var(--tf-surface);
+}
+
+.tf-embedded__full {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--tf-text);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.tf-embedded__meta {
+  color: var(--tf-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.tf-embedded__project {
+  color: var(--tf-accent);
+  min-width: 0;
+}
+
+.tf-embedded__open {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  height: 24px;
+  margin-top: 2px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+.tf-embedded__open:hover {
+  background: var(--tf-hover);
+}
+
+/* ---------------------------------------------------------------- todo modal (view D) */
+
+.tf-todo-modal {
+  width: 480px;
+  max-width: 100%;
+}
+
+.tf-todo-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+}
+
+.tf-todo-textarea {
+  height: auto;
+  min-height: 92px;
+  padding: 8px;
+  resize: none;
+  line-height: 18px;
+}
+
+.tf-todo-validation {
+  margin: 0;
+  color: var(--tf-danger);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-todo-hint {
+  margin: 0;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-todo-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+

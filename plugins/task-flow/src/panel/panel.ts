@@ -1,25 +1,16 @@
-// The right-docked panel: one orchestrator session's local relation tree. No overview, no tabs —
-// the root chat, its downstream bots, their workers and the code context underneath, plus the two
-// jump actions the design offers (focus a node, open the full board).
+// The right-docked panel: one orchestrator session's local relation tree drawn as a vertical flow.
+// Every bot chat and every worker conversation is its own card, laid out by `parentNodeId` depth and
+// joined by real SVG orthogonal connectors. No overview, no tabs, no `Bots / ...` path label — each
+// card carries its own avatar, status and agent/runtime, and jumps to the middle bar on click.
 import {
-  LANE_TITLES,
   type DriftAlert,
-  type LaneId,
-  type SessionNode,
+  type FlowCardNode,
   type Snapshot,
-  type WorkerNode,
-  type WorktreeNode,
 } from '../protocol.ts'
+import { avatarHtml } from '../ui/avatar.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
-import {
-  escapeHtml,
-  formatDuration,
-  itemStatusLabel,
-  laneChipClass,
-  laneDotClass,
-  relativeTime,
-} from '../ui/format.ts'
+import { escapeHtml, flowStatusMeta, relativeTime } from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 
 function must<T extends HTMLElement>(id: string): T {
@@ -53,6 +44,7 @@ let error: string | null = null
 let lastSyncAt = 0
 let timer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let drawFrame = 0
 
 const drawer = mountSettingsDrawer(drawerRoot, {
   snapshot: () => snapshot,
@@ -106,159 +98,106 @@ function showToast(message: string, ms = 3000): void {
   }, ms)
 }
 
-type SessionState = { label: string; dot: string; text: string }
+/* ------------------------------------------------------------------ flow tree */
 
-/** The one state the design's dot column shows for a session: closed > working > blocked > planned > idle. */
-function sessionState(node: SessionNode): SessionState {
-  if (node.closed) return { label: 'Closed', dot: 'tf-dot--idle', text: 'tf-muted' }
-  if (node.workers.some((worker) => worker.active)) {
-    return { label: 'Working', dot: 'tf-dot--success tf-pulse', text: 'tf-success' }
+/** The depth of a flow node, walked up its `parentNodeId` chain. */
+function depthOf(node: FlowCardNode, byId: Map<string, FlowCardNode>): number {
+  let depth = 0
+  let current: FlowCardNode | undefined = node
+  const seen = new Set<string>()
+  while (current?.parentNodeId && byId.has(current.parentNodeId) && !seen.has(current.nodeId)) {
+    seen.add(current.nodeId)
+    depth += 1
+    current = byId.get(current.parentNodeId)
   }
-  if (
-    node.workers.some((worker) => worker.state === 'blocked' || worker.state === 'failed') ||
-    node.items.some((item) => item.status === 'blocked')
-  ) {
-    return { label: 'Blocked', dot: 'tf-dot--danger', text: 'tf-danger' }
-  }
-  if (node.items.some((item) => item.status === 'planned')) {
-    return { label: 'Planned', dot: 'tf-dot--planned', text: 'tf-planned' }
-  }
-  return { label: 'Idle', dot: 'tf-dot--idle', text: 'tf-muted' }
+  return depth
 }
 
-const ITEM_PRIORITY = ['blocked', 'needs_you', 'in_progress', 'waiting', 'planned']
-
-function primaryItem(node: SessionNode): { number: number | null; status: string } | null {
-  const open = node.items.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
-  const pool = open.length > 0 ? open : node.items
-  if (pool.length === 0) return null
-  const ranked = [...pool].sort((left, right) => {
-    const leftRank = ITEM_PRIORITY.indexOf(left.status)
-    const rightRank = ITEM_PRIORITY.indexOf(right.status)
-    return (leftRank < 0 ? 99 : leftRank) - (rightRank < 0 ? 99 : rightRank)
-  })
-  const item = ranked[0]!
-  return { number: item.number, status: item.status }
-}
-
-function workerLabel(worker: WorkerNode): string {
-  const parts = [worker.agent && worker.agent !== 'unknown' ? worker.agent : 'agent']
-  if (worker.model) parts.push(worker.model)
-  const elapsed = formatDuration(worker.elapsedMs)
-  if (elapsed !== '—') parts.push(elapsed)
-  return parts.join(' · ')
-}
-
-function workerBadge(worker: WorkerNode): string {
-  if (worker.state === 'blocked' || worker.state === 'failed') {
-    return `<span class="tf-chip tf-chip--danger tf-label-sm">已阻塞</span>`
-  }
-  if (worker.state === 'waiting') return `<span class="tf-chip tf-label-sm">等待</span>`
-  return ''
-}
-
-function workerRow(worker: WorkerNode, chatId: string): string {
-  const target = worker.chatId ?? chatId
-  const highlighted = snapshot?.focus.highlightedNodeId === `worker:${worker.dispatchId}`
-  return `
-    <div class="tf-tree__item">
-      <span class="tf-tree__elbow tf-tree__elbow--worker"></span>
-      <div class="tf-worker${highlighted ? ' is-highlighted' : ''}" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(target)}" aria-label="Worker ${escapeHtml(workerLabel(worker))}">
-        <div class="tf-worker__main">
-          <span class="tf-dot ${worker.active ? 'tf-dot--success tf-pulse' : worker.state === 'blocked' || worker.state === 'failed' ? 'tf-dot--danger' : 'tf-dot--idle'}"></span>
-          <span class="tf-worker__label${worker.active ? '' : ' tf-muted'}" title="${escapeHtml(workerLabel(worker))}">${escapeHtml(workerLabel(worker))}</span>
-        </div>
-        <div class="tf-bot__side">
-          ${workerBadge(worker)}
-          <button class="tf-icon-btn tf-jump" type="button" data-action="focus" data-chat-id="${escapeHtml(target)}" title="聚焦跳转" aria-label="聚焦跳转到该 Worker 会话">
-            ${icon('arrow-right', 15)}
-          </button>
-        </div>
-      </div>
-    </div>
-  `
-}
-
-function botNode(node: SessionNode, nested: boolean): string {
-  const state = sessionState(node)
-  const item = primaryItem(node)
-  const chip = item
-    ? `<span class="tf-item-chip">${item.number !== null ? `#${item.number} · ` : ''}${escapeHtml(itemStatusLabel(item.status))}</span>`
+function flowCardHtml(node: FlowCardNode, depth: number, highlighted: boolean): string {
+  const status = flowStatusMeta(node.status)
+  const agentLabel =
+    node.agent && node.model ? `${node.agent} · ${node.model}` : node.agent ? node.agent : node.model ?? ''
+  const time = relativeTime(node.startedAt ?? node.lastActivityAt, Date.now())
+  const projectBranch = [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ')
+  const name = node.botName || node.title
+  const badge = `<span class="tf-flow-status tf-flow-status--${status.tone}"><span class="tf-flow-status__dot${status.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(status.label)}</span>`
+  const currentBadge = highlighted ? `<span class="tf-flow-card__current">当前</span>` : ''
+  const projectLine = projectBranch
+    ? `<div class="tf-flow-card__project tf-mono-sm tf-truncate" title="${escapeHtml(projectBranch)}">${escapeHtml(projectBranch)}</div>`
     : ''
-  const name = node.botName ?? node.chatTitle
-  const workers = node.workers.map((worker) => workerRow(worker, node.chatId)).join('')
-  const children = node.children.map((child) => botNode(child, true)).join('')
-  const highlighted = snapshot?.focus.highlightedNodeId === `session:${node.chatId}`
-  const nestedContent =
-    workers || children
-      ? `<div class="tf-tree tf-tree--nested" role="group">${workers}${children}</div>`
-      : ''
   return `
-    <div class="tf-tree__item">
-      <span class="tf-tree__elbow ${nested ? 'tf-tree__elbow--nested-bot' : 'tf-tree__elbow--bot'}"></span>
-      <div class="tf-bot${highlighted ? ' is-highlighted' : ''}" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(node.chatId)}" aria-label="${escapeHtml(`${name} ${state.label}`)}">
-        <div class="tf-bot__main">
-          <span class="tf-dot tf-dot--7 ${state.dot}"></span>
-          <span class="tf-bot__name tf-title-sm" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-          <span class="tf-bot__state ${state.text}">${escapeHtml(state.label)}</span>
-        </div>
-        <div class="tf-bot__side">
-          ${chip}
-          <button class="tf-icon-btn tf-jump" type="button" data-action="focus" data-chat-id="${escapeHtml(node.chatId)}" title="聚焦跳转" aria-label="聚焦跳转到 ${escapeHtml(name)}">
-            ${icon('arrow-right', 15)}
-          </button>
+    <div class="tf-flow-node" data-node-id="${escapeHtml(node.nodeId)}" data-parent-node-id="${escapeHtml(node.parentNodeId ?? '')}" style="padding-left:${depth * 20}px">
+      <div class="tf-flow-card${highlighted ? ' is-current' : ''}" role="button" tabindex="0" data-node-id="${escapeHtml(node.nodeId)}" data-status="${escapeHtml(node.status)}" aria-label="${escapeHtml(`${name} ${node.title} ${status.label}`)}">
+        ${currentBadge}
+        <div class="tf-flow-card__row">
+          ${avatarHtml(node.avatar, 'lg')}
+          <div class="tf-flow-card__main">
+            <div class="tf-flow-card__name-row">
+              <span class="tf-flow-card__name tf-title-sm tf-truncate" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+              ${badge}
+            </div>
+            <div class="tf-flow-card__title tf-clamp-2" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</div>
+            <div class="tf-flow-card__meta">
+              <span class="tf-flow-card__agent tf-mono-sm tf-truncate" title="${escapeHtml(agentLabel)}">${escapeHtml(agentLabel)}</span>
+              <span class="tf-flow-card__time tf-mono-sm">${escapeHtml(time)}</span>
+            </div>
+            ${projectLine}
+          </div>
         </div>
       </div>
-      ${nestedContent}
     </div>
   `
 }
 
-function worktreeBadges(worktree: WorktreeNode): string {
-  const badges: string[] = []
-  if (worktree.pr) {
-    badges.push(
-      `<span class="tf-chip tf-chip--md tf-chip--success tf-mono-sm"><span class="tf-dot tf-dot--success"></span>PR ${escapeHtml(worktree.pr)}</span>`,
-    )
-  }
-  if (worktree.isDirty || worktree.aheadCount > 0) {
-    const files = `${worktree.changedFiles.length} files modified`
-    const ahead = worktree.aheadCount > 0 ? ` · ${worktree.aheadCount} unpushed` : ''
-    badges.push(`<span class="tf-chip tf-chip--md tf-chip--warning tf-mono-sm">${escapeHtml(files + ahead)}</span>`)
-  } else if (worktree.hasUpstream) {
-    badges.push(`<span class="tf-chip tf-chip--md tf-mono-sm">工作区干净</span>`)
-  }
-  return badges.join('')
+/** Redraw the orthogonal connectors once the browser has laid the cards out. */
+function scheduleDrawConnectors(): void {
+  if (drawFrame) cancelAnimationFrame(drawFrame)
+  drawFrame = requestAnimationFrame(() => {
+    drawFrame = requestAnimationFrame(() => drawConnectors())
+  })
 }
 
-function projectSection(tree: Snapshot['tree']): string {
-  if (!tree) return ''
-  const byPath = new Map<string, WorktreeNode>()
-  for (const node of tree.nodes) {
-    for (const worktree of node.worktrees) {
-      if (!byPath.has(worktree.path)) byPath.set(worktree.path, worktree)
-    }
-  }
-  if (byPath.size === 0) return ''
-  const rows = [...byPath.values()]
-    .map((worktree) => {
-      const repo = worktree.repo ?? worktree.path.split('/').filter(Boolean).pop() ?? '—'
-      const branch = worktree.branch ?? '（无分支）'
-      return `
-        <div class="tf-projects__row">
-          ${icon('tree', 15)}
-          <span class="tf-projects__path" title="${escapeHtml(`${repo} / ${branch}`)}">${escapeHtml(repo)} <span class="tf-projects__sep">/</span> ${escapeHtml(branch)}</span>
-        </div>
-        <div class="tf-projects__badges">${worktreeBadges(worktree)}</div>
-      `
+function drawConnectors(): void {
+  const svg = main.querySelector<SVGSVGElement>('.tf-flow-connectors')
+  const list = main.querySelector<HTMLElement>('.tf-flow-list')
+  if (!svg || !list) return
+  const mainRect = main.getBoundingClientRect()
+  const scrollTop = main.scrollTop
+  const nodeEls = Array.from(list.querySelectorAll<HTMLElement>('.tf-flow-node'))
+  const geometry = new Map<
+    string,
+    { parent: string | null; left: number; bottom: number; midY: number }
+  >()
+  for (const nodeEl of nodeEls) {
+    const card = nodeEl.querySelector<HTMLElement>('.tf-flow-card')
+    if (!card) continue
+    const nodeId = nodeEl.dataset.nodeId ?? ''
+    const rect = card.getBoundingClientRect()
+    geometry.set(nodeId, {
+      parent: nodeEl.dataset.parentNodeId || null,
+      left: rect.left - mainRect.left,
+      bottom: rect.bottom - mainRect.top + scrollTop,
+      midY: (rect.top + rect.bottom) / 2 - mainRect.top + scrollTop,
     })
-    .join('')
-  return `<section class="tf-projects">${rows}</section>`
-}
-
-function laneTitleOf(chatId: string): string | null {
-  const session = snapshot?.sessions.find((candidate) => candidate.chatId === chatId)
-  return session ? LANE_TITLES[session.lane] : null
+  }
+  svg.setAttribute('width', String(main.scrollWidth))
+  svg.setAttribute('height', String(main.scrollHeight))
+  svg.setAttribute('viewBox', `0 0 ${Math.max(main.scrollWidth, 1)} ${Math.max(main.scrollHeight, 1)}`)
+  const parts: string[] = []
+  for (const nodeEl of nodeEls) {
+    const node = geometry.get(nodeEl.dataset.nodeId ?? '')
+    if (!node || !node.parent) continue
+    const parent = geometry.get(node.parent)
+    if (!parent) continue
+    const startX = parent.left + 10
+    const startY = parent.bottom
+    const endX = node.left
+    const endY = node.midY
+    const active = (nodeEl.querySelector<HTMLElement>('.tf-flow-card')?.dataset.status ?? '') === 'working'
+    const d = `M ${startX} ${startY} V ${endY} H ${endX}`
+    parts.push(`<path d="${d}" class="tf-flow-line ${active ? 'tf-flow-line--active' : 'tf-flow-line--static'}"></path>`)
+  }
+  svg.innerHTML = parts.join('')
 }
 
 function renderMain(): void {
@@ -271,12 +210,12 @@ function renderMain(): void {
     // An error and an empty board are different answers; never show both at once.
     if (error) {
       main.innerHTML = `
-      <div class="tf-empty tf-empty--error">
-        <p class="tf-title-md tf-empty__title">${icon('warning', 16)} 无法读取会话快照</p>
-        <p class="tf-empty__hint">${escapeHtml(error)}</p>
-        <button class="tf-secondary-btn" type="button" data-action="retry">重试</button>
-      </div>
-    `
+        <div class="tf-empty tf-empty--error">
+          <p class="tf-title-md tf-empty__title">${icon('warning', 16)} 无法读取会话快照</p>
+          <p class="tf-empty__hint">${escapeHtml(error)}</p>
+          <button class="tf-secondary-btn" type="button" data-action="retry">重试</button>
+        </div>
+      `
       return
     }
     main.innerHTML = `
@@ -288,35 +227,18 @@ function renderMain(): void {
     `
     return
   }
-
-  const root = tree.root
-  const lane = laneTitleOf(root.chatId)
-  const rootLane = snapshot?.sessions.find((session) => session.chatId === root.chatId)?.lane
-  const rootWorkers = root.workers.map((worker) => workerRow(worker, root.chatId)).join('')
-  const children = root.children.map((child) => botNode(child, false)).join('')
-  const treeBody =
-    rootWorkers || children ? `<div class="tf-tree" role="tree" aria-label="会话关联树">${rootWorkers}${children}</div>` : ''
-  const emptyHint =
-    rootWorkers || children
-      ? ''
-      : `<p class="tf-hint">${icon('robot', 14)}<span>暂无下游 Bot 或 Worker</span></p>`
-
-  main.innerHTML = `
-    <div class="tf-root-card">
-      <h1 class="tf-title-md tf-root-card__title" title="${escapeHtml(root.chatTitle)}">${escapeHtml(root.chatTitle)}</h1>
-      <div class="tf-root-card__meta">
-        ${
-          lane && rootLane
-            ? `<span class="tf-chip tf-chip--md ${laneChipClass(rootLane)} tf-label-sm"><span class="tf-dot ${laneDotClass(rootLane)}"></span>${escapeHtml(lane)}</span>`
-            : `<span class="tf-chip tf-chip--md tf-label-sm">未进入泳道</span>`
-        }
-        <span class="tf-mono-sm tf-muted">${escapeHtml(relativeTime(root.lastActivityAt, Date.now()))}</span>
-      </div>
-    </div>
-    ${treeBody}
-    ${emptyHint}
-    ${projectSection(tree)}
-  `
+  main.innerHTML = `<svg class="tf-flow-connectors" id="flow-connectors" aria-hidden="true" focusable="false"></svg><div class="tf-flow-tree" id="flow-tree"></div>`
+  // `main` was replaced; rebind the two nodes we draw into.
+  const freshTree = main.querySelector<HTMLElement>('#flow-tree')
+  if (!freshTree) return
+  const byId = new Map<string, FlowCardNode>()
+  for (const node of tree.flowNodes) byId.set(node.nodeId, node)
+  const highlightedId = snapshot?.focus.highlightedNodeId ?? null
+  const cards = tree.flowNodes
+    .map((node) => flowCardHtml(node, depthOf(node, byId), node.nodeId === highlightedId))
+    .join('')
+  freshTree.innerHTML = `<div class="tf-flow-list">${cards}</div>`
+  scheduleDrawConnectors()
 }
 
 function renderDrift(): void {
@@ -348,7 +270,9 @@ function renderDrift(): void {
 }
 
 function renderError(): void {
-  if (!error) {
+  // With no tree the main area already shows the full error state and its single retry button; a
+  // second retry in the top banner would be the double-重试 contradiction the design forbids.
+  if (!error || !snapshot?.tree) {
     errorBanner.classList.add('tf-hidden')
     errorBanner.innerHTML = ''
     return
@@ -387,7 +311,6 @@ function renderSwitcher(): void {
     )
   }
   select.innerHTML = options.join('')
-  // `selected` above is ignored when the value is missing; setting it here covers that case too.
   select.value = current
   const selectedLabel =
     sessions.find((session) => session.chatId === current)?.title ??
@@ -419,10 +342,10 @@ function render(): void {
   watchdogDrawer.refresh()
 }
 
+/* ------------------------------------------------------------------ data flow */
+
 async function load(force = false): Promise<void> {
   const input: { selectedChatId?: string; refresh?: boolean } = {}
-  // Only a chat the person picked themselves is sent back: echoing an auto-focused chat would lock
-  // the panel and stop it following the Orca workspace.
   const selected = snapshot?.focus.mode === 'selected' ? snapshot.focus.chatId : null
   if (selected) input.selectedChatId = selected
   if (force) input.refresh = true
@@ -469,6 +392,24 @@ async function selectSession(chatId: string): Promise<void> {
   } finally {
     loading = false
     render()
+  }
+}
+
+async function focusFlowNode(nodeId: string): Promise<void> {
+  const node = snapshot?.tree?.flowNodes.find((candidate) => candidate.nodeId === nodeId)
+  try {
+    const answer = await orca.plugin.request('taskflow.focusNode', {
+      nodeId,
+      ...(node ? { focusTarget: node.focusTarget } : {}),
+    })
+    if (snapshot && answer.highlightedNodeId !== null) {
+      snapshot = { ...snapshot, focus: { ...snapshot.focus, highlightedNodeId: answer.highlightedNodeId } }
+      renderMain()
+    }
+    if (!answer.ok) showToast(answer.message || '切换失败')
+  } catch (failure) {
+    error = `聚焦会话失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
   }
 }
 
@@ -542,21 +483,21 @@ document.addEventListener('click', (event) => {
     void load(true)
     return
   }
-  // A tree node's body is itself the jump target.
-  const node = target?.closest<HTMLElement>('.tf-bot, .tf-worker')
-  if (node && !target?.closest('button')) {
-    const chatId = node.dataset.chatId
-    if (chatId) void openNode(chatId)
+  const card = target?.closest<HTMLElement>('.tf-flow-card')
+  if (card && !target?.closest('button')) {
+    const nodeId = card.dataset.nodeId
+    if (nodeId) void focusFlowNode(nodeId)
   }
 })
 
 document.addEventListener('keydown', (event) => {
+  const active = document.activeElement as HTMLElement | null
+  // Only the focused flow card answers Enter / Space, so a button keeps its own activation.
   if (event.key !== 'Enter' && event.key !== ' ') return
-  const node = (event.target as HTMLElement | null)?.closest<HTMLElement>('.tf-bot, .tf-worker')
-  if (!node || (event.target as HTMLElement).closest('button')) return
+  if (!active || !active.classList.contains('tf-flow-card')) return
   event.preventDefault()
-  const chatId = node.dataset.chatId
-  if (chatId) void openNode(chatId)
+  const nodeId = active.dataset.nodeId
+  if (nodeId) void focusFlowNode(nodeId)
 })
 
 select.addEventListener('change', () => {
@@ -567,6 +508,14 @@ settingsButton.addEventListener('click', () => drawer.open())
 watchdogPill.addEventListener('click', () => watchdogDrawer.open(watchdogPill))
 openBoardButton.addEventListener('click', () => void openBoard())
 refreshButton.addEventListener('click', () => void refreshNow())
+
+window.addEventListener('resize', () => scheduleDrawConnectors())
+main.addEventListener('scroll', () => scheduleDrawConnectors(), { passive: true })
+// Card heights change when a title wraps differently after a data refresh; keep the lines in step.
+if (typeof ResizeObserver !== 'undefined') {
+  const observer = new ResizeObserver(() => scheduleDrawConnectors())
+  observer.observe(main)
+}
 
 orca.plugin.on('taskflow.snapshot', (next) => {
   snapshot = next

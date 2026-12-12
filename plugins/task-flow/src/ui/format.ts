@@ -1,6 +1,6 @@
 // Small, pure presentation helpers shared by the right panel and the full-width board. Every
 // string here is derived from the snapshot alone, so both surfaces word the same state the same way.
-import type { LaneId, WorkerNode } from '../protocol.ts'
+import type { FlowCardStatus, LaneId, WorkerNode } from '../protocol.ts'
 
 export function escapeHtml(value: string): string {
   return value
@@ -99,4 +99,48 @@ export function workerLabel(worker: WorkerNode | undefined): string {
   if (!worker) return '—'
   const agent = worker.agent && worker.agent !== 'unknown' ? worker.agent : 'agent'
   return worker.model ? `${agent} · ${worker.model}` : agent
+}
+
+export type FlowStatusTone = 'success' | 'warning' | 'danger' | 'planned' | 'confirm' | 'idle'
+
+export type FlowStatusMeta = { label: string; tone: FlowStatusTone; breathe: boolean }
+
+/** The label, tone and breathing flag for a flow card's status, worded as the design words it. */
+export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
+  switch (status) {
+    case 'working':
+      return { label: 'Working', tone: 'success', breathe: true }
+    case 'planned':
+      return { label: 'Planned', tone: 'planned', breathe: false }
+    case 'waiting':
+      return { label: 'Waiting', tone: 'warning', breathe: false }
+    case 'blocked':
+      return { label: 'Blocked', tone: 'danger', breathe: false }
+    case 'needs_you':
+      return { label: '待确认', tone: 'confirm', breathe: false }
+    case 'closed':
+      return { label: 'Closed', tone: 'idle', breathe: false }
+    case 'done':
+      return { label: 'Done', tone: 'success', breathe: false }
+    case 'failed':
+      return { label: 'Failed', tone: 'danger', breathe: false }
+    default:
+      return { label: 'Idle', tone: 'idle', breathe: false }
+  }
+}
+
+/** The compact `今天 21:15` clock the「待分配」todo cards show in their footer. */
+export function todoClock(timestamp: number, now: number): string {
+  if (!timestamp || timestamp <= 0) return '—'
+  const date = new Date(timestamp)
+  const today = new Date(now)
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  const startOf = (d: Date): number => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const dayDiff = Math.round((startOf(today) - startOf(date)) / 86_400_000)
+  if (dayDiff === 0) return `今天 ${hh}:${mm}`
+  if (dayDiff === 1) return `昨天 ${hh}:${mm}`
+  const mo = String(date.getMonth() + 1).padStart(2, '0')
+  const dd = String(date.getDate()).padStart(2, '0')
+  return `${mo}-${dd} ${hh}:${mm}`
 }

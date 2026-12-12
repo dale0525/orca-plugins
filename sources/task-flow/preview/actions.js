@@ -1,5 +1,6 @@
-/* Preview-only helpers: open the settings drawer or walk a card from「进行中」into「已完成」 so the
-   confirmation modal (view C) can be reviewed at a stable URL. Injected by preview/server.mjs. */
+/* Preview-only helpers: open the settings / watchdog drawer, the create-todo modal (view D) or walk
+   a card from「进行中」into「已完成」so the confirmation modal (view C) can be reviewed at a stable
+   URL. Injected by preview/server.mjs. */
 ;(function () {
   const params = new URLSearchParams(location.search)
   const open = params.get('open')
@@ -38,6 +39,18 @@
         4000,
         function (pill) {
           pill.click()
+        },
+      )
+      return
+    }
+    if (open === 'todo') {
+      waitFor(
+        function () {
+          return document.querySelector('.tf-column[data-lane="unassigned"] [data-action="create-todo"]')
+        },
+        4000,
+        function (button) {
+          button.click()
         },
       )
       return

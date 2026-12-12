@@ -493,3 +493,180 @@ button:disabled {
 .tf-scroll--wide::-webkit-scrollbar-thumb {
   border-radius: 3px;
 }
+
+/* ---------------------------------------------------------------- avatars */
+
+.tf-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  border-radius: var(--tf-r-md);
+  overflow: hidden;
+}
+
+.tf-avatar--lg {
+  width: 28px;
+  height: 28px;
+}
+
+.tf-avatar--sm {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--tf-r-sm);
+}
+
+.tf-avatar--image {
+  background: var(--tf-surface);
+  border: 1px solid var(--tf-border);
+}
+
+.tf-avatar__img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tf-avatar--emoji {
+  background: var(--tf-surface-raised);
+  border: 1px solid var(--tf-border);
+}
+
+.tf-avatar__emoji {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.tf-avatar--sm .tf-avatar__emoji {
+  font-size: 11px;
+}
+
+.tf-avatar--mascot-badge {
+  background: transparent;
+  overflow: visible;
+}
+
+.tf-avatar--mascot-badge svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.tf-avatar--agent {
+  background: var(--tf-surface-raised);
+  border: 1px solid var(--tf-border);
+  color: var(--tf-text-muted);
+  overflow: visible;
+}
+
+.tf-avatar--initials {
+  border: 1px solid transparent;
+  font-family: var(--tf-font-mono);
+  font-weight: 600;
+}
+
+.tf-avatar__initials {
+  font-size: 12px;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.tf-avatar--sm .tf-avatar__initials {
+  font-size: 9px;
+}
+
+.tf-avatar--tone-0 { background: color-mix(in srgb, #3b82f6 20%, var(--tf-surface)); color: #3b82f6; border-color: color-mix(in srgb, #3b82f6 34%, transparent); }
+.tf-avatar--tone-1 { background: color-mix(in srgb, #10b981 20%, var(--tf-surface)); color: #10b981; border-color: color-mix(in srgb, #10b981 34%, transparent); }
+.tf-avatar--tone-2 { background: color-mix(in srgb, #8b5cf6 20%, var(--tf-surface)); color: #8b5cf6; border-color: color-mix(in srgb, #8b5cf6 34%, transparent); }
+.tf-avatar--tone-3 { background: color-mix(in srgb, #f59e0b 20%, var(--tf-surface)); color: #b45309; border-color: color-mix(in srgb, #f59e0b 34%, transparent); }
+.tf-avatar--tone-4 { background: color-mix(in srgb, #f43f5e 20%, var(--tf-surface)); color: #e11d48; border-color: color-mix(in srgb, #f43f5e 34%, transparent); }
+.tf-avatar--tone-5 { background: color-mix(in srgb, #06b6d4 20%, var(--tf-surface)); color: #0891b2; border-color: color-mix(in srgb, #06b6d4 34%, transparent); }
+.tf-avatar--tone-6 { background: color-mix(in srgb, #6366f1 20%, var(--tf-surface)); color: #4f46e5; border-color: color-mix(in srgb, #6366f1 34%, transparent); }
+.tf-avatar--tone-7 { background: color-mix(in srgb, #14b8a6 20%, var(--tf-surface)); color: #0d9488; border-color: color-mix(in srgb, #14b8a6 34%, transparent); }
+
+html.dark .tf-avatar--tone-3 { color: #fbbf24; }
+html.dark .tf-avatar--tone-4 { color: #fb7185; }
+html.dark .tf-avatar--tone-5 { color: #22d3ee; }
+html.dark .tf-avatar--tone-6 { color: #818cf8; }
+html.dark .tf-avatar--tone-7 { color: #2dd4bf; }
+
+/* ---------------------------------------------------------------- flow status chip */
+
+.tf-flow-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.tf-flow-status__dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tf-flow-status--success {
+  color: var(--tf-success);
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+}
+
+.tf-flow-status--warning {
+  color: var(--tf-warning);
+  border-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+}
+
+.tf-flow-status--danger {
+  color: var(--tf-danger);
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+}
+
+.tf-flow-status--planned {
+  color: var(--tf-planned);
+  border-color: var(--tf-planned-line);
+  background: var(--tf-planned-soft);
+}
+
+.tf-flow-status--confirm {
+  color: var(--tf-confirm);
+  border-color: var(--tf-confirm-line);
+  background: var(--tf-confirm-soft);
+}
+
+/* ---------------------------------------------------------------- breathe */
+
+@keyframes tf-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.tf-breathe {
+  animation: tf-breathe 2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tf-breathe {
+    animation: none;
+  }
+}

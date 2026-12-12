@@ -1,6 +1,13 @@
 # Task Flow
 
-编排会话关联面板 + 5 列全宽 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。
+编排会话关联面板 + 5 列全宽 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起把体验升级为三视图落地：**右侧会话流面板（头像卡片 + SVG 正交连线 + 双向联动高亮）**、**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**、**创建 / 编辑待办弹窗**。
+
+## 0.3.0 体验升级
+
+- **视图 A · 右侧会话流面板**：不再是一棵树形大纲，而是一列对话卡片。每个 Bot 对话与每个 Worker 对话各自一张卡片（头像 + 名称 + 状态徽章 + 标题 + `agent · 模型` + 开始时间 + 项目/分支），由真实的 `<svg>` 正交折线（`M/L/H/V`）按 `FlowCardNode.parentNodeId` 层级、根据卡片实际几何位置绘制父子连线；子节点 `working` 时连线为绿色流动虚线，其余为低饱和细实线。双向联动：当卡片对应中间栏当前激活会话（`snapshot.focus.highlightedNodeId`）时，左侧 3px 高对比亮蓝强调边 + 柔和底色 + 右上角「当前」徽章；点击整张卡片调用 `taskflow.focusNode` 切换中间栏并同步高亮。彻底移除 `Bots / ...` 路径标签。
+- **视图 B · 全宽 5 列看板**：「待分配」列即本地待办列表——常驻吸顶「+ 创建待办」主按钮、卡片标题 2 行截断、编辑/删除图标（热区 ≥24px）、可选描述、创建时间与高对比「开始」按钮；支持把待办拖到「进行中」列（拖动时才在列顶显现「释放以创建编排会话并开始」落点槽）即建编排会话。其余 4 列每张顶层卡片**严格只对应 1 个编排 Bot 会话**；未配置编排 Bot 时改为一条简洁引导横幅而非平铺杂乱 Bot 会话。编排卡头部为编排 Bot 头像 + 2 行标题 + 编排状态徽章；「等待/阻塞」「待确认」列只反映编排 Bot 自身状态并附 2 行摘要条；卡内紧凑内嵌下游 Bot/Worker 会话（默认折叠单行、点击原地展开显示 `agent · 模型`、开始时间、项目/分支与「打开对话」按钮，展开状态不因 15s 轮询重置）。「已完成」列保留异步清理进度条、拖入先 `inspectCleanup`（脏态弹视图 C）与折叠 24h 开关。
+- **视图 D · 创建 / 编辑待办弹窗**：480px 居中模态，创建（「创建待办事项」/「创建待办」）与编辑（「编辑待办事项」/「保存修改」）复用同一套模态壳；「要做什么」必填（为空禁用主按钮 + 失焦单行校验），「补充说明与验收目标」可选多行；`Esc` 关闭、Focus Trap、背景锁定、仅点遮罩层本身关闭、`Cmd/Ctrl + Enter` 快捷提交，提交中 loading + 禁用防重，失败保留弹窗并在动作栏上方展示红字错误条。
+- **共享头像工具** `src/ui/avatar.ts`：统一渲染 `AvatarInfo`（上传图 `<img>` 带安全属性 / emoji / 精致 SVG 徽章 / 稳定色调首字母圆形 / Worker 专属终端图标），大号 28px（右侧卡片）与紧凑 18px（看板内嵌行）双尺寸；`src/ui/icons.ts` 补齐 `edit`/`trash`/`terminal`/`play`/`plus`/`chevron-right`/`chevron-down`/`external-link` 等离线内联 SVG。
 
 ## 贡献点
 
@@ -87,7 +94,7 @@ orca plugin check plugins/task-flow
 
 ## 设计稿与本地预览
 
-- 三张 Stitch 定稿 HTML 在仓库根 `docs/design/`（`ca163f…` 右侧面板 / `012c4c…` 5 列看板 / `26c32d…` 收尾保护弹窗），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。
+- 四张 Stitch 定稿 HTML 在仓库根 `docs/design/`（`1794ea6c…` 视图 A 右侧会话流面板 / `8e4ef86d…` 视图 B 5 列全宽看板 / `3124c385…` 视图 D 创建待办弹窗 / `26c32d16…` 视图 C 收尾保护弹窗），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。
 - 两个界面都是**无构建的原生 CSS**（无 `node_modules/`、安装期不构建）：颜色只来自 Orca 注入的 `--orca-*` 变量，语义状态色在 `src/ui/base.css` 里按明暗双主题各定义一次；几何、字号、圆角与间距逐像素对齐定稿稿。
 - 真实浏览器预览（数据来自 `sources/task-flow/preview/mock.js`，只在本地跑，不进入插件运行时与安装包）：
 
@@ -95,7 +102,7 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error`、`?open=modal|drawer|watchdog`。`?open=watchdog` 直接打开健康巡检抽屉（mock 提供额度未续跑、可释放 Worker、残留会话、脏孤儿 Worktree 四类合成数据）。
+预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator`、`?open=modal|todo|drawer|watchdog`。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供额度未续跑、可释放 Worker、残留会话、脏孤儿 Worktree 四类合成数据）。
 
 ## 已知边界
 
