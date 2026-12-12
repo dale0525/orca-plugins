@@ -591,6 +591,86 @@ test('the prompt hook never injects into the orchestrator own turn', async () =>
   }
 })
 
+test('the prompt hook never injects into the orchestrator own session terminals', async () => {
+  const target = state()
+  const home = target.worktrees.find((worktree) => worktree.botHome === true)
+  assert.ok(home)
+  // `worktree ps` names the sessions running in the bot home folder, worker or not.
+  home.agents = [{ orcaSessionId: 'sess-home' }]
+  // `agent list` names the same session by worktree id, with its terminal pane.
+  target.agents = [{ orcaSessionId: 'sess-agent', paneKey: 'pane-agent', worktreeId: 'bot-home', state: 'working' }]
+  const { worker } = await mount(target)
+  try {
+    // `agents.list` reports the bot home's own terminals as well.
+    worker.host.respond('agents.list', {
+      agents: [
+        {
+          terminalId: 'term-home',
+          title: '编排会话',
+          agent: 'pi',
+          state: 'working',
+          stateStartedAt: NOW,
+          sessionId: 'sess-list',
+        },
+      ],
+    })
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    // `agent.status.changed` reports a session no poll has seen yet.
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'bot-home',
+      paneKey: 'pane-event',
+      terminalId: 'term-event',
+      sessionId: 'sess-event',
+      state: 'working',
+      receivedAt: NOW,
+    })
+    // A downstream bot answering the orchestrator with a handoff or a question: neither may be
+    // read as a dispatch to the orchestrator itself.
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:BBBB (orca_session_id:chat-pm) (question) ────',
+      'Subject: 需要裁定',
+      '',
+      '下游把问题回传给编排 Bot。',
+    ].join('\n')
+    const ownTerminals = [
+      'sess-home',
+      'sess-agent',
+      'pane-agent',
+      'term-home',
+      'sess-list',
+      'term-event',
+      'sess-event',
+      'pane-event',
+      'chat-root',
+      'orca_session_id:chat-root',
+    ]
+    for (const terminalId of ownTerminals) {
+      const decision = await worker.hooks.fire('agent.prompt.before', {
+        agent: 'pi',
+        terminalId,
+        prompt,
+        inputKind: 'orchestration',
+      })
+      assert.equal(decision.kind, 'continue')
+      if (decision.kind !== 'continue') return
+      assert.equal(decision.event.prompt, prompt, `${terminalId} 属于编排 Bot，不应被注入下游协议`)
+    }
+    // A downstream terminal still gets the protocol: the guard is not a blanket pass.
+    const downstream = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'pi',
+      terminalId: 'term-pm',
+      prompt,
+      inputKind: 'orchestration',
+    })
+    assert.equal(downstream.kind, 'continue')
+    if (downstream.kind !== 'continue') return
+    assert.ok(downstream.event.prompt.includes(PROTOCOL_MARKER), 'the downstream worker is still gated')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('dragging a reclaimed card back out of done really undoes the cleanup', async () => {
   const target = state()
   settleDownstreamWorker(target)
@@ -769,7 +849,7 @@ test('a cleanup the user starts mid-poll is never overwritten by the stale advan
     assert.equal(kept.cleanupState, 'cleaning')
     release()
     // Wait for the held pass to reach its guard instead of racing it.
-    for (let attempt = 0; attempt < 100 && !worker.logs.some((line) => line.includes('跳过本次写入')); attempt += 1) {
+    for (let attempt = 0; attempt < 100 && !worker.logs.some((line) => line.includes('跳过本次')); attempt += 1) {
       await delay(5)
     }
     clearTimeout(watchdog)
@@ -779,9 +859,83 @@ test('a cleanup the user starts mid-poll is never overwritten by the stale advan
     const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
     assert.equal(card?.cleanupState, 'cleaning', 'the user action survives the stale poll')
     assert.ok(
-      worker.logs.some((line) => line.includes('跳过本次写入')),
+      worker.logs.some((line) => line.includes('跳过本次')),
       'the stale write is skipped, not silently merged',
     )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a card dragged out of the cleanup mid-poll fires none of the stale cleanup side effects', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { closeoutBot: 'Closeout' })
+    const delegated = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+    })
+    assert.equal(delegated.cleanupState, 'closing_out')
+    // The closeout bot replies, so the next advance would clean the tree for real.
+    target.chatsByBot['bot-closeout'] = [
+      {
+        id: 'chat-closeout',
+        title: '收尾',
+        lastActivityAt: Date.now() + 5000,
+        lastSaid: '已推送',
+        home: false,
+        closed: false,
+      },
+    ]
+
+    // Hold the poll inside the Git probe of the pass that decides the advance, then let the person
+    // switch the card to another cleanup mode while that pass is held.
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.gate = { promise: held, skip: 1 }
+    // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
+    const watchdog = setTimeout(() => release(), 1500)
+    void runtime()?.refresh()
+    for (let attempt = 0; attempt < 100 && target.probesHeld === 0; attempt += 1) await delay(5)
+    assert.equal(target.probesHeld, 1, 'the poll is held inside the probe that decides the advance')
+    const kept = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'keep_changes_close_sessions',
+    })
+    assert.equal(kept.cleanupState, 'cleaning')
+    // Everything the person's own cleanup did is the baseline the stale pass must not add to.
+    const stops = target.stops.length
+    const releases = target.releases.length
+    const handoffs = target.handoffs.length
+    const progress = worker.posts.filter((post) => post.event === 'taskflow.cleanupProgress').length
+
+    release()
+    for (let attempt = 0; attempt < 100 && !worker.logs.some((line) => line.includes('跳过本次清理')); attempt += 1) {
+      await delay(5)
+    }
+    clearTimeout(watchdog)
+    target.gate = null
+    await delay(50)
+
+    assert.deepEqual(target.stops.slice(stops), [], 'no worker is stopped for the cleanup the person replaced')
+    assert.deepEqual(target.releases.slice(releases), [], 'no worker is released for it either')
+    assert.equal(target.handoffs.length, handoffs, 'no cleanup handoff is mailed')
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'taskflow.cleanupProgress').length,
+      progress,
+      'no stale cleanup progress is published',
+    )
+    assert.ok(
+      worker.logs.some((line) => line.includes('跳过本次清理')),
+      'the stale pass gives up instead of acting',
+    )
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState, 'cleaning')
   } finally {
     await worker.deactivate()
   }

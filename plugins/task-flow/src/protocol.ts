@@ -290,7 +290,7 @@ export type RawWorktree = {
   bot?: string | null
   botHome?: boolean
   linkedPR?: { number?: number; url?: string } | null
-  agents?: { orcaSessionId?: string | null; state?: string | null; agentType?: string | null }[] | null
+  agents?: { orcaSessionId?: string | null; paneKey?: string | null; state?: string | null; agentType?: string | null }[] | null
 }
 
 export type RawWorker = {
@@ -327,6 +327,8 @@ export type RawWorkerShow = {
 
 export type RawAgent = {
   orcaSessionId: string
+  /** The agent's terminal pane, when Orca reports one; the prompt hook matches it as a terminal. */
+  paneKey?: string | null
   kind?: string | null
   agent?: string | null
   state: string

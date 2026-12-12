@@ -11,7 +11,7 @@ import {
   type BotTarget,
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
-import { buildGraph, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { buildGraph, normalizeSessionId, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
 import { createOrcaCli, type OrcaCli } from './orca-cli.ts'
 import { decidePromptHook } from './prompt-hook.ts'
 import type {
@@ -147,6 +147,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastChainChatIds: string[] = []
   let lastOrchestratorChatIds: string[] = []
   let lastOrchestratorTerminalIds = new Set<string>()
+  /**
+   * The orchestrator's own non-worker terminals, as `agents.list` and `agent.status.changed` name
+   * them. They live outside `worker-list`, so without this cache a `handoff` or `question` a
+   * downstream bot sends the orchestrator would be read as a dispatch and get the protocol injected.
+   */
+  const orchestratorOwnTerminals = new Set<string>()
+  let orchestratorOwnTerminalsFor = ''
+  /** The bot home worktree ids, to tell the orchestrator's own agent events from downstream ones. */
+  let lastOrchestratorWorkspaceIds = new Set<string>()
   let lastWorktreePaths = new Set<string>()
   let lastChatsByBot: Record<string, RawChat[]> = {}
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
@@ -170,6 +179,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const noteWarning = (message: string): void => {
     if (!warnings.includes(message)) warnings.push(message)
+  }
+
+  /** Folds a terminal, pane or session handle to the bare lowercase id the hook compares on. */
+  const noteOrchestratorTerminal = (handle: string | null | undefined): void => {
+    const id = normalizeSessionId(handle)
+    if (id) orchestratorOwnTerminals.add(id)
+  }
+
+  const isOrchestratorWorkspace = (workspaceId: string | null | undefined): boolean => {
+    const id = (workspaceId ?? '').trim().toLowerCase()
+    if (id.length === 0) return false
+    for (const candidate of lastOrchestratorWorkspaceIds) {
+      if (candidate === id || candidate.endsWith(`::${id}`)) return true
+    }
+    return false
+  }
+
+  /** Whether a prompt's terminal belongs to the orchestrator itself, in either id form. */
+  const isOrchestratorOwnTerminal = (handle: string | null | undefined): boolean => {
+    const id = normalizeSessionId(handle)
+    if (!id) return false
+    return lastOrchestratorTerminalIds.has(id) || lastOrchestratorTerminalIds.has(`orca_session_id:${id}`)
   }
 
   const panelActive = (): boolean => now() - lastPanelRequestAt < PANEL_ACTIVE_MS
@@ -261,9 +292,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }),
     )
 
-    const botHome = orchestrator
-      ? worktrees.find((worktree) => worktree.botHome === true && worktree.bot === orchestrator.name)
-      : undefined
+    const botHomes = orchestrator
+      ? worktrees.filter((worktree) => worktree.botHome === true && worktree.bot === orchestrator.name)
+      : []
+    const botHome = botHomes[0]
+    lastOrchestratorWorkspaceIds = new Set(botHomes.map((worktree) => worktree.worktreeId.toLowerCase()))
+    if (orchestratorOwnTerminalsFor !== settings.orchestratorBot) {
+      // Another orchestrator owns a different set of terminals; the old ones must not linger.
+      orchestratorOwnTerminals.clear()
+      orchestratorOwnTerminalsFor = settings.orchestratorBot
+    }
+    const homeAgents = await Promise.all(
+      botHomes.map((worktree) =>
+        // A host without `agents.list` (or without that workspace) simply tells us nothing.
+        orca.host.call('agents.list', { workspaceId: worktree.worktreeId }).catch(() => null),
+      ),
+    )
+    for (const list of homeAgents) {
+      for (const agent of list?.agents ?? []) {
+        noteOrchestratorTerminal(agent.sessionId)
+        noteOrchestratorTerminal(agent.terminalId)
+      }
+    }
     const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
     const bindings = bindingsPath ? await client.readBindings(bindingsPath) : []
 
@@ -337,6 +387,26 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return probes
   }
 
+  /**
+   * Everything the hook must treat as the orchestrator's own: its workers' terminals, the session
+   * terminals of its own panes, and its chat ids in both the bare and `orca_session_id:` forms a
+   * prompt header carries.
+   */
+  const orchestratorTerminalsOf = (graph: GraphResult): Set<string> => {
+    const ids = new Set<string>(orchestratorOwnTerminals)
+    for (const handle of graph.orchestrator.terminalIds) {
+      const id = normalizeSessionId(handle)
+      if (id) ids.add(id)
+    }
+    for (const chatId of graph.orchestrator.chatIds) {
+      const id = normalizeSessionId(chatId)
+      if (!id) continue
+      ids.add(id)
+      ids.add(`orca_session_id:${id}`)
+    }
+    return ids
+  }
+
   const snapshotOf = (graph: GraphResult, input: GraphInput): Snapshot => {
     const tree = graph.focus.chatId
       ? (graph.trees.find((candidate) => candidate.root.chatId === graph.focus.chatId) ?? null)
@@ -345,7 +415,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastTrees = new Map(graph.trees.map((candidate) => [candidate.root.chatId, candidate]))
     lastChainChatIds = graph.trees.flatMap((candidate) => candidate.nodes.map((node) => node.chatId))
     lastOrchestratorChatIds = graph.orchestrator.chatIds
-    lastOrchestratorTerminalIds = new Set(graph.orchestrator.terminalIds)
+    lastOrchestratorTerminalIds = orchestratorTerminalsOf(graph)
 
     return {
       generatedAt: graph.trees[0]?.generatedAt ?? now(),
@@ -469,6 +539,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))],
       )
       const probes = await probeAll(worktreePaths)
+      // A user action (a drag out of「已完成」, a new cleanup mode) that landed while the probes ran
+      // owns the card now: this pass must not stop a worker, mail a handoff or post progress for
+      // the cleanup it was tracking.
+      const superseded = (): boolean => !sameCleanup(cardState(card.cardId).cleanup, state.cleanup)
+      if (superseded()) {
+        orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次清理`)
+        continue
+      }
       const closeoutChatId = state.cleanup.closeoutChatId
       const closeoutChat = closeoutChatId ? byId.get(closeoutChatId.toLowerCase()) : undefined
       const closeoutReplyObserved = Boolean(
@@ -508,12 +586,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           io: cleanupIo(),
         })
         nextState = { ...state, cleanup: result.state }
+        if (superseded()) {
+          orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次清理进度`)
+          continue
+        }
         orca.panels.post('taskflow.cleanupProgress', {
           cardId: card.cardId,
           cleanupState: result.cleanupState,
           message: result.message,
         })
       } else if (advanced.actions.includes('reclaim') || advanced.actions.includes('blocked')) {
+        if (superseded()) {
+          orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次清理进度`)
+          continue
+        }
         orca.panels.post('taskflow.cleanupProgress', {
           cardId: card.cardId,
           cleanupState: advanced.state,
@@ -522,9 +608,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
 
       if (JSON.stringify(nextState) !== JSON.stringify(state)) {
-        // A user action (a new cleanup, a drag out of「已完成」) that landed while this pass was
-        // awaiting probes owns the card now; never write the stale result over it.
-        if (!sameCleanup(cardState(card.cardId).cleanup, state.cleanup)) {
+        // The same guard again for a write that awaits nothing: a stale result never overwrites a
+        // user action that landed after the checks above.
+        if (superseded()) {
           orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次写入`)
           continue
         }
@@ -850,9 +936,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     orca.hooks.on('agent.prompt.before', async (event, next) => {
       try {
         // The orchestrator's own turns are never downstream: injecting the protocol into them would
-        // make it police itself and drop its own replies.
-        const terminalId = (event.terminalId ?? '').trim().toLowerCase()
-        if (terminalId.length > 0 && lastOrchestratorTerminalIds.has(terminalId)) {
+        // make it police itself and drop its own replies (or answer a downstream `handoff` as if it
+        // were the dispatched worker).
+        if (isOrchestratorOwnTerminal(event.terminalId)) {
           return next(event)
         }
         const decision = decide(event, {
@@ -870,9 +956,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }),
   )
 
-  for (const event of ['workspace.changed', 'workspace.created', 'workspace.removed', 'agent.status.changed'] as const) {
+  for (const event of ['workspace.changed', 'workspace.created', 'workspace.removed'] as const) {
     disposables.push(orca.events.on(event, () => refreshSoon()))
   }
+
+  disposables.push(
+    orca.events.on('agent.status.changed', (payload) => {
+      // A session Orca reports in the orchestrator's own workspace is the orchestrator's, not a
+      // downstream one — remembered at once, so the next prompt is gated even before a poll lands.
+      if (isOrchestratorWorkspace(payload.workspaceId)) {
+        noteOrchestratorTerminal(payload.sessionId)
+        noteOrchestratorTerminal(payload.terminalId)
+        noteOrchestratorTerminal(payload.paneKey)
+      }
+      refreshSoon()
+    }),
+  )
 
   disposables.push(
     orca.settings.onDidChange(() => {

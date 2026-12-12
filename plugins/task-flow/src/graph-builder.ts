@@ -138,8 +138,10 @@ export function mailCreatedAt(message: RawInboxMessage): number {
 }
 
 /**
- * The orchestrator's own terminals: a worker running in one of its chats or in its bot home folder.
- * The prompt hook uses these to stay out of the orchestrator's own turns.
+ * The orchestrator's own terminals: a worker running in one of its chats or in its bot home folder,
+ * plus every session terminal that lives in its bot home (the orchestrator's own chat panes are
+ * never workers, so `worker-list` alone would miss them). The prompt hook uses these to stay out of
+ * the orchestrator's own turns, including a `handoff` or `question` a downstream bot sends it.
  */
 function orchestratorTerminalIdsOf(
   input: GraphInput,
@@ -147,12 +149,16 @@ function orchestratorTerminalIdsOf(
   orchestratorChatIds: Set<string>,
 ): string[] {
   if (!orchestrator) return []
-  const botHomePaths = new Set(
-    (input.worktrees ?? [])
-      .filter((worktree) => worktree.bot === orchestrator.name && Boolean(worktree.path))
-      .map((worktree) => worktree.path),
+  const botHomeWorktrees = (input.worktrees ?? []).filter(
+    (worktree) => worktree.bot === orchestrator.name && Boolean(worktree.path),
   )
+  const botHomePaths = new Set(botHomeWorktrees.map((worktree) => worktree.path))
+  const botHomeIds = new Set(botHomeWorktrees.map((worktree) => worktree.worktreeId))
   const terminalIds = new Set<string>()
+  const add = (handle: string | null | undefined): void => {
+    const id = normalizeSessionId(handle)
+    if (id) terminalIds.add(id)
+  }
   for (const worker of input.workers ?? []) {
     const detail = input.workerDetails[worker.dispatchId]
     const sessionId = normalizeSessionId(
@@ -161,10 +167,22 @@ function orchestratorTerminalIdsOf(
     const ownChat = Boolean(sessionId && orchestratorChatIds.has(sessionId))
     const ownWorkspace = botHomePaths.has(workspacePathOf(worker.workspace) ?? '')
     if (!ownChat && !ownWorkspace) continue
-    for (const handle of [worker.terminal, detail?.worker?.agentTerminalHandle]) {
-      const id = (handle ?? '').trim().toLowerCase()
-      if (id.length > 0) terminalIds.add(id)
+    for (const handle of [worker.terminal, detail?.worker?.agentTerminalHandle]) add(handle)
+  }
+  // `worktree ps` names the sessions running in each bot home folder, workers or not.
+  for (const worktree of botHomeWorktrees) {
+    for (const agent of worktree.agents ?? []) {
+      add(agent.orcaSessionId)
+      add(agent.paneKey)
     }
+  }
+  // `agent list` names the same sessions by worktree; either the id or the home path may match.
+  for (const agent of input.agents ?? []) {
+    const ownWorktree = Boolean(agent.worktreeId && botHomeIds.has(agent.worktreeId))
+    const ownWorkspace = Boolean(agent.workspace && botHomePaths.has(workspacePathOf(agent.workspace) ?? ''))
+    if (!ownWorktree && !ownWorkspace) continue
+    add(agent.orcaSessionId)
+    add(agent.paneKey)
   }
   return [...terminalIds]
 }

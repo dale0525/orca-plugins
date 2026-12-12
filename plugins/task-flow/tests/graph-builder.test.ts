@@ -536,6 +536,96 @@ test('mail that arrives newest-first never truncates the tree or hides a dirty w
   assert.equal(card?.lane, 'in_progress')
 })
 
+test('a pure inbox chain listed newest-first still hangs its three hops under the orchestrator chat', () => {
+  const dirty: GitProbe = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: false,
+    aheadCount: 2,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  // Nothing but mail: no dispatch links, no worker details and no binding table, so the whole tree
+  // is built from `orchestration inbox` rows alone. The list arrives newest-change-first: the
+  // bottom-up mail comes first and the upstream dispatch comes last.
+  const graph = buildGraph(
+    chainInput({
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根 Item', status: 'in_progress', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '执行 Item', status: 'in_progress', chat: { id: 'chat-pm' } }],
+        'bot-exp': [{ uid: 'item-exp', title: '专家 Item', status: 'in_progress', chat: { id: 'chat-exp' } }],
+      },
+      workerDetails: {},
+      bindings: [],
+      inbox: [
+        {
+          // A downstream bot handing its work back up with `--type handoff` (not a reply type).
+          // Processed newest-first it would become the parent of the chat that dispatched it.
+          id: 'm3',
+          from_handle: 'orca_session_id:chat-exp',
+          to_handle: 'orca_session_id:chat-pm',
+          type: 'handoff',
+          subject: '回传：交回 PM 接手',
+          created_at: new Date(NOW - 1000).toISOString(),
+          read: 1,
+        },
+        {
+          id: 'm2',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-exp',
+          type: 'handoff',
+          subject: '派发专家',
+          created_at: new Date(NOW - 2000).toISOString(),
+          read: 1,
+        },
+        {
+          id: 'm1',
+          from_handle: 'orca_session_id:chat-root',
+          to_handle: 'orca_session_id:chat-pm',
+          type: 'handoff',
+          subject: '派发 PM',
+          created_at: new Date(NOW - 3000).toISOString(),
+          read: 1,
+        },
+        {
+          // A reply whose stamp Orca did not record: it sorts first, so without the reply filter it
+          // would invert the chain before either dispatch has set a parent.
+          id: 'm4',
+          from_handle: 'orca_session_id:chat-exp',
+          to_handle: 'orca_session_id:chat-pm',
+          type: 'status',
+          subject: '进度回传',
+          read: 1,
+        },
+      ],
+      gitProbes: {
+        '/repo/.worktrees/pm': dirty,
+        '/repo/.worktrees/exp': cleanProbe('/repo/.worktrees/exp', 'feat/exp'),
+      },
+    }),
+  )
+  assert.equal(graph.trees.length, 1, 'the reply edges neither add a tree nor orphan the root')
+  const tree = graph.trees[0]!
+  assert.equal(tree.root.chatId, 'chat-root')
+  assert.equal(tree.root.botName, 'Orch', 'the root is the orchestrator own session')
+  assert.deepEqual(
+    tree.nodes.map((node) => [node.chatId, node.depth]),
+    [
+      ['chat-root', 0],
+      ['chat-pm', 1],
+      ['chat-exp', 2],
+    ],
+  )
+  // The dirty worktree of the middle hop is still there to be inspected before a drag to done.
+  assert.equal(tree.nodes[1]?.worktrees[0]?.isDirty, true)
+  assert.equal(tree.nodes[1]?.worktrees[0]?.aheadCount, 2)
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card, 'the orchestrator chat still gets a card')
+  // No worker details means no live worker can be seen, so the open item flags the card as blocked.
+  assert.equal(card?.lane, 'blocked')
+})
+
 test('the configured orchestrator is never a child, even when a binding points at it', () => {
   const graph = buildGraph(
     chainInput({
