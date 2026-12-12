@@ -5,11 +5,12 @@ import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { mountWorker, mockHost, test } from 'orca/testing'
+import { hostError, mountWorker, mockHost, test } from 'orca/testing'
 import * as workerModule from '../src/worker.ts'
 import { startBridgeServer } from '../src/bridge-server.ts'
 import { createServerManager } from '../src/server-manager.ts'
 import { pickWorkspaceRoot, resolveConfiguredWorksRoot } from '../src/workspace-detect.ts'
+import { keyFingerprint } from '../src/zhuque-key.ts'
 
 const workerOptions = {
   events: ['workspace.changed', 'workspace.removed', 'agent.status.changed'],
@@ -696,6 +697,45 @@ test('without a keyring the pasted Zhuque key stays in the setting and the write
     assert.equal(data.settings.zhuqueApiKey, 'pasted-key', 'the pasted key is not dropped silently')
     const notices = host.callsOf('notifications.show') as any[]
     assert.ok(notices.some((notice) => String(notice?.body).includes('朱雀密钥未保存')))
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an unreadable Zhuque secret leaves a running server record on its own fingerprint', async () => {
+  const root = makeWorksRoot('novel-worker-zhuque-unreadable-')
+  const rootKey = realpathSync(root)
+  const stored = keyFingerprint('the-stored-key')
+  const host = mockHost({
+    settings: { autoStartServer: false },
+    storage: {
+      servers: {
+        [rootKey]: {
+          root: rootKey,
+          path: rootKey,
+          workspaceId: 'ws-test',
+          url: 'http://127.0.0.1:53600',
+          port: 53600,
+          pid: 999999,
+          keyFingerprint: stored,
+        },
+      },
+    },
+    results: {
+      ...workspaceResults(root),
+      'secrets.get': () => { throw hostError('unavailable', 'the keyring is locked') },
+    },
+  })
+  const worker = await mountWorker(workerModule, { host, ...workerOptions })
+  try {
+    const servers = host.data().storage.servers as Record<string, any>
+    assert.equal(
+      servers[rootKey]?.keyFingerprint,
+      stored,
+      'a failed read must not rewrite the fingerprint as "none" and restart the server',
+    )
+    assert.equal(servers[rootKey]?.pid, 999999, 'the record is left exactly as it was')
   } finally {
     await worker.deactivate()
     rmSync(root, { recursive: true, force: true })

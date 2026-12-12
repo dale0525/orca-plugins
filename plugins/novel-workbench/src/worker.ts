@@ -346,8 +346,6 @@ function promptHookHandler(state: Runtime) {
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await loadSettings(orca)
-  // A reload starts from nothing known: the key is republished by the migration below.
-  effectiveZhuqueApiKey = ''
   const bridgeToken = await resolveBridgeToken(orca)
   const holder: { current: Runtime | null } = { current: null }
 
@@ -429,11 +427,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     log,
   })
   state.disposables.push(zhuqueKey)
-  await zhuqueKey.migrate()
+  // The migration republishes the key; a read that failed leaves the last known value in place
+  // and says so, rather than blanking it.
+  const { keyReliable } = await zhuqueKey.migrate()
   // A reload starts with nothing in memory, so a server that survived it is still up on the key
   // it spawned with and only its record says which. Align those before anything refreshes the
-  // workspace and adopts a server holding an outdated key.
-  await servers.reconcileKey(keyFingerprint(effectiveZhuqueApiKey))
+  // workspace and adopts a server holding an outdated key — but never on a guess: when the
+  // secrets file cannot be read, every running server is left exactly as it is.
+  if (keyReliable) await servers.reconcileKey(keyFingerprint(effectiveZhuqueApiKey))
 
   state.corpusDir = await resolveCorpusDir(orca, detectSettings())
   state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())

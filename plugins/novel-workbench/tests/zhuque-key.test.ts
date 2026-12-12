@@ -26,6 +26,8 @@ function harness(options: {
   restartFails?: boolean
   /** Answers every `readSecret` with this, instead of the `secrets` map. */
   rawSecret?: unknown
+  /** Makes `readSecret` throw while it says true, as a locked keyring does. */
+  secretReadFails?: () => boolean
 } = {}) {
   const settings: Record<string, any> = { ...options.settings }
   const secrets: Record<string, string> = { ...options.secrets }
@@ -41,6 +43,7 @@ function harness(options: {
       settings[name] = value
     },
     readSecret: async (name) => {
+      if (options.secretReadFails?.() === true) throw new Error('the keyring is locked')
       if (Object.hasOwn(options, 'rawSecret')) return options.rawSecret as never
       return Object.hasOwn(secrets, name) ? secrets[name] : null
     },
@@ -184,4 +187,45 @@ test('the fingerprint identifies the key without carrying it', () => {
   assert.notEqual(keyFingerprint('sk-live'), keyFingerprint('sk-other'), 'two keys must not collide by accident')
   assert.equal(keyFingerprint('sk-live').includes('sk-live'), false, 'the key itself never appears in it')
   assert.match(keyFingerprint('sk-live'), /^[0-9a-f]{64}$/, 'it is a sha256 hex digest')
+})
+
+test('a secrets file that cannot be read is not a missing key: nothing moves', async () => {
+  let unreadable = false
+  const h: Harness = harness({
+    secrets: { [ZHUQUE_SECRET_KEY]: 'first-key' },
+    env: 'env-key',
+    secretReadFails: () => unreadable,
+  })
+  const first = await h.key.migrate()
+  assert.equal(first.keyReliable, true, 'a read that worked is reported as reliable')
+  await settle()
+  assert.equal(h.restarts(), 1, 'the key appearing restarts the servers once')
+
+  unreadable = true
+  const second = await h.key.migrate()
+  assert.equal(second.keyReliable, false, 'a failed read is reported as unreliable')
+  await settle()
+  assert.equal(h.restarts(), 1, 'and restarts nothing, not even after the debounce')
+  assert.equal(h.lastEffective(), 'first-key', 'the variable must not stand in for the stored key')
+  assert.ok(
+    h.logs.some((line) => line.includes('could not read the Zhuque secret; key unchanged')),
+    'the writer is told the key was left alone',
+  )
+
+  // The known value is still the old one: the same key read again is not a change.
+  unreadable = false
+  await h.key.migrate()
+  await settle()
+  assert.equal(h.restarts(), 1, 'a failed read must not make the unchanged key look new')
+  h.key.dispose()
+})
+
+test('a failed read publishes no key at all, not the ambient variable', async () => {
+  const h: Harness = harness({ env: 'env-key', secretReadFails: () => true })
+  const result = await h.key.migrate()
+  assert.equal(result.keyReliable, false)
+  assert.deepEqual(h.effective, [], 'no effective key comes out of a read that failed')
+  await settle()
+  assert.equal(h.restarts(), 0, 'and nothing restarts')
+  h.key.dispose()
 })

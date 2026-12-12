@@ -14,6 +14,10 @@
  * A running server reads the key once, at spawn, so a change only reaches the page after a
  * restart. `restart` does that, debounced: one paste produces several change events, and the
  * restart is expensive.
+ *
+ * A secrets file that cannot be read is *not* a machine without a key: nothing is republished and
+ * nothing restarts, because the variable (or nothing) standing in for a stored key would quietly
+ * move a running server onto the wrong one.
  */
 
 import { createHash } from 'node:crypto'
@@ -56,10 +60,25 @@ export type ZhuqueKeyDeps = {
 }
 
 export type ZhuqueKey = {
-  /** Moves a pasted key into the secrets file, then publishes the effective key. */
-  migrate: () => Promise<void>
+  /** Moves a pasted key into the secrets file, then publishes the effective key. `keyReliable`
+   *  is false when the secrets file could not be read, in which case nothing was republished. */
+  migrate: () => Promise<{ keyReliable: boolean }>
   /** Drops a pending restart, for deactivation. */
   dispose: () => void
+}
+
+/**
+ * What one read of the effective key found.
+ *
+ * `source` is the whole point: `env` is the fallback for a secrets file that was read and holds
+ * no key, while `unreadable` means we do not know what is stored and must not guess.
+ */
+type EffectiveRead = {
+  /** The key the server should run with; empty when the read failed. */
+  key: string
+  source: 'secret' | 'env' | 'unreadable'
+  /** Why the read failed, for the log line. */
+  reason?: string
 }
 
 /**
@@ -98,12 +117,14 @@ export function createZhuqueKey(deps: ZhuqueKeyDeps): ZhuqueKey {
     ;(timer as unknown as { unref?: () => void }).unref?.()
   }
 
-  async function readEffective(): Promise<string> {
+  async function readEffective(): Promise<EffectiveRead> {
     let stored: string | { value?: string | null } | null = null
     try {
       stored = await deps.readSecret(ZHUQUE_SECRET_KEY)
     } catch (error) {
-      deps.log(`could not read the Zhuque secret: ${String(error)}`)
+      // Reporting this as "no key" would let the variable — or nothing at all — stand in for a
+      // key that is still stored, and the servers would be restarted onto the wrong one.
+      return { key: '', source: 'unreadable', reason: String(error) }
     }
     // `secrets.get` has two shapes in the wild: the worker wrapper hands back the string, while
     // the host method's own result is `{ value }`. Reading only the string would make a stored
@@ -111,20 +132,26 @@ export function createZhuqueKey(deps: ZhuqueKeyDeps): ZhuqueKey {
     // variable and never take effect, which is the worst way for this to fail.
     const raw = typeof stored === 'string' ? stored : stored?.value
     const trimmed = typeof raw === 'string' ? raw.trim() : ''
-    if (trimmed !== '') return trimmed
+    if (trimmed !== '') return { key: trimmed, source: 'secret' }
     const env = deps.env()
-    return typeof env === 'string' ? env.trim() : ''
+    return { key: typeof env === 'string' ? env.trim() : '', source: 'env' }
   }
 
-  async function publish(): Promise<void> {
-    const next = await readEffective()
-    if (next === effective) return
-    effective = next
-    deps.onEffective(next)
+  async function publish(): Promise<boolean> {
+    const read = await readEffective()
+    if (read.source === 'unreadable') {
+      // Keep whatever was known before: neither the effective value nor any server moves.
+      deps.log(`could not read the Zhuque secret; key unchanged: ${read.reason}`)
+      return false
+    }
+    if (read.key === effective) return true
+    effective = read.key
+    deps.onEffective(read.key)
     scheduleRestart()
+    return true
   }
 
-  async function migrate(): Promise<void> {
+  async function migrate(): Promise<{ keyReliable: boolean }> {
     const pasted = deps.settings()[ZHUQUE_SETTING_KEY]
     const plaintext = typeof pasted === 'string' ? pasted.trim() : ''
     if (plaintext !== '') {
@@ -147,7 +174,7 @@ export function createZhuqueKey(deps: ZhuqueKeyDeps): ZhuqueKey {
         await deps.notifyUnprotected()
       }
     }
-    await publish()
+    return { keyReliable: await publish() }
   }
 
   return {
