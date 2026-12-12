@@ -187,6 +187,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (id) orchestratorOwnTerminals.add(id)
   }
 
+  /**
+   * Drops the terminals cached for a previous orchestrator bot. Called the moment the setting
+   * changes, so a cleared or switched `orchestratorBot` never keeps gating on stale ids until the
+   * next poll's `agents.list` refills the set.
+   */
+  const forgetOrchestratorTerminals = (orchestratorBot: string): void => {
+    if (orchestratorOwnTerminalsFor === orchestratorBot) return
+    orchestratorOwnTerminals.clear()
+    orchestratorOwnTerminalsFor = orchestratorBot
+  }
+
   const isOrchestratorWorkspace = (workspaceId: string | null | undefined): boolean => {
     const id = (workspaceId ?? '').trim().toLowerCase()
     if (id.length === 0) return false
@@ -196,10 +207,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return false
   }
 
-  /** Whether a prompt's terminal belongs to the orchestrator itself, in either id form. */
+  /**
+   * Whether a prompt's terminal belongs to the orchestrator itself, in either id form. The live
+   * `orchestratorOwnTerminals` set counts too: an `agent.status.changed` event lands there at once,
+   * so the guard holds inside the 800ms debounce window, before any poll rebuilds the snapshot.
+   */
   const isOrchestratorOwnTerminal = (handle: string | null | undefined): boolean => {
     const id = normalizeSessionId(handle)
     if (!id) return false
+    if (orchestratorOwnTerminals.has(id)) return true
     return lastOrchestratorTerminalIds.has(id) || lastOrchestratorTerminalIds.has(`orca_session_id:${id}`)
   }
 
@@ -297,11 +313,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       : []
     const botHome = botHomes[0]
     lastOrchestratorWorkspaceIds = new Set(botHomes.map((worktree) => worktree.worktreeId.toLowerCase()))
-    if (orchestratorOwnTerminalsFor !== settings.orchestratorBot) {
-      // Another orchestrator owns a different set of terminals; the old ones must not linger.
-      orchestratorOwnTerminals.clear()
-      orchestratorOwnTerminalsFor = settings.orchestratorBot
-    }
+    // Another orchestrator owns a different set of terminals; the old ones must not linger.
+    forgetOrchestratorTerminals(settings.orchestratorBot)
     const homeAgents = await Promise.all(
       botHomes.map((worktree) =>
         // A host without `agents.list` (or without that workspace) simply tells us nothing.
@@ -673,7 +686,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const loadSettings = async (): Promise<void> => {
     const raw = await orca.settings.get().catch(() => ({}) as Record<string, unknown>)
-    settings = coerceSettings(raw as Record<string, unknown>)
+    const next = coerceSettings(raw as Record<string, unknown>)
+    forgetOrchestratorTerminals(next.orchestratorBot)
+    settings = next
   }
 
   const loadStored = async (): Promise<void> => {
@@ -778,6 +793,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       await orca.settings.set(key, next[key] as never)
       changed.push(key)
     }
+    forgetOrchestratorTerminals(next.orchestratorBot)
     settings = next
     const snapshot = await refresh()
     return {

@@ -232,6 +232,16 @@ async function settle(worker: TestWorker): Promise<void> {
   throw new Error('the worker never published a first snapshot')
 }
 
+/** Waits until no poll is running any more, so a call count is a stable baseline. */
+async function settlePolls(target: FakeState): Promise<void> {
+  let seen = -1
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (target.botListCalls === seen) return
+    seen = target.botListCalls
+    await delay(30)
+  }
+}
+
 async function mount(
   target: FakeState,
   options: Pick<RuntimeDeps, 'decide' | 'env'> = {},
@@ -666,6 +676,96 @@ test('the prompt hook never injects into the orchestrator own session terminals'
     assert.equal(downstream.kind, 'continue')
     if (downstream.kind !== 'continue') return
     assert.ok(downstream.event.prompt.includes(PROTOCOL_MARKER), 'the downstream worker is still gated')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a fresh orchestrator own terminal is gated at once, inside the debounce window', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await settlePolls(target)
+    const baseline = target.botListCalls
+    // A terminal Orca opens in the orchestrator's home folder, seen by no poll yet.
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'bot-home',
+      paneKey: 'pane-fresh',
+      terminalId: 'term-fresh',
+      sessionId: 'sess-fresh',
+      state: 'working',
+      receivedAt: NOW,
+    })
+    // A `handoff` from a chat in the chain is exactly what the protocol hook would inject into:
+    // without the live terminal set it is read as a dispatch to the orchestrator itself.
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:BBBB (orca_session_id:chat-pm) (handoff) ────',
+      'Subject: 回报',
+      '',
+      '下游把结论回传给编排 Bot。',
+    ].join('\n')
+    for (const terminalId of ['term-fresh', 'sess-fresh', 'pane-fresh']) {
+      const decision = await worker.hooks.fire('agent.prompt.before', {
+        agent: 'pi',
+        terminalId,
+        prompt,
+        inputKind: 'orchestration',
+      })
+      assert.equal(decision.kind, 'continue')
+      if (decision.kind !== 'continue') return
+      assert.equal(decision.event.prompt, prompt, `${terminalId} 是编排 Bot 的新终端，必须立即放行`)
+    }
+    assert.equal(
+      target.botListCalls,
+      baseline,
+      'the guard must hold in memory, before the 800ms debounced refresh runs',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('switching the orchestrator bot drops the previous bot own terminals', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'bot-home',
+      paneKey: 'pane-old',
+      terminalId: 'term-old',
+      sessionId: 'sess-old',
+      state: 'working',
+      receivedAt: NOW,
+    })
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:BBBB (orca_session_id:chat-pm) (handoff) ────',
+      'Subject: 回报',
+      '',
+      '下游把结论回传给编排 Bot。',
+    ].join('\n')
+    const fire = (terminalId: string) =>
+      worker.hooks.fire('agent.prompt.before', { agent: 'pi', terminalId, prompt, inputKind: 'orchestration' })
+
+    const before = await fire('term-old')
+    assert.equal(before.kind, 'continue')
+    if (before.kind !== 'continue') return
+    assert.equal(before.event.prompt, prompt, 'Orch 在配置里时，它的终端不被注入')
+
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'PM' })
+    // The settings change queues one more poll; wait for it, so the terminal set is rebuilt for the
+    // new orchestrator instead of the one that was still running when the setting changed.
+    await runtime()?.refresh()
+    const after = await fire('term-old')
+    assert.equal(after.kind, 'continue')
+    if (after.kind !== 'continue') return
+    assert.ok(
+      after.event.prompt.includes(PROTOCOL_MARKER),
+      '换了编排 Bot 后，旧 Bot 缓存的终端不得继续被当作编排自身',
+    )
   } finally {
     await worker.deactivate()
   }
