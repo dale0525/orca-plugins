@@ -66,6 +66,7 @@ function workbenchSettings(): WorkbenchSettings {
     defaultPort: Number(settingsCache.defaultPort) || 0,
     enableLanReader: settingsCache.enableLanReader === true,
     lanReaderPort: Number(settingsCache.lanReaderPort) || 10000,
+    zhuqueApiKey: typeof settingsCache.zhuqueApiKey === 'string' ? settingsCache.zhuqueApiKey.trim() : '',
   }
 }
 

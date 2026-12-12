@@ -425,6 +425,53 @@ test('a child that reports another root is killed and refused', async () => {
   }
 })
 
+test('the Zhuque key setting reaches the server process and an empty one passes nothing', async () => {
+  const cases = [
+    { prefix: 'dsh-zhuque-set-', zhuqueApiKey: 'zhuque-fake-key' },
+    { prefix: 'dsh-zhuque-unset-', zhuqueApiKey: '' },
+  ]
+  const envs: Array<Record<string, string | undefined>> = []
+  for (const [index, entry] of cases.entries()) {
+    const root = mkdtempSync(join(tmpdir(), entry.prefix))
+    const fakeSpawn = ((_command: string, _args: string[], options: { env?: Record<string, string | undefined> }) => {
+      envs.push(options.env ?? {})
+      const child = new EventEmitter() as EventEmitter & {
+        pid: number
+        stdout: PassThrough
+        stderr: PassThrough
+        unref: () => void
+        kill: () => void
+      }
+      child.pid = 46000 + index
+      child.stdout = new PassThrough()
+      child.stderr = new PassThrough()
+      child.unref = () => {}
+      child.kill = () => {}
+      setTimeout(() => {
+        child.stdout.write(`${JSON.stringify({ event: 'ready', url: 'http://127.0.0.1:59998', port: 59998, pid: child.pid, root })}\n`)
+      }, 0)
+      return child
+    }) as never
+    const manager = createServerManager({
+      bridgeUrl: 'http://127.0.0.1:1',
+      bridgeToken: 'test-token-root-mismatch',
+      getSettings: async () => ({ defaultPort: 0, enableLanReader: false, zhuqueApiKey: entry.zhuqueApiKey }),
+      storage: memoryStorage(),
+      log: () => {},
+      deps: { spawn: fakeSpawn, fetch: offlineFetch() },
+    })
+    try {
+      await manager.ensureServer({ workspaceId: 'ws-zhuque', path: root })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+  assert.equal(envs.length, 2)
+  assert.equal(envs[0].NOVEL_ZHUQUE_API_KEY, 'zhuque-fake-key')
+  assert.equal(Object.hasOwn(envs[1], 'NOVEL_ZHUQUE_API_KEY'), false, 'an empty setting passes no key at all')
+  assert.ok(envs[0].NOVEL_WORKBENCH_BRIDGE_TOKEN, 'the bridge token is still passed')
+})
+
 test('a fixed main defaultPort is not applied to a worktree', async () => {
   ensureStandaloneBuilt()
   const parent = makeParent('dsh-wt-fixed-port-')

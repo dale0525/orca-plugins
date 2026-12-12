@@ -1,9 +1,10 @@
 /**
  * The EdgeOne Makers key that reaches Tencent's Zhuque (朱雀) AIGC detector.
  *
- * The key is NOT tracked in this repository. Set `NOVEL_ZHUQUE_API_KEY` in the
- * environment of the server process to enable the detector; when it is unset the
- * route reports that the detector is not configured instead of spending anything.
+ * The key is NOT tracked in this repository. The plugin's `zhuqueApiKey` setting is the
+ * way in: the worker passes it to the server process as `NOVEL_ZHUQUE_API_KEY` when it is
+ * set. When the variable is unset the route reports that the detector is not configured
+ * instead of spending anything. This module reads the environment and nothing else.
  *
  * The allowance is small and cannot be topped up (500k tokens per calendar month, and
  * a Chinese character costs 5/3 of a token — measured: 1200 characters billed 2000).

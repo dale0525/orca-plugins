@@ -110,7 +110,7 @@ async function readResult(file) {
  */
 async function callProvider(text) {
   if (ZHUQUE_API_KEY === '') {
-    return { ok: false, status: 503, message: '未配置朱雀检测密钥：请设置环境变量 NOVEL_ZHUQUE_API_KEY' }
+    return { ok: false, status: 503, message: '未配置朱雀检测密钥：请在 Orca 插件设置中填写「朱雀检测密钥」' }
   }
   let response
   try {
