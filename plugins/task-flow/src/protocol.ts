@@ -1,0 +1,424 @@
+// The task-flow contract, declared once. Domain models, the RPC request/answer pairs the right
+// panel and the full-width board share, and the raw shapes the read-only `orca` probes return.
+// Nothing here is executed except the frozen constant tables.
+
+/** The five board lanes, left to right. */
+export const LANES = ['unassigned', 'in_progress', 'blocked', 'needs_confirm', 'done'] as const
+export type LaneId = (typeof LANES)[number]
+
+export const LANE_TITLES: Record<LaneId, string> = {
+  unassigned: '待分配',
+  in_progress: '进行中',
+  blocked: '阻塞',
+  needs_confirm: '待确认',
+  done: '已完成',
+}
+
+/** The four drift alerts the graph detects on every refresh. */
+export type DriftAlertKind =
+  | 'target_chat_closed_but_bound'
+  | 'reply_arrived_unrelayed'
+  | 'item_in_progress_without_worker'
+  | 'downstream_needs_you_noise'
+
+export type CleanupState = 'idle' | 'closing_out' | 'cleaning' | 'reclaimed' | 'blocked'
+
+export type CleanupActionMode =
+  | 'auto_clean'
+  | 'delegate_closeout_then_clean'
+  | 'keep_changes_close_sessions'
+
+export type CloseoutTier = 'A' | 'B'
+
+/** A worker's state, normalised from `bot work list` and `orchestration worker-list`. */
+export type WorkerState = 'working' | 'waiting' | 'blocked' | 'failed' | 'done'
+
+export type WorkerNode = {
+  dispatchId: string
+  taskId?: string
+  agent: string
+  model?: string
+  state: WorkerState
+  /** `working` covers a live worker still on its task. */
+  active: boolean
+  elapsedMs: number
+  terminalId?: string
+  workspacePath?: string
+  chatId?: string
+}
+
+export type ChangedFile = { code: string; path: string }
+
+export type WorktreeNode = {
+  path: string
+  repo: string | null
+  branch: string | null
+  pr: string | null
+  isMainWorktree: boolean
+  isDirty: boolean
+  changedFiles: ChangedFile[]
+  aheadCount: number
+  hasUpstream: boolean
+  /** Set when the git probe could not run; the node then reports no evidence either way. */
+  probeError?: string
+}
+
+export type DriftAlert = {
+  kind: DriftAlertKind
+  chatId: string | null
+  detail: string
+}
+
+export type ItemNode = {
+  itemId: string
+  number: number | null
+  title: string
+  status: string
+  chatId: string | null
+  workerCount: number
+  activeWorkerCount: number
+}
+
+export type SessionNode = {
+  chatId: string
+  botId: string | null
+  botName: string | null
+  chatTitle: string
+  closed: boolean
+  home: boolean
+  /** Distance from the orchestrator chat: 0 is the root. */
+  depth: number
+  lastActivityAt: number | null
+  items: ItemNode[]
+  workers: WorkerNode[]
+  worktrees: WorktreeNode[]
+  driftAlerts: DriftAlert[]
+  children: SessionNode[]
+}
+
+/** One orchestrator session's local relation tree: root chat, downstream bots, items and workers. */
+export type SessionRelationTree = {
+  root: SessionNode
+  /** Every node in the tree, root first, depth-first. */
+  nodes: SessionNode[]
+  driftAlerts: DriftAlert[]
+  generatedAt: number
+}
+
+export type TargetBot = { botId: string; botName: string; chatId: string; closed: boolean }
+
+export type BoardCard = {
+  cardId: string
+  orchestratorChatId: string
+  orchestratorBotId: string | null
+  title: string
+  lane: LaneId
+  subStatus: string
+  targetBots: TargetBot[]
+  projects: string[]
+  branches: string[]
+  activeWorkerCount: number
+  confirmSummary: string
+  cleanupState: CleanupState
+  cleanupMessage: string | null
+  driftAlerts: DriftAlert[]
+  archived: boolean
+  updatedAt: number
+}
+
+export type DownstreamSession = {
+  chatId: string
+  botId: string | null
+  botName: string | null
+  title: string
+  depth: number
+  closed: boolean
+  openItemCount: number
+}
+
+export type CloseoutInspection = {
+  cardId: string
+  isClean: boolean
+  /** Bottom-up: the deepest expert bots first, the first-level executor last. */
+  downstreamSessions: DownstreamSession[]
+  activeWorkers: WorkerNode[]
+  settledWorkers: WorkerNode[]
+  worktrees: WorktreeNode[]
+  /** Human-readable reasons the card is not clean; empty when `isClean`. */
+  reasons: string[]
+}
+
+export type CleanupRequest = {
+  cardId: string
+  mode: CleanupActionMode
+  closeoutTier?: CloseoutTier
+}
+
+export type CleanupOutcome = {
+  cardId: string
+  cleanupState: CleanupState
+  message: string
+  /** Chat ids still expected to close before the card counts as reclaimed. */
+  pendingChatIds: string[]
+  closeoutChatId?: string
+}
+
+/** The persisted cleanup/archive state of one card. */
+export type StoredCardState = {
+  archivedAt?: number
+  cleanup?: {
+    state: CleanupState
+    mode: CleanupActionMode
+    startedAt: number
+    updatedAt: number
+    message?: string
+    pendingChatIds: string[]
+    closeoutChatId?: string
+  }
+}
+
+export type FocusMode = 'selected' | 'workspace' | 'bot_recent' | 'orchestrator_recent' | 'none'
+
+export type FocusResult = {
+  mode: FocusMode
+  chatId: string | null
+  botId: string | null
+  botName: string | null
+  /** The bot's active chats, so the panel can offer a dropdown instead of a full overview. */
+  botChatOptions: TargetBot[]
+  note: string
+}
+
+export type SettingsView = {
+  orchestratorBot: string
+  closeoutBot: string
+  bindingFilePath: string
+  refreshSeconds: number
+  autoCollapseArchivedHours: number
+  enablePromptProtocolHook: boolean
+  orcaCli: string
+}
+
+export type Snapshot = {
+  generatedAt: number
+  focus: FocusResult
+  tree: SessionRelationTree | null
+  cards: BoardCard[]
+  /** Every orchestrator chat's title, for the panel's session switcher. */
+  sessions: { chatId: string; botId: string | null; botName: string | null; title: string; lane: LaneId; closed: boolean }[]
+  bots: { id: string; name: string; agent: string | null }[]
+  settings: SettingsView
+  statusBar: { needsConfirm: number; blocked: number }
+  warnings: string[]
+}
+
+// --- raw probe shapes -----------------------------------------------------------------------
+// Only the fields this plugin reads are typed. Every one is optional: a probe row that lacks a
+// field is still usable, and a missing row never throws.
+
+export type RawBot = {
+  id: string
+  name: string
+  agent?: string | null
+  paused?: boolean
+  specialty?: string | null
+}
+
+export type RawChat = {
+  id: string
+  title: string
+  lastActivityAt?: number | null
+  lastAsked?: string | null
+  lastSaid?: string | null
+  home?: boolean
+  self?: boolean
+  closed?: boolean
+}
+
+export type RawItemLink = {
+  kind: string
+  ref: string
+  latest?: string | null
+  title?: string | null
+  state?: string | null
+  agent?: string | null
+  host?: string | null
+  startedAt?: number | null
+  settledAt?: number | null
+}
+
+export type RawItem = {
+  uid: string
+  number?: number
+  title: string
+  status: string
+  description?: string | null
+  doneMeans?: string | null
+  chat?: { id: string; kind?: string; title?: string } | null
+  links?: RawItemLink[] | null
+}
+
+export type RawWork = {
+  id: string
+  title: string
+  agent?: string | null
+  state: string
+  dispatchId?: string | null
+  workspace?: string | null
+  pr?: string | null
+  startedAt?: number | null
+}
+
+export type RawWorktree = {
+  worktreeId: string
+  repo?: string | null
+  path: string
+  branch?: string | null
+  isMainWorktree?: boolean
+  isArchived?: boolean
+  displayName?: string | null
+  bot?: string | null
+  botHome?: boolean
+  linkedPR?: { number?: number; url?: string } | null
+  agents?: { orcaSessionId?: string | null; state?: string | null; agentType?: string | null }[] | null
+}
+
+export type RawWorker = {
+  dispatchId: string
+  taskId?: string
+  state: string
+  outcome?: string | null
+  liveness?: string | null
+  agent?: string | null
+  terminal?: string | null
+  terminalState?: string | null
+  workspace?: string | null
+  host?: string | null
+  startedAt?: number | null
+}
+
+export type RawWorkerShow = {
+  dispatch?: {
+    id?: string
+    taskId?: string
+    status?: string | null
+    progressNote?: string | null
+    dispatchedAt?: string | null
+    completedAt?: string | null
+  }
+  worker?: {
+    dispatchId?: string
+    state?: string | null
+    worktreeId?: string | null
+    agentTerminalHandle?: string | null
+    effects?: { kind?: string; sessionId?: string | null; id?: string | null }[] | null
+  }
+}
+
+export type RawAgent = {
+  orcaSessionId: string
+  kind?: string | null
+  agent?: string | null
+  state: string
+  worktreeId?: string | null
+  workspace?: string | null
+  hostId?: string | null
+  title?: string | null
+  updatedAt?: number | null
+}
+
+export type RawInboxMessage = {
+  id: string
+  from_handle?: string | null
+  to_handle?: string | null
+  subject?: string | null
+  body?: string | null
+  type?: string | null
+  thread_id?: string | null
+  created_at?: string | null
+  read?: number | null
+}
+
+/** One row of an orchestrator bot's read-only `memory/session-bindings.md` table. */
+export type BindingRow = {
+  sessionId: string
+  status?: string
+  targetAddress?: string
+  targetChatId?: string
+  subject?: string
+  note?: string
+}
+
+export type GitProbe = {
+  path: string
+  isRepo: boolean
+  branch: string | null
+  hasUpstream: boolean
+  aheadCount: number
+  isDirty: boolean
+  changedFiles: ChangedFile[]
+  error?: string
+}
+
+export type FocusedWorkspace = {
+  workspaceId?: string
+  path?: string | null
+  branch?: string | null
+  displayName?: string | null
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'taskflow.getSnapshot': {
+      input: { selectedChatId?: string; refresh?: boolean } | undefined
+      output: Snapshot
+    }
+    'taskflow.selectChat': {
+      input: { chatId: string | null }
+      output: { ok: true; focus: FocusResult }
+    }
+    'taskflow.saveSettings': {
+      input: Partial<SettingsView>
+      output: { ok: true; settings: SettingsView; warnings: string[] }
+    }
+    'taskflow.moveCard': {
+      input: { cardId: string; toLane: LaneId }
+      output: {
+        ok: true
+        lane: LaneId
+        requiresInspection: boolean
+        inspection?: CloseoutInspection
+      }
+    }
+    'taskflow.inspectCleanup': {
+      input: { cardId: string }
+      output: CloseoutInspection
+    }
+    'taskflow.executeCleanup': {
+      input: CleanupRequest
+      output: CleanupOutcome
+    }
+    'taskflow.openNode': {
+      input: { chatId?: string; botId?: string }
+      output: { ok: boolean; message: string }
+    }
+    'taskflow.archiveCard': {
+      input: { cardId: string; archived: boolean }
+      output: { ok: true }
+    }
+  }
+
+  interface PluginPanelEvents {
+    'taskflow.snapshot': Snapshot
+    'taskflow.cleanupProgress': {
+      cardId: string
+      cleanupState: CleanupState
+      message: string
+    }
+  }
+}
+
+export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
+export const CLEANUP_MARKER = '[task-flow:cleanup]'
+/** Marks the block this plugin injected into a cleanup dispatch (the marker above is the sender's). */
+export const CLEANUP_PROTOCOL_MARKER = '[task-flow-protocol:v1:cleanup]'

@@ -1,0 +1,124 @@
+// The `agent.prompt.before` protocol. Two deterministic text blocks — one keeps a downstream bot
+// from raising `needs-you` noise, one closes a session the cascade cleanup is reclaiming — plus
+// the decision of whether a prompt is even in the chain. Pure: no clock, no IO, no randomness.
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, PROTOCOL_MARKER } from './protocol.ts'
+
+export type PromptHookEvent = {
+  agent: string | null
+  terminalId: string
+  prompt: string
+  inputKind: 'driving' | 'orchestration' | 'launch'
+}
+
+export type PromptHookContext = {
+  enabled: boolean
+  /** The configured orchestrator bot; empty means the hook stays out of the way. */
+  orchestratorBot: string
+  /** Every chat id the orchestrator bot owns, from the latest snapshot. */
+  orchestratorChatIds: string[]
+  /** Chat ids known to sit downstream in the same chain. */
+  chainChatIds?: string[]
+}
+
+export type PromptHookDecision =
+  | { action: 'pass'; reason: string }
+  | { action: 'inject'; kind: 'protocol' | 'cleanup'; prompt: string; reason: string }
+
+const SESSION_ID_PATTERN = /orca_session_id:([A-Za-z0-9._-]{4,})/g
+
+/** Every `orca_session_id:` a prompt mentions, folded to bare lowercase ids. */
+export function extractOriginSessionIds(prompt: string): string[] {
+  const ids = new Set<string>()
+  for (const match of prompt.matchAll(SESSION_ID_PATTERN)) {
+    const id = match[1]?.toLowerCase()
+    if (id) ids.add(id)
+  }
+  return [...ids]
+}
+
+/** Orca's orchestration dispatch preamble names both sides of the mail. */
+export function isOrchestrationDispatchPrompt(prompt: string): boolean {
+  return /────\s*From:/.test(prompt) || /\(orca_session_id:[A-Za-z0-9._-]{4,}\)/.test(prompt)
+}
+
+const CLEANUP_INSTRUCTION_MARKERS = ['关闭本会话', '清理并关闭', '关闭名下所有未关闭的 Item', '关闭本对话名下']
+
+export function isCleanupDispatch(prompt: string): boolean {
+  if (prompt.includes(CLEANUP_MARKER)) return true
+  return CLEANUP_INSTRUCTION_MARKERS.some((marker) => prompt.includes(marker))
+}
+
+export function buildProtocolBlock(): string {
+  return [
+    PROTOCOL_MARKER,
+    '本会话受编排 Bot 管理，请遵守以下确定性状态流转协议：',
+    '1. 禁止把本会话名下的 Item 设为 needs-you 去打扰 owner；需要 owner 决策时，用 `orca orchestration reply` 把问题回传给编排 Bot。',
+    '2. 交付完成时，必须用 `orca orchestration reply`（或 `orca orchestration send --type handoff`）把结论回传给编排 Bot，不要停在本地自说自话。',
+    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态。',
+    '4. 不要启动派发范围之外的 Worker；需要并行时先向编排 Bot 申请。',
+  ].join('\n')
+}
+
+export function buildCleanupBlock(): string {
+  return [
+    CLEANUP_PROTOCOL_MARKER,
+    '本次派发是清理关闭指令，请按以下确定性顺序执行，然后结束本轮：',
+    '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
+    '2. 不再启动任何新 Worker，不再新建 Item。',
+    '3. 如需保留结论，先用 `orca orchestration reply` 回传给编排 Bot。',
+    '4. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
+  ].join('\n')
+}
+
+/** Appends the block once, keyed on its own marker line; a marked prompt is left untouched. */
+export function injectBlock(prompt: string, block: string): string {
+  const marker = block.split('\n')[0] ?? ''
+  if (marker.length > 0 && prompt.includes(marker)) return prompt
+  return `${prompt.replace(/\s+$/, '')}\n\n${block}\n`
+}
+
+export function decidePromptHook(
+  event: PromptHookEvent,
+  context: PromptHookContext,
+): PromptHookDecision {
+  if (!context.enabled) return { action: 'pass', reason: '协议注入已关闭' }
+  if (context.orchestratorBot.trim().length === 0) {
+    return { action: 'pass', reason: '未配置编排 Bot' }
+  }
+  if (event.inputKind !== 'orchestration') {
+    return { action: 'pass', reason: `非编排派发（${event.inputKind}）` }
+  }
+  if (event.prompt.includes(PROTOCOL_MARKER) || event.prompt.includes(CLEANUP_PROTOCOL_MARKER)) {
+    return { action: 'pass', reason: '已包含协议标记' }
+  }
+  if (!isOrchestrationDispatchPrompt(event.prompt)) {
+    return { action: 'pass', reason: '不是编排派发格式' }
+  }
+
+  const chain = new Set(
+    [...context.orchestratorChatIds, ...(context.chainChatIds ?? [])]
+      .map((id) => id.trim().toLowerCase())
+      .filter((id) => id.length > 0),
+  )
+  if (chain.size === 0) return { action: 'pass', reason: '尚未拿到编排链路会话' }
+
+  const origins = extractOriginSessionIds(event.prompt)
+  const fromChain = origins.some((id) => chain.has(id))
+  if (!fromChain) return { action: 'pass', reason: '派发方不在编排链路内' }
+
+  if (isCleanupDispatch(event.prompt)) {
+    return {
+      action: 'inject',
+      kind: 'cleanup',
+      prompt: injectBlock(event.prompt, buildCleanupBlock()),
+      reason: '清理关闭指令',
+    }
+  }
+
+  return {
+    action: 'inject',
+    kind: 'protocol',
+    prompt: injectBlock(event.prompt, buildProtocolBlock()),
+    reason: '编排链路下游派发',
+  }
+}

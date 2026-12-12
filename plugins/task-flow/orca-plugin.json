@@ -1,0 +1,150 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "task-flow",
+  "publisher": "dale0525",
+  "name": "Task Flow",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
+  "description": "编排会话关联面板与 5 列全宽 Todo 泳道看板：只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "task-flow",
+        "title": "Task Flow",
+        "icon": "layers",
+        "entry": "src/panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "board",
+        "title": "Task Flow 看板",
+        "extensions": [".taskflow"],
+        "entry": "src/editor/index.html",
+        "priority": "default",
+        "contentKind": "text"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "board",
+        "title": "Task Flow 看板",
+        "extension": ".taskflow",
+        "template": "templates/board.taskflow"
+      }
+    ],
+    "commands": [
+      {
+        "id": "taskFlow.showPanel",
+        "title": "Task Flow：打开右侧会话关联面板",
+        "when": "global"
+      },
+      {
+        "id": "taskFlow.openBoard",
+        "title": "Task Flow：打开全宽 5 列泳道看板",
+        "when": "global"
+      },
+      {
+        "id": "taskFlow.refresh",
+        "title": "Task Flow：立即刷新",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "task-flow-status",
+        "text": "Task Flow",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "待确认与阻塞的任务摘要（点击打开全宽看板）",
+        "command": "taskFlow.openBoard"
+      }
+    ],
+    "hooks": [{ "event": "agent.prompt.before" }],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" }
+    ],
+    "settings": [
+      {
+        "key": "orchestratorBot",
+        "title": "编排 Bot",
+        "description": "填写 orca bot list 里的 Bot 名称或 id。留空则面板不会聚焦任何编排会话。",
+        "type": "string",
+        "default": "",
+        "maxLength": 128,
+        "placeholder": "从 orca bot list 中选择"
+      },
+      {
+        "key": "closeoutBot",
+        "title": "收尾 Bot",
+        "description": "脏态提交收尾的 Bot 名称或 id。留空时把收尾请求降级发给该任务的一级执行 Bot 会话。",
+        "type": "string",
+        "default": "",
+        "maxLength": 128,
+        "placeholder": "留空则降级给一级执行 Bot"
+      },
+      {
+        "key": "bindingFilePath",
+        "title": "绑定表路径",
+        "description": "可选，编排 Bot 的只读绑定表（Markdown 表格）。留空时尝试读取所选编排 Bot 家目录下的 memory/session-bindings.md，不存在则只用 Orca 原生数据。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "留空自动探测"
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "刷新间隔（秒）",
+        "description": "面板打开时的轮询间隔。面板关闭后自动降频到 60 秒。",
+        "type": "integer",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 300
+      },
+      {
+        "key": "autoCollapseArchivedHours",
+        "title": "已回收卡片自动折叠（小时）",
+        "description": "已回收卡片保留多久后自动折叠。",
+        "type": "number",
+        "default": 24,
+        "minimum": 1,
+        "maximum": 720
+      },
+      {
+        "key": "enablePromptProtocolHook",
+        "title": "注入下游状态流转协议",
+        "description": "开启后，编排链路派发给下游 Bot 的 prompt 会追加确定性的状态保活协议块。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "orcaCli",
+        "title": "orca 命令路径",
+        "description": "留空则使用 PATH 上的 orca。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "留空使用 PATH 上的 orca"
+      }
+    ]
+  }
+}

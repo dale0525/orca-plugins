@@ -1,0 +1,906 @@
+// The relation tree and the five-lane state machine, as pure functions over probe rows. Nothing
+// here touches the file system, the network or a clock it was not handed, so every rule below is
+// directly testable.
+import {
+  LANES,
+  type BindingRow,
+  type BoardCard,
+  type CleanupState,
+  type DriftAlert,
+  type DriftAlertKind,
+  type FocusResult,
+  type FocusedWorkspace,
+  type GitProbe,
+  type ItemNode,
+  type LaneId,
+  type RawAgent,
+  type RawBot,
+  type RawChat,
+  type RawInboxMessage,
+  type RawItem,
+  type RawWork,
+  type RawWorker,
+  type RawWorkerShow,
+  type RawWorktree,
+  type SessionNode,
+  type SessionRelationTree,
+  type StoredCardState,
+  type TargetBot,
+  type WorkerNode,
+  type WorkerState,
+  type WorktreeNode,
+} from './protocol.ts'
+
+export type GraphInput = {
+  now: number
+  /** The configured orchestrator bot: a bot id or name, empty when unset. */
+  orchestratorBot: string
+  bots: RawBot[]
+  chatsByBot: Record<string, RawChat[]>
+  itemsByBot: Record<string, RawItem[]>
+  workByBot: Record<string, RawWork[]>
+  worktrees: RawWorktree[]
+  workers: RawWorker[]
+  workerDetails: Record<string, RawWorkerShow>
+  agents: RawAgent[]
+  inbox: RawInboxMessage[]
+  bindings: BindingRow[]
+  gitProbes: Record<string, GitProbe>
+  cardStates: Record<string, StoredCardState>
+  focusedWorkspace: FocusedWorkspace | null
+  selectedChatId: string | null
+}
+
+export type GraphResult = {
+  trees: SessionRelationTree[]
+  cards: BoardCard[]
+  focus: FocusResult
+  sessions: {
+    chatId: string
+    botId: string | null
+    botName: string | null
+    title: string
+    lane: LaneId
+    closed: boolean
+  }[]
+  statusBar: { needsConfirm: number; blocked: number }
+}
+
+const MAX_ROOTS = 40
+const MAX_CHILDREN_PER_NODE = 40
+
+/** Chat handles arrive as `orca_session_id:<uuid>`, sometimes upper-cased; ids compare folded. */
+export function normalizeSessionId(handle: string | null | undefined): string | null {
+  if (!handle) return null
+  const text = handle.trim().toLowerCase()
+  if (text.length === 0) return null
+  const prefixed = text.startsWith('orca_session_id:') ? text.slice('orca_session_id:'.length) : text
+  const bare = prefixed.startsWith('session:') ? prefixed.slice('session:'.length) : prefixed
+  return bare.length === 0 ? null : bare
+}
+
+export function normalizeWorkerState(raw: string | null | undefined): WorkerState {
+  switch ((raw ?? '').toLowerCase()) {
+    case 'working':
+    case 'ready':
+    case 'running':
+    case 'in_progress':
+    case 'in-progress':
+    case 'active':
+    case 'started':
+    case 'dispatched':
+      return 'working'
+    case 'waiting':
+      return 'waiting'
+    case 'blocked':
+    case 'permission':
+      return 'blocked'
+    case 'failed':
+    case 'error':
+      return 'failed'
+    default:
+      return 'done'
+  }
+}
+
+/** `id::/abs/path` is how `worktree ps` and `worker-list` name a workspace. */
+export function workspacePathOf(value: string | null | undefined): string | null {
+  if (!value) return null
+  const at = value.indexOf('::')
+  const path = at >= 0 ? value.slice(at + 2) : value
+  return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) ? path : null
+}
+
+type ChatRef = { botId: string; botName: string; chat: RawChat }
+
+type NodeStats = {
+  activeWorkerCount: number
+  workingAgentCount: number
+  openItemCount: number
+  statuses: string[]
+  latestActivityAt: number
+  descendants: SessionNode[]
+}
+
+type Built = { node: SessionNode; stats: NodeStats }
+
+const OPEN_ITEM_STATUSES = new Set(['planned', 'in_progress', 'waiting', 'needs_you', 'blocked'])
+
+function isOpenItem(status: string): boolean {
+  return OPEN_ITEM_STATUSES.has(status)
+}
+
+export function resolveBot(bots: RawBot[], selector: string): RawBot | null {
+  const needle = selector.trim()
+  if (needle.length === 0) return null
+  return (
+    bots.find((bot) => bot.id === needle) ??
+    bots.find((bot) => bot.name === needle) ??
+    bots.find((bot) => bot.name.toLowerCase() === needle.toLowerCase()) ??
+    null
+  )
+}
+
+export type DriftDetectInput = {
+  chatId: string
+  depth: number
+  closed: boolean
+  items: { itemId: string; title: string; status: string; activeWorkerCount: number }[]
+  /** Unread mail addressed to this chat, from a chat in its own subtree. */
+  inboundUnread: { fromChatId: string; subject: string }[]
+  bindings: BindingRow[]
+  /** Whether a bound target chat is closed (or no longer exists). */
+  isChatClosed: (chatId: string) => boolean
+}
+
+/** The four drift alerts for one node. Pure: same input, same alerts, same order. */
+export function detectDrift(input: DriftDetectInput): DriftAlert[] {
+  const alerts: DriftAlert[] = []
+
+  for (const binding of input.bindings) {
+    if (!binding.targetChatId) continue
+    if (input.isChatClosed(binding.targetChatId)) {
+      alerts.push({
+        kind: 'target_chat_closed_but_bound',
+        chatId: input.chatId,
+        detail: `绑定表仍指向已关闭会话 ${binding.targetChatId}${
+          binding.subject ? `（${binding.subject}）` : ''
+        }`,
+      })
+    }
+  }
+
+  for (const message of input.inboundUnread) {
+    alerts.push({
+      kind: 'reply_arrived_unrelayed',
+      chatId: input.chatId,
+      detail: `${message.fromChatId} 的回信未转达${message.subject ? `：${message.subject}` : ''}`,
+    })
+  }
+
+  for (const item of input.items) {
+    if (item.status === 'in_progress' && item.activeWorkerCount === 0) {
+      alerts.push({
+        kind: 'item_in_progress_without_worker',
+        chatId: input.chatId,
+        detail: `Item「${item.title}」处于 in_progress 但没有任何活跃 Worker`,
+      })
+    }
+  }
+
+  if (input.depth > 0) {
+    for (const item of input.items) {
+      if (item.status === 'needs_you') {
+        alerts.push({
+          kind: 'downstream_needs_you_noise',
+          chatId: input.chatId,
+          detail: `下游 Item「${item.title}」被设为 needs-you`,
+        })
+      }
+    }
+  }
+
+  return alerts
+}
+
+export type LaneFacts = {
+  archived: boolean
+  cleanupState: CleanupState
+  rootClosed: boolean
+  hasActiveDownstream: boolean
+  rootItemStatuses: string[]
+  downstreamItemStatuses: string[]
+  bindingStatuses: string[]
+  workerStates: WorkerState[]
+  activeWorkerCount: number
+  driftAlerts: DriftAlertKind[]
+  boundDownstreamCount: number
+}
+
+const LANE_SUB_STATUS: Record<LaneId, string> = {
+  unassigned: '待分配',
+  in_progress: '进行中',
+  blocked: '阻塞',
+  needs_confirm: '等待你确认',
+  done: '已完成',
+}
+
+/**
+ * The deterministic five-lane aggregation, highest priority first:
+ * done → needs_confirm → blocked → in_progress → unassigned.
+ */
+export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string } {
+  const closingOut =
+    facts.cleanupState === 'closing_out' ||
+    facts.cleanupState === 'cleaning' ||
+    facts.cleanupState === 'reclaimed'
+
+  if (facts.archived || closingOut || (facts.rootClosed && !facts.hasActiveDownstream)) {
+    const subStatus =
+      facts.cleanupState === 'closing_out'
+        ? '收尾提交中'
+        : facts.cleanupState === 'cleaning'
+          ? '清理下游会话中'
+          : facts.cleanupState === 'reclaimed'
+            ? '已回收'
+            : facts.archived
+              ? '已归档'
+              : '会话已关闭'
+    return { lane: 'done', subStatus }
+  }
+
+  const needsConfirm =
+    facts.rootItemStatuses.includes('needs_you') ||
+    facts.bindingStatuses.some((status) => status === 'waiting_user') ||
+    facts.downstreamItemStatuses.includes('needs_you') ||
+    facts.driftAlerts.includes('reply_arrived_unrelayed')
+  if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
+
+  const blocked =
+    facts.downstreamItemStatuses.includes('waiting') ||
+    facts.workerStates.some((state) => state === 'blocked' || state === 'failed') ||
+    facts.driftAlerts.includes('item_in_progress_without_worker')
+  if (blocked) return { lane: 'blocked', subStatus: LANE_SUB_STATUS.blocked }
+
+  const inProgress =
+    facts.workerStates.includes('working') ||
+    facts.hasActiveDownstream ||
+    (facts.activeWorkerCount > 0 &&
+      [...facts.rootItemStatuses, ...facts.downstreamItemStatuses].includes('in_progress'))
+  if (inProgress) return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
+
+  return { lane: 'unassigned', subStatus: LANE_SUB_STATUS.unassigned }
+}
+
+export type FocusInput = {
+  selectedChatId: string | null
+  focusedWorkspace: FocusedWorkspace | null
+  roots: {
+    chatId: string
+    botId: string | null
+    botName: string | null
+    title: string
+    lastActivityAt: number | null
+    closed: boolean
+    sessionChatIds: string[]
+  }[]
+  botChats: {
+    botId: string
+    botName: string
+    chats: { chatId: string; title: string; lastActivityAt: number | null; closed: boolean }[]
+  }[]
+  /** Worktree paths and the sessions that ran there. */
+  workspaceLinks: { path: string; chatIds: string[] }[]
+  /** Bot home folders, so a bot workspace locks onto that bot's newest chat. */
+  botWorkspaces: { botId: string; botName: string; path: string }[]
+}
+
+function activeOptions(
+  botChats: FocusInput['botChats'],
+  botId: string,
+): { botId: string; botName: string; chatId: string; closed: boolean }[] {
+  const entry = botChats.find((candidate) => candidate.botId === botId)
+  if (!entry) return []
+  return entry.chats
+    .filter((chat) => !chat.closed)
+    .slice()
+    .sort((left, right) => (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0))
+    .slice(0, 20)
+    .map((chat) => ({ botId: entry.botId, botName: entry.botName, chatId: chat.chatId, closed: chat.closed }))
+}
+
+function toOptions(
+  options: { botId: string; botName: string; chatId: string; closed: boolean }[],
+): TargetBot[] {
+  return options.map((option) => ({
+    botId: option.botId,
+    botName: option.botName,
+    chatId: option.chatId,
+    closed: option.closed,
+  }))
+}
+
+function newestRoot(roots: FocusInput['roots']): FocusInput['roots'][number] | null {
+  return (
+    roots
+      .slice()
+      .sort((left, right) => (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0))[0] ?? null
+  )
+}
+
+function pathMatches(candidate: string, focusPath: string): boolean {
+  const normalize = (value: string) => value.replace(/\/+$/, '')
+  const left = normalize(candidate)
+  const right = normalize(focusPath)
+  return left === right || right.startsWith(`${left}/`)
+}
+
+/**
+ * The right panel never shows an overview. It locks onto one orchestrator session: the one the
+ * person picked, else the one tied to the focused workspace, else the bot's newest chat, else the
+ * newest orchestrator chat overall.
+ */
+export function resolveFocus(input: FocusInput): FocusResult {
+  const selectedId = normalizeSessionId(input.selectedChatId)
+  if (selectedId) {
+    const root = input.roots.find((candidate) => candidate.chatId === selectedId)
+    if (root) {
+      return {
+        mode: 'selected',
+        chatId: root.chatId,
+        botId: root.botId,
+        botName: root.botName,
+        botChatOptions: root.botId ? toOptions(activeOptions(input.botChats, root.botId)) : [],
+        note: '已锁定所选会话',
+      }
+    }
+    // A downstream chat is not a task root, but it is still a session the person picked.
+    return {
+      mode: 'selected',
+      chatId: selectedId,
+      botId: null,
+      botName: null,
+      botChatOptions: [],
+      note: '已锁定所选会话',
+    }
+  }
+
+  const focus = input.focusedWorkspace
+  if (focus?.path) {
+    const botWorkspace = input.botWorkspaces.find((candidate) => pathMatches(candidate.path, focus.path as string))
+    if (botWorkspace) {
+      const options = activeOptions(input.botChats, botWorkspace.botId)
+      const newest = options[0] ?? null
+      if (newest) {
+        return {
+          mode: 'bot_recent',
+          chatId: newest.chatId,
+          botId: botWorkspace.botId,
+          botName: botWorkspace.botName,
+          botChatOptions: toOptions(options),
+          note: `已锁定 ${botWorkspace.botName} 最近活跃会话`,
+        }
+      }
+    }
+
+    const linked = input.workspaceLinks
+      .filter((link) => pathMatches(link.path, focus.path as string))
+      .flatMap((link) => link.chatIds)
+    if (linked.length > 0) {
+      const root = input.roots.find((candidate) =>
+        candidate.sessionChatIds.some((chatId) => linked.includes(chatId)),
+      )
+      if (root) {
+        return {
+          mode: 'workspace',
+          chatId: root.chatId,
+          botId: root.botId,
+          botName: root.botName,
+          botChatOptions: root.botId ? toOptions(activeOptions(input.botChats, root.botId)) : [],
+          note: '已按当前工作区关联会话',
+        }
+      }
+    }
+  }
+
+  const root = newestRoot(input.roots)
+  if (root) {
+    return {
+      mode: 'orchestrator_recent',
+      chatId: root.chatId,
+      botId: root.botId,
+      botName: root.botName,
+      botChatOptions: root.botId ? toOptions(activeOptions(input.botChats, root.botId)) : [],
+      note: '已锁定编排 Bot 最近活跃会话',
+    }
+  }
+
+  return { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '没有可展示的编排会话' }
+}
+
+export function buildGraph(input: GraphInput): GraphResult {
+  const bots = input.bots ?? []
+  const botById = new Map(bots.map((bot) => [bot.id, bot]))
+  const chatIndex = new Map<string, ChatRef>()
+  for (const bot of bots) {
+    for (const chat of input.chatsByBot[bot.id] ?? []) {
+      const id = normalizeSessionId(chat.id)
+      if (id) chatIndex.set(id, { botId: bot.id, botName: bot.name, chat })
+    }
+  }
+
+  const itemsByChat = new Map<string, RawItem[]>()
+  for (const bot of bots) {
+    for (const item of input.itemsByBot[bot.id] ?? []) {
+      const chatId = normalizeSessionId(item.chat?.id)
+      if (!chatId) continue
+      const rows = itemsByChat.get(chatId) ?? []
+      rows.push(item)
+      itemsByChat.set(chatId, rows)
+    }
+  }
+
+  const workByDispatch = new Map<string, RawWork>()
+  for (const bot of bots) {
+    for (const work of input.workByBot[bot.id] ?? []) {
+      if (work.dispatchId) workByDispatch.set(work.dispatchId, work)
+    }
+  }
+
+  const workerByDispatch = new Map(input.workers.map((worker) => [worker.dispatchId, worker]))
+  const agentsBySession = new Map<string, RawAgent[]>()
+  for (const agent of input.agents ?? []) {
+    const id = normalizeSessionId(agent.orcaSessionId)
+    if (!id) continue
+    const rows = agentsBySession.get(id) ?? []
+    rows.push(agent)
+    agentsBySession.set(id, rows)
+  }
+
+  const worktreeByPath = new Map<string, RawWorktree>()
+  const worktreeBySession = new Map<string, RawWorktree>()
+  for (const worktree of input.worktrees ?? []) {
+    if (worktree.path) worktreeByPath.set(worktree.path, worktree)
+    for (const agent of worktree.agents ?? []) {
+      const id = normalizeSessionId(agent.orcaSessionId)
+      if (id) worktreeBySession.set(id, worktree)
+    }
+  }
+
+  const childrenOf = new Map<string, Set<string>>()
+  const parentOf = new Map<string, string>()
+  const addEdge = (parent: string, child: string) => {
+    if (parent === child) return
+    if (!chatIndex.has(parent) || !chatIndex.has(child)) return
+    if (parentOf.has(child) && parentOf.get(child) !== parent) return
+    parentOf.set(child, parent)
+    const set = childrenOf.get(parent) ?? new Set<string>()
+    set.add(child)
+    childrenOf.set(parent, set)
+  }
+
+  for (const message of input.inbox ?? []) {
+    const from = normalizeSessionId(message.from_handle)
+    const to = normalizeSessionId(message.to_handle)
+    if (from && to) addEdge(from, to)
+  }
+
+  // A dispatch belongs to the session it runs in: the child chat its worker terminal names. A
+  // dispatch whose worker detail is unavailable stays with the chat that sent it.
+  const dispatchIdsBySession = new Map<string, Set<string>>()
+  for (const [chatId, items] of itemsByChat) {
+    for (const item of items) {
+      for (const link of item.links ?? []) {
+        if (link.kind !== 'dispatch' || !link.ref) continue
+        const detail = input.workerDetails[link.ref]
+        const sessionId = normalizeSessionId(
+          detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
+        )
+        if (sessionId) addEdge(chatId, sessionId)
+        const owner = sessionId ?? chatId
+        const owners = dispatchIdsBySession.get(owner) ?? new Set<string>()
+        owners.add(link.ref)
+        dispatchIdsBySession.set(owner, owners)
+      }
+    }
+  }
+
+  for (const binding of input.bindings ?? []) {
+    const parent = normalizeSessionId(binding.sessionId)
+    const child = normalizeSessionId(binding.targetChatId)
+    if (parent && child) addEdge(parent, child)
+  }
+
+  const orchestrator = resolveBot(bots, input.orchestratorBot)
+
+  const roots: ChatRef[] = orchestrator
+    ? (input.chatsByBot[orchestrator.id] ?? [])
+        .filter((chat) => !chat.home && !chat.self)
+        .map((chat) => ({ botId: orchestrator.id, botName: orchestrator.name, chat }))
+    : [...chatIndex.entries()]
+        .filter(([chatId, ref]) => !ref.chat.home && !ref.chat.self && !parentOf.has(chatId))
+        .map(([, ref]) => ref)
+
+  roots.sort(
+    (left, right) => (right.chat.lastActivityAt ?? 0) - (left.chat.lastActivityAt ?? 0),
+  )
+
+  const inboxByRecipient = new Map<string, RawInboxMessage[]>()
+  for (const message of input.inbox ?? []) {
+    const to = normalizeSessionId(message.to_handle)
+    if (!to) continue
+    const rows = inboxByRecipient.get(to) ?? []
+    rows.push(message)
+    inboxByRecipient.set(to, rows)
+  }
+
+  const bindingsBySession = new Map<string, BindingRow[]>()
+  for (const binding of input.bindings ?? []) {
+    const session = normalizeSessionId(binding.sessionId)
+    if (!session) continue
+    const rows = bindingsBySession.get(session) ?? []
+    rows.push(binding)
+    bindingsBySession.set(session, rows)
+  }
+
+  const isChatClosed = (chatId: string): boolean => {
+    const ref = chatIndex.get(normalizeSessionId(chatId) ?? '')
+    if (!ref) return true
+    return ref.chat.closed === true
+  }
+
+  const buildWorkerNode = (dispatchId: string): WorkerNode => {
+    const raw = workerByDispatch.get(dispatchId)
+    const detail = input.workerDetails[dispatchId]
+    const work = workByDispatch.get(dispatchId)
+    const state = normalizeWorkerState(raw?.state ?? detail?.dispatch?.status)
+    const live = (raw?.liveness ?? 'live') === 'live'
+    const startedAt =
+      raw?.startedAt ??
+      work?.startedAt ??
+      (detail?.dispatch?.dispatchedAt ? Date.parse(detail.dispatch.dispatchedAt) : null)
+    const terminalSessionId = normalizeSessionId(
+      detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
+    )
+    return {
+      dispatchId,
+      ...(raw?.taskId ? { taskId: raw.taskId } : {}),
+      agent: raw?.agent ?? detail?.worker?.state ?? 'unknown',
+      state,
+      active: state === 'working' && live,
+      elapsedMs: startedAt ? Math.max(0, input.now - startedAt) : 0,
+      ...(raw?.terminal ?? detail?.worker?.agentTerminalHandle
+        ? { terminalId: (raw?.terminal ?? detail?.worker?.agentTerminalHandle) as string }
+        : {}),
+      ...(workspacePathOf(raw?.workspace ?? work?.workspace) ? { workspacePath: workspacePathOf(raw?.workspace ?? work?.workspace) as string } : {}),
+      ...(terminalSessionId ? { chatId: terminalSessionId } : {}),
+    }
+  }
+
+  const buildWorktreeNodes = (chatId: string, workers: WorkerNode[]): WorktreeNode[] => {
+    const byPath = new Map<string, RawWorktree | null>()
+    for (const worker of workers) {
+      if (worker.workspacePath && !byPath.has(worker.workspacePath)) {
+        byPath.set(worker.workspacePath, worktreeByPath.get(worker.workspacePath) ?? null)
+      }
+    }
+    const own = worktreeBySession.get(chatId)
+    if (own?.path && !byPath.has(own.path)) byPath.set(own.path, own)
+
+    const nodes: WorktreeNode[] = []
+    for (const [path, worktree] of byPath) {
+      const probe = input.gitProbes[path]
+      const pr = worktree?.linkedPR?.url ?? (worktree?.linkedPR?.number ? `#${worktree.linkedPR.number}` : null)
+      nodes.push({
+        path,
+        repo: worktree?.repo ?? null,
+        branch: probe?.branch ?? worktree?.branch ?? null,
+        pr,
+        isMainWorktree: worktree?.isMainWorktree === true,
+        isDirty: probe?.isDirty ?? false,
+        changedFiles: probe?.changedFiles ?? [],
+        aheadCount: probe?.aheadCount ?? 0,
+        hasUpstream: probe?.hasUpstream ?? false,
+        ...(probe?.error ? { probeError: probe.error } : {}),
+      })
+    }
+    return nodes
+  }
+
+  const buildNode = (chatId: string, depth: number, visited: Set<string>): Built | null => {
+    if (visited.has(chatId)) return null
+    visited.add(chatId)
+    const ref = chatIndex.get(chatId)
+    const items = itemsByChat.get(chatId) ?? []
+    const dispatchIds = dispatchIdsBySession.get(chatId) ?? new Set<string>()
+    const workers = [...dispatchIds].map(buildWorkerNode)
+    const worktrees = buildWorktreeNodes(chatId, workers)
+    const sessionActiveWorkers = workers.filter((worker) => worker.active).length
+
+    const itemNodes: ItemNode[] = items.map((item) => {
+      const links = (item.links ?? []).filter((link) => link.kind === 'dispatch' && link.ref)
+      const linkedWorkers = links.map((link) => buildWorkerNode(link.ref))
+      // An item with no dispatch of its own still runs in this session, so the session's live
+      // workers count: otherwise every in-progress item would look like a fake busy state.
+      const active = linkedWorkers.length > 0
+        ? linkedWorkers.filter((worker) => worker.active).length
+        : sessionActiveWorkers
+      return {
+        itemId: item.uid,
+        number: item.number ?? null,
+        title: item.title,
+        status: item.status,
+        chatId,
+        workerCount: linkedWorkers.length,
+        activeWorkerCount: active,
+      }
+    })
+
+    const children: Built[] = []
+    for (const childId of [...(childrenOf.get(chatId) ?? [])].slice(0, MAX_CHILDREN_PER_NODE)) {
+      const child = buildNode(childId, depth + 1, visited)
+      if (child) children.push(child)
+    }
+
+    const agentStates = (agentsBySession.get(chatId) ?? []).map((agent) => agent.state)
+    const node: SessionNode = {
+      chatId,
+      botId: ref?.botId ?? null,
+      botName: ref?.botName ?? null,
+      chatTitle: ref?.chat.title ?? chatId,
+      closed: ref?.chat.closed === true,
+      home: ref?.chat.home === true,
+      depth,
+      lastActivityAt: ref?.chat.lastActivityAt ?? null,
+      items: itemNodes,
+      workers,
+      worktrees,
+      driftAlerts: [],
+      children: children.map((child) => child.node),
+    }
+
+    const descendantNodes = children.flatMap((child) => [child.node, ...child.stats.descendants])
+    const stats: NodeStats = {
+      activeWorkerCount:
+        workers.filter((worker) => worker.active).length +
+        children.reduce((total, child) => total + child.stats.activeWorkerCount, 0),
+      workingAgentCount:
+        agentStates.filter((state) => state === 'working').length +
+        children.reduce((total, child) => total + child.stats.workingAgentCount, 0),
+      openItemCount:
+        itemNodes.filter((item) => isOpenItem(item.status)).length +
+        children.reduce((total, child) => total + child.stats.openItemCount, 0),
+      statuses: [...itemNodes.map((item) => item.status), ...children.flatMap((child) => child.stats.statuses)],
+      latestActivityAt: Math.max(
+        ref?.chat.lastActivityAt ?? 0,
+        ...workers.map((worker) => (worker.elapsedMs > 0 ? input.now - worker.elapsedMs : 0)),
+        ...children.map((child) => child.stats.latestActivityAt),
+      ),
+      descendants: descendantNodes,
+    }
+
+    const inboundUnread = (inboxByRecipient.get(chatId) ?? [])
+      .filter((message) => message.read === 0)
+      .filter((message) => {
+        const from = normalizeSessionId(message.from_handle)
+        if (!from) return false
+        return from === chatId || descendantNodes.some((descendant) => descendant.chatId === from)
+      })
+      .map((message) => ({
+        fromChatId: normalizeSessionId(message.from_handle) as string,
+        subject: message.subject ?? '',
+      }))
+
+    node.driftAlerts = detectDrift({
+      chatId,
+      depth,
+      closed: node.closed,
+      items: itemNodes.map((item) => ({
+        itemId: item.itemId,
+        title: item.title,
+        status: item.status,
+        activeWorkerCount: item.activeWorkerCount,
+      })),
+      inboundUnread,
+      bindings: bindingsBySession.get(chatId) ?? [],
+      isChatClosed,
+    })
+
+    return { node, stats }
+  }
+
+  const trees: SessionRelationTree[] = []
+  const cards: BoardCard[] = []
+  const focusRoots: FocusInput['roots'] = []
+
+  for (const root of roots.slice(0, MAX_ROOTS)) {
+    const rootId = normalizeSessionId(root.chat.id)
+    if (!rootId) continue
+    const built = buildNode(rootId, 0, new Set<string>())
+    if (!built) continue
+    const { node, stats } = built
+    const nodes = [node, ...stats.descendants]
+    const driftAlerts = nodes.flatMap((candidate) => candidate.driftAlerts)
+    trees.push({ root: node, nodes, driftAlerts, generatedAt: input.now })
+
+    const stored = input.cardStates[rootId] ?? {}
+    const cleanupState: CleanupState = stored.cleanup?.state ?? 'idle'
+    const activeDownstream = nodes.some(
+      (candidate) =>
+        candidate.depth > 0 &&
+        !candidate.closed &&
+        (candidate.workers.some((worker) => worker.active) ||
+          candidate.workers.some((worker) => worker.state === 'working') ||
+          (agentsBySession.get(candidate.chatId) ?? []).some((agent) => agent.state === 'working')),
+    )
+
+    const facts: LaneFacts = {
+      archived: stored.archivedAt !== undefined,
+      cleanupState,
+      rootClosed: node.closed,
+      hasActiveDownstream: activeDownstream,
+      rootItemStatuses: node.items.map((item) => item.status),
+      downstreamItemStatuses: stats.descendants.flatMap((candidate) =>
+        candidate.items.map((item) => item.status),
+      ),
+      bindingStatuses: (bindingsBySession.get(rootId) ?? []).flatMap((binding) =>
+        binding.status ? [binding.status] : [],
+      ),
+      workerStates: nodes.flatMap((candidate) => candidate.workers.map((worker) => worker.state)),
+      activeWorkerCount: stats.activeWorkerCount,
+      driftAlerts: driftAlerts.map((alert) => alert.kind),
+      boundDownstreamCount: stats.descendants.filter((candidate) => !candidate.closed).length,
+    }
+    const { lane, subStatus } = decideLane(facts)
+
+    const targetBots: TargetBot[] = []
+    const seenBots = new Set<string>()
+    for (const candidate of stats.descendants) {
+      if (!candidate.botId || seenBots.has(`${candidate.botId}:${candidate.chatId}`)) continue
+      seenBots.add(`${candidate.botId}:${candidate.chatId}`)
+      targetBots.push({
+        botId: candidate.botId,
+        botName: candidate.botName ?? candidate.botId,
+        chatId: candidate.chatId,
+        closed: candidate.closed,
+      })
+    }
+
+    const worktrees = nodes.flatMap((candidate) => candidate.worktrees)
+    const projects = [...new Set(worktrees.map((worktree) => worktree.repo).filter((repo): repo is string => Boolean(repo)))]
+    const branches = [...new Set(worktrees.map((worktree) => worktree.branch).filter((branch): branch is string => Boolean(branch)))]
+
+    cards.push({
+      cardId: rootId,
+      orchestratorChatId: rootId,
+      orchestratorBotId: node.botId,
+      title: node.chatTitle,
+      lane,
+      subStatus,
+      targetBots,
+      projects,
+      branches,
+      activeWorkerCount: stats.activeWorkerCount,
+      confirmSummary: confirmSummaryOf(node, stats.descendants, driftAlerts, bindingsBySession.get(rootId) ?? []),
+      cleanupState,
+      cleanupMessage: stored.cleanup?.message ?? null,
+      driftAlerts,
+      archived: stored.archivedAt !== undefined,
+      updatedAt: stats.latestActivityAt || input.now,
+    })
+
+    focusRoots.push({
+      chatId: rootId,
+      botId: node.botId,
+      botName: node.botName,
+      title: node.chatTitle,
+      lastActivityAt: node.lastActivityAt,
+      closed: node.closed,
+      sessionChatIds: nodes.map((candidate) => candidate.chatId),
+    })
+  }
+
+  const botChats: FocusInput['botChats'] = bots.map((bot) => ({
+    botId: bot.id,
+    botName: bot.name,
+    chats: (input.chatsByBot[bot.id] ?? [])
+      .filter((chat) => !chat.home && !chat.self)
+      .map((chat) => ({
+        chatId: normalizeSessionId(chat.id) as string,
+        title: chat.title,
+        lastActivityAt: chat.lastActivityAt ?? null,
+        closed: chat.closed === true,
+      }))
+      .filter((chat) => Boolean(chat.chatId)),
+  }))
+
+  const workspaceLinks: FocusInput['workspaceLinks'] = []
+  for (const worktree of input.worktrees ?? []) {
+    if (!worktree.path) continue
+    const chatIds = (worktree.agents ?? [])
+      .map((agent) => normalizeSessionId(agent.orcaSessionId))
+      .filter((chatId): chatId is string => Boolean(chatId))
+    if (chatIds.length > 0) workspaceLinks.push({ path: worktree.path, chatIds })
+  }
+
+  const botWorkspaces: FocusInput['botWorkspaces'] = (input.worktrees ?? [])
+    .filter((worktree) => Boolean(worktree.bot) && Boolean(worktree.path))
+    .map((worktree) => {
+      const bot = bots.find((candidate) => candidate.name === worktree.bot)
+      return bot ? { botId: bot.id, botName: bot.name, path: worktree.path } : null
+    })
+    .filter((entry): entry is { botId: string; botName: string; path: string } => entry !== null)
+
+  const focus = resolveFocus({
+    selectedChatId: input.selectedChatId,
+    focusedWorkspace: input.focusedWorkspace,
+    roots: focusRoots,
+    botChats,
+    workspaceLinks,
+    botWorkspaces,
+  })
+
+  // The panel may also lock onto a chat that is not a top-level task (a downstream session, or the
+  // newest chat of a bot workspace): show that chat's own local subtree.
+  let effectiveFocus = focus
+  const focusChatId = normalizeSessionId(focus.chatId)
+  if (focusChatId && !trees.some((candidate) => candidate.root.chatId === focusChatId)) {
+    const built = buildNode(focusChatId, 0, new Set<string>())
+    if (built) {
+      const nodes = [built.node, ...built.stats.descendants]
+      trees.unshift({
+        root: built.node,
+        nodes,
+        driftAlerts: nodes.flatMap((candidate) => candidate.driftAlerts),
+        generatedAt: input.now,
+      })
+      effectiveFocus = {
+        ...focus,
+        chatId: focusChatId,
+        botId: built.node.botId ?? focus.botId,
+        botName: built.node.botName ?? focus.botName,
+      }
+    }
+  }
+
+  const sessions = cards
+    .map((card) => ({
+      chatId: card.orchestratorChatId,
+      botId: card.orchestratorBotId,
+      botName: focusRoots.find((root) => root.chatId === card.orchestratorChatId)?.botName ?? null,
+      title: card.title,
+      lane: card.lane,
+      closed: focusRoots.find((root) => root.chatId === card.orchestratorChatId)?.closed ?? false,
+    }))
+    .sort((left, right) => LANES.indexOf(left.lane) - LANES.indexOf(right.lane))
+
+  return {
+    trees,
+    cards,
+    focus: effectiveFocus,
+    sessions,
+    statusBar: {
+      needsConfirm: cards.filter((card) => card.lane === 'needs_confirm').length,
+      blocked: cards.filter((card) => card.lane === 'blocked').length,
+    },
+  }
+}
+
+function confirmSummaryOf(
+  root: SessionNode,
+  descendants: SessionNode[],
+  driftAlerts: DriftAlert[],
+  bindings: BindingRow[],
+): string {
+  const rootNeedsYou = root.items.find((item) => item.status === 'needs_you')
+  if (rootNeedsYou) return `待你确认：${rootNeedsYou.title}`
+  const waitingUser = bindings.find((binding) => binding.status === 'waiting_user')
+  if (waitingUser) return `绑定表语义态 waiting_user${waitingUser.subject ? `：${waitingUser.subject}` : ''}`
+  const unrelayed = driftAlerts.find((alert) => alert.kind === 'reply_arrived_unrelayed')
+  if (unrelayed) return unrelayed.detail
+  const noise = descendants.flatMap((node) => node.items).filter((item) => item.status === 'needs_you')
+  if (noise.length > 0) return `下游误设待你确认：${noise.length} 条`
+  const waiting = descendants.flatMap((node) => node.items).filter((item) => item.status === 'waiting')
+  if (waiting.length > 0) return `下游等待中：${waiting.length} 条`
+  return ''
+}

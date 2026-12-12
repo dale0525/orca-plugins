@@ -1,0 +1,492 @@
+// Dragging a card to「已完成」is a decision, not a button. This module inspects the whole task tree
+// first (active workers, downstream chats, dirty or unpushed worktrees), then plans and runs the
+// cascade: stop/release workers, mail every downstream bot a cleanup handoff bottom-up, or delegate
+// a precise closeout to the configured closeout bot and only reclaim once the tree is clean again.
+// Nothing here deletes a worktree or a line of local code.
+import {
+  CLEANUP_MARKER,
+  type CleanupOutcome,
+  type CleanupRequest,
+  type CleanupState,
+  type CloseoutInspection,
+  type CloseoutTier,
+  type DownstreamSession,
+  type GitProbe,
+  type SessionRelationTree,
+  type StoredCardState,
+  type WorkerNode,
+} from './protocol.ts'
+import type { HandoffInput } from './orca-cli.ts'
+
+export const RECLAIM_TIMEOUT_MS = 45_000
+
+const CLEANUP_HINT =
+  '部分会话可能正停留在前台标签页，请切离该标签页以触发 Orca 自动回收'
+
+export type CleanupIo = {
+  stopWorker(dispatchId: string): Promise<boolean>
+  releaseWorker(dispatchId: string): Promise<boolean>
+  sendHandoff(input: HandoffInput): Promise<{ ok: boolean; message: string }>
+  now(): number
+}
+
+export type BotTarget = { botId: string; botName: string }
+
+export type ExecuteCleanupInput = {
+  request: CleanupRequest
+  tree: SessionRelationTree
+  inspection: CloseoutInspection
+  /** The configured closeout bot, already resolved against `orca bot list`. */
+  closeoutBot: BotTarget | null
+  /** Where a closeout request goes when no closeout bot is configured: the first-level executor. */
+  fallbackChat: { botId: string; botName: string; chatId: string } | null
+  /** Extra sessions to close too, such as the closeout bot's temporary chat. */
+  extraChats?: { botId: string; botName: string; chatId: string }[]
+  io: CleanupIo
+}
+
+export type ExecuteCleanupResult = CleanupOutcome & {
+  state: NonNullable<StoredCardState['cleanup']>
+  warnings: string[]
+}
+
+export type InspectInput = {
+  cardId: string
+  tree: SessionRelationTree
+  /** Fresh Git probes by absolute path; they win over whatever the last snapshot cached. */
+  gitProbes: Record<string, GitProbe>
+}
+
+function worktreeNodesOf(tree: SessionRelationTree, gitProbes: Record<string, GitProbe>) {
+  const byPath = new Map<string, CloseoutInspection['worktrees'][number]>()
+  for (const node of tree.nodes) {
+    for (const worktree of node.worktrees) {
+      if (byPath.has(worktree.path)) continue
+      const probe = gitProbes[worktree.path]
+      byPath.set(worktree.path, {
+        ...worktree,
+        branch: probe?.branch ?? worktree.branch,
+        isDirty: probe?.isDirty ?? worktree.isDirty,
+        changedFiles: probe?.changedFiles ?? worktree.changedFiles,
+        aheadCount: probe?.aheadCount ?? worktree.aheadCount,
+        hasUpstream: probe?.hasUpstream ?? worktree.hasUpstream,
+        ...(probe?.error ? { probeError: probe.error } : {}),
+      })
+    }
+  }
+  return [...byPath.values()]
+}
+
+function isWorktreeClean(worktree: CloseoutInspection['worktrees'][number]): boolean {
+  if (worktree.probeError) return false
+  return !worktree.isDirty && worktree.aheadCount === 0 && worktree.hasUpstream
+}
+
+function worktreeReasons(worktree: CloseoutInspection['worktrees'][number]): string[] {
+  const reasons: string[] = []
+  if (worktree.probeError) {
+    reasons.push(`${worktree.path} 的 Git 探测失败：${worktree.probeError}`)
+    return reasons
+  }
+  if (worktree.isDirty) {
+    const files = worktree.changedFiles
+      .slice(0, 8)
+      .map((file) => `${file.code} ${file.path}`)
+      .join('，')
+    const more = worktree.changedFiles.length > 8 ? ` 等 ${worktree.changedFiles.length} 个文件` : ''
+    reasons.push(`${worktree.path} 有未提交改动：${files}${more}`)
+  }
+  if (worktree.aheadCount > 0) {
+    reasons.push(`${worktree.path} 有 ${worktree.aheadCount} 个未推送提交`)
+  }
+  if (!worktree.hasUpstream) {
+    reasons.push(`${worktree.path} 没有上游分支，无法确认是否已推送`)
+  }
+  return reasons
+}
+
+/** Bottom-up: the deepest expert bots first, the first-level executor last. */
+function downstreamSessionsOf(tree: SessionRelationTree): DownstreamSession[] {
+  return tree.nodes
+    .filter((node) => node.depth > 0 && !node.home)
+    .slice()
+    .sort((left, right) => right.depth - left.depth || left.chatId.localeCompare(right.chatId))
+    .map((node) => ({
+      chatId: node.chatId,
+      botId: node.botId,
+      botName: node.botName,
+      title: node.chatTitle,
+      depth: node.depth,
+      closed: node.closed,
+      openItemCount: node.items.filter(
+        (item) => item.status !== 'done' && item.status !== 'cancelled',
+      ).length,
+    }))
+}
+
+export function inspectCleanup(input: InspectInput): CloseoutInspection {
+  const worktrees = worktreeNodesOf(input.tree, input.gitProbes)
+  const workers = input.tree.nodes.flatMap((node) => node.workers)
+  const activeWorkers = workers.filter((worker) => worker.active)
+  const settledWorkers = workers.filter((worker) => !worker.active)
+
+  const reasons: string[] = []
+  if (activeWorkers.length > 0) {
+    reasons.push(
+      `仍有 ${activeWorkers.length} 个活跃 Worker：${activeWorkers
+        .map((worker) => `${worker.agent}(${worker.dispatchId})`)
+        .join('，')}`,
+    )
+  }
+  for (const worktree of worktrees) reasons.push(...worktreeReasons(worktree))
+
+  return {
+    cardId: input.cardId,
+    isClean: activeWorkers.length === 0 && worktrees.every(isWorktreeClean),
+    downstreamSessions: downstreamSessionsOf(input.tree),
+    activeWorkers,
+    settledWorkers,
+    worktrees,
+    reasons,
+  }
+}
+
+export type CleanupPlan = {
+  stops: WorkerNode[]
+  releases: WorkerNode[]
+  handoffs: DownstreamSession[]
+}
+
+/** The standard cascade: stop live workers, release settled ones, mail downstream chats bottom-up. */
+export function planStandardCleanup(tree: SessionRelationTree): CleanupPlan {
+  const workers = tree.nodes.flatMap((node) => node.workers)
+  const seen = new Set<string>()
+  const stops: WorkerNode[] = []
+  const releases: WorkerNode[] = []
+  for (const worker of workers) {
+    if (seen.has(worker.dispatchId)) continue
+    seen.add(worker.dispatchId)
+    if (worker.active) stops.push(worker)
+    else if (worker.terminalId) releases.push(worker)
+  }
+  const handoffs = downstreamSessionsOf(tree).filter((session) => !session.closed)
+  return { stops, releases, handoffs }
+}
+
+export function buildCleanupHandoffBody(session: DownstreamSession): string {
+  return [
+    `${CLEANUP_MARKER} 关闭会话`,
+    `编排会话正在回收本任务树，请关闭本会话：${session.title}`,
+    '',
+    '请按顺序执行：',
+    '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
+    '2. 不再启动任何新 Worker，不再新建 Item。',
+    '3. 如需保留结论，先用 `orca orchestration reply` 回传给编排 Bot。',
+    '4. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
+  ].join('\n')
+}
+
+export function buildCloseoutRequestSubject(inspection: CloseoutInspection, tier: CloseoutTier): string {
+  const branch = inspection.worktrees[0]?.branch ?? 'worktree'
+  return `[task-flow:closeout:${tier}] 精准收尾 ${branch}（${inspection.worktrees.length} 个 worktree）`
+}
+
+/**
+ * The structured closeout request: exactly which worktrees, which files, how many unpushed commits,
+ * and what the two tiers allow. Tier A only commits and pushes the listed changes; tier B may also
+ * merge the PR and clean the merged branch and worktree.
+ */
+export function buildCloseoutRequestBody(input: {
+  inspection: CloseoutInspection
+  tree: SessionRelationTree
+  tier: CloseoutTier
+  subject: string
+}): string {
+  const { inspection, tree, tier } = input
+  const lines: string[] = []
+  lines.push(`[task-flow:closeout:${tier}] 收尾请求`)
+  lines.push(`原任务主题：${input.subject}`)
+  lines.push(`编排会话：${tree.root.chatId}`)
+  lines.push('')
+  lines.push('## 档位约束')
+  if (tier === 'A') {
+    lines.push('- 档位 A：仅精准清理临时文件并提交推送，不改分支、不合并 PR、不删除 worktree。')
+    lines.push('- 只提交下面列出的变更文件；不要 `git add -A`，不要提交无关改动。')
+  } else {
+    lines.push('- 档位 B：在档位 A 的基础上，按条件合并 PR，并清理已合并的分支与 worktree。')
+    lines.push('- 合并前必须确认 CI 通过且没有冲突；有冲突就停下来回报，不要强推。')
+  }
+  lines.push('- 无论哪个档位，都不要删除本地未提交的代码，不要 `git reset --hard`、不要 `git clean -fdx`。')
+  lines.push('')
+  lines.push('## 受影响 worktree')
+  for (const worktree of inspection.worktrees) {
+    lines.push(`- 绝对路径：${worktree.path}`)
+    lines.push(`  - 分支：${worktree.branch ?? '（未知）'}`)
+    lines.push(`  - PR：${worktree.pr ?? '（无）'}`)
+    lines.push(`  - 未推送提交数：${worktree.aheadCount}`)
+    lines.push(`  - 是否有上游分支：${worktree.hasUpstream ? '是' : '否'}`)
+    lines.push(`  - 是否主 worktree：${worktree.isMainWorktree ? '是' : '否'}`)
+    if (worktree.changedFiles.length === 0) {
+      lines.push('  - 变更文件：无')
+    } else {
+      lines.push(`  - 变更文件（${worktree.changedFiles.length} 个）：`)
+      for (const file of worktree.changedFiles) lines.push(`    - ${file.code} ${file.path}`)
+    }
+  }
+  lines.push('')
+  lines.push('## 完成后的回报')
+  lines.push('- 用 `orca orchestration reply` 回传：每个 worktree 的最终 HEAD、是否已推送、是否已合并、是否已清理。')
+  lines.push('- 如果无法让 worktree 变干净，明确说明原因并停下，等 owner 裁定。')
+  return lines.join('\n')
+}
+
+function cleanupStateOf(
+  request: CleanupRequest,
+  state: CleanupState,
+  now: number,
+  message: string,
+  pendingChatIds: string[],
+  closeoutChatId?: string,
+): NonNullable<StoredCardState['cleanup']> {
+  return {
+    state,
+    mode: request.mode,
+    startedAt: now,
+    updatedAt: now,
+    message,
+    pendingChatIds,
+    ...(closeoutChatId ? { closeoutChatId } : {}),
+  }
+}
+
+export async function executeCleanup(input: ExecuteCleanupInput): Promise<ExecuteCleanupResult> {
+  const { request, tree, inspection, io } = input
+  const now = io.now()
+  const warnings: string[] = []
+
+  if (request.mode === 'delegate_closeout_then_clean') {
+    const tier: CloseoutTier = request.closeoutTier === 'B' ? 'B' : 'A'
+    const target = input.closeoutBot ?? (input.fallbackChat ? { botId: input.fallbackChat.botId, botName: input.fallbackChat.botName } : null)
+    if (!target) {
+      const message = '未配置收尾 Bot，也找不到该任务的一级执行 Bot 会话，无法委派收尾'
+      return {
+        cardId: request.cardId,
+        cleanupState: 'blocked',
+        message,
+        pendingChatIds: [],
+        state: cleanupStateOf(request, 'blocked', now, message, []),
+        warnings,
+      }
+    }
+    const subject = buildCloseoutRequestSubject(inspection, tier)
+    const body = buildCloseoutRequestBody({ inspection, tree, tier, subject })
+    const chat = input.closeoutBot ? 'new' : input.fallbackChat?.chatId
+    const sent = await io.sendHandoff({
+      bot: target.botName || target.botId,
+      ...(chat ? { chat } : {}),
+      subject,
+      body,
+      type: 'handoff',
+    })
+    if (!sent.ok) {
+      const message = `收尾委派发送失败：${sent.message}`
+      return {
+        cardId: request.cardId,
+        cleanupState: 'blocked',
+        message,
+        pendingChatIds: [],
+        state: cleanupStateOf(request, 'blocked', now, message, []),
+        warnings,
+      }
+    }
+    const message = `已把档位 ${tier} 收尾请求委派给 ${target.botName || target.botId}，等待其回报后再次只读探测 Git`
+    return {
+      cardId: request.cardId,
+      cleanupState: 'closing_out',
+      message,
+      pendingChatIds: [],
+      ...(sent.message ? { closeoutChatId: sent.message } : {}),
+      state: cleanupStateOf(
+        request,
+        'closing_out',
+        now,
+        message,
+        [],
+        sent.message || undefined,
+      ),
+      warnings,
+    }
+  }
+
+  const plan = planStandardCleanup(tree)
+  for (const worker of plan.stops) {
+    const ok = await io.stopWorker(worker.dispatchId)
+    if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
+  }
+  for (const worker of plan.releases) {
+    const ok = await io.releaseWorker(worker.dispatchId)
+    if (!ok) warnings.push(`释放 Worker ${worker.dispatchId} 失败`)
+  }
+
+  const extra: DownstreamSession[] = (input.extraChats ?? [])
+    .filter((chat) => !plan.handoffs.some((session) => session.chatId === chat.chatId))
+    .map((chat) => ({
+      chatId: chat.chatId,
+      botId: chat.botId,
+      botName: chat.botName,
+      title: chat.chatId,
+      depth: 99,
+      closed: false,
+      openItemCount: 0,
+    }))
+
+  const pendingChatIds: string[] = []
+  for (const session of [...plan.handoffs, ...extra]) {
+    const sent = await io.sendHandoff({
+      bot: session.botName || session.botId || session.chatId,
+      chat: session.chatId,
+      subject: `${CLEANUP_MARKER} 关闭会话`,
+      body: buildCleanupHandoffBody(session),
+      type: 'handoff',
+    })
+    if (sent.ok) pendingChatIds.push(session.chatId)
+    else warnings.push(`向会话 ${session.chatId} 发送清理 handoff 失败：${sent.message}`)
+  }
+
+  const modeNote =
+    request.mode === 'keep_changes_close_sessions'
+      ? '保留本地改动，只关闭下游会话'
+      : '关闭下游会话，本地代码与 worktree 一律保留'
+  const message =
+    pendingChatIds.length === 0
+      ? `已停止 ${plan.stops.length} 个 Worker、释放 ${plan.releases.length} 个；没有需要关闭的下游会话（${modeNote}）`
+      : `已停止 ${plan.stops.length} 个 Worker、释放 ${plan.releases.length} 个，并向 ${pendingChatIds.length} 个下游会话发出清理 handoff（${modeNote}）`
+
+  return {
+    cardId: request.cardId,
+    cleanupState: 'cleaning',
+    message,
+    pendingChatIds,
+    state: cleanupStateOf(request, 'cleaning', now, message, pendingChatIds),
+    warnings,
+  }
+}
+
+export type AdvanceInput = {
+  state: NonNullable<StoredCardState['cleanup']>
+  /** Closed flag per chat id, as the current snapshot sees it. */
+  chatsClosed: Record<string, boolean>
+  gitProbes: Record<string, GitProbe>
+  worktreePaths: string[]
+  /** Whether the closeout chat replied or went idle since the delegation. */
+  closeoutReplyObserved: boolean
+  now: number
+  timeoutMs?: number
+}
+
+export type AdvanceResult = {
+  state: CleanupState
+  actions: ('continue_clean' | 'reclaim' | 'blocked' | 'none')[]
+  message: string
+  pendingChatIds: string[]
+}
+
+function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): string[] {
+  const reasons: string[] = []
+  for (const path of paths) {
+    const probe = gitProbes[path]
+    if (!probe) {
+      reasons.push(`${path} 没有 Git 探测结果`)
+      continue
+    }
+    if (probe.error) {
+      reasons.push(`${path} 的 Git 探测失败：${probe.error}`)
+      continue
+    }
+    if (probe.isDirty) {
+      const files = probe.changedFiles
+        .slice(0, 6)
+        .map((file) => `${file.code} ${file.path}`)
+        .join('，')
+      reasons.push(`${path} 仍有未提交改动：${files}`)
+    }
+    if (probe.aheadCount > 0) reasons.push(`${path} 仍有 ${probe.aheadCount} 个未推送提交`)
+    if (!probe.hasUpstream) reasons.push(`${path} 没有上游分支`)
+  }
+  return reasons
+}
+
+/** One poll step of the cleanup state machine. Pure: the caller persists what it returns. */
+export function advanceCleanup(input: AdvanceInput): AdvanceResult {
+  const timeoutMs = input.timeoutMs ?? RECLAIM_TIMEOUT_MS
+  const pendingChatIds = input.state.pendingChatIds ?? []
+
+  if (input.state.state === 'reclaimed' || input.state.state === 'blocked') {
+    return {
+      state: input.state.state,
+      actions: ['none'],
+      message: input.state.message ?? '',
+      pendingChatIds,
+    }
+  }
+
+  if (input.state.state === 'cleaning') {
+    const stillOpen = pendingChatIds.filter((chatId) => input.chatsClosed[chatId] !== true)
+    if (stillOpen.length === 0) {
+      return {
+        state: 'reclaimed',
+        actions: ['reclaim'],
+        message: '全部下游会话已回收',
+        pendingChatIds: [],
+      }
+    }
+    if (input.now - input.state.startedAt > timeoutMs) {
+      return {
+        state: 'cleaning',
+        actions: ['none'],
+        message: CLEANUP_HINT,
+        pendingChatIds: stillOpen,
+      }
+    }
+    return {
+      state: 'cleaning',
+      actions: ['none'],
+      message: `等待 ${stillOpen.length} 个下游会话回收`,
+      pendingChatIds: stillOpen,
+    }
+  }
+
+  // closing_out: wait for the closeout bot, then re-probe Git before touching any session.
+  if (!input.closeoutReplyObserved) {
+    if (input.now - input.state.startedAt > timeoutMs) {
+      return {
+        state: 'blocked',
+        actions: ['blocked'],
+        message: '收尾 Bot 未在时限内回报，已停止自动清理，请人工确认',
+        pendingChatIds,
+      }
+    }
+    return {
+      state: 'closing_out',
+      actions: ['none'],
+      message: '等待收尾 Bot 回报',
+      pendingChatIds,
+    }
+  }
+
+  const reasons = probeReasons(input.gitProbes, input.worktreePaths)
+  if (reasons.length === 0) {
+    return {
+      state: 'closing_out',
+      actions: ['continue_clean'],
+      message: '收尾后已全部干净，接续执行下游会话关闭流程',
+      pendingChatIds,
+    }
+  }
+  return {
+    state: 'blocked',
+    actions: ['blocked'],
+    message: `收尾后仍不干净，已停止自动清理：${reasons.join('；')}`,
+    pendingChatIds,
+  }
+}

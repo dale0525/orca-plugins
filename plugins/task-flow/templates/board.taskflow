@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "kind": "task-flow-board",
+  "note": "This file only anchors the full-width board editor. The board reads live state from the Task Flow worker; this document is not the source of truth."
+}

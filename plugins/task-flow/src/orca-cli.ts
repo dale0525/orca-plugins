@@ -1,0 +1,427 @@
+// Every `orca` and `git` call the plugin makes, behind one seam. Reads are tolerant: a failed
+// probe yields an empty list (and a warning) instead of throwing, so one broken command never
+// blanks the board. Writes go through `execFile` argument arrays only — never a shell string — and
+// multi-line bodies travel through a temporary file passed with `--body-file`.
+import { execFile as execFileCallback } from 'node:child_process'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type {
+  BindingRow,
+  ChangedFile,
+  GitProbe,
+  RawAgent,
+  RawBot,
+  RawChat,
+  RawInboxMessage,
+  RawItem,
+  RawWork,
+  RawWorker,
+  RawWorkerShow,
+  RawWorktree,
+} from './protocol.ts'
+
+export type ExecFileResult = { stdout: string; stderr: string; code: number }
+export type ExecFileFn = (
+  file: string,
+  args: string[],
+  options: { timeoutMs: number; maxBuffer?: number },
+) => Promise<ExecFileResult>
+
+const DEFAULT_TIMEOUT_MS = 15_000
+const GIT_TIMEOUT_MS = 8_000
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+const MAX_BINDING_FILE_BYTES = 512 * 1024
+
+/** The real runner: an argument array, no shell, a timeout, and a captured exit code. */
+export function createExecFile(): ExecFileFn {
+  return (file, args, options) =>
+    new Promise<ExecFileResult>((resolve) => {
+      execFileCallback(
+        file,
+        args,
+        {
+          timeout: options.timeoutMs,
+          maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES,
+          windowsHide: true,
+          encoding: 'utf8',
+        },
+        (error, stdout, stderr) => {
+          const code =
+            error && typeof (error as { code?: unknown }).code === 'number'
+              ? Number((error as { code: number }).code)
+              : error
+                ? 1
+                : 0
+          resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code })
+        },
+      )
+    })
+}
+
+export type HandoffInput = {
+  /** A bot name or id, as `orca bot list` prints it. */
+  bot: string
+  /** A chat id, or `new` to start one. */
+  chat?: string
+  subject: string
+  body: string
+  type?: 'handoff' | 'question' | 'status'
+}
+
+export type OrcaCli = {
+  botList(): Promise<RawBot[]>
+  botChats(botId: string): Promise<RawChat[]>
+  botItems(botId: string): Promise<RawItem[]>
+  botWork(botId: string): Promise<RawWork[]>
+  worktreePs(limit: number): Promise<RawWorktree[]>
+  orchestrationInbox(limit: number): Promise<RawInboxMessage[]>
+  orchestrationWorkerList(): Promise<RawWorker[]>
+  orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
+  agentList(): Promise<RawAgent[]>
+  gitProbe(path: string): Promise<GitProbe>
+  readBindings(path: string): Promise<BindingRow[]>
+  stopWorker(dispatchId: string): Promise<boolean>
+  releaseWorker(dispatchId: string): Promise<boolean>
+  sendHandoff(input: HandoffInput): Promise<{ ok: boolean; message: string }>
+  openChat(botId: string, chatId: string): Promise<boolean>
+  /** `orca plugin open <key> --editor <file>`: the only route that opens a file outside a workspace. */
+  openEditor(pluginKey: string, path: string): Promise<boolean>
+}
+
+export type OrcaCliOptions = {
+  execFile?: ExecFileFn
+  /** Path to the `orca` binary; empty means `orca` from PATH. */
+  orcaCli?: string
+  timeoutMs?: number
+  /** Where temporary body files go; defaults to the OS temp directory. */
+  tmpDir?: string
+  env?: Record<string, string | undefined>
+  onWarning?: (message: string) => void
+}
+
+/** The `{ ok, result }` envelope every `orca --json` command prints, unwrapped. */
+function unwrap(stdout: string): unknown {
+  const text = stdout.trim()
+  if (text.length === 0) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const envelope = parsed as { ok?: unknown; result?: unknown }
+    if (envelope.ok === false) return null
+    if ('result' in envelope) return envelope.result ?? null
+  }
+  return parsed
+}
+
+function listOf<T>(value: unknown, key: string): T[] {
+  if (!value || typeof value !== 'object') return []
+  const rows = (value as Record<string, unknown>)[key]
+  return Array.isArray(rows) ? (rows.filter((row) => row && typeof row === 'object') as T[]) : []
+}
+
+/** `M`, `A`, `??`, `D`… from one `git status --porcelain=v1` line. */
+function changedFileOf(line: string): ChangedFile | null {
+  if (line.length < 4) return null
+  const code = line.slice(0, 2).trim() || '??'
+  let path = line.slice(3).trim()
+  const renameAt = path.indexOf(' -> ')
+  if (renameAt >= 0) path = path.slice(renameAt + 4).trim()
+  if (path.length === 0) return null
+  return { code, path: path.replace(/^"|"$/g, '') }
+}
+
+export function parsePorcelain(stdout: string): ChangedFile[] {
+  const files: ChangedFile[] = []
+  for (const line of stdout.split('\n')) {
+    if (line.trim().length === 0) continue
+    const file = changedFileOf(line)
+    if (file) files.push(file)
+  }
+  return files
+}
+
+/** The columns a binding table may name, mapped from its header cells. */
+const BINDING_COLUMNS: Record<string, keyof BindingRow> = {
+  session_id: 'sessionId',
+  session: 'sessionId',
+  status: 'status',
+  target_address: 'targetAddress',
+  target_chat_id: 'targetChatId',
+  target_chat: 'targetChatId',
+  subject: 'subject',
+  note: 'note',
+}
+
+function cellsOf(line: string): string[] {
+  const trimmed = line.trim()
+  const inner = trimmed.startsWith('|') ? trimmed.slice(1) : trimmed
+  const withoutTail = inner.endsWith('|') ? inner.slice(0, -1) : inner
+  return withoutTail.split('|').map((cell) => cell.trim().replace(/^`|`$/g, '').trim())
+}
+
+function isSeparatorRow(cells: string[]): boolean {
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell))
+}
+
+/**
+ * Reads an orchestrator bot's `session-bindings.md` style table. A file that is absent, unreadable
+ * or shaped differently yields no rows: the board then relies on Orca's own data alone.
+ */
+export function parseBindingTable(markdown: string): BindingRow[] {
+  const lines = markdown.split('\n')
+  let header: (keyof BindingRow)[] | null = null
+  const rows: BindingRow[] = []
+  for (const line of lines) {
+    if (!line.trim().startsWith('|')) continue
+    const cells = cellsOf(line)
+    if (isSeparatorRow(cells)) continue
+    if (!header) {
+      const mapped = cells.map((cell) => BINDING_COLUMNS[cell.toLowerCase().replace(/\s+/g, '_')])
+      if (mapped.includes('sessionId')) header = mapped as (keyof BindingRow)[]
+      continue
+    }
+    const row: Partial<Record<keyof BindingRow, string>> = {}
+    cells.forEach((cell, index) => {
+      const column = header?.[index]
+      if (column && cell.length > 0 && cell !== '-') row[column] = cell
+    })
+    const sessionId = row.sessionId
+    if (!sessionId) continue
+    rows.push({
+      sessionId,
+      ...(row.status ? { status: row.status } : {}),
+      ...(row.targetAddress ? { targetAddress: row.targetAddress } : {}),
+      ...(row.targetChatId ? { targetChatId: row.targetChatId } : {}),
+      ...(row.subject ? { subject: row.subject } : {}),
+      ...(row.note ? { note: row.note } : {}),
+    })
+  }
+  return rows
+}
+
+export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
+  const execFile = options.execFile ?? createExecFile()
+  const binary = options.orcaCli?.trim() || 'orca'
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const env = { ...process.env, ...options.env }
+  const warn = options.onWarning ?? (() => {})
+
+  const run = async (args: string[], timeout = timeoutMs): Promise<ExecFileResult> => {
+    try {
+      return await execFile(binary, args, { timeoutMs: timeout, maxBuffer: MAX_OUTPUT_BYTES })
+    } catch (error) {
+      return { stdout: '', stderr: error instanceof Error ? error.message : String(error), code: 1 }
+    }
+  }
+
+  const runJson = async (args: string[], label: string): Promise<unknown> => {
+    const result = await run(args)
+    if (result.code !== 0) {
+      warn(`${label} 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
+      return null
+    }
+    const value = unwrap(result.stdout)
+    if (value === null) warn(`${label} 没有返回可解析的 JSON`)
+    return value
+  }
+
+  return {
+    async botList() {
+      return listOf<RawBot>(await runJson(['bot', 'list', '--json'], 'orca bot list'), 'bots')
+    },
+    async botChats(botId) {
+      return listOf<RawChat>(
+        await runJson(['bot', 'chats', '--bot', botId, '--all', '--json'], 'orca bot chats'),
+        'chats',
+      )
+    },
+    async botItems(botId) {
+      return listOf<RawItem>(
+        await runJson(['bot', 'item', 'list', '--bot', botId, '--all', '--json'], 'orca bot item list'),
+        'items',
+      )
+    },
+    async botWork(botId) {
+      return listOf<RawWork>(
+        await runJson(['bot', 'work', 'list', '--bot', botId, '--json'], 'orca bot work list'),
+        'items',
+      )
+    },
+    async worktreePs(limit) {
+      return listOf<RawWorktree>(
+        await runJson(['worktree', 'ps', '--limit', String(limit), '--json'], 'orca worktree ps'),
+        'worktrees',
+      )
+    },
+    async orchestrationInbox(limit) {
+      return listOf<RawInboxMessage>(
+        await runJson(
+          ['orchestration', 'inbox', '--limit', String(limit), '--full', '--json'],
+          'orca orchestration inbox',
+        ),
+        'messages',
+      )
+    },
+    async orchestrationWorkerList() {
+      return listOf<RawWorker>(
+        await runJson(['orchestration', 'worker-list', '--json'], 'orca orchestration worker-list'),
+        'workers',
+      )
+    },
+    async orchestrationWorkerShow(dispatchId) {
+      // A dispatch an old item links to may legitimately be gone; the graph then keeps that worker
+      // with the chat that sent it, so a missing detail is not worth a warning on every refresh.
+      const result = await run([
+        'orchestration',
+        'worker-show',
+        '--dispatch',
+        dispatchId,
+        '--full',
+        '--json',
+      ])
+      if (result.code !== 0) return null
+      const value = unwrap(result.stdout)
+      return value && typeof value === 'object' ? (value as RawWorkerShow) : null
+    },
+    async agentList() {
+      return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')
+    },
+    async gitProbe(path) {
+      return probeGit(execFile, path, Math.min(timeoutMs, GIT_TIMEOUT_MS))
+    },
+    async readBindings(path) {
+      try {
+        const text = await readFile(path, 'utf8')
+        if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) return []
+        return parseBindingTable(text)
+      } catch {
+        return []
+      }
+    },
+    async stopWorker(dispatchId) {
+      const result = await run(['orchestration', 'worker-stop', '--dispatch', dispatchId, '--json'])
+      if (result.code !== 0) {
+        warn(`worker-stop ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
+      }
+      return result.code === 0
+    },
+    async releaseWorker(dispatchId) {
+      const result = await run(['orchestration', 'worker-release', '--dispatch', dispatchId, '--json'])
+      if (result.code !== 0) {
+        warn(`worker-release ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
+      }
+      return result.code === 0
+    },
+    async sendHandoff(input) {
+      const dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-body-'))
+      const bodyPath = join(dir, 'body.md')
+      try {
+        await writeFile(bodyPath, input.body, 'utf8')
+        const args = [
+          'orchestration',
+          'send',
+          ...(input.chat ? ['--chat', input.chat] : []),
+          '--to',
+          `bot:${input.bot}`,
+          '--type',
+          input.type ?? 'handoff',
+          '--subject',
+          input.subject,
+          '--body-file',
+          bodyPath,
+          '--json',
+        ]
+        const result = await run(args)
+        if (result.code !== 0) {
+          const message = result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`
+          warn(`orchestration send 失败：${message}`)
+          return { ok: false, message }
+        }
+        const value = unwrap(result.stdout) as { chatId?: string } | null
+        return { ok: true, message: value?.chatId ?? '' }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        warn(`orchestration send 失败：${message}`)
+        return { ok: false, message }
+      } finally {
+        await rm(dir, { recursive: true, force: true }).catch(() => {})
+      }
+    },
+    async openChat(botId, chatId) {
+      const args = ['bot', 'chats', 'open', chatId, '--json']
+      if (botId) args.push('--bot', botId)
+      const result = await run(args)
+      return result.code === 0
+    },
+    async openEditor(pluginKey, path) {
+      const result = await run(['plugin', 'open', pluginKey, '--editor', path, '--json'])
+      if (result.code !== 0) {
+        warn(`打开看板失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
+      }
+      return result.code === 0
+    },
+  }
+}
+
+/**
+ * Read-only Git probe of one worktree. A missing upstream, a detached HEAD or a path that is not a
+ * repository degrades to explicit fields instead of an exception.
+ */
+export async function probeGit(
+  execFile: ExecFileFn,
+  path: string,
+  timeoutMs = GIT_TIMEOUT_MS,
+): Promise<GitProbe> {
+  const base: GitProbe = {
+    path,
+    isRepo: false,
+    branch: null,
+    hasUpstream: false,
+    aheadCount: 0,
+    isDirty: false,
+    changedFiles: [],
+  }
+  const git = (args: string[]) => execFile('git', ['-C', path, ...args], { timeoutMs })
+
+  let status: ExecFileResult
+  try {
+    status = await git(['status', '--porcelain=v1', '-uall'])
+  } catch (error) {
+    return { ...base, error: error instanceof Error ? error.message : String(error) }
+  }
+  if (status.code !== 0) {
+    const reason = status.stderr.trim().split('\n')[0] ?? ''
+    return { ...base, error: reason.slice(0, 300) || `git status 退出码 ${status.code}` }
+  }
+
+  const changedFiles = parsePorcelain(status.stdout)
+  const branchResult = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
+  const branch = branchResult.code === 0 ? branchResult.stdout.trim() || null : null
+
+  const upstreamResult = await git(['rev-parse', '--abbrev-ref', '@{u}'])
+  const hasUpstream = upstreamResult.code === 0 && upstreamResult.stdout.trim().length > 0
+  let aheadCount = 0
+  if (hasUpstream) {
+    const aheadResult = await git(['rev-list', '--left-right', '--count', '@{u}...HEAD'])
+    if (aheadResult.code === 0) {
+      const parts = aheadResult.stdout.trim().split(/\s+/)
+      const ahead = Number(parts[1] ?? '0')
+      aheadCount = Number.isFinite(ahead) ? ahead : 0
+    }
+  }
+
+  return {
+    ...base,
+    isRepo: true,
+    branch,
+    hasUpstream,
+    aheadCount,
+    isDirty: changedFiles.length > 0,
+    changedFiles,
+  }
+}

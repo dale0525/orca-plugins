@@ -1,0 +1,106 @@
+/* Task Flow board: same token vocabulary as the panel, laid out as five full-width columns.
+   This is the pre-design shell. */
+:root {
+  color-scheme: light;
+  --tf-warn: #92400e;
+  --tf-danger: #b91c1c;
+  --tf-border: var(--orca-border, #d0d7de);
+  --tf-radius: var(--orca-radius, 8px);
+}
+
+html.dark {
+  color-scheme: dark;
+  --tf-warn: #fbbf24;
+  --tf-danger: #fca5a5;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+
+body {
+  background: var(--orca-background, transparent);
+  color: var(--orca-foreground, #1f2328);
+  font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tf-board {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(180px, 1fr));
+  gap: 10px;
+  padding: 10px;
+  align-items: start;
+}
+
+.tf-column {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-radius);
+  padding: 8px;
+  min-height: 120px;
+  min-width: 0;
+}
+
+.tf-column-title {
+  font-weight: 600;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tf-card {
+  border: 1px solid var(--tf-border);
+  border-radius: calc(var(--tf-radius) / 2);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-card:hover {
+  border-color: var(--orca-accent, #0969da);
+}
+
+.tf-muted {
+  color: var(--orca-muted-foreground, #6a737d);
+}
+
+.tf-warn {
+  color: var(--tf-warn);
+}
+
+.tf-danger {
+  color: var(--tf-danger);
+}
+
+.tf-badge {
+  border: 1px solid var(--tf-border);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.tf-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}

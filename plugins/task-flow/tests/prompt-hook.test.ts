@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  buildCleanupBlock,
+  buildProtocolBlock,
+  decidePromptHook,
+  extractOriginSessionIds,
+  injectBlock,
+  isCleanupDispatch,
+  type PromptHookContext,
+  type PromptHookEvent,
+} from '../src/prompt-hook.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, PROTOCOL_MARKER } from '../src/protocol.ts'
+
+const DISPATCH = [
+  '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
+  'Subject: 开发任务',
+  '',
+  '请实现 task-flow 后端。',
+].join('\n')
+
+function event(prompt: string, inputKind: PromptHookEvent['inputKind'] = 'orchestration'): PromptHookEvent {
+  return { agent: 'pi', terminalId: 'term-1', prompt, inputKind }
+}
+
+function context(patch: Partial<PromptHookContext> = {}): PromptHookContext {
+  return {
+    enabled: true,
+    orchestratorBot: 'Orch',
+    orchestratorChatIds: ['chat-root'],
+    chainChatIds: ['chat-pm'],
+    ...patch,
+  }
+}
+
+test('origin session ids are read from either spelling in the dispatch preamble', () => {
+  assert.deepEqual(extractOriginSessionIds(DISPATCH), ['chat-root'])
+  assert.deepEqual(
+    extractOriginSessionIds('From: ORCA_SESSION_ID:ABC-123 (orca_session_id:abc-123)'),
+    ['abc-123'],
+  )
+  assert.deepEqual(extractOriginSessionIds('没有会话标记'), [])
+})
+
+test('cleanup dispatches are recognised by marker and by instruction', () => {
+  assert.equal(isCleanupDispatch(`${CLEANUP_MARKER} 关闭会话`), true)
+  assert.equal(isCleanupDispatch('请关闭本会话名下所有未关闭的 Item'), true)
+  assert.equal(isCleanupDispatch('请实现 task-flow 后端。'), false)
+})
+
+test('the two protocol blocks are deterministic and marked', () => {
+  assert.equal(buildProtocolBlock(), buildProtocolBlock())
+  assert.ok(buildProtocolBlock().startsWith(PROTOCOL_MARKER))
+  assert.match(buildProtocolBlock(), /orca orchestration reply/)
+  assert.match(buildProtocolBlock(), /planned/)
+  assert.ok(buildCleanupBlock().startsWith(CLEANUP_PROTOCOL_MARKER))
+  assert.match(buildCleanupBlock(), /orca bot item done/)
+  assert.match(buildCleanupBlock(), /结束本轮/)
+})
+
+test('injection is idempotent and keeps the original prompt byte for byte', () => {
+  const block = buildProtocolBlock()
+  const once = injectBlock(DISPATCH, block)
+  assert.ok(once.startsWith(DISPATCH.trimEnd()))
+  assert.equal(injectBlock(once, block), once)
+})
+
+test('the hook stays out of the way when it is off, unconfigured, or not a dispatch', () => {
+  assert.equal(decidePromptHook(event(DISPATCH), context({ enabled: false })).action, 'pass')
+  assert.equal(decidePromptHook(event(DISPATCH), context({ orchestratorBot: '   ' })).action, 'pass')
+  assert.equal(decidePromptHook(event(DISPATCH, 'driving'), context()).action, 'pass')
+  assert.equal(decidePromptHook(event(DISPATCH, 'launch'), context()).action, 'pass')
+  assert.equal(decidePromptHook(event('随便一句话'), context()).action, 'pass')
+  assert.equal(
+    decidePromptHook(
+      event('──── From: ORCA_SESSION_ID:9999 (orca_session_id:chat-other) (handoff) ────\n任务'),
+      context(),
+    ).action,
+    'pass',
+  )
+  assert.equal(
+    decidePromptHook(event(DISPATCH), context({ orchestratorChatIds: [], chainChatIds: [] })).action,
+    'pass',
+    'without a known chain the hook must not guess',
+  )
+})
+
+test('a chain dispatch gets the keep-alive protocol block', () => {
+  const decision = decidePromptHook(event(DISPATCH), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'protocol')
+  assert.ok(decision.prompt.includes(PROTOCOL_MARKER))
+  assert.ok(decision.prompt.includes('请实现 task-flow 后端。'))
+})
+
+test('a chain dispatch from a known downstream session also gets the block', () => {
+  const prompt = '──── From: ORCA_SESSION_ID:3333 (orca_session_id:chat-pm) (handoff) ────\n继续'
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+})
+
+test('a cleanup dispatch gets the cleanup block instead', () => {
+  const prompt = `──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (handoff) ────\n${CLEANUP_MARKER} 关闭会话\n请关闭名下所有未关闭的 Item。`
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'cleanup')
+  assert.ok(decision.prompt.includes(CLEANUP_MARKER))
+  assert.ok(decision.prompt.includes('立即结束本轮回复'))
+})
+
+test('an already-marked prompt passes through untouched', () => {
+  const injected = injectBlock(DISPATCH, buildProtocolBlock())
+  const decision = decidePromptHook(event(injected), context())
+  assert.equal(decision.action, 'pass')
+  if (decision.action !== 'pass') return
+  assert.match(decision.reason, /已包含协议标记/)
+})

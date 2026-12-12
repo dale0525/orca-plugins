@@ -1,0 +1,115 @@
+/* Task Flow panel: colours come only from Orca's injected `--orca-*` variables, so light/dark and
+   the narrow right sidebar both follow the host theme. This is the pre-design shell. */
+:root {
+  color-scheme: light;
+  --tf-warn: #92400e;
+  --tf-danger: #b91c1c;
+  --tf-border: var(--orca-border, #d0d7de);
+  --tf-radius: var(--orca-radius, 8px);
+}
+
+html.dark {
+  color-scheme: dark;
+  --tf-warn: #fbbf24;
+  --tf-danger: #fca5a5;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+
+body {
+  background: var(--orca-background, transparent);
+  color: var(--orca-foreground, #1f2328);
+  font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tf-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  min-width: 0;
+}
+
+.tf-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.tf-muted {
+  color: var(--orca-muted-foreground, #6a737d);
+}
+
+.tf-card {
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-radius);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-lane-title {
+  font-weight: 600;
+  margin: 8px 0 4px;
+}
+
+.tf-badge {
+  border: 1px solid var(--tf-border);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.tf-warn {
+  color: var(--tf-warn);
+}
+
+.tf-danger {
+  color: var(--tf-danger);
+}
+
+button,
+select,
+input {
+  font: inherit;
+  color: inherit;
+  max-width: 100%;
+}
+
+button {
+  border: 1px solid var(--tf-border);
+  border-radius: calc(var(--tf-radius) / 2);
+  background: transparent;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--orca-accent, #0969da);
+}
+
+select {
+  background: var(--orca-input, transparent);
+  border: 1px solid var(--tf-border);
+  border-radius: calc(var(--tf-radius) / 2);
+  padding: 2px 4px;
+}
