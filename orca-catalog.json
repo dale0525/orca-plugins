@@ -257,6 +257,69 @@
       ],
       "releases": [
         {
+          "version": "0.1.2",
+          "commit": "cc56a280c62e51a1dcbf5f604318d55705ddb2b1",
+          "contentHash": "9ac33956968efeee8fa17f4375cf229561bdd9d9a35e7d8f1a9001baaf8b325b",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "网文创作工作台",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "打开 网文创作工作台"
+            },
+            {
+              "kind": "commands",
+              "name": "重启 Novel Workbench 本地工作台服务"
+            },
+            {
+              "kind": "commands",
+              "name": "查看 网文创作工作台状态"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+N",
+              "detail": "novelWorkbench.open"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Novel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "novel-workbench",
+              "detail": "http://127.0.0.1:41740/mcp"
+            }
+          ],
+          "capabilities": [
+            "workspace:read",
+            "agent:read",
+            "agent:launch",
+            "terminal:send",
+            "notifications:show",
+            "secrets:own",
+            "settings:own",
+            "storage:own"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.1.1",
           "commit": "a36916a2fc442d28894d66684ec58466fa92aefc",
           "contentHash": "d90931710bfec38d014c65b0053af7fda4680f9e0783211f7f7d1fa7bdaf1249",
