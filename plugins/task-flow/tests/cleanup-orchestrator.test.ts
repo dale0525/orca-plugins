@@ -73,29 +73,35 @@ type Recorder = {
   stops: string[]
   releases: string[]
   handoffs: { bot: string; chat?: string; subject: string; body: string }[]
+  events: string[]
 }
 
-function recorder(options: { now?: number; failHandoff?: boolean } = {}): Recorder {
+function recorder(options: { now?: number; failHandoff?: boolean; handoffChatId?: string } = {}): Recorder {
   const stops: string[] = []
   const releases: string[] = []
   const handoffs: { bot: string; chat?: string; subject: string; body: string }[] = []
+  const events: string[] = []
   return {
     stops,
     releases,
     handoffs,
+    events,
     io: {
       async stopWorker(dispatchId) {
         stops.push(dispatchId)
+        events.push(`stop:${dispatchId}`)
         return true
       },
       async releaseWorker(dispatchId) {
         releases.push(dispatchId)
+        events.push(`release:${dispatchId}`)
         return true
       },
       async sendHandoff(input) {
         handoffs.push({ bot: input.bot, chat: input.chat, subject: input.subject, body: input.body })
+        events.push(`handoff:${input.chat ?? input.bot}`)
         if (options.failHandoff) return { ok: false, message: 'boom' }
-        return { ok: true, message: 'chat-closeout' }
+        return { ok: true, message: options.handoffChatId ?? 'chat-closeout' }
       },
       now: () => options.now ?? NOW,
     },
@@ -308,6 +314,38 @@ test('tier B is honoured and a missing closeout bot falls back to the executor c
   assert.match(rec.handoffs[0]?.subject ?? '', /closeout:B/)
   assert.match(rec.handoffs[0]?.body ?? '', /合并 PR/)
   assert.equal(result.cleanupState, 'closing_out')
+})
+
+test('a delegation stops the workers still writing into the worktrees before it hands off', async () => {
+  const rec = recorder()
+  const busy = tree({ pm: { workers: [worker('ctx-pm')] } })
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: busy, gitProbes: {} })
+  assert.equal(inspection.activeWorkers.length, 1)
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: busy,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.deepEqual(rec.events, ['stop:ctx-pm', 'handoff:new'], 'the writer stops before the closeout is asked')
+  assert.equal(result.cleanupState, 'closing_out')
+})
+
+test('a fallback closeout with no chat id in its receipt records the executor chat', async () => {
+  const rec = recorder({ handoffChatId: '' })
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: tree(),
+    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    closeoutBot: null,
+    fallbackChat: { botId: 'bot-pm', botName: 'Bot PM', chatId: 'chat-pm' },
+    io: rec.io,
+  })
+  assert.equal(rec.handoffs[0]?.chat, 'chat-pm')
+  assert.equal(result.closeoutChatId, 'chat-pm')
+  assert.equal(result.state.closeoutChatId, 'chat-pm')
 })
 
 test('delegation without any target blocks instead of guessing', async () => {

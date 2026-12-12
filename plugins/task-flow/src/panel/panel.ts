@@ -4,13 +4,21 @@
 import {
   LANE_TITLES,
   type DriftAlert,
+  type LaneId,
   type SessionNode,
   type Snapshot,
   type WorkerNode,
   type WorktreeNode,
 } from '../protocol.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
-import { escapeHtml, formatDuration, itemStatusLabel, laneDotClass, relativeTime } from '../ui/format.ts'
+import {
+  escapeHtml,
+  formatDuration,
+  itemStatusLabel,
+  laneChipClass,
+  laneDotClass,
+  relativeTime,
+} from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 
 function must<T extends HTMLElement>(id: string): T {
@@ -29,6 +37,7 @@ const main = must('panel-main')
 const syncStatus = must('sync-status')
 const refreshButton = must<HTMLButtonElement>('manual-refresh')
 const drawerRoot = must('drawer-root')
+const toastElement = must('toast')
 
 chevron.innerHTML = icon('chevron-down', 16)
 settingsButton.innerHTML = icon('settings', 16)
@@ -40,14 +49,25 @@ let syncing = false
 let error: string | null = null
 let lastSyncAt = 0
 let timer: ReturnType<typeof setTimeout> | null = null
+let toastTimer: ReturnType<typeof setTimeout> | null = null
 
 const drawer = mountSettingsDrawer(drawerRoot, {
   snapshot: () => snapshot,
   background: document.querySelector<HTMLElement>('.tf-panel') ?? undefined,
   onSaved: () => {
+    showToast('配置已保存', 1500)
     void load(true)
   },
 })
+
+function showToast(message: string, ms = 3000): void {
+  if (toastTimer) clearTimeout(toastTimer)
+  toastElement.textContent = message
+  toastElement.classList.remove('tf-hidden')
+  toastTimer = setTimeout(() => {
+    toastElement.classList.add('tf-hidden')
+  }, ms)
+}
 
 type SessionState = { label: string; dot: string; text: string }
 
@@ -209,6 +229,17 @@ function renderMain(): void {
   }
   const tree = snapshot?.tree
   if (!tree) {
+    // An error and an empty board are different answers; never show both at once.
+    if (error) {
+      main.innerHTML = `
+      <div class="tf-empty tf-empty--error">
+        <p class="tf-title-md tf-empty__title">${icon('warning', 16)} 无法读取会话快照</p>
+        <p class="tf-empty__hint">${escapeHtml(error)}</p>
+        <button class="tf-secondary-btn" type="button" data-action="retry">重试</button>
+      </div>
+    `
+      return
+    }
     main.innerHTML = `
       <div class="tf-empty">
         <p class="tf-title-md tf-empty__title">还没有锁定的编排会话</p>
@@ -221,6 +252,7 @@ function renderMain(): void {
 
   const root = tree.root
   const lane = laneTitleOf(root.chatId)
+  const rootLane = snapshot?.sessions.find((session) => session.chatId === root.chatId)?.lane
   const rootWorkers = root.workers.map((worker) => workerRow(worker, root.chatId)).join('')
   const children = root.children.map((child) => botNode(child, false)).join('')
   const treeBody =
@@ -235,8 +267,8 @@ function renderMain(): void {
       <h1 class="tf-title-md tf-root-card__title" title="${escapeHtml(root.chatTitle)}">${escapeHtml(root.chatTitle)}</h1>
       <div class="tf-root-card__meta">
         ${
-          lane
-            ? `<span class="tf-chip tf-chip--md tf-chip--success tf-label-sm"><span class="tf-dot ${laneDotClass(snapshot?.sessions.find((s) => s.chatId === root.chatId)?.lane ?? 'in_progress')}"></span>${escapeHtml(lane)}</span>`
+          lane && rootLane
+            ? `<span class="tf-chip tf-chip--md ${laneChipClass(rootLane)} tf-label-sm"><span class="tf-dot ${laneDotClass(rootLane)}"></span>${escapeHtml(lane)}</span>`
             : `<span class="tf-chip tf-chip--md tf-label-sm">未进入泳道</span>`
         }
         <span class="tf-mono-sm tf-muted">${escapeHtml(relativeTime(root.lastActivityAt, Date.now()))}</span>
@@ -259,17 +291,20 @@ function renderDrift(): void {
   const more = alerts.length > 1 ? `（另有 ${alerts.length - 1} 条）` : ''
   const detail = `${first.detail}${more}`
   const target = first.chatId
+  // `target_chat_closed_but_bound` is the one drift the panel can actually act on.
+  const clearable = first.kind === 'target_chat_closed_but_bound' && Boolean(first.chatId)
+  const action = clearable
+    ? `<button class="tf-driftbar__action" type="button" data-action="clear-binding" data-chat-id="${escapeHtml(first.chatId ?? '')}" data-target-chat-id="${escapeHtml(first.targetChatId ?? '')}" title="向该编排会话发送解绑提示">清理绑定</button>`
+    : target
+      ? `<button class="tf-driftbar__action" type="button" data-action="focus" data-chat-id="${escapeHtml(target)}" title="跳转到告警会话">跳转定位</button>`
+      : ''
   driftBanner.classList.remove('tf-hidden')
   driftBanner.innerHTML = `
     <div class="tf-driftbar__text">
       ${icon('warning', 14)}
       <span class="tf-truncate" title="${escapeHtml(detail)}">${escapeHtml(detail)}</span>
     </div>
-    ${
-      target
-        ? `<button class="tf-driftbar__action" type="button" data-action="focus" data-chat-id="${escapeHtml(target)}" title="跳转到告警会话">跳转定位</button>`
-        : ''
-    }
+    ${action}
   `
 }
 
@@ -291,21 +326,34 @@ function renderError(): void {
 
 function renderSwitcher(): void {
   const sessions = snapshot?.sessions ?? []
-  const current = snapshot?.focus.chatId ?? ''
-  const options: string[] = []
-  if (sessions.length === 0) {
-    options.push('<option value="">未选择会话</option>')
-  } else {
-    options.push(`<option value="">未选择会话</option>`)
-    for (const session of sessions) {
-      const label = session.title || session.botName || session.chatId.slice(0, 8)
-      options.push(
-        `<option value="${escapeHtml(session.chatId)}"${session.chatId === current ? ' selected' : ''}>${escapeHtml(label)}</option>`,
-      )
-    }
+  const focus = snapshot?.focus
+  const current = focus?.chatId ?? ''
+  const options: string[] = ['<option value="">自动跟随当前工作区</option>']
+  const seen = new Set<string>()
+  for (const session of sessions) {
+    if (seen.has(session.chatId)) continue
+    seen.add(session.chatId)
+    const label = session.title || session.botName || session.chatId.slice(0, 8)
+    options.push(
+      `<option value="${escapeHtml(session.chatId)}"${session.chatId === current ? ' selected' : ''}>${escapeHtml(label)}</option>`,
+    )
+  }
+  // The focused bot's other chats are reachable from the same dropdown, not only via the board.
+  for (const option of focus?.botChatOptions ?? []) {
+    if (seen.has(option.chatId)) continue
+    seen.add(option.chatId)
+    const label = option.botName || option.chatId.slice(0, 8)
+    options.push(
+      `<option value="${escapeHtml(option.chatId)}"${option.chatId === current ? ' selected' : ''}>${escapeHtml(label)}</option>`,
+    )
   }
   select.innerHTML = options.join('')
-  const selectedLabel = sessions.find((session) => session.chatId === current)?.title ?? '未选择会话'
+  // `selected` above is ignored when the value is missing; setting it here covers that case too.
+  select.value = current
+  const selectedLabel =
+    sessions.find((session) => session.chatId === current)?.title ??
+    focus?.botChatOptions.find((option) => option.chatId === current)?.botName ??
+    (focus?.mode === 'selected' ? current.slice(0, 8) : '自动跟随当前工作区')
   select.title = selectedLabel
 }
 
@@ -332,7 +380,9 @@ function render(): void {
 
 async function load(force = false): Promise<void> {
   const input: { selectedChatId?: string; refresh?: boolean } = {}
-  const selected = snapshot?.focus.chatId
+  // Only a chat the person picked themselves is sent back: echoing an auto-focused chat would lock
+  // the panel and stop it following the Orca workspace.
+  const selected = snapshot?.focus.mode === 'selected' ? snapshot.focus.chatId : null
   if (selected) input.selectedChatId = selected
   if (force) input.refresh = true
   try {
@@ -381,6 +431,25 @@ async function selectSession(chatId: string): Promise<void> {
   }
 }
 
+async function clearStaleBinding(chatId: string, targetChatId: string): Promise<void> {
+  try {
+    const answer = await orca.plugin.request(
+      'taskflow.clearStaleBinding',
+      { chatId, ...(targetChatId ? { targetChatId } : {}) },
+      { timeoutMs: 60_000 },
+    )
+    if (answer.ok) showToast(answer.message || '已发送解绑提示')
+    else {
+      error = answer.message
+      renderError()
+    }
+    await load(true)
+  } catch (failure) {
+    error = `清理绑定失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
+  }
+}
+
 async function openNode(chatId: string): Promise<void> {
   try {
     const answer = await orca.plugin.request('taskflow.openNode', { chatId })
@@ -414,6 +483,11 @@ document.addEventListener('click', (event) => {
   if (action === 'focus') {
     const chatId = actionElement?.dataset.chatId
     if (chatId) void openNode(chatId)
+    return
+  }
+  if (action === 'clear-binding') {
+    const chatId = actionElement?.dataset.chatId
+    if (chatId) void clearStaleBinding(chatId, actionElement?.dataset.targetChatId ?? '')
     return
   }
   if (action === 'open-board') {

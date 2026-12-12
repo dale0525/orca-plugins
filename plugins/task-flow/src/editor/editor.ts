@@ -34,6 +34,7 @@ const orchestratorPill = must<HTMLButtonElement>('orchestrator-pill')
 const orchestratorLabel = must('orchestrator-label')
 const orchestratorDot = must('orchestrator-dot')
 const errorBar = must('board-error')
+const noteBar = must('board-note')
 const toastElement = must('toast')
 const modalRoot = must('modal-root')
 const drawerRoot = must('drawer-root')
@@ -73,6 +74,7 @@ const drawer = mountSettingsDrawer(drawerRoot, {
   snapshot: () => snapshot,
   background: board,
   onSaved: () => {
+    showToast('配置已保存', 1500)
     void load(true)
   },
 })
@@ -239,10 +241,7 @@ function columnHtml(lane: LaneId): string {
   const visible = all.filter(matches)
   const cards = visible.map(cardHtml).join('')
   const empty = visible.length === 0
-    ? `<div class="tf-column__empty">
-        <span>${all.length === 0 ? `暂无${LANE_TITLES[lane]}任务` : '没有匹配的任务'}</span>
-        ${all.length > 0 && anyFilterActive() ? '<button class="tf-column__clear" type="button" data-action="clear-filters">清空筛选</button>' : ''}
-      </div>`
+    ? `<div class="tf-column__empty"><span>${all.length === 0 ? `暂无${LANE_TITLES[lane]}任务` : '没有匹配的任务'}</span></div>`
     : ''
   return `<section class="tf-column" data-lane="${lane}">
     <div class="tf-column__head">
@@ -302,6 +301,20 @@ function renderError(): void {
     <button class="tf-icon-btn" type="button" data-action="retry" aria-label="重试" title="重试">${icon('refresh', 14)}</button>`
 }
 
+/** One banner for a filter that matches nothing, instead of five identical buttons in five lanes. */
+function renderNote(): void {
+  const cards = snapshot?.cards ?? []
+  const empty = anyFilterActive() && cards.length > 0 && cards.filter(matches).length === 0
+  if (!empty) {
+    noteBar.classList.add('tf-hidden')
+    noteBar.innerHTML = ''
+    return
+  }
+  noteBar.classList.remove('tf-hidden')
+  noteBar.innerHTML = `<span class="tf-truncate">当前筛选无命中</span>
+    <button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`
+}
+
 function renderRefresh(): void {
   refreshButton.innerHTML = icon('refresh', 17, syncing ? 'tf-spin' : '')
   refreshButton.disabled = syncing
@@ -312,6 +325,7 @@ function render(): void {
   renderFilters()
   renderColumns()
   renderError()
+  renderNote()
   renderRefresh()
   renderModal()
   drawer.refresh()
@@ -345,7 +359,11 @@ function gitCodeClass(code: string): string {
 
 function dirtyWorktrees(inspection: CloseoutInspection): WorktreeNode[] {
   return inspection.worktrees.filter(
-    (worktree) => worktree.isDirty || worktree.aheadCount > 0 || Boolean(worktree.probeError),
+    (worktree) =>
+      worktree.isDirty ||
+      worktree.aheadCount > 0 ||
+      !worktree.hasUpstream ||
+      Boolean(worktree.probeError),
   )
 }
 
@@ -356,8 +374,14 @@ function gitSection(inspection: CloseoutInspection): string {
     .map((worktree) => {
       const repo = worktree.repo ?? worktree.path.split('/').filter(Boolean).pop() ?? '—'
       const counts: string[] = []
-      if (worktree.changedFiles.length > 0) counts.push(`${worktree.changedFiles.length} files`)
-      if (worktree.aheadCount > 0) counts.push(`${worktree.aheadCount} unpushed commit`)
+      // The design orders the group badge as `1 unpushed commit · 4 files`.
+      if (worktree.aheadCount > 0) {
+        counts.push(`${worktree.aheadCount} unpushed commit${worktree.aheadCount === 1 ? '' : 's'}`)
+      }
+      if (worktree.changedFiles.length > 0) {
+        counts.push(`${worktree.changedFiles.length} file${worktree.changedFiles.length === 1 ? '' : 's'}`)
+      }
+      if (!worktree.hasUpstream) counts.push('无上游分支')
       if (worktree.probeError) counts.push('Git 探测失败')
       const files = worktree.changedFiles
         .map(
@@ -375,7 +399,7 @@ function gitSection(inspection: CloseoutInspection): string {
             <span class="tf-muted">·</span>
             <span class="tf-git-group__branch" title="${escapeHtml(worktree.branch ?? '（无分支）')}">${escapeHtml(worktree.branch ?? '（无分支）')}</span>
           </div>
-          <span class="tf-modal__row-tag${worktree.aheadCount > 0 ? ' tf-modal__row-tag--warning' : ''}">${escapeHtml(counts.join(' · ') || '有改动')}</span>
+          <span class="tf-modal__row-tag${worktree.aheadCount > 0 || !worktree.hasUpstream ? ' tf-modal__row-tag--warning' : ''}">${escapeHtml(counts.join(' · ') || '有改动')}</span>
         </div>
         ${files ? `<div class="tf-git-group__files">${files}</div>` : ''}
       </div>`
@@ -396,7 +420,8 @@ function sessionsSection(inspection: CloseoutInspection): string {
     .filter((session) => !session.closed)
     .map((session) => {
       const item = session.primaryItem
-      const itemLabel = item ? `${item.number !== null ? `#${item.number} · ` : ''}${itemStatusLabel(item.status)}` : ''
+      const statusText = item?.status === 'planned' ? 'Planned' : item ? itemStatusLabel(item.status) : ''
+      const itemLabel = item ? `${item.number !== null ? `#${item.number} · ` : ''}${statusText}` : ''
       return `<div class="tf-modal__row">
         <div class="tf-modal__row-main">
           ${icon('robot', 16)}
@@ -439,8 +464,13 @@ function renderModal(): void {
   const title = card?.title ?? inspection.cardId
   const itemNumber = inspection.downstreamSessions[0]?.primaryItem?.number
   const target = `即将移入「已完成」：${title}${itemNumber !== null && itemNumber !== undefined ? ` · #${itemNumber}` : ''}`
-  const lede = inspection.reasons.length > 0
-    ? `检测到 ${inspection.activeWorkers.length} 个活跃 Worker 及未提交/未推送的 Git 改动，直接移入「已完成」可能导致未保存工作丢失。`
+  // The lede names what is actually in the way, never a fixed "0 个活跃 Worker".
+  const dirty = dirtyWorktrees(inspection)
+  const blockers: string[] = []
+  if (inspection.activeWorkers.length > 0) blockers.push(`${inspection.activeWorkers.length} 个活跃 Worker`)
+  if (dirty.length > 0) blockers.push(`${dirty.length} 个脏 / 未推送 / 无上游分支的 Worktree`)
+  const lede = blockers.length > 0
+    ? `检测到 ${blockers.join('、')}，直接移入「已完成」可能导致未保存工作丢失。`
     : '直接移入「已完成」会级联关闭下游会话，请确认收尾方式。'
   const busyAttr = modalBusy ? ' disabled' : ''
   modalRoot.innerHTML = `
@@ -735,7 +765,8 @@ document.addEventListener('click', (event) => {
       return
     }
     if (modalRole === 'modal-backdrop') {
-      if (!modalBusy && event.target === target) closeModal()
+      const backdrop = target?.closest<HTMLElement>('[data-role="modal-backdrop"]')
+      if (!modalBusy && backdrop && event.target === backdrop) closeModal()
       return
     }
     if (modalRole === 'modal-delegate') {

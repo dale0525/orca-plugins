@@ -305,6 +305,11 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
     const subject = buildCloseoutRequestSubject(inspection, tier)
     const body = buildCloseoutRequestBody({ inspection, tree, tier, subject })
     const chat = input.closeoutBot ? 'new' : input.fallbackChat?.chatId
+    // Nobody may keep writing into the worktrees the closeout bot is about to commit.
+    for (const worker of inspection.activeWorkers) {
+      const ok = await io.stopWorker(worker.dispatchId)
+      if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
+    }
     const sent = await io.sendHandoff({
       bot: target.botName || target.botId,
       ...(chat ? { chat } : {}),
@@ -324,19 +329,21 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       }
     }
     const message = `已把档位 ${tier} 收尾请求委派给 ${target.botName || target.botId}，等待其回报后再次只读探测 Git`
+    // Without a new chat there is no id in the send receipt; the executor's own chat is the target.
+    const closeoutChatId = sent.message || (input.closeoutBot ? '' : (input.fallbackChat?.chatId ?? ''))
     return {
       cardId: request.cardId,
       cleanupState: 'closing_out',
       message,
       pendingChatIds: [],
-      ...(sent.message ? { closeoutChatId: sent.message } : {}),
+      ...(closeoutChatId ? { closeoutChatId } : {}),
       state: cleanupStateOf(
         request,
         'closing_out',
         now,
         message,
         [],
-        sent.message || undefined,
+        closeoutChatId || undefined,
         tier,
       ),
       warnings,

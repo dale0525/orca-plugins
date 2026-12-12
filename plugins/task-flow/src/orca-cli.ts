@@ -3,7 +3,7 @@
 // blanks the board. Writes go through `execFile` argument arrays only — never a shell string — and
 // multi-line bodies travel through a temporary file passed with `--body-file`.
 import { execFile as execFileCallback } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -124,6 +124,25 @@ function listOf<T>(value: unknown, key: string): T[] {
   return Array.isArray(rows) ? (rows.filter((row) => row && typeof row === 'object') as T[]) : []
 }
 
+/**
+ * The chat an `orca orchestration send --json` landed in. The field name has moved around, so every
+ * spelling the CLI has used is read, including a nested `chat` record.
+ */
+export function chatIdOf(value: unknown): string {
+  if (!value || typeof value !== 'object') return ''
+  const record = value as Record<string, unknown>
+  for (const key of ['chatId', 'chat_id', 'targetChatId', 'chat']) {
+    const raw = record[key]
+    if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim()
+  }
+  const chat = record.chat
+  if (chat && typeof chat === 'object') {
+    const id = (chat as Record<string, unknown>).id
+    if (typeof id === 'string' && id.trim().length > 0) return id.trim()
+  }
+  return ''
+}
+
 /** `M`, `A`, `??`, `D`… from one `git status --porcelain=v1` line. */
 function changedFileOf(line: string): ChangedFile | null {
   if (line.length < 4) return null
@@ -208,7 +227,6 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   const execFile = options.execFile ?? createExecFile()
   const binary = options.orcaCli?.trim() || 'orca'
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const env = { ...process.env, ...options.env }
   const warn = options.onWarning ?? (() => {})
 
   const run = async (args: string[], timeout = timeoutMs): Promise<ExecFileResult> => {
@@ -296,6 +314,9 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async readBindings(path) {
       try {
+        // A `stat` first keeps a huge or special file from being read at all.
+        const info = await stat(path)
+        if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) return []
         const text = await readFile(path, 'utf8')
         if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) return []
         return parseBindingTable(text)
@@ -321,7 +342,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-body-'))
       const bodyPath = join(dir, 'body.md')
       try {
-        await writeFile(bodyPath, input.body, 'utf8')
+        await writeFile(bodyPath, input.body, { encoding: 'utf8', mode: 0o600 })
         const args = [
           'orchestration',
           'send',
@@ -342,8 +363,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           warn(`orchestration send 失败：${message}`)
           return { ok: false, message }
         }
-        const value = unwrap(result.stdout) as { chatId?: string } | null
-        return { ok: true, message: value?.chatId ?? '' }
+        const value = unwrap(result.stdout)
+        return { ok: true, message: chatIdOf(value) }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         warn(`orchestration send 失败：${message}`)
@@ -353,7 +374,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
     },
     async openChat(botId, chatId) {
-      const args = ['bot', 'chats', 'open', chatId, '--json']
+      const args = ['bot', 'chats', 'open', chatId, '--focus', '--json']
       if (botId) args.push('--bot', botId)
       const result = await run(args)
       return result.code === 0

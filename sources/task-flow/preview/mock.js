@@ -219,6 +219,7 @@
   const drift = {
     kind: 'target_chat_closed_but_bound',
     chatId: 'chat-pm',
+    targetChatId: 'chat-legacy',
     detail: '绑定表仍指向已关闭会话 chat-legacy（OAuth 回调复核）',
   }
   const virtualListDrift = {
@@ -372,6 +373,22 @@
       cleanupMessage: '存在未推送提交',
       updatedAt: NOW - 3 * HOUR,
     }),
+    // Older than the default 24h fold window: hidden while「折叠 24h 前已回收」is on.
+    card({
+      cardId: 'chat-billing-export',
+      orchestratorChatId: 'chat-billing-export',
+      title: '导出账单对账明细',
+      lane: 'done',
+      subStatus: '已回收',
+      targetBots: [{ botId: 'bot-api', botName: 'API Bot', chatId: 'chat-billing', closed: true }],
+      projects: ['acme-api'],
+      branches: ['feat/billing-export'],
+      workers: [worker('pi', 'deepseek-flash', 'done', 26 * MINUTE, false)],
+      cleanupState: 'reclaimed',
+      cleanupMessage: '全部下游会话已回收',
+      archived: true,
+      updatedAt: NOW - 30 * HOUR,
+    }),
   ]
 
   const inspection = {
@@ -517,6 +534,13 @@
         return { ok: true, message: '已打开全宽看板' }
       case 'taskflow.archiveCard':
         return { ok: true }
+      case 'taskflow.clearStaleBinding': {
+        // The mock has no binding table to rewrite: dropping the alert is the visible effect.
+        snapshot.tree.driftAlerts = snapshot.tree.driftAlerts.filter(
+          (alert) => alert.kind !== 'target_chat_closed_but_bound',
+        )
+        return { ok: true, message: '已把解绑提示发给该编排会话' }
+      }
       default:
         return null
     }

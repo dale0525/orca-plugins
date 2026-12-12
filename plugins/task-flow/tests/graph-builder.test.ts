@@ -38,7 +38,6 @@ function facts(patch: Partial<LaneFacts> = {}): LaneFacts {
     workerStates: [],
     activeWorkerCount: 0,
     driftAlerts: [],
-    boundDownstreamCount: 0,
     ...patch,
   }
 }
@@ -159,6 +158,12 @@ test('the lane machine prefers done, then needs_confirm, then blocked, then in_p
   assert.equal(decideLane(facts({ downstreamItemStatuses: ['waiting'] })).lane, 'blocked')
   assert.equal(decideLane(facts({ workerStates: ['failed'] })).lane, 'blocked')
   assert.equal(decideLane(facts({ driftAlerts: ['item_in_progress_without_worker'] })).lane, 'blocked')
+  // A failed cleanup, or a blocked item anywhere in the tree, must not fall back to 待分配.
+  const cleanupBlocked = decideLane(facts({ cleanupState: 'blocked' }))
+  assert.equal(cleanupBlocked.lane, 'blocked')
+  assert.equal(cleanupBlocked.subStatus, '清理异常')
+  assert.equal(decideLane(facts({ rootItemStatuses: ['blocked'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ downstreamItemStatuses: ['blocked'] })).lane, 'blocked')
 
   assert.equal(decideLane(facts({ workerStates: ['working'] })).lane, 'in_progress')
   assert.equal(decideLane(facts({ hasActiveDownstream: true })).lane, 'in_progress')
@@ -459,4 +464,133 @@ test('selecting a downstream chat shows that chat as the local root', () => {
       ['chat-exp', 1],
     ],
   )
+})
+
+test('mail that arrives newest-first never truncates the tree or hides a dirty worktree', () => {
+  const dirty: GitProbe = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: false,
+    aheadCount: 2,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  // No orchestrator configured: the roots are the chats nothing points at, so a reply that points
+  // back up the chain would leave every chat parentless and the whole subtree would vanish.
+  const graph = buildGraph(
+    chainInput({
+      orchestratorBot: '',
+      inbox: [
+        {
+          id: 'm3',
+          from_handle: 'orca_session_id:chat-exp',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'reply',
+          subject: '专家完成',
+          created_at: new Date(NOW - 1000).toISOString(),
+          read: 1,
+        },
+        {
+          id: 'm2',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-exp',
+          type: 'handoff',
+          subject: '派发专家',
+          created_at: new Date(NOW - 2000).toISOString(),
+          read: 1,
+        },
+        {
+          id: 'm1',
+          from_handle: 'orca_session_id:chat-root',
+          to_handle: 'orca_session_id:chat-pm',
+          type: 'handoff',
+          subject: '派发 PM',
+          created_at: new Date(NOW - 3000).toISOString(),
+          read: 1,
+        },
+      ],
+      gitProbes: {
+        '/repo/.worktrees/pm': dirty,
+        '/repo/.worktrees/exp': cleanProbe('/repo/.worktrees/exp', 'feat/exp'),
+      },
+    }),
+  )
+  assert.equal(graph.trees.length, 1, 'the root survives the reply edge')
+  const tree = graph.trees[0]!
+  assert.equal(tree.root.chatId, 'chat-root')
+  assert.deepEqual(
+    tree.nodes.map((node) => [node.chatId, node.depth]),
+    [
+      ['chat-root', 0],
+      ['chat-pm', 1],
+      ['chat-exp', 2],
+    ],
+  )
+  // The dirty downstream worktree is still there to be inspected before anything is dragged to done.
+  assert.equal(tree.nodes[1]?.worktrees[0]?.isDirty, true)
+  assert.equal(tree.nodes[1]?.worktrees[0]?.aheadCount, 2)
+  assert.equal(tree.nodes[1]?.worktrees[0]?.hasUpstream, false)
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card, 'the root still gets a card')
+  assert.equal(card?.lane, 'in_progress')
+})
+
+test('the configured orchestrator is never a child, even when a binding points at it', () => {
+  const graph = buildGraph(
+    chainInput({
+      itemsByBot: { 'bot-orch': [], 'bot-pm': [], 'bot-exp': [] },
+      workerDetails: {},
+      bindings: [{ sessionId: 'chat-exp', targetChatId: 'chat-root' }],
+      inbox: [
+        {
+          id: 'm1',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'handoff',
+          read: 1,
+        },
+      ],
+    }),
+  )
+  assert.equal(graph.trees.length, 1)
+  assert.equal(graph.trees[0]?.root.chatId, 'chat-root')
+  assert.deepEqual(
+    graph.trees[0]?.nodes.map((node) => node.chatId),
+    ['chat-root'],
+  )
+  for (const tree of graph.trees) {
+    for (const node of tree.nodes) {
+      assert.ok(
+        !node.children.some((child) => child.chatId === 'chat-root'),
+        'the orchestrator chat is never a downstream child',
+      )
+    }
+  }
+})
+
+test('the orchestrator identity lists its own chats and the terminals that belong to them', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [
+        {
+          dispatchId: 'ctx_root',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'wt-root::/repo/.worktrees/root',
+          startedAt: NOW - 5000,
+          terminal: 'term-root',
+        },
+      ],
+      workerDetails: { ctx_root: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-root' }] } } },
+    }),
+  )
+  assert.deepEqual(graph.orchestrator.chatIds, ['chat-root'])
+  assert.deepEqual(graph.orchestrator.terminalIds, ['term-root'])
+})
+
+test('without an orchestrator bot there is no orchestrator identity to exclude', () => {
+  const graph = buildGraph(chainInput({ orchestratorBot: '' }))
+  assert.deepEqual(graph.orchestrator, { chatIds: [], terminalIds: [] })
 })

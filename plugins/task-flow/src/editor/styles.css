@@ -250,9 +250,8 @@ body {
 
 .tf-toast {
   position: fixed;
-  top: 58px;
-  left: 50%;
-  transform: translateX(-50%);
+  bottom: 16px;
+  right: 16px;
   z-index: 40;
   display: flex;
   align-items: center;
@@ -266,6 +265,39 @@ body {
   font-size: 12px;
   line-height: 16px;
   box-shadow: 0 8px 24px color-mix(in srgb, #000 28%, transparent);
+}
+
+/* one banner for a filter that matches nothing */
+.tf-board-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-board-note__action {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: transparent;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+.tf-board-note__action:hover {
+  background: var(--tf-hover);
 }
 
 /* ---------------------------------------------------------------- five lanes */
@@ -364,22 +396,6 @@ body {
   text-align: center;
 }
 
-.tf-column__clear {
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-xs);
-  background: transparent;
-  color: var(--tf-text);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  padding: 2px 8px;
-  min-height: 24px;
-}
-
-.tf-column__clear:hover {
-  background: var(--tf-hover);
-}
-
 /* ---------------------------------------------------------------- card */
 
 .tf-card {
@@ -468,6 +484,9 @@ body {
 }
 
 .tf-card__summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   padding: 6px 8px;
   margin-bottom: 10px;
   border: 1px solid var(--tf-confirm-line);
@@ -477,8 +496,7 @@ body {
   font-size: 12px;
   line-height: 16px;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .tf-card__worker {

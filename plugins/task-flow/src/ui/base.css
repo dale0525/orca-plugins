@@ -15,8 +15,11 @@
   --tf-border: var(--orca-border);
   --tf-text: var(--orca-foreground);
   --tf-text-muted: var(--orca-muted-foreground);
-  --tf-accent: var(--orca-primary);
-  --tf-accent-text: var(--orca-primary-foreground);
+  --tf-accent: #2563eb;
+  --tf-accent-text: #ffffff;
+  /* The primary button needs its own background token: the accent above stays the decorative
+     colour (dots, branch text, soft fills). Light: #ffffff on #2563eb = 5.17:1. */
+  --tf-accent-button: #2563eb;
   --tf-ring: var(--orca-ring);
 
   /* semantic state colours (light) */
@@ -52,6 +55,10 @@
 
 html.dark {
   color-scheme: dark;
+  --tf-accent: #4d8eff;
+  --tf-accent-text: #001a42;
+  /* Dark: #001a42 on #70a8ff = 7.12:1, up from the host primary's 3.52:1. */
+  --tf-accent-button: #70a8ff;
   --tf-success: #4ade80;
   --tf-warning: #fbbf24;
   --tf-danger: #f87171;
@@ -270,7 +277,7 @@ button:disabled {
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--tf-r-sm);
-  background: var(--tf-accent);
+  background: var(--tf-accent-button);
   color: var(--tf-accent-text);
   font-size: 12px;
   line-height: 16px;
@@ -410,6 +417,18 @@ button:disabled {
   border-color: var(--tf-danger-line);
   background: var(--tf-danger-soft);
   color: var(--tf-danger);
+}
+
+.tf-chip--planned {
+  border-color: var(--tf-planned-line);
+  background: var(--tf-planned-soft);
+  color: var(--tf-planned);
+}
+
+.tf-chip--confirm {
+  border-color: var(--tf-confirm-line);
+  background: var(--tf-confirm-soft);
+  color: var(--tf-confirm);
 }
 
 /* ---------------------------------------------------------------- motion */

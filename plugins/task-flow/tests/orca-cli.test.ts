@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
+  chatIdOf,
   createOrcaCli,
   parseBindingTable,
   parsePorcelain,
@@ -89,9 +90,11 @@ test('a multi-line handoff body travels through a temporary --body-file that is 
   const root = mkdtempSync(join(tmpdir(), 'task-flow-cli-'))
   let bodySeen = ''
   let bodyPath = ''
+  let bodyMode = 0
   const { execFile, calls } = fakeExec((_file, args) => {
     const index = args.indexOf('--body-file')
     bodyPath = args[index + 1] ?? ''
+    bodyMode = statSync(bodyPath).mode & 0o777
     bodySeen = readFileSync(bodyPath, 'utf8')
     return ok(JSON.stringify({ ok: true, result: { chatId: 'chat-new' } }))
   })
@@ -102,6 +105,7 @@ test('a multi-line handoff body travels through a temporary --body-file that is 
     assert.equal(result.ok, true)
     assert.equal(result.message, 'chat-new')
     assert.equal(bodySeen, body)
+    assert.equal(bodyMode, 0o600, 'the temporary body file is owner-only')
     assert.ok(existsSync(bodyPath) === false, 'the temporary body file is removed')
     const args = calls[0]?.args ?? []
     assert.deepEqual(args.slice(0, 4), ['orchestration', 'send', '--chat', 'new'])
@@ -119,8 +123,26 @@ test('a handoff without a chat lands in the bot home chat', async () => {
   const cli = createOrcaCli({ execFile, tmpDir: tmpdir() })
   const result = await cli.sendHandoff({ bot: 'b1', subject: 's', body: 'b' })
   assert.equal(result.ok, true)
+  assert.equal(result.message, '', 'a send with no chat id reports no chat id')
   assert.ok(!calls[0]?.args.includes('--chat'))
   assert.equal(calls[0]?.args[calls[0].args.indexOf('--type') + 1], 'handoff')
+})
+
+test('the chat a handoff landed in is read from every spelling the CLI has used', async () => {
+  const cases: [{ [key: string]: unknown }, string][] = [
+    [{ chatId: 'chat-a' }, 'chat-a'],
+    [{ chat_id: 'chat-b' }, 'chat-b'],
+    [{ targetChatId: 'chat-c' }, 'chat-c'],
+    [{ chat: 'chat-d' }, 'chat-d'],
+    [{ chat: { id: 'chat-e' } }, 'chat-e'],
+    [{ chat: {} }, ''],
+  ]
+  for (const [result, expected] of cases) {
+    const cli = createOrcaCli({ execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result }))).execFile })
+    const sent = await cli.sendHandoff({ bot: 'b1', chat: 'new', subject: 's', body: 'b' })
+    assert.equal(sent.message, expected, JSON.stringify(result))
+  }
+  assert.equal(chatIdOf(null), '')
 })
 
 test('worker stop, release and chat open are plain argument arrays with their exit code', async () => {
@@ -134,7 +156,7 @@ test('worker stop, release and chat open are plain argument arrays with their ex
   assert.equal(await cli.releaseWorker('ctx_2'), false)
   assert.equal(await cli.openChat('b1', 'c1'), true)
   assert.deepEqual(calls[0]?.args, ['orchestration', 'worker-stop', '--dispatch', 'ctx_1', '--json'])
-  assert.deepEqual(calls[2]?.args, ['bot', 'chats', 'open', 'c1', '--json', '--bot', 'b1'])
+  assert.deepEqual(calls[2]?.args, ['bot', 'chats', 'open', 'c1', '--focus', '--json', '--bot', 'b1'])
 })
 
 test('a dirty worktree reports every changed file, the branch and the unpushed count', async () => {

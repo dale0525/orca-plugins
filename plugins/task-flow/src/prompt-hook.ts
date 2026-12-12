@@ -25,11 +25,42 @@ export type PromptHookDecision =
   | { action: 'inject'; kind: 'protocol' | 'cleanup'; prompt: string; reason: string }
 
 const SESSION_ID_PATTERN = /orca_session_id:([A-Za-z0-9._-]{4,})/g
+/** Orca's mail preamble starts with `──── From: …`; a `From:` line is the same header unboxed. */
+const FROM_HEADER = /^(?:─+\s*)?From:/
+const SUBJECT_HEADER = /^Subject:/
+/** The message type is the last parenthesised token of the `From:` header, e.g. `(handoff)`. */
+const MESSAGE_TYPE = /\(([a-z_]+)\)[^()]*$/
+/** Mail types that answer a dispatch instead of being one: never a downstream instruction. */
+const REPLY_MESSAGE_TYPES = new Set(['reply', 'status', 'worker_done'])
 
-/** Every `orca_session_id:` a prompt mentions, folded to bare lowercase ids. */
+function firstLineMatching(prompt: string, pattern: RegExp): string | null {
+  for (const line of prompt.split('\n')) {
+    if (pattern.test(line)) return line
+  }
+  return null
+}
+
+/**
+ * The dispatch header line, or null. Everything below reads the header only: a `orca_session_id:`
+ * quoted inside a task body says nothing about who dispatched the prompt.
+ */
+export function dispatchHeaderLine(prompt: string): string | null {
+  return firstLineMatching(prompt, FROM_HEADER)
+}
+
+/** The message type of a dispatch header (`handoff`, `question`, `reply`, …), or null. */
+export function dispatchMessageType(prompt: string): string | null {
+  const header = dispatchHeaderLine(prompt)
+  if (!header) return null
+  return header.match(MESSAGE_TYPE)?.[1]?.toLowerCase() ?? null
+}
+
+/** Every `orca_session_id:` the dispatch header names, folded to bare lowercase ids. */
 export function extractOriginSessionIds(prompt: string): string[] {
+  const header = dispatchHeaderLine(prompt)
+  if (!header) return []
   const ids = new Set<string>()
-  for (const match of prompt.matchAll(SESSION_ID_PATTERN)) {
+  for (const match of header.matchAll(SESSION_ID_PATTERN)) {
     const id = match[1]?.toLowerCase()
     if (id) ids.add(id)
   }
@@ -38,14 +69,20 @@ export function extractOriginSessionIds(prompt: string): string[] {
 
 /** Orca's orchestration dispatch preamble names both sides of the mail. */
 export function isOrchestrationDispatchPrompt(prompt: string): boolean {
-  return /────\s*From:/.test(prompt) || /\(orca_session_id:[A-Za-z0-9._-]{4,}\)/.test(prompt)
+  return dispatchHeaderLine(prompt) !== null
 }
 
-const CLEANUP_INSTRUCTION_MARKERS = ['关闭本会话', '清理并关闭', '关闭名下所有未关闭的 Item', '关闭本对话名下']
+/** The markers a cleanup dispatch carries: the sender's own marker, plus the legacy subject tag. */
+const CLEANUP_SUBJECT_MARKERS = [CLEANUP_MARKER, '[小秘书清理]']
 
+/**
+ * A cleanup dispatch is recognised by a deterministic marker only — never by prose. A normal task
+ * that happens to say「关闭本会话」in its body is still a normal task.
+ */
 export function isCleanupDispatch(prompt: string): boolean {
   if (prompt.includes(CLEANUP_MARKER)) return true
-  return CLEANUP_INSTRUCTION_MARKERS.some((marker) => prompt.includes(marker))
+  const subject = firstLineMatching(prompt, SUBJECT_HEADER)
+  return subject !== null && CLEANUP_SUBJECT_MARKERS.some((marker) => subject.includes(marker))
 }
 
 export function buildProtocolBlock(): string {
@@ -93,6 +130,11 @@ export function decidePromptHook(
   }
   if (!isOrchestrationDispatchPrompt(event.prompt)) {
     return { action: 'pass', reason: '不是编排派发格式' }
+  }
+  // A downstream bot answering the orchestrator is the protocol working, not a dispatch to gate.
+  const messageType = dispatchMessageType(event.prompt)
+  if (messageType && REPLY_MESSAGE_TYPES.has(messageType)) {
+    return { action: 'pass', reason: `下游${messageType}回信` }
   }
 
   const chain = new Set(

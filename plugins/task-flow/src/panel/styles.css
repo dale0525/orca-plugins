@@ -91,7 +91,7 @@ body {
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--tf-r-sm);
-  background: var(--tf-accent);
+  background: var(--tf-accent-button);
   color: var(--tf-accent-text);
   font-size: 12px;
   line-height: 16px;
@@ -478,6 +478,30 @@ body {
   max-width: 260px;
   font-size: 12px;
   line-height: 16px;
+}
+
+.tf-empty--error .tf-empty__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tf-danger);
+}
+
+/* bottom-right light notice, out of the way of the tree and the footer */
+.tf-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 40px;
+  z-index: 40;
+  max-width: 300px;
+  padding: 8px 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 28%, transparent);
 }
 
 .tf-hint {

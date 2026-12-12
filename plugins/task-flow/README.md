@@ -18,7 +18,7 @@
 
 | key | 说明 |
 | :--- | :--- |
-| `orchestratorBot` | 编排 Bot 名称或 id（来自 `orca bot list`）；为空时面板不锁定任何编排会话 |
+| `orchestratorBot` | 编排 Bot 名称或 id（来自 `orca bot list`）；留空时不锁定任何编排会话 |
 | `closeoutBot` | 收尾 Bot；未配置时收尾请求降级发给该任务的一级执行 Bot 会话 |
 | `bindingFilePath` | 可选，只读绑定表（Markdown 表格）。为空时尝试 `<编排 Bot 家目录>/memory/session-bindings.md`，不存在则只用 Orca 原生数据 |
 | `refreshSeconds` | 面板打开时的轮询间隔，默认 15；面板关闭后降频到 60 秒 |
@@ -42,7 +42,7 @@
 
 因此无法用 `editor.open` 打开插件数据目录里的文件。`openBoard` 的做法是：
 
-1. 把锚点文档写到插件自己的数据目录 `<userData>/plugins-data/<pluginKey>/board.taskflow`；
+1. 把锚点文档写到插件自己的数据目录 `<userData>/plugins-data/<pluginKey>/Task Flow/board.taskflow`；
 2. 调用 `orca plugin open <pluginKey> --editor <绝对路径>` 打开它。
 
 实测副作用：Orca 会把这个插件数据目录注册成一个工作区条目（一次性，位于 Orca 自己的数据目录，不是用户的 Git 仓库），除此之外不会在任何用户仓库里生成未跟踪文件。若该命令失败，`openBoard` 降级为切换右侧栏并提示用 + 菜单新建「Task Flow 看板」（未命名文档，永不落盘）。
@@ -66,10 +66,10 @@ orca plugin check plugins/task-flow
 
 - 三张 Stitch 定稿 HTML 在仓库根 `docs/design/`（`ca163f…` 右侧面板 / `012c4c…` 5 列看板 / `26c32d…` 收尾保护弹窗），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。
 - 两个界面都是**无构建的原生 CSS**（无 `node_modules/`、安装期不构建）：颜色只来自 Orca 注入的 `--orca-*` 变量，语义状态色在 `src/ui/base.css` 里按明暗双主题各定义一次；几何、字号、圆角与间距逐像素对齐定稿稿。
-- 真实浏览器预览（数据来自 `preview/mock.js`，只在本地跑，不进入插件运行时）：
+- 真实浏览器预览（数据来自 `sources/task-flow/preview/mock.js`，只在本地跑，不进入插件运行时与安装包）：
 
 ```sh
-node plugins/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
+node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
 预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error`、`?open=modal|drawer`。

@@ -68,6 +68,8 @@ export type WorktreeNode = {
 export type DriftAlert = {
   kind: DriftAlertKind
   chatId: string | null
+  /** The binding target the alert is about, so the panel can name it in a clear-binding action. */
+  targetChatId?: string
   detail: string
 }
 
@@ -417,6 +419,10 @@ declare module 'orca' {
     'taskflow.archiveCard': {
       input: { cardId: string; archived: boolean }
       output: { ok: true }
+    }
+    'taskflow.clearStaleBinding': {
+      input: { chatId: string; targetChatId?: string }
+      output: { ok: boolean; message: string }
     }
   }
 

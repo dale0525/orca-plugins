@@ -42,9 +42,17 @@ test('origin session ids are read from either spelling in the dispatch preamble'
   assert.deepEqual(extractOriginSessionIds('没有会话标记'), [])
 })
 
-test('cleanup dispatches are recognised by marker and by instruction', () => {
+test('cleanup dispatches are recognised by their deterministic marker only', () => {
   assert.equal(isCleanupDispatch(`${CLEANUP_MARKER} 关闭会话`), true)
-  assert.equal(isCleanupDispatch('请关闭本会话名下所有未关闭的 Item'), true)
+  assert.equal(
+    isCleanupDispatch('──── From: X (orca_session_id:chat-root) (handoff) ────\nSubject: [小秘书清理] 关闭会话\n正文'),
+    true,
+  )
+  assert.equal(
+    isCleanupDispatch('──── From: X (orca_session_id:chat-root) (handoff) ────\nSubject: 开发任务\n\n请关闭本会话名下所有未关闭的 Item'),
+    false,
+    'prose alone never marks a cleanup dispatch',
+  )
   assert.equal(isCleanupDispatch('请实现 task-flow 后端。'), false)
 })
 
@@ -116,4 +124,39 @@ test('an already-marked prompt passes through untouched', () => {
   assert.equal(decision.action, 'pass')
   if (decision.action !== 'pass') return
   assert.match(decision.reason, /已包含协议标记/)
+})
+
+test('a downstream reply back to the orchestrator is never gated', () => {
+  for (const type of ['reply', 'status', 'worker_done']) {
+    const prompt = `──── From: ORCA_SESSION_ID:3333 (orca_session_id:chat-pm) (${type}) ────\nSubject: 交付完成\n\n做完了。`
+    const decision = decidePromptHook(event(prompt), context())
+    assert.equal(decision.action, 'pass', type)
+    if (decision.action !== 'pass') continue
+    assert.match(decision.reason, new RegExp(type))
+  }
+})
+
+test('a session id quoted in the body does not make the prompt a chain dispatch', () => {
+  const prompt = [
+    '──── From: ORCA_SESSION_ID:9999 (orca_session_id:chat-other) (handoff) ────',
+    'Subject: 外部任务',
+    '',
+    '请参考 orca_session_id:chat-root 的历史实现。',
+  ].join('\n')
+  assert.deepEqual(extractOriginSessionIds(prompt), ['chat-other'])
+  assert.equal(decidePromptHook(event(prompt), context()).action, 'pass')
+})
+
+test('a normal task that merely says「关闭本会话」gets the protocol block, not the cleanup one', () => {
+  const prompt = [
+    '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (handoff) ────',
+    'Subject: 重构收尾流程',
+    '',
+    '重构时注意：不要真的去关闭本会话，也不要清理并关闭下游。',
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'protocol')
+  assert.ok(!decision.prompt.includes(CLEANUP_PROTOCOL_MARKER))
 })

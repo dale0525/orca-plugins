@@ -2,6 +2,7 @@
 // prompt hook and every panel/board RPC handler. All IO arrives through `OrcaCli` and the Orca
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { existsSync } from 'node:fs'
 import { ensureBoardFile, PLUGIN_KEY, pluginDataDir, type PathEnv } from './board-file.ts'
 import {
   advanceCleanup,
@@ -30,6 +31,7 @@ import type {
 
 const STATUS_BAR_ID = 'task-flow-status'
 const STORAGE_KEY = 'taskflow.state.v1'
+const UNBIND_MARKER = '[task-flow:unbind]'
 const PANEL_ACTIVE_MS = 90_000
 const IDLE_REFRESH_MS = 60_000
 const EVENT_DEBOUNCE_MS = 800
@@ -107,6 +109,27 @@ function chatsBySession(chatsByBot: Record<string, RawChat[]>): Map<string, RawC
   return byId
 }
 
+/** A worker detail is only worth caching once it can no longer change. */
+function isSettledDetail(detail: RawWorkerShow): boolean {
+  if (detail.dispatch?.completedAt) return true
+  const status = (detail.dispatch?.status ?? '').toLowerCase()
+  return ['succeeded', 'failed', 'cancelled', 'canceled', 'done', 'settled', 'stopped'].includes(status)
+}
+
+/** Two cleanup records name the same run when the stamp the user's action set is unchanged. */
+function sameCleanup(
+  left: StoredCardState['cleanup'] | undefined,
+  right: NonNullable<StoredCardState['cleanup']>,
+): boolean {
+  if (!left) return false
+  return (
+    left.state === right.state &&
+    left.mode === right.mode &&
+    left.startedAt === right.startedAt &&
+    left.updatedAt === right.updatedAt
+  )
+}
+
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
   const now = deps.now ?? (() => Date.now())
   const decide = deps.decide ?? decidePromptHook
@@ -123,6 +146,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastPanelRequestAt = 0
   let lastChainChatIds: string[] = []
   let lastOrchestratorChatIds: string[] = []
+  let lastOrchestratorTerminalIds = new Set<string>()
+  let lastWorktreePaths = new Set<string>()
   let lastChatsByBot: Record<string, RawChat[]> = {}
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -201,6 +226,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       client.orchestrationInbox(60),
       client.agentList(),
     ])
+    lastWorktreePaths = new Set(
+      worktrees.map((worktree) => worktree.path).filter((path): path is string => Boolean(path)),
+    )
 
     const dispatchIds: string[] = []
     for (const items of Object.values(itemsByBot)) {
@@ -224,8 +252,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         const detail = await client.orchestrationWorkerShow(dispatchId)
         if (!detail) return
-        if (workerDetailCache.size > 200) workerDetailCache.clear()
-        workerDetailCache.set(dispatchId, detail)
+        // A live worker's detail changes every poll; only a settled one may be reused.
+        if (isSettledDetail(detail)) {
+          if (workerDetailCache.size > 200) workerDetailCache.clear()
+          workerDetailCache.set(dispatchId, detail)
+        }
         workerDetails[dispatchId] = detail
       }),
     )
@@ -313,7 +344,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     lastTrees = new Map(graph.trees.map((candidate) => [candidate.root.chatId, candidate]))
     lastChainChatIds = graph.trees.flatMap((candidate) => candidate.nodes.map((node) => node.chatId))
-    lastOrchestratorChatIds = graph.trees.map((candidate) => candidate.root.chatId)
+    lastOrchestratorChatIds = graph.orchestrator.chatIds
+    lastOrchestratorTerminalIds = new Set(graph.orchestrator.terminalIds)
 
     return {
       generatedAt: graph.trees[0]?.generatedAt ?? now(),
@@ -400,6 +432,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
+  /**
+   * A worktree the closeout already deleted is cleaned, not broken: when the folder is gone from
+   * disk and `worktree ps` no longer lists it, probing it would only invent a Git error.
+   */
+  const pruneReclaimedWorktrees = (paths: string[]): string[] =>
+    paths.filter((path) => {
+      if (lastWorktreePaths.has(path)) return true
+      try {
+        return existsSync(path)
+      } catch {
+        return true
+      }
+    })
+
   const inspectionFor = async (cardId: string): Promise<CloseoutInspection | null> => {
     const tree = lastTrees.get(cardId)
     if (!tree) return null
@@ -419,7 +465,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const tree = lastTrees.get(card.cardId)
       if (!tree) continue
 
-      const worktreePaths = [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))]
+      const worktreePaths = pruneReclaimedWorktrees(
+        [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))],
+      )
       const probes = await probeAll(worktreePaths)
       const closeoutChatId = state.cleanup.closeoutChatId
       const closeoutChat = closeoutChatId ? byId.get(closeoutChatId.toLowerCase()) : undefined
@@ -474,6 +522,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
 
       if (JSON.stringify(nextState) !== JSON.stringify(state)) {
+        // A user action (a new cleanup, a drag out of「已完成」) that landed while this pass was
+        // awaiting probes owns the card now; never write the stale result over it.
+        if (!sameCleanup(cardState(card.cardId).cleanup, state.cleanup)) {
+          orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次写入`)
+          continue
+        }
         await setCardState(card.cardId, nextState)
         changed = true
       }
@@ -655,10 +709,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     if (input.toLane !== 'done') {
       const state = cardState(card.cardId)
-      if (state.archivedAt !== undefined) {
-        const { archivedAt: _drop, ...rest } = state
+      if (state.archivedAt !== undefined || state.cleanup) {
+        // Dragging a reclaimed or blocked card back out of「已完成」really undoes it: the stored
+        // cleanup and archive flags go away, so the derived lane takes over again.
+        const { archivedAt: _archived, cleanup: _cleanup, ...rest } = state
         await setCardState(card.cardId, rest)
       }
+      await refresh()
       return { ok: true as const, lane: card.lane, requiresInspection: false }
     }
 
@@ -760,9 +817,44 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { ok: true as const }
   }))
 
+  handle('taskflow.clearStaleBinding', (async (input: { chatId: string; targetChatId?: string }) => {
+    const chatId = input.chatId.trim()
+    const node = chatId
+      ? [...lastTrees.values()].flatMap((tree) => tree.nodes).find((candidate) => candidate.chatId === chatId)
+      : undefined
+    const bot = node?.botName ?? node?.botId ?? ''
+    if (!chatId || bot.length === 0) {
+      return { ok: false as const, message: '找不到持有这条绑定的编排会话' }
+    }
+    const target = (input.targetChatId ?? '').trim()
+    const sent = await getCli().sendHandoff({
+      bot,
+      chat: chatId,
+      subject: `${UNBIND_MARKER} 清理失效绑定`,
+      body: [
+        `${UNBIND_MARKER} 清理失效绑定`,
+        `绑定表里仍有一行指向已关闭的会话${target ? ` ${target}` : ''}，请清理它：`,
+        '1. 在 memory/session-bindings.md 里删掉该行，或把 status 改成 released。',
+        '2. 该绑定对应的 Item 若仍未关闭，先把它关闭。',
+        '3. 不要重新打开那个已关闭的会话。',
+      ].join('\n'),
+      type: 'handoff',
+    })
+    return {
+      ok: sent.ok,
+      message: sent.ok ? '已把解绑提示发给该编排会话' : `解绑提示发送失败：${sent.message}`,
+    }
+  }))
+
   disposables.push(
     orca.hooks.on('agent.prompt.before', async (event, next) => {
       try {
+        // The orchestrator's own turns are never downstream: injecting the protocol into them would
+        // make it police itself and drop its own replies.
+        const terminalId = (event.terminalId ?? '').trim().toLowerCase()
+        if (terminalId.length > 0 && lastOrchestratorTerminalIds.has(terminalId)) {
+          return next(event)
+        }
         const decision = decide(event, {
           enabled: settings.enablePromptProtocolHook,
           orchestratorBot: settings.orchestratorBot,

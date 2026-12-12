@@ -1,8 +1,9 @@
 // A throw-away preview host for the two Task Flow surfaces, for pixel review in a real browser.
 // It serves the plugin's own HTML/CSS/TS unchanged (types stripped on the fly with node:module) and
 // injects a mock `orca` frame API with the design's sample data, so nothing here ships at runtime.
+// It lives outside `plugins/task-flow/` so the install package stays free of preview code.
 //
-//   node plugins/task-flow/preview/server.mjs
+//   node sources/task-flow/preview/server.mjs
 //   open http://127.0.0.1:7788/
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
@@ -10,7 +11,8 @@ import { stripTypeScriptTypes } from 'node:module'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const PLUGIN_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const PREVIEW_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)))
+const PLUGIN_ROOT = resolve(fileURLToPath(new URL('../../../plugins/task-flow', import.meta.url)))
 const PORT = Number(process.env.PORT ?? 7788)
 const HOST = process.env.HOST ?? '127.0.0.1'
 
@@ -68,7 +70,7 @@ function landingPage() {
   </head>
   <body>
     <h1>Task Flow 预览</h1>
-    <p>真实浏览器渲染，数据来自 <code>preview/mock.js</code>；<code>&amp;width=</code> 只用于说明目标视口宽度，请自行调整窗口或设备模拟。</p>
+    <p>真实浏览器渲染，数据来自 <code>sources/task-flow/preview/mock.js</code>；<code>&amp;width=</code> 只用于说明目标视口宽度，请自行调整窗口或设备模拟。</p>
     <ul>
       ${items}
     </ul>
@@ -112,8 +114,12 @@ const server = createServer(async (request, response) => {
       response.end(landingPage())
       return
     }
-    const target = normalize(join(PLUGIN_ROOT, pathname))
-    if (!target.startsWith(PLUGIN_ROOT + sep)) {
+    // `/preview/*` is served from this folder; everything else is the plugin's own surface.
+    const isPreviewAsset = pathname.startsWith('/preview/')
+    const root = isPreviewAsset ? PREVIEW_ROOT : PLUGIN_ROOT
+    const relative = isPreviewAsset ? pathname.slice('/preview'.length) : pathname
+    const target = normalize(join(root, relative))
+    if (!target.startsWith(root + sep)) {
       response.writeHead(403).end('forbidden')
       return
     }

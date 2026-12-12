@@ -42,6 +42,17 @@ type FakeState = {
   editors: string[]
   editorOpenFails: boolean
   botListCalls: number
+  /**
+   * A one-shot hold on one `gitProbe` call, so a test can interleave a user action with a running
+   * poll. A poll probes once while it builds the snapshot and once more in the pass that decides a
+   * cleanup advance, so `skip` probes of that poll pass and the next one is held until `promise`
+   * resolves. One-shot on purpose: the user action's own Git inspection must never wait on the poll.
+   */
+  gate: { promise: Promise<void>; skip: number } | null
+  /** Probes issued since the current poll started; `botList` resets it. */
+  probeInPoll: number
+  /** How many probes the gate actually held; the test asserts the interleaving happened. */
+  probesHeld: number
 }
 
 function cleanProbe(path: string, branch: string): GitProbe {
@@ -117,6 +128,9 @@ function state(): FakeState {
     editors: [],
     editorOpenFails: false,
     botListCalls: 0,
+    gate: null,
+    probeInPoll: 0,
+    probesHeld: 0,
   }
 }
 
@@ -126,6 +140,7 @@ function fakeCli(target: FakeState): OrcaCli {
   return {
     async botList() {
       target.botListCalls += 1
+      target.probeInPoll = 0
       return clone(target.bots)
     },
     async botChats(botId) {
@@ -154,6 +169,15 @@ function fakeCli(target: FakeState): OrcaCli {
       return clone(target.agents)
     },
     async gitProbe(path) {
+      target.probeInPoll += 1
+      const gate = target.gate
+      if (gate && target.probeInPoll > gate.skip) {
+        // Disarm before awaiting, so no later probe (the user action's own Git inspection)
+        // can queue behind a held one.
+        target.gate = null
+        target.probesHeld += 1
+        await gate.promise
+      }
       return clone(target.probes[path] ?? cleanProbe(path, 'main'))
     },
     async readBindings() {
@@ -527,5 +551,238 @@ test('opening the board writes the anchor file into the plugin data dir, never i
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the prompt hook never injects into the orchestrator own turn', async () => {
+  const target = state()
+  // A worker running in the orchestrator's own chat: its terminal belongs to the orchestrator.
+  target.workers.push({
+    dispatchId: 'ctx_root',
+    state: 'working',
+    liveness: 'live',
+    agent: 'pi',
+    workspace: 'bot-home::/home/bots/orch',
+    startedAt: NOW - 5000,
+    terminal: 'term-root',
+  })
+  target.workerDetails.ctx_root = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-root' }] } }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:AAAA (orca_session_id:chat-pm) (handoff) ────',
+      'Subject: 回报',
+      '',
+      '请继续。',
+    ].join('\n')
+    const decision = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'pi',
+      terminalId: 'term-root',
+      prompt,
+      inputKind: 'orchestration',
+    })
+    assert.equal(decision.kind, 'continue')
+    if (decision.kind !== 'continue') return
+    assert.equal(decision.event.prompt, prompt, 'the orchestrator own prompt goes through untouched')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('dragging a reclaimed card back out of done really undoes the cleanup', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+    ]
+    await runtime()?.refresh()
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
+    assert.equal(snapshot.cards[0]?.lane, 'done')
+
+    const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'in_progress' })
+    assert.equal(answer.requiresInspection, false)
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'idle')
+    assert.equal(snapshot.cards[0]?.archived, false)
+    assert.notEqual(snapshot.cards[0]?.lane, 'done', 'the card is derived again, not stuck in done')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('clearing a stale binding mails the session that still holds it', async () => {
+  const target = state()
+  target.bindings = [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-gone', subject: '旧任务' }]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    // The binding table is only read for the configured orchestrator bot's home folder.
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const alert = snapshot.tree?.driftAlerts.find((entry) => entry.kind === 'target_chat_closed_but_bound')
+    assert.ok(alert, 'the stale binding shows up as drift')
+    assert.equal(alert?.targetChatId, 'chat-gone')
+
+    const answer = await worker.request('taskflow.clearStaleBinding', {
+      chatId: alert?.chatId ?? '',
+      targetChatId: alert?.targetChatId ?? '',
+    })
+    assert.equal(answer.ok, true)
+    assert.equal(target.handoffs.length, 1)
+    assert.equal(target.handoffs[0]?.chat, 'chat-root')
+    assert.equal(target.handoffs[0]?.bot, 'Orch')
+    assert.match(target.handoffs[0]?.subject ?? '', /task-flow:unbind/)
+    assert.match(target.handoffs[0]?.body ?? '', /chat-gone/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worktree the tier B closeout already deleted counts as cleaned, not as a probe error', async () => {
+  const target = state()
+  // A second worktree that exists only in the graph: not on disk and not in `worktree ps`.
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      title: '执行 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_gone' }],
+    },
+  ]
+  settleDownstreamWorker(target)
+  target.workers.push({
+    dispatchId: 'ctx_gone',
+    state: 'succeeded',
+    liveness: 'exited',
+    agent: 'pi',
+    workspace: 'wt-gone::/repo/.worktrees/gone',
+    startedAt: NOW - 60_000,
+    terminal: 'term-gone',
+  })
+  target.workerDetails.ctx_gone = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
+  target.probes['/repo/.worktrees/gone'] = {
+    path: '/repo/.worktrees/gone',
+    isRepo: false,
+    branch: null,
+    hasUpstream: false,
+    aheadCount: 0,
+    isDirty: false,
+    changedFiles: [],
+    error: 'fatal: cannot change to /repo/.worktrees/gone',
+  }
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { closeoutBot: 'Closeout' })
+    const delegated = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'B',
+    })
+    assert.equal(delegated.cleanupState, 'closing_out')
+
+    // The closeout bot reports back on its temporary chat.
+    target.chatsByBot['bot-closeout'] = [
+      {
+        id: 'chat-closeout',
+        title: '收尾',
+        lastActivityAt: Date.now() + 5000,
+        lastSaid: '已推送并清理 worktree',
+        home: false,
+        closed: false,
+      },
+    ]
+    // A refresh already in flight coalesces with this one, so poll until the advance lands.
+    const rootCard = (snapshot: { cards: { cardId: string; cleanupState: string }[] }) =>
+      snapshot.cards.find((card) => card.cardId === 'chat-root')
+    let cleanupState = delegated.cleanupState
+    for (let attempt = 0; attempt < 40 && cleanupState === 'closing_out'; attempt += 1) {
+      await delay(25)
+      const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+      cleanupState = rootCard(snapshot)?.cleanupState ?? ''
+    }
+    assert.notEqual(cleanupState, 'blocked', 'a deleted worktree is not a Git failure')
+    assert.equal(cleanupState, 'cleaning')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a cleanup the user starts mid-poll is never overwritten by the stale advance', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // Dirty, so the stale advance would decide to block the card.
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 0,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { closeoutBot: 'Closeout' })
+    const delegated = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+    })
+    assert.equal(delegated.cleanupState, 'closing_out')
+    target.chatsByBot['bot-closeout'] = [
+      {
+        id: 'chat-closeout',
+        title: '收尾',
+        lastActivityAt: Date.now() + 5000,
+        lastSaid: '完成',
+        home: false,
+        closed: false,
+      },
+    ]
+
+    // Hold the poll inside the Git probe of the pass that decides the advance, then let the person
+    // start a cleanup of their own. That pass probes once to build the snapshot and once more before
+    // it may write, so skipping one probe of the poll holds the one that decides the write.
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.gate = { promise: held, skip: 1 }
+    // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
+    const watchdog = setTimeout(() => release(), 1500)
+    void runtime()?.refresh()
+    for (let attempt = 0; attempt < 100 && target.probesHeld === 0; attempt += 1) await delay(5)
+    assert.equal(target.probesHeld, 1, 'the poll is held inside the probe that decides the advance')
+    const kept = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'keep_changes_close_sessions',
+    })
+    assert.equal(kept.cleanupState, 'cleaning')
+    release()
+    // Wait for the held pass to reach its guard instead of racing it.
+    for (let attempt = 0; attempt < 100 && !worker.logs.some((line) => line.includes('跳过本次写入')); attempt += 1) {
+      await delay(5)
+    }
+    clearTimeout(watchdog)
+    target.gate = null
+
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(card?.cleanupState, 'cleaning', 'the user action survives the stale poll')
+    assert.ok(
+      worker.logs.some((line) => line.includes('跳过本次写入')),
+      'the stale write is skipped, not silently merged',
+    )
+  } finally {
+    await worker.deactivate()
   }
 })

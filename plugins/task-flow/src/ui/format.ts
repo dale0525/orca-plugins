@@ -63,6 +63,22 @@ export function laneDotClass(lane: LaneId): string {
   }
 }
 
+/** The lane's chip tone, so the root card's badge says what the lane says. */
+export function laneChipClass(lane: LaneId): string {
+  switch (lane) {
+    case 'in_progress':
+      return 'tf-chip--planned'
+    case 'done':
+      return 'tf-chip--success'
+    case 'blocked':
+      return 'tf-chip--danger'
+    case 'needs_confirm':
+      return 'tf-chip--confirm'
+    default:
+      return ''
+  }
+}
+
 export type WorkerLine = { state: 'running' | 'blocked' | 'waiting' | 'idle'; text: string }
 
 /**

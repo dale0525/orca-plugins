@@ -51,8 +51,15 @@ export type GraphInput = {
   selectedChatId: string | null
 }
 
+/** The orchestrator bot's own sessions and terminals: mail from or to them is never downstream. */
+export type OrchestratorIdentity = {
+  chatIds: string[]
+  terminalIds: string[]
+}
+
 export type GraphResult = {
   trees: SessionRelationTree[]
+  orchestrator: OrchestratorIdentity
   cards: BoardCard[]
   focus: FocusResult
   sessions: {
@@ -111,6 +118,57 @@ export function workspacePathOf(value: string | null | undefined): string | null
   return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) ? path : null
 }
 
+/** Mail types that travel bottom-up: a reply, a status update or a finished worker's report. */
+const REPLY_MAIL_TYPES = new Set(['reply', 'status', 'worker_done', 'worker-done', 'result', 'merge_ready'])
+
+/**
+ * Whether one inbox row answers an earlier dispatch instead of being one. Only dispatch-direction
+ * mail may become a parent → child edge; a reply would invert the chain and hide whole subtrees.
+ */
+export function isReplyMail(message: RawInboxMessage): boolean {
+  const type = (message.type ?? '').trim().toLowerCase()
+  if (REPLY_MAIL_TYPES.has(type)) return true
+  return /^\s*(re|回复)\s*[:：]/i.test(message.subject ?? '')
+}
+
+/** `created_at` as epoch ms; an unparsable or missing stamp sorts first and keeps its order. */
+export function mailCreatedAt(message: RawInboxMessage): number {
+  const parsed = Date.parse(message.created_at ?? '')
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+/**
+ * The orchestrator's own terminals: a worker running in one of its chats or in its bot home folder.
+ * The prompt hook uses these to stay out of the orchestrator's own turns.
+ */
+function orchestratorTerminalIdsOf(
+  input: GraphInput,
+  orchestrator: RawBot | null,
+  orchestratorChatIds: Set<string>,
+): string[] {
+  if (!orchestrator) return []
+  const botHomePaths = new Set(
+    (input.worktrees ?? [])
+      .filter((worktree) => worktree.bot === orchestrator.name && Boolean(worktree.path))
+      .map((worktree) => worktree.path),
+  )
+  const terminalIds = new Set<string>()
+  for (const worker of input.workers ?? []) {
+    const detail = input.workerDetails[worker.dispatchId]
+    const sessionId = normalizeSessionId(
+      detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
+    )
+    const ownChat = Boolean(sessionId && orchestratorChatIds.has(sessionId))
+    const ownWorkspace = botHomePaths.has(workspacePathOf(worker.workspace) ?? '')
+    if (!ownChat && !ownWorkspace) continue
+    for (const handle of [worker.terminal, detail?.worker?.agentTerminalHandle]) {
+      const id = (handle ?? '').trim().toLowerCase()
+      if (id.length > 0) terminalIds.add(id)
+    }
+  }
+  return [...terminalIds]
+}
+
 type ChatRef = { botId: string; botName: string; chat: RawChat }
 
 type NodeStats = {
@@ -163,6 +221,7 @@ export function detectDrift(input: DriftDetectInput): DriftAlert[] {
       alerts.push({
         kind: 'target_chat_closed_but_bound',
         chatId: input.chatId,
+        targetChatId: binding.targetChatId,
         detail: `绑定表仍指向已关闭会话 ${binding.targetChatId}${
           binding.subject ? `（${binding.subject}）` : ''
         }`,
@@ -214,7 +273,6 @@ export type LaneFacts = {
   workerStates: WorkerState[]
   activeWorkerCount: number
   driftAlerts: DriftAlertKind[]
-  boundDownstreamCount: number
 }
 
 const LANE_SUB_STATUS: Record<LaneId, string> = {
@@ -256,11 +314,21 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
     facts.driftAlerts.includes('reply_arrived_unrelayed')
   if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
 
+  // A cleanup that stopped itself, or a blocked item anywhere in the tree, is blocked too: the
+  // card must not slide back to 待分配 just because nothing is running any more.
   const blocked =
+    facts.cleanupState === 'blocked' ||
     facts.downstreamItemStatuses.includes('waiting') ||
+    facts.rootItemStatuses.includes('blocked') ||
+    facts.downstreamItemStatuses.includes('blocked') ||
     facts.workerStates.some((state) => state === 'blocked' || state === 'failed') ||
     facts.driftAlerts.includes('item_in_progress_without_worker')
-  if (blocked) return { lane: 'blocked', subStatus: LANE_SUB_STATUS.blocked }
+  if (blocked) {
+    return {
+      lane: 'blocked',
+      subStatus: facts.cleanupState === 'blocked' ? '清理异常' : LANE_SUB_STATUS.blocked,
+    }
+  }
 
   const inProgress =
     facts.workerStates.includes('working') ||
@@ -467,22 +535,39 @@ export function buildGraph(input: GraphInput): GraphResult {
     }
   }
 
+  const orchestrator = resolveBot(bots, input.orchestratorBot)
+  const orchestratorChatIds = new Set<string>()
+  if (orchestrator) {
+    for (const chat of input.chatsByBot[orchestrator.id] ?? []) {
+      const id = normalizeSessionId(chat.id)
+      if (id) orchestratorChatIds.add(id)
+    }
+  }
+
   const childrenOf = new Map<string, Set<string>>()
   const parentOf = new Map<string, string>()
+  const ancestorsOf = (chatId: string): Set<string> => {
+    const seen = new Set<string>()
+    let cursor = parentOf.get(chatId)
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      cursor = parentOf.get(cursor)
+    }
+    return seen
+  }
   const addEdge = (parent: string, child: string) => {
     if (parent === child) return
     if (!chatIndex.has(parent) || !chatIndex.has(child)) return
+    // The orchestrator is always a root: a reply that points at it must never become its parent.
+    if (orchestratorChatIds.has(child)) return
     if (parentOf.has(child) && parentOf.get(child) !== parent) return
+    // A back edge would close a cycle and leave every chat in it parentless (so no root, no card,
+    // and a dirty downstream worktree nobody ever inspects): the forward edge wins.
+    if (ancestorsOf(parent).has(child)) return
     parentOf.set(child, parent)
     const set = childrenOf.get(parent) ?? new Set<string>()
     set.add(child)
     childrenOf.set(parent, set)
-  }
-
-  for (const message of input.inbox ?? []) {
-    const from = normalizeSessionId(message.from_handle)
-    const to = normalizeSessionId(message.to_handle)
-    if (from && to) addEdge(from, to)
   }
 
   // A dispatch belongs to the session it runs in: the child chat its worker terminal names. A
@@ -511,7 +596,18 @@ export function buildGraph(input: GraphInput): GraphResult {
     if (parent && child) addEdge(parent, child)
   }
 
-  const orchestrator = resolveBot(bots, input.orchestratorBot)
+  // Mail only fills the gaps the dispatch links and the binding table left. Reply-class mail
+  // (`status` / `worker_done` / `reply`) travels bottom-up and would invert the chain, so it is
+  // dropped before the oldest-first pass that keeps the tree deterministic.
+  const inboxEdges = (input.inbox ?? [])
+    .filter((message) => !isReplyMail(message))
+    .slice()
+    .sort((left, right) => mailCreatedAt(left) - mailCreatedAt(right))
+  for (const message of inboxEdges) {
+    const from = normalizeSessionId(message.from_handle)
+    const to = normalizeSessionId(message.to_handle)
+    if (from && to) addEdge(from, to)
+  }
 
   const roots: ChatRef[] = orchestrator
     ? (input.chatsByBot[orchestrator.id] ?? [])
@@ -750,7 +846,6 @@ export function buildGraph(input: GraphInput): GraphResult {
       workerStates: nodes.flatMap((candidate) => candidate.workers.map((worker) => worker.state)),
       activeWorkerCount: stats.activeWorkerCount,
       driftAlerts: driftAlerts.map((alert) => alert.kind),
-      boundDownstreamCount: stats.descendants.filter((candidate) => !candidate.closed).length,
     }
     const { lane, subStatus } = decideLane(facts)
 
@@ -888,6 +983,10 @@ export function buildGraph(input: GraphInput): GraphResult {
 
   return {
     trees,
+    orchestrator: {
+      chatIds: [...orchestratorChatIds],
+      terminalIds: orchestratorTerminalIdsOf(input, orchestrator, orchestratorChatIds),
+    },
     cards,
     focus: effectiveFocus,
     sessions,

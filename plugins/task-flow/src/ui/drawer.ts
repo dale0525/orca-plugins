@@ -61,7 +61,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const current = values()
     root.innerHTML = `
       <div class="tf-drawer-backdrop" data-role="drawer-backdrop">
-        <section class="tf-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-drawer-title">
+        <section class="tf-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-drawer-title" tabindex="-1">
           <header class="tf-drawer__head">
             <div class="tf-truncate">
               <h2 class="tf-headline-sm tf-drawer__title" id="tf-drawer-title">Task Flow 配置</h2>
@@ -82,7 +82,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   </select>
                   <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
                 </div>
-                <p class="tf-field__hint">留空时面板不锁定任何编排会话。</p>
+                <p class="tf-field__hint">留空时不锁定任何编排会话。</p>
               </div>
               <div class="tf-field">
                 <label class="tf-field__label" for="tf-closeout-bot">收尾 Bot</label>
@@ -197,7 +197,9 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     else if (role === 'drawer-save') void save()
   })
 
-  root.addEventListener('keydown', (event) => {
+  // The listener lives on `document`, so a click on any blank area of the drawer (which moves focus
+  // out of the form) still leaves `Esc` working. It only acts while the drawer is open.
+  document.addEventListener('keydown', (event) => {
     if (!open) return
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -212,7 +214,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const first = focusable[0]!
     const last = focusable[focusable.length - 1]!
     const active = document.activeElement as HTMLElement | null
-    if (event.shiftKey && (active === first || !root.contains(active))) {
+    const panel = root.querySelector<HTMLElement>('.tf-drawer')
+    if (event.shiftKey && (active === first || active === panel || !root.contains(active))) {
       event.preventDefault()
       last.focus()
     } else if (!event.shiftKey && active === last) {
@@ -235,9 +238,9 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       lastFocused = document.activeElement as HTMLElement | null
       lockBackground(true)
       render()
-      const first =
-        root.querySelector<HTMLElement>('.tf-select') ??
-        root.querySelector<HTMLElement>(FOCUSABLE)
+      // The panel itself takes focus: whatever the person clicks next, `Esc` still closes it.
+      const panel = root.querySelector<HTMLElement>('.tf-drawer')
+      const first = panel ?? root.querySelector<HTMLElement>(FOCUSABLE)
       first?.focus()
     },
     close,
