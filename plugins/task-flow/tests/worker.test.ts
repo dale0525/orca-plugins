@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { mountWorker, type TestWorker } from 'orca/testing'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
-import { createWorkerRuntime, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import { createWorkerRuntime, sanitizeTodos, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import { PROTOCOL_MARKER } from '../src/protocol.ts'
 import type {
   BindingRow,
@@ -39,6 +39,7 @@ type FakeState = {
   releases: string[]
   handoffs: HandoffInput[]
   opened: { botId: string; chatId: string }[]
+  switched: string[]
   editors: string[]
   editorOpenFails: boolean
   botListCalls: number
@@ -108,7 +109,7 @@ function state(): FakeState {
         branch: 'feat/pm',
         agents: [{ orcaSessionId: 'chat-pm' }],
       },
-      { worktreeId: 'bot-home', path: '/home/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
+      { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
     ],
     workers: [
       {
@@ -130,6 +131,7 @@ function state(): FakeState {
     releases: [],
     handoffs: [],
     opened: [],
+    switched: [],
     editors: [],
     editorOpenFails: false,
     botListCalls: 0,
@@ -210,6 +212,10 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async openChat(botId, chatId) {
       target.opened.push({ botId, chatId })
+      return true
+    },
+    async switchTerminal(terminalId) {
+      target.switched.push(terminalId)
       return true
     },
     async openEditor(_pluginKey, path) {
@@ -474,6 +480,49 @@ test('opening a node asks the CLI to reveal that chat', async () => {
   }
 })
 
+test('focusing a downstream chat node opens it with its bot, not a bare chat id', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const answer = await worker.request('taskflow.focusNode', { nodeId: 'session:chat-pm' })
+    assert.equal(answer.ok, true)
+    assert.deepEqual(target.opened.at(-1), { botId: 'bot-pm', chatId: 'chat-pm' })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worker focus falls back to terminal switch when terminal.focus does not confirm', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    worker.host.respond('terminal.focus', { focused: false })
+    const answer = await worker.request('taskflow.focusNode', { nodeId: 'worker:ctx_pm' })
+    assert.equal(answer.ok, true)
+    assert.deepEqual(target.switched, ['term-pm'], 'terminal.focus did not confirm, so switch the terminal')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('focusNode falls back to the request focusTarget when the cached node is unknown', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const answer = await worker.request('taskflow.focusNode', {
+      nodeId: 'session:not-cached',
+      focusTarget: { kind: 'chat', chatId: 'chat-pm', botId: 'bot-pm' },
+    })
+    assert.equal(answer.ok, true)
+    assert.deepEqual(target.opened.at(-1), { botId: 'bot-pm', chatId: 'chat-pm' })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('the prompt hook injects the protocol into an in-chain dispatch', async () => {
   const target = state()
   const { worker } = await mount(target)
@@ -585,7 +634,7 @@ test('the prompt hook never injects into the orchestrator own turn', async () =>
     state: 'working',
     liveness: 'live',
     agent: 'pi',
-    workspace: 'bot-home::/home/bots/orch',
+    workspace: 'bot-home::/repo/bots/orch',
     startedAt: NOW - 5000,
     terminal: 'term-root',
   })
@@ -1450,3 +1499,44 @@ test('starting a todo creates a new orchestrator chat and removes the todo', asy
   }
 })
 
+
+test('sanitizeTodos strips a persisted starting flag so a restart never locks a todo', () => {
+  const out = sanitizeTodos([
+    { id: 't1', title: '重启后', description: '', createdAt: 1, updatedAt: 1, starting: true },
+    { id: 't2', title: '普通', description: 'd', createdAt: 2, updatedAt: 2 },
+  ])
+  assert.equal(out.length, 2)
+  assert.equal('starting' in out[0]!, false, 'a persisted starting:true is stripped on load')
+})
+
+test('an in-flight todo start is memory-only: the persisted todo never carries starting', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const created = await worker.request('taskflow.createTodo', { title: '进行中', description: '' })
+    const id = created.todo?.id as string
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.handoffGate = { promise: held }
+    const startPromise = worker.request('taskflow.startTodo', { id })
+    for (let attempt = 0; attempt < 100 && target.handoffs.length === 0; attempt += 1) await delay(5)
+    assert.equal(target.handoffs.length, 1, 'the start is held inside the handoff')
+
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(snapshot.cards.find((card) => card.todo?.id === id)?.todo?.starting, true, 'the running state is visible')
+
+    const persisted = Object.values(worker.host.data().storage)[0] as { todos?: { id: string; starting?: boolean }[] }
+    const stored = persisted.todos?.find((todo) => todo.id === id)
+    assert.ok(stored, 'the todo is still persisted while starting')
+    assert.equal(stored?.starting, undefined, 'starting is never written to storage')
+
+    release()
+    await startPromise
+  } finally {
+    await worker.deactivate()
+  }
+})

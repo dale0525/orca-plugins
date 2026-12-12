@@ -117,7 +117,8 @@ function flowCardHtml(node: FlowCardNode, depth: number, highlighted: boolean): 
   const status = flowStatusMeta(node.status)
   const agentLabel =
     node.agent && node.model ? `${node.agent} · ${node.model}` : node.agent ? node.agent : node.model ?? ''
-  const time = relativeTime(node.startedAt ?? node.lastActivityAt, Date.now())
+  const timeTs = node.startedAt ?? node.lastActivityAt ?? 0
+  const time = relativeTime(timeTs, Date.now())
   const projectBranch = [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ')
   const name = node.botName || node.title
   const badge = `<span class="tf-flow-status tf-flow-status--${status.tone}"><span class="tf-flow-status__dot${status.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(status.label)}</span>`
@@ -139,7 +140,7 @@ function flowCardHtml(node: FlowCardNode, depth: number, highlighted: boolean): 
             <div class="tf-flow-card__title tf-clamp-2" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</div>
             <div class="tf-flow-card__meta">
               <span class="tf-flow-card__agent tf-mono-sm tf-truncate" title="${escapeHtml(agentLabel)}">${escapeHtml(agentLabel)}</span>
-              <span class="tf-flow-card__time tf-mono-sm">${escapeHtml(time)}</span>
+              <span class="tf-flow-card__time tf-mono-sm" data-time-ts="${timeTs}">${escapeHtml(time)}</span>
             </div>
             ${projectLine}
           </div>
@@ -155,6 +156,15 @@ function scheduleDrawConnectors(): void {
   drawFrame = requestAnimationFrame(() => {
     drawFrame = requestAnimationFrame(() => drawConnectors())
   })
+}
+
+/** A single observer that follows whichever `.tf-flow-list` is currently mounted. */
+let flowListObserver: ResizeObserver | null = null
+function observeFlowList(list: HTMLElement | null): void {
+  if (typeof ResizeObserver === 'undefined') return
+  if (!flowListObserver) flowListObserver = new ResizeObserver(() => scheduleDrawConnectors())
+  flowListObserver.disconnect()
+  if (list) flowListObserver.observe(list)
 }
 
 function drawConnectors(): void {
@@ -181,8 +191,11 @@ function drawConnectors(): void {
     })
   }
   svg.setAttribute('width', String(main.scrollWidth))
-  svg.setAttribute('height', String(main.scrollHeight))
-  svg.setAttribute('viewBox', `0 0 ${Math.max(main.scrollWidth, 1)} ${Math.max(main.scrollHeight, 1)}`)
+  // The connector canvas is as tall as the flow list's own content, never `main.scrollHeight` —
+  // otherwise the absolutely-positioned svg feeds back into the scroll height and keeps growing.
+  const listHeight = list.offsetTop + list.offsetHeight
+  svg.setAttribute('height', String(listHeight))
+  svg.setAttribute('viewBox', `0 0 ${Math.max(main.scrollWidth, 1)} ${Math.max(listHeight, 1)}`)
   const parts: string[] = []
   for (const nodeEl of nodeEls) {
     const node = geometry.get(nodeEl.dataset.nodeId ?? '')
@@ -238,6 +251,7 @@ function renderMain(): void {
     .map((node) => flowCardHtml(node, depthOf(node, byId), node.nodeId === highlightedId))
     .join('')
   freshTree.innerHTML = `<div class="tf-flow-list">${cards}</div>`
+  observeFlowList(freshTree.querySelector<HTMLElement>('.tf-flow-list'))
   scheduleDrawConnectors()
 }
 
@@ -345,12 +359,10 @@ function render(): void {
 /* ------------------------------------------------------------------ data flow */
 
 async function load(force = false): Promise<void> {
-  const input: { selectedChatId?: string; refresh?: boolean } = {}
-  const selected = snapshot?.focus.mode === 'selected' ? snapshot.focus.chatId : null
-  if (selected) input.selectedChatId = selected
-  if (force) input.refresh = true
+  // A routine poll never re-sends the old `selectedChatId`: a manual pick is set once through
+  // `taskflow.selectChat`, and re-sending it here raced the poll and fought a newer selection.
   try {
-    snapshot = await orca.plugin.request('taskflow.getSnapshot', input)
+    snapshot = await orca.plugin.request('taskflow.getSnapshot', force ? { refresh: true } : {})
     error = null
     lastSyncAt = Date.now()
   } catch (failure) {
@@ -366,6 +378,12 @@ function schedule(): void {
   if (timer) clearTimeout(timer)
   const seconds = snapshot?.settings.refreshSeconds ?? 15
   timer = setTimeout(() => {
+    // A hidden panel does not poll: keeping the 2s active-probe alive while nobody can see the panel
+    // only renews `probeActive` for nothing. Reschedule and wait until it is visible again.
+    if (typeof document !== 'undefined' && document.hidden) {
+      schedule()
+      return
+    }
     void load()
   }, Math.max(5, seconds) * 1000)
 }
@@ -432,9 +450,17 @@ async function clearStaleBinding(chatId: string, targetChatId: string): Promise<
   }
 }
 
+/** The bot that owns a chat, so `openNode` can name it as `--bot <bot>` instead of a bare chatId. */
+function botIdForChat(chatId: string): string | undefined {
+  const node = (snapshot?.tree?.flowNodes ?? []).find((candidate) => candidate.focusTarget.chatId === chatId)
+  if (node?.focusTarget.botId) return node.focusTarget.botId
+  return snapshot?.sessions.find((session) => session.chatId === chatId)?.botId ?? undefined
+}
+
 async function openNode(chatId: string): Promise<void> {
   try {
-    const answer = await orca.plugin.request('taskflow.openNode', { chatId })
+    const botId = botIdForChat(chatId)
+    const answer = await orca.plugin.request('taskflow.openNode', { chatId, ...(botId ? { botId } : {}) })
     if (!answer.ok) {
       error = answer.message
       renderError()
@@ -510,12 +536,8 @@ openBoardButton.addEventListener('click', () => void openBoard())
 refreshButton.addEventListener('click', () => void refreshNow())
 
 window.addEventListener('resize', () => scheduleDrawConnectors())
-main.addEventListener('scroll', () => scheduleDrawConnectors(), { passive: true })
-// Card heights change when a title wraps differently after a data refresh; keep the lines in step.
-if (typeof ResizeObserver !== 'undefined') {
-  const observer = new ResizeObserver(() => scheduleDrawConnectors())
-  observer.observe(main)
-}
+// The `.tf-flow-list` observer (set up per render) covers card-height changes without the scroll
+// listener that used to redraw on every scroll for no reason (content coords do not move on scroll).
 
 orca.plugin.on('taskflow.snapshot', (next) => {
   snapshot = next
@@ -529,9 +551,16 @@ orca.plugin.on('taskflow.cleanupProgress', () => {
   void load()
 })
 
-// The relative clocks ("2m ago") are recomputed on the same cadence as the snapshot.
+// The relative clocks ("2m ago") tick without rebuilding the tree: only the `[data-time-ts]` text
+// nodes are rewritten, so keyboard focus and scroll stay put.
 setInterval(() => {
-  if (!loading) render()
+  if (loading) return
+  const now = Date.now()
+  for (const element of main.querySelectorAll<HTMLElement>('[data-time-ts]')) {
+    const ts = Number(element.dataset.timeTs)
+    if (Number.isFinite(ts) && ts > 0) element.textContent = relativeTime(ts, now)
+  }
+  if (!syncing && lastSyncAt > 0) syncStatus.textContent = `已同步 · ${relativeTime(lastSyncAt, now)}`
 }, 30_000)
 
 void load()

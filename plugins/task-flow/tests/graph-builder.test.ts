@@ -34,11 +34,7 @@ function facts(patch: Partial<LaneFacts> = {}): LaneFacts {
     rootClosed: false,
     hasActiveDownstream: false,
     rootItemStatuses: [],
-    downstreamItemStatuses: [],
     bindingStatuses: [],
-    workerStates: [],
-    activeWorkerCount: 0,
-    driftAlerts: [],
     ...patch,
   }
 }
@@ -126,6 +122,7 @@ test('session handles fold to bare lowercase ids', () => {
   assert.equal(normalizeSessionId('orca_session_id:DF6812E7-125C-460E'), 'df6812e7-125c-460e')
   assert.equal(normalizeSessionId('  ORCA_SESSION_ID:abc12345  '), 'abc12345')
   assert.equal(normalizeSessionId('abc12345'), 'abc12345')
+  assert.equal(normalizeSessionId('chat:abc12345'), 'abc12345', 'a chat: prefix is folded too')
   assert.equal(normalizeSessionId(''), null)
   assert.equal(normalizeSessionId(null), null)
 })
@@ -150,26 +147,17 @@ test('the lane machine prefers done, then needs_confirm, then blocked, then in_p
   // 待确认 is the orchestrator's own signal only.
   assert.equal(decideLane(facts({ rootItemStatuses: ['needs_you'] })).lane, 'needs_confirm')
   assert.equal(decideLane(facts({ bindingStatuses: ['waiting_user'] })).lane, 'needs_confirm')
-  // A downstream `needs_you`, or an unrelayed reply, no longer moves the main card.
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['needs_you'] })).lane, 'in_progress')
-  assert.equal(decideLane(facts({ driftAlerts: ['reply_arrived_unrelayed'] })).lane, 'in_progress')
 
-  // 等待 / 阻塞 is the orchestrator's own item/cleanup only.
+  // 等待 / 阻塞 is the orchestrator's own item/cleanup only. Downstream bot/worker trouble is no
+  // longer a `LaneFacts` field at all, so it structurally cannot move the main card's lane.
   assert.equal(decideLane(facts({ rootItemStatuses: ['blocked'] })).lane, 'blocked')
   assert.equal(decideLane(facts({ rootItemStatuses: ['waiting'] })).lane, 'blocked')
   const cleanupBlocked = decideLane(facts({ cleanupState: 'blocked' }))
   assert.equal(cleanupBlocked.lane, 'blocked')
   assert.equal(cleanupBlocked.subStatus, '清理异常')
-  // Downstream / worker trouble stays inside the card, never on the main lane.
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['waiting'] })).lane, 'in_progress')
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['blocked'] })).lane, 'in_progress')
-  assert.equal(decideLane(facts({ workerStates: ['failed'] })).lane, 'in_progress')
-  assert.equal(decideLane(facts({ driftAlerts: ['item_in_progress_without_worker'] })).lane, 'in_progress')
 
   // A live session with no blocking signal is「进行中」— a chat is never「待分配」.
-  assert.equal(decideLane(facts({ workerStates: ['working'] })).lane, 'in_progress')
   assert.equal(decideLane(facts()).lane, 'in_progress')
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['planned'] })).lane, 'in_progress')
 })
 
 test('drift detection reports all four kinds with deterministic detail', () => {
@@ -773,4 +761,58 @@ test('local todos fill「待分配」as their own cards, apart from orchestrator
   // The todo is not an orchestrator session, so it never appears in the switcher.
   assert.ok(!graph.sessions.some((session) => session.chatId === 'todo-1'))
   assert.equal(graph.orchestratorConfigured, true)
+})
+
+test('a bot chat pane key maps to its session id for active-flow matching', () => {
+  const graph = buildGraph(chainInput())
+  // The middle bar reports only a pane key that matches no chat id directly.
+  const match = resolveActiveFlow({
+    flowNodes: graph.flowNodes,
+    flowNodeCard: graph.flowNodeCard,
+    active: { handles: ['pane-pm'], sessionIds: [] },
+    agentSessions: [{ paneKey: 'pane-pm', sessionId: 'chat-pm' }],
+  })
+  assert.deepEqual(match, { orchestratorChatId: 'chat-root', highlightedNodeId: 'session:chat-pm' })
+  // Without the pane→session map the same handle matches nothing.
+  assert.equal(
+    resolveActiveFlow({
+      flowNodes: graph.flowNodes,
+      flowNodeCard: graph.flowNodeCard,
+      active: { handles: ['pane-pm'], sessionIds: [] },
+    }),
+    null,
+  )
+})
+
+test('a chat focus target names its bot, and a worker names its real worktree id', () => {
+  const graph = buildGraph(chainInput())
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card)
+  const pm = card?.embeddedNodes.find((node) => node.nodeId === 'session:chat-pm')
+  assert.equal(pm?.focusTarget.botId, 'bot-pm')
+  assert.equal(pm?.focusTarget.botName, 'PM')
+  const worker = card?.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_exp')
+  assert.equal(worker?.focusTarget.workspaceId, 'wt-exp', 'the workspace id is the Orca worktreeId, never the path')
+})
+
+test('a focus-only downstream subtree registers its flow nodes so a click can resolve them', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [
+          { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false },
+          { id: 'chat-loose', title: '游离会话', lastActivityAt: NOW - 1500, home: false, closed: false },
+        ],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      selectedChatId: 'chat-loose',
+    }),
+  )
+  assert.equal(graph.focus.chatId, 'chat-loose')
+  assert.ok(
+    graph.flowNodes.some((node) => node.nodeId === 'session:chat-loose'),
+    'the focus-only subtree card is registered in flowNodes',
+  )
+  assert.equal(graph.flowNodeCard['session:chat-loose'], 'chat-loose')
 })

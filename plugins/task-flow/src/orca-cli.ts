@@ -85,8 +85,9 @@ export type OrcaCli = {
   orchestrationWorkerList(): Promise<RawWorker[]>
   orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
   agentList(): Promise<RawAgent[]>
-  /** The middle-bar terminal topology, read-only and fail-open (an empty list on any failure). */
-  terminalListVisualLayouts(): Promise<RawTerminalTopology>
+  /** The middle-bar terminal topology, read-only and fail-open: `null` on a failed probe (distinct
+   *  from a genuinely empty map), so a caller never mistakes a transient error for "nothing active". */
+  terminalListVisualLayouts(): Promise<RawTerminalTopology | null>
   gitProbe(path: string): Promise<GitProbe>
   readBindings(path: string): Promise<BindingRow[]>
   stopWorker(dispatchId: string): Promise<boolean>
@@ -331,12 +332,13 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')
     },
     async terminalListVisualLayouts() {
-      // Fail-open: a host without the topology command (or a transient error) yields an empty map
-      // rather than throwing, so the two-way link simply stays on its last state.
+      // Fail-open: a host without the topology command (or a transient error) returns `null` — which a
+      // caller must NOT read as an empty map — so the two-way link keeps its last state untouched.
       const value = await runJson(
         ['terminal', 'list', '--include-visual-layouts', '--json'],
         'orca terminal list --include-visual-layouts',
       )
+      if (value === null) return null
       return {
         terminals: listOf(value, 'terminals'),
         visualLayouts: listOf(value, 'visualLayouts'),
@@ -417,7 +419,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return result.code === 0
     },
     async switchTerminal(terminalId) {
-      const result = await run(['terminal', 'switch', terminalId, '--json'])
+      const result = await run(['terminal', 'switch', '--terminal', terminalId, '--json'])
       if (result.code !== 0) {
         warn(`terminal switch ${terminalId} 失败：${result.stderr.trim().slice(0, 200)}`)
       }

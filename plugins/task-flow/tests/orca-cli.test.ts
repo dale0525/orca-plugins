@@ -337,7 +337,14 @@ test('terminal list visual layouts is a fail-open read', async () => {
   assert.deepEqual(calls[0]?.args, ['terminal', 'list', '--include-visual-layouts', '--json'])
 
   const failing = createOrcaCli({ execFile: fakeExec(() => fail('nope')).execFile })
-  assert.deepEqual(await failing.terminalListVisualLayouts(), { terminals: [], visualLayouts: [] })
+  assert.equal(await failing.terminalListVisualLayouts(), null, 'a failed probe is null, not an empty map')
+})
+
+test('terminal switch uses the --terminal flag, never a bare positional id', async () => {
+  const { execFile, calls } = fakeExec(() => ok('{"ok":true}'))
+  const cli = createOrcaCli({ execFile })
+  assert.equal(await cli.switchTerminal('term-1'), true)
+  assert.deepEqual(calls[0]?.args, ['terminal', 'switch', '--terminal', 'term-1', '--json'])
 })
 
 test('a send reports the message id alongside the chat id', async () => {

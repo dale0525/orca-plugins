@@ -2,11 +2,15 @@
 // from IO: `classifyAvatarField` and `initialsAvatar` never touch the disk, and `resolveBotAvatar`
 // takes an injected `AvatarIo`, so a test can prove the file path, the size cap and the mtime cache
 // without a real home folder. Nothing here hard-codes a user path: the caller passes the bot home.
-import { readFile, stat } from 'node:fs/promises'
+import { lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { sep } from 'node:path'
 import type { AvatarInfo } from './protocol.ts'
 
 /** A single avatar image is never bigger than this; a larger file is skipped, not read. */
 export const MAX_AVATAR_BYTES = 512 * 1024
+
+/** The uploaded-avatar cache holds at most this many entries; the oldest insertion is evicted. */
+export const MAX_AVATAR_CACHE = 256
 
 /** The uploaded-avatar files Orca writes into a bot home, tried in this order. */
 export const AVATAR_FILES = [
@@ -81,6 +85,10 @@ export type AvatarFileStat = { exists: boolean; size: number; mtimeMs: number }
 export type AvatarIo = {
   stat(path: string): Promise<AvatarFileStat>
   read(path: string): Promise<Uint8Array>
+  /** `lstat`: whether the path exists and whether it is a symlink (never follows the link). */
+  lstat(path: string): Promise<{ exists: boolean; isSymlink: boolean }>
+  /** Canonical absolute path, or null when it cannot be resolved (missing / broken link). */
+  realpath(path: string): Promise<string | null>
 }
 
 export const defaultAvatarIo: AvatarIo = {
@@ -95,6 +103,51 @@ export const defaultAvatarIo: AvatarIo = {
   async read(path) {
     return new Uint8Array(await readFile(path))
   },
+  async lstat(path) {
+    try {
+      const info = await lstat(path)
+      return { exists: true, isSymlink: info.isSymbolicLink() }
+    } catch {
+      return { exists: false, isSymlink: false }
+    }
+  },
+  async realpath(path) {
+    try {
+      return await realpath(path)
+    } catch {
+      return null
+    }
+  },
+}
+
+/** Whether `bytes` carries the byte signature the `.png`/`.jpg`/`.webp` name promises. */
+export function imageMagicMatches(bytes: Uint8Array, mime: string): boolean {
+  const at = (i: number): number => bytes[i] ?? -1
+  if (mime === 'image/png') {
+    return (
+      at(0) === 0x89 && at(1) === 0x50 && at(2) === 0x4e && at(3) === 0x47 &&
+      at(4) === 0x0d && at(5) === 0x0a && at(6) === 0x1a && at(7) === 0x0a
+    )
+  }
+  if (mime === 'image/jpeg') {
+    return at(0) === 0xff && at(1) === 0xd8 && at(2) === 0xff
+  }
+  if (mime === 'image/webp') {
+    return (
+      at(0) === 0x52 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x46 && // "RIFF"
+      at(8) === 0x57 && at(9) === 0x45 && at(10) === 0x42 && at(11) === 0x50 // "WEBP"
+    )
+  }
+  return false
+}
+
+/** True only when `candidate` canonically lives at or under `home` — a symlink that escapes is not. */
+async function insideHome(io: AvatarIo, home: string, candidate: string): Promise<boolean> {
+  const baseReal = await io.realpath(home)
+  const candReal = await io.realpath(candidate)
+  if (!baseReal || !candReal) return false
+  const root = baseReal.endsWith(sep) ? baseReal : baseReal + sep
+  return candReal === baseReal || candReal.startsWith(root)
 }
 
 /** A previous read, keyed by file path: an unchanged mtime + size is never read off the disk again. */
@@ -141,6 +194,12 @@ async function readAvatarFile(
     const mime = mimeOfFile(name)
     if (!mime) continue
     const path = `${base}/${name}`
+    // A symlink is never read, even one whose target sits inside the home: an uploaded avatar is a
+    // regular file, and following a link is how a crafted bot.json escapes the home to encode a
+    // sensitive file elsewhere. Then the canonical path must still resolve under the home.
+    const link = await io.lstat(path)
+    if (!link.exists || link.isSymlink) continue
+    if (!(await insideHome(io, base, path))) continue
     const info = await io.stat(path)
     if (!info.exists || info.size < 1 || info.size > MAX_AVATAR_BYTES) continue
     const cached = cache?.get(path)
@@ -148,14 +207,27 @@ async function readAvatarFile(
     try {
       const bytes = await io.read(path)
       if (bytes.length < 1 || bytes.length > MAX_AVATAR_BYTES) continue
+      // A file merely named `.png` is not an image: prove the magic bytes match or fall back.
+      if (!imageMagicMatches(bytes, mime)) continue
       const value = `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`
-      cache?.set(path, { mtimeMs: info.mtimeMs, size: info.size, value })
+      rememberAvatar(cache, path, { mtimeMs: info.mtimeMs, size: info.size, value })
       return value
     } catch {
       // Unreadable: try the next candidate name.
     }
   }
   return null
+}
+
+/** Store a cache entry, evicting the oldest insertion once the cache passes its cap. */
+function rememberAvatar(cache: AvatarCache | undefined, path: string, entry: AvatarCacheEntry): void {
+  if (!cache) return
+  cache.set(path, entry)
+  while (cache.size > MAX_AVATAR_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
 }
 
 /** A worker has no bot.json; its face is the agent it runs as. */
@@ -182,11 +254,14 @@ export async function readBotAvatar(input: {
   if (home && home.length > 0) {
     const botJsonPath = `${home.replace(/\/+$/, '')}/bot.json`
     try {
-      const info = await io.stat(botJsonPath)
-      if (info.exists && info.size > 0 && info.size <= 64 * 1024) {
-        const bytes = await io.read(botJsonPath)
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { avatar?: unknown }
-        if (typeof parsed.avatar === 'string') avatar = parsed.avatar
+      const link = await io.lstat(botJsonPath)
+      if (link.exists && !link.isSymlink && (await insideHome(io, home, botJsonPath))) {
+        const info = await io.stat(botJsonPath)
+        if (info.exists && info.size > 0 && info.size <= 64 * 1024) {
+          const bytes = await io.read(botJsonPath)
+          const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { avatar?: unknown }
+          if (typeof parsed.avatar === 'string') avatar = parsed.avatar
+        }
       }
     } catch {
       // No bot.json, or a malformed one: fall through to the image file / initials.

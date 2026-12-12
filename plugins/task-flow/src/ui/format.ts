@@ -8,6 +8,7 @@ export function escapeHtml(value: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 /** `2m ago` / `1h ago` / `3d ago`, matching the design's relative clock. */

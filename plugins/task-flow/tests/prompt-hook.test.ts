@@ -45,7 +45,7 @@ test('origin session ids are read from either spelling in the dispatch preamble'
 test('cleanup dispatches are recognised by their deterministic marker only', () => {
   assert.equal(isCleanupDispatch(`${CLEANUP_MARKER} 关闭会话`), true)
   assert.equal(
-    isCleanupDispatch('──── From: X (orca_session_id:chat-root) (handoff) ────\nSubject: [小秘书清理] 关闭会话\n正文'),
+    isCleanupDispatch('──── From: X (orca_session_id:chat-root) (handoff) ────\nSubject: [orchestrator:cleanup] 关闭会话\n正文'),
     true,
   )
   assert.equal(

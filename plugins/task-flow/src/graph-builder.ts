@@ -8,7 +8,6 @@ import {
   type BoardCard,
   type CleanupState,
   type DriftAlert,
-  type DriftAlertKind,
   type FlowCardNode,
   type FlowCardStatus,
   type FocusResult,
@@ -101,7 +100,9 @@ export function normalizeSessionId(handle: string | null | undefined): string | 
   const text = handle.trim().toLowerCase()
   if (text.length === 0) return null
   const prefixed = text.startsWith('orca_session_id:') ? text.slice('orca_session_id:'.length) : text
-  const bare = prefixed.startsWith('session:') ? prefixed.slice('session:'.length) : prefixed
+  const noSession = prefixed.startsWith('session:') ? prefixed.slice('session:'.length) : prefixed
+  // Some handles spell the chat as `chat:<uuid>`; fold it so a `chat:` id matches its bare twin.
+  const bare = noSession.startsWith('chat:') ? noSession.slice('chat:'.length) : noSession
   return bare.length === 0 ? null : bare
 }
 
@@ -325,12 +326,22 @@ export function resolveActiveFlow(input: {
   flowNodes: FlowCardNode[]
   flowNodeCard: Record<string, string>
   active: { handles: string[]; sessionIds: string[] } | null
+  /** `paneKey → orcaSessionId`, so a terminal that only names a bot's pane still maps to its chat. */
+  agentSessions?: { paneKey: string; sessionId: string }[]
 }): FlowMatch | null {
   if (!input.active) return null
   const wanted = new Set<string>()
   for (const raw of [...input.active.handles, ...input.active.sessionIds]) {
     const folded = normalizeSessionId(raw)
     if (folded) wanted.add(folded)
+  }
+  // The middle bar may report only a bot chat's pane key; fold it to the chat's session id so the
+  // flow's chat node still matches.
+  for (const link of input.agentSessions ?? []) {
+    const pane = normalizeSessionId(link.paneKey)
+    if (!pane || !wanted.has(pane)) continue
+    const session = normalizeSessionId(link.sessionId)
+    if (session) wanted.add(session)
   }
   if (wanted.size === 0) return null
 
@@ -423,11 +434,7 @@ export type LaneFacts = {
   rootClosed: boolean
   hasActiveDownstream: boolean
   rootItemStatuses: string[]
-  downstreamItemStatuses: string[]
   bindingStatuses: string[]
-  workerStates: WorkerState[]
-  activeWorkerCount: number
-  driftAlerts: DriftAlertKind[]
 }
 
 const LANE_SUB_STATUS: Record<LaneId, string> = {
@@ -1007,12 +1014,18 @@ export function buildGraph(input: GraphInput): GraphResult {
         pr: worktree?.pr ?? null,
         gitDirty: worktree?.isDirty ?? false,
         primaryItem: primaryItemOfNode(node),
-        focusTarget: { kind: 'chat', chatId: node.chatId },
+        focusTarget: {
+          kind: 'chat',
+          chatId: node.chatId,
+          ...(node.botId ? { botId: node.botId } : {}),
+          ...(node.botName ? { botName: node.botName } : {}),
+        },
       })
       for (const worker of node.workers) {
         const work = workByDispatch.get(worker.dispatchId)
         const detail = input.workerDetails[worker.dispatchId]
         const workerPath = worker.workspacePath ?? worktree?.path ?? null
+        const workerWorktreeId = workerPath ? worktreeByPath.get(workerPath)?.worktreeId : undefined
         const workerTitle = (work?.title && work.title.trim().length > 0 ? work.title : undefined) ?? worker.taskId ?? worker.dispatchId
         out.push({
           nodeId: `worker:${worker.dispatchId}`,
@@ -1035,7 +1048,8 @@ export function buildGraph(input: GraphInput): GraphResult {
           focusTarget: {
             kind: 'worker',
             ...(worker.terminalId ? { terminalId: worker.terminalId } : {}),
-            ...(worker.workspacePath ? { workspaceId: worker.workspacePath } : {}),
+            // The real Orca worktreeId (never the local path), so `workspace.open` can resolve it.
+            ...(workerWorktreeId ? { workspaceId: workerWorktreeId } : {}),
           },
         })
       }
@@ -1084,15 +1098,9 @@ export function buildGraph(input: GraphInput): GraphResult {
       rootClosed: node.closed,
       hasActiveDownstream: activeDownstream,
       rootItemStatuses: node.items.map((item) => item.status),
-      downstreamItemStatuses: stats.descendants.flatMap((candidate) =>
-        candidate.items.map((item) => item.status),
-      ),
       bindingStatuses: (bindingsBySession.get(rootId) ?? []).flatMap((binding) =>
         binding.status ? [binding.status] : [],
       ),
-      workerStates: nodes.flatMap((candidate) => candidate.workers.map((worker) => worker.state)),
-      activeWorkerCount: stats.activeWorkerCount,
-      driftAlerts: driftAlerts.map((alert) => alert.kind),
     }
     const { lane, subStatus } = decideLane(facts)
 
@@ -1207,18 +1215,41 @@ export function buildGraph(input: GraphInput): GraphResult {
     const built = buildNode(focusChatId, 0, new Set<string>())
     if (built) {
       const nodes = [built.node, ...built.stats.descendants]
+      const focusFlowNodes = buildFlowNodesForTree(built.node)
       trees.unshift({
         root: built.node,
         nodes,
-        flowNodes: buildFlowNodesForTree(built.node),
+        flowNodes: focusFlowNodes,
         driftAlerts: nodes.flatMap((candidate) => candidate.driftAlerts),
         generatedAt: input.now,
       })
+      // Register this focus-only subtree's cards too: clicking one of its downstream nodes must
+      // resolve in `focusNode`, exactly like a node from a top-level tree.
+      for (const flowNode of focusFlowNodes) {
+        flowNodes.push(flowNode)
+        flowNodeCard[flowNode.nodeId] = focusChatId
+      }
       effectiveFocus = {
         ...focus,
         chatId: focusChatId,
         botId: built.node.botId ?? focus.botId,
         botName: built.node.botName ?? focus.botName,
+      }
+    }
+  }
+
+  // A pane key alone does not name a chat; map every pane to its session id so the middle bar's
+  // active terminal can still be traced back to a flow card even when it only reports a pane key.
+  const agentSessions: { paneKey: string; sessionId: string }[] = []
+  for (const agent of input.agents ?? []) {
+    if (agent.paneKey && agent.orcaSessionId) {
+      agentSessions.push({ paneKey: agent.paneKey, sessionId: agent.orcaSessionId })
+    }
+  }
+  for (const worktree of input.worktrees ?? []) {
+    for (const agent of worktree.agents ?? []) {
+      if (agent.paneKey && agent.orcaSessionId) {
+        agentSessions.push({ paneKey: agent.paneKey, sessionId: agent.orcaSessionId })
       }
     }
   }
@@ -1231,6 +1262,7 @@ export function buildGraph(input: GraphInput): GraphResult {
     flowNodes,
     flowNodeCard,
     active: input.activeTerminal ?? null,
+    agentSessions,
   })
   if (!normalizeSessionId(input.selectedChatId) && activeMatch) {
     const root = focusRoots.find((candidate) => candidate.chatId === activeMatch.orchestratorChatId)
@@ -1286,6 +1318,12 @@ function confirmSummaryOf(
 ): string {
   const rootNeedsYou = root.items.find((item) => item.status === 'needs_you')
   if (rootNeedsYou) return `待你确认：${rootNeedsYou.title}`
+  // The root's own blocked/waiting item is the truest reason the card sits in「阻塞」; prefer it over
+  // any downstream noise that only happens to share the status.
+  const rootBlocked = root.items.find((item) => item.status === 'blocked')
+  if (rootBlocked) return `阻塞：${rootBlocked.title}`
+  const rootWaiting = root.items.find((item) => item.status === 'waiting')
+  if (rootWaiting) return `等待：${rootWaiting.title}`
   const waitingUser = bindings.find((binding) => binding.status === 'waiting_user')
   if (waitingUser) return `绑定表语义态 waiting_user${waitingUser.subject ? `：${waitingUser.subject}` : ''}`
   const unrelayed = driftAlerts.find((alert) => alert.kind === 'reply_arrived_unrelayed')

@@ -156,7 +156,6 @@ export function sanitizeTodos(raw: unknown): LocalTodo[] {
       description: typeof record.description === 'string' ? record.description : '',
       createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
       updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : 0,
-      ...(record.starting === true ? { starting: true } : {}),
       ...(typeof record.linkedChatId === 'string' && record.linkedChatId.trim()
         ? { linkedChatId: record.linkedChatId.trim() }
         : {}),
@@ -165,7 +164,8 @@ export function sanitizeTodos(raw: unknown): LocalTodo[] {
   return out
 }
 
-function chatsClosedMap(chatsByBot: Record<string, RawChat[]>): Record<string, boolean> {  const closed: Record<string, boolean> = {}
+function chatsClosedMap(chatsByBot: Record<string, RawChat[]>): Record<string, boolean> {
+  const closed: Record<string, boolean> = {}
   for (const chats of Object.values(chatsByBot)) {
     for (const chat of chats) closed[chat.id.toLowerCase()] = chat.closed === true
   }
@@ -257,6 +257,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let selectedChatId: string | null = null
   /** The exact flow card a card-click should highlight, overriding the derived highlight. */
   let manualHighlightNodeId: string | null = null
+  /** Set by an explicit card jump so the very next refresh keeps the highlight it just applied. */
+  let keepHighlightOnce = false
+  /** Todos whose start request is in flight. In memory only: a crash must never leave a todo
+   *  permanently「starting」on disk. */
+  const startingTodos = new Set<string>()
   let lastSnapshot: Snapshot | null = null
   let lastSnapshotAt = 0
   let lastPanelRequestAt = 0
@@ -462,17 +467,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     const [context, topology] = await Promise.all([
       orca.host.call('workspace.readContext').catch(() => null),
-      client.terminalListVisualLayouts().catch(() => ({ terminals: [], visualLayouts: [] })),
+      client.terminalListVisualLayouts().catch(() => null),
     ])
     const focusedWorkspaceId = context?.workspaceId ?? null
-    const activeTerminal = resolveActiveTerminal(topology.visualLayouts, focusedWorkspaceId, topology.terminals)
+    const activeTerminal = topology
+      ? resolveActiveTerminal(topology.visualLayouts, focusedWorkspaceId, topology.terminals)
+      : null
     // Resume following the middle bar the moment the active session really changes (the person's
-    // manual pick sticks until then, as the design promises).
-    const activeKey = activeTerminalKey(activeTerminal)
-    if (activeKey !== lastActiveSessionKey) {
-      lastActiveSessionKey = activeKey
-      selectedChatId = null
-      manualHighlightNodeId = null
+    // manual pick sticks until then, as the design promises). A failed topology read (`topology ===
+    // null`) must never be read as “nothing active” and wipe the selection.
+    if (topology) {
+      const activeKey = activeTerminalKey(activeTerminal)
+      const changed = activeKey !== lastActiveSessionKey
+      if (changed) lastActiveSessionKey = activeKey
+      if (keepHighlightOnce) {
+        keepHighlightOnce = false
+      } else if (changed) {
+        selectedChatId = null
+        manualHighlightNodeId = null
+      }
     }
 
     const input: GraphInput = {
@@ -499,7 +512,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         : null,
       selectedChatId,
-      todos: stored.todos,
+      todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       botAvatars,
       activeTerminal,
     }
@@ -638,7 +651,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       cards: graph.cards,
       sessions: graph.sessions,
       bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
-      todos: [...stored.todos],
+      todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       orchestratorConfigured: graph.orchestratorConfigured,
       settings,
       statusBar: graph.statusBar,
@@ -903,15 +916,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const client = getCli()
       const [context, topology] = await Promise.all([
         orca.host.call('workspace.readContext').catch(() => null),
-        client.terminalListVisualLayouts().catch(() => ({ terminals: [], visualLayouts: [] })),
+        client.terminalListVisualLayouts().catch(() => null),
       ])
-      const active = resolveActiveTerminal(topology.visualLayouts, context?.workspaceId ?? null, topology.terminals)
-      const key = activeTerminalKey(active)
-      if (key !== lastActiveSessionKey) {
-        lastActiveSessionKey = key
-        selectedChatId = null
-        manualHighlightNodeId = null
-        await refresh()
+      if (topology) {
+        const active = resolveActiveTerminal(topology.visualLayouts, context?.workspaceId ?? null, topology.terminals)
+        const key = activeTerminalKey(active)
+        if (key !== lastActiveSessionKey) {
+          lastActiveSessionKey = key
+          selectedChatId = null
+          manualHighlightNodeId = null
+          await refresh()
+        }
       }
     } catch {
       // Fail open: a transient probe error must never disturb the panel.
@@ -977,7 +992,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       cards: [],
       sessions: [],
       bots: [],
-      todos: [...stored.todos],
+      todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       orchestratorConfigured: Boolean(settings.orchestratorBot.trim()),
       settings,
       statusBar: { needsConfirm: 0, blocked: 0 },
@@ -1326,12 +1341,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    *  `terminal.focus` (falling back to `terminal switch`, then `workspace.open`). */
   const jumpToFocusTarget = async (target: FocusTarget): Promise<boolean> => {
     if (target.kind === 'chat' && target.chatId) {
-      return getCli().openChat('', target.chatId)
+      // `--bot <bot>` is required: a bare chatId is ambiguous across bots, and without it the CLI
+      // cannot open the chat, so the jump used to fail on every real invocation.
+      return getCli().openChat(target.botId || target.botName || '', target.chatId)
     }
     if (target.kind === 'worker' && target.terminalId) {
       const focused = await orca.host
         .call('terminal.focus', { terminalId: target.terminalId })
-        .then(() => true)
+        .then((result) => (result as { focused?: boolean } | null)?.focused === true)
         .catch(() => false)
       if (focused) return true
       if (await getCli().switchTerminal(target.terminalId)) return true
@@ -1339,25 +1356,31 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (target.workspaceId) {
       return orca.host
         .call('workspace.open', { workspaceId: target.workspaceId })
-        .then(() => true)
+        .then((result) => (result as { opened?: boolean } | null)?.opened === true)
         .catch(() => false)
     }
     return false
   }
 
-  handle('taskflow.focusNode', (async (input: { nodeId: string }) => {
+  handle('taskflow.focusNode', (async (input: { nodeId: string; focusTarget?: FocusTarget }) => {
     const nodeId = (input?.nodeId ?? '').trim()
     const node = nodeId ? lastFlowNodes.get(nodeId) : undefined
-    if (!node) return { ok: false as const, message: '找不到该会话卡片', highlightedNodeId: null }
-    const ok = await jumpToFocusTarget(node.focusTarget)
-    const cardId = lastFlowNodeCard[nodeId]
+    // Fall back to the request's own focusTarget so a freshly-built downstream node the runtime has
+    // not cached yet can still be jumped to.
+    const target = node?.focusTarget ?? input?.focusTarget
+    if (!target) return { ok: false as const, message: '找不到该会话卡片', highlightedNodeId: null }
+    const ok = await jumpToFocusTarget(target)
+    const cardId = lastFlowNodeCard[nodeId] ?? (target.chatId ? normalizeSessionId(target.chatId) : null)
     if (cardId) selectedChatId = cardId
-    manualHighlightNodeId = nodeId
+    if (node) manualHighlightNodeId = nodeId
+    // Keep the highlight this jump just applied through the refresh it triggers; otherwise
+    // `collectInput` sees the newly-fronted chat, treats it as an active-session change and clears it.
+    keepHighlightOnce = true
     await refresh()
     return {
       ok,
       message: ok ? '已切换中间栏会话' : '切换失败，请查看 orca plugin logs',
-      highlightedNodeId: nodeId,
+      highlightedNodeId: node ? nodeId : null,
     }
   }))
 
@@ -1407,19 +1430,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   handle('taskflow.startTodo', (async (input: { id: string }) => {
     const todo = stored.todos.find((candidate) => candidate.id === input?.id)
     if (!todo) return { ok: false as const, message: '找不到该待办' }
-    if (todo.starting) return { ok: false as const, message: '该待办正在创建会话中，请稍候' }
+    if (startingTodos.has(todo.id)) return { ok: false as const, message: '该待办正在创建会话中，请稍候' }
     const bot = settings.orchestratorBot.trim()
     if (bot.length === 0) return { ok: false as const, message: '请先在配置中选择编排 Bot' }
 
-    // A re-entrancy lock: while the CLI works, a double click sees `starting` and does nothing.
-    const setStarting = async (starting: boolean, extra: Partial<LocalTodo> = {}): Promise<void> => {
-      await setTodos(
-        stored.todos.map((candidate) =>
-          candidate.id === todo.id ? { ...candidate, starting, ...extra } : candidate,
-        ),
-      )
-    }
-    await setStarting(true)
+    // A re-entrancy lock kept in memory only: the `starting` flag never touches `orca.storage`, so a
+    // crash mid-start can never leave a todo permanently locked「starting」on disk.
+    startingTodos.add(todo.id)
     try {
       // A brand-new chat via `--chat new`: never `orca bot new-chat`, which would reset the Home Chat.
       const sent = await getCli().sendHandoff({
@@ -1430,19 +1447,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         type: 'handoff',
       })
       if (!sent.ok) {
-        await setStarting(false)
+        startingTodos.delete(todo.id)
         return { ok: false as const, message: `创建编排会话失败：${sent.message}` }
       }
       let newChatId = sent.message || ''
       if (newChatId.length === 0 && sent.messageId) {
         // The CLI did not print the chat id: read it back from the inbox's `to_handle`.
-        await refresh()
         const inbox = await getCli().orchestrationInbox(60)
         const hit = inbox.find((message) => message.id === sent.messageId)
         const to = hit?.to_handle ? normalizeSessionId(hit.to_handle) : null
         if (to) newChatId = to
       }
       // Success: the todo has become a real chat, so it leaves「待分配」.
+      startingTodos.delete(todo.id)
       await setTodos(stored.todos.filter((candidate) => candidate.id !== todo.id))
       if (newChatId) selectedChatId = newChatId
       manualHighlightNodeId = null
@@ -1453,7 +1470,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         newChatId: newChatId || null,
       }
     } catch (error) {
-      await setStarting(false)
+      startingTodos.delete(todo.id)
       return {
         ok: false as const,
         message: `创建编排会话失败：${error instanceof Error ? error.message : String(error)}`,

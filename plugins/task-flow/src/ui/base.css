@@ -576,20 +576,26 @@ button:disabled {
   font-size: 9px;
 }
 
-.tf-avatar--tone-0 { background: color-mix(in srgb, #3b82f6 20%, var(--tf-surface)); color: #3b82f6; border-color: color-mix(in srgb, #3b82f6 34%, transparent); }
-.tf-avatar--tone-1 { background: color-mix(in srgb, #10b981 20%, var(--tf-surface)); color: #10b981; border-color: color-mix(in srgb, #10b981 34%, transparent); }
-.tf-avatar--tone-2 { background: color-mix(in srgb, #8b5cf6 20%, var(--tf-surface)); color: #8b5cf6; border-color: color-mix(in srgb, #8b5cf6 34%, transparent); }
-.tf-avatar--tone-3 { background: color-mix(in srgb, #f59e0b 20%, var(--tf-surface)); color: #b45309; border-color: color-mix(in srgb, #f59e0b 34%, transparent); }
-.tf-avatar--tone-4 { background: color-mix(in srgb, #f43f5e 20%, var(--tf-surface)); color: #e11d48; border-color: color-mix(in srgb, #f43f5e 34%, transparent); }
-.tf-avatar--tone-5 { background: color-mix(in srgb, #06b6d4 20%, var(--tf-surface)); color: #0891b2; border-color: color-mix(in srgb, #06b6d4 34%, transparent); }
-.tf-avatar--tone-6 { background: color-mix(in srgb, #6366f1 20%, var(--tf-surface)); color: #4f46e5; border-color: color-mix(in srgb, #6366f1 34%, transparent); }
-.tf-avatar--tone-7 { background: color-mix(in srgb, #14b8a6 20%, var(--tf-surface)); color: #0d9488; border-color: color-mix(in srgb, #14b8a6 34%, transparent); }
+/* Initials chips: a fixed light tint with a dark-on-light glyph in the light theme, and a fixed deep
+   tint with a light glyph under `html.dark`. Both are pinned to explicit colours (not the theme surface)
+   so every tone clears WCAG AA ≥ 4.5:1 in both themes — the mix ratios were retuned to that floor. */
+.tf-avatar--tone-0 { background: #e4eefe; color: #2d64bd; border-color: color-mix(in srgb, #3b82f6 34%, transparent); }
+.tf-avatar--tone-1 { background: #def5ed; color: #0a7653; border-color: color-mix(in srgb, #10b981 34%, transparent); }
+.tf-avatar--tone-2 { background: #efe8fe; color: #734ccc; border-color: color-mix(in srgb, #8b5cf6 34%, transparent); }
+.tf-avatar--tone-3 { background: #fef1dd; color: #935f07; border-color: color-mix(in srgb, #f59e0b 34%, transparent); }
+.tf-avatar--tone-4 { background: #fde4e8; color: #b93047; border-color: color-mix(in srgb, #f43f5e 34%, transparent); }
+.tf-avatar--tone-5 { background: #dcf5f9; color: #047386; border-color: color-mix(in srgb, #06b6d4 34%, transparent); }
+.tf-avatar--tone-6 { background: #e9eafd; color: #5457cd; border-color: color-mix(in srgb, #6366f1 34%, transparent); }
+.tf-avatar--tone-7 { background: #def5f3; color: #0d766a; border-color: color-mix(in srgb, #14b8a6 34%, transparent); }
 
-html.dark .tf-avatar--tone-3 { color: #fbbf24; }
-html.dark .tf-avatar--tone-4 { color: #fb7185; }
-html.dark .tf-avatar--tone-5 { color: #22d3ee; }
-html.dark .tf-avatar--tone-6 { color: #818cf8; }
-html.dark .tf-avatar--tone-7 { color: #2dd4bf; }
+html.dark .tf-avatar--tone-0 { background: #192f57; color: #649cf8; }
+html.dark .tf-avatar--tone-1 { background: #0f3b3d; color: #10b981; }
+html.dark .tf-avatar--tone-2 { background: #2a2657; color: #a885f8; }
+html.dark .tf-avatar--tone-3 { background: #423523; color: #f59e0b; }
+html.dark .tf-avatar--tone-4 { background: #412035; color: #f66780; }
+html.dark .tf-avatar--tone-5 { background: #0d3a4f; color: #06b6d4; }
+html.dark .tf-avatar--tone-6 { background: #212856; color: #8c8ef5; }
+html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
 
 /* ---------------------------------------------------------------- flow status chip */
 

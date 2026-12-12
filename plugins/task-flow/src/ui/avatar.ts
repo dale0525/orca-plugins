@@ -12,6 +12,11 @@ export type AvatarSize = 'lg' | 'sm'
 
 const TONE_COUNT = 8
 
+/** A strict `data:` image URL the avatar renderer will accept; anything else degrades to initials. */
+const DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/
+
+let mascotSeq = 0
+
 /** A stable hue for a mascot code, so the same mascot always gets the same tinted badge. */
 function hashOf(value: string): number {
   let hash = 0
@@ -23,7 +28,10 @@ function hashOf(value: string): number {
 function mascotSvg(value: string): string {
   const hash = hashOf(value)
   const hue = hash % 360
-  const id = `tf-mascot-${hash.toString(36)}`
+  // A fresh gradient id per rendered instance: two mascots on one page must never share a defs id
+  // (duplicate ids make the second face reuse the first one's gradient or drop it entirely).
+  mascotSeq += 1
+  const id = `tf-mascot-${hash.toString(36)}-${mascotSeq}`
   const light = `hsl(${hue} 70% 62%)`
   const deep = `hsl(${hue} 68% 46%)`
   const face = `hsl(${hue} 72% 72%)`
@@ -47,6 +55,12 @@ export function avatarHtml(avatar: AvatarInfo, size: AvatarSize = 'lg'): string 
   const cls = `tf-avatar tf-avatar--${size}`
   switch (avatar.kind) {
     case 'dataUrl':
+      // Only a well-formed raster data URL may reach an <img src>. Any other scheme (`https:`,
+      // `file:`, `data:image/svg+xml`, ...) is a potential injection or a broken face, so it drops
+      // to the safe initials chip instead of being rendered.
+      if (!DATA_URL_RE.test(avatar.value)) {
+        return `<span class="${cls} tf-avatar--initials tf-avatar--tone-0"><span class="tf-avatar__initials">?</span></span>`
+      }
       return `<span class="${cls} tf-avatar--image"><img class="tf-avatar__img" src="${escapeHtml(avatar.value)}" alt="" loading="lazy" referrerpolicy="no-referrer" /></span>`
     case 'emoji':
       return `<span class="${cls} tf-avatar--emoji"><span class="tf-avatar__emoji" aria-hidden="true">${escapeHtml(avatar.value)}</span></span>`

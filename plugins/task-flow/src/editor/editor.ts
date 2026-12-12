@@ -74,6 +74,8 @@ let collapseOld = true
 let draggingCardId: string | null = null
 let dragSourceLane: LaneId | null = null
 let dropLane: LaneId | null = null
+/** A poll that lands mid-drag defers the column rebuild until the drag ends. */
+let pendingColumnsRender = false
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -91,6 +93,8 @@ let modalLastFocus: HTMLElement | null = null
 
 type TodoModalState = { mode: 'create' | 'edit'; id?: string; title: string; description: string }
 let todoModal: TodoModalState | null = null
+/** Whether the todo modal's DOM is currently built, so a poll never rewrites it and steals input. */
+let todoModalRendered = false
 let todoBusy = false
 let todoError: string | null = null
 let todoLastFocus: HTMLElement | null = null
@@ -116,7 +120,7 @@ const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
     renderWatchdogPill()
   },
   onJump: ({ chatId }) => {
-    if (chatId) void orca.plugin.request('taskflow.openNode', { chatId })
+    if (chatId) void orca.plugin.request('taskflow.openNode', { chatId, ...(botIdForChat(chatId) ? { botId: botIdForChat(chatId) } : {}) })
   },
 })
 
@@ -397,7 +401,10 @@ function sessionColumn(lane: LaneId, visible: BoardCard[]): string {
 
 function columnHtml(lane: LaneId): string {
   const all = (snapshot?.cards ?? []).filter((card) => card.lane === lane)
-  const visible = all.filter(matches)
+  // With no orchestrator, the other four lanes must stay empty: machine-wide unparented chats are
+  // not「任务流」. Only「待分配」(local todos) is meaningful, and the banner explains why.
+  const visible =
+    snapshot?.orchestratorConfigured === false && lane !== 'unassigned' ? [] : all.filter(matches)
   return lane === 'unassigned' ? unassignedColumn(visible) : sessionColumn(lane, visible)
 }
 
@@ -472,7 +479,10 @@ function render(): void {
   renderTopbar()
   renderFilters()
   renderOrchestratorBanner()
-  renderColumns()
+  // A poll landing mid-drag must never tear down the source card or its drop slot; the rebuild is
+  // deferred until `dragend` finishes the gesture.
+  if (draggingCardId !== null) pendingColumnsRender = true
+  else renderColumns()
   renderError()
   renderNote()
   renderRefresh()
@@ -729,10 +739,18 @@ function updateTodoSubmitState(): void {
   submit.disabled = todoBusy || titleInput.value.trim().length === 0
 }
 
-function renderTodoModal(): void {
+function renderTodoModal(force = false): void {
   if (!todoModal) {
     todoModalRoot.innerHTML = ''
+    todoModalRendered = false
     refreshBoardLock()
+    return
+  }
+  // A poll-driven render never rewrites the open modal's DOM: that would steal focus and wipe the
+  // half-typed title/description. Only the first open, a mode switch, or an explicit force
+  // (submit error) rebuilds it; otherwise just keep the submit button in step.
+  if (todoModalRendered && !force) {
+    updateTodoSubmitState()
     return
   }
   const isEdit = todoModal.mode === 'edit'
@@ -768,6 +786,7 @@ function renderTodoModal(): void {
     </div>
   `
   refreshBoardLock()
+  todoModalRendered = true
   updateTodoSubmitState()
 }
 
@@ -776,6 +795,7 @@ function openTodoModal(mode: 'create' | 'edit', card?: BoardCard): void {
     mode,
     ...(mode === 'edit' && card?.todo ? { id: card.todo.id, title: card.todo.title, description: card.todo.description } : { title: '', description: '' }),
   }
+  todoModalRendered = false
   todoBusy = false
   todoError = null
   todoLastFocus = document.activeElement as HTMLElement | null
@@ -823,7 +843,7 @@ async function submitTodo(): Promise<void> {
       todoError = answer.message ?? '保存失败'
       todoModal.title = title
       todoModal.description = description
-      renderTodoModal()
+      renderTodoModal(true)
       return
     }
     const message = todoModal.mode === 'edit' ? '已保存待办' : '已创建待办'
@@ -835,7 +855,7 @@ async function submitTodo(): Promise<void> {
     todoError = `保存失败：${failure instanceof Error ? failure.message : String(failure)}`
     todoModal.title = title
     todoModal.description = description
-    renderTodoModal()
+    renderTodoModal(true)
   }
 }
 
@@ -921,9 +941,22 @@ async function deleteTodo(todoId: string): Promise<void> {
   }
 }
 
+/** The bot that owns a chat, so `openNode` can open it as `--bot <bot>` (a bare chatId is ambiguous). */
+function botIdForChat(chatId: string | null | undefined): string | undefined {
+  if (!chatId || !snapshot) return undefined
+  const card = snapshot.cards.find((candidate) => candidate.orchestratorChatId === chatId)
+  if (card?.orchestratorBotId) return card.orchestratorBotId
+  const node = snapshot.cards.flatMap((entry) => entry.embeddedNodes).find((entry) => entry.focusTarget.chatId === chatId)
+  return node?.focusTarget.botId
+}
+
 async function focusFlowNode(nodeId: string): Promise<void> {
   try {
-    const answer = await orca.plugin.request('taskflow.focusNode', { nodeId })
+    const node = snapshot?.cards.flatMap((card) => card.embeddedNodes).find((entry) => entry.nodeId === nodeId)
+    const answer = await orca.plugin.request('taskflow.focusNode', {
+      nodeId,
+      ...(node ? { focusTarget: node.focusTarget } : {}),
+    })
     if (answer.ok && answer.highlightedNodeId) {
       if (snapshot) snapshot = { ...snapshot, focus: { ...snapshot.focus, highlightedNodeId: answer.highlightedNodeId } }
       showToast('已打开对话')
@@ -972,7 +1005,8 @@ function allowedDrop(target: LaneId): boolean {
   if (!dragSourceLane) return false
   // A local todo「待分配」card starts a session by dropping it on「进行中」.
   if (dragSourceLane === 'unassigned') return target === 'in_progress'
-  if (dragSourceLane === 'done') return target !== 'done'
+  // Only a local todo belongs in「待分配」, so a done card dragged back out can never land there.
+  if (dragSourceLane === 'done') return target !== 'done' && target !== 'unassigned'
   return target === 'done'
 }
 
@@ -1025,6 +1059,11 @@ columns.addEventListener('dragstart', (event) => {
 
 columns.addEventListener('dragend', () => {
   clearDrag()
+  // Flush any column rebuild a poll deferred while the drag was live.
+  if (pendingColumnsRender) {
+    pendingColumnsRender = false
+    renderColumns()
+  }
 })
 
 columns.addEventListener('dragover', (event) => {
@@ -1182,7 +1221,7 @@ document.addEventListener('click', (event) => {
       const dirty = modal ? dirtyWorktrees(modal.inspection)[0] : undefined
       const chatId = dirty?.chatId ?? snapshot?.cards.find((card) => card.cardId === modal?.cardId)?.orchestratorChatId
       closeModal()
-      if (chatId) void orca.plugin.request('taskflow.openNode', { chatId })
+      if (chatId) void orca.plugin.request('taskflow.openNode', { chatId, ...(botIdForChat(chatId) ? { botId: botIdForChat(chatId) } : {}) })
       return
     }
   }
@@ -1247,13 +1286,21 @@ todoModalRoot.addEventListener('click', (event) => {
   }
 })
 
-// Enable / disable the primary button live; reveal the "required" hint on blur.
+// Enable / disable the primary button live, mirror typed values into the modal state (so a poll
+// never loses them) and reveal the "required" hint on blur.
 todoModalRoot.addEventListener('input', (event) => {
   const target = event.target as HTMLElement | null
-  if (target?.dataset.role !== 'todo-title-input') return
-  const validation = todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')
-  if (validation && (target as HTMLInputElement).value.trim().length > 0) validation.classList.add('tf-hidden')
-  updateTodoSubmitState()
+  const role = target?.dataset.role
+  if (role === 'todo-title-input') {
+    if (todoModal) todoModal.title = (target as HTMLInputElement).value
+    const validation = todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')
+    if (validation && (target as HTMLInputElement).value.trim().length > 0) validation.classList.add('tf-hidden')
+    updateTodoSubmitState()
+    return
+  }
+  if (role === 'todo-desc-input' && todoModal) {
+    todoModal.description = (target as HTMLTextAreaElement).value
+  }
 })
 
 todoModalRoot.addEventListener('focusout', (event) => {
@@ -1279,16 +1326,19 @@ modalRoot.addEventListener('change', (event) => {
 searchInput.addEventListener('input', () => {
   query = searchInput.value
   renderColumns()
+  renderNote()
 })
 
 repoFilter.addEventListener('change', () => {
   repoFilterValue = repoFilter.value
   renderColumns()
+  renderNote()
 })
 
 collapseToggle.addEventListener('change', () => {
   collapseOld = collapseToggle.checked
   renderColumns()
+  renderNote()
 })
 
 refreshButton.addEventListener('click', () => void refreshNow())

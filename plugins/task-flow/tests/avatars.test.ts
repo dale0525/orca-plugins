@@ -4,6 +4,7 @@ import {
   AVATAR_FILES,
   avatarTone,
   classifyAvatarField,
+  imageMagicMatches,
   initialsAvatar,
   isEmojiAvatar,
   mascotCodeOf,
@@ -15,7 +16,10 @@ import {
   type AvatarIo,
 } from '../src/avatars.ts'
 
-function fakeIo(files: Record<string, { bytes: number[]; mtimeMs: number }>): {
+function fakeIo(
+  files: Record<string, { bytes: number[]; mtimeMs: number; symlink?: boolean }>,
+  realpaths: Record<string, string> = {},
+): {
   io: AvatarIo
   reads: string[]
   stats: string[]
@@ -37,9 +41,21 @@ function fakeIo(files: Record<string, { bytes: number[]; mtimeMs: number }>): {
         reads.push(path)
         return Uint8Array.from(files[path]?.bytes ?? [])
       },
+      async lstat(path) {
+        const hit = files[path]
+        return { exists: Boolean(hit), isSymlink: hit?.symlink === true }
+      },
+      async realpath(path) {
+        return realpaths[path] ?? path
+      },
     },
   }
 }
+
+/** Real image headers, so a fixture passes the magic-byte check the reader now enforces. */
+const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]
+const JPG = [0xff, 0xd8, 0xff, 1, 2, 3]
+const WEBP = [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]
 
 test('a mascot field yields the mascot code, not the raw string', async () => {
   assert.equal(mascotCodeOf('mascot:N1'), 'N1')
@@ -47,7 +63,7 @@ test('a mascot field yields the mascot code, not the raw string', async () => {
   assert.equal(mascotCodeOf('mascot:'), null, 'an empty code is not a mascot')
   assert.equal(mascotCodeOf('mascot:1bad'), null, 'a code must start with a letter')
   assert.equal(mascotCodeOf('upload:abc'), null)
-  const avatar = await resolveBotAvatar({ botName: '小秘书', avatar: 'mascot:O1' })
+  const avatar = await resolveBotAvatar({ botName: 'Orchestrator', avatar: 'mascot:O1' })
   assert.deepEqual(avatar, { kind: 'mascot', value: 'O1' })
 })
 
@@ -64,22 +80,59 @@ test('an emoji field yields the emoji', async () => {
 
 test('an uploaded image becomes a base64 data URL with the right mime', async () => {
   const { io, reads } = fakeIo({
-    '/home/bots/orch/avatar.png': { bytes: [0x89, 0x50, 0x4e, 0x47, 1, 2, 3], mtimeMs: 1000 },
+    '/home/bots/orch/avatar.png': { bytes: PNG, mtimeMs: 1000 },
   })
   const avatar = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:abc', homePath: '/home/bots/orch', io })
   assert.equal(avatar.kind, 'dataUrl')
   if (avatar.kind !== 'dataUrl') return
   assert.match(avatar.value, /^data:image\/png;base64,/)
-  assert.equal(avatar.value, `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]).toString('base64')}`)
+  assert.equal(avatar.value, `data:image/png;base64,${Buffer.from(PNG).toString('base64')}`)
   assert.deepEqual(reads, ['/home/bots/orch/avatar.png'])
 })
 
 test('a pfp.jpg is used when avatar.png is absent', async () => {
-  const { io } = fakeIo({ '/home/bots/orch/pfp.jpg': { bytes: [1, 2, 3], mtimeMs: 5 } })
+  const { io } = fakeIo({ '/home/bots/orch/pfp.jpg': { bytes: JPG, mtimeMs: 5 } })
   const avatar = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: '/home/bots/orch', io })
   assert.equal(avatar.kind, 'dataUrl')
   if (avatar.kind !== 'dataUrl') return
   assert.match(avatar.value, /^data:image\/jpeg;base64,/)
+})
+
+test('a .webp avatar is recognised by its RIFF/WEBP signature', async () => {
+  const { io } = fakeIo({ '/home/bots/orch/avatar.webp': { bytes: WEBP, mtimeMs: 5 } })
+  const avatar = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: '/home/bots/orch', io })
+  assert.equal(avatar.kind, 'dataUrl')
+  if (avatar.kind !== 'dataUrl') return
+  assert.match(avatar.value, /^data:image\/webp;base64,/)
+})
+
+test('a text file merely named .png is rejected by the magic bytes and falls back to initials', async () => {
+  const { io, reads } = fakeIo({
+    '/home/bots/orch/avatar.png': { bytes: Array.from(new TextEncoder().encode('totally not an image')), mtimeMs: 1 },
+  })
+  const avatar = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: '/home/bots/orch', io })
+  assert.equal(avatar.kind, 'initials', 'a forged extension must not become a data URL')
+  assert.deepEqual(reads, ['/home/bots/orch/avatar.png'], 'it is read once, then rejected on its bytes')
+  assert.equal(imageMagicMatches(Uint8Array.from(PNG), 'image/png'), true)
+  assert.equal(imageMagicMatches(Uint8Array.from(PNG), 'image/jpeg'), false, 'the signature is per-mime')
+})
+
+test('a symlink avatar is never followed, even to a file inside the home', async () => {
+  const { io, reads } = fakeIo({
+    '/home/bots/orch/avatar.png': { bytes: PNG, mtimeMs: 1, symlink: true },
+  })
+  const avatar = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: '/home/bots/orch', io })
+  assert.equal(avatar.kind, 'initials', 'a symlink is skipped, never encoded')
+  assert.deepEqual(reads, [], 'a symlinked file is never read')
+})
+
+test('a symlink that resolves outside the home is rejected by the canonical path check', async () => {
+  const { io } = fakeIo(
+    { '/home/bots/orch/avatar.png': { bytes: PNG, mtimeMs: 1 } },
+    { '/home/bots/orch/avatar.png': '/etc/passwd', '/home/bots/orch': '/home/bots/orch' },
+  )
+  const avatar = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: '/home/bots/orch', io })
+  assert.equal(avatar.kind, 'initials', 'a path that escapes the home is never read')
 })
 
 test('an oversize avatar file is skipped, never read, and falls back to initials', async () => {
@@ -93,7 +146,7 @@ test('an oversize avatar file is skipped, never read, and falls back to initials
 
 test('the mtime cache avoids re-reading an unchanged avatar file', async () => {
   const cache: AvatarCache = new Map()
-  const files = { '/home/bots/orch/avatar.png': { bytes: [1, 2, 3], mtimeMs: 42 } }
+  const files = { '/home/bots/orch/avatar.png': { bytes: PNG, mtimeMs: 42 } }
   const first = fakeIo(files)
   const a = await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: '/home/bots/orch', io: first.io, cache })
   assert.equal(first.reads.length, 1)
@@ -108,6 +161,18 @@ test('the mtime cache avoids re-reading an unchanged avatar file', async () => {
   assert.equal(third.reads.length, 1)
 })
 
+test('the avatar cache evicts the oldest entry once it passes its cap', async () => {
+  const cache: AvatarCache = new Map()
+  for (let index = 0; index < 300; index += 1) {
+    const home = `/home/bot-${index}`
+    const { io } = fakeIo({ [`${home}/avatar.png`]: { bytes: PNG, mtimeMs: index } })
+    await resolveBotAvatar({ botName: 'Orch', avatar: 'upload:x', homePath: home, io, cache })
+  }
+  assert.equal(cache.size, 256, 'the cache never grows past its cap')
+  assert.equal(cache.has('/home/bot-0/avatar.png'), false, 'the oldest entry is evicted first')
+  assert.equal(cache.has('/home/bot-299/avatar.png'), true, 'the newest entry survives')
+})
+
 test('a paired bot with no home folder falls back to initials', async () => {
   const avatar = await resolveBotAvatar({ botName: '远程 Bot', avatar: 'upload:x', homePath: null })
   assert.equal(avatar.kind, 'initials')
@@ -117,8 +182,8 @@ test('a paired bot with no home folder falls back to initials', async () => {
 })
 
 test('initials are stable and upper-cased for the same name', () => {
-  assert.deepEqual(initialsAvatar('小秘书'), initialsAvatar('小秘书'))
-  assert.equal(avatarTone('小秘书'), avatarTone('小秘书'))
+  assert.deepEqual(initialsAvatar('PM Bot'), initialsAvatar('PM Bot'))
+  assert.equal(avatarTone('PM Bot'), avatarTone('PM Bot'))
   assert.notEqual(initialsAvatar('alice').value, '')
   assert.equal(initialsAvatar('').value, '?')
 })
@@ -149,11 +214,20 @@ test('bot.json avatar drives the face, and an uploaded image is read from the ho
   // An upload field with an image present becomes a data URL.
   const withImage = fakeIo({
     '/home/bots/orch/bot.json': { bytes: Array.from(new TextEncoder().encode('{"avatar":"upload:x"}')), mtimeMs: 1 },
-    '/home/bots/orch/avatar.png': { bytes: [1, 2, 3], mtimeMs: 2 },
+    '/home/bots/orch/avatar.png': { bytes: PNG, mtimeMs: 2 },
   })
   const uploaded = await readBotAvatar({ botName: 'Orch', homePath: '/home/bots/orch', io: withImage.io })
   assert.equal(uploaded.kind, 'dataUrl')
   // A missing bot.json falls back to initials.
   const missing = fakeIo({})
   assert.equal((await readBotAvatar({ botName: '孤', homePath: '/home/bots/none', io: missing.io })).kind, 'initials')
+})
+
+test('a symlinked bot.json is never followed', async () => {
+  const { io, reads } = fakeIo({
+    '/home/bots/orch/bot.json': { bytes: Array.from(new TextEncoder().encode('{"avatar":"mascot:O1"}')), mtimeMs: 1, symlink: true },
+  })
+  const avatar = await readBotAvatar({ botName: 'Orch', homePath: '/home/bots/orch', io })
+  assert.equal(avatar.kind, 'initials', 'a symlinked bot.json is skipped')
+  assert.deepEqual(reads, [])
 })

@@ -79,7 +79,7 @@ export function isOrchestrationDispatchPrompt(prompt: string): boolean {
 }
 
 /** The markers a cleanup dispatch carries: the sender's own marker, plus the legacy subject tag. */
-const CLEANUP_SUBJECT_MARKERS = [CLEANUP_MARKER, '[小秘书清理]']
+const CLEANUP_SUBJECT_MARKERS = [CLEANUP_MARKER, '[orchestrator:cleanup]']
 
 /**
  * A cleanup dispatch is recognised by a deterministic marker only — never by prose. A normal task

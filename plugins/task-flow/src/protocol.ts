@@ -127,6 +127,9 @@ export type AvatarInfo =
 export type FocusTarget = {
   kind: 'chat' | 'worker' | 'workspace'
   chatId?: string
+  /** The chat's bot, so a jump opens `--bot <bot>` (a bare chatId is ambiguous across bots). */
+  botId?: string
+  botName?: string
   terminalId?: string
   workspaceId?: string
 }
