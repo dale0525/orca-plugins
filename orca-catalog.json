@@ -257,6 +257,68 @@
       ],
       "releases": [
         {
+          "version": "0.1.1",
+          "commit": "a36916a2fc442d28894d66684ec58466fa92aefc",
+          "contentHash": "d90931710bfec38d014c65b0053af7fda4680f9e0783211f7f7d1fa7bdaf1249",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "网文创作工作台",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "打开 网文创作工作台"
+            },
+            {
+              "kind": "commands",
+              "name": "重启 Novel Workbench 本地工作台服务"
+            },
+            {
+              "kind": "commands",
+              "name": "查看 网文创作工作台状态"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+N",
+              "detail": "novelWorkbench.open"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Novel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "novel-workbench",
+              "detail": "http://127.0.0.1:41740/mcp"
+            }
+          ],
+          "capabilities": [
+            "workspace:read",
+            "agent:read",
+            "agent:launch",
+            "terminal:send",
+            "notifications:show",
+            "settings:own",
+            "storage:own"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.1.0",
           "commit": "674442b0d1cd1f8cfb0378752161b511e15f028f",
           "contentHash": "e869c281ac5d2d671e2da460427bbd03388f48029aeed34924265b71ded5aebc",
