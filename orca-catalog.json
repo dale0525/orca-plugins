@@ -257,9 +257,72 @@
       ],
       "releases": [
         {
+          "version": "0.1.5",
+          "commit": "f7d152be278a661e7f7977b7d2c03599c95463c4",
+          "contentHash": "c1b8295296f960cd4781e2e3087684c63a440f20f9195b4e704765f25b3eb13c",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "网文创作工作台",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "打开 网文创作工作台"
+            },
+            {
+              "kind": "commands",
+              "name": "重启 Novel Workbench 本地工作台服务"
+            },
+            {
+              "kind": "commands",
+              "name": "查看 网文创作工作台状态"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+N",
+              "detail": "novelWorkbench.open"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Novel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "novel-workbench",
+              "detail": "http://127.0.0.1:41740/mcp"
+            }
+          ],
+          "capabilities": [
+            "workspace:read",
+            "agent:read",
+            "agent:launch",
+            "terminal:send",
+            "notifications:show",
+            "secrets:own",
+            "settings:own",
+            "storage:own"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.1.4",
-          "commit": "cbdad128917f26e49b1659c8724aa2135f13cb11",
-          "contentHash": "3ee6db261a2f56430726e181fc43419102ab0656cbe4a389f11b52e43b2618fa",
+          "commit": "6c46a9ff9f447003ac5c98a5197cb2be30e1447d",
+          "contentHash": "ba4b4c950e32cfea4be652cd887411d2b29928c1f60465835abe783c79934c74",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.276",
           "name": "网文创作工作台",
