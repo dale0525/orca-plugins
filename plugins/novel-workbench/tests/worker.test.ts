@@ -703,10 +703,22 @@ test('without a keyring the pasted Zhuque key stays in the setting and the write
   }
 })
 
-test('an unreadable Zhuque secret leaves a running server record on its own fingerprint', async () => {
+test('an unreadable Zhuque secret still adopts the surviving servers, and restarts nothing', async () => {
   const root = makeWorksRoot('novel-worker-zhuque-unreadable-')
+  const deadRoot = makeWorksRoot('novel-worker-zhuque-unreadable-dead-')
   const rootKey = realpathSync(root)
+  const deadKey = realpathSync(deadRoot)
   const stored = keyFingerprint('the-stored-key')
+  // A live pid whose /api/health does not answer: `adopt` cannot verify it and therefore keeps
+  // the record exactly as it is, which is what a failed secret read must not disturb.
+  const livePid = process.pid
+  mkdirSync(join(deadRoot, '.novel-workbench'), { recursive: true })
+  writeFileSync(join(deadRoot, '.novel-workbench', 'workbench-server.json'), JSON.stringify({
+    root: deadKey,
+    url: 'http://127.0.0.1:53601',
+    port: 53601,
+    pid: 999999,
+  }))
   const host = mockHost({
     settings: { autoStartServer: false },
     storage: {
@@ -717,6 +729,15 @@ test('an unreadable Zhuque secret leaves a running server record on its own fing
           workspaceId: 'ws-test',
           url: 'http://127.0.0.1:53600',
           port: 53600,
+          pid: livePid,
+          keyFingerprint: stored,
+        },
+        [deadKey]: {
+          root: deadKey,
+          path: deadKey,
+          workspaceId: 'ws-test',
+          url: 'http://127.0.0.1:53601',
+          port: 53601,
           pid: 999999,
           keyFingerprint: stored,
         },
@@ -735,9 +756,17 @@ test('an unreadable Zhuque secret leaves a running server record on its own fing
       stored,
       'a failed read must not rewrite the fingerprint as "none" and restart the server',
     )
-    assert.equal(servers[rootKey]?.pid, 999999, 'the record is left exactly as it was')
+    assert.equal(servers[rootKey]?.pid, livePid, 'the running record is left exactly as it was')
+    assert.equal(
+      Object.hasOwn(servers, deadKey),
+      false,
+      'the dead record was cleaned up, which only an adopt attempt does',
+    )
+    assert.equal(existsSync(join(deadRoot, '.novel-workbench', 'workbench-server.json')), false)
+    assert.deepEqual(Object.keys(servers), [rootKey], 'and no server was spawned on a guessed key')
   } finally {
     await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
+    rmSync(deadRoot, { recursive: true, force: true })
   }
 })

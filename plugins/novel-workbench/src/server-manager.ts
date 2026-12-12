@@ -636,21 +636,25 @@ export function createServerManager(options: ServerManagerOptions) {
   }
 
   /**
-   * Align the servers that are still running with the key they must be holding.
+   * Take over the servers that are still running, then align them with the key they must hold.
    *
-   * A server reads the key once, at spawn, and a worker reload starts with nothing in memory —
-   * so the stored records are the only evidence that a process started before the reload is
-   * still up on the key it spawned with. Every record whose fingerprint disagrees with
-   * `fingerprint`, or that predates fingerprints entirely, is restarted once: the new process
+   * A worker reload starts with nothing in memory, so the stored records are the only evidence
+   * that a process started before the reload is still up — and the bridge it registered died with
+   * the worker that reloaded. Adopting is therefore unconditional: it probes liveness, puts the
+   * server back into `states` and registers the bridge again. Only the *restart* depends on the
+   * key: a server reads the key once, at spawn, so a record whose fingerprint disagrees with
+   * `fingerprint`, or that predates fingerprints entirely, is restarted once — the new process
    * spawns with the current key and the record is rewritten with its fingerprint. A record that
-   * already matches is left untouched. A record that no longer answers for this root is only
-   * cleaned up — there is nothing to restart. Failures are logged and never thrown: the key is
-   * stored either way, and the writer can restart by hand.
+   * already matches keeps running. A record that no longer answers for this root is only cleaned
+   * up by `adopt`, because there is nothing to restart. Failures are logged and never thrown: the
+   * key is stored either way, and the writer can restart by hand.
    *
-   * @param fingerprint - the fingerprint of the effective key right now.
+   * @param fingerprint - the fingerprint of the effective key right now, or `null` when the key
+   *   could not be read: adopt (safe either way), but never restart on a guess.
    */
-  async function reconcileKey(fingerprint: string): Promise<void> {
+  async function adoptAndReconcile(fingerprint: string | null): Promise<void> {
     const stored = await readStoredServers()
+    // Each root is visited once per activation, whichever of the two sources named it.
     const rootKeys = new Set<string>([...Object.keys(stored), ...states.keys()])
     for (const rootKey of rootKeys) {
       try {
@@ -659,7 +663,6 @@ export function createServerManager(options: ServerManagerOptions) {
           ...(stored[rootKey] ?? {}),
           ...(readJson(recordPath(rootKey)) as StoredServer | null ?? {}),
         }
-        if (record.keyFingerprint === fingerprint) continue
         const workspace: ServerWorkspace = {
           workspaceId: String(record.workspaceId ?? states.get(rootKey)?.workspaceId ?? 'default'),
           path: rootKey,
@@ -668,6 +671,7 @@ export function createServerManager(options: ServerManagerOptions) {
         // /api/health answers for this root, and it drops the record when it is not.
         const adopted = await adopt(rootKey, workspace)
         if (!adopted) continue
+        if (fingerprint === null || record.keyFingerprint === fingerprint) continue
         await restartServer(workspace)
         log(`restarted workbench server for ${rootKey} on key ${shortFingerprint(fingerprint)} (recorded ${shortFingerprint(record.keyFingerprint)})`)
       } catch (error) {
@@ -711,7 +715,7 @@ export function createServerManager(options: ServerManagerOptions) {
     ensureServer,
     stopForWorkspace,
     restartServer,
-    reconcileKey,
+    adoptAndReconcile,
     statusForWorkspace,
     deactivate,
     states,

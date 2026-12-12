@@ -4,8 +4,9 @@
  * The worker reads the key once, at spawn, and a reload starts with nothing in memory — so the
  * stored record is the only evidence that a process started before the reload is still up, and
  * it has to say which key that process is holding. It carries a fingerprint, never the key: the
- * credential lives in the encrypted secrets file. Activation restarts the records that disagree
- * (or that predate fingerprints) exactly once, and only cleans up the ones that are gone.
+ * credential lives in the encrypted secrets file. Activation takes every surviving server over
+ * again (liveness, `states`, bridge registration) and restarts the records that disagree (or that
+ * predate fingerprints) exactly once, and only cleans up the ones that are gone.
  *
  * The storage, the spawn and the health endpoint are injected fakes, and `process.kill` is
  * replaced by a recorder, so no test here starts, signals or talks to a real server.
@@ -47,9 +48,13 @@ function makeRoot(prefix: string): string {
 
 type SpawnRecord = { args: string[]; env: NodeJS.ProcessEnv }
 
-function fakeSpawn(records: SpawnRecord[]) {
+/** One entry in a shared timeline, so a test can prove adoption happens before a restart. */
+const SPAWNED = 'spawn'
+
+function fakeSpawn(records: SpawnRecord[], events: string[] = []) {
   return ((_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
     records.push({ args, env: options.env })
+    events.push(SPAWNED)
     const child = new EventEmitter() as EventEmitter & {
       pid: number
       stdout: PassThrough
@@ -123,6 +128,10 @@ function recordPath(root: string): string {
   return join(root, '.novel-workbench', 'workbench-server.json')
 }
 
+function countEnding(calls: string[], suffix: string): number {
+  return calls.filter((call) => call.endsWith(suffix)).length
+}
+
 test('a spawned server records the fingerprint of the key it runs with, never the key', async () => {
   const root = makeRoot('dsh-key-spawn-')
   const rootKey = realpathSync(root)
@@ -155,7 +164,7 @@ test('a spawned server records the fingerprint of the key it runs with, never th
   }
 })
 
-test('a record whose fingerprint already matches is left alone', async () => {
+test('a record whose fingerprint already matches is adopted but not restarted', async () => {
   const root = makeRoot('dsh-key-same-')
   const rootKey = realpathSync(root)
   const records: SpawnRecord[] = []
@@ -187,9 +196,16 @@ test('a record whose fingerprint already matches is left alone', async () => {
     },
   })
   try {
-    await manager.reconcileKey(CURRENT_FINGERPRINT)
+    await manager.adoptAndReconcile(CURRENT_FINGERPRINT)
     assert.equal(records.length, 0, 'a matching key must not restart anything')
-    assert.deepEqual(calls, [], 'a matching key needs no probe either')
+    assert.equal(manager.states.get(rootKey)?.pid, 43101, 'the surviving server must be taken over')
+    assert.equal(manager.states.get(rootKey)?.adopted, true)
+    assert.equal(countEnding(calls, '/api/health'), 1, 'liveness is probed exactly once')
+    assert.equal(
+      countEnding(calls, '/api/novel/bridge/register'),
+      1,
+      'the bridge registration that died with the reload must be redone',
+    )
     const stored = (storage.data.servers as Record<string, any>)[rootKey]
     assert.equal(stored.pid, 43101)
     assert.equal(stored.keyFingerprint, CURRENT_FINGERPRINT)
@@ -198,10 +214,55 @@ test('a record whose fingerprint already matches is left alone', async () => {
   }
 })
 
-test('a record on another key is restarted once and rewritten with the new fingerprint', async () => {
+test('an unknown key still adopts the surviving server but restarts nothing', async () => {
+  const root = makeRoot('dsh-key-unknown-')
+  const rootKey = realpathSync(root)
+  const records: SpawnRecord[] = []
+  const calls: string[] = []
+  const storage = memoryStorage({
+    servers: {
+      [rootKey]: {
+        root: rootKey,
+        path: rootKey,
+        workspaceId: 'ws-key',
+        url: 'http://127.0.0.1:53500',
+        port: 53500,
+        pid: 43501,
+        keyFingerprint: keyFingerprint(OLD_KEY),
+      },
+    },
+  })
+  const manager = createServerManager({
+    bridgeUrl: 'http://127.0.0.1:1',
+    bridgeToken: '{{SECRET_keyunknown}}',
+    getSettings: async () => ({ defaultPort: 0, enableLanReader: false, zhuqueApiKey: '' }),
+    storage,
+    log: () => {},
+    getKeyFingerprint: () => 'none',
+    deps: {
+      spawn: fakeSpawn(records),
+      fetch: fakeFetch({ alive: true, pid: 43501, port: 53500, root: rootKey }, calls),
+      isProcessAlive: () => true,
+    },
+  })
+  try {
+    await manager.adoptAndReconcile(null)
+    assert.equal(manager.states.get(rootKey)?.pid, 43501, 'an unreadable key is no reason to skip the takeover')
+    assert.equal(countEnding(calls, '/api/novel/bridge/register'), 1, 'the bridge is registered again')
+    assert.equal(records.length, 0, 'and nothing is respawned on a guessed key')
+    const stored = (storage.data.servers as Record<string, any>)[rootKey]
+    assert.equal(stored.keyFingerprint, keyFingerprint(OLD_KEY), 'the recorded fingerprint is not rewritten')
+    assert.equal(stored.pid, 43501)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a record on another key is adopted first, then restarted once and rewritten', async () => {
   const root = makeRoot('dsh-key-diff-')
   const rootKey = realpathSync(root)
   const records: SpawnRecord[] = []
+  const timeline: string[] = []
   const server: FakeServer = { alive: true, pid: 43201, port: 53200, root: rootKey }
   const kill = fakeKill(server)
   const storage = memoryStorage({
@@ -225,14 +286,18 @@ test('a record on another key is restarted once and rewritten with the new finge
     log: () => {},
     getKeyFingerprint: () => keyFingerprint(CURRENT_KEY),
     deps: {
-      spawn: fakeSpawn(records),
-      fetch: fakeFetch(server),
+      spawn: fakeSpawn(records, timeline),
+      fetch: fakeFetch(server, timeline),
       isProcessAlive: () => server.alive,
       sleep: async () => {},
     },
   })
   try {
-    await manager.reconcileKey(CURRENT_FINGERPRINT)
+    await manager.adoptAndReconcile(CURRENT_FINGERPRINT)
+    const bridgeAt = timeline.indexOf('http://127.0.0.1:53200/api/novel/bridge/register')
+    const spawnAt = timeline.indexOf(SPAWNED)
+    assert.ok(bridgeAt >= 0, 'the old process is taken over and its bridge registered')
+    assert.ok(spawnAt > bridgeAt, 'and only then replaced by a process on the current key')
     assert.deepEqual(kill.signals, ['SIGTERM:43201'], 'the stale process must be stopped, once')
     assert.equal(records.length, 1, 'and respawned once')
     assert.equal(records[0].env.NOVEL_ZHUQUE_API_KEY, CURRENT_KEY)
@@ -240,8 +305,8 @@ test('a record on another key is restarted once and rewritten with the new finge
     assert.equal(stored.keyFingerprint, CURRENT_FINGERPRINT)
     assert.equal(stored.pid, 43001)
 
-    // A second activation must find nothing left to do.
-    await manager.reconcileKey(CURRENT_FINGERPRINT)
+    // A second activation must find nothing left to restart.
+    await manager.adoptAndReconcile(CURRENT_FINGERPRINT)
     assert.equal(records.length, 1, 'the rewritten record must not restart a second time')
     assert.deepEqual(kill.signals, ['SIGTERM:43201'])
   } finally {
@@ -283,25 +348,27 @@ test('a record from before fingerprints existed is restarted once and only once'
     },
   })
   try {
-    await manager.reconcileKey(CURRENT_FINGERPRINT)
+    await manager.adoptAndReconcile(CURRENT_FINGERPRINT)
     assert.equal(records.length, 1, 'an upgraded record cannot be trusted to hold the current key')
     assert.equal(
       (storage.data.servers as Record<string, any>)[rootKey].keyFingerprint,
       CURRENT_FINGERPRINT,
     )
 
-    await manager.reconcileKey(CURRENT_FINGERPRINT)
+    await manager.adoptAndReconcile(CURRENT_FINGERPRINT)
     assert.equal(records.length, 1, 'the upgrade must not repeat on the next activation')
+    assert.ok(manager.states.get(rootKey), 'and the rewritten server is taken over instead')
   } finally {
     kill.restore()
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('a record whose process is gone is only cleaned up, never restarted', async () => {
+test('a record whose process is gone is only cleaned up, never adopted or restarted', async () => {
   const root = makeRoot('dsh-key-dead-')
   const rootKey = realpathSync(root)
   const records: SpawnRecord[] = []
+  const calls: string[] = []
   const storage = memoryStorage({
     servers: {
       [rootKey]: {
@@ -331,13 +398,15 @@ test('a record whose process is gone is only cleaned up, never restarted', async
     getKeyFingerprint: () => keyFingerprint(CURRENT_KEY),
     deps: {
       spawn: fakeSpawn(records),
-      fetch: fakeFetch({ alive: false, pid: 43401, port: 53400, root: rootKey }),
+      fetch: fakeFetch({ alive: false, pid: 43401, port: 53400, root: rootKey }, calls),
       isProcessAlive: () => false,
     },
   })
   try {
-    await manager.reconcileKey(CURRENT_FINGERPRINT)
+    await manager.adoptAndReconcile(CURRENT_FINGERPRINT)
     assert.equal(records.length, 0, 'there is nothing to restart once the process is gone')
+    assert.equal(manager.states.has(rootKey), false, 'a dead server is not taken over')
+    assert.equal(countEnding(calls, '/api/novel/bridge/register'), 0, 'and registers no bridge')
     assert.equal(Object.hasOwn(storage.data.servers as object, rootKey), false)
     assert.equal(existsSync(recordPath(root)), false, 'the stale lock file must be dropped too')
   } finally {

@@ -148,9 +148,9 @@ async function secretProtection(orca: OrcaWorkerApi): Promise<{ status?: string 
 
 /**
  * Restart every workbench server this worker knows is running, so it spawns again with the
- * new key, then align the ones it does not know about: a reload starts with nothing in memory,
- * and only the stored records still say those are up on the old key. A failure is logged: the
- * key is still stored, and the writer can restart by hand.
+ * new key, then take over the ones it does not know about: a reload starts with nothing in memory,
+ * and only the stored records still say those are up. A failure is logged: the key is still
+ * stored, and the writer can restart by hand.
  *
  * @param state - the runtime.
  */
@@ -162,7 +162,7 @@ async function restartRunningServers(state: Runtime): Promise<void> {
       log(`restart after the Zhuque key changed failed for ${server.rootKey}: ${String(error)}`)
     }
   }
-  await state.servers.reconcileKey(keyFingerprint(effectiveZhuqueApiKey))
+  await state.servers.adoptAndReconcile(keyFingerprint(effectiveZhuqueApiKey))
 }
 
 async function listAgents(state: Runtime, workspaceId: string): Promise<Record<string, unknown>[]> {
@@ -430,11 +430,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // The migration republishes the key; a read that failed leaves the last known value in place
   // and says so, rather than blanking it.
   const { keyReliable } = await zhuqueKey.migrate()
-  // A reload starts with nothing in memory, so a server that survived it is still up on the key
-  // it spawned with and only its record says which. Align those before anything refreshes the
-  // workspace and adopts a server holding an outdated key — but never on a guess: when the
-  // secrets file cannot be read, every running server is left exactly as it is.
-  if (keyReliable) await servers.reconcileKey(keyFingerprint(effectiveZhuqueApiKey))
+  // A reload starts with nothing in memory, so a server that survived it is still up and its
+  // bridge registration died with the worker that reloaded. Taking it over again is safe in every
+  // case — liveness, `states`, bridge — and only the restart that follows depends on the key: an
+  // unreadable secrets file means the key is unknown, so `null` adopts and restarts nothing.
+  await servers.adoptAndReconcile(keyReliable ? keyFingerprint(effectiveZhuqueApiKey) : null)
 
   state.corpusDir = await resolveCorpusDir(orca, detectSettings())
   state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())
