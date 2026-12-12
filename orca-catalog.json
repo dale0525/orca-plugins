@@ -572,6 +572,94 @@
       ]
     },
     {
+      "id": "dale0525.task-flow",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/dale0525/orca-plugins.git",
+        "ref": "main",
+        "path": "plugins/task-flow"
+      },
+      "description": "编排会话关联面板与 5 列全宽 Todo 泳道看板：只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
+      "categories": [
+        "community"
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "6e76c2ef865094fd61cf2feec368caa98322ed37",
+          "contentHash": "efc0e3db8ca53b8fc107f07716a0212ccd7899298fa07e937d301af5622e01fd",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Task Flow",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Task Flow"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开右侧会话关联面板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开全宽 5 列泳道看板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：立即刷新"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "customEditors",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "newFiles",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Task Flow"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "agent:read"
+          ],
+          "fileTypes": [
+            "taskflow"
+          ],
+          "editorFileTypes": [
+            "taskflow"
+          ],
+          "license": "MIT"
+        }
+      ]
+    },
+    {
       "id": "dale0525.ux-audit",
       "source": {
         "kind": "git",
