@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "编排会话关联面板与 5 列全宽 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话卡 + 紧凑内嵌下游，双向联动感知中间栏激活会话并按卡片精准跳转，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
@@ -18,6 +18,7 @@
     { "kind": "storage:own" },
     { "kind": "settings:own" },
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
     { "kind": "agent:read" },
     { "kind": "notifications:show" }
   ],
@@ -136,6 +137,13 @@
         "description": "开启后，编排链路派发给下游 Bot 的 prompt 会追加确定性的状态保活协议块。",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "showHomeChat",
+        "title": "显示编排 Bot 主聊天（Home）",
+        "description": "开启后，编排 Bot 的 Home 主聊天也会作为一条泳道会话显示。默认关闭，避免主聊天混入任务泳道。",
+        "type": "boolean",
+        "default": false
       },
       {
         "key": "orcaCli",

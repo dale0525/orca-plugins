@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -485,6 +485,8 @@ test('focusing a downstream chat node opens it with its bot, not a bare chat id'
   const { worker } = await mount(target)
   try {
     await settle(worker)
+    // The fast path (terminal.focus) does not confirm here, so the CLI fallback must name the bot.
+    worker.host.respond('terminal.focus', { focused: false })
     const answer = await worker.request('taskflow.focusNode', { nodeId: 'session:chat-pm' })
     assert.equal(answer.ok, true)
     assert.deepEqual(target.opened.at(-1), { botId: 'bot-pm', chatId: 'chat-pm' })
@@ -495,6 +497,8 @@ test('focusing a downstream chat node opens it with its bot, not a bare chat id'
 
 test('a worker focus falls back to terminal switch when terminal.focus does not confirm', async () => {
   const target = state()
+  // A worker with no session id: its focus handle is the raw `structworker_`-style terminal handle.
+  delete target.workerDetails.ctx_pm
   const { worker } = await mount(target)
   try {
     await settle(worker)
@@ -667,8 +671,9 @@ test('the prompt hook never injects into the orchestrator own session terminals'
   const target = state()
   const home = target.worktrees.find((worktree) => worktree.botHome === true)
   assert.ok(home)
-  // `worktree ps` names the sessions running in the bot home folder, worker or not.
-  home.agents = [{ orcaSessionId: 'sess-home' }]
+  // `worktree ps` names the sessions running in the bot home folder, worker or not. The root chat is
+  // open too, so it must be part of the open set (otherwise the board correctly drops it as history).
+  home.agents = [{ orcaSessionId: 'sess-home' }, { orcaSessionId: 'chat-root' }]
   // `agent list` names the same session by worktree id, with its terminal pane.
   target.agents = [{ orcaSessionId: 'sess-agent', paneKey: 'pane-agent', worktreeId: 'bot-home', state: 'working' }]
   const { worker } = await mount(target)
@@ -1536,6 +1541,162 @@ test('an in-flight todo start is memory-only: the persisted todo never carries s
 
     release()
     await startPromise
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the snapshot never inlines a bot avatar; getAvatar serves the bytes on demand', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tf-avatar-'))
+  try {
+    // A real PNG header plus padding: big enough that the old inline base64 blew past 256 KiB.
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(350 * 1024, 1),
+    ])
+    writeFileSync(join(root, 'avatar.png'), png)
+    const target = state()
+    target.worktrees = target.worktrees.map((worktree) =>
+      worktree.botHome
+        ? { ...worktree, path: root, agents: [{ orcaSessionId: 'chat-root' }] }
+        : worktree,
+    )
+    const { worker } = await mount(target)
+    try {
+      await settle(worker)
+      const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+      const json = JSON.stringify(snapshot)
+      assert.ok(
+        Buffer.byteLength(json, 'utf8') < 256 * 1024,
+        `the snapshot (${Buffer.byteLength(json, 'utf8')} bytes) must stay well under 256 KiB`,
+      )
+      assert.ok(!json.includes('base64,'), 'no base64 data URL is inlined in the snapshot')
+      const card = snapshot.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+      assert.equal(card?.avatar.kind, 'botAvatar', 'the bot face is a lightweight reference')
+      if (card?.avatar.kind === 'botAvatar') {
+        assert.ok(card.avatar.fingerprint.length > 0)
+        assert.ok(card.avatar.fallbackInitials.length > 0)
+      }
+      const avatar = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.match(avatar.dataUrl ?? '', /^data:image\/png;base64,/)
+      assert.ok((avatar.fingerprint ?? '').length > 0)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a chat jump focuses the exact session handle first, with no child process', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    worker.host.respond('terminal.focus', { focused: true })
+    const answer = await worker.request('taskflow.focusNode', { nodeId: 'session:chat-pm' })
+    assert.equal(answer.ok, true)
+    const calls = worker.host.callsOf('terminal.focus') as { terminalId?: string }[]
+    assert.equal(calls.at(-1)?.terminalId, 'orca_session_id:chat-pm')
+    assert.deepEqual(target.opened, [], 'the fast path never shells out when focus confirms')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worker with a session handle and no switchable terminal falls back to workspace.open', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    worker.host.respond('terminal.focus', { focused: false })
+    worker.host.respond('workspace.open', { opened: true })
+    const answer = await worker.request('taskflow.focusNode', { nodeId: 'worker:ctx_pm' })
+    assert.equal(answer.ok, true)
+    assert.equal(worker.host.callsOf('workspace.open').length, 1, 'the final fallback opens the workspace')
+    assert.deepEqual(target.switched, [], 'a session handle is never sent to `terminal switch`')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a workspace change clears the manual selection so the panel follows the new workspace', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.selectChat', { chatId: 'chat-pm' })
+    const selected = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(selected.focus.mode, 'selected')
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'another-workspace', branch: 'main', displayName: 'other', terminals: [] },
+    })
+    await delay(60)
+    const after = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.notEqual(after.focus.mode, 'selected', 'a cross-workspace move drops the manual lock')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('an agent status event inside the focused workspace highlights that conversation', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.emit('agent.status.changed', {
+      workspaceId: null,
+      paneKey: 'pane-pm',
+      sessionId: 'chat-pm',
+      state: 'working',
+      receivedAt: Date.now(),
+    })
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(snapshot.focus.mode, 'active', 'the panel follows the most recent activity')
+    assert.equal(snapshot.focus.chatId, 'chat-root')
+    assert.match(snapshot.focus.highlightedNodeId ?? '', /ctx_pm|chat-pm/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a downstream status report to the orchestrator gets the three-state hint', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const status = [
+      '──── From: ORCA_SESSION_ID:BBBB (orca_session_id:chat-pm) (status) ────',
+      'Subject: 进展',
+      '',
+      '后台仍在推进。',
+    ].join('\n')
+    const decision = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'pi',
+      terminalId: 'chat-root',
+      prompt: status,
+      inputKind: 'orchestration',
+    })
+    assert.equal(decision.kind, 'continue')
+    if (decision.kind !== 'continue') return
+    assert.ok(decision.event.prompt.includes('[task-flow-orchestrator-state:v1]'), 'the hint is appended')
+    assert.ok(decision.event.prompt.includes('waiting_bot'))
+    assert.ok(decision.event.prompt.includes('blocked'))
+    assert.ok(decision.event.prompt.includes('waiting_user'))
+
+    // A handoff (a dispatch, not a reply) and the watchdog's own mail never carry the hint.
+    const handoff = status.replace('(status)', '(handoff)')
+    const hopHandoff = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'pi',
+      terminalId: 'chat-root',
+      prompt: handoff,
+      inputKind: 'orchestration',
+    })
+    assert.equal(hopHandoff.kind, 'continue')
+    if (hopHandoff.kind === 'continue') {
+      assert.equal(hopHandoff.event.prompt, handoff)
+    }
   } finally {
     await worker.deactivate()
   }

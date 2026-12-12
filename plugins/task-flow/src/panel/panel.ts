@@ -8,6 +8,7 @@ import {
   type Snapshot,
 } from '../protocol.ts'
 import { avatarHtml } from '../ui/avatar.ts'
+import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import { escapeHtml, flowStatusMeta, relativeTime } from '../ui/format.ts'
@@ -45,6 +46,9 @@ let lastSyncAt = 0
 let timer: ReturnType<typeof setTimeout> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let drawFrame = 0
+
+/** Pull a bot's avatar bytes on demand (the snapshot only carries a reference). */
+const fetchAvatar: AvatarFetch = (botId) => orca.plugin.request('taskflow.getAvatar', { botId })
 
 const drawer = mountSettingsDrawer(drawerRoot, {
   snapshot: () => snapshot,
@@ -252,6 +256,7 @@ function renderMain(): void {
     .join('')
   freshTree.innerHTML = `<div class="tf-flow-list">${cards}</div>`
   observeFlowList(freshTree.querySelector<HTMLElement>('.tf-flow-list'))
+  hydrateBotAvatars(freshTree, fetchAvatar)
   scheduleDrawConnectors()
 }
 

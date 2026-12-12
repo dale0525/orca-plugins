@@ -416,6 +416,9 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const args = ['bot', 'chats', 'open', chatId, '--focus', '--json']
       if (botId) args.push('--bot', botId)
       const result = await run(args)
+      if (result.code !== 0) {
+        warn(`orca bot chats open ${chatId} 失败：${result.stderr.trim().slice(0, 200) || `退出码 ${result.code}`}`)
+      }
       return result.code === 0
     },
     async switchTerminal(terminalId) {

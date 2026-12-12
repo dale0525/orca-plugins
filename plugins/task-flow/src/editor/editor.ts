@@ -15,6 +15,7 @@ import {
   type WorktreeNode,
 } from '../protocol.ts'
 import { avatarHtml } from '../ui/avatar.ts'
+import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
@@ -38,6 +39,9 @@ function must<T extends HTMLElement>(id: string): T {
 
 const board = must('board')
 const columns = must('columns')
+
+/** Pull a bot's avatar bytes on demand (the snapshot only carries a reference). */
+const fetchAvatar: AvatarFetch = (botId) => orca.plugin.request('taskflow.getAvatar', { botId })
 const searchInput = must<HTMLInputElement>('search')
 const repoFilter = must<HTMLSelectElement>('repo-filter')
 const refreshButton = must<HTMLButtonElement>('refresh')
@@ -183,6 +187,10 @@ function dotForTone(tone: FlowStatusTone): string {
       return 'tf-dot--planned'
     case 'confirm':
       return 'tf-dot--confirm'
+    case 'working':
+      return 'tf-dot--working'
+    case 'blocked':
+      return 'tf-dot--blocked'
     default:
       return 'tf-dot--idle'
   }
@@ -343,9 +351,9 @@ function dropzoneHtml(lane: LaneId): string {
 function columnIndicator(lane: LaneId): string {
   switch (lane) {
     case 'in_progress':
-      return `<span class="tf-dot tf-dot--8 tf-dot--success tf-pulse"></span>`
+      return `<span class="tf-dot tf-dot--8 tf-dot--working tf-pulse"></span>`
     case 'blocked':
-      return `<span class="tf-dot tf-dot--8 tf-dot--danger"></span>`
+      return `<span class="tf-dot tf-dot--8 tf-dot--blocked"></span>`
     case 'needs_confirm':
       return `<span class="tf-dot tf-dot--8 tf-dot--confirm"></span>`
     case 'done':
@@ -411,6 +419,7 @@ function columnHtml(lane: LaneId): string {
 function renderColumns(): void {
   dropLane = null
   columns.innerHTML = LANES.map(columnHtml).join('')
+  hydrateBotAvatars(columns, fetchAvatar)
 }
 
 function renderFilters(): void {

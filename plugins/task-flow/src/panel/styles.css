@@ -228,7 +228,7 @@ body {
 }
 
 .tf-flow-line--active {
-  stroke: var(--tf-success);
+  stroke: var(--tf-working);
   stroke-width: 1.5;
   stroke-dasharray: 4 3;
   animation: tf-flow-dash 1s linear infinite;

@@ -12,8 +12,13 @@ export type AvatarSize = 'lg' | 'sm'
 
 const TONE_COUNT = 8
 
-/** A strict `data:` image URL the avatar renderer will accept; anything else degrades to initials. */
-const DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/
+/** A strict safe data URL the avatar renderer will accept: raster or base64 SVG. Anything else
+ *  degrades to initials. The SVG path is only ever produced by the worker after `svgSafe`. */
+const DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/
+
+export function isSafeAvatarDataUrl(value: string): boolean {
+  return DATA_URL_RE.test(value)
+}
 
 let mascotSeq = 0
 
@@ -66,6 +71,12 @@ export function avatarHtml(avatar: AvatarInfo, size: AvatarSize = 'lg'): string 
       return `<span class="${cls} tf-avatar--emoji"><span class="tf-avatar__emoji" aria-hidden="true">${escapeHtml(avatar.value)}</span></span>`
     case 'mascot':
       return `<span class="${cls} tf-avatar--mascot-badge">${mascotSvg(avatar.value)}</span>`
+    case 'botAvatar': {
+      // Start with the fallback initials; `hydrateBotAvatars` swaps in the real <img> once the bytes
+      // arrive from `taskflow.getAvatar` (keyed by botId + fingerprint).
+      const toneIndex = (hashOf(avatar.fallbackTone || avatar.botId) % TONE_COUNT) as number
+      return `<span class="${cls} tf-avatar--initials tf-avatar--tone-${toneIndex}" data-bot-avatar data-bot-id="${escapeHtml(avatar.botId)}" data-fingerprint="${escapeHtml(avatar.fingerprint)}"><span class="tf-avatar__initials">${escapeHtml((avatar.fallbackInitials || '?').slice(0, 2))}</span></span>`
+    }
     case 'initials': {
       const toneIndex = (hashOf(avatar.tone || avatar.value) % TONE_COUNT) as number
       return `<span class="${cls} tf-avatar--initials tf-avatar--tone-${toneIndex}"><span class="tf-avatar__initials">${escapeHtml(avatar.value.slice(0, 2))}</span></span>`

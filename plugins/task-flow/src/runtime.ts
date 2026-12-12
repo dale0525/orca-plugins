@@ -13,8 +13,8 @@ import {
 } from './cleanup-orchestrator.ts'
 import { buildGraph, normalizeSessionId, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
 import { createOrcaCli, resolveActiveTerminal, type ActiveTerminalIdentity, type OrcaCli } from './orca-cli.ts'
-import { readBotAvatar, type AvatarCache } from './avatars.ts'
-import { decidePromptHook } from './prompt-hook.ts'
+import { readBotAvatar, avatarFingerprint, initialsAvatar, type AvatarCache } from './avatars.ts'
+import { decidePromptHook, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
   applyWatchdogState,
   collectWatchdogInput,
@@ -67,6 +67,7 @@ export const DEFAULT_SETTINGS: SettingsView = {
   refreshSeconds: 15,
   autoCollapseArchivedHours: 24,
   enablePromptProtocolHook: true,
+  showHomeChat: false,
   orcaCli: '',
   watchdogEnabled: true,
   watchdogIntervalMinutes: 5,
@@ -114,6 +115,8 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
       typeof raw.enablePromptProtocolHook === 'boolean'
         ? raw.enablePromptProtocolHook
         : DEFAULT_SETTINGS.enablePromptProtocolHook,
+    showHomeChat:
+      typeof raw.showHomeChat === 'boolean' ? raw.showHomeChat : DEFAULT_SETTINGS.showHomeChat,
     orcaCli: text(raw.orcaCli, DEFAULT_SETTINGS.orcaCli),
     watchdogEnabled:
       typeof raw.watchdogEnabled === 'boolean' ? raw.watchdogEnabled : DEFAULT_SETTINGS.watchdogEnabled,
@@ -250,11 +253,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let stored: StoredState = { cards: {}, watchdog: {}, todos: [] }
   const avatarCache: AvatarCache = new Map()
   const botAvatars: Record<string, AvatarInfo> = {}
+  /** The real (possibly huge) bot avatar bytes, keyed by bot id, served on demand via `getAvatar`. */
+  const avatarDataCache = new Map<string, { dataUrl: string | null; fingerprint: string | null }>()
   let lastFlowNodes = new Map<string, FlowCardNode>()
   let lastFlowNodeCard: Record<string, string> = {}
   /** The middle bar's active-session key from the last refresh, to detect a real switch. */
   let lastActiveSessionKey: string | null = null
   let selectedChatId: string | null = null
+  /** The focused workspace id from the last refresh, so a cross-workspace move clears the lock. */
+  let lastFocusedWorkspaceId: string | null = null
+  /** The session `agent.status.changed` last reported inside the current focused workspace. */
+  let activeEventSessionId: string | null = null
   /** The exact flow card a card-click should highlight, overriding the derived highlight. */
   let manualHighlightNodeId: string | null = null
   /** Set by an explicit card jump so the very next refresh keeps the highlight it just applied. */
@@ -461,7 +470,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await Promise.all(
       usedBots.map(async (bot) => {
         const home = worktrees.find((worktree) => worktree.botHome === true && worktree.bot === bot.name)?.path
-        botAvatars[bot.id] = await readBotAvatar({ botName: bot.name, homePath: home ?? null, cache: avatarCache })
+        const resolved = await readBotAvatar({ botName: bot.name, homePath: home ?? null, cache: avatarCache })
+        if (resolved.kind === 'dataUrl') {
+          // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
+          // lightweight reference (a few dozen bytes) the front end can resolve on demand.
+          const fingerprint = avatarFingerprint(resolved.value)
+          avatarDataCache.set(bot.id, { dataUrl: resolved.value, fingerprint })
+          const initials = initialsAvatar(bot.name)
+          botAvatars[bot.id] = {
+            kind: 'botAvatar',
+            botId: bot.id,
+            fingerprint,
+            fallbackInitials: initials.value,
+            fallbackTone: initials.tone,
+          }
+        } else {
+          botAvatars[bot.id] = resolved
+          avatarDataCache.set(bot.id, { dataUrl: null, fingerprint: null })
+        }
       }),
     )
 
@@ -470,14 +496,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       client.terminalListVisualLayouts().catch(() => null),
     ])
     const focusedWorkspaceId = context?.workspaceId ?? null
-    const activeTerminal = topology
+    // A cross-workspace move (the person switches to another bot home / worktree) must drop any
+    // manual lock, so the panel follows the new workspace instead of a stale card.
+    if (focusedWorkspaceId && focusedWorkspaceId !== lastFocusedWorkspaceId) {
+      const wasKnown = lastFocusedWorkspaceId !== null
+      lastFocusedWorkspaceId = focusedWorkspaceId
+      // Only a move *between* known workspaces drops the lock: the very first observation must not
+      // wipe a selection the person made before any poll had recorded the workspace.
+      if (wasKnown) {
+        activeEventSessionId = null
+        selectedChatId = null
+        manualHighlightNodeId = null
+      }
+    }
+    const rawActiveTerminal = topology
       ? resolveActiveTerminal(topology.visualLayouts, focusedWorkspaceId, topology.terminals)
       : null
+    // Orca 1.4.305 does not expose the front-most structured chat as a terminal, so fall back to the
+    // session `agent.status.changed` last reported inside this workspace. The graph then highlights
+    // that active conversation when the person has not manually locked a card.
+    const activeTerminal =
+      rawActiveTerminal ??
+      (activeEventSessionId
+        ? { handles: [], sessionIds: [activeEventSessionId], tabTitle: null }
+        : null)
     // Resume following the middle bar the moment the active session really changes (the person's
     // manual pick sticks until then, as the design promises). A failed topology read (`topology ===
     // null`) must never be read as “nothing active” and wipe the selection.
     if (topology) {
-      const activeKey = activeTerminalKey(activeTerminal)
+      const activeKey = activeTerminalKey(rawActiveTerminal)
       const changed = activeKey !== lastActiveSessionKey
       if (changed) lastActiveSessionKey = activeKey
       if (keepHighlightOnce) {
@@ -512,6 +559,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         : null,
       selectedChatId,
+      showHomeChat: settings.showHomeChat,
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       botAvatars,
       activeTerminal,
@@ -1205,6 +1253,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return currentSnapshot()
   }))
 
+  // The avatar bytes stay in worker memory; the panel/board pull them only when a card needs one,
+  // so a huge base64 never rides inside a 256 KiB-capped `taskflow.snapshot` post.
+  handle('taskflow.getAvatar', (async (input: { botId: string }) => {
+    const botId = (input?.botId ?? '').trim()
+    const cached = botId ? avatarDataCache.get(botId) : undefined
+    return { dataUrl: cached?.dataUrl ?? null, fingerprint: cached?.fingerprint ?? null }
+  }))
+
   handle('taskflow.selectChat', (async (input: { chatId: string | null }) => {
     selectedChatId = input.chatId
     manualHighlightNodeId = null
@@ -1337,27 +1393,41 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { ok, message: ok ? '已打开会话' : '打开会话失败，请查看 orca plugin logs' }
   }))
 
-  /** Reveals a flow card's conversation in the middle bar: a chat via `bot chats open`, a worker via
-   *  `terminal.focus` (falling back to `terminal switch`, then `workspace.open`). */
+  /** Reveals a flow card's conversation in the middle bar, following the same four-step cascade for
+   *  both a bot chat and a worker (measured against regia/Orca 1.4.305):
+   *   ① `terminal.focus` on the exact session handle (fast, no child process);
+   *   ② a chat falls back to `bot chats open <bareChatId> --bot <bot> --focus`;
+   *   ③ a worker whose handle is not a session falls back to `terminal switch`;
+   *   ④ the last resort is `workspace.open`.
+   *  Failures are logged (never silently swallowed), so a missing `workspace:write` shows up. */
   const jumpToFocusTarget = async (target: FocusTarget): Promise<boolean> => {
-    if (target.kind === 'chat' && target.chatId) {
-      // `--bot <bot>` is required: a bare chatId is ambiguous across bots, and without it the CLI
-      // cannot open the chat, so the jump used to fail on every real invocation.
-      return getCli().openChat(target.botId || target.botName || '', target.chatId)
-    }
-    if (target.kind === 'worker' && target.terminalId) {
+    if (target.terminalId) {
       const focused = await orca.host
         .call('terminal.focus', { terminalId: target.terminalId })
         .then((result) => (result as { focused?: boolean } | null)?.focused === true)
-        .catch(() => false)
+        .catch((error) => {
+          orca.log(`task-flow: terminal.focus ${target.terminalId} 失败：${String(error)}`)
+          return false
+        })
       if (focused) return true
+    }
+    if (target.kind === 'chat' && target.chatId) {
+      // `--bot <bot>` is required: a bare chatId is ambiguous across bots, and without it the CLI
+      // cannot open the chat, so the jump used to fail on every real invocation.
+      const bare = normalizeSessionId(target.chatId)
+      if (bare && (await getCli().openChat(target.botId || target.botName || '', bare))) return true
+    }
+    if (target.kind === 'worker' && target.terminalId && !target.terminalId.startsWith('orca_session_id:')) {
       if (await getCli().switchTerminal(target.terminalId)) return true
     }
     if (target.workspaceId) {
       return orca.host
         .call('workspace.open', { workspaceId: target.workspaceId })
         .then((result) => (result as { opened?: boolean } | null)?.opened === true)
-        .catch(() => false)
+        .catch((error) => {
+          orca.log(`task-flow: workspace.open ${target.workspaceId} 失败：${String(error)}`)
+          return false
+        })
     }
     return false
   }
@@ -1583,8 +1653,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       try {
         // The orchestrator's own turns are never downstream: injecting the protocol into them would
         // make it police itself and drop its own replies (or answer a downstream `handoff` as if it
-        // were the dispatched worker).
+        // were the dispatched worker). A downstream (status)/(reply) report still gets a concise
+        // three-state reminder so the orchestrator records this session accurately.
         if (isOrchestratorOwnTerminal(event.terminalId)) {
+          if (
+            settings.enablePromptProtocolHook &&
+            event.inputKind === 'orchestration' &&
+            shouldAppendOrchestratorHint(event.prompt)
+          ) {
+            return next({ ...event, prompt: appendOrchestratorStateHint(event.prompt) })
+          }
           return next(event)
         }
         const decision = decide(event, {
@@ -1602,9 +1680,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }),
   )
 
-  for (const event of ['workspace.changed', 'workspace.created', 'workspace.removed'] as const) {
+  for (const event of ['workspace.created', 'workspace.removed'] as const) {
     disposables.push(orca.events.on(event, () => refreshSoon()))
   }
+
+  // A cross-workspace move must drop the manual card lock the moment Orca reports it, without
+  // waiting for the 800ms debounce or a CLI poll.
+  disposables.push(
+    orca.events.on('workspace.changed', (payload) => {
+      const workspaceId = (payload as { context?: { workspaceId?: string } } | null)?.context?.workspaceId
+      if (workspaceId && workspaceId !== lastFocusedWorkspaceId) {
+        lastFocusedWorkspaceId = workspaceId
+        activeEventSessionId = null
+        selectedChatId = null
+        manualHighlightNodeId = null
+      }
+      refreshSoon()
+    }),
+  )
 
   disposables.push(
     orca.events.on('agent.status.changed', (payload) => {
@@ -1614,6 +1707,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         noteOrchestratorTerminal(payload.sessionId)
         noteOrchestratorTerminal(payload.terminalId)
         noteOrchestratorTerminal(payload.paneKey)
+      }
+      // Follow the most recently active conversation inside the focused workspace: when the event
+      // names a session in the current chain, remember it so the refresh highlights that node.
+      const sessionId = normalizeSessionId(payload.sessionId)
+      const eventWorkspace = (payload.workspaceId ?? '').trim().toLowerCase()
+      const focused = (lastFocusedWorkspaceId ?? '').trim().toLowerCase()
+      const inFocusedWorkspace =
+        focused.length === 0 ||
+        eventWorkspace.length === 0 ||
+        eventWorkspace === focused ||
+        eventWorkspace.endsWith(`::${focused}`) ||
+        focused.endsWith(`::${eventWorkspace}`)
+      if (sessionId && inFocusedWorkspace && lastChainChatIds.includes(sessionId)) {
+        activeEventSessionId = sessionId
       }
       refreshSoon()
     }),

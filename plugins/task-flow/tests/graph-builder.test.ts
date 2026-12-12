@@ -714,9 +714,9 @@ test('resolveActiveFlow matches a worker terminal, then a chat, to its orchestra
   const chatMatch = resolveActiveFlow({
     flowNodes: graph.flowNodes,
     flowNodeCard: graph.flowNodeCard,
-    active: { handles: ['chat-pm'], sessionIds: [] },
+    active: { handles: ['chat-root'], sessionIds: [] },
   })
-  assert.deepEqual(chatMatch, { orchestratorChatId: 'chat-root', highlightedNodeId: 'session:chat-pm' })
+  assert.deepEqual(chatMatch, { orchestratorChatId: 'chat-root', highlightedNodeId: 'session:chat-root' })
 
   const noMatch = resolveActiveFlow({
     flowNodes: graph.flowNodes,
@@ -769,16 +769,16 @@ test('a bot chat pane key maps to its session id for active-flow matching', () =
   const match = resolveActiveFlow({
     flowNodes: graph.flowNodes,
     flowNodeCard: graph.flowNodeCard,
-    active: { handles: ['pane-pm'], sessionIds: [] },
-    agentSessions: [{ paneKey: 'pane-pm', sessionId: 'chat-pm' }],
+    active: { handles: ['pane-root'], sessionIds: [] },
+    agentSessions: [{ paneKey: 'pane-root', sessionId: 'chat-root' }],
   })
-  assert.deepEqual(match, { orchestratorChatId: 'chat-root', highlightedNodeId: 'session:chat-pm' })
+  assert.deepEqual(match, { orchestratorChatId: 'chat-root', highlightedNodeId: 'session:chat-root' })
   // Without the pane→session map the same handle matches nothing.
   assert.equal(
     resolveActiveFlow({
       flowNodes: graph.flowNodes,
       flowNodeCard: graph.flowNodeCard,
-      active: { handles: ['pane-pm'], sessionIds: [] },
+      active: { handles: ['pane-root'], sessionIds: [] },
     }),
     null,
   )
@@ -815,4 +815,185 @@ test('a focus-only downstream subtree registers its flow nodes so a click can re
     'the focus-only subtree card is registered in flowNodes',
   )
   assert.equal(graph.flowNodeCard['session:chat-loose'], 'chat-loose')
+})
+
+const PM_WT = {
+  worktreeId: 'wt-pm',
+  path: '/repo/.worktrees/pm',
+  repo: 'repo',
+  branch: 'feat/pm',
+  agents: [{ orcaSessionId: 'chat-pm' }],
+}
+const EXP_WT = {
+  worktreeId: 'wt-exp',
+  path: '/repo/.worktrees/exp',
+  repo: 'repo',
+  branch: 'feat/exp',
+  agents: [{ orcaSessionId: 'chat-exp' }],
+}
+function botHomeWt(bot: string, id: string, path: string, openSessions: string[] = []) {
+  return {
+    worktreeId: id,
+    path,
+    repo: 'Bots',
+    branch: '',
+    bot,
+    botHome: true,
+    agents: openSessions.map((orcaSessionId) => ({ orcaSessionId })),
+  }
+}
+
+test('the orchestrator open-set intersection drops closed-tab history chats', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [
+          { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+          { id: 'chat-ghost', title: '历史旧会话', lastActivityAt: NOW - 900, home: false, closed: false },
+        ],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root'])],
+    }),
+  )
+  assert.ok(graph.cards.some((card) => card.orchestratorChatId === 'chat-root'))
+  assert.ok(
+    !graph.cards.some((card) => card.orchestratorChatId === 'chat-ghost'),
+    'a chat that is not in the open set is history, not a card',
+  )
+})
+
+test('the open-set filter is fail-open when the probe returns no sessions', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [
+          { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+          { id: 'chat-ghost', title: '旧会话', lastActivityAt: NOW - 900, home: false, closed: false },
+        ],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      // A bot home with no open sessions: the probe tells us nothing, so we must not blank the board.
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', [])],
+    }),
+  )
+  assert.ok(graph.cards.some((card) => card.orchestratorChatId === 'chat-ghost'))
+})
+
+test('done workers and closed downstream bots are filtered from the flow nodes', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
+      },
+      workers: [
+        {
+          dispatchId: 'ctx_pm',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'wt-pm::/repo/.worktrees/pm',
+          startedAt: NOW - 5000,
+          terminal: 'term-pm',
+        },
+        {
+          dispatchId: 'ctx_exp',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'pi',
+          workspace: 'wt-exp::/repo/.worktrees/exp',
+          startedAt: NOW - 8000,
+          terminal: 'term-exp',
+        },
+      ],
+    }),
+  )
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card)
+  assert.ok(card?.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_pm'), 'the live worker stays')
+  assert.ok(
+    !card?.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_exp'),
+    'a done worker is history and is dropped',
+  )
+  assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_exp'))
+  assert.ok(
+    !card?.embeddedNodes.some((node) => node.nodeId === 'session:chat-exp'),
+    'a closed downstream bot with no live subtree is dropped',
+  )
+})
+
+test('a bot home folder never leaks a「Bots」project name', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [],
+        'bot-exp': [],
+      },
+      itemsByBot: { 'bot-orch': [], 'bot-pm': [], 'bot-exp': [] },
+      workers: [],
+      worktrees: [botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root'])],
+    }),
+  )
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card)
+  assert.ok(!card?.projects.includes('Bots'), 'never show the「Bots」folder as a project')
+  const rootFlow = graph.trees
+    .find((tree) => tree.root.chatId === 'chat-root')
+    ?.flowNodes.find((node) => node.nodeId === 'session:chat-root')
+  assert.equal(rootFlow?.projectName, null, 'a bot home alone has no project name')
+})
+
+test('showHomeChat includes the orchestrator home chat only when enabled', () => {
+  const chatsByBot = {
+    'bot-orch': [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+      { id: 'chat-home', title: 'Home', lastActivityAt: NOW - 500, home: true, closed: false },
+    ],
+    'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+  }
+  const worktrees = [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root'])]
+  const off = buildGraph(chainInput({ chatsByBot, worktrees, showHomeChat: false }))
+  assert.ok(!off.cards.some((card) => card.orchestratorChatId === 'chat-home'))
+  const on = buildGraph(chainInput({ chatsByBot, worktrees, showHomeChat: true }))
+  assert.ok(on.cards.some((card) => card.orchestratorChatId === 'chat-home'))
+})
+
+test('a blocked/error/stalled binding state puts the card in the blocked lane', () => {
+  assert.equal(decideLane(facts({ bindingStatuses: ['blocked'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ bindingStatuses: ['error'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ bindingStatuses: ['stalled'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ bindingStatuses: ['needs_you'] })).lane, 'needs_confirm')
+})
+
+test('chat and worker focus targets carry the fast-path terminal handle and workspace id', () => {
+  const graph = buildGraph(
+    chainInput({
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root']), botHomeWt('PM', 'bot-home-pm', '/repo/bots/pm')],
+    }),
+  )
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  const pm = card?.embeddedNodes.find((node) => node.nodeId === 'session:chat-pm')
+  assert.equal(pm?.focusTarget.terminalId, 'orca_session_id:chat-pm')
+  assert.equal(pm?.focusTarget.workspaceId, 'bot-home-pm')
+  const worker = card?.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_exp')
+  assert.equal(worker?.focusTarget.terminalId, 'orca_session_id:chat-exp', 'a worker chat is a session handle')
+  assert.equal(worker?.focusTarget.workspaceId, 'wt-exp')
+})
+
+test('focusing a downstream bot workspace keeps the full orchestrator flow and highlights the node', () => {
+  const graph = buildGraph(
+    chainInput({
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root']), botHomeWt('PM', 'bot-home-pm', '/repo/bots/pm', ['chat-pm'])],
+      focusedWorkspace: { path: '/repo/bots/pm' },
+    }),
+  )
+  assert.equal(graph.focus.mode, 'bot_recent')
+  assert.equal(graph.focus.chatId, 'chat-root', 'reverse-locked to the full orchestrator tree, not a sliced subtree')
+  assert.equal(graph.focus.highlightedNodeId, 'session:chat-pm')
 })

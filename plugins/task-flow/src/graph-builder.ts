@@ -55,6 +55,8 @@ export type GraphInput = {
   cardStates: Record<string, StoredCardState>
   focusedWorkspace: FocusedWorkspace | null
   selectedChatId: string | null
+  /** When true, an orchestrator's own `home` chat is shown as a normal lane session. */
+  showHomeChat?: boolean
   /** The local「待分配」todos, rendered alongside the orchestrator cards. */
   todos?: LocalTodo[]
   /** Each bot's resolved face, keyed by bot id; a missing entry falls back to initials. */
@@ -475,15 +477,18 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
   // 待确认: only the orchestrator itself — its own `needs_you` item, or its bound semantic state.
   const needsConfirm =
     facts.rootItemStatuses.includes('needs_you') ||
-    facts.bindingStatuses.some((status) => status === 'waiting_user')
+    facts.bindingStatuses.some(
+      (status) => status === 'waiting_user' || status === 'needs_confirm' || status === 'needs_you',
+    )
   if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
 
-  // 等待 / 阻塞: only the orchestrator itself — its own waiting/blocked item, or its own cleanup
-  // that stopped. A downstream worker's failure stays inside the card.
+  // 等待 / 阻塞: the orchestrator's own waiting/blocked item, its own cleanup that stopped, or a
+  // bound semantic state that says it is stuck. A downstream worker's failure stays inside the card.
   const blocked =
     facts.cleanupState === 'blocked' ||
     facts.rootItemStatuses.includes('waiting') ||
-    facts.rootItemStatuses.includes('blocked')
+    facts.rootItemStatuses.includes('blocked') ||
+    facts.bindingStatuses.some((status) => status === 'blocked' || status === 'error' || status === 'stalled')
   if (blocked) {
     return {
       lane: 'blocked',
@@ -696,8 +701,10 @@ export function buildGraph(input: GraphInput): GraphResult {
 
   const worktreeByPath = new Map<string, RawWorktree>()
   const worktreeBySession = new Map<string, RawWorktree>()
+  const botHomeIdByName = new Map<string, string>()
   for (const worktree of input.worktrees ?? []) {
     if (worktree.path) worktreeByPath.set(worktree.path, worktree)
+    if (worktree.botHome === true && worktree.bot) botHomeIdByName.set(worktree.bot, worktree.worktreeId)
     for (const agent of worktree.agents ?? []) {
       const id = normalizeSessionId(agent.orcaSessionId)
       if (id) worktreeBySession.set(id, worktree)
@@ -781,13 +788,64 @@ export function buildGraph(input: GraphInput): GraphResult {
   // Top-level cards are orchestrator sessions. With no orchestrator configured the board still
   // falls back to the parentless chat roots so the panel/legacy surfaces keep working; the flag
   // `orchestratorConfigured` tells the board to show only「待分配」todos in that case.
-  const roots: ChatRef[] = orchestrator
-    ? (input.chatsByBot[orchestrator.id] ?? [])
-        .filter((chat) => !chat.home && !chat.self && isMeaningfulChat(chat))
-        .map((chat) => ({ botId: orchestrator.id, botName: orchestrator.name, chat }))
-    : [...chatIndex.entries()]
-        .filter(([chatId, ref]) => !ref.chat.home && !ref.chat.self && !parentOf.has(chatId))
-        .map(([, ref]) => ref)
+  //
+  // A non-home orchestrator chat is only real when it is one of the sessions currently open in the
+  // bot home folder: `orca bot chats` keeps returning tabs the person already closed (Orca never
+  // sets `closed:true` on a manual tab close), so the open set is the deterministic intersection
+  // `worktree.botHome.agents` + `agent list` for that worktree. A closed chat is kept so the
+  // watchdog can still see it (it never becomes a card without a local cleanup state); an open chat
+  // that is not in the open set is history and is dropped. The intersection is fail-open when the
+  // probe returns nothing, so a transient CLI hiccup never blanks the board.
+  type RootRef = ChatRef & { isClosed: boolean }
+  const showHomeChat = input.showHomeChat === true
+  const probeValid = (input.worktrees?.length ?? 0) > 0 || (input.agents?.length ?? 0) > 0
+  const openSessionIds = new Set<string>()
+  if (orchestrator) {
+    const botHomes = (input.worktrees ?? []).filter(
+      (worktree) => worktree.botHome === true && worktree.bot === orchestrator.name,
+    )
+    for (const home of botHomes) {
+      for (const agent of home.agents ?? []) {
+        const id = normalizeSessionId(agent.orcaSessionId)
+        if (id) openSessionIds.add(id)
+      }
+      for (const agent of input.agents ?? []) {
+        if (agent.worktreeId && agent.worktreeId === home.worktreeId) {
+          const id = normalizeSessionId(agent.orcaSessionId)
+          if (id) openSessionIds.add(id)
+        }
+      }
+    }
+  }
+  const filterOpen = probeValid && openSessionIds.size > 0
+
+  const roots: RootRef[] = []
+  if (orchestrator) {
+    for (const chat of input.chatsByBot[orchestrator.id] ?? []) {
+      const id = normalizeSessionId(chat.id)
+      if (!id || chat.self) continue
+      if (chat.home === true) {
+        // The home chat is opt-in: only shown when the setting asks for it, and never while closed.
+        if (!showHomeChat || chat.closed === true) continue
+        roots.push({ botId: orchestrator.id, botName: orchestrator.name, chat, isClosed: false })
+        continue
+      }
+      if (chat.closed === true) {
+        // Kept for the watchdog orphan scan; the card loop only turns it into a card when it has a
+        // local cleanup state or an archive stamp.
+        roots.push({ botId: orchestrator.id, botName: orchestrator.name, chat, isClosed: true })
+        continue
+      }
+      if (!isMeaningfulChat(chat)) continue
+      if (filterOpen && !openSessionIds.has(id)) continue
+      roots.push({ botId: orchestrator.id, botName: orchestrator.name, chat, isClosed: false })
+    }
+  } else {
+    for (const [chatId, ref] of chatIndex.entries()) {
+      if (ref.chat.home || ref.chat.self || parentOf.has(chatId)) continue
+      roots.push({ ...ref, isClosed: ref.chat.closed === true })
+    }
+  }
 
   roots.sort(
     (left, right) => (right.chat.lastActivityAt ?? 0) - (left.chat.lastActivityAt ?? 0),
@@ -859,10 +917,12 @@ export function buildGraph(input: GraphInput): GraphResult {
     for (const [path, worktree] of byPath) {
       const probe = input.gitProbes[path]
       const pr = worktree?.linkedPR?.url ?? (worktree?.linkedPR?.number ? `#${worktree.linkedPR.number}` : null)
+      // A bot home folder (repo `Bots`) is not a project: never surface it as a project name.
+      const isBotHome = worktree?.botHome === true || worktree?.repo === 'Bots'
       nodes.push({
         path,
         chatId,
-        repo: worktree?.repo ?? null,
+        repo: isBotHome ? null : (worktree?.repo ?? null),
         branch: probe?.branch ?? worktree?.branch ?? null,
         pr,
         isMainWorktree: worktree?.isMainWorktree === true,
@@ -992,10 +1052,19 @@ export function buildGraph(input: GraphInput): GraphResult {
    */
   const buildFlowNodesForTree = (root: SessionNode): FlowCardNode[] => {
     const out: FlowCardNode[] = []
+    // A session still holds live work when it (or a descendant) is un-closed and carries a non-done
+    // worker or an open item. A closed bot with no live subtree is history and is dropped entirely.
+    const hasLiveSubtree = (node: SessionNode): boolean =>
+      (node.closed !== true &&
+        (node.workers.some((worker) => worker.state !== 'done') ||
+          node.items.some((item) => isOpenItem(item.status)))) ||
+      node.children.some(hasLiveSubtree)
     const walkBot = (node: SessionNode, parentFlowId: string | null): void => {
+      if (node.closed === true && !hasLiveSubtree(node)) return
       const nodeId = `session:${node.chatId}`
       const botAgent = node.botId ? (botById.get(node.botId)?.agent ?? null) : null
-      const worktree = node.worktrees.find((candidate) => candidate.repo && candidate.repo !== 'Bots') ?? node.worktrees[0]
+      const worktree = node.worktrees.find((candidate) => candidate.repo) ?? node.worktrees[0]
+      const botHomeId = node.botName ? botHomeIdByName.get(node.botName) : undefined
       out.push({
         nodeId,
         kind: node.depth === 0 ? 'orchestrator' : 'bot',
@@ -1017,16 +1086,25 @@ export function buildGraph(input: GraphInput): GraphResult {
         focusTarget: {
           kind: 'chat',
           chatId: node.chatId,
+          // The fast path: `terminal.focus` on the exact session handle (bare id + prefix).
+          terminalId: `orca_session_id:${node.chatId}`,
           ...(node.botId ? { botId: node.botId } : {}),
           ...(node.botName ? { botName: node.botName } : {}),
+          // The bot home worktree id, so the final `workspace.open` fallback can resolve it.
+          ...(botHomeId ? { workspaceId: botHomeId } : {}),
         },
       })
       for (const worker of node.workers) {
+        // A done worker is history, not a live conversation: keep only running/waiting/blocked/failed.
+        if (worker.state === 'done') continue
         const work = workByDispatch.get(worker.dispatchId)
         const detail = input.workerDetails[worker.dispatchId]
         const workerPath = worker.workspacePath ?? worktree?.path ?? null
         const workerWorktreeId = workerPath ? worktreeByPath.get(workerPath)?.worktreeId : undefined
         const workerTitle = (work?.title && work.title.trim().length > 0 ? work.title : undefined) ?? worker.taskId ?? worker.dispatchId
+        // A worker chat is a session id: focus it as `orca_session_id:<id>`, never the `structworker_`
+        // handle (which `terminal.focus` rejects). A real non-chat handle is used as-is.
+        const workerTerminalId = worker.chatId ? `orca_session_id:${worker.chatId}` : worker.terminalId
         out.push({
           nodeId: `worker:${worker.dispatchId}`,
           kind: 'worker',
@@ -1047,7 +1125,7 @@ export function buildGraph(input: GraphInput): GraphResult {
           primaryItem: null,
           focusTarget: {
             kind: 'worker',
-            ...(worker.terminalId ? { terminalId: worker.terminalId } : {}),
+            ...(workerTerminalId ? { terminalId: workerTerminalId } : {}),
             // The real Orca worktreeId (never the local path), so `workspace.open` can resolve it.
             ...(workerWorktreeId ? { workspaceId: workerWorktreeId } : {}),
           },
@@ -1083,6 +1161,11 @@ export function buildGraph(input: GraphInput): GraphResult {
 
     const stored = input.cardStates[rootId] ?? {}
     const cleanupState: CleanupState = stored.cleanup?.state ?? 'idle'
+    // A closed history chat never becomes a card unless it is genuinely being cleaned up or archived.
+    // This is what keeps the「已完成」lane from filling with old closed tabs, while the drag-to-done
+    // cleanup flow (closing_out / cleaning) and archived cards still show.
+    const cardWorthy = !root.isClosed || cleanupState !== 'idle' || stored.archivedAt !== undefined
+    if (!cardWorthy) continue
     const activeDownstream = nodes.some(
       (candidate) =>
         candidate.depth > 0 &&
@@ -1212,28 +1295,45 @@ export function buildGraph(input: GraphInput): GraphResult {
   let effectiveFocus = focus
   const focusChatId = normalizeSessionId(focus.chatId)
   if (focusChatId && !trees.some((candidate) => candidate.root.chatId === focusChatId)) {
-    const built = buildNode(focusChatId, 0, new Set<string>())
-    if (built) {
-      const nodes = [built.node, ...built.stats.descendants]
-      const focusFlowNodes = buildFlowNodesForTree(built.node)
-      trees.unshift({
-        root: built.node,
-        nodes,
-        flowNodes: focusFlowNodes,
-        driftAlerts: nodes.flatMap((candidate) => candidate.driftAlerts),
-        generatedAt: input.now,
-      })
-      // Register this focus-only subtree's cards too: clicking one of its downstream nodes must
-      // resolve in `focusNode`, exactly like a node from a top-level tree.
-      for (const flowNode of focusFlowNodes) {
-        flowNodes.push(flowNode)
-        flowNodeCard[flowNode.nodeId] = focusChatId
-      }
+    // Reverse-lookup: the middle bar moved into a downstream bot's own workspace (or a worktree
+    // that belongs to one). Prefer the FULL orchestrator flow tree that contains that session and
+    // highlight the downstream node — never a sliced-off local subtree. An explicit `selected`
+    // pick of an unconnected chat still gets its own small subtree below.
+    const owningRootId = flowNodeCard[`session:${focusChatId}`]
+    const owningTree = owningRootId ? trees.find((candidate) => candidate.root.chatId === owningRootId) : undefined
+    if (focus.mode !== 'selected' && owningTree) {
       effectiveFocus = {
         ...focus,
-        chatId: focusChatId,
-        botId: built.node.botId ?? focus.botId,
-        botName: built.node.botName ?? focus.botName,
+        chatId: owningTree.root.chatId,
+        botId: owningTree.root.botId,
+        botName: owningTree.root.botName,
+        highlightedNodeId: `session:${focusChatId}`,
+        note: '已锁定所属编排会话并高亮下游节点',
+      }
+    } else {
+      const built = buildNode(focusChatId, 0, new Set<string>())
+      if (built) {
+        const nodes = [built.node, ...built.stats.descendants]
+        const focusFlowNodes = buildFlowNodesForTree(built.node)
+        trees.unshift({
+          root: built.node,
+          nodes,
+          flowNodes: focusFlowNodes,
+          driftAlerts: nodes.flatMap((candidate) => candidate.driftAlerts),
+          generatedAt: input.now,
+        })
+        // Register this focus-only subtree's cards too: clicking one of its downstream nodes must
+        // resolve in `focusNode`, exactly like a node from a top-level tree.
+        for (const flowNode of focusFlowNodes) {
+          flowNodes.push(flowNode)
+          flowNodeCard[flowNode.nodeId] = focusChatId
+        }
+        effectiveFocus = {
+          ...focus,
+          chatId: focusChatId,
+          botId: built.node.botId ?? focus.botId,
+          botName: built.node.botName ?? focus.botName,
+        }
       }
     }
   }
@@ -1326,6 +1426,13 @@ function confirmSummaryOf(
   if (rootWaiting) return `等待：${rootWaiting.title}`
   const waitingUser = bindings.find((binding) => binding.status === 'waiting_user')
   if (waitingUser) return `绑定表语义态 waiting_user${waitingUser.subject ? `：${waitingUser.subject}` : ''}`
+  // A blocked/error/stalled binding is the truest reason the card sits in「阻塞」: name its note.
+  const blockedBinding = bindings.find(
+    (binding) => binding.status === 'blocked' || binding.status === 'error' || binding.status === 'stalled',
+  )
+  if (blockedBinding) {
+    return `阻塞：${blockedBinding.note || blockedBinding.subject || '绑定表语义态 blocked'}`
+  }
   const unrelayed = driftAlerts.find((alert) => alert.kind === 'reply_arrived_unrelayed')
   if (unrelayed) return unrelayed.detail
   const noise = descendants.flatMap((node) => node.items).filter((item) => item.status === 'needs_you')

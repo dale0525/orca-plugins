@@ -19,6 +19,7 @@ type FormValues = Pick<
   | 'orchestratorBot'
   | 'closeoutBot'
   | 'enablePromptProtocolHook'
+  | 'showHomeChat'
   | 'refreshSeconds'
   | 'autoCollapseArchivedHours'
   | 'watchdogEnabled'
@@ -62,6 +63,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       orchestratorBot: settings?.orchestratorBot ?? '',
       closeoutBot: settings?.closeoutBot ?? '',
       enablePromptProtocolHook: settings?.enablePromptProtocolHook ?? true,
+      showHomeChat: settings?.showHomeChat ?? false,
       refreshSeconds: settings?.refreshSeconds ?? 15,
       autoCollapseArchivedHours: settings?.autoCollapseArchivedHours ?? 24,
       watchdogEnabled: settings?.watchdogEnabled ?? true,
@@ -107,6 +109,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
                 </div>
                 <p class="tf-field__hint">留空时收尾请求降级发给该任务的一级执行 Bot。</p>
+              </div>
+              <div class="tf-field tf-field--inline">
+                <div class="tf-field__text">
+                  <span class="tf-field__label">显示编排 Bot 主聊天（Home）</span>
+                  <span class="tf-field__hint">开启后 Home 主聊天也作为一条泳道会话显示。</span>
+                </div>
+                <label class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="showHomeChat"${current.showHomeChat ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">显示编排 Bot 主聊天（Home）</span>
+                </label>
               </div>
             </section>
             <section class="tf-field-group">
@@ -214,6 +228,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const orchestrator = pick<HTMLSelectElement>('orchestratorBot')
     const closeout = pick<HTMLSelectElement>('closeoutBot')
     const hook = pick<HTMLInputElement>('enablePromptProtocolHook')
+    const showHome = pick<HTMLInputElement>('showHomeChat')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
     const hours = pick<HTMLInputElement>('autoCollapseArchivedHours')
     const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
@@ -224,6 +239,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       orchestratorBot: orchestrator?.value ?? '',
       closeoutBot: closeout?.value ?? '',
       enablePromptProtocolHook: hook?.checked ?? true,
+      showHomeChat: showHome?.checked ?? false,
       refreshSeconds: Number(refresh?.value ?? 15),
       autoCollapseArchivedHours: Number(hours?.value ?? 24),
       watchdogEnabled: watchdogOn?.checked ?? true,

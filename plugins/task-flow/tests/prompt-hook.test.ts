@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  appendOrchestratorStateHint,
   buildCleanupBlock,
+  buildOrchestratorStateHint,
   buildProtocolBlock,
   decidePromptHook,
   extractOriginSessionIds,
   injectBlock,
   isCleanupDispatch,
+  shouldAppendOrchestratorHint,
   type PromptHookContext,
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, ORCHESTRATOR_STATE_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
 
 const DISPATCH = [
   '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
@@ -172,4 +175,34 @@ test('a health-watchdog instruction addressed to the orchestrator always passes 
     const decision = decidePromptHook(event(prompt), context())
     assert.equal(decision.action, 'pass', `${marker} must never be read as a downstream dispatch`)
   }
+})
+
+test('only a downstream (status)/(reply) report carries the three-state hint', () => {
+  const status = DISPATCH.replace('(handoff)', '(status)')
+  const reply = DISPATCH.replace('(handoff)', '(reply)')
+  assert.equal(shouldAppendOrchestratorHint(status), true)
+  assert.equal(shouldAppendOrchestratorHint(reply), true)
+  assert.equal(shouldAppendOrchestratorHint(DISPATCH), false, 'a handoff is a dispatch, not a report')
+  assert.equal(
+    shouldAppendOrchestratorHint(`${WATCHDOG_MARKER} ${status}`),
+    false,
+    'the watchdog mail is not a downstream reply',
+  )
+  assert.equal(
+    shouldAppendOrchestratorHint(`${WATCHDOG_ESCALATE_MARKER} ${status}`),
+    false,
+  )
+  assert.equal(shouldAppendOrchestratorHint('没有派发头'), false)
+})
+
+test('the three-state hint is idempotent and names every state', () => {
+  const hint = buildOrchestratorStateHint()
+  assert.ok(hint.startsWith(ORCHESTRATOR_STATE_MARKER))
+  assert.ok(hint.includes('waiting_bot'))
+  assert.ok(hint.includes('blocked'))
+  assert.ok(hint.includes('waiting_user'))
+  const status = DISPATCH.replace('(handoff)', '(status)')
+  const once = appendOrchestratorStateHint(status)
+  assert.ok(once.includes(ORCHESTRATOR_STATE_MARKER))
+  assert.equal(appendOrchestratorStateHint(once), once, 'a second append never doubles the hint')
 })

@@ -2,8 +2,8 @@
 // from IO: `classifyAvatarField` and `initialsAvatar` never touch the disk, and `resolveBotAvatar`
 // takes an injected `AvatarIo`, so a test can prove the file path, the size cap and the mtime cache
 // without a real home folder. Nothing here hard-codes a user path: the caller passes the bot home.
-import { lstat, readFile, realpath, stat } from 'node:fs/promises'
-import { sep } from 'node:path'
+import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises'
+import { join, sep } from 'node:path'
 import type { AvatarInfo } from './protocol.ts'
 
 /** A single avatar image is never bigger than this; a larger file is skipped, not read. */
@@ -78,6 +78,136 @@ export function initialsAvatar(name: string): { value: string; tone: string } {
   const trimmed = name.trim()
   const first = Array.from(trimmed)[0] ?? '?'
   return { value: first.toUpperCase(), tone: avatarTone(trimmed) }
+}
+
+/** A short, stable content fingerprint, so a freshly resolved image invalidates the front-end cache. */
+export function avatarFingerprint(dataUrl: string): string {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < dataUrl.length; index += 1) {
+    hash ^= dataUrl.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+// --- mascot SVG (read-only) ---------------------------------------------------------------
+// Orca ships its mascot avatars as `<ID>-<hash>.svg` under its install's `out/renderer/assets`.
+// We never write them: we locate the standard per-platform install path, pick the file whose name
+// starts with the bot.json code, run `svgSafe`, and re-encode the bytes as a data URL. Everything
+// goes through an injectable `MascotIo`, so a pure unit test can hand it an in-memory assets dir.
+
+/** The exact filename shape Orca uses for a mascot SVG (`O1-BGtgsd1a.svg`). */
+export const MASCOT_SVG_FILE_RE = /^([A-Z][0-9])-[A-Za-z0-9_-]{6,12}\.svg$/
+
+export type MascotIo = {
+  list(dir: string): Promise<string[]>
+  read(path: string): Promise<Uint8Array>
+}
+
+export const defaultMascotIo: MascotIo = {
+  async list(dir) {
+    try {
+      return await readdir(dir)
+    } catch {
+      return []
+    }
+  },
+  async read(path) {
+    return new Uint8Array(await readFile(path))
+  },
+}
+
+export type MascotOptions = {
+  /** Override the assets directory (tests pass a fake one; production leaves it unset). */
+  assetsDir?: string | null
+  io?: MascotIo
+  platform?: NodeJS.Platform
+  env?: Record<string, string | undefined>
+}
+
+/** The standard Orca install asset directories for mascot SVGs, per platform (never a user path). */
+export function orcaAssetDirs(
+  platform: NodeJS.Platform,
+  env: Record<string, string | undefined>,
+): string[] {
+  if (platform === 'darwin') {
+    return ['/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/renderer/assets']
+  }
+  if (platform === 'win32') {
+    const local = env.LOCALAPPDATA
+    if (!local) return []
+    return [
+      join(local, 'Programs', 'Orca', 'resources', 'app.asar.unpacked', 'out', 'renderer', 'assets'),
+      join(local, 'Programs', 'orca', 'resources', 'app.asar.unpacked', 'out', 'renderer', 'assets'),
+    ]
+  }
+  return [
+    '/opt/Orca/resources/app.asar.unpacked/out/renderer/assets',
+    '/usr/lib/orca/resources/app.asar.unpacked/out/renderer/assets',
+  ]
+}
+
+/** True when an SVG references anything outside itself (`href`/`url(` that is not a local `#id`). */
+function hasExternalSvgRef(svg: string): boolean {
+  const href = /\b(?:xlink:)?href\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi
+  let match: RegExpExecArray | null
+  while ((match = href.exec(svg)) !== null) {
+    const value = (match[2] ?? match[3] ?? match[4] ?? '').trim()
+    if (value.length > 0 && !value.startsWith('#')) return true
+  }
+  const url = /url\(\s*("([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi
+  while ((match = url.exec(svg)) !== null) {
+    const value = (match[2] ?? match[3] ?? match[4] ?? '').trim()
+    if (value.length > 0 && !value.startsWith('#')) return true
+  }
+  return false
+}
+
+/** Whether an SVG is safe to hand to an `<img>`: no script, no foreignObject, no event handlers, no
+ *  external references. `<img>` does not run scripts anyway, but a crafted mascot must still be
+ *  rejected rather than encoded and trusted. */
+export function svgSafe(svg: string): boolean {
+  const lower = svg.toLowerCase()
+  if (lower.includes('<script')) return false
+  if (lower.includes('<foreignobject')) return false
+  if (/\son[a-z]+\s*=/.test(lower)) return false
+  if (hasExternalSvgRef(svg)) return false
+  return true
+}
+
+/** Read the mascot SVG for one code as a base64 data URL, or null when no safe file is found. */
+export async function readMascotSvgDataUrl(
+  code: string,
+  options: MascotOptions = {},
+): Promise<string | null> {
+  if (!/^[A-Z][0-9]$/.test(code)) return null
+  const io = options.io ?? defaultMascotIo
+  const dirs =
+    options.assetsDir !== undefined
+      ? options.assetsDir
+        ? [options.assetsDir]
+        : []
+      : orcaAssetDirs(options.platform ?? process.platform, options.env ?? process.env)
+  const matcher = new RegExp(`^${code}-[A-Za-z0-9_-]{6,12}\\.svg$`)
+  for (const dir of dirs) {
+    let files: string[]
+    try {
+      files = await io.list(dir)
+    } catch {
+      files = []
+    }
+    const name = files.find((file) => matcher.test(file))
+    if (!name) continue
+    try {
+      const bytes = await io.read(join(dir, name))
+      const svg = new TextDecoder().decode(bytes)
+      if (!svgSafe(svg)) return null
+      return `data:image/svg+xml;base64,${Buffer.from(bytes).toString('base64')}`
+    } catch {
+      return null
+    }
+  }
+  return null
 }
 
 /** The seam the avatar reader goes through, so a test can hand it an in-memory home folder. */
@@ -162,16 +292,24 @@ export type ResolveBotAvatarInput = {
   homePath?: string | null
   io?: AvatarIo
   cache?: AvatarCache
+  /** Where to look for the real mascot SVGs; tests inject a fake dir/io, production leaves it unset. */
+  mascot?: MascotOptions
 }
 
 /**
- * Resolves one bot's face in Orca's precedence: a chosen mascot, a chosen emoji, an uploaded image
- * (read from the bot home, capped and mtime-cached), else the name's initials. A bot with no home
- * folder (a paired server) can still be a mascot or emoji, but never a data URL.
+ * Resolves one bot's face in Orca's precedence: a chosen mascot (read from the real Orca SVG when the
+ * install is found, else a placeholder), a chosen emoji, an uploaded image (read from the bot home,
+ * capped and mtime-cached), else the name's initials. A bot with no home folder (a paired server)
+ * can still be a mascot or emoji, but never a data URL.
  */
 export async function resolveBotAvatar(input: ResolveBotAvatarInput): Promise<AvatarInfo> {
   const kind = classifyAvatarField(input.avatar)
-  if (kind === 'mascot') return { kind: 'mascot', value: mascotCodeOf(input.avatar) as string }
+  if (kind === 'mascot') {
+    const code = mascotCodeOf(input.avatar) as string
+    const svg = await readMascotSvgDataUrl(code, input.mascot)
+    if (svg) return { kind: 'dataUrl', value: svg }
+    return { kind: 'mascot', value: code }
+  }
   if (kind === 'emoji') return { kind: 'emoji', value: (input.avatar as string).trim() }
 
   const home = input.homePath?.trim()
@@ -247,6 +385,7 @@ export async function readBotAvatar(input: {
   homePath?: string | null
   io?: AvatarIo
   cache?: AvatarCache
+  mascot?: MascotOptions
 }): Promise<AvatarInfo> {
   const io = input.io ?? defaultAvatarIo
   const home = input.homePath?.trim()
@@ -267,5 +406,5 @@ export async function readBotAvatar(input: {
       // No bot.json, or a malformed one: fall through to the image file / initials.
     }
   }
-  return resolveBotAvatar({ botName: input.botName, avatar, homePath: home ?? null, io, cache: input.cache })
+  return resolveBotAvatar({ botName: input.botName, avatar, homePath: home ?? null, io, cache: input.cache, ...(input.mascot ? { mascot: input.mascot } : {}) })
 }

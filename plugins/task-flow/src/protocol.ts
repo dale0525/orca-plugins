@@ -113,8 +113,10 @@ export type SessionRelationTree = {
 
 /**
  * A bot or worker's face, resolved once and carried on every card. The front end only renders it; the
- * worker decides which of the five shapes it is (`dataUrl` uploads, `emoji`, `mascot`, `initials`, or
- * a worker's `agent` badge).
+ * worker decides which of the shapes it is. A bot's real image or mascot SVG is never inlined in the
+ * snapshot (a several-hundred-KB base64 would blow past the 256 KiB panel-post cap): it travels as a
+ * lightweight `botAvatar` reference, and the front end pulls the bytes on demand via
+ * `taskflow.getAvatar`, caching by `botId + fingerprint`.
  */
 export type AvatarInfo =
   | { kind: 'dataUrl'; value: string }
@@ -122,6 +124,13 @@ export type AvatarInfo =
   | { kind: 'mascot'; value: string }
   | { kind: 'initials'; value: string; tone: string }
   | { kind: 'agent'; agent: string }
+  | {
+      kind: 'botAvatar'
+      botId: string
+      fingerprint: string
+      fallbackInitials: string
+      fallbackTone: string
+    }
 
 /** Where a flow card jumps when clicked: a bot chat, a worker terminal, or a workspace. */
 export type FocusTarget = {
@@ -289,6 +298,7 @@ export type SettingsView = {
   refreshSeconds: number
   autoCollapseArchivedHours: number
   enablePromptProtocolHook: boolean
+  showHomeChat: boolean
   orcaCli: string
   watchdogEnabled: boolean
   watchdogIntervalMinutes: number
@@ -603,6 +613,10 @@ declare module 'orca' {
       input: { selectedChatId?: string; refresh?: boolean } | undefined
       output: Snapshot
     }
+    'taskflow.getAvatar': {
+      input: { botId: string }
+      output: { dataUrl: string | null; fingerprint: string | null }
+    }
     'taskflow.selectChat': {
       input: { chatId: string | null }
       output: { ok: true; focus: FocusResult }
@@ -694,5 +708,7 @@ export const CLEANUP_MARKER = '[task-flow:cleanup]'
 export const WATCHDOG_MARKER = '[task-flow:watchdog]'
 /** Marks the single escalation the watchdog mails once an alert trips its breaker or is a red line. */
 export const WATCHDOG_ESCALATE_MARKER = '[task-flow:escalate]'
+/** Marks the three-line state-reminder appended to a downstream reply the orchestrator bot receives. */
+export const ORCHESTRATOR_STATE_MARKER = '[task-flow-orchestrator-state:v1]'
 /** Marks the block this plugin injected into a cleanup dispatch (the marker above is the sender's). */
 export const CLEANUP_PROTOCOL_MARKER = '[task-flow-protocol:v1:cleanup]'

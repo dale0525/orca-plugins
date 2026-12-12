@@ -49,14 +49,15 @@ export function itemStatusLabel(status: string): string {
   return ITEM_STATUS_LABELS[status] ?? status
 }
 
-/** The lane's leading dot colour: 待分配 idle · 进行中/已完成 success · 阻塞 danger · 待确认 confirm. */
+/** The lane's leading dot colour: 进行中 yellow · 已完成 green · 阻塞 deep-orange · 待确认 green. */
 export function laneDotClass(lane: LaneId): string {
   switch (lane) {
     case 'in_progress':
+      return 'tf-dot--working'
     case 'done':
       return 'tf-dot--success'
     case 'blocked':
-      return 'tf-dot--danger'
+      return 'tf-dot--blocked'
     case 'needs_confirm':
       return 'tf-dot--confirm'
     default:
@@ -68,11 +69,11 @@ export function laneDotClass(lane: LaneId): string {
 export function laneChipClass(lane: LaneId): string {
   switch (lane) {
     case 'in_progress':
-      return 'tf-chip--planned'
+      return 'tf-chip--working'
     case 'done':
       return 'tf-chip--success'
     case 'blocked':
-      return 'tf-chip--danger'
+      return 'tf-chip--blocked'
     case 'needs_confirm':
       return 'tf-chip--confirm'
     default:
@@ -102,7 +103,7 @@ export function workerLabel(worker: WorkerNode | undefined): string {
   return worker.model ? `${agent} · ${worker.model}` : agent
 }
 
-export type FlowStatusTone = 'success' | 'warning' | 'danger' | 'planned' | 'confirm' | 'idle'
+export type FlowStatusTone = 'success' | 'warning' | 'danger' | 'planned' | 'confirm' | 'working' | 'blocked' | 'idle'
 
 export type FlowStatusMeta = { label: string; tone: FlowStatusTone; breathe: boolean }
 
@@ -110,13 +111,13 @@ export type FlowStatusMeta = { label: string; tone: FlowStatusTone; breathe: boo
 export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
   switch (status) {
     case 'working':
-      return { label: 'Working', tone: 'success', breathe: true }
+      return { label: 'Working', tone: 'working', breathe: true }
     case 'planned':
       return { label: 'Planned', tone: 'planned', breathe: false }
     case 'waiting':
-      return { label: 'Waiting', tone: 'warning', breathe: false }
+      return { label: 'Waiting', tone: 'blocked', breathe: false }
     case 'blocked':
-      return { label: 'Blocked', tone: 'danger', breathe: false }
+      return { label: 'Blocked', tone: 'blocked', breathe: false }
     case 'needs_you':
       return { label: '待确认', tone: 'confirm', breathe: false }
     case 'closed':

@@ -4,6 +4,7 @@
 import {
   CLEANUP_MARKER,
   CLEANUP_PROTOCOL_MARKER,
+  ORCHESTRATOR_STATE_MARKER,
   PROTOCOL_MARKER,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
@@ -118,6 +119,34 @@ export function injectBlock(prompt: string, block: string): string {
   const marker = block.split('\n')[0] ?? ''
   if (marker.length > 0 && prompt.includes(marker)) return prompt
   return `${prompt.replace(/\s+$/, '')}\n\n${block}\n`
+}
+
+/**
+ * A concise three-state reminder for the orchestrator bot, appended only to a downstream (status) or
+ * (reply) report. It is generic (no private bot names) and idempotent on its own marker, so a re-sent
+ * or already-annotated prompt is never doubled.
+ */
+export function buildOrchestratorStateHint(): string {
+  return [
+    ORCHESTRATOR_STATE_MARKER,
+    '本条为下游 Bot 回信。回传 owner 前，请按本条结果语义把本会话状态置为其中一种：进行中（waiting_bot：已转发/后台仍在推进、仅阶段性进展）；阻塞（blocked：报错失败、额度耗尽、权限/凭据/环境缺失无法继续）；待确认（waiting_user：阶段或最终成果待 owner 审阅、或需 owner 拍板决策）。',
+    '不要给下游追加任何限制协议，也不要无条件改成 waiting_user——只在确需 owner 行动时才置 waiting_user。',
+  ].join('\n')
+}
+
+/** Whether a prompt is a downstream (status)/(reply) report that should carry the three-state hint. */
+export function shouldAppendOrchestratorHint(prompt: string): boolean {
+  if (prompt.includes(ORCHESTRATOR_STATE_MARKER)) return false
+  // The watchdog's own nudge/escalation is addressed to the orchestrator; it is not a downstream reply.
+  if (prompt.includes(WATCHDOG_MARKER) || prompt.includes(WATCHDOG_ESCALATE_MARKER)) return false
+  if (!isOrchestrationDispatchPrompt(prompt)) return false
+  const type = dispatchMessageType(prompt)
+  return type === 'status' || type === 'reply'
+}
+
+/** Append the three-state hint to a downstream report (idempotent). */
+export function appendOrchestratorStateHint(prompt: string): string {
+  return injectBlock(prompt, buildOrchestratorStateHint())
 }
 
 export function decidePromptHook(

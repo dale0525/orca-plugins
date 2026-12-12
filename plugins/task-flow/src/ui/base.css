@@ -22,14 +22,20 @@
   --tf-accent-button: #2563eb;
   --tf-ring: var(--orca-ring);
 
-  /* semantic state colours (light) */
-  --tf-success: #166534;
+  /* semantic state colours (light) — aligned to Orca's native three-colour dots. */
+  --tf-working: #b45309; /* 进行中/working → 黄 */
+  --tf-success: #166534; /* 完成/done → 绿 */
   --tf-warning: #92400e;
-  --tf-danger: #b91c1c;
+  --tf-blocked: #c2410c; /* 阻塞/waiting → 深橙 */
+  --tf-danger: #b91c1c; /* 失败/failed → 红 */
   --tf-planned: #1d4ed8;
-  --tf-confirm: #5b21b6;
+  --tf-confirm: #166534; /* 待确认/needs_you → 绿 */
   --tf-idle: var(--orca-muted-foreground);
 
+  --tf-working-soft: color-mix(in srgb, var(--tf-working) 12%, transparent);
+  --tf-working-line: color-mix(in srgb, var(--tf-working) 32%, transparent);
+  --tf-blocked-soft: color-mix(in srgb, var(--tf-blocked) 12%, transparent);
+  --tf-blocked-line: color-mix(in srgb, var(--tf-blocked) 34%, transparent);
   --tf-success-soft: color-mix(in srgb, var(--tf-success) 12%, transparent);
   --tf-success-line: color-mix(in srgb, var(--tf-success) 32%, transparent);
   --tf-warning-soft: color-mix(in srgb, var(--tf-warning) 12%, transparent);
@@ -59,11 +65,13 @@ html.dark {
   --tf-accent-text: #001a42;
   /* Dark: #001a42 on #70a8ff = 7.12:1, up from the host primary's 3.52:1. */
   --tf-accent-button: #70a8ff;
+  --tf-working: #fbbf24;
   --tf-success: #4ade80;
   --tf-warning: #fbbf24;
+  --tf-blocked: #fb923c;
   --tf-danger: #f87171;
   --tf-planned: #60a5fa;
-  --tf-confirm: #c4b5fd;
+  --tf-confirm: #4ade80;
   --tf-idle: #94a3b8;
 }
 
@@ -357,6 +365,14 @@ button:disabled {
   background: var(--tf-success);
 }
 
+.tf-dot--working {
+  background: var(--tf-working);
+}
+
+.tf-dot--blocked {
+  background: var(--tf-blocked);
+}
+
 .tf-dot--warning {
   background: var(--tf-warning);
 }
@@ -405,6 +421,18 @@ button:disabled {
   border-color: var(--tf-success-line);
   background: var(--tf-success-soft);
   color: var(--tf-success);
+}
+
+.tf-chip--working {
+  border-color: var(--tf-working-line);
+  background: var(--tf-working-soft);
+  color: var(--tf-working);
+}
+
+.tf-chip--blocked {
+  border-color: var(--tf-blocked-line);
+  background: var(--tf-blocked-soft);
+  color: var(--tf-blocked);
 }
 
 .tf-chip--warning {
@@ -627,6 +655,18 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   color: var(--tf-success);
   border-color: var(--tf-success-line);
   background: var(--tf-success-soft);
+}
+
+.tf-flow-status--working {
+  color: var(--tf-working);
+  border-color: var(--tf-working-line);
+  background: var(--tf-working-soft);
+}
+
+.tf-flow-status--blocked {
+  color: var(--tf-blocked);
+  border-color: var(--tf-blocked-line);
+  background: var(--tf-blocked-soft);
 }
 
 .tf-flow-status--warning {

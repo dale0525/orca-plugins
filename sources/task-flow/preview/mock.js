@@ -580,6 +580,7 @@
     refreshSeconds: 15,
     autoCollapseArchivedHours: 24,
     enablePromptProtocolHook: true,
+    showHomeChat: false,
     orcaCli: '',
     watchdogEnabled: true,
     watchdogIntervalMinutes: 5,
@@ -762,6 +763,9 @@
         if (scenario === 'empty') return emptySnapshot
         if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
         return snapshot
+      case 'taskflow.getAvatar':
+        // Bots in the preview use inline mascot/emoji/initials shapes, so no bytes are on demand.
+        return { dataUrl: null, fingerprint: null }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
       case 'taskflow.saveSettings':

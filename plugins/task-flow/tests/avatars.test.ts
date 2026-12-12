@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   AVATAR_FILES,
+  avatarFingerprint,
   avatarTone,
   classifyAvatarField,
   imageMagicMatches,
@@ -9,12 +10,33 @@ import {
   isEmojiAvatar,
   mascotCodeOf,
   mimeOfFile,
+  orcaAssetDirs,
   readBotAvatar,
+  readMascotSvgDataUrl,
   resolveBotAvatar,
+  svgSafe,
   workerAvatar,
   type AvatarCache,
   type AvatarIo,
+  type MascotIo,
 } from '../src/avatars.ts'
+
+/** A mascot IO that pretends the assets directory holds exactly these files. */
+function fakeMascotIo(files: Record<string, string>): MascotIo {
+  return {
+    async list(dir) {
+      return Object.keys(files)
+        .filter((path) => path.startsWith(`${dir}/`))
+        .map((path) => path.slice(dir.length + 1))
+    },
+    async read(path) {
+      if (!(path in files)) throw new Error(`missing ${path}`)
+      return new Uint8Array(new TextEncoder().encode(files[path]))
+    },
+  }
+}
+/** Force the mascot resolver to find nothing, so a mascot code falls back to its placeholder. */
+const NO_ASSETS = { assetsDir: '', io: fakeMascotIo({}) } as const
 
 function fakeIo(
   files: Record<string, { bytes: number[]; mtimeMs: number; symlink?: boolean }>,
@@ -63,7 +85,7 @@ test('a mascot field yields the mascot code, not the raw string', async () => {
   assert.equal(mascotCodeOf('mascot:'), null, 'an empty code is not a mascot')
   assert.equal(mascotCodeOf('mascot:1bad'), null, 'a code must start with a letter')
   assert.equal(mascotCodeOf('upload:abc'), null)
-  const avatar = await resolveBotAvatar({ botName: 'Orchestrator', avatar: 'mascot:O1' })
+  const avatar = await resolveBotAvatar({ botName: 'Orchestrator', avatar: 'mascot:O1', mascot: NO_ASSETS })
   assert.deepEqual(avatar, { kind: 'mascot', value: 'O1' })
 })
 
@@ -207,7 +229,7 @@ test('bot.json avatar drives the face, and an uploaded image is read from the ho
     '/home/bots/orch/bot.json': { bytes: Array.from(new TextEncoder().encode('{"avatar":"mascot:O1"}')), mtimeMs: 1 },
   }
   const { io } = fakeIo(files)
-  assert.deepEqual(await readBotAvatar({ botName: 'Orch', homePath: '/home/bots/orch', io }), {
+  assert.deepEqual(await readBotAvatar({ botName: 'Orch', homePath: '/home/bots/orch', io, mascot: NO_ASSETS }), {
     kind: 'mascot',
     value: 'O1',
   })
@@ -223,11 +245,71 @@ test('bot.json avatar drives the face, and an uploaded image is read from the ho
   assert.equal((await readBotAvatar({ botName: '孤', homePath: '/home/bots/none', io: missing.io })).kind, 'initials')
 })
 
-test('a symlinked bot.json is never followed', async () => {
-  const { io, reads } = fakeIo({
+test('a symlinked bot.json is never followed', async () => {  const { io, reads } = fakeIo({
     '/home/bots/orch/bot.json': { bytes: Array.from(new TextEncoder().encode('{"avatar":"mascot:O1"}')), mtimeMs: 1, symlink: true },
   })
   const avatar = await readBotAvatar({ botName: 'Orch', homePath: '/home/bots/orch', io })
   assert.equal(avatar.kind, 'initials', 'a symlinked bot.json is skipped')
   assert.deepEqual(reads, [])
+})
+
+test('a mascot code resolves to the real Orca SVG as a base64 data URL', async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" fill="#e47d45"/></svg>'
+  const io = fakeMascotIo({
+    '/fake/assets/O1-BGtgsd1a.svg': svg,
+    '/fake/assets/O1-unrelated.txt': 'ignored',
+  })
+  const avatar = await resolveBotAvatar({
+    botName: 'Secretary',
+    avatar: 'mascot:O1',
+    mascot: { assetsDir: '/fake/assets', io },
+  })
+  assert.equal(avatar.kind, 'dataUrl')
+  if (avatar.kind !== 'dataUrl') return
+  assert.match(avatar.value, /^data:image\/svg\+xml;base64,/) 
+  assert.equal(avatar.value, `data:image/svg+xml;base64,${Buffer.from(new TextEncoder().encode(svg)).toString('base64')}`)
+})
+
+test('a mascot SVG reference is only matched for the exact bot.json code', async () => {
+  const io = fakeMascotIo({ '/fake/assets/G1-abcdef1.svg': '<svg/>' })
+  // The bot.json says O1, but the only file is G1: never fall back to an unreferenced sibling.
+  const none = await readMascotSvgDataUrl('O1', { assetsDir: '/fake/assets', io })
+  assert.equal(none, null, 'an unreferenced avatar in the same dir must not be used')
+  const hit = await readMascotSvgDataUrl('G1', { assetsDir: '/fake/assets', io })
+  assert.match(hit ?? '', /^data:image\/svg\+xml;base64,/) 
+})
+
+test('an unsafe mascot SVG is rejected rather than encoded', async () => {
+  const cases: Record<string, string> = {
+    script: '<svg><script>alert(1)</script></svg>',
+    foreignObject: '<svg><foreignObject><div/></foreignObject></svg>',
+    handler: '<svg onload="steal()"/>',
+    externalHref: '<svg><image href="https://evil.example/x.png"/></svg>',
+    externalUrl: '<svg><rect fill="url(http://evil.example/x)"/></svg>',
+  }
+  for (const [label, svg] of Object.entries(cases)) {
+    assert.equal(svgSafe(svg), false, `${label} must be unsafe`)
+    const io = fakeMascotIo({ '/fake/assets/O1-abcdef1.svg': svg })
+    assert.equal(await readMascotSvgDataUrl('O1', { assetsDir: '/fake/assets', io }), null)
+  }
+  // A plain SVG with internal refs stays safe.
+  assert.equal(svgSafe('<svg><defs><linearGradient id="g"/></defs><rect fill="url(#g)"/></svg>'), true)
+  assert.equal(svgSafe('<svg><use xlink:href="#icon"/></svg>'), true)
+})
+
+test('the platform install dirs never hard-code a user path', () => {
+  assert.deepEqual(orcaAssetDirs('darwin', {}), [
+    '/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/renderer/assets',
+  ])
+  const win = orcaAssetDirs('win32', { LOCALAPPDATA: 'C:/Users/x/AppData/Local' })
+  assert.ok(win.length > 0 && win.every((dir) => dir.startsWith('C:/Users/x/AppData/Local')))
+  assert.deepEqual(orcaAssetDirs('win32', {}), [])
+})
+
+test('the fingerprint changes with the avatar content', () => {
+  const a = avatarFingerprint('data:image/png;base64,AAAA')
+  const b = avatarFingerprint('data:image/png;base64,BBBB')
+  assert.match(a, /^[0-9a-f]{8}$/)
+  assert.notEqual(a, b)
+  assert.equal(a, avatarFingerprint('data:image/png;base64,AAAA'))
 })
