@@ -10,7 +10,8 @@ export type WorkbenchSettings = {
   defaultPort?: number
   enableLanReader?: boolean
   lanReaderPort?: number
-  /** The Zhuque detector key from the plugin settings; empty means the detector is off. */
+  /** The effective Zhuque detector key — the plugin's stored secret, else the ambient
+   *  variable; empty means the detector is off. */
   zhuqueApiKey?: string
 }
 
@@ -419,10 +420,10 @@ export function createServerManager(options: ServerManagerOptions) {
     if (settings.enableLanReader === true && isMainCheckout(rootKey)) {
       args.push('--lan', '--lan-port', String(Number(settings.lanReaderPort) || 10000))
     }
-    // The detector key is a plugin setting, and the runtime only ever reads it from the
-    // environment. An empty setting passes nothing at all, which is what the runtime's
-    // "not configured" branch keys on; an ambient variable of the same name is dropped so
-    // the setting stays the only way in.
+    // The runtime only ever reads the key from the environment; the worker hands us the
+    // effective one (its encrypted secret, else the ambient variable). An empty key passes
+    // nothing at all — what the runtime's "not configured" branch keys on — and a blank
+    // ambient variable is dropped rather than passed through as a key.
     const env: Record<string, string | undefined> = { ...process.env, NOVEL_WORKBENCH_BRIDGE_TOKEN: token }
     const zhuqueApiKey = typeof settings.zhuqueApiKey === 'string' ? settings.zhuqueApiKey.trim() : ''
     if (zhuqueApiKey !== '') env.NOVEL_ZHUQUE_API_KEY = zhuqueApiKey

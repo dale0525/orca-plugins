@@ -664,3 +664,40 @@ test('workspace.removed still recycles a server whose directory is gone', async 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('a pasted Zhuque key moves into the plugin secrets and the plaintext setting is blanked', async () => {
+  const root = makeWorksRoot('novel-worker-zhuque-')
+  const host = mockHost({
+    settings: { autoStartServer: false, zhuqueApiKey: '  pasted-key  ' },
+    results: workspaceResults(root),
+  })
+  const worker = await mountWorker(workerModule, { host, ...workerOptions })
+  try {
+    const data = host.data()
+    assert.equal(data.secrets.zhuqueApiKey, 'pasted-key', 'the key is stored encrypted')
+    assert.equal(data.settings.zhuqueApiKey, '', 'the plaintext does not stay in the settings')
+    assert.deepEqual(host.callsOf('notifications.show'), [], 'a protected keyring needs no warning')
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('without a keyring the pasted Zhuque key stays in the setting and the writer is warned', async () => {
+  const root = makeWorksRoot('novel-worker-zhuque-unprotected-')
+  const host = mockHost({
+    settings: { autoStartServer: false, zhuqueApiKey: 'pasted-key' },
+    results: { ...workspaceResults(root), 'secrets.protection': { status: 'unavailable' } },
+  })
+  const worker = await mountWorker(workerModule, { host, ...workerOptions })
+  try {
+    const data = host.data()
+    assert.equal(Object.hasOwn(data.secrets, 'zhuqueApiKey'), false, 'nothing was written without a keyring')
+    assert.equal(data.settings.zhuqueApiKey, 'pasted-key', 'the pasted key is not dropped silently')
+    const notices = host.callsOf('notifications.show') as any[]
+    assert.ok(notices.some((notice) => String(notice?.body).includes('朱雀密钥未保存')))
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

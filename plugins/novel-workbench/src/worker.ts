@@ -6,6 +6,7 @@ import { openWorkbench } from './browser-pane.ts'
 import { createAgentDispatcher, createCliRunner, type DispatchRequest } from './agent-dispatch.ts'
 import { createPromptHook } from './prompt-hook.ts'
 import { DEFAULT_MCP_PORT, startMcpHttpServer, type McpHttpServer } from './mcp-http-server.ts'
+import { createZhuqueKey, ZHUQUE_ENV_KEY } from './zhuque-key.ts'
 import {
   classifyWorkspace,
   findWorkspaceRow,
@@ -43,6 +44,8 @@ type Runtime = {
 
 let runtime: Runtime | null = null
 let settingsCache: Record<string, any> = {}
+/** The key the server process will spawn with: the stored secret, else the ambient variable. */
+let effectiveZhuqueApiKey = ''
 
 function log(message: string): void {
   try {
@@ -66,7 +69,7 @@ function workbenchSettings(): WorkbenchSettings {
     defaultPort: Number(settingsCache.defaultPort) || 0,
     enableLanReader: settingsCache.enableLanReader === true,
     lanReaderPort: Number(settingsCache.lanReaderPort) || 10000,
-    zhuqueApiKey: typeof settingsCache.zhuqueApiKey === 'string' ? settingsCache.zhuqueApiKey.trim() : '',
+    zhuqueApiKey: effectiveZhuqueApiKey,
   }
 }
 
@@ -126,6 +129,36 @@ async function notify(state: Runtime, title: string, body: string): Promise<void
     await state.orca.host.call('notifications.show', { title, body })
   } catch {
     // A missed notification must not break the command.
+  }
+}
+
+/**
+ * Whether the plugin's secrets file is protected by the OS keyring.
+ *
+ * The check is a host method (`secrets.protection`, host API 1.1) rather than a member of
+ * `orca.secrets`; `null` means this Orca cannot say, which is treated as unprotected.
+ *
+ * @param orca - the worker API.
+ * @returns the host's answer, or null when it does not offer the method.
+ */
+async function secretProtection(orca: OrcaWorkerApi): Promise<{ status?: string } | null> {
+  if (!orca.host.has('secrets.protection')) return null
+  return await orca.host.call('secrets.protection', {})
+}
+
+/**
+ * Restart every workbench server this worker knows is running, so it spawns again with the
+ * new key. A failure is logged: the key is still stored, and the writer can restart by hand.
+ *
+ * @param state - the runtime.
+ */
+async function restartRunningServers(state: Runtime): Promise<void> {
+  for (const server of [...state.servers.states.values()]) {
+    try {
+      await state.servers.restartServer({ workspaceId: server.workspaceId, path: server.rootKey })
+    } catch (error) {
+      log(`restart after the Zhuque key changed failed for ${server.rootKey}: ${String(error)}`)
+    }
   }
 }
 
@@ -310,6 +343,8 @@ function promptHookHandler(state: Runtime) {
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await loadSettings(orca)
+  // A reload starts from nothing known: the key is republished by the migration below.
+  effectiveZhuqueApiKey = ''
   const bridgeToken = await resolveBridgeToken(orca)
   const holder: { current: Runtime | null } = { current: null }
 
@@ -371,6 +406,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   holder.current = state
   runtime = state
 
+  // The key is stored encrypted, so the plaintext setting is only ever an input: it is moved
+  // into the secrets file and blanked here, before any server can spawn with it.
+  const zhuqueKey = createZhuqueKey({
+    settings: () => settingsCache,
+    writeSetting: async (key, value) => {
+      await orca.settings.set(key, value)
+      // The cache is what the migration reads next: it must not still hold the plaintext.
+      settingsCache = { ...settingsCache, [key]: value }
+    },
+    readSecret: (key) => orca.secrets.get(key),
+    writeSecret: (key, value) => orca.secrets.set(key, value),
+    protection: () => secretProtection(orca),
+    env: () => process.env[ZHUQUE_ENV_KEY],
+    notifyUnprotected: () => notify(state, '网文创作工作台', '当前系统没有可用的钥匙串，朱雀密钥未保存'),
+    restart: () => restartRunningServers(state),
+    onEffective: (key) => { effectiveZhuqueApiKey = key },
+    log,
+  })
+  state.disposables.push(zhuqueKey)
+  await zhuqueKey.migrate()
+
   state.corpusDir = await resolveCorpusDir(orca, detectSettings())
   state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())
 
@@ -397,6 +453,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void loadSettings(orca).then(async () => {
       state.corpusDir = await resolveCorpusDir(orca, detectSettings())
       state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())
+      // Before the workspace refresh, which may start a server: a new key must be in the
+      // settings the server spawns with, and a changed one restarts the servers already up.
+      await zhuqueKey.migrate()
       await refreshWorkspace(state)
     })
   }))

@@ -4,7 +4,7 @@
   "id": "novel-workbench",
   "publisher": "dale0525",
   "name": "网文创作工作台",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/novel-workbench",
   "description": "Novel Workbench 网文创作工作台桥接：托管本地工作台服务、在 Orca 内置浏览器分屏打开、桥接 Agent 派发并提供作品 MCP 工具。",
@@ -19,6 +19,7 @@
     { "kind": "agent:launch" },
     { "kind": "terminal:send" },
     { "kind": "notifications:show" },
+    { "kind": "secrets:own" },
     { "kind": "settings:own" },
     { "kind": "storage:own" }
   ],
@@ -153,7 +154,7 @@
       {
         "key": "zhuqueApiKey",
         "title": "朱雀检测密钥",
-        "description": "腾讯朱雀 AIGC 检测的 EdgeOne Makers 密钥；留空则朱雀检测不可用（额度按自然月计量且无法充值）。",
+        "description": "腾讯朱雀 AIGC 检测的 EdgeOne Makers 密钥；粘贴后由插件加密保存到系统钥匙串并清空此栏，留空表示未配置（额度按自然月计量且无法充值）；修改后自动重启工作台服务生效。",
         "type": "string",
         "default": ""
       }
