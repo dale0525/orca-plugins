@@ -76,6 +76,7 @@ function input(patch: Partial<WatchdogScanInput> = {}): WatchdogScanInput {
     sessions: [],
     workers: [],
     workerDetails: {},
+    agents: [],
     inbox: [],
     bindings: [],
     worktrees: [],
@@ -565,6 +566,7 @@ test('collectWatchdogInput folds the graph into the flat session list the probes
     worktrees: [],
     workers: [],
     workerDetails: {},
+    agents: [],
     inbox: [],
     bindings: [],
     gitProbes: {},
@@ -818,4 +820,324 @@ test('the scan itself is pure: same input, same alerts, nothing mutated', () => 
   const second = scan(target)
   assert.deepEqual(first, second)
   assert.deepEqual(target, snapshot)
+})
+
+/* ------------------------------------------------------------------ orphan worktree probes */
+
+test('an orphan worktree nobody probed is never reported as clean', () => {
+  const target = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+  })
+  const alerts = bySubKind(scan(target), 'orphan_worktree')
+  assert.equal(alerts.length, 1)
+  assert.doesNotMatch(alerts[0]?.detail ?? '', /干净/)
+  assert.match(alerts[0]?.detail ?? '', /Git 状态未探测/)
+  assert.match(alerts[0]?.detail ?? '', /待人工核查/)
+})
+
+test('a failed Git probe is reported as unverified, never as clean', () => {
+  const target = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: {
+      '/repo/.worktrees/old': {
+        ...cleanProbe('/repo/.worktrees/old'),
+        isRepo: false,
+        error: 'fatal: not a git repository',
+      },
+    },
+  })
+  const alerts = bySubKind(scan(target), 'orphan_worktree')
+  assert.equal(alerts.length, 1)
+  assert.doesNotMatch(alerts[0]?.detail ?? '', /干净/)
+  assert.match(alerts[0]?.detail ?? '', /探测失败/)
+  assert.match(alerts[0]?.detail ?? '', /待人工核查/)
+})
+
+test('an unverifiable worker keeps its worktree off the orphan list', () => {
+  const target = input({
+    worktrees: [worktree({ path: '/repo/.worktrees/unknown' })],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    workers: [
+      {
+        dispatchId: 'ctx_unknown',
+        state: 'working',
+        liveness: 'unverifiable',
+        workspace: 'wt-1::/repo/.worktrees/unknown',
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_worktree'), [])
+})
+
+test('a worktree whose agent pane is still open is never an orphan', () => {
+  const target = input({
+    worktrees: [worktree({ agents: [{ orcaSessionId: 'chat-old', state: 'ready' }] })],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_worktree'), [])
+})
+
+test('a worktree the agent list reports as recently updated is never an orphan', () => {
+  const target = input({
+    worktrees: [worktree({ agents: [{ orcaSessionId: 'chat-old' }] })],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    agents: [
+      {
+        orcaSessionId: 'chat-old',
+        state: 'ready',
+        worktreeId: 'wt-1',
+        updatedAt: NOW - 5 * MINUTE,
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_worktree'), [])
+})
+
+/* ------------------------------------------------------------------ watchdog mail and cooldowns */
+
+function watchdogNudge(resumeAt: number): RawInboxMessage {
+  return {
+    id: 'msg-watchdog',
+    from_handle: 'orca_session_id:chat-orch',
+    to_handle: 'orca_session_id:chat-root',
+    type: 'handoff',
+    subject: `${WATCHDOG_MARKER} 自治处置：额度恢复未续跑：ctx_pm`,
+    body: `${WATCHDOG_MARKER} 自治处置：额度恢复未续跑：ctx_pm\n\n请核实后重新派发。`,
+    created_at: new Date(resumeAt + MINUTE).toISOString(),
+  }
+}
+
+function quotaInterrupted(): WatchdogScanInput {
+  const resumeAt = NOW - 10 * MINUTE
+  return input({
+    inbox: [quotaInbox(resumeAt), watchdogNudge(resumeAt)],
+    workers: [failedWorker],
+    sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+    ],
+  })
+}
+
+test('the watchdog own nudge never counts as the coordinator resuming the task', () => {
+  const alerts = bySubKind(scan(quotaInterrupted()), 'quota_resume_overdue')
+  assert.equal(alerts.length, 1, 'the alert must not clear itself by mailing itself')
+
+  const orchestrator = { botName: 'Orch', chatId: 'chat-orch-home' }
+  const first = planWatchdogActions({
+    now: NOW,
+    alerts,
+    state: {},
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(first.actions.filter((action) => action.kind === 'send_handoff').length, 1)
+  assert.equal(first.alerts[0]?.attempts, 1)
+
+  // The nudge the first cycle mailed is now in the inbox: it still is not a resume.
+  const nudged = quotaInterrupted()
+  nudged.inbox = [...nudged.inbox, watchdogNudge(NOW - 5 * MINUTE)]
+  const again = bySubKind(scan(nudged), 'quota_resume_overdue')
+  assert.equal(again.length, 1, 'the second scan still sees the overdue resume')
+
+  const second = planWatchdogActions({
+    now: NOW + 16 * MINUTE,
+    alerts: again,
+    state: first.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(second.alerts[0]?.attempts, 2)
+  const broken = planWatchdogActions({
+    now: NOW + 32 * MINUTE,
+    alerts: again,
+    state: second.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(broken.alerts[0]?.status, 'circuit_broken')
+  const escalations = broken.actions.filter(
+    (action) => action.kind === 'send_handoff' && action.subject.includes(WATCHDOG_ESCALATE_MARKER),
+  )
+  assert.equal(escalations.length, 1)
+  const escalation = escalations[0]!
+  if (escalation.kind !== 'send_handoff') return
+  assert.match(escalation.body, /已自动催办 2 次/)
+})
+
+test('the second automatic attempt keeps its own cooldown before the breaker trips', () => {
+  const alerts = alertsOf(orphanInput())
+  const orchestrator = { botName: 'Orch', chatId: 'chat-orch-home' }
+  const first = planWatchdogActions({ now: NOW, alerts, state: {}, autoDispatch: true, orchestrator })
+  const second = planWatchdogActions({
+    now: NOW + 16 * MINUTE,
+    alerts,
+    state: first.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(second.alerts[0]?.attempts, 2)
+  assert.equal(second.alerts[0]?.status, 'auto_dispatched')
+  assert.equal(
+    second.actions.filter((action) => action.kind === 'send_handoff').length,
+    1,
+    'the second attempt is mailed, not turned into a breaker',
+  )
+
+  const duringCooldown = planWatchdogActions({
+    now: NOW + 20 * MINUTE,
+    alerts,
+    state: second.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.deepEqual(duringCooldown.actions, [], 'nothing is mailed inside the second cooldown')
+  assert.equal(duringCooldown.alerts[0]?.status, 'auto_dispatched')
+  assert.equal(
+    applyWatchdogState(alerts, duringCooldown.state, NOW + 20 * MINUTE)[0]?.status,
+    'auto_dispatched',
+    'the drawer shows the same status the plan decided',
+  )
+
+  const afterCooldown = planWatchdogActions({
+    now: NOW + 32 * MINUTE,
+    alerts,
+    state: second.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(afterCooldown.alerts[0]?.status, 'circuit_broken')
+  const escalations = afterCooldown.actions.filter(
+    (action) => action.kind === 'send_handoff' && action.subject.includes(WATCHDOG_ESCALATE_MARKER),
+  )
+  assert.equal(escalations.length, 1)
+  const escalation = escalations[0]!
+  if (escalation.kind !== 'send_handoff') return
+  assert.match(escalation.body, /已自动催办 2 次/)
+  assert.doesNotMatch(escalation.body, /0 次/)
+})
+
+/* ------------------------------------------------------------------ stalled workers */
+
+test('a live worker whose agent row just updated is never a stall', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_busy', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: { ctx_busy: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    chats: [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 50 * MINUTE }],
+    agents: [
+      { orcaSessionId: 'chat-pm', state: 'working', worktreeId: 'wt-1', updatedAt: NOW - 2 * MINUTE },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [])
+})
+
+test('a live worker with no timestamp at all is not reported as a stall', () => {
+  const target = input({
+    workers: [{ dispatchId: 'ctx_quiet', state: 'working', liveness: 'live' }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [])
+})
+
+test('a worker with a release_unknown terminal is a red line, never an automatic release', () => {
+  const target = input({
+    workers: [
+      {
+        dispatchId: 'ctx_release_unknown',
+        state: 'succeeded',
+        liveness: 'live',
+        terminalState: 'release_unknown',
+        startedAt: NOW - HOUR,
+      },
+    ],
+  })
+  const alerts = bySubKind(scan(target), 'unverifiable_worker')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.severity, 'critical')
+  assert.equal(alerts[0]?.remediationMode, 'escalate_only')
+  assert.deepEqual(bySubKind(scan(target), 'reclaimable_worker'), [])
+})
+
+/* ------------------------------------------------------------------ orphan chat and item edges */
+
+test('a downstream session with no open item is never an orphan by the keepalive rule', () => {
+  const target = input({
+    sessions: [session({ chatId: 'chat-pm', itemStatuses: [], lastActivityAt: NOW - 10 * HOUR })],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_downstream_chat'), [])
+})
+
+test('a downstream tree that still runs a worker is not orphaned by its closed upstream', () => {
+  const target = input({
+    sessions: [session({ chatId: 'chat-pm', rootClosed: true, activeWorkerCount: 1 })],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_downstream_chat'), [])
+})
+
+test('without an orchestrator bot there is no orchestration chain to police', () => {
+  const target = input({
+    orchestratorBot: '',
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        itemStatuses: ['needs_you', 'in_progress'],
+        itemTitles: ['待确认', '进行中'],
+        lastActivityAt: NOW - HOUR,
+      }),
+    ],
+  })
+  const alerts = scan(target)
+  assert.deepEqual(bySubKind(alerts, 'downstream_needs_you'), [])
+  assert.deepEqual(bySubKind(alerts, 'ghost_in_progress'), [])
+})
+
+test('collect drops finished items, so a done item never keeps a session alive', () => {
+  const node = (patch: Partial<SessionNode> & { chatId: string }): SessionNode => ({
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: patch.chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW - 10 * HOUR,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node({
+    chatId: 'chat-pm',
+    items: [
+      { uid: 'i1', title: '已交付', status: 'done' },
+      { uid: 'i2', title: '已取消', status: 'canceled' },
+      { uid: 'i3', title: '保活', status: 'planned' },
+    ] as SessionNode['items'],
+  })
+  const tree: SessionRelationTree = { root, nodes: [root, child], driftAlerts: [], generatedAt: NOW }
+  const collected = collectWatchdogInput({
+    orchestratorBot: 'Orch',
+    bots: [{ id: 'bot-orch', name: 'Orch' }],
+    chatsByBot: { 'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE }] },
+    worktrees: [],
+    workers: [],
+    workerDetails: {},
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    trees: [tree],
+    cards: [],
+  })
+  const downstream = collected.sessions.find((entry) => entry.chatId === 'chat-pm')
+  assert.deepEqual(downstream?.itemStatuses, ['planned'])
+  assert.deepEqual(downstream?.itemTitles, ['保活'])
+  // The one open item is a planned keepalive and the session has been silent for 10 hours.
+  assert.equal(bySubKind(scan(collected), 'orphan_downstream_chat').length, 1)
 })

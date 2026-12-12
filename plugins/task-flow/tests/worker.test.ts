@@ -53,6 +53,11 @@ type FakeState = {
   probeInPoll: number
   /** How many probes the gate actually held; the test asserts the interleaving happened. */
   probesHeld: number
+  /**
+   * A one-shot hold on one `sendHandoff` call, so a test can land a person's action while a watchdog
+   * cycle is already mailing. One-shot on purpose: nothing else can queue behind a held handoff.
+   */
+  handoffGate: { promise: Promise<void> } | null
 }
 
 function cleanProbe(path: string, branch: string): GitProbe {
@@ -131,6 +136,7 @@ function state(): FakeState {
     gate: null,
     probeInPoll: 0,
     probesHeld: 0,
+    handoffGate: null,
   }
 }
 
@@ -193,6 +199,10 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async sendHandoff(input) {
       target.handoffs.push(clone(input))
+      const gate = target.handoffGate
+      // Disarm before awaiting, so a later handoff never waits on a gate that was already released.
+      target.handoffGate = null
+      if (gate) await gate.promise
       return { ok: true, message: 'chat-closeout' }
     },
     async openChat(botId, chatId) {
@@ -1092,6 +1102,8 @@ test('a reclaimable worker is released by the watchdog without mailing anyone', 
 
 test('a residual downstream chat is nudged to the orchestrator bot with the watchdog marker', async () => {
   const target = state()
+  // A downstream chat whose worker still runs is not orphaned; only a settled tree is residual.
+  settleDownstreamWorker(target)
   target.chatsByBot['bot-orch'] = [
     { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
   ]
@@ -1127,6 +1139,8 @@ test('a critical watchdog finding shows up in the status bar, a warning does not
   const { worker } = await mount(target)
   try {
     await settle(worker)
+    // A ghost finding is only meaningful inside a configured orchestration chain.
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
     assert.equal(snapshot.watchdog.counts.critical, 1)
     const updates = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
@@ -1139,6 +1153,7 @@ test('a critical watchdog finding shows up in the status bar, a warning does not
 
 test('ignoring an alert for 24 hours keeps the watchdog from mailing it', async () => {
   const target = state()
+  settleDownstreamWorker(target)
   target.chatsByBot['bot-orch'] = [
     { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
   ]
@@ -1161,6 +1176,7 @@ test('ignoring an alert for 24 hours keeps the watchdog from mailing it', async 
 
 test('a manual retry bypasses the cooldown and the third attempt trips the breaker', async () => {
   const target = state()
+  settleDownstreamWorker(target)
   target.chatsByBot['bot-orch'] = [
     { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
   ]
@@ -1235,6 +1251,126 @@ test('turning the watchdog off silences the scan and the actions', async () => {
     const result = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(result.ok, false)
     assert.deepEqual(target.releases, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/** A worktree whose chat is closed and whose worker is settled: exactly the leftover the probe is for. */
+function orphanWorktreeState(): FakeState {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '执行任务',
+      lastActivityAt: NOW - 3 * 24 * 3_600_000,
+      home: false,
+      closed: true,
+    },
+  ]
+  return target
+}
+
+test('a dirty orphan worktree is reported with its real Git state, never as clean', async () => {
+  const target = orphanWorktreeState()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: false,
+    aheadCount: 2,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alert = snapshot.watchdog.alerts.find((entry) => entry.subKind === 'orphan_worktree')
+    assert.ok(alert, 'the leftover worktree is reported')
+    assert.equal(alert?.worktreePath, '/repo/.worktrees/pm')
+    assert.match(alert?.detail ?? '', /未提交改动 1 个文件/)
+    assert.match(alert?.detail ?? '', /未推送提交 2 个/)
+    assert.match(alert?.detail ?? '', /无上游分支/)
+    assert.doesNotMatch(alert?.detail ?? '', /干净/)
+    assert.equal(alert?.remediationMode, 'escalate_only')
+    assert.deepEqual(target.stops, [], 'nothing is deleted or stopped automatically')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('an orphan worktree whose Git probe failed is unverified, never clean', async () => {
+  const target = orphanWorktreeState()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: false,
+    branch: null,
+    hasUpstream: false,
+    aheadCount: 0,
+    isDirty: false,
+    changedFiles: [],
+    error: 'fatal: not a git repository',
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alert = snapshot.watchdog.alerts.find((entry) => entry.subKind === 'orphan_worktree')
+    assert.ok(alert)
+    assert.match(alert?.detail ?? '', /探测失败/)
+    assert.match(alert?.detail ?? '', /待人工核查/)
+    assert.doesNotMatch(alert?.detail ?? '', /干净/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a person ignoring an alert mid-cycle keeps the ignore after the cycle persists', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts[0]?.id ?? ''
+    assert.ok(alertId.length > 0)
+
+    // Hold the cycle inside the handoff it already planned, then let the person ignore the alert.
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.handoffGate = { promise: held }
+    // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
+    const watchdog = setTimeout(() => release(), 1500)
+    const cycle = worker.request('taskflow.runWatchdogNow', {})
+    for (let attempt = 0; attempt < 100 && target.handoffs.length === 0; attempt += 1) await delay(5)
+    assert.equal(target.handoffs.length, 1, 'the cycle is held inside the handoff it planned')
+    const ignored = await worker.request('taskflow.ignoreWatchdogAlert', { alertId })
+    assert.equal(ignored.ok, true)
+    release()
+    const result = await cycle
+    clearTimeout(watchdog)
+    target.handoffGate = null
+    assert.equal(result.ok, true)
+
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number; ignoredUntil?: number }>
+    }
+    const entry = persisted.watchdog?.[alertId]
+    assert.ok(entry?.ignoredUntil, 'the concurrent ignore survives the cycle that was already running')
+    assert.equal(entry?.attempts, 1, 'the attempt the cycle made is recorded too')
+
+    const after = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alert = after.watchdog.alerts.find((candidate) => candidate.id === alertId)
+    assert.equal(alert?.status, 'ignored')
+    assert.equal(target.handoffs.length, 1, 'the ignore lands after the one handoff the cycle planned')
   } finally {
     await worker.deactivate()
   }

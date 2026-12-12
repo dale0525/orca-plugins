@@ -52,6 +52,13 @@
   min-height: 0;
 }
 
+/* A scrolling flex column must never compress its own children: a squashed group clips its content
+   instead of letting the body scroll. Every direct child keeps its natural height. */
+.tf-drawer__body > * {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+}
+
 .tf-drawer__error {
   display: flex;
   align-items: flex-start;
@@ -83,6 +90,14 @@
   border-radius: var(--tf-r-sm);
   background: var(--tf-lane);
   overflow: hidden;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+}
+
+/* Same rule one level down: the fields inside a group are never the thing that shrinks. */
+.tf-field-group > * {
+  flex: 0 0 auto;
+  flex-shrink: 0;
 }
 
 .tf-field {
@@ -290,6 +305,12 @@
   background: var(--tf-surface);
 }
 
+/* The watchdog groups are the same card as the settings groups: never compressible. */
+.tf-wd-group {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+}
+
 .tf-wd-group__title {
   color: var(--tf-text);
 }
@@ -297,6 +318,11 @@
 .tf-wd-group__body {
   display: flex;
   flex-direction: column;
+}
+
+.tf-wd-group__body > * {
+  flex: 0 0 auto;
+  flex-shrink: 0;
 }
 
 .tf-wd-card {
@@ -320,9 +346,13 @@
   margin: 0;
   min-width: 0;
   flex: 1 1 auto;
+  /* Two lines are enough to keep the alert id readable at 340–360px without clipping it. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .tf-wd-card__detail {

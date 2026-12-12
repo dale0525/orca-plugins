@@ -37,6 +37,7 @@ import type {
   RawItem,
   RawWorkerShow,
   RawWork,
+  RawWorktree,
   SettingsView,
   Snapshot,
   StoredCardState,
@@ -157,6 +158,43 @@ function sameCleanup(
     left.startedAt === right.startedAt &&
     left.updatedAt === right.updatedAt
   )
+}
+
+/**
+ * Folds one cycle's outcome into the newest persisted history. Only the alerts this cycle really
+ * acted on are touched, and only the fields it changed: a concurrent「忽略 24h」or manual retry
+ * always wins over the plan an older read produced.
+ */
+function mergeWatchdogState(
+  latest: WatchdogState,
+  planned: WatchdogState,
+  plannedFrom: WatchdogState,
+): WatchdogState {
+  const merged: WatchdogState = { ...latest }
+  for (const [id, entry] of Object.entries(planned)) {
+    const current = latest[id]
+    const before = plannedFrom[id]
+    if (!current) {
+      merged[id] = entry
+      continue
+    }
+    const attemptsChanged = (entry.attempts ?? 0) !== (before?.attempts ?? 0)
+    const dispatchedChanged = entry.lastDispatchedAt !== before?.lastDispatchedAt
+    const escalatedChanged = entry.escalatedAt !== before?.escalatedAt
+    if (!attemptsChanged && !dispatchedChanged && !escalatedChanged) continue
+    const next: WatchdogAlertState = { ...current, signature: entry.signature }
+    if (attemptsChanged) next.attempts = entry.attempts
+    if (dispatchedChanged) {
+      if (entry.lastDispatchedAt === undefined) delete next.lastDispatchedAt
+      else next.lastDispatchedAt = entry.lastDispatchedAt
+    }
+    if (escalatedChanged) {
+      if (entry.escalatedAt === undefined) delete next.escalatedAt
+      else next.escalatedAt = entry.escalatedAt
+    }
+    merged[id] = next
+  }
+  return merged
 }
 
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
@@ -406,18 +444,31 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { input, chatsByBot }
   }
 
-  const probePathsFor = (graph: GraphResult): string[] => {
+  const probePathsFor = (graph: GraphResult, worktrees: RawWorktree[]): string[] => {
     const paths: string[] = []
+    const push = (path: string): void => {
+      const trimmed = path.trim()
+      if (trimmed.length > 0 && !paths.includes(trimmed)) paths.push(trimmed)
+    }
+    const treePaths = (tree: GraphResult['trees'][number]): void => {
+      for (const node of tree.nodes) {
+        for (const worktree of node.worktrees) push(worktree.path)
+      }
+    }
     const focused = graph.focus.chatId
       ? graph.trees.find((tree) => tree.root.chatId === graph.focus.chatId)
       : undefined
-    const ordered = focused ? [focused, ...graph.trees.filter((tree) => tree !== focused)] : graph.trees
-    for (const tree of ordered) {
-      for (const node of tree.nodes) {
-        for (const worktree of node.worktrees) {
-          if (!paths.includes(worktree.path)) paths.push(worktree.path)
-        }
-      }
+    if (focused) treePaths(focused)
+    // A worktree no relation tree covers can still be the leftover the watchdog reports, so it must
+    // be probed too: an unprobed path would be reported as「干净」without anyone looking. It goes in
+    // before the other trees, so the cap can never push every orphan candidate out.
+    for (const worktree of worktrees) {
+      if (worktree.isMainWorktree === true || worktree.botHome === true) continue
+      push(worktree.path ?? '')
+    }
+    for (const tree of graph.trees) {
+      if (tree === focused) continue
+      treePaths(tree)
     }
     return paths.slice(0, MAX_PROBED_WORKTREES)
   }
@@ -465,7 +516,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * own, so the panel's cadence and the watchdog's cadence stay independent. The persisted history
    * is re-applied on top, and history for a finding that is gone is dropped here.
    */
-  const scanForWatchdog = (graph: GraphResult, input: GraphInput): void => {
+  const scanForWatchdog = (graph: GraphResult, input: GraphInput, gitProbes: Record<string, GitProbe>): void => {
     if (!settings.watchdogEnabled) {
       lastWatchdogAlerts = []
       lastWatchdogScanAt = null
@@ -479,9 +530,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         worktrees: input.worktrees,
         workers: input.workers,
         workerDetails: input.workerDetails,
+        agents: input.agents,
         inbox: input.inbox,
         bindings: input.bindings,
-        gitProbes: input.gitProbes,
+        gitProbes,
         trees: graph.trees,
         cards: graph.cards,
       }),
@@ -520,9 +572,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     warnings.length = 0
     const { input, chatsByBot } = await collectInput()
     const firstPass = buildGraph(input)
-    const probes = await probeAll(probePathsFor(firstPass))
+    const probes = await probeAll(probePathsFor(firstPass, input.worktrees))
     let graph = buildGraph({ ...input, gitProbes: probes })
-    scanForWatchdog(graph, input)
+    scanForWatchdog(graph, input, probes)
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
 
@@ -530,7 +582,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const changed = await advanceCleanups(snapshot)
     if (changed) {
       graph = buildGraph({ ...input, gitProbes: probes, cardStates: stored.cards })
-      scanForWatchdog(graph, input)
+      scanForWatchdog(graph, input, probes)
       snapshot = snapshotOf(graph, input)
     }
     return snapshot
@@ -899,6 +951,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const runWatchdogCycle = async (
     onlyAlertId?: string,
   ): Promise<{ ok: boolean; message: string; watchdog: WatchdogView }> => {
+    if (disposed) {
+      return { ok: false, message: '插件已停止，巡检不再执行', watchdog: watchdogNowView() }
+    }
     if (!settings.watchdogEnabled) {
       return { ok: false, message: '健康巡检已关闭，请先在配置里启用', watchdog: watchdogNowView() }
     }
@@ -908,6 +963,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     watchdogRunning = true
     try {
       const snapshot = await refresh()
+      if (disposed) {
+        return { ok: false, message: '插件已停止，巡检不再执行', watchdog: watchdogNowView() }
+      }
       if (!snapshot) {
         return { ok: false, message: '健康巡检失败：拿不到快照', watchdog: watchdogNowView() }
       }
@@ -941,21 +999,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
       const done: string[] = []
       for (const action of plan.actions) {
+        if (disposed) break
         const result = await runWatchdogAction(action)
         if (result) done.push(result)
       }
-
-      if (onlyAlertId) {
-        const merged: WatchdogState = { ...stored.watchdog }
-        for (const [id, entry] of Object.entries(plan.state)) merged[id] = entry
-        stored = { ...stored, watchdog: merged }
-        lastWatchdogAlerts = lastWatchdogAlerts.map(
-          (alert) => plan.alerts.find((next) => next.id === alert.id) ?? alert,
-        )
-      } else {
-        stored = { ...stored, watchdog: plan.state }
-        lastWatchdogAlerts = plan.alerts
+      if (disposed) {
+        return { ok: false, message: '插件已停止，巡检结果未落盘', watchdog: watchdogNowView() }
       }
+
+      // Merge into the newest history instead of overwriting it: a「忽略 24h」or a manual retry that
+      // landed while this cycle was mailing must survive, so only the fields this cycle changed are
+      // applied, and only for the alerts it actually acted on.
+      const merged = mergeWatchdogState(stored.watchdog, plan.state, state)
+      stored = { ...stored, watchdog: merged }
+      lastWatchdogAlerts = onlyAlertId
+        ? lastWatchdogAlerts.map((alert) => plan.alerts.find((next) => next.id === alert.id) ?? alert)
+        : plan.alerts
       await persist()
       await publishWatchdog(snapshot)
 

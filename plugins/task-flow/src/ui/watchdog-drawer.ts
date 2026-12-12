@@ -53,6 +53,8 @@ function cardHtml(alert: WatchdogAlert): string {
   const redLine = alert.remediationMode === 'escalate_only'
   const jumpable = Boolean(alert.targetChatId)
   const canAct = !redLine && alert.status !== 'ignored'
+  // A broken circuit is no longer「立即处置」: pressing it is an explicit manual retry.
+  const actLabel = alert.status === 'circuit_broken' ? '手动重试' : '立即处置'
   return `<article class="tf-wd-card tf-wd-card--${alert.severity}" data-alert-id="${escapeHtml(alert.id)}">
     <div class="tf-wd-card__head">
       <span class="tf-dot tf-dot--8 ${alert.severity === 'critical' ? 'tf-dot--danger' : 'tf-dot--warning'}"></span>
@@ -63,7 +65,7 @@ function cardHtml(alert: WatchdogAlert): string {
     <div class="tf-wd-card__foot">
       <span class="tf-label-sm tf-muted">${redLine ? '红线：不会自动处置' : `检测于 ${escapeHtml(relativeTime(alert.detectedAt, Date.now()))}`}</span>
       <div class="tf-wd-card__actions">
-        ${canAct ? `<button class="tf-secondary-btn tf-wd-card__btn" type="button" data-action="act" data-alert-id="${escapeHtml(alert.id)}">立即处置</button>` : ''}
+        ${canAct ? `<button class="tf-secondary-btn tf-wd-card__btn" type="button" data-action="act" data-alert-id="${escapeHtml(alert.id)}">${actLabel}</button>` : ''}
         ${jumpable ? `<button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="jump" data-alert-id="${escapeHtml(alert.id)}">跳转定位</button>` : ''}
         <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="ignore" data-alert-id="${escapeHtml(alert.id)}">忽略 24h</button>
       </div>
@@ -200,7 +202,9 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       error = `巡检操作失败：${failure instanceof Error ? failure.message : String(failure)}`
     } finally {
       busy = false
-      render()
+      // The person may have closed the drawer while the request was in flight: re-rendering then
+      // would relock the background and put the overlay back over the surface they returned to.
+      if (open) render()
     }
   }
 

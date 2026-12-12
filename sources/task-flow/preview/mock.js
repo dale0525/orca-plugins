@@ -637,7 +637,10 @@
         watchdogLastScanAt = Date.now()
         return {
           ok: true,
-          message: '巡检完成：没有需要立即处置的项',
+          message:
+            watchdogAlerts.length === 0
+              ? '巡检完成：没有发现异常'
+              : `巡检完成：发现 ${watchdogAlerts.length} 项异常，其中 ${watchdogAlerts.filter((alert) => alert.severity === 'critical').length} 项红线待人工核实`,
           scannedAt: watchdogLastScanAt,
           watchdog: watchdogView(),
         }

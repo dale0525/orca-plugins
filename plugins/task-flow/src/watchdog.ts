@@ -9,6 +9,7 @@ import {
   type BindingRow,
   type BoardCard,
   type GitProbe,
+  type RawAgent,
   type RawBot,
   type RawChat,
   type RawInboxMessage,
@@ -23,7 +24,7 @@ import {
   type WatchdogSubKind,
   type WatchdogView,
 } from './protocol.ts'
-import { normalizeSessionId, workspacePathOf } from './graph-builder.ts'
+import { normalizeSessionId, resolveBot, workspacePathOf } from './graph-builder.ts'
 
 export { WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER }
 
@@ -62,6 +63,12 @@ const WORKTREE_MIN_STALE_HOURS = 24
 
 const STOPPED_WORKER_STATES = new Set(['failed', 'stopped', 'exited', 'cancelled', 'canceled', 'error', 'dead'])
 const LIVE_WORKER_STATES = new Set(['working', 'ready', 'active', 'running', 'started', 'in_progress', 'in-progress'])
+/** A terminal state only counts as settled when it is on this explicit list. */
+const SETTLED_WORKER_STATES = new Set(['succeeded', 'failed', 'stopped', 'canceled', 'cancelled', 'abandoned'])
+/** An item in one of these states is finished: it can neither keep a session alive nor make it busy. */
+const CLOSED_ITEM_STATUSES = new Set(['done', 'canceled'])
+/** An agent row in one of these states no longer holds its worktree open. */
+const CLOSED_AGENT_STATES = new Set(['failed', 'stopped', 'exited', 'cancelled', 'canceled', 'error', 'dead', 'closed', 'terminated'])
 const ISO_STAMP = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/
 
 export type WatchdogScanInput = {
@@ -75,6 +82,8 @@ export type WatchdogScanInput = {
   sessions: WatchdogSession[]
   workers: RawWorker[]
   workerDetails: Record<string, RawWorkerShow>
+  /** `agents.list` rows: a worker's real last activity, even while its chat stays quiet. */
+  agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
   worktrees: RawWorktree[]
@@ -94,6 +103,7 @@ export type WatchdogCollectSource = {
   worktrees: RawWorktree[]
   workers: RawWorker[]
   workerDetails: Record<string, RawWorkerShow>
+  agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
   gitProbes: Record<string, GitProbe>
@@ -177,10 +187,6 @@ function workerStateOf(worker: RawWorker): string {
   return (worker.state ?? '').trim().toLowerCase()
 }
 
-function isLiveWorker(worker: RawWorker): boolean {
-  return LIVE_WORKER_STATES.has(workerStateOf(worker)) && (worker.liveness ?? 'live') !== 'unverifiable'
-}
-
 function workerSessionOf(input: WatchdogScanInput, worker: RawWorker): string | null {
   const detail = input.workerDetails[worker.dispatchId]
   const handle = detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId
@@ -252,6 +258,9 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     for (const node of tree.nodes) {
       if (seenSessions.has(node.chatId)) continue
       seenSessions.add(node.chatId)
+      const openItems = node.items.filter(
+        (item) => !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()),
+      )
       sessions.push({
         chatId: node.chatId,
         botId: node.botId,
@@ -265,8 +274,8 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
         rootClosed,
         rootReclaimed,
         activeWorkerCount: activeWorkerCount(node),
-        itemStatuses: node.items.map((item) => item.status),
-        itemTitles: node.items.map((item) => item.title),
+        itemStatuses: openItems.map((item) => item.status),
+        itemTitles: openItems.map((item) => item.title),
       })
     }
   }
@@ -279,6 +288,7 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     sessions,
     workers: source.workers,
     workerDetails: source.workerDetails,
+    agents: source.agents,
     inbox: source.inbox,
     bindings: source.bindings,
     worktrees: source.worktrees,
@@ -310,8 +320,34 @@ function resumeTimeOf(payload: Record<string, unknown> | null, text: string): nu
     const stamp = stampOf(payload?.[key])
     if (stamp !== null) return stamp
   }
-  const match = text.match(ISO_STAMP)
-  return match ? stampOf(match[0]) : null
+  // Prose often carries more than one stamp ("startedAt … resetsAt …"): the reset time is the one
+  // a `resetsAt` / `continuesAt` label introduces, and otherwise the latest one wins.
+  const labelled = text.match(
+    new RegExp(`(?:resetsAt|resets_at|continuesAt|continues_at)[^\\n]{0,40}?(${ISO_STAMP.source})`, 'i'),
+  )
+  if (labelled) {
+    const stamp = stampOf(labelled[1])
+    if (stamp !== null) return stamp
+  }
+  const stamps = [...text.matchAll(new RegExp(ISO_STAMP.source, 'g'))]
+    .map((match) => stampOf(match[0]))
+    .filter((stamp): stamp is number => stamp !== null)
+  return stamps.length > 0 ? Math.max(...stamps) : null
+}
+
+/** The watchdog's own nudges and escalations: never evidence that anyone resumed a task. */
+function isWatchdogMail(message: RawInboxMessage): boolean {
+  const text = `${message.subject ?? ''}\n${message.body ?? ''}`
+  return text.includes(WATCHDOG_MARKER) || text.includes(WATCHDOG_ESCALATE_MARKER)
+}
+
+/** The interrupted task's own chain, so an unrelated downstream reply is not read as a resume. */
+function chainChatIds(input: WatchdogScanInput, rootChatId: string): Set<string> {
+  const ids = new Set<string>([rootChatId])
+  for (const row of input.sessions) {
+    if (row.rootChatId === rootChatId) ids.add(row.chatId)
+  }
+  return ids
 }
 
 /**
@@ -328,12 +364,25 @@ function resumedSince(input: WatchdogScanInput, facts: QuotaFacts): boolean {
     if (facts.dispatchId && worker.dispatchId.startsWith(`${facts.dispatchId}_`)) return true
     if (interruptedChat && workerSessionOf(input, worker) === interruptedChat) return true
   }
+  const chain = facts.coordinator ? chainChatIds(input, facts.coordinator) : new Set<string>()
   for (const message of input.inbox) {
     if (message.id === facts.message.id) continue
     if (mailTime(message) <= facts.resumeAt) continue
+    // The watchdog mailing the coordinator is not the coordinator resuming anything.
+    if (isWatchdogMail(message)) continue
     const from = normalizeSessionId(message.from_handle)
     const to = normalizeSessionId(message.to_handle)
-    if (facts.coordinator && (from === facts.coordinator || to === facts.coordinator)) return true
+    const sameThread =
+      Boolean(facts.message.thread_id) && message.thread_id === facts.message.thread_id
+    const fromChain = from !== null && chain.has(from)
+    const toChain = to !== null && chain.has(to)
+    // Only a real reply inside this task's own chain counts: the coordinator answering it, or a
+    // downstream session reporting back to the coordinator.
+    const coordinatorReply =
+      facts.coordinator !== null &&
+      ((from === facts.coordinator && (toChain || sameThread)) ||
+        (to === facts.coordinator && (fromChain || sameThread)))
+    if (coordinatorReply) return true
     if (interruptedChat && (from === interruptedChat || to === interruptedChat)) return true
     const text = `${message.subject ?? ''}\n${message.body ?? ''}`
     if (facts.taskId && text.includes(facts.taskId)) return true
@@ -408,6 +457,37 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
 
 /* ------------------------------------------------------------------ probe 2: workers */
 
+/** The latest real activity any agent row reports for one session, or null when none does. */
+function agentActivityOf(input: WatchdogScanInput, session: string | null): number | null {
+  if (!session) return null
+  let latest: number | null = null
+  for (const agent of input.agents) {
+    if (normalizeSessionId(agent.orcaSessionId) !== session) continue
+    const stamp = stampOf(agent.updatedAt)
+    if (stamp !== null && (latest === null || stamp > latest)) latest = stamp
+  }
+  return latest
+}
+
+/**
+ * The newest timestamp that really exists for one worker. A missing timestamp is `null`, never
+ * `0`: an invented epoch would make every quiet worker look stalled forever.
+ */
+function lastActivityOf(
+  input: WatchdogScanInput,
+  session: string | null,
+  chat: RawChat | undefined,
+  worker: RawWorker,
+): number | null {
+  const candidates = [chat?.lastActivityAt, agentActivityOf(input, session), worker.startedAt]
+  let latest: number | null = null
+  for (const candidate of candidates) {
+    const stamp = stampOf(candidate)
+    if (stamp !== null && (latest === null || stamp > latest)) latest = stamp
+  }
+  return latest
+}
+
 function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
@@ -417,8 +497,8 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
     const terminalState = (worker.terminalState ?? '').trim().toLowerCase()
     const session = workerSessionOf(input, worker)
     const chat = session ? chats.get(session) : undefined
-    const lastActivityAt = chat?.lastActivityAt ?? worker.startedAt ?? 0
-    const silentFor = options.now - lastActivityAt
+    const lastActivityAt = lastActivityOf(input, session, chat, worker)
+    const silentFor = lastActivityAt === null ? null : options.now - lastActivityAt
     const base = {
       id: `worker_stalled_or_orphan:${worker.dispatchId}`,
       kind: 'worker_stalled_or_orphan' as const,
@@ -442,7 +522,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
       continue
     }
 
-    const settled = liveness === 'exited' || !LIVE_WORKER_STATES.has(state)
+    const settled = SETTLED_WORKER_STATES.has(state) || liveness === 'exited'
     if (terminalState === 'reclaimable' && settled) {
       alerts.push({
         ...base,
@@ -455,7 +535,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
       continue
     }
 
-    if (LIVE_WORKER_STATES.has(state) && silentFor > WATCHDOG_STALL_MS) {
+    if (LIVE_WORKER_STATES.has(state) && silentFor !== null && silentFor > WATCHDOG_STALL_MS) {
       alerts.push({
         ...base,
         subKind: 'stalled_worker',
@@ -475,6 +555,9 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
   const staleMs = Math.max(1, options.staleHours) * 3_600_000
+  // Without an orchestrator bot there is no orchestration chain to police: a plain downstream
+  // session is not「非编排下游」and nobody could act on a needs-you or ghost finding.
+  const orchestrator = resolveBot(input.bots, input.orchestratorBot)
 
   for (const binding of input.bindings) {
     const target = normalizeSessionId(binding.targetChatId)
@@ -515,7 +598,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       status: 'open' as WatchdogAlertStatus,
     }
 
-    if (session.itemStatuses.includes('needs_you')) {
+    if (orchestrator && session.itemStatuses.includes('needs_you')) {
       alerts.push({
         ...base,
         id: `orphan_chat_or_item:downstream_needs_you:${session.chatId}`,
@@ -529,10 +612,12 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
 
     const silentOnlyKeepalive =
       session.activeWorkerCount === 0 &&
+      session.itemStatuses.length > 0 &&
       session.itemStatuses.every((status) => status === 'planned') &&
       session.lastActivityAt !== null &&
       options.now - session.lastActivityAt > staleMs
-    const upstreamGone = session.rootClosed || session.rootReclaimed
+    // A downstream tree that still runs a worker is not orphaned by its upstream closing.
+    const upstreamGone = (session.rootClosed || session.rootReclaimed) && session.activeWorkerCount === 0
     if (upstreamGone || silentOnlyKeepalive) {
       alerts.push({
         ...base,
@@ -548,6 +633,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     }
 
     const ghost =
+      Boolean(orchestrator) &&
       session.itemStatuses.includes('in_progress') &&
       session.activeWorkerCount === 0 &&
       (session.lastActivityAt === null || options.now - session.lastActivityAt > WATCHDOG_STALL_MS)
@@ -568,13 +654,24 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
 
 /* ------------------------------------------------------------------ probe 4: worktrees */
 
+/**
+ * A worker that still owns its worktree: anything not settled or stopped, plus a worker whose
+ * liveness could not be verified (killing or reclaiming that one would be blind).
+ */
+function holdsWorktree(worker: RawWorker): boolean {
+  const liveness = (worker.liveness ?? 'live').trim().toLowerCase()
+  if (liveness === 'unverifiable') return true
+  const state = workerStateOf(worker)
+  return !SETTLED_WORKER_STATES.has(state) && !STOPPED_WORKER_STATES.has(state)
+}
+
 function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
   const staleMs = Math.max(WORKTREE_MIN_STALE_HOURS, options.staleHours) * 3_600_000
   const busyPaths = new Set(
     input.workers
-      .filter((worker) => isLiveWorker(worker))
+      .filter((worker) => holdsWorktree(worker))
       .map((worker) => workspacePathOf(worker.workspace))
       .filter((path): path is string => Boolean(path)),
   )
@@ -584,24 +681,51 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
     if (path.length === 0) continue
     if (worktree.isMainWorktree === true || worktree.botHome === true) continue
     if (busyPaths.has(path)) continue
+    const worktreeAgents = worktree.agents ?? []
+    const agentRows = input.agents.filter((agent) => (agent.worktreeId ?? '') === worktree.worktreeId)
     // A folder Orca never opened a session in is not this plugin's business.
-    const sessionIds = (worktree.agents ?? [])
+    const sessionIds = worktreeAgents
       .map((agent) => normalizeSessionId(agent.orcaSessionId))
       .filter((id): id is string => Boolean(id))
-    if (sessionIds.length === 0) continue
+    if (sessionIds.length === 0 && agentRows.length === 0) continue
+    // An open pane — in `worktree ps` or in `agent list` — means a person is working in there.
+    const openAgentStates = [...worktreeAgents, ...agentRows]
+      .map((agent) => (agent.state ?? '').trim().toLowerCase())
+      .filter((state) => state.length > 0 && !CLOSED_AGENT_STATES.has(state))
+    if (openAgentStates.length > 0) continue
     const openSessions = sessionIds.filter((id) => chats.get(id)?.closed !== true)
-    if (openSessions.length > 0) {
-      const lastActivityAt = Math.max(...openSessions.map((id) => chats.get(id)?.lastActivityAt ?? 0))
-      if (options.now - lastActivityAt <= staleMs) continue
+    const openAgents = agentRows.filter(
+      (agent) => !CLOSED_AGENT_STATES.has((agent.state ?? '').trim().toLowerCase()),
+    )
+    if (openSessions.length > 0 || openAgents.length > 0) {
+      // Only real timestamps count: an unknown activity is never「很久没动」.
+      const activities: number[] = []
+      for (const id of openSessions) {
+        const stamp = stampOf(chats.get(id)?.lastActivityAt)
+        if (stamp !== null) activities.push(stamp)
+      }
+      for (const agent of openAgents) {
+        const stamp = stampOf(agent.updatedAt)
+        if (stamp !== null) activities.push(stamp)
+      }
+      if (activities.length === 0) continue
+      if (options.now - Math.max(...activities) <= staleMs) continue
     }
 
     const probe = input.gitProbes[path]
     const reasons: string[] = []
-    if (probe?.isDirty) reasons.push(`未提交改动 ${probe.changedFiles.length} 个文件`)
-    if ((probe?.aheadCount ?? 0) > 0) reasons.push(`未推送提交 ${probe.aheadCount} 个`)
-    if (probe && !probe.hasUpstream) reasons.push('无上游分支')
-    if (probe?.error) reasons.push(`Git 探测失败：${probe.error}`)
-    const verdict = reasons.length > 0 ? `存在${reasons.join('、')}` : '干净'
+    let verdict: string
+    if (!probe) {
+      // Never report「干净」for a worktree nobody probed: that would invite a blind delete.
+      verdict = 'Git 状态未探测（待人工核查）'
+    } else if (probe.error) {
+      verdict = `Git 状态探测失败（待人工核查）：${probe.error}`
+    } else {
+      if (probe.isDirty) reasons.push(`未提交改动 ${probe.changedFiles.length} 个文件`)
+      if (probe.aheadCount > 0) reasons.push(`未推送提交 ${probe.aheadCount} 个`)
+      if (!probe.hasUpstream) reasons.push('无上游分支')
+      verdict = reasons.length > 0 ? `存在${reasons.join('、')}` : '干净'
+    }
     const branch = worktree.branch ?? '（无分支）'
     alerts.push({
       id: `orphan_worktree:${path}`,
@@ -690,8 +814,11 @@ export function applyWatchdogState(
   return alerts.map((alert) => {
     const entry = stateEntry(alert, state[alert.id])
     const next: WatchdogAlert = { ...alert, attempts: entry.attempts ?? 0, status: 'open' }
+    // The second attempt keeps its own cooldown: the breaker only shows once that window is over.
+    const cooling =
+      entry.lastDispatchedAt !== undefined && now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
     if (entry.ignoredUntil !== undefined && entry.ignoredUntil > now) next.status = 'ignored'
-    else if ((entry.attempts ?? 0) >= alert.maxAttempts) {
+    else if ((entry.attempts ?? 0) >= alert.maxAttempts && !cooling) {
       next.status = alert.remediationMode === 'escalate_only' ? 'escalated' : 'circuit_broken'
     } else if (entry.escalatedAt !== undefined) next.status = 'escalated'
     else if ((entry.attempts ?? 0) > 0) next.status = 'auto_dispatched'
@@ -808,12 +935,17 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
 
     const attempts = entry.attempts ?? 0
     const redLine = alert.remediationMode === 'escalate_only'
-    if (redLine || attempts >= alert.maxAttempts) {
+    const cooling =
+      entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
+    // The second attempt gets its own cooldown window: the breaker only trips once that window has
+    // expired and the finding is still there.
+    if (redLine || (attempts >= alert.maxAttempts && !cooling)) {
       next.status = redLine ? 'escalated' : 'circuit_broken'
       if (entry.escalatedAt === undefined) {
         entry.escalatedAt = input.now
         if (input.orchestrator) {
-          actions.push(escalationHandoff(alert, input.orchestrator))
+          // `next` carries the real attempt count, so the escalation never says「已自动催办 0 次」.
+          actions.push(escalationHandoff(next, input.orchestrator))
           next.lastActionMessage = '已升级给编排 Bot 与 owner'
         } else {
           next.lastActionMessage = '已提醒 owner（未配置编排 Bot）'
@@ -838,8 +970,6 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       continue
     }
 
-    const cooling =
-      entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
     if (cooling) {
       next.status = attempts > 0 ? 'auto_dispatched' : 'open'
       next.lastActionAt = entry.lastDispatchedAt
