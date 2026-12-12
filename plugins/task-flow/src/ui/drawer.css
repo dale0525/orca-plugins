@@ -221,3 +221,150 @@
   outline: 2px solid var(--tf-ring);
   outline-offset: 2px;
 }
+
+/* ---------------------------------------------------------------- health watchdog */
+
+/* The compact「巡检 N」pill both top bars show only while there is at least one finding. */
+.tf-watchdog-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-watchdog-pill:hover {
+  background: var(--tf-hover);
+}
+
+.tf-watchdog-pill--danger {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+.tf-watchdog-pill--warning {
+  border-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+}
+
+.tf-wd-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tf-wd-toolbar__btn {
+  gap: 4px;
+}
+
+.tf-wd-notice {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-wd-group__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-surface);
+}
+
+.tf-wd-group__title {
+  color: var(--tf-text);
+}
+
+.tf-wd-group__body {
+  display: flex;
+  flex-direction: column;
+}
+
+.tf-wd-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.tf-wd-card + .tf-wd-card {
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-wd-card__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tf-wd-card__title {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-wd-card__detail {
+  margin: 0;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.tf-wd-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tf-wd-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.tf-wd-card__btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.tf-wd-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 24px 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  text-align: center;
+}
+
+.tf-wd-empty__title {
+  margin: 0;
+}

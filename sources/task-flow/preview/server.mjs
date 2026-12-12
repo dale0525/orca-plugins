@@ -38,11 +38,15 @@ function landingPage() {
     ['视图 A · 首次加载骨架', '/src/panel/index.html?theme=dark&scenario=loading'],
     ['视图 A · 拉取失败', '/src/panel/index.html?theme=dark&scenario=error'],
     ['视图 A · 配置抽屉', '/src/panel/index.html?theme=dark&open=drawer'],
+    ['视图 A · 健康巡检抽屉（暗色）', '/src/panel/index.html?theme=dark&open=watchdog'],
+    ['视图 A · 健康巡检抽屉（亮色）', '/src/panel/index.html?theme=light&open=watchdog'],
     ['视图 B · 5 列看板（暗色 1440px）', '/src/editor/index.html?theme=dark&width=1440'],
     ['视图 B · 5 列看板（亮色 1280px）', '/src/editor/index.html?theme=light&width=1280'],
     ['视图 B · 看板（暗色 1280px）', '/src/editor/index.html?theme=dark&width=1280'],
     ['视图 B · 筛选无命中 / 空态', '/src/editor/index.html?theme=dark&scenario=empty'],
     ['视图 B · 配置抽屉', '/src/editor/index.html?theme=dark&open=drawer'],
+    ['视图 B · 健康巡检抽屉（暗色）', '/src/editor/index.html?theme=dark&open=watchdog&width=1440'],
+    ['视图 B · 健康巡检抽屉（亮色）', '/src/editor/index.html?theme=light&open=watchdog&width=1280'],
     ['视图 C · 收尾保护确认弹窗（暗色）', '/src/editor/index.html?theme=dark&open=modal&width=1440'],
     ['视图 C · 收尾保护确认弹窗（亮色）', '/src/editor/index.html?theme=light&open=modal&width=1280'],
   ]
@@ -74,7 +78,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=drawer 会打开配置抽屉；?scenario=empty|loading|error 切换边界态。</p>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error 切换边界态。</p>
   </body>
 </html>`
 }

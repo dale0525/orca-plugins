@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "编排会话关联面板与 5 列全宽 Todo 泳道看板：只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
@@ -18,7 +18,8 @@
     { "kind": "storage:own" },
     { "kind": "settings:own" },
     { "kind": "workspace:read" },
-    { "kind": "agent:read" }
+    { "kind": "agent:read" },
+    { "kind": "notifications:show" }
   ],
   "contributes": {
     "panels": [
@@ -144,6 +145,38 @@
         "default": "",
         "maxLength": 1024,
         "placeholder": "留空使用 PATH 上的 orca"
+      },
+      {
+        "key": "watchdogEnabled",
+        "title": "启用健康巡检（Watchdog）",
+        "description": "后台定期巡检额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "watchdogIntervalMinutes",
+        "title": "巡检间隔（分钟）",
+        "description": "后台巡检与自治判定的间隔，1–60 分钟。",
+        "type": "number",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 60
+      },
+      {
+        "key": "watchdogAutoDispatch",
+        "title": "自动分派编排 Bot 自治",
+        "description": "发现安全可逆异常时静默触发处置（安全释放终态 Worker、给编排 Bot 发结构化处置指令）。同一告警 15 分钟冷却，2 次未恢复即熔断升级。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "watchdogStaleHours",
+        "title": "残留下游静默阈值（小时）",
+        "description": "下游会话只剩 planned 保活 Item 且静默超过该时长时判定为残留，1–168 小时。",
+        "type": "number",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 168
       }
     ]
   }

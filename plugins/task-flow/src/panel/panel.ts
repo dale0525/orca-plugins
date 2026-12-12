@@ -11,6 +11,7 @@ import {
   type WorktreeNode,
 } from '../protocol.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
+import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
   escapeHtml,
   formatDuration,
@@ -37,6 +38,8 @@ const main = must('panel-main')
 const syncStatus = must('sync-status')
 const refreshButton = must<HTMLButtonElement>('manual-refresh')
 const drawerRoot = must('drawer-root')
+const watchdogRoot = must('watchdog-drawer-root')
+const watchdogPill = must<HTMLButtonElement>('watchdog-pill')
 const toastElement = must('toast')
 
 chevron.innerHTML = icon('chevron-down', 16)
@@ -58,7 +61,41 @@ const drawer = mountSettingsDrawer(drawerRoot, {
     showToast('配置已保存', 1500)
     void load(true)
   },
+  onScanned: (watchdog) => {
+    if (snapshot) snapshot = { ...snapshot, watchdog }
+    renderWatchdogPill()
+  },
 })
+
+const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
+  snapshot: () => snapshot,
+  background: document.querySelector<HTMLElement>('.tf-panel') ?? undefined,
+  onWatchdog: (watchdog) => {
+    if (snapshot) snapshot = { ...snapshot, watchdog }
+    renderWatchdogPill()
+  },
+  onJump: ({ chatId }) => {
+    if (chatId) void openNode(chatId)
+  },
+})
+
+/** The「巡检 N」pill stays out of the top bar entirely while the scan finds nothing. */
+function renderWatchdogPill(): void {
+  const watchdog = snapshot?.watchdog
+  const total = watchdog?.enabled ? watchdog.counts.total : 0
+  if (!watchdog || total === 0) {
+    watchdogPill.classList.add('tf-hidden')
+    watchdogPill.innerHTML = ''
+    watchdogPill.removeAttribute('title')
+    return
+  }
+  const critical = watchdog.counts.critical
+  watchdogPill.className = `tf-watchdog-pill ${critical > 0 ? 'tf-watchdog-pill--danger' : 'tf-watchdog-pill--warning'}`
+  watchdogPill.innerHTML = `${icon('warning', 12)}<span>巡检 ${total}</span>`
+  const title = `健康巡检：${critical} 项红线 · ${total - critical} 项待处置（点击查看）`
+  watchdogPill.title = title
+  watchdogPill.setAttribute('aria-label', title)
+}
 
 function showToast(message: string, ms = 3000): void {
   if (toastTimer) clearTimeout(toastTimer)
@@ -374,8 +411,10 @@ function render(): void {
   renderDrift()
   renderError()
   renderMain()
+  renderWatchdogPill()
   renderFooter()
   drawer.refresh()
+  watchdogDrawer.refresh()
 }
 
 async function load(force = false): Promise<void> {
@@ -523,6 +562,7 @@ select.addEventListener('change', () => {
 })
 
 settingsButton.addEventListener('click', () => drawer.open())
+watchdogPill.addEventListener('click', () => watchdogDrawer.open(watchdogPill))
 openBoardButton.addEventListener('click', () => void openBoard())
 refreshButton.addEventListener('click', () => void refreshNow())
 

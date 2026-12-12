@@ -1,20 +1,30 @@
 // The one settings drawer both surfaces open from their gear button: orchestrator/closeout bot,
 // the prompt-protocol hook, the poll interval and the archive fold window. It reads the current
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
-import type { SettingsView, Snapshot } from '../protocol.ts'
+import type { SettingsView, Snapshot, WatchdogView } from '../protocol.ts'
 import { escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
 
 export type DrawerHost = {
   snapshot(): Snapshot | null
   onSaved(settings: SettingsView): void
+  /** The fresh view after「立即巡检」, so the surface's pill stays in step. */
+  onScanned?(watchdog: WatchdogView): void
   /** The surface the drawer covers: hidden from assistive tech and made inert while it is open. */
   background?: HTMLElement
 }
 
 type FormValues = Pick<
   SettingsView,
-  'orchestratorBot' | 'closeoutBot' | 'enablePromptProtocolHook' | 'refreshSeconds' | 'autoCollapseArchivedHours'
+  | 'orchestratorBot'
+  | 'closeoutBot'
+  | 'enablePromptProtocolHook'
+  | 'refreshSeconds'
+  | 'autoCollapseArchivedHours'
+  | 'watchdogEnabled'
+  | 'watchdogIntervalMinutes'
+  | 'watchdogAutoDispatch'
+  | 'watchdogStaleHours'
 >
 
 const FOCUSABLE = 'button:not(:disabled), select, input, [tabindex]:not([tabindex="-1"])'
@@ -54,6 +64,10 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       enablePromptProtocolHook: settings?.enablePromptProtocolHook ?? true,
       refreshSeconds: settings?.refreshSeconds ?? 15,
       autoCollapseArchivedHours: settings?.autoCollapseArchivedHours ?? 24,
+      watchdogEnabled: settings?.watchdogEnabled ?? true,
+      watchdogIntervalMinutes: settings?.watchdogIntervalMinutes ?? 5,
+      watchdogAutoDispatch: settings?.watchdogAutoDispatch ?? true,
+      watchdogStaleHours: settings?.watchdogStaleHours ?? 4,
     }
   }
 
@@ -119,6 +133,49 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                 <p class="tf-field__hint">「已完成」列里超过该时长且已回收的卡片自动折叠。</p>
               </div>
             </section>
+            <section class="tf-field-group">
+              <div class="tf-field tf-field--inline">
+                <div class="tf-field__text">
+                  <span class="tf-field__label">健康巡检（Watchdog）</span>
+                  <span class="tf-field__hint">后台定期核查额度未续跑、僵死 Worker、残留会话与孤儿 Worktree。</span>
+                </div>
+                <label class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="watchdogEnabled"${current.watchdogEnabled ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">启用健康巡检</span>
+                </label>
+              </div>
+              <div class="tf-field">
+                <label class="tf-field__label" for="tf-watchdog-interval">巡检间隔（分钟）</label>
+                <input class="tf-input" id="tf-watchdog-interval" type="number" min="1" max="60" step="1" data-field="watchdogIntervalMinutes" value="${escapeHtml(String(current.watchdogIntervalMinutes))}" />
+                <p class="tf-field__hint">1–60 分钟；面板刷新时复用已采集数据，不额外增加 CLI 调用。</p>
+              </div>
+              <div class="tf-field tf-field--inline">
+                <div class="tf-field__text">
+                  <span class="tf-field__label">自动分派编排 Bot 自治</span>
+                  <span class="tf-field__hint">安全释放终态 Worker；其余异常发结构化处置指令，同一告警 15 分钟冷却、2 次未恢复即熔断升级。</span>
+                </div>
+                <label class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="watchdogAutoDispatch"${current.watchdogAutoDispatch ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">自动分派编排 Bot 自治</span>
+                </label>
+              </div>
+              <div class="tf-field">
+                <label class="tf-field__label" for="tf-watchdog-stale">残留下游静默阈值（小时）</label>
+                <input class="tf-input" id="tf-watchdog-stale" type="number" min="1" max="168" step="1" data-field="watchdogStaleHours" value="${escapeHtml(String(current.watchdogStaleHours))}" />
+                <p class="tf-field__hint">下游会话只剩 planned 保活 Item 且静默超过该时长时判定为残留。</p>
+              </div>
+              <div class="tf-field tf-field--inline">
+                <div class="tf-field__text">
+                  <span class="tf-field__label">立即巡检</span>
+                  <span class="tf-field__hint" data-role="watchdog-notice">按当前数据重扫一次，不修改任何设置。</span>
+                </div>
+                <button class="tf-secondary-btn" type="button" data-role="watchdog-now">立即巡检</button>
+              </div>
+            </section>
           </div>
           <footer class="tf-drawer__foot">
             <button class="tf-ghost-btn" type="button" data-role="drawer-cancel">取消</button>
@@ -159,12 +216,35 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const hook = pick<HTMLInputElement>('enablePromptProtocolHook')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
     const hours = pick<HTMLInputElement>('autoCollapseArchivedHours')
+    const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
+    const watchdogInterval = pick<HTMLInputElement>('watchdogIntervalMinutes')
+    const watchdogAuto = pick<HTMLInputElement>('watchdogAutoDispatch')
+    const watchdogStale = pick<HTMLInputElement>('watchdogStaleHours')
     return {
       orchestratorBot: orchestrator?.value ?? '',
       closeoutBot: closeout?.value ?? '',
       enablePromptProtocolHook: hook?.checked ?? true,
       refreshSeconds: Number(refresh?.value ?? 15),
       autoCollapseArchivedHours: Number(hours?.value ?? 24),
+      watchdogEnabled: watchdogOn?.checked ?? true,
+      watchdogIntervalMinutes: Number(watchdogInterval?.value ?? 5),
+      watchdogAutoDispatch: watchdogAuto?.checked ?? true,
+      watchdogStaleHours: Number(watchdogStale?.value ?? 4),
+    }
+  }
+
+  /**「立即巡检」: scan now without touching the form or saving anything. */
+  const rescan = async (): Promise<void> => {
+    const notice = root.querySelector<HTMLElement>('[data-role="watchdog-notice"]')
+    if (notice) notice.textContent = '巡检中…'
+    try {
+      const answer = await orca.plugin.request('taskflow.runWatchdogNow', {}, { timeoutMs: 60_000 })
+      if (notice) notice.textContent = answer.message
+      host.onScanned?.(answer.watchdog)
+    } catch (failure) {
+      if (notice) {
+        notice.textContent = `巡检失败：${failure instanceof Error ? failure.message : String(failure)}`
+      }
     }
   }
 
@@ -195,6 +275,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     if (role === 'drawer-close' || role === 'drawer-cancel') close()
     else if (role === 'drawer-backdrop' && event.target === target) close()
     else if (role === 'drawer-save') void save()
+    else if (role === 'watchdog-now') void rescan()
   })
 
   // The listener lives on `document`, so a click on any blank area of the drawer (which moves focus

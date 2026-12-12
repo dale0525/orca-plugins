@@ -14,6 +14,19 @@ import {
 import { buildGraph, normalizeSessionId, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
 import { createOrcaCli, type OrcaCli } from './orca-cli.ts'
 import { decidePromptHook } from './prompt-hook.ts'
+import {
+  applyWatchdogState,
+  collectWatchdogInput,
+  planWatchdogActions,
+  pruneWatchdogState,
+  scanWatchdog,
+  watchdogSignature,
+  watchdogView,
+  WATCHDOG_IGNORE_MS,
+  type WatchdogAction,
+  type WatchdogAlertState,
+  type WatchdogState,
+} from './watchdog.ts'
 import type {
   BoardCard,
   CloseoutInspection,
@@ -27,6 +40,8 @@ import type {
   SettingsView,
   Snapshot,
   StoredCardState,
+  WatchdogAlert,
+  WatchdogView,
 } from './protocol.ts'
 
 const STATUS_BAR_ID = 'task-flow-status'
@@ -47,9 +62,13 @@ export const DEFAULT_SETTINGS: SettingsView = {
   autoCollapseArchivedHours: 24,
   enablePromptProtocolHook: true,
   orcaCli: '',
+  watchdogEnabled: true,
+  watchdogIntervalMinutes: 5,
+  watchdogAutoDispatch: true,
+  watchdogStaleHours: 4,
 }
 
-type StoredState = { cards: Record<string, StoredCardState> }
+type StoredState = { cards: Record<string, StoredCardState>; watchdog: WatchdogState }
 
 export type RuntimeDeps = {
   cli?: OrcaCli
@@ -90,6 +109,16 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
         ? raw.enablePromptProtocolHook
         : DEFAULT_SETTINGS.enablePromptProtocolHook,
     orcaCli: text(raw.orcaCli, DEFAULT_SETTINGS.orcaCli),
+    watchdogEnabled:
+      typeof raw.watchdogEnabled === 'boolean' ? raw.watchdogEnabled : DEFAULT_SETTINGS.watchdogEnabled,
+    watchdogIntervalMinutes: Math.round(
+      clampNumber(raw.watchdogIntervalMinutes, DEFAULT_SETTINGS.watchdogIntervalMinutes, 1, 60),
+    ),
+    watchdogAutoDispatch:
+      typeof raw.watchdogAutoDispatch === 'boolean'
+        ? raw.watchdogAutoDispatch
+        : DEFAULT_SETTINGS.watchdogAutoDispatch,
+    watchdogStaleHours: clampNumber(raw.watchdogStaleHours, DEFAULT_SETTINGS.watchdogStaleHours, 1, 168),
   }
 }
 
@@ -139,7 +168,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const warnings: string[] = []
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
-  let stored: StoredState = { cards: {} }
+  let stored: StoredState = { cards: {}, watchdog: {} }
   let selectedChatId: string | null = null
   let lastSnapshot: Snapshot | null = null
   let lastSnapshotAt = 0
@@ -161,6 +190,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null
+  let watchdogRunning = false
+  let lastWatchdogAlerts: WatchdogAlert[] = []
+  let lastWatchdogScanAt: number | null = null
   let inFlight: Promise<Snapshot | null> | null = null
   let refreshQueued = false
   let disposed = false
@@ -230,7 +263,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const cardState = (cardId: string): StoredCardState => stored.cards[cardId] ?? {}
 
   const setCardState = async (cardId: string, next: StoredCardState): Promise<void> => {
-    stored = { cards: { ...stored.cards, [cardId]: next } }
+    stored = { ...stored, cards: { ...stored.cards, [cardId]: next } }
     await persist()
   }
 
@@ -420,6 +453,45 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return ids
   }
 
+  /** What both surfaces read for the health watchdog; counts are derived, never stored. */
+  const watchdogNowView = (): WatchdogView =>
+    watchdogView(lastWatchdogAlerts, {
+      enabled: settings.watchdogEnabled,
+      lastScanAt: lastWatchdogScanAt,
+    })
+
+  /**
+   * The health scan over the data this refresh already collected: it issues no CLI call of its
+   * own, so the panel's cadence and the watchdog's cadence stay independent. The persisted history
+   * is re-applied on top, and history for a finding that is gone is dropped here.
+   */
+  const scanForWatchdog = (graph: GraphResult, input: GraphInput): void => {
+    if (!settings.watchdogEnabled) {
+      lastWatchdogAlerts = []
+      lastWatchdogScanAt = null
+      return
+    }
+    const found = scanWatchdog(
+      collectWatchdogInput({
+        orchestratorBot: settings.orchestratorBot,
+        bots: input.bots,
+        chatsByBot: input.chatsByBot,
+        worktrees: input.worktrees,
+        workers: input.workers,
+        workerDetails: input.workerDetails,
+        inbox: input.inbox,
+        bindings: input.bindings,
+        gitProbes: input.gitProbes,
+        trees: graph.trees,
+        cards: graph.cards,
+      }),
+      { now: now(), staleHours: settings.watchdogStaleHours },
+    )
+    stored = { ...stored, watchdog: pruneWatchdogState(stored.watchdog, found.map((alert) => alert.id)) }
+    lastWatchdogScanAt = now()
+    lastWatchdogAlerts = applyWatchdogState(found, stored.watchdog, now())
+  }
+
   const snapshotOf = (graph: GraphResult, input: GraphInput): Snapshot => {
     const tree = graph.focus.chatId
       ? (graph.trees.find((candidate) => candidate.root.chatId === graph.focus.chatId) ?? null)
@@ -439,6 +511,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
       settings,
       statusBar: graph.statusBar,
+      watchdog: watchdogNowView(),
       warnings: [...warnings],
     }
   }
@@ -449,6 +522,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const firstPass = buildGraph(input)
     const probes = await probeAll(probePathsFor(firstPass))
     let graph = buildGraph({ ...input, gitProbes: probes })
+    scanForWatchdog(graph, input)
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
 
@@ -456,6 +530,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const changed = await advanceCleanups(snapshot)
     if (changed) {
       graph = buildGraph({ ...input, gitProbes: probes, cardStates: stored.cards })
+      scanForWatchdog(graph, input)
       snapshot = snapshotOf(graph, input)
     }
     return snapshot
@@ -463,15 +538,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const updateStatusBar = async (snapshot: Snapshot): Promise<void> => {
     const { needsConfirm, blocked } = snapshot.statusBar
+    const critical = snapshot.watchdog.counts.critical
     const parts: string[] = []
     if (needsConfirm > 0) parts.push(`待确认 ${needsConfirm}`)
     if (blocked > 0) parts.push(`阻塞 ${blocked}`)
+    if (critical > 0) parts.push(`巡检 ${critical}`)
     const text = parts.length > 0 ? parts.join(' · ') : 'Task Flow'
     await orca.host
       .call('statusBar.update', {
         id: STATUS_BAR_ID,
         text,
-        tone: blocked > 0 ? 'danger' : needsConfirm > 0 ? 'warning' : 'neutral',
+        tone: blocked > 0 || critical > 0 ? 'danger' : needsConfirm > 0 ? 'warning' : 'neutral',
         tooltip:
           parts.length > 0 ? `${parts.join('，')}（点击打开全宽看板）` : 'Task Flow：暂无待确认或阻塞',
       })
@@ -695,10 +772,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const raw = await orca.storage.get(STORAGE_KEY).catch(() => null)
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const cards = (raw as { cards?: unknown }).cards
+      const watchdog = (raw as { watchdog?: unknown }).watchdog
       stored = {
         cards:
           cards && typeof cards === 'object' && !Array.isArray(cards)
             ? (cards as Record<string, StoredCardState>)
+            : {},
+        watchdog:
+          watchdog && typeof watchdog === 'object' && !Array.isArray(watchdog)
+            ? (watchdog as WatchdogState)
             : {},
       }
     }
@@ -727,6 +809,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       bots: [],
       settings,
       statusBar: { needsConfirm: 0, blocked: 0 },
+      watchdog: watchdogNowView(),
       warnings: [...warnings],
     }
   }
@@ -749,6 +832,155 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (opened) return `已打开全宽看板（锚点文件：${path}）`
     await showPanel()
     return `打开看板失败，已改为打开右侧面板；也可以在 + 菜单里新建「Task Flow 看板」（锚点文件：${path}）`
+  }
+
+  // --- health watchdog ---------------------------------------------------------------------
+
+  /** The configured orchestrator bot, resolved from the latest snapshot's bot list. */
+  const orchestratorTarget = (): { botName: string; chatId: string | null } | null => {
+    const needle = settings.orchestratorBot.trim()
+    if (needle.length === 0) return null
+    const bots = lastSnapshot?.bots ?? []
+    const bot =
+      bots.find((candidate) => candidate.id === needle) ??
+      bots.find((candidate) => candidate.name === needle) ??
+      bots.find((candidate) => candidate.name.toLowerCase() === needle.toLowerCase())
+    if (!bot) return { botName: needle, chatId: null }
+    const session = lastSnapshot?.sessions.find((candidate) => candidate.botId === bot.id)
+    return { botName: bot.name, chatId: session?.chatId ?? null }
+  }
+
+  const publishWatchdog = async (snapshot: Snapshot | null): Promise<void> => {
+    const base = snapshot ?? lastSnapshot
+    if (!base) return
+    const next: Snapshot = { ...base, watchdog: watchdogNowView() }
+    lastSnapshot = next
+    lastSnapshotAt = now()
+    await updateStatusBar(next)
+    if (panelActive()) orca.panels.post('taskflow.snapshot', next)
+  }
+
+  /** Runs one planned action; a failed release or mail is only logged, the attempt is counted. */
+  const runWatchdogAction = async (action: WatchdogAction): Promise<string | null> => {
+    const client = getCli()
+    switch (action.kind) {
+      case 'release_worker': {
+        const released = await client.releaseWorker(action.dispatchId)
+        return released ? `已释放终态 Worker ${action.dispatchId}` : null
+      }
+      case 'send_handoff': {
+        const sent = await client.sendHandoff({
+          bot: action.bot,
+          ...(action.chat ? { chat: action.chat } : {}),
+          subject: action.subject,
+          body: action.body,
+          type: action.type,
+        })
+        if (!sent.ok) noteWarning(`健康巡检指令发送失败：${sent.message}`)
+        return sent.ok ? `已通知编排 Bot ${action.bot}` : null
+      }
+      case 'notify': {
+        // Fail open: a missing notification permission must never break a scan.
+        await orca.host
+          .call('notifications.show', { title: action.title, body: action.body })
+          .catch(() => null)
+        return '已提醒 owner'
+      }
+      default:
+        return null
+    }
+  }
+
+  /**
+   * One serialized watchdog pass: refresh (which rescans from the data it already collected), plan,
+   * execute the planned actions, persist the history and publish the new view. Concurrent callers
+   * are refused, so a scan can never mail the same nudge twice.
+   */
+  const runWatchdogCycle = async (
+    onlyAlertId?: string,
+  ): Promise<{ ok: boolean; message: string; watchdog: WatchdogView }> => {
+    if (!settings.watchdogEnabled) {
+      return { ok: false, message: '健康巡检已关闭，请先在配置里启用', watchdog: watchdogNowView() }
+    }
+    if (watchdogRunning) {
+      return { ok: false, message: '健康巡检正在执行中', watchdog: watchdogNowView() }
+    }
+    watchdogRunning = true
+    try {
+      const snapshot = await refresh()
+      if (!snapshot) {
+        return { ok: false, message: '健康巡检失败：拿不到快照', watchdog: watchdogNowView() }
+      }
+      const alerts = onlyAlertId
+        ? lastWatchdogAlerts.filter((alert) => alert.id === onlyAlertId)
+        : lastWatchdogAlerts
+      if (onlyAlertId && alerts.length === 0) {
+        return { ok: false, message: '这条告警已经消失', watchdog: watchdogNowView() }
+      }
+
+      const state: WatchdogState = { ...stored.watchdog }
+      if (onlyAlertId) {
+        // A manual retry is an explicit instruction: it bypasses both the cooldown and the ignore.
+        const entry = state[onlyAlertId]
+        if (entry) {
+          state[onlyAlertId] = {
+            signature: entry.signature,
+            attempts: entry.attempts,
+            ...(entry.escalatedAt !== undefined ? { escalatedAt: entry.escalatedAt } : {}),
+          }
+        }
+      }
+
+      const plan = planWatchdogActions({
+        now: now(),
+        alerts,
+        state,
+        autoDispatch: onlyAlertId ? true : settings.watchdogAutoDispatch,
+        orchestrator: orchestratorTarget(),
+      })
+
+      const done: string[] = []
+      for (const action of plan.actions) {
+        const result = await runWatchdogAction(action)
+        if (result) done.push(result)
+      }
+
+      if (onlyAlertId) {
+        const merged: WatchdogState = { ...stored.watchdog }
+        for (const [id, entry] of Object.entries(plan.state)) merged[id] = entry
+        stored = { ...stored, watchdog: merged }
+        lastWatchdogAlerts = lastWatchdogAlerts.map(
+          (alert) => plan.alerts.find((next) => next.id === alert.id) ?? alert,
+        )
+      } else {
+        stored = { ...stored, watchdog: plan.state }
+        lastWatchdogAlerts = plan.alerts
+      }
+      await persist()
+      await publishWatchdog(snapshot)
+
+      return {
+        ok: true,
+        message:
+          done.length > 0
+            ? done.join('；')
+            : alerts.length === 0
+              ? '巡检完成：没有发现异常'
+              : '巡检完成：没有需要立即处置的项',
+        watchdog: watchdogNowView(),
+      }
+    } finally {
+      watchdogRunning = false
+    }
+  }
+
+  const scheduleWatchdog = (): void => {
+    if (watchdogTimer) clearTimeout(watchdogTimer)
+    watchdogTimer = null
+    if (disposed || !settings.watchdogEnabled) return
+    watchdogTimer = setTimeout(() => {
+      void runWatchdogCycle().finally(() => scheduleWatchdog())
+    }, Math.max(1, settings.watchdogIntervalMinutes) * 60_000)
   }
 
   // --- registrations -----------------------------------------------------------------------
@@ -795,6 +1027,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     forgetOrchestratorTerminals(next.orchestratorBot)
     settings = next
+    scheduleWatchdog()
     const snapshot = await refresh()
     return {
       ok: true as const,
@@ -948,6 +1181,67 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }))
 
+  handle('taskflow.runWatchdogNow', (async () => {
+    const result = await runWatchdogCycle()
+    return {
+      ok: result.ok,
+      message: result.message,
+      scannedAt: lastWatchdogScanAt ?? now(),
+      watchdog: result.watchdog,
+    }
+  }))
+
+  handle('taskflow.triggerWatchdogAction', (async (input: { alertId: string }) => {
+    const alertId = (input?.alertId ?? '').trim()
+    if (alertId.length === 0) {
+      return { ok: false as const, message: '缺少告警 id', watchdog: watchdogNowView() }
+    }
+    const alert = lastWatchdogAlerts.find((candidate) => candidate.id === alertId)
+    if (!alert) {
+      return { ok: false as const, message: '这条告警已经消失', watchdog: watchdogNowView() }
+    }
+    if (alert.remediationMode === 'escalate_only') {
+      // A red line only ever escalates, even when a person presses the button by hand.
+      const entry = stored.watchdog[alertId]
+      if (entry && entry.signature === watchdogSignature(alert) && entry.escalatedAt !== undefined) {
+        return { ok: true as const, message: '该红线项已升级过，请人工核实后再决定', watchdog: watchdogNowView() }
+      }
+      const escalated = await runWatchdogCycle(alertId)
+      return {
+        ok: escalated.ok,
+        message: escalated.ok ? '红线项不会自动处置，已升级给编排 Bot 与 owner' : escalated.message,
+        watchdog: escalated.watchdog,
+      }
+    }
+    const result = await runWatchdogCycle(alertId)
+    return { ok: result.ok, message: result.message, watchdog: result.watchdog }
+  }))
+
+  handle('taskflow.ignoreWatchdogAlert', (async (input: { alertId: string; hours?: number }) => {
+    const alertId = (input?.alertId ?? '').trim()
+    const alert = lastWatchdogAlerts.find((candidate) => candidate.id === alertId)
+    if (!alert) {
+      return { ok: false as const, message: '这条告警已经消失', watchdog: watchdogNowView() }
+    }
+    const hours = clampNumber(input?.hours, WATCHDOG_IGNORE_MS / 3_600_000, 1, 168)
+    const signature = watchdogSignature(alert)
+    const previous = stored.watchdog[alertId]
+    const entry: WatchdogAlertState = {
+      ...(previous && previous.signature === signature ? previous : {}),
+      signature,
+      ignoredUntil: now() + hours * 3_600_000,
+    }
+    stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
+    lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
+    await persist()
+    await publishWatchdog(lastSnapshot)
+    return {
+      ok: true as const,
+      message: `已忽略该告警 ${hours} 小时，状态变化后会自动解除`,
+      watchdog: watchdogNowView(),
+    }
+  }))
+
   disposables.push(
     orca.hooks.on('agent.prompt.before', async (event, next) => {
       try {
@@ -991,7 +1285,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   disposables.push(
     orca.settings.onDidChange(() => {
-      void loadSettings().then(() => refresh())
+      void loadSettings().then(() => {
+        scheduleWatchdog()
+        return refresh()
+      })
     }),
   )
 
@@ -1003,6 +1300,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       .catch(() => {})
     await refresh()
     schedule(settings.refreshSeconds * 1000)
+    scheduleWatchdog()
   })()
 
   return {
@@ -1011,6 +1309,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       disposed = true
       if (timer) clearTimeout(timer)
       if (debounceTimer) clearTimeout(debounceTimer)
+      if (watchdogTimer) clearTimeout(watchdogTimer)
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
     },

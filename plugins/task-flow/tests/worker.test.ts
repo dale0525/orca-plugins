@@ -229,7 +229,7 @@ async function settle(worker: TestWorker): Promise<void> {
     if (worker.host.callsOf('statusBar.update').length >= 2) return
     await delay(20)
   }
-  throw new Error('the worker never published a first snapshot')
+  throw new Error(`the worker never published a first snapshot: ${worker.logs.join(' | ')}`)
 }
 
 /** Waits until no poll is running any more, so a call count is a stable baseline. */
@@ -1036,6 +1036,205 @@ test('a card dragged out of the cleanup mid-poll fires none of the stale cleanup
     )
     const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
     assert.equal(snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState, 'cleaning')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the snapshot carries a quiet health watchdog view when nothing is wrong', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.watchdog.enabled, true)
+    assert.deepEqual(snapshot.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    assert.deepEqual(snapshot.watchdog.alerts, [])
+    assert.equal(snapshot.settings.watchdogIntervalMinutes, 5)
+    assert.equal(snapshot.settings.watchdogAutoDispatch, true)
+    assert.equal(snapshot.settings.watchdogStaleHours, 4)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a reclaimable worker is released by the watchdog without mailing anyone', async () => {
+  const target = state()
+  target.workers = [
+    {
+      dispatchId: 'ctx_pm',
+      state: 'succeeded',
+      liveness: 'exited',
+      terminalState: 'reclaimable',
+      agent: 'pi',
+      startedAt: NOW - 60_000,
+      terminal: 'term-pm',
+    },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const result = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(result.ok, true)
+    assert.deepEqual(target.releases, ['ctx_pm'])
+    assert.equal(target.handoffs.length, 0, 'a safe release needs no orchestrator round trip')
+    const alert = result.watchdog.alerts.find((entry) => entry.subKind === 'reclaimable_worker')
+    assert.ok(alert, 'the reclaimable worker shows up in the drawer')
+    assert.equal(alert?.status, 'auto_dispatched')
+    assert.equal(alert?.attempts, 1)
+    assert.equal(alert?.remediationMode, 'auto_release_worker')
+    assert.equal(result.watchdog.counts.warning, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a residual downstream chat is nudged to the orchestrator bot with the watchdog marker', async () => {
+  const target = state()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const result = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(result.ok, true)
+    assert.equal(target.handoffs.length, 1)
+    assert.equal(target.handoffs[0]?.bot, 'Orch')
+    assert.equal(target.handoffs[0]?.chat, 'chat-root')
+    assert.match(target.handoffs[0]?.subject ?? '', /\[task-flow:watchdog\]/)
+    assert.match(target.handoffs[0]?.body ?? '', /自治处置成功请静默闭环/)
+    assert.equal(result.watchdog.alerts[0]?.status, 'auto_dispatched')
+    assert.equal(result.watchdog.alerts[0]?.attempts, 1)
+
+    // The cooldown keeps a second cycle from mailing the same nudge again.
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a critical watchdog finding shows up in the status bar, a warning does not', async () => {
+  const target = state()
+  // The downstream item claims to be in progress, but its tree has no live worker and went quiet.
+  target.workers = []
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 40 * 60_000, home: false, closed: false },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(snapshot.watchdog.counts.critical, 1)
+    const updates = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
+    assert.match(updates.at(-1)?.text ?? '', /巡检 1/)
+    assert.equal(updates.at(-1)?.tone, 'danger')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('ignoring an alert for 24 hours keeps the watchdog from mailing it', async () => {
+  const target = state()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts[0]?.id ?? ''
+    assert.ok(alertId.length > 0)
+    const ignored = await worker.request('taskflow.ignoreWatchdogAlert', { alertId })
+    assert.equal(ignored.ok, true)
+    assert.equal(ignored.watchdog.alerts[0]?.status, 'ignored')
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a manual retry bypasses the cooldown and the third attempt trips the breaker', async () => {
+  const target = state()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const alertId = snapshot.watchdog.alerts[0]?.id ?? ''
+
+    const retried = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(retried.ok, true)
+    assert.equal(target.handoffs.length, 2, 'a manual retry ignores the 15 minute cooldown')
+    assert.match(target.handoffs[1]?.body ?? '', /第 2\/2 次/)
+
+    const broken = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(broken.ok, true)
+    assert.equal(broken.watchdog.alerts[0]?.status, 'circuit_broken')
+    assert.equal(target.handoffs.length, 3)
+    assert.match(target.handoffs[2]?.subject ?? '', /\[task-flow:escalate\]/)
+    assert.equal(worker.host.callsOf('notifications.show').length, 1, 'the owner is told once')
+
+    // Repeating the escalation must not spam the orchestrator or the owner.
+    await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(target.handoffs.length, 3)
+    assert.equal(worker.host.callsOf('notifications.show').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a watchdog instruction mailed to the orchestrator is never injected with the protocol', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:AAAA (orca_session_id:chat-root) (handoff) ────',
+      'Subject: [task-flow:watchdog] 自治处置：残留下游会话',
+      '',
+      '下游会话 chat-pm 的上游任务已关闭，它仍未关闭，需要清理。',
+    ].join('\n')
+    const decision = await worker.hooks.fire('agent.prompt.before', {
+      agent: 'pi',
+      terminalId: 'term-pm',
+      prompt,
+      inputKind: 'orchestration',
+    })
+    assert.equal(decision.kind, 'continue')
+    if (decision.kind !== 'continue') return
+    assert.equal(decision.event.prompt, prompt, 'the watchdog instruction goes through untouched')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('turning the watchdog off silences the scan and the actions', async () => {
+  const target = state()
+  target.workers = [
+    { dispatchId: 'ctx_pm', state: 'succeeded', liveness: 'exited', terminalState: 'reclaimable' },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { watchdogEnabled: false })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.watchdog.enabled, false)
+    assert.deepEqual(snapshot.watchdog.alerts, [])
+    const result = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(result.ok, false)
+    assert.deepEqual(target.releases, [])
   } finally {
     await worker.deactivate()
   }

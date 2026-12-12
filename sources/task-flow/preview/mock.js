@@ -467,6 +467,96 @@
     autoCollapseArchivedHours: 24,
     enablePromptProtocolHook: true,
     orcaCli: '',
+    watchdogEnabled: true,
+    watchdogIntervalMinutes: 5,
+    watchdogAutoDispatch: true,
+    watchdogStaleHours: 4,
+  }
+
+  /* Four typical watchdog findings, one per probe family, so the drawer shows both tones and both
+     autonomy badges. They are mutated in place by the preview RPCs below. */
+  const watchdogAlerts = [
+    {
+      id: 'quota_resume_overdue:ctx-pm-oauth',
+      kind: 'quota_resume_overdue',
+      subKind: 'quota_resume_overdue',
+      severity: 'critical',
+      title: '额度恢复未续跑：ctx-pm-oauth',
+      detail: `额度限流已于 ${new Date(NOW - 25 * MINUTE).toISOString()} 恢复（含 3 分钟缓冲），dispatch ctx-pm-oauth 停在 failed，之后没有新的派发或回信。`,
+      remediationMode: 'auto_orchestrator_resume',
+      targetChatId: 'chat-root',
+      routingChatId: 'chat-root',
+      dispatchId: 'ctx-pm-oauth',
+      detectedAt: NOW - 12 * MINUTE,
+      attempts: 1,
+      maxAttempts: 2,
+      status: 'auto_dispatched',
+      lastActionAt: NOW - 6 * MINUTE,
+      lastActionMessage: '已把结构化处置指令发给编排 Bot（第 1/2 次）',
+    },
+    {
+      id: 'worker_stalled_or_orphan:ctx-codex-180',
+      kind: 'worker_stalled_or_orphan',
+      subKind: 'reclaimable_worker',
+      severity: 'warning',
+      title: '可安全释放的残留 Worker：ctx-codex-180',
+      detail: 'dispatch ctx-codex-180 已终结（state=succeeded）且终端标记为 reclaimable，可直接 worker-release，不涉及代码或分支。',
+      remediationMode: 'auto_release_worker',
+      targetChatId: 'chat-ux',
+      dispatchId: 'ctx-codex-180',
+      detectedAt: NOW - 9 * MINUTE,
+      attempts: 0,
+      maxAttempts: 2,
+      status: 'open',
+    },
+    {
+      id: 'orphan_chat_or_item:orphan_downstream_chat:chat-legacy',
+      kind: 'orphan_chat_or_item',
+      subKind: 'orphan_downstream_chat',
+      severity: 'warning',
+      title: '残留下游会话：UX Auditor',
+      detail: '下游会话 chat-legacy 的上游任务已关闭，它仍未关闭，需要清理。',
+      remediationMode: 'auto_orchestrator_cleanup',
+      targetChatId: 'chat-legacy',
+      routingChatId: 'chat-root',
+      targetBotName: 'UX Auditor',
+      detectedAt: NOW - 4 * MINUTE,
+      attempts: 2,
+      maxAttempts: 2,
+      status: 'circuit_broken',
+      lastActionAt: NOW - 18 * MINUTE,
+      lastActionMessage: '已升级给编排 Bot 与 owner',
+    },
+    {
+      id: 'orphan_worktree:/workspace/acme-api',
+      kind: 'orphan_worktree',
+      subKind: 'orphan_worktree',
+      severity: 'warning',
+      title: '残留 Worktree：fix/webhook-retry',
+      detail: '/workspace/acme-api（fix/webhook-retry）无活跃 Worker、无未关闭会话关联，当前存在未提交改动 1 个文件、未推送提交 2 个。红线项：插件绝不自动删除任何 worktree 或分支。',
+      remediationMode: 'escalate_only',
+      worktreePath: '/workspace/acme-api',
+      detectedAt: NOW - 3 * MINUTE,
+      attempts: 0,
+      maxAttempts: 2,
+      status: 'escalated',
+      lastActionAt: NOW - 3 * MINUTE,
+      lastActionMessage: '已升级给编排 Bot 与 owner',
+    },
+  ]
+  let watchdogLastScanAt = NOW - 2 * MINUTE
+
+  function watchdogView() {
+    return {
+      enabled: settings.watchdogEnabled !== false,
+      lastScanAt: watchdogLastScanAt,
+      alerts: watchdogAlerts,
+      counts: {
+        total: watchdogAlerts.length,
+        critical: watchdogAlerts.filter((alert) => alert.severity === 'critical').length,
+        warning: watchdogAlerts.filter((alert) => alert.severity === 'warning').length,
+      },
+    }
   }
 
   const emptySnapshot = {
@@ -478,6 +568,7 @@
     bots,
     settings,
     statusBar: { needsConfirm: 0, blocked: 0 },
+    watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
     warnings: [],
   }
 
@@ -501,6 +592,7 @@
     bots,
     settings,
     statusBar: { needsConfirm: 2, blocked: 2 },
+    watchdog: watchdogView(),
     warnings: [],
   }
 
@@ -540,6 +632,35 @@
           (alert) => alert.kind !== 'target_chat_closed_but_bound',
         )
         return { ok: true, message: '已把解绑提示发给该编排会话' }
+      }
+      case 'taskflow.runWatchdogNow':
+        watchdogLastScanAt = Date.now()
+        return {
+          ok: true,
+          message: '巡检完成：没有需要立即处置的项',
+          scannedAt: watchdogLastScanAt,
+          watchdog: watchdogView(),
+        }
+      case 'taskflow.triggerWatchdogAction': {
+        const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)
+        if (!alert) return { ok: false, message: '这条告警已经消失', watchdog: watchdogView() }
+        if (alert.remediationMode === 'escalate_only') {
+          return { ok: true, message: '红线项不会自动处置，已升级给编排 Bot 与 owner', watchdog: watchdogView() }
+        }
+        alert.attempts = Math.min(alert.maxAttempts, alert.attempts + 1)
+        alert.status = alert.attempts >= alert.maxAttempts ? 'circuit_broken' : 'auto_dispatched'
+        alert.lastActionAt = Date.now()
+        alert.lastActionMessage =
+          alert.remediationMode === 'auto_release_worker'
+            ? `已自动释放 Worker ${alert.dispatchId}（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+            : `已把结构化处置指令发给编排 Bot（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+        return { ok: true, message: alert.lastActionMessage, watchdog: watchdogView() }
+      }
+      case 'taskflow.ignoreWatchdogAlert': {
+        const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)
+        if (!alert) return { ok: false, message: '这条告警已经消失', watchdog: watchdogView() }
+        alert.status = 'ignored'
+        return { ok: true, message: '已忽略该告警 24 小时，状态变化后会自动解除', watchdog: watchdogView() }
       }
       default:
         return null

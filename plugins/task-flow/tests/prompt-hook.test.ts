@@ -10,7 +10,7 @@ import {
   type PromptHookContext,
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, PROTOCOL_MARKER } from '../src/protocol.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
 
 const DISPATCH = [
   '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
@@ -159,4 +159,17 @@ test('a normal task that merely says「关闭本会话」gets the protocol block
   if (decision.action !== 'inject') return
   assert.equal(decision.kind, 'protocol')
   assert.ok(!decision.prompt.includes(CLEANUP_PROTOCOL_MARKER))
+})
+
+test('a health-watchdog instruction addressed to the orchestrator always passes untouched', () => {
+  for (const marker of [WATCHDOG_MARKER, WATCHDOG_ESCALATE_MARKER]) {
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (handoff) ────',
+      `Subject: ${marker} 自治处置：残留下游会话`,
+      '',
+      '请关闭 chat-pm 的保活 Item 并回收该会话。',
+    ].join('\n')
+    const decision = decidePromptHook(event(prompt), context())
+    assert.equal(decision.action, 'pass', `${marker} must never be read as a downstream dispatch`)
+  }
 })

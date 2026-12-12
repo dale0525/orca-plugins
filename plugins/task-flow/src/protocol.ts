@@ -207,6 +207,81 @@ export type SettingsView = {
   autoCollapseArchivedHours: number
   enablePromptProtocolHook: boolean
   orcaCli: string
+  watchdogEnabled: boolean
+  watchdogIntervalMinutes: number
+  watchdogAutoDispatch: boolean
+  watchdogStaleHours: number
+}
+
+/** The four families the health watchdog scans. */
+export type WatchdogKind =
+  | 'quota_resume_overdue'
+  | 'worker_stalled_or_orphan'
+  | 'orphan_chat_or_item'
+  | 'orphan_worktree'
+
+export type WatchdogSubKind =
+  | 'quota_resume_overdue'
+  | 'reclaimable_worker'
+  | 'stalled_worker'
+  | 'unverifiable_worker'
+  | 'orphan_downstream_chat'
+  | 'stale_binding'
+  | 'downstream_needs_you'
+  | 'ghost_in_progress'
+  | 'orphan_worktree'
+
+/**
+ * How far the plugin may go on its own. Every `auto_orchestrator_*` mode only *mails* the
+ * orchestrator bot a structured instruction; `escalate_only` is the red line that never acts.
+ */
+export type WatchdogRemediationMode =
+  | 'auto_release_worker'
+  | 'auto_orchestrator_resume'
+  | 'auto_orchestrator_cleanup'
+  | 'auto_orchestrator_unbind'
+  | 'auto_orchestrator_downgrade'
+  | 'escalate_only'
+
+export type WatchdogSeverity = 'critical' | 'warning'
+
+export type WatchdogAlertStatus =
+  | 'open'
+  | 'auto_dispatched'
+  | 'circuit_broken'
+  | 'escalated'
+  | 'ignored'
+
+/** One health-scan finding, deduplicated by its stable `id`. */
+export type WatchdogAlert = {
+  id: string
+  kind: WatchdogKind
+  subKind: WatchdogSubKind
+  severity: WatchdogSeverity
+  title: string
+  detail: string
+  remediationMode: WatchdogRemediationMode
+  /** The chat or worktree the alert is about, so the drawer can jump to it. */
+  targetChatId?: string
+  targetBotName?: string
+  /** The chat a remediation handoff should be mailed to; absent means the orchestrator home. */
+  routingChatId?: string
+  dispatchId?: string
+  worktreePath?: string
+  detectedAt: number
+  attempts: number
+  maxAttempts: number
+  status: WatchdogAlertStatus
+  lastActionAt?: number
+  lastActionMessage?: string
+}
+
+/** What the panel and the board read for the health watchdog. */
+export type WatchdogView = {
+  enabled: boolean
+  lastScanAt: number | null
+  alerts: WatchdogAlert[]
+  counts: { total: number; critical: number; warning: number }
 }
 
 export type Snapshot = {
@@ -219,6 +294,7 @@ export type Snapshot = {
   bots: { id: string; name: string; agent: string | null }[]
   settings: SettingsView
   statusBar: { needsConfirm: number; blocked: number }
+  watchdog: WatchdogView
   warnings: string[]
 }
 
@@ -426,6 +502,18 @@ declare module 'orca' {
       input: { chatId: string; targetChatId?: string }
       output: { ok: boolean; message: string }
     }
+    'taskflow.runWatchdogNow': {
+      input: Record<string, never> | undefined
+      output: { ok: boolean; message: string; scannedAt: number; watchdog: WatchdogView }
+    }
+    'taskflow.triggerWatchdogAction': {
+      input: { alertId: string }
+      output: { ok: boolean; message: string; watchdog: WatchdogView }
+    }
+    'taskflow.ignoreWatchdogAlert': {
+      input: { alertId: string; hours?: number }
+      output: { ok: boolean; message: string; watchdog: WatchdogView }
+    }
   }
 
   interface PluginPanelEvents {
@@ -440,5 +528,9 @@ declare module 'orca' {
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
+/** Marks the structured self-healing instruction the watchdog mails the orchestrator bot. */
+export const WATCHDOG_MARKER = '[task-flow:watchdog]'
+/** Marks the single escalation the watchdog mails once an alert trips its breaker or is a red line. */
+export const WATCHDOG_ESCALATE_MARKER = '[task-flow:escalate]'
 /** Marks the block this plugin injected into a cleanup dispatch (the marker above is the sender's). */
 export const CLEANUP_PROTOCOL_MARKER = '[task-flow-protocol:v1:cleanup]'

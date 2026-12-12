@@ -1,7 +1,13 @@
 // The `agent.prompt.before` protocol. Two deterministic text blocks — one keeps a downstream bot
 // from raising `needs-you` noise, one closes a session the cascade cleanup is reclaiming — plus
 // the decision of whether a prompt is even in the chain. Pure: no clock, no IO, no randomness.
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, PROTOCOL_MARKER } from './protocol.ts'
+import {
+  CLEANUP_MARKER,
+  CLEANUP_PROTOCOL_MARKER,
+  PROTOCOL_MARKER,
+  WATCHDOG_ESCALATE_MARKER,
+  WATCHDOG_MARKER,
+} from './protocol.ts'
 
 export type PromptHookEvent = {
   agent: string | null
@@ -124,6 +130,11 @@ export function decidePromptHook(
   }
   if (event.inputKind !== 'orchestration') {
     return { action: 'pass', reason: `非编排派发（${event.inputKind}）` }
+  }
+  // The health watchdog mails the orchestrator its own structured self-healing instructions. Those
+  // are addressed *to* the orchestrator, so the downstream protocol must never be appended to them.
+  if (event.prompt.includes(WATCHDOG_MARKER) || event.prompt.includes(WATCHDOG_ESCALATE_MARKER)) {
+    return { action: 'pass', reason: '健康巡检自治指令' }
   }
   if (event.prompt.includes(PROTOCOL_MARKER) || event.prompt.includes(CLEANUP_PROTOCOL_MARKER)) {
     return { action: 'pass', reason: '已包含协议标记' }

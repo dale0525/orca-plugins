@@ -12,6 +12,7 @@ import {
   type WorktreeNode,
 } from '../protocol.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
+import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import { escapeHtml, itemStatusLabel, laneDotClass, relativeTime, workerLabel, workerLine } from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 
@@ -38,6 +39,8 @@ const noteBar = must('board-note')
 const toastElement = must('toast')
 const modalRoot = must('modal-root')
 const drawerRoot = must('drawer-root')
+const watchdogRoot = must('watchdog-drawer-root')
+const watchdogPill = must<HTMLButtonElement>('watchdog-pill')
 
 must('brand-icon').innerHTML = icon('kanban', 18)
 must('search-icon').innerHTML = icon('search', 15)
@@ -77,7 +80,41 @@ const drawer = mountSettingsDrawer(drawerRoot, {
     showToast('配置已保存', 1500)
     void load(true)
   },
+  onScanned: (watchdog) => {
+    if (snapshot) snapshot = { ...snapshot, watchdog }
+    renderWatchdogPill()
+  },
 })
+
+const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
+  snapshot: () => snapshot,
+  background: board,
+  onWatchdog: (watchdog) => {
+    if (snapshot) snapshot = { ...snapshot, watchdog }
+    renderWatchdogPill()
+  },
+  onJump: ({ chatId }) => {
+    if (chatId) void orca.plugin.request('taskflow.openNode', { chatId })
+  },
+})
+
+/** The「巡检 N」pill is absent until the scan actually finds something. */
+function renderWatchdogPill(): void {
+  const watchdog = snapshot?.watchdog
+  const total = watchdog?.enabled ? watchdog.counts.total : 0
+  if (!watchdog || total === 0) {
+    watchdogPill.classList.add('tf-hidden')
+    watchdogPill.innerHTML = ''
+    watchdogPill.removeAttribute('title')
+    return
+  }
+  const critical = watchdog.counts.critical
+  watchdogPill.className = `tf-watchdog-pill ${critical > 0 ? 'tf-watchdog-pill--danger' : 'tf-watchdog-pill--warning'}`
+  watchdogPill.innerHTML = `${icon('warning', 12)}<span>巡检 ${total}</span>`
+  const title = `健康巡检：${critical} 项红线 · ${total - critical} 项待处置（点击查看）`
+  watchdogPill.title = title
+  watchdogPill.setAttribute('aria-label', title)
+}
 
 /* ------------------------------------------------------------------ derived data */
 
@@ -327,8 +364,10 @@ function render(): void {
   renderError()
   renderNote()
   renderRefresh()
+  renderWatchdogPill()
   renderModal()
   drawer.refresh()
+  watchdogDrawer.refresh()
 }
 
 /* ------------------------------------------------------------------ toast */
@@ -859,6 +898,7 @@ collapseToggle.addEventListener('change', () => {
 
 refreshButton.addEventListener('click', () => void refreshNow())
 settingsButton.addEventListener('click', () => drawer.open())
+watchdogPill.addEventListener('click', () => watchdogDrawer.open(watchdogPill))
 orchestratorPill.addEventListener('click', () => drawer.open())
 
 orca.plugin.on('taskflow.snapshot', (next) => {

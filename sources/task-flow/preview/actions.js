@@ -29,6 +29,19 @@
       )
       return
     }
+    if (open === 'watchdog') {
+      // The pill only exists once the scan found something; the mock always has four findings.
+      waitFor(
+        function () {
+          return document.querySelector('#watchdog-pill:not(.tf-hidden)')
+        },
+        4000,
+        function (pill) {
+          pill.click()
+        },
+      )
+      return
+    }
     if (open !== 'modal') return
     waitFor(
       function () {
