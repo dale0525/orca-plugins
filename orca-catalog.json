@@ -648,6 +648,81 @@
       ],
       "releases": [
         {
+          "version": "0.4.0",
+          "commit": "8c74c6a0e720416b2f82f82a61f42f3fb28934fb",
+          "contentHash": "ef3bd99ae6ca79aee3f1ccace18238c92906d0931d460d1b6af06930590114bc",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Task Flow",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Task Flow"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开右侧会话关联面板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开全宽 5 列泳道看板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：立即刷新"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "customEditors",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "newFiles",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Task Flow"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "workspace:write",
+            "agent:read",
+            "notifications:show"
+          ],
+          "fileTypes": [
+            "taskflow"
+          ],
+          "editorFileTypes": [
+            "taskflow"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.3.0",
           "commit": "186183e73253bf331f78c66e511cb3d10141a36a",
           "contentHash": "c26287827f904d74c9efa8a152d3a86217b5a0d05cafaaea53d2b587135dc202",
