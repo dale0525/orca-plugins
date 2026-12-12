@@ -3,16 +3,21 @@
 // directly testable.
 import {
   LANES,
+  type AvatarInfo,
   type BindingRow,
   type BoardCard,
   type CleanupState,
   type DriftAlert,
   type DriftAlertKind,
+  type FlowCardNode,
+  type FlowCardStatus,
   type FocusResult,
+  type FocusTarget,
   type FocusedWorkspace,
   type GitProbe,
   type ItemNode,
   type LaneId,
+  type LocalTodo,
   type RawAgent,
   type RawBot,
   type RawChat,
@@ -30,6 +35,8 @@ import {
   type WorkerState,
   type WorktreeNode,
 } from './protocol.ts'
+import { initialsAvatar, workerAvatar } from './avatars.ts'
+import type { ActiveTerminalIdentity } from './orca-cli.ts'
 
 export type GraphInput = {
   now: number
@@ -49,6 +56,12 @@ export type GraphInput = {
   cardStates: Record<string, StoredCardState>
   focusedWorkspace: FocusedWorkspace | null
   selectedChatId: string | null
+  /** The local「待分配」todos, rendered alongside the orchestrator cards. */
+  todos?: LocalTodo[]
+  /** Each bot's resolved face, keyed by bot id; a missing entry falls back to initials. */
+  botAvatars?: Record<string, AvatarInfo>
+  /** The middle bar's active terminal, so the panel can follow it (two-way linking). */
+  activeTerminal?: ActiveTerminalIdentity | null
 }
 
 /** The orchestrator bot's own sessions and terminals: mail from or to them is never downstream. */
@@ -71,6 +84,12 @@ export type GraphResult = {
     closed: boolean
   }[]
   statusBar: { needsConfirm: number; blocked: number }
+  /** Every flow card in every tree, for two-way middle-bar matching. */
+  flowNodes: FlowCardNode[]
+  /** Each flow node's orchestrator-card id, so a matched node names its flow. */
+  flowNodeCard: Record<string, string>
+  /** False until an orchestrator bot is configured: the board then shows only local todos. */
+  orchestratorConfigured: boolean
 }
 
 const MAX_ROOTS = 40
@@ -217,6 +236,122 @@ export function resolveBot(bots: RawBot[], selector: string): RawBot | null {
   )
 }
 
+/** A chat worth showing as an orchestrator card: a real title, not a brand-new empty session. */
+export function isMeaningfulChat(chat: RawChat): boolean {
+  const title = (chat.title ?? '').trim()
+  if (title.length === 0) return false
+  if (/^(untitled|new chat|new conversation|新会话|未命名(会话)?|未命名任务)$/i.test(title)) return false
+  return true
+}
+
+const FLOW_ITEM_PRIORITY = ['blocked', 'needs_you', 'in_progress', 'waiting', 'planned']
+
+/** The one item a flow card names, by the same priority the panel uses. */
+export function primaryItemOfNode(node: SessionNode): { number: number | null; status: string } | null {
+  const open = node.items.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
+  const pool = open.length > 0 ? open : node.items
+  if (pool.length === 0) return null
+  const ranked = [...pool].sort((left, right) => {
+    const leftRank = FLOW_ITEM_PRIORITY.indexOf(left.status)
+    const rightRank = FLOW_ITEM_PRIORITY.indexOf(right.status)
+    return (leftRank < 0 ? 99 : leftRank) - (rightRank < 0 ? 99 : rightRank)
+  })
+  const item = ranked[0]!
+  return { number: item.number, status: item.status }
+}
+
+/** A bot session's flow status: closed, working, then its own item states. */
+export function flowStatusOfNode(node: SessionNode): FlowCardStatus {
+  if (node.closed) return 'closed'
+  if (node.workers.some((worker) => worker.active)) return 'working'
+  const statuses = node.items.map((item) => item.status)
+  if (statuses.includes('blocked')) return 'blocked'
+  if (statuses.includes('needs_you')) return 'needs_you'
+  if (statuses.includes('waiting')) return 'waiting'
+  if (statuses.includes('planned')) return 'planned'
+  return 'idle'
+}
+
+function flowStatusOfWorkState(state: WorkerState): FlowCardStatus {
+  switch (state) {
+    case 'working':
+      return 'working'
+    case 'waiting':
+      return 'waiting'
+    case 'blocked':
+      return 'blocked'
+    case 'failed':
+      return 'failed'
+    default:
+      return 'done'
+  }
+}
+
+/** A local todo as a「待分配」card; it carries the todo so the board can start it. */
+export function buildTodoCard(todo: LocalTodo, now: number): BoardCard {
+  return {
+    cardId: todo.id,
+    orchestratorChatId: todo.id,
+    orchestratorBotId: null,
+    title: todo.title,
+    lane: 'unassigned',
+    subStatus: todo.starting ? '创建编排会话中…' : '待分配',
+    targetBots: [],
+    projects: [],
+    branches: [],
+    activeWorkerCount: 0,
+    workers: [],
+    confirmSummary: '',
+    cleanupState: 'idle',
+    cleanupMessage: null,
+    driftAlerts: [],
+    archived: false,
+    updatedAt: todo.updatedAt || now,
+    embeddedNodes: [],
+    todo,
+  }
+}
+
+export type FlowMatch = { orchestratorChatId: string; highlightedNodeId: string }
+
+/**
+ * Which orchestrator flow (and which exact card) the middle bar's active terminal belongs to, if
+ * any. Worker terminal handles are matched first, then bot chat ids; either id spelling is folded
+ * (`orca_session_id:<id>`, bare `<id>`, `structworker_<id>`). Deterministic: first match wins.
+ */
+export function resolveActiveFlow(input: {
+  flowNodes: FlowCardNode[]
+  flowNodeCard: Record<string, string>
+  active: { handles: string[]; sessionIds: string[] } | null
+}): FlowMatch | null {
+  if (!input.active) return null
+  const wanted = new Set<string>()
+  for (const raw of [...input.active.handles, ...input.active.sessionIds]) {
+    const folded = normalizeSessionId(raw)
+    if (folded) wanted.add(folded)
+  }
+  if (wanted.size === 0) return null
+
+  const match = (node: FlowCardNode): FlowMatch | null => {
+    const card = input.flowNodeCard[node.nodeId]
+    if (!card) return null
+    return { orchestratorChatId: card, highlightedNodeId: node.nodeId }
+  }
+  // A worker terminal handle is the most specific identity.
+  for (const node of input.flowNodes) {
+    if (node.kind !== 'worker' || !node.focusTarget.terminalId) continue
+    const folded = normalizeSessionId(node.focusTarget.terminalId)
+    if (folded && wanted.has(folded)) return match(node)
+  }
+  // Then a bot chat id (or a terminal handle that is itself the session id).
+  for (const node of input.flowNodes) {
+    if (node.kind === 'worker') continue
+    const folded = node.focusTarget.chatId ? normalizeSessionId(node.focusTarget.chatId) : null
+    if (folded && wanted.has(folded)) return match(node)
+  }
+  return null
+}
+
 export type DriftDetectInput = {
   chatId: string
   depth: number
@@ -302,8 +437,11 @@ const LANE_SUB_STATUS: Record<LaneId, string> = {
 }
 
 /**
- * The deterministic five-lane aggregation, highest priority first:
- * done → needs_confirm → blocked → in_progress → unassigned.
+ * The deterministic five-lane aggregation for an orchestrator session card, highest priority first:
+ * done → needs_confirm → blocked → in_progress. Only the orchestrator bot's *own* signals decide
+ * needs_confirm and blocked: a downstream bot or worker going `needs_you`/`waiting`/`blocked`/`failed`
+ * is shown inside the card, but never moves the main card between lanes (that noise is the watchdog's
+ * job to surface, not the card's). A session that is neither closed nor stuck is「进行中」.
  */
 export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string } {
   const closingOut =
@@ -325,22 +463,18 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
     return { lane: 'done', subStatus }
   }
 
+  // 待确认: only the orchestrator itself — its own `needs_you` item, or its bound semantic state.
   const needsConfirm =
     facts.rootItemStatuses.includes('needs_you') ||
-    facts.bindingStatuses.some((status) => status === 'waiting_user') ||
-    facts.downstreamItemStatuses.includes('needs_you') ||
-    facts.driftAlerts.includes('reply_arrived_unrelayed')
+    facts.bindingStatuses.some((status) => status === 'waiting_user')
   if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
 
-  // A cleanup that stopped itself, or a blocked item anywhere in the tree, is blocked too: the
-  // card must not slide back to 待分配 just because nothing is running any more.
+  // 等待 / 阻塞: only the orchestrator itself — its own waiting/blocked item, or its own cleanup
+  // that stopped. A downstream worker's failure stays inside the card.
   const blocked =
     facts.cleanupState === 'blocked' ||
-    facts.downstreamItemStatuses.includes('waiting') ||
-    facts.rootItemStatuses.includes('blocked') ||
-    facts.downstreamItemStatuses.includes('blocked') ||
-    facts.workerStates.some((state) => state === 'blocked' || state === 'failed') ||
-    facts.driftAlerts.includes('item_in_progress_without_worker')
+    facts.rootItemStatuses.includes('waiting') ||
+    facts.rootItemStatuses.includes('blocked')
   if (blocked) {
     return {
       lane: 'blocked',
@@ -348,14 +482,9 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
     }
   }
 
-  const inProgress =
-    facts.workerStates.includes('working') ||
-    facts.hasActiveDownstream ||
-    (facts.activeWorkerCount > 0 &&
-      [...facts.rootItemStatuses, ...facts.downstreamItemStatuses].includes('in_progress'))
-  if (inProgress) return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
-
-  return { lane: 'unassigned', subStatus: LANE_SUB_STATUS.unassigned }
+  // Every other live orchestrator session is「进行中」— including a fresh todo just turned into a
+  // chat that the orchestrator has not routed yet.「待分配」is reserved for local todos, never a chat.
+  return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
 }
 
 export type FocusInput = {
@@ -438,6 +567,7 @@ export function resolveFocus(input: FocusInput): FocusResult {
         botName: root.botName,
         botChatOptions: root.botId ? toOptions(activeOptions(input.botChats, root.botId)) : [],
         note: '已锁定所选会话',
+        highlightedNodeId: `session:${selectedId}`,
       }
     }
     // A downstream chat is not a task root, but it is still a session the person picked.
@@ -448,6 +578,7 @@ export function resolveFocus(input: FocusInput): FocusResult {
       botName: null,
       botChatOptions: [],
       note: '已锁定所选会话',
+      highlightedNodeId: `session:${selectedId}`,
     }
   }
 
@@ -465,6 +596,7 @@ export function resolveFocus(input: FocusInput): FocusResult {
           botName: botWorkspace.botName,
           botChatOptions: toOptions(options),
           note: `已锁定 ${botWorkspace.botName} 最近活跃会话`,
+          highlightedNodeId: `session:${normalizeSessionId(newest.chatId)}`,
         }
       }
     }
@@ -484,6 +616,7 @@ export function resolveFocus(input: FocusInput): FocusResult {
           botName: root.botName,
           botChatOptions: root.botId ? toOptions(activeOptions(input.botChats, root.botId)) : [],
           note: '已按当前工作区关联会话',
+          highlightedNodeId: `session:${root.chatId}`,
         }
       }
     }
@@ -498,10 +631,19 @@ export function resolveFocus(input: FocusInput): FocusResult {
       botName: root.botName,
       botChatOptions: root.botId ? toOptions(activeOptions(input.botChats, root.botId)) : [],
       note: '已锁定编排 Bot 最近活跃会话',
+      highlightedNodeId: `session:${root.chatId}`,
     }
   }
 
-  return { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '没有可展示的编排会话' }
+  return {
+    mode: 'none',
+    chatId: null,
+    botId: null,
+    botName: null,
+    botChatOptions: [],
+    note: '没有可展示的编排会话',
+    highlightedNodeId: null,
+  }
 }
 
 export function buildGraph(input: GraphInput): GraphResult {
@@ -627,9 +769,12 @@ export function buildGraph(input: GraphInput): GraphResult {
     if (from && to) addEdge(from, to)
   }
 
+  // Top-level cards are orchestrator sessions. With no orchestrator configured the board still
+  // falls back to the parentless chat roots so the panel/legacy surfaces keep working; the flag
+  // `orchestratorConfigured` tells the board to show only「待分配」todos in that case.
   const roots: ChatRef[] = orchestrator
     ? (input.chatsByBot[orchestrator.id] ?? [])
-        .filter((chat) => !chat.home && !chat.self)
+        .filter((chat) => !chat.home && !chat.self && isMeaningfulChat(chat))
         .map((chat) => ({ botId: orchestrator.id, botName: orchestrator.name, chat }))
     : [...chatIndex.entries()]
         .filter(([chatId, ref]) => !ref.chat.home && !ref.chat.self && !parentOf.has(chatId))
@@ -824,9 +969,85 @@ export function buildGraph(input: GraphInput): GraphResult {
     return { node, stats }
   }
 
+  const botAvatarFor = (botId: string | null, botName: string | null): AvatarInfo => {
+    const resolved = botId ? input.botAvatars?.[botId] : undefined
+    if (resolved) return resolved
+    const initials = initialsAvatar(botName ?? botId ?? '?')
+    return { kind: 'initials', value: initials.value, tone: initials.tone }
+  }
+
+  /**
+   * Flattens one orchestrator tree into flow cards, depth-first: each bot session is a `bot`/root
+   * `orchestrator` node, each of its workers a `worker` node hung under it. This is what both the
+   * panel's inline list and the board's `embeddedNodes` render, and what two-way linking matches.
+   */
+  const buildFlowNodesForTree = (root: SessionNode): FlowCardNode[] => {
+    const out: FlowCardNode[] = []
+    const walkBot = (node: SessionNode, parentFlowId: string | null): void => {
+      const nodeId = `session:${node.chatId}`
+      const botAgent = node.botId ? (botById.get(node.botId)?.agent ?? null) : null
+      const worktree = node.worktrees.find((candidate) => candidate.repo && candidate.repo !== 'Bots') ?? node.worktrees[0]
+      out.push({
+        nodeId,
+        kind: node.depth === 0 ? 'orchestrator' : 'bot',
+        parentNodeId: parentFlowId,
+        avatar: botAvatarFor(node.botId, node.botName),
+        botName: node.botName ?? node.chatTitle,
+        title: node.chatTitle,
+        agent: botAgent,
+        model: null,
+        startedAt: node.lastActivityAt,
+        lastActivityAt: node.lastActivityAt,
+        status: flowStatusOfNode(node),
+        projectName: worktree?.repo ?? null,
+        branch: worktree?.branch ?? null,
+        worktreePath: worktree?.path ?? null,
+        pr: worktree?.pr ?? null,
+        gitDirty: worktree?.isDirty ?? false,
+        primaryItem: primaryItemOfNode(node),
+        focusTarget: { kind: 'chat', chatId: node.chatId },
+      })
+      for (const worker of node.workers) {
+        const work = workByDispatch.get(worker.dispatchId)
+        const detail = input.workerDetails[worker.dispatchId]
+        const workerPath = worker.workspacePath ?? worktree?.path ?? null
+        const workerTitle = (work?.title && work.title.trim().length > 0 ? work.title : undefined) ?? worker.taskId ?? worker.dispatchId
+        out.push({
+          nodeId: `worker:${worker.dispatchId}`,
+          kind: 'worker',
+          parentNodeId: nodeId,
+          avatar: workerAvatar(worker.agent),
+          botName: worker.agent,
+          title: workerTitle,
+          agent: worker.agent !== 'unknown' ? worker.agent : null,
+          model: detail?.launch?.effective?.model ?? null,
+          startedAt: worker.elapsedMs > 0 ? input.now - worker.elapsedMs : null,
+          lastActivityAt: worker.elapsedMs > 0 ? input.now - worker.elapsedMs : null,
+          status: flowStatusOfWorkState(worker.state),
+          projectName: worktree?.repo ?? null,
+          branch: worktree?.branch ?? null,
+          worktreePath: workerPath,
+          pr: null,
+          gitDirty: workerPath ? (input.gitProbes[workerPath]?.isDirty ?? false) : (worktree?.isDirty ?? false),
+          primaryItem: null,
+          focusTarget: {
+            kind: 'worker',
+            ...(worker.terminalId ? { terminalId: worker.terminalId } : {}),
+            ...(worker.workspacePath ? { workspaceId: worker.workspacePath } : {}),
+          },
+        })
+      }
+      for (const child of node.children) walkBot(child, nodeId)
+    }
+    walkBot(root, null)
+    return out
+  }
+
   const trees: SessionRelationTree[] = []
   const cards: BoardCard[] = []
   const focusRoots: FocusInput['roots'] = []
+  const flowNodes: FlowCardNode[] = []
+  const flowNodeCard: Record<string, string> = {}
 
   for (const root of roots.slice(0, MAX_ROOTS)) {
     const rootId = normalizeSessionId(root.chat.id)
@@ -837,6 +1058,13 @@ export function buildGraph(input: GraphInput): GraphResult {
     const nodes = [node, ...stats.descendants]
     const driftAlerts = nodes.flatMap((candidate) => candidate.driftAlerts)
     trees.push({ root: node, nodes, driftAlerts, generatedAt: input.now })
+
+    const treeFlowNodes = buildFlowNodesForTree(node)
+    for (const flowNode of treeFlowNodes) {
+      flowNodes.push(flowNode)
+      flowNodeCard[flowNode.nodeId] = rootId
+    }
+    const embeddedNodes = treeFlowNodes.filter((flowNode) => flowNode.kind !== 'orchestrator')
 
     const stored = input.cardStates[rootId] ?? {}
     const cleanupState: CleanupState = stored.cleanup?.state ?? 'idle'
@@ -912,6 +1140,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       driftAlerts,
       archived: stored.archivedAt !== undefined,
       updatedAt: stats.latestActivityAt || input.now,
+      embeddedNodes,
     })
 
     focusRoots.push({
@@ -924,6 +1153,9 @@ export function buildGraph(input: GraphInput): GraphResult {
       sessionChatIds: nodes.map((candidate) => candidate.chatId),
     })
   }
+
+  // 「待分配」is the local todo list, never a chat: append one card per stored todo.
+  for (const todo of input.todos ?? []) cards.push(buildTodoCard(todo, input.now))
 
   const botChats: FocusInput['botChats'] = bots.map((bot) => ({
     botId: bot.id,
@@ -988,7 +1220,32 @@ export function buildGraph(input: GraphInput): GraphResult {
     }
   }
 
+  // The panel follows the middle bar: when nothing is manually selected and the active terminal
+  // belongs to a known flow, jump the panel to that flow and highlight the exact card. A manual
+  // selection (selectedChatId) always wins until the active session changes again (handled by the
+  // runtime clearing its selection).
+  const activeMatch = resolveActiveFlow({
+    flowNodes,
+    flowNodeCard,
+    active: input.activeTerminal ?? null,
+  })
+  if (!normalizeSessionId(input.selectedChatId) && activeMatch) {
+    const root = focusRoots.find((candidate) => candidate.chatId === activeMatch.orchestratorChatId)
+    if (root) {
+      effectiveFocus = {
+        mode: 'active',
+        chatId: root.chatId,
+        botId: root.botId,
+        botName: root.botName,
+        botChatOptions: root.botId ? toOptions(activeOptions(botChats, root.botId)) : [],
+        note: '已跟随中间栏激活会话',
+        highlightedNodeId: activeMatch.highlightedNodeId,
+      }
+    }
+  }
+
   const sessions = cards
+    .filter((card) => !card.todo)
     .map((card) => ({
       chatId: card.orchestratorChatId,
       botId: card.orchestratorBotId,
@@ -1012,6 +1269,9 @@ export function buildGraph(input: GraphInput): GraphResult {
       needsConfirm: cards.filter((card) => card.lane === 'needs_confirm').length,
       blocked: cards.filter((card) => card.lane === 'blocked').length,
     },
+    flowNodes,
+    flowNodeCard,
+    orchestratorConfigured: Boolean(orchestrator),
   }
 }
 

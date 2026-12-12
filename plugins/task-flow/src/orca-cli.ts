@@ -15,6 +15,10 @@ import type {
   RawChat,
   RawInboxMessage,
   RawItem,
+  RawTerminalTopology,
+  RawVisualGroupNode,
+  RawVisualPane,
+  RawVisualTab,
   RawWork,
   RawWorker,
   RawWorkerShow,
@@ -69,6 +73,8 @@ export type HandoffInput = {
   type?: 'handoff' | 'question' | 'status'
 }
 
+export type HandoffResult = { ok: boolean; message: string; messageId?: string }
+
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
   botChats(botId: string): Promise<RawChat[]>
@@ -79,12 +85,16 @@ export type OrcaCli = {
   orchestrationWorkerList(): Promise<RawWorker[]>
   orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
   agentList(): Promise<RawAgent[]>
+  /** The middle-bar terminal topology, read-only and fail-open (an empty list on any failure). */
+  terminalListVisualLayouts(): Promise<RawTerminalTopology>
   gitProbe(path: string): Promise<GitProbe>
   readBindings(path: string): Promise<BindingRow[]>
   stopWorker(dispatchId: string): Promise<boolean>
   releaseWorker(dispatchId: string): Promise<boolean>
-  sendHandoff(input: HandoffInput): Promise<{ ok: boolean; message: string }>
+  sendHandoff(input: HandoffInput): Promise<HandoffResult>
   openChat(botId: string, chatId: string): Promise<boolean>
+  /** `orca terminal switch <handle>`: the CLI fallback when a terminal focus call fails. */
+  switchTerminal(terminalId: string): Promise<boolean>
   /** `orca plugin open <key> --editor <file>`: the only route that opens a file outside a workspace. */
   openEditor(pluginKey: string, path: string): Promise<boolean>
 }
@@ -139,6 +149,17 @@ export function chatIdOf(value: unknown): string {
   if (chat && typeof chat === 'object') {
     const id = (chat as Record<string, unknown>).id
     if (typeof id === 'string' && id.trim().length > 0) return id.trim()
+  }
+  return ''
+}
+
+/** The message id an `orca orchestration send --json` returned, under whichever spelling it used. */
+export function messageIdOf(value: unknown): string {
+  if (!value || typeof value !== 'object') return ''
+  const record = value as Record<string, unknown>
+  for (const key of ['messageId', 'message_id', 'id']) {
+    const raw = record[key]
+    if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim()
   }
   return ''
 }
@@ -309,6 +330,18 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     async agentList() {
       return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')
     },
+    async terminalListVisualLayouts() {
+      // Fail-open: a host without the topology command (or a transient error) yields an empty map
+      // rather than throwing, so the two-way link simply stays on its last state.
+      const value = await runJson(
+        ['terminal', 'list', '--include-visual-layouts', '--json'],
+        'orca terminal list --include-visual-layouts',
+      )
+      return {
+        terminals: listOf(value, 'terminals'),
+        visualLayouts: listOf(value, 'visualLayouts'),
+      }
+    },
     async gitProbe(path) {
       return probeGit(execFile, path, Math.min(timeoutMs, GIT_TIMEOUT_MS))
     },
@@ -364,7 +397,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           return { ok: false, message }
         }
         const value = unwrap(result.stdout)
-        return { ok: true, message: chatIdOf(value) }
+        return {
+          ok: true,
+          message: chatIdOf(value),
+          ...(messageIdOf(value) ? { messageId: messageIdOf(value) } : {}),
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         warn(`orchestration send 失败：${message}`)
@@ -377,6 +414,13 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const args = ['bot', 'chats', 'open', chatId, '--focus', '--json']
       if (botId) args.push('--bot', botId)
       const result = await run(args)
+      return result.code === 0
+    },
+    async switchTerminal(terminalId) {
+      const result = await run(['terminal', 'switch', terminalId, '--json'])
+      if (result.code !== 0) {
+        warn(`terminal switch ${terminalId} 失败：${result.stderr.trim().slice(0, 200)}`)
+      }
       return result.code === 0
     },
     async openEditor(pluginKey, path) {
@@ -445,4 +489,110 @@ export async function probeGit(
     isDirty: changedFiles.length > 0,
     changedFiles,
   }
+}
+
+// --- active middle-bar session -------------------------------------------------------------
+// The right panel follows whatever conversation is front-most in the middle bar. The raw terminal
+// topology is nested (worktree → groups of tabs → pane layout of leaves); these pure helpers reduce
+// it to the one active terminal handle plus the session ids it can be matched by.
+
+export type ActiveTerminalIdentity = {
+  /** The active terminal's handle, folded to a bare lowercase id. */
+  handles: string[]
+  /** The session/chat ids the active terminal belongs to, folded. */
+  sessionIds: string[]
+  tabTitle: string | null
+}
+
+/** Fold a terminal/session handle the way the graph compares ids. */
+export function foldHandle(handle: string | null | undefined): string {
+  const text = (handle ?? '').trim().toLowerCase()
+  if (text.length === 0) return ''
+  const prefixed = text.startsWith('orca_session_id:') ? text.slice('orca_session_id:'.length) : text
+  const bare = prefixed.startsWith('session:') ? prefixed.slice('session:'.length) : prefixed
+  return bare.length === 0 ? '' : bare
+}
+
+type TerminalPane = Extract<RawVisualPane, { type: 'terminal' }>
+type VisualGroup = Extract<RawVisualGroupNode, { type: 'group' }>
+
+function collectGroups(node: RawVisualGroupNode | null | undefined): VisualGroup[] {
+  if (!node) return []
+  if (node.type === 'group') return [node]
+  return [...collectGroups(node.first), ...collectGroups(node.second)]
+}
+
+function findPaneByLeaf(pane: RawVisualPane | null | undefined, leafId: string): TerminalPane | null {
+  if (!pane) return null
+  if (pane.type === 'terminal') return pane.leafId === leafId ? pane : null
+  return findPaneByLeaf(pane.first, leafId) ?? findPaneByLeaf(pane.second, leafId)
+}
+
+function firstActiveTerminalPane(pane: RawVisualPane | null | undefined): TerminalPane | null {
+  if (!pane) return null
+  if (pane.type === 'terminal') return pane.active ? pane : null
+  return firstActiveTerminalPane(pane.first) ?? firstActiveTerminalPane(pane.second)
+}
+
+function findActivePaneInTab(tab: RawVisualTab): TerminalPane | null {
+  if (tab.activeLeafId) {
+    const pane = findPaneByLeaf(tab.panes, tab.activeLeafId)
+    if (pane) return pane
+  }
+  return firstActiveTerminalPane(tab.panes)
+}
+
+/** Whether a visual layout belongs to the focused workspace id (exact, or a `repo::path` suffix). */
+function layoutMatches(layout: RawVisualLayout, focusedWorkspaceId: string): boolean {
+  const id = focusedWorkspaceId.trim().toLowerCase()
+  const wid = (layout.worktreeId ?? '').trim().toLowerCase()
+  if (!id || !wid) return false
+  return wid === id || wid.endsWith(`::${id}`) || id.endsWith(`::${wid}`)
+}
+
+/**
+ * The active terminal the middle bar shows for `focusedWorkspaceId`, reduced to the handles and
+ * session ids a flow card can be matched against. Returns null when the workspace is unknown or its
+ * layout has no live terminal pane. Deterministic: the first group with an active pane wins.
+ */
+export function resolveActiveTerminal(
+  layouts: RawVisualLayout[],
+  focusedWorkspaceId: string | null | undefined,
+  terminals: RawTerminalRow[] = [],
+): ActiveTerminalIdentity | null {
+  const id = (focusedWorkspaceId ?? '').trim()
+  if (id.length === 0) return null
+  const layout = layouts.find((candidate) => layoutMatches(candidate, id))
+  if (!layout) return null
+
+  let chosen: { pane: TerminalPane; tab: RawVisualTab } | null = null
+  let fallback: { pane: TerminalPane; tab: RawVisualTab } | null = null
+  for (const group of collectGroups(layout.root)) {
+    const tabs = group.tabs ?? []
+    const tab = tabs.find((candidate) => candidate.tabId === group.activeTabId) ?? tabs[0]
+    if (!tab) continue
+    const pane = findActivePaneInTab(tab)
+    if (!pane) continue
+    if (pane.active) {
+      chosen = { pane, tab }
+      break
+    }
+    if (!fallback) fallback = { pane, tab }
+  }
+  const picked = chosen ?? fallback
+  if (!picked) return null
+
+  const handle = foldHandle(picked.pane.handle)
+  if (handle.length === 0) return null
+  const handles = new Set<string>([handle])
+  const sessionIds = new Set<string>([handle])
+  for (const row of terminals) {
+    if (foldHandle(row.handle) !== handle) continue
+    for (const raw of [row.orcaSessionId, row.sessionId]) {
+      const folded = foldHandle(raw)
+      if (folded) sessionIds.add(folded)
+    }
+  }
+  const title = picked.tab.title ?? picked.pane.title ?? picked.pane.paneTitle ?? null
+  return { handles: [...handles], sessionIds: [...sessionIds], tabTitle: title ?? null }
 }

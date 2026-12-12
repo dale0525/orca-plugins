@@ -174,6 +174,9 @@ function fakeCli(target: FakeState): OrcaCli {
     async agentList() {
       return clone(target.agents)
     },
+    async terminalListVisualLayouts() {
+      return { terminals: [], visualLayouts: [] }
+    },
     async gitProbe(path) {
       target.probeInPoll += 1
       const gate = target.gate
@@ -946,6 +949,8 @@ test('a cleanup the user starts mid-poll is never overwritten by the stale advan
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
+    await settlePolls(target)
+    await delay(150)
     target.gate = { promise: held, skip: 1 }
     // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
     const watchdog = setTimeout(() => release(), 1500)
@@ -1007,6 +1012,8 @@ test('a card dragged out of the cleanup mid-poll fires none of the stale cleanup
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
+    await settlePolls(target)
+    await delay(150)
     target.gate = { promise: held, skip: 1 }
     // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
     const watchdog = setTimeout(() => release(), 1500)
@@ -1375,3 +1382,71 @@ test('a person ignoring an alert mid-cycle keeps the ignore after the cycle pers
     await worker.deactivate()
   }
 })
+
+test('local todos can be created, updated and deleted, and show up in「待分配」', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const created = await worker.request('taskflow.createTodo', { title: '  写周报  ', description: '本周总结' })
+    assert.equal(created.ok, true)
+    assert.equal(created.todo?.title, '写周报')
+    const id = created.todo?.id as string
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(snapshot.cards.some((card) => card.todo?.title === '写周报'))
+
+    const updated = await worker.request('taskflow.updateTodo', { id, title: '写月报' })
+    assert.equal(updated.todo?.title, '写月报')
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(snapshot.cards.some((card) => card.todo?.title === '写月报'))
+
+    const removed = await worker.request('taskflow.deleteTodo', { id })
+    assert.equal(removed.ok, true)
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(!snapshot.cards.some((card) => card.todo?.id === id))
+
+    const blank = await worker.request('taskflow.createTodo', { title: '   ' })
+    assert.equal(blank.ok, false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('starting a todo without an orchestrator is refused and the todo is kept', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const created = await worker.request('taskflow.createTodo', { title: '待开始' })
+    const start = await worker.request('taskflow.startTodo', { id: created.todo?.id as string })
+    assert.equal(start.ok, false)
+    assert.match(start.message, /请先在配置中选择编排 Bot/)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(snapshot.cards.some((card) => card.todo?.title === '待开始'), 'the user text is never dropped')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('starting a todo creates a new orchestrator chat and removes the todo', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const created = await worker.request('taskflow.createTodo', { title: '一键开始', description: '正文内容' })
+    const id = created.todo?.id as string
+    const start = await worker.request('taskflow.startTodo', { id })
+    assert.equal(start.ok, true)
+    assert.equal(start.newChatId, 'chat-closeout')
+    assert.equal(target.handoffs.length, 1)
+    assert.equal(target.handoffs[0]?.chat, 'new', 'the new chat is created via --chat new, never bot new-chat')
+    assert.equal(target.handoffs[0]?.subject, '一键开始')
+    assert.equal(target.handoffs[0]?.body, '正文内容')
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(!snapshot.cards.some((card) => card.todo?.id === id), 'the started todo leaves「待分配」')
+  } finally {
+    await worker.deactivate()
+  }
+})
+

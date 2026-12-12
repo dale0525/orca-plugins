@@ -159,10 +159,11 @@ function workerBadge(worker: WorkerNode): string {
 
 function workerRow(worker: WorkerNode, chatId: string): string {
   const target = worker.chatId ?? chatId
+  const highlighted = snapshot?.focus.highlightedNodeId === `worker:${worker.dispatchId}`
   return `
     <div class="tf-tree__item">
       <span class="tf-tree__elbow tf-tree__elbow--worker"></span>
-      <div class="tf-worker" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(target)}" aria-label="Worker ${escapeHtml(workerLabel(worker))}">
+      <div class="tf-worker${highlighted ? ' is-highlighted' : ''}" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(target)}" aria-label="Worker ${escapeHtml(workerLabel(worker))}">
         <div class="tf-worker__main">
           <span class="tf-dot ${worker.active ? 'tf-dot--success tf-pulse' : worker.state === 'blocked' || worker.state === 'failed' ? 'tf-dot--danger' : 'tf-dot--idle'}"></span>
           <span class="tf-worker__label${worker.active ? '' : ' tf-muted'}" title="${escapeHtml(workerLabel(worker))}">${escapeHtml(workerLabel(worker))}</span>
@@ -187,6 +188,7 @@ function botNode(node: SessionNode, nested: boolean): string {
   const name = node.botName ?? node.chatTitle
   const workers = node.workers.map((worker) => workerRow(worker, node.chatId)).join('')
   const children = node.children.map((child) => botNode(child, true)).join('')
+  const highlighted = snapshot?.focus.highlightedNodeId === `session:${node.chatId}`
   const nestedContent =
     workers || children
       ? `<div class="tf-tree tf-tree--nested" role="group">${workers}${children}</div>`
@@ -194,7 +196,7 @@ function botNode(node: SessionNode, nested: boolean): string {
   return `
     <div class="tf-tree__item">
       <span class="tf-tree__elbow ${nested ? 'tf-tree__elbow--nested-bot' : 'tf-tree__elbow--bot'}"></span>
-      <div class="tf-bot" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(node.chatId)}" aria-label="${escapeHtml(`${name} ${state.label}`)}">
+      <div class="tf-bot${highlighted ? ' is-highlighted' : ''}" role="treeitem" tabindex="0" data-chat-id="${escapeHtml(node.chatId)}" aria-label="${escapeHtml(`${name} ${state.label}`)}">
         <div class="tf-bot__main">
           <span class="tf-dot tf-dot--7 ${state.dot}"></span>
           <span class="tf-bot__name tf-title-sm" title="${escapeHtml(name)}">${escapeHtml(name)}</span>

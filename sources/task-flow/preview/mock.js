@@ -130,6 +130,7 @@
       driftAlerts: [],
       archived: false,
       updatedAt: NOW - 18 * MINUTE,
+      embeddedNodes: [],
       ...patch,
     }
   }
@@ -561,11 +562,13 @@
 
   const emptySnapshot = {
     generatedAt: NOW,
-    focus: { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '还没有拿到任何数据' },
+    focus: { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '还没有拿到任何数据', highlightedNodeId: null },
     tree: null,
     cards: [],
     sessions: [],
     bots,
+    todos: [],
+    orchestratorConfigured: true,
     settings,
     statusBar: { needsConfirm: 0, blocked: 0 },
     watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
@@ -581,6 +584,7 @@
       botName: 'Orchestrator',
       botChatOptions: [],
       note: '已锁定所选会话',
+      highlightedNodeId: null,
     },
     tree: { root, nodes: [root, pmNode, uxNode, closeoutNode], driftAlerts: [drift], generatedAt: NOW },
     cards,
@@ -590,6 +594,8 @@
       { chatId: 'chat-oauth-domains', botId: 'bot-pm', botName: 'PM Bot', title: '多租户 OAuth 回调域名校验策略', lane: 'needs_confirm', closed: false },
     ],
     bots,
+    todos: [],
+    orchestratorConfigured: true,
     settings,
     statusBar: { needsConfirm: 2, blocked: 2 },
     watchdog: watchdogView(),

@@ -6,9 +6,11 @@ import { test } from 'node:test'
 import {
   chatIdOf,
   createOrcaCli,
+  messageIdOf,
   parseBindingTable,
   parsePorcelain,
   probeGit,
+  resolveActiveTerminal,
   type ExecFileFn,
   type ExecFileResult,
 } from '../src/orca-cli.ts'
@@ -272,4 +274,80 @@ test('opening the board goes through `orca plugin open --editor`, not a workspac
     '/data/board.taskflow',
     '--json',
   ])
+})
+
+// --- active middle-bar session -------------------------------------------------------------
+
+const layouts = [
+  {
+    worktreeId: 'wt-a',
+    worktreePath: '/repo/a',
+    root: {
+      type: 'group' as const,
+      groupId: null,
+      activeTabId: 'tab-1',
+      tabs: [
+        {
+          tabId: 'tab-1',
+          title: 'worker 面板',
+          activeLeafId: 'leaf-2',
+          panes: {
+            type: 'pane-split' as const,
+            direction: 'horizontal',
+            first: { type: 'terminal' as const, handle: 'term-left', tabId: 'tab-1', leafId: 'leaf-1', active: false },
+            second: { type: 'terminal' as const, handle: 'structworker_abc', tabId: 'tab-1', leafId: 'leaf-2', active: true },
+          },
+        },
+      ],
+    },
+  },
+]
+
+test('the active terminal is read through group.activeTabId → tab.activeLeafId → pane.active', () => {
+  const active = resolveActiveTerminal(layouts, 'wt-a', [
+    { handle: 'structworker_abc', orcaSessionId: 'orca_session_id:chat-worker' },
+  ])
+  assert.ok(active)
+  assert.equal(active?.handles[0], 'structworker_abc')
+  assert.ok(active?.sessionIds.includes('chat-worker'))
+  assert.equal(active?.tabTitle, 'worker 面板')
+})
+
+test('a focused workspace that is unknown resolves to null', () => {
+  assert.equal(resolveActiveTerminal(layouts, 'wt-other'), null)
+  assert.equal(resolveActiveTerminal(layouts, ''), null)
+  assert.equal(resolveActiveTerminal([], 'wt-a'), null)
+})
+
+test('a workspace id suffix still matches its layout', () => {
+  const active = resolveActiveTerminal(layouts, 'repo-id::wt-a')
+  assert.equal(active?.handles[0], 'structworker_abc')
+})
+
+test('terminal list visual layouts is a fail-open read', async () => {
+  const { execFile, calls } = fakeExec((_file, args) =>
+    args[0] === 'terminal'
+      ? ok(JSON.stringify({ ok: true, result: { terminals: [{ handle: 't1' }], visualLayouts: layouts } }))
+      : fail('boom'),
+  )
+  const cli = createOrcaCli({ execFile })
+  const topology = await cli.terminalListVisualLayouts()
+  assert.equal(topology.terminals[0]?.handle, 't1')
+  assert.equal(topology.visualLayouts.length, 1)
+  assert.deepEqual(calls[0]?.args, ['terminal', 'list', '--include-visual-layouts', '--json'])
+
+  const failing = createOrcaCli({ execFile: fakeExec(() => fail('nope')).execFile })
+  assert.deepEqual(await failing.terminalListVisualLayouts(), { terminals: [], visualLayouts: [] })
+})
+
+test('a send reports the message id alongside the chat id', async () => {
+  const cli = createOrcaCli({
+    execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { id: 'msg-1', chatId: 'chat-new' } }))).execFile,
+  })
+  const sent = await cli.sendHandoff({ bot: 'b1', chat: 'new', subject: 's', body: 'b' })
+  assert.equal(sent.message, 'chat-new')
+  assert.equal(sent.messageId, 'msg-1')
+  assert.equal(messageIdOf({ messageId: 'm2' }), 'm2')
+  assert.equal(messageIdOf({ id: 'm3' }), 'm3')
+  assert.equal(messageIdOf(null), '')
 })

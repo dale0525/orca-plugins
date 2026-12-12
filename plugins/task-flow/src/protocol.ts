@@ -109,6 +109,76 @@ export type SessionRelationTree = {
   generatedAt: number
 }
 
+/**
+ * A bot or worker's face, resolved once and carried on every card. The front end only renders it; the
+ * worker decides which of the five shapes it is (`dataUrl` uploads, `emoji`, `mascot`, `initials`, or
+ * a worker's `agent` badge).
+ */
+export type AvatarInfo =
+  | { kind: 'dataUrl'; value: string }
+  | { kind: 'emoji'; value: string }
+  | { kind: 'mascot'; value: string }
+  | { kind: 'initials'; value: string; tone: string }
+  | { kind: 'agent'; agent: string }
+
+/** Where a flow card jumps when clicked: a bot chat, a worker terminal, or a workspace. */
+export type FocusTarget = {
+  kind: 'chat' | 'worker' | 'workspace'
+  chatId?: string
+  terminalId?: string
+  workspaceId?: string
+}
+
+/** The status a flow card shows, normalised from Orca items, workers and chat state. */
+export type FlowCardStatus =
+  | 'working'
+  | 'planned'
+  | 'idle'
+  | 'waiting'
+  | 'blocked'
+  | 'needs_you'
+  | 'closed'
+  | 'done'
+  | 'failed'
+
+/**
+ * One conversation card (orchestrator root, downstream bot chat, or worker) with every field the
+ * panel and the board need to draw it and jump to it, with no `Bots / ...` path labels.
+ */
+export type FlowCardNode = {
+  nodeId: string
+  kind: 'orchestrator' | 'bot' | 'worker'
+  parentNodeId: string | null
+  avatar: AvatarInfo
+  botName: string
+  title: string
+  agent: string | null
+  model: string | null
+  startedAt: number | null
+  lastActivityAt: number | null
+  status: FlowCardStatus
+  projectName: string | null
+  branch: string | null
+  worktreePath: string | null
+  pr: string | null
+  gitDirty: boolean
+  primaryItem: { number: number | null; status: string } | null
+  focusTarget: FocusTarget
+}
+
+/** A local, not-yet-started todo that fills the「待分配」lane. */
+export type LocalTodo = {
+  id: string
+  title: string
+  description: string
+  createdAt: number
+  updatedAt: number
+  /** Set while a new orchestrator chat is being created, so a double click cannot create two. */
+  starting?: boolean
+  /** The orchestrator chat a started todo landed in, when the CLI reports it. */
+  linkedChatId?: string
+}
+
 export type TargetBot = { botId: string; botName: string; chatId: string; closed: boolean }
 
 export type BoardCard = {
@@ -130,6 +200,10 @@ export type BoardCard = {
   driftAlerts: DriftAlert[]
   archived: boolean
   updatedAt: number
+  /** Every downstream bot chat and worker in this orchestrator session, topologically ordered. */
+  embeddedNodes: FlowCardNode[]
+  /** Present when this「待分配」card is a local todo rather than an orchestrator session. */
+  todo?: LocalTodo
 }
 
 export type DownstreamSession = {
@@ -187,7 +261,7 @@ export type StoredCardState = {
   }
 }
 
-export type FocusMode = 'selected' | 'workspace' | 'bot_recent' | 'orchestrator_recent' | 'none'
+export type FocusMode = 'selected' | 'workspace' | 'bot_recent' | 'orchestrator_recent' | 'active' | 'none'
 
 export type FocusResult = {
   mode: FocusMode
@@ -197,6 +271,8 @@ export type FocusResult = {
   /** The bot's active chats, so the panel can offer a dropdown instead of a full overview. */
   botChatOptions: TargetBot[]
   note: string
+  /** The exact flow card to highlight, when the middle bar's active session matches one. */
+  highlightedNodeId: string | null
 }
 
 export type SettingsView = {
@@ -292,6 +368,10 @@ export type Snapshot = {
   /** Every orchestrator chat's title, for the panel's session switcher. */
   sessions: { chatId: string; botId: string | null; botName: string | null; title: string; lane: LaneId; closed: boolean }[]
   bots: { id: string; name: string; agent: string | null }[]
+  /** The local「待分配」todos, so the board can render them without a full re-read. */
+  todos: LocalTodo[]
+  /** False until an orchestrator bot is configured: the board then shows only local todos. */
+  orchestratorConfigured: boolean
   settings: SettingsView
   statusBar: { needsConfirm: number; blocked: number }
   watchdog: WatchdogView
@@ -314,6 +394,7 @@ export type RawChat = {
   id: string
   title: string
   lastActivityAt?: number | null
+  createdAt?: number | null
   lastAsked?: string | null
   lastSaid?: string | null
   home?: boolean
@@ -399,6 +480,10 @@ export type RawWorkerShow = {
     agentTerminalHandle?: string | null
     effects?: { kind?: string; sessionId?: string | null; id?: string | null }[] | null
   }
+  /** The launch block carries the resolved agent and model the worker runs with. */
+  launch?: {
+    effective?: { agent?: string | null; model?: string | null }
+  } | null
 }
 
 export type RawAgent = {
@@ -453,6 +538,56 @@ export type FocusedWorkspace = {
   path?: string | null
   branch?: string | null
   displayName?: string | null
+}
+
+// --- raw terminal topology shapes -----------------------------------------------------------
+// `orca terminal list --include-visual-layouts --json` returns flat terminal rows plus a nested
+// `visualLayouts` tree per worktree: groups of tabs, each tab a pane layout of leaves.
+
+export type RawVisualPane =
+  | {
+      type: 'terminal'
+      handle: string
+      tabId?: string
+      leafId?: string
+      title?: string | null
+      paneTitle?: string | null
+      connected?: boolean
+      active?: boolean
+    }
+  | { type: 'pane-split'; direction?: string; first: RawVisualPane; second: RawVisualPane }
+
+export type RawVisualTab = {
+  tabId: string
+  title?: string | null
+  activeLeafId?: string | null
+  panes?: RawVisualPane | null
+}
+
+export type RawVisualGroupNode =
+  | { type: 'group'; groupId?: string | null; activeTabId?: string | null; tabs: RawVisualTab[] }
+  | { type: 'split'; direction?: string; first: RawVisualGroupNode; second: RawVisualGroupNode; ratio?: number }
+
+export type RawVisualLayout = {
+  worktreeId: string
+  worktreePath?: string
+  root: RawVisualGroupNode
+}
+
+export type RawTerminalRow = {
+  handle: string
+  tabId?: string
+  leafId?: string
+  worktreeId?: string
+  title?: string | null
+  orcaSessionId?: string | null
+  sessionId?: string | null
+  agentType?: string | null
+}
+
+export type RawTerminalTopology = {
+  terminals: RawTerminalRow[]
+  visualLayouts: RawVisualLayout[]
 }
 
 declare module 'orca' {
@@ -513,6 +648,26 @@ declare module 'orca' {
     'taskflow.ignoreWatchdogAlert': {
       input: { alertId: string; hours?: number }
       output: { ok: boolean; message: string; watchdog: WatchdogView }
+    }
+    'taskflow.focusNode': {
+      input: { nodeId: string }
+      output: { ok: boolean; message: string; highlightedNodeId: string | null }
+    }
+    'taskflow.createTodo': {
+      input: { title: string; description?: string }
+      output: { ok: boolean; todo?: LocalTodo; message?: string }
+    }
+    'taskflow.updateTodo': {
+      input: { id: string; title?: string; description?: string }
+      output: { ok: boolean; todo?: LocalTodo; message?: string }
+    }
+    'taskflow.deleteTodo': {
+      input: { id: string }
+      output: { ok: boolean; message?: string }
+    }
+    'taskflow.startTodo': {
+      input: { id: string }
+      output: { ok: boolean; message: string; newChatId?: string | null }
     }
   }
 

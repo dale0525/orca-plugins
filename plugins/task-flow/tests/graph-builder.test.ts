@@ -6,6 +6,7 @@ import {
   detectDrift,
   normalizeSessionId,
   normalizeWorkerState,
+  resolveActiveFlow,
   resolveFocus,
   type GraphInput,
   type LaneFacts,
@@ -146,33 +147,29 @@ test('the lane machine prefers done, then needs_confirm, then blocked, then in_p
   assert.equal(decideLane(facts({ rootClosed: true, hasActiveDownstream: false })).lane, 'done')
   assert.equal(decideLane(facts({ rootClosed: true, hasActiveDownstream: true })).lane, 'in_progress')
 
-  const confirm = decideLane(
-    facts({ rootItemStatuses: ['needs_you'], workerStates: ['blocked'], downstreamItemStatuses: ['waiting'] }),
-  )
-  assert.equal(confirm.lane, 'needs_confirm', 'needs_confirm outranks blocked')
-
+  // 待确认 is the orchestrator's own signal only.
+  assert.equal(decideLane(facts({ rootItemStatuses: ['needs_you'] })).lane, 'needs_confirm')
   assert.equal(decideLane(facts({ bindingStatuses: ['waiting_user'] })).lane, 'needs_confirm')
-  assert.equal(decideLane(facts({ driftAlerts: ['reply_arrived_unrelayed'] })).lane, 'needs_confirm')
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['needs_you'] })).lane, 'needs_confirm')
+  // A downstream `needs_you`, or an unrelayed reply, no longer moves the main card.
+  assert.equal(decideLane(facts({ downstreamItemStatuses: ['needs_you'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ driftAlerts: ['reply_arrived_unrelayed'] })).lane, 'in_progress')
 
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['waiting'] })).lane, 'blocked')
-  assert.equal(decideLane(facts({ workerStates: ['failed'] })).lane, 'blocked')
-  assert.equal(decideLane(facts({ driftAlerts: ['item_in_progress_without_worker'] })).lane, 'blocked')
-  // A failed cleanup, or a blocked item anywhere in the tree, must not fall back to 待分配.
+  // 等待 / 阻塞 is the orchestrator's own item/cleanup only.
+  assert.equal(decideLane(facts({ rootItemStatuses: ['blocked'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ rootItemStatuses: ['waiting'] })).lane, 'blocked')
   const cleanupBlocked = decideLane(facts({ cleanupState: 'blocked' }))
   assert.equal(cleanupBlocked.lane, 'blocked')
   assert.equal(cleanupBlocked.subStatus, '清理异常')
-  assert.equal(decideLane(facts({ rootItemStatuses: ['blocked'] })).lane, 'blocked')
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['blocked'] })).lane, 'blocked')
+  // Downstream / worker trouble stays inside the card, never on the main lane.
+  assert.equal(decideLane(facts({ downstreamItemStatuses: ['waiting'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ downstreamItemStatuses: ['blocked'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ workerStates: ['failed'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ driftAlerts: ['item_in_progress_without_worker'] })).lane, 'in_progress')
 
+  // A live session with no blocking signal is「进行中」— a chat is never「待分配」.
   assert.equal(decideLane(facts({ workerStates: ['working'] })).lane, 'in_progress')
-  assert.equal(decideLane(facts({ hasActiveDownstream: true })).lane, 'in_progress')
-  assert.equal(
-    decideLane(facts({ activeWorkerCount: 1, downstreamItemStatuses: ['in_progress'] })).lane,
-    'in_progress',
-  )
-  assert.equal(decideLane(facts()).lane, 'unassigned')
-  assert.equal(decideLane(facts({ downstreamItemStatuses: ['planned'] })).lane, 'unassigned')
+  assert.equal(decideLane(facts()).lane, 'in_progress')
+  assert.equal(decideLane(facts({ downstreamItemStatuses: ['planned'] })).lane, 'in_progress')
 })
 
 test('drift detection reports all four kinds with deterministic detail', () => {
@@ -284,7 +281,7 @@ test('unread downstream mail becomes an unrelayed-reply drift on the root', () =
     tree.driftAlerts.map((alert) => alert.kind),
     ['reply_arrived_unrelayed'],
   )
-  assert.equal(graph.cards[0]!.lane, 'needs_confirm')
+  assert.equal(graph.cards[0]!.lane, 'in_progress')
   assert.match(graph.cards[0]!.confirmSummary, /专家完成/)
 })
 
@@ -313,7 +310,7 @@ test('a dirty or unpushed worktree is visible on the card and never hidden', () 
   assert.equal(pmNode.worktrees[0]?.hasUpstream, false)
 })
 
-test('an in-progress item without a live worker is flagged and lands in blocked', () => {
+test('an in-progress item without a live worker is flagged, but no longer moves the card', () => {
   const graph = buildGraph(
     chainInput({
       workers: [],
@@ -322,8 +319,10 @@ test('an in-progress item without a live worker is flagged and lands in blocked'
   )
   const kinds = graph.trees[0]!.driftAlerts.map((alert) => alert.kind)
   assert.ok(kinds.includes('item_in_progress_without_worker'))
-  assert.equal(graph.cards[0]!.lane, 'blocked')
-  assert.equal(graph.statusBar.blocked, 1)
+  // The drift is reported (the watchdog reads it), but a root in_progress item with no worker is
+  // still a live「进行中」session, not a main-card block.
+  assert.equal(graph.cards[0]!.lane, 'in_progress')
+  assert.equal(graph.statusBar.blocked, 0)
 })
 
 test('archived and closed cards report done with the stored sub-status', () => {
@@ -445,8 +444,9 @@ test('the panel focus never falls back to an overview', () => {
   assert.equal(none.chatId, null)
 })
 
-test('an unknown orchestrator setting warns and falls back to parentless chats', () => {
+test('an unknown orchestrator setting falls back to parentless chats but reports unconfigured', () => {
   const graph = buildGraph(chainInput({ orchestratorBot: '不存在的 Bot' }))
+  assert.equal(graph.orchestratorConfigured, false)
   assert.ok(graph.trees.length >= 1)
   assert.ok(graph.sessions.length >= 1)
 })
@@ -476,11 +476,11 @@ test('mail that arrives newest-first never truncates the tree or hides a dirty w
     isDirty: true,
     changedFiles: [{ code: 'M', path: 'src/a.ts' }],
   }
-  // No orchestrator configured: the roots are the chats nothing points at, so a reply that points
-  // back up the chain would leave every chat parentless and the whole subtree would vanish.
+  // The orchestrator is configured so chat-root is a real card; the point under test is that the
+  // reply edge cannot invert the chain and hide the dirty downstream worktree.
   const graph = buildGraph(
     chainInput({
-      orchestratorBot: '',
+      orchestratorBot: 'Orch',
       inbox: [
         {
           id: 'm3',
@@ -622,8 +622,9 @@ test('a pure inbox chain listed newest-first still hangs its three hops under th
   assert.equal(tree.nodes[1]?.worktrees[0]?.aheadCount, 2)
   const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
   assert.ok(card, 'the orchestrator chat still gets a card')
-  // No worker details means no live worker can be seen, so the open item flags the card as blocked.
-  assert.equal(card?.lane, 'blocked')
+  // No worker details means no live worker can be seen, but a root in_progress item is still a
+  // live「进行中」session; the empty-worker drift no longer blocks the main card.
+  assert.equal(card?.lane, 'in_progress')
 })
 
 test('the configured orchestrator is never a child, even when a binding points at it', () => {
@@ -683,4 +684,93 @@ test('the orchestrator identity lists its own chats and the terminals that belon
 test('without an orchestrator bot there is no orchestrator identity to exclude', () => {
   const graph = buildGraph(chainInput({ orchestratorBot: '' }))
   assert.deepEqual(graph.orchestrator, { chatIds: [], terminalIds: [] })
+})
+
+test('each card carries embedded downstream bot and worker flow nodes with a parent link', () => {
+  const graph = buildGraph(chainInput())
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card)
+  // The root orchestrator node is NOT embedded; every downstream bot chat and worker is.
+  assert.ok(!card?.embeddedNodes.some((node) => node.nodeId === 'session:chat-root'))
+  const pm = card?.embeddedNodes.find((node) => node.nodeId === 'session:chat-pm')
+  assert.ok(pm, 'the downstream PM chat is embedded')
+  assert.equal(pm?.kind, 'bot')
+  assert.equal(pm?.parentNodeId, 'session:chat-root')
+  assert.equal(pm?.focusTarget.kind, 'chat')
+  assert.equal(pm?.avatar.kind, 'initials', 'no bot avatar map falls back to initials')
+  const workerNode = card?.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_exp')
+  assert.ok(workerNode, 'the worker is embedded')
+  assert.equal(workerNode?.kind, 'worker')
+  assert.equal(workerNode?.parentNodeId, 'session:chat-exp')
+  assert.deepEqual(workerNode?.avatar, { kind: 'agent', agent: 'pi' })
+  assert.equal(workerNode?.focusTarget.kind, 'worker')
+})
+
+test('a bot avatar map is used when present', () => {
+  const graph = buildGraph(
+    chainInput({ botAvatars: { 'bot-pm': { kind: 'mascot', value: 'O1' } } }),
+  )
+  const pm = graph.cards[0]?.embeddedNodes.find((node) => node.nodeId === 'session:chat-pm')
+  assert.deepEqual(pm?.avatar, { kind: 'mascot', value: 'O1' })
+})
+
+test('resolveActiveFlow matches a worker terminal, then a chat, to its orchestrator flow', () => {
+  const graph = buildGraph(chainInput())
+  const workerMatch = resolveActiveFlow({
+    flowNodes: graph.flowNodes,
+    flowNodeCard: graph.flowNodeCard,
+    active: { handles: ['term-exp'], sessionIds: ['chat-exp'] },
+  })
+  assert.deepEqual(workerMatch, { orchestratorChatId: 'chat-root', highlightedNodeId: 'worker:ctx_exp' })
+
+  const chatMatch = resolveActiveFlow({
+    flowNodes: graph.flowNodes,
+    flowNodeCard: graph.flowNodeCard,
+    active: { handles: ['chat-pm'], sessionIds: [] },
+  })
+  assert.deepEqual(chatMatch, { orchestratorChatId: 'chat-root', highlightedNodeId: 'session:chat-pm' })
+
+  const noMatch = resolveActiveFlow({
+    flowNodes: graph.flowNodes,
+    flowNodeCard: graph.flowNodeCard,
+    active: { handles: ['nobody'], sessionIds: [] },
+  })
+  assert.equal(noMatch, null)
+  assert.equal(resolveActiveFlow({ flowNodes: graph.flowNodes, flowNodeCard: graph.flowNodeCard, active: null }), null)
+})
+
+test('an active worker terminal makes the panel follow that flow and highlight the node', () => {
+  const graph = buildGraph(
+    chainInput({ activeTerminal: { handles: ['term-exp'], sessionIds: ['chat-exp'], tabTitle: null } }),
+  )
+  assert.equal(graph.focus.mode, 'active')
+  assert.equal(graph.focus.chatId, 'chat-root')
+  assert.equal(graph.focus.highlightedNodeId, 'worker:ctx_exp')
+})
+
+test('a manual selection wins over the middle-bar active terminal', () => {
+  const graph = buildGraph(
+    chainInput({
+      selectedChatId: 'chat-pm',
+      activeTerminal: { handles: ['term-exp'], sessionIds: ['chat-exp'], tabTitle: null },
+    }),
+  )
+  assert.equal(graph.focus.mode, 'selected')
+  assert.equal(graph.focus.chatId, 'chat-pm')
+})
+
+test('local todos fill「待分配」as their own cards, apart from orchestrator sessions', () => {
+  const graph = buildGraph(
+    chainInput({
+      todos: [{ id: 'todo-1', title: '写周报', description: '本周', createdAt: NOW, updatedAt: NOW }],
+    }),
+  )
+  const todoCard = graph.cards.find((card) => card.cardId === 'todo-1')
+  assert.ok(todoCard)
+  assert.equal(todoCard?.lane, 'unassigned')
+  assert.equal(todoCard?.todo?.title, '写周报')
+  assert.deepEqual(todoCard?.embeddedNodes, [])
+  // The todo is not an orchestrator session, so it never appears in the switcher.
+  assert.ok(!graph.sessions.some((session) => session.chatId === 'todo-1'))
+  assert.equal(graph.orchestratorConfigured, true)
 })

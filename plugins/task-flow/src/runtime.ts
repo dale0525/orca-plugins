@@ -12,7 +12,8 @@ import {
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
 import { buildGraph, normalizeSessionId, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
-import { createOrcaCli, type OrcaCli } from './orca-cli.ts'
+import { createOrcaCli, resolveActiveTerminal, type ActiveTerminalIdentity, type OrcaCli } from './orca-cli.ts'
+import { readBotAvatar, type AvatarCache } from './avatars.ts'
 import { decidePromptHook } from './prompt-hook.ts'
 import {
   applyWatchdogState,
@@ -28,11 +29,15 @@ import {
   type WatchdogState,
 } from './watchdog.ts'
 import type {
+  AvatarInfo,
   BoardCard,
   CloseoutInspection,
   CloseoutTier,
+  FlowCardNode,
+  FocusTarget,
   GitProbe,
   LaneId,
+  LocalTodo,
   RawChat,
   RawItem,
   RawWorkerShow,
@@ -69,7 +74,7 @@ export const DEFAULT_SETTINGS: SettingsView = {
   watchdogStaleHours: 4,
 }
 
-type StoredState = { cards: Record<string, StoredCardState>; watchdog: WatchdogState }
+type StoredState = { cards: Record<string, StoredCardState>; watchdog: WatchdogState; todos: LocalTodo[] }
 
 export type RuntimeDeps = {
   cli?: OrcaCli
@@ -123,8 +128,44 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
   }
 }
 
-function chatsClosedMap(chatsByBot: Record<string, RawChat[]>): Record<string, boolean> {
-  const closed: Record<string, boolean> = {}
+/** A stable key for the middle bar's active session, or '' when nothing is focused. */
+export function activeTerminalKey(active: ActiveTerminalIdentity | null | undefined): string {
+  if (!active) return ''
+  return active.handles[0] ?? active.sessionIds[0] ?? ''
+}
+
+let todoSeq = 0
+function newTodoId(nowMs: number): string {
+  todoSeq += 1
+  return `todo-${nowMs.toString(36)}-${todoSeq}`
+}
+
+/** Keeps only well-shaped todos from persisted storage, never throwing on a hand-edited value. */
+export function sanitizeTodos(raw: unknown): LocalTodo[] {
+  if (!Array.isArray(raw)) return []
+  const out: LocalTodo[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const id = typeof record.id === 'string' ? record.id.trim() : ''
+    const title = typeof record.title === 'string' ? record.title.trim() : ''
+    if (!id || !title) continue
+    out.push({
+      id,
+      title,
+      description: typeof record.description === 'string' ? record.description : '',
+      createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
+      updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : 0,
+      ...(record.starting === true ? { starting: true } : {}),
+      ...(typeof record.linkedChatId === 'string' && record.linkedChatId.trim()
+        ? { linkedChatId: record.linkedChatId.trim() }
+        : {}),
+    })
+  }
+  return out
+}
+
+function chatsClosedMap(chatsByBot: Record<string, RawChat[]>): Record<string, boolean> {  const closed: Record<string, boolean> = {}
   for (const chats of Object.values(chatsByBot)) {
     for (const chat of chats) closed[chat.id.toLowerCase()] = chat.closed === true
   }
@@ -206,8 +247,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const warnings: string[] = []
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
-  let stored: StoredState = { cards: {}, watchdog: {} }
+  let stored: StoredState = { cards: {}, watchdog: {}, todos: [] }
+  const avatarCache: AvatarCache = new Map()
+  const botAvatars: Record<string, AvatarInfo> = {}
+  let lastFlowNodes = new Map<string, FlowCardNode>()
+  let lastFlowNodeCard: Record<string, string> = {}
+  /** The middle bar's active-session key from the last refresh, to detect a real switch. */
+  let lastActiveSessionKey: string | null = null
   let selectedChatId: string | null = null
+  /** The exact flow card a card-click should highlight, overriding the derived highlight. */
+  let manualHighlightNodeId: string | null = null
   let lastSnapshot: Snapshot | null = null
   let lastSnapshotAt = 0
   let lastPanelRequestAt = 0
@@ -229,6 +278,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null
+  let activeProbeTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogRunning = false
   let lastWatchdogAlerts: WatchdogAlert[] = []
   let lastWatchdogScanAt: number | null = null
@@ -401,9 +451,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
     const bindings = bindingsPath ? await client.readBindings(bindingsPath) : []
 
-    const context = await orca.host
-      .call('workspace.readContext')
-      .catch(() => null)
+    // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
+    // without the front end reading the disk. A bot with no local home falls back to initials.
+    await Promise.all(
+      usedBots.map(async (bot) => {
+        const home = worktrees.find((worktree) => worktree.botHome === true && worktree.bot === bot.name)?.path
+        botAvatars[bot.id] = await readBotAvatar({ botName: bot.name, homePath: home ?? null, cache: avatarCache })
+      }),
+    )
+
+    const [context, topology] = await Promise.all([
+      orca.host.call('workspace.readContext').catch(() => null),
+      client.terminalListVisualLayouts().catch(() => ({ terminals: [], visualLayouts: [] })),
+    ])
+    const focusedWorkspaceId = context?.workspaceId ?? null
+    const activeTerminal = resolveActiveTerminal(topology.visualLayouts, focusedWorkspaceId, topology.terminals)
+    // Resume following the middle bar the moment the active session really changes (the person's
+    // manual pick sticks until then, as the design promises).
+    const activeKey = activeTerminalKey(activeTerminal)
+    if (activeKey !== lastActiveSessionKey) {
+      lastActiveSessionKey = activeKey
+      selectedChatId = null
+      manualHighlightNodeId = null
+    }
 
     const input: GraphInput = {
       now: now(),
@@ -429,6 +499,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         : null,
       selectedChatId,
+      todos: stored.todos,
+      botAvatars,
+      activeTerminal,
     }
 
     // The focused workspace's path only comes from `worktree ps`; match it by the id Orca gave us.
@@ -553,14 +626,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastChainChatIds = graph.trees.flatMap((candidate) => candidate.nodes.map((node) => node.chatId))
     lastOrchestratorChatIds = graph.orchestrator.chatIds
     lastOrchestratorTerminalIds = orchestratorTerminalsOf(graph)
+    lastFlowNodes = new Map(graph.flowNodes.map((node) => [node.nodeId, node]))
+    lastFlowNodeCard = graph.flowNodeCard
 
     return {
       generatedAt: graph.trees[0]?.generatedAt ?? now(),
-      focus: graph.focus,
+      focus: manualHighlightNodeId
+        ? { ...graph.focus, highlightedNodeId: manualHighlightNodeId }
+        : graph.focus,
       tree,
       cards: graph.cards,
       sessions: graph.sessions,
       bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
+      todos: [...stored.todos],
+      orchestratorConfigured: graph.orchestratorConfigured,
       settings,
       statusBar: graph.statusBar,
       watchdog: watchdogNowView(),
@@ -672,7 +751,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let changed = false
     for (const card of snapshot.cards) {
       const state = cardState(card.cardId)
-      if (!state.cleanup) continue
+        if (!state.cleanup) continue
       if (state.cleanup.state !== 'closing_out' && state.cleanup.state !== 'cleaning') continue
       const tree = lastTrees.get(card.cardId)
       if (!tree) continue
@@ -813,6 +892,42 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }, EVENT_DEBOUNCE_MS)
   }
 
+  /**
+   * The cheap active-focus probe: while the panel is open, every 2s compare only
+   * `workspace.readContext` + `terminal list --include-visual-layouts`. It never reloads the 16
+   * bots; only a genuine change of the front-most conversation triggers a full refresh.
+   */
+  const probeActive = async (): Promise<void> => {
+    if (disposed) return
+    try {
+      const client = getCli()
+      const [context, topology] = await Promise.all([
+        orca.host.call('workspace.readContext').catch(() => null),
+        client.terminalListVisualLayouts().catch(() => ({ terminals: [], visualLayouts: [] })),
+      ])
+      const active = resolveActiveTerminal(topology.visualLayouts, context?.workspaceId ?? null, topology.terminals)
+      const key = activeTerminalKey(active)
+      if (key !== lastActiveSessionKey) {
+        lastActiveSessionKey = key
+        selectedChatId = null
+        manualHighlightNodeId = null
+        await refresh()
+      }
+    } catch {
+      // Fail open: a transient probe error must never disturb the panel.
+    }
+  }
+
+  const scheduleActiveProbe = (): void => {
+    if (activeProbeTimer) clearTimeout(activeProbeTimer)
+    activeProbeTimer = null
+    if (disposed) return
+    activeProbeTimer = setTimeout(() => {
+      const run = panelActive() ? probeActive() : Promise.resolve()
+      void run.finally(() => scheduleActiveProbe())
+    }, 2000)
+  }
+
   const loadSettings = async (): Promise<void> => {
     const raw = await orca.settings.get().catch(() => ({}) as Record<string, unknown>)
     const next = coerceSettings(raw as Record<string, unknown>)
@@ -825,6 +940,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const cards = (raw as { cards?: unknown }).cards
       const watchdog = (raw as { watchdog?: unknown }).watchdog
+      const todos = (raw as { todos?: unknown }).todos
       stored = {
         cards:
           cards && typeof cards === 'object' && !Array.isArray(cards)
@@ -834,6 +950,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           watchdog && typeof watchdog === 'object' && !Array.isArray(watchdog)
             ? (watchdog as WatchdogState)
             : {},
+        todos: sanitizeTodos(todos),
       }
     }
   }
@@ -854,11 +971,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         botName: null,
         botChatOptions: [],
         note: '还没有拿到任何数据',
+        highlightedNodeId: null,
       },
       tree: null,
       cards: [],
       sessions: [],
       bots: [],
+      todos: [...stored.todos],
+      orchestratorConfigured: Boolean(settings.orchestratorBot.trim()),
       settings,
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: watchdogNowView(),
@@ -1072,6 +1192,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   handle('taskflow.selectChat', (async (input: { chatId: string | null }) => {
     selectedChatId = input.chatId
+    manualHighlightNodeId = null
     const snapshot = await refresh()
     return { ok: true as const, focus: snapshot?.focus ?? (await currentSnapshot()).focus }
   }))
@@ -1199,6 +1320,145 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!input.chatId) return { ok: false as const, message: '没有可打开的会话 id' }
     const ok = await getCli().openChat(input.botId ?? '', input.chatId)
     return { ok, message: ok ? '已打开会话' : '打开会话失败，请查看 orca plugin logs' }
+  }))
+
+  /** Reveals a flow card's conversation in the middle bar: a chat via `bot chats open`, a worker via
+   *  `terminal.focus` (falling back to `terminal switch`, then `workspace.open`). */
+  const jumpToFocusTarget = async (target: FocusTarget): Promise<boolean> => {
+    if (target.kind === 'chat' && target.chatId) {
+      return getCli().openChat('', target.chatId)
+    }
+    if (target.kind === 'worker' && target.terminalId) {
+      const focused = await orca.host
+        .call('terminal.focus', { terminalId: target.terminalId })
+        .then(() => true)
+        .catch(() => false)
+      if (focused) return true
+      if (await getCli().switchTerminal(target.terminalId)) return true
+    }
+    if (target.workspaceId) {
+      return orca.host
+        .call('workspace.open', { workspaceId: target.workspaceId })
+        .then(() => true)
+        .catch(() => false)
+    }
+    return false
+  }
+
+  handle('taskflow.focusNode', (async (input: { nodeId: string }) => {
+    const nodeId = (input?.nodeId ?? '').trim()
+    const node = nodeId ? lastFlowNodes.get(nodeId) : undefined
+    if (!node) return { ok: false as const, message: '找不到该会话卡片', highlightedNodeId: null }
+    const ok = await jumpToFocusTarget(node.focusTarget)
+    const cardId = lastFlowNodeCard[nodeId]
+    if (cardId) selectedChatId = cardId
+    manualHighlightNodeId = nodeId
+    await refresh()
+    return {
+      ok,
+      message: ok ? '已切换中间栏会话' : '切换失败，请查看 orca plugin logs',
+      highlightedNodeId: nodeId,
+    }
+  }))
+
+  // --- local「待分配」todos -----------------------------------------------------------------
+
+  const setTodos = async (todos: LocalTodo[]): Promise<void> => {
+    stored = { ...stored, todos }
+    await persist()
+  }
+
+  handle('taskflow.createTodo', (async (input: { title: string; description?: string }) => {
+    const title = (input?.title ?? '').trim()
+    if (title.length === 0) return { ok: false as const, message: '待办标题不能为空' }
+    if (title.length > 200) return { ok: false as const, message: '待办标题过长（最多 200 字）' }
+    const description = (input?.description ?? '').trim().slice(0, 4000)
+    const ts = now()
+    const todo: LocalTodo = { id: newTodoId(ts), title, description, createdAt: ts, updatedAt: ts }
+    await setTodos([...stored.todos, todo])
+    await refresh()
+    return { ok: true as const, todo }
+  }))
+
+  handle('taskflow.updateTodo', (async (input: { id: string; title?: string; description?: string }) => {
+    const index = stored.todos.findIndex((todo) => todo.id === input?.id)
+    if (index < 0) return { ok: false as const, message: '找不到该待办' }
+    const current = stored.todos[index]!
+    const title = input.title !== undefined ? input.title.trim() : current.title
+    if (title.length === 0) return { ok: false as const, message: '待办标题不能为空' }
+    if (title.length > 200) return { ok: false as const, message: '待办标题过长（最多 200 字）' }
+    const description = input.description !== undefined ? input.description.trim().slice(0, 4000) : current.description
+    const todo: LocalTodo = { ...current, title, description, updatedAt: now() }
+    const todos = stored.todos.slice()
+    todos[index] = todo
+    await setTodos(todos)
+    await refresh()
+    return { ok: true as const, todo }
+  }))
+
+  handle('taskflow.deleteTodo', (async (input: { id: string }) => {
+    const todos = stored.todos.filter((todo) => todo.id !== input?.id)
+    if (todos.length === stored.todos.length) return { ok: false as const, message: '找不到该待办' }
+    await setTodos(todos)
+    await refresh()
+    return { ok: true as const }
+  }))
+
+  handle('taskflow.startTodo', (async (input: { id: string }) => {
+    const todo = stored.todos.find((candidate) => candidate.id === input?.id)
+    if (!todo) return { ok: false as const, message: '找不到该待办' }
+    if (todo.starting) return { ok: false as const, message: '该待办正在创建会话中，请稍候' }
+    const bot = settings.orchestratorBot.trim()
+    if (bot.length === 0) return { ok: false as const, message: '请先在配置中选择编排 Bot' }
+
+    // A re-entrancy lock: while the CLI works, a double click sees `starting` and does nothing.
+    const setStarting = async (starting: boolean, extra: Partial<LocalTodo> = {}): Promise<void> => {
+      await setTodos(
+        stored.todos.map((candidate) =>
+          candidate.id === todo.id ? { ...candidate, starting, ...extra } : candidate,
+        ),
+      )
+    }
+    await setStarting(true)
+    try {
+      // A brand-new chat via `--chat new`: never `orca bot new-chat`, which would reset the Home Chat.
+      const sent = await getCli().sendHandoff({
+        bot,
+        chat: 'new',
+        subject: todo.title,
+        body: todo.description || todo.title,
+        type: 'handoff',
+      })
+      if (!sent.ok) {
+        await setStarting(false)
+        return { ok: false as const, message: `创建编排会话失败：${sent.message}` }
+      }
+      let newChatId = sent.message || ''
+      if (newChatId.length === 0 && sent.messageId) {
+        // The CLI did not print the chat id: read it back from the inbox's `to_handle`.
+        await refresh()
+        const inbox = await getCli().orchestrationInbox(60)
+        const hit = inbox.find((message) => message.id === sent.messageId)
+        const to = hit?.to_handle ? normalizeSessionId(hit.to_handle) : null
+        if (to) newChatId = to
+      }
+      // Success: the todo has become a real chat, so it leaves「待分配」.
+      await setTodos(stored.todos.filter((candidate) => candidate.id !== todo.id))
+      if (newChatId) selectedChatId = newChatId
+      manualHighlightNodeId = null
+      await refresh()
+      return {
+        ok: true as const,
+        message: newChatId ? '已创建编排会话' : '已创建编排会话（未能确认新会话 id）',
+        newChatId: newChatId || null,
+      }
+    } catch (error) {
+      await setStarting(false)
+      return {
+        ok: false as const,
+        message: `创建编排会话失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
   }))
 
   handle('taskflow.archiveCard', (async (input: { cardId: string; archived: boolean }) => {
@@ -1360,6 +1620,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await refresh()
     schedule(settings.refreshSeconds * 1000)
     scheduleWatchdog()
+    scheduleActiveProbe()
   })()
 
   return {
@@ -1369,6 +1630,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (timer) clearTimeout(timer)
       if (debounceTimer) clearTimeout(debounceTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
+      if (activeProbeTimer) clearTimeout(activeProbeTimer)
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
     },

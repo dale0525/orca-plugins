@@ -243,7 +243,15 @@ function cardHtml(card: BoardCard): string {
     card.lane === 'needs_confirm' && card.confirmSummary
       ? `<div class="tf-card__summary" title="${escapeHtml(card.confirmSummary)}">${escapeHtml(card.confirmSummary)}</div>`
       : ''
-  return `<article class="tf-card${selected ? ' is-selected' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}"
+  // A local todo「待分配」card carries a one-click start that creates an orchestrator chat.
+  const todo = card.todo
+  const todoBlock = todo
+    ? `<div class="tf-card__todo">
+        ${todo.description ? `<div class="tf-card__summary" title="${escapeHtml(todo.description)}">${escapeHtml(todo.description)}</div>` : ''}
+        <button class="tf-primary-btn" type="button" data-action="start-todo" data-card-id="${escapeHtml(card.cardId)}"${todo.starting ? ' disabled' : ''}>${todo.starting ? '创建会话中…' : icon('arrow-right', 14) + ' 开始'}</button>
+      </div>`
+    : ''
+  return `<article class="tf-card${selected ? ' is-selected' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}${todo ? ' tf-card--todo' : ''}"
       data-card-id="${escapeHtml(card.cardId)}"
       data-lane="${card.lane}"
       data-chat-id="${escapeHtml(card.orchestratorChatId)}"
@@ -260,9 +268,10 @@ function cardHtml(card: BoardCard): string {
       </div>
       ${botPill}
     </div>
-    <div class="tf-card__repo" title="${escapeHtml(repoBranchOf(card))}">${escapeHtml(repoBranchOf(card))}</div>
+    ${todo ? '' : `<div class="tf-card__repo" title="${escapeHtml(repoBranchOf(card))}">${escapeHtml(repoBranchOf(card))}</div>`}
     ${summary}
-    ${workerBlock(card)}
+    ${todoBlock}
+    ${todo ? '' : workerBlock(card)}
     ${cleanupStrip(card)}
   </article>`
 }
@@ -648,6 +657,25 @@ async function inspectCard(cardId: string): Promise<void> {
   }
 }
 
+async function startTodo(cardId: string): Promise<void> {
+  const card = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
+  const todo = card?.todo
+  if (!todo) return
+  try {
+    const answer = await orca.plugin.request(
+      'taskflow.startTodo',
+      { id: todo.id },
+      { timeoutMs: 120_000 },
+    )
+    showToast(answer.ok ? answer.message || '已创建编排会话' : answer.message)
+    await load(true)
+  } catch (failure) {
+    error = `创建编排会话失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderError()
+    await load(true)
+  }
+}
+
 async function moveToDone(cardId: string): Promise<void> {
   try {
     const answer = await orca.plugin.request('taskflow.moveCard', { cardId, toLane: 'done' }, { timeoutMs: 120_000 })
@@ -668,6 +696,8 @@ async function moveToDone(cardId: string): Promise<void> {
 
 function allowedDrop(target: LaneId): boolean {
   if (!dragSourceLane) return false
+  // A local todo「待分配」card starts a session by dropping it on「进行中」.
+  if (dragSourceLane === 'unassigned') return target === 'in_progress'
   if (dragSourceLane === 'done') return target !== 'done'
   return target === 'done'
 }
@@ -759,6 +789,10 @@ columns.addEventListener('drop', (event) => {
     void moveToDone(cardId)
     return
   }
+  if (source === 'unassigned' && target === 'in_progress') {
+    void startTodo(cardId)
+    return
+  }
   // Dragging back out of「已完成」restores the card (the worker clears its archive flag).
   void orca.plugin
     .request('taskflow.moveCard', { cardId, toLane: target })
@@ -797,6 +831,11 @@ document.addEventListener('click', (event) => {
     if (cardId) void inspectCard(cardId)
     return
   }
+  if (action === 'start-todo') {
+    const cardId = actionElement?.dataset.cardId
+    if (cardId) void startTodo(cardId)
+    return
+  }
   const modalRole = target?.closest<HTMLElement>('[data-role]')?.dataset.role
   if (modalRole) {
     if (modalRole === 'modal-close') {
@@ -828,7 +867,7 @@ document.addEventListener('click', (event) => {
   if (card && !target?.closest('button')) {
     const cardId = card.dataset.cardId
     const found = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
-    if (found) void selectCard(found)
+    if (found && !found.todo) void selectCard(found)
   }
 })
 
