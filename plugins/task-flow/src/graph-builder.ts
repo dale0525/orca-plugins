@@ -851,6 +851,20 @@ export function buildGraph(input: GraphInput): GraphResult {
     (left, right) => (right.chat.lastActivityAt ?? 0) - (left.chat.lastActivityAt ?? 0),
   )
 
+  // The panel's top-bar dropdown lists exactly the orchestrator bot's currently visible, still-open
+  // tab sessions: the same open-set the root filter used, minus closed history. The home chat is the
+  // one exception — it is not a tab, so `showHomeChat` alone decides whether it is listed. A
+  // downstream bot's chat is never a root, so it can never reach the dropdown.
+  const visibleOrchestratorSessionIds = new Set<string>()
+  if (orchestrator) {
+    for (const root of roots) {
+      const id = normalizeSessionId(root.chat.id)
+      if (!id || root.isClosed) continue
+      if (filterOpen && !openSessionIds.has(id) && root.chat.home !== true) continue
+      visibleOrchestratorSessionIds.add(id)
+    }
+  }
+
   const inboxByRecipient = new Map<string, RawInboxMessage[]>()
   for (const message of input.inbox ?? []) {
     const to = normalizeSessionId(message.to_handle)
@@ -1381,6 +1395,7 @@ export function buildGraph(input: GraphInput): GraphResult {
 
   const sessions = cards
     .filter((card) => !card.todo)
+    .filter((card) => !orchestrator || visibleOrchestratorSessionIds.has(card.orchestratorChatId))
     .map((card) => ({
       chatId: card.orchestratorChatId,
       botId: card.orchestratorBotId,

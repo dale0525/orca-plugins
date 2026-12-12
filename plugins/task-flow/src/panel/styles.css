@@ -1,6 +1,7 @@
-/* Right-docked Task Flow panel (340–380px). One session's local relation tree drawn as a vertical
-   flow: the orchestrator root, its downstream bots and their workers, each its own card, joined by
-   SVG orthogonal connectors. Geometry mirrors docs/design/1794ea6c33c34a5f92b05926f21016f9.html. */
+/* Right-docked Task Flow panel (340–380px). One orchestrator session's local relation tree drawn as
+   a top-down three-layer DAG of avatar nodes — orchestrator root, downstream bots, active workers —
+   joined by a separate SVG connector layer that sits under the cards and draws no arrowheads.
+   Geometry mirrors docs/design/49f698b0d8914c0682dcb32d50123931.html. */
 
 body {
   height: 100vh;
@@ -45,6 +46,9 @@ body {
 
 .tf-switcher__select {
   width: 100%;
+  /* The design caps the switcher at 152px so the 巡检 pill, the gear and the primary button always
+     fit on one 340px row; the select shrinks further when the pill is showing. */
+  max-width: 152px;
   height: 28px;
   padding: 0 24px 0 8px;
   appearance: none;
@@ -190,9 +194,11 @@ body {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px;
+  padding: 14px 12px;
 }
 
+/* The connector layer is one absolutely-positioned svg under the cards (`z-index: 0`), sized to the
+   DAG's own content height so it never feeds back into `scrollHeight`. */
 .tf-flow-connectors {
   position: absolute;
   top: 0;
@@ -202,41 +208,31 @@ body {
   overflow: visible;
 }
 
-.tf-flow-tree {
-  position: relative;
-  z-index: 1;
-}
-
-.tf-flow-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.tf-flow-node {
-  min-width: 0;
-}
-
 .tf-flow-line {
   fill: none;
 }
 
 .tf-flow-line--static {
-  stroke: var(--tf-border);
+  stroke: var(--tf-line-static);
   stroke-width: 1.25;
+  stroke-dasharray: 3 3;
+}
+
+.tf-flow-marker-square {
+  fill: var(--tf-line-static);
 }
 
 .tf-flow-line--active {
   stroke: var(--tf-working);
   stroke-width: 1.5;
-  stroke-dasharray: 4 3;
+  stroke-dasharray: 6 4;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tf-working) 45%, transparent));
   animation: tf-flow-dash 1s linear infinite;
 }
 
 @keyframes tf-flow-dash {
   to {
-    stroke-dashoffset: -14;
+    stroke-dashoffset: -20;
   }
 }
 
@@ -246,127 +242,351 @@ body {
   }
 }
 
-/* ---------------------------------------------------------------- flow card */
+/* ---------------------------------------------------------------- 3.1 three-layer DAG */
 
-.tf-flow-card {
+.tf-dag {
   position: relative;
+  z-index: 1;
   display: flex;
   flex-direction: column;
+  gap: 24px;
   min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-md);
-  background: var(--tf-surface-raised);
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
-.tf-flow-card:hover {
-  background: var(--tf-hover);
+.tf-dag__layer {
+  min-width: 0;
+}
+
+.tf-dag__layer--root {
+  display: flex;
+  justify-content: center;
+}
+
+/* Layer 2: a centred 1–3 column grid with a gutter between columns for the connector corridors. */
+.tf-dag__layer--bots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+}
+
+.tf-dag__layer--bots[data-count='1'] {
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+}
+
+.tf-dag__layer--bots[data-count='1'] > .tf-node {
+  width: min(220px, 100%);
+}
+
+/* Layer 3: a single full-width stack with a 12px corridor kept clear on the left for the routing. */
+.tf-dag__layer--workers {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-left: 12px;
+}
+
+/* ---------------------------------------------------------------- 3.2 DAG node card */
+
+.tf-node {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-surface);
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tf-node--root {
+  width: 100%;
+  padding: 10px;
+}
+
+.tf-node--bot,
+.tf-node--worker {
+  cursor: pointer;
+}
+
+.tf-node--root:hover,
+.tf-node--bot:hover {
   border-color: var(--tf-text-muted);
 }
 
-.tf-flow-card.is-current {
-  border-color: var(--tf-accent-line);
-  border-left: 3px solid var(--tf-accent);
-  background: color-mix(in srgb, var(--tf-accent) 9%, var(--tf-surface-raised));
-  padding-left: 8px;
+.tf-node--bot {
+  padding: 10px;
 }
 
-.tf-flow-card__current {
+.tf-node--worker {
+  padding: 8px;
+}
+
+/* The「当前激活」state: 2px bright blue frame + soft glow + a compact top-right badge. */
+.tf-node.is-current {
+  border-width: 2px;
+  border-color: var(--tf-focus-line);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--tf-focus-line) 22%, transparent);
+}
+
+.tf-node__current {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 6px;
+  right: 6px;
   display: inline-flex;
   align-items: center;
   height: 16px;
   padding: 0 6px;
-  border: 1px solid var(--tf-accent-line);
+  border: 1px solid color-mix(in srgb, var(--tf-focus-line) 50%, transparent);
   border-radius: var(--tf-r-xs);
-  background: var(--tf-accent-soft);
-  color: var(--tf-accent);
+  background: color-mix(in srgb, var(--tf-focus-line) 20%, transparent);
+  color: var(--tf-focus-text);
   font-size: 10px;
   line-height: 14px;
   letter-spacing: 0.02em;
   font-weight: 500;
 }
 
-.tf-flow-card__row {
+/* 32×32 square avatar node: a real <img> when the bytes arrive, otherwise the 2-letter block. */
+.tf-node__avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-canvas);
+  overflow: hidden;
+}
+
+.tf-node__avatar > .tf-avatar {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+.tf-node__avatar--glow {
+  box-shadow: 0 0 8px color-mix(in srgb, var(--tf-working) 28%, transparent);
+}
+
+.tf-node__avatar--working { border-color: var(--tf-working); }
+.tf-node__avatar--success { border-color: var(--tf-success); }
+.tf-node__avatar--blocked { border-color: var(--tf-blocked); }
+.tf-node__avatar--danger { border-color: var(--tf-danger); }
+.tf-node__avatar--planned { border-color: var(--tf-planned); }
+.tf-node__avatar--confirm { border-color: var(--tf-confirm); }
+.tf-node__avatar--warning { border-color: var(--tf-warning); }
+.tf-node__avatar--idle { border-color: var(--tf-idle); }
+
+/* Layer 1 — orchestrator row card: avatar left, name + status + clock on top, title underneath. */
+.tf-node__root-row {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   min-width: 0;
 }
 
-.tf-flow-card__main {
+.tf-node__root-main {
   display: flex;
   flex-direction: column;
-  min-width: 0;
   flex: 1 1 auto;
+  min-width: 0;
 }
 
-.tf-flow-card__name-row {
+.tf-node__root-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-node.is-current .tf-node__root-top {
+  padding-right: 36px;
+}
+
+.tf-node__root-ident {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-node__name {
+  min-width: 0;
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.tf-node__time {
+  flex: 0 0 auto;
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tf-node__title {
+  margin-top: 2px;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+/* Layer 2 — downstream bot avatar node: everything centred under the avatar. */
+.tf-node__bot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  padding-top: 2px;
+  text-align: center;
+}
+
+.tf-node__bot-name {
+  width: 100%;
+  margin-top: 6px;
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-node__bot > .tf-flow-state {
+  margin-top: 2px;
+}
+
+.tf-node__meta {
+  width: 100%;
+  margin-top: 4px;
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-node__meta--tight {
+  margin-top: 2px;
+}
+
+.tf-node__bot > .tf-node__time {
+  margin-top: 4px;
+}
+
+/* Layer 3 — active worker row: terminal icon + branch/task name, status, agent · model + elapsed. */
+.tf-node__worker-head {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
 
-.tf-flow-card.is-current .tf-flow-card__name-row {
-  padding-right: 40px;
+.tf-node.is-current .tf-node__worker-head {
+  padding-right: 36px;
 }
 
-.tf-flow-card__name {
-  min-width: 0;
-  flex: 0 1 auto;
-  color: var(--tf-text);
-}
-
-.tf-flow-card__name-row .tf-flow-status {
+.tf-node__worker-icon {
+  display: inline-flex;
   flex: 0 0 auto;
 }
 
-.tf-flow-card__title {
-  margin-top: 3px;
+.tf-node__worker-title {
+  min-width: 0;
   color: var(--tf-text);
-  font-size: 13px;
-  line-height: 18px;
-  overflow-wrap: anywhere;
-}
-
-.tf-flow-card__meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 6px;
-  min-width: 0;
-}
-
-.tf-flow-card__agent {
-  min-width: 0;
-  color: var(--tf-text-muted);
-}
-
-.tf-flow-card__time {
-  flex: 0 0 auto;
-  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tf-flow-card__project {
-  margin-top: 5px;
-  color: var(--tf-text-muted);
+.tf-node--worker > .tf-flow-state {
+  margin-top: 4px;
+}
+
+.tf-node__worker-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 4px;
   min-width: 0;
 }
 
-/* ---------------------------------------------------------------- 4. footer (28px) */
+.tf-node__worker-foot .tf-node__meta {
+  margin-top: 0;
+  width: auto;
+  min-width: 0;
+}
+
+.tf-node--worker-working {
+  border-color: color-mix(in srgb, var(--tf-working) 60%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tf-working) 14%, transparent);
+}
+
+.tf-node--worker-blocked {
+  border-color: color-mix(in srgb, var(--tf-blocked) 60%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tf-blocked) 14%, transparent);
+}
+
+.tf-node--worker-danger {
+  border-color: color-mix(in srgb, var(--tf-danger) 60%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tf-danger) 14%, transparent);
+}
+
+/* ---------------------------------------------------------------- status dot + label */
+
+.tf-flow-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  color: var(--tf-idle);
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.02em;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tf-flow-state__dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tf-flow-state--working { color: var(--tf-working); }
+.tf-flow-state--success { color: var(--tf-success); }
+.tf-flow-state--blocked { color: var(--tf-blocked); }
+.tf-flow-state--danger { color: var(--tf-danger); }
+.tf-flow-state--planned { color: var(--tf-planned); }
+.tf-flow-state--confirm { color: var(--tf-confirm); }
+.tf-flow-state--warning { color: var(--tf-warning); }
+.tf-flow-state--idle { color: var(--tf-idle); }
+
+/* ---------------------------------------------------------------- 4. footer (34px) */
 
 .tf-panel__footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 28px;
+  height: 34px;
   flex: 0 0 auto;
   padding: 0 12px;
   background: var(--tf-lane);

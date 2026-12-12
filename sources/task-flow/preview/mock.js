@@ -105,6 +105,31 @@
     mascot: (value) => ({ kind: 'mascot', value: value }),
     emoji: (value) => ({ kind: 'emoji', value: value }),
     agent: (agent) => ({ kind: 'agent', agent: agent }),
+    // The real shape a snapshot carries for a bot: a lightweight reference whose bytes the panel
+    // pulls on demand through `taskflow.getAvatar`.
+    bot: (botId, initials, tone) => ({
+      kind: 'botAvatar',
+      botId: botId,
+      fingerprint: 'fp-' + botId,
+      fallbackInitials: initials,
+      fallbackTone: tone || 'tone-0',
+    }),
+  }
+
+  /* A deterministic offline face per bot, so the on-demand `<img>` path is really exercised. */
+  function avatarDataUrl(botId) {
+    const id = String(botId || '?')
+    const label = id.replace(/^bot-/, '').slice(0, 2).toUpperCase()
+    let hash = 0
+    for (let index = 0; index < id.length; index += 1) hash = (hash * 31 + id.charCodeAt(index)) % 360
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">' +
+      '<rect width="32" height="32" fill="hsl(' + hash + ' 40% 24%)"/>' +
+      '<circle cx="16" cy="16" r="11" fill="hsl(' + hash + ' 62% 40%)"/>' +
+      '<text x="16" y="20.5" text-anchor="middle" font-family="monospace" font-size="11" font-weight="600" fill="#f4f8ff">' +
+      label +
+      '</text></svg>'
+    return 'data:image/svg+xml;base64,' + btoa(svg)
   }
 
   /* ---- flow card node ------------------------------------------------------ */
@@ -184,12 +209,14 @@
     todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155),
   ]
 
-  /* ---- flow nodes for the panel (multi-hop, mixed avatar types) ------------ */
+  /* ---- flow nodes for the panel: the 0.4.0 three-layer DAG ----------------
+     Layer 1 orchestrator row → Layer 2 two active downstream bots → Layer 3 two active workers.
+     No「Done」card and no `Bots` label anywhere; the finished work lives on the board only. */
   const nRoot = flowNode({
     nodeId: 'session:chat-root',
     kind: 'orchestrator',
     parentNodeId: null,
-    avatar: A.initials('OR', 'tone-0'),
+    avatar: A.bot('bot-orchestrator', 'OR', 'tone-0'),
     botName: 'Orchestrator',
     title: '实现 OAuth2 登录与会话刷新',
     agent: 'pi',
@@ -197,76 +224,76 @@
     status: 'working',
     projectName: 'acme-web',
     branch: 'feat/auth-flow',
+    startedAt: NOW - 2 * MINUTE,
+    lastActivityAt: NOW - 2 * MINUTE,
     focusTarget: { kind: 'chat', chatId: 'chat-root' },
   })
   const nPm = flowNode({
     nodeId: 'session:chat-pm',
     kind: 'bot',
     parentNodeId: 'session:chat-root',
-    avatar: A.mascot('pm'),
+    avatar: A.bot('bot-pm', 'PM', 'tone-1'),
     botName: 'PM Bot',
     title: '拆解认证模块接口契约与单测清单',
-    agent: 'antigravity',
-    model: 'gemini-4-neon',
+    agent: 'claude',
+    model: 'sonnet-4',
     status: 'working',
     projectName: 'acme-web',
     branch: 'feat/auth-flow',
+    startedAt: NOW - 12 * MINUTE,
+    lastActivityAt: NOW - 3 * MINUTE,
     focusTarget: { kind: 'chat', chatId: 'chat-pm' },
-  })
-  const nCodex = flowNode({
-    nodeId: 'worker:ctx-codex',
-    kind: 'worker',
-    parentNodeId: 'session:chat-pm',
-    avatar: A.agent('codex'),
-    botName: 'codex',
-    title: '实现 token 刷新拦截器与单元测试',
-    agent: 'codex',
-    model: 'gpt-5-codex',
-    status: 'working',
-    projectName: 'acme-web',
-    branch: 'feat/auth-flow',
-    focusTarget: { kind: 'worker', terminalId: 'term-codex' },
   })
   const nUx = flowNode({
     nodeId: 'session:chat-ux',
     kind: 'bot',
     parentNodeId: 'session:chat-root',
-    avatar: A.emoji('🧐'),
+    avatar: A.bot('bot-ux', 'UX', 'tone-2'),
     botName: 'UX Auditor',
     title: '静态稿挑刺：登录弹窗与错误提示',
     agent: 'codex',
-    model: 'gpt-5-codex',
-    status: 'blocked',
+    model: 'o4-mini',
+    status: 'needs_you',
+    projectName: null,
+    branch: null,
+    startedAt: NOW - 5 * MINUTE,
+    lastActivityAt: NOW - 5 * MINUTE,
     focusTarget: { kind: 'chat', chatId: 'chat-ux' },
   })
-  const nCloseout = flowNode({
-    nodeId: 'session:chat-closeout',
-    kind: 'bot',
-    parentNodeId: 'session:chat-root',
-    avatar: A.initials('CL', 'tone-3'),
-    botName: 'Closeout Bot',
-    title: '收尾验证与工作树回收待命',
-    agent: 'pi',
-    model: 'deepseek-flash',
-    status: 'planned',
-    projectName: 'acme-web',
-    branch: 'feat/auth-flow',
-    focusTarget: { kind: 'chat', chatId: 'chat-closeout' },
-  })
-  const nCloseoutWorker = flowNode({
-    nodeId: 'worker:ctx-closeout',
+  const nPkce = flowNode({
+    nodeId: 'worker:ctx-pkce',
     kind: 'worker',
-    parentNodeId: 'session:chat-closeout',
-    avatar: A.agent('pi'),
-    botName: 'pi',
-    title: '校验收尾脚本的幂等性与回滚路径',
-    agent: 'pi',
-    model: 'deepseek-flash',
-    status: 'idle',
-    focusTarget: { kind: 'worker', terminalId: 'term-pi' },
+    parentNodeId: 'session:chat-pm',
+    avatar: A.agent('codex'),
+    botName: 'codex',
+    title: 'feat/oauth-pkce',
+    agent: 'codex',
+    model: 'o4-mini',
+    status: 'working',
+    projectName: 'acme-web',
+    branch: 'feat/oauth-pkce',
+    startedAt: NOW - (4 * MINUTE + 18_000),
+    lastActivityAt: NOW - 30_000,
+    focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+  })
+  const nRefresh = flowNode({
+    nodeId: 'worker:ctx-refresh',
+    kind: 'worker',
+    parentNodeId: 'session:chat-pm',
+    avatar: A.agent('claude'),
+    botName: 'claude',
+    title: 'fix/session-refresh',
+    agent: 'claude',
+    model: 'opus-4',
+    status: 'blocked',
+    projectName: 'acme-web',
+    branch: 'fix/session-refresh',
+    startedAt: NOW - (11 * MINUTE + 2_000),
+    lastActivityAt: NOW - 6 * MINUTE,
+    focusTarget: { kind: 'worker', terminalId: 'term-claude' },
   })
 
-  const treeFlowNodes = [nRoot, nPm, nCodex, nUx, nCloseout, nCloseoutWorker]
+  const treeFlowNodes = [nRoot, nPm, nUx, nPkce, nRefresh]
 
   const drift = {
     kind: 'target_chat_closed_but_bound',
@@ -688,7 +715,9 @@
   }
 
   function buildSessions() {
-    return sessionCards
+    // Only the orchestrator bot's own visible open tabs reach the switcher; a downstream bot chat is
+    // never an orchestrator session, and the home chat obeys `showHomeChat`.
+    const rows = sessionCards
       .filter((c) => c.lane !== 'done')
       .map((c) => ({
         chatId: c.orchestratorChatId,
@@ -698,6 +727,17 @@
         lane: c.lane,
         closed: false,
       }))
+    if (settings.showHomeChat) {
+      rows.push({
+        chatId: 'chat-home',
+        botId: 'bot-orchestrator',
+        botName: 'Orchestrator',
+        title: 'Orchestrator · Home',
+        lane: 'unassigned',
+        closed: false,
+      })
+    }
+    return rows
   }
 
   const snapshot = {
@@ -764,13 +804,15 @@
         if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
         return snapshot
       case 'taskflow.getAvatar':
-        // Bots in the preview use inline mascot/emoji/initials shapes, so no bytes are on demand.
-        return { dataUrl: null, fingerprint: null }
+        // A deterministic offline face per bot, so the panel's on-demand `<img>` path is exercised.
+        return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
       case 'taskflow.saveSettings':
         Object.assign(settings, input ?? {})
         Object.assign(snapshot.settings, input ?? {})
+        // `showHomeChat` changes the switcher's list immediately, exactly as the real snapshot does.
+        snapshot.sessions = buildSessions()
         return { ok: true, settings, warnings: [] }
       case 'taskflow.moveCard':
         if (input && input.toLane === 'done') {

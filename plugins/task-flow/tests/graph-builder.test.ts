@@ -964,6 +964,46 @@ test('showHomeChat includes the orchestrator home chat only when enabled', () =>
   assert.ok(on.cards.some((card) => card.orchestratorChatId === 'chat-home'))
 })
 
+test('the panel switcher lists only the orchestrator bot\u2019s visible open sessions', () => {
+  const chatsByBot = {
+    'bot-orch': [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+      { id: 'chat-ghost', title: '历史标签', lastActivityAt: NOW - 900, home: false, closed: false },
+      { id: 'chat-closed', title: '已关闭会话', lastActivityAt: NOW - 800, home: false, closed: true },
+      { id: 'chat-home', title: 'Home', lastActivityAt: NOW - 500, home: true, closed: false },
+    ],
+    'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+  }
+  // Only `chat-root` is really open in the bot home folder; `chat-closed` carries an archive stamp, so
+  // it still becomes a「已完成」card without ever being a switchable session.
+  const worktrees = [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root'])]
+  const cardStates = { 'chat-closed': { archivedAt: NOW - 60_000 } }
+
+  const off = buildGraph(chainInput({ chatsByBot, worktrees, cardStates, showHomeChat: false }))
+  assert.ok(
+    off.cards.some((card) => card.orchestratorChatId === 'chat-closed'),
+    'the archived card still exists on the board',
+  )
+  assert.deepEqual(
+    off.sessions.map((session) => session.chatId),
+    ['chat-root'],
+    'only the visible open tab is listed',
+  )
+  assert.ok(
+    !off.sessions.some((session) => session.chatId === 'chat-pm' || session.chatId === 'chat-exp'),
+    'a downstream bot chat is never an orchestrator session',
+  )
+  assert.ok(!off.sessions.some((session) => session.chatId === 'chat-ghost'), 'a tab that is not open is history')
+
+  const on = buildGraph(chainInput({ chatsByBot, worktrees, cardStates, showHomeChat: true }))
+  assert.deepEqual(
+    on.sessions.map((session) => session.chatId).sort(),
+    ['chat-home', 'chat-root'],
+    'showHomeChat only adds the home chat',
+  )
+})
+
 test('a blocked/error/stalled binding state puts the card in the blocked lane', () => {
   assert.equal(decideLane(facts({ bindingStatuses: ['blocked'] })).lane, 'blocked')
   assert.equal(decideLane(facts({ bindingStatuses: ['error'] })).lane, 'blocked')

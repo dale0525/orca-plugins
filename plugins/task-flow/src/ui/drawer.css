@@ -247,7 +247,7 @@
   height: 24px;
   padding: 0 8px;
   border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-sm);
+  border-radius: var(--tf-r-full);
   background: var(--tf-surface-raised);
   color: var(--tf-text);
   font-size: 11px;
@@ -259,6 +259,15 @@
 
 .tf-watchdog-pill:hover {
   background: var(--tf-hover);
+}
+
+/* The panel's pill leads with a 6px status dot, exactly as the design draws it. */
+.tf-watchdog-pill__dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .tf-watchdog-pill--danger {

@@ -17,6 +17,11 @@
   --tf-text-muted: var(--orca-muted-foreground);
   --tf-accent: #2563eb;
   --tf-accent-text: #ffffff;
+  /* The「当前激活」frame and the DAG's resting connectors: #3b82f6 matches the design, and
+     #64748b keeps a ≥ 3:1 contrast against the canvas in both themes. */
+  --tf-focus-line: #3b82f6;
+  --tf-focus-text: #1d4ed8;
+  --tf-line-static: #64748b;
   /* The primary button needs its own background token: the accent above stays the decorative
      colour (dots, branch text, soft fills). Light: #ffffff on #2563eb = 5.17:1. */
   --tf-accent-button: #2563eb;
@@ -63,6 +68,7 @@ html.dark {
   color-scheme: dark;
   --tf-accent: #4d8eff;
   --tf-accent-text: #001a42;
+  --tf-focus-text: #93c5fd;
   /* Dark: #001a42 on #70a8ff = 7.12:1, up from the host primary's 3.52:1. */
   --tf-accent-button: #70a8ff;
   --tf-working: #fbbf24;
