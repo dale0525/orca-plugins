@@ -6,7 +6,7 @@ import { openWorkbench } from './browser-pane.ts'
 import { createAgentDispatcher, createCliRunner, type DispatchRequest } from './agent-dispatch.ts'
 import { createPromptHook } from './prompt-hook.ts'
 import { DEFAULT_MCP_PORT, startMcpHttpServer, type McpHttpServer } from './mcp-http-server.ts'
-import { createZhuqueKey, ZHUQUE_ENV_KEY } from './zhuque-key.ts'
+import { createZhuqueKey, keyFingerprint, ZHUQUE_ENV_KEY } from './zhuque-key.ts'
 import {
   classifyWorkspace,
   findWorkspaceRow,
@@ -148,7 +148,9 @@ async function secretProtection(orca: OrcaWorkerApi): Promise<{ status?: string 
 
 /**
  * Restart every workbench server this worker knows is running, so it spawns again with the
- * new key. A failure is logged: the key is still stored, and the writer can restart by hand.
+ * new key, then align the ones it does not know about: a reload starts with nothing in memory,
+ * and only the stored records still say those are up on the old key. A failure is logged: the
+ * key is still stored, and the writer can restart by hand.
  *
  * @param state - the runtime.
  */
@@ -160,6 +162,7 @@ async function restartRunningServers(state: Runtime): Promise<void> {
       log(`restart after the Zhuque key changed failed for ${server.rootKey}: ${String(error)}`)
     }
   }
+  await state.servers.reconcileKey(keyFingerprint(effectiveZhuqueApiKey))
 }
 
 async function listAgents(state: Runtime, workspaceId: string): Promise<Record<string, unknown>[]> {
@@ -373,6 +376,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     bridgeToken,
     getSettings: async () => workbenchSettings(),
     storage: orca.storage,
+    getKeyFingerprint: () => keyFingerprint(effectiveZhuqueApiKey),
     log,
   })
   const dispatcher = createAgentDispatcher({
@@ -426,6 +430,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
   state.disposables.push(zhuqueKey)
   await zhuqueKey.migrate()
+  // A reload starts with nothing in memory, so a server that survived it is still up on the key
+  // it spawned with and only its record says which. Align those before anything refreshes the
+  // workspace and adopts a server holding an outdated key.
+  await servers.reconcileKey(keyFingerprint(effectiveZhuqueApiKey))
 
   state.corpusDir = await resolveCorpusDir(orca, detectSettings())
   state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())

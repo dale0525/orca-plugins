@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'orca/testing'
-import { createZhuqueKey, ZHUQUE_SECRET_KEY, ZHUQUE_SETTING_KEY } from '../src/zhuque-key.ts'
+import { createZhuqueKey, keyFingerprint, ZHUQUE_SECRET_KEY, ZHUQUE_SETTING_KEY } from '../src/zhuque-key.ts'
 
 type Harness = ReturnType<typeof harness>
 
@@ -175,4 +175,13 @@ test('a failed restart is logged and never thrown at the settings change', async
     'the failure is logged, because the key is stored either way',
   )
   h.key.dispose()
+})
+
+test('the fingerprint identifies the key without carrying it', () => {
+  assert.equal(keyFingerprint(''), 'none', 'no key at all is its own fixed answer')
+  assert.equal(keyFingerprint('   '), 'none', 'a blank key is no key')
+  assert.equal(keyFingerprint(' sk-live '), keyFingerprint('sk-live'), 'surrounding space is not part of the key')
+  assert.notEqual(keyFingerprint('sk-live'), keyFingerprint('sk-other'), 'two keys must not collide by accident')
+  assert.equal(keyFingerprint('sk-live').includes('sk-live'), false, 'the key itself never appears in it')
+  assert.match(keyFingerprint('sk-live'), /^[0-9a-f]{64}$/, 'it is a sha256 hex digest')
 })

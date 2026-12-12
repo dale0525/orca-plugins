@@ -16,6 +16,8 @@
  * restart is expensive.
  */
 
+import { createHash } from 'node:crypto'
+
 /** The plugin setting the writer pastes into; blanked once the key is stored. */
 export const ZHUQUE_SETTING_KEY = 'zhuqueApiKey'
 
@@ -58,6 +60,22 @@ export type ZhuqueKey = {
   migrate: () => Promise<void>
   /** Drops a pending restart, for deactivation. */
   dispose: () => void
+}
+
+/**
+ * The digest of an effective key — what a server record may carry, and all of it.
+ *
+ * A running server reads the key once, at spawn. For a reloaded worker to notice that a process
+ * is still up on an older key, the record has to say *which* key it spawned with; the digest is
+ * that answer without the credential. No key ever reaches a record or a log line.
+ *
+ * @param key - the effective key, possibly empty.
+ * @returns the sha256 hex digest, or `'none'` for no key at all.
+ */
+export function keyFingerprint(key: string): string {
+  const trimmed = typeof key === 'string' ? key.trim() : ''
+  if (trimmed === '') return 'none'
+  return createHash('sha256').update(trimmed).digest('hex')
 }
 
 /**

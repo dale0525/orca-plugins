@@ -61,6 +61,8 @@ export type ServerManagerOptions = {
   storage: StorageLike
   log?: (message: string) => void
   deps?: ManagerDeps
+  /** The fingerprint of the key a server would spawn with right now; `'none'` when unset. */
+  getKeyFingerprint?: () => string
 }
 
 type StoredServer = {
@@ -71,6 +73,8 @@ type StoredServer = {
   port?: number
   pid?: number
   token?: string
+  /** The digest of the key the recorded process spawned with — never the key itself. */
+  keyFingerprint?: string
   updatedAt?: string
 }
 
@@ -105,6 +109,11 @@ function readJson(path: string): Record<string, unknown> | null {
 
 function trimUrl(url: string): string {
   return String(url || '').replace(/\/+$/, '')
+}
+
+/** Enough of a fingerprint to tell two apart in a log, and useless as a key. */
+function shortFingerprint(fingerprint: string | undefined): string {
+  return typeof fingerprint === 'string' && fingerprint !== '' ? fingerprint.slice(0, 8) : 'unknown'
 }
 
 function isMainCheckout(root: string): boolean {
@@ -206,6 +215,7 @@ export function createServerManager(options: ServerManagerOptions) {
       return Boolean(error && (error as NodeJS.ErrnoException).code === 'EPERM')
     }
   })
+  const getKeyFingerprint = options.getKeyFingerprint ?? (() => 'none')
   const bridgeUrl = trimUrl(options.bridgeUrl)
   const bridgeToken = options.bridgeToken
   const states = new Map<string, ServerState>()
@@ -254,7 +264,7 @@ export function createServerManager(options: ServerManagerOptions) {
     }
   }
 
-  async function writeStoredServer(state: ServerState): Promise<void> {
+  async function writeStoredServer(state: ServerState, keyFingerprint: string): Promise<void> {
     try {
       const servers = await readStoredServers()
       servers[state.rootKey] = {
@@ -265,6 +275,7 @@ export function createServerManager(options: ServerManagerOptions) {
         port: state.port,
         pid: state.pid,
         token: state.token ?? undefined,
+        keyFingerprint,
         updatedAt: new Date().toISOString(),
       }
       await options.storage.set('servers', servers)
@@ -428,6 +439,9 @@ export function createServerManager(options: ServerManagerOptions) {
     const zhuqueApiKey = typeof settings.zhuqueApiKey === 'string' ? settings.zhuqueApiKey.trim() : ''
     if (zhuqueApiKey !== '') env.NOVEL_ZHUQUE_API_KEY = zhuqueApiKey
     else delete env.NOVEL_ZHUQUE_API_KEY
+    // Recorded next to the pid so a worker that reloaded can tell whether the process still
+    // running on that port is holding the key we would spawn with today.
+    const keyFingerprint = getKeyFingerprint()
     const child = spawnImpl(process.execPath, args, {
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -512,7 +526,7 @@ export function createServerManager(options: ServerManagerOptions) {
       healthy: true,
     }
     states.set(rootKey, state)
-    await writeStoredServer(state)
+    await writeStoredServer(state, keyFingerprint)
     const connected = await registerBridge(state)
     log(connected
       ? `started workbench server ${state.url} for ${rootKey}`
@@ -621,6 +635,47 @@ export function createServerManager(options: ServerManagerOptions) {
     return ensureServer(workspace)
   }
 
+  /**
+   * Align the servers that are still running with the key they must be holding.
+   *
+   * A server reads the key once, at spawn, and a worker reload starts with nothing in memory —
+   * so the stored records are the only evidence that a process started before the reload is
+   * still up on the key it spawned with. Every record whose fingerprint disagrees with
+   * `fingerprint`, or that predates fingerprints entirely, is restarted once: the new process
+   * spawns with the current key and the record is rewritten with its fingerprint. A record that
+   * already matches is left untouched. A record that no longer answers for this root is only
+   * cleaned up — there is nothing to restart. Failures are logged and never thrown: the key is
+   * stored either way, and the writer can restart by hand.
+   *
+   * @param fingerprint - the fingerprint of the effective key right now.
+   */
+  async function reconcileKey(fingerprint: string): Promise<void> {
+    const stored = await readStoredServers()
+    const rootKeys = new Set<string>([...Object.keys(stored), ...states.keys()])
+    for (const rootKey of rootKeys) {
+      try {
+        // The same merge `adopt` reads, so a disk record that lost its storage entry still counts.
+        const record: StoredServer = {
+          ...(stored[rootKey] ?? {}),
+          ...(readJson(recordPath(rootKey)) as StoredServer | null ?? {}),
+        }
+        if (record.keyFingerprint === fingerprint) continue
+        const workspace: ServerWorkspace = {
+          workspaceId: String(record.workspaceId ?? states.get(rootKey)?.workspaceId ?? 'default'),
+          path: rootKey,
+        }
+        // `adopt` is the liveness test: it returns a state only when a process is alive and its
+        // /api/health answers for this root, and it drops the record when it is not.
+        const adopted = await adopt(rootKey, workspace)
+        if (!adopted) continue
+        await restartServer(workspace)
+        log(`restarted workbench server for ${rootKey} on key ${shortFingerprint(fingerprint)} (recorded ${shortFingerprint(record.keyFingerprint)})`)
+      } catch (error) {
+        log(`could not align the workbench server key for ${rootKey}: ${String(error)}`)
+      }
+    }
+  }
+
   async function statusForWorkspace(path: string): Promise<ServerState | null> {
     const rootKey = safeRealpath(path) ?? path
     const memory = states.get(rootKey)
@@ -656,6 +711,7 @@ export function createServerManager(options: ServerManagerOptions) {
     ensureServer,
     stopForWorkspace,
     restartServer,
+    reconcileKey,
     statusForWorkspace,
     deactivate,
     states,
