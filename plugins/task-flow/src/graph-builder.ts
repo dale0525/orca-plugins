@@ -794,16 +794,20 @@ export function buildGraph(input: GraphInput): GraphResult {
   // sets `closed:true` on a manual tab close), so the open set is the deterministic intersection
   // `worktree.botHome.agents` + `agent list` for that worktree. A closed chat is kept so the
   // watchdog can still see it (it never becomes a card without a local cleanup state); an open chat
-  // that is not in the open set is history and is dropped. The intersection is fail-open when the
-  // probe returns nothing, so a transient CLI hiccup never blanks the board.
+  // that is not in the open set is history and is dropped. The intersection is fail-open only when
+  // the probe answered nothing at all (no worktrees and no agents), so a transient CLI hiccup never
+  // blanks the board; a bot home we did find with no open tab is a real answer — the person closed
+  // every tab — and must show zero sessions instead of resurrecting the whole history.
   type RootRef = ChatRef & { isClosed: boolean }
   const showHomeChat = input.showHomeChat === true
   const probeValid = (input.worktrees?.length ?? 0) > 0 || (input.agents?.length ?? 0) > 0
   const openSessionIds = new Set<string>()
+  const botHomes = orchestrator
+    ? (input.worktrees ?? []).filter(
+        (worktree) => worktree.botHome === true && worktree.bot === orchestrator.name,
+      )
+    : []
   if (orchestrator) {
-    const botHomes = (input.worktrees ?? []).filter(
-      (worktree) => worktree.botHome === true && worktree.bot === orchestrator.name,
-    )
     for (const home of botHomes) {
       for (const agent of home.agents ?? []) {
         const id = normalizeSessionId(agent.orcaSessionId)
@@ -817,7 +821,10 @@ export function buildGraph(input: GraphInput): GraphResult {
       }
     }
   }
-  const filterOpen = probeValid && openSessionIds.size > 0
+  // A probe that never named the orchestrator's own home folder tells us nothing (a CLI hiccup, or a
+  // bot with no local home): fail open. A home it did name answers the question even when its
+  // `agents` list is empty, and then every chat outside the open set is history.
+  const filterOpen = probeValid && botHomes.length > 0
 
   const roots: RootRef[] = []
   if (orchestrator) {
@@ -1264,19 +1271,30 @@ export function buildGraph(input: GraphInput): GraphResult {
   // 「待分配」is the local todo list, never a chat: append one card per stored todo.
   for (const todo of input.todos ?? []) cards.push(buildTodoCard(todo, input.now))
 
-  const botChats: FocusInput['botChats'] = bots.map((bot) => ({
-    botId: bot.id,
-    botName: bot.name,
-    chats: (input.chatsByBot[bot.id] ?? [])
-      .filter((chat) => !chat.home && !chat.self)
-      .map((chat) => ({
-        chatId: normalizeSessionId(chat.id) as string,
-        title: chat.title,
-        lastActivityAt: chat.lastActivityAt ?? null,
-        closed: chat.closed === true,
-      }))
-      .filter((chat) => Boolean(chat.chatId)),
-  }))
+  const botChats: FocusInput['botChats'] = bots.map((bot) => {
+    // The orchestrator's own candidates are exactly the sessions it shows as open: a tab Orca still
+    // reports after the person closed it (`closed: false` but not in the open set) is history, and
+    // picking it here is what built a phantom subtree and left the switcher blank.
+    const isOrchestrator = orchestrator !== null && bot.id === orchestrator.id
+    return {
+      botId: bot.id,
+      botName: bot.name,
+      chats: (input.chatsByBot[bot.id] ?? [])
+        .filter((chat) => !chat.home && !chat.self)
+        .filter((chat) => {
+          if (!isOrchestrator) return true
+          const id = normalizeSessionId(chat.id)
+          return Boolean(id) && visibleOrchestratorSessionIds.has(id as string)
+        })
+        .map((chat) => ({
+          chatId: normalizeSessionId(chat.id) as string,
+          title: chat.title,
+          lastActivityAt: chat.lastActivityAt ?? null,
+          closed: chat.closed === true,
+        }))
+        .filter((chat) => Boolean(chat.chatId)),
+    }
+  })
 
   const workspaceLinks: FocusInput['workspaceLinks'] = []
   for (const worktree of input.worktrees ?? []) {
@@ -1439,6 +1457,13 @@ function confirmSummaryOf(
   if (rootBlocked) return `阻塞：${rootBlocked.title}`
   const rootWaiting = root.items.find((item) => item.status === 'waiting')
   if (rootWaiting) return `等待：${rootWaiting.title}`
+  const needsConfirmBinding = bindings.find(
+    (binding) => binding.status === 'needs_confirm' || binding.status === 'needs_you',
+  )
+  if (needsConfirmBinding) {
+    const detail = needsConfirmBinding.note || needsConfirmBinding.subject
+    return `待确认：${detail || `绑定表语义态 ${needsConfirmBinding.status}`}`
+  }
   const waitingUser = bindings.find((binding) => binding.status === 'waiting_user')
   if (waitingUser) return `绑定表语义态 waiting_user${waitingUser.subject ? `：${waitingUser.subject}` : ''}`
   // A blocked/error/stalled binding is the truest reason the card sits in「阻塞」: name its note.

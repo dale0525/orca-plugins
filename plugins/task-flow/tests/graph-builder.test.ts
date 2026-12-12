@@ -864,22 +864,60 @@ test('the orchestrator open-set intersection drops closed-tab history chats', ()
   )
 })
 
-test('the open-set filter is fail-open when the probe returns no sessions', () => {
-  const graph = buildGraph(
+test('the open-set filter is fail-open only when the probe answers nothing at all', () => {
+  const chatsByBot = {
+    'bot-orch': [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+      { id: 'chat-ghost', title: '旧会话', lastActivityAt: NOW - 900, home: false, closed: false },
+    ],
+    'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+  }
+  // The bot home was found but every tab is closed: that is a real answer, so history stays history.
+  const closedAll = buildGraph(
     chainInput({
-      chatsByBot: {
-        'bot-orch': [
-          { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
-          { id: 'chat-ghost', title: '旧会话', lastActivityAt: NOW - 900, home: false, closed: false },
-        ],
-        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
-        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
-      },
-      // A bot home with no open sessions: the probe tells us nothing, so we must not blank the board.
+      chatsByBot,
       worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', [])],
     }),
   )
-  assert.ok(graph.cards.some((card) => card.orchestratorChatId === 'chat-ghost'))
+  assert.ok(
+    !closedAll.cards.some((card) => card.orchestratorChatId === 'chat-ghost'),
+    'a home with zero open tabs must not fail open and resurrect the whole history',
+  )
+  assert.ok(!closedAll.cards.some((card) => card.orchestratorChatId === 'chat-root'))
+  // The CLI probe answered nothing (no worktrees, no agents): fail open so a hiccup never blanks it.
+  const emptyProbe = buildGraph(chainInput({ chatsByBot, worktrees: [], agents: [] }))
+  assert.ok(emptyProbe.cards.some((card) => card.orchestratorChatId === 'chat-ghost'))
+})
+
+test('an orchestrator workspace auto-follow never lands on a closed-tab ghost session', () => {
+  const chatsByBot = {
+    'bot-orch': [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+      // Newer than the open tab, but Orca still reports it after the person closed the tab.
+      { id: 'chat-ghost', title: '历史旧会话', lastActivityAt: NOW - 500, home: false, closed: false },
+    ],
+    'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+  }
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot,
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root'])],
+      focusedWorkspace: { path: '/repo/bots/orch' },
+    }),
+  )
+  assert.equal(graph.focus.mode, 'bot_recent')
+  assert.equal(graph.focus.chatId, 'chat-root', 'the open tab wins over the newer closed-tab ghost')
+  assert.ok(
+    !graph.focus.botChatOptions.some((option) => option.chatId === 'chat-ghost'),
+    'the auto-follow candidates never list the ghost',
+  )
+  assert.deepEqual(
+    graph.sessions.map((session) => session.chatId),
+    ['chat-root'],
+    'and the switcher only lists the open tab',
+  )
 })
 
 test('done workers and closed downstream bots are filtered from the flow nodes', () => {

@@ -56,6 +56,8 @@ const UNBIND_MARKER = '[task-flow:unbind]'
 const PANEL_ACTIVE_MS = 90_000
 const IDLE_REFRESH_MS = 60_000
 const EVENT_DEBOUNCE_MS = 800
+/** How long after a card jump the workspace switch it caused may still be treated as its own. */
+const KEEP_HIGHLIGHT_MS = 3000
 const MAX_BOTS = 16
 const MAX_WORKER_DETAILS = 12
 const MAX_PROBED_WORKTREES = 24
@@ -268,6 +270,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let manualHighlightNodeId: string | null = null
   /** Set by an explicit card jump so the very next refresh keeps the highlight it just applied. */
   let keepHighlightOnce = false
+  /**
+   * A card jump may land in another workspace, and Orca reports that move (an event, then
+   * `workspace.readContext`) exactly like the person switching workspaces by hand — which clears
+   * the lock. For a short window after the jump the first switch away from the workspace we were
+   * on is treated as the jump's own and consumed, so the highlight survives; the next switch by
+   * hand still resumes automatic following.
+   */
+  let keepHighlightUntil = 0
+  let keepHighlightOriginWorkspaceId: string | null = null
   /** Todos whose start request is in flight. In memory only: a crash must never leave a todo
    *  permanently「starting」on disk. */
   const startingTodos = new Set<string>()
@@ -352,6 +363,31 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!id) return false
     if (orchestratorOwnTerminals.has(id)) return true
     return lastOrchestratorTerminalIds.has(id) || lastOrchestratorTerminalIds.has(`orca_session_id:${id}`)
+  }
+
+  /** Whether two Orca workspace ids name the same workspace (`wt-id::/path` vs the bare id). */
+  const sameWorkspaceId = (left: string, right: string): boolean => {
+    const a = left.trim().toLowerCase()
+    const b = right.trim().toLowerCase()
+    if (a.length === 0 || b.length === 0) return false
+    return a === b || a.endsWith(`::${b}`) || b.endsWith(`::${a}`)
+  }
+
+  /**
+   * Consumes the one-shot grace `focusNode` set: true when this workspace change is a landing the
+   * jump can have caused, so the selection it applied must survive. Any switch after the window (or
+   * a switch back to the workspace we were already on) returns false so the panel follows again.
+   */
+  const spareJumpWorkspace = (workspaceId: string): boolean => {
+    if (now() >= keepHighlightUntil) {
+      keepHighlightUntil = 0
+      return false
+    }
+    const origin = keepHighlightOriginWorkspaceId
+    keepHighlightUntil = 0
+    keepHighlightOriginWorkspaceId = null
+    if (origin !== null && sameWorkspaceId(workspaceId, origin)) return false
+    return true
   }
 
   const panelActive = (): boolean => now() - lastPanelRequestAt < PANEL_ACTIVE_MS
@@ -500,10 +536,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // manual lock, so the panel follows the new workspace instead of a stale card.
     if (focusedWorkspaceId && focusedWorkspaceId !== lastFocusedWorkspaceId) {
       const wasKnown = lastFocusedWorkspaceId !== null
+      // The switch this very jump caused keeps the card and the highlight it just applied; any
+      // other switch drops the manual lock, so the panel follows the new workspace again.
+      const jumped = spareJumpWorkspace(focusedWorkspaceId)
       lastFocusedWorkspaceId = focusedWorkspaceId
       // Only a move *between* known workspaces drops the lock: the very first observation must not
       // wipe a selection the person made before any poll had recorded the workspace.
-      if (wasKnown) {
+      if (wasKnown && !jumped) {
         activeEventSessionId = null
         selectedChatId = null
         manualHighlightNodeId = null
@@ -971,8 +1010,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const key = activeTerminalKey(active)
         if (key !== lastActiveSessionKey) {
           lastActiveSessionKey = key
-          selectedChatId = null
-          manualHighlightNodeId = null
+          // The probe runs every 2s, so it can land inside the refresh a card jump triggered: it
+          // must not wipe the highlight that jump just applied.
+          if (keepHighlightOnce) {
+            keepHighlightOnce = false
+          } else {
+            selectedChatId = null
+            manualHighlightNodeId = null
+          }
           await refresh()
         }
       }
@@ -1389,7 +1434,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   handle('taskflow.openNode', (async (input: { chatId?: string; botId?: string }) => {
     if (!input.chatId) return { ok: false as const, message: '没有可打开的会话 id' }
-    const ok = await getCli().openChat(input.botId ?? '', input.chatId)
+    // The same four-step cascade a card click uses: the cached node's own focus target (with its
+    // exact session handle) first, so opening a session never shells out when Orca can front it.
+    const wanted = normalizeSessionId(input.chatId)
+    const cached = wanted
+      ? [...lastFlowNodes.values()].find(
+          (candidate) => normalizeSessionId(candidate.focusTarget.chatId) === wanted,
+        )
+      : undefined
+    const target: FocusTarget = cached?.focusTarget ?? {
+      kind: 'chat',
+      chatId: input.chatId,
+      ...(input.botId ? { botId: input.botId } : {}),
+    }
+    const ok = await jumpToFocusTarget(target)
     return { ok, message: ok ? '已打开会话' : '打开会话失败，请查看 orca plugin logs' }
   }))
 
@@ -1446,6 +1504,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // Keep the highlight this jump just applied through the refresh it triggers; otherwise
     // `collectInput` sees the newly-fronted chat, treats it as an active-session change and clears it.
     keepHighlightOnce = true
+    // A jump into another workspace also moves the focus; spare the switch it causes, so it is
+    // never read as the person leaving the flow. The next hand switch clears the lock as usual.
+    keepHighlightUntil = now() + KEEP_HIGHLIGHT_MS
+    keepHighlightOriginWorkspaceId = lastFocusedWorkspaceId
     await refresh()
     return {
       ok,
@@ -1690,10 +1752,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     orca.events.on('workspace.changed', (payload) => {
       const workspaceId = (payload as { context?: { workspaceId?: string } } | null)?.context?.workspaceId
       if (workspaceId && workspaceId !== lastFocusedWorkspaceId) {
+        const jumped = spareJumpWorkspace(workspaceId)
         lastFocusedWorkspaceId = workspaceId
-        activeEventSessionId = null
-        selectedChatId = null
-        manualHighlightNodeId = null
+        if (!jumped) {
+          activeEventSessionId = null
+          selectedChatId = null
+          manualHighlightNodeId = null
+        }
       }
       refreshSoon()
     }),

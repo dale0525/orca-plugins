@@ -7,12 +7,25 @@ import { isSafeAvatarDataUrl } from './avatar.ts'
 
 export type AvatarFetch = (botId: string) => Promise<{ dataUrl: string | null; fingerprint: string | null }>
 
-/** `botId::fingerprint` → the validated data URL, so a re-render never re-requests the same bytes. */
-const cache = new Map<string, string>()
+/** The most bot faces a long-lived panel or board ever remembers, so the cache cannot grow forever. */
+const MAX_CACHE = 256
+
+/** `botId` → the last resolved face and the fingerprint it answered, so a new fingerprint for the
+ *  same bot replaces the stale bytes instead of piling up a second entry. */
+const cache = new Map<string, { fingerprint: string; dataUrl: string }>()
 /** Keys with a request in flight, so a burst of identical cards fires only one `getAvatar`. */
 const inflight = new Set<string>()
 
 const keyOf = (botId: string, fingerprint: string): string => `${botId}::${fingerprint}`
+
+/** Evict the oldest inserted faces once the cache passes its cap. */
+function evictBotAvatars(): void {
+  while (cache.size > MAX_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
 
 function fillImage(element: HTMLElement, dataUrl: string): void {
   element.innerHTML = `<img class="tf-avatar__img" src="${escapeHtml(dataUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
@@ -36,9 +49,9 @@ export function hydrateBotAvatars(root: ParentNode, fetch: AvatarFetch): void {
     const fingerprint = element.dataset.fingerprint ?? ''
     if (!botId) continue
     const key = keyOf(botId, fingerprint)
-    const cached = cache.get(key)
-    if (cached) {
-      fillImage(element, cached)
+    const cached = cache.get(botId)
+    if (cached && cached.fingerprint === fingerprint) {
+      fillImage(element, cached.dataUrl)
       continue
     }
     if (inflight.has(key)) continue
@@ -49,7 +62,8 @@ export function hydrateBotAvatars(root: ParentNode, fetch: AvatarFetch): void {
         const dataUrl = answer?.dataUrl
         if (!dataUrl || !isSafeAvatarDataUrl(dataUrl)) return
         const resolvedFingerprint = answer?.fingerprint ?? fingerprint
-        cache.set(keyOf(botId, resolvedFingerprint), dataUrl)
+        cache.set(botId, { fingerprint: resolvedFingerprint, dataUrl })
+        evictBotAvatars()
         // Fill every placeholder for this same bot+fingerprint currently mounted (panel and board
         // can both have one if they are drawn in different frames, but a single document is the norm).
         for (const node of document.querySelectorAll<HTMLElement>('[data-bot-avatar]')) {

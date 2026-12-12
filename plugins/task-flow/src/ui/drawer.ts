@@ -110,32 +110,32 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                 </div>
                 <p class="tf-field__hint">留空时收尾请求降级发给该任务的一级执行 Bot。</p>
               </div>
-              <div class="tf-field tf-field--inline">
-                <div class="tf-field__text">
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
                   <span class="tf-field__label">显示编排 Bot 主聊天（Home）</span>
                   <span class="tf-field__hint">开启后 Home 主聊天也作为一条泳道会话显示。</span>
-                </div>
-                <label class="tf-switch">
+                </span>
+                <span class="tf-switch">
                   <input class="tf-switch__input" type="checkbox" data-field="showHomeChat"${current.showHomeChat ? ' checked' : ''} />
                   <span class="tf-switch__track"></span>
                   <span class="tf-switch__knob"></span>
                   <span class="tf-sr-only">显示编排 Bot 主聊天（Home）</span>
-                </label>
-              </div>
+                </span>
+              </label>
             </section>
             <section class="tf-field-group">
-              <div class="tf-field tf-field--inline">
-                <div class="tf-field__text">
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
                   <span class="tf-field__label">启用 Prompt 状态协议 Hook</span>
                   <span class="tf-field__hint">给编排链路的下游派发注入状态保活协议。</span>
-                </div>
-                <label class="tf-switch">
+                </span>
+                <span class="tf-switch">
                   <input class="tf-switch__input" type="checkbox" data-field="enablePromptProtocolHook"${current.enablePromptProtocolHook ? ' checked' : ''} />
                   <span class="tf-switch__track"></span>
                   <span class="tf-switch__knob"></span>
                   <span class="tf-sr-only">启用 Prompt 状态协议 Hook</span>
-                </label>
-              </div>
+                </span>
+              </label>
               <div class="tf-field">
                 <label class="tf-field__label" for="tf-refresh-seconds">刷新间隔（秒）</label>
                 <input class="tf-input" id="tf-refresh-seconds" type="number" min="5" max="300" step="1" data-field="refreshSeconds" value="${escapeHtml(String(current.refreshSeconds))}" />
@@ -148,35 +148,35 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
               </div>
             </section>
             <section class="tf-field-group">
-              <div class="tf-field tf-field--inline">
-                <div class="tf-field__text">
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
                   <span class="tf-field__label">健康巡检（Watchdog）</span>
                   <span class="tf-field__hint">后台定期核查额度未续跑、僵死 Worker、残留会话与孤儿 Worktree。</span>
-                </div>
-                <label class="tf-switch">
+                </span>
+                <span class="tf-switch">
                   <input class="tf-switch__input" type="checkbox" data-field="watchdogEnabled"${current.watchdogEnabled ? ' checked' : ''} />
                   <span class="tf-switch__track"></span>
                   <span class="tf-switch__knob"></span>
                   <span class="tf-sr-only">启用健康巡检</span>
-                </label>
-              </div>
+                </span>
+              </label>
               <div class="tf-field">
                 <label class="tf-field__label" for="tf-watchdog-interval">巡检间隔（分钟）</label>
                 <input class="tf-input" id="tf-watchdog-interval" type="number" min="1" max="60" step="1" data-field="watchdogIntervalMinutes" value="${escapeHtml(String(current.watchdogIntervalMinutes))}" />
                 <p class="tf-field__hint">1–60 分钟；面板刷新时复用已采集数据，不额外增加 CLI 调用。</p>
               </div>
-              <div class="tf-field tf-field--inline">
-                <div class="tf-field__text">
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
                   <span class="tf-field__label">自动分派编排 Bot 自治</span>
                   <span class="tf-field__hint">安全释放终态 Worker；其余异常发结构化处置指令，同一告警 15 分钟冷却、2 次未恢复即熔断升级。</span>
-                </div>
-                <label class="tf-switch">
+                </span>
+                <span class="tf-switch">
                   <input class="tf-switch__input" type="checkbox" data-field="watchdogAutoDispatch"${current.watchdogAutoDispatch ? ' checked' : ''} />
                   <span class="tf-switch__track"></span>
                   <span class="tf-switch__knob"></span>
                   <span class="tf-sr-only">自动分派编排 Bot 自治</span>
-                </label>
-              </div>
+                </span>
+              </label>
               <div class="tf-field">
                 <label class="tf-field__label" for="tf-watchdog-stale">残留下游静默阈值（小时）</label>
                 <input class="tf-input" id="tf-watchdog-stale" type="number" min="1" max="168" step="1" data-field="watchdogStaleHours" value="${escapeHtml(String(current.watchdogStaleHours))}" />

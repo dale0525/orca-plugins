@@ -620,7 +620,7 @@ function sessionsSection(inspection: CloseoutInspection): string {
     .map(
       (worker) => `<div class="tf-modal__row">
         <div class="tf-modal__row-main">
-          <span class="tf-dot tf-dot--success tf-pulse"></span>
+          <span class="tf-dot tf-dot--working tf-pulse"></span>
           <span class="tf-mono-md tf-truncate" title="${escapeHtml(workerLabel(worker))}">${escapeHtml(`${workerLabel(worker)} · ${workerLine(worker).text}`)}</span>
         </div>
         <span class="tf-modal__row-tag tf-modal__row-tag--danger">将停止</span>

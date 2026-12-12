@@ -60,9 +60,10 @@ export function avatarHtml(avatar: AvatarInfo, size: AvatarSize = 'lg'): string 
   const cls = `tf-avatar tf-avatar--${size}`
   switch (avatar.kind) {
     case 'dataUrl':
-      // Only a well-formed raster data URL may reach an <img src>. Any other scheme (`https:`,
-      // `file:`, `data:image/svg+xml`, ...) is a potential injection or a broken face, so it drops
-      // to the safe initials chip instead of being rendered.
+      // Only the exact `data:image/(png|jpeg|webp|svg+xml);base64,` shape may reach an <img src>.
+      // Any other scheme (`https:`, `file:`, a raw `data:image/svg+xml,` without base64, ...) is a
+      // potential injection or a broken face, so it drops to the safe initials chip. The svg+xml
+      // path is only ever produced by the worker after `svgSafe` has vetted the markup.
       if (!DATA_URL_RE.test(avatar.value)) {
         return `<span class="${cls} tf-avatar--initials tf-avatar--tone-0"><span class="tf-avatar__initials">?</span></span>`
       }

@@ -225,14 +225,14 @@ body {
 .tf-flow-line--active {
   stroke: var(--tf-working);
   stroke-width: 1.5;
-  stroke-dasharray: 6 4;
+  stroke-dasharray: 4 3;
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tf-working) 45%, transparent));
   animation: tf-flow-dash 1s linear infinite;
 }
 
 @keyframes tf-flow-dash {
   to {
-    stroke-dashoffset: -20;
+    stroke-dashoffset: -14;
   }
 }
 
@@ -351,6 +351,7 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  box-sizing: border-box;
   width: 32px;
   height: 32px;
   flex: 0 0 auto;

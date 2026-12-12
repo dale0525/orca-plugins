@@ -22,14 +22,26 @@ import {
 } from '../src/avatars.ts'
 
 /** A mascot IO that pretends the assets directory holds exactly these files. */
-function fakeMascotIo(files: Record<string, string>): MascotIo {
+function fakeMascotIo(
+  files: Record<string, string>,
+  options: { symlink?: ReadonlySet<string> } = {},
+): MascotIo & { reads: string[] } {
+  const reads: string[] = []
   return {
+    reads,
     async list(dir) {
       return Object.keys(files)
         .filter((path) => path.startsWith(`${dir}/`))
         .map((path) => path.slice(dir.length + 1))
     },
+    async lstat(path) {
+      return { exists: path in files, isSymlink: options.symlink?.has(path) === true }
+    },
+    async stat(path) {
+      return path in files ? { exists: true, size: files[path].length } : { exists: false, size: 0 }
+    },
     async read(path) {
+      reads.push(path)
       if (!(path in files)) throw new Error(`missing ${path}`)
       return new Uint8Array(new TextEncoder().encode(files[path]))
     },
@@ -284,6 +296,9 @@ test('an unsafe mascot SVG is rejected rather than encoded', async () => {
     script: '<svg><script>alert(1)</script></svg>',
     foreignObject: '<svg><foreignObject><div/></foreignObject></svg>',
     handler: '<svg onload="steal()"/>',
+    slashHandler: '<svg/onload="steal()"/>',
+    tabHandler: '<svg\tonload="steal()"/>',
+    atImport: "<svg><style>@import 'x.css';</style></svg>",
     externalHref: '<svg><image href="https://evil.example/x.png"/></svg>',
     externalUrl: '<svg><rect fill="url(http://evil.example/x)"/></svg>',
   }
@@ -295,6 +310,20 @@ test('an unsafe mascot SVG is rejected rather than encoded', async () => {
   // A plain SVG with internal refs stays safe.
   assert.equal(svgSafe('<svg><defs><linearGradient id="g"/></defs><rect fill="url(#g)"/></svg>'), true)
   assert.equal(svgSafe('<svg><use xlink:href="#icon"/></svg>'), true)
+})
+
+test('a symlinked or oversize mascot SVG is never read', async () => {
+  const symlinked = fakeMascotIo(
+    { '/fake/assets/O1-abcdef1.svg': '<svg/>' },
+    { symlink: new Set(['/fake/assets/O1-abcdef1.svg']) },
+  )
+  assert.equal(await readMascotSvgDataUrl('O1', { assetsDir: '/fake/assets', io: symlinked }), null)
+  assert.deepEqual(symlinked.reads, [], 'a symlinked asset is skipped before its bytes are read')
+
+  const huge = `<svg>${'a'.repeat(512 * 1024)}</svg>`
+  const oversize = fakeMascotIo({ '/fake/assets/O1-abcdef1.svg': huge })
+  assert.equal(await readMascotSvgDataUrl('O1', { assetsDir: '/fake/assets', io: oversize }), null)
+  assert.deepEqual(oversize.reads, [], 'an oversize asset is skipped before its bytes are read')
 })
 
 test('the platform install dirs never hard-code a user path', () => {

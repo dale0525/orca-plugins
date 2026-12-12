@@ -101,6 +101,10 @@ export const MASCOT_SVG_FILE_RE = /^([A-Z][0-9])-[A-Za-z0-9_-]{6,12}\.svg$/
 
 export type MascotIo = {
   list(dir: string): Promise<string[]>
+  /** `lstat`: never follows a link, so a symlinked asset is skipped instead of encoded. */
+  lstat(path: string): Promise<{ exists: boolean; isSymlink: boolean }>
+  /** `stat`: the size gate, so an oversize file is never read into memory. */
+  stat(path: string): Promise<{ exists: boolean; size: number }>
   read(path: string): Promise<Uint8Array>
 }
 
@@ -110,6 +114,22 @@ export const defaultMascotIo: MascotIo = {
       return await readdir(dir)
     } catch {
       return []
+    }
+  },
+  async lstat(path) {
+    try {
+      const info = await lstat(path)
+      return { exists: true, isSymlink: info.isSymbolicLink() }
+    } catch {
+      return { exists: false, isSymlink: false }
+    }
+  },
+  async stat(path) {
+    try {
+      const info = await stat(path)
+      return { exists: info.isFile(), size: info.size }
+    } catch {
+      return { exists: false, size: 0 }
     }
   },
   async read(path) {
@@ -170,7 +190,11 @@ export function svgSafe(svg: string): boolean {
   const lower = svg.toLowerCase()
   if (lower.includes('<script')) return false
   if (lower.includes('<foreignobject')) return false
-  if (/\son[a-z]+\s*=/.test(lower)) return false
+  // Any event handler attribute, including the `<svg/onload=…>` slash-separated form where the tag
+  // and the attribute are not separated by whitespace.
+  if (/[/\s]on[a-z]+\s*=/.test(lower)) return false
+  // `@import` pulls in a remote stylesheet from inside a <style> block.
+  if (lower.includes('@import')) return false
   if (hasExternalSvgRef(svg)) return false
   return true
 }
@@ -198,8 +222,15 @@ export async function readMascotSvgDataUrl(
     }
     const name = files.find((file) => matcher.test(file))
     if (!name) continue
+    const path = join(dir, name)
     try {
-      const bytes = await io.read(join(dir, name))
+      // A symlinked asset is never followed, and an oversize one is never read.
+      const link = await io.lstat(path)
+      if (!link.exists || link.isSymlink) continue
+      const info = await io.stat(path)
+      if (!info.exists || info.size < 1 || info.size > MAX_AVATAR_BYTES) continue
+      const bytes = await io.read(path)
+      if (bytes.length < 1 || bytes.length > MAX_AVATAR_BYTES) continue
       const svg = new TextDecoder().decode(bytes)
       if (!svgSafe(svg)) return null
       return `data:image/svg+xml;base64,${Buffer.from(bytes).toString('base64')}`

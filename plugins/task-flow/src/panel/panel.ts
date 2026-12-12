@@ -355,6 +355,27 @@ function drawConnectors(): void {
   const workerTop = workers.length > 0 ? Math.min(...workers.map((worker) => worker.top)) : 0
 
   let gutterLane = 0
+  /** Bot cards only: a corridor must be clear of every card in the span it crosses. */
+  const clearCorridorFor = (fromY: number, toY: number): number | null => {
+    const cards = [...anchors.values()]
+    const xs: number[] = []
+    const sorted = cards.slice().sort((left, right) => left.left - right.left)
+    for (let index = 1; index < sorted.length; index += 1) {
+      const previous = sorted[index - 1]!
+      const next = sorted[index]!
+      if (previous.right < next.left) xs.push((previous.right + next.left) / 2)
+    }
+    const left = Math.min(...cards.map((card) => card.left))
+    const right = Math.max(...cards.map((card) => card.right))
+    xs.push(Math.max(2, left - 6), Math.min(Math.max(width, 1) - 2, right + 6))
+    for (const x of xs) {
+      const clear = cards.every(
+        (card) => x <= card.left || x >= card.right || toY <= card.top || fromY >= card.bottom,
+      )
+      if (clear) return x
+    }
+    return null
+  }
   for (const [parentId, children] of childrenOf) {
     const parent = anchors.get(parentId)
     if (!parent) continue
@@ -369,7 +390,16 @@ function drawConnectors(): void {
       const firstTop = Math.min(...botChildren.map((child) => child.top))
       const busY = parent.bottom + (firstTop - parent.bottom) / 2
       for (const child of botChildren) {
-        const d = `M ${parent.centerX} ${parent.bottom} V ${busY} H ${child.centerX} V ${child.top}`
+        // A bot in the first row drops straight down from the bus. Once 3+ bots wrap onto a second
+        // row, that straight drop would run across the back of a first-row card, so those detour
+        // through a clear column corridor (the gutter between the grid columns, else an edge).
+        const straight = child.top <= firstTop + 0.5
+        const corridor = straight ? null : clearCorridorFor(busY, child.top)
+        const d =
+          corridor === null
+            ? `M ${parent.centerX} ${parent.bottom} V ${busY} H ${child.centerX} V ${child.top}`
+            : `M ${parent.centerX} ${parent.bottom} V ${busY} H ${corridor} V ${child.top - 6} ` +
+              `H ${child.centerX} V ${child.top}`
         addPath(d, child.status === 'working', child.centerX, child.top)
       }
     }
@@ -530,10 +560,13 @@ function renderSwitcher(): void {
     )
   }
   select.innerHTML = options.join('')
-  select.value = current
-  const selectedLabel =
-    sessions.find((session) => session.chatId === current)?.title ??
-    (focus?.mode === 'selected' ? current.slice(0, 8) : '自动跟随当前工作区')
+  // A focused chat the list does not hold (a downstream session, or one the open-set filter just
+  // dropped) must never leave the <select> blank: fall back to the auto-follow entry.
+  const known = current.length > 0 && sessions.some((session) => session.chatId === current)
+  select.value = known ? current : ''
+  const selectedLabel = known
+    ? (sessions.find((session) => session.chatId === current)?.title ?? current.slice(0, 8))
+    : '自动跟随当前工作区'
   select.title = selectedLabel
 }
 

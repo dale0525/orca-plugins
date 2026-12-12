@@ -132,6 +132,15 @@
   gap: 10px;
 }
 
+/* A switch row is one whole label: the text and the track are both part of the click target. */
+.tf-field--switch {
+  cursor: pointer;
+}
+
+.tf-field--switch:hover .tf-switch__track {
+  border-color: var(--tf-text-muted);
+}
+
 .tf-field__text {
   display: flex;
   flex-direction: column;

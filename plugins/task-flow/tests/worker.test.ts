@@ -467,14 +467,31 @@ test('archiving a card persists and folds it into done', async () => {
   }
 })
 
-test('opening a node asks the CLI to reveal that chat', async () => {
+test('opening a node asks the CLI to reveal that chat when the fast path does not confirm', async () => {
   const target = state()
   const { worker } = await mount(target)
   try {
     await settle(worker)
+    worker.host.respond('terminal.focus', { focused: false })
     const answer = await worker.request('taskflow.openNode', { chatId: 'chat-pm', botId: 'bot-pm' })
     assert.equal(answer.ok, true)
     assert.deepEqual(target.opened, [{ botId: 'bot-pm', chatId: 'chat-pm' }])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('opening a node fronts the exact session handle first, like a card click', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    worker.host.respond('terminal.focus', { focused: true })
+    const answer = await worker.request('taskflow.openNode', { chatId: 'chat-pm', botId: 'bot-pm' })
+    assert.equal(answer.ok, true)
+    const calls = worker.host.callsOf('terminal.focus') as { terminalId?: string }[]
+    assert.equal(calls.at(-1)?.terminalId, 'orca_session_id:chat-pm')
+    assert.deepEqual(target.opened, [], 'the fast path never shells out when focus confirms')
   } finally {
     await worker.deactivate()
   }
@@ -866,6 +883,10 @@ test('dragging a reclaimed card back out of done really undoes the cleanup', asy
 
 test('clearing a stale binding mails the session that still holds it', async () => {
   const target = state()
+  // The orchestrator's own chat is open in its home folder, so it stays a live root.
+  const home = target.worktrees.find((worktree) => worktree.botHome === true)
+  assert.ok(home)
+  home.agents = [{ orcaSessionId: 'chat-root' }]
   target.bindings = [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-gone', subject: '旧任务' }]
   const { worker } = await mount(target)
   try {
@@ -1194,6 +1215,9 @@ test('a critical watchdog finding shows up in the status bar, a warning does not
   const target = state()
   // The downstream item claims to be in progress, but its tree has no live worker and went quiet.
   target.workers = []
+  const home = target.worktrees.find((worktree) => worktree.botHome === true)
+  assert.ok(home)
+  home.agents = [{ orcaSessionId: 'chat-root' }]
   target.chatsByBot['bot-pm'] = [
     { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 40 * 60_000, home: false, closed: false },
   ]
@@ -1634,6 +1658,54 @@ test('a workspace change clears the manual selection so the panel follows the ne
     await delay(60)
     const after = await worker.request('taskflow.getSnapshot', { refresh: true })
     assert.notEqual(after.focus.mode, 'selected', 'a cross-workspace move drops the manual lock')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a card jump into another workspace keeps its highlight through the switch it causes', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    // Start on the orchestrator home workspace's full flow.
+    worker.host.respond('workspace.readContext', {
+      workspaceId: 'bot-home',
+      branch: '',
+      displayName: 'orch',
+      terminals: [],
+    })
+    await runtime()?.refresh()
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.focus.chatId, 'chat-root')
+
+    // Click the downstream bot, which lives in another workspace (wt-pm).
+    worker.host.respond('terminal.focus', { focused: false })
+    const answer = await worker.request('taskflow.focusNode', { nodeId: 'session:chat-pm' })
+    assert.equal(answer.ok, true)
+    assert.equal(answer.highlightedNodeId, 'session:chat-pm')
+
+    // Orca now reports the workspace switch the jump itself caused.
+    worker.host.respond('workspace.readContext', { workspaceId: 'wt-pm', branch: 'feat/pm', displayName: 'pm', terminals: [] })
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'wt-pm', branch: 'feat/pm', displayName: 'pm', terminals: [] },
+    })
+    await runtime()?.refresh()
+
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.focus.mode, 'selected', 'the jump keeps its lock through its own workspace switch')
+    assert.equal(snapshot.focus.chatId, 'chat-root')
+    assert.equal(snapshot.focus.highlightedNodeId, 'session:chat-pm', 'the tapped node stays highlighted')
+    assert.equal(snapshot.tree?.root.chatId, 'chat-root', 'the full orchestrator flow is still shown')
+
+    // A later, hand switch to a third workspace resumes automatic following.
+    worker.host.respond('workspace.readContext', { workspaceId: 'wt-exp', branch: 'feat/exp', displayName: 'exp', terminals: [] })
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'wt-exp', branch: 'feat/exp', displayName: 'exp', terminals: [] },
+    })
+    await runtime()?.refresh()
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.notEqual(snapshot.focus.mode, 'selected', 'a later hand switch drops the lock again')
   } finally {
     await worker.deactivate()
   }
