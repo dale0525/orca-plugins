@@ -2,7 +2,7 @@
 // the prompt-protocol hook, the poll interval and the archive fold window. It reads the current
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
 import type { SettingsView, Snapshot, WatchdogView } from '../protocol.ts'
-import { escapeHtml } from './format.ts'
+import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
 
 export type DrawerHost = {
@@ -18,6 +18,7 @@ type FormValues = Pick<
   SettingsView,
   | 'orchestratorBot'
   | 'closeoutBot'
+  | 'orcaCli'
   | 'enablePromptProtocolHook'
   | 'showHomeChat'
   | 'refreshSeconds'
@@ -44,24 +45,14 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   let error: string | null = null
   let lastFocused: HTMLElement | null = null
 
-  const botOptions = (selected: string): string => {
-    const bots = host.snapshot()?.bots ?? []
-    const options = [`<option value="">（未配置）</option>`]
-    for (const bot of bots) {
-      const value = bot.name || bot.id
-      const isSelected = value === selected || bot.id === selected
-      options.push(
-        `<option value="${escapeHtml(value)}"${isSelected ? ' selected' : ''}>${escapeHtml(bot.name || bot.id)}</option>`,
-      )
-    }
-    return options.join('')
-  }
+  const botOptions = (selected: string): string => botOptionsHtml(host.snapshot()?.bots ?? [], selected, '（未配置）')
 
   const values = (): FormValues => {
     const settings = host.snapshot()?.settings
     return {
       orchestratorBot: settings?.orchestratorBot ?? '',
       closeoutBot: settings?.closeoutBot ?? '',
+      orcaCli: settings?.orcaCli ?? '',
       enablePromptProtocolHook: settings?.enablePromptProtocolHook ?? true,
       showHomeChat: settings?.showHomeChat ?? false,
       refreshSeconds: settings?.refreshSeconds ?? 15,
@@ -109,6 +100,11 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
                 </div>
                 <p class="tf-field__hint">留空时收尾请求降级发给该任务的一级执行 Bot。</p>
+              </div>
+              <div class="tf-field">
+                <label class="tf-field__label" for="tf-orca-cli">orca 命令路径（高级，留空自动探测）</label>
+                <input class="tf-input" id="tf-orca-cli" type="text" autocomplete="off" spellcheck="false" data-field="orcaCli" placeholder="留空自动探测本机 Orca 安装位置" value="${escapeHtml(current.orcaCli)}" />
+                <p class="tf-field__hint">Bot 列表拉不到时在这里直接填绝对路径，无需切去 Orca 设置页。</p>
               </div>
               <label class="tf-field tf-field--inline tf-field--switch">
                 <span class="tf-field__text">
@@ -227,6 +223,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       root.querySelector<T>(`[data-field="${field}"]`)
     const orchestrator = pick<HTMLSelectElement>('orchestratorBot')
     const closeout = pick<HTMLSelectElement>('closeoutBot')
+    const cli = pick<HTMLInputElement>('orcaCli')
     const hook = pick<HTMLInputElement>('enablePromptProtocolHook')
     const showHome = pick<HTMLInputElement>('showHomeChat')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
@@ -238,6 +235,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     return {
       orchestratorBot: orchestrator?.value ?? '',
       closeoutBot: closeout?.value ?? '',
+      orcaCli: cli?.value.trim() ?? '',
       enablePromptProtocolHook: hook?.checked ?? true,
       showHomeChat: showHome?.checked ?? false,
       refreshSeconds: Number(refresh?.value ?? 15),

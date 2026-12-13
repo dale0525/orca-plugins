@@ -3,7 +3,15 @@
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { existsSync } from 'node:fs'
-import { ensureBoardFile, PLUGIN_KEY, pluginDataDir, type PathEnv } from './board-file.ts'
+import { dirname } from 'node:path'
+import {
+  BOARD_FILE_NAME,
+  ensureBoardFile,
+  PLUGIN_KEY,
+  pluginDataDir,
+  sameFolderPath,
+  type PathEnv,
+} from './board-file.ts'
 import {
   advanceCleanup,
   executeCleanup,
@@ -83,7 +91,13 @@ export const DEFAULT_SETTINGS: SettingsView = {
   watchdogStaleHours: 24,
 }
 
-type StoredState = { cards: Record<string, StoredCardState>; watchdog: WatchdogState; todos: LocalTodo[] }
+type StoredState = {
+  cards: Record<string, StoredCardState>
+  watchdog: WatchdogState
+  todos: LocalTodo[]
+  /** Set once the first-install board open has succeeded, so a restart never steals focus again. */
+  onboardingOpened?: boolean
+}
 
 export type RuntimeDeps = {
   cli?: OrcaCli
@@ -404,6 +418,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const unbindingCards = new Set<string>()
   let lastSnapshot: Snapshot | null = null
   let lastSnapshotAt = 0
+  /** Why the last `bot list` failed, carried into every snapshot as `cliError`. */
+  let lastCliError: string | null = null
   let lastBoardRequestAt = 0
   let lastChainChatIds: string[] = []
   let lastOrchestratorChatIds: string[] = []
@@ -441,7 +457,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (deps.cli) return deps.cli
     if (!cli || cliSelector !== settings.orcaCli) {
       cliSelector = settings.orcaCli
-      cli = createOrcaCli({ orcaCli: settings.orcaCli, onWarning: (message) => noteWarning(message) })
+      cli = createOrcaCli({ orcaCli: settings.orcaCli, env, onWarning: (message) => noteWarning(message) })
     }
     return cli
   }
@@ -603,6 +619,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }> => {
     const client = getCli()
     const bots = await client.botList()
+    // A failed probe still answers with an empty list: the diagnostic is what tells「没有 Bot」
+    // apart from「orca 跑不起来」, so the board can say which one it is.
+    lastCliError = client.lastError?.() ?? null
     if (bots.length === 0) noteWarning('orca bot list 没有返回任何 Bot')
     const usedBots = bots.slice(0, MAX_BOTS)
     const orchestrator = resolveBot(bots, settings.orchestratorBot)
@@ -919,6 +938,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       orchestratorConfigured: graph.orchestratorConfigured,
+      cliError: lastCliError,
       settings,
       statusBar: graph.statusBar,
       watchdog: watchdogNowView(),
@@ -1250,6 +1270,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     inFlightFresh = fresh
     inFlight = (async () => {
       try {
+        // A manual/first-run fresh refresh must re-probe the binary: a person who just installed or
+        // fixed `orca` otherwise keeps the broken client (and its `cliError`) until a restart.
+        if (fresh && !deps.cli && (lastCliError !== null || settings.orcaCli === '')) {
+          cli = null
+        }
         const snapshot = await buildSnapshot(fresh)
         if (snapshot) await publish(snapshot)
         return snapshot
@@ -1309,6 +1334,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const cards = (raw as { cards?: unknown }).cards
       const watchdog = (raw as { watchdog?: unknown }).watchdog
       const todos = (raw as { todos?: unknown }).todos
+      const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
       stored = {
         cards:
           cards && typeof cards === 'object' && !Array.isArray(cards)
@@ -1319,6 +1345,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ? (watchdog as WatchdogState)
             : {},
         todos: sanitizeTodos(todos),
+        ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
       }
     }
   }
@@ -1347,6 +1374,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       bots: [],
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       orchestratorConfigured: Boolean(settings.orchestratorBot.trim()),
+      cliError: lastCliError,
       settings,
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: watchdogNowView(),
@@ -1383,14 +1411,110 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
-  const openBoard = async (): Promise<string> => {
-    const path = ensureBoardFile(pluginDataDir(env))
+  /**
+   * The one global board workspace, when Orca already knows it. Read from `workspace.list`, which is
+   * a host call: no child process, and no dependency on the CLI being installed.
+   */
+  const findBoardWorkspace = async (folderPath: string): Promise<{ id: string } | null> => {
+    const answer = await orca.host.call('workspace.list', {}).catch((error) => {
+      orca.log(`task-flow: workspace.list 失败：${String(error)}`)
+      return null
+    })
+    const workspaces = answer?.workspaces ?? []
+    const hit = workspaces.find(
+      (workspace) => workspace.kind === 'folder' && sameFolderPath(workspace.path, folderPath),
+    )
+    return hit ? { id: hit.id } : null
+  }
+
+  /** A click that cannot open the board must never look like a dead button: say why, on screen. */
+  const notifyBoardFailure = async (reason: string): Promise<void> => {
+    await orca.host
+      .call('notifications.show', { title: 'Task Flow 无法打开看板', body: reason })
+      .catch((error) => {
+        orca.log(`task-flow: 看板失败通知未能送达：${String(error)}`)
+      })
+  }
+
+  /**
+   * Opens the one global board, fastest route first:
+   *   ① the board's folder is already a registered workspace → `workspace.open` + `editor.open`
+   *      (pure host calls, no child process);
+   *   ② otherwise `orca plugin open` registers that folder as a workspace and opens the file — the
+   *      only route that works for a path outside every workspace;
+   *   ③ if both fail, log and notify with the real reason, so the status bar is never a dead button.
+   */
+  const openBoard = async (): Promise<{ ok: boolean; message: string; workspaceFound: boolean }> => {
+    let path = ''
+    try {
+      path = ensureBoardFile(pluginDataDir(env))
+    } catch (error) {
+      const reason = `无法在插件数据目录创建看板锚点文件：${error instanceof Error ? error.message : String(error)}`
+      orca.log(`task-flow: ${reason}`)
+      await notifyBoardFailure(reason)
+      return { ok: false, message: reason, workspaceFound: false }
+    }
+
+    const workspace = await findBoardWorkspace(dirname(path))
+    if (workspace) {
+      const shown = await orca.host
+        .call('workspace.open', { workspaceId: workspace.id })
+        .then((result) => (result as { opened?: boolean } | null)?.opened === true)
+        .catch((error) => {
+          orca.log(`task-flow: workspace.open ${workspace.id} 失败：${String(error)}`)
+          return false
+        })
+      if (shown) {
+        const opened = await orca.host
+          .call('editor.open', { workspaceId: workspace.id, path: BOARD_FILE_NAME })
+          .then((result) => (result as { opened?: boolean } | null)?.opened === true)
+          .catch((error) => {
+            orca.log(`task-flow: editor.open ${BOARD_FILE_NAME} 失败：${String(error)}`)
+            return false
+          })
+        if (opened) return { ok: true, message: `已打开全宽看板（锚点文件：${path}）`, workspaceFound: true }
+      }
+    }
+
     // `editor.open` refuses any path outside a workspace (measured: `path must be relative and
-    // inside the workspace`), so the board is opened through the CLI, which accepts an absolute
-    // file and never writes into a project repository.
-    const opened = await getCli().openEditor(PLUGIN_KEY, path)
-    if (opened) return `已打开全宽看板（锚点文件：${path}）`
-    return `打开全宽看板失败（锚点文件：${path}）；可在 + 菜单里新建一个「Task Flow 看板」文件，用自定义编辑器打开它`
+    // inside the workspace`), so the first run goes through the CLI, which accepts an absolute file
+    // and never writes into a project repository.
+    if (await getCli().openEditor(PLUGIN_KEY, path)) {
+      return { ok: true, message: `已打开全宽看板（锚点文件：${path}）`, workspaceFound: true }
+    }
+
+    const cli = getCli()
+    const binary = cli.binaryPath?.() ?? 'orca'
+    const reason = `无法打开全宽看板（锚点文件：${path}）。请确认本机 orca 命令可用（当前尝试：${binary}），或在 Task Flow 设置的「orca 命令路径」里填写绝对路径。`
+    orca.log(`task-flow: ${reason}`)
+    await notifyBoardFailure(reason)
+    return { ok: false, message: reason, workspaceFound: workspace !== null }
+  }
+
+  /** The anchor document exists from the very first start, before any click asks for it. */
+  const prepareBoardFile = async (): Promise<void> => {
+    try {
+      ensureBoardFile(pluginDataDir(env))
+    } catch (error) {
+      orca.log(`task-flow: 无法预创建看板锚点文件：${String(error)}`)
+    }
+  }
+
+  /**
+   * First install only: open the one global board once, then remember that it happened. The flag is
+   * written only after `openBoard()` truly succeeds — a `workspaceFound` with a failed open must not
+   * be mistaken for success, so a broken CLI is retried on the next start instead of being given up.
+   */
+  const ensureFirstRunBoard = async (): Promise<void> => {
+    if (disposed || stored.onboardingOpened) return
+    try {
+      const result = await openBoard()
+      if (!result.ok) return
+      stored = { ...stored, onboardingOpened: true }
+      await persist()
+    } catch (error) {
+      orca.log(`task-flow: 首次安装自动打开看板失败：${String(error)}`)
+    }
   }
 
   // --- health watchdog ---------------------------------------------------------------------
@@ -1622,7 +1746,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   disposables.push(
-    orca.commands.register('taskFlow.openBoard', async () => openBoard()),
+    orca.commands.register('taskFlow.openBoard', async () => (await openBoard()).message),
     orca.commands.register('taskFlow.refresh', async () => {
       // A person's manual refresh is one of the few places that re-probes Git.
       const snapshot = await refresh(true)
@@ -1778,7 +1902,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   handle('taskflow.openBoard', (async () => {
     try {
-      return { ok: true as const, message: await openBoard() }
+      const result = await openBoard()
+      return { ok: result.ok, message: result.message }
     } catch (error) {
       return {
         ok: false as const,
@@ -2210,9 +2335,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   void (async () => {
     await loadStored()
     await loadSettings()
+    // The anchor document exists from the first start, and the one global board is opened exactly
+    // once per install — after that a restart never steals focus again.
+    await prepareBoardFile()
     await orca.host
       .call('statusBar.update', { id: STATUS_BAR_ID, text: 'Task Flow', tone: 'neutral' })
       .catch(() => {})
+    await ensureFirstRunBoard()
     await refresh()
     schedule(settings.refreshSeconds * 1000)
     scheduleWatchdog()

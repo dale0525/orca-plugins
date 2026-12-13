@@ -717,6 +717,11 @@
     watchdogAutoDispatch: true,
     watchdogStaleHours: 4,
   }
+  // The first-run scenario starts genuinely unconfigured, so the card's 2B「不预选」is the real state.
+  if (scenario === 'no-orchestrator') {
+    settings.orchestratorBot = ''
+    settings.closeoutBot = ''
+  }
 
   /* Three findings a person actually needs to act on — one open, one already broken, one red line.
      Auto-handled items are hidden so the drawer stays zero-noise; the preview RPCs below mutate
@@ -850,6 +855,7 @@
     bots,
     todos: todos,
     orchestratorConfigured: true,
+    cliError: null,
     settings,
     statusBar: { needsConfirm: 1, blocked: 1 },
     watchdog: watchdogView(),
@@ -866,7 +872,29 @@
       bots,
       todos: todos,
       orchestratorConfigured: false,
-      settings: { ...settings, orchestratorBot: '' },
+      cliError: null,
+      settings: { ...settings, orchestratorBot: '', closeoutBot: '' },
+      statusBar: { needsConfirm: 0, blocked: 0 },
+      watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+      warnings: [],
+    }
+  }
+
+  // The CLI could not be reached while a Bot was already saved: the diagnostic must not read as
+  // 「未配置」, and the saved values (orchestrator name + orca path) stay echoed.
+  function cliErrorSnapshot() {
+    return {
+      generatedAt: NOW,
+      focus: { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '无法调用 orca CLI', highlightedNodeId: null },
+      tree: null,
+      cards: todos.map(todoCard),
+      sessions: [],
+      bots: [],
+      todos: todos,
+      orchestratorConfigured: false,
+      cliError:
+        '找不到可执行的 orca CLI（尝试路径：/Applications/Orca.app/Contents/Resources/bin/orca；spawn ENOENT）。请在 Task Flow 设置的「orca 命令路径」里填写本机 orca 的绝对路径，或确认 Orca 已正确安装。',
+      settings: { ...settings, orchestratorBot: '小秘书', orcaCli: '/opt/homebrew/bin/orca' },
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
       warnings: [],
@@ -882,6 +910,7 @@
     bots,
     todos: [],
     orchestratorConfigured: true,
+    cliError: null,
     settings,
     statusBar: { needsConfirm: 0, blocked: 0 },
     watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
@@ -890,13 +919,40 @@
 
   let todoSeq = 0
 
+  /** The scenario's base snapshot, before the live settings are folded in. */
+  function snapshotForScenario() {
+    if (scenario === 'empty') return emptySnapshot
+    if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
+    if (scenario === 'cli-error') return cliErrorSnapshot()
+    // Recompute the watchdog view so an item auto-handled by a prior RPC is already hidden.
+    return { ...snapshot, watchdog: watchdogView() }
+  }
+
+  /**
+   * Fold the live settings into a scenario snapshot: `settings`, `orchestratorConfigured` (judged
+   * against this snapshot's own Bot list, as the runtime's `resolveBot` does), and — once a Bot is
+   * configured on the first-run scenario — the real board cards/sessions behind it.
+   */
+  function withLiveSettings(base) {
+    const needle = (settings.orchestratorBot || '').trim()
+    const configured = needle.length > 0 && (base.bots || []).some((bot) => bot.id === needle || bot.name === needle)
+    const onboarding = scenario === 'no-orchestrator' || scenario === 'cli-error'
+    return {
+      ...base,
+      settings: { ...settings },
+      orchestratorConfigured: configured,
+      ...(onboarding && configured
+        ? { cards: snapshot.cards, sessions: snapshot.sessions, cliError: null, focus: snapshot.focus, tree: snapshot.tree }
+        : {}),
+    }
+  }
+
   function respond(name, input) {
     switch (name) {
       case 'taskflow.getSnapshot':
-        if (scenario === 'empty') return emptySnapshot
-        if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
-        // Recompute the watchdog view so an item auto-handled by a prior RPC is already hidden.
-        return { ...snapshot, watchdog: watchdogView() }
+        // The live `settings` object is the source of truth: saving a Bot on the first-run card really
+        // flips `orchestratorConfigured`, exactly as the runtime's `resolveBot` does.
+        return withLiveSettings(snapshotForScenario())
       case 'taskflow.getAvatar':
         // A deterministic offline face per bot, so the board's on-demand `<img>` path is exercised.
         return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
@@ -907,6 +963,7 @@
         Object.assign(snapshot.settings, input ?? {})
         // `showHomeChat` changes the switcher's list immediately, exactly as the real snapshot does.
         snapshot.sessions = buildSessions()
+        // Persisted for the rest of the session, so a later `getSnapshot` reads the saved values.
         return { ok: true, settings, warnings: [] }
       case 'taskflow.moveCard':
         if (input && input.toLane === 'done') {

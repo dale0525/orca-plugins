@@ -166,6 +166,7 @@ function wireSnapshot(input: GraphInput): Snapshot {
     bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
     todos: [],
     orchestratorConfigured: graph.orchestratorConfigured,
+    cliError: null,
     settings: DEFAULT_SETTINGS,
     statusBar: graph.statusBar,
     watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },

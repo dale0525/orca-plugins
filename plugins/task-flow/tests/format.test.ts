@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { flowStatusMeta, laneChipClass, laneDotClass, participantFaceSplit } from '../src/ui/format.ts'
+import { botOptionsHtml, flowStatusMeta, laneChipClass, laneDotClass, participantFaceSplit } from '../src/ui/format.ts'
 
 // Aligned to Orca's native three-colour dots: working yellow, blocked/waiting deep orange-red,
 // needs-confirm green, done green.
@@ -69,4 +69,39 @@ test('three or fewer participants never need the overflow chip', () => {
   ] as const
   assert.equal(participantFaceSplit(three).shown.length, 3)
   assert.equal(participantFaceSplit(three).hidden.length, 0)
+})
+
+// A saved bot name that the current list cannot resolve (CLI down, or typed by hand in Orca's
+// Settings) must survive every repaint of the picker — silently rewriting it to「未配置」loses it.
+test('bot options keep a saved value that is not in the current list', () => {
+  const bots = [
+    { id: 'bot-1', name: '小秘书' },
+    { id: 'bot-2', name: '项目经理' },
+  ]
+  const html = botOptionsHtml(bots, '收尾专家', '（未配置）')
+  assert.match(html, /<option value="">（未配置）<\/option>/, 'the empty choice is always first')
+  assert.match(html, /小秘书/, 'known bots are listed')
+  assert.match(
+    html,
+    /<option value="收尾专家" selected>收尾专家（已保存，暂未识别）<\/option>/,
+    'the saved-but-unknown value stays selected instead of resetting',
+  )
+})
+
+test('bot options select a known value without adding a stale copy', () => {
+  const html = botOptionsHtml([{ id: 'bot-2', name: '项目经理' }], '项目经理', '（请选择编排 Bot）')
+  assert.match(html, /<option value="项目经理" selected>项目经理<\/option>/)
+  assert.doesNotMatch(html, /已保存，暂未识别/)
+  assert.match(html, /（请选择编排 Bot）/, 'the empty placeholder is the caller-chosen wording')
+})
+
+test('bot options add no fake option when nothing is saved', () => {
+  const html = botOptionsHtml([], '', '（请选择编排 Bot）')
+  assert.equal(html, '<option value="">（请选择编排 Bot）</option>')
+})
+
+test('bot options escape a hand-typed value so it cannot inject markup', () => {
+  const html = botOptionsHtml([], '<img src=x onerror=alert(1)>', '（未配置）')
+  assert.doesNotMatch(html, /<img/)
+  assert.match(html, /&lt;img/)
 })

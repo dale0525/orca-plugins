@@ -174,3 +174,34 @@ export function todoClock(timestamp: number, now: number): string {
   const dd = String(date.getDate()).padStart(2, '0')
   return `${mo}-${dd} ${hh}:${mm}`
 }
+
+/**
+ * The `<option>` list for a Bot picker, shared by the settings drawer and the first-run card.
+ *
+ * A saved value that is not in the current Bot list is kept and shown as「已保存，暂未识别」: when
+ * `orca` cannot be reached the list is empty, and silently rewriting the person's configuration to
+ *「未配置」would lose it for good.
+ */
+export function botOptionsHtml(
+  bots: readonly { id: string; name: string }[],
+  selected: string,
+  emptyLabel: string,
+): string {
+  const options = [`<option value="">${escapeHtml(emptyLabel)}</option>`]
+  let known = false
+  for (const bot of bots) {
+    const value = bot.name || bot.id
+    const isSelected = value === selected || bot.id === selected
+    if (isSelected) known = true
+    options.push(
+      `<option value="${escapeHtml(value)}"${isSelected ? ' selected' : ''}>${escapeHtml(bot.name || bot.id)}</option>`,
+    )
+  }
+  const saved = selected.trim()
+  if (saved.length > 0 && !known) {
+    options.push(
+      `<option value="${escapeHtml(saved)}" selected>${escapeHtml(saved)}（已保存，暂未识别）</option>`,
+    )
+  }
+  return options.join('')
+}

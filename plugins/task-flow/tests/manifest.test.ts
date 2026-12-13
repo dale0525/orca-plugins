@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 // The plugin manifest is the contract Orca installs and authorises. These assertions lock the
-// capability the middle-bar jump needs, the new setting that ships with 0.4.0, and the 0.5.1
-// decision to drop the right-hand panel in favour of the full-width board alone.
+// capability the middle-bar jump needs, the settings 0.5.x ships, and the 0.5.2 decision to keep one
+// global board: no `newFiles`, so a person can never spawn a second `.taskflow` window by accident.
 const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')) as {
   version: string
   description: string
@@ -13,14 +13,15 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
     settings: { key: string; type?: string; default?: unknown; description?: string }[]
     panels?: unknown[]
     customEditors?: { id: string; entry: string }[]
+    newFiles?: unknown[]
     commands?: { id: string }[]
     statusBarItems?: { id: string; command: string }[]
     hooks?: { event: string }[]
   }
 }
 
-test('the manifest is 0.5.1 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.5.1')
+test('the manifest is 0.5.2 and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, '0.5.2')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',
@@ -42,6 +43,10 @@ test('the right-hand panel is gone: one full-width board, two commands', () => {
   assert.doesNotMatch(manifest.description, /面板/)
 })
 
+test('there is exactly one board: no newFiles template can create a second .taskflow window', () => {
+  assert.equal(manifest.contributes.newFiles, undefined, 'contributes.newFiles is removed in 0.5.2')
+})
+
 test('the status bar and the prompt hook keep the reduce-and-keep-warm contract', () => {
   assert.deepEqual(
     manifest.contributes.statusBarItems?.map((item) => [item.id, item.command]),
@@ -58,4 +63,13 @@ test('the showHomeChat setting is a boolean that defaults to false', () => {
   assert.ok(setting, 'the setting is declared')
   assert.equal(setting?.type, 'boolean')
   assert.equal(setting?.default, false)
+})
+
+test('编排/收尾 Bot 的设置说明指向看板内可视化下拉，而非手填', () => {
+  for (const key of ['orchestratorBot', 'closeoutBot']) {
+    const setting = manifest.contributes.settings.find((entry) => entry.key === key)
+    assert.ok(setting, `${key} is declared`)
+    assert.match(setting?.description ?? '', /可视化下拉/, `${key} points at the in-board picker`)
+    assert.match(setting?.description ?? '', /高级手动覆写/, `${key} marks the field as an advanced override`)
+  }
 })

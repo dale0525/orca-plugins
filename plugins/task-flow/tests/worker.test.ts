@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
-import { mountWorker, type TestWorker } from 'orca/testing'
+import { after, test } from 'node:test'
+import { mockHost, mountWorker, type MockHost, type TestWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import { createWorkerRuntime, freshestProbes, sanitizeTodos, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import { PROTOCOL_MARKER } from '../src/protocol.ts'
@@ -23,6 +24,9 @@ import type {
 } from '../src/protocol.ts'
 
 const NOW = Date.now()
+// Every mount writes its board anchor under one throw-away folder, never the real Orca data dir.
+const TEST_DATA_ROOT = mkdtempSync(join(tmpdir(), 'task-flow-test-data-'))
+after(() => rmSync(TEST_DATA_ROOT, { recursive: true, force: true }))
 
 type FakeState = {
   bots: RawBot[]
@@ -50,6 +54,8 @@ type FakeState = {
   editors: string[]
   editorOpenFails: boolean
   botListCalls: number
+  /** The diagnostic `botList` reports (a broken CLI path), surfaced to the snapshot as `cliError`. */
+  botListError: string | null
   /**
    * A one-shot hold on one `gitProbe` call, so a test can interleave a user action with a running
    * poll. The regular poll reuses the cached Git state, so a poll only probes while it decides a
@@ -147,6 +153,7 @@ function state(): FakeState {
     editors: [],
     editorOpenFails: false,
     botListCalls: 0,
+    botListError: null,
     gate: null,
     probeInPoll: 0,
     probesHeld: 0,
@@ -163,6 +170,9 @@ function fakeCli(target: FakeState): OrcaCli {
       target.botListCalls += 1
       target.probeInPoll = 0
       return clone(target.bots)
+    },
+    lastError() {
+      return target.botListError
     },
     async botChats(botId) {
       return clone(target.chatsByBot[botId] ?? [])
@@ -281,21 +291,24 @@ async function settlePolls(target: FakeState): Promise<void> {
 
 async function mount(
   target: FakeState,
-  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'profileStateDbPath'> = {},
+  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'profileStateDbPath'> & { host?: MockHost } = {},
 ): Promise<{ worker: TestWorker; runtime: () => WorkerRuntime | null }> {
+  const { host, ...deps } = options
   let runtime: WorkerRuntime | null = null
-  const worker = await mountWorker({
-    default: (orca) => {
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
       runtime = createWorkerRuntime(orca, {
         cli: fakeCli(target),
         now: () => Date.now(),
         // A unit test never reads the host's real profile database: it is the machine's private state.
         profileStateDbPath: null,
-        ...options,
+        env: { ORCA_USER_DATA_PATH: TEST_DATA_ROOT },
+        ...deps,
       })
     },
     deactivate: () => runtime?.dispose(),
-  })
+  }
+  const worker = host ? await mountWorker(module, { host }) : await mountWorker(module)
   return { worker, runtime: () => runtime }
 }
 
@@ -650,7 +663,8 @@ test('opening the board writes the anchor file into the plugin data dir, never i
       const message = (await worker.command('taskFlow.openBoard')) as string
       assert.match(message, /已打开全宽看板/)
       const expected = join(root, 'plugins-data', 'dale0525.task-flow', 'Task Flow', 'board.taskflow')
-      assert.deepEqual(target.editors, [expected])
+      // First install opens the board once on its own; clicking the status bar opens it again.
+      assert.deepEqual(target.editors, [expected, expected])
       assert.ok(existsSync(expected), 'the anchor document exists in the plugin data folder')
     } finally {
       await worker.deactivate()
@@ -661,7 +675,8 @@ test('opening the board writes the anchor file into the plugin data dir, never i
     try {
       await settle(failing.worker)
       const message = (await failing.worker.command('taskFlow.openBoard')) as string
-      assert.match(message, /可在 \+ 菜单里新建一个「Task Flow 看板」文件/)
+      assert.match(message, /无法打开全宽看板/)
+      assert.match(message, /orca 命令路径/, 'the failure message tells the person how to fix the CLI path')
       assert.equal(
         failing.worker.host.callsOf('commands.run').length,
         0,
@@ -2654,5 +2669,211 @@ test('an unbind in flight never overwrites a card a person dragged back out', as
     assert.notEqual(snapshot.cards.find((card) => card.cardId === 'chat-root')?.lane, 'done')
   } finally {
     await worker.deactivate()
+  }
+})
+
+// --- 0.5.2 first-install experience -------------------------------------------------------------
+
+/** The key the runtime persists under; it is intentionally not exported, so a live mount reveals it. */
+async function storageKeyOf(): Promise<string> {
+  const { worker } = await mount(state())
+  await settle(worker)
+  const key = Object.keys(worker.host.data().storage)[0]
+  await worker.deactivate()
+  if (!key) throw new Error('the runtime persisted nothing on its first run')
+  return key
+}
+
+/** A host whose persisted state already records a completed onboarding, so startup opens nothing. */
+function onboardedHost(key: string): MockHost {
+  return mockHost({ storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } } })
+}
+
+test('opening the board uses workspace.list + editor.open (no child process) when the folder is a registered workspace', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-board-native-'))
+  try {
+    const key = await storageKeyOf()
+    const folderPath = join(root, 'plugins-data', 'dale0525.task-flow', 'Task Flow')
+    const host = onboardedHost(key)
+    // A different spelling of the same folder (one trailing separator) must still match.
+    host.respond('workspace.list', {
+      workspaces: [{ id: 'ws-board', kind: 'folder', name: 'Task Flow', path: `${folderPath}/`, branch: null, hostId: 'local' }],
+      truncated: false,
+    })
+    host.respond('workspace.open', { opened: true })
+    host.respond('editor.open', { opened: true })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      assert.equal(target.editors.length, 0, 'a seeded onboarding flag means no startup open')
+      const answer = (await worker.command('taskFlow.openBoard')) as string
+      assert.match(answer, /已打开全宽看板/)
+      assert.equal(target.editors.length, 0, 'the native fast path never shells out to the orca CLI')
+      assert.equal(host.callsOf('workspace.open').length, 1)
+      assert.equal(host.callsOf('editor.open').length, 1)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('when the board cannot be opened, a notification names the real reason (no dead button)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-board-fail-'))
+  try {
+    const key = await storageKeyOf()
+    const host = onboardedHost(key)
+    const target = state()
+    target.editorOpenFails = true
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      const answer = (await worker.command('taskFlow.openBoard')) as string
+      assert.match(answer, /无法打开全宽看板/)
+      const notes = host.callsOf('notifications.show') as { title: string; body?: string }[]
+      assert.equal(notes.length, 1, 'exactly one notification, from the failed click')
+      assert.equal(notes[0]?.title, 'Task Flow 无法打开看板')
+      assert.match(notes[0]?.body ?? '', /orca 命令路径/, 'the notification points at the setting that fixes it')
+      assert.equal(host.callsOf('editor.open').length, 0, 'with no workspace found, editor.open is never attempted')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('first install opens the board exactly once; a restart never steals focus again', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-onboarding-'))
+  try {
+    const target = state()
+    const first = await mount(target, { env: { ORCA_USER_DATA_PATH: root } })
+    let persisted: Record<string, unknown> = {}
+    try {
+      await settle(first.worker)
+      assert.equal(target.editors.length, 1, 'the board is auto-opened once on first install')
+      persisted = { ...(first.worker.host.data().storage as Record<string, unknown>) }
+      const saved = Object.values(persisted)[0] as { onboardingOpened?: boolean }
+      assert.equal(saved.onboardingOpened, true, 'the flag is persisted only after a real open')
+    } finally {
+      await first.worker.deactivate()
+    }
+
+    const target2 = state()
+    const host = mockHost({ storage: persisted as never })
+    const second = await mount(target2, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(second.worker)
+      assert.equal(target2.editors.length, 0, 'a restart with the flag set opens nothing')
+      await second.worker.command('taskFlow.openBoard')
+      assert.equal(target2.editors.length, 1, 'a manual open still works on that restart')
+    } finally {
+      await second.worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed bot list surfaces its diagnostic as snapshot.cliError, cleared by the next success', async () => {
+  const target = state()
+  target.botListError = '调用 orca CLI 失败（尝试路径：/bad/orca；boom）。请填写 orca 命令路径。'
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const bad = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.match(bad.cliError ?? '', /调用 orca CLI 失败/)
+    assert.match(bad.cliError ?? '', /\/bad\/orca/)
+    target.botListError = null
+    const good = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(good.cliError, null, 'a successful bot list clears the diagnostic')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- 0.5.2 round 1: opening failures are never recorded as success -----------------------------
+
+test('a board workspace that exists but will not open does not persist onboardingOpened', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-onboard-fail-'))
+  try {
+    const key = await storageKeyOf()
+    const folderPath = join(root, 'plugins-data', 'dale0525.task-flow', 'Task Flow')
+    const host = mockHost()
+    // The workspace is registered (so `workspaceFound` is true), but the editor tab refuses and the
+    // CLI fallback fails too: the board really did not open.
+    host.respond('workspace.list', {
+      workspaces: [{ id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folderPath, branch: null, hostId: 'local' }],
+      truncated: false,
+    })
+    host.respond('workspace.open', { opened: true })
+    host.respond('editor.open', { opened: false })
+    const target = state()
+    target.editorOpenFails = true
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      const persisted = worker.host.data().storage as Record<string, { onboardingOpened?: boolean }>
+      assert.notEqual(persisted[key]?.onboardingOpened, true, 'a failed open must never mark onboarding done')
+      assert.equal(target.editors.length, 1, 'the CLI fallback was tried and failed')
+    } finally {
+      await worker.deactivate()
+    }
+
+    // The next start retries instead of silently giving up.
+    const retryHost = mockHost()
+    const target2 = state()
+    target2.editorOpenFails = true
+    const second = await mount(target2, { env: { ORCA_USER_DATA_PATH: root }, host: retryHost })
+    try {
+      await settle(second.worker)
+      assert.equal(target2.editors.length, 1, 'the next start tries to open the board again')
+    } finally {
+      await second.worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// --- 0.5.2 round 1: a forced refresh re-probes the binary -------------------------------------
+
+/** A mount with the real `createOrcaCli`, so `resolveOrcaBinary` + the spawn path actually run. */
+async function mountRealCli(env: Record<string, string | undefined>): Promise<TestWorker> {
+  let runtime: WorkerRuntime | null = null
+  return mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) => {
+        runtime = createWorkerRuntime(orca, { now: () => Date.now(), profileStateDbPath: null, env })
+      },
+      deactivate: () => runtime?.dispose(),
+    },
+  )
+}
+
+test('a forced refresh re-probes orca, so a binary installed after the first failure recovers', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-reprobe-'))
+  const fake = join(root, 'orca-fake')
+  try {
+    // First poll: the configured CLI does not exist yet, so the diagnostic is set.
+    const worker = await mountRealCli({ ORCA_USER_DATA_PATH: root, ORCA_CLI_COMMAND: fake })
+    try {
+      await settle(worker)
+      const bad = await worker.request('taskflow.getSnapshot', { refresh: true })
+      assert.ok(bad.cliError, 'the missing binary is reported, not swallowed')
+
+      // The binary appears (a real executable, as an install would leave it), then a manual refresh.
+      writeFileSync(fake, `#!/bin/sh\nprintf '%s' '{"ok":true,"result":{"bots":[{"id":"b1","name":"B1"}]}}'\n`, 'utf8')
+      chmodSync(fake, 0o755)
+      const good = await worker.request('taskflow.getSnapshot', { refresh: true })
+      assert.equal(good.cliError, null, 'the fresh refresh re-probed and found the new binary')
+      assert.deepEqual(good.bots.map((bot) => bot.id), ['b1'])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

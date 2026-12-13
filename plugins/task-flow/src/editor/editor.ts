@@ -21,6 +21,7 @@ import { mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
   escapeHtml,
+  botOptionsHtml,
   flowStatusMeta,
   formatDuration,
   itemStatusLabel,
@@ -53,7 +54,6 @@ const orchestratorLabel = must('orchestrator-label')
 const orchestratorDot = must('orchestrator-dot')
 const errorBar = must('board-error')
 const noteBar = must('board-note')
-const orchestratorBanner = must('orchestrator-banner')
 const toastElement = must('toast')
 const modalRoot = must('modal-root')
 const todoModalRoot = must('todo-modal-root')
@@ -73,6 +73,18 @@ let snapshot: Snapshot | null = null
 let loading = true
 let syncing = false
 let error: string | null = null
+
+/**
+ * The first-run card's transient state. The select values live in the DOM (so a poll never rewrites
+ * what the person picked or is typing); only the feedback and a signature that decides whether the
+ * card can be rebuilt without stealing a half-typed orca path live here.
+ */
+let onboardingBusy = false
+let onboardingError: string | null = null
+let onboardingNotice: string | null = null
+let onboardingSignature: string | null = null
+/** The person's current picks, kept across every repaint so a failed save never resets them. */
+let onboardingPick: { orchestrator: string; closeout: string } | null = null
 let query = ''
 let repoFilterValue = 'all'
 let collapseOld = true
@@ -540,14 +552,124 @@ function sessionColumn(lane: LaneId, visible: BoardCard[]): string {
 function columnHtml(lane: LaneId): string {
   const all = (snapshot?.cards ?? []).filter((card) => card.lane === lane)
   // With no orchestrator, the other four lanes must stay empty: machine-wide unparented chats are
-  // not「任务流」. Only「待分配」(local todos) is meaningful, and the banner explains why.
+  // not「任务流」. Only「待分配」(local todos) is meaningful, and the first-run card explains why.
   const visible =
     snapshot?.orchestratorConfigured === false && lane !== 'unassigned' ? [] : all.filter(matches)
   return lane === 'unassigned' ? unassignedColumn(visible) : sessionColumn(lane, visible)
 }
 
+/** The board shows the first-run card instead of four empty bot lanes until an orchestrator is set. */
+function onboardingMode(): boolean {
+  return snapshot?.orchestratorConfigured === false && !loading
+}
+
+/** Whether the first-run card must be rebuilt, keeping a half-typed path in place otherwise. */
+function onboardingSignatureOf(): string {
+  const settings = snapshot?.settings
+  return [
+    snapshot?.cliError ?? '',
+    (snapshot?.bots ?? []).map((bot) => `${bot.id}:${bot.name}`).join(','),
+    settings?.orchestratorBot ?? '',
+    settings?.closeoutBot ?? '',
+    settings?.orcaCli ?? '',
+    onboardingPick?.orchestrator ?? '',
+    onboardingPick?.closeout ?? '',
+    onboardingBusy ? '1' : '0',
+    onboardingError ?? '',
+    onboardingNotice ?? '',
+  ].join('|')
+}
+
+function onboardingCardHtml(): string {
+  const bots = snapshot?.bots ?? []
+  const settings = snapshot?.settings
+  const saved = settings?.orchestratorBot?.trim() ?? ''
+  const pick = onboardingPick ?? { orchestrator: saved, closeout: settings?.closeoutBot ?? '' }
+  const cliError = snapshot?.cliError ?? null
+  const cliFailure = cliError !== null && cliError.length > 0 ? cliError : null
+  // With a saved Bot but a dead CLI the「欢迎使用 · 首次配置」title would contradict the screen.
+  const title = cliFailure !== null && saved ? '已配置，但无法连接 orca CLI' : '欢迎使用 Task Flow · 首次配置'
+  const rows = cliFailure !== null
+    ? `<div class="tf-onboarding__diag" role="alert">
+          <div class="tf-onboarding__diag-head">${icon('warning', 14)}<span>无法调用 orca CLI${saved ? `（已保留你的配置「${escapeHtml(saved)}」）` : ''}</span></div>
+          <p class="tf-onboarding__diag-body">${escapeHtml(cliFailure)}</p>
+          <div class="tf-onboarding__diag-row">
+            <input class="tf-input" type="text" data-onboarding="cli" spellcheck="false" autocomplete="off" aria-label="orca 命令路径" placeholder="orca 命令绝对路径（留空自动探测）" value="${escapeHtml(settings?.orcaCli ?? '')}" />
+            <button class="tf-secondary-btn" type="button" data-action="onboarding-retry"${onboardingBusy ? ' disabled' : ''}>${icon('refresh', 14)}重试检测</button>
+          </div>
+        </div>`
+    : bots.length === 0
+      ? `<div class="tf-onboarding__empty">${icon('robot', 14)}<span>当前本机还没有创建任何 Bot，请先在 Orca 创建 Bot 后点击刷新</span></div>`
+      : ''
+  const hint =
+    onboardingError !== null
+      ? `<span class="tf-onboarding__hint tf-onboarding__hint--error">${escapeHtml(onboardingError)}</span>`
+      : onboardingNotice !== null
+        ? `<span class="tf-onboarding__hint">${escapeHtml(onboardingNotice)}</span>`
+        : `<span class="tf-onboarding__hint">下拉列表来自本机实时 orca bot list；本地待办保留在左侧「待办」列。</span>`
+  return `<section class="tf-onboarding" data-lane="onboarding" aria-label="首次配置">
+    <div class="tf-onboarding__card">
+      <header class="tf-onboarding__head">
+        <div class="tf-onboarding__intro">
+          <h2 class="tf-title-md tf-onboarding__title">${title}</h2>
+          <p class="tf-onboarding__sub">选择编排 Bot 后，编排会话即可按五列泳道组织；本地待办始终保留在左侧「待办」列。</p>
+        </div>
+        <button class="tf-secondary-btn" type="button" data-action="onboarding-refresh"${onboardingBusy ? ' disabled' : ''}>${icon('refresh', 14)}${onboardingBusy ? '刷新中…' : '刷新 Bot 列表'}</button>
+      </header>
+      ${rows}
+      <div class="tf-onboarding__fields">
+        <label class="tf-field">
+          <span class="tf-field__label">编排 Bot（必选）</span>
+          <span class="tf-select-wrap">
+            <select class="tf-select" data-onboarding="orchestrator">${botOptionsHtml(bots, pick.orchestrator, '（请选择编排 Bot）')}</select>
+            <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
+          </span>
+        </label>
+        <label class="tf-field">
+          <span class="tf-field__label">收尾 Bot（可选）</span>
+          <span class="tf-select-wrap">
+            <select class="tf-select" data-onboarding="closeout">${botOptionsHtml(bots, pick.closeout, '（暂不指定，由一级执行 Bot 处理）')}</select>
+            <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
+          </span>
+        </label>
+      </div>
+      <footer class="tf-onboarding__foot">
+        ${hint}
+        <button class="tf-primary-btn" type="button" data-action="onboarding-save"${onboardingBusy || pick.orchestrator.trim().length === 0 ? ' disabled' : ''}>${onboardingBusy ? '保存中…' : '保存并进入看板'}</button>
+      </footer>
+    </div>
+  </section>`
+}
+
 function renderColumns(): void {
   dropLane = null
+  if (onboardingMode()) {
+    // Seed the picks once from the saved settings; afterwards they belong to the person.
+    if (!onboardingPick) {
+      onboardingPick = {
+        orchestrator: snapshot?.settings?.orchestratorBot?.trim() ?? '',
+        closeout: snapshot?.settings?.closeoutBot?.trim() ?? '',
+      }
+    }
+    const visible = (snapshot?.cards ?? []).filter((card) => card.lane === 'unassigned').filter(matches)
+    const signature = onboardingSignatureOf()
+    // A poll while the card is shown must not blank what the person is typing into the orca path:
+    // when nothing the card depends on changed, only the todo column is redrawn.
+    if (columns.querySelector('.tf-onboarding') && signature === onboardingSignature) {
+      const current = columns.querySelector('[data-lane="unassigned"]')
+      const holder = document.createElement('div')
+      holder.innerHTML = unassignedColumn(visible)
+      const fresh = holder.firstElementChild
+      if (current && fresh) current.replaceWith(fresh)
+      return
+    }
+    onboardingSignature = signature
+    columns.innerHTML = `${unassignedColumn(visible)}${onboardingCardHtml()}`
+    hydrateBotAvatars(columns, fetchAvatar)
+    return
+  }
+  onboardingSignature = null
+  onboardingPick = null
   columns.innerHTML = LANES.map(columnHtml).join('')
   hydrateBotAvatars(columns, fetchAvatar)
 }
@@ -568,22 +690,13 @@ function renderTopbar(): void {
   const name = settings?.orchestratorBot?.trim()
   orchestratorLabel.textContent = name && name.length > 0 ? name : '未配置编排 Bot'
   orchestratorPill.title = name && name.length > 0 ? `编排 Bot：${name}（点击配置）` : '未配置编排 Bot（点击配置）'
-  orchestratorDot.className = `tf-dot ${name && name.length > 0 ? 'tf-dot--success' : 'tf-dot--idle'}`
+  // A dead CLI must not paint a green「已就绪」dot: it is a warning, not a success.
+  const tone = snapshot?.cliError ? 'tf-dot--warning' : name && name.length > 0 ? 'tf-dot--success' : 'tf-dot--idle'
+  orchestratorDot.className = `tf-dot ${tone}`
   collapseToggle.checked = collapseOld
 }
 
-/** When no orchestrator is configured, a calm banner replaces four cluttered bot lanes. */
-function renderOrchestratorBanner(): void {
-  if (snapshot?.orchestratorConfigured === false) {
-    orchestratorBanner.classList.remove('tf-hidden')
-    orchestratorBanner.innerHTML = `<span class="tf-orch-banner__text">${icon('robot', 16)} 请先在配置中选择编排 Bot，以按编排会话组织任务流</span>
-      <button class="tf-primary-btn" type="button" data-action="config-orchestrator">立即配置</button>`
-  } else {
-    orchestratorBanner.classList.add('tf-hidden')
-    orchestratorBanner.innerHTML = ''
-  }
-}
-
+/** Load failures only; a CLI failure is worded by the first-run card (it never reads as「未配置」). */
 function renderError(): void {
   if (!error) {
     errorBar.classList.add('tf-hidden')
@@ -617,7 +730,6 @@ function renderRefresh(): void {
 function render(): void {
   renderTopbar()
   renderFilters()
-  renderOrchestratorBanner()
   // A poll landing mid-drag must never tear down the source card or its drop slot; the rebuild is
   // deferred until `dragend` finishes the gesture.
   if (draggingCardId !== null) pendingColumnsRender = true
@@ -1053,6 +1165,14 @@ async function submitTodo(): Promise<void> {
 function adoptSnapshot(next: Snapshot): void {
   snapshot = next
   if (localSelectedChatId && next.focus.chatId !== null) localSelectedChatId = null
+  // Once an orchestrator is configured the first-run card is gone: its transient feedback is stale.
+  if (next.orchestratorConfigured) {
+    onboardingBusy = false
+    onboardingError = null
+    onboardingNotice = null
+    onboardingSignature = null
+    onboardingPick = null
+  }
 }
 
 async function load(force = false): Promise<void> {
@@ -1083,6 +1203,107 @@ async function refreshNow(): Promise<void> {
   await load(true)
   syncing = false
   renderRefresh()
+}
+
+/** The first-run card's current picks, read straight from the DOM so a poll never overwrites them. */
+function onboardingValues(): { orchestrator: string; closeout: string; cliPath: string | null } {
+  const cliInput = columns.querySelector<HTMLInputElement>('[data-onboarding="cli"]')
+  return {
+    orchestrator: columns.querySelector<HTMLSelectElement>('[data-onboarding="orchestrator"]')?.value ?? '',
+    closeout: columns.querySelector<HTMLSelectElement>('[data-onboarding="closeout"]')?.value ?? '',
+    // `null` when the diagnostic row (and its path input) is not shown: never touch the saved path then.
+    cliPath: cliInput ? cliInput.value.trim() : null,
+  }
+}
+
+/**
+ * 「重试检测」: save the typed orca path (only when it changed) and force a fresh snapshot, so a
+ * newly installed / fixed `orca` is picked up at once — never from the 15s cache.
+ */
+async function retryOnboardingCli(): Promise<void> {
+  if (onboardingBusy) return
+  // Read before the busy render rebuilds the row from the saved setting.
+  const { cliPath } = onboardingValues()
+  onboardingBusy = true
+  onboardingError = null
+  onboardingNotice = null
+  renderColumns()
+  try {
+    const changed = cliPath !== null && cliPath !== (snapshot?.settings.orcaCli ?? '')
+    if (changed) {
+      // saveSettings already rebuilds with `refresh(true)`, which re-probes the binary.
+      await orca.plugin.request('taskflow.saveSettings', { orcaCli: cliPath })
+      await load()
+    } else {
+      // Unchanged input: a plain load would hit the cache, so force a fresh re-probe of `orca`.
+      await load(true)
+    }
+    if (!snapshot?.orchestratorConfigured) {
+      onboardingNotice = snapshot?.cliError ? '仍未检测到 orca，请检查路径' : 'orca CLI 已可用，请选择编排 Bot'
+    }
+  } catch (failure) {
+    onboardingError = `重试失败：${failure instanceof Error ? failure.message : String(failure)}`
+  } finally {
+    onboardingBusy = false
+    renderColumns()
+  }
+}
+
+/**
+ * 「刷新 Bot 列表」: force a fresh snapshot (bypassing the 15s cache) with a busy guard and a receipt,
+ * so the按钮 never looks dead and cannot be double-fired.
+ */
+async function refreshOnboardingBots(): Promise<void> {
+  if (onboardingBusy) return
+  onboardingBusy = true
+  onboardingError = null
+  onboardingNotice = null
+  renderColumns()
+  try {
+    await load(true)
+    const count = snapshot?.bots.length ?? 0
+    if (snapshot?.cliError) onboardingError = `刷新失败：${snapshot.cliError}`
+    else onboardingNotice = count > 0 ? `已刷新 Bot 列表（${count} 个）` : '本机仍没有 Bot，请先在 Orca 创建 Bot'
+  } catch (failure) {
+    onboardingError = `刷新失败：${failure instanceof Error ? failure.message : String(failure)}`
+  } finally {
+    onboardingBusy = false
+    renderColumns()
+  }
+}
+
+/** 「保存并进入看板」: persist the picks; the next snapshot drops the card into the full board. */
+async function saveOnboarding(): Promise<void> {
+  if (onboardingBusy) return
+  const { orchestrator, closeout, cliPath } = onboardingValues()
+  if (orchestrator.trim().length === 0) {
+    onboardingError = '请先选择一个编排 Bot'
+    renderColumns()
+    return
+  }
+  onboardingPick = { orchestrator, closeout }
+  onboardingBusy = true
+  onboardingError = null
+  onboardingNotice = null
+  renderColumns()
+  try {
+    const patch: { orchestratorBot: string; closeoutBot: string; orcaCli?: string } = {
+      orchestratorBot: orchestrator,
+      closeoutBot: closeout,
+    }
+    if (cliPath !== null && cliPath !== (snapshot?.settings.orcaCli ?? '')) patch.orcaCli = cliPath
+    await orca.plugin.request('taskflow.saveSettings', patch)
+    await load()
+    // A saved Bot whose CLI is still dead cannot enter the board: say so instead of looking dead.
+    if (!snapshot?.orchestratorConfigured && snapshot?.cliError) {
+      onboardingError = `已保存编排 Bot「${orchestrator}」，但仍无法连接 orca CLI，请填写正确路径后重试。`
+    }
+  } catch (failure) {
+    onboardingError = `保存失败：${failure instanceof Error ? failure.message : String(failure)}`
+  } finally {
+    onboardingBusy = false
+    renderColumns()
+  }
 }
 
 /**
@@ -1408,8 +1629,16 @@ document.addEventListener('click', (event) => {
       if (cardId) void moveToDone(cardId)
       return
     }
-    if (action === 'config-orchestrator') {
-      drawer.open()
+    if (action === 'onboarding-refresh') {
+      void refreshOnboardingBots()
+      return
+    }
+    if (action === 'onboarding-retry') {
+      void retryOnboardingCli()
+      return
+    }
+    if (action === 'onboarding-save') {
+      void saveOnboarding()
       return
     }
   }
@@ -1583,9 +1812,20 @@ refreshButton.addEventListener('click', () => void refreshNow())
 settingsButton.addEventListener('click', () => drawer.open())
 watchdogPill.addEventListener('click', () => watchdogDrawer.open(watchdogPill))
 orchestratorPill.addEventListener('click', () => drawer.open())
-orchestratorBanner.addEventListener('click', (event) => {
+// The save button follows the orchestrator pick: it stays disabled until one is chosen, without
+// rebuilding the card (which would drop focus out of an in-progress orca path).
+// Keep the picks and the save button in step with the selects without rebuilding the card (which
+// would drop focus out of an in-progress orca path).
+columns.addEventListener('change', (event) => {
   const target = event.target as HTMLElement | null
-  if (target?.closest('[data-action="config-orchestrator"]')) drawer.open()
+  const field = target?.dataset.onboarding
+  if (field !== 'orchestrator' && field !== 'closeout') return
+  if (!onboardingPick) return
+  const value = (target as HTMLSelectElement).value
+  if (field === 'orchestrator') onboardingPick.orchestrator = value
+  else onboardingPick.closeout = value
+  const button = columns.querySelector<HTMLButtonElement>('[data-action="onboarding-save"]')
+  if (button) button.disabled = onboardingBusy || onboardingPick.orchestrator.trim().length === 0
 })
 
 orca.plugin.on('taskflow.snapshot', (next) => {

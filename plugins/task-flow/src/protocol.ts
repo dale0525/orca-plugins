@@ -433,6 +433,11 @@ export type Snapshot = {
   todos: LocalTodo[]
   /** False until an orchestrator bot is configured: the board then shows only local todos. */
   orchestratorConfigured: boolean
+  /**
+   * Why the `orca` CLI could not be reached on the last poll (`null` when it answered). A board that
+   * cannot read bots must say so —「没有 Bot」and「orca 跑不起来」are different problems.
+   */
+  cliError: string | null
   settings: SettingsView
   statusBar: { needsConfirm: number; blocked: number }
   watchdog: WatchdogView

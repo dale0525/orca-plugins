@@ -26,7 +26,7 @@ export type PathEnv = Record<string, string | undefined>
 export function userDataDir(env: PathEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   const fromEnv = env.ORCA_USER_DATA_PATH?.trim()
   if (fromEnv && fromEnv.length > 0) return fromEnv
-  const home = env.HOME?.trim() || homedir()
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
   if (platform === 'darwin') return join(home, 'Library', 'Application Support', 'orca')
   if (platform === 'win32') return join(env.APPDATA?.trim() || join(home, 'AppData', 'Roaming'), 'orca')
   return join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'orca')
@@ -45,4 +45,23 @@ export function ensureBoardFile(dir: string): string {
     writeFileSync(path, BOARD_DOCUMENT, 'utf8')
   }
   return path
+}
+
+/**
+ * Whether a workspace path is the board's folder. `workspace.list` echoes the path back the way the
+ * platform spells it, so a trailing separator, `\` vs `/`, or Windows' case-insensitive drive must
+ * not turn the one global board workspace into「未注册」on every click.
+ */
+export function sameFolderPath(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const fold = (value: string): string => {
+    let text = value.trim().replace(/\\/g, '/')
+    while (text.length > 1 && text.endsWith('/')) text = text.slice(0, -1)
+    return platform === 'win32' ? text.toLowerCase() : text
+  }
+  const a = fold(left)
+  return a.length > 0 && a === fold(right)
 }

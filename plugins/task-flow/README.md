@@ -1,6 +1,18 @@
 # Task Flow
 
-全宽 5 列 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起落地**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**与**创建 / 编辑待办弹窗**。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 B 的纯净 5 泳道 1:N 主卡、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。0.5.1 只保留这一块全宽看板：**右侧会话关联面板已彻底移除**（连同其命令、预览入口与视图 A 设计稿），后台不再为右栏做 2 秒焦点轮询，并把多 Bot 头像、下游状态与亮色对比度收敛干净。
+全宽 5 列 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起落地**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**与**创建 / 编辑待办弹窗**。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 B 的纯净 5 泳道 1:N 主卡、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。0.5.1 只保留这一块全宽看板：**右侧会话关联面板已彻底移除**（连同其命令、预览入口与视图 A 设计稿），后台不再为右栏做 2 秒焦点轮询，并把多 Bot 头像、下游状态与亮色对比度收敛干净。0.5.2 把首次安装体验收口：**全局唯一看板、零配置跨平台自动探测 `orca` CLI、首次安装自动打开一次、看板内「首次配置」引导卡**。
+
+## 0.5.2 · 首次安装即用：全局唯一看板 + 零配置打开 + 首次配置引导卡
+
+- **全局唯一看板，`contributes.newFiles` 移除**：清单不再注册「新建 Task Flow 看板」模板（`plugins/task-flow/templates/board.taskflow` 一并删除），从源头杜绝 `+` 菜单新建出第二个 `.taskflow` 窗口。看板锚点始终是同一个插件数据文件 `<userData>/plugins-data/dale0525.task-flow/Task Flow/board.taskflow`（`board-file.ts` 兼容 Windows `ORCA_USER_DATA_PATH` / `APPDATA` 与 macOS `Library/Application Support/orca`）。
+- **启动即准备锚点，首次安装自动打开一次**：worker 启动初始化即容错调用 `ensureBoardFile(pluginDataDir(env))`，文件安装后立即可用；`StoredState` 新增 `onboardingOpened`，仅在**真正打开成功**（原生打开成功，或 `workspace.list` 确认全局 `Task Flow` 工作区已存在并已打开）后才置 `true` 并持久化，此后每次重启 Orca 都不再自动抢焦点。
+- **双通道打开，快路径零子进程、失败必弹通知**：`openBoard()` 先 `workspace.list` 找 `kind === 'folder'` 且路径就是看板目录的工作区（跨平台规范化：去尾斜杠、统一分隔符、Windows 忽略大小写），命中后 `workspace.open` + `editor.open`（纯宿主调用，不起子进程）；未注册或原生打开失败再走自动探测的 `orca plugin open <key> --editor <绝对路径>` 兜底注册并打开；两条都失败时写 `orca.log` 并 `notifications.show` 明确告知真实原因与排查方法（例如填写 `orcaCli` 路径），彻底消灭「点状态栏毫无反应」的死按钮。
+- **跨平台 `orca` 自动探测（零配置）**：新增纯函数 `resolveOrcaBinary()`，按「显式 `orcaCli` → `ORCA_CLI_COMMAND` → 平台已知安装位置 → PATH 上的 `orca`」解析；macOS 探 `/Applications/Orca.app/…`、`~/Applications/…`、Homebrew 与 `/usr/local/bin`；Windows 优先原生 `.exe` 再 `.cmd`，**只用白名单变量** `LOCALAPPDATA` / `USERPROFILE` / `SYSTEMDRIVE`（以及 `ORCA_CLI_COMMAND` / `ORCA_USER_DATA_PATH` / `APPDATA`），不依赖会被 Worker 剥离的 `PROGRAMFILES` / `HOMEDRIVE`；Linux 探 `/usr/local/bin`、`~/.local/bin`、`/usr/bin`。Windows 的 `.cmd` / `.bat`（Node 新版 `execFile` 直跑会抛 `EINVAL`）**先找同目录同名 `.exe` 直跑**；确实必须走批处理时用 `cmd.exe /d /s /c "…"` + `windowsVerbatimArguments`，并对路径与每个参数做严格 cmd.exe + 批处理 `%*` 转义（含空格、反斜杠、双引号与 `()!^"<>&|` 等元字符），含 `\0`/`\r`/`\n` 或 `%VAR%` 的令牌直接拒绝执行（CVE-2024-27980 / BatBadBut），其余一律无 shell 的 `execFile` 参数数组。
+- **结构化的 CLI 诊断，绝不静音失败**：`Snapshot.cliError` 在 `bot list` 失败时携带中文诊断（含**尝试过的二进制路径**与解决指引），成功即清空；看板据此把「本机没有 Bot」与「`orca` 跑不起来」区分开，而不是都显示成「未配置」。
+- **首次配置引导卡（严格不预选）**：未配置编排 Bot 时，右侧 4 列区域居中呈现一张对齐 Orca 碳灰 1px 设计语言的「欢迎使用 Task Flow · 首次配置」卡，左侧「待办」列保持可用，本地待办完全不丢；编排 Bot（必选）与收尾 Bot（可选）两个下拉默认空白（`（请选择编排 Bot）` / `（暂不指定，由一级执行 Bot 处理）`），**绝不自动预选**，选项来自本机实时 `snapshot.bots`；「保存并进入看板」在未选编排 Bot 前禁用，右上角提供「刷新 Bot 列表」。
+- **空列表 / CLI 异常双态区分**：`cliError` 非空时卡内展示高对比红色诊断条（真实失败原因）+ 可直接填写并测试的 `orcaCli` 路径输入框 +「重试检测」；`cliError` 为空且 `bots` 为空时提示「当前本机还没有创建任何 Bot，请先在 Orca 创建 Bot 后点击刷新」。
+- **配置不丢值（修现象 2）**：设置抽屉的 Bot 下拉在「已保存但当前列表认不出」（CLI 失败或手填名称）时保留并选中 `<option …>（已保存，暂未识别）</option>`，绝不悄悄重置为「（未配置）」；抽屉新增「orca 命令路径（高级，留空自动探测）」输入框，跨平台排障无需切去 Orca 设置页；若已填 `orchestratorBot` 却因 `cliError` 拉不到 Bot，看板顶部文案直接指出**CLI 调用失败（已保留你的配置「XXX」）**，不再误导「未配置，请重新选择」。
+- **预览**：`?scenario=no-orchestrator` 展示新的首次配置引导卡（左待办 + 右居中卡，2B 空白未预选）；新增 `?scenario=cli-error` 展示诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试 + 保留已填值回显）。
 
 ## 0.5.1 · 专注全宽 5 列看板（减法 + 视觉收敛）
 
@@ -66,7 +78,6 @@
 | 类型 | 内容 |
 | :--- | :--- |
 | `customEditors` | `board`：`.taskflow` 全宽 5 列泳道看板（唯一界面，无右侧面板） |
-| `newFiles` | 「Task Flow 看板」：未命名 `.taskflow` 文档（不落盘，零副作用） |
 | `commands` | `taskFlow.openBoard` / `taskFlow.refresh` |
 | `statusBarItems` | `task-flow-status`：待确认 / 阻塞摘要；有红线巡检项时追加「巡检 N」，点击打开看板 |
 | `hooks` | `agent.prompt.before`：给编排链路的下游派发注入确定性状态流转协议 |
@@ -83,7 +94,7 @@
 | `autoCollapseArchivedHours` | 已回收卡片的折叠窗口，默认 24 |
 | `enablePromptProtocolHook` | 是否注入下游状态流转协议，默认开启 |
 | `showHomeChat` | 是否把编排 Bot 的主聊天（Home）也显示为一条泳道会话，默认关闭。关闭时主聊天不进卡片；关闭/开启都只影响主聊天本身 |
-| `orcaCli` | `orca` 命令路径，留空使用 PATH |
+| `orcaCli` | `orca` 命令路径；**留空自动跨平台探测**（macOS 应用包 / Windows 安装目录 / Linux 常见路径），再退回 PATH |
 | `watchdogEnabled` | 是否启用后台定期健康巡检，默认开启 |
 | `watchdogIntervalMinutes` | 后台巡检与自治判定的间隔，默认 5，范围 1–60 |
 | `watchdogAutoDispatch` | 发现安全可逆异常时是否静默自动处置，默认开启 |
@@ -123,12 +134,14 @@
 1. 需要 `workspace:write` 能力；
 2. `path` 必须是**相对路径且位于该 workspace 内**（错误原文：`path: path must be relative and inside the workspace`）。
 
-因此无法用 `editor.open` 打开插件数据目录里的文件。`openBoard` 的做法是：
+因此 `editor.open` 只能打开**工作区内**的相对文件。`openBoard`（0.5.2 起的双通道）的做法是：
 
 1. 把锚点文档写到插件自己的数据目录 `<userData>/plugins-data/<pluginKey>/Task Flow/board.taskflow`；
-2. 调用 `orca plugin open <pluginKey> --editor <绝对路径>` 打开它。
+2. **快路径（零子进程）**：`workspace.list` 找到路径就是这个目录的 `folder` 工作区（跨平台规范化匹配）后，`workspace.open` 再 `editor.open { workspaceId, path: 'board.taskflow' }` 直接打开/聚焦该标签页；
+3. **CLI 兜底 / 首次注册**：工作区尚未注册或原生 `editor.open` 不可用时，调用自动探测到的 `orca plugin open <pluginKey> --editor <绝对路径>` 完成工作区注册并打开；
+4. **失败必弹通知**：两条都失败时写 `orca.log` 并 `notifications.show` 告知真实原因（含尝试过的 `orca` 路径）与排查方法，不再有「点了没反应」的死按钮。
 
-实测副作用：Orca 会把这个插件数据目录注册成一个工作区条目（一次性，位于 Orca 自己的数据目录，不是用户的 Git 仓库），除此之外不会在任何用户仓库里生成未跟踪文件。若该命令失败，`openBoard` 只返回明确提示（可在 + 菜单里新建一个「Task Flow 看板」文件，用自定义编辑器打开），不再降级到任何侧栏。
+实测副作用：Orca 会把这个插件数据目录注册成一个工作区条目（一次性，位于 Orca 自己的数据目录，不是用户的 Git 仓库），除此之外不会在任何用户仓库里生成未跟踪文件。
 
 ## 5 列状态机
 
@@ -155,7 +168,7 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator`、`?open=modal|todo|toast|drawer|watchdog`。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
+预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator|cli-error`、`?open=modal|todo|toast|drawer|watchdog`。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
 
 ## 已知边界
 

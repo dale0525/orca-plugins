@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "全宽 5 列 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话主卡 + 紧凑内嵌下游的 1:N 展示，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
@@ -31,14 +31,6 @@
         "entry": "src/editor/index.html",
         "priority": "default",
         "contentKind": "text"
-      }
-    ],
-    "newFiles": [
-      {
-        "id": "board",
-        "title": "Task Flow 看板",
-        "extension": ".taskflow",
-        "template": "templates/board.taskflow"
       }
     ],
     "commands": [
@@ -74,20 +66,20 @@
       {
         "key": "orchestratorBot",
         "title": "编排 Bot",
-        "description": "填写 orca bot list 里的 Bot 名称或 id。留空时不锁定任何编排会话。",
+        "description": "推荐直接在 Task Flow 全局看板的「首次配置」引导卡里用可视化下拉选择；此项仅作高级手动覆写（填 orca bot list 里的 Bot 名称或 id）。",
         "type": "string",
         "default": "",
         "maxLength": 128,
-        "placeholder": "从 orca bot list 中选择"
+        "placeholder": "推荐在看板内下拉选择"
       },
       {
         "key": "closeoutBot",
         "title": "收尾 Bot",
-        "description": "脏态提交收尾的 Bot 名称或 id。留空时把收尾请求降级发给该任务的一级执行 Bot 会话。",
+        "description": "推荐直接在 Task Flow 全局看板的「首次配置」引导卡里用可视化下拉选择；此项仅作高级手动覆写。留空时把收尾请求降级发给该任务的一级执行 Bot 会话。",
         "type": "string",
         "default": "",
         "maxLength": 128,
-        "placeholder": "留空则降级给一级执行 Bot"
+        "placeholder": "推荐在看板内下拉选择（可留空）"
       },
       {
         "key": "bindingFilePath",
@@ -133,11 +125,11 @@
       {
         "key": "orcaCli",
         "title": "orca 命令路径",
-        "description": "留空则使用 PATH 上的 orca。",
+        "description": "留空则自动探测本机 Orca 安装位置（macOS 应用包 / Windows 安装目录 / Linux 常见路径），再退回 PATH 上的 orca。",
         "type": "string",
         "default": "",
         "maxLength": 1024,
-        "placeholder": "留空使用 PATH 上的 orca"
+        "placeholder": "留空自动探测"
       },
       {
         "key": "watchdogEnabled",

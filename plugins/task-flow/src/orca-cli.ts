@@ -3,8 +3,9 @@
 // blanks the board. Writes go through `execFile` argument arrays only — never a shell string — and
 // multi-line bodies travel through a temporary file passed with `--body-file`.
 import { execFile as execFileCallback } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
   BindingRow,
@@ -37,18 +38,131 @@ const GIT_TIMEOUT_MS = 8_000
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const MAX_BINDING_FILE_BYTES = 512 * 1024
 
-/** The real runner: an argument array, no shell, a timeout, and a captured exit code. */
-export function createExecFile(): ExecFileFn {
+/**
+ * The spawn plan for one command: what to spawn, with which arguments, and whether Node must pass
+ * them verbatim (it must for a `cmd.exe /c` command line we already escaped ourselves).
+ */
+export type SpawnPlan =
+  | { ok: true; file: string; args: string[]; windowsVerbatimArguments?: boolean }
+  | { ok: false; error: string }
+
+/** A `.cmd`/`.bat` batch shim: the one form Node's `execFile` refuses to launch directly. */
+function isBatchShim(file: string): boolean {
+  return /\.(cmd|bat)$/i.test(file)
+}
+
+/** `\0`, `\r`, `\n` break a command line and smuggle a second command; such tokens are refused. */
+export function hasCommandControlChars(value: string): boolean {
+  return /[\0\r\n]/.test(value)
+}
+
+// The characters that are special to `cmd.exe` and to a batch file's `%*` re-parse. Mirrors the
+// battle-tested list in cross-spawn's escape util (which follows https://qntm.org/cmd).
+const CMD_META_CHARS = /([()\][%!^"`<>&|;, *?])/g
+
+/**
+ * Escape the command token (the batch file path) for `cmd.exe /d /s /c "…"`. Every metacharacter,
+ * a space included, is caret-escaped so the path stays one token.
+ */
+export function escapeCmdCommand(value: string): string {
+  return value.replace(CMD_META_CHARS, '^$1')
+}
+
+/**
+ * Escape one argument for a batch shim's command line.
+ *
+ * Two layers must be survived: `cmd.exe`'s own parse of `/c "…"`, then the batch file's `%*`
+ * re-parse (which is why the caret escapes are applied twice for a shim). Quotes and the backslashes
+ * before them follow the `CommandLineToArgvW` rules; spaces and the remaining metacharacters are
+ * caret-escaped. `%` is refused upstream (see `planSpawn`): a `%VAR%` cannot be escaped reliably
+ * through both layers, so the only safe handling is not to run it at all.
+ */
+export function escapeCmdArgument(value: string): string {
+  let arg = value
+  // Backslashes immediately before a double quote: double them and escape the quote.
+  arg = arg.replace(/(?=(\\+?)?)\1"/g, '$1$1\\"')
+  // Backslashes at the end, which our own closing quote will follow: double them.
+  arg = arg.replace(/(?=(\\+?)?)\1$/, '$1$1')
+  // Quote the whole token, then caret-escape the metacharacters (twice: cmd.exe then batch `%*`).
+  arg = `"${arg}"`
+  arg = arg.replace(CMD_META_CHARS, '^$1')
+  return arg.replace(CMD_META_CHARS, '^$1')
+}
+
+/** `ComSpec`, or `%SystemRoot%\System32\cmd.exe`, or `<systemDrive>\Windows\System32\cmd.exe`. */
+export function resolveComspec(env: Record<string, string | undefined> = {}): string {
+  const comspec = env.ComSpec?.trim() || env.COMSPEC?.trim()
+  if (comspec) return comspec
+  if (env.SystemRoot?.trim()) return join(env.SystemRoot.trim(), 'System32', 'cmd.exe')
+  return join(`${env.SYSTEMDRIVE?.trim() || 'C:'}\\`, 'Windows', 'System32', 'cmd.exe')
+}
+
+export type SpawnContext = {
+  platform?: NodeJS.Platform
+  env?: Record<string, string | undefined>
+  /** Injected so a test never depends on real files on disk. */
+  exists?: (path: string) => boolean
+}
+
+/**
+ * How to spawn `file`. Off Windows, or for a native executable, arguments pass straight to
+ * `execFile` (no shell). A `.cmd`/`.bat` shim on Windows cannot be launched directly (Node throws
+ * `EINVAL`, CVE-2024-27980 / BatBadBut), so it becomes a fully escaped `cmd.exe /d /s /c "…"`
+ * command line — or a refusal when a token cannot be made safe.
+ */
+export function planSpawn(file: string, args: string[], context: SpawnContext = {}): SpawnPlan {
+  const platform = context.platform ?? process.platform
+  if (platform !== 'win32' || !isBatchShim(file)) {
+    return { ok: true, file, args }
+  }
+  const exists = context.exists ?? ((path: string) => existsSync(path))
+  // A native `.exe` beside the shim is always safer and faster: run it directly, no shell at all.
+  const exe = file.replace(/\.(cmd|bat)$/i, '.exe')
+  if (exists(exe)) return { ok: true, file: exe, args }
+
+  for (const token of [file, ...args]) {
+    if (hasCommandControlChars(token)) {
+      return { ok: false, error: `拒绝执行 orca：参数含控制字符（\\0 / \\r / \\n），可能是命令注入。` }
+    }
+    if (token.includes('%')) {
+      return { ok: false, error: `拒绝执行 orca：批处理环境下无法可靠转义「%」，可能被 %VAR% 展开注入。` }
+    }
+  }
+
+  const env = context.env ?? process.env
+  const commandLine = [escapeCmdCommand(file), ...args.map(escapeCmdArgument)].join(' ')
+  return {
+    ok: true,
+    file: resolveComspec(env),
+    args: ['/d', '/s', '/c', `"${commandLine}"`],
+    windowsVerbatimArguments: true,
+  }
+}
+
+/**
+ * The real runner: an argument array, no shell, a timeout, and a captured exit code. Windows batch
+ * shims go through `planSpawn` so they never reach `execFile` unescaped.
+ */
+export function createExecFile(
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): ExecFileFn {
   return (file, args, options) =>
     new Promise<ExecFileResult>((resolve) => {
+      const plan = planSpawn(file, args, { platform, env })
+      if (!plan.ok) {
+        resolve({ stdout: '', stderr: plan.error, code: 1 })
+        return
+      }
       execFileCallback(
-        file,
-        args,
+        plan.file,
+        plan.args,
         {
           timeout: options.timeoutMs,
           maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES,
           windowsHide: true,
           encoding: 'utf8',
+          ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         },
         (error, stdout, stderr) => {
           const code =
@@ -57,10 +171,105 @@ export function createExecFile(): ExecFileFn {
               : error
                 ? 1
                 : 0
-          resolve({ stdout: stdout ?? '', stderr: stderr ?? '', code })
+          // A spawn failure (`ENOENT` for a missing binary) writes nothing to stderr: the error's
+          // own message is the only evidence, and losing it would turn「找不到 orca」into「退出码 1」.
+          const detail = (stderr ?? '').trim().length > 0 ? (stderr ?? '') : error ? String((error as Error).message ?? '') : ''
+          resolve({ stdout: stdout ?? '', stderr: detail, code })
         },
       )
     })
+}
+
+// --- locating the `orca` CLI ---------------------------------------------------------------
+
+export type ResolveOrcaBinaryOptions = {
+  /** The path a person typed into the plugin's `orcaCli` setting; wins over everything else. */
+  orcaCli?: string
+  env?: Record<string, string | undefined>
+  platform?: NodeJS.Platform
+  /** Injected so a test can prove the platform probe without those files existing. */
+  exists?: (path: string) => boolean
+  home?: string
+}
+
+/**
+ * The `orca` binary to run, in the order the plugin promises: the person's explicit setting, then
+ * the CLI path Orca itself passes down (`ORCA_CLI_COMMAND`), then the platform's known install
+ * locations, and finally a bare `orca` from `PATH`.
+ *
+ * Only environment variables a plugin worker keeps are read: Orca strips most of them, so
+ * `PROGRAMFILES`/`HOMEDRIVE` are deliberately absent here.
+ */
+export function resolveOrcaBinary(options: ResolveOrcaBinaryOptions = {}): string {
+  const explicit = options.orcaCli?.trim()
+  if (explicit) return explicit
+  const env = options.env ?? process.env
+  const fromEnv = env.ORCA_CLI_COMMAND?.trim()
+  if (fromEnv) return fromEnv
+  const platform = options.platform ?? process.platform
+  const exists = options.exists ?? ((path: string) => existsSync(path))
+  const home = options.home?.trim() || env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
+  for (const candidate of knownInstallPaths(platform, env, home)) {
+    if (exists(candidate)) return candidate
+  }
+  // Nothing on disk: fall back to PATH. On Windows the bare name is resolved through PATHEXT,
+  // where `.EXE` is tried before `.CMD`, but say `orca.exe` outright so the common case never even
+  // considers a batch shim (the BatBadBut surface).
+  return platform === 'win32' ? 'orca.exe' : 'orca'
+}
+
+/** The install locations the desktop app and the package managers use, per platform. */
+function knownInstallPaths(
+  platform: NodeJS.Platform,
+  env: Record<string, string | undefined>,
+  home: string,
+): string[] {
+  if (platform === 'darwin') {
+    return [
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca'),
+      '/opt/homebrew/bin/orca',
+      '/usr/local/bin/orca',
+    ]
+  }
+  if (platform === 'win32') {
+    const userProfile = env.USERPROFILE?.trim() || home
+    const localAppData = env.LOCALAPPDATA?.trim() || join(userProfile, 'AppData', 'Local')
+    const systemDrive = env.SYSTEMDRIVE?.trim() || 'C:'
+    const bins = [
+      join(localAppData, 'Programs', 'Orca', 'resources', 'bin'),
+      join(localAppData, 'Programs', 'orca', 'resources', 'bin'),
+      join(localAppData, 'Orca', 'resources', 'bin'),
+      join(`${systemDrive}\\`, 'Program Files', 'Orca', 'resources', 'bin'),
+    ]
+    const paths: string[] = []
+    for (const dir of bins) {
+      // A native `.exe` first: a `.cmd` shim always costs one extra `cmd.exe` hop.
+      paths.push(join(dir, 'orca.exe'), join(dir, 'orca.cmd'))
+    }
+    paths.push(join(localAppData, 'Programs', 'Orca', 'orca.exe'))
+    paths.push(join(userProfile, '.orca', 'bin', 'orca.exe'), join(userProfile, '.orca', 'bin', 'orca.cmd'))
+    return paths
+  }
+  return [
+    '/usr/local/bin/orca',
+    join(home, '.local', 'bin', 'orca'),
+    '/usr/bin/orca',
+  ]
+}
+
+/**
+ * Why `orca` could not be run, in words a person can act on. The binary that was tried is always
+ * named, so「找不到 orca」never leaves someone guessing which path the plugin used.
+ */
+export function describeCliFailure(binary: string, result: ExecFileResult): string {
+  const detail = result.stderr.trim().slice(0, 300)
+  const reason = detail.length > 0 ? detail : `退出码 ${result.code}`
+  const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(detail)
+  const head = missing
+    ? `找不到可执行的 orca CLI（尝试路径：${binary}；${reason}）`
+    : `调用 orca CLI 失败（尝试路径：${binary}；${reason}）`
+  return `${head}。请在 Task Flow 设置的「orca 命令路径」里填写本机 orca 的绝对路径，或确认 Orca 已正确安装。`
 }
 
 export type HandoffInput = {
@@ -98,16 +307,26 @@ export type OrcaCli = {
   switchTerminal(terminalId: string): Promise<boolean>
   /** `orca plugin open <key> --editor <file>`: the only route that opens a file outside a workspace. */
   openEditor(pluginKey: string, path: string): Promise<boolean>
+  /** The binary every call runs, after auto-detection; shown when a probe fails. */
+  binaryPath?(): string
+  /**
+   * Why the last `bot list` failed (missing binary, refused command), or `null` once it succeeds.
+   * A failed probe still returns an empty list — this is what keeps that silence honest.
+   */
+  lastError?(): string | null
 }
 
 export type OrcaCliOptions = {
   execFile?: ExecFileFn
-  /** Path to the `orca` binary; empty means `orca` from PATH. */
+  /** Path to the `orca` binary; empty means auto-detect, then `orca` from PATH. */
   orcaCli?: string
   timeoutMs?: number
   /** Where temporary body files go; defaults to the OS temp directory. */
   tmpDir?: string
   env?: Record<string, string | undefined>
+  /** Injected so a test can prove the platform probe on any machine. */
+  platform?: NodeJS.Platform
+  exists?: (path: string) => boolean
   onWarning?: (message: string) => void
 }
 
@@ -273,10 +492,17 @@ export function parseBindingTable(markdown: string): BindingRow[] {
 }
 
 export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
-  const execFile = options.execFile ?? createExecFile()
-  const binary = options.orcaCli?.trim() || 'orca'
+  const execFile = options.execFile ?? createExecFile(options.platform, options.env)
+  const binary = resolveOrcaBinary({
+    orcaCli: options.orcaCli,
+    env: options.env,
+    platform: options.platform,
+    exists: options.exists,
+  })
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const warn = options.onWarning ?? (() => {})
+  /** The last `bot list` failure, cleared by the next success (see `OrcaCli.lastError`). */
+  let lastError: string | null = null
 
   const run = async (args: string[], timeout = timeoutMs): Promise<ExecFileResult> => {
     try {
@@ -298,8 +524,27 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   }
 
   return {
+    binaryPath() {
+      return binary
+    },
+    lastError() {
+      return lastError
+    },
     async botList() {
-      return listOf<RawBot>(await runJson(['bot', 'list', '--json'], 'orca bot list'), 'bots')
+      const result = await run(['bot', 'list', '--json'])
+      if (result.code !== 0) {
+        lastError = describeCliFailure(binary, result)
+        warn(`orca bot list 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
+        return []
+      }
+      const value = unwrap(result.stdout)
+      if (value === null) {
+        lastError = `orca bot list 没有返回可解析的 JSON（尝试路径：${binary}）。请在 Task Flow 设置的「orca 命令路径」里确认本机 orca 路径，或运行 orca bot list 检查输出。`
+        warn('orca bot list 没有返回可解析的 JSON')
+        return []
+      }
+      lastError = null
+      return listOf<RawBot>(value, 'bots')
     },
     async botChats(botId) {
       return listOf<RawChat>(

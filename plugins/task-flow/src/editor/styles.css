@@ -964,26 +964,155 @@ body {
   color: var(--tf-success);
 }
 
-.tf-orch-banner {
+/* First-run onboarding card: it takes the four bot lanes' width and leaves「待办」usable. */
+.tf-onboarding {
+  grid-column: span 4;
   display: flex;
   align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 8px;
+}
+
+.tf-onboarding__card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  max-width: 520px;
+  padding: 18px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-lane);
+  box-shadow: 0 8px 24px color-mix(in srgb, #000 18%, transparent);
+}
+
+.tf-onboarding__head {
+  display: flex;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+}
+
+.tf-onboarding__intro {
+  min-width: 0;
+}
+
+.tf-onboarding__title {
+  margin: 0;
+}
+
+.tf-onboarding__sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--tf-text-muted);
+}
+
+.tf-onboarding__head .tf-secondary-btn {
   flex: 0 0 auto;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--tf-border);
-  background: var(--tf-accent-soft);
-  color: var(--tf-text);
+  gap: 4px;
+}
+
+.tf-onboarding__diag {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--tf-danger-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+.tf-onboarding__diag-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.tf-onboarding__diag-body {
+  margin: 0;
+  font-size: 11px;
+  line-height: 16px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.tf-onboarding__diag-row {
+  display: flex;
+  gap: 8px;
+}
+
+.tf-onboarding__diag-row .tf-input {
+  flex: 1 1 auto;
+  height: 30px;
+}
+
+.tf-onboarding__diag-row .tf-secondary-btn {
+  flex: 0 0 auto;
+  gap: 4px;
+  border-color: var(--tf-danger-line);
+  color: var(--tf-danger);
+}
+
+/* Light-mode CLI diagnostic: deepen the red so the small text clears WCAG AA with margin (≥5.5:1);
+   dark keeps the theme's brighter red, already ≥5.4:1 on its soft background. */
+html:not(.dark) .tf-onboarding__diag {
+  color: #7f1d1d;
+}
+
+html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
+  color: #7f1d1d;
+}
+
+.tf-onboarding__empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text-muted);
   font-size: 12px;
   line-height: 16px;
 }
 
-.tf-orch-banner__text {
-  display: inline-flex;
+.tf-onboarding__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tf-onboarding__fields .tf-field {
+  padding: 0;
+}
+
+.tf-onboarding__fields .tf-field + .tf-field {
+  border-top: none;
+}
+
+.tf-onboarding__foot {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tf-onboarding__hint {
   min-width: 0;
-  color: var(--tf-accent);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--tf-text-muted);
+}
+
+.tf-onboarding__hint--error {
+  color: var(--tf-danger);
 }
 
 /* 「待分配」sticky create-todo primary button, pinned to the top while the column scrolls */

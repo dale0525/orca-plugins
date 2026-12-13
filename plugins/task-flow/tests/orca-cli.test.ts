@@ -6,11 +6,18 @@ import { test } from 'node:test'
 import {
   chatIdOf,
   createOrcaCli,
+  describeCliFailure,
+  escapeCmdArgument,
+  escapeCmdCommand,
+  hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
   parsePorcelain,
+  planSpawn,
   probeGit,
   resolveActiveTerminal,
+  resolveComspec,
+  resolveOrcaBinary,
   type ExecFileFn,
   type ExecFileResult,
 } from '../src/orca-cli.ts'
@@ -388,4 +395,233 @@ test('a send reports the message id alongside the chat id', async () => {
   assert.equal(messageIdOf({ messageId: 'm2' }), 'm2')
   assert.equal(messageIdOf({ id: 'm3' }), 'm3')
   assert.equal(messageIdOf(null), '')
+})
+
+// --- where the `orca` binary comes from -----------------------------------------------------
+// The plugin must run with zero configuration on a fresh install, so the binary is found without a
+// person pasting a path — and a wrong guess must be reportable, never silent.
+
+test('an explicit orcaCli setting wins over the environment and every platform guess', () => {
+  const binary = resolveOrcaBinary({
+    orcaCli: '  /custom/bin/orca  ',
+    env: { ORCA_CLI_COMMAND: '/env/orca' },
+    platform: 'darwin',
+    exists: () => true,
+  })
+  assert.equal(binary, '/custom/bin/orca', 'the trimmed explicit path is used as-is')
+})
+
+test('ORCA_CLI_COMMAND is used when no explicit path is set', () => {
+  const binary = resolveOrcaBinary({ env: { ORCA_CLI_COMMAND: '/session/orca' }, platform: 'darwin', exists: () => true })
+  assert.equal(binary, '/session/orca')
+})
+
+test('darwin falls back to the app bundle and package-manager locations in order', () => {
+  const home = '/Users/someone'
+  const firstLocal = join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca')
+  const found = resolveOrcaBinary({
+    env: { HOME: home },
+    platform: 'darwin',
+    exists: (path) => path === firstLocal,
+  })
+  assert.equal(found, firstLocal)
+  assert.equal(
+    resolveOrcaBinary({ env: { HOME: home }, platform: 'darwin', exists: () => false }),
+    'orca',
+    'nothing installed → a bare orca from PATH',
+  )
+})
+
+test('linux probes /usr/local/bin, ~/.local/bin and /usr/bin', () => {
+  const home = '/home/someone'
+  assert.equal(
+    resolveOrcaBinary({ env: { HOME: home }, platform: 'linux', exists: (p) => p === join(home, '.local', 'bin', 'orca') }),
+    join(home, '.local', 'bin', 'orca'),
+  )
+  assert.equal(
+    resolveOrcaBinary({ env: { HOME: home }, platform: 'linux', exists: (p) => p === '/usr/bin/orca' }),
+    '/usr/bin/orca',
+  )
+})
+
+test('win32 probes LOCALAPPDATA/USERPROFILE/SYSTEMDRIVE and prefers a native .exe over .cmd', () => {
+  const env = {
+    LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local',
+    USERPROFILE: 'C:\\Users\\u',
+    SYSTEMDRIVE: 'D:',
+  }
+  const exe = join(env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+  const cmd = join(env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.cmd')
+  // Both shims exist: the native .exe is chosen so no cmd.exe hop is paid.
+  assert.equal(resolveOrcaBinary({ env, platform: 'win32', exists: () => true }), exe)
+  // Only the .cmd shim exists: it is still found (and later run through cmd.exe).
+  assert.equal(resolveOrcaBinary({ env, platform: 'win32', exists: (p) => p === cmd }), cmd)
+  // The per-user .orca/bin fallback is reachable when nothing under LOCALAPPDATA exists.
+  const userFallback = join(env.USERPROFILE, '.orca', 'bin', 'orca.exe')
+  assert.equal(resolveOrcaBinary({ env, platform: 'win32', exists: (p) => p === userFallback }), userFallback)
+  // Only whitelisted variables are read: a stripped PROGRAMFILES must not decide anything.
+  const programFilesGuess = join('D:\\', 'Program Files', 'Orca', 'resources', 'bin', 'orca.exe')
+  assert.equal(
+    resolveOrcaBinary({ env, platform: 'win32', exists: (p) => p === programFilesGuess }),
+    programFilesGuess,
+    'the system drive comes from SYSTEMDRIVE, never from PROGRAMFILES',
+  )
+  // Nothing on disk: the PATH fallback names the native .exe so a batch shim is never even considered.
+  assert.equal(resolveOrcaBinary({ env, platform: 'win32', exists: () => false }), 'orca.exe')
+})
+
+test('a Windows .cmd shim is planned through cmd.exe /d /s /c with a fully escaped command line', () => {
+  const exeSibling = 'C:\\Orca\\resources\\bin\\orca.exe'
+  const cmd = 'C:\\Orca\\resources\\bin\\orca.cmd'
+  // A native .exe beside the shim is always run directly: no shell, no escaping surface at all.
+  const preferred = planSpawn(cmd, ['bot', 'list', '--json'], {
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    exists: (p) => p === exeSibling,
+  })
+  assert.deepEqual(preferred, { ok: true, file: exeSibling, args: ['bot', 'list', '--json'] })
+
+  const plan = planSpawn(cmd, ['bot', 'list', '--json'], {
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    exists: () => false,
+  })
+  assert.equal(plan.ok, true)
+  if (!plan.ok) return
+  assert.equal(plan.file, 'C:\\Windows\\System32\\cmd.exe')
+  assert.equal(plan.windowsVerbatimArguments, true, 'Node must not quote the line we already escaped')
+  assert.deepEqual(plan.args.slice(0, 3), ['/d', '/s', '/c'])
+  assert.match(plan.args[3] ?? '', /^".*"$/, 'the whole command line is the one quoted /c argument')
+  assert.match(plan.args[3] ?? '', /orca\.cmd/)
+
+  // Off Windows, and for a native executable, arguments go straight to execFile with no shell.
+  assert.deepEqual(planSpawn('/usr/local/bin/orca', ['x'], { platform: 'darwin' }), {
+    ok: true,
+    file: '/usr/local/bin/orca',
+    args: ['x'],
+  })
+  assert.deepEqual(planSpawn('C:\\Orca\\orca.exe', ['x'], { platform: 'win32', exists: () => false }), {
+    ok: true,
+    file: 'C:\\Orca\\orca.exe',
+    args: ['x'],
+  })
+})
+
+test('ComSpec falls back to SystemRoot, then the system drive, never a bare cmd.exe guess', () => {
+  assert.equal(resolveComspec({ ComSpec: 'C:\\Windows\\System32\\cmd.exe' }), 'C:\\Windows\\System32\\cmd.exe')
+  assert.match(resolveComspec({ SystemRoot: 'D:\\Windows' }), /System32[\\/]cmd\.exe$/)
+  assert.match(resolveComspec({ SYSTEMDRIVE: 'E:' }), /System32[\\/]cmd\.exe$/)
+})
+
+test('createOrcaCli runs the auto-detected binary and exposes the last bot-list error', async () => {
+  const { execFile, calls } = fakeExec((_file, args) =>
+    args[0] === 'bot' ? ok(JSON.stringify({ ok: true, result: { bots: [{ id: 'b1', name: 'B1' }] } })) : fail('x'),
+  )
+  const cli = createOrcaCli({ execFile, env: { ORCA_CLI_COMMAND: '/auto/orca' }, platform: 'linux' })
+  assert.deepEqual((await cli.botList()).map((bot) => bot.id), ['b1'])
+  assert.equal(calls[0]?.file, '/auto/orca', 'the resolved binary is what actually runs')
+  assert.equal(cli.binaryPath?.(), '/auto/orca')
+  assert.equal(cli.lastError?.(), null, 'a successful bot list clears the diagnostic')
+})
+
+test('a failed bot list carries a Chinese diagnostic naming the tried path', async () => {
+  const cli = createOrcaCli({
+    execFile: fakeExec(() => fail('spawn /missing/orca ENOENT')).execFile,
+    orcaCli: '/missing/orca',
+  })
+  assert.deepEqual(await cli.botList(), [])
+  const message = cli.lastError?.() ?? ''
+  assert.match(message, /找不到可执行的 orca CLI/)
+  assert.match(message, /\/missing\/orca/)
+  assert.match(message, /orca 命令路径/, 'it points at the setting a person can fix')
+
+  // The same words, without a live probe: a pure function over an ExecFileResult.
+  const described = describeCliFailure('/x/orca', { stdout: '', stderr: 'boom', code: 3 })
+  assert.match(described, /调用 orca CLI 失败/)
+  assert.match(described, /尝试路径：\/x\/orca/)
+  assert.match(described, /boom/)
+})
+
+// --- P0: Windows batch shims (CVE-2024-27980 / BatBadBut) -------------------------------------
+// A `.cmd`/`.bat` cannot be spawned directly, and a naive `cmd.exe /c file args` lets an argument
+// break out (`&calc.exe`, `"` quote escapes, `%VAR%` expansion). These tests pin the hardening.
+
+/** Every cmd.exe/batch metacharacter in `text` must be preceded by a caret escape. Spaces are
+ *  excluded: they separate the tokens of a joined command line (each token's own spaces are covered
+ *  by the per-argument test below). */
+function assertAllMetacharsEscaped(text: string): void {
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    if (!'&|<>()!"'.includes(char!)) continue
+    assert.equal(text[index - 1], '^', `metacharacter ${JSON.stringify(char)} at ${index} is not caret-escaped in ${JSON.stringify(text)}`)
+  }
+}
+
+test('a .cmd path with spaces stays one escaped token, so "Task Flow/board.taskflow" survives', () => {
+  const cmdPath = 'C:\\Program Files\\Orca\\resources\\bin\\orca.cmd'
+  const boardPath = 'Task Flow/board.taskflow'
+  const plan = planSpawn(cmdPath, ['plugin', 'open', 'task-flow', '--editor', boardPath], {
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    exists: () => false,
+  })
+  assert.equal(plan.ok, true)
+  if (!plan.ok) return
+  const line = plan.args[3] ?? ''
+  assert.match(line, /Program\^ Files/, 'the space in the binary path is caret-escaped')
+  assert.match(line, /Orca\\resources\\bin\\orca\.cmd/, 'the rest of the path is untouched')
+  assert.match(line, /Task\^+ Flow\/board\.taskflow/, 'the spaced board path is escaped, not split')
+  // Strip our own /c wrapper quotes, then nothing may be able to break out.
+  const inner = line.slice(1, -1)
+  assertAllMetacharsEscaped(inner)
+})
+
+test('every cmd.exe metacharacter in an argument is caret-escaped, including quotes', () => {
+  for (const raw of ['&calc.exe', 'a|b', 'a^b', 'a>b', 'a<b', 'a(b)', 'a!b', 'a b', 'a\\"b']) {
+    const escaped = escapeCmdArgument(raw)
+    assertAllMetacharsEscaped(escaped)
+    // A space inside one token must stay inside that token: caret-escaped, never a separator.
+    for (let index = 0; index < escaped.length; index += 1) {
+      if (escaped[index] === ' ') assert.equal(escaped[index - 1], '^', 'a space inside a token is escaped')
+    }
+    assert.ok(escaped.includes('^'), `${JSON.stringify(raw)} is escaped`)
+  }
+  // A quote cannot escape its own quoting: it is always preceded by a caret, never left raw.
+  const quoted = escapeCmdArgument('x" & calc.exe')
+  assertAllMetacharsEscaped(quoted)
+  assert.equal(/[^\\^]"[^\\^]/.test(quoted.slice(2, -2)), false, 'no unescaped quote inside the token')
+})
+
+test('a backslash before a quote is doubled, so the quote cannot close the token', () => {
+  const escaped = escapeCmdArgument('a\\"b')
+  assert.match(escaped, /a\\\\/, 'the backslash before the quote is doubled')
+})
+
+test('control characters in a batch path or argument are refused outright, never executed', () => {
+  assert.equal(hasCommandControlChars('a\rb'), true)
+  assert.equal(hasCommandControlChars('a\nb'), true)
+  assert.equal(hasCommandControlChars('a\0b'), true)
+  assert.equal(hasCommandControlChars('a b'), false)
+
+  for (const evil of ['x\r\n&calc.exe', 'x\ncalc', 'x\0y']) {
+    const plan = planSpawn('C:\\Orca\\orca.cmd', [evil], { platform: 'win32', exists: () => false })
+    assert.equal(plan.ok, false, 'a control character never reaches cmd.exe')
+    if (plan.ok) continue
+    assert.match(plan.error, /控制字符|拒绝执行/)
+  }
+})
+
+test('%VAR% is refused rather than half-escaped: it cannot be made safe through cmd.exe + %*', () => {
+  for (const evil of ['%PATH%', '%USERPROFILE%\\evil.exe', 'a%b']) {
+    const plan = planSpawn('C:\\Orca\\orca.cmd', [evil], { platform: 'win32', exists: () => false })
+    assert.equal(plan.ok, false, `${evil} is refused`)
+    if (plan.ok) continue
+    assert.match(plan.error, /%/)
+  }
+})
+
+test('escapeCmdCommand caret-escapes a spaced command and leaves ordinary characters alone', () => {
+  assert.equal(escapeCmdCommand('C:\\Orca\\orca.cmd'), 'C:\\Orca\\orca.cmd')
+  assert.match(escapeCmdCommand('C:\\Program Files\\Orca\\orca.cmd'), /Program\^ Files/)
+  assertAllMetacharsEscaped(escapeCmdCommand('C:\\Program Files (x86)\\Orca\\orca.cmd'))
 })
