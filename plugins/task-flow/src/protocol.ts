@@ -556,19 +556,25 @@ export type RawWorkerShow = {
     worktreeId?: string | null
     agentTerminalHandle?: string | null
     effects?: { kind?: string; sessionId?: string | null; id?: string | null }[] | null
+    /** The worker's own launch parameters, including the repo it was created against. */
+    startOptions?: { repo?: string | null; resolvedWorktreeId?: string | null } | null
   }
-  /** The launch block carries the resolved agent and model the worker runs with. */
-  launch?: {
-    effective?: { agent?: string | null; model?: string | null }
-  } | null
   /**
    * Orca's read-only projection. A succeeded worker whose terminal a follow-up dispatch took over
    * reports `liveness.reason='handed_on'` and `resource.state='transferred'` here — the only place
-   * the handoff is visible: `worker-list` carries neither field.
+   * the handoff is visible: `worker-list` carries neither field. `workspace.id` names the repo a
+   * dispatch that left `worker-list` still runs in.
    */
   projection?: {
+    workspace?: { id?: string | null } | null
     liveness?: { verdict?: string | null; reason?: string | null } | null
     resource?: { state?: string | null; terminalState?: string | null } | null
+  } | null
+  /** The terminal resource, whose `worktreeId` names the worktree the worker runs in. */
+  terminalResource?: { worktreeId?: string | null } | null
+  /** The launch block carries the resolved agent and model the worker runs with. */
+  launch?: {
+    effective?: { agent?: string | null; model?: string | null }
   } | null
   /** Non-null when a follow-up dispatch took over this worker's terminal. */
   handedOnTo?: string | null

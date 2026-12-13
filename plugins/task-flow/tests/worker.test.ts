@@ -10,7 +10,9 @@ import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
   closeoutReplySeen,
   createWorkerRuntime,
+  evictWorkerDetailCache,
   freshestProbes,
+  orderDispatchesForDetails,
   resolveNewChatId,
   sanitizeTodos,
   type RuntimeDeps,
@@ -80,6 +82,8 @@ type FakeState = {
   gate: { promise: Promise<void>; skip: number } | null
   /** Probes issued since the current poll started; `botList` resets it. */
   probeInPoll: number
+  /** Every worktree path a `gitProbe` was issued for, so a test can prove a ghost path is skipped. */
+  probedPaths: string[]
   /** How many probes the gate actually held; the test asserts the interleaving happened. */
   probesHeld: number
   /**
@@ -173,6 +177,7 @@ function state(): FakeState {
     itemsFailBots: [],
     gate: null,
     probeInPoll: 0,
+    probedPaths: [],
     probesHeld: 0,
     handoffGate: null,
     handoffGateWhen: null,
@@ -226,6 +231,7 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async gitProbe(path) {
       target.probeInPoll += 1
+      target.probedPaths.push(path)
       if (target.probeError !== null) throw new Error(target.probeError)
       const gate = target.gate
       if (gate && target.probeInPoll > gate.skip) {
@@ -3853,6 +3859,280 @@ test('a reused executor chat needs a new reply before the closeout counts as rep
       snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState,
       'blocked',
       'the new reply is observed and the dirty tree stops the cascade',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/* ------------------------------------------------ project filter: probe budget fairness + cache reuse */
+
+test('the detail budget never lets one multi-dispatch Item starve the other cards', () => {
+  const oldLinks = Array.from({ length: 8 }, (_, index) => ({
+    kind: 'dispatch' as const,
+    ref: `ctx_old_${index}`,
+    startedAt: NOW - index * 1000,
+  }))
+  const itemsByBot: Record<string, RawItem[]> = {
+    'bot-orch': [
+      { uid: 'item-old', title: '旧卡（8 条历史 dispatch）', status: 'done', chat: { id: 'chat-old' }, links: oldLinks },
+      { uid: 'item-a', title: '卡 A', status: 'done', chat: { id: 'chat-a' }, links: [{ kind: 'dispatch', ref: 'ctx_a', startedAt: NOW - 50_000 }] },
+      { uid: 'item-b', title: '卡 B', status: 'done', chat: { id: 'chat-b' }, links: [{ kind: 'dispatch', ref: 'ctx_b', startedAt: NOW - 60_000 }] },
+    ],
+  }
+  // The two single-dispatch cards are still on the board (their Items are done but the cards are
+  // not reclaimed); the old card is a live board card too.
+  const retained = new Set(['chat-old', 'chat-a', 'chat-b'])
+  const picked = orderDispatchesForDetails({ itemsByBot, workers: [], retainedSessionChatIds: retained }).slice(0, 12)
+  assert.ok(picked.some((id) => id.startsWith('ctx_old_')), 'the old card still gets a probe slot')
+  assert.ok(picked.includes('ctx_a'), 'card A gets at least one probe slot')
+  assert.ok(picked.includes('ctx_b'), 'card B gets at least one probe slot')
+  // The same fairness holds for open Items without any retained hint: every group gets one before
+  // any group gets two.
+  const openItems = {
+    'bot-orch': itemsByBot['bot-orch']!.map((item) => ({ ...item, status: 'in_progress' })),
+  }
+  const generic = orderDispatchesForDetails({ itemsByBot: openItems, workers: [] }).slice(0, 12)
+  assert.ok(generic.includes('ctx_a') && generic.includes('ctx_b'))
+  assert.ok(generic.some((id) => id.startsWith('ctx_old_')))
+})
+
+test('an already-cached detail is not probed again', () => {
+  const itemsByBot: Record<string, RawItem[]> = {
+    'bot-orch': [
+      {
+        uid: 'item-old',
+        title: '旧卡',
+        status: 'in_progress',
+        chat: { id: 'chat-old' },
+        links: [
+          { kind: 'dispatch', ref: 'ctx_old_0', startedAt: NOW },
+          { kind: 'dispatch', ref: 'ctx_old_1', startedAt: NOW - 1000 },
+        ],
+      },
+    ],
+  }
+  const ordered = orderDispatchesForDetails({ itemsByBot, workers: [], cachedDispatchIds: new Set(['ctx_old_0']) })
+  assert.ok(!ordered.includes('ctx_old_0'), 'a cached dispatch is never spent on again')
+  assert.ok(ordered.includes('ctx_old_1'), 'the uncached attempt is still probed')
+})
+
+test('a settled detail cached for a dropped dispatch keeps its project without another probe', async () => {
+  const target = state()
+  const repoUuid = '11111111-1111-4111-8111-111111111111'
+  const deleted = '/repos/RepoAlpha/.worktrees/wt-feature-a'
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_dropped', startedAt: NOW - 9000 }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = []
+  target.worktrees = [
+    { worktreeId: `${repoUuid}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', branch: 'main', isMainWorktree: true },
+    { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
+  ]
+  target.workers = [
+    {
+      dispatchId: 'ctx_dropped',
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: '',
+      startedAt: NOW - 9000,
+      terminal: 'term-dropped',
+    },
+  ]
+  target.workerDetails = {
+    ctx_dropped: {
+      dispatch: { status: 'succeeded', completedAt: new Date(NOW - 8000).toISOString() },
+      projection: { workspace: { id: `${repoUuid}::${deleted}` } },
+    },
+  }
+  target.probes = {}
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    const first = snapshot.cards.find((card) => card.cardId === 'chat-root')
+    assert.deepEqual(first?.projects, ['RepoAlpha'], 'the first refresh attributes the deleted sub-worktree')
+    assert.ok(target.shows.includes('ctx_dropped'), 'the first refresh probed the dispatch once')
+
+    // The dispatch falls out of the worker-list 100-row window: no raw row, no fresh detail.
+    target.shows = []
+    target.workers = []
+    target.workerDetails = {}
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    const second = snapshot.cards.find((card) => card.cardId === 'chat-root')
+    assert.deepEqual(
+      second?.projects,
+      ['RepoAlpha'],
+      'the cached settled detail keeps the project after the dispatch leaves worker-list',
+    )
+    assert.ok(
+      !target.shows.includes('ctx_dropped'),
+      'the cached detail is reused at zero extra CLI cost',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/* ------------------------------------ round-2 review: starvation, cache, cold start, ghost probes */
+
+test('a card with 14 historical dispatches still yields the budget to another card', () => {
+  const manyLinks = Array.from({ length: 14 }, (_, index) => ({
+    kind: 'dispatch' as const,
+    ref: `ctx_many_${index}`,
+    startedAt: NOW - index * 100,
+  }))
+  const itemsByBot: Record<string, RawItem[]> = {
+    'bot-orch': [
+      { uid: 'item-many', title: '多 dispatch 卡', status: 'in_progress', chat: { id: 'chat-many' }, links: manyLinks },
+      {
+        uid: 'item-single',
+        title: '单 dispatch 卡',
+        status: 'in_progress',
+        chat: { id: 'chat-single' },
+        links: [{ kind: 'dispatch', ref: 'ctx_single', startedAt: NOW - 50_000 }],
+      },
+    ],
+  }
+  const picked = orderDispatchesForDetails({ itemsByBot, workers: [] }).slice(0, 12)
+  assert.ok(picked.includes('ctx_single'), 'the single-dispatch card gets a slot')
+  const fromMany = picked.filter((id) => id.startsWith('ctx_many_'))
+  assert.ok(fromMany.length > 0, 'the multi-dispatch card still gets slots')
+  assert.ok(fromMany.length < 12, 'the multi-dispatch card never eats the whole budget')
+})
+
+test('a later round rotates in cards that had no cached detail', () => {
+  const itemsByBot: Record<string, RawItem[]> = {
+    'bot-orch': Array.from({ length: 14 }, (_, index) => ({
+      uid: `item-${index}`,
+      title: `卡 ${index}`,
+      status: 'in_progress',
+      chat: { id: `chat-${index}` },
+      links: [{ kind: 'dispatch', ref: `ctx_${index}`, startedAt: NOW - index * 1000 }],
+    })),
+  }
+  const round1 = orderDispatchesForDetails({ itemsByBot, workers: [] }).slice(0, 12)
+  assert.deepEqual(round1, Array.from({ length: 12 }, (_, index) => `ctx_${index}`))
+  const round2 = orderDispatchesForDetails({ itemsByBot, workers: [], cachedDispatchIds: new Set(round1) }).slice(0, 12)
+  assert.ok(round2.includes('ctx_12') && round2.includes('ctx_13'), 'the two starved cards rotate in')
+})
+
+test('one session with several Items cannot hog the first round', () => {
+  const itemsByBot: Record<string, RawItem[]> = {
+    'bot-orch': [
+      { uid: 'i1', title: 'a', status: 'in_progress', chat: { id: 'chat-multi' }, links: [{ kind: 'dispatch', ref: 'ctx_m1', startedAt: NOW }] },
+      { uid: 'i2', title: 'b', status: 'in_progress', chat: { id: 'chat-multi' }, links: [{ kind: 'dispatch', ref: 'ctx_m2', startedAt: NOW - 1000 }] },
+      { uid: 'i3', title: 'c', status: 'in_progress', chat: { id: 'chat-multi' }, links: [{ kind: 'dispatch', ref: 'ctx_m3', startedAt: NOW - 2000 }] },
+      { uid: 'i4', title: 'd', status: 'in_progress', chat: { id: 'chat-single' }, links: [{ kind: 'dispatch', ref: 'ctx_s', startedAt: NOW - 3000 }] },
+    ],
+  }
+  const picked = orderDispatchesForDetails({ itemsByBot, workers: [] })
+  assert.deepEqual(picked.slice(0, 2).sort(), ['ctx_m1', 'ctx_s'], 'each session gets one before the multi-Item one repeats')
+})
+
+test('the settled-detail cache evicts oldest inactive entries and never wipes active cards', () => {
+  const cache = new Map<string, RawWorkerShow>()
+  for (let index = 0; index < 8; index += 1) cache.set(`ctx_${index}`, { dispatch: { status: 'succeeded' } })
+  evictWorkerDetailCache(cache, new Set(['ctx_6', 'ctx_7']), 4)
+  assert.equal(cache.size, 4)
+  assert.ok(cache.has('ctx_6') && cache.has('ctx_7'), 'the active cards survive eviction')
+
+  const onlyActive = new Map<string, RawWorkerShow>()
+  for (let index = 0; index < 6; index += 1) onlyActive.set(`ctx_${index}`, {})
+  evictWorkerDetailCache(onlyActive, new Set(onlyActive.keys()), 3)
+  assert.equal(onlyActive.size, 6, 'a cache of only active cards is never wiped')
+})
+
+test('a cold start with an active binding probes its done Item before 14 historical done Items', async () => {
+  const target = state()
+  target.itemsByBot['bot-orch'] = [
+    { uid: 'item-root', title: '根', status: 'in_progress', chat: { id: 'chat-root' }, links: [] },
+  ]
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-bound',
+      title: '绑定下游 done',
+      status: 'done',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_bound', startedAt: NOW - 5000 }],
+    },
+    ...Array.from({ length: 14 }, (_, index) => ({
+      uid: `item-hist-${index}`,
+      title: `历史 ${index}`,
+      status: 'done' as const,
+      chat: { id: `chat-hist-${index}` },
+      links: [{ kind: 'dispatch', ref: `ctx_hist_${index}`, startedAt: NOW - 10_000 - index }],
+    })),
+  ]
+  target.chatsByBot['bot-pm'] = [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }]
+  target.bindings = [{ sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'PM', status: 'working' }]
+  target.workers = []
+  target.workerDetails = {}
+  target.probes = {}
+  // Seed the orchestrator before the very first poll, so the cold-start path reads the bindings.
+  const { worker } = await mount(target, { host: mockHost({ settings: { orchestratorBot: 'Orch' } }) })
+  try {
+    await settle(worker)
+    assert.ok(target.shows.includes('ctx_bound'), 'the bound session is probed on the very first cold poll')
+    assert.ok(
+      !target.shows.some((id) => id.startsWith('ctx_hist_')),
+      'closed history that is not on the board is never swept in the background',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a deleted sub-worktree restored from a cached detail is never probed again', async () => {
+  const target = state()
+  const repoUuid = '11111111-1111-4111-8111-111111111111'
+  const deleted = '/repo/RepoAlpha/.worktrees/wt-feature-a'
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_del', startedAt: NOW - 9000 }],
+    },
+  ]
+  target.worktrees = [
+    { worktreeId: `${repoUuid}::/repo/RepoAlpha`, path: '/repo/RepoAlpha', repo: 'RepoAlpha', branch: 'main', isMainWorktree: true },
+    { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
+  ]
+  target.workers = [
+    {
+      dispatchId: 'ctx_del',
+      state: 'working',
+      liveness: 'live',
+      agent: 'pi',
+      workspace: `${repoUuid}::${deleted}`,
+      startedAt: NOW - 9000,
+      terminal: 'term-del',
+    },
+  ]
+  target.workerDetails = { ctx_del: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-root' }] } } }
+  target.probes = {}
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(
+      snapshot.cards.find((card) => card.cardId === 'chat-root')?.projects,
+      ['RepoAlpha'],
+      'the deleted sub-worktree still names its project',
+    )
+    assert.ok(
+      !target.probedPaths.includes(deleted),
+      'a deleted ghost path is never handed to git status again',
     )
   } finally {
     await worker.deactivate()

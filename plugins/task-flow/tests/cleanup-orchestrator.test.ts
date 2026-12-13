@@ -16,6 +16,7 @@ import {
   type CleanupIo,
 } from '../src/cleanup-orchestrator.ts'
 import type { GitProbe, SessionNode, SessionRelationTree, StoredCardState, WorkerNode } from '../src/protocol.ts'
+import { buildGraph, type GraphInput } from '../src/graph-builder.ts'
 
 const NOW = 1_700_000_000_000
 
@@ -890,4 +891,113 @@ test('the hard-timeout message names an unknown item status without claiming ope
   assert.match(blocked.message, /收尾超时/)
   assert.match(blocked.message, /Item 状态无法核实/)
   assert.doesNotMatch(blocked.message, /仍有未关闭 Item 或运行中任务/)
+})
+
+test('a deleted sub-worktree stays excluded from cleanup even after its repo is attributed', () => {
+  const repoUuid = '11111111-1111-4111-8111-111111111111'
+  const deleted = '/repos/RepoAlpha/.worktrees/wt-feature-a'
+  const input: GraphInput = {
+    now: NOW,
+    orchestratorBot: 'Orch',
+    bots: [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [
+        {
+          uid: 'item-root',
+          title: '根 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-root' },
+          links: [{ kind: 'dispatch', ref: 'ctx_w' }],
+        },
+      ],
+    },
+    workByBot: { 'bot-orch': [] },
+    worktrees: [{ worktreeId: `${repoUuid}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true }],
+    workers: [
+      {
+        dispatchId: 'ctx_w',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        workspace: `${repoUuid}::${deleted}`,
+        startedAt: NOW - 5000,
+        terminal: 'term-w',
+      },
+    ],
+    workerDetails: {},
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    cardStates: {},
+    focusedWorkspace: null,
+    selectedChatId: null,
+  }
+  const tree = buildGraph(input).trees[0]!
+  // The fix now attributes the deleted path to RepoAlpha...
+  const ghost = tree.nodes.flatMap((node) => node.worktrees).find((worktree) => worktree.path === deleted)
+  assert.equal(ghost?.repo, 'RepoAlpha', 'the deleted sub-worktree carries its repo for display')
+
+  // ...but cleanup still excludes it: a probe would only invent an error for a folder that is gone.
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree, gitProbes: {}, excludePaths: [deleted] })
+  assert.equal(
+    inspection.worktrees.some((worktree) => worktree.path === deleted),
+    false,
+    'the deleted ghost never reaches the closeout modal or request',
+  )
+})
+
+test('a repo attributed only by startOptions.repo has no worktree node and never trips cleanup', () => {
+  const repoUuid = '11111111-1111-4111-8111-111111111111'
+  const input: GraphInput = {
+    now: NOW,
+    orchestratorBot: 'Orch',
+    bots: [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [
+        {
+          uid: 'item-root',
+          title: '根 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-root' },
+          links: [{ kind: 'dispatch', ref: 'ctx_w' }],
+        },
+      ],
+    },
+    workByBot: { 'bot-orch': [] },
+    worktrees: [
+      { worktreeId: `${repoUuid}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true },
+    ],
+    // The dispatch fell out of worker-list; only its cached detail names the repo, and it carries no
+    // resolvable workspace path at all.
+    workers: [],
+    workerDetails: { ctx_w: { worker: { startOptions: { repo: 'RepoAlpha' } } } },
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    cardStates: {},
+    focusedWorkspace: null,
+    selectedChatId: null,
+  }
+  const graph = buildGraph(input)
+  const tree = graph.trees[0]!
+  assert.deepEqual(graph.cards[0]?.projects, ['RepoAlpha'], 'the launch repo still names the project')
+  const node = tree.nodes.find((candidate) => candidate.chatId === 'chat-root')!
+  assert.deepEqual(node.worktrees, [], 'no worktree node is invented for a path-less worker')
+  assert.equal(node.workers[0]?.workspacePath, undefined, 'no workspacePath is invented either')
+
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree, gitProbes: {} })
+  assert.deepEqual(inspection.worktrees, [], 'a path-less attribution never reaches the closeout modal')
+  assert.equal(
+    inspection.reasons.some((reason) => reason.includes('/repos/RepoAlpha')),
+    false,
+    'no phantom worktree reason is reported',
+  )
 })

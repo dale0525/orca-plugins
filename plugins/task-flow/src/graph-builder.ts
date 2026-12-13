@@ -911,6 +911,140 @@ export function buildGraph(input: GraphInput): GraphResult {
     }
   }
 
+  // Deterministic workspace→repo indexes, built once per graph. They let a dispatch whose live
+  // `worktree ps` row is gone (its sub-worktree was deleted) or that fell out of `worker-list`
+  // still name the repo it runs in — otherwise the card's project filter silently drops the task.
+  const isBotHomeLike = (worktree: RawWorktree | null | undefined): boolean => {
+    if (!worktree) return false
+    return (
+      worktree.botHome === true ||
+      worktree.repo === 'Bots' ||
+      isBotHomeWorktree(worktree.path, worktree, input.gitProbes?.[worktree.path])
+    )
+  }
+
+  const normalizePathTail = (value: string): string => value.replace(/\\/g, '/').replace(/\/+$/, '')
+  // Windows drive letters are case-insensitive: fold the drive so `c:/x` and `C:/x` compare equal.
+  const normalizePathForCompare = (value: string): string => {
+    const normalized = normalizePathTail(value)
+    return /^[a-zA-Z]:\//.test(normalized) ? normalized.charAt(0).toLowerCase() + normalized.slice(1) : normalized
+  }
+
+  const repoByWorktreePrefix = new Map<string, string>()
+  const mainWorktreePaths: { path: string; repo: string }[] = []
+  const nameToWorktrees = new Map<string, RawWorktree[]>()
+  const knownRepoByLower = new Map<string, string>()
+  for (const worktree of input.worktrees ?? []) {
+    if (!worktree || isBotHomeLike(worktree)) continue
+    const repo = worktree.repo ?? null
+    if (repo) knownRepoByLower.set(repo.toLowerCase(), repo)
+    const at = worktree.worktreeId.indexOf('::')
+    const prefix = at >= 0 ? worktree.worktreeId.slice(0, at) : null
+    if (repo && prefix && !repoByWorktreePrefix.has(prefix)) repoByWorktreePrefix.set(prefix, repo)
+    if (repo && worktree.isMainWorktree === true && worktree.path) {
+      const normalized = normalizePathForCompare(worktree.path)
+      if (normalized.length > 0) mainWorktreePaths.push({ path: normalized, repo })
+    }
+    if (worktree.path) {
+      const name = normalizePathTail(worktree.path).split('/').filter(Boolean).pop() ?? ''
+      if (name && name.toLowerCase() !== 'main') {
+        const list = nameToWorktrees.get(name) ?? []
+        list.push(worktree)
+        nameToWorktrees.set(name, list)
+      }
+    }
+  }
+  // Longest path first so a nested main worktree wins over a shorter ancestor by the boundary check.
+  mainWorktreePaths.sort((left, right) => right.path.length - left.path.length)
+  const uniqueWorktreeByName = new Map<string, RawWorktree>()
+  for (const [name, list] of nameToWorktrees) {
+    if (list.length === 1) uniqueWorktreeByName.set(name, list[0]!)
+  }
+
+  const normalizeRepoName = (repo: string): string => knownRepoByLower.get(repo.toLowerCase()) ?? repo
+
+  const repoByMainPath = (path: string): string | null => {
+    const normalized = normalizePathForCompare(path)
+    for (const entry of mainWorktreePaths) {
+      if (normalized === entry.path) return entry.repo
+      if (normalized.startsWith(entry.path)) {
+        // Paths are separator-normalised above, so only `/` can follow a real prefix.
+        if (normalized.charAt(entry.path.length) === '/') return entry.repo
+      }
+    }
+    return null
+  }
+
+  type WorkspaceIdentity = { rawWorkspaceId: string | null; workspacePath: string | null; startOptionsRepo: string | null }
+  /**
+   * The raw workspace identity of a dispatch, in priority order: the live `worker-list` row, then the
+   * cached `worker-show` fields, then `bot work list`. Empty / whitespace-only candidates are dropped
+   * so an empty raw workspace can never short-circuit the detail fields behind it. The full `id::path`
+   * (or bare id) is kept so its UUID prefix can still name the repo when the path no longer exists.
+   */
+  const workspaceIdentityOf = (dispatchId: string): WorkspaceIdentity => {
+    const raw = workerByDispatch.get(dispatchId)
+    const detail = input.workerDetails[dispatchId]
+    const work = workByDispatch.get(dispatchId)
+    const effectWorktreeId =
+      detail?.worker?.effects?.find(
+        (effect) => effect.kind === 'worktree' && typeof effect.id === 'string' && effect.id.trim().length > 0,
+      )?.id ?? null
+    const candidates = [
+      raw?.workspace,
+      detail?.projection?.workspace?.id,
+      detail?.terminalResource?.worktreeId,
+      detail?.worker?.worktreeId,
+      detail?.worker?.startOptions?.resolvedWorktreeId,
+      effectWorktreeId,
+      work?.workspace,
+    ]
+      .map((candidate) => (typeof candidate === 'string' ? candidate.trim() : ''))
+      .filter((candidate) => candidate.length > 0)
+    let rawWorkspaceId = candidates.find((candidate) => candidate.includes('::')) ?? candidates[0] ?? null
+    let workspacePath = candidates.map((candidate) => workspacePathOf(candidate)).find((path) => path !== null) ?? null
+    // `bot work list` may spell the workspace as a short sub-worktree name only.
+    if (!workspacePath && work?.workspace) {
+      const byName = uniqueWorktreeByName.get(work.workspace.trim())
+      if (byName?.path) {
+        workspacePath = byName.path
+        // A short name carries no repo UUID prefix; borrow the matched worktree's full id instead.
+        if (!rawWorkspaceId || !rawWorkspaceId.includes('::')) rawWorkspaceId = byName.worktreeId
+      }
+    }
+    return { rawWorkspaceId, workspacePath, startOptionsRepo: detail?.worker?.startOptions?.repo ?? null }
+  }
+
+  const resolveRepoForDispatch = (dispatchId: string): string | null => {
+    const { rawWorkspaceId, workspacePath, startOptionsRepo } = workspaceIdentityOf(dispatchId)
+    const exact = workspacePath ? (worktreeByPath.get(workspacePath) ?? null) : null
+    // A bot home is never a project. Block all four fallback tiers before any of them can leak `Bots`.
+    if (
+      workspacePath &&
+      (isBotHomeWorktree(workspacePath, exact, input.gitProbes?.[workspacePath]) || isBotHomeLike(exact))
+    ) {
+      return null
+    }
+    // Tier 1: an exact live worktree path.
+    if (!isBotHomeLike(exact) && exact?.repo) return exact.repo
+    // Tier 2: the repo UUID prefix of the raw workspace id, even when its sub-worktree was deleted.
+    if (rawWorkspaceId) {
+      const at = rawWorkspaceId.indexOf('::')
+      const prefix = at >= 0 ? rawWorkspaceId.slice(0, at) : rawWorkspaceId
+      const byPrefix = repoByWorktreePrefix.get(prefix)
+      if (byPrefix) return byPrefix
+    }
+    // Tier 3: the main-repo path prefix (boundary-checked so `RepoAlpha2` never matches `RepoAlpha`).
+    if (workspacePath) {
+      const byMain = repoByMainPath(workspacePath)
+      if (byMain) return byMain
+    }
+    // Tier 4: the launch repo name, normalised to the known worktree's spelling and never `Bots`.
+    const repoOption = startOptionsRepo?.trim() ?? ''
+    if (repoOption && repoOption.toLowerCase() !== 'bots') return normalizeRepoName(repoOption)
+    return null
+  }
+
   const orchestrator = resolveBot(bots, input.orchestratorBot)
   const orchestratorChatIds = new Set<string>()
   if (orchestrator) {
@@ -1225,6 +1359,7 @@ export function buildGraph(input: GraphInput): GraphResult {
     const terminalSessionId = normalizeSessionId(
       detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
     )
+    const workspacePath = workspaceIdentityOf(dispatchId).workspacePath
     return {
       dispatchId,
       ...(raw?.taskId ? { taskId: raw.taskId } : {}),
@@ -1235,33 +1370,38 @@ export function buildGraph(input: GraphInput): GraphResult {
       ...(raw?.terminal ?? detail?.worker?.agentTerminalHandle
         ? { terminalId: (raw?.terminal ?? detail?.worker?.agentTerminalHandle) as string }
         : {}),
-      ...(workspacePathOf(raw?.workspace ?? work?.workspace) ? { workspacePath: workspacePathOf(raw?.workspace ?? work?.workspace) as string } : {}),
+      ...(workspacePath ? { workspacePath } : {}),
       ...(terminalSessionId ? { chatId: terminalSessionId } : {}),
       ...(isResolvedFailure(dispatchId) ? { superseded: true } : {}),
     }
   }
 
   const buildWorktreeNodes = (chatId: string, workers: WorkerNode[]): WorktreeNode[] => {
-    const byPath = new Map<string, RawWorktree | null>()
+    const byPath = new Map<string, { worktree: RawWorktree | null; dispatchId: string | null }>()
     for (const worker of workers) {
       if (worker.workspacePath && !byPath.has(worker.workspacePath)) {
-        byPath.set(worker.workspacePath, worktreeByPath.get(worker.workspacePath) ?? null)
+        byPath.set(worker.workspacePath, {
+          worktree: worktreeByPath.get(worker.workspacePath) ?? null,
+          dispatchId: worker.dispatchId,
+        })
       }
     }
     const own = worktreeBySession.get(chatId)
-    if (own?.path && !byPath.has(own.path)) byPath.set(own.path, own)
+    if (own?.path && !byPath.has(own.path)) byPath.set(own.path, { worktree: own, dispatchId: null })
 
     const nodes: WorktreeNode[] = []
-    for (const [path, worktree] of byPath) {
+    for (const [path, entry] of byPath) {
       const probe = input.gitProbes[path]
+      const worktree = entry.worktree
       // A bot home is not a project: its folder is never committed, merged or cleaned, so surfacing
       // it would make every closeout look dirty and hand the closeout bot a path it must not touch.
       if (isBotHomeWorktree(path, worktree, probe)) continue
+      const repo = worktree?.repo ?? (entry.dispatchId ? resolveRepoForDispatch(entry.dispatchId) : null)
       const pr = worktree?.linkedPR?.url ?? (worktree?.linkedPR?.number ? `#${worktree.linkedPR.number}` : null)
       nodes.push({
         path,
         chatId,
-        repo: worktree?.repo ?? null,
+        repo,
         branch: probe?.branch ?? worktree?.branch ?? null,
         pr,
         isMainWorktree: worktree?.isMainWorktree === true,
@@ -1475,7 +1615,7 @@ export function buildGraph(input: GraphInput): GraphResult {
           startedAt: worker.elapsedMs > 0 ? input.now - worker.elapsedMs : null,
           lastActivityAt: worker.elapsedMs > 0 ? input.now - worker.elapsedMs : null,
           status: flowStatusOfWorkState(worker.state),
-          projectName: worktree?.repo ?? null,
+          projectName: resolveRepoForDispatch(worker.dispatchId) ?? worktree?.repo ?? null,
           branch: worktree?.branch ?? null,
           worktreePath: workerPath,
           pr: null,
@@ -1657,7 +1797,6 @@ export function buildGraph(input: GraphInput): GraphResult {
     }
 
     const worktrees = nodes.flatMap((candidate) => candidate.worktrees)
-    const projects = [...new Set(worktrees.map((worktree) => worktree.repo).filter((repo): repo is string => Boolean(repo)))]
     const cardWorkers: WorkerNode[] = []
     const seenDispatch = new Set<string>()
     for (const candidate of nodes) {
@@ -1668,6 +1807,14 @@ export function buildGraph(input: GraphInput): GraphResult {
       }
     }
     cardWorkers.sort((left, right) => Number(right.active) - Number(left.active))
+    // A worker with no resolvable path (e.g. only `worker.startOptions.repo` names its repo) still
+    // contributes its project, so the card is never dropped from the filter.
+    const workerRepos = cardWorkers
+      .map((worker) => resolveRepoForDispatch(worker.dispatchId))
+      .filter((repo): repo is string => Boolean(repo))
+    const projects = [
+      ...new Set([...worktrees.map((worktree) => worktree.repo), ...workerRepos].filter((repo): repo is string => Boolean(repo))),
+    ]
     const branches = [...new Set(worktrees.map((worktree) => worktree.branch).filter((branch): branch is string => Boolean(branch)))]
 
     cards.push({

@@ -85,6 +85,8 @@ const AVATAR_CACHE_TTL_MS = 5 * 60_000
 const KEEP_HIGHLIGHT_MS = 3000
 const MAX_BOTS = 16
 const MAX_WORKER_DETAILS = 12
+/** Upper bound on the settled-detail cache; a periodic wipe is forbidden (it drops live cards). */
+const MAX_WORKER_DETAIL_CACHE = 500
 /** How many succeeded-but-unverifiable workers we (re)probe per refresh to prove a handoff. */
 const MAX_UNVERIFIABLE_DETAILS = 12
 /** At most this many `worker-show` probes run at once in one refresh, so a cold start or a failing
@@ -459,6 +461,23 @@ async function mapWithConcurrency<T>(
   await Promise.all(runners)
 }
 
+/**
+ * Keep the settled-detail cache bounded without ever wiping it: a periodic clear would drop every
+ * live card's project attribution. Only the oldest non-active entries are dropped; an entry a
+ * current card still links to is never evicted.
+ */
+export function evictWorkerDetailCache(
+  cache: Map<string, RawWorkerShow>,
+  activeDispatchIds: ReadonlySet<string>,
+  limit: number,
+): void {
+  if (cache.size <= limit) return
+  for (const dispatchId of cache.keys()) {
+    if (cache.size <= limit) return
+    if (!activeDispatchIds.has(dispatchId)) cache.delete(dispatchId)
+  }
+}
+
 const SETTLED_DISPATCH_STATES = new Set([
   'succeeded',
   'failed',
@@ -478,38 +497,108 @@ const CLOSED_ITEM_STATES = new Set(['done', 'canceled', 'cancelled'])
  * Which dispatch ids are worth a `worker-show` probe, most important first. `bot item list` returns
  * every historical dispatch (hundreds), so a plain prefix would spend the whole budget on a closed
  * item's old attempts and leave the live worker — or the latest open-item failure — with no detail,
- * degrading its name to `task_xxx`. Order: live or unsettled workers, then the newest dispatch of an
- * open item, and only then the closed history, newest first.
+ * degrading its name to `task_xxx`.
+ *
+ * The ordering is layered so no single Item can starve the others: every Item gets its best dispatch
+ * before any Item gets a second, and the second pass then fills the remaining history in global
+ * (tier then recency) order. Tier 0 is a live / unsettled worker, tier 1 an open Item or one whose
+ * session is still on a board card (even when its Item is `done` but the main card is unreclaimed),
+ * tier 2 the closed history. A dispatch whose settled detail is already cached is skipped: it needs
+ * no probe this round and is injected into `buildGraph` from the cache for free.
  */
-function orderDispatchesForDetails(input: {
+export function orderDispatchesForDetails(input: {
   itemsByBot: Record<string, RawItem[]>
   workers: RawWorker[]
+  /** Dispatch ids whose settled detail is already cached: no probe is needed this round. */
+  cachedDispatchIds?: Set<string>
+  /** Session ids on cards still shown on the board, so a done Item on a live card is reserved. */
+  retainedSessionChatIds?: Set<string>
 }): string[] {
   const workerByDispatch = new Map(input.workers.map((worker) => [worker.dispatchId, worker]))
-  const rows = new Map<string, { dispatchId: string; openItem: boolean; at: number }>()
+  const cached = input.cachedDispatchIds ?? new Set<string>()
+  const retained = input.retainedSessionChatIds ?? new Set<string>()
+
+  type Row = { dispatchId: string; openItem: boolean; retained: boolean; at: number }
+  const rowByDispatch = new Map<string, Row>()
+  const groupOfDispatch = new Map<string, string>()
+  const noteGroup = (groupKey: string, dispatchId: string): void => {
+    if (!groupOfDispatch.has(dispatchId)) groupOfDispatch.set(dispatchId, groupKey)
+  }
+
   for (const items of Object.values(input.itemsByBot)) {
     for (const item of items) {
       const open = !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+      const session = normalizeSessionId(item.chat?.id)
+      const isRetained = open || (session !== null && retained.has(session))
+      // Group by the owning session so one conversation with several Items cannot hog round 1;
+      // fall back to the Item when the Item carries no chat.
+      const groupKey = session ? `session:${session}` : `item:${item.uid}`
       for (const link of item.links ?? []) {
         if (link.kind !== 'dispatch' || !link.ref) continue
-        const row = rows.get(link.ref) ?? { dispatchId: link.ref, openItem: false, at: 0 }
+        const row = rowByDispatch.get(link.ref) ?? { dispatchId: link.ref, openItem: false, retained: false, at: 0 }
         row.openItem = row.openItem || open
+        row.retained = row.retained || isRetained
         row.at = Math.max(row.at, link.startedAt ?? 0, workerByDispatch.get(link.ref)?.startedAt ?? 0)
-        rows.set(link.ref, row)
+        rowByDispatch.set(link.ref, row)
+        noteGroup(groupKey, link.ref)
       }
     }
   }
-  const rank = (row: { dispatchId: string; openItem: boolean }): number => {
-    const worker = workerByDispatch.get(row.dispatchId)
-    if (!worker) return row.openItem ? 1 : 2
-    const state = (worker.state ?? '').trim().toLowerCase()
-    const live = (worker.liveness ?? 'live') === 'live'
-    if (live || !SETTLED_DISPATCH_STATES.has(state)) return 0
-    return row.openItem ? 1 : 2
+  // A worker with no Item link is its own group so it still gets a probe.
+  for (const worker of input.workers) {
+    const row =
+      rowByDispatch.get(worker.dispatchId) ??
+      { dispatchId: worker.dispatchId, openItem: false, retained: false, at: 0 }
+    row.at = Math.max(row.at, worker.startedAt ?? 0)
+    rowByDispatch.set(worker.dispatchId, row)
+    if (!groupOfDispatch.has(worker.dispatchId)) noteGroup(`worker:${worker.dispatchId}`, worker.dispatchId)
   }
-  return [...rows.values()]
-    .sort((left, right) => rank(left) - rank(right) || right.at - left.at)
-    .map((row) => row.dispatchId)
+
+  const tierOf = (dispatchId: string): number => {
+    const row = rowByDispatch.get(dispatchId)!
+    const worker = workerByDispatch.get(dispatchId)
+    if (worker) {
+      const state = (worker.state ?? '').trim().toLowerCase()
+      const live = (worker.liveness ?? 'live') === 'live'
+      if (live || !SETTLED_DISPATCH_STATES.has(state)) return 0
+    }
+    return row.openItem || row.retained ? 1 : 2
+  }
+
+  // Tier 2 is closed history that is not on any board card: its detail changes nothing the person
+  // sees, so probing it again every 15s is a pure CLI storm. Only tiers 0/1 are worth a probe.
+  const flat = [...rowByDispatch.keys()]
+    .filter((dispatchId) => !cached.has(dispatchId) && tierOf(dispatchId) < 2)
+    .sort((left, right) => tierOf(left) - tierOf(right) || rowByDispatch.get(right)!.at - rowByDispatch.get(left)!.at)
+
+  // A group that already has an effective cached detail counts as covered, so its first-round slot
+  // goes to a group that has none yet — that is what rotates >12 cards across rounds.
+  const groupCount = new Map<string, number>()
+  for (const [dispatchId, group] of groupOfDispatch) {
+    if (cached.has(dispatchId)) groupCount.set(group, (groupCount.get(group) ?? 0) + 1)
+  }
+
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  const push = (dispatchId: string): void => {
+    if (seen.has(dispatchId)) return
+    ordered.push(dispatchId)
+    seen.add(dispatchId)
+    const group = groupOfDispatch.get(dispatchId)
+    if (group) groupCount.set(group, (groupCount.get(group) ?? 0) + 1)
+  }
+  // Pass 0: a live / unsettled worker first — its detail changes every poll.
+  for (const dispatchId of flat) if (tierOf(dispatchId) === 0) push(dispatchId)
+  // Pass 1: one per uncovered group (its best dispatch in the global order), so no group is starved.
+  for (const dispatchId of flat) {
+    if (seen.has(dispatchId)) continue
+    const group = groupOfDispatch.get(dispatchId)
+    if (group && (groupCount.get(group) ?? 0) > 0) continue
+    push(dispatchId)
+  }
+  // Pass 2: the rest, still in global (tier then recency) order.
+  for (const dispatchId of flat) push(dispatchId)
+  return ordered
 }
 
 /** Two cleanup records name the same run when the stamp the user's action set is unchanged. */
@@ -930,11 +1019,64 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!lastWorktreePaths.has(path)) gitProbeCache.delete(path)
     }
 
+    const botHomes = orchestrator
+      ? worktrees.filter((worktree) => worktree.botHome === true && worktree.bot === orchestrator.name)
+      : []
+    const botHome = botHomes[0]
+    lastOrchestratorWorkspaceIds = new Set(botHomes.map((worktree) => worktree.worktreeId.toLowerCase()))
+    const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
+    const bindings = bindingsPath ? await client.readBindings(bindingsPath) : []
+
+    // Sessions still on a board card from the previous cycle (only roots that really are cards, not
+    // every historical tree), plus every active binding's downstream session so the very first cold
+    // poll already reserves a probe for a `done` Item on a live card.
+    const retainedSessionChatIds = new Set<string>()
+    const cardRootIds = new Set((lastSnapshot?.cards ?? []).map((card) => card.cardId))
+    for (const [rootId, tree] of lastTrees) {
+      if (!cardRootIds.has(rootId)) continue
+      for (const node of tree.nodes) retainedSessionChatIds.add(node.chatId)
+    }
+    for (const binding of bindings) {
+      const target = normalizeSessionId(binding.targetChatId)
+      if (target) retainedSessionChatIds.add(target)
+    }
+
+    // Every dispatch the current cards link to: used for cache reuse, eviction and the stale check.
+    const linkedDispatchIds = new Set<string>()
+    for (const items of Object.values(itemsByBot)) {
+      for (const item of items) {
+        for (const link of item.links ?? []) {
+          if (link.kind === 'dispatch' && link.ref) linkedDispatchIds.add(link.ref)
+        }
+      }
+    }
+    for (const worker of workers) linkedDispatchIds.add(worker.dispatchId)
+
     const workerDetails: Record<string, RawWorkerShow> = {}
     const workerByDispatch = new Map(workers.map((worker) => [worker.dispatchId, worker]))
+    // A succeeded-but-unverifiable worker's cached snapshot is only trusted once it proves the
+    // handoff; a stale (pre-handoff) entry must be re-probed, so it never enters the skip set.
+    const staleCachedDispatchIds = new Set<string>()
+    const effectiveCachedDispatchIds = new Set<string>()
+    for (const dispatchId of workerDetailCache.keys()) {
+      if (
+        isSucceededUnverifiable(workerByDispatch.get(dispatchId)) &&
+        !detailHasHandoff(workerDetailCache.get(dispatchId))
+      ) {
+        staleCachedDispatchIds.add(dispatchId)
+      } else {
+        effectiveCachedDispatchIds.add(dispatchId)
+      }
+    }
     // The probe budget goes to the dispatches that can still change the board, not to the first
-    // twelve ids `bot item list` happens to return.
-    const baseDispatches = orderDispatchesForDetails({ itemsByBot, workers }).slice(0, MAX_WORKER_DETAILS)
+    // twelve ids `bot item list` happens to return. An Item that already has an effective cached
+    // detail yields its first-round slot to a group that has none, so >12 cards keep rotating in.
+    const baseDispatches = orderDispatchesForDetails({
+      itemsByBot,
+      workers,
+      cachedDispatchIds: effectiveCachedDispatchIds,
+      retainedSessionChatIds,
+    }).slice(0, MAX_WORKER_DETAILS)
     // A succeeded-but-unverifiable worker is only a live-unknown red line when it did NOT hand its
     // terminal to a follow-up dispatch, and `worker-list` cannot prove that handoff on its own. Probe
     // those few rows so the watchdog reads the projection instead of guessing — bounded so a cold
@@ -944,14 +1086,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       .map((worker) => worker.dispatchId)
       .slice(0, MAX_UNVERIFIABLE_DETAILS)
     const detailDispatches = [...new Set([...baseDispatches, ...unverifiableDispatches])]
-    // Serve everything we can from cache first; a succeeded-but-unverifiable worker is only trusted
-    // once the cached snapshot proves the handoff, so a stale (pre-handoff) entry is bypassed and
-    // re-probed. Whatever still needs a probe is fetched through a bounded-concurrency pool.
+    // Serve everything we can from cache first; a stale handoff entry is bypassed and re-probed.
     const toProbe: string[] = []
     for (const dispatchId of detailDispatches) {
       const cached = workerDetailCache.get(dispatchId)
-      const stale = isSucceededUnverifiable(workerByDispatch.get(dispatchId)) && !detailHasHandoff(cached)
-      if (cached && !stale) {
+      if (cached && !staleCachedDispatchIds.has(dispatchId)) {
         workerDetails[dispatchId] = cached
       } else {
         toProbe.push(dispatchId)
@@ -965,17 +1104,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // keeps being re-checked instead of being frozen forever.
       const stillNeedsProof = isSucceededUnverifiable(workerByDispatch.get(dispatchId)) && !detailHasHandoff(detail)
       if (isSettledDetail(detail) && !stillNeedsProof) {
-        if (workerDetailCache.size > 200) workerDetailCache.clear()
         workerDetailCache.set(dispatchId, detail)
       }
       workerDetails[dispatchId] = detail
     })
+    // Reuse every cached settled detail for the dispatches the current cards link to: a dispatch that
+    // long ago left the `worker-list` 100-row window still names its project, at zero extra CLI cost.
+    for (const dispatchId of linkedDispatchIds) {
+      if (workerDetails[dispatchId]) continue
+      const cached = workerDetailCache.get(dispatchId)
+      if (cached) workerDetails[dispatchId] = cached
+    }
+    // Never clear the whole cache: a periodic wipe would drop live cards' project attribution. Evict
+    // oldest non-active entries only, and never an entry a current card still links to.
+    evictWorkerDetailCache(workerDetailCache, linkedDispatchIds, MAX_WORKER_DETAIL_CACHE)
 
-    const botHomes = orchestrator
-      ? worktrees.filter((worktree) => worktree.botHome === true && worktree.bot === orchestrator.name)
-      : []
-    const botHome = botHomes[0]
-    lastOrchestratorWorkspaceIds = new Set(botHomes.map((worktree) => worktree.worktreeId.toLowerCase()))
     // Another orchestrator owns a different set of terminals; the old ones must not linger.
     forgetOrchestratorTerminals(settings.orchestratorBot)
     const homeAgents = await Promise.all(
@@ -990,9 +1133,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         noteOrchestratorTerminal(agent.terminalId)
       }
     }
-    const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
-    const bindings = bindingsPath ? await client.readBindings(bindingsPath) : []
-
     // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
     // without the front end reading the disk. A bot with no local home falls back to initials.
     await resolveBotFaces(usedBots, worktrees, fresh)
@@ -1095,7 +1235,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     const treePaths = (tree: GraphResult['trees'][number]): void => {
       for (const node of tree.nodes) {
-        for (const worktree of node.worktrees) push(worktree.path)
+        for (const worktree of node.worktrees) {
+          // A deleted historical sub-worktree is a ghost: `git status` there only fails every poll
+          // and eats the 24-path budget. Probe it only while the checkout still exists on disk.
+          if (!lastWorktreePaths.has(worktree.path) && !existsSync(worktree.path)) continue
+          push(worktree.path)
+        }
       }
     }
     const focused = graph.focus.chatId

@@ -1643,3 +1643,380 @@ test('a real Git worktree that happens to live under the bots folder is kept', (
     'a listed Git worktree is still a project worktree',
   )
 })
+
+/* --------------------------------------------------- project attribution from workspace ids */
+
+/** A one-session card: the orchestrator root runs the single dispatch `ctx_w` from its own Item. */
+function soloCard(patch: Partial<GraphInput> = {}): GraphInput {
+  return {
+    now: NOW,
+    orchestratorBot: 'Orch',
+    bots: [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [
+        {
+          uid: 'item-root',
+          title: '根 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-root' },
+          links: [{ kind: 'dispatch', ref: 'ctx_w' }],
+        },
+      ],
+    },
+    workByBot: { 'bot-orch': [] },
+    worktrees: [],
+    workers: [
+      {
+        dispatchId: 'ctx_w',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        workspace: '',
+        startedAt: NOW - 5000,
+        terminal: 'term-w',
+      },
+    ],
+    workerDetails: {},
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    cardStates: {},
+    focusedWorkspace: null,
+    selectedChatId: null,
+    ...patch,
+  }
+}
+
+function cardOf(graph: ReturnType<typeof buildGraph>): NonNullable<ReturnType<typeof buildGraph>['cards'][number]> {
+  const found = graph.cards.find((candidate) => candidate.cardId === 'chat-root')
+  assert.ok(found, 'the root card exists')
+  return found!
+}
+
+const REPO_UUID = '11111111-1111-4111-8111-111111111111'
+
+test('a deleted sub-worktree keeps its repo via the raw workspace UUID prefix (RepoAlpha)', () => {
+  const deleted = '/repos/RepoAlpha/.worktrees/wt-feature-a'
+  const graph = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: `${REPO_UUID}::${deleted}`,
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees: [
+        {
+          worktreeId: `${REPO_UUID}::/repos/RepoAlpha`,
+          path: '/repos/RepoAlpha',
+          repo: 'RepoAlpha',
+          branch: 'main',
+          isMainWorktree: true,
+        },
+        botHomeWt('Orch', 'bot-home', '/repos/.orca/bots/orch'),
+      ],
+      workerDetails: { ctx_w: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-root' }] } } },
+    }),
+  )
+  const card = cardOf(graph)
+  assert.deepEqual(card.projects, ['RepoAlpha'], 'the deleted sub-worktree still names its project')
+  assert.equal(card.embeddedNodes[0]?.projectName, 'RepoAlpha', 'the worker node names the project too')
+  assert.ok(!card.projects.includes('Bots'), 'the bot home never leaks a「Bots」project')
+})
+
+test('a deleted sub-worktree without a UUID prefix resolves via the main-repo path prefix', () => {
+  const matched = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: '/repos/RepoAlpha/.worktrees/wt-feature-a',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees: [{ worktreeId: 'wt-main', path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true }],
+    }),
+  )
+  assert.deepEqual(cardOf(matched).projects, ['RepoAlpha'])
+
+  // A sibling whose name merely shares the prefix must NOT match: `/repos/RepoAlpha2` ≠ `/repos/RepoAlpha`.
+  const sibling = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: '/repos/RepoAlpha2/.worktrees/wt-feature-a',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees: [{ worktreeId: 'wt-main', path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true }],
+    }),
+  )
+  assert.deepEqual(cardOf(sibling).projects, [], 'a sibling path sharing only the prefix is not the project')
+})
+
+test('a dispatch dropped from worker-list still shows its project from the cached worker-show detail', () => {
+  const deleted = '/repos/RepoAlpha/.worktrees/wt-feature-a'
+  const worktrees = [{ worktreeId: `${REPO_UUID}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true }]
+
+  const viaProjection = buildGraph(
+    soloCard({
+      workers: [],
+      worktrees,
+      workerDetails: { ctx_w: { projection: { workspace: { id: `${REPO_UUID}::${deleted}` } } } },
+    }),
+  )
+  assert.deepEqual(cardOf(viaProjection).projects, ['RepoAlpha'], 'projection.workspace.id names the repo')
+
+  const viaTerminal = buildGraph(
+    soloCard({
+      workers: [],
+      worktrees,
+      workerDetails: { ctx_w: { terminalResource: { worktreeId: `${REPO_UUID}::${deleted}` } } },
+    }),
+  )
+  assert.deepEqual(cardOf(viaTerminal).projects, ['RepoAlpha'], 'terminalResource.worktreeId names the repo')
+
+  const viaStartOptions = buildGraph(
+    soloCard({
+      workers: [],
+      worktrees,
+      workerDetails: { ctx_w: { worker: { startOptions: { repo: 'RepoAlpha' } } } },
+    }),
+  )
+  assert.deepEqual(
+    cardOf(viaStartOptions).projects,
+    ['RepoAlpha'],
+    'worker.startOptions.repo attributes a worker that has no resolvable workspace path',
+  )
+})
+
+test('a dispatch dropped from worker-list resolves its repo from a globally unique sub-worktree short name', () => {
+  const worktrees = [
+    { worktreeId: 'sl::/repos/RepoBeta', path: '/repos/RepoBeta', repo: 'RepoBeta', isMainWorktree: true },
+    {
+      worktreeId: 'sl::/repos/RepoBeta/.worktrees/wt-feature-b',
+      path: '/repos/RepoBeta/.worktrees/wt-feature-b',
+      repo: 'RepoBeta',
+      branch: 'wt-feature-b',
+    },
+  ]
+  const graph = buildGraph(
+    soloCard({
+      workers: [],
+      worktrees,
+      workerDetails: {},
+      workByBot: {
+        'bot-orch': [
+          {
+            id: 'work-1',
+            title: '浏览器方案',
+            state: 'working',
+            dispatchId: 'ctx_w',
+            workspace: 'wt-feature-b',
+            startedAt: NOW - 5000,
+          },
+        ],
+      },
+    }),
+  )
+  assert.deepEqual(cardOf(graph).projects, ['RepoBeta'], 'the unique sub-worktree short name names the repo')
+
+  // Two repos with the same sub-worktree name are ambiguous: never guess.
+  const ambiguous = buildGraph(
+    soloCard({
+      workers: [],
+      workerDetails: {},
+      worktrees: [
+        { worktreeId: 'a::/repoA', path: '/repoA', repo: 'RepoA', isMainWorktree: true },
+        { worktreeId: 'b::/repoB', path: '/repoB', repo: 'RepoB', isMainWorktree: true },
+        { worktreeId: 'a::/repoA/.worktrees/feat-x', path: '/repoA/.worktrees/feat-x', repo: 'RepoA' },
+        { worktreeId: 'b::/repoB/.worktrees/feat-x', path: '/repoB/.worktrees/feat-x', repo: 'RepoB' },
+      ],
+      workByBot: {
+        'bot-orch': [{ id: 'work-1', title: 'x', state: 'working', dispatchId: 'ctx_w', workspace: 'feat-x', startedAt: NOW - 5000 }],
+      },
+    }),
+  )
+  assert.deepEqual(cardOf(ambiguous).projects, [], 'a cross-repo duplicate short name must not be guessed')
+
+  // `main` is never a unique short name.
+  const mainName = buildGraph(
+    soloCard({
+      workers: [],
+      workerDetails: {},
+      worktrees: [{ worktreeId: 'a::/repoA/main', path: '/repoA/main', repo: 'RepoA' }],
+      workByBot: {
+        'bot-orch': [{ id: 'work-1', title: 'x', state: 'working', dispatchId: 'ctx_w', workspace: 'main', startedAt: NOW - 5000 }],
+      },
+    }),
+  )
+  assert.deepEqual(cardOf(mainName).projects, [], 'a「main」short name is excluded from the name index')
+})
+
+test('a card whose title mentions repoalpha never invents a RepoAlpha project', () => {
+  const graph = buildGraph(
+    soloCard({
+      chatsByBot: {
+        'bot-orch': [
+          {
+            id: 'chat-root',
+            title: '[orca-plugins] 修复看板项目筛选漏 repoalpha 问题',
+            lastActivityAt: NOW - 1000,
+            home: false,
+            closed: false,
+          },
+        ],
+      },
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'op::/repos/orca-plugins/.worktrees/task-flow',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees: [
+        { worktreeId: 'op::/repos/orca-plugins', path: '/repos/orca-plugins', repo: 'orca-plugins', isMainWorktree: true },
+        { worktreeId: 'op::/repos/orca-plugins/.worktrees/task-flow', path: '/repos/orca-plugins/.worktrees/task-flow', repo: 'orca-plugins', branch: 'task-flow' },
+      ],
+    }),
+  )
+  const card = cardOf(graph)
+  assert.deepEqual(card.projects, ['orca-plugins'], 'the real worktree decides the project, not the title')
+  assert.ok(!card.projects.includes('RepoAlpha'), 'a title substring never becomes a project')
+})
+
+test('a bot home never leaks「Bots」into card.projects or a worker projectName', () => {
+  const viaHome = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'bot-home::/repos/.orca/bots/secretary',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees: [
+        { worktreeId: 'bot-home', path: '/repos/.orca/bots/secretary', repo: 'Bots', bot: 'Orch', botHome: true },
+      ],
+    }),
+  )
+  const card = cardOf(viaHome)
+  assert.deepEqual(card.projects, [], 'a bot home is never a project')
+  assert.ok(
+    !card.embeddedNodes.some((node) => node.projectName === 'Bots'),
+    'a bot home never reaches a worker projectName',
+  )
+
+  // A launch repo of「bots」/ whitespace must not slip through the fourth fallback tier either.
+  for (const repo of ['bots', 'BOTS', '   ']) {
+    const graph = buildGraph(
+      soloCard({ workers: [], worktrees: [], workerDetails: { ctx_w: { worker: { startOptions: { repo } } } } }),
+    )
+    assert.deepEqual(cardOf(graph).projects, [], `startOptions.repo=${JSON.stringify(repo)} never leaks`)
+  }
+})
+
+test('an empty raw workspace never hides a detail workspace, and a bare UUID still hits the repo prefix', () => {
+  const worktrees = [
+    { worktreeId: `${REPO_UUID}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true },
+  ]
+  const viaProjection = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: '',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees,
+      // Not under the main repo: only the UUID prefix can resolve it.
+      workerDetails: { ctx_w: { projection: { workspace: { id: `${REPO_UUID}::/elsewhere/wt-feature-a` } } } },
+    }),
+  )
+  assert.deepEqual(cardOf(viaProjection).projects, ['RepoAlpha'], 'an empty raw workspace does not short-circuit')
+
+  const viaBareUuid = buildGraph(
+    soloCard({ workers: [], worktrees, workerDetails: { ctx_w: { projection: { workspace: { id: REPO_UUID } } } } }),
+  )
+  assert.deepEqual(cardOf(viaBareUuid).projects, ['RepoAlpha'], 'a bare UUID still matches the worktree-id prefix')
+})
+
+test('Windows paths, drive-letter case and trailing slashes still resolve the repo', () => {
+  const graph = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'C:\\Repos\\RepoAlpha\\.worktrees\\wt-feature-a',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      worktrees: [
+        {
+          worktreeId: 'wt-main',
+          path: 'c:/Repos/RepoAlpha/',
+          repo: 'RepoAlpha',
+          isMainWorktree: true,
+        },
+      ],
+    }),
+  )
+  assert.deepEqual(cardOf(graph).projects, ['RepoAlpha'], 'drive case, backslashes and trailing slash all match')
+})
+
+test('the detail workspace branches (worktreeId / resolvedWorktreeId / effects) each name the repo', () => {
+  const deleted = '/repos/RepoAlpha/.worktrees/wt-feature-a'
+  const worktrees = [
+    { worktreeId: `${REPO_UUID}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', isMainWorktree: true },
+  ]
+  const cases: Record<string, GraphInput['workerDetails']> = {
+    worktreeId: { ctx_w: { worker: { worktreeId: `${REPO_UUID}::${deleted}` } } },
+    resolvedWorktreeId: { ctx_w: { worker: { startOptions: { resolvedWorktreeId: `${REPO_UUID}::${deleted}` } } } },
+    effects: { ctx_w: { worker: { effects: [{ kind: 'worktree', id: `${REPO_UUID}::${deleted}` }] } } },
+  }
+  for (const [branch, workerDetails] of Object.entries(cases)) {
+    const graph = buildGraph(soloCard({ workers: [], worktrees, workerDetails }))
+    assert.deepEqual(cardOf(graph).projects, ['RepoAlpha'], `the ${branch} branch names the repo`)
+  }
+
+  // Tier 4 normalises a launch repo's case to the known worktree spelling.
+  const viaStartOptions = buildGraph(
+    soloCard({ workers: [], worktrees, workerDetails: { ctx_w: { worker: { startOptions: { repo: 'repoalpha' } } } } }),
+  )
+  assert.deepEqual(cardOf(viaStartOptions).projects, ['RepoAlpha'], 'repo case is normalised to the known spelling')
+})
