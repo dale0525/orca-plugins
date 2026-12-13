@@ -7,6 +7,7 @@ import {
   NO_REPLY_HINT,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
+  isConfirmedNonGit,
   type BindingRow,
   type BoardCard,
   type GitProbe,
@@ -833,6 +834,10 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
     }
 
     const probe = input.gitProbes[path]
+    // A ghost gone from disk, or a confirmed non-Git folder, is not an orphan worktree to report:
+    // skip it so it is never mislabeled「无上游分支」.
+    if (probe?.missing) continue
+    if (probe && isConfirmedNonGit(probe)) continue
     const reasons: string[] = []
     let verdict: string
     if (!probe) {

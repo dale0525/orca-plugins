@@ -254,11 +254,73 @@ test('a worktree without an upstream degrades to hasUpstream false and zero ahea
   assert.equal(calls.length, 3, 'no rev-list is attempted without an upstream')
 })
 
-test('a path that is not a repository reports the reason instead of throwing', async () => {
+test('a path that is not a repository is reported as non-Git with no probe error', async () => {
+  // A folder that exists but is not a Git repo has no Git changes to protect: `isRepo: false`, no
+  // `probeError`, so the closeout passes it instead of blocking on a fake「Git 变动」.
   const { execFile } = fakeExec(() => fail('fatal: not a git repository (or any of the parent directories)'))
   const probe = await probeGit(execFile, '/tmp/not-a-repo')
   assert.equal(probe.isRepo, false)
-  assert.match(probe.error ?? '', /not a git repository/)
+  assert.equal(probe.error, undefined)
+  assert.equal(probe.missing, undefined)
+})
+
+test('a path gone from disk is a ghost (missing), never a probe error', async () => {
+  // ENOENT from `git -C <path>` names 「No such file or directory」: an externally reclaimed ghost.
+  const { execFile } = fakeExec(() =>
+    fail("fatal: cannot change to '/repo/.worktrees/gone': No such file or directory"),
+  )
+  const probe = await probeGit(execFile, '/repo/.worktrees/gone')
+  assert.equal(probe.missing, true)
+  assert.equal(probe.error, undefined)
+  assert.equal(probe.isRepo, false)
+})
+
+test('a permission failure stays a real probe error, never mistaken for a missing path', async () => {
+  // A real existing directory so `pathPresenceOf` reports「present」— a permission error must stay an
+  // error, never be downgraded to a deleted ghost.
+  const dir = mkdtempSync(join(tmpdir(), 'task-flow-eacces-'))
+  try {
+    const { execFile } = fakeExec(() => fail(`fatal: cannot change to '${dir}': Permission denied`))
+    const probe = await probeGit(execFile, dir)
+    assert.equal(probe.missing, undefined, 'EACCES must not be read as ENOENT')
+    assert.match(probe.error ?? '', /Permission denied/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a missing git binary (spawn ENOENT) stays a real probe error, never a deleted worktree', async () => {
+  // `spawn git ENOENT` has nothing to do with the worktree path: it must NOT be waved through as a
+  // ghost, or a broken git install would silently disable the dirty-state protection.
+  const { execFile } = fakeExec(() => fail('spawn git ENOENT'))
+  const probe = await probeGit(execFile, '/repo/.worktrees/pm')
+  assert.notEqual(probe.missing, true, 'a missing git binary is not a missing worktree')
+  assert.match(probe.error ?? '', /ENOENT|spawn git/i)
+})
+
+test('a corrupted linked worktree is a probe error, not a non-Git folder', async () => {
+  // `fatal: not a git repository: /old/.git/worktrees/x` lacks the「or any of the parent」clause that
+  // marks a genuine non-Git folder, so it must stay a `probeError` (never `isRepo: false` clean).
+  const { execFile } = fakeExec(() => fail('fatal: not a git repository: /old/.git/worktrees/x'))
+  const probe = await probeGit(execFile, '/repo/.worktrees/broken')
+  assert.equal(probe.isRepo, false)
+  assert.ok(probe.error, 'a corrupted linked worktree reports a probe error')
+  assert.equal(probe.missing, undefined)
+})
+
+test('probeGit runs git under a stable C locale so its diagnostics are always matchable', async () => {
+  const seen: { env?: Record<string, string | undefined> }[] = []
+  const execFile: ExecFileFn = async (_file, args, options) => {
+    seen.push(options)
+    if (args[2] === 'status') return ok('')
+    if (args[2] === 'rev-parse' && args[4] === '@{u}') return fail('no upstream')
+    if (args[2] === 'rev-parse') return ok('main\n')
+    return fail('unexpected')
+  }
+  await probeGit(execFile, '/repo/wt')
+  assert.equal(seen[0]?.env?.LC_ALL, 'C')
+  assert.equal(seen[0]?.env?.LANG, 'C')
+  assert.equal(seen[0]?.env?.LANGUAGE, 'C')
 })
 
 test('porcelain parsing keeps rename targets and strips quotes', () => {

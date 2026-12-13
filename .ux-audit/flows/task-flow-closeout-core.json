@@ -1,0 +1,55 @@
+{
+  "name": "task-flow-closeout-core",
+  "description": "Task Flow 收尾护栏核心路径（B7 完成收尾预检 → 脏态收尾保护确认弹窗 → 档位 B 与受影响会话渲染 → 关闭弹窗）。运行于项目自带 preview mock（default 场景，真实脏 worktree + 活跃 Worker）。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "open-board",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440",
+      "expect": { "visible": "创建待办" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "click-finish-closeout",
+      "action": "click",
+      "target": "[data-action=finish-card][data-card-id=chat-root]",
+      "screenshot": "viewport"
+    },
+    {
+      "name": "wait-preflight-modal",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "assert-closeout-dialog",
+      "action": "assert",
+      "expect": { "visible": "收尾保护确认" },
+      "probe": ["overflow", "console"],
+      "screenshot": "viewport"
+    },
+    {
+      "name": "assert-tier-b-offered",
+      "action": "assert",
+      "expect": { "visible": "顺便合并 PR 并清理已合并分支与 Worktree（档位 B）" }
+    },
+    {
+      "name": "assert-affected-sessions",
+      "action": "assert",
+      "expect": { "visible": "受影响会话与 Worker" }
+    },
+    {
+      "name": "close-dialog",
+      "action": "click",
+      "target": "[data-role=modal-close]"
+    },
+    {
+      "name": "assert-back-on-board",
+      "action": "assert",
+      "expect": { "visible": "创建待办" }
+    }
+  ]
+}

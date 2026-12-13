@@ -3,7 +3,7 @@
 // blanks the board. Writes go through `execFile` argument arrays only — never a shell string — and
 // multi-line bodies travel through a temporary file passed with `--body-file`.
 import { execFile as execFileCallback } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -32,8 +32,23 @@ export type ExecFileResult = { stdout: string; stderr: string; code: number }
 export type ExecFileFn = (
   file: string,
   args: string[],
-  options: { timeoutMs: number; maxBuffer?: number },
+  options: { timeoutMs: number; maxBuffer?: number; env?: Record<string, string | undefined> },
 ) => Promise<ExecFileResult>
+
+/**
+ * A path's presence on disk. Only a clear ENOENT (`no such file` / `ENOTDIR`) counts as「absent」: any
+ * other failure (EACCES, a transient IO error) is「unknown」and must never prune a real worktree.
+ */
+export function pathPresenceOf(path: string): 'present' | 'absent' | 'unknown' {
+  try {
+    statSync(path)
+    return 'present'
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent'
+    return 'unknown'
+  }
+}
 
 const DEFAULT_TIMEOUT_MS = 15_000
 const GIT_TIMEOUT_MS = 8_000
@@ -221,6 +236,7 @@ export function createExecFile(
           maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES,
           windowsHide: true,
           encoding: 'utf8',
+          env: options.env ?? env,
           ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         },
         (error, stdout, stderr) => {
@@ -956,7 +972,9 @@ export async function probeGit(
     isDirty: false,
     changedFiles: [],
   }
-  const git = (args: string[]) => execFile('git', ['-C', path, ...args], { timeoutMs })
+  // Force a stable C locale so git's diagnostics are always matched below, whatever the host locale.
+  const gitEnv = { ...process.env, LC_ALL: 'C', LANG: 'C', LANGUAGE: 'C' }
+  const git = (args: string[]) => execFile('git', ['-C', path, ...args], { timeoutMs, env: gitEnv })
 
   let status: ExecFileResult
   try {
@@ -966,6 +984,21 @@ export async function probeGit(
   }
   if (status.code !== 0) {
     const reason = status.stderr.trim().split('\n')[0] ?? ''
+    const detail = status.stderr
+    // A directory that exists but is not a Git repository has no Git changes to protect: report
+    // `isRepo: false` with no error so the caller treats it as clean, never as a broken probe. The
+    // regex is deliberately tight: a corrupted linked worktree reports
+    // `fatal: not a git repository: /old/.git/worktrees/x` (no「or any of the parent」clause), which
+    // must stay a real probe error, not be waved through as a non-Git folder.
+    if (/not a git repository \(or any (?:of the parent|parent)/i.test(detail)) {
+      return { ...base, isRepo: false }
+    }
+    // A ghost is only confirmed when `git -C` could not even enter the directory AND the disk check
+    // agrees it is gone. A bare「ENOENT」is never matched: `spawn git ENOENT` (a missing git binary)
+    // and EACCES both stay real probe errors so the dirty-state protection is never bypassed.
+    if (/cannot change to|cannot chdir|unable to change/i.test(detail) && pathPresenceOf(path) === 'absent') {
+      return { ...base, missing: true }
+    }
     return { ...base, error: reason.slice(0, 300) || `git status 退出码 ${status.code}` }
   }
 

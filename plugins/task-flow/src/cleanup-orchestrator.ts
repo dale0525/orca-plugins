@@ -5,6 +5,7 @@
 // Nothing here deletes a worktree or a line of local code.
 import {
   CLEANUP_MARKER,
+  isConfirmedNonGit,
   type CleanupOutcome,
   type CleanupRequest,
   type CleanupState,
@@ -96,6 +97,9 @@ function worktreeNodesOf(
       if (byPath.has(worktree.path)) continue
       if (excluded.has(worktree.path)) continue
       const probe = gitProbes[worktree.path]
+      // A path gone from disk is a ghost reclaimed externally: never show it in the modal or ask the
+      // closeout bot to clean a folder that no longer exists.
+      if (probe?.missing) continue
       byPath.set(worktree.path, {
         ...worktree,
         branch: probe?.branch ?? worktree.branch,
@@ -103,6 +107,9 @@ function worktreeNodesOf(
         changedFiles: probe?.changedFiles ?? worktree.changedFiles,
         aheadCount: probe?.aheadCount ?? worktree.aheadCount,
         hasUpstream: probe?.hasUpstream ?? worktree.hasUpstream,
+        // Only a probe that SUCCEEDED may set `isRepo`: a failed probe (EACCES / timeout) carries a
+        // `probeError` and must never be downgraded to「非 Git 目录」, or its dirtiness would be hidden.
+        ...(probe && probe.isRepo !== undefined && !probe.error ? { isRepo: probe.isRepo } : {}),
         ...(probe?.error ? { probeError: probe.error } : {}),
       })
     }
@@ -112,7 +119,18 @@ function worktreeNodesOf(
 
 function isWorktreeClean(worktree: CloseoutInspection['worktrees'][number]): boolean {
   if (worktree.probeError) return false
+  // A confirmed non-Git folder (isRepo === false with no exec error) has no Git changes to protect.
+  if (isConfirmedNonGit(worktree)) return true
   return !worktree.isDirty && worktree.aheadCount === 0 && worktree.hasUpstream
+}
+
+/**
+ * The worktrees a closeout can actually operate on: everything except a *confirmed* non-Git folder.
+ * A worktree with a real `probeError` (EACCES / timeout) stays in the set, so it keeps the protection
+ * and is never silently dropped from the delegation.
+ */
+export function closeableWorktrees(inspection: CloseoutInspection): CloseoutInspection['worktrees'] {
+  return inspection.worktrees.filter((worktree) => !isConfirmedNonGit(worktree))
 }
 
 function worktreeReasons(worktree: CloseoutInspection['worktrees'][number]): string[] {
@@ -121,6 +139,8 @@ function worktreeReasons(worktree: CloseoutInspection['worktrees'][number]): str
     reasons.push(`${worktree.path} 的 Git 探测失败：${worktree.probeError}`)
     return reasons
   }
+  // A confirmed non-Git folder has no Git changes at all: never a dirty reason.
+  if (isConfirmedNonGit(worktree)) return reasons
   if (worktree.isDirty) {
     const files = worktree.changedFiles
       .slice(0, 8)
@@ -192,6 +212,12 @@ export function inspectCleanup(input: InspectInput): CloseoutInspection {
   }
   for (const worktree of worktrees) reasons.push(...worktreeReasons(worktree))
 
+  // 2A: clean, Git-tracked, non-main child worktrees a person may optionally clean up too. A clean
+  // main worktree or a non-Git folder is deliberately never offered here.
+  const cleanChildWorktrees = worktrees.filter(
+    (worktree) => isWorktreeClean(worktree) && !isConfirmedNonGit(worktree) && !worktree.isMainWorktree,
+  )
+
   return {
     cardId: input.cardId,
     isClean: activeWorkers.length === 0 && worktrees.every(isWorktreeClean),
@@ -199,6 +225,7 @@ export function inspectCleanup(input: InspectInput): CloseoutInspection {
     activeWorkers,
     settledWorkers,
     worktrees,
+    cleanChildWorktrees,
     reasons,
   }
 }
@@ -238,22 +265,48 @@ export function buildCleanupHandoffBody(session: DownstreamSession): string {
   ].join('\n')
 }
 
-export function buildCloseoutRequestSubject(inspection: CloseoutInspection, tier: CloseoutTier): string {
-  const branch = inspection.worktrees[0]?.branch ?? 'worktree'
-  return `[task-flow:closeout:${tier}] 精准收尾 ${branch}（${inspection.worktrees.length} 个 worktree）`
+export function buildCloseoutRequestSubject(
+  inspection: CloseoutInspection,
+  requestedTier: CloseoutTier,
+): string {
+  const tier = closeoutTierForInspection(inspection, requestedTier)
+  const worktrees = closeableWorktrees(inspection)
+  const branch = worktrees[0]?.branch ?? 'worktree'
+  return `[task-flow:closeout:${tier}] 精准收尾 ${branch}（${worktrees.length} 个 worktree）`
+}
+
+/**
+ * The tier a closeout can really run at. When every closeable worktree is the main worktree, a tier B
+ * request would ask the closeout bot to delete branches/worktrees — which must never happen to a main
+ * worktree — so the actual semantics are downgraded to tier A (precise commit + push only).
+ */
+export function closeoutTierForInspection(
+  inspection: CloseoutInspection,
+  requested: CloseoutTier,
+): CloseoutTier {
+  const worktrees = closeableWorktrees(inspection)
+  const hasChildWorktree = worktrees.some((worktree) => !worktree.isMainWorktree)
+  return worktrees.length > 0 && !hasChildWorktree ? 'A' : requested
 }
 
 /**
  * The structured closeout request: exactly which worktrees, which files, how many unpushed commits,
- * and what the two tiers allow. Tier A only commits and pushes the listed changes; tier B may also
- * merge the PR and clean the merged branch and worktree.
+ * and what the two tiers allow. A main worktree is always restricted to tier A precise commit + push
+ * — no branch or worktree deletion, no branch switch — even when tier B was requested.
  */
 export function buildCloseoutRequestBody(input: {
   inspection: CloseoutInspection
   tree: SessionRelationTree
   tier: CloseoutTier
 }): string {
-  const { inspection, tree, tier } = input
+  const { inspection, tree } = input
+  // The effective tier is always derived here too, so a downgraded all-main request can never leak a
+  // `[task-flow:closeout:B]` marker or「合并/清理」wording into the body.
+  const tier = closeoutTierForInspection(inspection, input.tier)
+  const worktrees = closeableWorktrees(inspection)
+  const childWorktrees = worktrees.filter((worktree) => !worktree.isMainWorktree)
+  const hasMainWorktree = worktrees.some((worktree) => worktree.isMainWorktree)
+  const allMain = worktrees.length > 0 && childWorktrees.length === 0
   const lines: string[] = []
   lines.push(`[task-flow:closeout:${tier}] 收尾请求`)
   // The task's own title, never the request subject: the subject carries the `[task-flow:closeout:A]`
@@ -265,20 +318,44 @@ export function buildCloseoutRequestBody(input: {
   if (tier === 'A') {
     lines.push('- 档位 A：仅精准清理临时文件并提交推送，不改分支、不合并 PR、不删除 worktree。')
     lines.push('- 只提交下面列出的变更文件；不要 `git add -A`，不要提交无关改动。')
+    if (hasMainWorktree) {
+      lines.push(
+        '- 本次含主 worktree：对主 worktree 只能执行上述档位 A 提交推送，**严禁删除主 worktree、严禁删除或切换主分支**。',
+      )
+    }
   } else {
-    lines.push('- 档位 B：在档位 A 的基础上，按条件合并 PR，并清理已合并的分支与 worktree。')
+    lines.push(
+      '- 档位 B：在档位 A 的基础上，按条件合并 PR，并清理已合并的分支与 worktree（仅限下方「可清理的非主子 worktree」）。',
+    )
     lines.push('- 合并前必须确认 CI 通过且没有冲突；有冲突就停下来回报，不要强推。')
+    if (hasMainWorktree) {
+      lines.push(
+        '- 本次含主 worktree：**主 worktree 仅允许档位 A 精准清理临时文件并提交推送，严禁删除主 worktree、严禁删除或切换主分支**；档位 B 的合并与清理只针对可清理的非主子 worktree。',
+      )
+    }
+  }
+  if (allMain) {
+    lines.push(
+      '- 注意：本次待收尾的 worktree 全部是主 worktree，已自动限定为不删除任何分支或 worktree，仅做精准提交推送。',
+    )
   }
   lines.push('- 无论哪个档位，都不要删除本地未提交的代码，不要 `git reset --hard`、不要 `git clean -fdx`。')
   lines.push('')
   lines.push('## 受影响 worktree')
-  for (const worktree of inspection.worktrees) {
+  for (const worktree of worktrees) {
     lines.push(`- 绝对路径：${worktree.path}`)
     lines.push(`  - 分支：${worktree.branch ?? '（未知）'}`)
     lines.push(`  - PR：${worktree.pr ?? '（无）'}`)
     lines.push(`  - 未推送提交数：${worktree.aheadCount}`)
     lines.push(`  - 是否有上游分支：${worktree.hasUpstream ? '是' : '否'}`)
     lines.push(`  - 是否主 worktree：${worktree.isMainWorktree ? '是' : '否'}`)
+    if (worktree.isMainWorktree) {
+      lines.push('  - 角色：主 worktree（仅提交推送，严禁删除或切换主分支）')
+    } else if (tier === 'B') {
+      lines.push('  - 角色：可清理的非主 worktree（档位 B 可按条件合并 PR 并清理）')
+    } else {
+      lines.push('  - 角色：可清理的非主 worktree')
+    }
     if (worktree.changedFiles.length === 0) {
       lines.push('  - 变更文件：无')
     } else {
@@ -323,72 +400,81 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
   const warnings: string[] = []
 
   if (request.mode === 'delegate_closeout_then_clean') {
-    const tier: CloseoutTier = request.closeoutTier === 'B' ? 'B' : 'A'
-    const target = input.closeoutBot ?? (input.fallbackChat ? { botId: input.fallbackChat.botId, botName: input.fallbackChat.botName } : null)
-    if (!target) {
-      const message = '未配置收尾 Bot，也找不到该任务的一级执行 Bot 会话，无法委派收尾'
+    // 0-worktree guard (A5): a closeout only makes sense when there is a Git worktree to clean. When
+    // the card has none (zero worktrees, or only non-Git folders), a delegation would send an empty
+    // 「0 个 worktree」request — degrade to the standard cascade instead of that noise.
+    const gitWorktrees = closeableWorktrees(inspection)
+    if (gitWorktrees.length > 0) {
+      const tier: CloseoutTier = closeoutTierForInspection(
+        inspection,
+        request.closeoutTier === 'B' ? 'B' : 'A',
+      )
+      const target = input.closeoutBot ?? (input.fallbackChat ? { botId: input.fallbackChat.botId, botName: input.fallbackChat.botName } : null)
+      if (!target) {
+        const message = '未配置收尾 Bot，也找不到该任务的一级执行 Bot 会话，无法委派收尾'
+        return {
+          cardId: request.cardId,
+          cleanupState: 'blocked',
+          message,
+          pendingChatIds: [],
+          state: cleanupStateOf(request, 'blocked', now, message, []),
+          warnings,
+        }
+      }
+      const subject = buildCloseoutRequestSubject(inspection, tier)
+      const body = buildCloseoutRequestBody({ inspection, tree, tier })
+      const chat = input.closeoutBot ? 'new' : input.fallbackChat?.chatId
+      // Nobody may keep writing into the worktrees the closeout bot is about to commit.
+      for (const worker of inspection.activeWorkers) {
+        const ok = await io.stopWorker(worker.dispatchId)
+        if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
+      }
+      const sent = await io.sendHandoff({
+        bot: target.botName || target.botId,
+        ...(chat ? { chat } : {}),
+        subject,
+        body,
+        type: 'handoff',
+      })
+      if (!sent.ok) {
+        const message = `收尾委派发送失败：${sent.message}`
+        return {
+          cardId: request.cardId,
+          cleanupState: 'blocked',
+          message,
+          pendingChatIds: [],
+          state: cleanupStateOf(request, 'blocked', now, message, []),
+          warnings,
+        }
+      }
+      const message = `已把档位 ${tier} 收尾请求委派给 ${target.botName || target.botId}，等待其回报后再次只读探测 Git`
+      // `--chat new` receipts usually carry no chat id: resolve it so `advanceCleanups` can watch the
+      // closeout chat's reply instead of waiting out the 600s timeout.
+      const newChatId = chat === 'new' ? await io.resolveNewChatId(sent) : ''
+      // Without a new chat there is no id in the send receipt; the executor's own chat is the target.
+      const closeoutChatId =
+        newChatId || sent.message || (input.closeoutBot ? '' : (input.fallbackChat?.chatId ?? ''))
+      // A reused executor chat may already hold an old reply: remember it, so only a new one counts as
+      // the closeout reporting back.
+      const baseline = chat === 'new' ? undefined : (input.fallbackChat?.lastSaid ?? '')
       return {
         cardId: request.cardId,
-        cleanupState: 'blocked',
+        cleanupState: 'closing_out',
         message,
         pendingChatIds: [],
-        state: cleanupStateOf(request, 'blocked', now, message, []),
+        ...(closeoutChatId ? { closeoutChatId } : {}),
+        state: cleanupStateOf(
+          request,
+          'closing_out',
+          now,
+          message,
+          [],
+          closeoutChatId || undefined,
+          tier,
+          baseline,
+        ),
         warnings,
       }
-    }
-    const subject = buildCloseoutRequestSubject(inspection, tier)
-    const body = buildCloseoutRequestBody({ inspection, tree, tier })
-    const chat = input.closeoutBot ? 'new' : input.fallbackChat?.chatId
-    // Nobody may keep writing into the worktrees the closeout bot is about to commit.
-    for (const worker of inspection.activeWorkers) {
-      const ok = await io.stopWorker(worker.dispatchId)
-      if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
-    }
-    const sent = await io.sendHandoff({
-      bot: target.botName || target.botId,
-      ...(chat ? { chat } : {}),
-      subject,
-      body,
-      type: 'handoff',
-    })
-    if (!sent.ok) {
-      const message = `收尾委派发送失败：${sent.message}`
-      return {
-        cardId: request.cardId,
-        cleanupState: 'blocked',
-        message,
-        pendingChatIds: [],
-        state: cleanupStateOf(request, 'blocked', now, message, []),
-        warnings,
-      }
-    }
-    const message = `已把档位 ${tier} 收尾请求委派给 ${target.botName || target.botId}，等待其回报后再次只读探测 Git`
-    // `--chat new` receipts usually carry no chat id: resolve it so `advanceCleanups` can watch the
-    // closeout chat's reply instead of waiting out the 600s timeout.
-    const newChatId = chat === 'new' ? await io.resolveNewChatId(sent) : ''
-    // Without a new chat there is no id in the send receipt; the executor's own chat is the target.
-    const closeoutChatId =
-      newChatId || sent.message || (input.closeoutBot ? '' : (input.fallbackChat?.chatId ?? ''))
-    // A reused executor chat may already hold an old reply: remember it, so only a new one counts as
-    // the closeout reporting back.
-    const baseline = chat === 'new' ? undefined : (input.fallbackChat?.lastSaid ?? '')
-    return {
-      cardId: request.cardId,
-      cleanupState: 'closing_out',
-      message,
-      pendingChatIds: [],
-      ...(closeoutChatId ? { closeoutChatId } : {}),
-      state: cleanupStateOf(
-        request,
-        'closing_out',
-        now,
-        message,
-        [],
-        closeoutChatId || undefined,
-        tier,
-        baseline,
-      ),
-      warnings,
     }
   }
 
@@ -507,6 +593,8 @@ function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): str
       reasons.push(`${path} 的 Git 探测失败：${probe.error}`)
       continue
     }
+    // A ghost path gone from disk or a confirmed non-Git folder has no Git changes to protect.
+    if (probe.missing || isConfirmedNonGit(probe)) continue
     if (probe.isDirty) {
       const files = probe.changedFiles
         .slice(0, 6)

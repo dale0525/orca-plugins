@@ -16,6 +16,7 @@ import {
   mergeChatsWithClosedHistory,
   mergeItemsWithClosedHistory,
   orderDispatchesForDetails,
+  pathPresenceOf,
   resolveNewChatId,
   sanitizeTodos,
   type RuntimeDeps,
@@ -358,7 +359,7 @@ async function settlePolls(target: FakeState): Promise<void> {
 
 async function mount(
   target: FakeState,
-  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'profileStateDbPath' | 'eventDebounceMs' | 'minRefreshGapMs' | 'buildGraph'> & { host?: MockHost } = {},
+  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'pathPresence' | 'profileStateDbPath' | 'eventDebounceMs' | 'minRefreshGapMs' | 'buildGraph'> & { host?: MockHost } = {},
 ): Promise<{ worker: TestWorker; runtime: () => WorkerRuntime | null }> {
   const { host, ...deps } = options
   let runtime: WorkerRuntime | null = null
@@ -372,6 +373,12 @@ async function mount(
         env: { ORCA_USER_DATA_PATH: TEST_DATA_ROOT },
         // No artificial refresh gap in tests: a queued refresh must run at once, not 5s later.
         minRefreshGapMs: 0,
+        // Worktree paths in a unit test are fake (they do not exist on disk): a row from `worktree ps`
+        // counts as present; anything else falls back to the real filesystem so the ghost logic is real.
+        pathPresence: (path) =>
+          target.worktrees.some((worktree) => worktree.path === path)
+            ? 'present'
+            : pathPresenceOf(path),
         ...deps,
       })
     },
@@ -447,9 +454,12 @@ test('saving the orchestrator and closeout bots persists them and refreshes', as
   }
 })
 
-test('dragging a clean card to done runs the cascade without asking', async () => {
+test('dragging a card whose only worktree is a clean main worktree to done runs the cascade without asking', async () => {
   const target = state()
   settleDownstreamWorker(target)
+  // A clean MAIN worktree is not a child worktree, so it must NOT open the 2A「干净子 worktree」dialog:
+  // the card still reclaims with zero dialogs.
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
   const { worker } = await mount(target)
   try {
     await settle(worker)
@@ -540,7 +550,7 @@ test('the tracked cleanup reclaims once every downstream chat closes', async () 
   const { worker, runtime } = await mount(target)
   try {
     await settle(worker)
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     target.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
     ]
@@ -567,7 +577,7 @@ test('a settled non-closed downstream chat reclaims via Condition B and fires th
   const { worker } = await mount(target, { now: () => clock.value })
   try {
     await settle(worker)
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     // The downstream chat goes quiet after the cleanup handoff but Orca never marks it closed.
     target.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
@@ -596,7 +606,7 @@ test('a planned keepalive Item keeps a non-closed downstream chat in「收尾中
   const { worker } = await mount(target, { now: () => clock.value })
   try {
     await settle(worker)
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     target.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
     ]
@@ -621,7 +631,7 @@ test('a failed bot item list keeps a settled chat in「收尾中」 instead of a
   const { worker } = await mount(target, { now: () => clock.value })
   try {
     await settle(worker)
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     target.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
     ]
@@ -1176,7 +1186,7 @@ test('dragging a reclaimed card back out of done really undoes the cleanup', asy
   const { worker, runtime } = await mount(target)
   try {
     await settle(worker)
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     target.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
     ]
@@ -3027,7 +3037,7 @@ test('reclaiming a card auto-unbinds the secretary exactly once', async () => {
   const { worker, runtime } = await mount(target)
   try {
     await settle(worker)
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     assert.equal(
       target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:cleanup]')).length,
       1,
@@ -3112,7 +3122,7 @@ test('an unbind in flight never overwrites a card a person dragged back out', as
     await settle(worker)
     // No orchestrator setting: the root tab is not in the open set, and without an orchestrator the
     // open-set filter stays fail-open so the card survives the settled worker (same as the reclaim test).
-    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     // Close the downstream chat so the next poll reclaims and mails the finish-line unbind.
     target.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
@@ -4897,6 +4907,200 @@ test('two consecutive Full Scans keep a dropped dispatch\'s settled detail (no c
       !target.shows.includes('ctx_dropped'),
       'the surviving cache is reused, so the second Full Scan issues no worker-show probe',
     )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- 1A/2A/A2/A3/A4: worktree boundary guards -------------------------------------------------
+
+test('a clean child worktree offers the 2A choice instead of silently keeping it', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(answer.requiresInspection, true, 'a clean child worktree opens the 2A choice dialog')
+    assert.equal(answer.inspection?.isClean, true)
+    assert.deepEqual(
+      (answer.inspection?.cleanChildWorktrees ?? []).map((worktree) => worktree.path),
+      ['/repo/.worktrees/pm'],
+    )
+    assert.deepEqual(target.stops, [])
+    assert.equal(target.handoffs.length, 0, 'nothing is torn down before the person chooses')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worktree still listed by worktree ps but gone from disk is pruned and never blocks', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // `worktree ps` still lists /repo/.worktrees/pm, but the folder is gone from disk (ENOENT).
+  const { worker } = await mount(target, {
+    pathPresence: (path) => (path === '/repo/.worktrees/pm' ? 'absent' : 'present'),
+  })
+  try {
+    await settle(worker)
+    const inspection = await worker.request('taskflow.inspectCleanup', { cardId: 'chat-root' })
+    assert.equal(
+      inspection.worktrees.some((worktree) => worktree.path === '/repo/.worktrees/pm'),
+      false,
+      'a stale cache entry is still treated as the ghost it is',
+    )
+    assert.equal(inspection.isClean, true, 'the ghost never blocks the closeout')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a non-Git folder project passes the closeout instead of blocking on a fake dirty state', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: false,
+    branch: null,
+    hasUpstream: false,
+    aheadCount: 0,
+    isDirty: false,
+    changedFiles: [],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(answer.requiresInspection, false, 'a non-Git folder has no Git changes to protect')
+    assert.equal(answer.lane, 'done')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test("inspectCleanup probes every one of a card's live worktrees, beyond the board cap of 24", async () => {
+  const target = state()
+  // Keep the base ctx_pm worker (workspace wt-pm) so chat-pm stays connected; add 29 more worktrees
+  // and workers on top, for 30 live worktrees on one card — more than the board's 24 probe budget.
+  const capPaths = Array.from({ length: 29 }, (_, index) => `/repo/.worktrees/cap-${index}`)
+  target.worktrees = [
+    ...target.worktrees,
+    ...capPaths.map((path, index) => ({ worktreeId: `wt-cap-${index}`, path, repo: 'repo', branch: `feat/cap-${index}`, agents: [] })),
+  ]
+  const capDispatches = capPaths.map((_, index) => `ctx_cap_${index}`)
+  target.workers = [
+    ...target.workers,
+    ...capPaths.map((path, index) => ({
+      dispatchId: capDispatches[index]!,
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: `wt-cap-${index}::${path}`,
+      startedAt: NOW - 1000,
+      terminal: `term-cap-${index}`,
+      terminalState: 'active',
+    })),
+  ]
+  target.workerDetails = {
+    ...target.workerDetails,
+    ...Object.fromEntries(
+      capDispatches.map((dispatchId) => [dispatchId, { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }]),
+    ),
+  }
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      title: '执行 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: capDispatches.map((ref) => ({ kind: 'dispatch', ref })),
+    },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const inspection = await worker.request('taskflow.inspectCleanup', { cardId: 'chat-root' })
+    const capPathsSeen = inspection.worktrees.map((worktree) => worktree.path).filter((path) => path.includes('/cap-'))
+    assert.equal(capPathsSeen.length, 29, 'every extra worktree is inspected, never truncated to the board cap')
+    assert.ok(inspection.worktrees.length >= 30, 'all thirty live worktrees reach the target-card inspection')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- P2-1: a closing_out recheck probes every worktree, beyond the board cap of 24 ---------------
+
+test('a closing_out recheck probes every worktree of a >24-worktree card, tail included', async () => {
+  const target = state()
+  const capPaths = Array.from({ length: 29 }, (_, index) => `/repo/.worktrees/cap-${index}`)
+  target.worktrees = [
+    ...target.worktrees,
+    ...capPaths.map((path, index) => ({ worktreeId: `wt-cap-${index}`, path, repo: 'repo', branch: `feat/cap-${index}`, agents: [] })),
+  ]
+  const capDispatches = capPaths.map((_, index) => `ctx_cap_${index}`)
+  target.workers = [
+    ...target.workers,
+    ...capPaths.map((path, index) => ({
+      dispatchId: capDispatches[index]!,
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: `wt-cap-${index}::${path}`,
+      startedAt: NOW - 1000,
+      terminal: `term-cap-${index}`,
+      terminalState: 'active',
+    })),
+  ]
+  target.workerDetails = {
+    ...target.workerDetails,
+    ...Object.fromEntries(
+      capDispatches.map((dispatchId) => [dispatchId, { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }]),
+    ),
+  }
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      title: '执行 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: capDispatches.map((ref) => ({ kind: 'dispatch', ref })),
+    },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { closeoutBot: 'Closeout' })
+    const delegated = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+    })
+    assert.equal(delegated.cleanupState, 'closing_out')
+    // The tail worktree (the 30th) reports dirt after the closeout bot replies.
+    const tail = '/repo/.worktrees/cap-28'
+    target.probes[tail] = {
+      path: tail,
+      isRepo: true,
+      branch: 'feat/cap-28',
+      hasUpstream: true,
+      aheadCount: 0,
+      isDirty: true,
+      changedFiles: [{ code: 'M', path: 'src/tail.ts' }],
+    }
+    target.chatsByBot['bot-closeout'] = [
+      { id: 'chat-closeout', title: '收尾', lastActivityAt: Date.now() + 5000, lastSaid: '已处理', home: false, closed: false },
+    ]
+    let cleanupState = 'closing_out'
+    for (let attempt = 0; attempt < 40 && cleanupState === 'closing_out'; attempt += 1) {
+      await delay(25)
+      const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+      cleanupState = snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState ?? ''
+    }
+    assert.equal(cleanupState, 'blocked', 'the dirty tail worktree blocks after the recheck')
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const message = snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupMessage ?? ''
+    assert.match(message, /cap-28/, 'the tail worktree is probed, never truncated at 24')
+    assert.match(message, /未提交改动/)
+    assert.doesNotMatch(message, /没有 Git 探测结果/, 'no worktree is left unprobed')
   } finally {
     await worker.deactivate()
   }

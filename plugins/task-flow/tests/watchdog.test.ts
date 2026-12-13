@@ -2116,3 +2116,19 @@ test('every sub-kind that can break its circuit carries a plain-language hint', 
   assert.equal(redLine.remediationMode, 'escalate_only')
   assert.match(redLine.humanHint ?? '', /插件不会自动重派/)
 })
+
+test('a deleted ghost or a confirmed non-Git folder is never reported as an orphan worktree', () => {
+  const ghost = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { '/repo/.worktrees/old': { ...cleanProbe('/repo/.worktrees/old'), isRepo: false, missing: true } },
+  })
+  assert.deepEqual(bySubKind(scan(ghost), 'orphan_worktree'), [], 'a ghost deleted from disk is not an orphan')
+
+  const nonGit = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { '/repo/.worktrees/old': { ...cleanProbe('/repo/.worktrees/old'), isRepo: false } },
+  })
+  assert.deepEqual(bySubKind(scan(nonGit), 'orphan_worktree'), [], 'a confirmed non-Git folder is not「无上游分支」')
+})

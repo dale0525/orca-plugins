@@ -22,6 +22,7 @@ import { buildGraph, normalizeSessionId, normalizeWorkerState, resolveBot, slimT
 import { NO_REPLY_HINT, UNBIND_MARKER, snapshotSignature } from './protocol.ts'
 import {
   createOrcaCli,
+  pathPresenceOf,
   type ActiveTerminalIdentity,
   type HandoffResult,
   type OrcaCli,
@@ -102,6 +103,8 @@ const MAX_UNVERIFIABLE_DETAILS = 12
  *  CLI can never fan the detail probes out into a CLI storm. */
 const MAX_WORKER_DETAIL_CONCURRENCY = 6
 const MAX_PROBED_WORKTREES = 24
+/** How many `gitProbe` subprocesses a single `probeAll` may run at once. */
+const PROBE_CONCURRENCY = 6
 
 export const DEFAULT_SETTINGS: SettingsView = {
   orchestratorBot: '',
@@ -141,7 +144,18 @@ export type RuntimeDeps = {
   minRefreshGapMs?: number
   /** Injected so a test can count how many times a graph is built in one refresh. */
   buildGraph?: typeof buildGraph
+  /**
+   * How a worktree path's on-disk presence is judged. Injected so a unit test can prove the ghost
+   * logic without touching the real filesystem (and so EACCES is never mistaken for ENOENT).
+   */
+  pathPresence?: (path: string) => 'present' | 'absent' | 'unknown'
 }
+
+/**
+ * A worktree path's presence on disk. Re-exported from `orca-cli` so both the probe and the runtime
+ * share one definition (and a unit test can import it from either seam).
+ */
+export { pathPresenceOf } from './orca-cli.ts'
 
 export type WorkerRuntime = {
   /** `fresh` bypasses the in-memory Git and Bot-face caches, even if a poll is already running. */
@@ -823,12 +837,25 @@ export function trimSnapshotForWire(snapshot: Snapshot): Snapshot {
   }
 }
 
-/** A last-resort trim when even the slim snapshot is over the safe cap (never fatal). */
-function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
+/** Phase 1 of the hard trim: only「已完成」cards lose their heavy nested detail, so a done history can
+ *  never squeeze active cards' detail out before it is even tried. */
+function stripDoneCardHeavy(card: BoardCard): BoardCard {
+  if (card.lane !== 'done') return card
+  return { ...card, workers: [], embeddedNodes: [] }
+}
+
+/** A last-resort trim when even the slim snapshot is over the safe cap (never fatal). Two phases:
+ *  first slim only the「已完成」history; only if that still exceeds the cap trim every lane. */
+export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
+  const doneSlim: Snapshot = {
+    ...snapshot,
+    cards: snapshot.cards.map(stripDoneCardHeavy),
+  }
+  if (Buffer.byteLength(JSON.stringify(doneSlim), 'utf8') <= SNAPSHOT_SAFE_BYTES) return doneSlim
   return {
     ...snapshot,
     tree: snapshot.tree ? { ...slimTreeForSnapshot(snapshot.tree), nodes: [] } : null,
-    cards: snapshot.cards.map((card) => ({ ...trimCardWorkers(card), workers: [], embeddedNodes: [] })),
+    cards: snapshot.cards.map((card) => ({ ...card, workers: [], embeddedNodes: [] })),
   }
 }
 
@@ -839,6 +866,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const buildGraphFn = deps.buildGraph ?? buildGraph
   const eventDebounceMs = deps.eventDebounceMs ?? EVENT_DEBOUNCE_MS
   const minRefreshGapMs = deps.minRefreshGapMs ?? MIN_REFRESH_GAP_MS
+  const pathPresence = deps.pathPresence ?? pathPresenceOf
   const disposables: { dispose(): void }[] = []
   const workerDetailCache = new Map<string, RawWorkerShow>()
   /** When each cached worker detail was fetched, and the worker state at that moment (live-cache TTL). */
@@ -1592,13 +1620,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const probeAll = async (paths: string[]): Promise<Record<string, GitProbe>> => {
     const client = getCli()
     const probes: Record<string, GitProbe> = {}
-    await Promise.all(
-      paths.map(async (path) => {
+    // Bound the fan-out: a card can own dozens of worktrees, and probing them all at once would spawn
+    // that many `git` processes on one poll. A small pool keeps the host responsive.
+    let next = 0
+    const worker = async (): Promise<void> => {
+      while (next < paths.length) {
+        const path = paths[next++]!
         const probe = await client.gitProbe(path)
         probes[path] = probe
         gitProbeCache.set(path, probe)
-      }),
-    )
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, paths.length) }, worker))
     return probes
   }
 
@@ -1858,18 +1891,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   /**
-   * A worktree the closeout already deleted is cleaned, not broken: when the folder is gone from
-   * disk and `worktree ps` no longer lists it, probing it would only invent a Git error.
+   * A worktree the closeout already deleted is cleaned, not broken: a path gone from disk (ENOENT) is
+   * a ghost reclaimed externally, so it must never be probed or sent to the closeout bot — even when
+   * a stale `worktree ps` cache still lists it. A present path, or one whose presence cannot be
+   * judged (EACCES), is kept so a real permission failure stays visible instead of being swallowed.
    */
   const pruneReclaimedWorktrees = (paths: string[]): string[] =>
-    paths.filter((path) => {
-      if (lastWorktreePaths.has(path)) return true
-      try {
-        return existsSync(path)
-      } catch {
-        return true
-      }
-    })
+    paths.filter((path) => pathPresence(path) !== 'absent')
 
   /** The paths a card's tree still really has, and the ghost paths it must not show or probe. */
   const liveWorktreePaths = (
@@ -1902,8 +1930,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const tree = lastTrees.get(card.cardId)
       if (!tree) continue
 
+      const closeoutChatId = state.cleanup.closeoutChatId
+      const closeoutChat = closeoutChatId ? byId.get(closeoutChatId.toLowerCase()) : undefined
+      const closeoutReplyObserved = closeoutReplySeen(closeoutChat, state.cleanup, lastAgents)
       const { live: worktreePaths, ghosts } = liveWorktreePaths(tree)
-      const probes = await probeAll(worktreePaths)
+      // P2-1: only a `closing_out` card that has already reported back needs the Git re-probe — a
+      // `cleaning` card ignores `gitProbes`, and a `closing_out` card still waiting needs nothing. This
+      // avoids re-probing every worktree of every in-flight cleanup on every poll.
+      const probes =
+        state.cleanup.state === 'closing_out' && closeoutReplyObserved ? await probeAll(worktreePaths) : {}
       // A user action (a drag out of「已完成」, a new cleanup mode) that landed while the probes ran
       // owns the card now: this pass must not stop a worker, mail a handoff or post progress for
       // the cleanup it was tracking.
@@ -1912,9 +1947,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次清理`)
         continue
       }
-      const closeoutChatId = state.cleanup.closeoutChatId
-      const closeoutChat = closeoutChatId ? byId.get(closeoutChatId.toLowerCase()) : undefined
-      const closeoutReplyObserved = closeoutReplySeen(closeoutChat, state.cleanup, lastAgents)
       // Condition B for a `cleaning` card: derive every pending / closeout chat's facts from the full data
       // (not just the tree), honouring「未知 items 不得算零」via the failed-Bot set. `closeoutChatId` and
       // extra pending chats from a delegated closeout often never appear in `tree.nodes`.
@@ -2785,6 +2817,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       throw Object.assign(new Error('缺少该卡片的关联树，无法预检'), { code: 'action_failed' })
     }
     if (!inspection.isClean) {
+      return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
+    }
+    // 2A: a clean, Git-tracked, non-main child worktree is not a blocker, but offer the optional
+    //「顺带清理」choice instead of silently keeping it. A clean main worktree or non-Git folder never
+    // lands here, so those still reclaim with zero dialogs.
+    if ((inspection.cleanChildWorktrees ?? []).length > 0) {
       return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
     }
     const tree = lastTrees.get(card.cardId)

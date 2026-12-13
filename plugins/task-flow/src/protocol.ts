@@ -66,8 +66,25 @@ export type WorktreeNode = {
   changedFiles: ChangedFile[]
   aheadCount: number
   hasUpstream: boolean
+  /** False when the folder exists but is not a Git repository: no Git changes to protect. */
+  isRepo?: boolean
+  /** True when the closeout re-probe found the folder already gone from disk (a ghost). */
+  missing?: boolean
   /** Set when the git probe could not run; the node then reports no evidence either way. */
   probeError?: string
+}
+
+/**
+ * A worktree confirmed to be a non-Git folder: `isRepo === false` with **no** real probe error. A
+ * folder that failed with EACCES / timeout keeps its `probeError`, so it is never mistaken for「非 Git」
+ * and never dropped from the protected worktree set.
+ */
+export function isConfirmedNonGit(worktree: {
+  isRepo?: boolean
+  probeError?: string
+  error?: string
+}): boolean {
+  return worktree.isRepo === false && !worktree.probeError && !worktree.error
 }
 
 export type DriftAlert = {
@@ -276,6 +293,11 @@ export type CloseoutInspection = {
   activeWorkers: WorkerNode[]
   settledWorkers: WorkerNode[]
   worktrees: WorktreeNode[]
+  /**
+   * Clean, Git-tracked, non-main child worktrees that could optionally be cleaned up alongside the
+   * closeout (2A). A clean main worktree or a non-Git folder is never listed here.
+   */
+  cleanChildWorktrees?: WorktreeNode[]
   /** Human-readable reasons the card is not clean; empty when `isClean`. */
   reasons: string[]
 }
@@ -659,6 +681,8 @@ export type GitProbe = {
   aheadCount: number
   isDirty: boolean
   changedFiles: ChangedFile[]
+  /** True when the folder is gone from disk (ENOENT): a ghost reclaimed externally, not a Git error. */
+  missing?: boolean
   error?: string
 }
 

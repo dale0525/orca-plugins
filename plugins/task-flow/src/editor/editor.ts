@@ -35,6 +35,18 @@ import {
 } from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 import { patchKeyedList } from '../ui/keyed.ts'
+import {
+  DONE_PAGE_SIZE,
+  classifyCloseoutModal,
+  finishButtonState,
+  loadMoreLabel,
+  mainWorktreeNote,
+  paginateDoneCards,
+  shouldLoadMoreOnScroll,
+  submitButtonState,
+  tierBAllowed,
+  worktreeRoleLabel,
+} from '../ui/board-logic.ts'
 
 function must<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id)
@@ -121,6 +133,10 @@ const openingCards = new Set<string>()
 
 /** Todo ids a start request is already running for, so a double click cannot create two chats. */
 const startingTodoIds = new Set<string>()
+/** Card ids whose「完成收尾」preflight/complete request is in flight, so a double click never re-fires. */
+const movingCardIds = new Set<string>()
+/** How many「已完成」cards are currently rendered; grows by `DONE_PAGE_SIZE` on「加载更多」, kept across polls. */
+let doneVisibleLimit = DONE_PAGE_SIZE
 /** Downstream branches the person expanded; survives the 15s poll because it is module state. */
 const expandedBranches = new Set<string>()
 /** Per-card「已交付」fold state, keyed by cardId so it too survives polling. */
@@ -132,8 +148,11 @@ const expandedDelivered = new Set<string>()
 let localSelectedChatId: string | null = null
 
 type ModalState = { cardId: string; inspection: CloseoutInspection }
+type ModalBusyAction = 'delegate' | 'keep' | 'stop' | 'clean-keep' | 'clean-delegate'
 let modal: ModalState | null = null
 let modalBusy = false
+/** Which submit button was clicked, so only it shows a spinner +「处理中…」; the other stays disabled. */
+let modalBusyAction: ModalBusyAction | null = null
 let modalError: string | null = null
 let modalTierB = false
 let modalLastFocus: HTMLElement | null = null
@@ -440,6 +459,7 @@ function deliveredRowHtml(card: BoardCard): string {
 function orchidCardHtml(card: BoardCard): string {
   const selected = (localSelectedChatId ?? snapshot?.focus.chatId) === card.orchestratorChatId
   const clock = phaseClock(card)
+  const moving = finishButtonState(movingCardIds, card.cardId)
   const project = card.projects[0]
   const projectTitle = [card.projects.join(' · '), card.branches.join(' · ')]
     .filter((part) => part.length > 0)
@@ -467,11 +487,13 @@ function orchidCardHtml(card: BoardCard): string {
   const cleaning = card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning'
   const badgeLabel = cleaning ? '收尾中' : card.lane === 'needs_confirm' ? '待你确认' : undefined
   // Ruling 3A: every card that is neither「待办」nor「已完成」offers a light「✓ 完成收尾」in its corner.
+  // While its preflight/complete is in flight it shows a spinner and is disabled, so a double click
+  // can never fire twice.
   const finish =
     card.lane !== 'done' && card.lane !== 'unassigned'
-      ? `<div class="tf-orch-card__foot"><button class="tf-orch-card__finish" type="button" data-action="finish-card" data-card-id="${escapeHtml(card.cardId)}" title="先做收尾预检，再决定收尾方式">${icon('check', 13)}完成收尾</button></div>`
+      ? `<div class="tf-orch-card__foot"><button class="tf-orch-card__finish${moving.busy ? ' is-busy' : ''}" type="button" data-action="finish-card" data-card-id="${escapeHtml(card.cardId)}" title="先做收尾预检，再决定收尾方式"${moving.busy ? ' disabled' : ''}>${moving.busy ? `<span class="tf-spin">${icon('refresh', 13)}</span>` : icon('check', 13)}${escapeHtml(moving.label)}</button></div>`
       : ''
-  return `<article class="tf-card tf-orch-card${selected ? ' is-selected' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}"
+  return `<article class="tf-card tf-orch-card${selected ? ' is-selected' : ''}${moving.busy ? ' is-busy' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}"
       data-card-id="${escapeHtml(card.cardId)}"
       data-lane="${card.lane}"
       data-chat-id="${escapeHtml(card.orchestratorChatId)}"
@@ -644,16 +666,31 @@ function buildColumnShells(): void {
 }
 
 /** Render the board by patching each lane's list in place — the columns and scroll containers never
- *  leave the DOM, so `scrollTop` and decoded avatars are stable across a data refresh. */
+ *  leave the DOM, so `scrollTop` and decoded avatars are stable across a data refresh.「已完成」is
+ *  paged (first `doneVisibleLimit`, newest-updated first) with a stable「加载更多」tail; the badge
+ *  keeps the full filtered total. */
 function renderBoardColumns(): void {
   if (columnsMode !== 'board' || columnShells.size !== LANES.length) buildColumnShells()
   for (const lane of LANES) {
     const shell = columnShells.get(lane)
     if (!shell) continue
-    const visible = laneVisible(lane)
-    patchKeyedList(shell.list, columnItems(lane, visible), createCardNode)
-    const count = String(visible.length)
-    if (shell.count.textContent !== count) shell.count.textContent = count
+    const allVisible = laneVisible(lane)
+    let items = columnItems(lane, allVisible)
+    let count = allVisible.length
+    if (lane === 'done') {
+      const page = paginateDoneCards(allVisible, doneVisibleLimit)
+      items = columnItems(lane, page.visible)
+      if (page.hasMore) {
+        items.push({
+          key: '__load_more__',
+          html: `<button class="tf-load-more" type="button" data-action="load-more-done">${icon('chevron-down', 14)}<span>${escapeHtml(loadMoreLabel(page.loaded, page.total))}</span></button>`,
+        })
+      }
+      count = page.total
+    }
+    patchKeyedList(shell.list, items, createCardNode)
+    const countText = String(count)
+    if (shell.count.textContent !== countText) shell.count.textContent = countText
   }
   hydrateBotAvatars(columns, fetchAvatar)
 }
@@ -912,13 +949,12 @@ function gitCodeClass(code: string): string {
 }
 
 function dirtyWorktrees(inspection: CloseoutInspection): WorktreeNode[] {
-  return inspection.worktrees.filter(
-    (worktree) =>
-      worktree.isDirty ||
-      worktree.aheadCount > 0 ||
-      !worktree.hasUpstream ||
-      Boolean(worktree.probeError),
-  )
+  return inspection.worktrees.filter((worktree) => {
+    if (worktree.probeError) return true
+    // A non-Git folder or a ghost gone from disk has no Git changes: never「脏」.
+    if (worktree.isRepo === false || worktree.missing) return false
+    return worktree.isDirty || worktree.aheadCount > 0 || !worktree.hasUpstream
+  })
 }
 
 function gitSection(inspection: CloseoutInspection): string {
@@ -953,6 +989,7 @@ function gitSection(inspection: CloseoutInspection): string {
             <span class="tf-muted">·</span>
             <span class="tf-git-group__branch" title="${escapeHtml(worktree.branch ?? '（无分支）')}">${escapeHtml(worktree.branch ?? '（无分支）')}</span>
           </div>
+          <span class="tf-git-group__role">${escapeHtml(worktreeRoleLabel(worktree))}</span>
           <span class="tf-modal__row-tag${worktree.aheadCount > 0 || !worktree.hasUpstream ? ' tf-modal__row-tag--warning' : ''}">${escapeHtml(counts.join(' · ') || '有改动')}</span>
         </div>
         ${files ? `<div class="tf-git-group__files">${files}</div>` : ''}
@@ -1006,6 +1043,123 @@ function sessionsSection(inspection: CloseoutInspection): string {
   </section>`
 }
 
+function busySpinner(): string {
+  return `<span class="tf-spin">${icon('refresh', 13)}</span>`
+}
+
+/** Whether the given submit button is the one currently in flight (only it shows a spinner +「处理中…」). */
+function actionBusy(action: ModalBusyAction): boolean {
+  return modalBusy && modalBusyAction === action
+}
+
+/** The shared modal shell so every closeout dialog (dirty / stop-workers / clean-children) matches. */
+function closeoutShell(opts: {
+  heading: string
+  headingIcon: string
+  target: string
+  lede: string
+  bodyHtml: string
+  footHtml: string
+}): string {
+  const busyAttr = modalBusy ? ' disabled' : ''
+  return `<div class="tf-modal" role="dialog" aria-modal="true" aria-labelledby="tf-modal-title" aria-describedby="tf-modal-lede">
+    <div class="tf-modal__head">
+      <div class="tf-modal__title-row">
+        <h2 class="tf-headline-sm tf-modal__title" id="tf-modal-title"><span class="tf-warning">${opts.headingIcon}</span>${escapeHtml(opts.heading)}</h2>
+        <button class="tf-icon-btn" type="button" data-role="modal-close" aria-label="关闭" title="关闭"${busyAttr}>${icon('close', 18)}</button>
+      </div>
+      <div class="tf-modal__target" title="${escapeHtml(opts.target)}">${escapeHtml(opts.target)}</div>
+      <p class="tf-modal__lede" id="tf-modal-lede">${escapeHtml(opts.lede)}</p>
+    </div>
+    <div class="tf-modal__body tf-scroll">${opts.bodyHtml}</div>
+    <div class="tf-modal__foot">${opts.footHtml}</div>
+  </div>`
+}
+
+/** The classic protection dialog: dirty worktrees / probe errors block a plain move. */
+function dirtyModalHtml(inspection: CloseoutInspection, target: string): string {
+  const busyAttr = modalBusy ? ' disabled' : ''
+  const dirty = dirtyWorktrees(inspection)
+  const blockers: string[] = []
+  if (inspection.activeWorkers.length > 0) blockers.push(`${inspection.activeWorkers.length} 个活跃 Worker`)
+  if (dirty.length > 0) blockers.push(`${dirty.length} 个脏 / 未推送 / 无上游分支的 Worktree`)
+  const lede = blockers.length > 0
+    ? `检测到 ${blockers.join('、')}，直接移入「已完成」可能导致未保存工作丢失。`
+    : '直接移入「已完成」会级联关闭下游会话，请确认收尾方式。'
+  const showTierB = tierBAllowed(inspection)
+  const note = mainWorktreeNote(inspection)
+  const tierSection = showTierB
+    ? `<section class="tf-modal__section">
+        <label class="tf-modal__tier">
+          <input class="tf-modal__checkbox" type="checkbox" data-role="modal-tier-b"${modalTierB ? ' checked' : ''}${busyAttr} />
+          <span class="tf-modal__tier-text">
+            <span class="tf-modal__tier-title">顺便合并 PR 并清理已合并分支与 Worktree（档位 B）</span>
+            <span class="tf-modal__tier-hint">默认仅执行档位 A 精准提交推送，保留分支与工作区。</span>
+            ${note ? `<span class="tf-modal__tier-hint">${escapeHtml(note)}</span>` : ''}
+          </span>
+        </label>
+      </section>`
+    : `<section class="tf-modal__section">
+        <p class="tf-modal__tier-note">${icon('check', 14)}<span>${escapeHtml(note ?? '本卡片没有可合并清理的子 worktree，档位 B 不适用。')}</span></p>
+      </section>`
+  const delegate = submitButtonState(actionBusy('delegate'), '委派收尾 Bot 精准提交并关闭会话')
+  const keep = submitButtonState(actionBusy('keep'), '保留改动，仅关闭会话')
+  const bodyHtml = `${sessionsSection(inspection)}${gitSection(inspection)}${tierSection}${
+    modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''
+  }`
+  const footHtml = `<button class="tf-ghost-btn" type="button" data-role="modal-jump"${busyAttr}>取消并跳转工作区</button>
+    <div class="tf-modal__actions">
+      <button class="tf-secondary-btn" type="button" data-role="modal-keep"${busyAttr}>${actionBusy('keep') ? busySpinner() : ''}${escapeHtml(keep.label)}</button>
+      <button class="tf-primary-btn" type="button" data-role="modal-delegate"${busyAttr}>${actionBusy('delegate') ? busySpinner() : ''}${escapeHtml(delegate.label)}</button>
+    </div>`
+  return closeoutShell({ heading: '收尾保护确认', headingIcon: icon('warning', 20), target, lede, bodyHtml, footHtml })
+}
+
+/** 0-worktree + active workers only: a single「stop workers and close sessions」action, no delegation. */
+function stopWorkersModalHtml(inspection: CloseoutInspection, target: string): string {
+  const busyAttr = modalBusy ? ' disabled' : ''
+  const lede = `检测到 ${inspection.activeWorkers.length} 个活跃 Worker；该任务没有需要 Git 收尾的 worktree，将停止 Worker 并关闭所有关联会话。`
+  const stop = submitButtonState(actionBusy('stop'), '停止活跃 Worker 并关闭所有关联会话')
+  const bodyHtml = `${sessionsSection(inspection)}${
+    modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''
+  }`
+  const footHtml = `<button class="tf-ghost-btn" type="button" data-role="modal-close"${busyAttr}>取消</button>
+    <div class="tf-modal__actions">
+      <button class="tf-primary-btn" type="button" data-role="modal-stop-workers"${busyAttr}>${actionBusy('stop') ? busySpinner() : ''}${escapeHtml(stop.label)}</button>
+    </div>`
+  return closeoutShell({ heading: '收尾保护确认', headingIcon: icon('warning', 20), target, lede, bodyHtml, footHtml })
+}
+
+/** 2A: clean non-main child worktrees — keep them, or 顺带 let the closeout bot clean them (tier B). */
+function cleanChildrenModalHtml(inspection: CloseoutInspection, target: string): string {
+  const busyAttr = modalBusy ? ' disabled' : ''
+  const children = inspection.cleanChildWorktrees ?? []
+  const lede = '子 worktree 工作区干净且已推送，可直接关闭会话，或顺带委派收尾 Bot 按条件合并 PR 并清理这些子 worktree。'
+  const rows = children
+    .map(
+      (worktree) => `<div class="tf-modal__row">
+        <div class="tf-modal__row-main">${icon('folder', 16)}<span class="tf-modal__row-name tf-mono-sm tf-truncate" title="${escapeHtml(worktree.path)}">${escapeHtml(worktree.path)}</span></div>
+        <span class="tf-modal__row-tag">${escapeHtml(worktree.branch ?? '干净')}</span>
+      </div>`,
+    )
+    .join('')
+  const bodyHtml = `<section class="tf-modal__section">
+      <h3 class="tf-modal__section-title">干净的子 worktree（${children.length}）</h3>
+      <p class="tf-modal__section-hint">收尾完成后会自动解除该编排会话的全部下游绑定。</p>
+      <div class="tf-modal__group">${rows}</div>
+    </section>${
+    modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''
+  }`
+  const keep = submitButtonState(actionBusy('clean-keep'), '仅关闭会话，保留 worktree')
+  const delegate = submitButtonState(actionBusy('clean-delegate'), '顺带委派收尾 Bot 清理子 worktree 并关闭会话（档位 B）')
+  const footHtml = `<button class="tf-ghost-btn" type="button" data-role="modal-close"${busyAttr}>取消</button>
+    <div class="tf-modal__actions">
+      <button class="tf-secondary-btn" type="button" data-role="modal-clean-keep"${busyAttr}>${actionBusy('clean-keep') ? busySpinner() : ''}${escapeHtml(keep.label)}</button>
+      <button class="tf-primary-btn" type="button" data-role="modal-clean-delegate"${busyAttr}>${actionBusy('clean-delegate') ? busySpinner() : ''}${escapeHtml(delegate.label)}</button>
+    </div>`
+  return closeoutShell({ heading: '干净子 worktree 收尾选择', headingIcon: icon('check-circle', 20), target, lede, bodyHtml, footHtml })
+}
+
 function renderModal(): void {
   if (!modal) {
     if (lastModalHtml !== '') {
@@ -1022,50 +1176,14 @@ function renderModal(): void {
   const title = card?.title ?? inspection.cardId
   const itemNumber = inspection.downstreamSessions[0]?.primaryItem?.number
   const target = `即将移入「已完成」：${title}${itemNumber !== null && itemNumber !== undefined ? ` · #${itemNumber}` : ''}`
-  // The lede names what is actually in the way, never a fixed "0 个活跃 Worker".
-  const dirty = dirtyWorktrees(inspection)
-  const blockers: string[] = []
-  if (inspection.activeWorkers.length > 0) blockers.push(`${inspection.activeWorkers.length} 个活跃 Worker`)
-  if (dirty.length > 0) blockers.push(`${dirty.length} 个脏 / 未推送 / 无上游分支的 Worktree`)
-  const lede = blockers.length > 0
-    ? `检测到 ${blockers.join('、')}，直接移入「已完成」可能导致未保存工作丢失。`
-    : '直接移入「已完成」会级联关闭下游会话，请确认收尾方式。'
-  const busyAttr = modalBusy ? ' disabled' : ''
-  const html = `
-    <div class="tf-modal-backdrop" data-role="modal-backdrop">
-      <div class="tf-modal" role="dialog" aria-modal="true" aria-labelledby="tf-modal-title" aria-describedby="tf-modal-lede">
-        <div class="tf-modal__head">
-          <div class="tf-modal__title-row">
-            <h2 class="tf-headline-sm tf-modal__title" id="tf-modal-title"><span class="tf-warning">${icon('warning', 20)}</span>收尾保护确认</h2>
-            <button class="tf-icon-btn" type="button" data-role="modal-close" aria-label="关闭" title="关闭"${busyAttr}>${icon('close', 18)}</button>
-          </div>
-          <div class="tf-modal__target" title="${escapeHtml(target)}">${escapeHtml(target)}</div>
-          <p class="tf-modal__lede" id="tf-modal-lede">${escapeHtml(lede)}</p>
-        </div>
-        <div class="tf-modal__body tf-scroll">
-          ${sessionsSection(inspection)}
-          ${gitSection(inspection)}
-          <section class="tf-modal__section">
-            <label class="tf-modal__tier">
-              <input class="tf-modal__checkbox" type="checkbox" data-role="modal-tier-b"${modalTierB ? ' checked' : ''}${busyAttr} />
-              <span class="tf-modal__tier-text">
-                <span class="tf-modal__tier-title">顺便合并 PR 并清理已合并分支与 Worktree（档位 B）</span>
-                <span class="tf-modal__tier-hint">默认仅执行档位 A 精准提交推送，保留分支与工作区。</span>
-              </span>
-            </label>
-          </section>
-          ${modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''}
-        </div>
-        <div class="tf-modal__foot">
-          <button class="tf-ghost-btn" type="button" data-role="modal-jump"${busyAttr}>取消并跳转工作区</button>
-          <div class="tf-modal__actions">
-            <button class="tf-secondary-btn" type="button" data-role="modal-keep"${busyAttr}>保留改动，仅关闭会话</button>
-            <button class="tf-primary-btn" type="button" data-role="modal-delegate"${busyAttr}>${modalBusy ? '正在派单…' : '委派收尾 Bot 精准提交并关闭会话'}</button>
-          </div>
-        </div>
-      </div>
-    </div>
-  `
+  const mode = classifyCloseoutModal(inspection)
+  const inner =
+    mode === 'stop_workers_only'
+      ? stopWorkersModalHtml(inspection, target)
+      : mode === 'clean_children'
+        ? cleanChildrenModalHtml(inspection, target)
+        : dirtyModalHtml(inspection, target)
+  const html = `<div class="tf-modal-backdrop" data-role="modal-backdrop">${inner}</div>`
   // An unchanged modal (a poll that touched nothing it shows) must not be rebuilt out from under the
   // person's keyboard focus.
   if (html === lastModalHtml) {
@@ -1081,34 +1199,48 @@ function renderModal(): void {
 function openModal(cardId: string, inspection: CloseoutInspection): void {
   modal = { cardId, inspection }
   modalBusy = false
+  modalBusyAction = null
   modalError = null
   modalTierB = false
   modalLastFocus = document.activeElement as HTMLElement | null
   renderModal()
-  modalRoot.querySelector<HTMLElement>('[data-role="modal-delegate"]')?.focus()
+  const mode = classifyCloseoutModal(inspection)
+  const primaryRole =
+    mode === 'stop_workers_only'
+      ? 'modal-stop-workers'
+      : mode === 'clean_children'
+        ? 'modal-clean-delegate'
+        : 'modal-delegate'
+  modalRoot.querySelector<HTMLElement>(`[data-role="${primaryRole}"]`)?.focus()
 }
 
 function closeModal(): void {
   modal = null
   modalBusy = false
+  modalBusyAction = null
   modalError = null
   renderModal()
   modalLastFocus?.focus()
   modalLastFocus = null
 }
 
-async function runCleanup(mode: 'delegate_closeout_then_clean' | 'keep_changes_close_sessions'): Promise<void> {
+async function runCleanup(
+  mode: 'delegate_closeout_then_clean' | 'keep_changes_close_sessions',
+  opts: { forceTierB?: boolean; action: ModalBusyAction },
+): Promise<void> {
   if (!modal || modalBusy) return
   modalBusy = true
+  modalBusyAction = opts.action
   modalError = null
   renderModal()
   try {
+    const tierB = opts.forceTierB ?? modalTierB
     const answer = await orca.plugin.request(
       'taskflow.executeCleanup',
       {
         cardId: modal.cardId,
         mode,
-        ...(mode === 'delegate_closeout_then_clean' ? { closeoutTier: modalTierB ? ('B' as const) : ('A' as const) } : {}),
+        ...(mode === 'delegate_closeout_then_clean' ? { closeoutTier: tierB ? ('B' as const) : ('A' as const) } : {}),
       },
       { timeoutMs: 120_000 },
     )
@@ -1117,6 +1249,7 @@ async function runCleanup(mode: 'delegate_closeout_then_clean' | 'keep_changes_c
     await load(true)
   } catch (failure) {
     modalBusy = false
+    modalBusyAction = null
     modalError = `清理失败：${failure instanceof Error ? failure.message : String(failure)}`
     renderModal()
   }
@@ -1581,18 +1714,27 @@ function botIdForChat(chatId: string | null | undefined): string | undefined {
 }
 
 async function moveToDone(cardId: string): Promise<void> {
+  // Re-entrancy guard: a double click on「完成收尾」or a fast drag-drop must not fire two requests.
+  if (movingCardIds.has(cardId)) return
+  movingCardIds.add(cardId)
+  renderColumns()
   try {
     const answer = await orca.plugin.request('taskflow.moveCard', { cardId, toLane: 'done' }, { timeoutMs: 120_000 })
     if (answer.requiresInspection && answer.inspection) {
+      // The worker already answered the preflight: open the dialog and release the busy state at once
+      // (the `finally` clears `movingCardIds`) instead of paying a redundant full refresh here.
       openModal(cardId, answer.inspection)
-    } else {
-      showToast('已移入「已完成」，收尾与清理已开始')
+      return
     }
+    showToast('已移入「已完成」，收尾与清理已开始')
     await load(true)
   } catch (failure) {
     error = `移入「已完成」失败：${failure instanceof Error ? failure.message : String(failure)}`
     renderError()
     await load(true)
+  } finally {
+    movingCardIds.delete(cardId)
+    renderColumns()
   }
 }
 
@@ -1745,6 +1887,7 @@ document.addEventListener('click', (event) => {
       searchInput.value = ''
       repoFilterValue = 'all'
       repoFilter.value = 'all'
+      doneVisibleLimit = DONE_PAGE_SIZE
       render()
       return
     }
@@ -1806,6 +1949,11 @@ document.addEventListener('click', (event) => {
       if (cardId) void moveToDone(cardId)
       return
     }
+    if (action === 'load-more-done') {
+      doneVisibleLimit += DONE_PAGE_SIZE
+      renderColumns()
+      return
+    }
     if (action === 'onboarding-refresh') {
       void refreshOnboardingBots()
       return
@@ -1832,11 +1980,24 @@ document.addEventListener('click', (event) => {
       return
     }
     if (modalRole === 'modal-delegate') {
-      void runCleanup('delegate_closeout_then_clean')
+      void runCleanup('delegate_closeout_then_clean', { action: 'delegate' })
       return
     }
     if (modalRole === 'modal-keep') {
-      void runCleanup('keep_changes_close_sessions')
+      void runCleanup('keep_changes_close_sessions', { action: 'keep' })
+      return
+    }
+    if (modalRole === 'modal-stop-workers') {
+      void runCleanup('keep_changes_close_sessions', { action: 'stop' })
+      return
+    }
+    if (modalRole === 'modal-clean-keep') {
+      void runCleanup('keep_changes_close_sessions', { action: 'clean-keep' })
+      return
+    }
+    if (modalRole === 'modal-clean-delegate') {
+      // The clean-children path always delegates at tier B (the child worktrees are clean and pushed).
+      void runCleanup('delegate_closeout_then_clean', { forceTierB: true, action: 'clean-delegate' })
       return
     }
     if (modalRole === 'modal-jump') {
@@ -1972,6 +2133,7 @@ searchInput.addEventListener('input', () => {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
     query = searchInput.value
+    doneVisibleLimit = DONE_PAGE_SIZE
     renderColumns()
     renderNote()
   }, 120)
@@ -1979,15 +2141,37 @@ searchInput.addEventListener('input', () => {
 
 repoFilter.addEventListener('change', () => {
   repoFilterValue = repoFilter.value
+  doneVisibleLimit = DONE_PAGE_SIZE
   renderColumns()
   renderNote()
 })
 
 collapseToggle.addEventListener('change', () => {
   collapseOld = collapseToggle.checked
+  doneVisibleLimit = DONE_PAGE_SIZE
   renderColumns()
   renderNote()
 })
+
+// 「已完成」auto-load: scrolling near the bottom of the done column loads the next page. The scroll
+// event does not bubble, so it is captured on the columns container. The「加载更多」button stays as a
+// stable fallback for keyboard / short lists.
+columns.addEventListener(
+  'scroll',
+  (event) => {
+    const body = event.target as HTMLElement | null
+    if (body?.dataset?.laneBody !== 'done') return
+    if (!snapshot) return
+    // O(1) guard first: only filter/sort the done lane when the column is actually near its end.
+    if (!shouldLoadMoreOnScroll(body.scrollTop, body.clientHeight, body.scrollHeight)) return
+    const filtered = (snapshot.cards ?? []).filter((card) => card.lane === 'done').filter(matches)
+    const page = paginateDoneCards(filtered, doneVisibleLimit)
+    if (!page.hasMore) return
+    doneVisibleLimit += DONE_PAGE_SIZE
+    renderColumns()
+  },
+  true,
+)
 
 refreshButton.addEventListener('click', () => void refreshNow())
 settingsButton.addEventListener('click', () => drawer.open())

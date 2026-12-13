@@ -5,6 +5,8 @@ import {
   buildCloseoutRequestBody,
   buildCloseoutRequestSubject,
   buildCleanupHandoffBody,
+  closeableWorktrees,
+  closeoutTierForInspection,
   executeCleanup,
   inspectCleanup,
   planStandardCleanup,
@@ -70,6 +72,41 @@ function tree(patch: { root?: Partial<SessionNode>; pm?: Partial<SessionNode>; e
   root.children = [pm]
   pm.children = [exp]
   return { root, nodes: [root, pm, exp], driftAlerts: [], generatedAt: NOW }
+}
+
+/** A tree + inspection that carries one real, clean non-main child worktree, so a delegation has a
+ *  Git worktree to close out (the 0-worktree case now degrades to the standard cascade). */
+function delegationFixture(patch: { pm?: Partial<SessionNode>; probe?: GitProbe } = {}): {
+  tree: SessionRelationTree
+  inspection: ReturnType<typeof inspectCleanup>
+} {
+  const built = tree({
+    pm: {
+      worktrees: [
+        {
+          path: '/repo/.worktrees/pm',
+          repo: 'repo',
+          branch: 'feat/pm',
+          pr: null,
+          isMainWorktree: false,
+          isDirty: false,
+          changedFiles: [],
+          aheadCount: 0,
+          hasUpstream: true,
+        },
+      ],
+      ...patch.pm,
+    },
+  })
+  const probe = patch.probe ?? cleanProbe('/repo/.worktrees/pm', 'feat/pm')
+  return {
+    tree: built,
+    inspection: inspectCleanup({
+      cardId: 'chat-root',
+      tree: built,
+      gitProbes: { '/repo/.worktrees/pm': probe },
+    }),
+  }
 }
 
 type Recorder = {
@@ -318,10 +355,11 @@ test('delegating a closeout opens a new chat with the structured tier A request'
 
 test('tier B is honoured and a missing closeout bot falls back to the executor chat', async () => {
   const rec = recorder()
+  const { tree: built, inspection } = delegationFixture()
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean', closeoutTier: 'B' },
-    tree: tree(),
-    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    tree: built,
+    inspection,
     closeoutBot: null,
     fallbackChat: { botId: 'bot-pm', botName: 'Bot PM', chatId: 'chat-pm' },
     io: rec.io,
@@ -335,8 +373,7 @@ test('tier B is honoured and a missing closeout bot falls back to the executor c
 
 test('a delegation stops the workers still writing into the worktrees before it hands off', async () => {
   const rec = recorder()
-  const busy = tree({ pm: { workers: [worker('ctx-pm')] } })
-  const inspection = inspectCleanup({ cardId: 'chat-root', tree: busy, gitProbes: {} })
+  const { tree: busy, inspection } = delegationFixture({ pm: { workers: [worker('ctx-pm')] } })
   assert.equal(inspection.activeWorkers.length, 1)
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
@@ -352,10 +389,11 @@ test('a delegation stops the workers still writing into the worktrees before it 
 
 test('a fallback closeout with no chat id in its receipt records the executor chat', async () => {
   const rec = recorder({ handoffChatId: '' })
+  const { tree: built, inspection } = delegationFixture()
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
-    tree: tree(),
-    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    tree: built,
+    inspection,
     closeoutBot: null,
     fallbackChat: { botId: 'bot-pm', botName: 'Bot PM', chatId: 'chat-pm' },
     io: rec.io,
@@ -367,10 +405,11 @@ test('a fallback closeout with no chat id in its receipt records the executor ch
 
 test('delegation without any target blocks instead of guessing', async () => {
   const rec = recorder()
+  const { tree: built, inspection } = delegationFixture()
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
-    tree: tree(),
-    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    tree: built,
+    inspection,
     closeoutBot: null,
     fallbackChat: null,
     io: rec.io,
@@ -569,10 +608,11 @@ test('a closeout waits minutes, not the 45s reclaim window, before it is called 
 
 test('a delegation stores the tier the poll window is measured against', async () => {
   const rec = recorder()
+  const { tree: built, inspection } = delegationFixture()
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean', closeoutTier: 'B' },
-    tree: tree(),
-    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    tree: built,
+    inspection,
     closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
     fallbackChat: null,
     io: rec.io,
@@ -608,10 +648,11 @@ test('a --chat new receipt without a chat id resolves the closeout chat from the
   // state had no `closeoutChatId`, so `advanceCleanups` could never observe the closeout reply and
   // waited out the whole 600s window before calling it blocked.
   const rec = recorder({ handoffChatId: '', inboxChatId: 'chat-closeout-new' })
+  const { tree: built, inspection } = delegationFixture()
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
-    tree: tree(),
-    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    tree: built,
+    inspection,
     closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
     fallbackChat: null,
     io: rec.io,
@@ -1000,4 +1041,236 @@ test('a repo attributed only by startOptions.repo has no worktree node and never
     false,
     'no phantom worktree reason is reported',
   )
+})
+/* ---------------------------------------------------- 1A/2A/A4/A5 main & worktree guards */
+
+function wt(path: string, patch: Partial<SessionNode['worktrees'][number]> = {}): SessionNode['worktrees'][number] {
+  return {
+    path,
+    repo: 'repo',
+    branch: 'feat/x',
+    pr: null,
+    isMainWorktree: false,
+    isDirty: false,
+    changedFiles: [],
+    aheadCount: 0,
+    hasUpstream: true,
+    ...patch,
+  }
+}
+
+test('all-main worktrees downgrade a requested tier B to tier A and never ask to delete branches', async () => {
+  const rec = recorder()
+  const only = 'chat-root'
+  const built = tree({
+    pm: {
+      worktrees: [wt('/repo/.worktrees/main', { isMainWorktree: true, isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] })],
+    },
+  })
+  const inspection = inspectCleanup({
+    cardId: only,
+    tree: built,
+    gitProbes: { '/repo/.worktrees/main': { path: '/repo/.worktrees/main', isRepo: true, branch: 'feat/x', hasUpstream: true, aheadCount: 0, isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] } },
+  })
+  const result = await executeCleanup({
+    request: { cardId: only, mode: 'delegate_closeout_then_clean', closeoutTier: 'B' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.equal(result.state.closeoutTier, 'A', 'all-main downgrades the stored tier to A')
+  assert.match(rec.handoffs[0]?.subject ?? '', /closeout:A/, 'the subject never advertises a destructive tier B')
+  assert.match(rec.handoffs[0]?.body ?? '', /严禁删除主 worktree/) 
+  assert.match(rec.handoffs[0]?.body ?? '', /严禁删除或切换主分支/)
+  assert.match(rec.handoffs[0]?.body ?? '', /全部是主 worktree/)
+})
+
+test('a main worktree mixed with a child worktree keeps tier B but restricts the main one', () => {
+  const built = tree({
+    pm: {
+      worktrees: [
+        wt('/repo/.worktrees/main', { isMainWorktree: true, isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] }),
+        wt('/repo/.worktrees/child', { isDirty: true, changedFiles: [{ code: 'M', path: 'src/b.ts' }] }),
+      ],
+    },
+  })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/.worktrees/main': { path: '/repo/.worktrees/main', isRepo: true, branch: 'feat/main', hasUpstream: true, aheadCount: 0, isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] },
+      '/repo/.worktrees/child': { path: '/repo/.worktrees/child', isRepo: true, branch: 'feat/child', hasUpstream: true, aheadCount: 0, isDirty: true, changedFiles: [{ code: 'M', path: 'src/b.ts' }] },
+    },
+  })
+  const body = buildCloseoutRequestBody({ inspection, tree: built, tier: 'B' })
+  assert.match(body, /严禁删除主 worktree/, 'the main worktree keeps the hard guard even at tier B')
+  assert.match(body, /可清理的非主 worktree/, 'the child worktree is the only thing tier B may clean')
+  assert.match(body, /角色：主 worktree（仅提交推送，严禁删除或切换主分支）/)
+})
+
+test('a delegate request with zero Git worktrees degrades to the standard cascade, never an empty request', async () => {
+  const rec = recorder()
+  // The tree has downstream chats but no worktree at all: a delegation would ask a bot to clean nothing.
+  const built = tree()
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: built, gitProbes: {} })
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.equal(result.cleanupState, 'cleaning', 'it runs the standard cascade instead of closing_out')
+  assert.equal(rec.handoffs.some((handoff) => /closeout:/.test(handoff.subject)), false, 'no empty closeout request is sent')
+  assert.deepEqual(
+    rec.handoffs.map((handoff) => handoff.chat),
+    ['chat-exp', 'chat-pm'],
+    'the downstream chats still get the cleanup handoff',
+  )
+})
+
+test('cleanChildWorktrees lists only clean, Git, non-main worktrees', () => {
+  const built = tree({
+    pm: {
+      worktrees: [
+        wt('/repo/.worktrees/main', { isMainWorktree: true }),
+        wt('/repo/.worktrees/clean-child'),
+        wt('/repo/.worktrees/dirty-child', { isDirty: true, changedFiles: [{ code: 'M', path: 'src/x.ts' }] }),
+        wt('/repo/.worktrees/not-git'),
+      ],
+    },
+  })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/.worktrees/main': cleanProbe('/repo/.worktrees/main'),
+      '/repo/.worktrees/clean-child': cleanProbe('/repo/.worktrees/clean-child'),
+      '/repo/.worktrees/dirty-child': { path: '/repo/.worktrees/dirty-child', isRepo: true, branch: 'feat/x', hasUpstream: true, aheadCount: 0, isDirty: true, changedFiles: [{ code: 'M', path: 'src/x.ts' }] },
+      '/repo/.worktrees/not-git': { path: '/repo/.worktrees/not-git', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [] },
+    },
+  })
+  assert.deepEqual(
+    (inspection.cleanChildWorktrees ?? []).map((worktree) => worktree.path),
+    ['/repo/.worktrees/clean-child'],
+    'a clean main worktree, a dirty child and a non-Git folder are never offered',
+  )
+})
+
+test('a folder that exists but is not a Git repository is clean and never a dirty reason', () => {
+  const built = tree({ pm: { worktrees: [wt('/repo/plain')] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/plain': { path: '/repo/plain', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [] },
+    },
+  })
+  assert.equal(inspection.isClean, true, 'a non-Git folder has no Git changes to protect')
+  assert.deepEqual(inspection.reasons, [])
+})
+
+test('a ghost worktree the probe reports as missing is excluded from the inspection', () => {
+  const built = tree({ pm: { worktrees: [wt('/repo/.worktrees/gone', { isDirty: true, changedFiles: [{ code: 'M', path: 'src/gone.ts' }] })] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/.worktrees/gone': { path: '/repo/.worktrees/gone', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [], missing: true },
+    },
+  })
+  assert.deepEqual(inspection.worktrees.map((worktree) => worktree.path), [], 'a ghost never reaches the modal or the request')
+  assert.equal(inspection.reasons.some((reason) => reason.includes('/repo/.worktrees/gone')), false)
+})
+
+test('a closing_out path that is now a ghost (missing) or a non-Git folder never blocks the continuation', () => {
+  const base: NonNullable<StoredCardState['cleanup']> = {
+    state: 'closing_out',
+    mode: 'delegate_closeout_then_clean',
+    startedAt: NOW,
+    updatedAt: NOW,
+    pendingChatIds: [],
+    closeoutChatId: 'chat-closeout',
+  }
+  const ghost = advanceCleanup({
+    state: base,
+    chatsClosed: {},
+    gitProbes: {
+      '/repo/.worktrees/gone': { path: '/repo/.worktrees/gone', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [], missing: true },
+    },
+    worktreePaths: ['/repo/.worktrees/gone'],
+    closeoutReplyObserved: true,
+    now: NOW + 2000,
+  })
+  assert.deepEqual(ghost.actions, ['continue_clean'], 'a ghost deleted externally advances to cleaning, never blocked')
+
+  const nonGit = advanceCleanup({
+    state: base,
+    chatsClosed: {},
+    gitProbes: {
+      '/repo/plain': { path: '/repo/plain', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [] },
+    },
+    worktreePaths: ['/repo/plain'],
+    closeoutReplyObserved: true,
+    now: NOW + 2000,
+  })
+  assert.deepEqual(nonGit.actions, ['continue_clean'], 'a non-Git folder has no changes to block on')
+})
+
+/* -------------------------------------------- review round: EACCES / non-Git / tier guards */
+
+test('an EACCES worktree (isRepo false + probeError) is never treated as non-Git and still delegates', async () => {
+  const rec = recorder()
+  const built = tree({ pm: { worktrees: [wt('/repo/locked')] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/locked': { path: '/repo/locked', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [], error: 'EACCES: permission denied' },
+    },
+  })
+  assert.equal(inspection.isClean, false, 'a worktree we could not probe is not clean')
+  assert.ok(inspection.reasons.some((reason) => /探测失败/.test(reason)))
+  assert.deepEqual(closeableWorktrees(inspection).map((w) => w.path), ['/repo/locked'], 'an EACCES worktree stays protected, not dropped as non-Git')
+
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.equal(result.cleanupState, 'closing_out', 'a protected worktree keeps the delegation (no A5 degrade)')
+  assert.equal(rec.handoffs.length, 1)
+})
+
+test('a main worktree plus a non-Git folder downgrades tier B and never mentions the non-Git folder', () => {
+  const built = tree({
+    pm: {
+      worktrees: [
+        wt('/repo/.worktrees/main', { isMainWorktree: true, isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] }),
+        wt('/repo/plain'),
+      ],
+    },
+  })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/.worktrees/main': { path: '/repo/.worktrees/main', isRepo: true, branch: 'feat/main', hasUpstream: true, aheadCount: 0, isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] },
+      '/repo/plain': { path: '/repo/plain', isRepo: false, branch: null, hasUpstream: false, aheadCount: 0, isDirty: false, changedFiles: [] },
+    },
+  })
+  assert.equal(closeoutTierForInspection(inspection, 'B'), 'A', 'the only closeable worktree is the main one')
+  const subject = buildCloseoutRequestSubject(inspection, 'B')
+  const body = buildCloseoutRequestBody({ inspection, tree: built, tier: 'B' })
+  assert.match(subject, /closeout:A/)
+  assert.doesNotMatch(subject, /closeout:B/)
+  assert.doesNotMatch(body, /closeout:B/)
+  assert.doesNotMatch(body, /\/repo\/plain/, 'a confirmed non-Git folder never appears in the closeout request')
+  assert.match(body, /严禁删除主 worktree/)
 })

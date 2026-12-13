@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildGraph, slimTreeForSnapshot, type GraphInput } from '../src/graph-builder.ts'
-import { DEFAULT_SETTINGS, trimSnapshotForWire } from '../src/runtime.ts'
+import { DEFAULT_SETTINGS, hardTrimSnapshot, trimSnapshotForWire } from '../src/runtime.ts'
 import type {
+  BoardCard,
   ChangedFile,
+  FlowCardNode,
   GitProbe,
   RawBot,
   RawChat,
@@ -209,4 +211,97 @@ test('slimTreeForSnapshot strips children and changedFiles but keeps flowNodes a
   assert.equal(slim.flowNodes.length, tree.flowNodes.length)
   assert.deepEqual(slim.driftAlerts, tree.driftAlerts)
   for (const worktree of slim.root.worktrees) assert.deepEqual(worktree.changedFiles, [])
+})
+
+/* ------------------------------------------------ hard trim: done-first, then active (phase 2) */
+
+function flowNodes(count: number): FlowCardNode[] {
+  return Array.from({ length: count }, (_, index) => ({
+    nodeId: `node-${index}`,
+    kind: 'worker',
+    parentNodeId: null,
+    avatar: { kind: 'initials', value: 'X', tone: 'slate' },
+    botName: 'Bot',
+    title: 'x'.repeat(2000),
+    agent: 'pi',
+    model: null,
+    startedAt: null,
+    lastActivityAt: null,
+    status: 'done',
+    projectName: null,
+    branch: null,
+    worktreePath: null,
+    pr: null,
+    gitDirty: false,
+    primaryItem: null,
+    focusTarget: { kind: 'worker' },
+    activityText: '',
+  }))
+}
+
+function boardCard(cardId: string, lane: BoardCard['lane'], nodes: number): BoardCard {
+  return {
+    cardId,
+    orchestratorChatId: `chat-${cardId}`,
+    orchestratorBotId: null,
+    avatar: { kind: 'initials', value: 'X', tone: 'slate' },
+    title: cardId,
+    lane,
+    subStatus: '',
+    activityText: '',
+    targetBots: [],
+    participants: [],
+    projects: [],
+    branches: [],
+    activeWorkerCount: 0,
+    workers: [],
+    confirmSummary: '',
+    cleanupState: 'idle',
+    cleanupMessage: null,
+    driftAlerts: [],
+    archived: false,
+    updatedAt: 1,
+    embeddedNodes: flowNodes(nodes),
+  }
+}
+
+function snapshotOfCards(cards: BoardCard[]): Snapshot {
+  return {
+    generatedAt: 1,
+    focus: { mode: 'none', chatId: null, botId: null, botName: null, botChatOptions: [], note: '', highlightedNodeId: null },
+    tree: null,
+    cards,
+    sessions: [],
+    bots: [],
+    todos: [],
+    orchestratorConfigured: true,
+    cliError: null,
+    settings: DEFAULT_SETTINGS,
+    statusBar: { needsConfirm: 0, blocked: 0 },
+    watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+    warnings: [],
+  }
+}
+
+test('hard trim phase 1 slims only the done cards, keeping active-card detail when it suffices', () => {
+  const card = snapshotOfCards([
+    boardCard('done', 'done', 120), // ~240 KB of heavy done history
+    boardCard('active', 'in_progress', 3),
+  ])
+  const trimmed = hardTrimSnapshot(card)
+  const done = trimmed.cards.find((entry) => entry.cardId === 'done')!
+  const active = trimmed.cards.find((entry) => entry.cardId === 'active')!
+  assert.equal(done.embeddedNodes.length, 0, 'the done history is dropped first')
+  assert.equal(active.embeddedNodes.length, 3, 'active-card detail survives phase 1')
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+})
+
+test('hard trim falls to phase 2 only when the active lanes themselves exceed the cap', () => {
+  const card = snapshotOfCards([
+    boardCard('done', 'done', 1),
+    boardCard('active', 'in_progress', 120), // the active lane itself is over the cap
+  ])
+  const trimmed = hardTrimSnapshot(card)
+  const active = trimmed.cards.find((entry) => entry.cardId === 'active')!
+  assert.equal(active.embeddedNodes.length, 0, 'phase 2 trims the active lane only after phase 1 cannot help')
 })
