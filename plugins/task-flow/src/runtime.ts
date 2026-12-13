@@ -20,12 +20,19 @@ import {
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
 import { buildGraph, normalizeSessionId, resolveBot, slimTreeForSnapshot, type GraphInput, type GraphResult } from './graph-builder.ts'
-import { UNBIND_MARKER } from './protocol.ts'
-import { createOrcaCli, resolveActiveTerminal, type ActiveTerminalIdentity, type OrcaCli } from './orca-cli.ts'
+import { NO_REPLY_HINT, UNBIND_MARKER } from './protocol.ts'
+import {
+  createOrcaCli,
+  resolveActiveTerminal,
+  type ActiveTerminalIdentity,
+  type HandoffResult,
+  type OrcaCli,
+} from './orca-cli.ts'
 import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
 import { decidePromptHook, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
   applyWatchdogState,
+  buildDelegationToOrchestrator,
   collectWatchdogInput,
   planWatchdogActions,
   pruneWatchdogState,
@@ -54,6 +61,7 @@ import type {
   RawWorkerShow,
   RawWork,
   RawWorktree,
+  SessionRelationTree,
   SettingsView,
   Snapshot,
   StoredCardState,
@@ -88,6 +96,7 @@ export const DEFAULT_SETTINGS: SettingsView = {
   watchdogEnabled: true,
   watchdogIntervalMinutes: 5,
   watchdogAutoDispatch: true,
+  watchdogAutoDelegate: true,
   watchdogStaleHours: 24,
 }
 
@@ -169,8 +178,53 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
       typeof raw.watchdogAutoDispatch === 'boolean'
         ? raw.watchdogAutoDispatch
         : DEFAULT_SETTINGS.watchdogAutoDispatch,
+    watchdogAutoDelegate:
+      typeof raw.watchdogAutoDelegate === 'boolean'
+        ? raw.watchdogAutoDelegate
+        : DEFAULT_SETTINGS.watchdogAutoDelegate,
     watchdogStaleHours: clampNumber(raw.watchdogStaleHours, DEFAULT_SETTINGS.watchdogStaleHours, 1, 168),
   }
+}
+
+/**
+ * The chat id a `--chat new` handoff created. `orca orchestration send` usually prints no chat id, so
+ * the receipt's `messageId` is read back from the inbox row's `to_handle`. '' when neither knows it,
+ * which is never treated as a failure.
+ */
+export async function resolveNewChatId(cli: OrcaCli, sent: HandoffResult): Promise<string> {
+  // A printed id may still carry a `chat:` / `orca_session_id:` prefix; the chat index is keyed by the
+  // bare lowercase id, so an unnormalised one would be looked up and never found.
+  const printed = normalizeSessionId(sent.message)
+  if (printed) return printed
+  if (!sent.messageId) return ''
+  const inbox = await cli.orchestrationInbox(60)
+  const hit = inbox.find((message) => message.id === sent.messageId)
+  return (hit?.to_handle ? normalizeSessionId(hit.to_handle) : null) ?? ''
+}
+
+/**
+ * Whether the closeout bot really reported back. Three false positives are excluded on purpose:
+ * an empty reply, a chat whose agent is still `working` (it may say「我先看一下」and keep going), and a
+ * reused executor chat whose old reply predates the request.
+ */
+export function closeoutReplySeen(
+  chat: RawChat | undefined,
+  cleanup: NonNullable<StoredCardState['cleanup']>,
+  agents: RawAgent[] = [],
+): boolean {
+  if (!chat) return false
+  if (chat.closed === true) return true
+  const said = typeof chat.lastSaid === 'string' ? chat.lastSaid.trim() : ''
+  if (said.length === 0) return false
+  if ((chat.lastActivityAt ?? 0) <= cleanup.startedAt) return false
+  const baseline = cleanup.closeoutBaselineLastSaid
+  if (baseline !== undefined && said === baseline.trim()) return false
+  const chatId = normalizeSessionId(chat.id)
+  return !agents.some(
+    (agent) =>
+      normalizeSessionId(agent.orcaSessionId) === chatId &&
+      (agent.state ?? '').trim().toLowerCase() === 'working',
+  )
 }
 
 /** A stable key for the middle bar's active session, or '' when nothing is focused. */
@@ -320,20 +374,50 @@ function mergeWatchdogState(
       merged[id] = entry
       continue
     }
-    const attemptsChanged = (entry.attempts ?? 0) !== (before?.attempts ?? 0)
-    const dispatchedChanged = entry.lastDispatchedAt !== before?.lastDispatchedAt
-    const escalatedChanged = entry.escalatedAt !== before?.escalatedAt
-    if (!attemptsChanged && !dispatchedChanged && !escalatedChanged) continue
     const next: WatchdogAlertState = { ...current, signature: entry.signature }
-    if (attemptsChanged) next.attempts = entry.attempts
-    if (dispatchedChanged) {
+    let changed = false
+    if ((entry.attempts ?? 0) !== (before?.attempts ?? 0)) {
+      next.attempts = entry.attempts
+      changed = true
+    }
+    if (entry.lastDispatchedAt !== before?.lastDispatchedAt) {
       if (entry.lastDispatchedAt === undefined) delete next.lastDispatchedAt
       else next.lastDispatchedAt = entry.lastDispatchedAt
+      changed = true
     }
-    if (escalatedChanged) {
+    if (entry.escalatedAt !== before?.escalatedAt) {
       if (entry.escalatedAt === undefined) delete next.escalatedAt
       else next.escalatedAt = entry.escalatedAt
+      changed = true
     }
+    // A1's own fields: a cycle that counted the finding or delegated it must survive a concurrent
+    //「忽略 24h」/ manual retry that landed while this cycle was mailing.
+    if (entry.seenCycles !== before?.seenCycles) {
+      if (entry.seenCycles === undefined) delete next.seenCycles
+      else next.seenCycles = entry.seenCycles
+      changed = true
+    }
+    if (entry.autoDelegated !== before?.autoDelegated) {
+      if (entry.autoDelegated === undefined) delete next.autoDelegated
+      else next.autoDelegated = entry.autoDelegated
+      changed = true
+    }
+    if (entry.autoDelegatedAt !== before?.autoDelegatedAt) {
+      if (entry.autoDelegatedAt === undefined) delete next.autoDelegatedAt
+      else next.autoDelegatedAt = entry.autoDelegatedAt
+      changed = true
+    }
+    if (entry.delegatedUntil !== before?.delegatedUntil) {
+      if (entry.delegatedUntil === undefined) delete next.delegatedUntil
+      else next.delegatedUntil = entry.delegatedUntil
+      changed = true
+    }
+    if (entry.delegatedChatId !== before?.delegatedChatId) {
+      if (entry.delegatedChatId === undefined) delete next.delegatedChatId
+      else next.delegatedChatId = entry.delegatedChatId
+      changed = true
+    }
+    if (!changed) continue
     merged[id] = next
   }
   return merged
@@ -435,12 +519,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastOrchestratorWorkspaceIds = new Set<string>()
   let lastWorktreePaths = new Set<string>()
   let lastChatsByBot: Record<string, RawChat[]> = {}
+  /** The last `agents.list` rows: a closeout chat with a `working` agent has not reported yet. */
+  let lastAgents: RawAgent[] = []
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogRunning = false
   let lastWatchdogAlerts: WatchdogAlert[] = []
+  /**
+   * Alerts whose delegation is in flight — a person's click and A1's own cycle share this lock, so two
+   * paths can never open two orchestrator chats for the same finding.
+   */
+  const delegatingAlerts = new Set<string>()
   let lastWatchdogScanAt: number | null = null
   let inFlight: Promise<Snapshot | null> | null = null
   /** Whether the run being shared right now was asked to bypass the Git/avatar caches. */
@@ -956,6 +1047,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     scanForWatchdog(graph, input, probes)
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
+    lastAgents = input.agents
 
     // A cleanup that finished in this very refresh must not be published one poll late.
     const changed = await advanceCleanups(snapshot)
@@ -995,6 +1087,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       stopWorker: (dispatchId) => client.stopWorker(dispatchId),
       releaseWorker: (dispatchId) => client.releaseWorker(dispatchId),
       sendHandoff: (input) => client.sendHandoff(input),
+      resolveNewChatId: (sent) => resolveNewChatId(client, sent),
       now,
     }
   }
@@ -1012,17 +1105,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const firstLevelChat = (
     card: BoardCard,
     snapshot: Snapshot,
-  ): { botId: string; botName: string; chatId: string } | null => {
+  ): { botId: string; botName: string; chatId: string; lastSaid: string | null } | null => {
     const tree = lastTrees.get(card.cardId)
     if (!tree) return null
     const shallowest = tree.nodes
       .filter((node) => node.depth === 1 && node.botId)
       .sort((left, right) => (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0))[0]
     if (!shallowest?.botId) return null
+    const chat = chatsBySession(lastChatsByBot).get(shallowest.chatId.toLowerCase())
     return {
       botId: shallowest.botId,
       botName: shallowest.botName ?? shallowest.botId,
       chatId: shallowest.chatId,
+      // The reply that chat already had: a reused chat must produce a *new* one to count as reported.
+      lastSaid: typeof chat?.lastSaid === 'string' ? chat.lastSaid : null,
     }
   }
 
@@ -1104,12 +1200,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
     })
 
+  /** The paths a card's tree still really has, and the ghost paths it must not show or probe. */
+  const liveWorktreePaths = (
+    tree: SessionRelationTree,
+  ): { live: string[]; ghosts: string[] } => {
+    const paths = [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))]
+    const live = pruneReclaimedWorktrees(paths)
+    const kept = new Set(live)
+    return { live, ghosts: paths.filter((path) => !kept.has(path)) }
+  }
+
   const inspectionFor = async (cardId: string): Promise<CloseoutInspection | null> => {
     const tree = lastTrees.get(cardId)
     if (!tree) return null
-    const paths = [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))]
-    const probes = await probeAll(paths)
-    return inspectCleanup({ cardId, tree, gitProbes: probes })
+    // A worktree the closeout already deleted must never reach the modal or the closeout request:
+    // probing it only invents a Git error and asks the closeout bot to clean a folder that is gone.
+    const { live, ghosts } = liveWorktreePaths(tree)
+    const probes = await probeAll(live)
+    return inspectCleanup({ cardId, tree, gitProbes: probes, excludePaths: ghosts })
   }
 
   const advanceCleanups = async (snapshot: Snapshot): Promise<boolean> => {
@@ -1123,9 +1231,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const tree = lastTrees.get(card.cardId)
       if (!tree) continue
 
-      const worktreePaths = pruneReclaimedWorktrees(
-        [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))],
-      )
+      const { live: worktreePaths, ghosts } = liveWorktreePaths(tree)
       const probes = await probeAll(worktreePaths)
       // A user action (a drag out of「已完成」, a new cleanup mode) that landed while the probes ran
       // owns the card now: this pass must not stop a worker, mail a handoff or post progress for
@@ -1137,13 +1243,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       const closeoutChatId = state.cleanup.closeoutChatId
       const closeoutChat = closeoutChatId ? byId.get(closeoutChatId.toLowerCase()) : undefined
-      const closeoutReplyObserved = Boolean(
-        closeoutChat &&
-          (closeoutChat.closed === true ||
-            (closeoutChat.lastSaid !== null &&
-              closeoutChat.lastSaid !== undefined &&
-              (closeoutChat.lastActivityAt ?? 0) > state.cleanup.startedAt)),
-      )
+      const closeoutReplyObserved = closeoutReplySeen(closeoutChat, state.cleanup, lastAgents)
 
       const advanced = advanceCleanup({
         state: state.cleanup,
@@ -1160,7 +1260,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
 
       if (advanced.actions.includes('continue_clean')) {
-        const inspection = inspectCleanup({ cardId: card.cardId, tree, gitProbes: probes })
+        const inspection = inspectCleanup({ cardId: card.cardId, tree, gitProbes: probes, excludePaths: ghosts })
         const closeoutTarget = settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null
         const result = await executeCleanup({
           request: { cardId: card.cardId, mode: 'auto_clean' },
@@ -1555,7 +1655,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const runWatchdogAction = async (
     action: WatchdogAction,
-  ): Promise<{ delivered: boolean; message: string | null }> => {
+  ): Promise<{ delivered: boolean; message: string | null; newChatId?: string | null }> => {
     const client = getCli()
     switch (action.kind) {
       case 'release_worker': {
@@ -1563,6 +1663,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         return released
           ? { delivered: true, message: `已释放终态 Worker ${action.dispatchId}` }
           : { delivered: false, message: `释放 Worker ${action.dispatchId} 失败` }
+      }
+      case 'auto_delegate': {
+        // A1: a standard orchestration task, so the orchestrator opens a real「推进中」card.
+        const sent = await client.sendHandoff({
+          bot: action.bot,
+          chat: 'new',
+          subject: action.subject,
+          body: action.body,
+          type: action.type,
+        })
+        if (!sent.ok) return { delivered: false, message: sent.message }
+        const newChatId = await resolveNewChatId(client, sent)
+        return {
+          delivered: true,
+          message: `已自动交给编排 Bot ${action.bot} 新建会话处理`,
+          newChatId: newChatId || null,
+        }
       }
       case 'send_handoff': {
         const sent = await client.sendHandoff({
@@ -1641,6 +1758,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             signature: entry.signature,
             attempts: entry.attempts,
             ...(entry.escalatedAt !== undefined ? { escalatedAt: entry.escalatedAt } : {}),
+            // A1 history is never reset by a manual retry: a fingerprint auto-delegated once must not
+            // be auto-delegated again just because someone pressed a button.
+            ...(entry.seenCycles !== undefined ? { seenCycles: entry.seenCycles } : {}),
+            ...(entry.autoDelegated !== undefined ? { autoDelegated: entry.autoDelegated } : {}),
+            ...(entry.autoDelegatedAt !== undefined ? { autoDelegatedAt: entry.autoDelegatedAt } : {}),
           }
         }
       }
@@ -1650,6 +1772,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         alerts,
         state,
         autoDispatch: onlyAlertId ? true : settings.watchdogAutoDispatch,
+        // A manual single-alert retry is an explicit「do it now」: it never auto-delegates, and it is
+        // not a cycle either, so it cannot push a finding over the 2-cycle debounce.
+        autoDelegate: onlyAlertId ? false : settings.watchdogAutoDelegate,
+        countCycle: onlyAlertId === undefined,
         orchestrator: orchestratorTarget(),
       })
 
@@ -1659,8 +1785,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // The owner notification that pairs with a refused escalation would otherwise fire every
         // cycle without anything ever being delivered: skip it when its alert's mail did not leave.
         if (action.kind === 'notify' && failures.has(action.alertId)) continue
-        const result = await runWatchdogAction(action)
-        if (!result.delivered) failures.set(action.alertId, result.message ?? '未知原因')
+        // A person's own delegation for this finding may already be on its way: never open a second
+        // chat for it. Rolled back below like any other refused action, so the next cycle retries.
+        if (action.kind === 'auto_delegate' && delegatingAlerts.has(action.alertId)) {
+          failures.set(action.alertId, '这条告警正在手动转交中')
+          continue
+        }
+        if (action.kind === 'auto_delegate') delegatingAlerts.add(action.alertId)
+        try {
+          const result = await runWatchdogAction(action)
+          if (!result.delivered) failures.set(action.alertId, result.message ?? '未知原因')
+          // Keep the chat the delegation opened, so the drawer can offer「立即前往对话」after a restart.
+          else if (action.kind === 'auto_delegate' && result.newChatId) {
+            const entry = plan.state[action.alertId]
+            if (entry) entry.delegatedChatId = result.newChatId
+          }
+        } finally {
+          if (action.kind === 'auto_delegate') delegatingAlerts.delete(action.alertId)
+        }
       }
       // A refused mail or release is not an attempt: roll the planned progression back, surface the
       // real reason, and let the next scan retry. Otherwise a local CLI failure would masquerade as
@@ -1699,6 +1841,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         : plan.alerts
       await persist()
       await publishWatchdog(snapshot)
+      // A delegation opened a real orchestration chat: rebuild in the background so its card reaches
+      // 「推进中」without waiting for the next cycle.
+      if (plan.actions.some((action) => action.kind === 'auto_delegate' && !failures.has(action.alertId))) {
+        void refresh()
+      }
 
       // A manual trigger of one alert reports the real failure instead of a cheerful「巡检完成」.
       const failedMessage = onlyAlertId ? failures.get(onlyAlertId) : undefined
@@ -2090,7 +2237,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // Never drop the title: a description, when present, is appended below it. An optional first
       // bot is named on the very first line so the secretary can route without guessing.
       const baseBody = todo.description ? `${todo.title}\n\n${todo.description}` : todo.title
-      const body = todo.targetBot ? `请交给 ${todo.targetBot} 处理：\n${baseBody}` : baseBody
+      // The board sends as `plugin:task-flow`, which has no inbox: say so, so the secretary answers in
+      // its own chat instead of failing an `orca orchestration reply` and showing the error to owner.
+      const body = `${todo.targetBot ? `请交给 ${todo.targetBot} 处理：\n${baseBody}` : baseBody}\n\n${NO_REPLY_HINT}`
       // A brand-new chat via `--chat new`: never `orca bot new-chat`, which would reset the Home Chat.
       const sent = await getCli().sendHandoff({
         bot,
@@ -2103,14 +2252,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         startingTodos.delete(todo.id)
         return { ok: false as const, message: `创建编排会话失败：${sent.message}` }
       }
-      let newChatId = sent.message || ''
-      if (newChatId.length === 0 && sent.messageId) {
-        // The CLI did not print the chat id: read it back from the inbox's `to_handle`.
-        const inbox = await getCli().orchestrationInbox(60)
-        const hit = inbox.find((message) => message.id === sent.messageId)
-        const to = hit?.to_handle ? normalizeSessionId(hit.to_handle) : null
-        if (to) newChatId = to
-      }
+      // The CLI rarely prints the chat id: read it back from the inbox's `to_handle`.
+      const newChatId = await resolveNewChatId(getCli(), sent)
       // Success: the todo has become a real chat, so it leaves「待分配」.
       startingTodos.delete(todo.id)
       await setTodos(stored.todos.filter((candidate) => candidate.id !== todo.id))
@@ -2236,6 +2379,85 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       ok: true as const,
       message: `已忽略该告警 ${hours} 小时，状态变化后会自动解除`,
       watchdog: watchdogNowView(),
+    }
+  }))
+
+  handle('taskflow.delegateWatchdogToOrchestrator', (async (input: { alertId: string }) => {
+    const alertId = (input?.alertId ?? '').trim()
+    const alert = lastWatchdogAlerts.find((candidate) => candidate.id === alertId)
+    if (!alert) {
+      return { ok: false as const, message: '这条告警已经消失', watchdog: watchdogNowView() }
+    }
+    const orchestrator = orchestratorTarget()
+    if (!orchestrator) {
+      return { ok: false as const, message: '请先配置编排 Bot', watchdog: watchdogNowView() }
+    }
+    // A double click, or a click while A1's cycle is already mailing this finding: never open a second
+    // chat for it.
+    if (delegatingAlerts.has(alertId)) {
+      return { ok: false as const, message: '这条告警正在转交中，请稍候', watchdog: watchdogNowView() }
+    }
+    const signature = watchdogSignature(alert)
+    const previous = stored.watchdog[alertId]
+    // Already handed over: an idempotent answer, so a stale drawer cannot open a duplicate chat.
+    if (
+      previous &&
+      previous.signature === signature &&
+      previous.delegatedUntil !== undefined &&
+      previous.delegatedUntil > now()
+    ) {
+      return {
+        ok: true as const,
+        message: '这条告警已经交给编排 Bot 处理，无需重复转交',
+        newChatId: previous.delegatedChatId ?? null,
+        watchdog: watchdogNowView(),
+      }
+    }
+    // A standard orchestration task, not a silent self-heal: no watchdog marker, so the orchestrator
+    // opens a real「推进中」card and routes it to whichever specialist bot fits.
+    const delegation = buildDelegationToOrchestrator(alert)
+    delegatingAlerts.add(alertId)
+    try {
+      let sent: HandoffResult
+      try {
+        sent = await getCli().sendHandoff({
+          bot: orchestrator.botName,
+          chat: 'new',
+          subject: delegation.subject,
+          body: delegation.body,
+          type: 'handoff',
+        })
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        return { ok: false as const, message: `交给编排 Bot 失败：${reason}`, watchdog: watchdogNowView() }
+      }
+      if (!sent.ok) {
+        // Nothing was delivered, so nothing is marked: the alert stays visible for a real retry.
+        return { ok: false as const, message: `交给编排 Bot 失败：${sent.message}`, watchdog: watchdogNowView() }
+      }
+      const newChatId = await resolveNewChatId(getCli(), sent)
+      // The person handed it over: suppress both automatic re-dispatch and escalation for 24h, and hide
+      // it from the drawer/pill so the red dot stops nagging while it is being fixed.
+      const entry: WatchdogAlertState = {
+        ...(previous && previous.signature === signature ? previous : {}),
+        signature,
+        delegatedUntil: now() + WATCHDOG_IGNORE_MS,
+      }
+      if (newChatId) entry.delegatedChatId = newChatId
+      stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
+      lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
+      await persist()
+      await publishWatchdog(lastSnapshot)
+      // A non-blocking rebuild, so the task card this delegation just opened reaches「推进中」quickly.
+      void refresh()
+      return {
+        ok: true as const,
+        message: `已交给 ${orchestrator.botName} 新建会话处理`,
+        newChatId: newChatId || null,
+        watchdog: watchdogNowView(),
+      }
+    } finally {
+      delegatingAlerts.delete(alertId)
     }
   }))
 

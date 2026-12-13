@@ -338,7 +338,29 @@ const SYSTEM_TITLE_PREFIXES: RegExp[] = [
   /^\s*续（新对话）[:：]\s*/u,
   /^\s*续[:：]\s*/u,
   /^\s*回复[:：]\s*/u,
+  // `orca orchestration send --chat new --from plugin:task-flow` prefixes the chat title with the
+  // sender's plugin key; it is transport noise, never part of the task's own name.
+  /^\s*plugin:task-flow\s*[:：]\s*/i,
 ]
+
+/** A Bot home folder: Orca keeps each bot's own workspace under `<userData>/.orca/bots/<bot>`… */
+const BOT_HOME_SEGMENT = /[\\/]\.orca[\\/]bots[\\/]/i
+
+/**
+ * Whether a path is a Bot home rather than a project worktree. A bot home is never committed, merged
+ * or cleaned, so it must never reach the closeout inspection or the closeout request. A real Git
+ * worktree that merely lives under the bots folder (listed by `worktree ps`, or a repo on disk) is
+ * kept.
+ */
+export function isBotHomeWorktree(
+  path: string,
+  worktree: RawWorktree | null,
+  probe: GitProbe | undefined,
+): boolean {
+  if (worktree?.botHome === true || worktree?.repo === 'Bots') return true
+  if (!BOT_HOME_SEGMENT.test(path)) return false
+  return !(worktree !== null || probe?.isRepo === true)
+}
 
 /** Strip `[小秘书转]` / `Re:` / `续（新对话）：` / `续：` and similar system prefixes from a title. */
 export function cleanDisplayTitle(raw: string): string {
@@ -1232,13 +1254,14 @@ export function buildGraph(input: GraphInput): GraphResult {
     const nodes: WorktreeNode[] = []
     for (const [path, worktree] of byPath) {
       const probe = input.gitProbes[path]
+      // A bot home is not a project: its folder is never committed, merged or cleaned, so surfacing
+      // it would make every closeout look dirty and hand the closeout bot a path it must not touch.
+      if (isBotHomeWorktree(path, worktree, probe)) continue
       const pr = worktree?.linkedPR?.url ?? (worktree?.linkedPR?.number ? `#${worktree.linkedPR.number}` : null)
-      // A bot home folder (repo `Bots`) is not a project: never surface it as a project name.
-      const isBotHome = worktree?.botHome === true || worktree?.repo === 'Bots'
       nodes.push({
         path,
         chatId,
-        repo: isBotHome ? null : (worktree?.repo ?? null),
+        repo: worktree?.repo ?? null,
         branch: probe?.branch ?? worktree?.branch ?? null,
         pr,
         isMainWorktree: worktree?.isMainWorktree === true,

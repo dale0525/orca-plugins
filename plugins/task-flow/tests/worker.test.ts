@@ -7,8 +7,16 @@ import { after, test } from 'node:test'
 import { mockHost, mountWorker, type MockHost, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
-import { createWorkerRuntime, freshestProbes, sanitizeTodos, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
-import { PROTOCOL_MARKER } from '../src/protocol.ts'
+import {
+  closeoutReplySeen,
+  createWorkerRuntime,
+  freshestProbes,
+  resolveNewChatId,
+  sanitizeTodos,
+  type RuntimeDeps,
+  type WorkerRuntime,
+} from '../src/runtime.ts'
+import { NO_REPLY_HINT, PROTOCOL_MARKER } from '../src/protocol.ts'
 import type {
   BindingRow,
   GitProbe,
@@ -49,6 +57,11 @@ type FakeState = {
   handoffs: HandoffInput[]
   /** When set, every `sendHandoff` fails the way the CLI does without a sender terminal. */
   handoffError: string | null
+  /**
+   * When set, every `sendHandoff` returns exactly this receipt. `orca orchestration send --chat new`
+   * prints no chat id, so this is how a test proves the inbox fallback resolves it.
+   */
+  handoffReceipt: { message: string; messageId?: string } | null
   opened: { botId: string; chatId: string }[]
   switched: string[]
   editors: string[]
@@ -148,6 +161,7 @@ function state(): FakeState {
     releases: [],
     handoffs: [],
     handoffError: null,
+    handoffReceipt: null,
     opened: [],
     switched: [],
     editors: [],
@@ -236,6 +250,7 @@ function fakeCli(target: FakeState): OrcaCli {
         target.handoffGate = null
         await gate.promise
       }
+      if (target.handoffReceipt) return { ok: true, ...target.handoffReceipt }
       return { ok: true, message: 'chat-closeout' }
     },
     async openChat(botId, chatId) {
@@ -1576,7 +1591,11 @@ test('starting a todo creates a new orchestrator chat and removes the todo', asy
     assert.equal(target.handoffs.length, 1)
     assert.equal(target.handoffs[0]?.chat, 'new', 'the new chat is created via --chat new, never bot new-chat')
     assert.equal(target.handoffs[0]?.subject, '一键开始')
-    assert.equal(target.handoffs[0]?.body, '一键开始\n\n正文内容', 'the title is never dropped, the description is appended')
+    assert.equal(
+      target.handoffs[0]?.body,
+      `一键开始\n\n正文内容\n\n${NO_REPLY_HINT}`,
+      'the title is never dropped, the description is appended, and the no-inbox hint closes the body',
+    )
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.ok(!snapshot.cards.some((card) => card.todo?.id === id), 'the started todo leaves「待分配」')
   } finally {
@@ -1599,8 +1618,8 @@ test('a todo with a target bot and no description keeps the title and names the 
     assert.equal(start.ok, true)
     assert.equal(
       target.handoffs[0]?.body,
-      '请交给 调研专家 处理：\n调研竞品',
-      'the target bot is named and the title is never dropped',
+      `请交给 调研专家 处理：\n调研竞品\n\n${NO_REPLY_HINT}`,
+      'the target bot is named, the title is never dropped, and the no-inbox hint closes the body',
     )
   } finally {
     await worker.deactivate()
@@ -2140,7 +2159,9 @@ test('a silently handled alert stays hidden through both cooldowns, then surface
   const { worker } = await mount(target, { now: () => clock.value })
   try {
     await settle(worker)
-    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    // A1's auto-delegation is off here: this test pins the breaker-surfacing behaviour that remains
+    // when a person turns the new switch off (its own path is covered by the A1 tests below).
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
 
     const first = await worker.request('taskflow.runWatchdogNow', {})
     assert.deepEqual(first.watchdog.counts, { total: 0, critical: 0, warning: 0 }, 'fully auto-handled: no pill noise')
@@ -2875,5 +2896,544 @@ test('a forced refresh re-probes orca, so a binary installed after the first fai
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// --- 0.5.3 红线告警一键交给编排 Bot + A1 分级自动委派 ------------------------------------------
+
+/** A worker whose liveness nobody can verify: the one red line A1 may auto-delegate. */
+function unverifiableWorker(): RawWorker {
+  return {
+    dispatchId: 'ctx_pm',
+    state: 'working',
+    liveness: 'unverifiable',
+    agent: 'pi',
+    workspace: 'wt-pm::/repo/.worktrees/pm',
+    startedAt: NOW - 60_000,
+    terminal: 'term-pm',
+  }
+}
+
+/** The persisted watchdog history, read straight out of the runtime's own storage. */
+function storedWatchdog(worker: TestWorker): Record<string, Record<string, unknown>> {
+  const persisted = Object.values(worker.host.data().storage)[0] as {
+    watchdog?: Record<string, Record<string, unknown>>
+  }
+  return persisted.watchdog ?? {}
+}
+
+test('a red-line alert is handed over as a standard orchestration task and hidden for 24h', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    assert.ok(alertId.length > 0, 'the red line is visible before it is handed over')
+
+    const delegated = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(delegated.ok, true)
+    assert.equal(delegated.newChatId, 'chat-closeout', 'the new chat id is returned for the jump')
+    assert.equal(target.handoffs.length, 1)
+    assert.equal(target.handoffs[0]?.bot, 'Orch')
+    assert.equal(target.handoffs[0]?.chat, 'new', 'a standard new orchestration session, not a reply')
+    assert.match(target.handoffs[0]?.subject ?? '', /存活未知的 Worker ctx_pm/)
+    assert.doesNotMatch(target.handoffs[0]?.subject ?? '', /\[task-flow:/)
+    assert.doesNotMatch(target.handoffs[0]?.body ?? '', /\[task-flow:/, 'never a silent self-heal marker')
+
+    // Hidden from the drawer and the pill, and the history knows who took it over.
+    assert.deepEqual(delegated.watchdog.alerts, [])
+    assert.deepEqual(delegated.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    const entry = storedWatchdog(worker)[alertId]
+    assert.equal(entry?.delegatedChatId, 'chat-closeout')
+    assert.equal(typeof entry?.delegatedUntil, 'number')
+    assert.ok((entry?.delegatedUntil as number) > Date.now(), 'the 24h suppression window is persisted')
+
+    // Inside the window a cycle neither re-mails nor escalates it.
+    const cycle = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1)
+    assert.deepEqual(cycle.watchdog.alerts, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a delegation that never reaches the orchestrator is never booked as handed over', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  target.handoffError = 'no sender terminal'
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    const refused = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(refused.ok, false)
+    assert.match(refused.message, /no sender terminal/)
+    assert.equal(storedWatchdog(worker)[alertId], undefined, 'nothing was written for a refused send')
+    assert.equal(
+      refused.watchdog.alerts.some((alert) => alert.id === alertId),
+      true,
+      'the finding stays visible for a real retry',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a delegation without a configured orchestrator is refused with a plain reason', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    assert.ok(alertId.length > 0)
+    const refused = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.message, '请先配置编排 Bot')
+    assert.equal(target.handoffs.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('A1 auto-delegates an unverifiable worker on its second real cycle, and never twice', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  // A planned keepalive item, so advancing the clock never adds an unrelated ghost finding.
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    // Ordinary refreshes are not watchdog cycles and must not advance the debounce.
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(target.handoffs.length, 0)
+
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 0, 'the first cycle only observes')
+    const alertId = first.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    assert.ok(alertId.length > 0, 'the red line stays visible while it waits for the second cycle')
+
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const second = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1, 'the second real cycle delegates exactly once')
+    assert.equal(target.handoffs[0]?.chat, 'new')
+    assert.equal(target.handoffs[0]?.bot, 'Orch')
+    assert.match(target.handoffs[0]?.subject ?? '', /连续 2 个巡检周期/)
+    assert.doesNotMatch(target.handoffs[0]?.body ?? '', /\[task-flow:/)
+    assert.deepEqual(second.watchdog.alerts, [], 'hidden for 24h once the orchestrator has it')
+    const entry = storedWatchdog(worker)[alertId]
+    assert.equal(entry?.autoDelegated, true)
+    assert.equal(entry?.delegatedChatId, 'chat-closeout')
+
+    // 25h later the finding surfaces again, but this fingerprint is never auto-delegated a second time.
+    clock.value += 25 * 3_600_000
+    const later = await worker.request('taskflow.runWatchdogNow', {})
+    const autoDelegations = target.handoffs.filter((handoff) => /连续 2 个巡检周期/.test(handoff.subject ?? ''))
+    assert.equal(autoDelegations.length, 1, 'one fingerprint, one automatic delegation')
+    assert.equal(
+      later.watchdog.alerts.some((alert) => alert.id === alertId),
+      true,
+      'after the window it is back in the drawer for a person to decide',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('A1 never books a refused auto delegation, so the next cycle can retry it', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  target.handoffError = 'no sender terminal'
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    const refused = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(refused.ok, true, 'a background cycle still finishes; only the action failed')
+    const entry = Object.values(storedWatchdog(worker))[0]
+    assert.equal(entry?.autoDelegated, undefined, 'a refused delegation is never booked')
+    assert.equal(entry?.delegatedUntil, undefined)
+    assert.equal(
+      refused.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      true,
+      'the finding stays visible for the retry',
+    )
+    assert.ok(
+      worker.logs.some((line) => line.includes('健康巡检自动处置未送达')),
+      'the failure is surfaced in the logs',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('A1 can be switched off: no automatic delegation, the manual button still works', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
+    await worker.request('taskflow.runWatchdogNow', {})
+    const third = await worker.request('taskflow.runWatchdogNow', {})
+    const autoDelegations = target.handoffs.filter((handoff) => /连续 2 个巡检周期/.test(handoff.subject ?? ''))
+    assert.deepEqual(autoDelegations, [], 'the switch off means no automatic delegation at all')
+    assert.equal(
+      third.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      true,
+      'the red line is still visible for a person',
+    )
+    const alertId = third.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    const delegated = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(delegated.ok, true, 'the manual delegation keeps working')
+    assert.deepEqual(delegated.watchdog.alerts, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- 0.5.3 收尾闭环与幽灵 worktree 修复 -------------------------------------------------------
+
+test('a delegated closeout resolves its new chat from the inbox and advances on the reply', async () => {
+  const target = state()
+  // A dirty worktree is what makes a precise closeout necessary.
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 1,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  // `orca orchestration send --chat new` prints no chat id: only the inbox row knows the new chat.
+  target.handoffReceipt = { message: '', messageId: 'msg-closeout' }
+  target.inbox = [
+    {
+      id: 'msg-closeout',
+      from_handle: 'orca_session_id:chat-root',
+      to_handle: 'orca_session_id:chat-closeout-new',
+      type: 'handoff',
+      subject: '[task-flow:closeout:A] 精准收尾',
+      created_at: new Date(NOW).toISOString(),
+    },
+  ]
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', closeoutBot: 'Closeout' })
+    const result = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(result.cleanupState, 'closing_out')
+    assert.equal(result.closeoutChatId, 'chat-closeout-new', 'the inbox fallback resolves the chat id')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { closeoutChatId?: string } }>
+    }
+    assert.equal(
+      persisted.cards?.['chat-root']?.cleanup?.closeoutChatId,
+      'chat-closeout-new',
+      'the resolved chat id is persisted, so the poll can watch it',
+    )
+
+    // The closeout bot answers in its own chat and the worktree is clean again.
+    target.chatsByBot['bot-closeout'] = [
+      {
+        id: 'chat-closeout-new',
+        title: '收尾',
+        lastSaid: '已提交并推送，worktree 已清理',
+        lastActivityAt: Date.now() + 5000,
+        closed: false,
+      },
+    ]
+    target.probes['/repo/.worktrees/pm'] = cleanProbe('/repo/.worktrees/pm', 'feat/pm')
+    // Let any poll already in flight finish, so the next one reads the reply above.
+    await settlePolls(target)
+    await runtime()?.refresh()
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(
+      card?.cleanupState,
+      'cleaning',
+      'the reply is observed immediately instead of waiting out the 600s closeout timeout',
+    )
+    assert.equal(
+      target.handoffs.some((handoff) => handoff.chat === 'chat-pm'),
+      true,
+      'the cascade continues into closing the downstream chats',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worktree that is gone from disk is never handed to the closeout', async () => {
+  const target = state()
+  // A dispatch whose workspace was deleted: no `worktree ps` row and nothing on disk.
+  target.workers = [
+    ...target.workers,
+    {
+      dispatchId: 'ctx_gone',
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: 'wt-gone::/repo/.worktrees/gone',
+      startedAt: NOW - 120_000,
+      terminal: 'term-gone',
+    },
+  ]
+  target.workerDetails.ctx_gone = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
+  target.probes['/repo/.worktrees/gone'] = {
+    path: '/repo/.worktrees/gone',
+    isRepo: true,
+    branch: 'feat/gone',
+    hasUpstream: true,
+    aheadCount: 3,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/gone.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const inspection = await worker.request('taskflow.inspectCleanup', { cardId: 'chat-root' })
+    const paths = inspection.worktrees.map((worktree) => worktree.path)
+    assert.equal(paths.includes('/repo/.worktrees/gone'), false, 'the deleted ghost is pruned')
+    assert.equal(paths.includes('/repo/bots/orch'), false, 'a bot home is never a project worktree')
+    assert.ok(paths.includes('/repo/.worktrees/pm'), 'the real worktree is still inspected')
+    assert.equal(
+      inspection.reasons.some((reason) => reason.includes('/repo/.worktrees/gone')),
+      false,
+      'no reason ever names the ghost, so the closeout request never asks to clean it',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- 0.5.3 review round: 并发防重、收尾回报判定、chat id 归一 -----------------------------------
+
+test('resolveNewChatId normalises a printed id that still carries a session prefix', async () => {
+  const cli = {
+    orchestrationInbox: async () => [],
+  } as unknown as OrcaCli
+  assert.equal(await resolveNewChatId(cli, { ok: true, message: 'orca_session_id:CHAT-XYZ' }), 'chat-xyz')
+  assert.equal(await resolveNewChatId(cli, { ok: true, message: 'chat:ABC123' }), 'abc123')
+  assert.equal(await resolveNewChatId(cli, { ok: true, message: 'plain-id' }), 'plain-id')
+  assert.equal(await resolveNewChatId(cli, { ok: true, message: '' }), '', 'nothing to resolve is not a failure')
+
+  // The inbox fallback folds `to_handle` the same way.
+  const inboxCli = {
+    orchestrationInbox: async () => [
+      { id: 'msg-1', to_handle: 'orca_session_id:CHAT-FROM-INBOX' },
+    ],
+  } as unknown as OrcaCli
+  assert.equal(await resolveNewChatId(inboxCli, { ok: true, message: '', messageId: 'msg-1' }), 'chat-from-inbox')
+})
+
+test('closeoutReplySeen rejects an empty reply, a working agent and a stale reused reply', () => {
+  const cleanup = { state: 'closing_out' as const, mode: 'auto_clean' as const, startedAt: NOW, updatedAt: NOW, pendingChatIds: [] }
+  const chat = (patch: Record<string, unknown> = {}) => ({
+    id: 'chat-closeout',
+    title: '收尾',
+    lastSaid: '已提交并推送',
+    lastActivityAt: NOW + 1000,
+    ...patch,
+  })
+
+  assert.equal(closeoutReplySeen(undefined, cleanup), false, 'no chat row is never a report')
+  assert.equal(closeoutReplySeen(chat({ lastSaid: '' }), cleanup), false, 'an empty reply is not a report')
+  assert.equal(closeoutReplySeen(chat({ lastSaid: '   ' }), cleanup), false, 'whitespace is not a report')
+  assert.equal(closeoutReplySeen(chat({ lastActivityAt: NOW - 1000 }), cleanup), false, 'a reply from before the request is not a report')
+  assert.equal(closeoutReplySeen(chat(), cleanup), true)
+  assert.equal(closeoutReplySeen(chat({ closed: true, lastSaid: null }), cleanup), true, 'a closed chat has reported')
+  assert.equal(
+    closeoutReplySeen(chat(), cleanup, [{ orcaSessionId: 'orca_session_id:chat-closeout', state: 'working' }]),
+    false,
+    'an agent that is still working has not finished reporting',
+  )
+  assert.equal(
+    closeoutReplySeen(chat(), cleanup, [{ orcaSessionId: 'chat-closeout', state: 'done' }]),
+    true,
+  )
+
+  // A reused executor chat: only a reply different from the pre-request baseline counts.
+  const reused = { ...cleanup, closeoutChatId: 'chat-pm', closeoutBaselineLastSaid: '旧结论' }
+  assert.equal(closeoutReplySeen(chat({ id: 'chat-pm', lastSaid: '旧结论' }), reused), false)
+  assert.equal(closeoutReplySeen(chat({ id: 'chat-pm', lastSaid: '已提交并推送' }), reused), true)
+})
+
+test('a double click on 交给编排 Bot opens exactly one chat', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  let release = (): void => {}
+  const gate = new Promise<void>((resolve) => {
+    release = () => resolve()
+  })
+  target.handoffGate = { promise: gate }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    assert.ok(alertId.length > 0)
+
+    const first = worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    await delay(50)
+    const second = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(second.ok, false, 'the second click is refused while the first is in flight')
+    assert.match(second.message, /正在转交中/)
+    release()
+    const answer = await first
+    assert.equal(answer.ok, true)
+    assert.equal(target.handoffs.length, 1, 'only one orchestrator chat was created')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a delegation for an already delegated alert is idempotent', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    const first = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(first.ok, true)
+    assert.equal(target.handoffs.length, 1)
+
+    const again = await worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    assert.equal(again.ok, true, 'a stale drawer click is answered idempotently, not as an error')
+    assert.match(again.message, /无需重复转交/)
+    assert.equal(again.newChatId, 'chat-closeout', 'the original chat is reported back')
+    assert.equal(target.handoffs.length, 1, 'no second chat is created')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a manual delegation and A1 never open two chats for the same finding', async () => {
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  let release = (): void => {}
+  const gate = new Promise<void>((resolve) => {
+    release = () => resolve()
+  })
+  target.handoffGate = { promise: gate }
+  // Only the person's own delegation is held; A1's mail (if it ever fired) would pass straight through.
+  target.handoffGateWhen = (input) => !(input.subject ?? '').startsWith('只读排查')
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    // Cycle 1 only observes, so the finding is still one cycle short of A1's debounce.
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 0)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const alertId = snapshot.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    assert.ok(alertId.length > 0)
+
+    const manual = worker.request('taskflow.delegateWatchdogToOrchestrator', { alertId })
+    await delay(50)
+    assert.equal(target.handoffs.length, 1, 'the manual delegation is on its way')
+    // A1's second cycle now finds the same alert eligible — and must stand down.
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1, 'A1 never opens a second chat for a finding being delegated')
+    assert.ok(
+      worker.logs.some((line) => line.includes('这条告警正在手动转交中')),
+      'A1 really reached its delegation step and stood down on the lock',
+    )
+    release()
+    assert.equal((await manual).ok, true)
+    assert.equal(target.handoffs.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a reused executor chat needs a new reply before the closeout counts as reported', async () => {
+  const target = state()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 1,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  // No closeout bot configured: the request reuses the first-level executor chat, which already said
+  // something before the request. The receipt carries no chat id either.
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, lastSaid: '旧结论', home: false, closed: false },
+  ]
+  target.handoffReceipt = { message: '' }
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const result = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(result.closeoutChatId, 'chat-pm', 'the reused executor chat is the closeout target')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { closeoutBaselineLastSaid?: string } }>
+    }
+    assert.equal(
+      persisted.cards?.['chat-root']?.cleanup?.closeoutBaselineLastSaid,
+      '旧结论',
+      'the reply that was already there is remembered as the baseline',
+    )
+
+    // The same old reply must never be mistaken for the closeout reporting back.
+    await settlePolls(target)
+    await runtime()?.refresh()
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(
+      snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState,
+      'closing_out',
+      'a stale reply is not a report',
+    )
+
+    // A genuinely new reply is: the cascade continues (and stops here because the tree is still dirty).
+    target.chatsByBot['bot-pm'] = [
+      {
+        id: 'chat-pm',
+        title: '执行任务',
+        lastActivityAt: Date.now() + 5000,
+        lastSaid: '已提交并推送',
+        home: false,
+        closed: false,
+      },
+    ]
+    await settlePolls(target)
+    await runtime()?.refresh()
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(
+      snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState,
+      'blocked',
+      'the new reply is observed and the dirty tree stops the cascade',
+    )
+  } finally {
+    await worker.deactivate()
   }
 })

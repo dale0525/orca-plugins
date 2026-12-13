@@ -164,6 +164,8 @@ function renderWatchdogPill(): void {
     watchdogPill.classList.add('tf-hidden')
     watchdogPill.innerHTML = ''
     watchdogPill.removeAttribute('title')
+    // A hidden pill must not keep the last scan's description for assistive tech.
+    watchdogPill.removeAttribute('aria-label')
     return
   }
   const critical = watchdog.counts.critical

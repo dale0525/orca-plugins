@@ -1544,3 +1544,102 @@ test('an independent-session worker keeps a hidden root card without any binding
   assert.equal(worker?.parentNodeId, 'session:chat-pm', 'the worker hangs under its own session, not the root')
   assert.ok(worker?.agent || worker?.model, 'the expanded branch can name agent · model')
 })
+
+/* ------------------------------------------------------------------ 0.5.3 title & worktree hygiene */
+
+test('cleanDisplayTitle strips the plugin:task-flow: prefix Orca adds to a new chat title', () => {
+  assert.equal(cleanDisplayTitle('plugin:task-flow: 检查 ux 审计师的工作方式'), '检查 ux 审计师的工作方式')
+  assert.equal(cleanDisplayTitle('Plugin:Task-Flow：检查大小写与全角冒号'), '检查大小写与全角冒号')
+  assert.equal(cleanDisplayTitle('  plugin:task-flow:检查无空格  '), '检查无空格')
+  // The older secretary prefixes keep working, including stacked ones.
+  assert.equal(cleanDisplayTitle('plugin:task-flow: [小秘书转] 续：调研报告'), '调研报告')
+  assert.equal(cleanDisplayTitle('普通标题'), '普通标题')
+})
+
+test('a bot home folder is never surfaced as a project worktree', () => {
+  const graph = buildGraph(
+    chainInput({
+      worktrees: [
+        ...chainInput().worktrees,
+        {
+          worktreeId: 'bot-home',
+          path: '/home/user/.orca/bots/secretary',
+          repo: 'Bots',
+          branch: 'main',
+          bot: 'Orch',
+          botHome: true,
+          agents: [{ orcaSessionId: 'chat-pm' }],
+        },
+      ],
+      // A dispatch whose workspace sits under the bots folder and is not a Git worktree at all.
+      workers: [
+        ...chainInput().workers,
+        {
+          dispatchId: 'ctx_bot_home',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'bot-home::/home/user/.orca/bots/secretary',
+          startedAt: NOW - 3000,
+          terminal: 'term-bot-home',
+        },
+      ],
+      workerDetails: {
+        ...chainInput().workerDetails,
+        ctx_bot_home: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+      },
+      gitProbes: {
+        ...chainInput().gitProbes,
+        '/home/user/.orca/bots/secretary': {
+          path: '/home/user/.orca/bots/secretary',
+          isRepo: false,
+          branch: null,
+          hasUpstream: false,
+          aheadCount: 0,
+          isDirty: false,
+          changedFiles: [],
+        },
+      },
+    }),
+  )
+  const paths = graph.trees.flatMap((tree) => tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))
+  assert.equal(
+    paths.some((path) => path.includes('/.orca/bots/')),
+    false,
+    'a bot home is not a project worktree',
+  )
+  const card = graph.cards.find((candidate) => candidate.cardId === 'chat-root')
+  assert.ok(card)
+  assert.equal(card.projects.includes('Bots'), false)
+  assert.equal(card.branches.includes('main'), false, 'the bot home branch never reaches the card')
+  assert.deepEqual(card.projects, ['repo'], 'the real project worktree is still there')
+})
+
+test('a real Git worktree that happens to live under the bots folder is kept', () => {
+  const graph = buildGraph(
+    chainInput({
+      worktrees: [
+        ...chainInput().worktrees,
+        {
+          worktreeId: 'bot-wt',
+          path: '/home/user/.orca/bots/secretary/.worktrees/task',
+          repo: 'repo',
+          branch: 'feat/bot-task',
+          agents: [{ orcaSessionId: 'chat-pm' }],
+        },
+      ],
+      gitProbes: {
+        ...chainInput().gitProbes,
+        '/home/user/.orca/bots/secretary/.worktrees/task': cleanProbe(
+          '/home/user/.orca/bots/secretary/.worktrees/task',
+          'feat/bot-task',
+        ),
+      },
+    }),
+  )
+  const paths = graph.trees.flatMap((tree) => tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))
+  assert.ok(
+    paths.includes('/home/user/.orca/bots/secretary/.worktrees/task'),
+    'a listed Git worktree is still a project worktree',
+  )
+})

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   applyWatchdogState,
+  buildDelegationToOrchestrator,
   collectWatchdogInput,
   planWatchdogActions,
   pruneWatchdogState,
@@ -9,7 +10,9 @@ import {
   watchdogSignature,
   watchdogView,
   WATCHDOG_ESCALATE_MARKER,
+  WATCHDOG_IGNORE_MS,
   WATCHDOG_MARKER,
+  type WatchdogPlanInput,
   type WatchdogScanInput,
   type WatchdogSession,
   type WatchdogState,
@@ -1555,7 +1558,8 @@ test('a downstream needs-you downgrade asks to reply to the orchestrator, never 
   const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
   if (handoff?.kind !== 'send_handoff') return assert.fail('expected a downgrade handoff')
   assert.equal(handoff.bot, 'PM', 'the execution-layer nudge still goes downstream')
-  assert.match(handoff.body, /回传给编排 Bot/)
+  assert.match(handoff.body, /直接在本会话输出结论/, 'the question goes back without a failing reply')
+  assert.match(handoff.body, /请勿调用 `orca orchestration reply` 回复发起方/)
   assert.doesNotMatch(handoff.body, /回传给你自己/)
 })
 
@@ -1577,4 +1581,449 @@ test('a quota resume in an independent session routes to the downstream bot matc
   assert.equal(alert.routingBotName, 'PM')
   assert.equal(alert.routingChatId, 'chat-pm')
   assert.equal(alert.escalateChatId, 'chat-root')
+})
+
+/* ------------------------------------------------------------------ 0.5.3 manual delegation */
+
+const unverifiable: WatchdogAlert = {
+  id: 'worker_stalled_or_orphan:ctx_pm',
+  kind: 'worker_stalled_or_orphan',
+  subKind: 'unverifiable_worker',
+  severity: 'critical',
+  title: 'Worker 存活未知：ctx_pm',
+  detail: 'dispatch ctx_pm 的存活状态无法核实',
+  humanHint: '通常是 Orca 重启或进程脱管导致无法核实存活。',
+  remediationMode: 'escalate_only',
+  dispatchId: 'ctx_pm',
+  detectedAt: NOW,
+  attempts: 0,
+  maxAttempts: 2,
+  status: 'open',
+}
+
+test('a manual delegation is plain language, names the real ids and never carries a watchdog marker', () => {
+  const cases: { alert: WatchdogAlert; subject: string; needles: string[] }[] = [
+    {
+      alert: unverifiable,
+      subject: '排查并结案存活未知的 Worker ctx_pm',
+      needles: ['ctx_pm', 'worker-stop', 'worker-abandon', '不要删除任何代码或 worktree'],
+    },
+    {
+      alert: viewAlert({
+        id: 'worker_stalled_or_orphan:ctx_pm',
+        kind: 'worker_stalled_or_orphan',
+        subKind: 'stalled_worker',
+        severity: 'critical',
+        title: 'Worker 疑似僵死：ctx_pm',
+        detail: 'dispatch ctx_pm 仍为 working，但已 40 分钟没有输出',
+        remediationMode: 'escalate_only',
+        dispatchId: 'ctx_pm',
+      }),
+      subject: '排查疑似僵死的 Worker ctx_pm',
+      needles: ['ctx_pm', '40 分钟没有输出', 'worker-stop', '不要删除任何代码或 worktree'],
+    },
+    {
+      alert: viewAlert({
+        id: 'orphan_worktree:/repo/.worktrees/pm',
+        kind: 'orphan_worktree',
+        subKind: 'orphan_worktree',
+        title: '残留 Worktree：feat/pm',
+        detail: '/repo/.worktrees/pm 存在未推送提交 2 个',
+        remediationMode: 'escalate_only',
+        worktreePath: '/repo/.worktrees/pm',
+      }),
+      subject: '核查残留 Worktree /repo/.worktrees/pm',
+      needles: ['/repo/.worktrees/pm', '严禁盲目丢弃本地改动'],
+    },
+    {
+      alert: viewAlert({
+        id: 'orphan_chat_or_item:ghost_in_progress:chat-pm',
+        subKind: 'ghost_in_progress',
+        severity: 'critical',
+        title: '假忙 Item：PM',
+        detail: '会话 chat-pm 的 Item 处于 in_progress 但没有活跃 Worker',
+        remediationMode: 'escalate_only',
+        targetChatId: 'chat-pm',
+        targetBotName: 'PM',
+      }),
+      subject: '核查假忙状态 Item（PM）',
+      needles: ['chat-pm', '改回 planned 或 done'],
+    },
+    {
+      alert: viewAlert({
+        id: 'quota_resume_overdue:ctx_pm',
+        kind: 'quota_resume_overdue',
+        subKind: 'quota_resume_overdue',
+        severity: 'critical',
+        title: '额度恢复未续跑：ctx_pm',
+        detail: '额度限流已恢复，之后没有新的派发',
+        remediationMode: 'escalate_only',
+        dispatchId: 'ctx_pm',
+      }),
+      subject: '排查额度恢复后未续跑的 Worker ctx_pm',
+      needles: ['ctx_pm', '--retry-of', 'worker-stop'],
+    },
+    {
+      alert: viewAlert({ id: 'orphan_chat_or_item:stale_binding:chat-x:chat-y', title: '失效绑定：chat-y' }),
+      subject: '协助处理巡检异常：失效绑定：chat-y',
+      needles: ['安全前提下直接处置闭环'],
+    },
+  ]
+  for (const { alert, subject, needles } of cases) {
+    const delegation = buildDelegationToOrchestrator(alert)
+    assert.equal(delegation.subject, subject)
+    for (const needle of needles) assert.ok(delegation.body.includes(needle), `${alert.subKind} 缺 ${needle}`)
+    const text = `${delegation.subject}\n${delegation.body}`
+    assert.equal(text.includes(WATCHDOG_MARKER), false, `${alert.subKind} 不得带 watchdog 静默标记`)
+    assert.equal(text.includes(WATCHDOG_ESCALATE_MARKER), false, `${alert.subKind} 不得带升级标记`)
+  }
+})
+
+test('A1 auto delegation states its read-only boundary and still carries no watchdog marker', () => {
+  const worker = buildDelegationToOrchestrator(unverifiable, { mode: 'auto' })
+  assert.match(worker.subject, /连续 2 个巡检周期/)
+  assert.match(worker.body, /ctx_pm/)
+  assert.match(worker.body, /只读核查/)
+  assert.match(worker.body, /没有任何残留未提交\/未推送改动/)
+  assert.match(worker.body, /worker-stop/)
+  assert.match(worker.body, /严禁删除任何代码或 worktree/)
+  assert.match(worker.body, /让我拍板/)
+
+  const breaker = buildDelegationToOrchestrator(
+    viewAlert({
+      id: 'orphan_chat_or_item:orphan_downstream_chat:chat-pm',
+      title: '残留下游会话：PM',
+      detail: '下游会话 chat-pm 需要清理',
+      status: 'circuit_broken',
+    }),
+    { mode: 'auto' },
+  )
+  assert.match(breaker.subject, /已熔断/)
+  assert.match(breaker.body, /只读排查/)
+  assert.match(breaker.body, /严禁删除任何代码、分支或 worktree/)
+  for (const delegation of [worker, breaker]) {
+    const text = `${delegation.subject}\n${delegation.body}`
+    assert.equal(text.includes(WATCHDOG_MARKER), false)
+    assert.equal(text.includes(WATCHDOG_ESCALATE_MARKER), false)
+  }
+})
+
+test('a delegated alert is hidden, never re-dispatched and reappears only after its window', () => {
+  const state: WatchdogState = {
+    [unverifiable.id]: {
+      signature: watchdogSignature(unverifiable),
+      delegatedUntil: NOW + HOUR,
+      delegatedChatId: 'chat-new',
+    },
+  }
+  const applied = applyWatchdogState([unverifiable], state, NOW)
+  assert.equal(applied[0]?.status, 'delegated')
+  assert.deepEqual(watchdogView(applied, { enabled: true, lastScanAt: null }).alerts, [])
+  assert.deepEqual(watchdogView(applied, { enabled: true, lastScanAt: null }).counts, {
+    total: 0,
+    critical: 0,
+    warning: 0,
+  })
+
+  // Inside the window neither a re-dispatch nor an escalation is planned, with auto-delegate on too.
+  const plan = planWatchdogActions({
+    now: NOW + MINUTE,
+    alerts: [unverifiable],
+    state,
+    autoDispatch: true,
+    autoDelegate: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-orch' },
+  })
+  assert.deepEqual(plan.actions, [])
+  assert.equal(plan.alerts[0]?.status, 'delegated')
+
+  // Once the window expires the finding is visible again for a person to decide.
+  const later = applyWatchdogState([unverifiable], state, NOW + 25 * HOUR)
+  assert.equal(later[0]?.status, 'open')
+  assert.equal(watchdogView(later, { enabled: true, lastScanAt: null }).counts.total, 1)
+})
+
+/* ------------------------------------------------------------------ 0.5.3 A1 auto delegation */
+
+function planA1(
+  alerts: WatchdogAlert[],
+  state: WatchdogState = {},
+  patch: Partial<Pick<WatchdogPlanInput, 'now' | 'autoDispatch' | 'autoDelegate' | 'countCycle' | 'orchestrator'>> = {},
+) {
+  return planWatchdogActions({
+    now: NOW,
+    alerts,
+    state,
+    autoDispatch: true,
+    autoDelegate: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-orch' },
+    ...patch,
+  })
+}
+
+const autoDelegations = (plan: { actions: { kind: string }[] }) =>
+  plan.actions.filter((action) => action.kind === 'auto_delegate')
+
+test('A1 waits two real cycles, and only a cycle counts towards the debounce', () => {
+  const first = planA1([unverifiable])
+  assert.equal(first.state[unverifiable.id]?.seenCycles, 1)
+  assert.deepEqual(autoDelegations(first), [])
+  // A red line waiting for its second cycle stays visible instead of firing the old escalation.
+  assert.equal(first.alerts[0]?.status, 'open')
+  assert.deepEqual(first.actions, [])
+
+  // A 15s refresh re-applies the history and must never bump the counter.
+  const refreshed = applyWatchdogState(first.alerts, first.state, NOW + 30_000)
+  assert.equal(first.state[unverifiable.id]?.seenCycles, 1)
+  const stillFirst = planA1(refreshed, first.state, { countCycle: false })
+  assert.equal(stillFirst.state[unverifiable.id]?.seenCycles, 1)
+  assert.deepEqual(autoDelegations(stillFirst), [])
+
+  const second = planA1(refreshed, first.state)
+  const delegations = autoDelegations(second)
+  assert.equal(delegations.length, 1, 'the second cycle delegates exactly once')
+  assert.equal(second.state[unverifiable.id]?.autoDelegated, true)
+  assert.equal(second.state[unverifiable.id]?.autoDelegatedAt, NOW)
+  assert.equal(second.state[unverifiable.id]?.delegatedUntil, NOW + WATCHDOG_IGNORE_MS)
+  assert.equal(second.alerts[0]?.status, 'delegated')
+  const action = delegations[0] as { kind: string; bot: string; subject: string; body: string }
+  assert.equal(action.bot, 'Orch')
+  assert.match(action.subject, /连续 2 个巡检周期/)
+  assert.doesNotMatch(action.subject, /\[task-flow:/)
+})
+
+test('A1 delegates at most one alert per cycle, so a restart storm cannot open a burst of chats', () => {
+  const second: WatchdogAlert = {
+    ...unverifiable,
+    id: 'worker_stalled_or_orphan:ctx_other',
+    title: 'Worker 存活未知：ctx_other',
+    dispatchId: 'ctx_other',
+  }
+  const first = planA1([unverifiable, second])
+  const plan = planA1(first.alerts, first.state)
+  assert.equal(autoDelegations(plan).length, 1, 'the single slot is used by the first alert')
+  const waiting = plan.alerts.find((alert) => alert.id === second.id)
+  assert.equal(waiting?.status, 'open', 'the second waits visibly for the next cycle')
+  assert.equal(plan.state[second.id]?.autoDelegated, undefined)
+})
+
+test('A1 never auto-delegates an orphan worktree, however long it has been seen', () => {
+  const worktree = viewAlert({
+    id: 'orphan_worktree:/repo/.worktrees/pm',
+    kind: 'orphan_worktree',
+    subKind: 'orphan_worktree',
+    title: '残留 Worktree：feat/pm',
+    detail: '/repo/.worktrees/pm 干净',
+    remediationMode: 'escalate_only',
+    worktreePath: '/repo/.worktrees/pm',
+  })
+  const state: WatchdogState = { [worktree.id]: { signature: watchdogSignature(worktree), seenCycles: 5 } }
+  const plan = planA1([worktree], state)
+  assert.deepEqual(autoDelegations(plan), [])
+  assert.equal(plan.alerts[0]?.status, 'escalated')
+})
+
+test('A1 replaces the breaker escalation instead of mailing the orchestrator twice', () => {
+  const broken = viewAlert({
+    id: 'orphan_chat_or_item:orphan_downstream_chat:chat-pm',
+    title: '残留下游会话：PM',
+    detail: '下游会话 chat-pm 需要清理',
+  })
+  const state: WatchdogState = {
+    [broken.id]: {
+      signature: watchdogSignature(broken),
+      attempts: 2,
+      lastDispatchedAt: NOW - 40 * MINUTE,
+      seenCycles: 2,
+    },
+  }
+  const plan = planA1([broken], state)
+  assert.equal(autoDelegations(plan).length, 1)
+  assert.deepEqual(
+    plan.actions.filter((action) => action.kind === 'send_handoff'),
+    [],
+    'no second, older escalation for the same breaker',
+  )
+  assert.deepEqual(
+    plan.actions.filter((action) => action.kind === 'notify'),
+    [],
+    'the owner is not notified for a finding that was just delegated',
+  )
+  assert.equal(plan.alerts[0]?.status, 'delegated')
+
+  // The fingerprint is never auto-delegated twice, even once its 24h window has passed.
+  const reapplied = applyWatchdogState(plan.alerts, plan.state, NOW + 25 * HOUR)
+  const later = planA1(reapplied, plan.state, { now: NOW + 25 * HOUR })
+  assert.deepEqual(autoDelegations(later), [])
+})
+
+test('A1 stays off when the switch is off or no orchestrator is configured', () => {
+  const seen: WatchdogState = { [unverifiable.id]: { signature: watchdogSignature(unverifiable), seenCycles: 4 } }
+  const off = planA1([unverifiable], seen, { autoDelegate: false })
+  assert.deepEqual(autoDelegations(off), [])
+  assert.equal(off.alerts[0]?.status, 'escalated', 'the old red-line escalation is back')
+
+  const noOrchestrator = planA1([unverifiable], seen, { orchestrator: null })
+  assert.deepEqual(autoDelegations(noOrchestrator), [])
+})
+
+/* ------------------------------------------------------------------ 0.5.3 review: A1 owns the finding */
+
+const breaker = (id: string): WatchdogAlert =>
+  viewAlert({ id, title: `残留下游会话：${id}`, detail: `${id} 需要清理` })
+
+function breakerState(alert: WatchdogAlert, patch: Partial<WatchdogState[string]> = {}) {
+  return {
+    signature: watchdogSignature(alert),
+    attempts: 2,
+    lastDispatchedAt: NOW - 40 * MINUTE,
+    seenCycles: 2,
+    ...patch,
+  }
+}
+
+test('a breaker deferred by the single-slot budget is never escalated by the old path', () => {
+  const first = breaker('orphan_chat_or_item:orphan_downstream_chat:chat-a')
+  const second = breaker('orphan_chat_or_item:orphan_downstream_chat:chat-b')
+  const state: WatchdogState = {
+    [first.id]: breakerState(first),
+    [second.id]: breakerState(second),
+  }
+  const plan = planA1([first, second], state)
+  assert.equal(autoDelegations(plan).length, 1, 'the single slot goes to the first finding')
+  assert.deepEqual(
+    plan.actions.filter((action) => action.kind === 'send_handoff'),
+    [],
+    'no second, older escalation for the breaker that is waiting for its turn',
+  )
+  assert.deepEqual(plan.actions.filter((action) => action.kind === 'notify'), [])
+  const waiting = plan.alerts.find((alert) => alert.id === second.id)
+  assert.equal(waiting?.status, 'circuit_broken', 'it stays visible as a breaker for a person to act on')
+})
+
+test('a breaker inside the 2-cycle debounce is never escalated by the old path', () => {
+  const broken = breaker('orphan_chat_or_item:orphan_downstream_chat:chat-pm')
+  // `seenCycles` counts this cycle too, so 0 in history is the first cycle that ever saw it.
+  const state: WatchdogState = { [broken.id]: breakerState(broken, { seenCycles: 0 }) }
+  const plan = planA1([broken], state)
+  assert.deepEqual(autoDelegations(plan), [])
+  assert.deepEqual(plan.actions, [], 'no auto delegation and no old escalation')
+  assert.equal(plan.alerts[0]?.status, 'circuit_broken')
+})
+
+test('an auto-delegated finding never gets the old escalation, even after its 24h window', () => {
+  const broken = breaker('orphan_chat_or_item:orphan_downstream_chat:chat-pm')
+  const state: WatchdogState = {
+    [broken.id]: breakerState(broken, {
+      seenCycles: 3,
+      autoDelegated: true,
+      autoDelegatedAt: NOW - 25 * HOUR,
+      delegatedUntil: NOW - HOUR,
+    }),
+  }
+  const plan = planA1([broken], state)
+  assert.deepEqual(plan.actions, [], 'a second message for the same finding is exactly what A1 prevents')
+  assert.equal(plan.alerts[0]?.status, 'circuit_broken')
+  const applied = applyWatchdogState(plan.alerts, plan.state, NOW)
+  assert.equal(applied[0]?.status, 'circuit_broken', 'it is back in the drawer, not re-escalated')
+  assert.equal(watchdogView(applied, { enabled: true, lastScanAt: null }).counts.total, 1)
+
+  const worker: WatchdogAlert = { ...unverifiable }
+  const workerState: WatchdogState = {
+    [worker.id]: {
+      signature: watchdogSignature(worker),
+      attempts: 0,
+      seenCycles: 3,
+      autoDelegated: true,
+      autoDelegatedAt: NOW - 25 * HOUR,
+      delegatedUntil: NOW - HOUR,
+    },
+  }
+  const workerPlan = planA1([worker], workerState)
+  assert.deepEqual(workerPlan.actions, [], 'a red line auto-delegated once is never escalated either')
+  assert.equal(workerPlan.alerts[0]?.status, 'open')
+  assert.equal(applyWatchdogState(workerPlan.alerts, workerPlan.state, NOW)[0]?.status, 'open')
+})
+
+/* ------------------------------------------------------------------ 0.5.3 review: every breaker says why */
+
+test('every sub-kind that can break its circuit carries a plain-language hint', () => {
+  const cases: { name: string; subKind: string; target: WatchdogScanInput }[] = [
+    {
+      name: 'stale binding',
+      subKind: 'stale_binding',
+      target: input({
+        chats: [
+          { id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE },
+          { id: 'chat-gone', title: '旧任务', closed: true },
+        ],
+        sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
+        bindings: [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-gone', subject: '旧任务' }],
+      }),
+    },
+    {
+      name: 'downstream needs-you',
+      subKind: 'downstream_needs_you',
+      target: input({
+        sessions: [
+          session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', itemStatuses: ['needs_you'], itemTitles: ['要不要合并'] }),
+        ],
+      }),
+    },
+    {
+      name: 'orphan downstream chat',
+      subKind: 'orphan_downstream_chat',
+      target: input({
+        sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootClosed: true })],
+      }),
+    },
+    {
+      name: 'un-relayed reply',
+      subKind: 'reply_arrived_unrelayed',
+      target: input({
+        sessions: rootAndPm(),
+        chats: [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR }],
+        inbox: [
+          {
+            id: 'reply-1',
+            from_handle: 'orca_session_id:chat-pm',
+            to_handle: 'orca_session_id:chat-root',
+            type: 'reply',
+            subject: '完成了调研',
+            read: 0,
+            created_at: new Date(NOW - 10 * MINUTE).toISOString(),
+          },
+        ],
+      }),
+    },
+    {
+      name: 'quota resume overdue',
+      subKind: 'quota_resume_overdue',
+      target: input({ inbox: [quotaInbox(NOW - 10 * MINUTE)], workers: [failedWorker] }),
+    },
+  ]
+  for (const { name, subKind, target } of cases) {
+    const alert = bySubKind(scan(target), subKind)[0]
+    assert.ok(alert, `${name} 应当产出 ${subKind} 告警`)
+    assert.equal(
+      typeof alert.humanHint === 'string' && alert.humanHint.trim().length > 0,
+      true,
+      `${name} 缺少一句人话 humanHint`,
+    )
+    assert.doesNotMatch(alert.humanHint ?? '', /undefined|null/)
+  }
+
+  // The red-line quota branch (a worker whose liveness nobody can verify) carries its own wording.
+  const redLine = bySubKind(
+    scan(
+      input({
+        inbox: [quotaInbox(NOW - 10 * MINUTE)],
+        workers: [{ ...failedWorker, liveness: 'unverifiable' }],
+      }),
+    ),
+    'quota_resume_overdue',
+  )[0]
+  assert.ok(redLine)
+  assert.equal(redLine.remediationMode, 'escalate_only')
+  assert.match(redLine.humanHint ?? '', /插件不会自动重派/)
 })

@@ -1,6 +1,16 @@
 # Task Flow
 
-全宽 5 列 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起落地**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**与**创建 / 编辑待办弹窗**。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 B 的纯净 5 泳道 1:N 主卡、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。0.5.1 只保留这一块全宽看板：**右侧会话关联面板已彻底移除**（连同其命令、预览入口与视图 A 设计稿），后台不再为右栏做 2 秒焦点轮询，并把多 Bot 头像、下游状态与亮色对比度收敛干净。0.5.2 把首次安装体验收口：**全局唯一看板、零配置跨平台自动探测 `orca` CLI、首次安装自动打开一次、看板内「首次配置」引导卡**。
+全宽 5 列 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起落地**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**与**创建 / 编辑待办弹窗**。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 B 的纯净 5 泳道 1:N 主卡、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。0.5.1 只保留这一块全宽看板：**右侧会话关联面板已彻底移除**（连同其命令、预览入口与视图 A 设计稿），后台不再为右栏做 2 秒焦点轮询，并把多 Bot 头像、下游状态与亮色对比度收敛干净。0.5.2 把首次安装体验收口：**全局唯一看板、零配置跨平台自动探测 `orca` CLI、首次安装自动打开一次、看板内「首次配置」引导卡**。0.5.3 给红线 / 熔断告警加上**「交给编排 Bot 处理」一键转交**：卡片用人话说清成因与将做的处置，点一下就变成一条标准编排新任务，并立刻从巡检里隐藏 24 小时。
+
+## 0.5.3 · 红线告警「一键交给编排 Bot 处理」
+
+- **抽屉不堆技术按钮，只留一个高辨识主按钮**：红线项（`remediationMode === 'escalate_only'`）与熔断项（`status === 'circuit_broken'`）的主动作统一为 **`交给 <编排 Bot 名> 处理`**（高对比 `tf-primary-btn`，26px 热区，`busy` 时禁用防重）；未配置编排 Bot 时按钮 `disabled` 并给 `title="请先在配置中选择编排 Bot"`。不提供「查看日志 / 手动 stop / 手动 abandon」这类底层按钮——那些交给编排 Bot 路由给专业 Bot 去做；熔断项仍以 `手动重试` 作为次按钮（原有能力不变）。非红线的 `open` 项仍保留「立即处置」，「跳转定位」与「忽略 24h」作为次按钮（热区 ≥ 24px，全部文案经 `escapeHtml`）。
+- **每条红线配一句人话 `humanHint`**：探针在生成红线告警时同步写入 `WatchdogAlert.humanHint`（`unverifiable_worker` / `stalled_worker` / `orphan_worktree` / `ghost_in_progress` 与额度红线），卡片在 `detail` 下方以高对比（明暗双主题 ≥ 4.5:1）左竖线块展示，说清「为什么」与「交出去会发生什么，不会删代码」。
+- **转交即标准编排新任务**：`taskflow.delegateWatchdogToOrchestrator` 用纯函数 `buildDelegationToOrchestrator(alert)` 生成 `{ subject, body }`，**绝不含 `[task-flow:watchdog]` / `[task-flow:escalate]` 标记**（因此不会被静默闭环），也不硬编码任何 Bot 名；经 `sendHandoff({ bot: <编排 Bot>, chat: 'new', … })` 新建编排会话，自动出现在看板「推进中」列，由编排 Bot 路由给专业 Bot 查明并安全善后。五类告警各有专属人话文案（存活未知 / 疑似僵死 / 残留 Worktree / 假忙 Item / 额度恢复未续跑），兜底项给「安全前提下直接处置闭环，有风险请列出选项让我拍板」。
+- **转交后零噪隐藏 24 小时**：发送成功后 `stored.watchdog[alertId]` 写入 `delegatedUntil = now + 24h` 与 `delegatedChatId`，`WatchdogAlertStatus` 新增 `'delegated'`；`watchdogView()` 把 `delegated` 与 `auto_dispatched` 一并从可见告警列表与顶栏「巡检 N」计数中隐藏，`planWatchdogActions` 在该窗口内**既不自动重派也不再次升级**。告警在后续扫描中消失时 `pruneWatchdogState` 自动清历史；24 小时后异常仍在则自动重新浮现提醒。发送失败**绝不写 `delegatedUntil`**，返回真实错误原因。
+- **顺滑反馈与快捷直达**：成功后该卡片立即从抽屉消失，顶部 notice 显示 `已交给 <编排 Bot> 处理：<标题>`，并在返回 `newChatId` 时紧跟一个「立即前往对话」按钮（≥24px，点击直接 `host.onJump({ chatId })` 跳去该新建对话并关闭抽屉）；即使抽屉已无剩余异常，notice 与跳转按钮仍保留可见。
+- **预览**：`?open=watchdog` 的 mock 增加 `unverifiable_worker`（红线待人工，完整展示 `humanHint` +「交给小秘书处理」主按钮）与 `orphan_worktree`、`circuit_broken`；mock RPC 实现 `taskflow.delegateWatchdogToOrchestrator`，点击后卡片消失、显示顶部 notice +「立即前往对话」，并同步往看板「推进中」列加一条对应卡片。
+- **A1 分级自动委派（设置项 `watchdogAutoDelegate`，默认开启）**：手动按钮之外，后台也可对**持续 2 个巡检周期**仍未消失的存活未知 Worker（`unverifiable_worker`）与自动恢复失败已熔断的异常（`circuit_broken`）**自动新建编排 Bot 会话**做只读排查与安全结案；残留 Worktree 永不被自动委派。自动文案（`buildDelegationToOrchestrator(alert, { mode: 'auto' })`）明确 A1 动作边界：先只读核查归属 / 运行状态 / 是否留有未提交或未推送改动，**仅当确认彻底退出且无任何残留改动**时才允许 `worker-stop`（`stop_unknown` 则 `worker-abandon`）或修正明显失真的 Item 状态无损结案，其余情况一律只汇报现状与选项让 owner 拍板，**严禁删除任何代码 / 分支 / worktree**；两种模式都不携带 `[task-flow:watchdog]` / `[task-flow:escalate]` 标记。看板配置抽屉同步提供「自动委派异常给编排 Bot」开关。
 
 ## 0.5.2 · 首次安装即用：全局唯一看板 + 零配置打开 + 首次配置引导卡
 
@@ -40,7 +50,7 @@
 
 ## 0.4.2 巡检零噪：自动处理完的项目不再展示
 
-- **只展示需要人看的项**：已被 Watchdog 自动处置成功、或正在静默自治冷却中（`status === 'auto_dispatched'`、未熔断）的项目，不再出现在巡检抽屉的列表里，也不计入顶栏「巡检 N」胶囊的 `counts.total / critical / warning`。当没有其他需要人看的告警时，顶栏胶囊自动隐藏——巡检真正零噪。抽屉与胶囊只保留 `open`（待处理 / 无法自动分派 / 发信失败待重试）、`circuit_broken`（两次处置 + 冷却期满仍异常，升级 owner 确认）、`escalated`（红线待人工核实）与手动「忽略 24h」的项。
+- **只展示需要人看的项**：已被 Watchdog 自动处置成功、或正在静默自治冷却中（`status === 'auto_dispatched'`、未熔断）的项目，不再出现在巡检抽屉的列表里，也不计入顶栏「巡检 N」胶囊的 `counts.total / critical / warning`。当没有其他需要人看的告警时，顶栏胶囊自动隐藏——巡检真正零噪。抽屉与胶囊只保留 `open`（待处理 / 无法自动分派 / 发信失败待重试）、`circuit_broken`（两次处置 + 冷却期满仍异常，升级 owner 确认）、`escalated`（红线待人工核实）与手动「忽略 24h」的项。（0.5.3 起 `delegated`（已手动交给编排 Bot）同样隐藏。）
 - **状态机照常推进，绝不漏报**：隐藏发生在视图层，`stored.watchdog[alertId]` 仍完整持久化 `attempts` / `lastDispatchedAt` / `escalatedAt`。15 分钟冷却期满后异常仍在，就静默执行第 2 次处置（继续隐藏）；第 2 次冷却期满仍未恢复、升级邮件成功送达进入 `circuit_broken` 后，该项**立刻重新浮现在巡检胶囊与抽屉里**提醒 owner 确认。同步 `worker-release` 成功的项也即时从内存可见告警中排除，不残留到下次刷新。
 - **抽屉交互同步**：点「立即处置」成功后该卡片立即从列表消失，顶部 notice 给出「已自动处置并隐藏：…」；全部处理完时显示简洁零异常空态「当前没有需要处理的巡检异常」；「立即重扫」的提示与过滤后的可见数量保持一致（如「已自动处置 N 项，当前无待人工处理项」/「发现 K 项待处理」）。
 
@@ -98,6 +108,7 @@
 | `watchdogEnabled` | 是否启用后台定期健康巡检，默认开启 |
 | `watchdogIntervalMinutes` | 后台巡检与自治判定的间隔，默认 5，范围 1–60 |
 | `watchdogAutoDispatch` | 发现安全可逆异常时是否静默自动处置，默认开启 |
+| `watchdogAutoDelegate` | 是否把**持续 2 个巡检周期**仍未消失的 `unverifiable_worker` 与自动恢复失败的 `circuit_broken` 自动新建编排 Bot 会话只读排查并安全结案，默认开启。单轮最多 1 条、同指纹仅自动派 1 次；`orphan_worktree` 始终不自动委派 |
 | `watchdogStaleHours` | 「上游已完结」或「没有任何活跃绑定指向」的下游 planned 保活会话静默多久判为残留，默认 24，范围 1–168。上游仍打开且绑定表仍在 `waiting_user` / `waiting_bot` 等活跃状态的下游会话永不因此判残留 |
 
 ## 健康巡检（Watchdog）与分级自治
@@ -118,6 +129,7 @@
 - **2 次熔断**：同一告警 15 分钟冷却下最多自动处置 2 次，仍未恢复即熔断，改发**一次**带 `[task-flow:escalate]` 标记的升级摘要（`escalatedAt` 去重），并 fail-open 调用一次 `notifications.show` 提醒 owner。红线项同样只发一次升级摘要，永不自愈。
 - **送达才记账**：自动处置的邮件/释放只有真正成功送达才递增 `attempts` 与 `lastDispatchedAt`；本地 CLI 失败（例如发信身份校验拒绝）只把真实原因写进告警的 `lastActionMessage` 与 `orca plugin logs`，绝不推进为「已熔断需确认」，下一轮巡检正常重试。
 - 巡检串行锁防并发重入；扫描复用看板刷新已采集的数据，不额外增加 CLI 调用频率。
+- **A1 分级自动委派 + 3 道防风暴护栏**：仅 `unverifiable_worker` 与已熔断的 `circuit_broken` 可被自动委派（`orphan_worktree` 永不可，始终只留抽屉手动按钮）。护栏 1：`stored.watchdog[alertId].seenCycles` **只在真实巡检周期 `runWatchdogCycle()` 中递增**（15 秒一次的常规 `refresh()` 与 UI 重算绝不递增），需 `seenCycles >= 2` 才允许；护栏 2：发送成功即写 `autoDelegated` / `autoDelegatedAt` / `delegatedUntil`（24h 零噪隐藏）/ `delegatedChatId`，指纹未消失前**绝不二次自动委派**（24h 后重新浮现也只留手动），且 `planWatchdogActions` 单轮**最多输出 1 条 `auto_delegate`**；走 `auto_delegate` 时**不再发旧的 `escalationHandoff`**，编排 Bot 绝不会收到双份。护栏 3：`sendHandoff` 失败**绝不写** `autoDelegated` / `delegatedUntil`，只记日志并在下轮重试。`watchdogAutoDelegate === false`、未配置编排 Bot、或告警已 `ignored` / `delegated` / `autoDelegated` 时均不自动委派。
 - 看板顶栏在 0 异常时**完全不显示**巡检胶囊；有异常时才出现紧凑「巡检 N」（红线用 danger、仅 warning 用 warning 色调，热区 ≥ 24px），点击打开健康巡检抽屉，支持「立即重扫 / 立即处置 / 跳转定位 / 忽略 24h」。
 
 ## 只读优先，写动作最小

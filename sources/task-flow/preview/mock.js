@@ -715,6 +715,7 @@
     watchdogEnabled: true,
     watchdogIntervalMinutes: 5,
     watchdogAutoDispatch: true,
+    watchdogAutoDelegate: true,
     watchdogStaleHours: 4,
   }
   // The first-run scenario starts genuinely unconfigured, so the card's 2B「不预选」is the real state.
@@ -723,9 +724,10 @@
     settings.closeoutBot = ''
   }
 
-  /* Three findings a person actually needs to act on — one open, one already broken, one red line.
-     Auto-handled items are hidden so the drawer stays zero-noise; the preview RPCs below mutate
-     these in place so「立即处置」makes the card vanish and the pill count drop. */
+  /* Four findings a person actually needs to act on — one open, one already broken, one red-line
+     worktree and one unverifiable worker. Auto-handled items are hidden so the drawer stays
+     zero-noise; the preview RPCs below mutate these in place so「立即处置」and「交给小秘书处理」
+     make the card vanish, drop the pill count and (for a delegation) add a real「推进中」card. */
   const watchdogAlerts = [
     {
       id: 'worker_stalled_or_orphan:ctx-codex-180',
@@ -743,12 +745,32 @@
       status: 'open',
     },
     {
+      id: 'worker_stalled_or_orphan:ctx-claude-204',
+      kind: 'worker_stalled_or_orphan',
+      subKind: 'unverifiable_worker',
+      severity: 'critical',
+      title: 'Worker 存活未知：ctx-claude-204',
+      detail:
+        'dispatch ctx-claude-204 的存活状态无法核实（liveness=unverifiable，terminalState=release_unknown），属红线：插件不会盲杀或自动重派。',
+      humanHint: '通常是 Orca 重启或进程脱管导致无法核实存活；开启自动委派时连续 2 个巡检周期未消会自动交给编排 Bot 排查，也可立即手动转交（不会删除代码）。',
+      remediationMode: 'escalate_only',
+      targetChatId: 'chat-pm',
+      dispatchId: 'ctx-claude-204',
+      detectedAt: NOW - 6 * MINUTE,
+      attempts: 0,
+      maxAttempts: 2,
+      status: 'escalated',
+      lastActionAt: NOW - 6 * MINUTE,
+      lastActionMessage: '已升级给编排 Bot 与 owner',
+    },
+    {
       id: 'orphan_chat_or_item:orphan_downstream_chat:chat-legacy',
       kind: 'orphan_chat_or_item',
       subKind: 'orphan_downstream_chat',
       severity: 'warning',
       title: '残留下游会话：UX Auditor',
       detail: '下游会话 chat-legacy 的上游任务已关闭，它仍未关闭，需要清理。',
+      humanHint: '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
       remediationMode: 'auto_orchestrator_cleanup',
       targetChatId: 'chat-legacy',
       routingChatId: 'chat-root',
@@ -767,6 +789,7 @@
       severity: 'warning',
       title: '残留 Worktree：fix/webhook-retry',
       detail: '/workspace/acme-api（fix/webhook-retry）无活跃 Worker、无未关闭会话关联，当前存在未提交改动 1 个文件、未推送提交 2 个。红线项：插件绝不自动删除任何 worktree 或分支。',
+      humanHint: '无活跃任务关联的独立工作树；不会自动委派或清理，可按需一键交给编排 Bot 核查是否已合入。',
       remediationMode: 'escalate_only',
       worktreePath: '/workspace/acme-api',
       detectedAt: NOW - 3 * MINUTE,
@@ -779,10 +802,12 @@
   ]
   let watchdogLastScanAt = NOW - 2 * MINUTE
 
-  // The drawer and pill only show findings a person must handle. Auto-handled / silently cooling
-  // items are hidden here, mirroring the real `watchdogView` filter.
+  // The drawer and pill only show findings a person must handle. Auto-handled / silently cooling /
+  // already-delegated items are hidden here, mirroring the real `watchdogView` filter.
   function visibleWatchdogAlerts() {
-    return watchdogAlerts.filter((alert) => alert.status !== 'auto_dispatched')
+    return watchdogAlerts.filter(
+      (alert) => alert.status !== 'auto_dispatched' && alert.status !== 'delegated',
+    )
   }
 
   function watchdogView() {
@@ -1091,9 +1116,54 @@
         alert.status = 'ignored'
         return { ok: true, message: '已忽略该告警 24 小时，状态变化后会自动解除', watchdog: watchdogView() }
       }
+      case 'taskflow.delegateWatchdogToOrchestrator': {
+        const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)
+        if (!alert) return { ok: false, message: '这条告警已经消失', watchdog: watchdogView() }
+        if (!settings.orchestratorBot) {
+          return { ok: false, message: '请先配置编排 Bot', watchdog: watchdogView() }
+        }
+        const chatId = 'chat-delegated-' + watchdogAlerts.indexOf(alert)
+        // The finding is handed over: hidden from the drawer, and a real「推进中」task card appears.
+        alert.status = 'delegated'
+        alert.lastActionAt = Date.now()
+        alert.lastActionMessage = `已交给 ${settings.orchestratorBot} 处理`
+        sessionCards.unshift(
+          card({
+            cardId: chatId,
+            orchestratorChatId: chatId,
+            orchestratorBotId: 'bot-orchestrator',
+            avatar: A.initials('OR', 'tone-2'),
+            title: alert.title,
+            lane: 'in_progress',
+            subStatus: '进行中',
+            activityText: `小秘书已接手巡检异常，正在路由给专业 Bot：${alert.title}`,
+            projects: [],
+            branches: [],
+            waitingSince: Date.now(),
+            updatedAt: Date.now(),
+          }),
+        )
+        snapshot.cards = buildCards()
+        snapshot.sessions = buildSessions()
+        // The real runtime republishes the snapshot after a delegation; do the same so the new
+        // 「推进中」card shows up immediately instead of after the board's 15s poll.
+        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+        return {
+          ok: true,
+          message: `已交给 ${settings.orchestratorBot} 新建会话处理`,
+          newChatId: chatId,
+          watchdog: watchdogView(),
+        }
+      }
       default:
         return null
     }
+  }
+
+  // A one-way event bus, so a mock RPC can push a snapshot the way the real runtime does.
+  const pluginListeners = new Map()
+  function emitPlugin(event, payload) {
+    for (const handler of pluginListeners.get(event) ?? []) handler(payload)
   }
 
   window.orca = {
@@ -1108,8 +1178,18 @@
           return value
         })
       },
-      on() {
-        return { dispose() {} }
+      on(event, handler) {
+        const rows = pluginListeners.get(event) ?? []
+        rows.push(handler)
+        pluginListeners.set(event, rows)
+        return {
+          dispose() {
+            pluginListeners.set(
+              event,
+              (pluginListeners.get(event) ?? []).filter((row) => row !== handler),
+            )
+          },
+        }
       },
     },
     document: {

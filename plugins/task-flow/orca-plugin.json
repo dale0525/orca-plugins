@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "全宽 5 列 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话主卡 + 紧凑内嵌下游的 1:N 展示，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
@@ -151,6 +151,13 @@
         "key": "watchdogAutoDispatch",
         "title": "自动分派编排 Bot 自治",
         "description": "发现安全可逆异常时静默触发处置（安全释放终态 Worker、给编排 Bot 发结构化处置指令）。同一告警 15 分钟冷却，2 次未恢复即熔断升级。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "watchdogAutoDelegate",
+        "title": "自动委派异常给编排 Bot",
+        "description": "对连续 2 个巡检周期仍未消失的存活未知 Worker 与已熔断项，自动新建编排 Bot 会话做只读排查与安全结案（单轮最多 1 条、同一异常只自动派 1 次）；残留 Worktree 仍需手动处理。",
         "type": "boolean",
         "default": true
       },

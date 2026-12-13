@@ -16,7 +16,8 @@ import {
   type StoredCardState,
   type WorkerNode,
 } from './protocol.ts'
-import type { HandoffInput } from './orca-cli.ts'
+import { cleanDisplayTitle } from './graph-builder.ts'
+import type { HandoffInput, HandoffResult } from './orca-cli.ts'
 
 /** Waiting for downstream chats to be reclaimed. Past this we hint at a foreground tab and keep polling. */
 export const CLEANING_TIMEOUT_MS = 45_000
@@ -29,7 +30,12 @@ const CLEANUP_HINT =
 export type CleanupIo = {
   stopWorker(dispatchId: string): Promise<boolean>
   releaseWorker(dispatchId: string): Promise<boolean>
-  sendHandoff(input: HandoffInput): Promise<{ ok: boolean; message: string }>
+  sendHandoff(input: HandoffInput): Promise<HandoffResult>
+  /**
+   * The chat id a `--chat new` handoff created. `sendHandoff`'s receipt often carries no chat id, so
+   * the caller resolves it (inbox `to_handle`) and the cleanup state can track the closeout chat.
+   */
+  resolveNewChatId(sent: HandoffResult): Promise<string>
   now(): number
 }
 
@@ -42,7 +48,7 @@ export type ExecuteCleanupInput = {
   /** The configured closeout bot, already resolved against `orca bot list`. */
   closeoutBot: BotTarget | null
   /** Where a closeout request goes when no closeout bot is configured: the first-level executor. */
-  fallbackChat: { botId: string; botName: string; chatId: string } | null
+  fallbackChat: { botId: string; botName: string; chatId: string; lastSaid?: string | null } | null
   /** Extra sessions to close too, such as the closeout bot's temporary chat. */
   extraChats?: { botId: string; botName: string; chatId: string }[]
   io: CleanupIo
@@ -58,13 +64,25 @@ export type InspectInput = {
   tree: SessionRelationTree
   /** Fresh Git probes by absolute path; they win over whatever the last snapshot cached. */
   gitProbes: Record<string, GitProbe>
+  /**
+   * Worktree paths the caller already knows are gone (deleted on disk and no longer in `worktree ps`).
+   * They must never reach the closeout modal or the closeout request: probing a ghost only invents an
+   * error and asks the closeout bot to clean a folder that no longer exists.
+   */
+  excludePaths?: string[]
 }
 
-function worktreeNodesOf(tree: SessionRelationTree, gitProbes: Record<string, GitProbe>) {
+function worktreeNodesOf(
+  tree: SessionRelationTree,
+  gitProbes: Record<string, GitProbe>,
+  excludePaths: readonly string[] = [],
+) {
+  const excluded = new Set(excludePaths)
   const byPath = new Map<string, CloseoutInspection['worktrees'][number]>()
   for (const node of tree.nodes) {
     for (const worktree of node.worktrees) {
       if (byPath.has(worktree.path)) continue
+      if (excluded.has(worktree.path)) continue
       const probe = gitProbes[worktree.path]
       byPath.set(worktree.path, {
         ...worktree,
@@ -147,7 +165,7 @@ function downstreamSessionsOf(tree: SessionRelationTree): DownstreamSession[] {
 }
 
 export function inspectCleanup(input: InspectInput): CloseoutInspection {
-  const worktrees = worktreeNodesOf(input.tree, input.gitProbes)
+  const worktrees = worktreeNodesOf(input.tree, input.gitProbes, input.excludePaths)
   const workers = input.tree.nodes.flatMap((node) => node.workers)
   const activeWorkers = workers.filter((worker) => worker.active)
   const settledWorkers = workers.filter((worker) => !worker.active)
@@ -203,7 +221,7 @@ export function buildCleanupHandoffBody(session: DownstreamSession): string {
     '请按顺序执行：',
     '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
     '2. 不再启动任何新 Worker，不再新建 Item。',
-    '3. 如需保留结论，先用 `orca orchestration reply` 回传给编排 Bot。',
+    '3. 如需保留结论，直接在本会话输出最终结论（发件方 task-flow 看板无收件箱，请勿调用 `orca orchestration reply` 回复发起方）。',
     '4. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
   ].join('\n')
 }
@@ -222,12 +240,13 @@ export function buildCloseoutRequestBody(input: {
   inspection: CloseoutInspection
   tree: SessionRelationTree
   tier: CloseoutTier
-  subject: string
 }): string {
   const { inspection, tree, tier } = input
   const lines: string[] = []
   lines.push(`[task-flow:closeout:${tier}] 收尾请求`)
-  lines.push(`原任务主题：${input.subject}`)
+  // The task's own title, never the request subject: the subject carries the `[task-flow:closeout:A]`
+  // marker, and repeating it as「原任务主题」only confuses the closeout bot about what it is closing.
+  lines.push(`原任务主题：${cleanDisplayTitle(tree.root.chatTitle)}`)
   lines.push(`编排会话：${tree.root.chatId}`)
   lines.push('')
   lines.push('## 档位约束')
@@ -257,7 +276,8 @@ export function buildCloseoutRequestBody(input: {
   }
   lines.push('')
   lines.push('## 完成后的回报')
-  lines.push('- 用 `orca orchestration reply` 回传：每个 worktree 的最终 HEAD、是否已推送、是否已合并、是否已清理。')
+  lines.push('- 请直接在本会话输出最终结果消息：每个 worktree 的最终 HEAD、是否已推送、是否已合并、是否已清理。')
+  lines.push('- 发件方是 `task-flow` 看板插件（没有收件箱）：请勿调用 `orca orchestration reply` 回复发起方，插件会自动观测本会话的完成状态。')
   lines.push('- 如果无法让 worktree 变干净，明确说明原因并停下，等 owner 裁定。')
   return lines.join('\n')
 }
@@ -270,6 +290,7 @@ function cleanupStateOf(
   pendingChatIds: string[],
   closeoutChatId?: string,
   closeoutTier?: CloseoutTier,
+  closeoutBaselineLastSaid?: string,
 ): NonNullable<StoredCardState['cleanup']> {
   return {
     state,
@@ -280,6 +301,7 @@ function cleanupStateOf(
     pendingChatIds,
     ...(closeoutChatId ? { closeoutChatId } : {}),
     ...(closeoutTier ? { closeoutTier } : {}),
+    ...(closeoutBaselineLastSaid !== undefined ? { closeoutBaselineLastSaid } : {}),
   }
 }
 
@@ -303,7 +325,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       }
     }
     const subject = buildCloseoutRequestSubject(inspection, tier)
-    const body = buildCloseoutRequestBody({ inspection, tree, tier, subject })
+    const body = buildCloseoutRequestBody({ inspection, tree, tier })
     const chat = input.closeoutBot ? 'new' : input.fallbackChat?.chatId
     // Nobody may keep writing into the worktrees the closeout bot is about to commit.
     for (const worker of inspection.activeWorkers) {
@@ -329,8 +351,15 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       }
     }
     const message = `已把档位 ${tier} 收尾请求委派给 ${target.botName || target.botId}，等待其回报后再次只读探测 Git`
+    // `--chat new` receipts usually carry no chat id: resolve it so `advanceCleanups` can watch the
+    // closeout chat's reply instead of waiting out the 600s timeout.
+    const newChatId = chat === 'new' ? await io.resolveNewChatId(sent) : ''
     // Without a new chat there is no id in the send receipt; the executor's own chat is the target.
-    const closeoutChatId = sent.message || (input.closeoutBot ? '' : (input.fallbackChat?.chatId ?? ''))
+    const closeoutChatId =
+      newChatId || sent.message || (input.closeoutBot ? '' : (input.fallbackChat?.chatId ?? ''))
+    // A reused executor chat may already hold an old reply: remember it, so only a new one counts as
+    // the closeout reporting back.
+    const baseline = chat === 'new' ? undefined : (input.fallbackChat?.lastSaid ?? '')
     return {
       cardId: request.cardId,
       cleanupState: 'closing_out',
@@ -345,6 +374,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
         [],
         closeoutChatId || undefined,
         tier,
+        baseline,
       ),
       warnings,
     }

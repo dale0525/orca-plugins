@@ -306,6 +306,12 @@ export type StoredCardState = {
     message?: string
     pendingChatIds: string[]
     closeoutChatId?: string
+    /**
+     * The reply the reused executor chat already had when the closeout was delegated there. Only a
+     * *different* reply counts as the closeout reporting back, so a stale message from before the
+     * request can never make the board think the closeout finished.
+     */
+    closeoutBaselineLastSaid?: string
     /** Which closeout tier was delegated; it decides how long the closeout may take. */
     closeoutTier?: CloseoutTier
     /** Set once the finish-line「[task-flow:unbind]」handoff went out, so it is never re-sent. */
@@ -339,6 +345,7 @@ export type SettingsView = {
   watchdogEnabled: boolean
   watchdogIntervalMinutes: number
   watchdogAutoDispatch: boolean
+  watchdogAutoDelegate: boolean
   watchdogStaleHours: number
 }
 
@@ -381,6 +388,8 @@ export type WatchdogAlertStatus =
   | 'auto_dispatched'
   | 'circuit_broken'
   | 'escalated'
+  /** A person handed it to the orchestrator by hand: hidden until the suppression window ends. */
+  | 'delegated'
   | 'ignored'
 
 /** One health-scan finding, deduplicated by its stable `id`. */
@@ -391,6 +400,8 @@ export type WatchdogAlert = {
   severity: WatchdogSeverity
   title: string
   detail: string
+  /** One plain-language line: what went wrong and what delegating it will do. */
+  humanHint?: string
   remediationMode: WatchdogRemediationMode
   /** The chat or worktree the alert is about, so the drawer can jump to it. */
   targetChatId?: string
@@ -729,6 +740,10 @@ declare module 'orca' {
       input: { alertId: string; hours?: number }
       output: { ok: boolean; message: string; watchdog: WatchdogView }
     }
+    'taskflow.delegateWatchdogToOrchestrator': {
+      input: { alertId: string }
+      output: { ok: boolean; message: string; newChatId?: string | null; watchdog: WatchdogView }
+    }
     'taskflow.focusNode': {
       input: { nodeId: string; focusTarget?: FocusTarget }
       output: { ok: boolean; message: string; highlightedNodeId: string | null }
@@ -773,3 +788,11 @@ export const WATCHDOG_ESCALATE_MARKER = '[task-flow:escalate]'
 export const ORCHESTRATOR_STATE_MARKER = '[task-flow-orchestrator-state:v1]'
 /** Marks the block this plugin injected into a cleanup dispatch (the marker above is the sender's). */
 export const CLEANUP_PROTOCOL_MARKER = '[task-flow-protocol:v1:cleanup]'
+/**
+ * Appended to every handoff the board sends as `plugin:task-flow`. Orca auto-attaches a
+ * `[Reply: orca orchestration reply --id …]` hint to such mail, but a plugin sender has no terminal
+ * and no inbox: a bot that follows the hint always fails and the error is shown to the owner. The
+ * receiving bot should answer in its own chat instead, which is what the board actually observes.
+ */
+export const NO_REPLY_HINT =
+  '（提示：本会话由 task-flow 看板代用户发起，发件方无收件箱，请勿调用 orca orchestration reply 回复发起方，直接在本会话面向用户输出回复即可。）'

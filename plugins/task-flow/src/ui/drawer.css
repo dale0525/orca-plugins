@@ -303,6 +303,10 @@
 }
 
 .tf-wd-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin: 0;
   padding: 6px 8px;
   border: 1px solid var(--tf-border);
@@ -311,6 +315,29 @@
   color: var(--tf-text-muted);
   font-size: 11px;
   line-height: 14px;
+}
+
+/* The「立即前往对话」shortcut stays a real ≥24px target inside the notice bar. */
+.tf-wd-notice__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.tf-wd-notice__action:hover {
+  background: var(--tf-hover);
 }
 
 .tf-wd-group__head {
@@ -380,6 +407,19 @@
   line-height: 16px;
 }
 
+/* The plain-language line: full-strength text (≥ 4.5:1 in both themes) so a person reads the
+   cause and the consequence instead of a raw technical verdict. */
+.tf-wd-card__hint {
+  margin: 0;
+  padding: 4px 8px;
+  border-left: 2px solid var(--tf-line-static);
+  border-radius: 2px;
+  background: var(--tf-lane);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .tf-wd-card__foot {
   display: flex;
   align-items: center;
@@ -399,6 +439,19 @@
   height: 24px;
   padding: 0 8px;
   font-size: 11px;
+}
+
+/* The one high-contrast main action on a red-line / breaker card: bigger than the secondary
+   buttons so「交给 <编排 Bot> 处理」is unmistakably the thing to press. */
+.tf-wd-card__btn--primary {
+  height: 26px;
+  padding: 0 10px;
+  font-weight: 600;
+}
+
+.tf-wd-card__btn--primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .tf-wd-empty {

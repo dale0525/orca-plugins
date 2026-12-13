@@ -26,6 +26,7 @@ type FormValues = Pick<
   | 'watchdogEnabled'
   | 'watchdogIntervalMinutes'
   | 'watchdogAutoDispatch'
+  | 'watchdogAutoDelegate'
   | 'watchdogStaleHours'
 >
 
@@ -60,6 +61,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       watchdogEnabled: settings?.watchdogEnabled ?? true,
       watchdogIntervalMinutes: settings?.watchdogIntervalMinutes ?? 5,
       watchdogAutoDispatch: settings?.watchdogAutoDispatch ?? true,
+      watchdogAutoDelegate: settings?.watchdogAutoDelegate ?? true,
       watchdogStaleHours: settings?.watchdogStaleHours ?? 24,
     }
   }
@@ -173,6 +175,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   <span class="tf-sr-only">自动分派编排 Bot 自治</span>
                 </span>
               </label>
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
+                  <span class="tf-field__label">自动委派异常给编排 Bot</span>
+                  <span class="tf-field__hint">对连续 2 个巡检周期未消的存活未知 Worker 与已熔断项自动新建编排 Bot 会话排查（单轮最多 1 条、同一异常只自动派 1 次）；残留 Worktree 仍需手动处理。</span>
+                </span>
+                <span class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="watchdogAutoDelegate"${current.watchdogAutoDelegate ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">自动委派异常给编排 Bot</span>
+                </span>
+              </label>
               <div class="tf-field">
                 <label class="tf-field__label" for="tf-watchdog-stale">残留下游静默阈值（小时）</label>
                 <input class="tf-input" id="tf-watchdog-stale" type="number" min="1" max="168" step="1" data-field="watchdogStaleHours" value="${escapeHtml(String(current.watchdogStaleHours))}" />
@@ -231,6 +245,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
     const watchdogInterval = pick<HTMLInputElement>('watchdogIntervalMinutes')
     const watchdogAuto = pick<HTMLInputElement>('watchdogAutoDispatch')
+    const watchdogAutoDelegate = pick<HTMLInputElement>('watchdogAutoDelegate')
     const watchdogStale = pick<HTMLInputElement>('watchdogStaleHours')
     return {
       orchestratorBot: orchestrator?.value ?? '',
@@ -243,6 +258,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       watchdogEnabled: watchdogOn?.checked ?? true,
       watchdogIntervalMinutes: Number(watchdogInterval?.value ?? 5),
       watchdogAutoDispatch: watchdogAuto?.checked ?? true,
+      watchdogAutoDelegate: watchdogAutoDelegate?.checked ?? true,
       watchdogStaleHours: Number(watchdogStale?.value ?? 24),
     }
   }

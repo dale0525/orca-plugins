@@ -76,7 +76,15 @@ type Recorder = {
   events: string[]
 }
 
-function recorder(options: { now?: number; failHandoff?: boolean; handoffChatId?: string } = {}): Recorder {
+function recorder(
+  options: {
+    now?: number
+    failHandoff?: boolean
+    handoffChatId?: string
+    /** What the inbox fallback resolves a `--chat new` receipt to. */
+    inboxChatId?: string
+  } = {},
+): Recorder {
   const stops: string[] = []
   const releases: string[] = []
   const handoffs: { bot: string; chat?: string; subject: string; body: string }[] = []
@@ -102,6 +110,11 @@ function recorder(options: { now?: number; failHandoff?: boolean; handoffChatId?
         events.push(`handoff:${input.chat ?? input.bot}`)
         if (options.failHandoff) return { ok: false, message: 'boom' }
         return { ok: true, message: options.handoffChatId ?? 'chat-closeout' }
+      },
+      // The inbox fallback: a `--chat new` receipt often carries only a message id.
+      async resolveNewChatId(sent) {
+        if (sent.message) return sent.message
+        return options.inboxChatId ?? ''
       },
       now: () => options.now ?? NOW,
     },
@@ -369,7 +382,7 @@ test('the closeout request names the tier constraints and the exact files', () =
     gitProbes: {},
   })
   const subject = buildCloseoutRequestSubject(inspection, 'A')
-  const body = buildCloseoutRequestBody({ inspection, tree: tree(), tier: 'A', subject })
+  const body = buildCloseoutRequestBody({ inspection, tree: tree(), tier: 'A' })
   assert.match(subject, /task-flow:closeout:A/)
   assert.match(body, /不要 `git add -A`/)
   assert.match(body, /不要删除本地未提交的代码/)
@@ -582,4 +595,89 @@ test('a settled cleanup state is never re-entered', () => {
   })
   assert.deepEqual(result.actions, ['none'])
   assert.equal(result.state, 'reclaimed')
+})
+
+/* ------------------------------------------------------------------ 0.5.3 closeout fixes */
+
+test('a --chat new receipt without a chat id resolves the closeout chat from the inbox', async () => {
+  // `orca orchestration send --chat new` prints no chat id: without the inbox fallback the cleanup
+  // state had no `closeoutChatId`, so `advanceCleanups` could never observe the closeout reply and
+  // waited out the whole 600s window before calling it blocked.
+  const rec = recorder({ handoffChatId: '', inboxChatId: 'chat-closeout-new' })
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: tree(),
+    inspection: inspectCleanup({ cardId: 'chat-root', tree: tree(), gitProbes: {} }),
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.equal(rec.handoffs[0]?.chat, 'new')
+  assert.equal(result.closeoutChatId, 'chat-closeout-new', 'the resolved chat id is reported')
+  assert.equal(result.state.closeoutChatId, 'chat-closeout-new', 'and persisted for the poll')
+})
+
+test('the closeout request asks for a chat reply, never an orca orchestration reply to the plugin', () => {
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: tree({ root: { chatTitle: 'plugin:task-flow: 检查 ux 审计师的工作方式' } }),
+    gitProbes: {},
+  })
+  const body = buildCloseoutRequestBody({ inspection, tree: tree({ root: { chatTitle: 'plugin:task-flow: 检查 ux 审计师的工作方式' } }), tier: 'A' })
+  assert.equal(
+    /用 `orca orchestration reply` 回传/.test(body),
+    false,
+    'the old instruction to reply to the plugin sender is gone',
+  )
+  assert.match(body, /请勿调用 `orca orchestration reply` 回复发起方/)
+  assert.match(body, /直接在本会话输出最终结果消息/)
+  assert.match(body, /插件会自动观测/, 'the bot is told how the board notices it finished')
+  // The「原任务主题」line carries the task's clean title, never the closeout request subject.
+  assert.match(body, /原任务主题：检查 ux 审计师的工作方式/)
+  assert.doesNotMatch(body, /原任务主题：\[task-flow:closeout/)
+})
+
+test('a worktree the caller knows is gone is excluded from the closeout inspection', () => {
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: tree({
+      pm: {
+        worktrees: [
+          {
+            path: '/repo/.worktrees/pm',
+            repo: 'repo',
+            branch: 'feat/pm',
+            pr: null,
+            isMainWorktree: false,
+            isDirty: true,
+            changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+            aheadCount: 0,
+            hasUpstream: true,
+          },
+          {
+            path: '/repo/.worktrees/gone',
+            repo: 'repo',
+            branch: 'feat/gone',
+            pr: null,
+            isMainWorktree: false,
+            isDirty: true,
+            changedFiles: [{ code: 'M', path: 'src/b.ts' }],
+            aheadCount: 0,
+            hasUpstream: true,
+          },
+        ],
+      },
+    }),
+    gitProbes: {},
+    excludePaths: ['/repo/.worktrees/gone'],
+  })
+  assert.deepEqual(
+    inspection.worktrees.map((worktree) => worktree.path),
+    ['/repo/.worktrees/pm'],
+    'the deleted ghost never reaches the modal or the closeout request',
+  )
+  assert.equal(
+    inspection.reasons.some((reason) => reason.includes('/repo/.worktrees/gone')),
+    false,
+  )
 })

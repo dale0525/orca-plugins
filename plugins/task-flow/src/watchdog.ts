@@ -4,6 +4,7 @@
 // output, no clock it was not handed — so every rule below is directly testable. The only side
 // effects live in the runtime, which executes the actions this module plans.
 import {
+  NO_REPLY_HINT,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
   type BindingRow,
@@ -131,6 +132,15 @@ export type WatchdogAlertState = {
   lastDispatchedAt?: number
   escalatedAt?: number
   ignoredUntil?: number
+  /** A person delegated this finding by hand: no re-dispatch and no escalation before this stamp. */
+  delegatedUntil?: number
+  /** The orchestrator chat that delegation opened, so the drawer can jump straight into it. */
+  delegatedChatId?: string
+  /** Real watchdog cycles this finding has survived; only `runWatchdogCycle` ever bumps it. */
+  seenCycles?: number
+  /** Set once A1 auto-delegated this fingerprint: it is never auto-delegated a second time. */
+  autoDelegated?: boolean
+  autoDelegatedAt?: number
 }
 
 export type WatchdogState = Record<string, WatchdogAlertState>
@@ -147,12 +157,28 @@ export type WatchdogAction =
       type: 'handoff'
     }
   | { kind: 'notify'; alertId: string; title: string; body: string }
+  /** A1: the watchdog itself opened a standard orchestration task for a red-line / breaker finding. */
+  | {
+      kind: 'auto_delegate'
+      alertId: string
+      bot: string
+      subject: string
+      body: string
+      type: 'handoff'
+    }
 
 export type WatchdogPlanInput = {
   now: number
   alerts: WatchdogAlert[]
   state: WatchdogState
   autoDispatch: boolean
+  /** A1: may a surviving red-line / breaker finding be handed to the orchestrator automatically? */
+  autoDelegate?: boolean
+  /**
+   * Whether this pass is a real watchdog cycle. Only a real cycle bumps `seenCycles`; a 15s refresh
+   * never reaches this function at all, and a manual single-alert retry must not count as one either.
+   */
+  countCycle?: boolean
   /** The configured orchestrator bot, or null when none is set. */
   orchestrator: { botName: string; chatId: string | null } | null
 }
@@ -486,6 +512,9 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
       ]
         .join('')
         .trim(),
+      humanHint: unverifiable
+        ? '额度已恢复，但这个 Worker 之后没有新的派发或回信；可一键交给编排 Bot 核实是否还需续跑，插件不会自动重派。'
+        : '额度已恢复但之后没有新的派发或回信；可一键交给编排 Bot 核实是否还需续跑，插件不会自动重派。',
       remediationMode,
       ...(coordinator ? { targetChatId: coordinator } : {}),
       ...(escalateChatId ? { escalateChatId } : {}),
@@ -564,6 +593,8 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
         severity: 'critical',
         title: `Worker 存活未知：${worker.dispatchId}`,
         detail: `dispatch ${worker.dispatchId} 的存活状态无法核实（liveness=${liveness || 'unknown'}，terminalState=${terminalState || 'unknown'}），属红线：插件不会盲杀或自动重派。`,
+        humanHint:
+          '通常是 Orca 重启或进程脱管导致无法核实存活；开启自动委派时连续 2 个巡检周期未消会自动交给编排 Bot 排查，也可立即手动转交（不会删除代码）。',
         remediationMode: 'escalate_only',
       })
       continue
@@ -589,6 +620,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
         severity: 'critical',
         title: `Worker 疑似僵死：${worker.dispatchId}`,
         detail: `dispatch ${worker.dispatchId} 仍为 ${state}，但已 ${Math.round(silentFor / 60_000)} 分钟没有输出，属红线：需人工核实后再决定终止或重派。`,
+        humanHint: '运行长时间无新输出；可一键交给编排 Bot 查看日志并决定停止或续跑。',
         remediationMode: 'escalate_only',
       })
     }
@@ -620,6 +652,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       severity: 'warning',
       title: `失效绑定：${target}`,
       detail: `绑定表里 ${sessionId ?? '（未知会话）'} 仍指向已关闭会话 ${target}${binding.subject ? `（${binding.subject}）` : ''}，需要解绑。`,
+      humanHint: '绑定表里还挂着一个已经关闭的会话；可一键交给编排 Bot 解绑，不会重开或删除任何会话。',
       remediationMode: 'auto_orchestrator_unbind',
       ...(sessionId ? { targetChatId: sessionId } : {}),
       ...(sessionId ? { routingChatId: owner?.rootChatId ?? sessionId } : {}),
@@ -654,6 +687,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         severity: 'warning',
         title: `下游误设待你确认：${session.botName ?? session.chatId}`,
         detail: `下游会话 ${session.chatId} 存在 needs-you Item「${session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
+        humanHint: '下游把等你拍板的问题留在了自己会话里；可一键交给编排 Bot 改回 planned 并把问题转达给你。',
         remediationMode: 'auto_orchestrator_downgrade',
         // Execution-layer: mail the downstream Bot that actually holds the noisy Item.
         routingChatId: session.chatId,
@@ -690,6 +724,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         detail: upstreamGone
           ? `下游会话 ${session.chatId} 的上游任务已${session.rootClosed ? '关闭' : '回收'}，它仍未关闭，需要清理。`
           : `下游会话 ${session.chatId} 已静默超过 ${Math.round(staleMs / 3_600_000)} 小时，只剩 planned 保活 Item，需要清理。`,
+        humanHint: '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
         remediationMode: 'auto_orchestrator_cleanup',
       })
     }
@@ -707,6 +742,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         severity: 'critical',
         title: `假忙 Item：${session.botName ?? session.chatId}`,
         detail: `会话 ${session.chatId} 的 Item「${session.itemTitles[session.itemStatuses.indexOf('in_progress')] ?? ''}」处于 in_progress，但关联树没有活跃 Worker 且已超过 15 分钟无活动，属红线。`,
+        humanHint: '任务标为进行中但已无活跃 Worker；可一键交给编排 Bot 核实并修正状态。',
         remediationMode: 'escalate_only',
       })
     }
@@ -796,6 +832,7 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
       severity: 'warning',
       title: `残留 Worktree：${branch}`,
       detail: `${path}（${branch}）无活跃 Worker、无未关闭会话关联，当前${verdict}。红线项：插件绝不自动删除任何 worktree 或分支。`,
+      humanHint: '无活跃任务关联的独立工作树；不会自动委派或清理，可按需一键交给编排 Bot 核查是否已合入。',
       remediationMode: 'escalate_only',
       worktreePath: path,
       detectedAt: options.now,
@@ -844,6 +881,7 @@ function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOpt
         severity: 'warning',
         title: `回信未转达：${root.botName ?? root.chatId}`,
         detail: `下游会话 ${from} 回了信${message.subject ? `（${message.subject}）` : ''}，已超过 ${Math.round(REPLY_UNRELAYED_SILENT_MS / 60_000)} 分钟未转达给 owner，请${root.botName ?? '编排 Bot'}补传回信。`,
+        humanHint: '下游已经回信，但结论一直没转达给你；可一键交给编排 Bot 补传（不会改写下游的原始结论）。',
         remediationMode: 'auto_orchestrator_relay',
         targetChatId: root.chatId,
         routingChatId: root.chatId,
@@ -906,9 +944,12 @@ export function watchdogView(
   // second attempt — is not something a person needs to see. Hiding `auto_dispatched` here keeps the
   // drawer and the「巡检」pill zero-noise for autonomous work. The finding still lives in the state
   // machine (`lastWatchdogAlerts` / `stored.watchdog`), so a problem that survives both cooldowns
-  // reappears the moment it escalates to `circuit_broken`. `open` / `escalated` / `circuit_broken`
-  // and a manually `ignored` alert stay visible.
-  const visible = alerts.filter((alert) => alert.status !== 'auto_dispatched')
+  // reappears the moment it escalates to `circuit_broken`. `delegated` is hidden for the same reason:
+  // a person just handed it to the orchestrator, so the red dot must not keep nagging while it is
+  // being fixed. `open` / `escalated` / `circuit_broken` and a manually `ignored` alert stay visible.
+  const visible = alerts.filter(
+    (alert) => alert.status !== 'auto_dispatched' && alert.status !== 'delegated',
+  )
   return {
     enabled: options.enabled,
     lastScanAt: options.lastScanAt,
@@ -918,6 +959,77 @@ export function watchdogView(
       critical: visible.filter((alert) => alert.severity === 'critical').length,
       warning: visible.filter((alert) => alert.severity === 'warning').length,
     },
+  }
+}
+
+/* ------------------------------------------------------------------ delegation */
+
+/** `manual` is a person pressing the drawer button; `auto` is A1's guarded self-delegation. */
+export type DelegationMode = 'manual' | 'auto'
+
+/**
+ * What the drawer's「交给 <编排 Bot> 处理」button — and A1's auto-delegation — send. It is a *standard*
+ * orchestration task, never a `[task-flow:watchdog]` silent self-heal nudge, so the orchestrator opens
+ * a real「推进中」task, routes it to whichever specialist bot fits, and reports back. The text never
+ * names a bot (the caller addresses the configured orchestrator) and never carries a watchdog marker.
+ * `auto` adds A1's explicit action boundary: read-only first, and close the case only when the process
+ * is truly gone and nothing would be lost — never delete code or a worktree.
+ */
+export function buildDelegationToOrchestrator(
+  alert: WatchdogAlert,
+  options: { mode?: DelegationMode } = {},
+): { subject: string; body: string } {
+  const draft = delegationDraft(alert, options.mode ?? 'manual')
+  // The board sends as `plugin:task-flow`, which has no inbox. Orca still auto-attaches a
+  // `[Reply: orca orchestration reply --id …]` hint to such mail, and a bot that follows it only
+  // produces an "unreachable sender" error the owner then sees — so every delegation says not to.
+  return { subject: draft.subject, body: `${draft.body}\n\n${NO_REPLY_HINT}` }
+}
+
+function delegationDraft(alert: WatchdogAlert, mode: DelegationMode): { subject: string; body: string } {
+  if (mode === 'auto') {
+    if (alert.subKind === 'unverifiable_worker') {
+      return {
+        subject: `只读排查连续 2 个巡检周期存活未知的 Worker ${alert.dispatchId ?? ''}`,
+        body: `这是连续 2 个巡检周期都发现的存活未知 Worker（dispatch ${alert.dispatchId ?? ''}）：${alert.detail} 请先只读核查：它属于哪个任务、目前是否还在运行、对应工作区是否有未提交或未推送改动（可查 worker-show / worker-read 与 git 状态）。动作边界：只有在确认进程已彻底退出、原任务不再需要继续且没有任何残留未提交/未推送改动时，才允许执行 worker-stop（若返回 stop_unknown 则 worker-abandon）安全结案并汇报结果，严禁删除任何代码或 worktree。只要它仍在运行、仍有残留改动或存在任何不确定，就一律不要动手结案，直接整理清晰现状与可选方案让我拍板。`,
+      }
+    }
+    return {
+      subject: `只读排查自动恢复失败已熔断的异常：${alert.title}`,
+      body: `这是自动恢复连续失败后熔断的巡检异常：${alert.title}。${alert.detail} 请先只读排查现状与成因（哪一步失败、相关 Worker/会话/Item 当前的真实状态）。动作边界：只有在确认相关进程已彻底退出且没有残留未提交/未推送改动时，才允许无损结案（worker-stop / worker-abandon，或修正明显失真的 Item 状态），严禁删除任何代码、分支或 worktree；其余情况一律只汇报现状与可选方案，等我拍板。`,
+    }
+  }
+  switch (alert.subKind) {
+    case 'unverifiable_worker':
+      return {
+        subject: `排查并结案存活未知的 Worker ${alert.dispatchId ?? ''}`,
+        body: `请帮我查一下 dispatch ${alert.dispatchId ?? ''} 是哪个任务、目前还在不在跑（可查 worker-show / worker-read）；如果已经停了或不再需要继续，请执行 worker-stop（若返回 stop_unknown 再执行 worker-abandon）结案，不要删除任何代码或 worktree，处理完把结果告诉我。`,
+      }
+    case 'stalled_worker':
+      return {
+        subject: `排查疑似僵死的 Worker ${alert.dispatchId ?? ''}`,
+        body: `请帮我查一下 dispatch ${alert.dispatchId ?? ''}（${alert.detail}）目前是不是卡死了（可查 worker-show / worker-read）；如果确实僵死无进展且不再需要，请执行 worker-stop（若 stop_unknown 再 worker-abandon）结案，如需续跑请说明方案，不要删除任何代码或 worktree，并把结论告诉我。`,
+      }
+    case 'orphan_worktree':
+      return {
+        subject: `核查残留 Worktree ${alert.worktreePath ?? ''}`,
+        body: `请帮我核查残留 worktree ${alert.worktreePath ?? ''}（${alert.detail}）对应的改动是否已经合入主分支或还需要保留；如果干净且已合入请直接安全清理，若有未提交/未推送改动请给出精准提交或处置建议，严禁盲目丢弃本地改动，处理完告诉我结果。`,
+      }
+    case 'ghost_in_progress':
+      return {
+        subject: `核查假忙状态 Item（${alert.targetBotName ?? alert.targetChatId ?? ''}）`,
+        body: `请帮我核查会话 ${alert.targetChatId ?? ''} 名下的假忙 Item（${alert.detail}），确认它实际是已完工、卡住还是误标，修正它的状态（改回 planned 或 done）并把结果告诉我。`,
+      }
+    case 'quota_resume_overdue':
+      return {
+        subject: `排查额度恢复后未续跑的 Worker ${alert.dispatchId ?? ''}`,
+        body: `请帮我核查额度限流中断后未续跑的 dispatch ${alert.dispatchId ?? ''}（${alert.detail}），确认它是否已退出以及原任务是否还需继续；若需要请按 --retry-of 续跑，若不需要请安全结案（worker-stop / worker-abandon），处理完把结果告诉我。`,
+      }
+    default:
+      return {
+        subject: `协助处理巡检异常：${alert.title}`,
+        body: `请帮我核查并处理这条巡检异常：${alert.detail}。安全前提下直接处置闭环，如有风险请列出选项让我拍板，并把结果告诉我。`,
+      }
   }
 }
 
@@ -940,7 +1052,16 @@ export function applyWatchdogState(
     const next: WatchdogAlert = { ...alert, attempts: entry.attempts ?? 0, status: 'open' }
     // A breaker / escalation is only real once the escalation mail actually landed: `escalatedAt` is
     // written after a successful send, so a refused send can never make the drawer claim「已熔断」.
-    if (entry.ignoredUntil !== undefined && entry.ignoredUntil > now) next.status = 'ignored'
+    // A manual delegation outranks both: the person already asked the orchestrator to take it over.
+    if (entry.delegatedUntil !== undefined && entry.delegatedUntil > now) next.status = 'delegated'
+    else if (entry.ignoredUntil !== undefined && entry.ignoredUntil > now) next.status = 'ignored'
+    // A finding A1 already delegated once comes back into the drawer after its window instead of
+    // being hidden forever as「已自动处理」: it is never auto-delegated again, so a person must see it.
+    else if (entry.autoDelegated === true) {
+      // Nothing was escalated to a person here — it was delegated — so a red line shows as plain
+      //「待处理」and a breaker keeps its breaker badge.
+      next.status = alert.remediationMode === 'escalate_only' ? 'open' : 'circuit_broken'
+    }
     else if (entry.escalatedAt !== undefined) {
       next.status = alert.remediationMode === 'escalate_only' ? 'escalated' : 'circuit_broken'
     } else if ((entry.attempts ?? 0) > 0) next.status = 'auto_dispatched'
@@ -982,7 +1103,7 @@ function remediationSteps(alert: WatchdogAlert): string[] {
     case 'auto_orchestrator_downgrade':
       return [
         '1. 把下游会话的 needs-you Item 改回 planned。',
-        '2. 用 `orca orchestration reply` 把真正需要 owner 拍板的问题回传给编排 Bot。',
+        '2. 真正需要 owner 拍板的问题，直接在本会话输出结论（发件方 task-flow 看板无收件箱，请勿调用 `orca orchestration reply` 回复发起方）。',
       ]
     case 'auto_orchestrator_relay':
       return [
@@ -1054,11 +1175,25 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
   const state: WatchdogState = {}
   const alerts: WatchdogAlert[] = []
   const actions: WatchdogAction[] = []
+  const orchestrator = input.orchestrator
+  // Guard 2: one auto-delegation per cycle, so a restart storm can never open a burst of chats.
+  let autoDelegateBudget = 1
 
   for (const alert of input.alerts) {
     const entry = stateEntry(alert, input.state[alert.id])
     const next: WatchdogAlert = { ...alert, attempts: entry.attempts ?? 0 }
     state[alert.id] = entry
+    // Guard 1: only a real watchdog cycle counts towards the 2-cycle debounce. A 15s refresh never
+    // calls this function, and a manual single-alert retry is not a cycle either.
+    if (input.countCycle !== false) entry.seenCycles = (entry.seenCycles ?? 0) + 1
+
+    // A person already handed this finding to the orchestrator by hand: neither re-dispatch nor
+    // escalate it again inside the suppression window, and keep it out of the drawer meanwhile.
+    if (entry.delegatedUntil !== undefined && entry.delegatedUntil > input.now) {
+      next.status = 'delegated'
+      alerts.push(next)
+      continue
+    }
 
     if (entry.ignoredUntil !== undefined && entry.ignoredUntil > input.now) {
       next.status = 'ignored'
@@ -1072,13 +1207,57 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
     // The second attempt gets its own cooldown window: the breaker only trips once that window has
     // expired and the finding is still there.
-    if (redLine || (attempts >= alert.maxAttempts && !cooling)) {
+    const breakerTripped = !redLine && attempts >= alert.maxAttempts && !cooling
+
+    // A1: only a worker whose liveness nobody can verify, and a finding whose automatic recovery has
+    // already failed (breaker), are ever auto-delegated — and never an orphan worktree, which stays a
+    // drawer-only manual decision. Both must have survived two real cycles first.
+    const autoTarget =
+      alert.subKind === 'unverifiable_worker' || (breakerTripped && alert.subKind !== 'orphan_worktree')
+    // A1 owns this finding for good once the switch is on and the orchestrator can be reached: the old
+    // escalation must then never fire for it — neither while the 2-cycle debounce / single-slot budget
+    // defers the delegation, nor after an earlier auto-delegation whose 24h window has expired.
+    const autoOwned = input.autoDelegate === true && orchestrator !== null && autoTarget
+    const autoPending = autoOwned && entry.autoDelegated !== true
+    if (orchestrator !== null && autoPending && (entry.seenCycles ?? 0) >= 2 && autoDelegateBudget > 0) {
+      autoDelegateBudget -= 1
+      const delegation = buildDelegationToOrchestrator(alert, { mode: 'auto' })
+      entry.autoDelegated = true
+      entry.autoDelegatedAt = input.now
+      entry.delegatedUntil = input.now + WATCHDOG_IGNORE_MS
+      next.status = 'delegated'
+      next.lastActionAt = input.now
+      next.lastActionMessage = '已自动交给编排 Bot 新建会话处理'
+      // No `escalationHandoff` and no owner notification here: the delegation *is* the escalation, so
+      // the orchestrator must never receive a second copy of the same finding.
+      actions.push({
+        kind: 'auto_delegate',
+        alertId: alert.id,
+        bot: orchestrator.botName,
+        subject: delegation.subject,
+        body: delegation.body,
+        type: 'handoff',
+      })
+      alerts.push(next)
+      continue
+    }
+    // Deferred (still inside the 2-cycle debounce, or this cycle's single slot is already taken) or
+    // already delegated once: the finding stays visible in the drawer for a person to act on, and the
+    // old escalation never fires — a second message about the same finding is exactly the double mail
+    // A1 exists to prevent. The next cycle retries the delegation.
+    if (autoOwned || (autoTarget && entry.autoDelegated === true)) {
+      next.status = breakerTripped ? 'circuit_broken' : 'open'
+      alerts.push(next)
+      continue
+    }
+
+    if (redLine || breakerTripped) {
       next.status = redLine ? 'escalated' : 'circuit_broken'
       if (entry.escalatedAt === undefined) {
         entry.escalatedAt = input.now
-        if (input.orchestrator) {
+        if (orchestrator) {
           // `next` carries the real attempt count, so the escalation never says「已自动催办 0 次」.
-          actions.push(escalationHandoff(next, input.orchestrator))
+          actions.push(escalationHandoff(next, orchestrator))
           next.lastActionMessage = '已升级给编排 Bot 与 owner'
         } else {
           next.lastActionMessage = '已提醒 owner（未配置编排 Bot）'
