@@ -85,6 +85,11 @@ const AVATAR_CACHE_TTL_MS = 5 * 60_000
 const KEEP_HIGHLIGHT_MS = 3000
 const MAX_BOTS = 16
 const MAX_WORKER_DETAILS = 12
+/** How many succeeded-but-unverifiable workers we (re)probe per refresh to prove a handoff. */
+const MAX_UNVERIFIABLE_DETAILS = 12
+/** At most this many `worker-show` probes run at once in one refresh, so a cold start or a failing
+ *  CLI can never fan the detail probes out into a CLI storm. */
+const MAX_WORKER_DETAIL_CONCURRENCY = 6
 const MAX_PROBED_WORKTREES = 24
 
 export const DEFAULT_SETTINGS: SettingsView = {
@@ -398,11 +403,60 @@ function chatCleanupFactsOf(input: {
   return facts
 }
 
-/** A worker detail is only worth caching once it can no longer change. */
+/** A succeeded worker whose terminal is (or may be) handed to a follow-up dispatch. */
+function isSucceededUnverifiable(worker: RawWorker | undefined): boolean {
+  if (!worker) return false
+  return (
+    (worker.state ?? '').trim().toLowerCase() === 'succeeded' &&
+    (worker.liveness ?? '').trim().toLowerCase() === 'unverifiable'
+  )
+}
+
+/** The handoff evidence only `worker-show --full` carries (`worker-list` has neither field). */
+function detailHasHandoff(detail: RawWorkerShow | undefined): boolean {
+  if (!detail) return false
+  if ((detail.handedOnTo ?? '').trim()) return true
+  if ((detail.projection?.liveness?.reason ?? '').trim().toLowerCase() === 'handed_on') return true
+  return (detail.projection?.resource?.state ?? '').trim().toLowerCase() === 'transferred'
+}
+
+/**
+ * A worker detail is only worth caching once it can no longer change. A just-finished worker whose
+ * terminal is still live / owned / active will still change (it may be released, or a follow-up may
+ * take the terminal over and flip `liveness` to `unverifiable`), so it must never be frozen; only a
+ * truly released terminal or an irreversible handoff is a stable snapshot.
+ */
 function isSettledDetail(detail: RawWorkerShow): boolean {
+  const verdict = (detail.projection?.liveness?.verdict ?? '').trim().toLowerCase()
+  const reason = (detail.projection?.liveness?.reason ?? '').trim().toLowerCase()
+  const resourceState = (detail.projection?.resource?.state ?? '').trim().toLowerCase()
+  const terminalState = (detail.projection?.resource?.terminalState ?? '').trim().toLowerCase()
+  // An irreversible handoff: the terminal now belongs to a follow-up dispatch and cannot change again.
+  if ((detail.handedOnTo ?? '').trim() || reason === 'handed_on' || resourceState === 'transferred') {
+    return true
+  }
+  // Still alive / owned / active: the detail can still change, so never cache it.
+  if (verdict === 'live' || resourceState === 'owned' || terminalState === 'active') return false
   if (detail.dispatch?.completedAt) return true
   const status = (detail.dispatch?.status ?? '').toLowerCase()
-  return ['succeeded', 'failed', 'cancelled', 'canceled', 'done', 'settled', 'stopped'].includes(status)
+  return ['succeeded', 'failed', 'cancelled', 'canceled', 'done', 'completed', 'settled', 'stopped'].includes(status)
+}
+
+/** Run `task` over `items` with at most `limit` in flight, so probes never fan out unbounded. */
+async function mapWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0
+  const runners = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      await task(items[index] as T)
+    }
+  })
+  await Promise.all(runners)
 }
 
 const SETTLED_DISPATCH_STATES = new Set([
@@ -877,26 +931,45 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
 
     const workerDetails: Record<string, RawWorkerShow> = {}
+    const workerByDispatch = new Map(workers.map((worker) => [worker.dispatchId, worker]))
     // The probe budget goes to the dispatches that can still change the board, not to the first
     // twelve ids `bot item list` happens to return.
-    const detailDispatches = orderDispatchesForDetails({ itemsByBot, workers }).slice(0, MAX_WORKER_DETAILS)
-    await Promise.all(
-      detailDispatches.map(async (dispatchId) => {
-        const cached = workerDetailCache.get(dispatchId)
-        if (cached) {
-          workerDetails[dispatchId] = cached
-          return
-        }
-        const detail = await client.orchestrationWorkerShow(dispatchId)
-        if (!detail) return
-        // A live worker's detail changes every poll; only a settled one may be reused.
-        if (isSettledDetail(detail)) {
-          if (workerDetailCache.size > 200) workerDetailCache.clear()
-          workerDetailCache.set(dispatchId, detail)
-        }
-        workerDetails[dispatchId] = detail
-      }),
-    )
+    const baseDispatches = orderDispatchesForDetails({ itemsByBot, workers }).slice(0, MAX_WORKER_DETAILS)
+    // A succeeded-but-unverifiable worker is only a live-unknown red line when it did NOT hand its
+    // terminal to a follow-up dispatch, and `worker-list` cannot prove that handoff on its own. Probe
+    // those few rows so the watchdog reads the projection instead of guessing — bounded so a cold
+    // start or a failing CLI cannot fan out: a per-round cap plus a concurrency limit below.
+    const unverifiableDispatches = workers
+      .filter((worker) => isSucceededUnverifiable(worker))
+      .map((worker) => worker.dispatchId)
+      .slice(0, MAX_UNVERIFIABLE_DETAILS)
+    const detailDispatches = [...new Set([...baseDispatches, ...unverifiableDispatches])]
+    // Serve everything we can from cache first; a succeeded-but-unverifiable worker is only trusted
+    // once the cached snapshot proves the handoff, so a stale (pre-handoff) entry is bypassed and
+    // re-probed. Whatever still needs a probe is fetched through a bounded-concurrency pool.
+    const toProbe: string[] = []
+    for (const dispatchId of detailDispatches) {
+      const cached = workerDetailCache.get(dispatchId)
+      const stale = isSucceededUnverifiable(workerByDispatch.get(dispatchId)) && !detailHasHandoff(cached)
+      if (cached && !stale) {
+        workerDetails[dispatchId] = cached
+      } else {
+        toProbe.push(dispatchId)
+      }
+    }
+    await mapWithConcurrency(toProbe, MAX_WORKER_DETAIL_CONCURRENCY, async (dispatchId) => {
+      const detail = await client.orchestrationWorkerShow(dispatchId)
+      if (!detail) return
+      // A live worker's detail changes every poll; only a settled one may be reused — and a
+      // succeeded-but-unverifiable one only once it actually proves the handoff, so a genuine unknown
+      // keeps being re-checked instead of being frozen forever.
+      const stillNeedsProof = isSucceededUnverifiable(workerByDispatch.get(dispatchId)) && !detailHasHandoff(detail)
+      if (isSettledDetail(detail) && !stillNeedsProof) {
+        if (workerDetailCache.size > 200) workerDetailCache.clear()
+        workerDetailCache.set(dispatchId, detail)
+      }
+      workerDetails[dispatchId] = detail
+    })
 
     const botHomes = orchestrator
       ? worktrees.filter((worktree) => worktree.botHome === true && worktree.bot === orchestrator.name)

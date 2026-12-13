@@ -326,6 +326,95 @@ test('a worker whose liveness cannot be verified is a red line, never a blind ki
   assert.equal(alerts[0]?.remediationMode, 'escalate_only')
 })
 
+// A succeeded worker whose terminal a follow-up dispatch took over is historical, not a live unknown.
+// Its `worker-show --full` result (captured from a real 1.4.305 install) carries the handoff evidence
+// that `worker-list` omits: `handedOnTo`, `liveness.reason='handed_on'`, `resource.state='transferred'`.
+function handedOnDetail(owner = 'ctx_next'): RawWorkerShow {
+  return {
+    dispatch: { status: 'completed', completedAt: new Date(NOW - 5 * MINUTE).toISOString() },
+    worker: { dispatchId: 'ctx_old', state: 'succeeded' },
+    projection: {
+      liveness: { verdict: 'unverifiable', reason: 'handed_on' },
+      resource: { state: 'transferred', terminalState: null },
+    },
+    handedOnTo: owner,
+  }
+}
+
+test('a succeeded worker whose terminal a follow-up took over is history, not a live-unknown red line', () => {
+  const target = input({
+    workers: [{ dispatchId: 'ctx_old', state: 'succeeded', liveness: 'unverifiable' }],
+    workerDetails: { ctx_old: handedOnDetail('ctx_next') },
+  })
+  assert.deepEqual(bySubKind(scan(target), 'unverifiable_worker'), [])
+})
+
+test('the handed_on liveness reason alone proves the handoff', () => {
+  const target = input({
+    workers: [{ dispatchId: 'ctx_old', state: 'succeeded', liveness: 'unverifiable' }],
+    workerDetails: {
+      ctx_old: { projection: { liveness: { verdict: 'unverifiable', reason: 'handed_on' } } },
+    },
+  })
+  assert.deepEqual(bySubKind(scan(target), 'unverifiable_worker'), [])
+})
+
+test('a transferred resource alone proves the handoff', () => {
+  const target = input({
+    workers: [{ dispatchId: 'ctx_old', state: 'succeeded', liveness: 'unverifiable' }],
+    workerDetails: {
+      ctx_old: { projection: { resource: { state: 'transferred' } } },
+    },
+  })
+  assert.deepEqual(bySubKind(scan(target), 'unverifiable_worker'), [])
+})
+
+test('a succeeded worker still flags an unknown when its detail shows no handoff evidence', () => {
+  const target = input({
+    workers: [{ dispatchId: 'ctx_stuck', state: 'succeeded', liveness: 'unverifiable' }],
+    workerDetails: {
+      ctx_stuck: {
+        dispatch: { status: 'completed', completedAt: new Date(NOW - 5 * MINUTE).toISOString() },
+        projection: { liveness: { verdict: 'unverifiable' }, resource: { state: 'owned' } },
+        handedOnTo: null,
+      },
+    },
+  })
+  const alerts = bySubKind(scan(target), 'unverifiable_worker')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.severity, 'critical')
+  assert.equal(alerts[0]?.remediationMode, 'escalate_only')
+})
+
+test('a succeeded worker with no worker-show detail is never assumed handed on', () => {
+  const target = input({
+    workers: [{ dispatchId: 'ctx_stuck', state: 'succeeded', liveness: 'unverifiable' }],
+  })
+  assert.equal(bySubKind(scan(target), 'unverifiable_worker').length, 1)
+})
+
+for (const state of ['ready', 'in_progress', 'failed', 'dispatched']) {
+  test(`a ${state} worker with unverifiable liveness stays a red line even with a handoff-looking detail`, () => {
+    const target = input({
+      workers: [{ dispatchId: 'ctx_x', state, liveness: 'unverifiable' }],
+      workerDetails: { ctx_x: handedOnDetail('ctx_next') },
+    })
+    const alerts = bySubKind(scan(target), 'unverifiable_worker')
+    assert.equal(alerts.length, 1)
+    assert.equal(alerts[0]?.severity, 'critical')
+  })
+}
+
+test('a succeeded release_unknown worker stays a red line even with handoff evidence', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_x', state: 'succeeded', liveness: 'unverifiable', terminalState: 'release_unknown' },
+    ],
+    workerDetails: { ctx_x: handedOnDetail('ctx_next') },
+  })
+  assert.equal(bySubKind(scan(target), 'unverifiable_worker').length, 1)
+})
+
 /* ------------------------------------------------------------------ chats and items */
 
 test('a downstream chat whose root task is closed is an orphan the orchestrator should clean up', () => {

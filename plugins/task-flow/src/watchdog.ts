@@ -226,6 +226,21 @@ function workerStateOf(worker: RawWorker): string {
   return (worker.state ?? '').trim().toLowerCase()
 }
 
+/**
+ * Whether a worker finished successfully and handed its terminal to a follow-up dispatch. Orca only
+ * exposes that on `worker-show --full` (`worker-list` carries neither `handedOnTo` nor a projection):
+ * `handedOnTo`, `projection.liveness.reason='handed_on'`, or `projection.resource.state='transferred'`.
+ * Without a `succeeded` state or without any of those — including when we have no detail at all — it is
+ * still a real unknown, so this never suppresses on a guess.
+ */
+function handedOnWorker(worker: RawWorker, detail: RawWorkerShow | undefined): boolean {
+  if (workerStateOf(worker) !== 'succeeded') return false
+  if (textOf(detail?.handedOnTo)) return true
+  if (textOf(detail?.projection?.liveness?.reason).toLowerCase() === 'handed_on') return true
+  if (textOf(detail?.projection?.resource?.state).toLowerCase() === 'transferred') return true
+  return false
+}
+
 function workerSessionOf(input: WatchdogScanInput, worker: RawWorker): string | null {
   const detail = input.workerDetails[worker.dispatchId]
   const handle = detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId
@@ -569,6 +584,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
     const state = workerStateOf(worker)
     const liveness = (worker.liveness ?? 'live').trim().toLowerCase()
     const terminalState = (worker.terminalState ?? '').trim().toLowerCase()
+    const detail = input.workerDetails[worker.dispatchId]
     const session = workerSessionOf(input, worker)
     const rootChatId = rootChatIdOf(input, session)
     const chat = session ? chats.get(session) : undefined
@@ -587,6 +603,12 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
     }
 
     if (liveness === 'unverifiable' || terminalState === 'release_unknown') {
+      // A succeeded worker whose terminal a follow-up dispatch took over is settled history, not a
+      // live unknown: it must not raise the red line, accumulate cycles, or trigger a delegation.
+      // `release_unknown` stays a red line on its own, so it is never suppressed here.
+      if (liveness === 'unverifiable' && terminalState !== 'release_unknown' && handedOnWorker(worker, detail)) {
+        continue
+      }
       alerts.push({
         ...base,
         subKind: 'unverifiable_worker',

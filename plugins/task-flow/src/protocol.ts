@@ -561,6 +561,17 @@ export type RawWorkerShow = {
   launch?: {
     effective?: { agent?: string | null; model?: string | null }
   } | null
+  /**
+   * Orca's read-only projection. A succeeded worker whose terminal a follow-up dispatch took over
+   * reports `liveness.reason='handed_on'` and `resource.state='transferred'` here — the only place
+   * the handoff is visible: `worker-list` carries neither field.
+   */
+  projection?: {
+    liveness?: { verdict?: string | null; reason?: string | null } | null
+    resource?: { state?: string | null; terminalState?: string | null } | null
+  } | null
+  /** Non-null when a follow-up dispatch took over this worker's terminal. */
+  handedOnTo?: string | null
 }
 
 export type RawAgent = {

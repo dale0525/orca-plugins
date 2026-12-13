@@ -2188,6 +2188,221 @@ test('the detail budget goes to live and open-item dispatches before closed hist
   }
 })
 
+/**
+ * The `worker-show --full` result for a succeeded worker handed to a follow-up dispatch (captured
+ * from a real 1.4.305 install): `worker-list` omits all of this, so the runtime must probe it.
+ */
+function handedOnShow(owner = 'ctx_next'): RawWorkerShow {
+  return {
+    dispatch: { status: 'completed', completedAt: new Date(NOW - 60_000).toISOString() },
+    worker: { dispatchId: 'ctx_old', state: 'succeeded' },
+    projection: {
+      liveness: { verdict: 'unverifiable', reason: 'handed_on' },
+      resource: { state: 'transferred', terminalState: null },
+    },
+    handedOnTo: owner,
+  }
+}
+
+test('a succeeded worker handed to a follow-up is probed and never shown as a live unknown', async () => {
+  const target = state()
+  target.workers = [
+    { dispatchId: 'ctx_old', taskId: 'task_old', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+  ]
+  target.workerDetails = { ctx_old: handedOnShow('ctx_next') }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(target.shows.includes('ctx_old'), 'a settled-but-unverifiable worker is probed to read the handoff')
+    assert.equal(
+      snapshot.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      false,
+      'the handed-on history record raises no live-unknown red line',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a succeeded worker with no handoff evidence stays a live-unknown red line', async () => {
+  const target = state()
+  target.workers = [
+    { dispatchId: 'ctx_stuck', taskId: 'task_stuck', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+  ]
+  target.workerDetails = {
+    ctx_stuck: {
+      dispatch: { status: 'completed', completedAt: new Date(NOW - 60_000).toISOString() },
+      projection: { liveness: { verdict: 'unverifiable' }, resource: { state: 'owned' } },
+      handedOnTo: null,
+    },
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(target.shows.includes('ctx_stuck'), 'the unknown is probed, but the probe proves nothing safe')
+    assert.equal(
+      snapshot.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      true,
+      'no handoff evidence means the unknown is still a red line',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a succeeded worker that goes live → unverifiable after its live detail was fetched is re-probed, not falsely flagged', async () => {
+  const target = state()
+  // ctx_x is on an open item, so round 1 probes it while it is succeeded+live.
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_x' }],
+    },
+  ]
+  target.workers = [
+    {
+      dispatchId: 'ctx_x',
+      taskId: 'task_x',
+      state: 'succeeded',
+      liveness: 'live',
+      agent: 'pi',
+      terminal: 'term-x',
+      workspace: 'wt-pm::/repo/.worktrees/pm',
+      startedAt: NOW - 60_000,
+    },
+  ]
+  // Round 1 detail: just finished, terminal still live/owned/active — must NOT be frozen in the cache.
+  target.workerDetails = {
+    ctx_x: {
+      dispatch: { status: 'completed', completedAt: new Date(NOW - 5_000).toISOString() },
+      worker: { dispatchId: 'ctx_x', state: 'succeeded' },
+      projection: { liveness: { verdict: 'live' }, resource: { state: 'owned', terminalState: 'active' } },
+      handedOnTo: null,
+    },
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const showsBefore = target.shows.filter((id) => id === 'ctx_x').length
+    assert.ok(showsBefore >= 1, 'the succeeded+live worker is probed in round 1')
+    // A follow-up takes the terminal over: worker-list flips to succeeded+unverifiable; the fresh
+    // worker-show proves the handoff.
+    target.workers = [
+      { dispatchId: 'ctx_x', taskId: 'task_x', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+    ]
+    target.workerDetails = { ctx_x: { ...handedOnShow('ctx_next'), worker: { dispatchId: 'ctx_x', state: 'succeeded' } } }
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const showsAfter = target.shows.filter((id) => id === 'ctx_x').length
+    assert.ok(showsAfter > showsBefore, 'the stale succeeded+live snapshot is bypassed and worker-show is re-probed')
+    assert.equal(
+      snapshot.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      false,
+      'the handed-on record raises no live-unknown red line',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a cached snapshot with no handoff proof is bypassed once the worker is succeeded+unverifiable', async () => {
+  const target = state()
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_x' }],
+    },
+  ]
+  target.workers = [
+    {
+      dispatchId: 'ctx_x',
+      taskId: 'task_x',
+      state: 'succeeded',
+      liveness: 'live',
+      agent: 'pi',
+      terminal: 'term-x',
+      workspace: 'wt-pm::/repo/.worktrees/pm',
+      startedAt: NOW - 60_000,
+    },
+  ]
+  // Round 1: a completed detail with no projection is cacheable (nothing marks it still live).
+  target.workerDetails = {
+    ctx_x: {
+      dispatch: { status: 'completed', completedAt: new Date(NOW - 5_000).toISOString() },
+      worker: { dispatchId: 'ctx_x', state: 'succeeded' },
+    },
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const showsBefore = target.shows.filter((id) => id === 'ctx_x').length
+    target.workers = [
+      { dispatchId: 'ctx_x', taskId: 'task_x', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+    ]
+    target.workerDetails = { ctx_x: { ...handedOnShow('ctx_next'), worker: { dispatchId: 'ctx_x', state: 'succeeded' } } }
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const showsAfter = target.shows.filter((id) => id === 'ctx_x').length
+    assert.ok(showsAfter > showsBefore, 'the cached snapshot lacks handoff proof, so it is re-probed')
+    assert.equal(snapshot.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'), false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worker-show that fails on the first round is retried next round and the red line clears once the handoff is proven', async () => {
+  const target = state()
+  target.workers = [
+    { dispatchId: 'ctx_x', taskId: 'task_x', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+  ]
+  target.workerDetails = {} // worker-show returns null this round
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const first = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      first.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      true,
+      'no evidence yet → conservative red line',
+    )
+    target.workerDetails = { ctx_x: { ...handedOnShow('ctx_next'), worker: { dispatchId: 'ctx_x', state: 'succeeded' } } }
+    const second = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      second.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      false,
+      'the evidence clears the red line',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a proven handed-on terminal is cached, so a second refresh issues no extra worker-show call', async () => {
+  const target = state()
+  target.workers = [
+    { dispatchId: 'ctx_x', taskId: 'task_x', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+  ]
+  target.workerDetails = { ctx_x: { ...handedOnShow('ctx_next'), worker: { dispatchId: 'ctx_x', state: 'succeeded' } } }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.getSnapshot', { refresh: true }) // proves the handoff and caches it
+    const before = target.shows.filter((id) => id === 'ctx_x').length
+    const again = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const after = target.shows.filter((id) => id === 'ctx_x').length
+    assert.equal(after, before, 'a proven handed-on record is served from cache: no extra CLI call')
+    assert.equal(again.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'), false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('a mail the CLI refused never counts as an automatic attempt', async () => {
   const target = state()
   // A settled downstream chat whose upstream is closed is the one shape the watchdog cleans up.
