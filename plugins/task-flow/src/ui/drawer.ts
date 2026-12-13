@@ -21,6 +21,7 @@ type FormValues = Pick<
   | 'orcaCli'
   | 'enablePromptProtocolHook'
   | 'showHomeChat'
+  | 'showBoardProjectInSidebar'
   | 'refreshSeconds'
   | 'autoCollapseArchivedHours'
   | 'watchdogEnabled'
@@ -56,6 +57,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       orcaCli: settings?.orcaCli ?? '',
       enablePromptProtocolHook: settings?.enablePromptProtocolHook ?? true,
       showHomeChat: settings?.showHomeChat ?? false,
+      showBoardProjectInSidebar: settings?.showBoardProjectInSidebar ?? false,
       refreshSeconds: settings?.refreshSeconds ?? 15,
       autoCollapseArchivedHours: settings?.autoCollapseArchivedHours ?? 24,
       watchdogEnabled: settings?.watchdogEnabled ?? true,
@@ -118,6 +120,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   <span class="tf-switch__track"></span>
                   <span class="tf-switch__knob"></span>
                   <span class="tf-sr-only">显示编排 Bot 主聊天（Home）</span>
+                </span>
+              </label>
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
+                  <span class="tf-field__label">在侧栏显示 Task Flow 项目</span>
+                  <span class="tf-field__hint">关闭时自动隐藏 Orca 左侧栏中的 Task Flow 项目，但保留全宽看板；开启时在左侧栏显示。</span>
+                </span>
+                <span class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="showBoardProjectInSidebar"${current.showBoardProjectInSidebar ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">在侧栏显示 Task Flow 项目</span>
                 </span>
               </label>
             </section>
@@ -240,6 +254,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const cli = pick<HTMLInputElement>('orcaCli')
     const hook = pick<HTMLInputElement>('enablePromptProtocolHook')
     const showHome = pick<HTMLInputElement>('showHomeChat')
+    const showBoardProject = pick<HTMLInputElement>('showBoardProjectInSidebar')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
     const hours = pick<HTMLInputElement>('autoCollapseArchivedHours')
     const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
@@ -253,6 +268,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       orcaCli: cli?.value.trim() ?? '',
       enablePromptProtocolHook: hook?.checked ?? true,
       showHomeChat: showHome?.checked ?? false,
+      showBoardProjectInSidebar: showBoardProject?.checked ?? false,
       refreshSeconds: Number(refresh?.value ?? 15),
       autoCollapseArchivedHours: Number(hours?.value ?? 24),
       watchdogEnabled: watchdogOn?.checked ?? true,

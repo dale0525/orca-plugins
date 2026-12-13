@@ -685,6 +685,68 @@
       ],
       "releases": [
         {
+          "version": "0.5.9",
+          "commit": "a8b0015714d26ea1eb9eac6b10de6340f395964a",
+          "contentHash": "61611fed21d3c96338071e2b1423ff7d8ffb51e7efc3db81e242c6600633aba4",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Task Flow",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开全宽 5 列泳道看板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：立即刷新"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "customEditors",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Task Flow"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "workspace:write",
+            "agent:read",
+            "notifications:show"
+          ],
+          "fileTypes": [
+            "taskflow"
+          ],
+          "editorFileTypes": [
+            "taskflow"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.5.8",
           "commit": "151c67a7f39a693a1c3dd68c0e0bbe3ba7e75f4e",
           "contentHash": "0f7ce85cef1db6e1b0e1ba3ca70649611c39a4d734199bd66c2837edb60ffad5",

@@ -128,6 +128,7 @@
 | `autoCollapseArchivedHours` | 已回收卡片的折叠窗口，默认 24 |
 | `enablePromptProtocolHook` | 是否注入下游状态流转协议，默认开启 |
 | `showHomeChat` | 是否把编排 Bot 的主聊天（Home）也显示为一条泳道会话，默认关闭。关闭时主聊天不进卡片；关闭/开启都只影响主聊天本身 |
+| `showBoardProjectInSidebar` | 是否在 Orca 左侧栏显示 `Task Flow` 项目，默认关闭。关闭时首次注册/启动后自动隐藏该项目（全宽看板照常可用，从状态栏或命令打开）；开启时在左侧栏显示。看板设置抽屉与 Orca 原生设置同键同步，切换即时生效 |
 | `orcaCli` | `orca` 命令路径；**留空自动跨平台探测**（macOS 应用包 / Windows 安装目录 / Linux 常见路径），再退回 PATH |
 | `watchdogEnabled` | 是否启用后台定期健康巡检，默认开启 |
 | `watchdogIntervalMinutes` | 后台巡检与自治判定的间隔，默认 5，范围 1–60 |

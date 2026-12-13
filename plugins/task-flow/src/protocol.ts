@@ -363,6 +363,7 @@ export type SettingsView = {
   autoCollapseArchivedHours: number
   enablePromptProtocolHook: boolean
   showHomeChat: boolean
+  showBoardProjectInSidebar: boolean
   orcaCli: string
   watchdogEnabled: boolean
   watchdogIntervalMinutes: number

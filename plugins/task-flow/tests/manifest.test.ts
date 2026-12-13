@@ -73,3 +73,10 @@ test('编排/收尾 Bot 的设置说明指向看板内可视化下拉，而非�
     assert.match(setting?.description ?? '', /高级手动覆写/, `${key} marks the field as an advanced override`)
   }
 })
+
+test('the showBoardProjectInSidebar setting is a boolean that defaults to false (auto-hide)', () => {
+  const setting = manifest.contributes.settings.find((entry) => entry.key === 'showBoardProjectInSidebar')
+  assert.ok(setting, 'the setting is declared')
+  assert.equal(setting?.type, 'boolean')
+  assert.equal(setting?.default, false)
+})
