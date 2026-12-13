@@ -404,6 +404,7 @@ body {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  max-width: 100%;
   padding: 12px;
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-md);
@@ -486,9 +487,6 @@ body {
 }
 
 .tf-card__summary {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   padding: 6px 8px;
   margin-bottom: 10px;
   border: 1px solid var(--tf-confirm-line);
@@ -1104,8 +1102,19 @@ body {
 .tf-orch-card__head {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
   min-width: 0;
+  max-width: 100%;
+}
+
+/* A task title and its activity/description are read in full: never a two-line teaser that cuts a
+   sentence in the middle. The card grows instead, and the lane body scrolls. */
+.tf-orch-card__title,
+.tf-orch-activity,
+.tf-todo-card__title,
+.tf-todo-card__desc {
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .tf-orch-card__title {
@@ -1113,7 +1122,6 @@ body {
   min-width: 0;
   flex: 1 1 auto;
   color: var(--tf-text);
-  overflow-wrap: anywhere;
   align-self: center;
 }
 
@@ -1295,6 +1303,7 @@ body {
   gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .tf-orch-card__title-row {
@@ -1302,6 +1311,7 @@ body {
   align-items: flex-start;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .tf-orch-card__title-row .tf-orch-card__title {
@@ -1315,17 +1325,20 @@ body {
   margin-top: 1px;
 }
 
+/* The secondary row: the project badge is the only item allowed to shrink (an inline-block so its
+   text really ellipsizes), the clock keeps its digits and the face group never exceeds its budget. */
 .tf-orch-card__sub {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .tf-orch-project {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 0 auto;
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 120px;
   height: 18px;
   padding: 0 6px;
@@ -1334,7 +1347,10 @@ body {
   background: var(--tf-surface-raised);
   color: var(--tf-accent);
   font-size: 11px;
-  line-height: 14px;
+  line-height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tf-orch-clock {
@@ -1351,14 +1367,34 @@ body {
 /* Blocked duration stays high-contrast at 100% opacity (#fca5a5 dark / --tf-danger light). */
 .tf-orch-clock--danger { color: var(--tf-danger-strong); }
 
-/* Participant face group: a positive 4–6px gap, so a 6px status dot is never clipped. */
+/* Participant face group: at most three 18px faces plus a「+N」chip (≤ ~82px), a positive 4–5px gap
+   so a 6px status dot is never clipped, and `flex-shrink: 0` because the badge above absorbs the
+   shrink instead. A five-bot card therefore never pushes its secondary row past the card edge. */
 .tf-orch-avatars {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
+  max-width: 100%;
   margin-left: auto;
+}
+
+.tf-orch-avatars__more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+  line-height: 12px;
 }
 
 .tf-participant-avatar {
@@ -1468,6 +1504,21 @@ body {
   height: 16px;
   padding: 0 5px;
   font-size: 10px;
+}
+
+/* A branch that already came back for a sign-off: the main card owns the wording, so the branch
+   only keeps this compact status dot (never a second「等你拍板」label). */
+.tf-branch__signal {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tf-branch__signal--confirm {
+  color: var(--tf-confirm);
 }
 
 .tf-branch__activity {

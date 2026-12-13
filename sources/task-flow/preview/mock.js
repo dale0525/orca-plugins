@@ -105,7 +105,7 @@
     mascot: (value) => ({ kind: 'mascot', value: value }),
     emoji: (value) => ({ kind: 'emoji', value: value }),
     agent: (agent) => ({ kind: 'agent', agent: agent }),
-    // The real shape a snapshot carries for a bot: a lightweight reference whose bytes the panel
+    // The real shape a snapshot carries for a bot: a lightweight reference whose bytes the board
     // pulls on demand through `taskflow.getAvatar`.
     bot: (botId, initials, tone) => ({
       kind: 'botAvatar',
@@ -239,7 +239,7 @@
     todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155),
   ]
 
-  /* ---- flow nodes for the panel: the 0.4.0 three-layer DAG ----------------
+  /* ---- the snapshot tree's own flow nodes (still part of the protocol payload) ----
      Layer 1 orchestrator row → Layer 2 two active downstream bots → Layer 3 two active workers.
      No「Done」card and no `Bots` label anywhere; the finished work lives on the board only. */
   const nRoot = flowNode({
@@ -413,6 +413,37 @@
       waitingSince: NOW - 12 * MINUTE,
       embeddedNodes: [embPm(), embCodex(), embUx()],
       updatedAt: NOW - 2 * MINUTE,
+    }),
+    // The zero-overflow fixture: five different downstream bots plus a long project name on one
+    // 1:N card. At 1280px the secondary row must still keep every child inside the card's right
+    // edge (three faces + a「+2」chip, the project badge ellipsized).
+    card({
+      cardId: 'chat-identity-matrix',
+      orchestratorChatId: 'chat-identity-matrix',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: A.initials('OR', 'tone-3'),
+      title: '统一多租户身份目录与权限矩阵迁移',
+      lane: 'in_progress',
+      subStatus: '进行中',
+      targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-identity-api', closed: false }],
+      projects: ['enterprise-identity-platform-monorepo'],
+      branches: ['feat/tenant-identity-directory-migration'],
+      activityText: '架构组已拆解权限矩阵，等审计师确认后再合并迁移脚本',
+      participants: [
+        participant({ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-identity-api', avatar: A.bot('bot-api', '接', 'tone-5'), status: 'working', isActiveFocus: true, activityText: '拆分租户身份目录的读写接口', activeWorkerCount: 1 }),
+        participant({ botId: 'bot-qa', botName: '测试工程师', chatId: 'chat-identity-qa', avatar: A.bot('bot-qa', '测', 'tone-6'), status: 'needs_you', activityText: '迁移回归已回传，等你拍板是否放量' }),
+        participant({ botId: 'bot-infra', botName: '运维专家', chatId: 'chat-identity-infra', avatar: A.bot('bot-infra', '运', 'tone-3'), status: 'blocked', activityText: '等待生产租户目录的写权限审批' }),
+        participant({ botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-identity-fe', avatar: A.bot('bot-fe', '前', 'tone-0'), status: 'working', activityText: '改造权限矩阵的租户切换界面', activeWorkerCount: 1 }),
+        participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-identity-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：多租户权限模型调研结论' }),
+      ],
+      activeWorkerCount: 2,
+      workers: [
+        worker('codex', 'gpt-5-codex', 'working', 6 * MINUTE, true, 'chat-identity-api'),
+        worker('pi', 'deepseek-flash', 'working', 3 * MINUTE, true, 'chat-identity-fe'),
+      ],
+      waitingSince: NOW - 21 * MINUTE,
+      embeddedNodes: [],
+      updatedAt: NOW - 6 * MINUTE,
     }),
     card({
       cardId: 'chat-cli',
@@ -867,7 +898,7 @@
         // Recompute the watchdog view so an item auto-handled by a prior RPC is already hidden.
         return { ...snapshot, watchdog: watchdogView() }
       case 'taskflow.getAvatar':
-        // A deterministic offline face per bot, so the panel's on-demand `<img>` path is exercised.
+        // A deterministic offline face per bot, so the board's on-demand `<img>` path is exercised.
         return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }

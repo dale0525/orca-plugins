@@ -1839,6 +1839,12 @@ export function buildGraph(input: GraphInput): GraphResult {
     }))
     .sort((left, right) => LANES.indexOf(left.lane) - LANES.indexOf(right.lane))
 
+  // The bottom status bar speaks only for the configured orchestrator's own sessions: another bot's
+  // 「待你确认」 conversation, a downstream branch or a local todo is never a task the person owes the
+  // secretary an answer on, and with no orchestrator configured there is nothing to count.
+  const countsForStatusBar = (card: BoardCard): boolean =>
+    orchestrator !== null && !card.todo && card.orchestratorBotId === orchestrator.id
+
   return {
     trees,
     orchestrator: {
@@ -1849,8 +1855,8 @@ export function buildGraph(input: GraphInput): GraphResult {
     focus: effectiveFocus,
     sessions,
     statusBar: {
-      needsConfirm: cards.filter((card) => card.lane === 'needs_confirm').length,
-      blocked: cards.filter((card) => card.lane === 'blocked').length,
+      needsConfirm: cards.filter((card) => countsForStatusBar(card) && card.lane === 'needs_confirm').length,
+      blocked: cards.filter((card) => countsForStatusBar(card) && card.lane === 'blocked').length,
     },
     flowNodes,
     flowNodeCard,

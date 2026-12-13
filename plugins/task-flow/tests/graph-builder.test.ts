@@ -249,6 +249,40 @@ test('a three-hop chain builds one tree with depth, workers and worktrees', () =
   assert.equal(graph.statusBar.blocked, 0)
 })
 
+test('the status bar counts only the configured orchestrator\u2019s own cards', () => {
+  // The orchestrator's own root item needs a decision → its card is the one the status bar reports.
+  const base = chainInput()
+  const needsYou: GraphInput = {
+    ...base,
+    itemsByBot: {
+      ...base.itemsByBot,
+      'bot-orch': [
+        {
+          uid: 'item-root',
+          title: '根 Item',
+          status: 'needs_you',
+          chat: { id: 'chat-root' },
+          links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+        },
+      ],
+    },
+  }
+  const own = buildGraph(needsYou)
+  assert.equal(own.cards[0]?.lane, 'needs_confirm')
+  assert.equal(own.statusBar.needsConfirm, 1)
+
+  // Another bot's session is never the secretary's to-do, even when it is waiting on the owner.
+  const otherBot = buildGraph({ ...needsYou, orchestratorBot: 'PM' })
+  assert.equal(otherBot.statusBar.needsConfirm, 0, 'a downstream bot session is not counted')
+  assert.equal(otherBot.statusBar.blocked, 0)
+
+  // With no orchestrator configured, the bottom bar counts nothing at all.
+  const unconfigured = buildGraph({ ...needsYou, orchestratorBot: '' })
+  assert.equal(unconfigured.statusBar.needsConfirm, 0, 'no orchestrator → no待确认 count')
+  assert.equal(unconfigured.statusBar.blocked, 0)
+  assert.equal(unconfigured.orchestratorConfigured, false)
+})
+
 test('a cyclic mail edge terminates instead of looping', () => {
   const graph = buildGraph(
     chainInput({

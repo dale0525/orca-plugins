@@ -25,6 +25,7 @@ import {
   formatDuration,
   itemStatusLabel,
   laneDotClass,
+  participantFaceSplit,
   todoClock,
   workerLabel,
   workerLine,
@@ -90,6 +91,11 @@ const startingTodoIds = new Set<string>()
 const expandedBranches = new Set<string>()
 /** Per-card「已交付」fold state, keyed by cardId so it too survives polling. */
 const expandedDelivered = new Set<string>()
+/**
+ * The card a click just revealed, so its highlight is immediate and independent of the snapshot. A
+ * snapshot that reports an active conversation takes over again (see `adoptSnapshot`).
+ */
+let localSelectedChatId: string | null = null
 
 type ModalState = { cardId: string; inspection: CloseoutInspection }
 let modal: ModalState | null = null
@@ -235,7 +241,7 @@ function todoCardHtml(card: BoardCard): string {
   if (!todo) return ''
   const starting = todo.starting === true || startingTodoIds.has(todo.id)
   const description = todo.description
-    ? `<div class="tf-todo-card__desc tf-clamp-2" title="${escapeHtml(todo.description)}">${escapeHtml(todo.description)}</div>`
+    ? `<div class="tf-todo-card__desc" title="${escapeHtml(todo.description)}">${escapeHtml(todo.description)}</div>`
     : ''
   return `<article class="tf-card tf-todo-card${draggingCardId === card.cardId ? ' is-dragging' : ''}"
       data-card-id="${escapeHtml(card.cardId)}"
@@ -246,7 +252,7 @@ function todoCardHtml(card: BoardCard): string {
       aria-label="${escapeHtml(todo.title)}"
       aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}">
     <div class="tf-todo-card__head">
-      <h3 class="tf-todo-card__title tf-title-sm tf-clamp-2" title="${escapeHtml(todo.title)}">${escapeHtml(todo.title)}</h3>
+      <h3 class="tf-todo-card__title tf-title-sm" title="${escapeHtml(todo.title)}">${escapeHtml(todo.title)}</h3>
       <div class="tf-todo-card__actions">
         <button class="tf-icon-btn" type="button" data-action="edit-todo" data-todo-id="${escapeHtml(todo.id)}" title="编辑" aria-label="编辑待办">${icon('edit', 14)}</button>
         <button class="tf-icon-btn" type="button" data-action="delete-todo" data-todo-id="${escapeHtml(todo.id)}" title="删除" aria-label="删除待办">${icon('trash', 14)}</button>
@@ -284,16 +290,24 @@ function phaseClock(card: BoardCard): { text: string; tone: string } {
   }
 }
 
-/** The 1:N participant face group: a positive gap, never a negative overlap that clips dots. */
+/** The 1:N participant face group: three faces stay flat, the rest collapse into a「+N」chip, so a
+ * five-or-more-bot card can never push its secondary row past the card's right edge. */
 function participantAvatars(card: BoardCard): string {
   if (card.participants.length === 0) return ''
-  const faces = card.participants
+  const { shown, hidden } = participantFaceSplit(card.participants)
+  const faces = shown
     .map(
       (participant) =>
         `<span class="tf-participant-avatar${participant.isDelivered ? ' is-delivered' : ''}" title="${escapeHtml(participant.botName)}">${avatarHtml(participant.avatar, 'sm')}</span>`,
     )
     .join('')
-  return `<span class="tf-orch-avatars" aria-label="下游 Bot">${faces}</span>`
+  // The chip names every participant, so nothing is lost when four or more faces fold away.
+  const names = card.participants.map((participant) => participant.botName).join('、')
+  const overflow =
+    hidden.length > 0
+      ? `<span class="tf-orch-avatars__more" title="${escapeHtml(`${card.participants.length} 个下游 Bot：${names}`)}">+${hidden.length}</span>`
+      : ''
+  return `<span class="tf-orch-avatars" aria-label="下游 Bot（共 ${card.participants.length} 个）">${faces}${overflow}</span>`
 }
 
 /** The expanded detail of one active branch: full activity, worktree, workers and「查看现场」. */
@@ -338,13 +352,19 @@ function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
     participant.activeWorkerCount > 0
       ? `<span class="tf-branch__workers">${participant.activeWorkerCount} 个 Worker 运行中</span>`
       : ''
+  // The main card already says「待你确认」in its own badge and lane, so a downstream branch that
+  // came back for a sign-off only keeps a compact dot; only live work and real faults keep a label.
+  const status =
+    participant.status === 'needs_you'
+      ? `<span class="tf-branch__signal tf-branch__signal--confirm" title="已回传，等你拍板" aria-label="已回传，等你拍板"></span>`
+      : `<span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>`
   return `<div class="tf-branch${participant.isActiveFocus ? ' is-focus' : ''}" data-chat-id="${escapeHtml(participant.chatId)}">
     <button class="tf-branch__row" type="button" data-action="toggle-branch" data-chat-id="${escapeHtml(participant.chatId)}" aria-expanded="${expanded ? 'true' : 'false'}">
       ${avatarHtml(participant.avatar, 'sm')}
       <span class="tf-branch__text">
         <span class="tf-branch__top">
           <span class="tf-branch__name tf-truncate" title="${escapeHtml(participant.botName)}">${escapeHtml(participant.botName)}</span>
-          <span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>
+          ${status}
         </span>
         <span class="tf-branch__activity tf-truncate" title="${escapeHtml(participant.activityText)}">${escapeHtml(participant.activityText)}</span>
         ${workers}
@@ -382,7 +402,7 @@ function deliveredRowHtml(card: BoardCard): string {
 }
 
 function orchidCardHtml(card: BoardCard): string {
-  const selected = snapshot?.focus.chatId === card.orchestratorChatId
+  const selected = (localSelectedChatId ?? snapshot?.focus.chatId) === card.orchestratorChatId
   const clock = phaseClock(card)
   const project = card.projects[0]
   const projectTitle = [card.projects.join(' · '), card.branches.join(' · ')]
@@ -406,8 +426,8 @@ function orchidCardHtml(card: BoardCard): string {
     .join('')
   const delivered = deliveredRowHtml(card)
   const cleanup = card.lane === 'done' ? cleanupStrip(card) : ''
-  // A main card in「待你确认」says so itself; only its downstream nodes keep「等你拍板」. A card in
-  // the finish-line transition says「收尾中」instead of the generic「推进中」.
+  // A main card in「待你确认」says so itself, and only its still-open downstream branches keep a
+  // compact「已回传」dot. A card in the finish-line transition says「收尾中」instead of「推进中」.
   const cleaning = card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning'
   const badgeLabel = cleaning ? '收尾中' : card.lane === 'needs_confirm' ? '待你确认' : undefined
   // Ruling 3A: every card that is neither「待办」nor「已完成」offers a light「✓ 完成收尾」in its corner.
@@ -425,10 +445,9 @@ function orchidCardHtml(card: BoardCard): string {
       aria-label="${escapeHtml(`${card.title}，${card.subStatus}`)}"
       aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}">
     <div class="tf-orch-card__head">
-      ${avatarHtml(card.avatar, 'lg')}
       <div class="tf-orch-card__ident">
         <div class="tf-orch-card__title-row">
-          <h3 class="tf-title-sm tf-orch-card__title tf-clamp-2" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</h3>
+          <h3 class="tf-title-sm tf-orch-card__title" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</h3>
           ${statusBadge(orchStatus(card), badgeLabel)}
         </div>
         <div class="tf-orch-card__sub">
@@ -438,7 +457,7 @@ function orchidCardHtml(card: BoardCard): string {
         </div>
       </div>
     </div>
-    <div class="tf-orch-activity tf-orch-activity--${activityTone} tf-clamp-2" title="${escapeHtml(activity)}">${escapeHtml(activity)}</div>
+    <div class="tf-orch-activity tf-orch-activity--${activityTone}" title="${escapeHtml(activity)}">${escapeHtml(activity)}</div>
     ${branches ? `<div class="tf-branches">${branches}</div>` : ''}
     ${delivered}
     ${cleanup}
@@ -1027,9 +1046,18 @@ async function submitTodo(): Promise<void> {
 
 /* ------------------------------------------------------------------ data flow */
 
+/**
+ * A snapshot is authoritative: as soon as it reports an active conversation, that focus owns the
+ * highlight again and the click's local override is dropped (so following the middle bar resumes).
+ */
+function adoptSnapshot(next: Snapshot): void {
+  snapshot = next
+  if (localSelectedChatId && next.focus.chatId !== null) localSelectedChatId = null
+}
+
 async function load(force = false): Promise<void> {
   try {
-    snapshot = await orca.plugin.request('taskflow.getSnapshot', force ? { refresh: true } : {})
+    adoptSnapshot(await orca.plugin.request('taskflow.getSnapshot', force ? { refresh: true } : {}))
     error = null
   } catch (failure) {
     error = `读取快照失败：${failure instanceof Error ? failure.message : String(failure)}`
@@ -1057,20 +1085,33 @@ async function refreshNow(): Promise<void> {
   renderRefresh()
 }
 
-/** Ruling 3A: one click opens that chat in the middle bar and syncs the right panel's selection. */
-async function openChat(chatId: string, botId?: string | null): Promise<void> {
-  try {
-    await orca.plugin.request('taskflow.selectChat', { chatId })
-    await orca.plugin.request('taskflow.openNode', { chatId, ...(botId ? { botId } : {}) })
-    await load()
-  } catch (failure) {
-    error = `打开会话失败：${failure instanceof Error ? failure.message : String(failure)}`
-    renderError()
-  }
+/**
+ * One click reveals the conversation at once: the card's highlight lands immediately from local state
+ * and the jump is fired without waiting for any snapshot refresh (a full refresh costs 60+ child
+ * processes, which used to make a click feel like a 2–4s freeze).
+ */
+function openChat(chatId: string, botId?: string | null): void {
+  selectChatLocally(chatId)
+  void orca.plugin
+    .request('taskflow.openNode', { chatId, ...(botId ? { botId } : {}) })
+    .catch((failure: unknown) => {
+      error = `打开会话失败：${failure instanceof Error ? failure.message : String(failure)}`
+      renderError()
+    })
 }
 
-async function openCard(card: BoardCard): Promise<void> {
-  await openChat(card.orchestratorChatId, card.orchestratorBotId)
+/** Highlight the card that owns this chat right now, before any snapshot can arrive. */
+function selectChatLocally(chatId: string): void {
+  const owner = snapshot?.cards.find((card) => card.orchestratorChatId === chatId)
+  if (!owner) return
+  localSelectedChatId = owner.orchestratorChatId
+  columns.querySelectorAll<HTMLElement>('.tf-orch-card').forEach((node) => {
+    node.classList.toggle('is-selected', node.dataset.chatId === owner.orchestratorChatId)
+  })
+}
+
+function openCard(card: BoardCard): void {
+  openChat(card.orchestratorChatId, card.orchestratorBotId)
 }
 
 async function inspectCard(cardId: string): Promise<void> {
@@ -1108,7 +1149,7 @@ async function startTodo(cardId: string): Promise<void> {
         )?.id
         const botId =
           target?.orchestratorBotId ?? botIdForChat(newChatId) ?? configuredId ?? (configured || null)
-        void openChat(newChatId, botId)
+        openChat(newChatId, botId)
       })
     } else {
       showToast(answer.ok ? answer.message || '已创建编排会话' : answer.message)
@@ -1359,7 +1400,7 @@ document.addEventListener('click', (event) => {
     if (action === 'focus-chat') {
       const chatId = actionElement?.dataset.chatId
       const botId = actionElement?.dataset.botId
-      if (chatId) void openChat(chatId, botId || null)
+      if (chatId) openChat(chatId, botId || null)
       return
     }
     if (action === 'finish-card') {
@@ -1404,7 +1445,7 @@ document.addEventListener('click', (event) => {
   if (card && !target?.closest('button')) {
     const cardId = card.dataset.cardId
     const found = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
-    if (found && !found.todo) void openCard(found)
+    if (found && !found.todo) openCard(found)
   }
 })
 
@@ -1445,7 +1486,7 @@ document.addEventListener('keydown', (event) => {
   if (!card) return
   event.preventDefault()
   const found = snapshot?.cards.find((candidate) => candidate.cardId === card.dataset.cardId)
-  if (found && !found.todo) void openCard(found)
+  if (found && !found.todo) openCard(found)
 })
 
 // Todo modal interactions: it lives outside the board, so it gets its own delegated listeners.
@@ -1548,7 +1589,7 @@ orchestratorBanner.addEventListener('click', (event) => {
 })
 
 orca.plugin.on('taskflow.snapshot', (next) => {
-  snapshot = next
+  adoptSnapshot(next)
   loading = false
   render()
 })

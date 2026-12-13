@@ -28,7 +28,7 @@
   --tf-ring: var(--orca-ring);
 
   /* semantic state colours (light) — aligned to Orca's native three-colour dots. */
-  --tf-working: #b45309; /* 进行中/working → 黄 */
+  --tf-working: #92400e; /* 进行中/working → 黄；在 12% 浅橙底上 5.9:1，抵消 0.5.0 的 4.25:1 */
   --tf-success: #166534; /* 完成/done → 绿 */
   --tf-warning: #92400e;
   --tf-blocked: #c2410c; /* 阻塞/waiting → 深橙 */
@@ -221,13 +221,6 @@ body {
 
 .tf-nowrap {
   white-space: nowrap;
-}
-
-.tf-clamp-2 {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
 }
 
 .tf-hidden {

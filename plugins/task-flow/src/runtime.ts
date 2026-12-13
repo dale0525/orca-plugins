@@ -1,5 +1,5 @@
 // The worker runtime: settings, the polling loop, the event-driven refresh, the status bar, the
-// prompt hook and every panel/board RPC handler. All IO arrives through `OrcaCli` and the Orca
+// prompt hook and every board RPC handler. All IO arrives through `OrcaCli` and the Orca
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { existsSync } from 'node:fs'
@@ -35,10 +35,12 @@ import type {
   CloseoutInspection,
   CloseoutTier,
   FlowCardNode,
+  FocusResult,
   FocusTarget,
   GitProbe,
   LaneId,
   LocalTodo,
+  RawBot,
   RawChat,
   RawItem,
   RawWorkerShow,
@@ -55,9 +57,11 @@ const STATUS_BAR_ID = 'task-flow-status'
 const STORAGE_KEY = 'taskflow.state.v1'
 /** Beyond this a snapshot post is trimmed before it risks the 256 KiB host cap. */
 const SNAPSHOT_SAFE_BYTES = 200 * 1024
-const PANEL_ACTIVE_MS = 90_000
+const BOARD_ACTIVE_MS = 90_000
 const IDLE_REFRESH_MS = 60_000
 const EVENT_DEBOUNCE_MS = 800
+/** A bot's face is re-read from disk at most this often; a manual refresh or a new bot forces it. */
+const AVATAR_CACHE_TTL_MS = 5 * 60_000
 /** How long after a card jump the workspace switch it caused may still be treated as its own. */
 const KEEP_HIGHLIGHT_MS = 3000
 const MAX_BOTS = 16
@@ -92,8 +96,26 @@ export type RuntimeDeps = {
 }
 
 export type WorkerRuntime = {
-  refresh(): Promise<Snapshot | null>
+  /** `fresh` bypasses the in-memory Git and Bot-face caches, even if a poll is already running. */
+  refresh(fresh?: boolean): Promise<Snapshot | null>
   dispose(): void
+}
+
+/**
+ * The newest probe per path: `advanceCleanups` re-probes mid-refresh, so the snapshot rebuilt after it
+ * must use that fresh state instead of publishing the pre-cleanup probes and waiting another poll.
+ */
+export function freshestProbes(
+  paths: readonly string[],
+  probes: Record<string, GitProbe>,
+  cache: ReadonlyMap<string, GitProbe>,
+): Record<string, GitProbe> {
+  const merged: Record<string, GitProbe> = { ...probes }
+  for (const path of paths) {
+    const newest = cache.get(path)
+    if (newest) merged[path] = newest
+  }
+  return merged
 }
 
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
@@ -346,6 +368,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const botAvatars: Record<string, AvatarInfo> = {}
   /** The real (possibly huge) bot avatar bytes, keyed by bot id, served on demand via `getAvatar`. */
   const avatarDataCache = new Map<string, { dataUrl: string | null; fingerprint: string | null }>()
+  /** Resolved bot faces with the time they were read, so a poll reuses them for five minutes. */
+  const botFaceCache = new Map<
+    string,
+    { at: number; info: AvatarInfo; dataUrl: string | null; fingerprint: string | null }
+  >()
+  /** `git status`-style state per worktree path, reused by the regular poll (see `cachedProbes`). */
+  const gitProbeCache = new Map<string, GitProbe>()
   let lastFlowNodes = new Map<string, FlowCardNode>()
   let lastFlowNodeCard: Record<string, string> = {}
   /** The middle bar's active-session key from the last refresh, to detect a real switch. */
@@ -375,7 +404,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const unbindingCards = new Set<string>()
   let lastSnapshot: Snapshot | null = null
   let lastSnapshotAt = 0
-  let lastPanelRequestAt = 0
+  let lastBoardRequestAt = 0
   let lastChainChatIds: string[] = []
   let lastOrchestratorChatIds: string[] = []
   let lastOrchestratorTerminalIds = new Set<string>()
@@ -394,12 +423,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null
-  let activeProbeTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogRunning = false
   let lastWatchdogAlerts: WatchdogAlert[] = []
   let lastWatchdogScanAt: number | null = null
   let inFlight: Promise<Snapshot | null> | null = null
+  /** Whether the run being shared right now was asked to bypass the Git/avatar caches. */
+  let inFlightFresh = false
   let refreshQueued = false
+  /** A queued refresh that must bypass the caches (manual refresh / watchdog / settings change). */
+  let refreshQueuedFresh = false
   let disposed = false
 
   let cli: OrcaCli | null = deps.cli ?? null
@@ -467,7 +499,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /**
    * Consumes the one-shot grace `focusNode` set: true when this workspace change is a landing the
    * jump can have caused, so the selection it applied must survive. Any switch after the window (or
-   * a switch back to the workspace we were already on) returns false so the panel follows again.
+   * a switch back to the workspace we were already on) returns false so the board follows again.
    */
   const spareJumpWorkspace = (workspaceId: string): boolean => {
     if (now() >= keepHighlightUntil) {
@@ -481,7 +513,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return true
   }
 
-  const panelActive = (): boolean => now() - lastPanelRequestAt < PANEL_ACTIVE_MS
+  const boardActive = (): boolean => now() - lastBoardRequestAt < BOARD_ACTIVE_MS
 
   const persist = async (): Promise<void> => {
     await orca.storage.set(STORAGE_KEY, stored as never).catch((error) => {
@@ -502,7 +534,70 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return `${botHomePath.replace(/\/+$/, '')}/memory/session-bindings.md`
   }
 
-  const collectInput = async (): Promise<{
+  /**
+   * Every bot's face, re-read from disk at most once per five minutes: the 15s poll reuses the last
+   * resolution (so it never re-opens `profile-state.db` or re-reads a bot home), unless a manual
+   * refresh / watchdog cycle forced one, or a bot id showed up that was never resolved before.
+   */
+  const resolveBotFaces = async (
+    bots: RawBot[],
+    worktrees: RawWorktree[],
+    fresh: boolean,
+  ): Promise<void> => {
+    const at = now()
+    for (const botId of botFaceCache.keys()) {
+      if (!bots.some((bot) => bot.id === botId)) botFaceCache.delete(botId)
+    }
+    const stale = bots.filter((bot) => {
+      const cached = botFaceCache.get(bot.id)
+      return fresh || !cached || at - cached.at > AVATAR_CACHE_TTL_MS
+    })
+    if (stale.length > 0) {
+      // Orca's `profile-state.db` is the authority the real window draws, and it is read once for the
+      // whole batch and shared: opening it sixteen times in parallel would be pure waste.
+      const profileStateAvatars = await readProfileStateAvatars({
+        profileStateDbPath: deps.profileStateDbPath,
+      })
+      await Promise.all(
+        stale.map(async (bot) => {
+          const home = worktrees.find((worktree) => worktree.botHome === true && worktree.bot === bot.name)?.path
+          const resolved = await readBotAvatar({
+            botId: bot.id,
+            botName: bot.name,
+            homePath: home ?? null,
+            cache: avatarCache,
+            profileStateAvatars,
+          })
+          // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
+          // lightweight reference (a few dozen bytes) the front end can resolve on demand.
+          const dataUrl = resolved.kind === 'dataUrl' ? resolved.value : null
+          const fingerprint = dataUrl ? avatarFingerprint(dataUrl) : null
+          const initials = initialsAvatar(bot.name)
+          const info: AvatarInfo =
+            dataUrl !== null && fingerprint !== null
+              ? {
+                  kind: 'botAvatar',
+                  botId: bot.id,
+                  fingerprint,
+                  fallbackInitials: initials.value,
+                  fallbackTone: initials.tone,
+                }
+              : resolved
+          botFaceCache.set(bot.id, { at, info, dataUrl, fingerprint })
+        }),
+      )
+    }
+    for (const bot of bots) {
+      const cached = botFaceCache.get(bot.id)
+      if (!cached) continue
+      botAvatars[bot.id] = cached.info
+      avatarDataCache.set(bot.id, { dataUrl: cached.dataUrl, fingerprint: cached.fingerprint })
+    }
+  }
+
+  const collectInput = async (
+    fresh = false,
+  ): Promise<{
     input: GraphInput
     chatsByBot: Record<string, RawChat[]>
   }> => {
@@ -538,13 +633,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastWorktreePaths = new Set(
       worktrees.map((worktree) => worktree.path).filter((path): path is string => Boolean(path)),
     )
+    // A checkout re-created on the same path is a different worktree: a probe left over from a path
+    // that no longer exists must never satisfy the cache again (it is re-probed when it comes back).
+    for (const path of gitProbeCache.keys()) {
+      if (!lastWorktreePaths.has(path)) gitProbeCache.delete(path)
+    }
 
     const workerDetails: Record<string, RawWorkerShow> = {}
     // The probe budget goes to the dispatches that can still change the board, not to the first
     // twelve ids `bot item list` happens to return.
-    const fresh = orderDispatchesForDetails({ itemsByBot, workers }).slice(0, MAX_WORKER_DETAILS)
+    const detailDispatches = orderDispatchesForDetails({ itemsByBot, workers }).slice(0, MAX_WORKER_DETAILS)
     await Promise.all(
-      fresh.map(async (dispatchId) => {
+      detailDispatches.map(async (dispatchId) => {
         const cached = workerDetailCache.get(dispatchId)
         if (cached) {
           workerDetails[dispatchId] = cached
@@ -585,42 +685,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
     // without the front end reading the disk. A bot with no local home falls back to initials.
-    // Orca's `profile-state.db` is read once for the whole refresh and shared: opening the same
-    // database sixteen times in parallel would be pure waste (and the faces would be identical).
-    const profileStateAvatars = await readProfileStateAvatars({
-      profileStateDbPath: deps.profileStateDbPath,
-    })
-    await Promise.all(
-      usedBots.map(async (bot) => {
-        const home = worktrees.find((worktree) => worktree.botHome === true && worktree.bot === bot.name)?.path
-        // The id lets the reader consult Orca's own `profile-state.db`, which is what the real
-        // window draws; `bot.json` is only the fallback when that database cannot be read.
-        const resolved = await readBotAvatar({
-          botId: bot.id,
-          botName: bot.name,
-          homePath: home ?? null,
-          cache: avatarCache,
-          profileStateAvatars,
-        })
-        if (resolved.kind === 'dataUrl') {
-          // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
-          // lightweight reference (a few dozen bytes) the front end can resolve on demand.
-          const fingerprint = avatarFingerprint(resolved.value)
-          avatarDataCache.set(bot.id, { dataUrl: resolved.value, fingerprint })
-          const initials = initialsAvatar(bot.name)
-          botAvatars[bot.id] = {
-            kind: 'botAvatar',
-            botId: bot.id,
-            fingerprint,
-            fallbackInitials: initials.value,
-            fallbackTone: initials.tone,
-          }
-        } else {
-          botAvatars[bot.id] = resolved
-          avatarDataCache.set(bot.id, { dataUrl: null, fingerprint: null })
-        }
-      }),
-    )
+    await resolveBotFaces(usedBots, worktrees, fresh)
 
     const [context, topology] = await Promise.all([
       orca.host.call('workspace.readContext').catch(() => null),
@@ -628,11 +693,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ])
     const focusedWorkspaceId = context?.workspaceId ?? null
     // A cross-workspace move (the person switches to another bot home / worktree) must drop any
-    // manual lock, so the panel follows the new workspace instead of a stale card.
+    // manual lock, so the board follows the new workspace instead of a stale card.
     if (focusedWorkspaceId && focusedWorkspaceId !== lastFocusedWorkspaceId) {
       const wasKnown = lastFocusedWorkspaceId !== null
       // The switch this very jump caused keeps the card and the highlight it just applied; any
-      // other switch drops the manual lock, so the panel follows the new workspace again.
+      // other switch drops the manual lock, so the board follows the new workspace again.
       const jumped = spareJumpWorkspace(focusedWorkspaceId)
       lastFocusedWorkspaceId = focusedWorkspaceId
       // Only a move *between* known workspaces drops the lock: the very first observation must not
@@ -746,9 +811,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const probes: Record<string, GitProbe> = {}
     await Promise.all(
       paths.map(async (path) => {
-        probes[path] = await client.gitProbe(path)
+        const probe = await client.gitProbe(path)
+        probes[path] = probe
+        gitProbeCache.set(path, probe)
       }),
     )
+    return probes
+  }
+
+  /**
+   * The regular poll's read: a worktree whose Git state is already in memory is reused, so the 15s
+   * poll never fans out one `git status`-style child process per worktree again. Only a path never
+   * seen before is probed here; the watchdog cycle, a manual refresh and every cleanup inspection
+   * run `probeAll` and write the cache.
+   */
+  const cachedProbes = async (paths: string[]): Promise<Record<string, GitProbe>> => {
+    const missing = paths.filter((path) => !gitProbeCache.has(path))
+    if (missing.length > 0) await probeAll(missing)
+    const probes: Record<string, GitProbe> = {}
+    for (const path of paths) {
+      const probe = gitProbeCache.get(path)
+      if (probe) probes[path] = probe
+    }
     return probes
   }
 
@@ -781,7 +865,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   /**
    * The health scan over the data this refresh already collected: it issues no CLI call of its
-   * own, so the panel's cadence and the watchdog's cadence stay independent. The persisted history
+   * own, so the board's cadence and the watchdog's cadence stay independent. The persisted history
    * is re-applied on top, and history for a finding that is gone is dropped here.
    */
   const scanForWatchdog = (graph: GraphResult, input: GraphInput, gitProbes: Record<string, GitProbe>): void => {
@@ -842,11 +926,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     })
   }
 
-  const buildSnapshot = async (): Promise<Snapshot | null> => {
+  const buildSnapshot = async (fresh = false): Promise<Snapshot | null> => {
     warnings.length = 0
-    const { input, chatsByBot } = await collectInput()
+    const { input, chatsByBot } = await collectInput(fresh)
     const firstPass = buildGraph(input)
-    const probes = await probeAll(probePathsFor(firstPass, input.worktrees))
+    const probePaths = probePathsFor(firstPass, input.worktrees)
+    const probes = fresh ? await probeAll(probePaths) : await cachedProbes(probePaths)
     let graph = buildGraph({ ...input, gitProbes: probes })
     scanForWatchdog(graph, input, probes)
     let snapshot = snapshotOf(graph, input)
@@ -855,8 +940,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // A cleanup that finished in this very refresh must not be published one poll late.
     const changed = await advanceCleanups(snapshot)
     if (changed) {
-      graph = buildGraph({ ...input, gitProbes: probes, cardStates: stored.cards })
-      scanForWatchdog(graph, input, probes)
+      // `advanceCleanups` re-probes the worktrees it decided on, so the rebuilt snapshot takes that
+      // newest state from the cache instead of publishing the pre-cleanup probes.
+      const latest = freshestProbes(probePaths, probes, gitProbeCache)
+      graph = buildGraph({ ...input, gitProbes: latest, cardStates: stored.cards })
+      scanForWatchdog(graph, input, latest)
       snapshot = snapshotOf(graph, input)
     }
     return snapshot
@@ -1129,7 +1217,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastSnapshot = snapshot
     lastSnapshotAt = now()
     await updateStatusBar(snapshot)
-    if (!panelActive()) return
+    if (!boardActive()) return
     // Guard the host's 256 KiB post cap: even the slim snapshot is measured, and a pathological one is
     // trimmed further with a log line instead of silently being dropped on the wire.
     let payload = snapshot
@@ -1142,16 +1230,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     orca.panels.post('taskflow.snapshot', payload)
   }
 
-  const refresh = async (): Promise<Snapshot | null> => {
+  const refresh = async (fresh = false): Promise<Snapshot | null> => {
     if (disposed) return lastSnapshot
     if (inFlight) {
-      // A caller that arrives mid-refresh waits for the same run instead of getting nothing.
+      // Every caller that arrives mid-refresh queues exactly one more run behind it, so no refresh
+      // intent is lost when the running pass already collected its input (an event, a todo write or a
+      // drag would otherwise wait a whole poll). A caller that asked for fresh data marks that queued
+      // run fresh, and must never receive the cached snapshot of the run in flight.
       refreshQueued = true
-      return inFlight
+      if (fresh) refreshQueuedFresh = true
+      const wantsFreshRun = fresh && !inFlightFresh
+      if (!wantsFreshRun) return await inFlight
+      await inFlight
+      // The run we awaited starts the queued refresh synchronously in its own `finally`, so `inFlight`
+      // is now that fresh run — await it instead of starting a third one. If it could not start (the
+      // worker was disposed meanwhile), the last published snapshot is all there is.
+      return inFlight ? await inFlight : lastSnapshot
     }
+    inFlightFresh = fresh
     inFlight = (async () => {
       try {
-        const snapshot = await buildSnapshot()
+        const snapshot = await buildSnapshot(fresh)
         if (snapshot) await publish(snapshot)
         return snapshot
       } catch (error) {
@@ -1163,9 +1262,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return await inFlight
     } finally {
       inFlight = null
+      inFlightFresh = false
       if (refreshQueued && !disposed) {
         refreshQueued = false
-        void refresh()
+        const queuedFresh = refreshQueuedFresh
+        refreshQueuedFresh = false
+        void refresh(queuedFresh)
       }
     }
   }
@@ -1174,7 +1276,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (timer) clearTimeout(timer)
     if (disposed) return
     timer = setTimeout(() => {
-      void refresh().finally(() => schedule(panelActive() ? settings.refreshSeconds * 1000 : IDLE_REFRESH_MS))
+      void refresh().finally(() => schedule(boardActive() ? settings.refreshSeconds * 1000 : IDLE_REFRESH_MS))
     }, Math.max(1000, delayMs))
   }
 
@@ -1186,47 +1288,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   /**
-   * The cheap active-focus probe: while the panel is open, every 2s compare only
-   * `workspace.readContext` + `terminal list --include-visual-layouts`. It never reloads the 16
-   * bots; only a genuine change of the front-most conversation triggers a full refresh.
+   * A settings change invalidates what those settings decide: every Bot face (the orchestrator may have
+   * moved, or a new Bot appeared), and every cached Git probe when the `orca` CLI path itself changed.
    */
-  const probeActive = async (): Promise<void> => {
-    if (disposed) return
-    try {
-      const client = getCli()
-      const [context, topology] = await Promise.all([
-        orca.host.call('workspace.readContext').catch(() => null),
-        client.terminalListVisualLayouts().catch(() => null),
-      ])
-      if (topology) {
-        const active = resolveActiveTerminal(topology.visualLayouts, context?.workspaceId ?? null, topology.terminals)
-        const key = activeTerminalKey(active)
-        if (key !== lastActiveSessionKey) {
-          lastActiveSessionKey = key
-          // The probe runs every 2s, so it can land inside the refresh a card jump triggered: it
-          // must not wipe the highlight that jump just applied.
-          if (keepHighlightOnce) {
-            keepHighlightOnce = false
-          } else {
-            selectedChatId = null
-            manualHighlightNodeId = null
-          }
-          await refresh()
-        }
-      }
-    } catch {
-      // Fail open: a transient probe error must never disturb the panel.
-    }
-  }
-
-  const scheduleActiveProbe = (): void => {
-    if (activeProbeTimer) clearTimeout(activeProbeTimer)
-    activeProbeTimer = null
-    if (disposed) return
-    activeProbeTimer = setTimeout(() => {
-      const run = panelActive() ? probeActive() : Promise.resolve()
-      void run.finally(() => scheduleActiveProbe())
-    }, 2000)
+  const forgetSettingsCaches = (previous: SettingsView, next: SettingsView): void => {
+    botFaceCache.clear()
+    if (previous.orcaCli !== next.orcaCli) gitProbeCache.clear()
   }
 
   const loadSettings = async (): Promise<void> => {
@@ -1257,7 +1324,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   const currentSnapshot = async (): Promise<Snapshot> => {
-    lastPanelRequestAt = now()
+    lastBoardRequestAt = now()
     if (!lastSnapshot || now() - lastSnapshotAt > settings.refreshSeconds * 1000) {
       const snapshot = await refresh()
       if (snapshot) return snapshot
@@ -1287,12 +1354,32 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
-  const showPanel = async (): Promise<string> => {
-    try {
-      await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
-      return '已切换右侧栏；若 Task Flow 面板未出现，请点右侧栏的 Task Flow 图标。'
-    } catch (error) {
-      return `无法切换右侧栏：${error instanceof Error ? error.message : String(error)}`
+  /**
+   * The focus a manual selection produces right away: the board only needs the chat id, so this
+   * never waits for the full graph rebuild the background refresh is already doing.
+   */
+  const focusForSelection = (chatId: string | null): FocusResult => {
+    const previous = lastSnapshot?.focus
+    if (!chatId) {
+      return {
+        mode: previous && previous.mode !== 'selected' ? previous.mode : 'none',
+        chatId: null,
+        botId: null,
+        botName: null,
+        botChatOptions: [],
+        note: previous?.note ?? '还没有拿到任何数据',
+        highlightedNodeId: null,
+      }
+    }
+    const session = lastSnapshot?.sessions.find((entry) => entry.chatId === chatId)
+    return {
+      mode: 'selected',
+      chatId,
+      botId: session?.botId ?? null,
+      botName: session?.botName ?? null,
+      botChatOptions: [],
+      note: '已锁定所选会话',
+      highlightedNodeId: null,
     }
   }
 
@@ -1303,8 +1390,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // file and never writes into a project repository.
     const opened = await getCli().openEditor(PLUGIN_KEY, path)
     if (opened) return `已打开全宽看板（锚点文件：${path}）`
-    await showPanel()
-    return `打开看板失败，已改为打开右侧面板；也可以在 + 菜单里新建「Task Flow 看板」（锚点文件：${path}）`
+    return `打开全宽看板失败（锚点文件：${path}）；可在 + 菜单里新建一个「Task Flow 看板」文件，用自定义编辑器打开它`
   }
 
   // --- health watchdog ---------------------------------------------------------------------
@@ -1330,7 +1416,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastSnapshot = next
     lastSnapshotAt = now()
     await updateStatusBar(next)
-    if (!panelActive()) return
+    if (!boardActive()) return
     let payload = next
     if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > SNAPSHOT_SAFE_BYTES) {
       payload = hardTrimSnapshot(next)
@@ -1402,7 +1488,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     watchdogRunning = true
     try {
-      const snapshot = await refresh()
+      // The scan period is the one place the Git state is re-probed on a schedule.
+      const snapshot = await refresh(true)
       if (disposed) {
         return { ok: false, message: '插件已停止，巡检不再执行', watchdog: watchdogNowView() }
       }
@@ -1535,10 +1622,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   disposables.push(
-    orca.commands.register('taskFlow.showPanel', async () => showPanel()),
     orca.commands.register('taskFlow.openBoard', async () => openBoard()),
     orca.commands.register('taskFlow.refresh', async () => {
-      const snapshot = await refresh()
+      // A person's manual refresh is one of the few places that re-probes Git.
+      const snapshot = await refresh(true)
       return snapshot
         ? `已刷新：待确认 ${snapshot.statusBar.needsConfirm} · 阻塞 ${snapshot.statusBar.blocked}`
         : '刷新失败，请查看 orca plugin logs'
@@ -1546,17 +1633,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   )
 
   handle('taskflow.getSnapshot', (async (input: { selectedChatId?: string; refresh?: boolean } | undefined) => {
-    lastPanelRequestAt = now()
+    lastBoardRequestAt = now()
     const nextSelection = input?.selectedChatId
     if (nextSelection !== undefined && (nextSelection || null) !== selectedChatId) {
       selectedChatId = nextSelection || null
       await refresh()
     }
-    if (input?.refresh) await refresh()
+    if (input?.refresh) await refresh(true)
     return currentSnapshot()
   }))
 
-  // The avatar bytes stay in worker memory; the panel/board pull them only when a card needs one,
+  // The avatar bytes stay in worker memory; the board pulls them only when a card needs one,
   // so a huge base64 never rides inside a 256 KiB-capped `taskflow.snapshot` post.
   handle('taskflow.getAvatar', (async (input: { botId: string }) => {
     const botId = (input?.botId ?? '').trim()
@@ -1565,13 +1652,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }))
 
   handle('taskflow.selectChat', (async (input: { chatId: string | null }) => {
-    selectedChatId = input.chatId
-    manualHighlightNodeId = null
-    const snapshot = await refresh()
-    return { ok: true as const, focus: snapshot?.focus ?? (await currentSnapshot()).focus }
+    lastBoardRequestAt = now()
+    const next = input.chatId || null
+    if (next !== selectedChatId) {
+      selectedChatId = next
+      manualHighlightNodeId = null
+      // Answer at once: the selection is known here, so the caller never waits for a full rebuild.
+      void refresh()
+    }
+    return { ok: true as const, focus: focusForSelection(next) }
   }))
 
   handle('taskflow.saveSettings', (async (input: Partial<SettingsView>) => {
+    const previous = settings
     const next = coerceSettings({ ...settings, ...input })
     const changed: string[] = []
     for (const key of Object.keys(next) as (keyof SettingsView)[]) {
@@ -1581,8 +1674,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     forgetOrchestratorTerminals(next.orchestratorBot)
     settings = next
+    if (changed.length > 0) forgetSettingsCaches(previous, next)
     scheduleWatchdog()
-    const snapshot = await refresh()
+    // A saved configuration is an explicit instruction: rebuild with fresh faces and Git state.
+    const snapshot = await refresh(true)
     return {
       ok: true as const,
       settings,
@@ -1694,8 +1789,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   handle('taskflow.openNode', (async (input: { chatId?: string; botId?: string }) => {
     if (!input.chatId) return { ok: false as const, message: '没有可打开的会话 id' }
-    // The same four-step cascade a card click uses: the cached node's own focus target (with its
-    // exact session handle) first, so opening a session never shells out when Orca can front it.
+    // The same cascade a card click uses: the cached node's own focus target first (its exact
+    // terminal handle for a worker, its bot for a chat), so a jump never guesses which bot owns it.
     const wanted = normalizeSessionId(input.chatId)
     const cached = wanted
       ? [...lastFlowNodes.values()].find(
@@ -1704,6 +1799,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       : undefined
     // A chat the last graph knows still names its owning bot; otherwise the configured orchestrator
     // is the only safe fallback. Without a bot, `bot chats open` cannot disambiguate a bare chat id.
+    // The bot list comes from the last snapshot, never from a fresh refresh: a jump must answer at
+    // once instead of waiting on a full graph rebuild.
     const knownBotId =
       (wanted
         ? [...lastTrees.values()]
@@ -1712,7 +1809,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         : null) ?? null
     const configuredBot =
       settings.orchestratorBot.trim().length > 0
-        ? resolveBot((await currentSnapshot()).bots, settings.orchestratorBot)
+        ? resolveBot(lastSnapshot?.bots ?? [], settings.orchestratorBot)
         : null
     const fallbackBotId = input.botId ?? knownBotId ?? configuredBot?.id ?? null
     const target: FocusTarget = cached?.focusTarget ?? {
@@ -1722,18 +1819,26 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       ...(fallbackBotId ? { botId: fallbackBotId } : {}),
     }
     const ok = await jumpToFocusTarget(target)
+    // The person just picked this conversation: remember it in memory (never blocking on a rebuild) so
+    // the next 15s snapshot keeps the board's highlighted card instead of snapping back to the old one.
+    if (ok) {
+      selectedChatId = input.chatId
+      manualHighlightNodeId = null
+    }
     return { ok, message: ok ? '已打开会话' : '打开会话失败，请查看 orca plugin logs' }
   }))
 
-  /** Reveals a flow card's conversation in the middle bar, following the same four-step cascade for
-   *  both a bot chat and a worker (measured against regia/Orca 1.4.305):
-   *   ① `terminal.focus` on the exact session handle (fast, no child process);
-   *   ② a chat falls back to `bot chats open <bareChatId> --bot <bot> --focus`;
+  /** Reveals a flow card's conversation in the middle bar, following the same cascade for both a bot
+   *  chat and a worker (measured against regia/Orca 1.4.305):
+   *   ① a worker's `terminal.focus` on its exact terminal handle (fast, no child process);
+   *   ② a chat is opened directly with `bot chats open <bareChatId> --bot <bot> --focus` — a chat is
+   *      never a terminal, so `terminal.focus` on its `orca_session_id:` handle is rejected by Orca
+   *      ("is a chat session, not a terminal") and is not attempted any more;
    *   ③ a worker whose handle is not a session falls back to `terminal switch`;
    *   ④ the last resort is `workspace.open`.
    *  Failures are logged (never silently swallowed), so a missing `workspace:write` shows up. */
   const jumpToFocusTarget = async (target: FocusTarget): Promise<boolean> => {
-    if (target.terminalId) {
+    if (target.kind !== 'chat' && target.terminalId) {
       const focused = await orca.host
         .call('terminal.focus', { terminalId: target.terminalId })
         .then((result) => (result as { focused?: boolean } | null)?.focused === true)
@@ -1782,7 +1887,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // never read as the person leaving the flow. The next hand switch clears the lock as usual.
     keepHighlightUntil = now() + KEEP_HIGHLIGHT_MS
     keepHighlightOriginWorkspaceId = lastFocusedWorkspaceId
-    await refresh()
+    // The jump itself already happened: the graph rebuild must never hold the answer hostage.
+    void refresh()
     return {
       ok,
       message: ok ? '已切换中间栏会话' : '切换失败，请查看 orca plugin logs',
@@ -2091,9 +2197,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   disposables.push(
     orca.settings.onDidChange(() => {
+      const previous = settings
       void loadSettings().then(() => {
+        forgetSettingsCaches(previous, settings)
         scheduleWatchdog()
-        return refresh()
+        // The new configuration decides the Bot faces and the Git probes: never serve the old caches.
+        return refresh(true)
       })
     }),
   )
@@ -2107,7 +2216,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await refresh()
     schedule(settings.refreshSeconds * 1000)
     scheduleWatchdog()
-    scheduleActiveProbe()
   })()
 
   return {
@@ -2117,7 +2225,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (timer) clearTimeout(timer)
       if (debounceTimer) clearTimeout(debounceTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
-      if (activeProbeTimer) clearTimeout(activeProbeTimer)
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
     },

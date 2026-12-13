@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { mountWorker, type TestWorker } from 'orca/testing'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
-import { createWorkerRuntime, sanitizeTodos, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import { createWorkerRuntime, freshestProbes, sanitizeTodos, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import { PROTOCOL_MARKER } from '../src/protocol.ts'
 import type {
   BindingRow,
@@ -38,6 +38,8 @@ type FakeState = {
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
   probes: Record<string, GitProbe>
+  /** When set, every `gitProbe` throws this message, the way a broken CLI path would. */
+  probeError: string | null
   stops: string[]
   releases: string[]
   handoffs: HandoffInput[]
@@ -50,9 +52,9 @@ type FakeState = {
   botListCalls: number
   /**
    * A one-shot hold on one `gitProbe` call, so a test can interleave a user action with a running
-   * poll. A poll probes once while it builds the snapshot and once more in the pass that decides a
-   * cleanup advance, so `skip` probes of that poll pass and the next one is held until `promise`
-   * resolves. One-shot on purpose: the user action's own Git inspection must never wait on the poll.
+   * poll. The regular poll reuses the cached Git state, so a poll only probes while it decides a
+   * cleanup advance; `skip` probes pass first and the next one is held until `promise` resolves.
+   * One-shot on purpose: the user action's own Git inspection must never wait on the poll.
    */
   gate: { promise: Promise<void>; skip: number } | null
   /** Probes issued since the current poll started; `botList` resets it. */
@@ -135,6 +137,7 @@ function state(): FakeState {
     inbox: [],
     bindings: [],
     probes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
+    probeError: null,
     stops: [],
     releases: [],
     handoffs: [],
@@ -192,6 +195,7 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async gitProbe(path) {
       target.probeInPoll += 1
+      if (target.probeError !== null) throw new Error(target.probeError)
       const gate = target.gate
       if (gate && target.probeInPoll > gate.skip) {
         // Disarm before awaiting, so no later probe (the user action's own Git inspection)
@@ -320,15 +324,17 @@ test('the first refresh publishes a snapshot and keeps the status bar current', 
   }
 })
 
-test('selecting a session locks the panel onto that chat, even a downstream one', async () => {
+test('selecting a session answers immediately and the next snapshot locks the board onto it', async () => {
   const target = state()
-  const { worker } = await mount(target)
+  const { worker, runtime } = await mount(target)
   try {
     await settle(worker)
     const answer = await worker.request('taskflow.selectChat', { chatId: 'chat-pm' })
     assert.equal(answer.ok, true)
-    assert.equal(answer.focus.mode, 'selected')
+    assert.equal(answer.focus.mode, 'selected', 'the selection is answered without waiting for a rebuild')
     assert.equal(answer.focus.chatId, 'chat-pm')
+    // The rebuild the selection queued lands on its own; the tree is then rooted at the chosen chat.
+    await runtime()?.refresh()
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.equal(snapshot.tree?.root.chatId, 'chat-pm')
     assert.equal(snapshot.tree?.root.depth, 0)
@@ -501,17 +507,15 @@ test('opening a node asks the CLI to reveal that chat when the fast path does no
   }
 })
 
-test('opening a node fronts the exact session handle first, like a card click', async () => {
+test('opening a node never asks terminal.focus for a chat, which Orca always rejects', async () => {
   const target = state()
   const { worker } = await mount(target)
   try {
     await settle(worker)
-    worker.host.respond('terminal.focus', { focused: true })
     const answer = await worker.request('taskflow.openNode', { chatId: 'chat-pm', botId: 'bot-pm' })
     assert.equal(answer.ok, true)
-    const calls = worker.host.callsOf('terminal.focus') as { terminalId?: string }[]
-    assert.equal(calls.at(-1)?.terminalId, 'orca_session_id:chat-pm')
-    assert.deepEqual(target.opened, [], 'the fast path never shells out when focus confirms')
+    assert.deepEqual(worker.host.callsOf('terminal.focus'), [], 'a chat is not a terminal: skip that IPC')
+    assert.deepEqual(target.opened, [{ botId: 'bot-pm', chatId: 'chat-pm' }])
   } finally {
     await worker.deactivate()
   }
@@ -657,8 +661,12 @@ test('opening the board writes the anchor file into the plugin data dir, never i
     try {
       await settle(failing.worker)
       const message = (await failing.worker.command('taskFlow.openBoard')) as string
-      assert.match(message, /已改为打开右侧面板/)
-      assert.ok(failing.worker.host.callsOf('commands.run').length > 0)
+      assert.match(message, /可在 \+ 菜单里新建一个「Task Flow 看板」文件/)
+      assert.equal(
+        failing.worker.host.callsOf('commands.run').length,
+        0,
+        'a failed open no longer falls back to the deleted right-hand panel',
+      )
     } finally {
       await failing.worker.deactivate()
     }
@@ -1038,15 +1046,15 @@ test('a cleanup the user starts mid-poll is never overwritten by the stale advan
     ]
 
     // Hold the poll inside the Git probe of the pass that decides the advance, then let the person
-    // start a cleanup of their own. That pass probes once to build the snapshot and once more before
-    // it may write, so skipping one probe of the poll holds the one that decides the write.
+    // start a cleanup of their own. The regular poll reuses the cached Git state, so the first probe
+    // of that pass is already the one the advance decides on: hold it.
     let release = (): void => {}
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
     await settlePolls(target)
     await delay(150)
-    target.gate = { promise: held, skip: 1 }
+    target.gate = { promise: held, skip: 0 }
     // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
     const watchdog = setTimeout(() => release(), 1500)
     void runtime()?.refresh()
@@ -1109,7 +1117,7 @@ test('a card dragged out of the cleanup mid-poll fires none of the stale cleanup
     })
     await settlePolls(target)
     await delay(150)
-    target.gate = { promise: held, skip: 1 }
+    target.gate = { promise: held, skip: 0 }
     // Safety net: a gate nobody releases may slow this test down, but it can never hang the suite.
     const watchdog = setTimeout(() => release(), 1500)
     void runtime()?.refresh()
@@ -1668,17 +1676,20 @@ test('the snapshot never inlines a bot avatar; getAvatar serves the bytes on dem
   }
 })
 
-test('a chat jump focuses the exact session handle first, with no child process', async () => {
+test('a chat jump opens the chat directly and rebuilds no graph', async () => {
   const target = state()
   const { worker } = await mount(target)
   try {
     await settle(worker)
-    worker.host.respond('terminal.focus', { focused: true })
+    const before = target.botListCalls
     const answer = await worker.request('taskflow.focusNode', { nodeId: 'session:chat-pm' })
     assert.equal(answer.ok, true)
-    const calls = worker.host.callsOf('terminal.focus') as { terminalId?: string }[]
-    assert.equal(calls.at(-1)?.terminalId, 'orca_session_id:chat-pm')
-    assert.deepEqual(target.opened, [], 'the fast path never shells out when focus confirms')
+    assert.equal(answer.highlightedNodeId, 'session:chat-pm')
+    assert.deepEqual(worker.host.callsOf('terminal.focus'), [], 'no rejected terminal.focus on a chat')
+    assert.deepEqual(target.opened.at(-1), { botId: 'bot-pm', chatId: 'chat-pm' })
+    // The rebuild is queued behind the answer, never awaited by it.
+    for (let attempt = 0; attempt < 100 && target.botListCalls === before; attempt += 1) await delay(5)
+    assert.ok(target.botListCalls > before, 'the queued rebuild still lands on its own')
   } finally {
     await worker.deactivate()
   }
@@ -1700,12 +1711,13 @@ test('a worker with a session handle and no switchable terminal falls back to wo
   }
 })
 
-test('a workspace change clears the manual selection so the panel follows the new workspace', async () => {
+test('a workspace change clears the manual selection so the board follows the new workspace', async () => {
   const target = state()
-  const { worker } = await mount(target)
+  const { worker, runtime } = await mount(target)
   try {
     await settle(worker)
     await worker.request('taskflow.selectChat', { chatId: 'chat-pm' })
+    await runtime()?.refresh()
     const selected = await worker.request('taskflow.getSnapshot', {})
     assert.equal(selected.focus.mode, 'selected')
     await worker.emit('workspace.changed', {
@@ -2179,6 +2191,331 @@ test('the runtime reads a Bot face from the profile database once per refresh', 
   }
 })
 
+test('the regular 15s poll reuses the cached Git state; a forced refresh re-probes', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    assert.ok(target.probeInPoll > 0, 'the first poll probes each worktree once')
+    await settlePolls(target)
+    target.probeInPoll = 0
+    await runtime()?.refresh()
+    assert.equal(target.probeInPoll, 0, 'the regular poll starts no git child process at all')
+    await runtime()?.refresh(true)
+    assert.ok(target.probeInPoll > 0, 'a watchdog cycle / manual refresh re-probes every worktree')
+    await settlePolls(target)
+    target.probeInPoll = 0
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.ok(target.probeInPoll > 0, 'the board’s manual refresh re-probes')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a bot face is reused for five minutes and only re-read on a forced refresh', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-avatar-ttl-'))
+  try {
+    const home = join(root, 'bot-home')
+    mkdirSync(home, { recursive: true })
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    const first = Buffer.from([...png, 1, 1, 1])
+    const second = Buffer.from([...png, 2, 2, 2])
+    writeFileSync(join(home, 'bot.json'), JSON.stringify({ avatar: 'upload:rev1', avatarRevision: 1 }))
+    writeFileSync(join(home, 'avatar.png'), first)
+    utimesSync(join(home, 'avatar.png'), new Date(1_000_000), new Date(1_000_000))
+
+    const target = state()
+    target.worktrees.find((worktree) => worktree.botHome === true)!.path = home
+    const { worker } = await mount(target, { profileStateDbPath: null })
+    try {
+      await settle(worker)
+      const initial = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(initial.dataUrl, `data:image/png;base64,${first.toString('base64')}`)
+
+      // The image changes on disk, but the 15s poll must not re-open the bot home for it.
+      writeFileSync(join(home, 'avatar.png'), second)
+      utimesSync(join(home, 'avatar.png'), new Date(2_000_000), new Date(2_000_000))
+      await worker.request('taskflow.getSnapshot', {})
+      const cached = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(cached.dataUrl, `data:image/png;base64,${first.toString('base64')}`)
+
+      // A manual refresh forces a re-read, so a changed face still shows up within one click.
+      await worker.request('taskflow.getSnapshot', { refresh: true })
+      const reread = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(reread.dataUrl, `data:image/png;base64,${second.toString('base64')}`)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('freshestProbes merges the probe advanceCleanups just took', () => {
+  const stale = cleanProbe('/repo/.worktrees/pm', 'feat/pm')
+  const recreated = { ...cleanProbe('/repo/.worktrees/pm', 'feat/pm'), isDirty: true, changedFiles: [{ code: 'M', path: 'src/a.ts' }] }
+  const merged = freshestProbes(['/repo/.worktrees/pm', '/repo/.worktrees/exp'], { '/repo/.worktrees/pm': stale }, new Map([['/repo/.worktrees/pm', recreated]]))
+  assert.equal(merged['/repo/.worktrees/pm']?.isDirty, true, 'the newest probe wins')
+  assert.deepEqual(merged['/repo/.worktrees/exp'], undefined, 'a path without a probe is not invented')
+  const untouched = freshestProbes(['/repo/.worktrees/exp'], { '/repo/.worktrees/exp': stale }, new Map())
+  assert.equal(untouched['/repo/.worktrees/exp'], stale, 'without a newer probe the pass keeps its own')
+})
+
+test('a manual refresh never takes the cached snapshot of a poll already running', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-fresh-race-'))
+  try {
+    const home = join(root, 'bot-home')
+    mkdirSync(home, { recursive: true })
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    const first = Buffer.from([...png, 1, 1, 1])
+    const second = Buffer.from([...png, 2, 2, 2])
+    writeFileSync(join(home, 'bot.json'), JSON.stringify({ avatar: 'upload:rev1', avatarRevision: 1 }))
+    writeFileSync(join(home, 'avatar.png'), first)
+    utimesSync(join(home, 'avatar.png'), new Date(1_000_000), new Date(1_000_000))
+
+    const target = state()
+    target.worktrees.find((worktree) => worktree.botHome === true)!.path = home
+    const { worker, runtime } = await mount(target, { profileStateDbPath: null })
+    try {
+      await settle(worker)
+      const initial = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(initial.dataUrl, `data:image/png;base64,${first.toString('base64')}`)
+      await settlePolls(target)
+      // The face changes on disk, and a worktree never probed before makes the *poll* spend one probe,
+      // which is where this test holds it mid-flight.
+      writeFileSync(join(home, 'avatar.png'), second)
+      utimesSync(join(home, 'avatar.png'), new Date(2_000_000), new Date(2_000_000))
+      target.worktrees.push({ worktreeId: 'wt-new', path: '/repo/.worktrees/new', repo: 'repo', branch: 'feat/new', agents: [] })
+      let release = (): void => {}
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const watchdog = setTimeout(() => release(), 1500)
+      target.gate = { promise: held, skip: 0 }
+      const slow = runtime()!.refresh(false)
+      for (let attempt = 0; attempt < 100 && target.probesHeld === 0; attempt += 1) await delay(5)
+      assert.equal(target.probesHeld, 1, 'the regular poll is held inside its cache-miss probe')
+
+      let freshSettled = false
+      const fresh = runtime()!.refresh(true).then((snapshot) => {
+        freshSettled = true
+        return snapshot
+      })
+      await delay(80)
+      assert.equal(freshSettled, false, 'the fresh caller must not receive the in-flight cached snapshot')
+
+      release()
+      await slow
+      const freshSnapshot = await fresh
+      clearTimeout(watchdog)
+      target.gate = null
+      assert.ok(freshSnapshot, 'the queued fresh run published a snapshot')
+      assert.ok(target.probeInPoll > 0, 'the fresh run really probed the worktrees')
+      const reread = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(
+        reread.dataUrl,
+        `data:image/png;base64,${second.toString('base64')}`,
+        'the fresh run re-read the Bot face instead of serving the 5-minute cache',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a regular caller mid-poll still queues one more refresh, so a todo is not lost for 15s', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    await runtime()?.refresh()
+    await settlePolls(target)
+    // A worktree that was never probed makes the poll probe after it collected its input: that is
+    // where this test holds the pass, so a todo written now is past its `collectInput`.
+    target.worktrees.push({ worktreeId: 'wt-late', path: '/repo/.worktrees/late', repo: 'repo', branch: 'feat/late', agents: [] })
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const watchdog = setTimeout(() => release(), 2000)
+    target.gate = { promise: held, skip: 0 }
+    const heldPoll = runtime()!.refresh(false)
+    for (let attempt = 0; attempt < 100 && target.probesHeld === 0; attempt += 1) await delay(5)
+    assert.equal(target.probesHeld, 1, 'the poll is held after it collected its input')
+    const before = target.botListCalls
+
+    // A todo write and one more regular refresh both arrive while that pass is held: neither may be
+    // dropped, or the board would not show the new todo until the next 15s poll.
+    const created = worker.request('taskflow.createTodo', { title: '排队期间写入的待办', description: '' })
+    const queued = runtime()!.refresh(false)
+    await delay(30)
+    release()
+    await heldPoll
+    const answer = await created
+    assert.equal(answer.ok, true)
+    await queued
+    clearTimeout(watchdog)
+    target.gate = null
+    await settlePolls(target)
+
+    assert.ok(target.botListCalls > before, 'the held pass queued one more run instead of dropping the intent')
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.ok(
+      snapshot.todos.some((todo) => todo.title === '排队期间写入的待办'),
+      'the follow-up run picked up the todo written while the poll was in flight',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('saving settings re-reads the Bot faces the 5-minute cache is holding', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-settings-face-'))
+  try {
+    const home = join(root, 'bot-home')
+    mkdirSync(home, { recursive: true })
+    const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    const first = Buffer.from([...png, 1, 1, 1])
+    const second = Buffer.from([...png, 2, 2, 2])
+    writeFileSync(join(home, 'bot.json'), JSON.stringify({ avatar: 'upload:rev1', avatarRevision: 1 }))
+    writeFileSync(join(home, 'avatar.png'), first)
+    utimesSync(join(home, 'avatar.png'), new Date(1_000_000), new Date(1_000_000))
+
+    const target = state()
+    target.worktrees.find((worktree) => worktree.botHome === true)!.path = home
+    const { worker } = await mount(target, { profileStateDbPath: null })
+    try {
+      await settle(worker)
+      writeFileSync(join(home, 'avatar.png'), second)
+      utimesSync(join(home, 'avatar.png'), new Date(2_000_000), new Date(2_000_000))
+      await worker.request('taskflow.getSnapshot', {})
+      const stillCached = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(stillCached.dataUrl, `data:image/png;base64,${first.toString('base64')}`, 'the TTL holds')
+
+      await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+      const reread = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(
+        reread.dataUrl,
+        `data:image/png;base64,${second.toString('base64')}`,
+        'a saved configuration clears the face cache',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('changing the orca CLI path drops the Git probe cache', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    await runtime()?.refresh()
+    assert.equal(target.probeInPoll, 0, 'the cache is warm, so a regular poll probes nothing')
+
+    // A broken CLI path makes every probe fail, so nothing can refill the cache. The next regular poll
+    // can only spend a probe again when the settings change cleared the cache it would have matched.
+    target.probeError = 'git: command not found'
+    await worker.request('taskflow.saveSettings', { orcaCli: '/opt/other/orca' })
+    assert.equal(worker.host.data().settings.orcaCli, '/opt/other/orca')
+    await settlePolls(target)
+    target.probeInPoll = 0
+    await runtime()?.refresh()
+    assert.ok(target.probeInPoll > 0, 'the cleared cache forces a real probe again')
+    target.probeError = null
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a Bot that appears after the face cache is warm is resolved at once', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-new-face-'))
+  try {
+    const home = join(root, 'new-bot-home')
+    mkdirSync(home, { recursive: true })
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7, 7])
+    writeFileSync(join(home, 'bot.json'), JSON.stringify({ avatar: 'upload:new', avatarRevision: 1 }))
+    writeFileSync(join(home, 'avatar.png'), png)
+
+    const target = state()
+    const { worker, runtime } = await mount(target, { profileStateDbPath: null })
+    try {
+      await settle(worker)
+      target.bots.push({ id: 'bot-new', name: 'NewBot', agent: 'pi' })
+      target.chatsByBot['bot-new'] = []
+      target.itemsByBot['bot-new'] = []
+      target.workByBot['bot-new'] = []
+      target.worktrees.push({ worktreeId: 'wt-new-home', path: home, repo: 'Bots', branch: '', bot: 'NewBot', botHome: true })
+      await runtime()?.refresh()
+      const face = await worker.request('taskflow.getAvatar', { botId: 'bot-new' })
+      assert.equal(
+        face.dataUrl,
+        `data:image/png;base64,${png.toString('base64')}`,
+        'a new Bot id is never stale in the face cache',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opening a card chat locks the selection in memory without waiting for a rebuild', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    const before = target.botListCalls
+    const answer = await worker.request('taskflow.openNode', { chatId: 'chat-root', botId: 'bot-orch' })
+    assert.equal(answer.ok, true)
+    // The jump itself never rebuilds the graph; the queued refresh lands on its own afterwards.
+    await runtime()?.refresh()
+    assert.ok(target.botListCalls > before)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.focus.mode, 'selected', 'the jump locks the selection on its own')
+    assert.equal(snapshot.focus.chatId, 'chat-root', 'the next snapshot keeps the clicked card, it does not snap back')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a worktree re-created on the same path is re-probed, never served from a stale probe', async () => {
+  const target = state()
+  const extra = { worktreeId: 'wt-extra', path: '/repo/.worktrees/extra', repo: 'repo', branch: 'feat/extra', agents: [] }
+  target.worktrees.push(extra)
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    await runtime()?.refresh()
+    assert.equal(target.probeInPoll, 0, 'a cached path is not probed again by a regular poll')
+
+    // The checkout disappears, so its probe must not survive in the cache.
+    target.worktrees = target.worktrees.filter((worktree) => worktree.path !== extra.path)
+    await runtime()?.refresh()
+    // It comes back on the same path, but now it is a dirty checkout: serving the old clean probe
+    // would hide that from the board and the watchdog.
+    target.worktrees.push(extra)
+    target.probes['/repo/.worktrees/extra'] = {
+      ...cleanProbe('/repo/.worktrees/extra', 'feat/extra'),
+      isDirty: true,
+      changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+    }
+    target.probeInPoll = 0
+    await runtime()?.refresh()
+    assert.ok(target.probeInPoll > 0, 'the re-created path is probed again instead of matching the stale entry')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('reclaiming a card auto-unbinds the secretary exactly once', async () => {
   const target = state()
   settleDownstreamWorker(target)
@@ -2247,17 +2584,15 @@ test('editing a todo can clear targetBot back to the auto decision', async () =>
   }
 })
 
-test('opening a chat without a bot id fills the session handle and the configured orchestrator bot', async () => {
+test('opening a chat without a bot id still names the configured orchestrator bot', async () => {
   const target = state()
   const { worker } = await mount(target)
   try {
     await settle(worker)
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
-    worker.host.respond('terminal.focus', { focused: false })
     const answer = await worker.request('taskflow.openNode', { chatId: 'chat-unknown' })
     assert.equal(answer.ok, true)
-    const calls = worker.host.callsOf('terminal.focus') as { terminalId?: string }[]
-    assert.equal(calls.at(-1)?.terminalId, 'orca_session_id:chat-unknown')
+    assert.deepEqual(worker.host.callsOf('terminal.focus'), [], 'a chat never goes through terminal.focus')
     assert.deepEqual(target.opened, [{ botId: 'bot-orch', chatId: 'chat-unknown' }])
   } finally {
     await worker.deactivate()

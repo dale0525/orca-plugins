@@ -1,4 +1,4 @@
-// A throw-away preview host for the two Task Flow surfaces, for pixel review in a real browser.
+// A throw-away preview host for the Task Flow board, for pixel review in a real browser.
 // It serves the plugin's own HTML/CSS/TS unchanged (types stripped on the fly with node:module) and
 // injects a mock `orca` frame API with the design's sample data, so nothing here ships at runtime.
 // It lives outside `plugins/task-flow/` so the install package stays free of preview code.
@@ -32,15 +32,6 @@ const MIME = {
 
 function landingPage() {
   const rows = [
-    ['视图 A · 右侧面板（暗色 360px）', '/src/panel/index.html?theme=dark&width=360'],
-    ['视图 A · 右侧面板（亮色 360px）', '/src/panel/index.html?theme=light&width=360'],
-    ['视图 A · 右侧面板（窄 340px）', '/src/panel/index.html?theme=dark&width=340'],
-    ['视图 A · 空状态', '/src/panel/index.html?theme=dark&scenario=empty'],
-    ['视图 A · 首次加载骨架', '/src/panel/index.html?theme=dark&scenario=loading'],
-    ['视图 A · 拉取失败', '/src/panel/index.html?theme=dark&scenario=error'],
-    ['视图 A · 配置抽屉', '/src/panel/index.html?theme=dark&open=drawer'],
-    ['视图 A · 健康巡检抽屉（暗色）', '/src/panel/index.html?theme=dark&open=watchdog'],
-    ['视图 A · 健康巡检抽屉（亮色）', '/src/panel/index.html?theme=light&open=watchdog'],
     ['视图 B · 5 列看板（暗色 1440px）', '/src/editor/index.html?theme=dark&width=1440'],
     ['视图 B · 5 列看板（亮色 1280px）', '/src/editor/index.html?theme=light&width=1280'],
     ['视图 B · 看板（暗色 1280px）', '/src/editor/index.html?theme=dark&width=1280'],

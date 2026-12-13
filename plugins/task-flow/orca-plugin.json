@@ -5,10 +5,10 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
-  "description": "编排会话关联面板与 5 列全宽 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话卡 + 紧凑内嵌下游，双向联动感知中间栏激活会话并按卡片精准跳转，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
+  "description": "全宽 5 列 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话主卡 + 紧凑内嵌下游的 1:N 展示，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -23,16 +23,6 @@
     { "kind": "notifications:show" }
   ],
   "contributes": {
-    "panels": [
-      {
-        "id": "task-flow",
-        "title": "Task Flow",
-        "icon": "layers",
-        "entry": "src/panel/index.html",
-        "ui": "html",
-        "whenHidden": "keep"
-      }
-    ],
     "customEditors": [
       {
         "id": "board",
@@ -52,11 +42,6 @@
       }
     ],
     "commands": [
-      {
-        "id": "taskFlow.showPanel",
-        "title": "Task Flow：打开右侧会话关联面板",
-        "when": "global"
-      },
       {
         "id": "taskFlow.openBoard",
         "title": "Task Flow：打开全宽 5 列泳道看板",
@@ -116,7 +101,7 @@
       {
         "key": "refreshSeconds",
         "title": "刷新间隔（秒）",
-        "description": "面板打开时的轮询间隔。面板关闭后自动降频到 60 秒。",
+        "description": "看板打开时的轮询间隔。看板关闭后自动降频到 60 秒。",
         "type": "integer",
         "default": 15,
         "minimum": 5,

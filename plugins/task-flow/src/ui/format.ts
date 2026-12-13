@@ -1,5 +1,5 @@
-// Small, pure presentation helpers shared by the right panel and the full-width board. Every
-// string here is derived from the snapshot alone, so both surfaces word the same state the same way.
+// Small, pure presentation helpers shared by the full-width board's surfaces. Every string here is
+// derived from the snapshot alone, so every card words the same state the same way.
 import type { FlowCardStatus, LaneId, WorkerNode } from '../protocol.ts'
 
 export function escapeHtml(value: string): string {
@@ -128,6 +128,35 @@ export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
     default:
       return { label: '本轮已交付', tone: 'planned', breathe: false }
   }
+}
+
+/** How many downstream faces the main card's secondary row lays flat before collapsing into「+N」. */
+export const PARTICIPANT_FACE_LIMIT = 3
+
+/** The only three fields the face ordering needs, so a full `CardParticipant` fits as-is. */
+type FaceCandidate = { status: FlowCardStatus; isActiveFocus?: boolean; isDelivered?: boolean }
+
+/**
+ * The 1:N face order for the main card's secondary row: the focused branch first, then the ones that
+ * need a person (`needs_you`) or are stuck, then live work, then everything else. Only the first
+ * `limit` faces stay flat — three 18px faces plus the「+N」chip keep the row inside the card — and the
+ * remainder collapses into that chip. Tree order is kept inside one tier.
+ */
+export function participantFaceSplit<T extends FaceCandidate>(
+  participants: readonly T[],
+  limit = PARTICIPANT_FACE_LIMIT,
+): { shown: T[]; hidden: T[] } {
+  const tier = (participant: T): number => {
+    if (participant.isActiveFocus) return 0
+    if (participant.status === 'needs_you' || participant.status === 'blocked' || participant.status === 'failed') return 1
+    if (participant.status === 'working' || participant.status === 'waiting') return 2
+    return participant.isDelivered ? 4 : 3
+  }
+  const ordered = participants
+    .map((participant, index) => ({ participant, index, rank: tier(participant) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map((entry) => entry.participant)
+  return { shown: ordered.slice(0, Math.max(0, limit)), hidden: ordered.slice(Math.max(0, limit)) }
 }
 
 /** The compact `今天 21:15` clock the「待分配」todo cards show in their footer. */
