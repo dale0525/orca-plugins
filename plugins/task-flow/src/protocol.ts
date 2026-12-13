@@ -45,6 +45,11 @@ export type WorkerNode = {
   terminalId?: string
   workspacePath?: string
   chatId?: string
+  /**
+   * A failed attempt a later dispatch (or its closed item) already resolved. It stays on the session
+   * for history, but it is never rendered as a live failed conversation nor counted as live work.
+   */
+  superseded?: boolean
 }
 
 export type ChangedFile = { code: string; path: string }

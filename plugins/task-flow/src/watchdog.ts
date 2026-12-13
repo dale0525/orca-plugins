@@ -67,6 +67,17 @@ const LIVE_WORKER_STATES = new Set(['working', 'ready', 'active', 'running', 'st
 const SETTLED_WORKER_STATES = new Set(['succeeded', 'failed', 'stopped', 'canceled', 'cancelled', 'abandoned'])
 /** An item in one of these states is finished: it can neither keep a session alive nor make it busy. */
 const CLOSED_ITEM_STATUSES = new Set(['done', 'canceled'])
+/** A binding whose status says the orchestrator is done with that chat, so it cannot keep it alive. */
+const INACTIVE_BINDING_STATUSES = new Set([
+  'released',
+  'done',
+  'closed',
+  'canceled',
+  'cancelled',
+  'failed',
+  'error',
+  'stale',
+])
 /** An agent row in one of these states no longer holds its worktree open. */
 const CLOSED_AGENT_STATES = new Set(['failed', 'stopped', 'exited', 'cancelled', 'canceled', 'error', 'dead', 'closed', 'terminated'])
 const ISO_STAMP = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/
@@ -610,12 +621,23 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       })
     }
 
+    // A binding that still points at this downstream chat in an active state (`waiting_user`,
+    // `waiting_bot`, …) means the orchestrator is normally waiting on a person or a bot. Such a
+    // keepalive is never an orphan just because it has been silent for a few hours; only an upstream
+    // that is really gone, or a silent chat nobody binds, may be cleaned up.
+    const activelyBound = input.bindings.some(
+      (binding) =>
+        normalizeSessionId(binding.targetChatId) === session.chatId &&
+        !INACTIVE_BINDING_STATUSES.has((binding.status ?? '').trim().toLowerCase()),
+    )
+    const upstreamOpen = !session.rootClosed && !session.rootReclaimed
     const silentOnlyKeepalive =
       session.activeWorkerCount === 0 &&
       session.itemStatuses.length > 0 &&
       session.itemStatuses.every((status) => status === 'planned') &&
       session.lastActivityAt !== null &&
-      options.now - session.lastActivityAt > staleMs
+      options.now - session.lastActivityAt > staleMs &&
+      !(upstreamOpen && activelyBound)
     // A downstream tree that still runs a worker is not orphaned by its upstream closing.
     const upstreamGone = (session.rootClosed || session.rootReclaimed) && session.activeWorkerCount === 0
     if (upstreamGone || silentOnlyKeepalive) {

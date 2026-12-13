@@ -1141,3 +1141,67 @@ test('collect drops finished items, so a done item never keeps a session alive',
   // The one open item is a planned keepalive and the session has been silent for 10 hours.
   assert.equal(bySubKind(scan(collected), 'orphan_downstream_chat').length, 1)
 })
+
+test('a bound keepalive downstream waiting on a person is never an orphan', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botName: 'PM',
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+        lastActivityAt: NOW - 30 * HOUR,
+      }),
+    ],
+    bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'waiting_user', subject: '等 owner 拍板' }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_downstream_chat'), [])
+  assert.equal(
+    bySubKind(scan(target, 168), 'orphan_downstream_chat').length,
+    0,
+    'no silent threshold turns an actively bound chat into an orphan',
+  )
+})
+
+test('a bound keepalive whose upstream already closed is still cleaned up', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        itemStatuses: ['planned'],
+        rootClosed: true,
+        lastActivityAt: NOW - HOUR,
+      }),
+    ],
+    bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'waiting_user' }],
+  })
+  assert.equal(bySubKind(scan(target), 'orphan_downstream_chat').length, 1)
+})
+
+test('a released binding does not keep a silent keepalive chat alive', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        itemStatuses: ['planned'],
+        lastActivityAt: NOW - 10 * HOUR,
+      }),
+    ],
+    bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'released' }],
+  })
+  assert.equal(bySubKind(scan(target), 'orphan_downstream_chat').length, 1)
+})
+
+test('the default stale threshold is a day, not four hours', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        itemStatuses: ['planned'],
+        lastActivityAt: NOW - 10 * HOUR,
+      }),
+    ],
+  })
+  assert.equal(bySubKind(scan(target, 4), 'orphan_downstream_chat').length, 1, 'the old default fired at four hours')
+  assert.deepEqual(bySubKind(scan(target, 24), 'orphan_downstream_chat'), [], 'a day of waiting is normal')
+})

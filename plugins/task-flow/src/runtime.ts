@@ -74,7 +74,7 @@ export const DEFAULT_SETTINGS: SettingsView = {
   watchdogEnabled: true,
   watchdogIntervalMinutes: 5,
   watchdogAutoDispatch: true,
-  watchdogStaleHours: 4,
+  watchdogStaleHours: 24,
 }
 
 type StoredState = { cards: Record<string, StoredCardState>; watchdog: WatchdogState; todos: LocalTodo[] }
@@ -190,6 +190,59 @@ function isSettledDetail(detail: RawWorkerShow): boolean {
   if (detail.dispatch?.completedAt) return true
   const status = (detail.dispatch?.status ?? '').toLowerCase()
   return ['succeeded', 'failed', 'cancelled', 'canceled', 'done', 'settled', 'stopped'].includes(status)
+}
+
+const SETTLED_DISPATCH_STATES = new Set([
+  'succeeded',
+  'failed',
+  'stopped',
+  'canceled',
+  'cancelled',
+  'abandoned',
+  'done',
+  'completed',
+  'exited',
+  'error',
+  'dead',
+])
+const CLOSED_ITEM_STATES = new Set(['done', 'canceled', 'cancelled'])
+
+/**
+ * Which dispatch ids are worth a `worker-show` probe, most important first. `bot item list` returns
+ * every historical dispatch (hundreds), so a plain prefix would spend the whole budget on a closed
+ * item's old attempts and leave the live worker — or the latest open-item failure — with no detail,
+ * degrading its name to `task_xxx`. Order: live or unsettled workers, then the newest dispatch of an
+ * open item, and only then the closed history, newest first.
+ */
+function orderDispatchesForDetails(input: {
+  itemsByBot: Record<string, RawItem[]>
+  workers: RawWorker[]
+}): string[] {
+  const workerByDispatch = new Map(input.workers.map((worker) => [worker.dispatchId, worker]))
+  const rows = new Map<string, { dispatchId: string; openItem: boolean; at: number }>()
+  for (const items of Object.values(input.itemsByBot)) {
+    for (const item of items) {
+      const open = !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+      for (const link of item.links ?? []) {
+        if (link.kind !== 'dispatch' || !link.ref) continue
+        const row = rows.get(link.ref) ?? { dispatchId: link.ref, openItem: false, at: 0 }
+        row.openItem = row.openItem || open
+        row.at = Math.max(row.at, link.startedAt ?? 0, workerByDispatch.get(link.ref)?.startedAt ?? 0)
+        rows.set(link.ref, row)
+      }
+    }
+  }
+  const rank = (row: { dispatchId: string; openItem: boolean }): number => {
+    const worker = workerByDispatch.get(row.dispatchId)
+    if (!worker) return row.openItem ? 1 : 2
+    const state = (worker.state ?? '').trim().toLowerCase()
+    const live = (worker.liveness ?? 'live') === 'live'
+    if (live || !SETTLED_DISPATCH_STATES.has(state)) return 0
+    return row.openItem ? 1 : 2
+  }
+  return [...rows.values()]
+    .sort((left, right) => rank(left) - rank(right) || right.at - left.at)
+    .map((row) => row.dispatchId)
 }
 
 /** Two cleanup records name the same run when the stamp the user's action set is unchanged. */
@@ -448,19 +501,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       worktrees.map((worktree) => worktree.path).filter((path): path is string => Boolean(path)),
     )
 
-    const dispatchIds: string[] = []
-    for (const items of Object.values(itemsByBot)) {
-      for (const item of items) {
-        for (const link of item.links ?? []) {
-          if (link.kind === 'dispatch' && link.ref && !dispatchIds.includes(link.ref)) {
-            dispatchIds.push(link.ref)
-          }
-        }
-      }
-    }
     const workerDetails: Record<string, RawWorkerShow> = {}
-    // `bot item list` is newest-change-first, so the first dispatch ids are the live ones.
-    const fresh = dispatchIds.slice(0, MAX_WORKER_DETAILS)
+    // The probe budget goes to the dispatches that can still change the board, not to the first
+    // twelve ids `bot item list` happens to return.
+    const fresh = orderDispatchesForDetails({ itemsByBot, workers }).slice(0, MAX_WORKER_DETAILS)
     await Promise.all(
       fresh.map(async (dispatchId) => {
         const cached = workerDetailCache.get(dispatchId)
@@ -506,7 +550,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await Promise.all(
       usedBots.map(async (bot) => {
         const home = worktrees.find((worktree) => worktree.botHome === true && worktree.bot === bot.name)?.path
-        const resolved = await readBotAvatar({ botName: bot.name, homePath: home ?? null, cache: avatarCache })
+        // The id lets the reader consult Orca's own `profile-state.db`, which is what the real
+        // window draws; `bot.json` is only the fallback when that database cannot be read.
+        const resolved = await readBotAvatar({
+          botId: bot.id,
+          botName: bot.name,
+          homePath: home ?? null,
+          cache: avatarCache,
+        })
         if (resolved.kind === 'dataUrl') {
           // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
           // lightweight reference (a few dozen bytes) the front end can resolve on demand.
@@ -1140,13 +1191,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (panelActive()) orca.panels.post('taskflow.snapshot', next)
   }
 
-  /** Runs one planned action; a failed release or mail is only logged, the attempt is counted. */
-  const runWatchdogAction = async (action: WatchdogAction): Promise<string | null> => {
+  /**
+   * Runs one planned action. `delivered` is what the outcome is judged on: a local failure (the CLI
+   * refused the mail, the release did not go through) must never be booked as an attempt.
+   */
+  const runWatchdogAction = async (
+    action: WatchdogAction,
+  ): Promise<{ delivered: boolean; message: string | null }> => {
     const client = getCli()
     switch (action.kind) {
       case 'release_worker': {
         const released = await client.releaseWorker(action.dispatchId)
-        return released ? `已释放终态 Worker ${action.dispatchId}` : null
+        return released
+          ? { delivered: true, message: `已释放终态 Worker ${action.dispatchId}` }
+          : { delivered: false, message: `释放 Worker ${action.dispatchId} 失败` }
       }
       case 'send_handoff': {
         const sent = await client.sendHandoff({
@@ -1156,18 +1214,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           body: action.body,
           type: action.type,
         })
-        if (!sent.ok) noteWarning(`健康巡检指令发送失败：${sent.message}`)
-        return sent.ok ? `已通知编排 Bot ${action.bot}` : null
+        return sent.ok
+          ? { delivered: true, message: `已通知编排 Bot ${action.bot}` }
+          : { delivered: false, message: sent.message }
       }
       case 'notify': {
         // Fail open: a missing notification permission must never break a scan.
         await orca.host
           .call('notifications.show', { title: action.title, body: action.body })
           .catch(() => null)
-        return '已提醒 owner'
+        return { delivered: true, message: '已提醒 owner' }
       }
       default:
-        return null
+        return { delivered: true, message: null }
     }
   }
 
@@ -1226,10 +1285,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       })
 
       const done: string[] = []
+      const failures = new Map<string, string>()
       for (const action of plan.actions) {
         if (disposed) break
         const result = await runWatchdogAction(action)
-        if (result) done.push(result)
+        if (result.message) done.push(result.message)
+        if (!result.delivered) failures.set(action.alertId, result.message ?? '未知原因')
+      }
+      // A refused mail or release is not an attempt: roll the planned progression back, surface the
+      // real reason, and let the next scan retry. Otherwise a local CLI failure would masquerade as
+      // 「已催办 2 次 → 已熔断需确认」 without a single message ever reaching the orchestrator.
+      for (const [alertId, error] of failures) {
+        const previous = state[alertId]
+        if (previous) plan.state[alertId] = previous
+        else delete plan.state[alertId]
+        const prior = alerts.find((alert) => alert.id === alertId)
+        const index = plan.alerts.findIndex((alert) => alert.id === alertId)
+        if (prior && index >= 0) {
+          const failed: WatchdogAlert = {
+            ...prior,
+            attempts: previous?.attempts ?? prior.attempts,
+            lastActionMessage: `自动处置未送达，下次巡检将重试：${error}`,
+          }
+          if (previous?.lastDispatchedAt !== undefined) failed.lastActionAt = previous.lastDispatchedAt
+          else delete failed.lastActionAt
+          plan.alerts[index] = failed
+        }
+        const warning = `健康巡检自动处置未送达：${error}`
+        noteWarning(warning)
+        orca.log(`task-flow: ${warning}（告警 ${alertId}）`)
       }
       if (disposed) {
         return { ok: false, message: '插件已停止，巡检结果未落盘', watchdog: watchdogNowView() }

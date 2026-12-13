@@ -1075,3 +1075,177 @@ test('focusing a downstream bot workspace keeps the full orchestrator flow and h
   assert.equal(graph.focus.chatId, 'chat-root', 'reverse-locked to the full orchestrator tree, not a sliced subtree')
   assert.equal(graph.focus.highlightedNodeId, 'session:chat-pm')
 })
+
+/* ------------------------------------------------------------------ dispatch ownership */
+
+const ORCH_CHAT = { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }
+
+function pmChat(closed: boolean) {
+  return { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed }
+}
+
+/** Two dispatch attempts on one downstream chat item: the shape a retried worker leaves behind. */
+function retryInput(options: {
+  itemStatus: string
+  attempts: { dispatchId: string; state: string; taskId?: string; startedAt: number }[]
+  chatClosed?: boolean
+  details?: GraphInput['workerDetails']
+}): GraphInput {
+  return chainInput({
+    chatsByBot: {
+      'bot-orch': [ORCH_CHAT],
+      'bot-pm': [pmChat(options.chatClosed === true)],
+      'bot-exp': [],
+    },
+    itemsByBot: {
+      'bot-orch': [
+        { uid: 'item-root', title: '根 Item', status: 'in_progress', chat: { id: 'chat-root' } },
+      ],
+      'bot-pm': [
+        {
+          uid: 'item-pm',
+          title: '执行 Item',
+          status: options.itemStatus,
+          chat: { id: 'chat-pm' },
+          links: options.attempts.map((attempt) => ({
+            kind: 'dispatch',
+            ref: attempt.dispatchId,
+            startedAt: attempt.startedAt,
+          })),
+        },
+      ],
+      'bot-exp': [],
+    },
+    workers: options.attempts.map((attempt) => ({
+      dispatchId: attempt.dispatchId,
+      ...(attempt.taskId ? { taskId: attempt.taskId } : {}),
+      state: attempt.state,
+      liveness: 'exited',
+      agent: 'pi',
+      startedAt: attempt.startedAt,
+    })),
+    workerDetails: options.details ?? {},
+    workByBot: {},
+    // The binding table is what makes the downstream chat a child even without worker details.
+    bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm' }],
+    worktrees: [PM_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', ['chat-root'])],
+    gitProbes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
+  })
+}
+
+test('a worker whose terminal effect is not a bot chat stays under the chat that dispatched it', () => {
+  const graph = buildGraph(
+    chainInput({
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'structworker-internal-1' }] } },
+      },
+    }),
+  )
+  const root = graph.trees[0]!.root
+  assert.deepEqual(
+    root.workers.map((worker) => worker.dispatchId),
+    ['ctx_pm'],
+    'the dispatch is never moved to a session that is not a bot chat',
+  )
+  assert.equal(root.workers[0]?.chatId, 'structworker-internal-1', 'the worker session is kept for focus only')
+  assert.equal(root.workers[0]?.active, true)
+  assert.equal(graph.cards[0]?.activeWorkerCount, 1, 'the parent bot session keeps its active worker')
+  const workerFlow = graph.trees[0]!.flowNodes.find((node) => node.nodeId === 'worker:ctx_pm')
+  assert.equal(workerFlow?.parentNodeId, 'session:chat-root')
+})
+
+test('a failed attempt on a closed item is history, not a failed flow node', () => {
+  const graph = buildGraph(
+    retryInput({
+      itemStatus: 'done',
+      attempts: [
+        { dispatchId: 'ctx_retry_1', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 },
+        { dispatchId: 'ctx_retry_2', taskId: 'task_1', state: 'succeeded', startedAt: NOW - 20_000 },
+      ],
+    }),
+  )
+  assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_retry_1'))
+  assert.ok(!graph.cards[0]?.embeddedNodes.some((node) => node.status === 'failed'))
+})
+
+test('a resolved failure never keeps a closed downstream chat alive in the DAG', () => {
+  const graph = buildGraph(
+    retryInput({
+      itemStatus: 'done',
+      chatClosed: true,
+      attempts: [
+        { dispatchId: 'ctx_retry_1', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 },
+        { dispatchId: 'ctx_retry_2', taskId: 'task_1', state: 'succeeded', startedAt: NOW - 20_000 },
+      ],
+    }),
+  )
+  assert.ok(
+    !graph.flowNodes.some((node) => node.nodeId === 'session:chat-pm'),
+    'the closed chat with only a resolved failure is dropped from the flow',
+  )
+})
+
+test('a failed attempt covered by a later success on an open item is not a failure node', () => {
+  const graph = buildGraph(
+    retryInput({
+      itemStatus: 'in_progress',
+      attempts: [
+        { dispatchId: 'ctx_retry_1', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 },
+        { dispatchId: 'ctx_retry_2', taskId: 'task_1', state: 'succeeded', startedAt: NOW - 20_000 },
+      ],
+    }),
+  )
+  assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_retry_1'))
+})
+
+test('a later success on the same task id covers a failure on another item', () => {
+  const input = retryInput({
+    itemStatus: 'in_progress',
+    attempts: [
+      { dispatchId: 'ctx_retry_1', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 },
+      { dispatchId: 'ctx_retry_2', taskId: 'task_1', state: 'working', startedAt: NOW - 20_000 },
+    ],
+  })
+  // The retry lands on a second item of the same chat: only the task id links the two attempts.
+  input.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      title: '执行 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_retry_1', startedAt: NOW - 30_000 }],
+    },
+    {
+      uid: 'item-pm-retry',
+      title: '重试 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_retry_2', startedAt: NOW - 20_000 }],
+    },
+  ]
+  const graph = buildGraph(input)
+  assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_retry_1'))
+})
+
+test('an unresolved failure on an open item is still shown as a failed node', () => {
+  const graph = buildGraph(
+    retryInput({
+      itemStatus: 'in_progress',
+      attempts: [{ dispatchId: 'ctx_retry_1', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 }],
+    }),
+  )
+  const failed = graph.flowNodes.find((node) => node.nodeId === 'worker:ctx_retry_1')
+  assert.equal(failed?.status, 'failed')
+})
+
+test('a still live failed worker is never treated as a resolved attempt', () => {
+  const input = retryInput({
+    itemStatus: 'done',
+    attempts: [{ dispatchId: 'ctx_live_failed', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 }],
+  })
+  // The retryInput fixture writes `liveness: 'exited'`; flip this one to still-live.
+  input.workers = input.workers.map((worker) => ({ ...worker, liveness: 'live' }))
+  const liveGraph = buildGraph(input)
+  assert.equal(liveGraph.flowNodes.find((node) => node.nodeId === 'worker:ctx_live_failed')?.status, 'failed')
+})
+

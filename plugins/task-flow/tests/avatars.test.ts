@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
   AVATAR_FILES,
   avatarFingerprint,
   avatarTone,
   classifyAvatarField,
+  defaultProfileStateDbPath,
   imageMagicMatches,
   initialsAvatar,
   isEmojiAvatar,
@@ -342,3 +347,199 @@ test('the fingerprint changes with the avatar content', () => {
   assert.notEqual(a, b)
   assert.equal(a, avatarFingerprint('data:image/png;base64,AAAA'))
 })
+
+/* ------------------------------------------------------------------ the authoritative profile state */
+
+const encoder = new TextEncoder()
+const json = (value: unknown): number[] => Array.from(encoder.encode(JSON.stringify(value)))
+/** `bot.json` is always read first; only the image reads prove which face was chosen. */
+const imageReadsOf = (reads: string[]): string[] => reads.filter((path) => !path.endsWith('bot.json'))
+
+/** A real `profile-state.db` with the one domain Orca treats as the source of truth for Bot faces. */
+function profileDb(bots: { id: string; avatar?: string; avatarRevision?: number }[]): {
+  dbPath: string
+  cleanup: () => void
+} {
+  const dir = mkdtempSync(join(tmpdir(), 'taskflow-profile-'))
+  const dbPath = join(dir, 'profile-state.db')
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+    db.prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)').run(
+      'bots',
+      JSON.stringify(bots),
+    )
+  } finally {
+    db.close()
+  }
+  return { dbPath, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('the profile database wins: an uploaded avatar beats a stale bot.json mascot', async () => {
+  const db = profileDb([{ id: 'bot-secretary', avatar: 'upload:90feb6d3113acaeb', avatarRevision: 1 }])
+  try {
+    const files = {
+      '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1' }), mtimeMs: 1000 },
+      '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 2000 },
+    }
+    const { io, reads } = fakeIo(files)
+    const avatar = await readBotAvatar({
+      botId: 'bot-secretary',
+      botName: 'Secretary',
+      homePath: '/home/bots/secretary',
+      io,
+      profileStateDbPath: db.dbPath,
+      mascot: NO_ASSETS,
+    })
+    assert.equal(avatar.kind, 'dataUrl')
+    if (avatar.kind !== 'dataUrl') return
+    assert.equal(avatar.value, `data:image/png;base64,${Buffer.from(PNG).toString('base64')}`)
+    assert.deepEqual(imageReadsOf(reads), ['/home/bots/secretary/avatar.png'])
+  } finally {
+    db.cleanup()
+  }
+})
+
+test('a bot switched back to a mascot ignores the avatar.png it left behind', async () => {
+  const db = profileDb([{ id: 'bot-secretary', avatar: 'mascot:O1', avatarRevision: 2 }])
+  try {
+    // The bot.json still carries the old upload field and the old avatar.png is still on disk: Orca
+    // never deletes it, so neither may override the mascot the database now holds.
+    const files = {
+      '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'upload:old', avatarRevision: 1 }), mtimeMs: 1000 },
+      '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 5000 },
+    }
+    const { io, reads } = fakeIo(files)
+    const avatar = await readBotAvatar({
+      botId: 'bot-secretary',
+      botName: 'Secretary',
+      homePath: '/home/bots/secretary',
+      io,
+      profileStateDbPath: db.dbPath,
+      mascot: NO_ASSETS,
+    })
+    assert.deepEqual(avatar, { kind: 'mascot', value: 'O1' })
+    assert.deepEqual(imageReadsOf(reads), [], 'a leftover image is never read for a mascot')
+  } finally {
+    db.cleanup()
+  }
+})
+
+test('a database mascot reads the stock Orca SVG, never the leftover avatar.png', async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128"/></svg>'
+  const db = profileDb([{ id: 'bot-secretary', avatar: 'mascot:O1', avatarRevision: 3 }])
+  try {
+    const { io, reads } = fakeIo({
+      '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1' }), mtimeMs: 1000 },
+      '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 2000 },
+    })
+    const avatar = await readBotAvatar({
+      botId: 'bot-secretary',
+      botName: 'Secretary',
+      homePath: '/home/bots/secretary',
+      io,
+      profileStateDbPath: db.dbPath,
+      mascot: { assetsDir: '/fake/assets', io: fakeMascotIo({ '/fake/assets/O1-BGtgsd1a.svg': svg }) },
+    })
+    assert.equal(avatar.kind, 'dataUrl')
+    if (avatar.kind !== 'dataUrl') return
+    assert.match(avatar.value, /^data:image\/svg\+xml;base64,/)
+    assert.deepEqual(imageReadsOf(reads), [], 'the uploaded image is ignored for a mascot')
+  } finally {
+    db.cleanup()
+  }
+})
+
+test('an unavailable database falls back to a bot.json drift the mtime proves', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'taskflow-nodb-'))
+  try {
+    const { io } = fakeIo({
+      '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1' }), mtimeMs: 1000 },
+      '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 2000 },
+    })
+    const avatar = await readBotAvatar({
+      botName: 'Secretary',
+      homePath: '/home/bots/secretary',
+      io,
+      profileStateDbPath: join(dir, 'missing.db'),
+      mascot: NO_ASSETS,
+    })
+    assert.equal(avatar.kind, 'dataUrl', 'a newer avatar.png on a revision-less bot.json is the drift state')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a revision-carrying mascot bot.json keeps its mascot over an older avatar.png', async () => {
+  const { io, reads } = fakeIo({
+    '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1', avatarRevision: 2 }), mtimeMs: 3000 },
+    '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 2000 },
+  })
+  const avatar = await readBotAvatar({
+    botName: 'Secretary',
+    homePath: '/home/bots/secretary',
+    io,
+    profileStateDbPath: null,
+    mascot: NO_ASSETS,
+  })
+  assert.deepEqual(avatar, { kind: 'mascot', value: 'O1' })
+  assert.deepEqual(imageReadsOf(reads), [])
+})
+
+test('the drift fallback still never reads a symlinked or oversize image', async () => {
+  const linked = fakeIo({
+    '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1' }), mtimeMs: 1000 },
+    '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 2000, symlink: true },
+  })
+  const avatar = await readBotAvatar({
+    botName: 'Secretary',
+    homePath: '/home/bots/secretary',
+    io: linked.io,
+    profileStateDbPath: null,
+    mascot: NO_ASSETS,
+  })
+  assert.deepEqual(avatar, { kind: 'mascot', value: 'O1' })
+  assert.deepEqual(imageReadsOf(linked.reads), [], 'a symlinked avatar is never encoded')
+
+  const oversize = fakeIo({
+    '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1' }), mtimeMs: 1000 },
+    '/home/bots/secretary/avatar.png': { bytes: new Array(600 * 1024).fill(0), mtimeMs: 2000 },
+  })
+  const big = await readBotAvatar({
+    botName: 'Secretary',
+    homePath: '/home/bots/secretary',
+    io: oversize.io,
+    profileStateDbPath: null,
+    mascot: NO_ASSETS,
+  })
+  assert.deepEqual(big, { kind: 'mascot', value: 'O1' })
+  assert.deepEqual(imageReadsOf(oversize.reads), [], 'an oversize avatar is never read')
+})
+
+test('the profile database path is derived from the platform user data dir and the active profile', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'taskflow-userdata-'))
+  try {
+    writeFileSync(
+      join(dir, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: 'work', profiles: [{ id: 'default' }, { id: 'work' }] }),
+    )
+    assert.equal(defaultProfileStateDbPath({ userDataDir: dir }), join(dir, 'profiles', 'work', 'profile-state.db'))
+    rmSync(join(dir, 'orca-profile-index.json'))
+    assert.equal(
+      defaultProfileStateDbPath({ userDataDir: dir }),
+      join(dir, 'profiles', 'local-default', 'profile-state.db'),
+      'no index falls back to the default profile',
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  assert.equal(
+    defaultProfileStateDbPath({ platform: 'win32', homeDir: '/home/x', env: { APPDATA: '/appdata' } }),
+    join('/appdata', 'orca', 'profiles', 'local-default', 'profile-state.db'),
+  )
+  assert.equal(
+    defaultProfileStateDbPath({ platform: 'darwin', homeDir: '/home/x', env: {} }),
+    join('/home/x', 'Library', 'Application Support', 'orca', 'profiles', 'local-default', 'profile-state.db'),
+  )
+})
+

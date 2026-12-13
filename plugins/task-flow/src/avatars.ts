@@ -2,8 +2,10 @@
 // from IO: `classifyAvatarField` and `initialsAvatar` never touch the disk, and `resolveBotAvatar`
 // takes an injected `AvatarIo`, so a test can prove the file path, the size cap and the mtime cache
 // without a real home folder. Nothing here hard-codes a user path: the caller passes the bot home.
+import { existsSync, readFileSync } from 'node:fs'
 import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, sep } from 'node:path'
 import type { AvatarInfo } from './protocol.ts'
 
 /** A single avatar image is never bigger than this; a larger file is skipped, not read. */
@@ -315,6 +317,156 @@ async function insideHome(io: AvatarIo, home: string, candidate: string): Promis
 export type AvatarCacheEntry = { mtimeMs: number; size: number; value: string }
 export type AvatarCache = Map<string, AvatarCacheEntry>
 
+// --- Orca's authoritative profile state (read-only) -----------------------------------------
+// Orca's own UI decides a Bot's face from `profile-state.db` (`domain = 'bots'`), never from the
+// `bot.json` a plugin can see, and `bot-sync` writes avatar changes into that database without
+// rewriting `bot.json`. Reading the same database is the only way to match the real window.
+
+/** Validation for a profile id read from Orca's profile index, so a crafted file cannot escape. */
+const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
+
+/** Orca's user-data folder for this platform: standard locations only, never a user's literal path. */
+export function orcaUserDataDir(
+  platform: NodeJS.Platform,
+  env: Record<string, string | undefined>,
+  homeDir: string,
+): string {
+  if (platform === 'darwin') return join(homeDir, 'Library', 'Application Support', 'orca')
+  if (platform === 'win32') {
+    const roaming = env.APPDATA && isAbsolute(env.APPDATA) ? env.APPDATA : join(homeDir, 'AppData', 'Roaming')
+    return join(roaming, 'orca')
+  }
+  return join(env.XDG_CONFIG_HOME || join(homeDir, '.config'), 'orca')
+}
+
+/** The active profile id from `orca-profile-index.json` (then its `.bak`), else `local-default`. */
+function readActiveProfileId(userData: string): string {
+  for (const name of ['orca-profile-index.json', 'orca-profile-index.json.bak']) {
+    const file = join(userData, name)
+    if (!existsSync(file)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
+        activeProfileId?: unknown
+        profiles?: { id?: unknown }[]
+      }
+      const id = parsed.activeProfileId
+      if (typeof id !== 'string' || !PROFILE_ID_RE.test(id)) continue
+      const profiles = Array.isArray(parsed.profiles) ? parsed.profiles : []
+      if (!profiles.some((profile) => profile && profile.id === id)) continue
+      return id
+    } catch {
+      continue
+    }
+  }
+  return 'local-default'
+}
+
+export type ProfileStatePathOptions = {
+  /** An explicit database path; `null` or empty means this environment has none (tests use it). */
+  profileStateDbPath?: string | null
+  /** An explicit Orca user-data folder; production derives it from the platform defaults. */
+  userDataDir?: string | null
+  platform?: NodeJS.Platform
+  homeDir?: string
+  env?: Record<string, string | undefined>
+}
+
+/** The active profile's `profile-state.db`, or null when the environment tells us nothing. */
+export function defaultProfileStateDbPath(options: ProfileStatePathOptions = {}): string | null {
+  if (options.profileStateDbPath !== undefined) {
+    const explicit = (options.profileStateDbPath ?? '').trim()
+    return explicit.length > 0 ? explicit : null
+  }
+  const userData =
+    (options.userDataDir ?? '').trim() ||
+    orcaUserDataDir(
+      options.platform ?? process.platform,
+      options.env ?? (process.env as Record<string, string | undefined>),
+      options.homeDir ?? homedir(),
+    )
+  return join(userData, 'profiles', readActiveProfileId(userData), 'profile-state.db')
+}
+
+/** One Bot's authoritative avatar as Orca stores it: `upload:<sha16>`, `mascot:<ID>` or an emoji. */
+export type ProfileStateAvatar = { avatar: string; avatarRevision: number | null }
+
+type ProfileStateCacheEntry = { mtimeMs: number; size: number; bots: Map<string, ProfileStateAvatar> }
+/** Only a handful of profiles exist; the cap keeps a machine with many of them bounded. */
+const MAX_PROFILE_STATE_CACHE = 4
+const profileStateCache = new Map<string, ProfileStateCacheEntry>()
+
+async function readBotsFromDb(dbPath: string): Promise<Map<string, ProfileStateAvatar> | null> {
+  let db: { prepare(sql: string): { all(): unknown }; close(): void } | null = null
+  try {
+    const { DatabaseSync } = await import('node:sqlite')
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const rows = db
+      .prepare("select payload from profile_state_documents where domain = 'bots'")
+      .all() as { payload?: unknown }[]
+    const bots = new Map<string, ProfileStateAvatar>()
+    for (const row of rows) {
+      if (typeof row.payload !== 'string') continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(row.payload)
+      } catch {
+        continue
+      }
+      if (!Array.isArray(parsed)) continue
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue
+        const record = entry as { id?: unknown; avatar?: unknown; avatarRevision?: unknown }
+        const id = typeof record.id === 'string' ? record.id.trim() : ''
+        const avatar = typeof record.avatar === 'string' ? record.avatar.trim() : ''
+        if (!id || !avatar) continue
+        bots.set(id, {
+          avatar,
+          avatarRevision: typeof record.avatarRevision === 'number' ? record.avatarRevision : null,
+        })
+      }
+    }
+    return bots
+  } catch {
+    // A locked, missing or schema-less database is a real answer: fall back to `bot.json`.
+    return null
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // A close failure must never break a poll.
+    }
+  }
+}
+
+/**
+ * Bots from the active profile's `profile-state.db`, read-only, cached by the file's mtime + size so a
+ * poll never re-opens an unchanged database. Any failure (no database, no `node:sqlite`, a locked
+ * file, a foreign schema) answers null, which sends the caller to the `bot.json` fallback.
+ */
+export async function readProfileStateAvatars(
+  options: ProfileStatePathOptions = {},
+): Promise<Map<string, ProfileStateAvatar> | null> {
+  const dbPath = defaultProfileStateDbPath(options)
+  if (!dbPath) return null
+  try {
+    const info = await stat(dbPath)
+    if (!info.isFile()) return null
+    const cached = profileStateCache.get(dbPath)
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.bots
+    const bots = await readBotsFromDb(dbPath)
+    if (!bots) return null
+    profileStateCache.set(dbPath, { mtimeMs: info.mtimeMs, size: info.size, bots })
+    while (profileStateCache.size > MAX_PROFILE_STATE_CACHE) {
+      const oldest = profileStateCache.keys().next().value
+      if (oldest === undefined) break
+      profileStateCache.delete(oldest)
+    }
+    return bots
+  } catch {
+    return null
+  }
+}
+
 export type ResolveBotAvatarInput = {
   botName: string
   /** The raw `bot.json` `avatar` field, if known. */
@@ -405,37 +557,80 @@ export function workerAvatar(agent: string | null | undefined): AvatarInfo {
   return { kind: 'agent', agent: name.length > 0 ? name : 'unknown' }
 }
 
+/** What `<home>/bot.json` says about a Bot's face, plus the facts the drift rule needs. */
+type BotJsonFace = {
+  avatar: string | null
+  /** Whether the file carries an `avatarRevision`: Orca's own writes always do, bot-sync's do not. */
+  hasRevision: boolean
+  mtimeMs: number
+}
+
+async function readBotJson(home: string, io: AvatarIo): Promise<BotJsonFace> {
+  const empty: BotJsonFace = { avatar: null, hasRevision: false, mtimeMs: 0 }
+  const botJsonPath = `${home.replace(/\/+$/, '')}/bot.json`
+  try {
+    const link = await io.lstat(botJsonPath)
+    if (!link.exists || link.isSymlink || !(await insideHome(io, home, botJsonPath))) return empty
+    const info = await io.stat(botJsonPath)
+    if (!info.exists || info.size <= 0 || info.size > 64 * 1024) return empty
+    const bytes = await io.read(botJsonPath)
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { avatar?: unknown; avatarRevision?: unknown }
+    return {
+      avatar: typeof parsed.avatar === 'string' ? parsed.avatar : null,
+      hasRevision: parsed.avatarRevision !== undefined && parsed.avatarRevision !== null,
+      mtimeMs: info.mtimeMs,
+    }
+  } catch {
+    // No bot.json, or a malformed one: the image file / initials decide instead.
+    return empty
+  }
+}
+
 /**
- * A bot's face, read from its home folder: `bot.json`'s `avatar` field picks a mascot, an emoji or an
- * uploaded image; a home folder with an `avatar.png`/`pfp.*` but no usable field still shows the
- * image. A small `bot.json` cap keeps a huge or special file from being read. Missing/unreadable
- * files degrade to the other shapes instead of throwing.
+ * A bot's face, resolved from Orca's own data: the active profile's `profile-state.db` is the only
+ * authority (that is what the real window draws), with `bot.json` as the fallback when the database
+ * cannot be read. A `mascot:*` bot.json that no `avatarRevision` ever stamped, next to a newer
+ * `avatar.png`, is the known bot-sync drift and is read as the uploaded image. A home folder with an
+ * `avatar.png`/`pfp.*` but no usable field still shows the image. A small `bot.json` cap keeps a huge
+ * or special file from being read; missing or unreadable files degrade instead of throwing.
  */
 export async function readBotAvatar(input: {
+  /** The Bot's id, so the authoritative database row can be found. */
+  botId?: string | null
   botName: string
   homePath?: string | null
   io?: AvatarIo
   cache?: AvatarCache
   mascot?: MascotOptions
+  /** An explicit `profile-state.db` (tests inject one); `null` disables the database tier. */
+  profileStateDbPath?: string | null
 }): Promise<AvatarInfo> {
   const io = input.io ?? defaultAvatarIo
   const home = input.homePath?.trim()
-  let avatar: string | null = null
-  if (home && home.length > 0) {
-    const botJsonPath = `${home.replace(/\/+$/, '')}/bot.json`
-    try {
-      const link = await io.lstat(botJsonPath)
-      if (link.exists && !link.isSymlink && (await insideHome(io, home, botJsonPath))) {
-        const info = await io.stat(botJsonPath)
-        if (info.exists && info.size > 0 && info.size <= 64 * 1024) {
-          const bytes = await io.read(botJsonPath)
-          const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { avatar?: unknown }
-          if (typeof parsed.avatar === 'string') avatar = parsed.avatar
-        }
-      }
-    } catch {
-      // No bot.json, or a malformed one: fall through to the image file / initials.
+  const hasHome = Boolean(home && home.length > 0)
+  const face = hasHome ? await readBotJson(home as string, io) : { avatar: null, hasRevision: false, mtimeMs: 0 }
+
+  // The database is the truth Orca itself renders. It also tells us when a perfectly good
+  // `avatar.png` is stale (the person switched back to a mascot, and Orca never deletes the file).
+  const botId = (input.botId ?? '').trim()
+  const fromDb = botId ? (await readProfileStateAvatars({ profileStateDbPath: input.profileStateDbPath }))?.get(botId) : null
+  const avatar = fromDb?.avatar ?? face.avatar
+  // Known drift: bot-sync stamped the database and copied `avatar.png` without touching `bot.json`.
+  // With the database tier unavailable, the newer file plus a revision-less mascot proves it too.
+  if (!fromDb && hasHome && classifyAvatarField(avatar) === 'mascot' && !face.hasRevision) {
+    const image = await io.stat(`${(home as string).replace(/\/+$/, '')}/avatar.png`)
+    if (image.exists && image.mtimeMs > face.mtimeMs) {
+      const file = await readAvatarFile(home as string, io, input.cache)
+      if (file) return { kind: 'dataUrl', value: file }
     }
   }
-  return resolveBotAvatar({ botName: input.botName, avatar, homePath: home ?? null, io, cache: input.cache, ...(input.mascot ? { mascot: input.mascot } : {}) })
+
+  return resolveBotAvatar({
+    botName: input.botName,
+    avatar,
+    homePath: home ?? null,
+    io,
+    cache: input.cache,
+    ...(input.mascot ? { mascot: input.mascot } : {}),
+  })
 }

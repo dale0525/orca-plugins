@@ -223,6 +223,20 @@ type NodeStats = {
 type Built = { node: SessionNode; stats: NodeStats }
 
 const OPEN_ITEM_STATUSES = new Set(['planned', 'in_progress', 'waiting', 'needs_you', 'blocked'])
+/** An item in one of these states is finished: its failed attempts are history, not live failure. */
+const CLOSED_ITEM_STATUSES = new Set(['done', 'canceled', 'cancelled'])
+/** A dispatch in one of these states covers an earlier failed attempt on the same item / task id. */
+const COVERING_ATTEMPT_STATES = new Set([
+  'succeeded',
+  'done',
+  'completed',
+  'working',
+  'ready',
+  'running',
+  'active',
+  'in_progress',
+  'in-progress',
+])
 
 function isOpenItem(status: string): boolean {
   return OPEN_ITEM_STATUSES.has(status)
@@ -690,6 +704,74 @@ export function buildGraph(input: GraphInput): GraphResult {
   }
 
   const workerByDispatch = new Map(input.workers.map((worker) => [worker.dispatchId, worker]))
+
+  // Every dispatch attempt plus the items that link it. A retried worker leaves its earlier failures
+  // in `worker-list` forever, so the tree has to know which failures a later attempt (or a closed
+  // item) already resolved — otherwise a resolved retry keeps rendering as a live failure.
+  type DispatchAttempt = { dispatchId: string; state: string; taskId: string | null; at: number; live: boolean }
+  const attemptByDispatch = new Map<string, DispatchAttempt>()
+  const itemUidsByDispatch = new Map<string, Set<string>>()
+  const closedItemUids = new Set<string>()
+  for (const items of itemsByChat.values()) {
+    for (const item of items) {
+      const closed = CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase())
+      if (closed) closedItemUids.add(item.uid)
+      for (const link of item.links ?? []) {
+        if (link.kind !== 'dispatch' || !link.ref) continue
+        const uids = itemUidsByDispatch.get(link.ref) ?? new Set<string>()
+        uids.add(item.uid)
+        itemUidsByDispatch.set(link.ref, uids)
+        const known = attemptByDispatch.get(link.ref)
+        attemptByDispatch.set(link.ref, {
+          dispatchId: link.ref,
+          state: known?.state ?? '',
+          taskId: known?.taskId ?? null,
+          at: Math.max(known?.at ?? 0, link.startedAt ?? 0),
+          live: known?.live ?? false,
+        })
+      }
+    }
+  }
+  for (const worker of input.workers ?? []) {
+    const known = attemptByDispatch.get(worker.dispatchId)
+    attemptByDispatch.set(worker.dispatchId, {
+      dispatchId: worker.dispatchId,
+      state: (worker.state ?? '').trim().toLowerCase(),
+      taskId: (worker.taskId ?? '').trim() || null,
+      at: Math.max(known?.at ?? 0, worker.startedAt ?? 0),
+      live: (worker.liveness ?? 'live') === 'live',
+    })
+  }
+
+  const resolvedFailureCache = new Map<string, boolean>()
+  /**
+   * Whether a failed dispatch is history: it has exited, and either every item that dispatched it is
+   * closed or a later attempt on the same item / task id already succeeded or is still working.
+   * Such an attempt must never render as a failed node nor count as live work.
+   */
+  const isResolvedFailure = (dispatchId: string): boolean => {
+    const cached = resolvedFailureCache.get(dispatchId)
+    if (cached !== undefined) return cached
+    const attempt = attemptByDispatch.get(dispatchId)
+    let resolved = false
+    if (attempt && !attempt.live && normalizeWorkerState(attempt.state) === 'failed') {
+      const uids = itemUidsByDispatch.get(dispatchId) ?? new Set<string>()
+      const everyItemClosed = uids.size > 0 && [...uids].every((uid) => closedItemUids.has(uid))
+      resolved =
+        everyItemClosed ||
+        [...attemptByDispatch.values()].some((other) => {
+          if (other.dispatchId === dispatchId) return false
+          if (!COVERING_ATTEMPT_STATES.has(other.state)) return false
+          if (other.at <= attempt.at) return false
+          if (other.taskId !== null && other.taskId === attempt.taskId) return true
+          const otherUids = itemUidsByDispatch.get(other.dispatchId)
+          return otherUids !== undefined && [...otherUids].some((uid) => uids.has(uid))
+        })
+    }
+    resolvedFailureCache.set(dispatchId, resolved)
+    return resolved
+  }
+
   const agentsBySession = new Map<string, RawAgent[]>()
   for (const agent of input.agents ?? []) {
     const id = normalizeSessionId(agent.orcaSessionId)
@@ -746,7 +828,7 @@ export function buildGraph(input: GraphInput): GraphResult {
     childrenOf.set(parent, set)
   }
 
-  // A dispatch belongs to the session it runs in: the child chat its worker terminal names. A
+  // A dispatch belongs to the session it runs in: the child bot chat its worker terminal names. A
   // dispatch whose worker detail is unavailable stays with the chat that sent it.
   const dispatchIdsBySession = new Map<string, Set<string>>()
   for (const [chatId, items] of itemsByChat) {
@@ -754,11 +836,15 @@ export function buildGraph(input: GraphInput): GraphResult {
       for (const link of item.links ?? []) {
         if (link.kind !== 'dispatch' || !link.ref) continue
         const detail = input.workerDetails[link.ref]
+        // `effects` also names the worker's own internal conversation, which is not a bot chat. Only a
+        // session that really is a chat in the tree may take the dispatch over; anything else would
+        // hang the worker off a node that never exists and silently empty the parent's worker list.
         const sessionId = normalizeSessionId(
           detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
         )
-        if (sessionId) addEdge(chatId, sessionId)
-        const owner = sessionId ?? chatId
+        const childChat = sessionId && chatIndex.has(sessionId) ? sessionId : null
+        if (childChat) addEdge(chatId, childChat)
+        const owner = childChat ?? chatId
         const owners = dispatchIdsBySession.get(owner) ?? new Set<string>()
         owners.add(link.ref)
         dispatchIdsBySession.set(owner, owners)
@@ -921,6 +1007,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         : {}),
       ...(workspacePathOf(raw?.workspace ?? work?.workspace) ? { workspacePath: workspacePathOf(raw?.workspace ?? work?.workspace) as string } : {}),
       ...(terminalSessionId ? { chatId: terminalSessionId } : {}),
+      ...(isResolvedFailure(dispatchId) ? { superseded: true } : {}),
     }
   }
 
@@ -1077,7 +1164,7 @@ export function buildGraph(input: GraphInput): GraphResult {
     // worker or an open item. A closed bot with no live subtree is history and is dropped entirely.
     const hasLiveSubtree = (node: SessionNode): boolean =>
       (node.closed !== true &&
-        (node.workers.some((worker) => worker.state !== 'done') ||
+        (node.workers.some((worker) => worker.state !== 'done' && worker.superseded !== true) ||
           node.items.some((item) => isOpenItem(item.status)))) ||
       node.children.some(hasLiveSubtree)
     const walkBot = (node: SessionNode, parentFlowId: string | null): void => {
@@ -1116,8 +1203,9 @@ export function buildGraph(input: GraphInput): GraphResult {
         },
       })
       for (const worker of node.workers) {
-        // A done worker is history, not a live conversation: keep only running/waiting/blocked/failed.
-        if (worker.state === 'done') continue
+        // A done or already-resolved worker is history, not a live conversation: keep only the
+        // running/waiting/blocked/failed attempts that are still open.
+        if (worker.state === 'done' || worker.superseded === true) continue
         const work = workByDispatch.get(worker.dispatchId)
         const detail = input.workerDetails[worker.dispatchId]
         const workerPath = worker.workspacePath ?? worktree?.path ?? null

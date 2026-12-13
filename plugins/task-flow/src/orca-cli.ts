@@ -381,6 +381,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         const args = [
           'orchestration',
           'send',
+          // A plugin worker has no terminal of its own, so Orca's CLI cannot infer the sender and
+          // rejects the send with `no_active_sender_terminal`. The fixed plugin identity passes that
+          // check, and every watchdog nudge, cleanup instruction and todo start sends through here.
+          '--from',
+          'plugin:task-flow',
           ...(input.chat ? ['--chat', input.chat] : []),
           '--to',
           `bot:${input.bot}`,

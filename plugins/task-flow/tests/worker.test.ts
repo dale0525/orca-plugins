@@ -31,6 +31,8 @@ type FakeState = {
   worktrees: RawWorktree[]
   workers: RawWorker[]
   workerDetails: Record<string, RawWorkerShow>
+  /** Every dispatch id the runtime actually spent a `worker-show` probe on. */
+  shows: string[]
   agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
@@ -38,6 +40,8 @@ type FakeState = {
   stops: string[]
   releases: string[]
   handoffs: HandoffInput[]
+  /** When set, every `sendHandoff` fails the way the CLI does without a sender terminal. */
+  handoffError: string | null
   opened: { botId: string; chatId: string }[]
   switched: string[]
   editors: string[]
@@ -123,6 +127,7 @@ function state(): FakeState {
       },
     ],
     workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    shows: [],
     agents: [],
     inbox: [],
     bindings: [],
@@ -130,6 +135,7 @@ function state(): FakeState {
     stops: [],
     releases: [],
     handoffs: [],
+    handoffError: null,
     opened: [],
     switched: [],
     editors: [],
@@ -170,6 +176,7 @@ function fakeCli(target: FakeState): OrcaCli {
       return clone(target.workers)
     },
     async orchestrationWorkerShow(dispatchId) {
+      target.shows.push(dispatchId)
       const detail = target.workerDetails[dispatchId]
       return detail ? clone(detail) : null
     },
@@ -204,6 +211,7 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async sendHandoff(input) {
       target.handoffs.push(clone(input))
+      if (target.handoffError !== null) return { ok: false, message: target.handoffError }
       const gate = target.handoffGate
       // Disarm before awaiting, so a later handoff never waits on a gate that was already released.
       target.handoffGate = null
@@ -1144,7 +1152,7 @@ test('the snapshot carries a quiet health watchdog view when nothing is wrong', 
     assert.deepEqual(snapshot.watchdog.alerts, [])
     assert.equal(snapshot.settings.watchdogIntervalMinutes, 5)
     assert.equal(snapshot.settings.watchdogAutoDispatch, true)
-    assert.equal(snapshot.settings.watchdogStaleHours, 4)
+    assert.equal(snapshot.settings.watchdogStaleHours, 24)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -1769,6 +1777,189 @@ test('a downstream status report to the orchestrator gets the three-state hint',
     if (hopHandoff.kind === 'continue') {
       assert.equal(hopHandoff.event.prompt, handoff)
     }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/* ------------------------------------------------------------------ worker details and history */
+
+test('a worker that runs in its own conversation is not torn off its dispatching chat', async () => {
+  const target = state()
+  // `effects` names the worker's own internal conversation, which is not a bot chat.
+  target.workerDetails = {
+    ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'structworker-internal-1' }] } },
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.activeWorkerCount, 1, 'the active worker never disappears from its parent')
+    assert.equal(snapshot.tree?.root.workers[0]?.dispatchId, 'ctx_pm')
+    assert.equal(
+      snapshot.tree?.root.workers[0]?.chatId,
+      'structworker-internal-1',
+      'the worker conversation is kept for focus only',
+    )
+    assert.deepEqual(
+      snapshot.cards[0]?.embeddedNodes.filter((node) => node.kind === 'worker').map((node) => node.nodeId),
+      ['worker:ctx_pm'],
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a failed attempt a retry already resolved never shows as a failed node', async () => {
+  const target = state()
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      title: '执行 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: [
+        { kind: 'dispatch', ref: 'ctx_retry_1', startedAt: NOW - 30_000 },
+        { kind: 'dispatch', ref: 'ctx_retry_2', startedAt: NOW - 20_000 },
+      ],
+    },
+  ]
+  target.workerDetails = {}
+  target.workers = [
+    {
+      dispatchId: 'ctx_retry_1',
+      taskId: 'task_1',
+      state: 'failed',
+      liveness: 'exited',
+      agent: 'pi',
+      startedAt: NOW - 30_000,
+    },
+    {
+      dispatchId: 'ctx_retry_2',
+      taskId: 'task_1',
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      startedAt: NOW - 20_000,
+    },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(
+      snapshot.cards[0]?.embeddedNodes.filter((node) => node.status === 'failed'),
+      [],
+      'the resolved retry is not rendered as a live failure',
+    )
+    assert.equal(snapshot.cards[0]?.activeWorkerCount, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the detail budget goes to live and open-item dispatches before closed history', async () => {
+  const target = state()
+  const closedHistory = Array.from({ length: 12 }, (_, index) => ({
+    uid: `item-old-${index}`,
+    title: `已结束 Item ${index}`,
+    status: 'done',
+    chat: { id: 'chat-root' },
+    links: [{ kind: 'dispatch', ref: `ctx_old_${index}` }],
+  }))
+  target.itemsByBot['bot-orch'] = [
+    ...closedHistory,
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.workerDetails = {}
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    assert.ok(target.shows.includes('ctx_pm'), 'the live worker is probed even when history fills the list')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a mail the CLI refused never counts as an automatic attempt', async () => {
+  const target = state()
+  // A settled downstream chat whose upstream is closed is the one shape the watchdog cleans up.
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.handoffError = 'no_active_sender_terminal: Could not determine the calling terminal'
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const refused = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(refused.ok, true)
+    const alert = refused.watchdog.alerts[0]
+    assert.equal(alert?.attempts, 0, 'a refused mail is not an attempt')
+    assert.equal(alert?.status, 'open', 'a refused mail never looks auto-dispatched')
+    assert.match(alert?.lastActionMessage ?? '', /未送达/)
+    assert.match(alert?.lastActionMessage ?? '', /no_active_sender_terminal/)
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number; escalatedAt?: number }>
+    }
+    const entry = persisted.watchdog?.[alert?.id ?? '']
+    assert.equal(entry?.attempts ?? 0, 0, 'nothing is booked for a mail that never left')
+    assert.equal(entry?.lastDispatchedAt, undefined, 'nothing was dispatched, so nothing is cooling down')
+
+    // Once the identity fix lands the very next cycle mails the nudge for real, as attempt 1.
+    target.handoffError = null
+    const delivered = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 2, 'both cycles reached the fake CLI')
+    assert.equal(delivered.watchdog.alerts[0]?.attempts, 1)
+    assert.equal(delivered.watchdog.alerts[0]?.status, 'auto_dispatched')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a refused escalation never trips the breaker', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const alertId = snapshot.watchdog.alerts[0]?.id ?? ''
+    await worker.request('taskflow.triggerWatchdogAction', { alertId })
+
+    // The third attempt is the escalation; the CLI refuses it just like the identity bug did.
+    target.handoffError = 'no_active_sender_terminal'
+    const refused = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(refused.ok, true)
+    const alert = refused.watchdog.alerts.find((entry) => entry.id === alertId)
+    assert.notEqual(alert?.status, 'circuit_broken', 'a local send failure never fakes a breaker')
+    assert.match(alert?.lastActionMessage ?? '', /未送达/)
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { escalatedAt?: number; attempts?: number }>
+    }
+    assert.equal(
+      persisted.watchdog?.[alertId]?.escalatedAt,
+      undefined,
+      'no escalation timestamp is written for a mail that never left',
+    )
+    assert.equal(persisted.watchdog?.[alertId]?.attempts, 2, 'the two real attempts are kept')
+
+    // A real escalation delivery is still allowed to trip the breaker afterwards.
+    target.handoffError = null
+    const broken = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(broken.watchdog.alerts.find((entry) => entry.id === alertId)?.status, 'circuit_broken')
   } finally {
     await worker.deactivate()
   }

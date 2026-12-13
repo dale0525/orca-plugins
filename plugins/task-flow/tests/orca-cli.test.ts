@@ -110,7 +110,12 @@ test('a multi-line handoff body travels through a temporary --body-file that is 
     assert.equal(bodyMode, 0o600, 'the temporary body file is owner-only')
     assert.ok(existsSync(bodyPath) === false, 'the temporary body file is removed')
     const args = calls[0]?.args ?? []
-    assert.deepEqual(args.slice(0, 4), ['orchestration', 'send', '--chat', 'new'])
+    assert.deepEqual(
+      args.slice(0, 4),
+      ['orchestration', 'send', '--from', 'plugin:task-flow'],
+      'the plugin identity is explicit: a worker has no terminal for the CLI to infer',
+    )
+    assert.equal(args[args.indexOf('--chat') + 1], 'new')
     assert.ok(args.includes('--body-file'))
     assert.ok(args.includes('bot:Bot Name'))
     assert.equal(args[args.indexOf('--type') + 1], 'handoff')
@@ -128,6 +133,11 @@ test('a handoff without a chat lands in the bot home chat', async () => {
   assert.equal(result.message, '', 'a send with no chat id reports no chat id')
   assert.ok(!calls[0]?.args.includes('--chat'))
   assert.equal(calls[0]?.args[calls[0].args.indexOf('--type') + 1], 'handoff')
+  assert.equal(
+    calls[0]?.args[calls[0].args.indexOf('--from') + 1],
+    'plugin:task-flow',
+    'a send without a chat still carries the plugin sender identity',
+  )
 })
 
 test('the chat a handoff landed in is read from every spelling the CLI has used', async () => {
