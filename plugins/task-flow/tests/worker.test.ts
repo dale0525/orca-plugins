@@ -1186,12 +1186,16 @@ test('a reclaimable worker is released by the watchdog without mailing anyone', 
     assert.equal(result.ok, true)
     assert.deepEqual(target.releases, ['ctx_pm'])
     assert.equal(target.handoffs.length, 0, 'a safe release needs no orchestrator round trip')
-    const alert = result.watchdog.alerts.find((entry) => entry.subKind === 'reclaimable_worker')
-    assert.ok(alert, 'the reclaimable worker shows up in the drawer')
-    assert.equal(alert?.status, 'auto_dispatched')
-    assert.equal(alert?.attempts, 1)
-    assert.equal(alert?.remediationMode, 'auto_release_worker')
-    assert.equal(result.watchdog.counts.warning, 1)
+    // The worker was auto-released, so it is handled: it must not clutter the drawer or the pill.
+    assert.equal(result.watchdog.alerts.length, 0, 'a released worker is hidden from the drawer')
+    assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    // The attempt is still persisted, so a still-broken finding can escalate after its cooldown.
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
+    }
+    const history = Object.values(persisted.watchdog ?? {})[0]
+    assert.equal(history?.attempts, 1, 'the silent release is recorded in history')
+    assert.equal(typeof history?.lastDispatchedAt, 'number', 'the release starts the cooldown')
   } finally {
     await worker.deactivate()
   }
@@ -1215,8 +1219,13 @@ test('a residual downstream chat is nudged to the orchestrator bot with the watc
     assert.equal(target.handoffs[0]?.chat, 'chat-root')
     assert.match(target.handoffs[0]?.subject ?? '', /\[task-flow:watchdog\]/)
     assert.match(target.handoffs[0]?.body ?? '', /自治处置成功请静默闭环/)
-    assert.equal(result.watchdog.alerts[0]?.status, 'auto_dispatched')
-    assert.equal(result.watchdog.alerts[0]?.attempts, 1)
+    // A nudge to the orchestrator means it is silently self-healing: hide it from the drawer.
+    assert.equal(result.watchdog.alerts.length, 0, 'the nudged chat is hidden while it self-heals')
+    assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number }>
+    }
+    assert.equal(Object.values(persisted.watchdog ?? {})[0]?.attempts, 1, 'the silent nudge is recorded')
 
     // The cooldown keeps a second cycle from mailing the same nudge again.
     await worker.request('taskflow.runWatchdogNow', {})
@@ -1286,8 +1295,12 @@ test('a manual retry bypasses the cooldown and the third attempt trips the break
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(target.handoffs.length, 1)
-    const snapshot = await worker.request('taskflow.getSnapshot', {})
-    const alertId = snapshot.watchdog.alerts[0]?.id ?? ''
+    // The first silent nudge is hidden from the drawer, so read its id from the persisted history.
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, unknown>
+    }
+    const alertId = Object.keys(persisted.watchdog ?? {})[0] ?? ''
+    assert.ok(alertId.length > 0)
 
     const retried = await worker.request('taskflow.triggerWatchdogAction', { alertId })
     assert.equal(retried.ok, true)
@@ -1924,8 +1937,12 @@ test('a mail the CLI refused never counts as an automatic attempt', async () => 
     target.handoffError = null
     const delivered = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(target.handoffs.length, 2, 'both cycles reached the fake CLI')
-    assert.equal(delivered.watchdog.alerts[0]?.attempts, 1)
-    assert.equal(delivered.watchdog.alerts[0]?.status, 'auto_dispatched')
+    // Once the nudge really leaves it is auto-handled: hidden, but the attempt is on record.
+    assert.equal(delivered.watchdog.alerts.length, 0, 'the delivered nudge is hidden from the drawer')
+    const afterPersisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number }>
+    }
+    assert.equal(Object.values(afterPersisted.watchdog ?? {})[0]?.attempts, 1)
   } finally {
     await worker.deactivate()
   }
@@ -1942,8 +1959,12 @@ test('a refused escalation never trips the breaker', async () => {
     await settle(worker)
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     await worker.request('taskflow.runWatchdogNow', {})
-    const snapshot = await worker.request('taskflow.getSnapshot', {})
-    const alertId = snapshot.watchdog.alerts[0]?.id ?? ''
+    // The first silent nudge is hidden from the drawer, so read its id from the persisted history.
+    const persisted0 = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, unknown>
+    }
+    const alertId = Object.keys(persisted0.watchdog ?? {})[0] ?? ''
+    assert.ok(alertId.length > 0)
     await worker.request('taskflow.triggerWatchdogAction', { alertId })
 
     // The third attempt is the escalation; the CLI refuses it just like the identity bug did.
@@ -1952,9 +1973,16 @@ test('a refused escalation never trips the breaker', async () => {
     assert.equal(refused.ok, false, 'a manual trigger whose mail never left reports the real failure')
     assert.match(refused.message, /未送达/)
     assert.match(refused.message, /no_active_sender_terminal/)
-    const alert = refused.watchdog.alerts.find((entry) => entry.id === alertId)
-    assert.notEqual(alert?.status, 'circuit_broken', 'a local send failure never fakes a breaker')
-    assert.match(alert?.lastActionMessage ?? '', /未送达/)
+    // A refused escalation never fakes a breaker: the alert stays hidden (still auto-dispatched).
+    assert.equal(
+      refused.watchdog.alerts.find((entry) => entry.id === alertId),
+      undefined,
+      'a local send failure never surfaces a breaker',
+    )
+    assert.ok(
+      worker.logs.some((line) => line.includes('健康巡检自动处置未送达')),
+      'the refused escalation reason is recorded',
+    )
     assert.equal(
       worker.host.callsOf('notifications.show').length,
       0,
@@ -2000,9 +2028,14 @@ test('a failed escalation in a background cycle opens no breaker and no notifica
     await worker.request('taskflow.runWatchdogNow', {})
     clock.value += 16 * 60_000
     const nudged = await worker.request('taskflow.runWatchdogNow', {})
-    const alertId = nudged.watchdog.alerts[0]?.id ?? ''
+    // Both silent nudges stay hidden; read the id from the persisted history.
+    assert.equal(nudged.watchdog.alerts.length, 0, 'the silently nudged alert stays hidden')
+    const persistedBefore = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number }>
+    }
+    const alertId = Object.keys(persistedBefore.watchdog ?? {})[0] ?? ''
     assert.ok(alertId.length > 0)
-    assert.equal(nudged.watchdog.alerts[0]?.attempts, 2, 'two real nudges already landed')
+    assert.equal(persistedBefore.watchdog?.[alertId]?.attempts, 2, 'two real nudges already landed')
     assert.equal(worker.host.callsOf('notifications.show').length, 0)
 
     // The second cooldown has expired: this cycle is the escalation, and the CLI refuses it.
@@ -2010,9 +2043,11 @@ test('a failed escalation in a background cycle opens no breaker and no notifica
     target.handoffError = 'no_active_sender_terminal: Could not determine the calling terminal'
     const refused = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(refused.ok, true, 'a background cycle still finishes; only the action failed')
-    const alert = refused.watchdog.alerts.find((entry) => entry.id === alertId)
-    assert.notEqual(alert?.status, 'circuit_broken', 'a refused escalation is not a breaker')
-    assert.match(alert?.lastActionMessage ?? '', /未送达/)
+    assert.equal(refused.watchdog.alerts.length, 0, 'a refused escalation never surfaces as a breaker')
+    assert.ok(
+      worker.logs.some((line) => line.includes('健康巡检自动处置未送达')),
+      'the failed escalation is surfaced in the logs',
+    )
     assert.equal(worker.host.callsOf('notifications.show').length, 0, 'no paired notification is shown')
     const persisted = Object.values(worker.host.data().storage)[0] as {
       watchdog?: Record<string, { attempts?: number; escalatedAt?: number }>
@@ -2020,15 +2055,53 @@ test('a failed escalation in a background cycle opens no breaker and no notifica
     assert.equal(persisted.watchdog?.[alertId]?.escalatedAt, undefined, 'no escalation stamp was written')
     assert.equal(persisted.watchdog?.[alertId]?.attempts, 2, 'the two delivered nudges stay on record')
 
-    // A plain refresh re-applies the persisted history: still no breaker, because none landed.
+    // A plain refresh re-applies the persisted history: still hidden, because no breaker landed.
     target.handoffError = null
     clock.value += 60_000
     const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
-    assert.notEqual(
-      snapshot.watchdog.alerts.find((entry) => entry.id === alertId)?.status,
-      'circuit_broken',
+    assert.equal(
+      snapshot.watchdog.alerts.find((entry) => entry.id === alertId),
+      undefined,
       'the drawer never shows a breaker for an escalation that never reached anyone',
     )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a silently handled alert stays hidden through both cooldowns, then surfaces as a breaker', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // A planned keepalive Item, so advancing the clock never trips the (unrelated) ghost red line.
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  // A controllable clock, so both 15 minute cooldowns and the escalation deadline are real time here.
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.deepEqual(first.watchdog.counts, { total: 0, critical: 0, warning: 0 }, 'fully auto-handled: no pill noise')
+    assert.equal(target.handoffs.length, 1, 'attempt 1 is mailed silently')
+
+    clock.value += 16 * 60_000
+    const second = await worker.request('taskflow.runWatchdogNow', {})
+    assert.deepEqual(second.watchdog.counts, { total: 0, critical: 0, warning: 0 }, 'still hidden on the second silent attempt')
+    assert.equal(target.handoffs.length, 2, 'attempt 2 is mailed after its own cooldown')
+
+    clock.value += 16 * 60_000
+    const broken = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 3, 'the second cooldown expires into one escalation')
+    assert.deepEqual(broken.watchdog.counts, { total: 1, critical: 0, warning: 1 }, 'a real breaker surfaces again in the pill')
+    const alert = broken.watchdog.alerts.find((entry) => entry.id.startsWith('orphan_chat_or_item:orphan_downstream_chat'))
+    assert.equal(alert?.status, 'circuit_broken', 'the still-broken finding reappears as a breaker')
+    assert.equal(worker.host.callsOf('notifications.show').length, 1, 'the owner is reminded exactly once')
   } finally {
     await worker.deactivate()
   }

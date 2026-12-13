@@ -1270,6 +1270,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (onlyAlertId && alerts.length === 0) {
         return { ok: false, message: '这条告警已经消失', watchdog: watchdogNowView() }
       }
+      // What the drawer/pill shows before this pass runs, so the closing message can say precisely
+      // how many visible findings were auto-handled and hidden.
+      const visibleBefore = new Set(
+        watchdogView(alerts, { enabled: true, lastScanAt: null }).alerts.map((alert) => alert.id),
+      )
 
       const state: WatchdogState = { ...stored.watchdog }
       if (onlyAlertId) {
@@ -1292,7 +1297,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         orchestrator: orchestratorTarget(),
       })
 
-      const done: string[] = []
       const failures = new Map<string, string>()
       for (const action of plan.actions) {
         if (disposed) break
@@ -1300,7 +1304,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // cycle without anything ever being delivered: skip it when its alert's mail did not leave.
         if (action.kind === 'notify' && failures.has(action.alertId)) continue
         const result = await runWatchdogAction(action)
-        if (result.message) done.push(result.message)
         if (!result.delivered) failures.set(action.alertId, result.message ?? '未知原因')
       }
       // A refused mail or release is not an attempt: roll the planned progression back, surface the
@@ -1343,23 +1346,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
       // A manual trigger of one alert reports the real failure instead of a cheerful「巡检完成」.
       const failedMessage = onlyAlertId ? failures.get(onlyAlertId) : undefined
+      const view = watchdogNowView()
       if (failedMessage) {
         return {
           ok: false,
           message: `自动处置未送达，已保留原状态：${failedMessage}`,
-          watchdog: watchdogNowView(),
+          watchdog: view,
         }
       }
-      return {
-        ok: true,
-        message:
-          done.length > 0
-            ? done.join('；')
-            : alerts.length === 0
-              ? '巡检完成：没有发现异常'
-              : '巡检完成：没有需要立即处置的项',
-        watchdog: watchdogNowView(),
-      }
+      // Keep the summary honest about what the *filtered* view actually shows: an auto-handled item
+      // vanishes from the drawer, so「发现 N 项异常」over an empty list would contradict it.
+      const remaining = view.alerts.length
+      const handled = [...visibleBefore].filter(
+        (id) => !view.alerts.some((alert) => alert.id === id),
+      ).length
+      const message =
+        handled > 0
+          ? remaining === 0
+            ? `巡检完成：已自动处置 ${handled} 项，当前无待人工处理项`
+            : `巡检完成：已自动处置 ${handled} 项，剩余 ${remaining} 项待处理`
+          : remaining === 0
+            ? '巡检完成：当前没有需要处理的巡检异常'
+            : `巡检完成：发现 ${remaining} 项待处理`
+      return { ok: true, message, watchdog: view }
     } finally {
       watchdogRunning = false
     }

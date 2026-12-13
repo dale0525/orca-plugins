@@ -615,27 +615,10 @@
     watchdogStaleHours: 4,
   }
 
-  /* Four typical watchdog findings, one per probe family, so the drawer shows both tones and both
-     autonomy badges. They are mutated in place by the preview RPCs below. */
+  /* Three findings a person actually needs to act on — one open, one already broken, one red line.
+     Auto-handled items are hidden so the drawer stays zero-noise; the preview RPCs below mutate
+     these in place so「立即处置」makes the card vanish and the pill count drop. */
   const watchdogAlerts = [
-    {
-      id: 'quota_resume_overdue:ctx-pm-oauth',
-      kind: 'quota_resume_overdue',
-      subKind: 'quota_resume_overdue',
-      severity: 'critical',
-      title: '额度恢复未续跑：ctx-pm-oauth',
-      detail: `额度限流已于 ${new Date(NOW - 25 * MINUTE).toISOString()} 恢复（含 3 分钟缓冲），dispatch ctx-pm-oauth 停在 failed，之后没有新的派发或回信。`,
-      remediationMode: 'auto_orchestrator_resume',
-      targetChatId: 'chat-root',
-      routingChatId: 'chat-root',
-      dispatchId: 'ctx-pm-oauth',
-      detectedAt: NOW - 12 * MINUTE,
-      attempts: 1,
-      maxAttempts: 2,
-      status: 'auto_dispatched',
-      lastActionAt: NOW - 6 * MINUTE,
-      lastActionMessage: '已把结构化处置指令发给编排 Bot（第 1/2 次）',
-    },
     {
       id: 'worker_stalled_or_orphan:ctx-codex-180',
       kind: 'worker_stalled_or_orphan',
@@ -688,15 +671,22 @@
   ]
   let watchdogLastScanAt = NOW - 2 * MINUTE
 
+  // The drawer and pill only show findings a person must handle. Auto-handled / silently cooling
+  // items are hidden here, mirroring the real `watchdogView` filter.
+  function visibleWatchdogAlerts() {
+    return watchdogAlerts.filter((alert) => alert.status !== 'auto_dispatched')
+  }
+
   function watchdogView() {
+    const alerts = visibleWatchdogAlerts()
     return {
       enabled: settings.watchdogEnabled !== false,
       lastScanAt: watchdogLastScanAt,
-      alerts: watchdogAlerts,
+      alerts,
       counts: {
-        total: watchdogAlerts.length,
-        critical: watchdogAlerts.filter((alert) => alert.severity === 'critical').length,
-        warning: watchdogAlerts.filter((alert) => alert.severity === 'warning').length,
+        total: alerts.length,
+        critical: alerts.filter((alert) => alert.severity === 'critical').length,
+        warning: alerts.filter((alert) => alert.severity === 'warning').length,
       },
     }
   }
@@ -802,7 +792,8 @@
       case 'taskflow.getSnapshot':
         if (scenario === 'empty') return emptySnapshot
         if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
-        return snapshot
+        // Recompute the watchdog view so an item auto-handled by a prior RPC is already hidden.
+        return { ...snapshot, watchdog: watchdogView() }
       case 'taskflow.getAvatar':
         // A deterministic offline face per bot, so the panel's on-demand `<img>` path is exercised.
         return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
@@ -896,17 +887,19 @@
         )
         return { ok: true, message: '已把解绑提示发给该编排会话' }
       }
-      case 'taskflow.runWatchdogNow':
+      case 'taskflow.runWatchdogNow': {
         watchdogLastScanAt = Date.now()
+        const view = watchdogView()
         return {
           ok: true,
           message:
-            watchdogAlerts.length === 0
-              ? '巡检完成：没有发现异常'
-              : `巡检完成：发现 ${watchdogAlerts.length} 项异常，其中 ${watchdogAlerts.filter((alert) => alert.severity === 'critical').length} 项红线待人工核实`,
+            view.alerts.length === 0
+              ? '巡检完成：当前没有需要处理的巡检异常'
+              : `巡检完成：发现 ${view.alerts.length} 项待处理，其中 ${view.counts.critical} 项红线待人工核实`,
           scannedAt: watchdogLastScanAt,
-          watchdog: watchdogView(),
+          watchdog: view,
         }
+      }
       case 'taskflow.triggerWatchdogAction': {
         const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)
         if (!alert) return { ok: false, message: '这条告警已经消失', watchdog: watchdogView() }
@@ -920,7 +913,10 @@
           alert.remediationMode === 'auto_release_worker'
             ? `已自动释放 Worker ${alert.dispatchId}（第 ${alert.attempts}/${alert.maxAttempts} 次）`
             : `已把结构化处置指令发给编排 Bot（第 ${alert.attempts}/${alert.maxAttempts} 次）`
-        return { ok: true, message: alert.lastActionMessage, watchdog: watchdogView() }
+        // An auto-handled item is hidden from the fresh view, so say so and let the card vanish.
+        const message =
+          alert.status === 'auto_dispatched' ? `已自动处置并隐藏：${alert.title}` : alert.lastActionMessage
+        return { ok: true, message, watchdog: watchdogView() }
       }
       case 'taskflow.ignoreWatchdogAlert': {
         const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)

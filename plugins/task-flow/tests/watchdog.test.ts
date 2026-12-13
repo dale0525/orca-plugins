@@ -7,6 +7,7 @@ import {
   pruneWatchdogState,
   scanWatchdog,
   watchdogSignature,
+  watchdogView,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
   type WatchdogScanInput,
@@ -25,6 +26,7 @@ import type {
   RawWorktree,
   SessionNode,
   SessionRelationTree,
+  WatchdogAlert,
 } from '../src/protocol.ts'
 
 const NOW = Date.parse('2024-05-01T12:00:00.000Z')
@@ -1218,4 +1220,62 @@ test('an alert is only a breaker once its escalation actually landed', () => {
 
   const escalated = applyWatchdogState(alerts, { [id]: { signature, attempts: 2, escalatedAt: NOW } }, NOW)
   assert.equal(escalated[0]?.status, 'circuit_broken')
+})
+
+/* ------------------------------------------------------------------ view filtering */
+
+function viewAlert(patch: Partial<WatchdogAlert> & { id: string }): WatchdogAlert {
+  return {
+    kind: 'orphan_chat_or_item',
+    subKind: 'orphan_downstream_chat',
+    severity: 'warning',
+    title: patch.id,
+    detail: 'detail',
+    remediationMode: 'auto_orchestrator_cleanup',
+    detectedAt: NOW,
+    attempts: 0,
+    maxAttempts: 2,
+    status: 'open',
+    ...patch,
+  }
+}
+
+test('the view hides an auto-dispatched alert from the list and the counts', () => {
+  const view = watchdogView(
+    [
+      viewAlert({ id: 'open-warning', status: 'open' }),
+      viewAlert({ id: 'auto-critical', status: 'auto_dispatched', severity: 'critical', attempts: 1 }),
+      viewAlert({ id: 'broken-warning', status: 'circuit_broken' }),
+      viewAlert({
+        id: 'escalated-critical',
+        status: 'escalated',
+        severity: 'critical',
+        remediationMode: 'escalate_only',
+      }),
+      viewAlert({ id: 'ignored-warning', status: 'ignored' }),
+    ],
+    { enabled: true, lastScanAt: NOW },
+  )
+  assert.deepEqual(view.alerts.map((alert) => alert.id), [
+    'open-warning',
+    'broken-warning',
+    'escalated-critical',
+    'ignored-warning',
+  ])
+  assert.equal(view.counts.total, 4)
+  assert.equal(view.counts.critical, 1, 'the hidden auto-dispatched critical is not counted')
+  assert.equal(view.counts.warning, 3)
+  assert.equal(view.lastScanAt, NOW)
+})
+
+test('a view with only auto-dispatched alerts is empty, so the pill disappears', () => {
+  const view = watchdogView(
+    [
+      viewAlert({ id: 'a', status: 'auto_dispatched' }),
+      viewAlert({ id: 'b', status: 'auto_dispatched', severity: 'critical' }),
+    ],
+    { enabled: true, lastScanAt: NOW },
+  )
+  assert.deepEqual(view.alerts, [])
+  assert.deepEqual(view.counts, { total: 0, critical: 0, warning: 0 })
 })

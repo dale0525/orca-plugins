@@ -807,14 +807,21 @@ export function watchdogView(
   alerts: WatchdogAlert[],
   options: { enabled: boolean; lastScanAt: number | null },
 ): WatchdogView {
+  // A project the watchdog has already handled on its own — or is silently cooling down before a
+  // second attempt — is not something a person needs to see. Hiding `auto_dispatched` here keeps the
+  // drawer and the「巡检」pill zero-noise for autonomous work. The finding still lives in the state
+  // machine (`lastWatchdogAlerts` / `stored.watchdog`), so a problem that survives both cooldowns
+  // reappears the moment it escalates to `circuit_broken`. `open` / `escalated` / `circuit_broken`
+  // and a manually `ignored` alert stay visible.
+  const visible = alerts.filter((alert) => alert.status !== 'auto_dispatched')
   return {
     enabled: options.enabled,
     lastScanAt: options.lastScanAt,
-    alerts,
+    alerts: visible,
     counts: {
-      total: alerts.length,
-      critical: alerts.filter((alert) => alert.severity === 'critical').length,
-      warning: alerts.filter((alert) => alert.severity === 'warning').length,
+      total: visible.length,
+      critical: visible.filter((alert) => alert.severity === 'critical').length,
+      warning: visible.filter((alert) => alert.severity === 'warning').length,
     },
   }
 }

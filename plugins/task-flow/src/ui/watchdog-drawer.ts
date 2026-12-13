@@ -136,8 +136,8 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
               alerts.length === 0
                 ? `<div class="tf-wd-empty">
                     <span class="tf-success">${icon('check-circle', 18)}</span>
-                    <p class="tf-title-sm tf-wd-empty__title">巡检通过</p>
-                    <p class="tf-label-sm tf-muted">没有额度未续跑、僵死 Worker、残留会话或孤儿 Worktree。</p>
+                    <p class="tf-title-sm tf-wd-empty__title">当前没有需要处理的巡检异常</p>
+                    <p class="tf-label-sm tf-muted">自动化静默处置成功的项目会立即隐藏，不再打扰你。</p>
                   </div>`
                 : groups
             }
@@ -190,9 +190,19 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       if (role === 'rescan') {
         applyAnswer(await orca.plugin.request('taskflow.runWatchdogNow', {}, { timeoutMs: 60_000 }))
       } else if (role === 'act') {
-        applyAnswer(
-          await orca.plugin.request('taskflow.triggerWatchdogAction', { alertId }, { timeoutMs: 60_000 }),
+        const acted = currentView()?.alerts.find((alert) => alert.id === alertId)
+        const answer = await orca.plugin.request(
+          'taskflow.triggerWatchdogAction',
+          { alertId },
+          { timeoutMs: 60_000 },
         )
+        applyAnswer(answer)
+        // An auto-handled item is hidden from the fresh view: say so plainly instead of leaving the
+        // person wondering where the card went. A breaker / red line stays visible, so it keeps the
+        // runtime's own notice.
+        if (answer.ok && acted && !answer.watchdog.alerts.some((alert) => alert.id === alertId)) {
+          notice = `已自动处置并隐藏：${acted.title}`
+        }
       } else {
         applyAnswer(
           await orca.plugin.request('taskflow.ignoreWatchdogAlert', { alertId }, { timeoutMs: 60_000 }),

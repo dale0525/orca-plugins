@@ -2,6 +2,12 @@
 
 编排会话关联面板 + 5 列全宽 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起把体验升级为三视图落地：**右侧会话流面板**、**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**、**创建 / 编辑待办弹窗**。0.4.0 把右侧面板重构为 **regia 风格的自顶向下三层头像节点 DAG**（编排根卡 → 下游 Bot 网格 → 活跃 Worker 堆栈），并把顶栏会话下拉收口为「只列编排 Bot 当前可见的打开标签」。
 
+## 0.4.2 巡检零噪：自动处理完的项目不再展示
+
+- **只展示需要人看的项**：已被 Watchdog 自动处置成功、或正在静默自治冷却中（`status === 'auto_dispatched'`、未熔断）的项目，不再出现在巡检抽屉的列表里，也不计入顶栏「巡检 N」胶囊的 `counts.total / critical / warning`。当没有其他需要人看的告警时，顶栏胶囊自动隐藏——巡检真正零噪。抽屉与胶囊只保留 `open`（待处理 / 无法自动分派 / 发信失败待重试）、`circuit_broken`（两次处置 + 冷却期满仍异常，升级 owner 确认）、`escalated`（红线待人工核实）与手动「忽略 24h」的项。
+- **状态机照常推进，绝不漏报**：隐藏发生在视图层，`stored.watchdog[alertId]` 仍完整持久化 `attempts` / `lastDispatchedAt` / `escalatedAt`。15 分钟冷却期满后异常仍在，就静默执行第 2 次处置（继续隐藏）；第 2 次冷却期满仍未恢复、升级邮件成功送达进入 `circuit_broken` 后，该项**立刻重新浮现在巡检胶囊与抽屉里**提醒 owner 确认。同步 `worker-release` 成功的项也即时从内存可见告警中排除，不残留到下次刷新。
+- **抽屉交互同步**：点「立即处置」成功后该卡片立即从列表消失，顶部 notice 给出「已自动处置并隐藏：…」；全部处理完时显示简洁零异常空态「当前没有需要处理的巡检异常」；「立即重扫」的提示与过滤后的可见数量保持一致（如「已自动处置 N 项，当前无待人工处理项」/「发现 K 项待处理」）。
+
 ## 0.4.0 视图 A 升级（自顶向下头像节点 DAG）
 
 - **三层拓扑，彻底告别左侧缩进列表**：
@@ -138,7 +144,7 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator`、`?open=modal|todo|drawer|watchdog`。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供额度未续跑、可释放 Worker、残留会话、脏孤儿 Worktree 四类合成数据）。
+预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator`、`?open=modal|todo|drawer|watchdog`。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
 
 ## 已知边界
 
