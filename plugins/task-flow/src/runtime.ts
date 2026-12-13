@@ -11,7 +11,8 @@ import {
   type BotTarget,
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
-import { buildGraph, normalizeSessionId, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { buildGraph, normalizeSessionId, resolveBot, slimTreeForSnapshot, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { UNBIND_MARKER } from './protocol.ts'
 import { createOrcaCli, resolveActiveTerminal, type ActiveTerminalIdentity, type OrcaCli } from './orca-cli.ts'
 import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
 import { decidePromptHook, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
@@ -52,7 +53,8 @@ import type {
 
 const STATUS_BAR_ID = 'task-flow-status'
 const STORAGE_KEY = 'taskflow.state.v1'
-const UNBIND_MARKER = '[task-flow:unbind]'
+/** Beyond this a snapshot post is trimmed before it risks the 256 KiB host cap. */
+const SNAPSHOT_SAFE_BYTES = 200 * 1024
 const PANEL_ACTIVE_MS = 90_000
 const IDLE_REFRESH_MS = 60_000
 const EVENT_DEBOUNCE_MS = 800
@@ -163,6 +165,9 @@ export function sanitizeTodos(raw: unknown): LocalTodo[] {
       description: typeof record.description === 'string' ? record.description : '',
       createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
       updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : 0,
+      ...(typeof record.targetBot === 'string' && record.targetBot.trim()
+        ? { targetBot: record.targetBot.trim().slice(0, 64) }
+        : {}),
       ...(typeof record.linkedChatId === 'string' && record.linkedChatId.trim()
         ? { linkedChatId: record.linkedChatId.trim() }
         : {}),
@@ -298,6 +303,35 @@ function mergeWatchdogState(
   return merged
 }
 
+/** Drop the historical Worker spam a card never needs: keep only active or still-unresolved trouble. */
+function trimCardWorkers(card: BoardCard): BoardCard {
+  const workers = card.workers.filter(
+    (worker) =>
+      worker.active ||
+      (!worker.superseded &&
+        (worker.state === 'blocked' || worker.state === 'failed' || worker.state === 'waiting')),
+  )
+  return { ...card, workers }
+}
+
+/** Slim a snapshot for the wire: the deep `tree.nodes` history and old workers never ship. */
+export function trimSnapshotForWire(snapshot: Snapshot): Snapshot {
+  return {
+    ...snapshot,
+    tree: snapshot.tree ? slimTreeForSnapshot(snapshot.tree) : null,
+    cards: snapshot.cards.map(trimCardWorkers),
+  }
+}
+
+/** A last-resort trim when even the slim snapshot is over the safe cap (never fatal). */
+function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
+  return {
+    ...snapshot,
+    tree: snapshot.tree ? { ...slimTreeForSnapshot(snapshot.tree), nodes: [] } : null,
+    cards: snapshot.cards.map((card) => ({ ...trimCardWorkers(card), workers: [], embeddedNodes: [] })),
+  }
+}
+
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
   const now = deps.now ?? (() => Date.now())
   const decide = deps.decide ?? decidePromptHook
@@ -337,6 +371,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** Todos whose start request is in flight. In memory only: a crash must never leave a todo
    *  permanently「starting」on disk. */
   const startingTodos = new Set<string>()
+  /** Cards whose finish-line unbind mail is in flight, so a concurrent poll cannot send a second one. */
+  const unbindingCards = new Set<string>()
   let lastSnapshot: Snapshot | null = null
   let lastSnapshotAt = 0
   let lastPanelRequestAt = 0
@@ -788,7 +824,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastFlowNodes = new Map(graph.flowNodes.map((node) => [node.nodeId, node]))
     lastFlowNodeCard = graph.flowNodeCard
 
-    return {
+    return trimSnapshotForWire({
       generatedAt: graph.trees[0]?.generatedAt ?? now(),
       focus: manualHighlightNodeId
         ? { ...graph.focus, highlightedNodeId: manualHighlightNodeId }
@@ -803,7 +839,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       statusBar: graph.statusBar,
       watchdog: watchdogNowView(),
       warnings: [...warnings],
-    }
+    })
   }
 
   const buildSnapshot = async (): Promise<Snapshot | null> => {
@@ -879,6 +915,70 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       botId: shallowest.botId,
       botName: shallowest.botName ?? shallowest.botId,
       chatId: shallowest.chatId,
+    }
+  }
+
+  /** The bot that owns this orchestrator session: the configured one, else the card's own bot. */
+  const orchestratorBotNameFor = (card: BoardCard, snapshot: Snapshot): string | null => {
+    const fromSetting = settings.orchestratorBot.trim()
+    if (fromSetting) return fromSetting
+    if (card.orchestratorBotId) {
+      const bot = snapshot.bots.find((candidate) => candidate.id === card.orchestratorBotId)
+      if (bot) return bot.name
+    }
+    return lastTrees.get(card.cardId)?.root.botName ?? null
+  }
+
+  /** The finish-line自治 unbind: tell the secretary to silently drop every binding row for this session. */
+  const sendUnbind = async (card: BoardCard, snapshot: Snapshot): Promise<boolean> => {
+    const bot = orchestratorBotNameFor(card, snapshot)
+    if (!bot) return false
+    const sessionId = card.orchestratorChatId
+    const sent = await getCli().sendHandoff({
+      bot,
+      chat: sessionId,
+      subject: `${UNBIND_MARKER} 清理全部绑定`,
+      body: [
+        `${UNBIND_MARKER} 清理全部绑定`,
+        `编排会话 ${sessionId} 已收尾完成，请静默删除 memory/session-bindings.md 中 session_id = ${sessionId} 的全部绑定行。`,
+        '这是 task-flow 系统自治通道，无需打扰 owner；如无把握请忽略本条。',
+      ].join('\n'),
+      type: 'handoff',
+    })
+    return sent.ok
+  }
+
+  /**
+   * The 收尾闭环「无下游剩余」联动：when a cleanup either sent every close command and left no
+   * downstream behind (nothing to wait on), fire the one-time unbind so the secretary forgets the
+   * session. Guarded by `unboundSent` so a repeated poll can never re-mail it.
+   */
+  const maybeUnbindAfterCleanup = async (
+    cardId: string,
+    snapshot: Snapshot,
+    pendingChatIds: string[],
+  ): Promise<void> => {
+    if (pendingChatIds.length > 0) return
+    // A concurrent poll or a manual finish may be mailing the same unbind: one at a time per card.
+    if (unbindingCards.has(cardId)) return
+    const state = cardState(cardId)
+    if (!state.cleanup || state.cleanup.unboundSent) return
+    // Only a cleanup that actually issued the close commands (cleaning) or finished reclaiming may
+    // unbind: a delegated closeout (`closing_out`) with an empty list still has work pending.
+    if (state.cleanup.state !== 'cleaning' && state.cleanup.state !== 'reclaimed') return
+    const card = snapshot.cards.find((candidate) => candidate.cardId === cardId)
+    if (!card) return
+    const atSend = state.cleanup
+    unbindingCards.add(cardId)
+    try {
+      if (!(await sendUnbind(card, snapshot))) return
+      // The mail is async: re-read before writing `unboundSent`. A drag out of「已完成」or a new
+      // cleanup that landed meanwhile owns the card now, and this stale pass must not overwrite it.
+      const latest = cardState(cardId)
+      if (!latest.cleanup || !sameCleanup(latest.cleanup, atSend)) return
+      await setCardState(cardId, { ...latest, cleanup: { ...latest.cleanup, unboundSent: true } })
+    } finally {
+      unbindingCards.delete(cardId)
     }
   }
 
@@ -985,6 +1085,30 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           cleanupState: advanced.state,
           message: advanced.message,
         })
+        // On reclaim, fire the one-time finish-line unbind so the secretary drops every binding row.
+        if (
+          advanced.actions.includes('reclaim') &&
+          !state.cleanup?.unboundSent &&
+          !unbindingCards.has(card.cardId)
+        ) {
+          const cardRef = snapshot.cards.find((candidate) => candidate.cardId === card.cardId) ?? card
+          const atSend = state.cleanup
+          unbindingCards.add(card.cardId)
+          try {
+            if (await sendUnbind(cardRef, snapshot)) {
+              // The mail awaited: a user action that landed meanwhile owns the card now.
+              const latest = cardState(card.cardId)
+              if (latest.cleanup && sameCleanup(latest.cleanup, atSend)) {
+                nextState = {
+                  ...nextState,
+                  cleanup: { ...(nextState.cleanup as NonNullable<StoredCardState['cleanup']>), unboundSent: true },
+                }
+              }
+            }
+          } finally {
+            unbindingCards.delete(card.cardId)
+          }
+        }
       }
 
       if (JSON.stringify(nextState) !== JSON.stringify(state)) {
@@ -1005,7 +1129,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastSnapshot = snapshot
     lastSnapshotAt = now()
     await updateStatusBar(snapshot)
-    if (panelActive()) orca.panels.post('taskflow.snapshot', snapshot)
+    if (!panelActive()) return
+    // Guard the host's 256 KiB post cap: even the slim snapshot is measured, and a pathological one is
+    // trimmed further with a log line instead of silently being dropped on the wire.
+    let payload = snapshot
+    const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
+    if (bytes > SNAPSHOT_SAFE_BYTES) {
+      payload = hardTrimSnapshot(snapshot)
+      const after = Buffer.byteLength(JSON.stringify(payload), 'utf8')
+      orca.log(`task-flow: snapshot 过大（${bytes} 字节 > ${SNAPSHOT_SAFE_BYTES}），已裁剪到 ${after} 字节再推送`)
+    }
+    orca.panels.post('taskflow.snapshot', payload)
   }
 
   const refresh = async (): Promise<Snapshot | null> => {
@@ -1196,7 +1330,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastSnapshot = next
     lastSnapshotAt = now()
     await updateStatusBar(next)
-    if (panelActive()) orca.panels.post('taskflow.snapshot', next)
+    if (!panelActive()) return
+    let payload = next
+    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+      payload = hardTrimSnapshot(next)
+      orca.log(`task-flow: watchdog snapshot 过大，已裁剪后再推送`)
+    }
+    orca.panels.post('taskflow.snapshot', payload)
   }
 
   /**
@@ -1222,8 +1362,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           body: action.body,
           type: action.type,
         })
+        const orchestrator = orchestratorTarget()
+        const isOrchestrator =
+          orchestrator !== null &&
+          (action.bot === orchestrator.botName ||
+            action.bot.toLowerCase() === orchestrator.botName.toLowerCase())
         return sent.ok
-          ? { delivered: true, message: `已通知编排 Bot ${action.bot}` }
+          ? { delivered: true, message: `已通知${isOrchestrator ? '编排 Bot' : '下游 Bot'} ${action.bot}` }
           : { delivered: false, message: sent.message }
       }
       case 'notify': {
@@ -1481,6 +1626,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       io: cleanupIo(),
     })
     await setCardState(card.cardId, { ...cardState(card.cardId), cleanup: result.state })
+    await maybeUnbindAfterCleanup(card.cardId, snapshot, result.pendingChatIds)
     await refresh()
     return { ok: true as const, lane: 'done' as const, requiresInspection: false, inspection }
   }))
@@ -1520,6 +1666,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       io: cleanupIo(),
     })
     await setCardState(input.cardId, { ...cardState(input.cardId), cleanup: result.state })
+    await maybeUnbindAfterCleanup(input.cardId, snapshot, result.pendingChatIds)
     orca.panels.post('taskflow.cleanupProgress', {
       cardId: input.cardId,
       cleanupState: result.cleanupState,
@@ -1555,10 +1702,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           (candidate) => normalizeSessionId(candidate.focusTarget.chatId) === wanted,
         )
       : undefined
+    // A chat the last graph knows still names its owning bot; otherwise the configured orchestrator
+    // is the only safe fallback. Without a bot, `bot chats open` cannot disambiguate a bare chat id.
+    const knownBotId =
+      (wanted
+        ? [...lastTrees.values()]
+            .flatMap((tree) => tree.nodes)
+            .find((node) => normalizeSessionId(node.chatId) === wanted)?.botId
+        : null) ?? null
+    const configuredBot =
+      settings.orchestratorBot.trim().length > 0
+        ? resolveBot((await currentSnapshot()).bots, settings.orchestratorBot)
+        : null
+    const fallbackBotId = input.botId ?? knownBotId ?? configuredBot?.id ?? null
     const target: FocusTarget = cached?.focusTarget ?? {
       kind: 'chat',
       chatId: input.chatId,
-      ...(input.botId ? { botId: input.botId } : {}),
+      ...(wanted ? { terminalId: `orca_session_id:${wanted}` } : {}),
+      ...(fallbackBotId ? { botId: fallbackBotId } : {}),
     }
     const ok = await jumpToFocusTarget(target)
     return { ok, message: ok ? '已打开会话' : '打开会话失败，请查看 orca plugin logs' }
@@ -1636,19 +1797,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await persist()
   }
 
-  handle('taskflow.createTodo', (async (input: { title: string; description?: string }) => {
+  handle('taskflow.createTodo', (async (input: { title: string; description?: string; targetBot?: string }) => {
     const title = (input?.title ?? '').trim()
     if (title.length === 0) return { ok: false as const, message: '待办标题不能为空' }
     if (title.length > 200) return { ok: false as const, message: '待办标题过长（最多 200 字）' }
     const description = (input?.description ?? '').trim().slice(0, 4000)
+    const targetBot = (input?.targetBot ?? '').trim().slice(0, 64)
     const ts = now()
-    const todo: LocalTodo = { id: newTodoId(ts), title, description, createdAt: ts, updatedAt: ts }
+    const todo: LocalTodo = {
+      id: newTodoId(ts),
+      title,
+      description,
+      createdAt: ts,
+      updatedAt: ts,
+      ...(targetBot ? { targetBot } : {}),
+    }
     await setTodos([...stored.todos, todo])
     await refresh()
     return { ok: true as const, todo }
   }))
 
-  handle('taskflow.updateTodo', (async (input: { id: string; title?: string; description?: string }) => {
+  handle('taskflow.updateTodo', (async (input: { id: string; title?: string; description?: string; targetBot?: string }) => {
     const index = stored.todos.findIndex((todo) => todo.id === input?.id)
     if (index < 0) return { ok: false as const, message: '找不到该待办' }
     const current = stored.todos[index]!
@@ -1656,7 +1825,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (title.length === 0) return { ok: false as const, message: '待办标题不能为空' }
     if (title.length > 200) return { ok: false as const, message: '待办标题过长（最多 200 字）' }
     const description = input.description !== undefined ? input.description.trim().slice(0, 4000) : current.description
+    const targetBot =
+      input.targetBot !== undefined ? input.targetBot.trim().slice(0, 64) : (current.targetBot ?? '')
     const todo: LocalTodo = { ...current, title, description, updatedAt: now() }
+    if (targetBot) todo.targetBot = targetBot
+    else delete todo.targetBot
     const todos = stored.todos.slice()
     todos[index] = todo
     await setTodos(todos)
@@ -1683,12 +1856,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // crash mid-start can never leave a todo permanently locked「starting」on disk.
     startingTodos.add(todo.id)
     try {
+      // Never drop the title: a description, when present, is appended below it. An optional first
+      // bot is named on the very first line so the secretary can route without guessing.
+      const baseBody = todo.description ? `${todo.title}\n\n${todo.description}` : todo.title
+      const body = todo.targetBot ? `请交给 ${todo.targetBot} 处理：\n${baseBody}` : baseBody
       // A brand-new chat via `--chat new`: never `orca bot new-chat`, which would reset the Home Chat.
       const sent = await getCli().sendHandoff({
         bot,
         chat: 'new',
         subject: todo.title,
-        body: todo.description || todo.title,
+        body,
         type: 'handoff',
       })
       if (!sent.ok) {
@@ -1743,17 +1920,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return { ok: false as const, message: '找不到持有这条绑定的编排会话' }
     }
     const target = (input.targetChatId ?? '').trim()
+    // A single target unbind drops just that row; no target clears every binding row for the session.
+    const body = target
+      ? [
+          `${UNBIND_MARKER} 清理失效绑定`,
+          `绑定表里仍有一行指向已关闭的会话 ${target}，请清理它：`,
+          '1. 在 memory/session-bindings.md 里删掉该行，或把 status 改成 released。',
+          '2. 该绑定对应的 Item 若仍未关闭，先把它关闭。',
+          '3. 不要重新打开那个已关闭的会话。',
+        ].join('\n')
+      : [
+          `${UNBIND_MARKER} 清理全部绑定`,
+          `请静默删除 memory/session-bindings.md 中 session_id = ${chatId} 的全部绑定行。`,
+          '这是 task-flow 系统自治通道，无需打扰 owner。',
+        ].join('\n')
     const sent = await getCli().sendHandoff({
       bot,
       chat: chatId,
-      subject: `${UNBIND_MARKER} 清理失效绑定`,
-      body: [
-        `${UNBIND_MARKER} 清理失效绑定`,
-        `绑定表里仍有一行指向已关闭的会话${target ? ` ${target}` : ''}，请清理它：`,
-        '1. 在 memory/session-bindings.md 里删掉该行，或把 status 改成 released。',
-        '2. 该绑定对应的 Item 若仍未关闭，先把它关闭。',
-        '3. 不要重新打开那个已关闭的会话。',
-      ].join('\n'),
+      subject: `${UNBIND_MARKER} ${target ? '清理失效绑定' : '清理全部绑定'}`,
+      body,
       type: 'handoff',
     })
     return {

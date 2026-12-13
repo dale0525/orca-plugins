@@ -70,7 +70,7 @@
   const MINUTE = 60_000
   const HOUR = 60 * MINUTE
 
-  function worker(agent, model, state, elapsedMs, active) {
+  function worker(agent, model, state, elapsedMs, active, chatId) {
     return {
       dispatchId: `ctx-${agent}-${Math.round(elapsedMs / 1000)}`,
       agent,
@@ -79,7 +79,7 @@
       active,
       elapsedMs,
       terminalId: `term-${agent}`,
-      chatId: null,
+      chatId: chatId || null,
     }
   }
 
@@ -153,12 +153,23 @@
       gitDirty: false,
       primaryItem: null,
       focusTarget: { kind: 'chat', chatId: '' },
+      activityText: '',
+      isActiveFocus: false,
+      isDelivered: false,
+      activeWorkerCount: 0,
       ...patch,
     }
   }
 
-  function todo(id, title, description, minutesAgo) {
-    return { id: id, title: title, description: description, createdAt: NOW - minutesAgo * MINUTE, updatedAt: NOW - minutesAgo * MINUTE }
+  function todo(id, title, description, minutesAgo, targetBot) {
+    return {
+      id: id,
+      title: title,
+      description: description,
+      targetBot: targetBot || '',
+      createdAt: NOW - minutesAgo * MINUTE,
+      updatedAt: NOW - minutesAgo * MINUTE,
+    }
   }
 
   function card(patch) {
@@ -170,7 +181,10 @@
       title: '未命名任务',
       lane: 'unassigned',
       subStatus: '待分配',
+      activityText: '',
       targetBots: [],
+      participants: [],
+      waitingSince: null,
       projects: ['acme-web'],
       branches: ['feat/auth-flow'],
       activeWorkerCount: 0,
@@ -182,6 +196,22 @@
       archived: false,
       updatedAt: NOW - 18 * MINUTE,
       embeddedNodes: [],
+      ...patch,
+    }
+  }
+
+  /* One downstream branch of a 1:N orchestrator card, as the board's participant row draws it. */
+  function participant(patch) {
+    return {
+      botId: null,
+      botName: '',
+      chatId: '',
+      avatar: A.initials('?'),
+      status: 'working',
+      isActiveFocus: false,
+      isDelivered: false,
+      activityText: '',
+      activeWorkerCount: 0,
       ...patch,
     }
   }
@@ -204,7 +234,7 @@
 
   /* ---- 待分配 local todos -------------------------------------------------- */
   let todos = [
-    todo('todo-pkce', '补齐 OAuth2 PKCE 降级单测', '覆盖无 PKCE 场景与过期回调的降级路径', 25),
+    todo('todo-pkce', '补齐 OAuth2 PKCE 降级单测', '覆盖无 PKCE 场景与过期回调的降级路径', 25, '调研专家'),
     todo('todo-virtual', '优化看板长列表虚拟滚动', '超 50 条会话时保持 60fps 平滑滚动', 80),
     todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155),
   ]
@@ -216,8 +246,8 @@
     nodeId: 'session:chat-root',
     kind: 'orchestrator',
     parentNodeId: null,
-    avatar: A.bot('bot-orchestrator', 'OR', 'tone-0'),
-    botName: 'Orchestrator',
+    avatar: A.bot('bot-orchestrator', '秘', 'tone-0'),
+    botName: '小秘书',
     title: '实现 OAuth2 登录与会话刷新',
     agent: 'pi',
     model: 'deepseek-flash',
@@ -226,14 +256,15 @@
     branch: 'feat/auth-flow',
     startedAt: NOW - 2 * MINUTE,
     lastActivityAt: NOW - 2 * MINUTE,
+    activityText: '正在汇总下游回执并推进认证模块实现',
     focusTarget: { kind: 'chat', chatId: 'chat-root' },
   })
   const nPm = flowNode({
     nodeId: 'session:chat-pm',
     kind: 'bot',
     parentNodeId: 'session:chat-root',
-    avatar: A.bot('bot-pm', 'PM', 'tone-1'),
-    botName: 'PM Bot',
+    avatar: A.bot('bot-pm', '项', 'tone-1'),
+    botName: '项目经理',
     title: '拆解认证模块接口契约与单测清单',
     agent: 'claude',
     model: 'sonnet-4',
@@ -242,6 +273,9 @@
     branch: 'feat/auth-flow',
     startedAt: NOW - 12 * MINUTE,
     lastActivityAt: NOW - 3 * MINUTE,
+    activityText: '拆解认证模块接口契约与单测清单',
+    isActiveFocus: true,
+    activeWorkerCount: 1,
     focusTarget: { kind: 'chat', chatId: 'chat-pm' },
   })
   const nUx = flowNode({
@@ -249,15 +283,17 @@
     kind: 'bot',
     parentNodeId: 'session:chat-root',
     avatar: A.bot('bot-ux', 'UX', 'tone-2'),
-    botName: 'UX Auditor',
+    botName: 'UX 审计师',
     title: '静态稿挑刺：登录弹窗与错误提示',
     agent: 'codex',
     model: 'o4-mini',
-    status: 'needs_you',
+    status: 'done',
     projectName: null,
     branch: null,
     startedAt: NOW - 5 * MINUTE,
     lastActivityAt: NOW - 5 * MINUTE,
+    activityText: '已交付：登录弹窗与错误提示评审结论',
+    isDelivered: true,
     focusTarget: { kind: 'chat', chatId: 'chat-ux' },
   })
   const nPkce = flowNode({
@@ -266,7 +302,7 @@
     parentNodeId: 'session:chat-pm',
     avatar: A.agent('codex'),
     botName: 'codex',
-    title: 'feat/oauth-pkce',
+    title: '实现 PKCE 降级路径',
     agent: 'codex',
     model: 'o4-mini',
     status: 'working',
@@ -282,7 +318,7 @@
     parentNodeId: 'session:chat-pm',
     avatar: A.agent('claude'),
     botName: 'claude',
-    title: 'fix/session-refresh',
+    title: '修复会话刷新竞态',
     agent: 'claude',
     model: 'opus-4',
     status: 'blocked',
@@ -360,11 +396,21 @@
       title: '实现 OAuth2 登录与会话刷新',
       lane: 'in_progress',
       subStatus: '进行中',
-      targetBots: [{ botId: 'bot-pm', botName: 'PM Bot', chatId: 'chat-pm', closed: false }],
+      targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-pm', closed: false }],
       projects: ['acme-web'],
       branches: ['feat/auth-flow'],
-      activeWorkerCount: 1,
-      workers: [worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true)],
+      activityText: '项目经理正在拆解接口契约；调研与审计结论已交付',
+      participants: [
+        participant({ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-pm', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'working', isActiveFocus: true, activityText: '拆解认证模块接口契约与单测清单', activeWorkerCount: 1 }),
+        participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：认证流程调研结论' }),
+        participant({ botId: 'bot-ux', botName: 'UX 审计师', chatId: 'chat-ux', avatar: A.bot('bot-ux', 'UX', 'tone-2'), status: 'done', isDelivered: true, activityText: '已交付：登录弹窗与错误提示评审结论' }),
+      ],
+      activeWorkerCount: 2,
+      workers: [
+        worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true, 'chat-pm'),
+        worker('claude', 'sonnet-4', 'working', 4 * MINUTE, true, 'chat-pm'),
+      ],
+      waitingSince: NOW - 12 * MINUTE,
       embeddedNodes: [embPm(), embCodex(), embUx()],
       updatedAt: NOW - 2 * MINUTE,
     }),
@@ -376,11 +422,16 @@
       title: '升级 CLI 插件配置热加载',
       lane: 'in_progress',
       subStatus: '进行中',
-      targetBots: [{ botId: 'bot-infra', botName: 'Infra Bot', chatId: 'chat-cli', closed: false }],
+      targetBots: [{ botId: 'bot-infra', botName: '运维专家', chatId: 'chat-cli', closed: false }],
       projects: ['acme-infra'],
       branches: ['chore/node-22'],
+      activityText: '运维专家正在验证配置热加载的回滚路径',
+      participants: [
+        participant({ botId: 'bot-infra', botName: '运维专家', chatId: 'chat-cli', avatar: A.bot('bot-infra', '运', 'tone-3'), status: 'working', isActiveFocus: true, activityText: '监听 .taskflowrc 变更并回滚失败配置', activeWorkerCount: 1 }),
+      ],
       activeWorkerCount: 1,
-      workers: [worker('pi', 'deepseek-flash', 'working', 12 * MINUTE, true)],
+      workers: [worker('pi', 'deepseek-flash', 'working', 12 * MINUTE, true, 'chat-cli')],
+      waitingSince: NOW - 5 * MINUTE,
       embeddedNodes: [
         flowNode({
           nodeId: 'worker:ctx-watch',
@@ -419,11 +470,16 @@
       title: '接入第三方 OAuth 回调域名白名单',
       lane: 'blocked',
       subStatus: '阻塞',
-      targetBots: [{ botId: 'bot-pm', botName: 'PM Bot', chatId: 'chat-oauth', closed: false }],
+      targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-oauth', closed: false }],
       projects: ['acme-web'],
       branches: ['fix/oauth-whitelist'],
+      activityText: '等待 owner 在生产环境配置回调域名白名单',
+      participants: [
+        participant({ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-oauth', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'blocked', isActiveFocus: true, activityText: '等待生产回调域名白名单配置', activeWorkerCount: 1 }),
+      ],
       activeWorkerCount: 1,
-      workers: [worker('codex', 'gpt-5-codex', 'blocked', 34 * MINUTE, false)],
+      workers: [worker('codex', 'gpt-5-codex', 'blocked', 34 * MINUTE, false, 'chat-oauth')],
+      waitingSince: NOW - 28 * MINUTE,
       confirmSummary: '等待 owner 配置生产回调 URL',
       embeddedNodes: [
         flowNode({
@@ -451,9 +507,14 @@
       title: '重构多工作树并发清理策略',
       lane: 'needs_confirm',
       subStatus: '等待你确认',
-      targetBots: [{ botId: 'bot-pm', botName: 'PM Bot', chatId: 'chat-wt', closed: false }],
+      targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-wt', closed: false }],
       projects: ['taskflow-ide'],
       branches: ['docs/worktree-lock'],
+      activityText: '清理方案已交付，等你确认是否落地',
+      participants: [
+        participant({ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-wt', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'needs_you', isActiveFocus: true, activityText: '等待确认多工作树清理方案' }),
+      ],
+      waitingSince: NOW - 2 * HOUR,
       confirmSummary: '方案已交付，待 owner 确认落地',
       embeddedNodes: [
         embPm(),
@@ -482,9 +543,14 @@
       title: '修复插件面板暗色主题对比度',
       lane: 'done',
       subStatus: '清理中',
-      targetBots: [{ botId: 'bot-ux', botName: 'UX Auditor', chatId: 'chat-contrast-ux', closed: false }],
+      targetBots: [{ botId: 'bot-ux', botName: 'UX 审计师', chatId: 'chat-contrast-ux', closed: false }],
       projects: ['taskflow-ide'],
       branches: ['fix/contrast'],
+      activityText: '对比度修复已交付，正在关闭下游会话',
+      participants: [
+        participant({ botId: 'bot-ux', botName: 'UX 审计师', chatId: 'chat-contrast-ux', avatar: A.bot('bot-ux', 'UX', 'tone-2'), status: 'done', isDelivered: true, activityText: '验证 WCAG AA 文本对比度' }),
+      ],
+      waitingSince: NOW - 4 * MINUTE,
       cleanupState: 'cleaning',
       cleanupMessage: '正在关闭下游会话',
       embeddedNodes: [
@@ -513,9 +579,11 @@
       title: '新增任务流快捷键导航',
       lane: 'done',
       subStatus: '已回收',
-      targetBots: [{ botId: 'bot-fe', botName: 'FE Bot', chatId: 'chat-shortcuts-fe', closed: true }],
+      targetBots: [{ botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-shortcuts-fe', closed: true }],
       projects: ['acme-web'],
       branches: ['feat/shortcuts'],
+      activityText: '快捷键导航已交付并回收',
+      waitingSince: NOW - 2 * HOUR,
       cleanupState: 'reclaimed',
       cleanupMessage: '全部下游会话已回收',
       embeddedNodes: [],
@@ -530,9 +598,11 @@
       title: '导出账单对账明细',
       lane: 'done',
       subStatus: '已回收',
-      targetBots: [{ botId: 'bot-api', botName: 'API Bot', chatId: 'chat-billing-api', closed: true }],
+      targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-billing-api', closed: true }],
       projects: ['acme-api'],
       branches: ['feat/billing-export'],
+      activityText: '账单导出已交付并回收',
+      waitingSince: NOW - 30 * HOUR,
       cleanupState: 'reclaimed',
       cleanupMessage: '全部下游会话已回收',
       archived: true,
@@ -590,18 +660,20 @@
   }
 
   const bots = [
-    { id: 'bot-orchestrator', name: 'Orchestrator', agent: 'pi' },
-    { id: 'bot-pm', name: 'PM Bot', agent: 'pi' },
-    { id: 'bot-ux', name: 'UX Auditor', agent: 'codex' },
-    { id: 'bot-closeout', name: 'Closeout Bot', agent: 'pi' },
-    { id: 'bot-fe', name: 'FE Bot', agent: 'codex' },
-    { id: 'bot-api', name: 'API Bot', agent: 'pi' },
-    { id: 'bot-infra', name: 'Infra Bot', agent: 'pi' },
-    { id: 'bot-qa', name: 'QA Bot', agent: 'pi' },
+    { id: 'bot-orchestrator', name: '小秘书', agent: 'pi' },
+    { id: 'bot-pm', name: '项目经理', agent: 'pi' },
+    { id: 'bot-research', name: '调研专家', agent: 'pi' },
+    { id: 'bot-ui', name: 'UI 设计师', agent: 'codex' },
+    { id: 'bot-ux', name: 'UX 审计师', agent: 'codex' },
+    { id: 'bot-closeout', name: '收尾专家', agent: 'pi' },
+    { id: 'bot-fe', name: '前端工程师', agent: 'codex' },
+    { id: 'bot-api', name: '接口工程师', agent: 'pi' },
+    { id: 'bot-infra', name: '运维专家', agent: 'pi' },
+    { id: 'bot-qa', name: '测试工程师', agent: 'pi' },
   ]
 
   const settings = {
-    orchestratorBot: 'Orchestrator',
+    orchestratorBot: '小秘书',
     closeoutBot: 'Closeout Bot',
     bindingFilePath: '',
     refreshSeconds: 15,
@@ -712,7 +784,7 @@
       .map((c) => ({
         chatId: c.orchestratorChatId,
         botId: c.orchestratorBotId,
-        botName: 'Orchestrator',
+        botName: '小秘书',
         title: c.title,
         lane: c.lane,
         closed: false,
@@ -721,8 +793,8 @@
       rows.push({
         chatId: 'chat-home',
         botId: 'bot-orchestrator',
-        botName: 'Orchestrator',
-        title: 'Orchestrator · Home',
+        botName: '小秘书',
+        title: '小秘书 · Home',
         lane: 'unassigned',
         closed: false,
       })
@@ -834,7 +906,7 @@
         const title = (input?.title ?? '').trim()
         if (!title) return { ok: false, message: '待办标题不能为空' }
         todoSeq += 1
-        const entry = todo('todo-new-' + todoSeq, title, input?.description ?? '', 0)
+        const entry = todo('todo-new-' + todoSeq, title, input?.description ?? '', 0, input?.targetBot ?? '')
         todos.push(entry)
         snapshot.todos = todos
         snapshot.cards = buildCards()
@@ -845,6 +917,11 @@
         if (!entry) return { ok: false, message: '找不到该待办' }
         if (input.title !== undefined) entry.title = input.title.trim()
         if (input.description !== undefined) entry.description = input.description
+        // An empty string means「由小秘书自动判断」: drop the field so reopening edit shows the default.
+        if (input.targetBot !== undefined) {
+          if (input.targetBot) entry.targetBot = input.targetBot
+          else delete entry.targetBot
+        }
         entry.updatedAt = Date.now()
         snapshot.todos = todos
         snapshot.cards = buildCards()
@@ -872,8 +949,10 @@
           title: entry.title,
           lane: 'in_progress',
           subStatus: '进行中',
+          activityText: '小秘书正在创建首轮编排，稍后转入推进中',
           projects: [],
           branches: [],
+          waitingSince: Date.now(),
           updatedAt: Date.now(),
         })
         sessionCards.unshift(newCard)

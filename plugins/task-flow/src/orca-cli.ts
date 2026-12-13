@@ -186,7 +186,7 @@ export function parsePorcelain(stdout: string): ChangedFile[] {
   return files
 }
 
-/** The columns a binding table may name, mapped from its header cells. */
+/** The columns a binding table may name, mapped from its header cells (legacy 1:1 and new 1:N). */
 const BINDING_COLUMNS: Record<string, keyof BindingRow> = {
   session_id: 'sessionId',
   session: 'sessionId',
@@ -194,8 +194,28 @@ const BINDING_COLUMNS: Record<string, keyof BindingRow> = {
   target_address: 'targetAddress',
   target_chat_id: 'targetChatId',
   target_chat: 'targetChatId',
+  target_bot: 'targetBot',
+  is_active_focus: 'isActiveFocus',
+  role_topic: 'roleTopic',
+  current_action: 'currentAction',
+  updated_at: 'updatedAt',
   subject: 'subject',
   note: 'note',
+}
+
+/** The 1:N protocol collapsed the transitional `waiting_bot` into `working`. */
+export function normalizeBindingStatus(status: string | undefined): string | undefined {
+  const value = (status ?? '').trim().toLowerCase()
+  if (value.length === 0) return undefined
+  return value === 'waiting_bot' ? 'working' : value
+}
+
+function parseFocus(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined
+  const text = value.trim().toLowerCase()
+  if (['true', '1', 'yes', 'y', '是', '焦点'].includes(text)) return true
+  if (['false', '0', 'no', 'n', '否'].includes(text)) return false
+  return undefined
 }
 
 function cellsOf(line: string): string[] {
@@ -233,13 +253,20 @@ export function parseBindingTable(markdown: string): BindingRow[] {
     })
     const sessionId = row.sessionId
     if (!sessionId) continue
+    const focus = parseFocus(row.isActiveFocus)
+    const status = normalizeBindingStatus(row.status)
     rows.push({
       sessionId,
-      ...(row.status ? { status: row.status } : {}),
+      ...(status ? { status } : {}),
       ...(row.targetAddress ? { targetAddress: row.targetAddress } : {}),
       ...(row.targetChatId ? { targetChatId: row.targetChatId } : {}),
+      ...(row.targetBot ? { targetBot: row.targetBot } : {}),
+      ...(row.roleTopic ? { roleTopic: row.roleTopic } : {}),
+      ...(row.currentAction ? { currentAction: row.currentAction } : {}),
+      ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
       ...(row.subject ? { subject: row.subject } : {}),
       ...(row.note ? { note: row.note } : {}),
+      ...(focus !== undefined ? { isActiveFocus: focus } : {}),
     })
   }
   return rows

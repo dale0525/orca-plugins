@@ -64,6 +64,8 @@ type FakeState = {
    * cycle is already mailing. One-shot on purpose: nothing else can queue behind a held handoff.
    */
   handoffGate: { promise: Promise<void> } | null
+  /** Narrows which handoff the gate holds; null holds the very next one (the old behaviour). */
+  handoffGateWhen: ((input: HandoffInput) => boolean) | null
 }
 
 function cleanProbe(path: string, branch: string): GitProbe {
@@ -146,6 +148,7 @@ function state(): FakeState {
     probeInPoll: 0,
     probesHeld: 0,
     handoffGate: null,
+    handoffGateWhen: null,
   }
 }
 
@@ -214,9 +217,11 @@ function fakeCli(target: FakeState): OrcaCli {
       target.handoffs.push(clone(input))
       if (target.handoffError !== null) return { ok: false, message: target.handoffError }
       const gate = target.handoffGate
-      // Disarm before awaiting, so a later handoff never waits on a gate that was already released.
-      target.handoffGate = null
-      if (gate) await gate.promise
+      if (gate && (!target.handoffGateWhen || target.handoffGateWhen(input))) {
+        // Disarm before awaiting, so a later handoff never waits on a gate that was already released.
+        target.handoffGate = null
+        await gate.promise
+      }
       return { ok: true, message: 'chat-closeout' }
     },
     async openChat(botId, chatId) {
@@ -1548,9 +1553,32 @@ test('starting a todo creates a new orchestrator chat and removes the todo', asy
     assert.equal(target.handoffs.length, 1)
     assert.equal(target.handoffs[0]?.chat, 'new', 'the new chat is created via --chat new, never bot new-chat')
     assert.equal(target.handoffs[0]?.subject, '一键开始')
-    assert.equal(target.handoffs[0]?.body, '正文内容')
+    assert.equal(target.handoffs[0]?.body, '一键开始\n\n正文内容', 'the title is never dropped, the description is appended')
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.ok(!snapshot.cards.some((card) => card.todo?.id === id), 'the started todo leaves「待分配」')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a todo with a target bot and no description keeps the title and names the bot on line one', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const created = await worker.request('taskflow.createTodo', {
+      title: '调研竞品',
+      targetBot: '调研专家',
+    })
+    assert.equal(created.todo?.targetBot, '调研专家')
+    const start = await worker.request('taskflow.startTodo', { id: created.todo?.id as string })
+    assert.equal(start.ok, true)
+    assert.equal(
+      target.handoffs[0]?.body,
+      '请交给 调研专家 处理：\n调研竞品',
+      'the target bot is named and the title is never dropped',
+    )
   } finally {
     await worker.deactivate()
   }
@@ -1781,9 +1809,10 @@ test('a downstream status report to the orchestrator gets the three-state hint',
     assert.equal(decision.kind, 'continue')
     if (decision.kind !== 'continue') return
     assert.ok(decision.event.prompt.includes('[task-flow-orchestrator-state:v1]'), 'the hint is appended')
-    assert.ok(decision.event.prompt.includes('waiting_bot'))
+    assert.ok(decision.event.prompt.includes('working'))
     assert.ok(decision.event.prompt.includes('blocked'))
     assert.ok(decision.event.prompt.includes('waiting_user'))
+    assert.ok(decision.event.prompt.includes('done'))
 
     // A handoff (a dispatch, not a reply) and the watchdog's own mail never carry the hint.
     const handoff = status.replace('(status)', '(handoff)')
@@ -2147,5 +2176,148 @@ test('the runtime reads a Bot face from the profile database once per refresh', 
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('reclaiming a card auto-unbinds the secretary exactly once', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(
+      target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:cleanup]')).length,
+      1,
+      'the cleanup handoff went to the downstream chat, not the secretary',
+    )
+    // Close the downstream chat so the tracked cleanup reclaims this poll.
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+    ]
+    await runtime()?.refresh()
+    const unbinds = target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]'))
+    assert.equal(unbinds.length, 1, 'a reclaim fires exactly one finish-line unbind')
+    assert.equal(unbinds[0]?.bot, 'Orch')
+    assert.equal(unbinds[0]?.chat, 'chat-root')
+    // A further refresh must not re-mail it.
+    await runtime()?.refresh()
+    assert.equal(
+      target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')).length,
+      1,
+      'the unboundSent guard stops a second unbind',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/* ------------------------------------------------------------------ 0.5.0 review fixes */
+
+test('editing a todo can clear targetBot back to the auto decision', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const created = await worker.request('taskflow.createTodo', {
+      title: '带首轮 Bot',
+      description: '',
+      targetBot: 'PM',
+    })
+    assert.equal(created.todo?.targetBot, 'PM')
+    const id = created.todo?.id as string
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.match(
+      snapshot.cards.find((card) => card.todo?.id === id)?.activityText ?? '',
+      /PM/,
+      'the card names the first-round bot before it is cleared',
+    )
+
+    const cleared = await worker.request('taskflow.updateTodo', { id, targetBot: '' })
+    assert.equal(cleared.ok, true)
+    assert.equal(cleared.todo?.targetBot, undefined, 'an empty string clears the stored bot')
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.doesNotMatch(
+      snapshot.cards.find((card) => card.todo?.id === id)?.activityText ?? '',
+      /PM/,
+      'the cleared target no longer leaks into the card text',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('opening a chat without a bot id fills the session handle and the configured orchestrator bot', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    worker.host.respond('terminal.focus', { focused: false })
+    const answer = await worker.request('taskflow.openNode', { chatId: 'chat-unknown' })
+    assert.equal(answer.ok, true)
+    const calls = worker.host.callsOf('terminal.focus') as { terminalId?: string }[]
+    assert.equal(calls.at(-1)?.terminalId, 'orca_session_id:chat-unknown')
+    assert.deepEqual(target.opened, [{ botId: 'bot-orch', chatId: 'chat-unknown' }])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('an unbind in flight never overwrites a card a person dragged back out', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    // No orchestrator setting: the root tab is not in the open set, and without an orchestrator the
+    // open-set filter stays fail-open so the card survives the settled worker (same as the reclaim test).
+    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    // Close the downstream chat so the next poll reclaims and mails the finish-line unbind.
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+    ]
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.handoffGate = { promise: held }
+    // Hold only the finish-line unbind: an earlier cleanup handoff in the same poll passes through.
+    target.handoffGateWhen = (input) => (input.subject ?? '').includes('[task-flow:unbind]')
+    const safety = setTimeout(() => release(), 500)
+    const poll = runtime()?.refresh()
+    for (
+      let attempt = 0;
+      attempt < 200 && !target.handoffs.some((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]'));
+      attempt += 1
+    ) {
+      await delay(5)
+    }
+    assert.ok(
+      target.handoffs.some((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')),
+      'the unbind mail is in flight',
+    )
+
+    // The person drags the card back out while that mail is being awaited. The handler clears the
+    // stored cleanup before its own refresh, so start it and let it reach that point before releasing.
+    const movedPromise = worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'in_progress' })
+    await delay(20)
+    release()
+    const moved = await movedPromise
+    assert.equal(moved.ok, true, 'the drag-out lands while the unbind mail is still in flight')
+    await poll
+    clearTimeout(safety)
+    target.handoffGate = null
+    target.handoffGateWhen = null
+
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { unboundSent?: boolean } }>
+    }
+    assert.equal(persisted.cards?.['chat-root']?.cleanup, undefined, 'the stale pass never writes unboundSent back')
+    // A fresh read: the in-flight poll republished the stale「已完成」snapshot after the drag-out.
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.notEqual(snapshot.cards.find((card) => card.cardId === 'chat-root')?.lane, 'done')
+  } finally {
+    await worker.deactivate()
   }
 })

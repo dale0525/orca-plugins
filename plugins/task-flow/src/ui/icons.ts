@@ -15,6 +15,7 @@ export type IconName =
   | 'close'
   | 'folder'
   | 'check-circle'
+  | 'check'
   | 'move-in'
   | 'robot'
   | 'plus'
@@ -42,6 +43,7 @@ const PATHS: Record<IconName, string> = {
   folder:
     '<path d="M3 8.2V6.4A1.4 1.4 0 0 1 4.4 5h4.2l1.8 2.2h9.2A1.4 1.4 0 0 1 21 8.6v9A1.4 1.4 0 0 1 19.6 19H4.4A1.4 1.4 0 0 1 3 17.6z"/>',
   'check-circle': '<circle cx="12" cy="12" r="8.6"/><path d="M8.4 12.2l2.6 2.6 4.8-5.2"/>',
+  check: '<path d="M4.8 12.6l4.6 4.6 9.8-10.4"/>',
   'move-in': '<path d="M3.6 13.6v4.6a1.8 1.8 0 0 0 1.8 1.8h13.2a1.8 1.8 0 0 0 1.8-1.8v-4.6"/><path d="M12 3.6v9.8"/><path d="M8.4 9.8 12 13.4l3.6-3.6"/>',
   robot:
     '<rect x="3.6" y="7.4" width="16.8" height="11.4" rx="2.6"/><path d="M12 7.4V4.2"/><circle cx="12" cy="3.2" r="1.2"/><path d="M8.6 12v1.8"/><path d="M15.4 12v1.8"/><path d="M1.6 11.4v3.6"/><path d="M22.4 11.4v3.6"/>',

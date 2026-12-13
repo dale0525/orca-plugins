@@ -36,6 +36,15 @@
   --tf-planned: #1d4ed8;
   --tf-confirm: #166534; /* 待确认/needs_you → 绿 */
   --tf-idle: var(--orca-muted-foreground);
+  /* 4A delivered de-emphasis: a darker surface + soft border, never a low whole-card opacity.
+     Every text colour below keeps 100% opacity and clears WCAG AA (≥ 4.5:1) on that surface. */
+  --tf-delivered-surface: color-mix(in srgb, var(--orca-muted) 70%, var(--orca-background) 30%);
+  --tf-delivered-border: color-mix(in srgb, var(--orca-border) 72%, var(--tf-line-static) 28%);
+  --tf-delivered-title: #4b5563;
+  --tf-delivered-status: #57606a;
+  --tf-delivered-meta: #4b5563;
+  /* The blocked duration keeps a high-contrast red in light mode; dark uses #fca5a5 at 100%. */
+  --tf-danger-strong: #b91c1c;
 
   --tf-working-soft: color-mix(in srgb, var(--tf-working) 12%, transparent);
   --tf-working-line: color-mix(in srgb, var(--tf-working) 32%, transparent);
@@ -79,6 +88,13 @@ html.dark {
   --tf-planned: #60a5fa;
   --tf-confirm: #4ade80;
   --tf-idle: #94a3b8;
+  /* 4A: darker surface + ~#2d3542 border, 100%-opacity AA grey text (title/status/meta). */
+  --tf-delivered-surface: #12151c;
+  --tf-delivered-border: #2d3542;
+  --tf-delivered-title: #c2c6d6;
+  --tf-delivered-status: #94a3b8;
+  --tf-delivered-meta: #8c909f;
+  --tf-danger-strong: #fca5a5;
 }
 
 *,

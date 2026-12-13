@@ -1,6 +1,18 @@
 # Task Flow
 
-编排会话关联面板 + 5 列全宽 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起把体验升级为三视图落地：**右侧会话流面板**、**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**、**创建 / 编辑待办弹窗**。0.4.0 把右侧面板重构为 **regia 风格的自顶向下三层头像节点 DAG**（编排根卡 → 下游 Bot 网格 → 活跃 Worker 堆栈），并把顶栏会话下拉收口为「只列编排 Bot 当前可见的打开标签」。
+编排会话关联面板 + 5 列全宽 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起把体验升级为三视图落地：**右侧会话流面板**、**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**、**创建 / 编辑待办弹窗**。0.4.0 把右侧面板重构为 **regia 风格的自顶向下三层头像节点 DAG**（编排根卡 → 下游 Bot 网格 → 活跃 Worker 堆栈），并把顶栏会话下拉收口为「只列编排 Bot 当前可见的打开标签」。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 A 的 1:N DAG、视图 B 的纯净 5 泳道看板、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。
+
+## 0.5.0 · 1:N 编排体验
+
+- **5 泳道收口为 2A 顺序**：`待办`（灰点）| `推进中`（琥珀呼吸点）| `待你确认`（绿点）| `异常阻塞`（红点）| `已完成`（绿勾）。普通 `waiting` 不再进「异常阻塞」，只有真实故障（绑定异常 / Worker 失败 / 清理受阻 / `hasBlockingFault`）才抬升；其余等待折叠进「推进中」。计数仍按可见卡片实时计算。
+- **视图 A · 1:N DAG**：Layer 1 编排根卡显示 32×32 真实方头像 + 去掉 `[小秘书转]` 前缀的干净标题 + 纯中文聚合状态（推进中 / 待你确认 / 异常阻塞 / 已完成）+ 时长；Layer 2 下游 Bot 网格（1 个居中 / 2 个两列 / 3+ 自动两列）每卡为「头像 + Bot 名 + 4 态中文徽章（推进中 / 等你拍板 / 异常阻塞 / 本轮已交付）+ 1–2 行 `activityText`（2 行截断 + `title`）+ 时长」，`isActiveFocus` 轻量「当前对话」角标，选中用不改布局的 `box-shadow` 环，同行卡片 `align-items: stretch` 齐底。**4A 交付降噪**：绝不整卡降 `opacity`，改为更暗底色 + `#2d3542` 1px 软边框 + 灰头像框，文字 100% 不透明且双主题 ≥ 4.5:1；连到已交付节点的静止走线仍为 `--tf-line-static` 灰虚线 + 5×5px 方端。Layer 3 只列未结束 Worker 的人话任务名 + `推进中` + 时长；3+ 下游换行时走线经外侧走廊，不压下方 Bot 卡。
+- **视图 B · 1:N 主卡**：头部标题（2 行截断 + `title`）+ 中文状态徽章；副行为项目微标（带 `title`）+ 阶段时长（`运行 14m` / `已等你 2h` / `阻塞 28m`，阻塞态 100% 不透明 `#fca5a5` / 亮色 `--tf-danger`）+ 参与者头像组（**正间距 4–6px**，≤1280px 收到 `4px`，绝不因负边距裁掉 6px 状态点）；中部 `activityText` 软底（推进中软琥珀底 / 待你确认绿软框 / 异常阻塞红软框）；活动下游为紧凑行（头像 + Bot 名 + 中文状态 + 单行活动 + `N 个 Worker 运行中`），点击原地展开详情并「查看现场」；**4A** 已交付参与者折叠成一行「已交付：调研专家、UI 设计师 ▸」，展开态跨 15s 轮询保持。
+- **3A 整卡点击与完成收尾**：单击主卡（内嵌按钮除外）即聚焦/打开该编排会话并同步右侧面板选中；非「待办」/「已完成」卡片右下角有轻量「✓ 完成收尾」（≥ 26px，`stopPropagation()`，走与拖拽同一套 `moveToDone` 脏态预检）。
+- **5B 留在看板的 Toast**：从待办「开始」或拖入「推进中」建会话后**不跳走**，底部居中悬浮 `已创建编排会话「<标题>」` + 高对比「立即前往对话」（用返回的 `newChatId` 跳转）+ ≥24×24px 关闭；每个泳道滚动区留 `padding-bottom: 64px`，Toast 不会盖住卡片。
+- **视图 D · 指定首轮处理 Bot**：创建/编辑待办弹窗新增「指定首轮处理 Bot（可选）」`<select>`，默认「由小秘书自动判断」，选项来自 `snapshot.bots` 的真实中文 Bot 名（排除编排 Bot、不出现模型名），`targetBot` 随创建/编辑透传；提示改为「创建后加入「待办」列，点击「开始」即可在后台创建编排会话并留在当前看板。」
+- **视图 C · 收尾影响面**：受影响会话逐条列出整棵 1:N 树下所有未关闭的下游会话（`planned` 文案改为「将解除后台保活」/「将关闭」），并说明收尾后会自动解除该编排会话的全部下游绑定。
+- **快照瘦身与解绑**：resident 快照剥离深层 `tree.nodes` 历史与全部 `changedFiles`（收尾预检时重探），`cards[].workers` 只留活跃/未结；`Buffer.byteLength > 200KiB` 时硬裁剪并记 `orca.log`（宿主上限 256KiB）。清理到 `reclaimed` 或不再有 `pendingChatIds` 时发一次解绑，由 `cleanup.unboundSent` 去重；`closing_out` 仍有待办时不解绑。
+
 
 ## 0.4.2 巡检零噪：自动处理完的项目不再展示
 
@@ -121,7 +133,7 @@
 
 ## 5 列状态机
 
-优先级从高到低：`done` → `needs_confirm` → `blocked` → `in_progress` → `unassigned`。
+优先级从高到低：`done` → `blocked` → `needs_confirm` → `in_progress` → `unassigned`。
 
 4 类漂移预警：`target_chat_closed_but_bound`、`reply_arrived_unrelayed`、`item_in_progress_without_worker`、`downstream_needs_you_noise`。
 
@@ -136,7 +148,7 @@ orca plugin check plugins/task-flow
 
 ## 设计稿与本地预览
 
-- 四张 Stitch 定稿 HTML 在仓库根 `docs/design/`（`49f698b0…` 视图 A 0.4.0 自顶向下头像节点 DAG / `8e4ef86d…` 视图 B 5 列全宽看板 / `3124c385…` 视图 D 创建待办弹窗 / `26c32d16…` 视图 C 收尾保护弹窗），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。
+- 四张 Stitch 定稿 HTML 在仓库根 `docs/design/`（`ac06f1a6…` 视图 A 0.5.0 右侧 1:N DAG / `98386765…` 视图 B 纯净 5 泳道看板 / `c1a9fcfa…` 视图 D 创建待办弹窗 / `26c32d16…` 视图 C 收尾保护弹窗），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。
 - 两个界面都是**无构建的原生 CSS**（无 `node_modules/`、安装期不构建）：颜色只来自 Orca 注入的 `--orca-*` 变量，语义状态色在 `src/ui/base.css` 里按明暗双主题各定义一次；几何、字号、圆角与间距逐像素对齐定稿稿。
 - 真实浏览器预览（数据来自 `sources/task-flow/preview/mock.js`，只在本地跑，不进入插件运行时与安装包）：
 
@@ -144,7 +156,7 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator`、`?open=modal|todo|drawer|watchdog`。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
+预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator`、`?open=modal|todo|toast|drawer|watchdog`。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
 
 ## 已知边界
 

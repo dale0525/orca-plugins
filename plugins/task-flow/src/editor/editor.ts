@@ -7,6 +7,7 @@ import {
   LANES,
   LANE_TITLES,
   type BoardCard,
+  type CardParticipant,
   type CloseoutInspection,
   type FlowCardNode,
   type FlowCardStatus,
@@ -21,13 +22,12 @@ import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
   escapeHtml,
   flowStatusMeta,
+  formatDuration,
   itemStatusLabel,
   laneDotClass,
-  relativeTime,
   todoClock,
   workerLabel,
   workerLine,
-  type FlowStatusTone,
 } from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 
@@ -81,12 +81,15 @@ let dropLane: LaneId | null = null
 /** A poll that lands mid-drag defers the column rebuild until the drag ends. */
 let pendingColumnsRender = false
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let toastAction: (() => void) | null = null
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
 /** Todo ids a start request is already running for, so a double click cannot create two chats. */
 const startingTodoIds = new Set<string>()
-/** Embedded downstream items the person expanded; survives the 15s poll because it is module state. */
-const expandedNodes = new Set<string>()
+/** Downstream branches the person expanded; survives the 15s poll because it is module state. */
+const expandedBranches = new Set<string>()
+/** Per-card「已交付」fold state, keyed by cardId so it too survives polling. */
+const expandedDelivered = new Set<string>()
 
 type ModalState = { cardId: string; inspection: CloseoutInspection }
 let modal: ModalState | null = null
@@ -95,7 +98,14 @@ let modalError: string | null = null
 let modalTierB = false
 let modalLastFocus: HTMLElement | null = null
 
-type TodoModalState = { mode: 'create' | 'edit'; id?: string; title: string; description: string }
+type TodoModalState = {
+  mode: 'create' | 'edit'
+  id?: string
+  title: string
+  description: string
+  /** Optional first-round bot name; empty means「由小秘书自动判断」. */
+  targetBot: string
+}
 let todoModal: TodoModalState | null = null
 /** Whether the todo modal's DOM is currently built, so a poll never rewrites it and steals input. */
 let todoModalRendered = false
@@ -175,27 +185,6 @@ function anyFilterActive(): boolean {
   return query.trim().length > 0 || repoFilterValue !== 'all'
 }
 
-function dotForTone(tone: FlowStatusTone): string {
-  switch (tone) {
-    case 'success':
-      return 'tf-dot--success'
-    case 'danger':
-      return 'tf-dot--danger'
-    case 'warning':
-      return 'tf-dot--warning'
-    case 'planned':
-      return 'tf-dot--planned'
-    case 'confirm':
-      return 'tf-dot--confirm'
-    case 'working':
-      return 'tf-dot--working'
-    case 'blocked':
-      return 'tf-dot--blocked'
-    default:
-      return 'tf-dot--idle'
-  }
-}
-
 /** The orchestrator card's own status, derived from its lane and cleanup progress. */
 function orchStatus(card: BoardCard): FlowCardStatus {
   switch (card.lane) {
@@ -214,9 +203,9 @@ function orchStatus(card: BoardCard): FlowCardStatus {
   }
 }
 
-function statusBadge(status: FlowCardStatus): string {
+function statusBadge(status: FlowCardStatus, label?: string): string {
   const meta = flowStatusMeta(status)
-  return `<span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>`
+  return `<span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(label ?? meta.label)}</span>`
 }
 
 /* ------------------------------------------------------------------ card rendering */
@@ -271,50 +260,161 @@ function todoCardHtml(card: BoardCard): string {
   </article>`
 }
 
-function embeddedBody(node: FlowCardNode, agentLabel: string, project: string, time: string): string {
-  const projectLine = project
-    ? `<div class="tf-embedded__project tf-mono-sm tf-truncate" title="${escapeHtml(project)}">${escapeHtml(project)}</div>`
-    : ''
-  return `<div class="tf-embedded__body">
-    <div class="tf-embedded__full" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</div>
-    <div class="tf-embedded__meta tf-mono-sm" title="${escapeHtml(agentLabel || '—')}">${escapeHtml(agentLabel || '—')}</div>
-    <div class="tf-embedded__meta tf-mono-sm tf-muted">${escapeHtml(time)}</div>
-    ${projectLine}
-    <button class="tf-embedded__open" type="button" data-action="open-node" data-node-id="${escapeHtml(node.nodeId)}">${icon('arrow-right', 13)}打开对话</button>
+function participantNode(card: BoardCard, chatId: string): FlowCardNode | undefined {
+  return card.embeddedNodes.find((node) => node.focusTarget.chatId === chatId)
+}
+
+/** `运行 14m` / `已等你 2h` / `阻塞 28m`: one phase clock, tinted by lane. */
+function phaseClock(card: BoardCard): { text: string; tone: string } {
+  const since = card.waitingSince || card.updatedAt || 0
+  // A missing/zero stamp must never render as a 57-year runtime.
+  if (!Number.isFinite(since) || since <= 0) return { text: '—', tone: 'idle' }
+  const elapsed = formatDuration(Math.max(0, Date.now() - since))
+  switch (card.lane) {
+    case 'blocked':
+      return { text: `阻塞 ${elapsed}`, tone: 'danger' }
+    case 'needs_confirm':
+      return { text: `已等你 ${elapsed}`, tone: 'confirm' }
+    case 'in_progress':
+      return { text: `运行 ${elapsed}`, tone: 'working' }
+    case 'done':
+      return { text: '已完成', tone: 'idle' }
+    default:
+      return { text: '待开始', tone: 'idle' }
+  }
+}
+
+/** The 1:N participant face group: a positive gap, never a negative overlap that clips dots. */
+function participantAvatars(card: BoardCard): string {
+  if (card.participants.length === 0) return ''
+  const faces = card.participants
+    .map(
+      (participant) =>
+        `<span class="tf-participant-avatar${participant.isDelivered ? ' is-delivered' : ''}" title="${escapeHtml(participant.botName)}">${avatarHtml(participant.avatar, 'sm')}</span>`,
+    )
+    .join('')
+  return `<span class="tf-orch-avatars" aria-label="下游 Bot">${faces}</span>`
+}
+
+/** The expanded detail of one active branch: full activity, worktree, workers and「查看现场」. */
+function branchDetailHtml(card: BoardCard, participant: CardParticipant): string {
+  if (!expandedBranches.has(participant.chatId)) return ''
+  const node = participantNode(card, participant.chatId)
+  const project = node ? [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ') : ''
+  const workers = card.embeddedNodes
+    .filter(
+      (entry) => entry.kind === 'worker' && entry.parentNodeId === `session:${participant.chatId}`,
+    )
+    .map((entry) => {
+      const meta = flowStatusMeta(entry.status)
+      const agentLine = [entry.agent, entry.model].filter((part): part is string => Boolean(part)).join(' · ')
+      const elapsed =
+        entry.startedAt && entry.startedAt > 0 ? formatDuration(Date.now() - entry.startedAt) : '—'
+      return `<div class="tf-branch__worker">
+        <div class="tf-branch__worker-row">
+          <span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>
+          <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</span>
+        </div>
+        <div class="tf-branch__worker-row">
+          ${agentLine ? `<span class="tf-branch__worker-meta tf-truncate" title="${escapeHtml(agentLine)}">${escapeHtml(agentLine)}</span>` : ''}
+          <span class="tf-branch__worker-time">${escapeHtml(elapsed)}</span>
+        </div>
+      </div>`
+    })
+    .join('')
+  return `<div class="tf-branch__detail">
+    <p class="tf-branch__detail-text">${escapeHtml(participant.activityText)}</p>
+    ${project ? `<div class="tf-branch__detail-meta tf-mono-sm" title="${escapeHtml(project)}">${escapeHtml(project)}</div>` : ''}
+    ${workers}
+    <button class="tf-branch__open" type="button" data-action="focus-chat" data-chat-id="${escapeHtml(participant.chatId)}" data-bot-id="${escapeHtml(participant.botId ?? '')}">${icon('arrow-right', 13)}查看现场</button>
   </div>`
 }
 
-function embeddedRow(node: FlowCardNode): string {
-  const expanded = expandedNodes.has(node.nodeId)
-  const meta = flowStatusMeta(node.status)
-  const agentLabel = node.agent && node.model ? `${node.agent} · ${node.model}` : node.agent ?? node.model ?? ''
-  const project = [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ')
-  const time = relativeTime(node.startedAt ?? node.lastActivityAt, Date.now())
-  return `<div class="tf-embedded__item" data-node-id="${escapeHtml(node.nodeId)}">
-    <button class="tf-embedded__row" type="button" data-action="toggle-node" data-node-id="${escapeHtml(node.nodeId)}" aria-expanded="${expanded ? 'true' : 'false'}" title="${escapeHtml(node.title)}">
-      ${avatarHtml(node.avatar, 'sm')}
-      <span class="tf-embedded__title tf-truncate">${escapeHtml(node.title)}</span>
-      <span class="tf-dot tf-dot--7 ${dotForTone(meta.tone)}"></span>
-      <span class="tf-embedded__caret">${icon(expanded ? 'chevron-down' : 'chevron-right', 14)}</span>
+/** One compact active downstream branch row; clicking it expands the detail inline. */
+function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
+  const expanded = expandedBranches.has(participant.chatId)
+  const meta = flowStatusMeta(participant.status)
+  const workers =
+    participant.activeWorkerCount > 0
+      ? `<span class="tf-branch__workers">${participant.activeWorkerCount} 个 Worker 运行中</span>`
+      : ''
+  return `<div class="tf-branch${participant.isActiveFocus ? ' is-focus' : ''}" data-chat-id="${escapeHtml(participant.chatId)}">
+    <button class="tf-branch__row" type="button" data-action="toggle-branch" data-chat-id="${escapeHtml(participant.chatId)}" aria-expanded="${expanded ? 'true' : 'false'}">
+      ${avatarHtml(participant.avatar, 'sm')}
+      <span class="tf-branch__text">
+        <span class="tf-branch__top">
+          <span class="tf-branch__name tf-truncate" title="${escapeHtml(participant.botName)}">${escapeHtml(participant.botName)}</span>
+          <span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>
+        </span>
+        <span class="tf-branch__activity tf-truncate" title="${escapeHtml(participant.activityText)}">${escapeHtml(participant.activityText)}</span>
+        ${workers}
+      </span>
+      <span class="tf-branch__caret">${icon(expanded ? 'chevron-down' : 'chevron-right', 14)}</span>
     </button>
-    ${expanded ? embeddedBody(node, agentLabel, project, time) : ''}
+    ${branchDetailHtml(card, participant)}
   </div>`
 }
 
-function embeddedList(card: BoardCard): string {
-  if (card.embeddedNodes.length === 0) return ''
-  return `<div class="tf-embedded">${card.embeddedNodes.map(embeddedRow).join('')}</div>`
+/** 4A: every delivered branch folds into one row「已交付：A、B ▸」that expands inline. */
+function deliveredRowHtml(card: BoardCard): string {
+  const delivered = card.participants.filter((participant) => participant.isDelivered)
+  if (delivered.length === 0) return ''
+  const expanded = expandedDelivered.has(card.cardId)
+  const names = delivered.map((participant) => participant.botName).join('、')
+  const list = expanded
+    ? delivered
+        .map(
+          (participant) => `<div class="tf-delivered__item">
+            ${avatarHtml(participant.avatar, 'sm')}
+            <span class="tf-delivered__name tf-truncate" title="${escapeHtml(participant.botName)}">${escapeHtml(participant.botName)}</span>
+            <span class="tf-delivered__activity tf-truncate" title="${escapeHtml(participant.activityText)}">${escapeHtml(participant.activityText)}</span>
+          </div>`,
+        )
+        .join('')
+    : ''
+  return `<div class="tf-delivered">
+    <button class="tf-delivered__row" type="button" data-action="toggle-delivered" data-card-id="${escapeHtml(card.cardId)}" aria-expanded="${expanded ? 'true' : 'false'}">
+      <span class="tf-delivered__text tf-truncate" title="已交付：${escapeHtml(names)}">已交付：${escapeHtml(names)}</span>
+      ${icon(expanded ? 'chevron-down' : 'chevron-right', 13)}
+    </button>
+    ${list ? `<div class="tf-delivered__list">${list}</div>` : ''}
+  </div>`
 }
 
 function orchidCardHtml(card: BoardCard): string {
   const selected = snapshot?.focus.chatId === card.orchestratorChatId
-  const summaryText =
-    card.lane === 'needs_confirm' || card.lane === 'blocked' ? card.confirmSummary || card.subStatus : ''
-  const summaryTone = card.lane === 'blocked' ? 'danger' : 'confirm'
-  const summary = summaryText
-    ? `<div class="tf-orch-summary tf-orch-summary--${summaryTone} tf-clamp-2" title="${escapeHtml(summaryText)}">${escapeHtml(summaryText)}</div>`
+  const clock = phaseClock(card)
+  const project = card.projects[0]
+  const projectTitle = [card.projects.join(' · '), card.branches.join(' · ')]
+    .filter((part) => part.length > 0)
+    .join(' ｜ ')
+  const projectBadge = project
+    ? `<span class="tf-orch-project tf-mono-sm tf-truncate" title="${escapeHtml(projectTitle || project)}">${escapeHtml(project)}</span>`
     : ''
+  const activity = card.activityText || card.confirmSummary || card.subStatus
+  const activityTone =
+    card.lane === 'blocked'
+      ? 'danger'
+      : card.lane === 'needs_confirm'
+        ? 'confirm'
+        : card.lane === 'in_progress'
+          ? 'working'
+          : 'idle'
+  const branches = card.participants
+    .filter((participant) => !participant.isDelivered)
+    .map((participant) => branchRowHtml(card, participant))
+    .join('')
+  const delivered = deliveredRowHtml(card)
   const cleanup = card.lane === 'done' ? cleanupStrip(card) : ''
+  // A main card in「待你确认」says so itself; only its downstream nodes keep「等你拍板」. A card in
+  // the finish-line transition says「收尾中」instead of the generic「推进中」.
+  const cleaning = card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning'
+  const badgeLabel = cleaning ? '收尾中' : card.lane === 'needs_confirm' ? '待你确认' : undefined
+  // Ruling 3A: every card that is neither「待办」nor「已完成」offers a light「✓ 完成收尾」in its corner.
+  const finish =
+    card.lane !== 'done' && card.lane !== 'unassigned'
+      ? `<div class="tf-orch-card__foot"><button class="tf-orch-card__finish" type="button" data-action="finish-card" data-card-id="${escapeHtml(card.cardId)}" title="先做收尾预检，再决定收尾方式">${icon('check', 13)}完成收尾</button></div>`
+      : ''
   return `<article class="tf-card tf-orch-card${selected ? ' is-selected' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}"
       data-card-id="${escapeHtml(card.cardId)}"
       data-lane="${card.lane}"
@@ -326,12 +426,23 @@ function orchidCardHtml(card: BoardCard): string {
       aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}">
     <div class="tf-orch-card__head">
       ${avatarHtml(card.avatar, 'lg')}
-      <h3 class="tf-title-sm tf-orch-card__title tf-clamp-2" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</h3>
-      ${statusBadge(orchStatus(card))}
+      <div class="tf-orch-card__ident">
+        <div class="tf-orch-card__title-row">
+          <h3 class="tf-title-sm tf-orch-card__title tf-clamp-2" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</h3>
+          ${statusBadge(orchStatus(card), badgeLabel)}
+        </div>
+        <div class="tf-orch-card__sub">
+          ${projectBadge}
+          <span class="tf-orch-clock tf-orch-clock--${clock.tone}">${escapeHtml(clock.text)}</span>
+          ${participantAvatars(card)}
+        </div>
+      </div>
     </div>
-    ${summary}
+    <div class="tf-orch-activity tf-orch-activity--${activityTone} tf-clamp-2" title="${escapeHtml(activity)}">${escapeHtml(activity)}</div>
+    ${branches ? `<div class="tf-branches">${branches}</div>` : ''}
+    ${delivered}
     ${cleanup}
-    ${embeddedList(card)}
+    ${finish}
   </article>`
 }
 
@@ -353,7 +464,7 @@ function columnIndicator(lane: LaneId): string {
     case 'in_progress':
       return `<span class="tf-dot tf-dot--8 tf-dot--working tf-pulse"></span>`
     case 'blocked':
-      return `<span class="tf-dot tf-dot--8 tf-dot--blocked"></span>`
+      return `<span class="tf-dot tf-dot--8 tf-dot--danger"></span>`
     case 'needs_confirm':
       return `<span class="tf-dot tf-dot--8 tf-dot--confirm"></span>`
     case 'done':
@@ -504,13 +615,33 @@ function render(): void {
 
 /* ------------------------------------------------------------------ toast */
 
+/** A plain, non-blocking status line. */
 function showToast(message: string, ms = 3000): void {
+  toastAction = null
   if (toastTimer) clearTimeout(toastTimer)
+  toastElement.innerHTML = ''
   toastElement.textContent = message
   toastElement.classList.remove('tf-hidden')
-  toastTimer = setTimeout(() => {
-    toastElement.classList.add('tf-hidden')
-  }, ms)
+  toastTimer = setTimeout(hideToast, ms)
+}
+
+/** Ruling 5B: a bottom-centred floating toast with a high-contrast jump action and a ≥24px close. */
+function showActionToast(message: string, actionLabel: string, onAction: () => void, ms = 8000): void {
+  if (toastTimer) clearTimeout(toastTimer)
+  toastAction = onAction
+  toastElement.innerHTML = `<span class="tf-toast__text">${escapeHtml(message)}</span>` +
+    `<button class="tf-toast__action" type="button" data-role="toast-action">${escapeHtml(actionLabel)}</button>` +
+    `<button class="tf-toast__close" type="button" data-role="toast-close" aria-label="关闭" title="关闭">${icon('close', 13)}</button>`
+  toastElement.classList.remove('tf-hidden')
+  toastTimer = setTimeout(hideToast, ms)
+}
+
+function hideToast(): void {
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = null
+  toastAction = null
+  toastElement.classList.add('tf-hidden')
+  toastElement.innerHTML = ''
 }
 
 /* ------------------------------------------------------------------ board lock */
@@ -604,7 +735,8 @@ function sessionsSection(inspection: CloseoutInspection): string {
     .filter((session) => !session.closed)
     .map((session) => {
       const item = session.primaryItem
-      const statusText = item?.status === 'planned' ? 'Planned' : item ? itemStatusLabel(item.status) : ''
+      const statusText =
+        item?.status === 'planned' ? '将解除后台保活' : item ? itemStatusLabel(item.status) : ''
       const itemLabel = item ? `${item.number !== null ? `#${item.number} · ` : ''}${statusText}` : ''
       return `<div class="tf-modal__row">
         <div class="tf-modal__row-main">
@@ -630,6 +762,7 @@ function sessionsSection(inspection: CloseoutInspection): string {
   if (!rows && !workerRows) return ''
   return `<section class="tf-modal__section">
     <h3 class="tf-modal__section-title">受影响会话与 Worker</h3>
+    <p class="tf-modal__section-hint">收尾完成后会自动解除该编排会话的全部下游绑定。</p>
     <div class="tf-modal__group">${rows}${workerRows}</div>
   </section>`
 }
@@ -748,6 +881,21 @@ function updateTodoSubmitState(): void {
   submit.disabled = todoBusy || titleInput.value.trim().length === 0
 }
 
+function botSelectOptions(selected: string): string {
+  const bots = snapshot?.bots ?? []
+  const orchestrator = (snapshot?.settings.orchestratorBot ?? '').trim().toLowerCase()
+  const options = ['<option value="">由小秘书自动判断</option>']
+  for (const bot of bots) {
+    // Only real bot names, never an agent/model label; the orchestrator itself is not a first-round bot.
+    if (!bot.name) continue
+    if (bot.id.toLowerCase() === orchestrator || bot.name.toLowerCase() === orchestrator) continue
+    options.push(
+      `<option value="${escapeHtml(bot.name)}"${bot.name === selected ? ' selected' : ''}>${escapeHtml(bot.name)}</option>`,
+    )
+  }
+  return options.join('')
+}
+
 function renderTodoModal(force = false): void {
   if (!todoModal) {
     todoModalRoot.innerHTML = ''
@@ -784,7 +932,11 @@ function renderTodoModal(force = false): void {
             <label class="tf-field__label" for="tf-todo-desc-input">补充说明与验收目标（可选）</label>
             <textarea id="tf-todo-desc-input" class="tf-input tf-todo-textarea" rows="4" data-role="todo-desc-input" placeholder="填写背景、约束条件或期望验收标准…">${escapeHtml(todoModal.description)}</textarea>
           </div>
-          <p class="tf-todo-hint">创建后将加入「待分配」列，点击「开始」或拖入「进行中」列即可自动创建编排会话。</p>
+          <div class="tf-field">
+            <label class="tf-field__label" for="tf-todo-bot-input">指定首轮处理 Bot（可选）</label>
+            <select id="tf-todo-bot-input" class="tf-input tf-select" data-role="todo-bot-select">${botSelectOptions(todoModal.targetBot)}</select>
+          </div>
+          <p class="tf-todo-hint">创建后加入「待办」列，点击「开始」即可在后台创建编排会话并留在当前看板。</p>
           ${todoError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(todoError)}</span></div>` : ''}
           <div class="tf-todo-foot">
             <button class="tf-ghost-btn" type="button" data-role="todo-cancel"${todoBusy ? ' disabled' : ''}>取消</button>
@@ -802,7 +954,9 @@ function renderTodoModal(force = false): void {
 function openTodoModal(mode: 'create' | 'edit', card?: BoardCard): void {
   todoModal = {
     mode,
-    ...(mode === 'edit' && card?.todo ? { id: card.todo.id, title: card.todo.title, description: card.todo.description } : { title: '', description: '' }),
+    ...(mode === 'edit' && card?.todo
+      ? { id: card.todo.id, title: card.todo.title, description: card.todo.description, targetBot: card.todo.targetBot ?? '' }
+      : { title: '', description: '', targetBot: '' }),
   }
   todoModalRendered = false
   todoBusy = false
@@ -827,8 +981,10 @@ async function submitTodo(): Promise<void> {
   if (!todoModal || todoBusy) return
   const titleInput = todoModalRoot.querySelector<HTMLInputElement>('[data-role="todo-title-input"]')
   const descInput = todoModalRoot.querySelector<HTMLTextAreaElement>('[data-role="todo-desc-input"]')
+  const botInput = todoModalRoot.querySelector<HTMLSelectElement>('[data-role="todo-bot-select"]')
   const title = titleInput?.value.trim() ?? ''
   const description = descInput?.value ?? ''
+  const targetBot = botInput?.value ?? todoModal.targetBot
   if (title.length === 0) {
     const validation = todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')
     validation?.classList.remove('tf-hidden')
@@ -843,10 +999,11 @@ async function submitTodo(): Promise<void> {
     submit.textContent = todoModal.mode === 'edit' ? '保存中…' : '创建中…'
   }
   try {
+    const submitTarget = { targetBot }
     const answer =
       todoModal.mode === 'edit' && todoModal.id
-        ? await orca.plugin.request('taskflow.updateTodo', { id: todoModal.id, title, description })
-        : await orca.plugin.request('taskflow.createTodo', { title, description })
+        ? await orca.plugin.request('taskflow.updateTodo', { id: todoModal.id, title, description, ...submitTarget })
+        : await orca.plugin.request('taskflow.createTodo', { title, description, ...submitTarget })
     if (!answer.ok) {
       todoBusy = false
       todoError = answer.message ?? '保存失败'
@@ -900,14 +1057,20 @@ async function refreshNow(): Promise<void> {
   renderRefresh()
 }
 
-async function selectCard(card: BoardCard): Promise<void> {
+/** Ruling 3A: one click opens that chat in the middle bar and syncs the right panel's selection. */
+async function openChat(chatId: string, botId?: string | null): Promise<void> {
   try {
-    await orca.plugin.request('taskflow.selectChat', { chatId: card.orchestratorChatId })
+    await orca.plugin.request('taskflow.selectChat', { chatId })
+    await orca.plugin.request('taskflow.openNode', { chatId, ...(botId ? { botId } : {}) })
     await load()
   } catch (failure) {
-    error = `选中会话失败：${failure instanceof Error ? failure.message : String(failure)}`
+    error = `打开会话失败：${failure instanceof Error ? failure.message : String(failure)}`
     renderError()
   }
+}
+
+async function openCard(card: BoardCard): Promise<void> {
+  await openChat(card.orchestratorChatId, card.orchestratorBotId)
 }
 
 async function inspectCard(cardId: string): Promise<void> {
@@ -929,8 +1092,27 @@ async function startTodo(cardId: string): Promise<void> {
   try {
     const answer = await orca.plugin.request('taskflow.startTodo', { id: todo.id }, { timeoutMs: 120_000 })
     startingTodoIds.delete(todo.id)
-    showToast(answer.ok ? answer.message || '已创建编排会话' : answer.message)
     await load(true)
+    const newChatId = answer.ok ? answer.newChatId ?? null : null
+    if (newChatId) {
+      // Ruling 5B: stay on the board; offer a jump in a bottom-centred toast instead of navigating.
+      showActionToast(`已创建编排会话「${todo.title}」`, '立即前往对话', () => {
+        // P1-6: a just-created chat may not be in the snapshot yet. Fall back to any known owner of
+        // that chat, then to the configured orchestrator (id from the bot list, else its name).
+        const target = snapshot?.cards.find((candidate) => candidate.orchestratorChatId === newChatId)
+        const configured = (snapshot?.settings.orchestratorBot ?? '').trim()
+        const configuredId = snapshot?.bots.find(
+          (bot) =>
+            bot.id.toLowerCase() === configured.toLowerCase() ||
+            bot.name.toLowerCase() === configured.toLowerCase(),
+        )?.id
+        const botId =
+          target?.orchestratorBotId ?? botIdForChat(newChatId) ?? configuredId ?? (configured || null)
+        void openChat(newChatId, botId)
+      })
+    } else {
+      showToast(answer.ok ? answer.message || '已创建编排会话' : answer.message)
+    }
   } catch (failure) {
     startingTodoIds.delete(todo.id)
     error = `创建编排会话失败：${failure instanceof Error ? failure.message : String(failure)}`
@@ -957,39 +1139,6 @@ function botIdForChat(chatId: string | null | undefined): string | undefined {
   if (card?.orchestratorBotId) return card.orchestratorBotId
   const node = snapshot.cards.flatMap((entry) => entry.embeddedNodes).find((entry) => entry.focusTarget.chatId === chatId)
   return node?.focusTarget.botId
-}
-
-async function focusFlowNode(nodeId: string): Promise<void> {
-  try {
-    const node = snapshot?.cards.flatMap((card) => card.embeddedNodes).find((entry) => entry.nodeId === nodeId)
-    const answer = await orca.plugin.request('taskflow.focusNode', {
-      nodeId,
-      ...(node ? { focusTarget: node.focusTarget } : {}),
-    })
-    if (answer.ok && answer.highlightedNodeId) {
-      if (snapshot) snapshot = { ...snapshot, focus: { ...snapshot.focus, highlightedNodeId: answer.highlightedNodeId } }
-      showToast('已打开对话')
-    } else if (!answer.ok) {
-      showToast(answer.message || '打开对话失败')
-    }
-  } catch (failure) {
-    error = `打开对话失败：${failure instanceof Error ? failure.message : String(failure)}`
-    renderError()
-  }
-}
-
-function toggleNode(nodeId: string): void {
-  if (expandedNodes.has(nodeId)) expandedNodes.delete(nodeId)
-  else expandedNodes.add(nodeId)
-  // Replace just this item, so expanding never resets the column's scroll position.
-  const item = columns.querySelector<HTMLElement>(`.tf-embedded__item[data-node-id="${CSS.escape(nodeId)}"]`)
-  if (!item) return
-  const node = snapshot?.cards.flatMap((card) => card.embeddedNodes).find((entry) => entry.nodeId === nodeId)
-  if (!node) return
-  const holder = document.createElement('div')
-  holder.innerHTML = embeddedRow(node)
-  const replacement = holder.firstElementChild
-  if (replacement) item.replaceWith(replacement)
 }
 
 async function moveToDone(cardId: string): Promise<void> {
@@ -1191,14 +1340,31 @@ document.addEventListener('click', (event) => {
       if (todoId) void deleteTodo(todoId)
       return
     }
-    if (action === 'toggle-node') {
-      const nodeId = actionElement?.dataset.nodeId
-      if (nodeId) toggleNode(nodeId)
+    if (action === 'toggle-branch') {
+      const chatId = actionElement?.dataset.chatId
+      if (!chatId) return
+      if (expandedBranches.has(chatId)) expandedBranches.delete(chatId)
+      else expandedBranches.add(chatId)
+      renderColumns()
       return
     }
-    if (action === 'open-node') {
-      const nodeId = actionElement?.dataset.nodeId
-      if (nodeId) void focusFlowNode(nodeId)
+    if (action === 'toggle-delivered') {
+      const cardId = actionElement?.dataset.cardId
+      if (!cardId) return
+      if (expandedDelivered.has(cardId)) expandedDelivered.delete(cardId)
+      else expandedDelivered.add(cardId)
+      renderColumns()
+      return
+    }
+    if (action === 'focus-chat') {
+      const chatId = actionElement?.dataset.chatId
+      const botId = actionElement?.dataset.botId
+      if (chatId) void openChat(chatId, botId || null)
+      return
+    }
+    if (action === 'finish-card') {
+      const cardId = actionElement?.dataset.cardId
+      if (cardId) void moveToDone(cardId)
       return
     }
     if (action === 'config-orchestrator') {
@@ -1238,7 +1404,7 @@ document.addEventListener('click', (event) => {
   if (card && !target?.closest('button')) {
     const cardId = card.dataset.cardId
     const found = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
-    if (found && !found.todo) void selectCard(found)
+    if (found && !found.todo) void openCard(found)
   }
 })
 
@@ -1273,11 +1439,13 @@ document.addEventListener('keydown', (event) => {
     return
   }
   if (event.key !== 'Enter' && event.key !== ' ') return
+  // A key pressed inside a card's own button/input must activate that control, not open the card.
+  if ((event.target as HTMLElement | null)?.closest('button, input, textarea, select, a')) return
   const card = (event.target as HTMLElement | null)?.closest<HTMLElement>('.tf-card')
   if (!card) return
   event.preventDefault()
   const found = snapshot?.cards.find((candidate) => candidate.cardId === card.dataset.cardId)
-  if (found && !found.todo) void selectCard(found)
+  if (found && !found.todo) void openCard(found)
 })
 
 // Todo modal interactions: it lives outside the board, so it gets its own delegated listeners.
@@ -1329,6 +1497,26 @@ modalRoot.addEventListener('change', (event) => {
   const target = event.target as HTMLElement | null
   if (target?.dataset.role === 'modal-tier-b') {
     modalTierB = (target as HTMLInputElement).checked
+  }
+})
+
+todoModalRoot.addEventListener('change', (event) => {
+  const target = event.target as HTMLElement | null
+  if (target?.dataset.role === 'todo-bot-select' && todoModal) {
+    todoModal.targetBot = (target as HTMLSelectElement).value
+  }
+})
+
+toastElement.addEventListener('click', (event) => {
+  const role = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-role]')?.dataset.role
+  if (role === 'toast-close') {
+    hideToast()
+    return
+  }
+  if (role === 'toast-action') {
+    const action = toastAction
+    hideToast()
+    action?.()
   }
 })
 

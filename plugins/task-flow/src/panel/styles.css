@@ -1,7 +1,7 @@
 /* Right-docked Task Flow panel (340–380px). One orchestrator session's local relation tree drawn as
    a top-down three-layer DAG of avatar nodes — orchestrator root, downstream bots, active workers —
    joined by a separate SVG connector layer that sits under the cards and draws no arrowheads.
-   Geometry mirrors docs/design/49f698b0d8914c0682dcb32d50123931.html. */
+   Geometry mirrors docs/design/ac06f1a6ba5243988aa3e4511c84576c.html. */
 
 body {
   height: 100vh;
@@ -266,7 +266,8 @@ body {
 .tf-dag__layer--bots {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
+  /* Stretch keeps the two cards in a row flush along their bottoms. */
+  align-items: stretch;
   gap: 12px;
 }
 
@@ -321,11 +322,10 @@ body {
   padding: 8px;
 }
 
-/* The「当前激活」state: 2px bright blue frame + soft glow + a compact top-right badge. */
+/* The「当前激活」state: a non-layout ring + soft glow, so selecting a card never shifts its siblings. */
 .tf-node.is-current {
-  border-width: 2px;
   border-color: var(--tf-focus-line);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--tf-focus-line) 22%, transparent);
+  box-shadow: 0 0 0 1px var(--tf-focus-line), 0 0 12px color-mix(in srgb, var(--tf-focus-line) 22%, transparent);
 }
 
 .tf-node__current {
@@ -438,6 +438,68 @@ body {
   font-size: 12px;
   line-height: 16px;
   overflow-wrap: anywhere;
+}
+
+/* Layer 1 heading: the clean task title, never the `[小秘书转]` routing prefix. */
+.tf-node__title--heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tf-node__root-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+/* Layer 2 activity: 1–2 human lines, clamped so a long sentence never grows the card. */
+.tf-node__activity {
+  width: 100%;
+  margin-top: 4px;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 15px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+/* 4A delivered de-emphasis: darker surface + soft border + grey face frame, text stays 100%. */
+.tf-node--delivered {
+  background: var(--tf-delivered-surface);
+  border-color: var(--tf-delivered-border);
+}
+
+.tf-node--delivered:hover {
+  border-color: var(--tf-delivered-border);
+}
+
+.tf-node--delivered .tf-node__bot-name,
+.tf-node--delivered .tf-node__title--heading {
+  color: var(--tf-delivered-title);
+}
+
+.tf-node--delivered .tf-node__activity,
+.tf-node--delivered .tf-node__time {
+  color: var(--tf-delivered-meta);
+}
+
+.tf-node--delivered .tf-node__avatar {
+  border-color: var(--tf-delivered-border);
+  filter: grayscale(0.6);
+}
+
+.tf-node--delivered .tf-flow-state--planned,
+.tf-node--delivered .tf-flow-state--idle,
+.tf-node--delivered .tf-flow-state--success {
+  color: var(--tf-delivered-status);
+  border-color: var(--tf-delivered-border);
+  background: transparent;
 }
 
 /* Layer 2 — downstream bot avatar node: everything centred under the avatar. */

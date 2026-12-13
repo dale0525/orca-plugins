@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { buildGraph, slimTreeForSnapshot, type GraphInput } from '../src/graph-builder.ts'
+import { DEFAULT_SETTINGS, trimSnapshotForWire } from '../src/runtime.ts'
+import type {
+  ChangedFile,
+  GitProbe,
+  RawBot,
+  RawChat,
+  RawItem,
+  RawWork,
+  RawWorker,
+  RawItemLink,
+  RawWorktree,
+  Snapshot,
+} from '../src/protocol.ts'
+
+const NOW = 1_700_000_000_000
+const HISTORY_PER_CARD = 100
+
+/**
+ * The resident snapshot must never approach the host's 256 KiB post cap. This builds a deliberately
+ * large world — 12 bots, 20 orchestrator cards, several worktrees per card, hundreds of changed files
+ * and a long Worker history per card — then asserts the *wire* snapshot is far under 200 KiB while the
+ * raw graph (with every changedFiles list and historical worker) would blow well past it.
+ */
+function bigInput(): GraphInput {
+  const bots: RawBot[] = Array.from({ length: 12 }, (_, index) => ({
+    id: `bot-${index}`,
+    name: index === 0 ? 'Orch' : `Bot${index}`,
+    agent: 'pi',
+  }))
+  const chatsByBot: Record<string, RawChat[]> = {}
+  const itemsByBot: Record<string, RawItem[]> = {}
+  const workByBot: Record<string, RawWork[]> = {}
+  for (const bot of bots) {
+    chatsByBot[bot.id] = []
+    itemsByBot[bot.id] = []
+    workByBot[bot.id] = []
+  }
+  const workers: RawWorker[] = []
+  const workerDetails: GraphInput['workerDetails'] = {}
+  const worktrees: RawWorktree[] = []
+  const gitProbes: Record<string, GitProbe> = {}
+  const changedFiles = (tag: string): ChangedFile[] =>
+    Array.from({ length: 400 }, (_, index) => ({ code: 'M', path: `${tag}/src/module-${index}.ts` }))
+
+  for (let card = 0; card < 20; card += 1) {
+    const rootId = `chat-root-${card}`
+    const childBot = bots[(card % 11) + 1]!
+    const childId = `chat-child-${card}`
+    chatsByBot['bot-0']!.push({
+      id: rootId,
+      title: `编排会话 ${card}`,
+      lastActivityAt: NOW - card * 1000,
+      home: false,
+      closed: false,
+    })
+    chatsByBot[childBot.id]!.push({
+      id: childId,
+      title: `下游会话 ${card}`,
+      lastActivityAt: NOW - card * 1000 - 500,
+      home: false,
+      closed: false,
+    })
+
+    const liveDispatch = `ctx-${card}`
+    const links: RawItemLink[] = [{ kind: 'dispatch', ref: liveDispatch }]
+    workers.push({
+      dispatchId: liveDispatch,
+      state: 'working',
+      liveness: 'live',
+      agent: 'pi',
+      workspace: `wt-${card}-0::/repo/wt-${card}-0`,
+      startedAt: NOW - 5000,
+      terminal: `term-${card}`,
+    })
+    workerDetails[liveDispatch] = { worker: { effects: [{ kind: 'terminal', sessionId: childId }] } }
+    // A long closed history a card never needs to re-send: each attempt is linked, so it really
+    // lands in the tree AND the card's worker list before slimming trims it away.
+    for (let history = 0; history < HISTORY_PER_CARD; history += 1) {
+      const dispatchId = `ctx-${card}-h${history}`
+      links.push({ kind: 'dispatch', ref: dispatchId, startedAt: NOW - 100_000 - history * 1000 })
+      workers.push({
+        dispatchId,
+        taskId: `task-${card}-${history}`,
+        state: 'succeeded',
+        liveness: 'exited',
+        agent: 'pi',
+        workspace: `wt-${card}-0::/repo/wt-${card}-0`,
+        startedAt: NOW - 100_000 - history * 1000,
+        terminal: `term-${card}-h${history}`,
+      })
+    }
+
+    itemsByBot['bot-0']!.push({
+      uid: `item-root-${card}`,
+      title: `根 Item ${card}`,
+      status: 'in_progress',
+      chat: { id: rootId },
+      links: [{ kind: 'dispatch', ref: liveDispatch }],
+    })
+    itemsByBot[childBot.id]!.push({
+      uid: `item-child-${card}`,
+      title: `子 Item ${card}`,
+      status: 'in_progress',
+      chat: { id: childId },
+      links,
+    })
+
+    for (let worktreeIndex = 0; worktreeIndex < 3; worktreeIndex += 1) {
+      const path = `/repo/wt-${card}-${worktreeIndex}`
+      worktrees.push({
+        worktreeId: `wt-${card}-${worktreeIndex}`,
+        path,
+        repo: `repo-${card}`,
+        branch: `feat/${card}-${worktreeIndex}`,
+        agents: [{ orcaSessionId: worktreeIndex === 0 ? childId : `sess-${card}-${worktreeIndex}` }],
+      })
+      gitProbes[path] = {
+        path,
+        isRepo: true,
+        branch: `feat/${card}-${worktreeIndex}`,
+        hasUpstream: true,
+        aheadCount: 0,
+        isDirty: true,
+        changedFiles: changedFiles(`wt-${card}-${worktreeIndex}`),
+      }
+    }
+  }
+
+  return {
+    now: NOW,
+    orchestratorBot: '',
+    bots,
+    chatsByBot,
+    itemsByBot,
+    workByBot,
+    worktrees,
+    workers,
+    workerDetails,
+    agents: [],
+    inbox: [],
+    bindings: Array.from({ length: 20 }, (_, card) => ({
+      sessionId: `chat-root-${card}`,
+      targetChatId: `chat-child-${card}`,
+      status: 'working',
+      currentAction: `正在推进 ${card}`,
+    })),
+    gitProbes,
+    cardStates: {},
+    focusedWorkspace: null,
+    selectedChatId: null,
+    todos: [],
+  }
+}
+
+function wireSnapshot(input: GraphInput): Snapshot {
+  const graph = buildGraph(input)
+  return trimSnapshotForWire({
+    generatedAt: NOW,
+    focus: graph.focus,
+    tree: graph.trees[0] ?? null,
+    cards: graph.cards,
+    sessions: graph.sessions,
+    bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
+    todos: [],
+    orchestratorConfigured: graph.orchestratorConfigured,
+    settings: DEFAULT_SETTINGS,
+    statusBar: graph.statusBar,
+    watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+    warnings: [],
+  })
+}
+
+test('a large resident snapshot slims well under 200 KiB on the wire', () => {
+  const input = bigInput()
+  const graph = buildGraph(input)
+  assert.equal(graph.cards.length, 20, 'the world really has twenty cards')
+
+  // The raw graph carries every changedFiles list and the whole closed Worker history: it is big.
+  const rawBytes = Buffer.byteLength(
+    JSON.stringify({ tree: graph.trees[0], cards: graph.cards }),
+    'utf8',
+  )
+  assert.ok(rawBytes > 200 * 1024, `the un-slimmed graph (${rawBytes} bytes) would breach the cap`)
+
+  const snapshot = wireSnapshot(input)
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+  assert.ok(bytes < 200 * 1024, `the wire snapshot (${bytes} bytes) must stay well under 200 KiB`)
+
+  // The slimming is real: no changedFiles and no deep tree history ride along.
+  const json = JSON.stringify(snapshot)
+  assert.ok(!json.includes('module-399.ts'), 'no changedFiles list is shipped in the snapshot')
+  assert.ok(snapshot.tree, 'the focused tree is still present')
+  assert.equal(snapshot.tree?.root.children.length, 0, 'the deep node recursion is broken')
+  for (const node of snapshot.tree?.nodes ?? []) assert.equal(node.workers.length, 0, 'node history is dropped')
+  // Only the live worker stays on a card; the closed history is trimmed away.
+  const firstCard = snapshot.cards[0]!
+  assert.ok(firstCard.workers.length <= 2, `expected a trimmed worker list, got ${firstCard.workers.length}`)
+})
+
+test('slimTreeForSnapshot strips children and changedFiles but keeps flowNodes and driftAlerts', () => {
+  const graph = buildGraph(bigInput())
+  const tree = graph.trees[0]!
+  const slim = slimTreeForSnapshot(tree)
+  assert.equal(slim.root.children.length, 0)
+  assert.equal(slim.flowNodes.length, tree.flowNodes.length)
+  assert.deepEqual(slim.driftAlerts, tree.driftAlerts)
+  for (const worktree of slim.root.worktrees) assert.deepEqual(worktree.changedFiles, [])
+})

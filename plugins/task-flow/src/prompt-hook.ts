@@ -129,7 +129,8 @@ export function injectBlock(prompt: string, block: string): string {
 export function buildOrchestratorStateHint(): string {
   return [
     ORCHESTRATOR_STATE_MARKER,
-    '本条为下游 Bot 回信。回传 owner 前，请按本条结果语义把本会话状态置为其中一种：进行中（waiting_bot：已转发/后台仍在推进、仅阶段性进展）；阻塞（blocked：报错失败、额度耗尽、权限/凭据/环境缺失无法继续）；待确认（waiting_user：阶段或最终成果待 owner 审阅、或需 owner 拍板决策）。',
+    '本条为下游 Bot 回信。回传 owner 前，请把本会话状态置为以下四态之一：推进中（working：已转发/后台仍在推进、仅阶段性进展）；待你确认（waiting_user：阶段或最终成果待 owner 审阅、或需 owner 拍板决策）；异常阻塞（blocked：报错失败、额度耗尽、权限/凭据/环境缺失无法继续）；已完成（done：本分支已交付完成）。',
+    'current_action 用覆盖式一句话写最新现状（≤60 字），严禁追加流水账。',
     '不要给下游追加任何限制协议，也不要无条件改成 waiting_user——只在确需 owner 行动时才置 waiting_user。',
   ].join('\n')
 }

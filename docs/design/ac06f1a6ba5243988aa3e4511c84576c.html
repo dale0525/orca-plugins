@@ -3,7 +3,7 @@
 <html class="dark" lang="zh-CN"><head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>Task Flow v0.4.0 会话流面板</title>
+<title>Task Flow v0.5.0 会话流面板</title>
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
@@ -196,8 +196,8 @@
 <header class="h-[44px] shrink-0 bg-[#191c21] border-b border-[#262c38] px-2.5 flex items-center justify-between gap-1.5">
 <!-- 左侧：会话切换下拉框 -->
 <div class="relative min-w-0 flex-1">
-<button class="w-full max-w-[152px] h-[28px] px-2 rounded-lg bg-[#181d27] border border-[#262c38] hover:border-[#424754] transition-colors duration-150 flex items-center justify-between gap-1 text-left" id="flow-switcher-btn" title="Auth Flow Redesign" type="button">
-<span class="font-title-sm text-title-sm text-on-surface truncate">Auth Flow Redesign</span>
+<button class="w-full max-w-[152px] h-[28px] px-2 rounded-lg bg-[#181d27] border border-[#262c38] hover:border-[#424754] transition-colors duration-150 flex items-center justify-between gap-1 text-left" id="flow-switcher-btn" title="Task Flow 0.5.0 体验升级与编排改造" type="button">
+<span class="font-title-sm text-title-sm text-on-surface truncate">Task Flow 0.5.0 体验升级与编排改造</span>
 <span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">keyboard_arrow_down</span>
 </button>
 </div>
@@ -226,102 +226,21 @@
 <div class="relative z-10 flex flex-col gap-6" id="dag-root">
 <!-- Layer 1 — Root Orchestrator Node (居中水平行卡片) -->
 <section class="flex justify-center">
-<div class="dag-node w-full bg-[#181d27] border border-[#262c38] rounded-xl p-2.5 transition-colors duration-150 hover:border-[#424754]" data-id="orchestrator">
-<div class="flex items-center gap-2.5">
-<!-- 32x32px 方形头像 + 1px #94a3b8 边框 -->
-<div class="w-8 h-8 rounded-lg bg-[#111319] border border-[#94a3b8] text-[#e1e2e9] flex items-center justify-center shrink-0 font-mono-sm text-mono-sm font-semibold">
-                OR
-              </div>
-<div class="min-w-0 flex-1">
-<div class="flex items-center justify-between gap-2">
-<div class="flex items-center gap-2 min-w-0">
-<span class="font-title-sm text-title-sm text-on-surface font-semibold truncate">Orchestrator</span>
-<span class="inline-flex items-center gap-1 font-label-sm text-label-sm text-[#94a3b8] shrink-0">
-<span class="w-1.5 h-1.5 rounded-full bg-[#94a3b8]"></span>
-                      Idle
-                    </span>
-</div>
-<span class="font-mono-sm text-mono-sm text-outline shrink-0">2m ago</span>
-</div>
-<div class="mt-0.5 font-body-sm text-body-sm text-on-surface-variant line-clamp-2 leading-snug" title="Auth Flow Redesign &amp; OAuth Token Sync">
-                  Auth Flow Redesign &amp; OAuth Token Sync
-                </div>
-</div>
-</div>
-</div>
+<div class="dag-node w-full bg-[#181d27] border border-[#262c38] rounded-xl p-2.5 transition-colors duration-150 hover:border-[#424754]" data-id="orchestrator"><div class="flex items-center gap-2.5"><div class="w-8 h-8 rounded-lg bg-[#111319] border border-[#fbbf24] text-[#fbbf24] flex items-center justify-center shrink-0 font-mono-sm text-mono-sm font-semibold">秘</div><div class="min-w-0 flex-1"><div class="flex items-center justify-between gap-2"><div class="flex items-center gap-2 min-w-0"><span class="font-title-sm text-title-sm text-on-surface font-semibold truncate">小秘书</span><span class="inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fbbf24] shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] dot-breathe"></span>推进中</span></div><span class="font-mono-sm text-mono-sm text-outline shrink-0">运行 14m</span></div><div class="mt-0.5 font-body-sm text-body-sm text-on-surface-variant line-clamp-2 leading-snug" title="Task Flow 0.5.0 体验升级与编排改造">Task Flow 0.5.0 体验升级与编排改造</div></div></div></div>
 </section>
 <!-- Layer 2 — Active Downstream Bots (居中 2 列紧凑头像节点网格) -->
 <section class="grid grid-cols-2 gap-3 items-start">
 <!-- Left Card: PM Bot (Active Working + Currently Selected) -->
-<div class="dag-node dag-selectable relative bg-[#181d27] border-2 border-[#3b82f6] rounded-xl p-2.5 cursor-pointer transition-all duration-150 shadow-[0_0_12px_rgba(59,130,246,0.22)]" data-id="pm-bot" role="button" tabindex="0">
-<!-- 右上角紧凑「当前」徽章 -->
-<span class="current-badge absolute top-1.5 right-1.5 px-1.5 h-[16px] rounded bg-[#3b82f6]/20 border border-[#3b82f6]/50 text-[#93c5fd] font-label-sm text-[10px] leading-[14px] flex items-center">
-              当前
-            </span>
-<div class="flex flex-col items-center text-center pt-0.5">
-<!-- 居中顶部 32x32px 方形头像 + 1px 黄色边框与微弱琥珀光晕 -->
-<div class="w-8 h-8 rounded-lg bg-[#111319] border border-[#fbbf24] shadow-[0_0_8px_rgba(251,191,36,0.28)] text-[#fbbf24] flex items-center justify-center font-mono-sm text-mono-sm font-semibold">
-                PM
-              </div>
-<div class="mt-1.5 font-title-sm text-title-sm text-on-surface font-semibold">PM Bot</div>
-<div class="mt-0.5 inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fbbf24]">
-<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] dot-breathe"></span>
-<span>Working</span>
-</div>
-<div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant truncate w-full" title="claude · sonnet-4">claude · sonnet-4</div>
-<div class="mt-0.5 font-mono-sm text-mono-sm text-outline truncate w-full" title="acme-web · feat/auth-flow">acme-web · feat/auth-flow</div>
-<div class="mt-1 font-mono-sm text-mono-sm text-outline">12m ago</div>
-</div>
-</div>
+<div class="dag-node dag-selectable relative bg-[#181d27] border-[#3b82f6] rounded-xl p-2.5 cursor-pointer transition-all duration-150 shadow-[0_0_12px_rgba(59,130,246,0.22)] border ring-2 ring-[#3b82f6]" data-id="pm-bot" role="button" tabindex="0"><span class="current-badge absolute top-1.5 right-1.5 px-1.5 h-[16px] rounded bg-[#3b82f6]/20 border border-[#3b82f6]/50 text-[#93c5fd] font-label-sm text-[10px] leading-[14px] flex items-center">当前对话</span><div class="flex flex-col items-center text-center pt-0.5"><div class="w-8 h-8 rounded-lg bg-[#111319] border border-[#fbbf24] shadow-[0_0_8px_rgba(251,191,36,0.28)] text-[#fbbf24] flex items-center justify-center font-mono-sm text-mono-sm font-semibold">项</div><div class="mt-1.5 font-title-sm text-title-sm text-on-surface font-semibold">项目经理</div><div class="mt-0.5 inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fbbf24]"><span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] dot-breathe"></span><span>推进中</span></div><div class="mt-1 font-body-sm text-body-sm text-on-surface-variant line-clamp-2 leading-snug">正在执行 UX 复验与收尾提交</div><div class="mt-1 font-mono-sm text-mono-sm text-outline">12m</div></div></div>
 <!-- Right Card: UX Auditor (Needs Confirmation) -->
-<div class="dag-node dag-selectable relative bg-[#181d27] border border-[#262c38] hover:border-[#424754] rounded-xl p-2.5 cursor-pointer transition-all duration-150" data-id="ux-auditor" role="button" tabindex="0">
-<div class="flex flex-col items-center text-center pt-0.5">
-<!-- 居中顶部 32x32px 方形头像 + 1px 绿色边框 -->
-<div class="w-8 h-8 rounded-lg bg-[#111319] border border-[#4ade80] text-[#4ade80] flex items-center justify-center font-mono-sm text-mono-sm font-semibold">
-                UX
-              </div>
-<div class="mt-1.5 font-title-sm text-title-sm text-on-surface font-semibold">UX Auditor</div>
-<div class="mt-0.5 inline-flex items-center gap-1 font-label-sm text-label-sm text-[#4ade80]">
-<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
-<span>Needs Confirm</span>
-</div>
-<div class="mt-1 font-mono-sm text-mono-sm text-on-surface-variant truncate w-full" title="codex · o4-mini">codex · o4-mini</div>
-<div class="mt-1 font-mono-sm text-mono-sm text-outline">5m ago</div>
-</div>
-</div>
+<div class="dag-node dag-selectable relative border rounded-xl p-2.5 cursor-pointer transition-all duration-150 bg-[#13161d] border-[#222733]" data-id="researcher" role="button" tabindex="0"><div class="flex flex-col items-center text-center pt-0.5"><div class="w-8 h-8 rounded-lg bg-[#111319] border border-[#94a3b8] text-[#94a3b8] flex items-center justify-center font-mono-sm text-mono-sm font-semibold">研</div><div class="mt-1.5 font-title-sm text-title-sm font-semibold text-[#c2c6d6]">调研专家</div><div class="mt-0.5 inline-flex items-center gap-1 font-label-sm text-label-sm text-[#94a3b8]"><span class="w-1.5 h-1.5 rounded-full bg-[#94a3b8]"></span><span>本轮已交付</span></div><div class="mt-1 font-body-sm text-body-sm line-clamp-2 leading-snug text-[#8c909f]">已完成方案对比与文档归档</div><div class="mt-1 font-mono-sm text-mono-sm text-[#8c909f]">28m 前</div></div></div>
 </section>
 <!-- Layer 3 — Active Unfinished Workers (直接位于 PM Bot 下方，仅展示未完成 Worker，无 Done 卡片) -->
 <section class="flex flex-col gap-3.5 pl-3">
 <!-- Worker Card 1: Working -->
-<div class="dag-node bg-[#181d27] border border-[#fbbf24]/60 shadow-[0_0_10px_rgba(251,191,36,0.14)] rounded-xl p-2 transition-colors duration-150" data-id="worker-1">
-<div class="flex items-center gap-1.5 min-w-0">
-<span class="material-symbols-outlined text-[14px] text-[#fbbf24] shrink-0">terminal</span>
-<span class="font-mono-sm text-mono-sm text-on-surface font-medium" title="feat/oauth-pkce">feat/oauth-pkce</span>
-</div>
-<div class="mt-1 inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fbbf24]">
-<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] dot-breathe"></span>
-<span>Working</span>
-</div>
-<div class="mt-1 flex items-center justify-between gap-1">
-<span class="font-mono-sm text-mono-sm text-on-surface-variant" title="codex · o4-mini">codex · o4-mini</span>
-<span class="font-mono-sm text-mono-sm text-outline shrink-0">4m 18s</span>
-</div>
-</div>
+<div class="dag-node bg-[#181d27] border border-[#fbbf24]/60 shadow-[0_0_10px_rgba(251,191,36,0.14)] rounded-xl p-2 transition-colors duration-150" data-id="worker-1"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-[14px] text-[#fbbf24] shrink-0">terminal</span><span class="font-body-sm text-body-sm text-on-surface font-medium truncate" title="补齐 1:N 状态机与快照瘦身单测">补齐 1:N 状态机与快照瘦身单测</span></div><div class="mt-1 flex items-center justify-between gap-1"><div class="inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fbbf24]"><span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] dot-breathe"></span><span>推进中</span></div><span class="font-mono-sm text-mono-sm text-outline shrink-0">4m 18s</span></div></div>
 <!-- Worker Card 2: Blocked -->
-<div class="dag-node bg-[#181d27] border border-[#fb923c]/60 shadow-[0_0_10px_rgba(251,146,60,0.14)] rounded-xl p-2 transition-colors duration-150" data-id="worker-2">
-<div class="flex items-center gap-1.5 min-w-0">
-<span class="material-symbols-outlined text-[14px] text-[#fb923c] shrink-0">terminal</span>
-<span class="font-mono-sm text-mono-sm text-on-surface font-medium" title="fix/session-refresh">fix/session-refresh</span>
-</div>
-<div class="mt-1 inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fb923c]">
-<span class="w-1.5 h-1.5 rounded-full bg-[#fb923c]"></span>
-<span>Blocked</span>
-</div>
-<div class="mt-1 flex items-center justify-between gap-1">
-<span class="font-mono-sm text-mono-sm text-on-surface-variant" title="claude · opus-4">claude · opus-4</span>
-<span class="font-mono-sm text-mono-sm text-outline shrink-0">11m 02s</span>
-</div>
-</div>
+<div class="dag-node bg-[#181d27] border border-[#fbbf24]/60 shadow-[0_0_10px_rgba(251,191,36,0.14)] rounded-xl p-2 transition-colors duration-150" data-id="worker-2"><div class="flex items-center gap-1.5 min-w-0"><span class="material-symbols-outlined text-[14px] text-[#fbbf24] shrink-0">terminal</span><span class="font-body-sm text-body-sm text-on-surface font-medium truncate" title="实现纯化 5 列看板与收尾预检">实现纯化 5 列看板与收尾预检</span></div><div class="mt-1 flex items-center justify-between gap-1"><div class="inline-flex items-center gap-1 font-label-sm text-label-sm text-[#fbbf24]"><span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] dot-breathe"></span><span>推进中</span></div><span class="font-mono-sm text-mono-sm text-outline shrink-0">11m 02s</span></div></div>
 </section>
 </div>
 </main>
@@ -378,7 +297,7 @@
 
         const orch = getAnchorPoints('orchestrator');
         const pm = getAnchorPoints('pm-bot');
-        const ux = getAnchorPoints('ux-auditor');
+        const ux = getAnchorPoints('researcher');
         const w1 = getAnchorPoints('worker-1');
         const w2 = getAnchorPoints('worker-2');
 
@@ -407,15 +326,13 @@
           true
         );
 
-        // Layer 2 (PM Bot) -> Layer 3 (Worker 2: Blocked, routed cleanly through left gutter)
+        // Layer 2 (PM Bot) -> Layer 3 (Worker 2: Working, routed cleanly through left gutter)
         const gutterX = Math.max(6, w1.left - 8);
         const branchY = pm.bottom + (w1.top - pm.bottom) / 2;
         const w2EntryY = w2.top - 7;
         addPath(
           `M ${pm.centerX} ${pm.bottom} V ${branchY} H ${gutterX} V ${w2EntryY} H ${w2.centerX} V ${w2.top}`,
-          false,
-          w2.centerX,
-          w2.top
+          true
         );
       }
 

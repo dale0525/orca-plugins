@@ -57,7 +57,7 @@ export function laneDotClass(lane: LaneId): string {
     case 'done':
       return 'tf-dot--success'
     case 'blocked':
-      return 'tf-dot--blocked'
+      return 'tf-dot--danger'
     case 'needs_confirm':
       return 'tf-dot--confirm'
     default:
@@ -85,15 +85,15 @@ export type WorkerLine = { state: 'running' | 'blocked' | 'waiting' | 'idle'; te
 
 /**
  * The board card's compact second line: `运行 3m` while a worker is live, `已阻塞 14m` when it is
- * blocked, `idle · --` when nothing is running. Never truncated by the layout.
+ * blocked, `空闲 · --` when nothing is running. Never truncated by the layout.
  */
 export function workerLine(worker: WorkerNode | undefined): WorkerLine {
-  if (!worker) return { state: 'idle', text: 'idle · --' }
+  if (!worker) return { state: 'idle', text: '空闲 · --' }
   const elapsed = formatDuration(worker.elapsedMs)
   if (worker.active || worker.state === 'working') return { state: 'running', text: `运行 ${elapsed}` }
   if (worker.state === 'blocked' || worker.state === 'failed') return { state: 'blocked', text: `已阻塞 ${elapsed}` }
   if (worker.state === 'waiting') return { state: 'waiting', text: `等待 ${elapsed}` }
-  return { state: 'idle', text: 'idle · --' }
+  return { state: 'idle', text: '空闲 · --' }
 }
 
 /** `agent · model`, or just the agent when the model is unknown. */
@@ -107,27 +107,26 @@ export type FlowStatusTone = 'success' | 'warning' | 'danger' | 'planned' | 'con
 
 export type FlowStatusMeta = { label: string; tone: FlowStatusTone; breathe: boolean }
 
-/** The label, tone and breathing flag for a flow card's status, worded as the design words it. */
+/** The label, tone and breathing flag for a flow card's status, all worded in pure Chinese. */
 export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
   switch (status) {
     case 'working':
-      return { label: 'Working', tone: 'working', breathe: true }
-    case 'planned':
-      return { label: 'Planned', tone: 'planned', breathe: false }
     case 'waiting':
-      return { label: 'Waiting', tone: 'blocked', breathe: false }
-    case 'blocked':
-      return { label: 'Blocked', tone: 'blocked', breathe: false }
+      return { label: '推进中', tone: 'working', breathe: true }
+    case 'planned':
+    case 'idle':
+      return { label: '本轮已交付', tone: 'planned', breathe: false }
     case 'needs_you':
-      return { label: '待确认', tone: 'confirm', breathe: false }
-    case 'closed':
-      return { label: 'Closed', tone: 'idle', breathe: false }
-    case 'done':
-      return { label: 'Done', tone: 'success', breathe: false }
+      return { label: '等你拍板', tone: 'confirm', breathe: false }
+    case 'blocked':
     case 'failed':
-      return { label: 'Failed', tone: 'danger', breathe: false }
+      return { label: '异常阻塞', tone: 'danger', breathe: false }
+    case 'closed':
+      return { label: '已完成', tone: 'idle', breathe: false }
+    case 'done':
+      return { label: '已完成', tone: 'success', breathe: false }
     default:
-      return { label: 'Idle', tone: 'idle', breathe: false }
+      return { label: '本轮已交付', tone: 'planned', breathe: false }
   }
 }
 

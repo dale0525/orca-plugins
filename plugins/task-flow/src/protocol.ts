@@ -2,15 +2,15 @@
 // panel and the full-width board share, and the raw shapes the read-only `orca` probes return.
 // Nothing here is executed except the frozen constant tables.
 
-/** The five board lanes, left to right. */
-export const LANES = ['unassigned', 'in_progress', 'blocked', 'needs_confirm', 'done'] as const
+/** The five board lanes, left to right, purified to the 2A order. */
+export const LANES = ['unassigned', 'in_progress', 'needs_confirm', 'blocked', 'done'] as const
 export type LaneId = (typeof LANES)[number]
 
 export const LANE_TITLES: Record<LaneId, string> = {
-  unassigned: '待分配',
-  in_progress: '进行中',
-  blocked: '等待 / 阻塞',
-  needs_confirm: '待确认',
+  unassigned: '待办',
+  in_progress: '推进中',
+  needs_confirm: '待你确认',
+  blocked: '异常阻塞',
   done: '已完成',
 }
 
@@ -183,6 +183,14 @@ export type FlowCardNode = {
   gitDirty: boolean
   primaryItem: { number: number | null; status: string } | null
   focusTarget: FocusTarget
+  /** One human sentence: what this branch/bot is doing, waiting for, or stuck on. */
+  activityText: string
+  /** True for the branch the orchestrator currently focuses (bound `is_active_focus`). */
+  isActiveFocus?: boolean
+  /** True when this branch already delivered its stage this round (greyed「本轮已交付」). */
+  isDelivered?: boolean
+  /** Live (unsettled) worker count hanging off this branch. */
+  activeWorkerCount?: number
 }
 
 /** A local, not-yet-started todo that fills the「待分配」lane. */
@@ -192,6 +200,8 @@ export type LocalTodo = {
   description: string
   createdAt: number
   updatedAt: number
+  /** Optional first-round bot the secretary should hand this todo's first chat to. */
+  targetBot?: string
   /** Set while a new orchestrator chat is being created, so a double click cannot create two. */
   starting?: boolean
   /** The orchestrator chat a started todo landed in, when the CLI reports it. */
@@ -199,6 +209,19 @@ export type LocalTodo = {
 }
 
 export type TargetBot = { botId: string; botName: string; chatId: string; closed: boolean }
+
+/** One downstream branch of a 1:N orchestrator card, surfaced on the main card. */
+export type CardParticipant = {
+  botId: string | null
+  botName: string
+  chatId: string
+  avatar: AvatarInfo
+  status: FlowCardStatus
+  isActiveFocus: boolean
+  isDelivered: boolean
+  activityText: string
+  activeWorkerCount: number
+}
 
 export type BoardCard = {
   cardId: string
@@ -209,11 +232,15 @@ export type BoardCard = {
   title: string
   lane: LaneId
   subStatus: string
+  /** The main card's first-glance human sentence: who is doing what / waiting for what / stuck where. */
+  activityText: string
   targetBots: TargetBot[]
+  /** The 1:N downstream branches: avatar, status, focus, delivered flag and a one-line dynamic each. */
+  participants: CardParticipant[]
   projects: string[]
   branches: string[]
   activeWorkerCount: number
-  /** Every worker in the card's tree, active first, so a card can name its agent and runtime. */
+  /** Every still-open worker in the card's tree, active first, so a card can name its agent and runtime. */
   workers: WorkerNode[]
   confirmSummary: string
   cleanupState: CleanupState
@@ -221,6 +248,8 @@ export type BoardCard = {
   driftAlerts: DriftAlert[]
   archived: boolean
   updatedAt: number
+  /** Epoch ms the current stage/session started waiting, for「运行 14m」/「已等你 2h」. */
+  waitingSince?: number | null
   /** Every downstream bot chat and worker in this orchestrator session, topologically ordered. */
   embeddedNodes: FlowCardNode[]
   /** Present when this「待分配」card is a local todo rather than an orchestrator session. */
@@ -279,6 +308,8 @@ export type StoredCardState = {
     closeoutChatId?: string
     /** Which closeout tier was delegated; it decides how long the closeout may take. */
     closeoutTier?: CloseoutTier
+    /** Set once the finish-line「[task-flow:unbind]」handoff went out, so it is never re-sent. */
+    unboundSent?: boolean
   }
 }
 
@@ -326,6 +357,7 @@ export type WatchdogSubKind =
   | 'orphan_downstream_chat'
   | 'stale_binding'
   | 'downstream_needs_you'
+  | 'reply_arrived_unrelayed'
   | 'ghost_in_progress'
   | 'orphan_worktree'
 
@@ -339,6 +371,7 @@ export type WatchdogRemediationMode =
   | 'auto_orchestrator_cleanup'
   | 'auto_orchestrator_unbind'
   | 'auto_orchestrator_downgrade'
+  | 'auto_orchestrator_relay'
   | 'escalate_only'
 
 export type WatchdogSeverity = 'critical' | 'warning'
@@ -364,6 +397,12 @@ export type WatchdogAlert = {
   targetBotName?: string
   /** The chat a remediation handoff should be mailed to; absent means the orchestrator home. */
   routingChatId?: string
+  /** The bot a remediation handoff should be mailed to; absent means the orchestrator bot. */
+  routingBotName?: string
+  /** The orchestrator root chat this alert belongs to: escalations always go back to it. */
+  escalateChatId?: string
+  /** The downstream chat that produced the reply, for `reply_arrived_unrelayed` relay steps. */
+  sourceChatId?: string
   dispatchId?: string
   worktreePath?: string
   detectedAt: number
@@ -534,7 +573,7 @@ export type RawInboxMessage = {
   read?: number | null
 }
 
-/** One row of an orchestrator bot's read-only `memory/session-bindings.md` table. */
+/** One row of an orchestrator bot's read-only `memory/session-bindings.md` table (legacy 1:1 or new 1:N). */
 export type BindingRow = {
   sessionId: string
   status?: string
@@ -542,6 +581,16 @@ export type BindingRow = {
   targetChatId?: string
   subject?: string
   note?: string
+  /** The 1:N branch's bot name, from the `target_bot` column. */
+  targetBot?: string
+  /** Whether this branch is the orchestrator's current focus (bound `is_active_focus`). */
+  isActiveFocus?: boolean
+  /** The branch's short role/topic, from the `role_topic` column. */
+  roleTopic?: string
+  /** The branch's one-line latest status/pending summary, from the `current_action` column. */
+  currentAction?: string
+  /** The branch's last update stamp, from the `updated_at` column. */
+  updatedAt?: string
 }
 
 export type GitProbe = {
@@ -680,11 +729,11 @@ declare module 'orca' {
       output: { ok: boolean; message: string; highlightedNodeId: string | null }
     }
     'taskflow.createTodo': {
-      input: { title: string; description?: string }
+      input: { title: string; description?: string; targetBot?: string }
       output: { ok: boolean; todo?: LocalTodo; message?: string }
     }
     'taskflow.updateTodo': {
-      input: { id: string; title?: string; description?: string }
+      input: { id: string; title?: string; description?: string; targetBot?: string }
       output: { ok: boolean; todo?: LocalTodo; message?: string }
     }
     'taskflow.deleteTodo': {
@@ -709,6 +758,8 @@ declare module 'orca' {
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
+/** Marks the one-time finish-line handoff that asks the secretary to drop every binding row. */
+export const UNBIND_MARKER = '[task-flow:unbind]'
 /** Marks the structured self-healing instruction the watchdog mails the orchestrator bot. */
 export const WATCHDOG_MARKER = '[task-flow:watchdog]'
 /** Marks the single escalation the watchdog mails once an alert trips its breaker or is a red line. */

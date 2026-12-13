@@ -1,5 +1,5 @@
 /* Full-width Task Flow board: top bar, five lanes, drag-to-done confirmation modal.
-   Geometry mirrors docs/design/8e4ef86d551c4d4584e8b5aff368c26b.html (view B) and
+   Geometry mirrors docs/design/983867659c254be3a223e940407df70d.html (view B) and
    docs/design/26c32d16afdc4df9abc4b99c1e80320c.html (view C). */
 
 body {
@@ -250,14 +250,15 @@ body {
 
 .tf-toast {
   position: fixed;
+  left: 50%;
   bottom: 16px;
-  right: 16px;
+  transform: translateX(-50%);
   z-index: 40;
   display: flex;
   align-items: center;
-  gap: 6px;
-  max-width: 560px;
-  padding: 8px 12px;
+  gap: 10px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 8px 10px 8px 12px;
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-sm);
   background: var(--tf-surface);
@@ -378,7 +379,8 @@ body {
   gap: 8px;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 8px;
+  /* Ruling 5B: leave room under the last card so the floating toast never covers it. */
+  padding: 8px 8px 64px;
   overflow-y: auto;
 }
 
@@ -1284,3 +1286,467 @@ body {
   padding-top: 4px;
 }
 
+
+/* ---------------------------------------------------------------- 0.5.0 · 1:N main card */
+
+.tf-orch-card__ident {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tf-orch-card__title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-orch-card__title-row .tf-orch-card__title {
+  flex: 1 1 auto;
+  align-self: flex-start;
+}
+
+.tf-orch-card__title-row .tf-flow-status {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin-top: 1px;
+}
+
+.tf-orch-card__sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-orch-project {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 120px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface-raised);
+  color: var(--tf-accent);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-orch-clock {
+  flex: 0 0 auto;
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--tf-text-muted);
+}
+
+.tf-orch-clock--working { color: var(--tf-working); }
+.tf-orch-clock--confirm { color: var(--tf-confirm); }
+/* Blocked duration stays high-contrast at 100% opacity (#fca5a5 dark / --tf-danger light). */
+.tf-orch-clock--danger { color: var(--tf-danger-strong); }
+
+/* Participant face group: a positive 4–6px gap, so a 6px status dot is never clipped. */
+.tf-orch-avatars {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.tf-participant-avatar {
+  display: inline-flex;
+  flex: 0 0 auto;
+  border-radius: var(--tf-r-sm);
+}
+
+.tf-participant-avatar.is-delivered {
+  filter: grayscale(0.6);
+  opacity: 1;
+}
+
+.tf-orch-activity {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.tf-orch-activity--working {
+  border-color: var(--tf-working-line);
+  background: var(--tf-working-soft);
+  color: var(--tf-text);
+}
+
+.tf-orch-activity--confirm {
+  border-color: var(--tf-confirm-line);
+  background: var(--tf-confirm-soft);
+  color: var(--tf-text);
+}
+
+.tf-orch-activity--danger {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-text);
+}
+
+/* ---------------------------------------------------------------- active branch rows */
+
+.tf-branches {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.tf-branch {
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  overflow: hidden;
+}
+
+.tf-branch.is-focus {
+  border-color: var(--tf-accent-line);
+}
+
+.tf-branch__row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--tf-text);
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.tf-branch__row:hover {
+  background: var(--tf-hover);
+}
+
+.tf-branch__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tf-branch__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-branch__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.tf-branch__top .tf-flow-status {
+  flex: 0 0 auto;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.tf-branch__activity {
+  display: block;
+  min-width: 0;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.tf-branch__workers {
+  display: block;
+  color: var(--tf-accent);
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.tf-branch__caret {
+  display: inline-flex;
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--tf-text-muted);
+}
+
+.tf-branch__detail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px 8px;
+  min-width: 0;
+  border-top: 1px solid var(--tf-border);
+  background: var(--tf-surface);
+}
+
+.tf-branch__detail-text {
+  margin: 0;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.tf-branch__detail-meta {
+  color: var(--tf-accent);
+  overflow-wrap: anywhere;
+}
+
+/* One worker inside an expanded branch: two compact lines, so a long agent · model never
+   squeezes the task name to zero width. */
+.tf-branch__worker {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--tf-text-muted);
+}
+
+.tf-branch__worker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-branch__open {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.tf-branch__open:hover {
+  background: var(--tf-hover);
+}
+
+/* ---------------------------------------------------------------- 4A delivered fold */
+
+.tf-delivered {
+  margin-top: 8px;
+  border: 1px solid var(--tf-delivered-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-delivered-surface);
+  overflow: hidden;
+}
+
+.tf-delivered__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 24px;
+  padding: 3px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--tf-delivered-status);
+  font-size: 11px;
+  line-height: 15px;
+  text-align: left;
+}
+
+.tf-delivered__row:hover {
+  background: var(--tf-hover);
+}
+
+.tf-delivered__text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tf-delivered__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px 6px;
+  border-top: 1px solid var(--tf-delivered-border);
+}
+
+.tf-delivered__item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-delivered__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--tf-delivered-title);
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 500;
+}
+
+.tf-delivered__activity {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--tf-delivered-meta);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+/* ---------------------------------------------------------------- 3A finish button */
+
+.tf-orch-card__foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.tf-orch-card__finish {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-orch-card__finish:hover {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+  color: var(--tf-success);
+}
+
+/* ---------------------------------------------------------------- 5B action toast */
+
+.tf-toast__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-toast__action {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+}
+
+.tf-toast__action:hover {
+  filter: brightness(1.08);
+}
+
+.tf-toast__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--tf-r-xs);
+  background: transparent;
+  color: var(--tf-text-muted);
+}
+
+.tf-toast__close:hover {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+/* ---------------------------------------------------------------- view C hint */
+
+.tf-modal__section-hint {
+  margin: -2px 0 6px;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+@media (max-width: 1280px) {
+  .tf-orch-avatars {
+    gap: 4px;
+  }
+}
+
+/* Row 1: status badge + task name; row 2: agent · model + elapsed. Every flex child can shrink. */
+.tf-branch__worker .tf-flow-status {
+  flex: 0 0 auto;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.tf-branch__worker-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tf-text);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.tf-branch__worker-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.tf-branch__worker-time {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}

@@ -141,7 +141,7 @@
 <div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between shrink-0">
 <div class="flex items-center gap-space-sm">
 <span class="w-2 h-2 rounded-full bg-outline"></span>
-<h2 class="font-title-md text-title-md text-on-surface">待分配</h2>
+<h2 class="font-title-md text-title-md text-on-surface">待办</h2>
 <span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded">3</span>
 </div>
 <button class="text-on-surface-variant hover:text-on-surface p-0.5 rounded hover:bg-surface-container-high transition-colors" type="button">
@@ -186,7 +186,7 @@
 <div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between shrink-0">
 <div class="flex items-center gap-space-sm">
 <span class="w-2 h-2 rounded-full bg-primary-container"></span>
-<h2 class="font-title-md text-title-md text-on-surface">进行中</h2>
+<h2 class="font-title-md text-title-md text-on-surface">推进中</h2>
 <span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded">2</span>
 </div>
 <button class="text-on-surface-variant hover:text-on-surface p-0.5 rounded hover:bg-surface-container-high transition-colors" type="button">
@@ -231,7 +231,7 @@
 <div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between shrink-0">
 <div class="flex items-center gap-space-sm">
 <span class="w-2 h-2 rounded-full bg-error"></span>
-<h2 class="font-title-md text-title-md text-on-surface">等待/阻塞</h2>
+<h2 class="font-title-md text-title-md text-on-surface">待你确认</h2>
 <span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded">1</span>
 </div>
 <button class="text-on-surface-variant hover:text-on-surface p-0.5 rounded hover:bg-surface-container-high transition-colors" type="button">
@@ -261,7 +261,7 @@
 <div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between shrink-0">
 <div class="flex items-center gap-space-sm">
 <span class="w-2 h-2 rounded-full bg-tertiary"></span>
-<h2 class="font-title-md text-title-md text-on-surface">待确认</h2>
+<h2 class="font-title-md text-title-md text-on-surface">异常阻塞</h2>
 <span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded">2</span>
 </div>
 <button class="text-on-surface-variant hover:text-on-surface p-0.5 rounded hover:bg-surface-container-high transition-colors" type="button">
@@ -344,11 +344,17 @@
             补充说明与验收目标（可选）
           </label>
 <textarea class="w-full px-3 py-2 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-md text-body-md text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-0 resize-none transition-colors duration-150" id="todo-desc" placeholder="填写背景、约束条件或期望验收标准…" rows="4"></textarea>
+</div><div class="space-y-1.5">
+<label class="block font-label-md text-label-md text-on-surface" for="todo-bot">
+            指定首轮处理 Bot（可选）
+          </label>
+<div class="relative">
+<select class="w-full h-[32px] pl-3 pr-8 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-0 appearance-none transition-colors duration-150" id="todo-bot"><option selected="" value="auto">由小秘书自动判断</option><option value="pm">项目经理</option><option value="researcher">调研专家</option><option value="ui-designer">UI 设计师</option><option value="ux-auditor">UX 审计师</option><option value="ops-expert">运维专家</option></select>
+<span class="material-symbols-outlined pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-outline text-[16px]">expand_more</span>
+</div>
 </div>
 <!-- Helper Text -->
-<p class="font-body-sm text-body-sm text-outline">
-          创建后将加入「待分配」列，点击「开始」或拖入「进行中」列即可自动创建编排会话。
-        </p>
+<p class="font-body-sm text-body-sm text-outline">创建后加入「待办」列，点击「开始」即可在后台创建编排会话并留在当前看板。</p>
 <!-- Modal Footer Actions -->
 <div class="pt-space-xs flex items-center justify-end gap-space-sm">
 <button class="h-[32px] px-3.5 bg-transparent border border-outline-variant rounded-lg font-label-md text-label-md text-on-surface hover:bg-surface-container-high transition-colors duration-150" type="button">

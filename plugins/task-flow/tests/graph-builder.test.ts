@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   buildGraph,
+  cleanDisplayTitle,
   decideLane,
   detectDrift,
   normalizeSessionId,
@@ -137,26 +138,36 @@ test('worker states normalise to the four the board reasons about', () => {
   assert.equal(normalizeWorkerState(undefined), 'done')
 })
 
-test('the lane machine prefers done, then needs_confirm, then blocked, then in_progress', () => {
+test('the 1:N lane machine prefers done, then blocked, then needs_confirm, then in_progress', () => {
   assert.equal(decideLane(facts({ archived: true })).lane, 'done')
   assert.equal(decideLane(facts({ cleanupState: 'cleaning' })).lane, 'done')
   assert.equal(decideLane(facts({ cleanupState: 'closing_out' })).subStatus, '收尾提交中')
   assert.equal(decideLane(facts({ rootClosed: true, hasActiveDownstream: false })).lane, 'done')
   assert.equal(decideLane(facts({ rootClosed: true, hasActiveDownstream: true })).lane, 'in_progress')
 
-  // 待确认 is the orchestrator's own signal only.
-  assert.equal(decideLane(facts({ rootItemStatuses: ['needs_you'] })).lane, 'needs_confirm')
-  assert.equal(decideLane(facts({ bindingStatuses: ['waiting_user'] })).lane, 'needs_confirm')
-
-  // 等待 / 阻塞 is the orchestrator's own item/cleanup only. Downstream bot/worker trouble is no
-  // longer a `LaneFacts` field at all, so it structurally cannot move the main card's lane.
-  assert.equal(decideLane(facts({ rootItemStatuses: ['blocked'] })).lane, 'blocked')
-  assert.equal(decideLane(facts({ rootItemStatuses: ['waiting'] })).lane, 'blocked')
+  // 异常阻塞: a real fault only — the root cleanup stop or blocked item, a broken binding, or a
+  // downstream failed/blocked fault. Ordinary waiting is推进中.
   const cleanupBlocked = decideLane(facts({ cleanupState: 'blocked' }))
   assert.equal(cleanupBlocked.lane, 'blocked')
   assert.equal(cleanupBlocked.subStatus, '清理异常')
+  assert.equal(decideLane(facts({ rootItemStatuses: ['blocked'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ bindingStatuses: ['blocked'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ bindingStatuses: ['failed'] })).lane, 'blocked')
+  assert.equal(decideLane(facts({ hasBlockingFault: true })).lane, 'blocked')
+  assert.equal(decideLane(facts({ rootItemStatuses: ['waiting'] })).lane, 'in_progress', 'normal waiting never blocks')
 
-  // A live session with no blocking signal is「进行中」— a chat is never「待分配」.
+  // 待你确认: the root's own needs_you, or a downstream branch waiting on the owner.
+  assert.equal(decideLane(facts({ rootItemStatuses: ['needs_you'] })).lane, 'needs_confirm')
+  assert.equal(decideLane(facts({ bindingStatuses: ['waiting_user'] })).lane, 'needs_confirm')
+  assert.equal(decideLane(facts({ bindingStatuses: ['needs_you'] })).lane, 'needs_confirm')
+
+  // 推进中: a downstream branch actively working.
+  assert.equal(decideLane(facts({ bindingStatuses: ['working'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ bindingStatuses: ['waiting_bot'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ hasActiveWork: true })).lane, 'in_progress')
+
+  // Every downstream branch already delivered → hold for acceptance; a downstream-less session is推进中.
+  assert.equal(decideLane(facts({ allDownstreamDone: true })).lane, 'needs_confirm')
   assert.equal(decideLane(facts()).lane, 'in_progress')
 })
 
@@ -873,7 +884,8 @@ test('the open-set filter is fail-open only when the probe answers nothing at al
     'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
     'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
   }
-  // The bot home was found but every tab is closed: that is a real answer, so history stays history.
+  // The bot home was found but every tab is closed: an idle history chat stays history, but a
+  // session whose downstream subtree still runs an active Worker is kept so the task never vanishes.
   const closedAll = buildGraph(
     chainInput({
       chatsByBot,
@@ -882,9 +894,12 @@ test('the open-set filter is fail-open only when the probe answers nothing at al
   )
   assert.ok(
     !closedAll.cards.some((card) => card.orchestratorChatId === 'chat-ghost'),
-    'a home with zero open tabs must not fail open and resurrect the whole history',
+    'a home with zero open tabs must not resurrect an idle history chat',
   )
-  assert.ok(!closedAll.cards.some((card) => card.orchestratorChatId === 'chat-root'))
+  assert.ok(
+    closedAll.cards.some((card) => card.orchestratorChatId === 'chat-root'),
+    'a session whose downstream subtree still runs an active worker stays on the board',
+  )
   // The CLI probe answered nothing (no worktrees, no agents): fail open so a hiccup never blanks it.
   const emptyProbe = buildGraph(chainInput({ chatsByBot, worktrees: [], agents: [] }))
   assert.ok(emptyProbe.cards.some((card) => card.orchestratorChatId === 'chat-ghost'))
@@ -1280,3 +1295,218 @@ test('a cached-detail failure on an open item is still a live failure', () => {
   assert.equal(graph.flowNodes.find((node) => node.nodeId === 'worker:ctx_cached_fail')?.status, 'failed')
 })
 
+
+/* ------------------------------------------------------------------ 1:N aggregation & human text */
+
+test('cleanDisplayTitle strips every secretary/system prefix', () => {
+  assert.equal(cleanDisplayTitle('[小秘书转] Re: 续（新对话）：调研报告'), '调研报告')
+  assert.equal(cleanDisplayTitle('续：优化配色'), '优化配色')
+  assert.equal(cleanDisplayTitle('Re: 回滚方案'), '回滚方案')
+  assert.equal(cleanDisplayTitle('普通标题'), '普通标题')
+  assert.equal(cleanDisplayTitle('   '), '', 'a blank title stays blank')
+})
+
+test('a 1:N card carries participants with current_action activity, focus and one-line dynamics', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          isActiveFocus: true,
+          status: 'working',
+          currentAction: '正在核对竞品',
+          roleTopic: '调研',
+        },
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-exp',
+          targetBot: 'Expert',
+          isActiveFocus: false,
+          status: 'waiting_bot',
+          currentAction: '排队等调度',
+          roleTopic: '实现',
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.participants.length, 2)
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isActiveFocus, true)
+  assert.equal(pm.activityText, '正在核对竞品', 'the binding current_action wins for the dynamic')
+  assert.equal(pm.botName, 'PM')
+  assert.equal(card.lane, 'in_progress', 'a working downstream branch keeps the card推进中')
+  assert.match(card.activityText, /正在|推进/)
+  assert.ok(card.confirmSummary === '' || typeof card.confirmSummary === 'string')
+})
+
+test('when every downstream branch already delivered, the card waits in needs_confirm for acceptance', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '已完成', status: 'done', chat: { id: 'chat-pm' } }],
+        'bot-exp': [{ uid: 'item-exp', title: '已完成', status: 'done', chat: { id: 'chat-exp' } }],
+      },
+      bindings: [
+        { sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'done', currentAction: '已交付方案' },
+        { sessionId: 'chat-root', targetChatId: 'chat-exp', status: 'done', currentAction: '已交付实现' },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'needs_confirm')
+  assert.match(card.activityText, /全部子任务已交付/)
+  assert.ok(card.participants.every((entry) => entry.isDelivered), 'every delivered branch is flagged')
+})
+
+test('a downstream failed/blocked fault lifts the whole card into the blocked lane', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'in_progress', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '卡住了', status: 'blocked', chat: { id: 'chat-pm' } }],
+        'bot-exp': [],
+      },
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm' }],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'blocked')
+  assert.match(card.activityText, /卡住|异常阻塞/)
+})
+
+test('a worker node title follows work title → progressNote → project · branch 任务 → id', () => {
+  const withProgress = buildGraph(
+    chainInput({
+      workByBot: {},
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] }, dispatch: { progressNote: '正在写单测' } },
+        ctx_exp: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-exp' }] } },
+      },
+    }),
+  )
+  const card = withProgress.cards[0]!
+  const pmWorker = card.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_pm')
+  assert.equal(pmWorker?.title, '正在写单测', 'progressNote names the worker task')
+  assert.ok(pmWorker?.activityText)
+})
+
+test('an active bound background session without an open tab keeps its card (no ghost loss)', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      // The orchestrator home is found but its tab is closed (not in the open set); an active binding
+      // under it must still keep the session on the board.
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', [])],
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'working' }],
+    }),
+  )
+  assert.ok(
+    graph.cards.some((card) => card.orchestratorChatId === 'chat-root'),
+    'the active-bound background session never disappears',
+  )
+})
+
+/* ------------------------------------------------------------------ 0.5.0 review fixes */
+
+test('a planned keepalive never masks a working/blocked/confirming binding or an uncovered failed worker', () => {
+  const plannedItems = {
+    'bot-orch': [
+      { uid: 'item-root', title: '根', status: 'in_progress', chat: { id: 'chat-root' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] },
+    ],
+    'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+    'bot-exp': [{ uid: 'item-exp', title: '已完成', status: 'done', chat: { id: 'chat-exp' } }],
+  }
+  for (const [status, expected] of [
+    ['waiting_user', 'needs_you'],
+    ['blocked', 'blocked'],
+    ['working', 'working'],
+  ] as const) {
+    const graph = buildGraph(
+      chainInput({
+        workers: [],
+        workerDetails: {},
+        itemsByBot: plannedItems,
+        bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status }],
+      }),
+    )
+    const pm = graph.cards[0]!.participants.find((entry) => entry.chatId === 'chat-pm')!
+    assert.equal(pm.status, expected, `binding ${status} drives the branch status`)
+    assert.equal(pm.isDelivered, false, `a ${status} branch is never folded as delivered`)
+  }
+
+  // An uncovered failed worker (no covering retry, no closed item) keeps the branch out of「本轮已交付」.
+  const failed = buildGraph(
+    chainInput({
+      itemsByBot: plannedItems,
+      workers: [
+        {
+          dispatchId: 'ctx_pm',
+          state: 'failed',
+          liveness: 'exited',
+          agent: 'pi',
+          startedAt: NOW - 5000,
+          terminal: 'term-pm',
+        },
+      ],
+      workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    }),
+  )
+  const pmFailed = failed.cards[0]!.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pmFailed.status, 'failed')
+  assert.equal(pmFailed.isDelivered, false)
+})
+
+test('the root flow node follows the decided lane and titles lose their system prefix', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [
+          { id: 'chat-root', title: '[小秘书转] Re: 续：根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+        ],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'blocked', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '做', status: 'in_progress', chat: { id: 'chat-pm' } }],
+        'bot-exp': [],
+      },
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'blocked')
+  assert.equal(card.title, '根任务', 'the board title strips every system prefix')
+  assert.equal(graph.sessions[0]?.title, '根任务', 'the switcher title is cleaned too')
+  const root = graph.trees[0]!.flowNodes.find((node) => node.nodeId === 'session:chat-root')!
+  assert.equal(root.title, '根任务')
+  assert.equal(root.status, 'blocked', 'Layer 1 shows the aggregate business state, not「本轮已交付」')
+})
+
+test('an independent-session worker keeps a hidden root card without any binding row', () => {
+  const graph = buildGraph(
+    chainInput({
+      // The orchestrator home is found, but its tab is not in the open set: the root is a background tab.
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', [])],
+      bindings: [],
+    }),
+  )
+  const card = graph.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+  assert.ok(card, 'a live worker in an independent downstream session keeps the task on the board')
+  const worker = card?.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_pm')
+  assert.equal(worker?.parentNodeId, 'session:chat-pm', 'the worker hangs under its own session, not the root')
+  assert.ok(worker?.agent || worker?.model, 'the expanded branch can name agent · model')
+})

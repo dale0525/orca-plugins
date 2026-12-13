@@ -43,6 +43,19 @@
       )
       return
     }
+    if (open === 'toast') {
+      // 5B: clicking a todo's「开始」fires the bottom-centred jump toast, so a screenshot is stable.
+      waitFor(
+        function () {
+          return document.querySelector('[data-lane-body="unassigned"] [data-action="start-todo"]')
+        },
+        4000,
+        function (button) {
+          button.click()
+        },
+      )
+      return
+    }
     if (open === 'todo') {
       waitFor(
         function () {

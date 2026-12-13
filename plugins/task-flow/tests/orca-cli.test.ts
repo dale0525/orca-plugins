@@ -250,6 +250,27 @@ test('the binding table parser reads a Markdown table and skips anything else', 
   assert.deepEqual(parseBindingTable('没有表格'), [])
 })
 
+test('the 1:N binding table parses its new header and normalises waiting_bot to working', () => {
+  const markdown = [
+    '| session_id | target_chat_id | target_bot | is_active_focus | status | role_topic | current_action | updated_at |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| chat-root | chat-pm | 项目经理 | true | waiting_bot | 方案调研 | 正在核对竞品 | 2026-12-13T10:00:00Z |',
+    '| chat-root | chat-exp | 调研专家 | false | waiting_user | 视觉稿 | 等你拍板配色 | 2026-12-13T11:00:00Z |',
+  ].join('\n')
+  const rows = parseBindingTable(markdown)
+  assert.equal(rows.length, 2, 'the same session_id may carry multiple 1:N branches')
+  assert.equal(rows[0]?.sessionId, 'chat-root')
+  assert.equal(rows[0]?.targetChatId, 'chat-pm')
+  assert.equal(rows[0]?.targetBot, '项目经理')
+  assert.equal(rows[0]?.isActiveFocus, true)
+  assert.equal(rows[0]?.status, 'working', 'waiting_bot is normalised to working')
+  assert.equal(rows[0]?.roleTopic, '方案调研')
+  assert.equal(rows[0]?.currentAction, '正在核对竞品')
+  assert.equal(rows[0]?.updatedAt, '2026-12-13T10:00:00Z')
+  assert.equal(rows[1]?.isActiveFocus, false)
+  assert.equal(rows[1]?.status, 'waiting_user')
+})
+
 test('a missing binding file is skipped safely', async () => {
   const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
   assert.deepEqual(await cli.readBindings('/definitely/not/here/session-bindings.md'), [])

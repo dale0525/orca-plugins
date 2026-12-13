@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Task Flow 0.5.0 事项进度总控台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error-container": "#93000a",
+            "on-background": "#e1e2e9",
+            "surface-container-low": "#191c21",
+            "surface-variant": "#32353b",
+            "on-tertiary": "#3c0091",
+            "on-secondary-fixed-variant": "#005321",
+            "on-primary-container": "#00285d",
+            "secondary": "#4ae176",
+            "tertiary": "#d0bcff",
+            "on-secondary-container": "#004119",
+            "on-error-container": "#ffdad6",
+            "tertiary-fixed-dim": "#d0bcff",
+            "surface": "#111319",
+            "error": "#ffb4ab",
+            "primary-container": "#4d8eff",
+            "secondary-container": "#00b954",
+            "outline-variant": "#262c38",
+            "on-surface-variant": "#c2c6d6",
+            "on-secondary-fixed": "#002109",
+            "primary": "#adc6ff",
+            "on-surface": "#e1e2e9",
+            "surface-container": "#181d27",
+            "surface-tint": "#adc6ff",
+            "on-tertiary-fixed-variant": "#5516be",
+            "primary-fixed": "#d8e2ff",
+            "on-primary": "#002e6a",
+            "on-tertiary-container": "#340080",
+            "secondary-fixed-dim": "#4ae176",
+            "on-secondary": "#003915",
+            "surface-container-lowest": "#0b0e13",
+            "secondary-fixed": "#6bff8f",
+            "inverse-surface": "#e1e2e9",
+            "tertiary-fixed": "#e9ddff",
+            "background": "#111319",
+            "on-primary-fixed": "#001a42",
+            "surface-dim": "#111319",
+            "surface-container-high": "#222836",
+            "tertiary-container": "#a078ff",
+            "outline": "#8c909f",
+            "on-primary-fixed-variant": "#004395",
+            "primary-fixed-dim": "#adc6ff",
+            "surface-container-highest": "#32353b",
+            "surface-bright": "#36393f",
+            "inverse-on-surface": "#2e3036",
+            "on-tertiary-fixed": "#23005c",
+            "on-error": "#690005",
+            "inverse-primary": "#005ac2"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "title-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #111319;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #262c38;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3b4252;
+    }
+  </style>
+</head>
+<body class="bg-[#111319] text-on-surface font-body-md text-body-md antialiased h-screen flex flex-col overflow-hidden">
+<!-- TopNavBar -->
+<header class="bg-[#151821] border-b border-[#262c38] docked full-width top-0 flex justify-between items-center w-full px-4 py-2 shrink-0 z-20">
+<!-- Left: Brand + 小秘书 Pill -->
+<div class="flex items-center gap-3 shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary text-[18px]">view_kanban</span>
+<h1 class="text-headline-sm font-headline-sm text-on-surface tracking-tight">Task Flow</h1>
+</div>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+        小秘书
+      </span>
+</div>
+<!-- Center: Search + Project Filter -->
+<div class="flex items-center gap-2 flex-1 max-w-xl mx-6">
+<div class="relative flex-1">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-outline text-[16px]">search</span>
+<input class="w-full h-[30px] pl-8 pr-3 bg-[#0b0e13] border border-[#262c38] rounded-lg text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-0 transition-colors duration-150" id="board-search" placeholder="搜索编排会话、待办或项目…" type="text"/>
+</div>
+<div class="relative shrink-0">
+<select class="h-[30px] pl-2.5 pr-7 bg-[#0b0e13] border border-[#262c38] rounded-lg text-body-sm font-body-sm text-on-surface-variant focus:outline-none focus:border-primary-container focus:ring-0 appearance-none cursor-pointer transition-colors duration-150">
+<option value="all">全部项目</option>
+<option value="orca-plugins">orca-plugins</option>
+<option value="acme-web">acme-web</option>
+<option value="taskflow-ide">taskflow-ide</option>
+<option value="cli-core">cli-core</option>
+</select>
+<span class="material-symbols-outlined absolute right-1.5 top-1/2 -translate-y-1/2 text-outline text-[16px] pointer-events-none">expand_more</span>
+</div>
+</div>
+<!-- Right: Inspection Pill + Actions -->
+<div class="flex items-center gap-2 shrink-0">
+<button class="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-lg border text-label-md font-label-md transition-colors duration-150 bg-amber-400/10 border-amber-400/30 text-[#fbbf24] hover:bg-amber-400/20">
+<span class="material-symbols-outlined text-[15px]">warning</span>
+<span>巡检 2</span>
+</button>
+<div class="h-4 w-px bg-[#262c38] mx-0.5"></div>
+<button class="inline-flex items-center justify-center w-[28px] h-[28px] rounded-lg border border-[#262c38] text-on-surface-variant hover:bg-[#1f2633] hover:text-on-surface transition-colors duration-150" title="刷新看板">
+<span class="material-symbols-outlined text-[16px]">refresh</span>
+</button>
+<button class="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-lg border border-[#262c38] text-on-surface-variant text-label-md font-label-md hover:bg-[#1f2633] hover:text-on-surface transition-colors duration-150" id="toggle-24h">
+<span class="material-symbols-outlined text-[15px]">unfold_less</span>
+<span>折叠 24h</span>
+</button>
+<button class="inline-flex items-center justify-center w-[28px] h-[28px] rounded-lg border border-[#262c38] text-on-surface-variant hover:bg-[#1f2633] hover:text-on-surface transition-colors duration-150" title="看板设置">
+<span class="material-symbols-outlined text-[16px]">settings</span>
+</button>
+</div>
+</header>
+<!-- Main 5-Column Kanban Workspace -->
+<main class="flex-1 overflow-y-hidden p-4 bg-[#111319]">
+<div class="grid grid-cols-5 h-full gap-3.5">
+<!-- Column 1: 待办 -->
+<section class="flex flex-col bg-[#151821] border border-[#262c38] rounded-xl overflow-hidden h-full min-w-0">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-[#262c38] bg-[#151821] shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#94a3b8] shrink-0"></span>
+<h2 class="text-title-md font-title-md text-on-surface">待办</h2>
+<span class="px-1.5 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-mono-sm font-mono-sm text-on-surface-variant">2</span>
+</div>
+<span class="text-label-sm font-label-sm text-outline">本地待办</span>
+</div>
+<div class="p-2.5 flex-1 overflow-y-auto space-y-2">
+<!-- Pinned Primary CTA -->
+<button class="w-full h-[32px] rounded-lg bg-primary text-on-primary-fixed text-label-md font-label-md font-semibold flex items-center justify-center gap-1.5 hover:bg-primary-fixed transition-colors duration-150">
+<span class="material-symbols-outlined text-[16px]">add</span>
+<span>创建待办</span>
+</button>
+<!-- Todo Card 1 -->
+<article class="kanban-card bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] transition-colors duration-150">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="补齐 OAuth2 PKCE 降级单测">补齐 OAuth2 PKCE 降级单测</h3>
+<div class="flex items-center gap-1 shrink-0">
+<button class="p-0.5 rounded text-outline hover:text-on-surface hover:bg-[#262c38] transition-colors duration-150 w-6 h-6 flex items-center justify-center" title="编辑">
+<span class="material-symbols-outlined text-[14px]">edit</span>
+</button>
+<button class="p-0.5 rounded text-outline hover:text-[#f87171] hover:bg-[#262c38] transition-colors duration-150 w-6 h-6 flex items-center justify-center" title="删除">
+<span class="material-symbols-outlined text-[14px]">delete</span>
+</button>
+</div>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface-variant/75 line-clamp-2">覆盖无 PKCE 场景与过期回调测试</p>
+<div class="mt-3 flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-outline">今天 21:15</span>
+<button class="h-[24px] px-2.5 rounded bg-primary text-on-primary-fixed text-label-sm font-label-sm font-semibold hover:bg-primary-fixed transition-colors duration-150">开始</button>
+</div>
+</article>
+<!-- Todo Card 2 -->
+<article class="kanban-card bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] transition-colors duration-150">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="优化看板长列表虚拟滚动">优化看板长列表虚拟滚动</h3>
+<div class="flex items-center gap-1 shrink-0">
+<button class="p-0.5 rounded text-outline hover:text-on-surface hover:bg-[#262c38] transition-colors duration-150 w-6 h-6 flex items-center justify-center" title="编辑">
+<span class="material-symbols-outlined text-[14px]">edit</span>
+</button>
+<button class="p-0.5 rounded text-outline hover:text-[#f87171] hover:bg-[#262c38] transition-colors duration-150 w-6 h-6 flex items-center justify-center" title="删除">
+<span class="material-symbols-outlined text-[14px]">delete</span>
+</button>
+</div>
+</div>
+<p class="mt-1 text-body-sm font-body-sm text-on-surface-variant/75 line-clamp-2">超 50 条会话保持 60fps 滚动</p>
+<div class="mt-3 flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-outline">今天 20:40</span>
+<button class="h-[24px] px-2.5 rounded bg-primary text-on-primary-fixed text-label-sm font-label-sm font-semibold hover:bg-primary-fixed transition-colors duration-150">开始</button>
+</div>
+</article>
+</div>
+</section>
+<!-- Column 2: 推进中 -->
+<section class="flex flex-col bg-[#151821] border border-[#262c38] rounded-xl overflow-hidden h-full min-w-0">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-[#262c38] bg-[#151821] shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#fbbf24] animate-pulse shrink-0"></span>
+<h2 class="text-title-md font-title-md text-on-surface">推进中</h2>
+<span class="px-1.5 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-mono-sm font-mono-sm text-on-surface-variant">2</span>
+</div>
+</div>
+<div class="p-2.5 flex-1 overflow-y-auto space-y-2.5">
+<!-- 1:N 主卡 1 -->
+<article class="kanban-card cursor-pointer bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] hover:border-[#363f52] transition-colors duration-150" onclick="openSecretaryChat('实现 OAuth2 登录与会话刷新')">
+<!-- 顶部：标题 + 状态徽章 -->
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="实现 OAuth2 登录与会话刷新">实现 OAuth2 登录与会话刷新</h3>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#fbbf24]/10 border border-[#fbbf24]/30 text-[#fbbf24] text-label-sm font-label-sm shrink-0">
+                推进中
+              </span>
+</div>
+<!-- 副行：项目徽标 + 时长 + Bot 方形小头像堆叠 -->
+<div class="mt-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="px-1.5 py-0.5 rounded bg-[#111319] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant truncate">acme-web</span>
+<span class="text-label-sm font-label-sm text-outline shrink-0">运行 14m</span>
+</div>
+<div class="flex items-center shrink-0 gap-1.5">
+<span class="relative w-5 h-5 rounded bg-[#232a3b] border border-[#262c38] text-[10px] font-medium text-primary flex items-center justify-center" title="小秘书">
+                  秘
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#fbbf24] ring-1 ring-[#181d27]"></span>
+</span>
+<span class="relative w-5 h-5 rounded bg-[#27223a] border border-[#262c38] text-[10px] font-medium text-tertiary flex items-center justify-center" title="项目经理">
+                  项
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#fbbf24] ring-1 ring-[#181d27]"></span>
+</span>
+<span class="relative w-5 h-5 rounded bg-[#1d2b24] border border-[#262c38] text-[10px] font-medium text-[#4ade80] flex items-center justify-center" title="设计师">
+                  设
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#4ade80] ring-1 ring-[#181d27]"></span>
+</span>
+</div>
+</div>
+<!-- 中部：执行动态区 -->
+<div class="mt-2.5 px-2.5 py-2 rounded-lg bg-[#111319] border border-[#262c38] text-body-sm font-body-sm text-on-surface-variant leading-snug">
+              项目经理正在执行 UX 复验与收尾提交（2 个 Worker 运行中）
+            </div>
+<!-- 下游分支紧凑行 + 已交付折叠行 -->
+<div class="mt-2.5 space-y-1.5">
+<div class="flex items-center justify-between px-2 py-1 rounded bg-[#111319]/60 border border-[#262c38]/80 text-label-sm font-label-sm">
+<span class="text-on-surface truncate">项目经理 · 推进中</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] shrink-0"></span>
+</div>
+<div class="flex items-center justify-between px-2 py-1 rounded text-label-sm font-label-sm text-outline hover:text-on-surface-variant transition-colors">
+<span>已交付：调研专家 ▸</span>
+</div>
+</div>
+<!-- 底部轻量化完成收尾按钮 -->
+<div class="mt-2 pt-2 border-t border-[#262c38]/70 flex items-center justify-end">
+<button class="inline-flex items-center gap-1 px-2 rounded text-label-sm font-label-sm text-on-surface-variant hover:text-[#4ade80] hover:bg-[#4ade80]/10 transition-colors duration-150 min-h-[24px] h-[26px] py-1" onclick="event.stopPropagation(); finishCard(this)" title="完成收尾" type="button">
+<span class="material-symbols-outlined text-[14px]">check</span>
+<span>完成收尾</span>
+</button>
+</div>
+</article>
+<!-- 1:N 主卡 2 -->
+<article class="kanban-card cursor-pointer bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] hover:border-[#363f52] transition-colors duration-150" onclick="openSecretaryChat('升级 CLI 插件配置热加载')">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="升级 CLI 插件配置热加载">升级 CLI 插件配置热加载</h3>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#fbbf24]/10 border border-[#fbbf24]/30 text-[#fbbf24] text-label-sm font-label-sm shrink-0">
+                推进中
+              </span>
+</div>
+<div class="mt-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="px-1.5 py-0.5 rounded bg-[#111319] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant truncate">orca-plugins</span>
+<span class="text-label-sm font-label-sm text-outline shrink-0">运行 8m</span>
+</div>
+<div class="flex items-center shrink-0 gap-1.5">
+<span class="relative w-5 h-5 rounded bg-[#232a3b] border border-[#262c38] text-[10px] font-medium text-primary flex items-center justify-center" title="小秘书">
+                  秘
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#fbbf24] ring-1 ring-[#181d27]"></span>
+</span>
+<span class="relative w-5 h-5 rounded bg-[#27223a] border border-[#262c38] text-[10px] font-medium text-tertiary flex items-center justify-center" title="研发">
+                  研
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#fbbf24] ring-1 ring-[#181d27]"></span>
+</span>
+</div>
+</div>
+<div class="mt-2.5 px-2.5 py-2 rounded-lg bg-[#111319] border border-[#262c38] text-body-sm font-body-sm text-on-surface-variant leading-snug">
+              正在监听配置文件变更并校验热加载回滚逻辑
+            </div>
+<div class="mt-2.5 space-y-1.5">
+<div class="flex items-center justify-between px-2 py-1 rounded bg-[#111319]/60 border border-[#262c38]/80 text-label-sm font-label-sm">
+<span class="text-on-surface truncate">研发 · 推进中</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] shrink-0"></span>
+</div>
+</div>
+<div class="mt-2 pt-2 border-t border-[#262c38]/70 flex items-center justify-end">
+<button class="inline-flex items-center gap-1 px-2 rounded text-label-sm font-label-sm text-on-surface-variant hover:text-[#4ade80] hover:bg-[#4ade80]/10 transition-colors duration-150 min-h-[24px] h-[26px] py-1" onclick="event.stopPropagation(); finishCard(this)" title="完成收尾" type="button">
+<span class="material-symbols-outlined text-[14px]">check</span>
+<span>完成收尾</span>
+</button>
+</div>
+</article>
+</div>
+</section>
+<!-- Column 3: 待你确认 -->
+<section class="flex flex-col bg-[#151821] border border-[#262c38] rounded-xl overflow-hidden h-full min-w-0">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-[#262c38] bg-[#151821] shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#4ade80] shrink-0"></span>
+<h2 class="text-title-md font-title-md text-on-surface">待你确认</h2>
+<span class="px-1.5 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-mono-sm font-mono-sm text-on-surface-variant">1</span>
+</div>
+</div>
+<div class="p-2.5 flex-1 overflow-y-auto space-y-2.5">
+<!-- 1:N 主卡 -->
+<article class="kanban-card cursor-pointer bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] hover:border-[#363f52] transition-colors duration-150" onclick="openSecretaryChat('重构多工作树并发清理策略')">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="重构多工作树并发清理策略">重构多工作树并发清理策略</h3>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-[#4ade80]/10 border border-[#4ade80]/30 text-[#4ade80] text-label-sm font-label-sm shrink-0">
+                待你确认
+              </span>
+</div>
+<div class="mt-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="px-1.5 py-0.5 rounded bg-[#111319] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant truncate">taskflow-ide</span>
+<span class="text-label-sm font-label-sm text-outline shrink-0">已等你 2h</span>
+</div>
+<div class="flex items-center shrink-0 gap-1.5">
+<span class="relative w-5 h-5 rounded bg-[#232a3b] border border-[#262c38] text-[10px] font-medium text-primary flex items-center justify-center" title="小秘书">
+                  秘
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#4ade80] ring-1 ring-[#181d27]"></span>
+</span>
+<span class="relative w-5 h-5 rounded bg-[#27223a] border border-[#262c38] text-[10px] font-medium text-tertiary flex items-center justify-center" title="项目经理">
+                  项
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#4ade80] ring-1 ring-[#181d27]"></span>
+</span>
+</div>
+</div>
+<div class="mt-2.5 px-2.5 py-2 rounded-lg bg-[#4ade80]/10 border border-[#4ade80]/25 text-body-sm font-body-sm text-[#bbf7d0] leading-snug">
+              4 条路线评估已回传，等你决定选路线 1 还是实车取证
+            </div>
+<div class="mt-2.5 space-y-1.5">
+<div class="flex items-center justify-between px-2 py-1 rounded bg-[#111319]/60 border border-[#262c38]/80 text-label-sm font-label-sm">
+<span class="text-on-surface truncate">项目经理 · 待你确认</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80] shrink-0"></span>
+</div>
+<div class="flex items-center justify-between px-2 py-1 rounded text-label-sm font-label-sm text-outline">
+<span>已交付：调研专家 ▸</span>
+</div>
+</div>
+<div class="mt-2 pt-2 border-t border-[#262c38]/70 flex items-center justify-end">
+<button class="inline-flex items-center gap-1 px-2 rounded text-label-sm font-label-sm text-on-surface-variant hover:text-[#4ade80] hover:bg-[#4ade80]/10 transition-colors duration-150 min-h-[24px] h-[26px] py-1" onclick="event.stopPropagation(); finishCard(this)" title="完成收尾" type="button">
+<span class="material-symbols-outlined text-[14px]">check</span>
+<span>完成收尾</span>
+</button>
+</div>
+</article>
+</div>
+</section>
+<!-- Column 4: 异常阻塞 -->
+<section class="flex flex-col bg-[#151821] border border-[#262c38] rounded-xl overflow-hidden h-full min-w-0">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-[#262c38] bg-[#151821] shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#f87171] shrink-0"></span>
+<h2 class="text-title-md font-title-md text-on-surface">异常阻塞</h2>
+<span class="px-1.5 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-mono-sm font-mono-sm text-on-surface-variant">1</span>
+</div>
+</div>
+<div class="p-2.5 flex-1 overflow-y-auto space-y-2.5">
+<!-- 1:N 主卡 -->
+<article class="kanban-card cursor-pointer bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] hover:border-[#363f52] transition-colors duration-150" onclick="openSecretaryChat('接入第三方 OAuth 回调域名白名单')">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="接入第三方 OAuth 回调域名白名单">接入第三方 OAuth 回调域名白名单</h3>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-[#f87171]/15 border border-[#f87171]/35 text-[#f87171] text-label-sm font-label-sm shrink-0">
+                异常阻塞
+              </span>
+</div>
+<div class="mt-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="px-1.5 py-0.5 rounded bg-[#111319] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant truncate">acme-web</span>
+<span class="text-label-sm font-label-sm shrink-0 text-[#fca5a5]">阻塞 28m</span>
+</div>
+<div class="flex items-center shrink-0 gap-1.5">
+<span class="relative w-5 h-5 rounded bg-[#232a3b] border border-[#262c38] text-[10px] font-medium text-primary flex items-center justify-center" title="小秘书">
+                  秘
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#f87171] ring-1 ring-[#181d27]"></span>
+</span>
+<span class="relative w-5 h-5 rounded bg-[#27223a] border border-[#262c38] text-[10px] font-medium text-tertiary flex items-center justify-center" title="研发">
+                  研
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#f87171] ring-1 ring-[#181d27]"></span>
+</span>
+</div>
+</div>
+<!-- 红色柔和底异常摘要 -->
+<div class="mt-2.5 px-2.5 py-2 rounded-lg bg-[#f87171]/10 border border-[#f87171]/30 text-body-sm font-body-sm text-[#fca5a5] leading-snug">
+              生产 OAuth 回调域名白名单未配置，推送校验失败
+            </div>
+<div class="mt-2.5 space-y-1.5">
+<div class="flex items-center justify-between px-2 py-1 rounded bg-[#111319]/60 border border-[#262c38]/80 text-label-sm font-label-sm">
+<span class="text-on-surface truncate">研发 · 异常阻塞</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#f87171] shrink-0"></span>
+</div>
+</div>
+<div class="mt-2 pt-2 border-t border-[#262c38]/70 flex items-center justify-end">
+<button class="inline-flex items-center gap-1 px-2 rounded text-label-sm font-label-sm text-on-surface-variant hover:text-[#4ade80] hover:bg-[#4ade80]/10 transition-colors duration-150 min-h-[24px] h-[26px] py-1" onclick="event.stopPropagation(); finishCard(this)" title="完成收尾" type="button">
+<span class="material-symbols-outlined text-[14px]">check</span>
+<span>完成收尾</span>
+</button>
+</div>
+</article>
+</div>
+</section>
+<!-- Column 5: 已完成 -->
+<section class="flex flex-col bg-[#151821] border border-[#262c38] rounded-xl overflow-hidden h-full min-w-0">
+<div class="flex items-center justify-between px-3 py-2.5 border-b border-[#262c38] bg-[#151821] shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-[#4ade80] shrink-0">check_circle</span>
+<h2 class="text-title-md font-title-md text-on-surface">已完成</h2>
+<span class="px-1.5 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-mono-sm font-mono-sm text-on-surface-variant">2</span>
+</div>
+</div>
+<div class="p-2.5 flex-1 overflow-y-auto space-y-2.5">
+<!-- Done Card 1 -->
+<article class="kanban-card cursor-pointer bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] hover:border-[#363f52] transition-colors duration-150" onclick="openSecretaryChat('修复插件面板暗色主题对比度')">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="修复插件面板暗色主题对比度">修复插件面板暗色主题对比度</h3>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-[#4ade80]/10 border border-[#4ade80]/30 text-[#4ade80] text-label-sm font-label-sm shrink-0">
+                已完成
+              </span>
+</div>
+<div class="mt-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="px-1.5 py-0.5 rounded bg-[#111319] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant truncate">orca-plugins</span>
+<span class="text-label-sm font-label-sm text-outline shrink-0">25m 前完成</span>
+</div>
+<div class="flex items-center shrink-0 gap-1.5">
+<span class="relative w-5 h-5 rounded bg-[#1d2b24] border border-[#262c38] text-[10px] font-medium text-[#4ade80] flex items-center justify-center" title="设计师">
+                  设
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#4ade80] ring-1 ring-[#181d27]"></span>
+</span>
+</div>
+</div>
+<div class="mt-2.5 px-2.5 py-2 rounded-lg bg-[#111319] border border-[#262c38] text-body-sm font-body-sm text-on-surface-variant leading-snug">
+              已完成全部对比度走查与样式合入
+            </div>
+<div class="mt-2 flex items-center justify-between px-2 py-1 rounded text-label-sm font-label-sm text-outline">
+<span>已交付：设计师 ▸</span>
+</div>
+</article>
+<!-- Done Card 2 -->
+<article class="kanban-card cursor-pointer bg-[#181d27] border border-[#262c38] rounded-xl p-3 hover:bg-[#1e2430] hover:border-[#363f52] transition-colors duration-150" onclick="openSecretaryChat('新增任务流快捷键导航')">
+<div class="flex items-start justify-between gap-2">
+<h3 class="text-title-sm font-title-sm text-on-surface line-clamp-2" title="新增任务流快捷键导航">新增任务流快捷键导航</h3>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded bg-[#4ade80]/10 border border-[#4ade80]/30 text-[#4ade80] text-label-sm font-label-sm shrink-0">
+                已完成
+              </span>
+</div>
+<div class="mt-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="px-1.5 py-0.5 rounded bg-[#111319] border border-[#262c38] text-label-sm font-label-sm text-on-surface-variant truncate">taskflow-ide</span>
+<span class="text-label-sm font-label-sm text-outline shrink-0">2h 前完成</span>
+</div>
+<div class="flex items-center shrink-0 gap-1.5">
+<span class="relative w-5 h-5 rounded bg-[#232a3b] border border-[#262c38] text-[10px] font-medium text-primary flex items-center justify-center" title="小秘书">
+                  秘
+                  <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#4ade80] ring-1 ring-[#181d27]"></span>
+</span>
+</div>
+</div>
+<div class="mt-2.5 px-2.5 py-2 rounded-lg bg-[#111319] border border-[#262c38] text-body-sm font-body-sm text-on-surface-variant leading-snug">
+              已回收并归档全部关联工作区
+            </div>
+</article>
+</div>
+</section>
+</div>
+</main>
+<!-- Bottom-Center Floating Toast Notification -->
+<div class="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 px-3.5 py-2 rounded-xl bg-[#181d27] border border-[#262c38] shadow-2xl shadow-black/60" id="kanban-toast">
+<span class="w-2 h-2 rounded-full bg-[#4ade80] shrink-0"></span>
+<span class="text-body-sm font-body-sm text-on-surface whitespace-nowrap">已创建编排会话「补齐 OAuth2 PKCE 降级单测」</span>
+<button class="h-[26px] px-2.5 rounded-lg bg-primary text-on-primary-fixed text-label-sm font-label-sm font-semibold hover:bg-primary-fixed transition-colors duration-150 shrink-0" type="button">
+      立即前往对话
+    </button>
+<button class="w-6 h-6 rounded-lg flex items-center justify-center text-outline hover:text-on-surface hover:bg-[#262c38] transition-colors duration-150 shrink-0" onclick="document.getElementById('kanban-toast').classList.add('hidden')" title="关闭" type="button">
+<span class="material-symbols-outlined text-[15px]">close</span>
+</button>
+</div>
+<script>
+    function openSecretaryChat(title) {
+      // Placeholder interaction for clicking card to open secretary chat
+      console.log('打开小秘书对话:', title);
+    }
+
+    function finishCard(btn) {
+      const card = btn.closest('.kanban-card');
+      if (card) {
+        card.style.opacity = '0.5';
+      }
+    }
+
+    const searchInput = document.getElementById('board-search');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        document.querySelectorAll('.kanban-card').forEach((card) => {
+          const text = card.textContent.toLowerCase();
+          card.style.display = !q || text.includes(q) ? '' : 'none';
+        });
+      });
+    }
+  </script>
+</body></html>

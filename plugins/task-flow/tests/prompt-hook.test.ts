@@ -198,9 +198,11 @@ test('only a downstream (status)/(reply) report carries the three-state hint', (
 test('the three-state hint is idempotent and names every state', () => {
   const hint = buildOrchestratorStateHint()
   assert.ok(hint.startsWith(ORCHESTRATOR_STATE_MARKER))
-  assert.ok(hint.includes('waiting_bot'))
+  assert.ok(hint.includes('working'))
   assert.ok(hint.includes('blocked'))
   assert.ok(hint.includes('waiting_user'))
+  assert.ok(hint.includes('done'))
+  assert.ok(hint.includes('current_action'))
   const status = DISPATCH.replace('(handoff)', '(status)')
   const once = appendOrchestratorStateHint(status)
   assert.ok(once.includes(ORCHESTRATOR_STATE_MARKER))

@@ -49,6 +49,8 @@ function landingPage() {
     ['视图 B · 配置抽屉', '/src/editor/index.html?theme=dark&open=drawer'],
     ['视图 B · 健康巡检抽屉（暗色）', '/src/editor/index.html?theme=dark&open=watchdog&width=1440'],
     ['视图 B · 健康巡检抽屉（亮色）', '/src/editor/index.html?theme=light&open=watchdog&width=1280'],
+    ['视图 B · 开始待办 Toast（暗色）', '/src/editor/index.html?theme=dark&open=toast&width=1440'],
+    ['视图 B · 开始待办 Toast（亮色）', '/src/editor/index.html?theme=light&open=toast&width=1280'],
     ['视图 C · 收尾保护确认弹窗（暗色）', '/src/editor/index.html?theme=dark&open=modal&width=1440'],
     ['视图 C · 收尾保护确认弹窗（亮色）', '/src/editor/index.html?theme=light&open=modal&width=1280'],
     ['视图 D · 创建待办弹窗（暗色）', '/src/editor/index.html?theme=dark&open=todo&width=1440'],
@@ -82,7 +84,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error|no-orchestrator 切换边界态。</p>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error|no-orchestrator 切换边界态。</p>
   </body>
 </html>`
 }

@@ -54,6 +54,8 @@ export const WATCHDOG_MAX_ATTEMPTS = 2
 export const WATCHDOG_RESUME_BUFFER_MS = 3 * 60_000
 /** A live worker that has produced nothing for this long is stalled. */
 export const WATCHDOG_STALL_MS = 15 * 60_000
+/** A downstream reply unread on the orchestrator for this long is treated as un-relayed. */
+export const REPLY_UNRELAYED_SILENT_MS = 3 * 60_000
 /** The same alert is never re-mailed inside this window. */
 export const WATCHDOG_COOLDOWN_MS = 15 * 60_000
 /** The default ignore window the drawer's「忽略 24h」button sets. */
@@ -361,6 +363,12 @@ function chainChatIds(input: WatchdogScanInput, rootChatId: string): Set<string>
   return ids
 }
 
+/** The orchestrator root a chat belongs to, when the session rows know it. */
+function rootChatIdOf(input: WatchdogScanInput, chatId: string | null): string | null {
+  if (!chatId) return null
+  return input.sessions.find((row) => row.chatId === chatId)?.rootChatId ?? null
+}
+
 /**
  * Whether anything moved after the reset: a follow-up dispatch, a reply, or the interrupted
  * session speaking again. Only deterministic evidence counts — never a fuzzy timestamp.
@@ -440,6 +448,31 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
       ? 'escalate_only'
       : 'auto_orchestrator_resume'
     const stateWord = worker ? `停在 ${workerStateOf(worker)}` : '已不存在'
+    const workerSession = worker ? workerSessionOf(input, worker) : null
+    const workerRow = workerSession
+      ? input.sessions.find((row) => row.chatId === workerSession)
+      : undefined
+    // An independent-session worker may mail from its own chat, not the orchestrator root: match the
+    // worker's session first, then the mail coordinator, so the nudge still reaches its real owner.
+    const coordinatorRow = coordinator
+      ? input.sessions.find((row) => row.chatId === coordinator)
+      : undefined
+    const downstream = workerRow ?? coordinatorRow
+    const routedBot = downstream?.botName ?? downstream?.botId ?? null
+    // `routingBotName` and `routingChatId` are a pair: never pair one bot's name with another chat.
+    const routingFields =
+      downstream && routedBot
+        ? {
+            routingBotName: routedBot,
+            targetBotName: routedBot,
+            routingChatId: downstream.chatId,
+          }
+        : coordinator && orchestratorChats.has(coordinator)
+          ? { routingChatId: coordinator }
+          : {}
+    const escalateChatId =
+      downstream?.rootChatId ??
+      (coordinator && orchestratorChats.has(coordinator) ? coordinator : null)
     alerts.push({
       id: `quota_resume_overdue:${dispatchId || taskId || message.id}`,
       kind: 'quota_resume_overdue',
@@ -455,7 +488,8 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
         .trim(),
       remediationMode,
       ...(coordinator ? { targetChatId: coordinator } : {}),
-      ...(coordinator && orchestratorChats.has(coordinator) ? { routingChatId: coordinator } : {}),
+      ...(escalateChatId ? { escalateChatId } : {}),
+      ...routingFields,
       ...(dispatchId ? { dispatchId } : {}),
       detectedAt: options.now,
       attempts: 0,
@@ -507,6 +541,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
     const liveness = (worker.liveness ?? 'live').trim().toLowerCase()
     const terminalState = (worker.terminalState ?? '').trim().toLowerCase()
     const session = workerSessionOf(input, worker)
+    const rootChatId = rootChatIdOf(input, session)
     const chat = session ? chats.get(session) : undefined
     const lastActivityAt = lastActivityOf(input, session, chat, worker)
     const silentFor = lastActivityAt === null ? null : options.now - lastActivityAt
@@ -515,6 +550,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
       kind: 'worker_stalled_or_orphan' as const,
       dispatchId: worker.dispatchId,
       ...(session ? { targetChatId: session } : {}),
+      ...(rootChatId ? { escalateChatId: rootChatId } : {}),
       detectedAt: options.now,
       attempts: 0,
       maxAttempts: WATCHDOG_MAX_ATTEMPTS,
@@ -602,6 +638,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       kind: 'orphan_chat_or_item' as const,
       targetChatId: session.chatId,
       routingChatId: session.rootChatId,
+      escalateChatId: session.rootChatId,
       ...(session.botName ? { targetBotName: session.botName } : {}),
       detectedAt: options.now,
       attempts: 0,
@@ -618,6 +655,9 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         title: `下游误设待你确认：${session.botName ?? session.chatId}`,
         detail: `下游会话 ${session.chatId} 存在 needs-you Item「${session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
         remediationMode: 'auto_orchestrator_downgrade',
+        // Execution-layer: mail the downstream Bot that actually holds the noisy Item.
+        routingChatId: session.chatId,
+        ...(session.botName ? { routingBotName: session.botName } : {}),
       })
     }
 
@@ -767,6 +807,59 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
   return alerts
 }
 
+/* ------------------------------------------------------------------ probe 5: un-relayed replies */
+
+/**
+ * A downstream Bot replied to the orchestrator, the mail is still unread, and it has sat silent past
+ * the short threshold: the secretary has not relayed it to the owner. The reminder goes to the
+ * secretary (orchestration layer) so it补传, never to the downstream Bot itself.
+ */
+function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
+  const alerts: WatchdogAlert[] = []
+  const roots = input.sessions.filter((session) => session.depth === 0 && !session.closed)
+  if (roots.length === 0 || input.inbox.length === 0) return alerts
+  const downstreamOfRoot = new Map<string, Set<string>>()
+  for (const session of input.sessions) {
+    if (session.depth <= 0) continue
+    const rows = downstreamOfRoot.get(session.rootChatId) ?? new Set<string>()
+    rows.add(session.chatId)
+    downstreamOfRoot.set(session.rootChatId, rows)
+  }
+  for (const root of roots) {
+    const descendants = downstreamOfRoot.get(root.chatId) ?? new Set<string>()
+    if (descendants.size === 0) continue
+    for (const message of input.inbox) {
+      if ((message.read ?? 1) !== 0) continue
+      if (isWatchdogMail(message)) continue
+      const to = normalizeSessionId(message.to_handle)
+      if (to !== root.chatId) continue
+      const from = normalizeSessionId(message.from_handle)
+      if (!from || !descendants.has(from)) continue
+      const at = mailTime(message)
+      if (at === 0 || options.now - at < REPLY_UNRELAYED_SILENT_MS) continue
+      alerts.push({
+        id: `reply_arrived_unrelayed:${root.chatId}:${message.id}`,
+        kind: 'orphan_chat_or_item',
+        subKind: 'reply_arrived_unrelayed',
+        severity: 'warning',
+        title: `回信未转达：${root.botName ?? root.chatId}`,
+        detail: `下游会话 ${from} 回了信${message.subject ? `（${message.subject}）` : ''}，已超过 ${Math.round(REPLY_UNRELAYED_SILENT_MS / 60_000)} 分钟未转达给 owner，请${root.botName ?? '编排 Bot'}补传回信。`,
+        remediationMode: 'auto_orchestrator_relay',
+        targetChatId: root.chatId,
+        routingChatId: root.chatId,
+        sourceChatId: from,
+        escalateChatId: root.chatId,
+        ...(root.botName ? { routingBotName: root.botName } : {}),
+        detectedAt: options.now,
+        attempts: 0,
+        maxAttempts: WATCHDOG_MAX_ATTEMPTS,
+        status: 'open',
+      })
+    }
+  }
+  return alerts
+}
+
 /* ------------------------------------------------------------------ the scan */
 
 const SEVERITY_RANK: Record<WatchdogAlert['severity'], number> = { critical: 0, warning: 1 }
@@ -778,6 +871,7 @@ const SUBKIND_ORDER: WatchdogSubKind[] = [
   'orphan_downstream_chat',
   'stale_binding',
   'downstream_needs_you',
+  'reply_arrived_unrelayed',
   'ghost_in_progress',
   'orphan_worktree',
 ]
@@ -789,6 +883,7 @@ export function scanWatchdog(input: WatchdogScanInput, options: WatchdogScanOpti
     ...workerAlerts(input, options),
     ...chatAlerts(input, options),
     ...worktreeAlerts(input, options),
+    ...replyUnrelayedAlerts(input, options),
   ]
   const unique = new Map<string, WatchdogAlert>()
   for (const alert of found) {
@@ -887,7 +982,13 @@ function remediationSteps(alert: WatchdogAlert): string[] {
     case 'auto_orchestrator_downgrade':
       return [
         '1. 把下游会话的 needs-you Item 改回 planned。',
-        '2. 用 `orca orchestration reply` 把真正需要 owner 拍板的问题回传给你自己。',
+        '2. 用 `orca orchestration reply` 把真正需要 owner 拍板的问题回传给编排 Bot。',
+      ]
+    case 'auto_orchestrator_relay':
+      return [
+        `1. 把下游会话 ${alert.sourceChatId ?? alert.targetChatId ?? ''} 的回信补传给 owner（转达核心结论与需要 owner 决策的点）。`,
+        '2. 在绑定表把该分支的 current_action 更新为已转达。',
+        '3. 不要重派或改写下游的原始结论。',
       ]
     default:
       return ['1. 该项属于红线：插件不会自动重派、终止或删除，请人工核实后给出结论。']
@@ -896,10 +997,11 @@ function remediationSteps(alert: WatchdogAlert): string[] {
 
 function watchdogHandoff(alert: WatchdogAlert, orchestrator: { botName: string; chatId: string | null }, attempt: number): WatchdogAction {
   const chat = alert.routingChatId ?? orchestrator.chatId ?? undefined
+  const bot = alert.routingBotName ?? orchestrator.botName
   return {
     kind: 'send_handoff',
     alertId: alert.id,
-    bot: orchestrator.botName,
+    bot,
     ...(chat ? { chat } : {}),
     subject: `${WATCHDOG_MARKER} 自治处置：${alert.title}`,
     body: [
@@ -917,7 +1019,11 @@ function watchdogHandoff(alert: WatchdogAlert, orchestrator: { botName: string; 
 }
 
 function escalationHandoff(alert: WatchdogAlert, orchestrator: { botName: string; chatId: string | null }): WatchdogAction {
-  const chat = alert.routingChatId ?? orchestrator.chatId ?? undefined
+  // P0-2: a breaker / red-line escalation is orchestration-layer. It always goes back to the
+  // orchestrator bot (at the alert's root chat when known), never to the downstream bot the fault
+  // happened to live under — that bot cannot decide anything for the owner.
+  const chat = alert.escalateChatId ?? orchestrator.chatId ?? undefined
+  const bot = orchestrator.botName
   const reason =
     alert.remediationMode === 'escalate_only'
       ? '该项属于红线，插件不做任何自动处置。'
@@ -925,7 +1031,7 @@ function escalationHandoff(alert: WatchdogAlert, orchestrator: { botName: string
   return {
     kind: 'send_handoff',
     alertId: alert.id,
-    bot: orchestrator.botName,
+    bot,
     ...(chat ? { chat } : {}),
     subject: `${WATCHDOG_ESCALATE_MARKER} 需人工确认：${alert.title}`,
     body: [
@@ -1033,7 +1139,13 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     next.attempts = entry.attempts
     next.status = 'auto_dispatched'
     next.lastActionAt = input.now
-    next.lastActionMessage = `已把结构化处置指令发给编排 Bot（第 ${entry.attempts}/${alert.maxAttempts} 次）`
+    const routedDownstream = Boolean(
+      alert.routingBotName &&
+        alert.routingBotName.toLowerCase() !== input.orchestrator.botName.toLowerCase(),
+    )
+    next.lastActionMessage = routedDownstream
+      ? `已把结构化处置指令发给下游 Bot ${alert.routingBotName}（第 ${entry.attempts}/${alert.maxAttempts} 次）`
+      : `已把结构化处置指令发给编排 Bot（第 ${entry.attempts}/${alert.maxAttempts} 次）`
     actions.push(watchdogHandoff(alert, input.orchestrator, entry.attempts))
     alerts.push(next)
   }

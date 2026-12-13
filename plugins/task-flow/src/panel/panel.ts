@@ -2,7 +2,7 @@
 // three-layer DAG of avatar nodes — the orchestrator root row, its downstream bot cards, and the
 // active unfinished workers — joined by a separate SVG connector layer that sits under the cards and
 // draws no arrowheads. Every card carries its own avatar, status and agent/runtime, and jumps to the
-// middle bar on click. Geometry mirrors docs/design/49f698b0d8914c0682dcb32d50123931.html.
+// middle bar on click. Geometry mirrors docs/design/ac06f1a6ba5243988aa3e4511c84576c.html.
 import { type DriftAlert, type FlowCardNode, type Snapshot } from '../protocol.ts'
 import { avatarHtml } from '../ui/avatar.ts'
 import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
@@ -155,12 +155,15 @@ function agentLine(node: FlowCardNode): string {
   return node.agent ?? node.model ?? ''
 }
 
-function statusHtml(node: FlowCardNode): string {
-  const meta = flowStatusMeta(node.status)
+function statusHtml(node: FlowCardNode, labelOverride?: string): string {
+  // A delivered branch always says「本轮已交付」, even when its raw status already reads done.
+  const meta = node.isDelivered
+    ? ({ label: labelOverride ?? '本轮已交付', tone: 'planned', breathe: false } as const)
+    : flowStatusMeta(node.status)
   return (
     `<span class="tf-flow-state tf-flow-state--${meta.tone}">` +
     `<span class="tf-flow-state__dot${meta.breathe ? ' tf-breathe' : ''}"></span>` +
-    `<span>${escapeHtml(meta.label)}</span></span>`
+    `<span>${escapeHtml(labelOverride ?? meta.label)}</span></span>`
   )
 }
 
@@ -181,29 +184,25 @@ function cardAttributes(node: FlowCardNode, highlighted: boolean, extraClass: st
   )
 }
 
-function currentBadge(highlighted: boolean): string {
-  return highlighted ? '<span class="tf-node__current">当前</span>' : ''
+function currentBadge(): string {
+  return '<span class="tf-node__current">当前对话</span>'
 }
 
-/** Layer 1 — the orchestrator's own row card: avatar left, name + status + clock, title below. */
+/** Layer 1 — the orchestrator's own row card: face left, clean title, status + duration below. */
 function rootCardHtml(node: FlowCardNode, highlighted: boolean): string {
-  const timeTs = node.lastActivityAt ?? node.startedAt ?? 0
-  const name = node.botName || node.title
+  const startedAt = node.startedAt ?? node.lastActivityAt ?? 0
+  const elapsed = startedAt > 0 ? formatDuration(Date.now() - startedAt) : '—'
   return `
     <section class="tf-dag__layer tf-dag__layer--root">
       <div ${cardAttributes(node, highlighted, 'tf-node--root')}>
-        ${currentBadge(highlighted)}
         <div class="tf-node__root-row">
           ${avatarHtmlOf(node)}
           <div class="tf-node__root-main">
             <div class="tf-node__root-top">
-              <div class="tf-node__root-ident">
-                <span class="tf-node__name tf-truncate" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
-                ${statusHtml(node)}
-              </div>
-              <span class="tf-node__time" data-time-ts="${timeTs}">${escapeHtml(relativeTime(timeTs, Date.now()))}</span>
+              <div class="tf-node__title--heading tf-clamp-2" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</div>
+              <span class="tf-node__time" data-elapsed-from="${startedAt}">${escapeHtml(elapsed)}</span>
             </div>
-            <div class="tf-node__title tf-clamp-2" title="${escapeHtml(node.title)}">${escapeHtml(node.title)}</div>
+            <div class="tf-node__root-meta">${statusHtml(node, node.status === 'needs_you' ? '待你确认' : undefined)}</div>
           </div>
         </div>
       </div>
@@ -211,36 +210,32 @@ function rootCardHtml(node: FlowCardNode, highlighted: boolean): string {
   `
 }
 
-/** Layer 2 — a downstream bot avatar node: everything centred under its 32×32 face. */
+/** Layer 2 — a downstream bot avatar node: face, name, 4-state badge, 1–2 line activity, duration. */
 function botCardHtml(node: FlowCardNode, highlighted: boolean): string {
-  const timeTs = node.startedAt ?? node.lastActivityAt ?? 0
+  const startedAt = node.startedAt ?? node.lastActivityAt ?? 0
+  const elapsed = startedAt > 0 ? formatDuration(Date.now() - startedAt) : '—'
   const name = node.botName || node.title
-  const agent = agentLine(node)
-  const project = [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ')
-  const meta = flowStatusMeta(node.status)
-  const agentLineHtml = agent
-    ? `<div class="tf-node__meta" title="${escapeHtml(agent)}">${escapeHtml(agent)}</div>`
-    : ''
-  // No project means no line at all: an empty placeholder would only push the clock down.
-  const projectLineHtml = project
-    ? `<div class="tf-node__meta tf-node__meta--tight" title="${escapeHtml(project)}">${escapeHtml(project)}</div>`
-    : ''
+  const delivered = node.isDelivered === true
+  const activity = node.activityText || node.title
+  // `agent · model` and the branch only survive as a tooltip; the face carries no machine noise.
+  const detail = [agentLine(node), [node.projectName, node.branch].filter(Boolean).join(' · ')]
+    .filter((part) => part.length > 0)
+    .join(' ｜ ')
   return `
-    <div ${cardAttributes(node, highlighted, 'tf-node--bot')}>
-      ${currentBadge(highlighted)}
+    <div ${cardAttributes(node, highlighted, `tf-node--bot${delivered ? ' tf-node--delivered' : ''}`)}>
+      ${node.isActiveFocus === true && !delivered ? currentBadge() : ''}
       <div class="tf-node__bot">
-        ${avatarHtmlOf(node, meta.tone === 'working')}
-        <div class="tf-node__bot-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+        ${avatarHtmlOf(node, flowStatusMeta(node.status).tone === 'working' && !delivered)}
+        <div class="tf-node__bot-name" title="${escapeHtml(detail ? `${name} ｜ ${detail}` : name)}">${escapeHtml(name)}</div>
         ${statusHtml(node)}
-        ${agentLineHtml}
-        ${projectLineHtml}
-        <span class="tf-node__time" data-time-ts="${timeTs}">${escapeHtml(relativeTime(timeTs, Date.now()))}</span>
+        <div class="tf-node__activity tf-clamp-2" title="${escapeHtml(activity)}">${escapeHtml(activity)}</div>
+        <span class="tf-node__time" data-elapsed-from="${startedAt}">${escapeHtml(elapsed)}</span>
       </div>
     </div>
   `
 }
 
-/** Layer 3 — an active unfinished worker: terminal icon, task/branch, status, agent · model, elapsed. */
+/** Layer 3 — an active unfinished worker: task name, 推进中, duration. No agent/model noise. */
 function workerCardHtml(node: FlowCardNode, highlighted: boolean): string {
   const tone = flowStatusMeta(node.status).tone
   const agent = agentLine(node)
@@ -249,14 +244,12 @@ function workerCardHtml(node: FlowCardNode, highlighted: boolean): string {
   const title = node.title || node.branch || node.nodeId
   return `
     <div ${cardAttributes(node, highlighted, `tf-node--worker tf-node--worker-${tone}`)}>
-      ${currentBadge(highlighted)}
       <div class="tf-node__worker-head">
         <span class="tf-node__worker-icon tf-flow-state--${tone}">${icon('terminal', 14)}</span>
-        <span class="tf-node__worker-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+        <span class="tf-node__worker-title" title="${escapeHtml(agent ? `${title} ｜ ${agent}` : title)}">${escapeHtml(title)}</span>
       </div>
-      ${statusHtml(node)}
       <div class="tf-node__worker-foot">
-        <span class="tf-node__meta" title="${escapeHtml(agent || '—')}">${escapeHtml(agent || '—')}</span>
+        ${statusHtml(node)}
         <span class="tf-node__time" data-elapsed-from="${startedAt}">${escapeHtml(elapsed)}</span>
       </div>
     </div>

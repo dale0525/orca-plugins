@@ -6,6 +6,7 @@ import {
   type AvatarInfo,
   type BindingRow,
   type BoardCard,
+  type CardParticipant,
   type CleanupState,
   type DriftAlert,
   type FlowCardNode,
@@ -277,13 +278,38 @@ export function primaryItemOfNode(node: SessionNode): { number: number | null; s
   return { number: item.number, status: item.status }
 }
 
-/** A bot session's flow status: closed, working, then its own item states. */
-export function flowStatusOfNode(node: SessionNode): FlowCardStatus {
+/** A binding status that means a real fault (only true faults block; ordinary waiting never does). */
+const BLOCKING_BINDING = new Set(['blocked', 'error', 'stalled', 'failed'])
+const CONFIRM_BINDING = new Set(['waiting_user', 'needs_confirm', 'needs_you'])
+const WORKING_BINDING = new Set(['working', 'waiting_bot', 'pending_new_bot'])
+
+/** A bot session's flow status: closed, working, then real faults, confirmations and its items. */
+export type NodeStatusContext = {
+  /** The 1:N binding row that owns this downstream chat, when one exists. */
+  binding?: BindingRow
+  /** The agents Orca reports for this exact session, for independent-session workers. */
+  agents?: RawAgent[]
+}
+
+export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext = {}): FlowCardStatus {
   if (node.closed) return 'closed'
-  if (node.workers.some((worker) => worker.active)) return 'working'
+  const agents = context.agents ?? []
+  const bindingStatus = (context.binding?.status ?? '').trim().toLowerCase()
+  const working =
+    node.workers.some((worker) => worker.active) ||
+    agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working') ||
+    WORKING_BINDING.has(bindingStatus)
+  if (working) return 'working'
   const statuses = node.items.map((item) => item.status)
-  if (statuses.includes('blocked')) return 'blocked'
-  if (statuses.includes('needs_you')) return 'needs_you'
+  const blockedWorker = node.workers.some(
+    (worker) => worker.superseded !== true && worker.state === 'blocked',
+  )
+  if (statuses.includes('blocked') || blockedWorker || BLOCKING_BINDING.has(bindingStatus)) return 'blocked'
+  const failedWorker = node.workers.some(
+    (worker) => worker.superseded !== true && worker.state === 'failed',
+  )
+  if (failedWorker) return 'failed'
+  if (statuses.includes('needs_you') || CONFIRM_BINDING.has(bindingStatus)) return 'needs_you'
   if (statuses.includes('waiting')) return 'waiting'
   if (statuses.includes('planned')) return 'planned'
   return 'idle'
@@ -304,18 +330,58 @@ function flowStatusOfWorkState(state: WorkerState): FlowCardStatus {
   }
 }
 
-/** A local todo as a「待分配」card; it carries the todo so the board can start it. */
+/** System prefixes the secretary leaves on a forwarded title; they are noise, never content. */
+const SYSTEM_TITLE_PREFIXES: RegExp[] = [
+  /^\s*\[小秘书转\]\s*/u,
+  /^\s*\[小秘书转发\]\s*/u,
+  /^\s*Re:\s*/i,
+  /^\s*续（新对话）[:：]\s*/u,
+  /^\s*续[:：]\s*/u,
+  /^\s*回复[:：]\s*/u,
+]
+
+/** Strip `[小秘书转]` / `Re:` / `续（新对话）：` / `续：` and similar system prefixes from a title. */
+export function cleanDisplayTitle(raw: string): string {
+  let text = (raw ?? '').trim()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const prefix of SYSTEM_TITLE_PREFIXES) {
+      if (prefix.test(text)) {
+        text = text.replace(prefix, '').trim()
+        changed = true
+      }
+    }
+  }
+  return text.length > 0 ? text : (raw ?? '').trim()
+}
+
+/** Strip a `来自「XX」的回复：` wrapper and Markdown markers from a secretary `lastSaid`, keeping the core sentence. */
+export function cleanReplyText(raw: string | null | undefined): string {
+  let text = (raw ?? '').trim()
+  text = text.replace(/^\s*来自\s*[“"「『]?[^”"」』\n]{1,40}[”"」』]?\s*的回复\s*[:：]\s*/u, '')
+  text = text
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*|__|`|~~/g, '')
+    .replace(/^[*\-+]\s+/gm, '')
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/** A local todo as a「待办」card; it carries the todo so the board can start it. */
 export function buildTodoCard(todo: LocalTodo, now: number): BoardCard {
   const initials = initialsAvatar(todo.title)
+  const activityText = todo.starting ? '创建编排会话中…' : todo.targetBot ? `待开始 · 首轮交给 ${todo.targetBot}` : '待开始'
   return {
     cardId: todo.id,
     orchestratorChatId: todo.id,
     orchestratorBotId: null,
     avatar: { kind: 'initials', value: initials.value, tone: initials.tone },
-    title: todo.title,
+    title: cleanDisplayTitle(todo.title),
     lane: 'unassigned',
-    subStatus: todo.starting ? '创建编排会话中…' : '待分配',
+    subStatus: todo.starting ? '创建编排会话中…' : '待办',
+    activityText,
     targetBots: [],
+    participants: [],
     projects: [],
     branches: [],
     activeWorkerCount: 0,
@@ -326,6 +392,7 @@ export function buildTodoCard(todo: LocalTodo, now: number): BoardCard {
     driftAlerts: [],
     archived: false,
     updatedAt: todo.updatedAt || now,
+    waitingSince: todo.createdAt || null,
     embeddedNodes: [],
     todo,
   }
@@ -450,23 +517,29 @@ export type LaneFacts = {
   rootClosed: boolean
   hasActiveDownstream: boolean
   rootItemStatuses: string[]
+  /** The downward 1:N binding statuses under this orchestrator session. */
   bindingStatuses: string[]
+  /** A watchdog breaker or a severe fault blocks the root or a downstream branch. */
+  hasBlockingFault?: boolean
+  /** Some downstream branch still has live work (active worker / working agent / unrelayed reply). */
+  hasActiveWork?: boolean
+  /** There are downstream branches and every one already delivered its stage this round. */
+  allDownstreamDone?: boolean
 }
 
 const LANE_SUB_STATUS: Record<LaneId, string> = {
-  unassigned: '待分配',
-  in_progress: '进行中',
-  blocked: '阻塞',
-  needs_confirm: '等待你确认',
+  unassigned: '待办',
+  in_progress: '推进中',
+  blocked: '异常阻塞',
+  needs_confirm: '待你确认',
   done: '已完成',
 }
 
 /**
- * The deterministic five-lane aggregation for an orchestrator session card, highest priority first:
- * done → needs_confirm → blocked → in_progress. Only the orchestrator bot's *own* signals decide
- * needs_confirm and blocked: a downstream bot or worker going `needs_you`/`waiting`/`blocked`/`failed`
- * is shown inside the card, but never moves the main card between lanes (that noise is the watchdog's
- * job to surface, not the card's). A session that is neither closed nor stuck is「进行中」.
+ * The deterministic five-lane aggregation for a 1:N orchestrator session card, highest priority
+ * first: done → blocked → needs_confirm → in_progress → 全部已交付待收尾(待你确认). A downstream
+ * branch's real fault (blocked binding / failed worker) or the root's own severe fault now lifts the
+ * whole card, but ordinary `waiting` is folded into「推进中」so only real faults ever reach「异常阻塞」.
  */
 export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string } {
   const closingOut =
@@ -488,21 +561,13 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
     return { lane: 'done', subStatus }
   }
 
-  // 待确认: only the orchestrator itself — its own `needs_you` item, or its bound semantic state.
-  const needsConfirm =
-    facts.rootItemStatuses.includes('needs_you') ||
-    facts.bindingStatuses.some(
-      (status) => status === 'waiting_user' || status === 'needs_confirm' || status === 'needs_you',
-    )
-  if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
-
-  // 等待 / 阻塞: the orchestrator's own waiting/blocked item, its own cleanup that stopped, or a
-  // bound semantic state that says it is stuck. A downstream worker's failure stays inside the card.
+  // 异常阻塞: only a real fault — the root's own cleanup stop or blocked item, a broken binding, or a
+  // downstream failed/blocked worker. Ordinary waiting is「推进中」.
   const blocked =
     facts.cleanupState === 'blocked' ||
-    facts.rootItemStatuses.includes('waiting') ||
+    facts.hasBlockingFault === true ||
     facts.rootItemStatuses.includes('blocked') ||
-    facts.bindingStatuses.some((status) => status === 'blocked' || status === 'error' || status === 'stalled')
+    facts.bindingStatuses.some((status) => BLOCKING_BINDING.has(status))
   if (blocked) {
     return {
       lane: 'blocked',
@@ -510,8 +575,22 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
     }
   }
 
-  // Every other live orchestrator session is「进行中」— including a fresh todo just turned into a
-  // chat that the orchestrator has not routed yet.「待分配」is reserved for local todos, never a chat.
+  // 待你确认: the root itself needs a decision, or a downstream branch is waiting on the owner.
+  const needsConfirm =
+    facts.rootItemStatuses.includes('needs_you') ||
+    facts.bindingStatuses.some((status) => CONFIRM_BINDING.has(status))
+  if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
+
+  // 推进中: a downstream branch is actively working, or a bound branch is in a working state.
+  const active =
+    facts.hasActiveWork === true || facts.bindingStatuses.some((status) => WORKING_BINDING.has(status))
+  if (active) return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
+
+  // Every downstream branch already delivered this round: hold the card for the owner's finish-line
+  // acceptance. A session with no downstream is still「推进中」.
+  if (facts.allDownstreamDone === true) {
+    return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
+  }
   return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
 }
 
@@ -929,6 +1008,43 @@ export function buildGraph(input: GraphInput): GraphResult {
   // `agents` list is empty, and then every chat outside the open set is history.
   const filterOpen = probeValid && botHomes.length > 0
 
+  // A background tab (a chat Orca reports but is no longer in the open set) must still reach the
+  // board when the secretary has an active binding on it, or when a live Worker still runs anywhere
+  // in its downstream subtree — otherwise an active task silently vanishes when its tab is hidden.
+  const ACTIVE_BINDING_STATUSES = new Set(['working', 'waiting_bot', 'waiting_user', 'blocked', 'pending_new_bot'])
+  const activeBoundSessions = new Set<string>()
+  for (const binding of input.bindings ?? []) {
+    const session = normalizeSessionId(binding.sessionId)
+    const status = (binding.status ?? '').trim().toLowerCase()
+    if (session && ACTIVE_BINDING_STATUSES.has(status)) activeBoundSessions.add(session)
+  }
+  const activeWorkerSessions = new Set<string>()
+  // Reuse the ownership map already built from dispatch links: a dispatch belongs to the session it
+  // runs in, so a worker in its own chat keeps that chat — and its card — alive after the tab hides.
+  const liveWorkingDispatches = new Set<string>()
+  for (const worker of input.workers ?? []) {
+    if (normalizeWorkerState(worker.state) !== 'working') continue
+    if ((worker.liveness ?? 'live') !== 'live') continue
+    liveWorkingDispatches.add(worker.dispatchId)
+  }
+  for (const [owner, dispatchIds] of dispatchIdsBySession) {
+    if ([...dispatchIds].some((dispatchId) => liveWorkingDispatches.has(dispatchId))) {
+      activeWorkerSessions.add(owner)
+    }
+  }
+  const subtreeHasActiveWorker = (rootId: string): boolean => {
+    const stack = [rootId]
+    const seen = new Set<string>()
+    while (stack.length > 0) {
+      const current = stack.pop() as string
+      if (seen.has(current)) continue
+      seen.add(current)
+      if (activeWorkerSessions.has(current)) return true
+      for (const child of childrenOf.get(current) ?? []) stack.push(child)
+    }
+    return false
+  }
+
   const roots: RootRef[] = []
   if (orchestrator) {
     for (const chat of input.chatsByBot[orchestrator.id] ?? []) {
@@ -947,7 +1063,9 @@ export function buildGraph(input: GraphInput): GraphResult {
         continue
       }
       if (!isMeaningfulChat(chat)) continue
-      if (filterOpen && !openSessionIds.has(id)) continue
+      if (filterOpen && !openSessionIds.has(id) && !activeBoundSessions.has(id) && !subtreeHasActiveWorker(id)) {
+        continue
+      }
       roots.push({ botId: orchestrator.id, botName: orchestrator.name, chat, isClosed: false })
     }
   } else {
@@ -991,6 +1109,79 @@ export function buildGraph(input: GraphInput): GraphResult {
     const rows = bindingsBySession.get(session) ?? []
     rows.push(binding)
     bindingsBySession.set(session, rows)
+  }
+
+  // The 1:N branch a downstream chat belongs to, keyed by (binding session, target chat). A bare
+  // target key collides when two orchestrator roots bind the same downstream chat; the scoped key
+  // always wins, and the unscoped map is only the fallback for a sliced focus subtree.
+  const bindingKey = (sessionId: string, targetChatId: string): string => `${sessionId}\u0000${targetChatId}`
+  const bindingByTarget = new Map<string, BindingRow>()
+  const bindingByTargetAny = new Map<string, BindingRow>()
+  for (const binding of input.bindings ?? []) {
+    const session = normalizeSessionId(binding.sessionId)
+    const target = normalizeSessionId(binding.targetChatId)
+    if (!target) continue
+    if (session) {
+      const key = bindingKey(session, target)
+      if (!bindingByTarget.has(key)) bindingByTarget.set(key, binding)
+    }
+    if (!bindingByTargetAny.has(target)) bindingByTargetAny.set(target, binding)
+  }
+  const bindingFor = (sessionId: string, chatId: string): BindingRow | undefined =>
+    bindingByTarget.get(bindingKey(sessionId, chatId)) ?? bindingByTargetAny.get(chatId)
+
+  /** The most urgent open item of a session, by the same priority the panel uses. */
+  const activeItemOfNode = (node: SessionNode): ItemNode | null => {
+    const open = node.items.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
+    const pool = open.length > 0 ? open : node.items
+    if (pool.length === 0) return null
+    const ranked = [...pool].sort((left, right) => {
+      const leftRank = FLOW_ITEM_PRIORITY.indexOf(left.status)
+      const rightRank = FLOW_ITEM_PRIORITY.indexOf(right.status)
+      return (leftRank < 0 ? 99 : leftRank) - (rightRank < 0 ? 99 : rightRank)
+    })
+    return ranked[0] ?? null
+  }
+
+  /** A downstream branch's one-line dynamic: current_action → active item → role_topic → clean title. */
+  const downstreamActivityText = (node: SessionNode, binding?: BindingRow): string => {
+    const action = binding?.currentAction?.trim()
+    if (action) return action
+    const item = activeItemOfNode(node)
+    if (item && item.title.trim().length > 0) return item.title.trim()
+    const topic = binding?.roleTopic?.trim()
+    if (topic) return topic
+    return cleanDisplayTitle(node.chatTitle)
+  }
+
+  /** The resolved model a bot node runs with, when a dispatched worker's launch block names one. */
+  const botModelOf = (node: SessionNode): string | null => {
+    for (const worker of node.workers) {
+      const model = input.workerDetails[worker.dispatchId]?.launch?.effective?.model
+      if (model && model.trim().length > 0) return model.trim()
+    }
+    return null
+  }
+
+  /** Whether a downstream branch already delivered its stage this round (no live work, nothing open). */
+  const isDeliveredNode = (node: SessionNode, context: NodeStatusContext = {}): boolean => {
+    if (node.depth <= 0) return false
+    const agents = context.agents ?? []
+    const bindingStatus = (context.binding?.status ?? '').trim().toLowerCase()
+    if (node.workers.some((worker) => worker.active)) return false
+    if (agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working')) return false
+    if (WORKING_BINDING.has(bindingStatus)) return false
+    if (BLOCKING_BINDING.has(bindingStatus) || CONFIRM_BINDING.has(bindingStatus)) return false
+    if (
+      node.workers.some(
+        (worker) => worker.superseded !== true && (worker.state === 'blocked' || worker.state === 'failed'),
+      )
+    ) {
+      return false
+    }
+    // Any open item other than a planned keepalive means the stage is still moving, even when the
+    // binding table still says nothing (an independent-session worker leaves no binding row).
+    return node.items.every((item) => !isOpenItem(item.status) || item.status === 'planned')
   }
 
   const isChatClosed = (chatId: string): boolean => {
@@ -1177,6 +1368,7 @@ export function buildGraph(input: GraphInput): GraphResult {
    */
   const buildFlowNodesForTree = (root: SessionNode): FlowCardNode[] => {
     const out: FlowCardNode[] = []
+    const rootChatId = normalizeSessionId(root.chatId) ?? root.chatId
     // A session still holds live work when it (or a descendant) is un-closed and carries a non-done
     // worker or an open item. A closed bot with no live subtree is history and is dropped entirely.
     const hasLiveSubtree = (node: SessionNode): boolean =>
@@ -1190,24 +1382,34 @@ export function buildGraph(input: GraphInput): GraphResult {
       const botAgent = node.botId ? (botById.get(node.botId)?.agent ?? null) : null
       const worktree = node.worktrees.find((candidate) => candidate.repo) ?? node.worktrees[0]
       const botHomeId = node.botName ? botHomeIdByName.get(node.botName) : undefined
+      const binding = node.depth > 0 ? bindingFor(rootChatId, node.chatId) : undefined
+      const agents = agentsBySession.get(node.chatId)
+      const branchActivity =
+        node.depth === 0
+          ? (activeItemOfNode(node)?.title ?? cleanDisplayTitle(node.chatTitle))
+          : downstreamActivityText(node, binding)
       out.push({
         nodeId,
         kind: node.depth === 0 ? 'orchestrator' : 'bot',
         parentNodeId: parentFlowId,
         avatar: botAvatarFor(node.botId, node.botName),
         botName: node.botName ?? node.chatTitle,
-        title: node.chatTitle,
+        title: cleanDisplayTitle(node.chatTitle),
         agent: botAgent,
-        model: null,
+        model: botModelOf(node),
         startedAt: node.lastActivityAt,
         lastActivityAt: node.lastActivityAt,
-        status: flowStatusOfNode(node),
+        status: flowStatusOfNode(node, { binding, agents }),
         projectName: worktree?.repo ?? null,
         branch: worktree?.branch ?? null,
         worktreePath: worktree?.path ?? null,
         pr: worktree?.pr ?? null,
         gitDirty: worktree?.isDirty ?? false,
         primaryItem: primaryItemOfNode(node),
+        activityText: branchActivity,
+        ...(node.depth > 0 ? { isActiveFocus: binding?.isActiveFocus === true } : {}),
+        ...(node.depth > 0 ? { isDelivered: isDeliveredNode(node, { binding, agents }) } : {}),
+        activeWorkerCount: node.workers.filter((worker) => worker.active).length,
         focusTarget: {
           kind: 'chat',
           chatId: node.chatId,
@@ -1227,7 +1429,14 @@ export function buildGraph(input: GraphInput): GraphResult {
         const detail = input.workerDetails[worker.dispatchId]
         const workerPath = worker.workspacePath ?? worktree?.path ?? null
         const workerWorktreeId = workerPath ? worktreeByPath.get(workerPath)?.worktreeId : undefined
-        const workerTitle = (work?.title && work.title.trim().length > 0 ? work.title : undefined) ?? worker.taskId ?? worker.dispatchId
+        const progressNote = detail?.dispatch?.progressNote?.trim()
+        const projectBranch = [worktree?.repo, worktree?.branch].filter((part): part is string => Boolean(part)).join(' · ')
+        const workerTitle =
+          (work?.title && work.title.trim().length > 0 ? work.title.trim() : undefined) ??
+          (progressNote && progressNote.length > 0 ? progressNote : undefined) ??
+          (projectBranch.length > 0 ? `${projectBranch} 任务` : undefined) ??
+          worker.taskId ??
+          worker.dispatchId
         // A worker chat is a session id: focus it as `orca_session_id:<id>`, never the `structworker_`
         // handle (which `terminal.focus` rejects). A real non-chat handle is used as-is.
         const workerTerminalId = worker.chatId ? `orca_session_id:${worker.chatId}` : worker.terminalId
@@ -1249,6 +1458,8 @@ export function buildGraph(input: GraphInput): GraphResult {
           pr: null,
           gitDirty: workerPath ? (input.gitProbes[workerPath]?.isDirty ?? false) : (worktree?.isDirty ?? false),
           primaryItem: null,
+          activityText: workerTitle,
+          activeWorkerCount: worker.active ? 1 : 0,
           focusTarget: {
             kind: 'worker',
             ...(workerTerminalId ? { terminalId: workerTerminalId } : {}),
@@ -1301,17 +1512,113 @@ export function buildGraph(input: GraphInput): GraphResult {
           (agentsBySession.get(candidate.chatId) ?? []).some((agent) => agent.state === 'working')),
     )
 
+    // The 1:N participants: every downstream branch as the main card shows it (avatar, status,
+    // focus, delivered flag and a one-line dynamic). Deduplicated by chat id, tree order kept.
+    const participants: CardParticipant[] = []
+    const seenParticipant = new Set<string>()
+    for (const candidate of stats.descendants) {
+      if (candidate.depth <= 0 || seenParticipant.has(candidate.chatId)) continue
+      seenParticipant.add(candidate.chatId)
+      if (!candidate.botId && !candidate.botName) continue
+      const binding = bindingFor(rootId, candidate.chatId)
+      const agents = agentsBySession.get(candidate.chatId)
+      participants.push({
+        botId: candidate.botId,
+        botName: candidate.botName ?? candidate.botId ?? candidate.chatTitle,
+        chatId: candidate.chatId,
+        avatar: botAvatarFor(candidate.botId, candidate.botName),
+        status: flowStatusOfNode(candidate, { binding, agents }),
+        isActiveFocus: binding?.isActiveFocus === true,
+        isDelivered: isDeliveredNode(candidate, { binding, agents }),
+        activityText: downstreamActivityText(candidate, binding),
+        activeWorkerCount: candidate.workers.filter((worker) => worker.active).length,
+      })
+    }
+
+    const bindingRows = bindingsBySession.get(rootId) ?? []
+    const bindingStatusList = bindingRows.flatMap((binding) =>
+      binding.status ? [binding.status.trim().toLowerCase()] : [],
+    )
+    const hasBlockingFault = stats.descendants.some(
+      (candidate) =>
+        candidate.items.some((item) => item.status === 'blocked') ||
+        candidate.workers.some(
+          (worker) => !worker.superseded && (worker.state === 'blocked' || worker.state === 'failed'),
+        ),
+    )
+    const hasActiveWork =
+      activeDownstream || driftAlerts.some((alert) => alert.kind === 'reply_arrived_unrelayed')
+    const allDownstreamDone = participants.length > 0 && participants.every((entry) => entry.isDelivered)
+
     const facts: LaneFacts = {
       archived: stored.archivedAt !== undefined,
       cleanupState,
       rootClosed: node.closed,
       hasActiveDownstream: activeDownstream,
       rootItemStatuses: node.items.map((item) => item.status),
-      bindingStatuses: (bindingsBySession.get(rootId) ?? []).flatMap((binding) =>
-        binding.status ? [binding.status] : [],
-      ),
+      bindingStatuses: bindingStatusList,
+      hasBlockingFault,
+      hasActiveWork,
+      allDownstreamDone,
     }
     const { lane, subStatus } = decideLane(facts)
+
+    // P1-1: the root flow node carries the same aggregate business status the lane decided, so the
+    // panel's Layer 1 never claims「本轮已交付」for a card that is really推进中/待你确认/异常阻塞.
+    const laneStatusOf: Record<LaneId, FlowCardStatus> = {
+      unassigned: 'idle',
+      in_progress: 'working',
+      needs_confirm: 'needs_you',
+      blocked: 'blocked',
+      done: 'done',
+    }
+    const rootFlowNode = treeFlowNodes.find((flowNode) => flowNode.nodeId === `session:${rootId}`)
+    if (rootFlowNode) rootFlowNode.status = laneStatusOf[lane]
+
+    // The main card's first-glance human sentence, by the same deterministic priority as the lane.
+    const rootChat = chatIndex.get(rootId)?.chat
+    const blockedBinding = bindingRows.find((binding) => BLOCKING_BINDING.has((binding.status ?? '').trim().toLowerCase()))
+    const confirmBinding = bindingRows.find((binding) => CONFIRM_BINDING.has((binding.status ?? '').trim().toLowerCase()))
+    const rootNeedsYou = node.items.find((item) => item.status === 'needs_you')
+    const rootBlocked = node.items.find((item) => item.status === 'blocked')
+    let activityText: string
+    if (lane === 'blocked') {
+      activityText =
+        (cleanupState === 'blocked' ? stored.cleanup?.message?.trim() || '清理异常' : '') ||
+        blockedBinding?.currentAction?.trim() ||
+        blockedBinding?.note?.trim() ||
+        rootBlocked?.title ||
+        participants.find((entry) => entry.status === 'blocked' || entry.status === 'failed')?.activityText ||
+        '任务异常阻塞，需人工介入'
+    } else if (lane === 'needs_confirm') {
+      activityText =
+        confirmBinding?.currentAction?.trim() ||
+        confirmBinding?.note?.trim() ||
+        (rootNeedsYou ? rootNeedsYou.title : '') ||
+        (allDownstreamDone ? '全部子任务已交付，待你验收收尾' : '') ||
+        (rootChat?.lastSaid ? cleanReplyText(rootChat.lastSaid) : '') ||
+        cleanDisplayTitle(node.chatTitle)
+    } else if (lane === 'done') {
+      activityText = subStatus || cleanDisplayTitle(node.chatTitle)
+    } else {
+      const working = participants.filter(
+        (entry) => entry.status === 'working' || (entry.activeWorkerCount > 0 && entry.status !== 'done'),
+      )
+      if (working.length === 1) {
+        const only = working[0]!
+        const count = only.activeWorkerCount
+        activityText =
+          count > 0 ? `${only.botName} 正在 ${only.activityText}（${count} 个 Worker 运行中）` : `${only.botName} 正在 ${only.activityText}`
+      } else if (working.length > 1) {
+        const names = working.map((entry) => entry.botName).join('、')
+        const total = working.reduce((sum, entry) => sum + entry.activeWorkerCount, 0)
+        activityText = total > 0 ? `${names} 正在协同推进（${total} 个 Worker 运行中）` : `${names} 正在协同推进`
+      } else if (participants.length > 0) {
+        activityText = participants[0]!.activityText
+      } else {
+        activityText = cleanDisplayTitle(node.chatTitle)
+      }
+    }
 
     const targetBots: TargetBot[] = []
     const seenBots = new Set<string>()
@@ -1345,20 +1652,23 @@ export function buildGraph(input: GraphInput): GraphResult {
       orchestratorChatId: rootId,
       orchestratorBotId: node.botId,
       avatar: botAvatarFor(node.botId, node.botName),
-      title: node.chatTitle,
+      title: cleanDisplayTitle(node.chatTitle),
       lane,
       subStatus,
+      activityText,
       targetBots,
+      participants,
       projects,
       branches,
       activeWorkerCount: stats.activeWorkerCount,
       workers: cardWorkers,
-      confirmSummary: confirmSummaryOf(node, stats.descendants, driftAlerts, bindingsBySession.get(rootId) ?? []),
+      confirmSummary: confirmSummaryOf(node, stats.descendants, driftAlerts, bindingRows),
       cleanupState,
       cleanupMessage: stored.cleanup?.message ?? null,
       driftAlerts,
       archived: stored.archivedAt !== undefined,
       updatedAt: stats.latestActivityAt || input.now,
+      waitingSince: node.lastActivityAt || stats.latestActivityAt || input.now,
       embeddedNodes,
     })
 
@@ -1556,27 +1866,20 @@ function confirmSummaryOf(
 ): string {
   const rootNeedsYou = root.items.find((item) => item.status === 'needs_you')
   if (rootNeedsYou) return `待你确认：${rootNeedsYou.title}`
-  // The root's own blocked/waiting item is the truest reason the card sits in「阻塞」; prefer it over
-  // any downstream noise that only happens to share the status.
   const rootBlocked = root.items.find((item) => item.status === 'blocked')
   if (rootBlocked) return `阻塞：${rootBlocked.title}`
-  const rootWaiting = root.items.find((item) => item.status === 'waiting')
-  if (rootWaiting) return `等待：${rootWaiting.title}`
-  const needsConfirmBinding = bindings.find(
-    (binding) => binding.status === 'needs_confirm' || binding.status === 'needs_you',
+  const needsConfirmBinding = bindings.find((binding) =>
+    CONFIRM_BINDING.has((binding.status ?? '').trim().toLowerCase()),
   )
   if (needsConfirmBinding) {
-    const detail = needsConfirmBinding.note || needsConfirmBinding.subject
-    return `待确认：${detail || `绑定表语义态 ${needsConfirmBinding.status}`}`
+    const detail = needsConfirmBinding.currentAction || needsConfirmBinding.note || needsConfirmBinding.subject
+    return `待确认：${detail || cleanDisplayTitle(root.chatTitle)}`
   }
-  const waitingUser = bindings.find((binding) => binding.status === 'waiting_user')
-  if (waitingUser) return `绑定表语义态 waiting_user${waitingUser.subject ? `：${waitingUser.subject}` : ''}`
-  // A blocked/error/stalled binding is the truest reason the card sits in「阻塞」: name its note.
-  const blockedBinding = bindings.find(
-    (binding) => binding.status === 'blocked' || binding.status === 'error' || binding.status === 'stalled',
+  const blockedBinding = bindings.find((binding) =>
+    BLOCKING_BINDING.has((binding.status ?? '').trim().toLowerCase()),
   )
   if (blockedBinding) {
-    return `阻塞：${blockedBinding.note || blockedBinding.subject || '绑定表语义态 blocked'}`
+    return `阻塞：${blockedBinding.currentAction || blockedBinding.note || blockedBinding.subject || '绑定阻塞'}`
   }
   const unrelayed = driftAlerts.find((alert) => alert.kind === 'reply_arrived_unrelayed')
   if (unrelayed) return unrelayed.detail
@@ -1585,4 +1888,39 @@ function confirmSummaryOf(
   const waiting = descendants.flatMap((node) => node.items).filter((item) => item.status === 'waiting')
   if (waiting.length > 0) return `下游等待中：${waiting.length} 条`
   return ''
+}
+
+/** Strips the deep `nodes` history a resident snapshot never re-sends; keeps what the UI reads. */
+function slimSessionNode(node: SessionNode, keepOwn: boolean): SessionNode {
+  return {
+    chatId: node.chatId,
+    botId: node.botId,
+    botName: node.botName,
+    chatTitle: node.chatTitle,
+    closed: node.closed,
+    home: node.home,
+    depth: node.depth,
+    lastActivityAt: node.lastActivityAt,
+    items: keepOwn ? node.items : [],
+    workers: keepOwn ? node.workers : [],
+    worktrees: (keepOwn ? node.worktrees : []).map((worktree) => ({ ...worktree, changedFiles: [] })),
+    driftAlerts: keepOwn ? node.driftAlerts : [],
+    children: [],
+  }
+}
+
+/**
+ * The resident snapshot's relation tree, slimmed for the wire: the front end only reads `flowNodes`
+ * and `driftAlerts`, so the deep recursive `nodes` history and every `changedFiles` list are dropped
+ * (Git is re-probed on demand in `inspectCleanup`). The root keeps its own workers/items so a click
+ * can still read them; `children` is always emptied to break the recursion.
+ */
+export function slimTreeForSnapshot(tree: SessionRelationTree): SessionRelationTree {
+  return {
+    root: slimSessionNode(tree.root, true),
+    nodes: tree.nodes.map((node) => slimSessionNode(node, false)),
+    flowNodes: tree.flowNodes,
+    driftAlerts: tree.driftAlerts,
+    generatedAt: tree.generatedAt,
+  }
 }
