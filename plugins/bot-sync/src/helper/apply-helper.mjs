@@ -577,6 +577,38 @@ export function applyAvatarPatch(bot, patch) {
   return changed
 }
 
+/**
+ * Mirrors the avatar fields bot-sync just wrote to `profile-state.db` into the Bot's own `bot.json`, so
+ * the folder record never drifts from the registry. Only `avatar` and `avatarRevision` are replaced;
+ * every other key is preserved. A missing or unreadable `bot.json` is left alone, and a file proven to
+ * belong to a different Bot is never overwritten. The write is atomic: same-directory temp + rename.
+ */
+function syncBotJsonAvatar(job, update, log) {
+  const folder = update.targetFolder
+  if (!FOLDER_RE.test(folder)) return
+  const file = join(job.botsRoot, folder, 'bot.json')
+  const existing = readJson(file)
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return
+  if (existing.id !== undefined && update.bot.id !== undefined && existing.id !== update.bot.id) {
+    log(`update-bot ${update.botName}: bot.json belongs to another Bot; left untouched`)
+    return
+  }
+  const next = { ...existing, avatar: update.bot.avatar, avatarRevision: update.bot.avatarRevision }
+  const temp = `${file}.bot-sync.tmp`
+  try {
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    renameSync(temp, file)
+    log(`update-bot ${update.botName}: synced bot.json avatar/avatarRevision`)
+  } catch (error) {
+    try {
+      unlinkSync(temp)
+    } catch {
+      // the temp file may never have been created
+    }
+    log(`update-bot ${update.botName}: could not sync bot.json: ${error && error.message}`)
+  }
+}
+
 function finaliseDirectories(job, ops, log) {
   const botsRoot = job.botsRoot
   let realBotsRoot = null
@@ -854,6 +886,7 @@ async function main() {
 
     let applied = 0
     const summaries = []
+    const botJsonUpdates = []
     try {
       db.exec('BEGIN IMMEDIATE')
       const readDomain = (domain) =>
@@ -940,7 +973,9 @@ async function main() {
             continue
           }
           applyMetaPatch(bot, op.metaPatch)
-          applyAvatarPatch(bot, op.avatarPatch)
+          if (applyAvatarPatch(bot, op.avatarPatch)) {
+            botJsonUpdates.push({ targetFolder: op.targetFolder, botName: op.botName, bot })
+          }
           bot.updatedAt = Date.now()
           botsChanged = true
           summaries.push(`更新 Bot「${op.botName}」`)
@@ -1009,6 +1044,7 @@ async function main() {
     }
     db.close()
 
+    for (const update of botJsonUpdates) syncBotJsonAvatar(job, update, log)
     finaliseDirectories(job, job.ops, log)
     // A successful transaction always drains the queue, even when every op was already applied.
     rmSync(job.pendingQueuePath, { force: true })

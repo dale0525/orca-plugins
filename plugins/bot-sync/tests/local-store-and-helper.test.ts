@@ -506,6 +506,110 @@ test('the helper applies create, update and delete in one transaction', async ()
   }
 })
 
+test('an upload avatar patch keeps profile-state.db, avatar.png and bot.json in sync', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const botDir = join(fixture.botsRoot, 'alpha-bot')
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+    writeFileSync(join(botDir, 'avatar.png'), png)
+    const uploadValue = `upload:${createHash('sha256').update(png).digest('hex').slice(0, 16)}`
+    writeFileSync(
+      join(botDir, 'bot.json'),
+      `${JSON.stringify(
+        { id: 'bot-alpha', name: 'Alpha', specialty: '写代码', pinned: true, avatar: 'mascot:R3', avatarRevision: 2 },
+        null,
+        2,
+      )}\n`,
+    )
+
+    const op: PendingOp = {
+      id: 'op-avatar-upload',
+      kind: 'update-bot',
+      identityKey: 'b'.repeat(64),
+      botName: 'Alpha',
+      botId: 'bot-alpha',
+      targetFolder: 'alpha-bot',
+      summary: '更新 Alpha 头像',
+      createdAt: Date.now(),
+      avatarPatch: { value: uploadValue },
+    }
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [op] })
+    const jobPath = writeJob(fixture, orca.pid, { ops: [op] })
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as { status: string }
+    assert.equal(result.status, 'succeeded')
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.avatar, uploadValue, 'the database carries the upload avatar')
+    assert.equal(alpha.avatarRevision, 3, 'the avatar revision is bumped once')
+
+    const onDisk = JSON.parse(readFileSync(join(botDir, 'bot.json'), 'utf8')) as Record<string, unknown>
+    assert.equal(onDisk.avatar, uploadValue, 'bot.json mirrors the database avatar')
+    assert.equal(onDisk.avatarRevision, 3, 'bot.json mirrors the database avatarRevision')
+    assert.equal(onDisk.id, 'bot-alpha', 'the id is preserved')
+    assert.equal(onDisk.name, 'Alpha', 'the name is preserved')
+    assert.equal(onDisk.specialty, '写代码', 'an unrelated bot.json field survives')
+    assert.equal(onDisk.pinned, true, 'an unrelated bot.json field survives')
+
+    assert.deepEqual(readFileSync(join(botDir, 'avatar.png')), png, 'the upload png is intact')
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('switching an avatar back to a mascot updates bot.json too', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const botDir = join(fixture.botsRoot, 'alpha-bot')
+    writeFileSync(
+      join(botDir, 'bot.json'),
+      `${JSON.stringify(
+        { id: 'bot-alpha', name: 'Alpha', specialty: '写代码', avatar: 'upload:0011aabbccdd22ee', avatarRevision: 5 },
+        null,
+        2,
+      )}\n`,
+    )
+    const op: PendingOp = {
+      id: 'op-avatar-mascot',
+      kind: 'update-bot',
+      identityKey: 'b'.repeat(64),
+      botName: 'Alpha',
+      botId: 'bot-alpha',
+      targetFolder: 'alpha-bot',
+      summary: '更新 Alpha 头像',
+      createdAt: Date.now(),
+      avatarPatch: { value: 'mascot:D4', color: '#123456', outfit: 'detective' },
+    }
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [op] })
+    const jobPath = writeJob(fixture, orca.pid, { ops: [op] })
+
+    await runHelper(jobPath)
+    await orca.exited
+
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as { status: string }
+    assert.equal(result.status, 'succeeded')
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.avatar, 'mascot:D4')
+
+    const onDisk = JSON.parse(readFileSync(join(botDir, 'bot.json'), 'utf8')) as Record<string, unknown>
+    assert.equal(onDisk.avatar, 'mascot:D4', 'bot.json follows the switch back to a mascot')
+    assert.equal(onDisk.avatarRevision, alpha.avatarRevision, 'bot.json revision matches the database')
+    assert.equal(onDisk.specialty, '写代码', 'an unrelated bot.json field survives')
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
 test('a job without target baselines keeps the strict whole-domain CAS', async () => {
   const fixture = makeFixture()
   const orca = await spawnDummyOrca()
