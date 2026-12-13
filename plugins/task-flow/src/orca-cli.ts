@@ -18,8 +18,10 @@ import type {
   RawItem,
   RawTerminalTopology,
   RawVisualGroupNode,
+  RawVisualLayout,
   RawVisualPane,
   RawVisualTab,
+  RawTerminalRow,
   RawWork,
   RawWorker,
   RawWorkerShow,
@@ -37,6 +39,63 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const GIT_TIMEOUT_MS = 8_000
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const MAX_BINDING_FILE_BYTES = 512 * 1024
+
+/** How many CLI child processes may run at once. A larger number storms the host's CPU/IPC. */
+export const DEFAULT_MAX_CONCURRENT_CLI = 4
+
+/** Which queue a call waits on: people-facing interactions jump ahead of background polling. */
+export type CliPriority = 'interactive' | 'background'
+
+/**
+ * A dual-priority bounded concurrency gate. At most `max` tasks run at once; a freed slot always
+ * goes to a waiting interactive task before any background one, so a person's click is never stuck
+ * behind a wall of polling processes. `run` is the only entry point and always releases its slot,
+ * even when the task throws.
+ */
+export class ConcurrencyLimiter {
+  private active = 0
+  private readonly high: Array<() => void> = []
+  private readonly low: Array<() => void> = []
+
+  constructor(private readonly max: number) {
+    if (!Number.isFinite(max) || max < 1) throw new Error(`并发上限必须 ≥ 1（当前 ${max}）`)
+  }
+
+  /** The number of tasks currently holding a slot (a test reads it to prove the peak bound). */
+  get inFlight(): number {
+    return this.active
+  }
+
+  async run<T>(priority: CliPriority, task: () => Promise<T>): Promise<T> {
+    await this.acquire(priority)
+    try {
+      return await task()
+    } finally {
+      this.release()
+    }
+  }
+
+  private acquire(priority: CliPriority): Promise<void> {
+    if (this.active < this.max) {
+      this.active += 1
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      const waiter = (): void => {
+        this.active += 1
+        resolve()
+      }
+      if (priority === 'interactive') this.high.push(waiter)
+      else this.low.push(waiter)
+    })
+  }
+
+  private release(): void {
+    this.active -= 1
+    const next = this.high.shift() ?? this.low.shift()
+    if (next) next()
+  }
+}
 
 /**
  * The spawn plan for one command: what to spawn, with which arguments, and whether Node must pass
@@ -286,8 +345,8 @@ export type HandoffResult = { ok: boolean; message: string; messageId?: string }
 
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
-  botChats(botId: string): Promise<RawChat[]>
-  botItems(botId: string): Promise<RawItem[]>
+  botChats(botId: string, options?: { all?: boolean }): Promise<RawChat[]>
+  botItems(botId: string, options?: { all?: boolean }): Promise<RawItem[]>
   botWork(botId: string): Promise<RawWork[]>
   worktreePs(limit: number): Promise<RawWorktree[]>
   orchestrationInbox(limit: number): Promise<RawInboxMessage[]>
@@ -327,6 +386,8 @@ export type OrcaCliOptions = {
   /** Path to the `orca` binary; empty means auto-detect, then `orca` from PATH. */
   orcaCli?: string
   timeoutMs?: number
+  /** How many CLI child processes may run at once; defaults to {@link DEFAULT_MAX_CONCURRENT_CLI}. */
+  maxConcurrent?: number
   /** Where temporary body files go; defaults to the OS temp directory. */
   tmpDir?: string
   env?: Record<string, string | undefined>
@@ -569,21 +630,28 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   })
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const warn = options.onWarning ?? (() => {})
+  /** Bound every child process; an interactive click jumps ahead of background polling. */
+  const limiter = new ConcurrencyLimiter(options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_CLI)
   /** The last `bot list` failure, cleared by the next success (see `OrcaCli.lastError`). */
   let lastError: string | null = null
   /** Bot ids whose last `bot item list` did not parse or exited non-zero (see `botItemsFailedBots`). */
   const botItemsFailed = new Set<string>()
 
-  const run = async (args: string[], timeout = timeoutMs): Promise<ExecFileResult> => {
-    try {
-      return await execFile(binary, args, { timeoutMs: timeout, maxBuffer: MAX_OUTPUT_BYTES })
-    } catch (error) {
-      return { stdout: '', stderr: error instanceof Error ? error.message : String(error), code: 1 }
-    }
-  }
+  const run = async (
+    args: string[],
+    timeout = timeoutMs,
+    priority: CliPriority = 'background',
+  ): Promise<ExecFileResult> =>
+    limiter.run(priority, async () => {
+      try {
+        return await execFile(binary, args, { timeoutMs: timeout, maxBuffer: MAX_OUTPUT_BYTES })
+      } catch (error) {
+        return { stdout: '', stderr: error instanceof Error ? error.message : String(error), code: 1 }
+      }
+    })
 
-  const runJson = async (args: string[], label: string): Promise<unknown> => {
-    const result = await run(args)
+  const runJson = async (args: string[], label: string, priority: CliPriority = 'background'): Promise<unknown> => {
+    const result = await run(args, timeoutMs, priority)
     if (result.code !== 0) {
       warn(`${label} 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
       return null
@@ -619,14 +687,22 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       lastError = null
       return listOf<RawBot>(value, 'bots')
     },
-    async botChats(botId) {
+    async botChats(botId, options) {
+      const all = options?.all ?? true
       return listOf<RawChat>(
-        await runJson(['bot', 'chats', '--bot', botId, '--all', '--json'], 'orca bot chats'),
+        await runJson(
+          ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
+          'orca bot chats',
+        ),
         'chats',
       )
     },
-    async botItems(botId) {
-      const value = await runJson(['bot', 'item', 'list', '--bot', botId, '--all', '--json'], 'orca bot item list')
+    async botItems(botId, options) {
+      const all = options?.all ?? true
+      const value = await runJson(
+        ['bot', 'item', 'list', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
+        'orca bot item list',
+      )
       // `runJson` returns `null` for a failed / unparsable fetch. Treat a payload whose `items` is not an
       // array the same way: remember the Bot as failed so a caller never reads the resulting empty list as
       // 「这个 Bot 确实 0 个 Item」and wrongly settles a chat that still has open ones.
@@ -700,7 +776,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
     },
     async gitProbe(path) {
-      return probeGit(execFile, path, Math.min(timeoutMs, GIT_TIMEOUT_MS))
+      return limiter.run('background', () => probeGit(execFile, path, Math.min(timeoutMs, GIT_TIMEOUT_MS)))
     },
     async readBindings(path) {
       try {
@@ -752,7 +828,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           bodyPath,
           '--json',
         ]
-        const result = await run(args)
+        const result = await run(args, timeoutMs, 'interactive')
         if (result.code !== 0) {
           const message = result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`
           warn(`orchestration send 失败：${message}`)
@@ -775,21 +851,21 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     async openChat(botId, chatId) {
       const args = ['bot', 'chats', 'open', chatId, '--focus', '--json']
       if (botId) args.push('--bot', botId)
-      const result = await run(args)
+      const result = await run(args, timeoutMs, 'interactive')
       if (result.code !== 0) {
         warn(`orca bot chats open ${chatId} 失败：${result.stderr.trim().slice(0, 200) || `退出码 ${result.code}`}`)
       }
       return result.code === 0
     },
     async switchTerminal(terminalId) {
-      const result = await run(['terminal', 'switch', '--terminal', terminalId, '--json'])
+      const result = await run(['terminal', 'switch', '--terminal', terminalId, '--json'], timeoutMs, 'interactive')
       if (result.code !== 0) {
         warn(`terminal switch ${terminalId} 失败：${result.stderr.trim().slice(0, 200)}`)
       }
       return result.code === 0
     },
     async openEditor(pluginKey, path) {
-      const result = await run(['plugin', 'open', pluginKey, '--editor', path, '--json'])
+      const result = await run(['plugin', 'open', pluginKey, '--editor', path, '--json'], timeoutMs, 'interactive')
       if (result.code !== 0) {
         warn(`打开看板失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
       }

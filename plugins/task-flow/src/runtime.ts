@@ -3,13 +3,11 @@
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { existsSync } from 'node:fs'
-import { dirname } from 'node:path'
 import {
   BOARD_FILE_NAME,
   ensureBoardFile,
   PLUGIN_KEY,
   pluginDataDir,
-  sameFolderPath,
   type PathEnv,
 } from './board-file.ts'
 import {
@@ -21,10 +19,9 @@ import {
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
 import { buildGraph, normalizeSessionId, normalizeWorkerState, resolveBot, slimTreeForSnapshot, type GraphInput, type GraphResult } from './graph-builder.ts'
-import { NO_REPLY_HINT, UNBIND_MARKER } from './protocol.ts'
+import { NO_REPLY_HINT, UNBIND_MARKER, snapshotSignature } from './protocol.ts'
 import {
   createOrcaCli,
-  resolveActiveTerminal,
   type ActiveTerminalIdentity,
   type HandoffResult,
   type OrcaCli,
@@ -61,6 +58,8 @@ import type {
   RawItem,
   RawAgent,
   RawWorker,
+  RawInboxMessage,
+  BindingRow,
   RawWorkerShow,
   RawWork,
   RawWorktree,
@@ -78,7 +77,17 @@ const STORAGE_KEY = 'taskflow.state.v1'
 const SNAPSHOT_SAFE_BYTES = 200 * 1024
 const BOARD_ACTIVE_MS = 90_000
 const IDLE_REFRESH_MS = 60_000
-const EVENT_DEBOUNCE_MS = 800
+const EVENT_DEBOUNCE_MS = 1500
+/** Never start two background refreshes closer together than this; a manual `fresh` bypasses it. */
+const MIN_REFRESH_GAP_MS = 5_000
+/** `bot list` metadata rarely changes: reuse it for five minutes unless a manual refresh / new bot forces a re-read. */
+const BOT_LIST_TTL_MS = 5 * 60_000
+/** A live worker's detail barely changes between polls; re-fetch it at most once a minute or on a state change. */
+const WORKER_DETAIL_TTL_MS = 60_000
+/** After opening the board, the workspace change it causes must not fire an immediate refresh. */
+const BOARD_OPEN_SUPPRESS_MS = 2_500
+/** After a card jump, the workspace change it causes must not fire an immediate refresh either. */
+const JUMP_SUPPRESS_MS = 2_500
 /** A bot's face is re-read from disk at most this often; a manual refresh or a new bot forces it. */
 const AVATAR_CACHE_TTL_MS = 5 * 60_000
 /** How long after a card jump the workspace switch it caused may still be treated as its own. */
@@ -126,11 +135,17 @@ export type RuntimeDeps = {
   decide?: typeof decidePromptHook
   /** An explicit `profile-state.db`; `null` disables it so a test never reads the host's database. */
   profileStateDbPath?: string | null
+  /** Overridable so a unit test can shorten the event debounce instead of waiting 1.5s per case. */
+  eventDebounceMs?: number
+  /** Overridable so a unit test never waits the production 5s minimum refresh gap. */
+  minRefreshGapMs?: number
+  /** Injected so a test can count how many times a graph is built in one refresh. */
+  buildGraph?: typeof buildGraph
 }
 
 export type WorkerRuntime = {
   /** `fresh` bypasses the in-memory Git and Bot-face caches, even if a poll is already running. */
-  refresh(fresh?: boolean): Promise<Snapshot | null>
+  refresh(fresh?: boolean, options?: { bypassGap?: boolean }): Promise<Snapshot | null>
   dispose(): void
 }
 
@@ -478,6 +493,112 @@ export function evictWorkerDetailCache(
   }
 }
 
+/**
+ * `worktree ps` already lists every agent (`orcaSessionId` / `paneKey` / `state` / `agentType` /
+ * `updatedAt`) that `agent list` would return, so the graph's `agents` array is derived here for free
+ * — one fewer ~600ms CLI call every poll. Deduplicated by the most specific identifier it carries,
+ * but never letting an idle/done row hide a working one for the same key (that would make the
+ * watchdog report a live worker as stalled), and otherwise keeping the freshest `updatedAt`.
+ */
+export function deriveAgentsFromWorktrees(worktrees: readonly RawWorktree[]): RawAgent[] {
+  const byKey = new Map<string, RawAgent>()
+  const order: string[] = []
+  const isWorking = (agent: RawAgent): boolean => (agent.state ?? '').trim().toLowerCase() === 'working'
+  for (const worktree of worktrees) {
+    for (const agent of worktree.agents ?? []) {
+      const sessionId = (agent.orcaSessionId ?? '').trim()
+      const paneKey = (agent.paneKey ?? '').trim()
+      const key = sessionId || paneKey
+      // An agent with no state carries no status the graph can use; the worktree's own `agents` list
+      // still feeds terminal-id / pane mapping, so skip it here rather than invent an「open」agent.
+      const state = (agent.state ?? '').trim()
+      if (!key || state.length === 0) continue
+      const candidate: RawAgent = {
+        orcaSessionId: agent.orcaSessionId ?? '',
+        paneKey: agent.paneKey ?? null,
+        agent: agent.agentType ?? null,
+        state,
+        worktreeId: worktree.worktreeId,
+        workspace: worktree.path,
+        updatedAt: agent.updatedAt ?? null,
+      }
+      const existing = byKey.get(key)
+      if (!existing) {
+        byKey.set(key, candidate)
+        order.push(key)
+        continue
+      }
+      // Working outranks any settled state; when the two agree, the fresher row wins.
+      const candidateWins =
+        isWorking(candidate) !== isWorking(existing)
+          ? isWorking(candidate)
+          : (candidate.updatedAt ?? 0) >= (existing.updatedAt ?? 0)
+      if (candidateWins) byKey.set(key, candidate)
+    }
+  }
+  return order.map((key) => byKey.get(key) as RawAgent)
+}
+
+/** A chat's identity for merging a Fast Poll's active rows with the closed history of a Full Scan. */
+function chatIdentity(chat: RawChat): string {
+  return normalizeSessionId(chat.id) ?? chat.id
+}
+
+/**
+ * A Fast Poll reads `bot chats` without `--all`, so Orca hides every closed chat. Overwriting the
+ * cache with that list would make a finished card vanish and lose the `chat.closed === true` fact the
+ * 0.5.5 cleanup and the watchdog's `stale_binding` depend on. So the fresh active rows are unioned
+ * with the closed history the last Full Scan recorded; a row present in both takes the fresh copy.
+ */
+export function mergeChatsWithClosedHistory(fresh: readonly RawChat[], cached: readonly RawChat[]): RawChat[] {
+  const seen = new Set(fresh.map(chatIdentity))
+  const closedHistory = cached.filter((chat) => chat.closed === true && !seen.has(chatIdentity(chat)))
+  return closedHistory.length === 0 ? [...fresh] : [...fresh, ...closedHistory]
+}
+
+/**
+ * The same union for items: a Fast Poll's `bot item list` without `--all` only returns open items, so
+ * the closed rows the last Full Scan knew are kept (they are what `stale_binding` and a done card's
+ * history read). Open items are always taken from the fresh list, never the cache: a stale open row
+ * would make 0.5.5 read「仍有开放 Item」and hang a cleanup forever.
+ */
+export function mergeItemsWithClosedHistory(fresh: readonly RawItem[], cached: readonly RawItem[]): RawItem[] {
+  const seen = new Set(fresh.map((item) => item.uid))
+  const closedHistory = cached.filter(
+    (item) => CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase()) && !seen.has(item.uid),
+  )
+  return closedHistory.length === 0 ? [...fresh] : [...fresh, ...closedHistory]
+}
+
+/** Whether a binding / inbox / bot home names a bot the cached `bot list` does not know. */
+export function hasUnknownBot(
+  bots: readonly RawBot[],
+  bindings: readonly BindingRow[],
+  inbox: readonly RawInboxMessage[],
+  worktrees: readonly RawWorktree[],
+): boolean {
+  const known = new Set<string>()
+  for (const bot of bots) {
+    known.add(bot.id)
+    known.add(bot.name)
+    known.add(bot.name.toLowerCase())
+  }
+  const names = new Set<string>()
+  for (const row of bindings) if (row.targetBot) names.add(row.targetBot.trim())
+  for (const message of inbox) {
+    for (const handle of [message.to_handle, message.from_handle]) {
+      const text = (handle ?? '').trim()
+      if (text.toLowerCase().startsWith('bot:')) names.add(text.slice(4).trim())
+    }
+  }
+  for (const worktree of worktrees) if (worktree.botHome && worktree.bot) names.add(worktree.bot.trim())
+  for (const name of names) {
+    if (name.length === 0) continue
+    if (!known.has(name) && !known.has(name.toLowerCase())) return true
+  }
+  return false
+}
+
 const SETTLED_DISPATCH_STATES = new Set([
   'succeeded',
   'failed',
@@ -715,8 +836,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const now = deps.now ?? (() => Date.now())
   const decide = deps.decide ?? decidePromptHook
   const env = deps.env ?? process.env
+  const buildGraphFn = deps.buildGraph ?? buildGraph
+  const eventDebounceMs = deps.eventDebounceMs ?? EVENT_DEBOUNCE_MS
+  const minRefreshGapMs = deps.minRefreshGapMs ?? MIN_REFRESH_GAP_MS
   const disposables: { dispose(): void }[] = []
   const workerDetailCache = new Map<string, RawWorkerShow>()
+  /** When each cached worker detail was fetched, and the worker state at that moment (live-cache TTL). */
+  const workerDetailAt = new Map<string, number>()
+  const workerDetailState = new Map<string, string>()
   const warnings: string[] = []
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
@@ -734,8 +861,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const gitProbeCache = new Map<string, GitProbe>()
   let lastFlowNodes = new Map<string, FlowCardNode>()
   let lastFlowNodeCard: Record<string, string> = {}
-  /** The middle bar's active-session key from the last refresh, to detect a real switch. */
-  let lastActiveSessionKey: string | null = null
   let selectedChatId: string | null = null
   /** The focused workspace id from the last refresh, so a cross-workspace move clears the lock. */
   let lastFocusedWorkspaceId: string | null = null
@@ -780,6 +905,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastChatsByBot: Record<string, RawChat[]> = {}
   /** The last full `bot item list` per Bot, so a cleanup fact lookup is not limited to tree chats. */
   let lastItemsByBot: Record<string, RawItem[]> = {}
+  /** The last full read of each bot's works, so a Fast Poll that skips a bot still keeps its cards. */
+  let lastWorkByBot: Record<string, RawWork[]> = {}
   /** The last `worker-list` rows and their details, to attribute active Workers to a chat. */
   let lastWorkers: RawWorker[] = []
   let lastWorkerDetails: Record<string, RawWorkerShow> = {}
@@ -787,9 +914,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastAgents: RawAgent[] = []
   /** Bots whose most recent `bot item list` fetch failed: their chats' items are「未知」, never「零」. */
   let lastItemsUnknownBots = new Set<string>()
+  /** The last normalized state per agent/session, so a repeated heartbeat is not mistaken for activity. */
+  const lastAgentState = new Map<string, string>()
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  /** A queued background refresh held until the minimum gap elapses (see `refresh`). */
+  let gapTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null
   let watchdogRunning = false
   let lastWatchdogAlerts: WatchdogAlert[] = []
@@ -805,7 +936,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let refreshQueued = false
   /** A queued refresh that must bypass the caches (manual refresh / watchdog / settings change). */
   let refreshQueuedFresh = false
+  /** A queued refresh that must bypass the minimum-gap cooldown (an explicit user write). */
+  let refreshQueuedBypassGap = false
   let disposed = false
+
+  /** When the last successful refresh finished, so the minimum-gap cooldown is measured from real work. */
+  let lastRefreshFinishedAt = 0
+  /** True once a Full Scan has run, so the very first refresh (which is `fresh=false`) is still full. */
+  let hasScannedFull = false
+  /** `bot list` is near-static metadata: cache it for a few minutes (see `loadBots`). */
+  let botListCache: { at: number; bots: RawBot[]; config: string } | null = null
+  /** The canonical content signature of the last snapshot posted, to skip an identical re-push. */
+  let lastPublishedSignature: string | null = null
+  /** The last (text, tooltip, tone) posted to the status bar, to skip an identical re-call. */
+  let lastStatusBarSignature: string | null = null
+  /** When the board was last opened, so the workspace change it causes is not double-counted. */
+  let lastBoardOpenAt = 0
+  /** The board workspace id last resolved, so a reopen skips `workspace.list` entirely. */
+  let boardWorkspaceCache: { workspaceId: string; relativePath: string; boardFilePath: string } | null = null
+  /** A workspace change before this time is the jump/open we just caused, not a person switching. */
+  let suppressWorkspaceChangeUntil = 0
+  /** In-flight card jumps, so a double click resolves to the same promise instead of a second CLI. */
+  const openingNodes = new Map<string, Promise<boolean>>()
 
   let cli: OrcaCli | null = deps.cli ?? null
   let cliSelector = settings.orcaCli
@@ -970,16 +1122,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const collectInput = async (
     fresh = false,
+    retryBotList = true,
   ): Promise<{
     input: GraphInput
     chatsByBot: Record<string, RawChat[]>
     itemsUnknownBots: Set<string>
   }> => {
     const client = getCli()
-    const bots = await client.botList()
+    const fullScan = fresh || !hasScannedFull
+    const bots = await loadBots(fresh)
     // A failed probe still answers with an empty list: the diagnostic is what tells「没有 Bot」
     // apart from「orca 跑不起来」, so the board can say which one it is.
-    lastCliError = client.lastError?.() ?? null
     if (bots.length === 0) noteWarning('orca bot list 没有返回任何 Bot')
     const usedBots = bots.slice(0, MAX_BOTS)
     const orchestrator = resolveBot(bots, settings.orchestratorBot)
@@ -987,29 +1140,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       noteWarning(`设置里的编排 Bot「${settings.orchestratorBot}」不在 orca bot list 里`)
     }
 
-    const [chatsLists, itemsLists, workLists] = await Promise.all([
-      Promise.all(usedBots.map((bot) => client.botChats(bot.id))),
-      Promise.all(usedBots.map((bot) => client.botItems(bot.id))),
-      Promise.all(usedBots.map((bot) => client.botWork(bot.id))),
-    ])
-    const chatsByBot: Record<string, RawChat[]> = {}
-    const itemsByBot: Record<string, RawItem[]> = {}
-    const workByBot: Record<string, RawWork[]> = {}
-    usedBots.forEach((bot, index) => {
-      chatsByBot[bot.id] = chatsLists[index] ?? []
-      itemsByBot[bot.id] = itemsLists[index] ?? []
-      workByBot[bot.id] = workLists[index] ?? []
-    })
-    // A failed `bot item list` returns an empty list just like a real empty Bot: remember which Bots
-    // failed so a chat's「0 open Item」is only trusted when its Bot's items were really read.
-    const itemsUnknownBots = client.botItemsFailedBots?.() ?? new Set<string>()
-
-    const [worktrees, workers, inbox, agents] = await Promise.all([
+    // Read the world first, so the Fast Poll can decide which bots are worth a chats/items probe.
+    const [worktrees, workers, inbox] = await Promise.all([
       client.worktreePs(300),
       client.orchestrationWorkerList(),
       client.orchestrationInbox(60),
-      client.agentList(),
     ])
+    // `worktree ps` already carries every agent `agent list` would return (same sessions, same
+    // fields): derive `agents` from it instead of spending ~600ms on a duplicate CLI call.
+    const agents = deriveAgentsFromWorktrees(worktrees)
     lastWorktreePaths = new Set(
       worktrees.map((worktree) => worktree.path).filter((path): path is string => Boolean(path)),
     )
@@ -1024,8 +1163,168 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       : []
     const botHome = botHomes[0]
     lastOrchestratorWorkspaceIds = new Set(botHomes.map((worktree) => worktree.worktreeId.toLowerCase()))
+    // Another orchestrator owns a different set of terminals; the old ones must not linger.
+    forgetOrchestratorTerminals(settings.orchestratorBot)
+    const homeAgents = await Promise.all(
+      botHomes.map((worktree) =>
+        // A host without `agents.list` (or without that workspace) simply tells us nothing.
+        orca.host.call('agents.list', { workspaceId: worktree.worktreeId }).catch(() => null),
+      ),
+    )
+    for (const list of homeAgents) {
+      for (const agent of list?.agents ?? []) {
+        noteOrchestratorTerminal(agent.sessionId)
+        noteOrchestratorTerminal(agent.terminalId)
+      }
+    }
     const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
     const bindings = bindingsPath ? await client.readBindings(bindingsPath) : []
+
+    // A bot that shows up in a binding / inbox / bot home but in no cached `bot list` means the
+    // five-minute cache is stale: drop it and re-read once, so a newly created bot is never missed.
+    if (!fresh && botListCache && retryBotList && hasUnknownBot(bots, bindings, inbox, worktrees)) {
+      botListCache = null
+      return collectInput(fresh, false)
+    }
+
+    const isOpenItem = (item: RawItem): boolean =>
+      !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+    const isUnfinishedWork = (work: RawWork): boolean =>
+      !SETTLED_DISPATCH_STATES.has((work.state ?? '').trim().toLowerCase())
+    const addBotByName = (target: Set<string>, nameOrId: string | null | undefined): void => {
+      const bot = resolveBot(bots, nameOrId ?? '')
+      if (bot) target.add(bot.id)
+    }
+    // The bots whose live data can actually change the board this round. A Fast Poll probes only these;
+    // a Full Scan (first run / Watchdog / manual refresh) still reads every bot with `--all`.
+    const activeBotIds = new Set<string>()
+    addBotByName(activeBotIds, settings.orchestratorBot)
+    addBotByName(activeBotIds, settings.closeoutBot)
+    for (const row of bindings) if (row.targetBot) addBotByName(activeBotIds, row.targetBot)
+    for (const message of inbox) {
+      for (const handle of [message.to_handle, message.from_handle]) {
+        const text = (handle ?? '').trim()
+        if (text.toLowerCase().startsWith('bot:')) addBotByName(activeBotIds, text.slice(4))
+      }
+    }
+    const botHomePathsByBot = new Map<string, Set<string>>()
+    for (const worktree of worktrees) {
+      if (worktree.botHome !== true || !worktree.bot) continue
+      const bot = resolveBot(bots, worktree.bot)
+      if (!bot) continue
+      const set = botHomePathsByBot.get(bot.id) ?? new Set<string>()
+      set.add((worktree.path ?? '').replace(/\/+$/, ''))
+      botHomePathsByBot.set(bot.id, set)
+      if ((worktree.agents ?? []).some((agent) => (agent.state ?? '').toLowerCase() === 'working')) {
+        activeBotIds.add(bot.id)
+      }
+    }
+    const workerPath = (workspace: string | null | undefined): string => {
+      const text = workspace ?? ''
+      const after = text.includes('::') ? text.slice(text.indexOf('::') + 2) : text
+      return after.replace(/\/+$/, '')
+    }
+    const botsWithLiveWorker = new Set<string>()
+    for (const worker of workers) {
+      if ((worker.liveness ?? 'live') !== 'live') continue
+      const path = workerPath(worker.workspace)
+      for (const [botId, paths] of botHomePathsByBot) if (path && paths.has(path)) botsWithLiveWorker.add(botId)
+    }
+    for (const botId of botsWithLiveWorker) activeBotIds.add(botId)
+    // A bot that still has an open item / open chat / unfinished work from the previous round keeps
+    // its cached data visible even when a Fast Poll skips its chats probe this time.
+    for (const [botId, items] of Object.entries(lastItemsByBot)) if (items.some(isOpenItem)) activeBotIds.add(botId)
+    for (const [botId, chats] of Object.entries(lastChatsByBot)) if (chats.some((chat) => chat.closed !== true)) activeBotIds.add(botId)
+    for (const [botId, work] of Object.entries(lastWorkByBot)) if (work.some(isUnfinishedWork)) activeBotIds.add(botId)
+
+    // 0.5.5 compatibility: a card in `closing_out` / `cleaning` decides「已结清」from each related chat's
+    // live facts (0 open Items, no live Worker, no working Agent). If a Fast Poll skipped those Bots it
+    // would serve a stale cached item list and could wrongly settle a chat that still has open items, so
+    // every Bot behind such a card's tree, its pending chats and its closeout chat is forced active
+    // (its `botChats` + `botItems` are re-read fresh this round).
+    const botByChatId = (chatId: string): string | null => {
+      for (const [botId, chats] of Object.entries(lastChatsByBot)) {
+        if (chats.some((chat) => normalizeSessionId(chat.id) === chatId)) return botId
+      }
+      return null
+    }
+    /** Bots a running cleanup depends on: they must be read with `--all` so a just-closed chat is seen. */
+    const cleanupBotIds = new Set<string>()
+    for (const [cardId, cardState] of Object.entries(stored.cards)) {
+      const cleanup = cardState.cleanup
+      if (!cleanup || (cleanup.state !== 'closing_out' && cleanup.state !== 'cleaning')) continue
+      const tree = lastTrees.get(cardId)
+      for (const node of tree?.nodes ?? []) {
+        if (node.botId) {
+          activeBotIds.add(node.botId)
+          cleanupBotIds.add(node.botId)
+        }
+        const chatId = normalizeSessionId(node.chatId)
+        const owner = chatId ? botByChatId(chatId) : null
+        if (owner) {
+          activeBotIds.add(owner)
+          cleanupBotIds.add(owner)
+        }
+      }
+      const relatedChats = [
+        ...(cleanup.pendingChatIds ?? []),
+        ...(cleanup.closeoutChatId ? [cleanup.closeoutChatId] : []),
+      ]
+      for (const raw of relatedChats) {
+        const id = normalizeSessionId(raw)
+        const owner = id ? botByChatId(id) : null
+        if (owner) {
+          activeBotIds.add(owner)
+          cleanupBotIds.add(owner)
+        }
+      }
+    }
+    // A cleanup judges「已结清」from a chat's live `closed` flag, which a `--all`-less Fast Poll hides.
+    // The closeout Bot is therefore always read in full while any card is being cleaned up.
+    if (cleanupBotIds.size > 0) addBotByName(cleanupBotIds, settings.closeoutBot)
+
+    const chatsByBot: Record<string, RawChat[]> = {}
+    const itemsByBot: Record<string, RawItem[]> = {}
+    const workByBot: Record<string, RawWork[]> = {}
+    // When the active set cannot be pinned down (an all-idle world), never lose data: read them all.
+    const toFetch = fullScan || activeBotIds.size === 0 ? usedBots : usedBots.filter((bot) => activeBotIds.has(bot.id))
+    // A cleanup's Bots must see the whole history (a chat that just closed must show up as closed);
+    // every other Bot's Fast Poll omits closed rows and is merged with the cached closed history below.
+    const wantsAll = (botId: string): boolean => fullScan || cleanupBotIds.has(botId)
+    const [chatsLists, itemsLists] = await Promise.all([
+      Promise.all(toFetch.map((bot) => client.botChats(bot.id, { all: wantsAll(bot.id) }))),
+      Promise.all(toFetch.map((bot) => client.botItems(bot.id, { all: wantsAll(bot.id) }))),
+    ])
+    toFetch.forEach((bot, index) => {
+      const freshChats = chatsLists[index] ?? []
+      const freshItems = itemsLists[index] ?? []
+      // A `--all` read is authoritative; a Fast Poll's `--all`-less read is unioned with the closed
+      // history the last Full Scan saw, so a finished card never blinks away on a quiet poll.
+      chatsByBot[bot.id] = wantsAll(bot.id)
+        ? freshChats
+        : mergeChatsWithClosedHistory(freshChats, lastChatsByBot[bot.id] ?? [])
+      itemsByBot[bot.id] = wantsAll(bot.id)
+        ? freshItems
+        : mergeItemsWithClosedHistory(freshItems, lastItemsByBot[bot.id] ?? [])
+    })
+    // A failed `bot item list` returns an empty list just like a real empty Bot: remember which Bots
+    // failed so a chat's「0 open Item」is only trusted when its Bot's items were really read. Fetching
+    // refreshed every cleanup-related Bot above, so this set is accurate for the chats whose facts matter.
+    const itemsUnknownBots = client.botItemsFailedBots?.() ?? new Set<string>()
+    // `bot work list` is a minor fallback; in a Fast Poll only bots that can still change it are read.
+    const workBots = fullScan
+      ? usedBots
+      : usedBots.filter((bot) => botsWithLiveWorker.has(bot.id) || (lastWorkByBot[bot.id] ?? []).some(isUnfinishedWork))
+    const workLists = await Promise.all(workBots.map((bot) => client.botWork(bot.id)))
+    workBots.forEach((bot, index) => {
+      workByBot[bot.id] = workLists[index] ?? []
+    })
+    // Keep the previous read for every bot a Fast Poll skipped, so its cards never blink away.
+    for (const bot of usedBots) {
+      if (!(bot.id in chatsByBot)) chatsByBot[bot.id] = lastChatsByBot[bot.id] ?? []
+      if (!(bot.id in itemsByBot)) itemsByBot[bot.id] = lastItemsByBot[bot.id] ?? []
+      if (!(bot.id in workByBot)) workByBot[bot.id] = lastWorkByBot[bot.id] ?? []
+    }
 
     // Sessions still on a board card from the previous cycle (only roots that really are cards, not
     // every historical tree), plus every active binding's downstream session so the very first cold
@@ -1054,17 +1353,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     const workerDetails: Record<string, RawWorkerShow> = {}
     const workerByDispatch = new Map(workers.map((worker) => [worker.dispatchId, worker]))
-    // A succeeded-but-unverifiable worker's cached snapshot is only trusted once it proves the
-    // handoff; a stale (pre-handoff) entry must be re-probed, so it never enters the skip set.
+    const workerStateOf = new Map(workers.map((worker) => [worker.dispatchId, (worker.state ?? '').trim().toLowerCase()]))
+    // A succeeded-but-unverifiable worker's cached snapshot is only trusted once it proves the handoff;
+    // a stale (pre-handoff) entry must be re-probed, so it never enters the skip set (0.5.6 invariant).
+    // Only a *settled* cached detail counts as「no probe needed」; a live cached one stays probe-eligible
+    // so a worker state change re-reads it (the 60s TTL above decides reuse for an unchanged warm poll).
     const staleCachedDispatchIds = new Set<string>()
     const effectiveCachedDispatchIds = new Set<string>()
     for (const dispatchId of workerDetailCache.keys()) {
+      const cached = workerDetailCache.get(dispatchId)
       if (
         isSucceededUnverifiable(workerByDispatch.get(dispatchId)) &&
-        !detailHasHandoff(workerDetailCache.get(dispatchId))
+        !detailHasHandoff(cached)
       ) {
         staleCachedDispatchIds.add(dispatchId)
-      } else {
+      } else if (cached && isSettledDetail(cached)) {
         effectiveCachedDispatchIds.add(dispatchId)
       }
     }
@@ -1086,32 +1389,42 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       .map((worker) => worker.dispatchId)
       .slice(0, MAX_UNVERIFIABLE_DETAILS)
     const detailDispatches = [...new Set([...baseDispatches, ...unverifiableDispatches])]
-    // Serve everything we can from cache first; a stale handoff entry is bypassed and re-probed.
+    // Serve everything we can from cache first. A stale handoff entry is bypassed and re-probed; a
+    // settled detail never changes, and a live one is reused for the 60s TTL unless its state moved on.
     const toProbe: string[] = []
     for (const dispatchId of detailDispatches) {
       const cached = workerDetailCache.get(dispatchId)
       if (cached && !staleCachedDispatchIds.has(dispatchId)) {
-        workerDetails[dispatchId] = cached
-      } else {
-        toProbe.push(dispatchId)
+        const cachedAt = workerDetailAt.get(dispatchId) ?? 0
+        const unchangedState = (workerDetailState.get(dispatchId) ?? '') === (workerStateOf.get(dispatchId) ?? '')
+        const liveReusable = !fresh && unchangedState && now() - cachedAt < WORKER_DETAIL_TTL_MS
+        if (isSettledDetail(cached) || liveReusable) {
+          workerDetails[dispatchId] = cached
+          continue
+        }
       }
+      toProbe.push(dispatchId)
     }
     await mapWithConcurrency(toProbe, MAX_WORKER_DETAIL_CONCURRENCY, async (dispatchId) => {
       const detail = await client.orchestrationWorkerShow(dispatchId)
       if (!detail) return
-      // A live worker's detail changes every poll; only a settled one may be reused — and a
-      // succeeded-but-unverifiable one only once it actually proves the handoff, so a genuine unknown
-      // keeps being re-checked instead of being frozen forever.
-      const stillNeedsProof = isSucceededUnverifiable(workerByDispatch.get(dispatchId)) && !detailHasHandoff(detail)
-      if (isSettledDetail(detail) && !stillNeedsProof) {
-        workerDetailCache.set(dispatchId, detail)
-      }
       workerDetails[dispatchId] = detail
+      // Cache a settled detail (stable) and a live one (reused for the 60s TTL), but never a
+      // succeeded-but-unverifiable row that still lacks handoff proof: keep re-probing that one.
+      const stillNeedsProof = isSucceededUnverifiable(workerByDispatch.get(dispatchId)) && !detailHasHandoff(detail)
+      if (!stillNeedsProof) {
+        workerDetailCache.set(dispatchId, detail)
+        workerDetailAt.set(dispatchId, now())
+        workerDetailState.set(dispatchId, workerStateOf.get(dispatchId) ?? '')
+      }
     })
     // Reuse every cached settled detail for the dispatches the current cards link to: a dispatch that
     // long ago left the `worker-list` 100-row window still names its project, at zero extra CLI cost.
     for (const dispatchId of linkedDispatchIds) {
       if (workerDetails[dispatchId]) continue
+      // Never serve a stale (pre-handoff) detail to a linked dispatch: it must be re-probed instead
+      // of resurrecting an unproven「已成功但存活不可核」row for a card that still links it.
+      if (staleCachedDispatchIds.has(dispatchId)) continue
       const cached = workerDetailCache.get(dispatchId)
       if (cached) workerDetails[dispatchId] = cached
     }
@@ -1119,28 +1432,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // oldest non-active entries only, and never an entry a current card still links to.
     evictWorkerDetailCache(workerDetailCache, linkedDispatchIds, MAX_WORKER_DETAIL_CACHE)
 
-    // Another orchestrator owns a different set of terminals; the old ones must not linger.
-    forgetOrchestratorTerminals(settings.orchestratorBot)
-    const homeAgents = await Promise.all(
-      botHomes.map((worktree) =>
-        // A host without `agents.list` (or without that workspace) simply tells us nothing.
-        orca.host.call('agents.list', { workspaceId: worktree.worktreeId }).catch(() => null),
-      ),
-    )
-    for (const list of homeAgents) {
-      for (const agent of list?.agents ?? []) {
-        noteOrchestratorTerminal(agent.sessionId)
-        noteOrchestratorTerminal(agent.terminalId)
-      }
-    }
     // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
     // without the front end reading the disk. A bot with no local home falls back to initials.
     await resolveBotFaces(usedBots, worktrees, fresh)
 
-    const [context, topology] = await Promise.all([
-      orca.host.call('workspace.readContext').catch(() => null),
-      client.terminalListVisualLayouts().catch(() => null),
-    ])
+    const context = await orca.host.call('workspace.readContext').catch(() => null)
     const focusedWorkspaceId = context?.workspaceId ?? null
     // A cross-workspace move (the person switches to another bot home / worktree) must drop any
     // manual lock, so the board follows the new workspace instead of a stale card.
@@ -1158,31 +1454,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         manualHighlightNodeId = null
       }
     }
-    const rawActiveTerminal = topology
-      ? resolveActiveTerminal(topology.visualLayouts, focusedWorkspaceId, topology.terminals)
+    // Orca 1.4.305 does not expose the front-most structured chat as a terminal, so highlight the
+    // session `agent.status.changed` last reported inside this workspace. This never needs the
+    // retired visual-layout probe (which always returned empty and cost ~600ms a round).
+    if (keepHighlightOnce) keepHighlightOnce = false
+    const activeTerminal = activeEventSessionId
+      ? { handles: [], sessionIds: [activeEventSessionId], tabTitle: null }
       : null
-    // Orca 1.4.305 does not expose the front-most structured chat as a terminal, so fall back to the
-    // session `agent.status.changed` last reported inside this workspace. The graph then highlights
-    // that active conversation when the person has not manually locked a card.
-    const activeTerminal =
-      rawActiveTerminal ??
-      (activeEventSessionId
-        ? { handles: [], sessionIds: [activeEventSessionId], tabTitle: null }
-        : null)
-    // Resume following the middle bar the moment the active session really changes (the person's
-    // manual pick sticks until then, as the design promises). A failed topology read (`topology ===
-    // null`) must never be read as “nothing active” and wipe the selection.
-    if (topology) {
-      const activeKey = activeTerminalKey(rawActiveTerminal)
-      const changed = activeKey !== lastActiveSessionKey
-      if (changed) lastActiveSessionKey = activeKey
-      if (keepHighlightOnce) {
-        keepHighlightOnce = false
-      } else if (changed) {
-        selectedChatId = null
-        manualHighlightNodeId = null
-      }
-    }
 
     const input: GraphInput = {
       now: now(),
@@ -1224,7 +1502,57 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (match?.path) input.focusedWorkspace = { ...input.focusedWorkspace, path: match.path }
     }
 
+    // Full Scan only: bound the caches that otherwise grow for the life of the worker process.
+    // `evictWorkerDetailCache` above already trims `workerDetailCache` while protecting every
+    // `linkedDispatchIds` entry (the 0.5.7 project filter relies on those settled rows surviving
+    // after a dispatch leaves `worker-list`), so we must NOT delete it again here — only keep the two
+    // auxiliary maps aligned with whatever survived. `lastAgentState` is trimmed to the sessions
+    // still in the current agents / chain / orchestrator set.
+    if (fullScan) {
+      for (const dispatchId of workerDetailAt.keys()) {
+        if (!workerDetailCache.has(dispatchId)) workerDetailAt.delete(dispatchId)
+      }
+      for (const dispatchId of workerDetailState.keys()) {
+        if (!workerDetailCache.has(dispatchId)) workerDetailState.delete(dispatchId)
+      }
+      const liveAgentKeys = new Set<string>()
+      for (const agent of agents) {
+        const id = normalizeSessionId(agent.orcaSessionId)
+        if (id) liveAgentKeys.add(id)
+        const pane = (agent.paneKey ?? '').trim()
+        if (pane) liveAgentKeys.add(pane)
+      }
+      for (const id of lastChainChatIds) liveAgentKeys.add(id)
+      for (const id of lastOrchestratorChatIds) liveAgentKeys.add(id)
+      for (const key of lastAgentState.keys()) {
+        if (!liveAgentKeys.has(key)) lastAgentState.delete(key)
+      }
+    }
+
+    if (fullScan) hasScannedFull = true
     return { input, chatsByBot, itemsUnknownBots }
+  }
+
+  /** `bot list` is near-static metadata: reuse it for five minutes unless a manual refresh / new bot forces a re-read. */
+  const loadBots = async (fresh: boolean): Promise<RawBot[]> => {
+    const client = getCli()
+    const config = `${settings.orchestratorBot}\u0000${settings.closeoutBot}`
+    const cached = botListCache
+    if (!fresh && cached && cached.config === config && now() - cached.at < BOT_LIST_TTL_MS) {
+      return cached.bots
+    }
+    const bots = await client.botList()
+    const error = client.lastError?.() ?? null
+    lastCliError = error
+    // A failed `bot list` (broken CLI, unparsable JSON) must not be cached: doing so would pin an
+    // empty board for five minutes and hide the very diagnostic the person needs. Keep the last good
+    // list for this round's degraded render and let the next poll retry immediately.
+    if (error === null) {
+      botListCache = { at: now(), bots, config }
+      return bots
+    }
+    if (cached && cached.config === config) return cached.bots
+    return bots
   }
 
   const probePathsFor = (graph: GraphResult, worktrees: RawWorktree[]): string[] => {
@@ -1271,23 +1599,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         gitProbeCache.set(path, probe)
       }),
     )
-    return probes
-  }
-
-  /**
-   * The regular poll's read: a worktree whose Git state is already in memory is reused, so the 15s
-   * poll never fans out one `git status`-style child process per worktree again. Only a path never
-   * seen before is probed here; the watchdog cycle, a manual refresh and every cleanup inspection
-   * run `probeAll` and write the cache.
-   */
-  const cachedProbes = async (paths: string[]): Promise<Record<string, GitProbe>> => {
-    const missing = paths.filter((path) => !gitProbeCache.has(path))
-    if (missing.length > 0) await probeAll(missing)
-    const probes: Record<string, GitProbe> = {}
-    for (const path of paths) {
-      const probe = gitProbeCache.get(path)
-      if (probe) probes[path] = probe
-    }
     return probes
   }
 
@@ -1385,16 +1696,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const buildSnapshot = async (fresh = false): Promise<Snapshot | null> => {
     warnings.length = 0
     const { input, chatsByBot, itemsUnknownBots } = await collectInput(fresh)
-    const firstPass = buildGraph(input)
+    // Seed the first build with the Git probes already in memory. If a walk finds every probe path
+    // already cached (the common warm poll), the first graph is complete and is reused as-is — no
+    // second `buildGraph`, no `git` child process.
+    const preloaded: Record<string, GitProbe> = {}
+    if (!fresh) for (const [path, probe] of gitProbeCache) preloaded[path] = probe
+    const firstPass = buildGraphFn({ ...input, gitProbes: preloaded })
     const probePaths = probePathsFor(firstPass, input.worktrees)
-    const probes = fresh ? await probeAll(probePaths) : await cachedProbes(probePaths)
-    let graph = buildGraph({ ...input, gitProbes: probes })
+    const missing = fresh ? probePaths : probePaths.filter((path) => !gitProbeCache.has(path))
+    let graph = firstPass
+    let probes = preloaded
+    if (missing.length > 0) {
+      const fetched = await probeAll(missing)
+      probes = { ...preloaded, ...fetched }
+      graph = buildGraphFn({ ...input, gitProbes: probes })
+    }
     scanForWatchdog(graph, input, probes)
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
+    lastItemsByBot = input.itemsByBot
+    lastWorkByBot = input.workByBot
     lastAgents = input.agents
     lastItemsUnknownBots = itemsUnknownBots
-    lastItemsByBot = input.itemsByBot
     lastWorkers = input.workers
     lastWorkerDetails = input.workerDetails
 
@@ -1404,7 +1727,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // `advanceCleanups` re-probes the worktrees it decided on, so the rebuilt snapshot takes that
       // newest state from the cache instead of publishing the pre-cleanup probes.
       const latest = freshestProbes(probePaths, probes, gitProbeCache)
-      graph = buildGraph({ ...input, gitProbes: latest, cardStates: stored.cards })
+      graph = buildGraphFn({ ...input, gitProbes: latest, cardStates: stored.cards })
       scanForWatchdog(graph, input, latest)
       snapshot = snapshotOf(graph, input)
     }
@@ -1419,15 +1742,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (blocked > 0) parts.push(`阻塞 ${blocked}`)
     if (critical > 0) parts.push(`巡检 ${critical}`)
     const text = parts.length > 0 ? parts.join(' · ') : 'Task Flow'
-    await orca.host
-      .call('statusBar.update', {
-        id: STATUS_BAR_ID,
-        text,
-        tone: blocked > 0 || critical > 0 ? 'danger' : needsConfirm > 0 ? 'warning' : 'neutral',
-        tooltip:
-          parts.length > 0 ? `${parts.join('，')}（点击打开全宽看板）` : 'Task Flow：暂无待确认或阻塞',
-      })
-      .catch(() => {})
+    const tone = blocked > 0 || critical > 0 ? 'danger' : needsConfirm > 0 ? 'warning' : 'neutral'
+    const tooltip =
+      parts.length > 0 ? `${parts.join('，')}（点击打开全宽看板）` : 'Task Flow：暂无待确认或阻塞'
+    // A status bar repaint is a cross-process host call: skip it when nothing actually changed.
+    const signature = `${text}\u0000${tone}\u0000${tooltip}`
+    if (signature === lastStatusBarSignature) return
+    lastStatusBarSignature = signature
+    await orca.host.call('statusBar.update', { id: STATUS_BAR_ID, text, tone, tooltip }).catch(() => {})
   }
 
   const cleanupIo = (): CleanupIo => {
@@ -1585,7 +1907,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // A user action (a drag out of「已完成」, a new cleanup mode) that landed while the probes ran
       // owns the card now: this pass must not stop a worker, mail a handoff or post progress for
       // the cleanup it was tracking.
-      const superseded = (): boolean => !sameCleanup(cardState(card.cardId).cleanup, state.cleanup)
+      const superseded = (): boolean => !sameCleanup(cardState(card.cardId).cleanup, state.cleanup!)
       if (superseded()) {
         orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次清理`)
         continue
@@ -1713,11 +2035,42 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const after = Buffer.byteLength(JSON.stringify(payload), 'utf8')
       orca.log(`task-flow: snapshot 过大（${bytes} 字节 > ${SNAPSHOT_SAFE_BYTES}），已裁剪到 ${after} 字节再推送`)
     }
+    // A push that only differs in「when」is pure DOM churn on the board: skip it when the content is
+    // byte-identical to what the board already has (a fresh `getSnapshot` still returns it).
+    const signature = snapshotSignature(payload)
+    if (signature === lastPublishedSignature) return
+    lastPublishedSignature = signature
     orca.panels.post('taskflow.snapshot', payload)
   }
 
-  const refresh = async (fresh = false): Promise<Snapshot | null> => {
+  /** Hold one background refresh until the minimum gap elapses; coalesces every trigger into it. */
+  const scheduleGapRefresh = (remaining: number): void => {
+    if (gapTimer) return
+    gapTimer = setTimeout(() => {
+      gapTimer = null
+      if (!disposed) void refresh()
+    }, remaining)
+  }
+
+  const refresh = async (fresh = false, options?: { bypassGap?: boolean }): Promise<Snapshot | null> => {
     if (disposed) return lastSnapshot
+    // A manual/fresh refresh (and an explicit user write) must never wait on the background cooldown,
+    // and it supersedes any deferred background run.
+    if (fresh || options?.bypassGap) {
+      if (gapTimer) {
+        clearTimeout(gapTimer)
+        gapTimer = null
+      }
+    } else if (!inFlight && lastRefreshFinishedAt > 0) {
+      // A background trigger that arrives just after a run finished must wait out the same minimum
+      // gap, not start a back-to-back pass: the cooldown applies to every non-fresh trigger, not only
+      // to one that queued behind an in-flight refresh.
+      const remaining = minRefreshGapMs - (now() - lastRefreshFinishedAt)
+      if (remaining > 0) {
+        scheduleGapRefresh(remaining)
+        return lastSnapshot
+      }
+    }
     if (inFlight) {
       // Every caller that arrives mid-refresh queues exactly one more run behind it, so no refresh
       // intent is lost when the running pass already collected its input (an event, a todo write or a
@@ -1725,6 +2078,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // run fresh, and must never receive the cached snapshot of the run in flight.
       refreshQueued = true
       if (fresh) refreshQueuedFresh = true
+      if (options?.bypassGap) refreshQueuedBypassGap = true
       const wantsFreshRun = fresh && !inFlightFresh
       if (!wantsFreshRun) return await inFlight
       await inFlight
@@ -1754,11 +2108,28 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     } finally {
       inFlight = null
       inFlightFresh = false
+      lastRefreshFinishedAt = now()
       if (refreshQueued && !disposed) {
         refreshQueued = false
         const queuedFresh = refreshQueuedFresh
+        const queuedBypassGap = refreshQueuedBypassGap
         refreshQueuedFresh = false
-        void refresh(queuedFresh)
+        refreshQueuedBypassGap = false
+        if (queuedFresh) {
+          // A person's manual refresh never waits on the cooldown.
+          void refresh(true)
+        } else if (queuedBypassGap) {
+          // An explicit user write queued behind the running pass must land at once, not 5s later.
+          void refresh(false, { bypassGap: true })
+        } else {
+          // Never fire a background refresh back-to-back: hold it until the gap has elapsed.
+          const remaining = minRefreshGapMs - (now() - lastRefreshFinishedAt)
+          if (remaining > 0) {
+            scheduleGapRefresh(remaining)
+          } else {
+            void refresh()
+          }
+        }
       }
     }
   }
@@ -1775,7 +2146,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (debounceTimer) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
       void refresh()
-    }, EVENT_DEBOUNCE_MS)
+    }, eventDebounceMs)
   }
 
   /**
@@ -1816,13 +2187,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
-  const currentSnapshot = async (): Promise<Snapshot> => {
+  /**
+   * `allowStale` (the default, for a UI read) answers instantly from the last snapshot and renews it
+   * in the background when it is older than the cadence. An internal write or a cleanup pre-check must
+   * pass `allowStale: false` so it never decides on an expired tree: that path awaits a real rebuild.
+   */
+  const currentSnapshot = async (options?: { allowStale?: boolean }): Promise<Snapshot> => {
     lastBoardRequestAt = now()
-    if (!lastSnapshot || now() - lastSnapshotAt > settings.refreshSeconds * 1000) {
-      const snapshot = await refresh()
-      if (snapshot) return snapshot
+    const allowStale = options?.allowStale ?? true
+    // Stale-While-Revalidate: a board that already has a snapshot is answered instantly (0ms, no
+    // 3.5s skeleton wait); if that snapshot is older than the refresh cadence it is silently renewed
+    // in the background, and the next pull sees the fresh data.
+    if (allowStale && lastSnapshot) {
+      if (now() - lastSnapshotAt > settings.refreshSeconds * 1000) {
+        void refresh()
+      }
+      return lastSnapshot
     }
-    if (lastSnapshot) return lastSnapshot
+    const snapshot = await refresh(false, { bypassGap: true })
+    if (snapshot) return snapshot
     return {
       generatedAt: now(),
       focus: {
@@ -1878,19 +2261,49 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   /**
-   * The one global board workspace, when Orca already knows it. Read from `workspace.list`, which is
-   * a host call: no child process, and no dependency on the CLI being installed.
+   * The folder workspace that owns the board file: an exact `dirname` match first, else the nearest
+   * ancestor folder that contains it. The board file lives in `<pluginDataDir>/Task Flow/` while Orca
+   * registers `<pluginDataDir>` as the folder, so only ancestor matching lets the click use the fast
+   * native `workspace.open` + `editor.open` route instead of a cold `orca plugin open` CLI spawn.
+   * The resolved `{ workspaceId, relativePath }` is cached, so a repeat click costs zero `workspace.list`.
    */
-  const findBoardWorkspace = async (folderPath: string): Promise<{ id: string } | null> => {
+  const findBoardWorkspace = async (
+    boardFilePath: string,
+  ): Promise<{ id: string; relativePath: string } | null> => {
+    const cached = boardWorkspaceCache
+    if (cached && cached.boardFilePath === boardFilePath) {
+      return { id: cached.workspaceId, relativePath: cached.relativePath }
+    }
     const answer = await orca.host.call('workspace.list', {}).catch((error) => {
       orca.log(`task-flow: workspace.list 失败：${String(error)}`)
       return null
     })
     const workspaces = answer?.workspaces ?? []
-    const hit = workspaces.find(
-      (workspace) => workspace.kind === 'folder' && sameFolderPath(workspace.path, folderPath),
-    )
-    return hit ? { id: hit.id } : null
+    const norm = (value: string): string => value.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    // macOS/Windows compare folder paths case-insensitively; fold, then slice the original by length.
+    const fold = (value: string): string =>
+      process.platform === 'win32' || process.platform === 'darwin' ? value.toLowerCase() : value
+    const board = norm(boardFilePath)
+    const boardFolded = fold(board)
+    let best: { id: string; relativePath: string } | null = null
+    for (const workspace of workspaces) {
+      if (workspace.kind !== 'folder' || typeof workspace.path !== 'string') continue
+      const ws = norm(workspace.path)
+      if (ws.length === 0) continue
+      const wsFolded = fold(ws)
+      const prefix = `${wsFolded}/`
+      // Boundary-safe: `/foo` must never match `/foobar`. A file directly in the folder yields just
+      // its name (relativePath == BOARD_FILE_NAME); a deeper file yields `Task Flow/board.taskflow`.
+      if (!boardFolded.startsWith(prefix)) continue
+      const relativePath = board.slice(ws.length + 1)
+      if (relativePath.length === 0) continue
+      // The shortest relative path is the closest ancestor (the exact dirname match wins).
+      if (!best || relativePath.length < best.relativePath.length) best = { id: workspace.id, relativePath }
+    }
+    if (best) {
+      boardWorkspaceCache = { workspaceId: best.id, relativePath: best.relativePath, boardFilePath }
+    }
+    return best
   }
 
   /** A click that cannot open the board must never look like a dead button: say why, on screen. */
@@ -1921,7 +2334,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return { ok: false, message: reason, workspaceFound: false }
     }
 
-    const workspace = await findBoardWorkspace(dirname(path))
+    const workspace = await findBoardWorkspace(path)
     if (workspace) {
       const shown = await orca.host
         .call('workspace.open', { workspaceId: workspace.id })
@@ -1932,14 +2345,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         })
       if (shown) {
         const opened = await orca.host
-          .call('editor.open', { workspaceId: workspace.id, path: BOARD_FILE_NAME })
+          .call('editor.open', { workspaceId: workspace.id, path: workspace.relativePath })
           .then((result) => (result as { opened?: boolean } | null)?.opened === true)
           .catch((error) => {
-            orca.log(`task-flow: editor.open ${BOARD_FILE_NAME} 失败：${String(error)}`)
+            orca.log(`task-flow: editor.open ${workspace.relativePath} 失败：${String(error)}`)
             return false
           })
-        if (opened) return { ok: true, message: `已打开全宽看板（锚点文件：${path}）`, workspaceFound: true }
+        if (opened) {
+          // Suppress the workspace.changed this very open triggers (it would fire a fresh poll storm
+          // right as the board mounts; the Stale-While-Revalidate pull already repaints it).
+          lastBoardOpenAt = now()
+          suppressWorkspaceChangeUntil = now() + BOARD_OPEN_SUPPRESS_MS
+          return { ok: true, message: `已打开全宽看板（锚点文件：${path}）`, workspaceFound: true }
+        }
       }
+      // The fast native route failed (e.g. a stale cached workspace id): drop the cache and fall back.
+      boardWorkspaceCache = null
     }
 
     // `editor.open` refuses any path outside a workspace (measured: `path must be relative and
@@ -2012,6 +2433,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       payload = hardTrimSnapshot(next)
       orca.log(`task-flow: watchdog snapshot 过大，已裁剪后再推送`)
     }
+    // The watchdog push goes through the same content signature as `publish`, so a pure「巡检时间」
+    // tick does not repaint the board and the next regular push is not re-sent just because this path
+    // bypassed the dedup. Updating the shared signature here keeps the two paths in lockstep.
+    const signature = snapshotSignature(payload)
+    if (signature === lastPublishedSignature) return
+    lastPublishedSignature = signature
     orca.panels.post('taskflow.snapshot', payload)
   }
 
@@ -2274,10 +2701,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const nextSelection = input?.selectedChatId
     if (nextSelection !== undefined && (nextSelection || null) !== selectedChatId) {
       selectedChatId = nextSelection || null
-      await refresh()
+      await refresh(false, { bypassGap: true })
     }
     if (input?.refresh) await refresh(true)
     return currentSnapshot()
+  }))
+
+  // A lightweight keepalive from a visible board: it only refreshes `boardActive()` (so a background
+  // poll does not idle down) without paying for a full snapshot pull or a repaint. It also reports the
+  // content signature of what the worker last published, so a board whose pushes have gone quiet can
+  // tell「no business change」from「we are behind」and only pull in the second case.
+  handle('taskflow.heartbeat', (async () => {
+    lastBoardRequestAt = now()
+    return {
+      ok: true as const,
+      signature: lastSnapshot ? snapshotSignature(lastSnapshot) : lastPublishedSignature,
+      generatedAt: lastSnapshot ? String(lastSnapshot.generatedAt) : '',
+    }
   }))
 
   // The avatar bytes stay in worker memory; the board pulls them only when a card needs one,
@@ -2295,7 +2735,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       selectedChatId = next
       manualHighlightNodeId = null
       // Answer at once: the selection is known here, so the caller never waits for a full rebuild.
-      void refresh()
+      void refresh(false, { bypassGap: true })
     }
     return { ok: true as const, focus: focusForSelection(next) }
   }))
@@ -2323,7 +2763,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }))
 
   handle('taskflow.moveCard', (async (input: { cardId: string; toLane: LaneId }) => {
-    const snapshot = await currentSnapshot()
+    const snapshot = await currentSnapshot({ allowStale: false })
     const card = snapshot.cards.find((candidate) => candidate.cardId === input.cardId)
     if (!card) {
       throw Object.assign(new Error('找不到这张卡片'), { code: 'invalid_params' })
@@ -2336,7 +2776,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const { archivedAt: _archived, cleanup: _cleanup, ...rest } = state
         await setCardState(card.cardId, rest)
       }
-      await refresh()
+      await refresh(false, { bypassGap: true })
       return { ok: true as const, lane: card.lane, requiresInspection: false }
     }
 
@@ -2359,12 +2799,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     })
     await setCardState(card.cardId, { ...cardState(card.cardId), cleanup: result.state })
     await maybeUnbindAfterCleanup(card.cardId, snapshot, result.pendingChatIds)
-    await refresh()
+    await refresh(false, { bypassGap: true })
     return { ok: true as const, lane: 'done' as const, requiresInspection: false, inspection }
   }))
 
   handle('taskflow.inspectCleanup', (async (input: { cardId: string }) => {
-    await currentSnapshot()
+    await currentSnapshot({ allowStale: false })
     const inspection = await inspectionFor(input.cardId)
     if (!inspection) {
       throw Object.assign(new Error('找不到这张卡片的关联树'), { code: 'invalid_params' })
@@ -2373,7 +2813,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }))
 
   handle('taskflow.executeCleanup', (async (input: { cardId: string; mode: string; closeoutTier?: CloseoutTier }) => {
-    const snapshot = await currentSnapshot()
+    const snapshot = await currentSnapshot({ allowStale: false })
     const card = snapshot.cards.find((candidate) => candidate.cardId === input.cardId)
     const tree = lastTrees.get(input.cardId)
     if (!card || !tree) {
@@ -2456,7 +2896,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       ...(wanted ? { terminalId: `orca_session_id:${wanted}` } : {}),
       ...(fallbackBotId ? { botId: fallbackBotId } : {}),
     }
-    const ok = await jumpToFocusTarget(target)
+    const ok = await runJump(target)
     // The person just picked this conversation: remember it in memory (never blocking on a rebuild) so
     // the next 15s snapshot keeps the board's highlighted card instead of snapping back to the old one.
     if (ok) {
@@ -2468,15 +2908,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   /** Reveals a flow card's conversation in the middle bar, following the same cascade for both a bot
    *  chat and a worker (measured against regia/Orca 1.4.305):
-   *   ① a worker's `terminal.focus` on its exact terminal handle (fast, no child process);
-   *   ② a chat is opened directly with `bot chats open <bareChatId> --bot <bot> --focus` — a chat is
-   *      never a terminal, so `terminal.focus` on its `orca_session_id:` handle is rejected by Orca
-   *      ("is a chat session, not a terminal") and is not attempted any more;
+   *   ① a REAL terminal handle (never a `orca_session_id:` session handle) → `terminal.focus` (fast);
+   *   ② a chat, or a worker that is really a session, is opened with `bot chats open <bareChatId>
+   *      --bot <bot> --focus` — a session handle is rejected by `terminal.focus`
+   *      ("is a chat session, not a terminal"), so that doomed call is never made;
    *   ③ a worker whose handle is not a session falls back to `terminal switch`;
    *   ④ the last resort is `workspace.open`.
-   *  Failures are logged (never silently swallowed), so a missing `workspace:write` shows up. */
+   *  A jump sets a short suppression window, so the workspace change it causes never fires a fresh
+   *  poll storm right as the target conversation mounts. */
+  const isSessionHandle = (handle: string | null | undefined): boolean =>
+    typeof handle === 'string' && handle.startsWith('orca_session_id:')
   const jumpToFocusTarget = async (target: FocusTarget): Promise<boolean> => {
-    if (target.kind !== 'chat' && target.terminalId) {
+    // Every jump suppresses the workspace change it is about to trigger, before it is made.
+    suppressWorkspaceChangeUntil = now() + JUMP_SUPPRESS_MS
+    const chatish = target.chatId ?? (isSessionHandle(target.terminalId) ? normalizeSessionId(target.terminalId) : null)
+    const openViaChat = async (): Promise<boolean> => {
+      const bare = chatish ? normalizeSessionId(chatish) : ''
+      if (!bare) return false
+      return getCli().openChat(target.botId || target.botName || '', bare)
+    }
+    // ① A genuine terminal handle (a worker's real terminal, never a chat session) → terminal.focus.
+    if (target.kind !== 'chat' && target.terminalId && !isSessionHandle(target.terminalId)) {
       const focused = await orca.host
         .call('terminal.focus', { terminalId: target.terminalId })
         .then((result) => (result as { focused?: boolean } | null)?.focused === true)
@@ -2486,15 +2938,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         })
       if (focused) return true
     }
-    if (target.kind === 'chat' && target.chatId) {
-      // `--bot <bot>` is required: a bare chatId is ambiguous across bots, and without it the CLI
-      // cannot open the chat, so the jump used to fail on every real invocation.
-      const bare = normalizeSessionId(target.chatId)
-      if (bare && (await getCli().openChat(target.botId || target.botName || '', bare))) return true
+    // ② A chat — or a worker that is really a session — is opened directly; a chat is never a terminal.
+    if ((target.kind === 'chat' || target.kind === 'worker') && chatish) {
+      if (await openViaChat()) return true
     }
-    if (target.kind === 'worker' && target.terminalId && !target.terminalId.startsWith('orca_session_id:')) {
+    // ③ A non-session worker terminal → `terminal switch`.
+    if (target.kind === 'worker' && target.terminalId && !isSessionHandle(target.terminalId)) {
       if (await getCli().switchTerminal(target.terminalId)) return true
     }
+    // ④ The workspace itself, as a last resort.
     if (target.workspaceId) {
       return orca.host
         .call('workspace.open', { workspaceId: target.workspaceId })
@@ -2507,6 +2959,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return false
   }
 
+  /** In-flight dedup: two clicks on the same target share one jump, so a double click never spawns two CLI processes. */
+  const jumpKey = (target: FocusTarget): string =>
+    [target.kind, target.chatId ?? '', target.terminalId ?? '', target.workspaceId ?? ''].join('|')
+  const runJump = (target: FocusTarget): Promise<boolean> => {
+    const key = jumpKey(target)
+    const existing = openingNodes.get(key)
+    if (existing) return existing
+    const running = jumpToFocusTarget(target).finally(() => {
+      openingNodes.delete(key)
+    })
+    openingNodes.set(key, running)
+    return running
+  }
+
   handle('taskflow.focusNode', (async (input: { nodeId: string; focusTarget?: FocusTarget }) => {
     const nodeId = (input?.nodeId ?? '').trim()
     const node = nodeId ? lastFlowNodes.get(nodeId) : undefined
@@ -2514,7 +2980,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // not cached yet can still be jumped to.
     const target = node?.focusTarget ?? input?.focusTarget
     if (!target) return { ok: false as const, message: '找不到该会话卡片', highlightedNodeId: null }
-    const ok = await jumpToFocusTarget(target)
+    const ok = await runJump(target)
     const cardId = lastFlowNodeCard[nodeId] ?? (target.chatId ? normalizeSessionId(target.chatId) : null)
     if (cardId) selectedChatId = cardId
     if (node) manualHighlightNodeId = nodeId
@@ -2526,7 +2992,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     keepHighlightUntil = now() + KEEP_HIGHLIGHT_MS
     keepHighlightOriginWorkspaceId = lastFocusedWorkspaceId
     // The jump itself already happened: the graph rebuild must never hold the answer hostage.
-    void refresh()
+    void refresh(false, { bypassGap: true })
     return {
       ok,
       message: ok ? '已切换中间栏会话' : '切换失败，请查看 orca plugin logs',
@@ -2557,7 +3023,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       ...(targetBot ? { targetBot } : {}),
     }
     await setTodos([...stored.todos, todo])
-    await refresh()
+    await refresh(false, { bypassGap: true })
     return { ok: true as const, todo }
   }))
 
@@ -2577,7 +3043,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const todos = stored.todos.slice()
     todos[index] = todo
     await setTodos(todos)
-    await refresh()
+    await refresh(false, { bypassGap: true })
     return { ok: true as const, todo }
   }))
 
@@ -2585,7 +3051,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const todos = stored.todos.filter((todo) => todo.id !== input?.id)
     if (todos.length === stored.todos.length) return { ok: false as const, message: '找不到该待办' }
     await setTodos(todos)
-    await refresh()
+    await refresh(false, { bypassGap: true })
     return { ok: true as const }
   }))
 
@@ -2625,7 +3091,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       await setTodos(stored.todos.filter((candidate) => candidate.id !== todo.id))
       if (newChatId) selectedChatId = newChatId
       manualHighlightNodeId = null
-      await refresh()
+      await refresh(false, { bypassGap: true })
       return {
         ok: true as const,
         message: newChatId ? '已创建编排会话' : '已创建编排会话（未能确认新会话 id）',
@@ -2815,7 +3281,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       await persist()
       await publishWatchdog(lastSnapshot)
       // A non-blocking rebuild, so the task card this delegation just opened reaches「推进中」quickly.
-      void refresh()
+      void refresh(false, { bypassGap: true })
       return {
         ok: true as const,
         message: `已交给 ${orchestrator.botName} 新建会话处理`,
@@ -2864,7 +3330,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   // A cross-workspace move must drop the manual card lock the moment Orca reports it, without
-  // waiting for the 800ms debounce or a CLI poll.
+  // waiting for the debounce or a CLI poll.
   disposables.push(
     orca.events.on('workspace.changed', (payload) => {
       const workspaceId = (payload as { context?: { workspaceId?: string } } | null)?.context?.workspaceId
@@ -2877,6 +3343,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           manualHighlightNodeId = null
         }
       }
+      // A workspace change we just caused (opening the board / a card jump) must not fire a fresh
+      // poll storm right as the target view mounts; its own Stale-While-Revalidate pull repaints it.
+      if (now() < suppressWorkspaceChangeUntil) return
       refreshSoon()
     }),
   )
@@ -2904,6 +3373,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (sessionId && inFocusedWorkspace && lastChainChatIds.includes(sessionId)) {
         activeEventSessionId = sessionId
       }
+      // A repeated heartbeat (the same normalized state for the same session) carries no new
+      // information: ignore it instead of scheduling yet another refresh.
+      const agentKey = sessionId || (payload.paneKey ?? '').trim() || (payload.terminalId ?? '').trim()
+      const nextState = (payload.state ?? '').trim().toLowerCase()
+      const previousState = agentKey ? lastAgentState.get(agentKey) : undefined
+      if (agentKey) lastAgentState.set(agentKey, nextState)
+      if (agentKey && nextState !== '' && previousState === nextState) return
+      // On a background board, an agent that belongs to no orchestrator/closeout/tracked chain must
+      // not wake a full CLI refresh; only a session that can change what the board shows does.
+      if (!boardActive()) {
+        const relevant =
+          isOrchestratorWorkspace(payload.workspaceId) ||
+          (agentKey !== '' &&
+            (isOrchestratorOwnTerminal(agentKey) ||
+              lastChainChatIds.includes(agentKey) ||
+              lastOrchestratorChatIds.includes(agentKey)))
+        if (!relevant) return
+      }
       refreshSoon()
     }),
   )
@@ -2923,6 +3410,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   void (async () => {
     await loadStored()
     await loadSettings()
+    // Startup is「board active」for a short while (the first-install board is opening), so an early
+    // agent event is never wrongly suppressed as a background heartbeat.
+    lastBoardRequestAt = now()
     // The anchor document exists from the first start, and the one global board is opened exactly
     // once per install — after that a restart never steals focus again.
     await prepareBoardFile()
@@ -2941,7 +3431,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       disposed = true
       if (timer) clearTimeout(timer)
       if (debounceTimer) clearTimeout(debounceTimer)
+      if (gapTimer) clearTimeout(gapTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
+      timer = null
+      debounceTimer = null
+      gapTimer = null
+      watchdogTimer = null
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
     },

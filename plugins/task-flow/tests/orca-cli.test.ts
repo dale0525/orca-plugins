@@ -6,7 +6,9 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import {
   chatIdOf,
+  ConcurrencyLimiter,
   createOrcaCli,
+  DEFAULT_MAX_CONCURRENT_CLI,
   describeCliFailure,
   escapeCmdArgument,
   escapeCmdCommand,
@@ -824,4 +826,77 @@ test('botItems treats a real empty items array as known (not a failed fetch)', a
   const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
   assert.deepEqual(await cli.botItems('b1'), [])
   assert.equal(cli.botItemsFailedBots?.()?.has('b1'), false, 'an empty array is a real answer, not a failure')
+})
+
+test('the CLI concurrency limiter never runs more than MAX background processes at once', async () => {
+  let active = 0
+  let peak = 0
+  const { execFile } = fakeExec(async () => {
+    active += 1
+    peak = Math.max(peak, active)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    active -= 1
+    return ok(JSON.stringify({ ok: true, result: { bots: [] } }))
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/x/orca', maxConcurrent: 3 })
+  await Promise.all(Array.from({ length: 20 }, () => cli.botList()))
+  assert.ok(peak <= 3, `peak in-flight CLI processes (${peak}) must be <= MAX (3)`)
+  assert.ok(peak >= 2, 'the bound is genuinely exercised (more than one runs in parallel)')
+})
+
+test('the default CLI concurrency bound is the documented MAX_CONCURRENT_CLI', async () => {
+  assert.equal(DEFAULT_MAX_CONCURRENT_CLI, 4)
+})
+
+test('an interactive call jumps ahead of queued background calls', async () => {
+  const limiter = new ConcurrencyLimiter(2)
+  const order: string[] = []
+  const gates: Array<() => void> = []
+  const hold = (): Promise<void> => new Promise((resolve) => gates.push(resolve))
+  // Occupy both slots with background holders.
+  const holders = [
+    limiter.run('background', async () => {
+      order.push('h1')
+      await hold()
+    }),
+    limiter.run('background', async () => {
+      order.push('h2')
+      await hold()
+    }),
+  ]
+  // Queue two background tasks, then one interactive task behind them.
+  const bg1 = limiter.run('background', async () => {
+    order.push('bg1')
+  })
+  const bg2 = limiter.run('background', async () => {
+    order.push('bg2')
+  })
+  const hi = limiter.run('interactive', async () => {
+    order.push('hi')
+  })
+  // Let the two holders actually start and register their release gates.
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  // Free one slot: the interactive task must claim it before either background waiter.
+  gates.shift()!()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.ok(order.includes('hi'), 'the interactive task ran')
+  assert.ok(
+    order.indexOf('hi') < order.indexOf('bg1') && order.indexOf('hi') < order.indexOf('bg2'),
+    'the interactive task ran ahead of the queued background tasks',
+  )
+  gates.splice(0).forEach((release) => release())
+  await Promise.all([...holders, bg1, bg2, hi])
+})
+
+test('bot chats / items drop --all in a Fast Poll and include it by default', async () => {
+  const { execFile, calls } = fakeExec(() => ok(JSON.stringify({ ok: true, result: { chats: [], items: [] } })))
+  const cli = createOrcaCli({ execFile, orcaCli: '/x/orca' })
+  await cli.botChats('b1')
+  await cli.botChats('b1', { all: false })
+  await cli.botItems('b1')
+  await cli.botItems('b1', { all: false })
+  assert.deepEqual(calls[0]?.args, ['bot', 'chats', '--bot', 'b1', '--all', '--json'])
+  assert.deepEqual(calls[1]?.args, ['bot', 'chats', '--bot', 'b1', '--json'])
+  assert.deepEqual(calls[2]?.args, ['bot', 'item', 'list', '--bot', 'b1', '--all', '--json'])
+  assert.deepEqual(calls[3]?.args, ['bot', 'item', 'list', '--bot', 'b1', '--json'])
 })

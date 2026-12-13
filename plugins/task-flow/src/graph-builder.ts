@@ -1625,7 +1625,12 @@ export function buildGraph(input: GraphInput): GraphResult {
           activeWorkerCount: worker.active ? 1 : 0,
           focusTarget: {
             kind: 'worker',
+            // A worker chat is a session id: carry it (and its owning bot) so the runtime opens it with
+            // the high-priority `openChat` instead of a doomed `terminal.focus` on a session handle.
+            ...(worker.chatId ? { chatId: worker.chatId } : {}),
             ...(workerTerminalId ? { terminalId: workerTerminalId } : {}),
+            ...(node.botId ? { botId: node.botId } : {}),
+            ...(node.botName ? { botName: node.botName } : {}),
             // The real Orca worktreeId (never the local path), so `workspace.open` can resolve it.
             ...(workerWorktreeId ? { workspaceId: workerWorktreeId } : {}),
           },

@@ -6,6 +6,7 @@
 import {
   LANES,
   LANE_TITLES,
+  snapshotSignature,
   type BoardCard,
   type CardParticipant,
   type CloseoutInspection,
@@ -15,6 +16,7 @@ import {
   type Snapshot,
   type WorktreeNode,
 } from '../protocol.ts'
+import { heartbeatNeedsReload, loadRepaintPlan, localSelectionFor } from './board-sync.ts'
 import { avatarHtml } from '../ui/avatar.ts'
 import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
@@ -32,6 +34,7 @@ import {
   workerLine,
 } from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
+import { patchKeyedList } from '../ui/keyed.ts'
 
 function must<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id)
@@ -96,6 +99,25 @@ let pendingColumnsRender = false
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let toastAction: (() => void) | null = null
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+/** When the last snapshot push arrived, so the fallback poll only pulls when pushes have gone quiet. */
+let lastPushAt = 0
+/** The content key of the last rendered snapshot, so an identical push/pull never re-renders. */
+let lastRenderedSignature: string | null = null
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * The five lane shells (created once, then patched in place) and which screen `columns` currently
+ * holds. `null` means「not built yet」, `board` the keyed five-lane board, `onboarding` the first-run card.
+ */
+type ColumnShell = { section: HTMLElement; list: HTMLElement; count: HTMLElement }
+const columnShells = new Map<LaneId, ColumnShell>()
+let columnsMode: 'board' | 'onboarding' | null = null
+/** Guards against repainting the filters/refresh button/modal when nothing they show changed. */
+let lastRepoSignature: string | null = null
+let lastSyncing: boolean | null = null
+let lastModalHtml: string | null = null
+/** Cards whose jump is in flight, so a double click never fires two requests. */
+const openingCards = new Set<string>()
 
 /** Todo ids a start request is already running for, so a double click cannot create two chats. */
 const startingTodoIds = new Set<string>()
@@ -457,7 +479,7 @@ function orchidCardHtml(card: BoardCard): string {
       tabindex="0"
       role="button"
       aria-label="${escapeHtml(`${card.title}，${card.subStatus}`)}"
-      aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}">
+      aria-grabbed="${draggingCardId === card.cardId ? 'true' : 'false'}"${openingCards.has(card.cardId) ? ' aria-busy="true"' : ''}>
     <div class="tf-orch-card__head">
       <div class="tf-orch-card__ident">
         <div class="tf-orch-card__title-row">
@@ -529,35 +551,111 @@ function unassignedColumn(visible: BoardCard[]): string {
   </section>`
 }
 
-function sessionColumn(lane: LaneId, visible: BoardCard[]): string {
-  const showEmpty = snapshot?.orchestratorConfigured !== false
-  const cards = visible.map(orchidCardHtml).join('')
-  const empty =
-    visible.length === 0 && showEmpty
-      ? `<div class="tf-column__empty"><span>暂无${escapeHtml(LANE_TITLES[lane])}任务</span></div>`
-      : ''
+/** Build one detached card node from its rendered HTML (its top-level `<article>`). */
+function createCardNode(html: string): HTMLElement {
+  const holder = document.createElement('div')
+  holder.innerHTML = html.trim()
+  return holder.firstElementChild as HTMLElement
+}
+
+/** The cards a lane shows, honouring the「no orchestrator ⇒ empty bot lanes」rule. */
+function laneVisible(lane: LaneId): BoardCard[] {
+  const all = (snapshot?.cards ?? []).filter((card) => card.lane === lane)
+  return snapshot?.orchestratorConfigured === false && lane !== 'unassigned' ? [] : all.filter(matches)
+}
+
+/** The empty placeholder a lane shows when it has no visible cards. */
+function emptyHtmlFor(lane: LaneId): string {
+  return lane === 'unassigned'
+    ? `<div class="tf-column__empty tf-column__empty--dashed"><span>暂无待办，点击上方按钮创建</span></div>`
+    : `<div class="tf-column__empty"><span>暂无${escapeHtml(LANE_TITLES[lane])}任务</span></div>`
+}
+
+/** The keyed items (cards + an optional empty placeholder) a lane's list should currently show. */
+function columnItems(lane: LaneId, visible: BoardCard[]): { key: string; html: string }[] {
+  // First paint, before any snapshot: show the skeleton placeholders the old full rebuild drew.
+  if (loading && !snapshot && lane !== 'unassigned') {
+    return [
+      { key: '__skeleton_1__', html: '<div class="tf-skeleton-card"></div>' },
+      { key: '__skeleton_2__', html: '<div class="tf-skeleton-card"></div>' },
+    ]
+  }
+  const items = visible.map((card) => ({
+    key: card.cardId,
+    html: lane === 'unassigned' ? todoCardHtml(card) : orchidCardHtml(card),
+  }))
+  const showEmpty =
+    lane === 'unassigned'
+      ? visible.length === 0
+      : visible.length === 0 && snapshot?.orchestratorConfigured !== false
+  if (showEmpty) items.push({ key: '__empty__', html: emptyHtmlFor(lane) })
+  return items
+}
+
+/** The static shell of the「待分配」lane: head + body + create button + (empty) list, built once. */
+function unassignedShellHtml(): string {
+  return `<section class="tf-column tf-column--unassigned" data-lane="unassigned">
+    <div class="tf-column__head">
+      <div class="tf-column__title">
+        <span class="tf-dot tf-dot--8 tf-dot--idle"></span>
+        <h2 class="tf-title-md tf-column__name">${escapeHtml(LANE_TITLES.unassigned)}</h2>
+        <span class="tf-column__count">0</span>
+      </div>
+      <span class="tf-column__sub">本地 Todo</span>
+    </div>
+    <div class="tf-column__body tf-scroll" data-lane-body="unassigned">
+      <button class="tf-create-todo" type="button" data-action="create-todo">${icon('plus', 16)}<span>创建待办</span></button>
+      <div class="tf-column__list"></div>
+    </div>
+  </section>`
+}
+
+/** The static shell of a session lane: head + body + (empty) list, built once. */
+function sessionShellHtml(lane: LaneId): string {
   return `<section class="tf-column" data-lane="${lane}">
     <div class="tf-column__head">
       <div class="tf-column__title">
         <span class="tf-dot tf-dot--8 ${laneDotClass(lane)}"></span>
         <h2 class="tf-title-md tf-column__name">${escapeHtml(LANE_TITLES[lane])}</h2>
-        <span class="tf-column__count">${visible.length}</span>
+        <span class="tf-column__count">0</span>
       </div>
       ${columnIndicator(lane)}
     </div>
     <div class="tf-column__body tf-scroll" data-lane-body="${lane}">
-      ${loading && !snapshot ? '<div class="tf-skeleton-card"></div><div class="tf-skeleton-card"></div>' : `${cards}${empty}`}
+      <div class="tf-column__list"></div>
     </div>
   </section>`
 }
 
-function columnHtml(lane: LaneId): string {
-  const all = (snapshot?.cards ?? []).filter((card) => card.lane === lane)
-  // With no orchestrator, the other four lanes must stay empty: machine-wide unparented chats are
-  // not「任务流」. Only「待分配」(local todos) is meaningful, and the first-run card explains why.
-  const visible =
-    snapshot?.orchestratorConfigured === false && lane !== 'unassigned' ? [] : all.filter(matches)
-  return lane === 'unassigned' ? unassignedColumn(visible) : sessionColumn(lane, visible)
+/** Build the five lane shells exactly once (and whenever we return from the first-run card). */
+function buildColumnShells(): void {
+  columns.innerHTML = ''
+  columnShells.clear()
+  for (const lane of LANES) {
+    const holder = document.createElement('div')
+    holder.innerHTML = lane === 'unassigned' ? unassignedShellHtml() : sessionShellHtml(lane)
+    const section = holder.firstElementChild as HTMLElement
+    columns.appendChild(section)
+    const list = section.querySelector<HTMLElement>('.tf-column__list')
+    const count = section.querySelector<HTMLElement>('.tf-column__count')
+    if (list && count) columnShells.set(lane, { section, list, count })
+  }
+  columnsMode = 'board'
+}
+
+/** Render the board by patching each lane's list in place — the columns and scroll containers never
+ *  leave the DOM, so `scrollTop` and decoded avatars are stable across a data refresh. */
+function renderBoardColumns(): void {
+  if (columnsMode !== 'board' || columnShells.size !== LANES.length) buildColumnShells()
+  for (const lane of LANES) {
+    const shell = columnShells.get(lane)
+    if (!shell) continue
+    const visible = laneVisible(lane)
+    patchKeyedList(shell.list, columnItems(lane, visible), createCardNode)
+    const count = String(visible.length)
+    if (shell.count.textContent !== count) shell.count.textContent = count
+  }
+  hydrateBotAvatars(columns, fetchAvatar)
 }
 
 /** The board shows the first-run card instead of four empty bot lanes until an orchestrator is set. */
@@ -667,24 +765,29 @@ function renderColumns(): void {
     }
     onboardingSignature = signature
     columns.innerHTML = `${unassignedColumn(visible)}${onboardingCardHtml()}`
+    columnsMode = 'onboarding'
     hydrateBotAvatars(columns, fetchAvatar)
     return
   }
   onboardingSignature = null
   onboardingPick = null
-  columns.innerHTML = LANES.map(columnHtml).join('')
-  hydrateBotAvatars(columns, fetchAvatar)
+  renderBoardColumns()
 }
 
 function renderFilters(): void {
   const cards = snapshot?.cards ?? []
   const repos = [...new Set(cards.flatMap((card) => card.projects))].sort()
+  const signature = repos.join('\u0000')
+  // Only refill the `<option>` list when the set of projects actually changed.
+  if (signature !== lastRepoSignature) {
+    lastRepoSignature = signature
+    repoFilter.innerHTML = ['<option value="all">全部项目</option>']
+      .concat(repos.map((repo) => `<option value="${escapeHtml(repo)}">${escapeHtml(repo)}</option>`))
+      .join('')
+  }
   const previous = repoFilterValue
-  repoFilter.innerHTML = ['<option value="all">全部项目</option>']
-    .concat(repos.map((repo) => `<option value="${escapeHtml(repo)}">${escapeHtml(repo)}</option>`))
-    .join('')
   repoFilterValue = repos.includes(previous) ? previous : 'all'
-  repoFilter.value = repoFilterValue
+  if (repoFilter.value !== repoFilterValue) repoFilter.value = repoFilterValue
 }
 
 function renderTopbar(): void {
@@ -725,6 +828,9 @@ function renderNote(): void {
 }
 
 function renderRefresh(): void {
+  // Only touch the button when the syncing state actually flips, so a poll never re-parses its icon.
+  if (syncing === lastSyncing) return
+  lastSyncing = syncing
   refreshButton.innerHTML = icon('refresh', 17, syncing ? 'tf-spin' : '')
   refreshButton.disabled = syncing
 }
@@ -902,7 +1008,10 @@ function sessionsSection(inspection: CloseoutInspection): string {
 
 function renderModal(): void {
   if (!modal) {
-    modalRoot.innerHTML = ''
+    if (lastModalHtml !== '') {
+      lastModalHtml = ''
+      modalRoot.innerHTML = ''
+    }
     refreshBoardLock()
     return
   }
@@ -922,7 +1031,7 @@ function renderModal(): void {
     ? `检测到 ${blockers.join('、')}，直接移入「已完成」可能导致未保存工作丢失。`
     : '直接移入「已完成」会级联关闭下游会话，请确认收尾方式。'
   const busyAttr = modalBusy ? ' disabled' : ''
-  modalRoot.innerHTML = `
+  const html = `
     <div class="tf-modal-backdrop" data-role="modal-backdrop">
       <div class="tf-modal" role="dialog" aria-modal="true" aria-labelledby="tf-modal-title" aria-describedby="tf-modal-lede">
         <div class="tf-modal__head">
@@ -957,6 +1066,14 @@ function renderModal(): void {
       </div>
     </div>
   `
+  // An unchanged modal (a poll that touched nothing it shows) must not be rebuilt out from under the
+  // person's keyboard focus.
+  if (html === lastModalHtml) {
+    refreshBoardLock()
+    return
+  }
+  lastModalHtml = html
+  modalRoot.innerHTML = html
   refreshBoardLock()
   if (focusedRole) modalRoot.querySelector<HTMLElement>(`[data-role="${focusedRole}"]`)?.focus()
 }
@@ -1178,23 +1295,69 @@ function adoptSnapshot(next: Snapshot): void {
 }
 
 async function load(force = false): Promise<void> {
+  let changed = false
+  let hadError = false
+  const wasLoading = loading
   try {
-    adoptSnapshot(await orca.plugin.request('taskflow.getSnapshot', force ? { refresh: true } : {}))
+    const next = await orca.plugin.request('taskflow.getSnapshot', force ? { refresh: true } : {})
+    adoptSnapshot(next)
+    // A successful pull is a rendered snapshot too: mark it like a push so the first poll tick after
+    // a static first screen goes through the cheap heartbeat instead of a redundant full `load()`.
+    lastPushAt = Date.now()
+    hadError = error !== null
     error = null
+    const key = snapshotSignature(next)
+    if (key !== lastRenderedSignature) {
+      lastRenderedSignature = key
+      changed = true
+    }
   } catch (failure) {
     error = `读取快照失败：${failure instanceof Error ? failure.message : String(failure)}`
+    changed = true
   } finally {
     loading = false
-    render()
+    // A first paint, an error, or a genuinely different snapshot repaints; a byte-identical one is not
+    // redrawn a second time just because `load()` and the push both delivered it. A pull that changed
+    // nothing still clears a stale error bar (and the loading skeleton) instead of leaving it behind.
+    const plan = loadRepaintPlan({ changed, force, wasLoading, hadError })
+    if (plan.full) render()
+    else if (plan.errorBar) renderError()
     schedule()
   }
 }
 
 function schedule(): void {
-  if (pollTimer) clearTimeout(pollTimer)
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  // A hidden board pauses its timer entirely (the visibility handler restarts it on return), so the
+  // backend's `boardActive()` really reflects「no one is looking」and it can idle down to 60s.
+  if (typeof document !== 'undefined' && document.hidden) return
   const seconds = snapshot?.settings.refreshSeconds ?? 15
   pollTimer = setTimeout(() => {
-    void load()
+    if (typeof document !== 'undefined' && document.hidden) return
+    if (lastPushAt === 0) {
+      // No push has ever arrived: pull once so the board has data, then rely on heartbeats.
+      void load()
+      return
+    }
+    // Pushes may have gone quiet because nothing changed. A heartbeat carries the worker's content
+    // signature, so only a different one means this board is behind; an unchanged board stays silent
+    // with zero `getSnapshot` calls instead of degrading to a full pull every poll.
+    void orca.plugin
+      .request('taskflow.heartbeat', {})
+      .then((beat) => {
+        if (heartbeatNeedsReload(beat, lastRenderedSignature)) {
+          void load()
+          return
+        }
+        schedule()
+      })
+      .catch(() => {
+        // The worker is unreachable: pull so its error surfaces instead of a silent stall.
+        void load()
+      })
   }, Math.max(5, seconds) * 1000)
 }
 
@@ -1313,10 +1476,11 @@ async function saveOnboarding(): Promise<void> {
  * and the jump is fired without waiting for any snapshot refresh (a full refresh costs 60+ child
  * processes, which used to make a click feel like a 2–4s freeze).
  */
-function openChat(chatId: string, botId?: string | null): void {
+function openChat(chatId: string, botId?: string | null): Promise<void> {
   selectChatLocally(chatId)
-  void orca.plugin
+  return orca.plugin
     .request('taskflow.openNode', { chatId, ...(botId ? { botId } : {}) })
+    .then(() => undefined)
     .catch((failure: unknown) => {
       error = `打开会话失败：${failure instanceof Error ? failure.message : String(failure)}`
       renderError()
@@ -1325,16 +1489,27 @@ function openChat(chatId: string, botId?: string | null): void {
 
 /** Highlight the card that owns this chat right now, before any snapshot can arrive. */
 function selectChatLocally(chatId: string): void {
-  const owner = snapshot?.cards.find((card) => card.orchestratorChatId === chatId)
-  if (!owner) return
-  localSelectedChatId = owner.orchestratorChatId
-  columns.querySelectorAll<HTMLElement>('.tf-orch-card').forEach((node) => {
-    node.classList.toggle('is-selected', node.dataset.chatId === owner.orchestratorChatId)
-  })
+  const selected = localSelectionFor(snapshot, chatId)
+  if (!selected) return
+  localSelectedChatId = selected
+  // Go through the keyed patch (which rewrites the cached HTML and replaces only the changed cards)
+  // instead of toggling classes by hand: a raw toggle leaves the cache out of sync, and a later
+  // render that reproduces the pre-click HTML can leave a ghost highlight on the old card.
+  if (draggingCardId !== null) pendingColumnsRender = true
+  else if (columnsMode === 'board') renderBoardColumns()
 }
 
 function openCard(card: BoardCard): void {
-  openChat(card.orchestratorChatId, card.orchestratorBotId)
+  // A double click on the same card must not fire two jumps: lock it and show a busy hint until it lands.
+  if (openingCards.has(card.cardId)) return
+  openingCards.add(card.cardId)
+  // Paint the busy state through the keyed patch, not on the captured node: the selection update inside
+  // `openChat` replaces this card's DOM, so an attribute set by hand would be lost on the very next paint.
+  if (columnsMode === 'board') renderBoardColumns()
+  void openChat(card.orchestratorChatId, card.orchestratorBotId).finally(() => {
+    openingCards.delete(card.cardId)
+    if (columnsMode === 'board') renderBoardColumns()
+  })
 }
 
 async function inspectCard(cardId: string): Promise<void> {
@@ -1793,9 +1968,13 @@ toastElement.addEventListener('click', (event) => {
 })
 
 searchInput.addEventListener('input', () => {
-  query = searchInput.value
-  renderColumns()
-  renderNote()
+  // Debounce the rebuild so a fast typist does not trigger a full column re-render on every keystroke.
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    query = searchInput.value
+    renderColumns()
+    renderNote()
+  }, 120)
 })
 
 repoFilter.addEventListener('change', () => {
@@ -1831,13 +2010,33 @@ columns.addEventListener('change', (event) => {
 })
 
 orca.plugin.on('taskflow.snapshot', (next) => {
+  lastPushAt = Date.now()
   adoptSnapshot(next)
   loading = false
+  const key = snapshotSignature(next)
+  // The snapshot push and the first-paint `load()` often carry the same content: render once, not twice.
+  if (key === lastRenderedSignature) return
+  lastRenderedSignature = key
   render()
 })
 
 orca.plugin.on('taskflow.cleanupProgress', () => {
   void load()
+})
+
+// Pause every infinite CSS animation and stop the poll while the board is hidden; on return, drop the
+// pause class and pull the latest cached snapshot at once (the content-key guard skips a no-op repaint).
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    document.documentElement.classList.add('tf-paused')
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+  } else {
+    document.documentElement.classList.remove('tf-paused')
+    void load()
+  }
 })
 
 // Keep the anchor document's session alive so Orca keeps sending theme and document updates; the

@@ -455,6 +455,22 @@ export type Snapshot = {
   warnings: string[]
 }
 
+/**
+ * The canonical content signature of a snapshot: volatile clocks (`generatedAt` on the snapshot and
+ * inside its tree, the watchdog's `lastScanAt`, a live worker's `elapsedMs`, and an alert's
+ * `detectedAt`) are dropped so two snapshots that differ only in「when」compare equal. Both the
+ * worker (dedup a byte-identical push, answer a heartbeat) and the board (decide whether a heartbeat
+ * means it is behind) must use this exact function, or a clock tick would look like new content.
+ */
+export function snapshotSignature(snapshot: Snapshot): string {
+  return JSON.stringify(snapshot, (key, value) => {
+    if (key === 'generatedAt' || key === 'lastScanAt' || key === 'elapsedMs' || key === 'detectedAt') {
+      return undefined
+    }
+    return value as unknown
+  })
+}
+
 // --- raw probe shapes -----------------------------------------------------------------------
 // Only the fields this plugin reads are typed. Every one is optional: a probe row that lacks a
 // field is still usable, and a missing row never throws.
@@ -524,7 +540,16 @@ export type RawWorktree = {
   bot?: string | null
   botHome?: boolean
   linkedPR?: { number?: number; url?: string } | null
-  agents?: { orcaSessionId?: string | null; paneKey?: string | null; state?: string | null; agentType?: string | null }[] | null
+  agents?:
+    | {
+        orcaSessionId?: string | null
+        paneKey?: string | null
+        state?: string | null
+        agentType?: string | null
+        /** Last activity stamp; the watchdog reads it to tell a stalled worker from a quiet one. */
+        updatedAt?: number | null
+      }[]
+    | null
 }
 
 export type RawWorker = {
@@ -699,6 +724,10 @@ declare module 'orca' {
     'taskflow.getSnapshot': {
       input: { selectedChatId?: string; refresh?: boolean } | undefined
       output: Snapshot
+    }
+    'taskflow.heartbeat': {
+      input: Record<string, never> | undefined
+      output: { ok: true; signature: string | null; generatedAt: string }
     }
     'taskflow.getAvatar': {
       input: { botId: string }

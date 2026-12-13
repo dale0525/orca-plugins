@@ -731,3 +731,21 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
     animation: none;
   }
 }
+
+/*
+ * When the board's document is hidden, every infinite CSS animation is frozen: the browser would
+ * otherwise keep compositing the eight breathing/pulse dots at 60–120fps on the GPU even in the
+ * background. `visibilitychange` adds `.tf-paused` on hide and removes it on show, so a backgrounded
+ * board costs zero animation CPU/GPU while looking exactly the same when it comes back.
+ */
+.tf-paused *,
+.tf-paused *::before,
+.tf-paused *::after {
+  animation-play-state: paused !important;
+}
+
+/* A card whose jump is in flight: a light busy hint that never shifts layout. */
+.tf-card[aria-busy='true'] {
+  cursor: progress;
+  opacity: 0.85;
+}
