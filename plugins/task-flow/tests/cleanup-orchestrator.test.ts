@@ -9,7 +9,10 @@ import {
   inspectCleanup,
   planStandardCleanup,
   CLEANING_TIMEOUT_MS,
+  CLEANING_HARD_TIMEOUT_MS,
+  CLEANING_SETTLE_GRACE_MS,
   CLOSEOUT_TIMEOUT_MS,
+  type ChatCleanupFacts,
   type CleanupIo,
 } from '../src/cleanup-orchestrator.ts'
 import type { GitProbe, SessionNode, SessionRelationTree, StoredCardState, WorkerNode } from '../src/protocol.ts'
@@ -680,4 +683,211 @@ test('a worktree the caller knows is gone is excluded from the closeout inspecti
     inspection.reasons.some((reason) => reason.includes('/repo/.worktrees/gone')),
     false,
   )
+})
+
+/* --------------------------------------------------------------- 0.5.5 cleaning reclaim fixes */
+
+function cleaningState(startedAt = NOW): NonNullable<StoredCardState['cleanup']> {
+  return {
+    state: 'cleaning',
+    mode: 'auto_clean',
+    startedAt,
+    updatedAt: startedAt,
+    pendingChatIds: ['chat-pm'],
+  }
+}
+
+function settledFacts(patch: Partial<ChatCleanupFacts> = {}): ChatCleanupFacts {
+  return {
+    closed: false,
+    openItemsCount: 0,
+    activeWorkerCount: 0,
+    hasWorkingAgent: false,
+    lastActivityAt: NOW,
+    ...patch,
+  }
+}
+
+test('a non-closed chat with zero open items, no workers and no working agent is reclaimed (activity-settled)', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'reclaimed', 'a settled non-closed chat must not stick in「收尾中」')
+  assert.deepEqual(result.actions, ['reclaim'])
+  assert.deepEqual(result.pendingChatIds, [])
+})
+
+test('a non-closed chat settled only by the 15s grace window is reclaimed (idle before cleanup)', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW - 60_000 }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_SETTLE_GRACE_MS,
+  })
+  assert.equal(result.state, 'reclaimed')
+  assert.deepEqual(result.actions, ['reclaim'])
+})
+
+test('a planned keepalive item keeps the chat open even when everything else is settled', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ openItemsCount: 1, lastActivityAt: NOW }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_SETTLE_GRACE_MS + 1,
+  })
+  assert.equal(result.state, 'cleaning')
+  assert.deepEqual(result.actions, ['none'])
+  assert.deepEqual(result.pendingChatIds, ['chat-pm'])
+})
+
+test('a working agent or a just-sent cleanup (inside grace, no activity yet) is never reclaimed', () => {
+  const working = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ hasWorkingAgent: true, lastActivityAt: NOW }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_SETTLE_GRACE_MS + 1,
+  })
+  assert.equal(working.state, 'cleaning', 'a working Agent means the downstream Bot is still mid-turn')
+
+  const justSent = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW - 5000 }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 2000, // 2s after the handoff, still inside the 15s grace, lastActivityAt < startedAt
+  })
+  assert.equal(justSent.state, 'cleaning', 'the startup window is never treated as already settled')
+  assert.deepEqual(justSent.actions, ['none'])
+})
+
+test('unknown item count is never read as zero open items', () => {
+  const unknown = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ openItemsCount: null, lastActivityAt: NOW }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_SETTLE_GRACE_MS + 1,
+  })
+  assert.equal(unknown.state, 'cleaning', 'a failed item fetch must never reclaim a chat with open items')
+  assert.deepEqual(unknown.pendingChatIds, ['chat-pm'])
+
+  const missing = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: {},
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_SETTLE_GRACE_MS + 1,
+  })
+  assert.equal(missing.state, 'cleaning', 'a chat with no facts at all can only reclaim via Condition A')
+})
+
+test('past the soft window it keeps cleaning with a hint, past the hard window it blocks with a reason', () => {
+  const soft = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ openItemsCount: 2 }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_TIMEOUT_MS + 1,
+  })
+  assert.equal(soft.state, 'cleaning')
+  assert.match(soft.message, /前台标签页/)
+
+  const hard = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ openItemsCount: 2 }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_HARD_TIMEOUT_MS + 1,
+  })
+  assert.equal(hard.state, 'blocked', 'past the hard timeout it must leave「收尾中」for a terminal state')
+  assert.deepEqual(hard.actions, ['blocked'])
+  assert.match(hard.message, /收尾超时/)
+  assert.match(hard.message, /chat-pm/)
+  assert.match(hard.message, /2 个未关闭 Item/)
+})
+
+test('a prefixed pending chat id is normalised before the chatsClosed / chatFacts lookup', () => {
+  // A legacy persisted id may still carry a `chat:` / `orca_session_id:` prefix; without normalisation
+  // it would silently miss `chatsClosed` / `chatFacts` and keep a settled chat「收尾中」forever.
+  const closed = advanceCleanup({
+    state: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: NOW,
+      updatedAt: NOW,
+      pendingChatIds: ['orca_session_id:chat-pm'],
+    },
+    chatsClosed: { 'chat-pm': true },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(closed.state, 'reclaimed', 'a prefixed id still matches its bare chatsClosed entry')
+
+  const settled = advanceCleanup({
+    state: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: NOW,
+      updatedAt: NOW,
+      pendingChatIds: ['chat:chat-pm'],
+    },
+    chatsClosed: {},
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(settled.state, 'reclaimed', 'a prefixed id still matches its bare chatFacts entry')
+  assert.deepEqual(settled.pendingChatIds, [])
+})
+
+test('the hard-timeout message names an unknown item status without claiming open items', () => {
+  const blocked = advanceCleanup({
+    state: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: NOW,
+      updatedAt: NOW,
+      pendingChatIds: ['chat-pm'],
+    },
+    chatsClosed: { 'chat-pm': false },
+    // Unknown item status: the card must not claim「仍有未关闭 Item」as if it knew about open items.
+    chatFacts: { 'chat-pm': settledFacts({ openItemsCount: null }) },
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + CLEANING_HARD_TIMEOUT_MS + 1,
+  })
+  assert.equal(blocked.state, 'blocked')
+  assert.match(blocked.message, /收尾超时/)
+  assert.match(blocked.message, /Item 状态无法核实/)
+  assert.doesNotMatch(blocked.message, /仍有未关闭 Item 或运行中任务/)
 })

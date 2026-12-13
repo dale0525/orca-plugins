@@ -804,3 +804,24 @@ test('escapeCmdCommand caret-escapes a spaced command and leaves ordinary charac
   assert.match(escapeCmdCommand('C:\\Program Files\\Orca\\orca.cmd'), /Program\^ Files/)
   assertAllMetacharsEscaped(escapeCmdCommand('C:\\Program Files (x86)\\Orca\\orca.cmd'))
 })
+
+test('botItems treats a non-array items payload as a failed fetch, never as an empty Bot', async () => {
+  const { execFile } = fakeExec((_file, args) => {
+    if (args[0] === 'bot' && args[1] === 'item') return ok(JSON.stringify({ ok: true, result: { items: 'nope' } }))
+    return ok(JSON.stringify({ ok: true, result: {} }))
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  assert.deepEqual(await cli.botItems('b1'), [])
+  assert.equal(
+    cli.botItemsFailedBots?.()?.has('b1'),
+    true,
+    'a malformed items payload is remembered as a failure, so its chats are「未知」not「零」',
+  )
+})
+
+test('botItems treats a real empty items array as known (not a failed fetch)', async () => {
+  const { execFile } = fakeExec(() => ok(JSON.stringify({ ok: true, result: { items: [] } })))
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  assert.deepEqual(await cli.botItems('b1'), [])
+  assert.equal(cli.botItemsFailedBots?.()?.has('b1'), false, 'an empty array is a real answer, not a failure')
+})

@@ -314,6 +314,12 @@ export type OrcaCli = {
    * A failed probe still returns an empty list — this is what keeps that silence honest.
    */
   lastError?(): string | null
+  /**
+   * The Bot ids whose most recent `bot item list` fetch failed (missing binary, non-zero exit or
+   * unparsable JSON). A failed fetch returns an empty list like an empty Bot does — this set is what
+   * lets a caller tell「真实 0 个 Item」apart from「没读到」before it decides a session is settled.
+   */
+  botItemsFailedBots?(): Set<string>
 }
 
 export type OrcaCliOptions = {
@@ -565,6 +571,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   const warn = options.onWarning ?? (() => {})
   /** The last `bot list` failure, cleared by the next success (see `OrcaCli.lastError`). */
   let lastError: string | null = null
+  /** Bot ids whose last `bot item list` did not parse or exited non-zero (see `botItemsFailedBots`). */
+  const botItemsFailed = new Set<string>()
 
   const run = async (args: string[], timeout = timeoutMs): Promise<ExecFileResult> => {
     try {
@@ -592,6 +600,9 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     lastError() {
       return lastError
     },
+    botItemsFailedBots() {
+      return new Set(botItemsFailed)
+    },
     async botList() {
       const result = await run(['bot', 'list', '--json'])
       if (result.code !== 0) {
@@ -615,10 +626,20 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       )
     },
     async botItems(botId) {
-      return listOf<RawItem>(
-        await runJson(['bot', 'item', 'list', '--bot', botId, '--all', '--json'], 'orca bot item list'),
-        'items',
-      )
+      const value = await runJson(['bot', 'item', 'list', '--bot', botId, '--all', '--json'], 'orca bot item list')
+      // `runJson` returns `null` for a failed / unparsable fetch. Treat a payload whose `items` is not an
+      // array the same way: remember the Bot as failed so a caller never reads the resulting empty list as
+      // 「这个 Bot 确实 0 个 Item」and wrongly settles a chat that still has open ones.
+      const rows =
+        value && typeof value === 'object'
+          ? (value as Record<string, unknown>).items
+          : undefined
+      if (value === null || !Array.isArray(rows)) {
+        botItemsFailed.add(botId)
+        return []
+      }
+      botItemsFailed.delete(botId)
+      return rows.filter((row) => row && typeof row === 'object') as RawItem[]
     },
     async botWork(botId) {
       return listOf<RawWork>(

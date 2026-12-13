@@ -69,6 +69,8 @@ type FakeState = {
   botListCalls: number
   /** The diagnostic `botList` reports (a broken CLI path), surfaced to the snapshot as `cliError`. */
   botListError: string | null
+  /** Bot ids whose `bot item list` should fail (as a broken CLI would): their chats' items become「未知」. */
+  itemsFailBots: string[]
   /**
    * A one-shot hold on one `gitProbe` call, so a test can interleave a user action with a running
    * poll. The regular poll reuses the cached Git state, so a poll only probes while it decides a
@@ -168,6 +170,7 @@ function state(): FakeState {
     editorOpenFails: false,
     botListCalls: 0,
     botListError: null,
+    itemsFailBots: [],
     gate: null,
     probeInPoll: 0,
     probesHeld: 0,
@@ -192,7 +195,11 @@ function fakeCli(target: FakeState): OrcaCli {
       return clone(target.chatsByBot[botId] ?? [])
     },
     async botItems(botId) {
+      if (target.itemsFailBots.includes(botId)) return []
       return clone(target.itemsByBot[botId] ?? [])
+    },
+    botItemsFailedBots() {
+      return new Set(target.itemsFailBots)
     },
     async botWork(botId) {
       return clone(target.workByBot[botId] ?? [])
@@ -496,6 +503,205 @@ test('the tracked cleanup reclaims once every downstream chat closes', async () 
     assert.equal(snapshot.cards[0]?.subStatus, '已回收')
     const progress = worker.posts.filter((post) => post.event === 'taskflow.cleanupProgress')
     assert.ok(progress.length > 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a settled non-closed downstream chat reclaims via Condition B and fires the unbind', async () => {
+  // Orca does not always set `chat.closed` on a finished non-home chat, so「收尾中」used to hang forever.
+  // Here the chat stays open but has zero open Items, no live Worker and no working Agent: it must reclaim.
+  const target = state()
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    // The downstream chat goes quiet after the cleanup handoff but Orca never marks it closed.
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed', 'a settled open chat is reclaimed, not stuck in「收尾中」')
+    assert.equal(snapshot.cards[0]?.subStatus, '已回收')
+    assert.ok(
+      target.handoffs.some((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')),
+      'reclaim still fires the one-time unbind to the orchestrator Bot',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a planned keepalive Item keeps a non-closed downstream chat in「收尾中」', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // A planned keepalive Item means the chat is NOT settled, even with no workers and no open work.
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'cleaning', 'a planned keepalive never counts as settled')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a failed bot item list keeps a settled chat in「收尾中」 instead of a false reclaim', async () => {
+  // The Bot's item list cannot be read, so its chats' item status is「未知」. Treating that as「0 open」
+  // would falsely reclaim a chat that may still hold open items; the settle gate must refuse.
+  const target = state()
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } },
+  ]
+  target.itemsFailBots = ['bot-pm']
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(
+      snapshot.cards[0]?.cleanupState,
+      'cleaning',
+      'an unknown item status (failed bot item list) is never read as zero, so it is not reclaimed',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a delegated closeout chat absent from the tree reclaims via Condition B after it settles', async () => {
+  // `delegate_closeout_then_clean` adds the closeout chat (which never enters `tree.nodes`) to
+  // `pendingChatIds`. It must get facts from the full data and settle, not block at the 180s hard timeout.
+  const target = state()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 1,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  target.handoffReceipt = { message: '', messageId: 'msg-closeout' }
+  target.inbox = [
+    {
+      id: 'msg-closeout',
+      from_handle: 'orca_session_id:chat-root',
+      to_handle: 'orca_session_id:chat-closeout-new',
+      type: 'handoff',
+      subject: '[task-flow:closeout:A] 精准收尾',
+      created_at: new Date(NOW).toISOString(),
+    },
+  ]
+  const clock = { value: Date.now() }
+  const { worker, runtime } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', closeoutBot: 'Closeout' })
+    const result = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(result.cleanupState, 'closing_out')
+    assert.equal(result.closeoutChatId, 'chat-closeout-new')
+
+    // The closeout bot answers in its own chat and the worktree is clean again → cascade into cleaning.
+    target.chatsByBot['bot-closeout'] = [
+      {
+        id: 'chat-closeout-new',
+        title: '收尾',
+        lastSaid: '已提交并推送，worktree 已清理',
+        lastActivityAt: clock.value + 5000,
+        closed: false,
+      },
+    ]
+    target.probes['/repo/.worktrees/pm'] = cleanProbe('/repo/.worktrees/pm', 'feat/pm')
+    await settlePolls(target)
+    await runtime()?.refresh()
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    let card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(card?.cleanupState, 'cleaning')
+
+    // chat-pm closes (Condition A); the closeout chat stays open but idle (0 items / 0 workers / not working).
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: true },
+    ]
+    target.chatsByBot['bot-closeout'] = [
+      { id: 'chat-closeout-new', title: '收尾', lastActivityAt: clock.value + 60_000, closed: false },
+    ]
+    await settlePolls(target)
+    await runtime()?.refresh()
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(
+      card?.cleanupState,
+      'reclaimed',
+      'the out-of-tree closeout chat reclaims via Condition B instead of blocking at 180s',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a persisted pendingChatId with a chat: prefix still reclaims after normalisation', async () => {
+  const key = await storageKeyOf()
+  const target = state()
+  // The downstream chat is settled and explicitly closed: only the prefixed id could miss the lookup.
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW, home: false, closed: true },
+  ]
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: NOW,
+              updatedAt: NOW,
+              pendingChatIds: ['orca_session_id:chat-pm'],
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(
+      snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')?.cleanupState,
+      'reclaimed',
+      'a prefixed pending id is normalised before the chatsClosed lookup',
+    )
   } finally {
     await worker.deactivate()
   }

@@ -16,11 +16,23 @@ import {
   type StoredCardState,
   type WorkerNode,
 } from './protocol.ts'
-import { cleanDisplayTitle } from './graph-builder.ts'
+import { cleanDisplayTitle, normalizeSessionId } from './graph-builder.ts'
 import type { HandoffInput, HandoffResult } from './orca-cli.ts'
 
 /** Waiting for downstream chats to be reclaimed. Past this we hint at a foreground tab and keep polling. */
 export const CLEANING_TIMEOUT_MS = 45_000
+/**
+ * A downstream chat that reports no open Item, no live Worker and no `working` Agent is already settled
+ * — but Orca only sets `chat.closed` for some of them. This grace gives Orca a moment to spin up the
+ * downstream Bot and mark it `working` after the `[task-flow:cleanup]` handoff, so a chat that was
+ * genuinely idle before the cleanup is not reclaimed inside that startup window.
+ */
+export const CLEANING_SETTLE_GRACE_MS = 15_000
+/**
+ * The hard stop for a downstream chat that never settles (still holding an open Item, a stuck Worker or a
+ * runaway Agent). Past this we go `blocked` with a named reason instead of spinning in「收尾中」forever.
+ */
+export const CLEANING_HARD_TIMEOUT_MS = 180_000
 /** Waiting for the closeout bot's precise commit/PR. A real closeout needs minutes, not seconds. */
 export const CLOSEOUT_TIMEOUT_MS: Record<CloseoutTier, number> = { A: 600_000, B: 1_200_000 }
 
@@ -412,7 +424,10 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       body: buildCleanupHandoffBody(session),
       type: 'handoff',
     })
-    if (sent.ok) pendingChatIds.push(session.chatId)
+    // Store the bare normalised id so `advanceCleanup` can key `chatsClosed` / `chatFacts` by it; a
+    // prefixed or legacy persisted id would otherwise silently miss and keep the chat「open」forever.
+    const chatId = normalizeSessionId(session.chatId) ?? session.chatId
+    if (sent.ok) pendingChatIds.push(chatId)
     else warnings.push(`向会话 ${session.chatId} 发送清理 handoff 失败：${sent.message}`)
   }
 
@@ -437,13 +452,40 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
 
 export type AdvanceInput = {
   state: NonNullable<StoredCardState['cleanup']>
-  /** Closed flag per chat id, as the current snapshot sees it. */
+  /**
+   * Closed flag per chat id, exactly as the snapshot reports it: `true` only when the chat is explicitly
+   * closed (`chat.closed === true`). A pending chat absent from this map is treated as still open, so a
+   * missing entry never reclaims a chat on its own. Condition A of「已收尾完成」.
+   */
   chatsClosed: Record<string, boolean>
+  /**
+   * Per-chat facts for Condition B, keyed by normalised chat id. A chat missing here (or whose
+   * `openItemsCount` is `null` because its Bot's item list was not reliably read) can only be reclaimed
+   * via Condition A —「未知」is never treated as「零个开放 Item」.
+   */
+  chatFacts?: Record<string, ChatCleanupFacts>
   gitProbes: Record<string, GitProbe>
   worktreePaths: string[]
   /** Whether the closeout chat replied or went idle since the delegation. */
   closeoutReplyObserved: boolean
   now: number
+}
+
+/** The facts a `cleaning` chat must present before it counts as already settled (Condition B). */
+export type ChatCleanupFacts = {
+  /** Orca reports the chat explicitly closed (`chat.closed === true`). */
+  closed: boolean
+  /**
+   * Open (not `done`/`cancelled`) items owned by this chat. `null` means unknown — the chat could not be
+   * attributed to a Bot whose item list was reliably read — and must never be read as `0`.
+   */
+  openItemsCount: number | null
+  /** Live/unsettled Workers running in this chat. */
+  activeWorkerCount: number
+  /** An Agent in this chat is currently `working` (never reclaim mid-turn). */
+  hasWorkingAgent: boolean
+  /** The chat's last activity timestamp, or `null`. */
+  lastActivityAt: number | null
 }
 
 export type AdvanceResult = {
@@ -478,9 +520,55 @@ function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): str
   return reasons
 }
 
+/**
+ * Condition A: the snapshot explicitly marks the chat closed (`chatsClosed[chatId] === true`). A chat that
+ * merely dropped out of the open-tab list is NOT auto-reclaimed here — an absent / `false` entry stays
+ * open, the conservative choice. Condition B: the chat is genuinely settled — zero open Items, zero live
+ * Workers, no `working` Agent — and either it has been active since the cleanup started, or the settle
+ * grace has elapsed. A chat whose item list is unknown never counts as settled.
+ */
+function isChatReclaimed(chatId: string, input: AdvanceInput): boolean {
+  if (input.chatsClosed[chatId] === true) return true
+  const facts = input.chatFacts?.[chatId]
+  if (!facts) return false
+  if (facts.closed === true) return true
+  // Unknown items are never treated as zero: this chat can only be reclaimed by Condition A.
+  if (facts.openItemsCount !== 0) return false
+  if (facts.activeWorkerCount !== 0) return false
+  if (facts.hasWorkingAgent) return false
+  const settledByActivity = facts.lastActivityAt !== null && facts.lastActivityAt >= input.state.startedAt
+  const settledByGrace = input.now - input.state.startedAt >= CLEANING_SETTLE_GRACE_MS
+  return settledByActivity || settledByGrace
+}
+
+/** A named reason per still-open chat, so a hard timeout says exactly what is stuck. */
+function describeStillOpen(
+  chatIds: string[],
+  facts: Record<string, ChatCleanupFacts> | undefined,
+): string {
+  return chatIds
+    .map((chatId) => {
+      const fact = facts?.[chatId]
+      if (!fact) return `${chatId}（无法核实会话状态）`
+      const bits: string[] = []
+      if (fact.openItemsCount === null) bits.push('Item 状态无法核实')
+      else if (fact.openItemsCount > 0) bits.push(`${fact.openItemsCount} 个未关闭 Item`)
+      if (fact.activeWorkerCount > 0) bits.push(`${fact.activeWorkerCount} 个运行中 Worker`)
+      if (fact.hasWorkingAgent) bits.push('Agent 仍在工作')
+      // Everything looks settled yet time already ran out: keep polling was cut short, say so plainly.
+      if (bits.length === 0) bits.push('尚未确认收尾完成')
+      return `${chatId}（${bits.join('，')}）`
+    })
+    .join('；')
+}
+
 /** One poll step of the cleanup state machine. Pure: the caller persists what it returns. */
 export function advanceCleanup(input: AdvanceInput): AdvanceResult {
-  const pendingChatIds = input.state.pendingChatIds ?? []
+  // Fold every pending id to its bare normalised form once, so a `chat:` / `orca_session_id:` prefix (or a
+  // legacy persisted id) still finds its `chatsClosed` / `chatFacts` entry instead of silently missing.
+  const pendingChatIds = (input.state.pendingChatIds ?? []).map(
+    (chatId) => normalizeSessionId(chatId) ?? chatId,
+  )
 
   if (input.state.state === 'reclaimed' || input.state.state === 'blocked') {
     return {
@@ -492,7 +580,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
   }
 
   if (input.state.state === 'cleaning') {
-    const stillOpen = pendingChatIds.filter((chatId) => input.chatsClosed[chatId] !== true)
+    const stillOpen = pendingChatIds.filter((chatId) => !isChatReclaimed(chatId, input))
     if (stillOpen.length === 0) {
       return {
         state: 'reclaimed',
@@ -501,7 +589,18 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         pendingChatIds: [],
       }
     }
-    // Cleaning only waits for chats to close: past the window it hints, but never blocks.
+    // A chat that never settles (an open Item, a stuck Worker, a runaway Agent, or an item list we could
+    // not verify) must not spin in「收尾中」forever: past the hard timeout the card goes `blocked` with a
+    // precise per-chat reason instead of a blanket「仍有未关闭 Item」claim.
+    if (input.now - input.state.startedAt > CLEANING_HARD_TIMEOUT_MS) {
+      return {
+        state: 'blocked',
+        actions: ['blocked'],
+        message: `收尾超时：${describeStillOpen(stillOpen, input.chatFacts)}，已停止自动收尾，请人工介入或拖拽重置`,
+        pendingChatIds: stillOpen,
+      }
+    }
+    // Past the soft window we hint at a foreground tab, but keep polling.
     if (input.now - input.state.startedAt > CLEANING_TIMEOUT_MS) {
       return {
         state: 'cleaning',

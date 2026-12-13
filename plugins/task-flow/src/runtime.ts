@@ -17,9 +17,10 @@ import {
   executeCleanup,
   inspectCleanup,
   type BotTarget,
+  type ChatCleanupFacts,
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
-import { buildGraph, normalizeSessionId, resolveBot, slimTreeForSnapshot, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { buildGraph, normalizeSessionId, normalizeWorkerState, resolveBot, slimTreeForSnapshot, type GraphInput, type GraphResult } from './graph-builder.ts'
 import { NO_REPLY_HINT, UNBIND_MARKER } from './protocol.ts'
 import {
   createOrcaCli,
@@ -58,6 +59,8 @@ import type {
   RawBot,
   RawChat,
   RawItem,
+  RawAgent,
+  RawWorker,
   RawWorkerShow,
   RawWork,
   RawWorktree,
@@ -269,7 +272,12 @@ export function sanitizeTodos(raw: unknown): LocalTodo[] {
 function chatsClosedMap(chatsByBot: Record<string, RawChat[]>): Record<string, boolean> {
   const closed: Record<string, boolean> = {}
   for (const chats of Object.values(chatsByBot)) {
-    for (const chat of chats) closed[chat.id.toLowerCase()] = chat.closed === true
+    // Normalise the key (strip `chat:` / `orca_session_id:` and fold case) so it matches the bare chat
+    // ids the tree uses; an un-normalised key silently misses the lookup and keeps a closed chat「open」.
+    for (const chat of chats) {
+      const id = normalizeSessionId(chat.id)
+      if (id) closed[id] = chat.closed === true
+    }
   }
   return closed
 }
@@ -280,6 +288,114 @@ function chatsBySession(chatsByBot: Record<string, RawChat[]>): Map<string, RawC
     for (const chat of chats) byId.set(chat.id.toLowerCase(), chat)
   }
   return byId
+}
+
+/**
+ * Per-chat facts the `cleaning` gate reads: open Items, live Workers, a `working` Agent, last activity.
+ * It does NOT rely on `tree.nodes` alone: the current `cleanup.pendingChatIds` and `closeoutChatId` from a
+ * `delegate_closeout_then_clean` run are extra chats that may never enter the tree, so every fact is
+ * derived from the full `chats` / `items` / `workers` / `agents` data keyed by `normalizeSessionId`.
+ * `openItemsCount` is `null` when the chat cannot be attributed to a Bot whose item list was reliably
+ * read, so a「未知」chat can only be reclaimed through Condition A and never through a false「零个 Item」.
+ */
+function chatCleanupFactsOf(input: {
+  tree: SessionRelationTree
+  chatsByBot: Record<string, RawChat[]>
+  itemsByBot: Record<string, RawItem[]>
+  workers: RawWorker[]
+  workerDetails: Record<string, RawWorkerShow>
+  agents: RawAgent[]
+  unknownItemBots: Set<string>
+  /** Chat ids that must have facts even when absent from `tree.nodes` (pending / closeout chats). */
+  extraChatIds: Iterable<string>
+}): Record<string, ChatCleanupFacts> {
+  const { tree, chatsByBot, itemsByBot, workers, workerDetails, agents, unknownItemBots, extraChatIds } =
+    input
+
+  // chatId -> owning Bot + chat record, from the full chat list.
+  const chatIndex = new Map<string, { botId: string; chat: RawChat }>()
+  for (const [botId, chats] of Object.entries(chatsByBot)) {
+    for (const chat of chats) {
+      const id = normalizeSessionId(chat.id)
+      if (id && !chatIndex.has(id)) chatIndex.set(id, { botId, chat })
+    }
+  }
+
+  // Per-chat open Item count + the Bot that owns those items, from the full item lists.
+  const openItemsByChat = new Map<string, number>()
+  const itemBotByChat = new Map<string, string>()
+  for (const [botId, items] of Object.entries(itemsByBot)) {
+    for (const item of items) {
+      const chatId = normalizeSessionId(item.chat?.id)
+      if (!chatId) continue
+      itemBotByChat.set(chatId, botId)
+      const open = !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+      const current = openItemsByChat.get(chatId) ?? 0
+      openItemsByChat.set(chatId, current + (open ? 1 : 0))
+    }
+  }
+
+  // dispatch -> its executing session (worker effects), so a Worker is attributed to the chat it runs in.
+  const sessionByDispatch = new Map<string, string>()
+  for (const [dispatchId, detail] of Object.entries(workerDetails)) {
+    const sid = normalizeSessionId(
+      detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
+    )
+    if (sid) sessionByDispatch.set(dispatchId, sid)
+  }
+  // dispatch -> owning chat, mirroring the tree: its executing session when that is a real chat, else the
+  // chat that dispatched it. Only dispatches linked by an Item count (matching how the tree builds workers).
+  const ownerByDispatch = new Map<string, string>()
+  for (const items of Object.values(itemsByBot)) {
+    for (const item of items) {
+      const chatId = normalizeSessionId(item.chat?.id)
+      if (!chatId) continue
+      for (const link of item.links ?? []) {
+        if (link.kind !== 'dispatch' || !link.ref) continue
+        const sid = sessionByDispatch.get(link.ref)
+        ownerByDispatch.set(link.ref, sid && chatIndex.has(sid) ? sid : chatId)
+      }
+    }
+  }
+  const activeWorkerByChat = new Map<string, number>()
+  for (const worker of workers) {
+    if (normalizeWorkerState(worker.state) !== 'working') continue
+    if ((worker.liveness ?? 'live') !== 'live') continue
+    const owner = ownerByDispatch.get(worker.dispatchId)
+    if (owner) activeWorkerByChat.set(owner, (activeWorkerByChat.get(owner) ?? 0) + 1)
+  }
+
+  const workingSessions = new Set<string>()
+  for (const agent of agents) {
+    const id = normalizeSessionId(agent.orcaSessionId)
+    if (id && (agent.state ?? '').trim().toLowerCase() === 'working') workingSessions.add(id)
+  }
+
+  const want = new Set<string>()
+  for (const node of tree.nodes) {
+    const id = normalizeSessionId(node.chatId)
+    if (id) want.add(id)
+  }
+  for (const raw of extraChatIds) {
+    const id = normalizeSessionId(raw)
+    if (id) want.add(id)
+  }
+
+  const facts: Record<string, ChatCleanupFacts> = {}
+  for (const chatId of want) {
+    const info = chatIndex.get(chatId)
+    const botId = itemBotByChat.get(chatId) ?? info?.botId ?? null
+    // Items are known only when the chat maps to a Bot whose item list we actually read.
+    const itemsKnown = Boolean(botId) && !unknownItemBots.has(botId as string)
+    facts[chatId] = {
+      closed: info?.chat.closed === true,
+      openItemsCount: itemsKnown ? (openItemsByChat.get(chatId) ?? 0) : null,
+      activeWorkerCount: activeWorkerByChat.get(chatId) ?? 0,
+      hasWorkingAgent: workingSessions.has(chatId),
+      lastActivityAt: info?.chat.lastActivityAt ?? null,
+    }
+  }
+  return facts
 }
 
 /** A worker detail is only worth caching once it can no longer change. */
@@ -519,8 +635,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastOrchestratorWorkspaceIds = new Set<string>()
   let lastWorktreePaths = new Set<string>()
   let lastChatsByBot: Record<string, RawChat[]> = {}
+  /** The last full `bot item list` per Bot, so a cleanup fact lookup is not limited to tree chats. */
+  let lastItemsByBot: Record<string, RawItem[]> = {}
+  /** The last `worker-list` rows and their details, to attribute active Workers to a chat. */
+  let lastWorkers: RawWorker[] = []
+  let lastWorkerDetails: Record<string, RawWorkerShow> = {}
   /** The last `agents.list` rows: a closeout chat with a `working` agent has not reported yet. */
   let lastAgents: RawAgent[] = []
+  /** Bots whose most recent `bot item list` fetch failed: their chats' items are「未知」, never「零」. */
+  let lastItemsUnknownBots = new Set<string>()
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -707,6 +830,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   ): Promise<{
     input: GraphInput
     chatsByBot: Record<string, RawChat[]>
+    itemsUnknownBots: Set<string>
   }> => {
     const client = getCli()
     const bots = await client.botList()
@@ -733,6 +857,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       itemsByBot[bot.id] = itemsLists[index] ?? []
       workByBot[bot.id] = workLists[index] ?? []
     })
+    // A failed `bot item list` returns an empty list just like a real empty Bot: remember which Bots
+    // failed so a chat's「0 open Item」is only trusted when its Bot's items were really read.
+    const itemsUnknownBots = client.botItemsFailedBots?.() ?? new Set<string>()
 
     const [worktrees, workers, inbox, agents] = await Promise.all([
       client.worktreePs(300),
@@ -884,7 +1011,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (match?.path) input.focusedWorkspace = { ...input.focusedWorkspace, path: match.path }
     }
 
-    return { input, chatsByBot }
+    return { input, chatsByBot, itemsUnknownBots }
   }
 
   const probePathsFor = (graph: GraphResult, worktrees: RawWorktree[]): string[] => {
@@ -1039,7 +1166,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const buildSnapshot = async (fresh = false): Promise<Snapshot | null> => {
     warnings.length = 0
-    const { input, chatsByBot } = await collectInput(fresh)
+    const { input, chatsByBot, itemsUnknownBots } = await collectInput(fresh)
     const firstPass = buildGraph(input)
     const probePaths = probePathsFor(firstPass, input.worktrees)
     const probes = fresh ? await probeAll(probePaths) : await cachedProbes(probePaths)
@@ -1048,6 +1175,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
     lastAgents = input.agents
+    lastItemsUnknownBots = itemsUnknownBots
+    lastItemsByBot = input.itemsByBot
+    lastWorkers = input.workers
+    lastWorkerDetails = input.workerDetails
 
     // A cleanup that finished in this very refresh must not be published one poll late.
     const changed = await advanceCleanups(snapshot)
@@ -1244,10 +1375,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const closeoutChatId = state.cleanup.closeoutChatId
       const closeoutChat = closeoutChatId ? byId.get(closeoutChatId.toLowerCase()) : undefined
       const closeoutReplyObserved = closeoutReplySeen(closeoutChat, state.cleanup, lastAgents)
+      // Condition B for a `cleaning` card: derive every pending / closeout chat's facts from the full data
+      // (not just the tree), honouring「未知 items 不得算零」via the failed-Bot set. `closeoutChatId` and
+      // extra pending chats from a delegated closeout often never appear in `tree.nodes`.
+      const chatFacts = chatCleanupFactsOf({
+        tree,
+        chatsByBot: lastChatsByBot,
+        itemsByBot: lastItemsByBot,
+        workers: lastWorkers,
+        workerDetails: lastWorkerDetails,
+        agents: lastAgents,
+        unknownItemBots: lastItemsUnknownBots,
+        extraChatIds: [
+          ...(state.cleanup.pendingChatIds ?? []),
+          ...(state.cleanup.closeoutChatId ? [state.cleanup.closeoutChatId] : []),
+        ],
+      })
 
       const advanced = advanceCleanup({
         state: state.cleanup,
         chatsClosed: closedMap,
+        chatFacts,
         gitProbes: probes,
         worktreePaths,
         closeoutReplyObserved,
