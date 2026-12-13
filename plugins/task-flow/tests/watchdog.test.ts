@@ -1205,3 +1205,17 @@ test('the default stale threshold is a day, not four hours', () => {
   assert.equal(bySubKind(scan(target, 4), 'orphan_downstream_chat').length, 1, 'the old default fired at four hours')
   assert.deepEqual(bySubKind(scan(target, 24), 'orphan_downstream_chat'), [], 'a day of waiting is normal')
 })
+
+test('an alert is only a breaker once its escalation actually landed', () => {
+  const alerts = alertsOf(orphanInput())
+  const id = alerts[0]!.id
+  const signature = watchdogSignature(alerts[0]!)
+  // Two delivered nudges, then the escalation mail is refused: the persisted history has attempts but
+  // no `escalatedAt`, and the drawer must not show「已熔断需确认」.
+  const noEscalation = applyWatchdogState(alerts, { [id]: { signature, attempts: 2 } }, NOW)
+  assert.notEqual(noEscalation[0]?.status, 'circuit_broken')
+  assert.equal(noEscalation[0]?.status, 'auto_dispatched')
+
+  const escalated = applyWatchdogState(alerts, { [id]: { signature, attempts: 2, escalatedAt: NOW } }, NOW)
+  assert.equal(escalated[0]?.status, 'circuit_broken')
+})

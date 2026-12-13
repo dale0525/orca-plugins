@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { mountWorker, type TestWorker } from 'orca/testing'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
@@ -271,12 +272,18 @@ async function settlePolls(target: FakeState): Promise<void> {
 
 async function mount(
   target: FakeState,
-  options: Pick<RuntimeDeps, 'decide' | 'env'> = {},
+  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'profileStateDbPath'> = {},
 ): Promise<{ worker: TestWorker; runtime: () => WorkerRuntime | null }> {
   let runtime: WorkerRuntime | null = null
   const worker = await mountWorker({
     default: (orca) => {
-      runtime = createWorkerRuntime(orca, { cli: fakeCli(target), now: () => Date.now(), ...options })
+      runtime = createWorkerRuntime(orca, {
+        cli: fakeCli(target),
+        now: () => Date.now(),
+        // A unit test never reads the host's real profile database: it is the machine's private state.
+        profileStateDbPath: null,
+        ...options,
+      })
     },
     deactivate: () => runtime?.dispose(),
   })
@@ -1942,10 +1949,17 @@ test('a refused escalation never trips the breaker', async () => {
     // The third attempt is the escalation; the CLI refuses it just like the identity bug did.
     target.handoffError = 'no_active_sender_terminal'
     const refused = await worker.request('taskflow.triggerWatchdogAction', { alertId })
-    assert.equal(refused.ok, true)
+    assert.equal(refused.ok, false, 'a manual trigger whose mail never left reports the real failure')
+    assert.match(refused.message, /未送达/)
+    assert.match(refused.message, /no_active_sender_terminal/)
     const alert = refused.watchdog.alerts.find((entry) => entry.id === alertId)
     assert.notEqual(alert?.status, 'circuit_broken', 'a local send failure never fakes a breaker')
     assert.match(alert?.lastActionMessage ?? '', /未送达/)
+    assert.equal(
+      worker.host.callsOf('notifications.show').length,
+      0,
+      'the notification paired with a refused escalation is skipped',
+    )
     const persisted = Object.values(worker.host.data().storage)[0] as {
       watchdog?: Record<string, { escalatedAt?: number; attempts?: number }>
     }
@@ -1959,8 +1973,106 @@ test('a refused escalation never trips the breaker', async () => {
     // A real escalation delivery is still allowed to trip the breaker afterwards.
     target.handoffError = null
     const broken = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(broken.ok, true)
     assert.equal(broken.watchdog.alerts.find((entry) => entry.id === alertId)?.status, 'circuit_broken')
+    assert.equal(worker.host.callsOf('notifications.show').length, 1, 'the owner is told once it landed')
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('a failed escalation in a background cycle opens no breaker and no notification', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // A planned keepalive Item, so advancing the clock cannot trip the (unrelated) ghost red line.
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  // A controllable clock, so the 15 minute cooldown and the escalation deadline are real time here.
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    clock.value += 16 * 60_000
+    const nudged = await worker.request('taskflow.runWatchdogNow', {})
+    const alertId = nudged.watchdog.alerts[0]?.id ?? ''
+    assert.ok(alertId.length > 0)
+    assert.equal(nudged.watchdog.alerts[0]?.attempts, 2, 'two real nudges already landed')
+    assert.equal(worker.host.callsOf('notifications.show').length, 0)
+
+    // The second cooldown has expired: this cycle is the escalation, and the CLI refuses it.
+    clock.value += 16 * 60_000
+    target.handoffError = 'no_active_sender_terminal: Could not determine the calling terminal'
+    const refused = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(refused.ok, true, 'a background cycle still finishes; only the action failed')
+    const alert = refused.watchdog.alerts.find((entry) => entry.id === alertId)
+    assert.notEqual(alert?.status, 'circuit_broken', 'a refused escalation is not a breaker')
+    assert.match(alert?.lastActionMessage ?? '', /未送达/)
+    assert.equal(worker.host.callsOf('notifications.show').length, 0, 'no paired notification is shown')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number; escalatedAt?: number }>
+    }
+    assert.equal(persisted.watchdog?.[alertId]?.escalatedAt, undefined, 'no escalation stamp was written')
+    assert.equal(persisted.watchdog?.[alertId]?.attempts, 2, 'the two delivered nudges stay on record')
+
+    // A plain refresh re-applies the persisted history: still no breaker, because none landed.
+    target.handoffError = null
+    clock.value += 60_000
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.notEqual(
+      snapshot.watchdog.alerts.find((entry) => entry.id === alertId)?.status,
+      'circuit_broken',
+      'the drawer never shows a breaker for an escalation that never reached anyone',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the runtime reads a Bot face from the profile database once per refresh', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-runtime-avatar-'))
+  try {
+    const home = join(root, 'bot-home')
+    mkdirSync(home, { recursive: true })
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+    writeFileSync(join(home, 'bot.json'), JSON.stringify({ avatar: 'mascot:O1' }))
+    writeFileSync(join(home, 'avatar.png'), png)
+    const dbPath = join(root, 'profile-state.db')
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+      db.prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)').run(
+        'bots',
+        JSON.stringify([{ id: 'bot-orch', avatar: 'upload:abc123', avatarRevision: 1 }]),
+      )
+    } finally {
+      db.close()
+    }
+
+    const target = state()
+    const botHome = target.worktrees.find((worktree) => worktree.botHome === true)
+    assert.ok(botHome)
+    botHome.path = home
+    const { worker } = await mount(target, { profileStateDbPath: dbPath })
+    try {
+      await settle(worker)
+      const snapshot = await worker.request('taskflow.getSnapshot', {})
+      assert.equal(snapshot.cards[0]?.avatar.kind, 'botAvatar', 'the database upload wins over bot.json')
+      const bytes = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(
+        bytes.dataUrl,
+        `data:image/png;base64,${png.toString('base64')}`,
+        'the bytes come from the avatar.png the database points at',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

@@ -742,6 +742,23 @@ export function buildGraph(input: GraphInput): GraphResult {
       live: (worker.liveness ?? 'live') === 'live',
     })
   }
+  // A dispatch released out of `worker-list` may still be known from a cached detail: its terminal
+  // status is then the only evidence left, so merge it in — otherwise a resolved, released failure
+  // would be read as pending (and a stale running one as live).
+  for (const [dispatchId, detail] of Object.entries(input.workerDetails ?? {})) {
+    const detailState = (detail?.dispatch?.status ?? detail?.worker?.state ?? '').trim().toLowerCase()
+    const known = attemptByDispatch.get(dispatchId)
+    if (!detailState && !known) continue
+    const dispatchedAt = Date.parse(detail?.dispatch?.dispatchedAt ?? '')
+    attemptByDispatch.set(dispatchId, {
+      dispatchId,
+      state: known?.state || detailState,
+      taskId: known?.taskId ?? ((detail?.dispatch?.taskId ?? '').trim() || null),
+      at: Math.max(known?.at ?? 0, Number.isFinite(dispatchedAt) ? dispatchedAt : 0),
+      // A cached detail is only kept for a settled worker, so it is never live evidence.
+      live: known?.live ?? false,
+    })
+  }
 
   const resolvedFailureCache = new Map<string, boolean>()
   /**

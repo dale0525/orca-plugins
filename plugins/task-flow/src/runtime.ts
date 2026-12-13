@@ -13,7 +13,7 @@ import {
 } from './cleanup-orchestrator.ts'
 import { buildGraph, normalizeSessionId, resolveBot, type GraphInput, type GraphResult } from './graph-builder.ts'
 import { createOrcaCli, resolveActiveTerminal, type ActiveTerminalIdentity, type OrcaCli } from './orca-cli.ts'
-import { readBotAvatar, avatarFingerprint, initialsAvatar, type AvatarCache } from './avatars.ts'
+import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
 import { decidePromptHook, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
   applyWatchdogState,
@@ -85,6 +85,8 @@ export type RuntimeDeps = {
   env?: PathEnv
   /** Overridable so a test can prove the hook fails open when its own logic throws. */
   decide?: typeof decidePromptHook
+  /** An explicit `profile-state.db`; `null` disables it so a test never reads the host's database. */
+  profileStateDbPath?: string | null
 }
 
 export type WorkerRuntime = {
@@ -547,6 +549,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
     // without the front end reading the disk. A bot with no local home falls back to initials.
+    // Orca's `profile-state.db` is read once for the whole refresh and shared: opening the same
+    // database sixteen times in parallel would be pure waste (and the faces would be identical).
+    const profileStateAvatars = await readProfileStateAvatars({
+      profileStateDbPath: deps.profileStateDbPath,
+    })
     await Promise.all(
       usedBots.map(async (bot) => {
         const home = worktrees.find((worktree) => worktree.botHome === true && worktree.bot === bot.name)?.path
@@ -557,6 +564,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           botName: bot.name,
           homePath: home ?? null,
           cache: avatarCache,
+          profileStateAvatars,
         })
         if (resolved.kind === 'dataUrl') {
           // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
@@ -1288,6 +1296,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const failures = new Map<string, string>()
       for (const action of plan.actions) {
         if (disposed) break
+        // The owner notification that pairs with a refused escalation would otherwise fire every
+        // cycle without anything ever being delivered: skip it when its alert's mail did not leave.
+        if (action.kind === 'notify' && failures.has(action.alertId)) continue
         const result = await runWatchdogAction(action)
         if (result.message) done.push(result.message)
         if (!result.delivered) failures.set(action.alertId, result.message ?? '未知原因')
@@ -1330,6 +1341,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       await persist()
       await publishWatchdog(snapshot)
 
+      // A manual trigger of one alert reports the real failure instead of a cheerful「巡检完成」.
+      const failedMessage = onlyAlertId ? failures.get(onlyAlertId) : undefined
+      if (failedMessage) {
+        return {
+          ok: false,
+          message: `自动处置未送达，已保留原状态：${failedMessage}`,
+          watchdog: watchdogNowView(),
+        }
+      }
       return {
         ok: true,
         message:

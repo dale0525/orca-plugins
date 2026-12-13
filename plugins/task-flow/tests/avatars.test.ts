@@ -18,6 +18,7 @@ import {
   orcaAssetDirs,
   readBotAvatar,
   readMascotSvgDataUrl,
+  readProfileStateAvatars,
   resolveBotAvatar,
   svgSafe,
   workerAvatar,
@@ -514,10 +515,27 @@ test('the drift fallback still never reads a symlinked or oversize image', async
   })
   assert.deepEqual(big, { kind: 'mascot', value: 'O1' })
   assert.deepEqual(imageReadsOf(oversize.reads), [], 'an oversize avatar is never read')
+
+  // The drift rule reads `avatar.png` only: a usable older sibling is not a substitute for it.
+  const sibling = fakeIo({
+    '/home/bots/secretary/bot.json': { bytes: json({ avatar: 'mascot:O1' }), mtimeMs: 1000 },
+    '/home/bots/secretary/avatar.png': { bytes: PNG, mtimeMs: 2000, symlink: true },
+    '/home/bots/secretary/avatar.jpg': { bytes: JPG, mtimeMs: 3000 },
+  })
+  const onlyPng = await readBotAvatar({
+    botName: 'Secretary',
+    homePath: '/home/bots/secretary',
+    io: sibling.io,
+    profileStateDbPath: null,
+    mascot: NO_ASSETS,
+  })
+  assert.deepEqual(onlyPng, { kind: 'mascot', value: 'O1' })
+  assert.deepEqual(imageReadsOf(sibling.reads), [], 'a rejected avatar.png never falls back to avatar.jpg')
 })
 
 test('the profile database path is derived from the platform user data dir and the active profile', () => {
   const dir = mkdtempSync(join(tmpdir(), 'taskflow-userdata-'))
+  const fakeHome = join(dir, 'home')
   try {
     writeFileSync(
       join(dir, 'orca-profile-index.json'),
@@ -530,16 +548,47 @@ test('the profile database path is derived from the platform user data dir and t
       join(dir, 'profiles', 'local-default', 'profile-state.db'),
       'no index falls back to the default profile',
     )
+    // A test-owned home: probing `/home` here would stall on macOS autofs for ~100ms.
+    assert.equal(
+      defaultProfileStateDbPath({ platform: 'win32', homeDir: fakeHome, env: { APPDATA: join(dir, 'appdata') } }),
+      join(dir, 'appdata', 'orca', 'profiles', 'local-default', 'profile-state.db'),
+    )
+    assert.equal(
+      defaultProfileStateDbPath({ platform: 'darwin', homeDir: fakeHome, env: {} }),
+      join(fakeHome, 'Library', 'Application Support', 'orca', 'profiles', 'local-default', 'profile-state.db'),
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-  assert.equal(
-    defaultProfileStateDbPath({ platform: 'win32', homeDir: '/home/x', env: { APPDATA: '/appdata' } }),
-    join('/appdata', 'orca', 'profiles', 'local-default', 'profile-state.db'),
-  )
-  assert.equal(
-    defaultProfileStateDbPath({ platform: 'darwin', homeDir: '/home/x', env: {} }),
-    join('/home/x', 'Library', 'Application Support', 'orca', 'profiles', 'local-default', 'profile-state.db'),
-  )
+})
+
+test('the profile database cache follows an uncheckpointed WAL write', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'taskflow-wal-'))
+  const dbPath = join(dir, 'profile-state.db')
+  const writer = new DatabaseSync(dbPath)
+  try {
+    writer.exec('PRAGMA journal_mode=WAL')
+    writer.exec('CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+    writer
+      .prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)')
+      .run('bots', JSON.stringify([{ id: 'bot-wal', avatar: 'upload:aaa' }]))
+    // The writer stays open, so the change lives in `-wal`: the main file's mtime never moves.
+    const first = await readProfileStateAvatars({ profileStateDbPath: dbPath })
+    assert.equal(first?.get('bot-wal')?.avatar, 'upload:aaa')
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    writer
+      .prepare('UPDATE profile_state_documents SET payload = ? WHERE domain = ?')
+      .run(JSON.stringify([{ id: 'bot-wal', avatar: 'upload:bbb' }]), 'bots')
+    const second = await readProfileStateAvatars({ profileStateDbPath: dbPath })
+    assert.equal(
+      second?.get('bot-wal')?.avatar,
+      'upload:bbb',
+      'a WAL-only write invalidates the cached faces immediately',
+    )
+  } finally {
+    writer.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 

@@ -2,7 +2,7 @@
 // from IO: `classifyAvatarField` and `initialsAvatar` never touch the disk, and `resolveBotAvatar`
 // takes an injected `AvatarIo`, so a test can prove the file path, the size cap and the mtime cache
 // without a real home folder. Nothing here hard-codes a user path: the caller passes the bot home.
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, sep } from 'node:path'
@@ -339,12 +339,16 @@ export function orcaUserDataDir(
   return join(env.XDG_CONFIG_HOME || join(homeDir, '.config'), 'orca')
 }
 
+/** The profile index is a small settings file; anything bigger is never read into memory. */
+const MAX_PROFILE_INDEX_BYTES = 64 * 1024
+
 /** The active profile id from `orca-profile-index.json` (then its `.bak`), else `local-default`. */
 function readActiveProfileId(userData: string): string {
   for (const name of ['orca-profile-index.json', 'orca-profile-index.json.bak']) {
     const file = join(userData, name)
-    if (!existsSync(file)) continue
     try {
+      const info = statSync(file)
+      if (!info.isFile() || info.size <= 0 || info.size > MAX_PROFILE_INDEX_BYTES) continue
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
         activeProfileId?: unknown
         profiles?: { id?: unknown }[]
@@ -390,10 +394,20 @@ export function defaultProfileStateDbPath(options: ProfileStatePathOptions = {})
 /** One Bot's authoritative avatar as Orca stores it: `upload:<sha16>`, `mascot:<ID>` or an emoji. */
 export type ProfileStateAvatar = { avatar: string; avatarRevision: number | null }
 
-type ProfileStateCacheEntry = { mtimeMs: number; size: number; bots: Map<string, ProfileStateAvatar> }
+type ProfileStateCacheEntry = { signature: string; bots: Map<string, ProfileStateAvatar> }
 /** Only a handful of profiles exist; the cap keeps a machine with many of them bounded. */
 const MAX_PROFILE_STATE_CACHE = 4
 const profileStateCache = new Map<string, ProfileStateCacheEntry>()
+
+/** `mtime:size`, or `0:0` when the file is absent: an unchanged signature means an unchanged file. */
+async function fileSignature(path: string): Promise<string> {
+  try {
+    const info = await stat(path)
+    return info.isFile() ? `${info.mtimeMs}:${info.size}` : '0:0'
+  } catch {
+    return '0:0'
+  }
+}
 
 async function readBotsFromDb(dbPath: string): Promise<Map<string, ProfileStateAvatar> | null> {
   let db: { prepare(sql: string): { all(): unknown }; close(): void } | null = null
@@ -451,11 +465,14 @@ export async function readProfileStateAvatars(
   try {
     const info = await stat(dbPath)
     if (!info.isFile()) return null
+    // A WAL-mode database keeps an uncheckpointed write in `<db>-wal` and leaves the main file's
+    // mtime alone, so the cache must follow both files or an avatar change would stay invisible.
+    const signature = `${info.mtimeMs}:${info.size}|${await fileSignature(`${dbPath}-wal`)}`
     const cached = profileStateCache.get(dbPath)
-    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.bots
+    if (cached && cached.signature === signature) return cached.bots
     const bots = await readBotsFromDb(dbPath)
     if (!bots) return null
-    profileStateCache.set(dbPath, { mtimeMs: info.mtimeMs, size: info.size, bots })
+    profileStateCache.set(dbPath, { signature, bots })
     while (profileStateCache.size > MAX_PROFILE_STATE_CACHE) {
       const oldest = profileStateCache.keys().next().value
       if (oldest === undefined) break
@@ -509,9 +526,10 @@ async function readAvatarFile(
   home: string,
   io: AvatarIo,
   cache: AvatarCache | undefined,
+  names: readonly string[] = AVATAR_FILES,
 ): Promise<string | null> {
   const base = home.replace(/\/+$/, '')
-  for (const name of AVATAR_FILES) {
+  for (const name of names) {
     const mime = mimeOfFile(name)
     if (!mime) continue
     const path = `${base}/${name}`
@@ -604,6 +622,11 @@ export async function readBotAvatar(input: {
   mascot?: MascotOptions
   /** An explicit `profile-state.db` (tests inject one); `null` disables the database tier. */
   profileStateDbPath?: string | null
+  /**
+   * The faces already read for this refresh, so a caller resolving many Bots opens the database once.
+   * `undefined` means "read it here", `null` means "there is no database in this environment".
+   */
+  profileStateAvatars?: Map<string, ProfileStateAvatar> | null
 }): Promise<AvatarInfo> {
   const io = input.io ?? defaultAvatarIo
   const home = input.homePath?.trim()
@@ -613,15 +636,32 @@ export async function readBotAvatar(input: {
   // The database is the truth Orca itself renders. It also tells us when a perfectly good
   // `avatar.png` is stale (the person switched back to a mascot, and Orca never deletes the file).
   const botId = (input.botId ?? '').trim()
-  const fromDb = botId ? (await readProfileStateAvatars({ profileStateDbPath: input.profileStateDbPath }))?.get(botId) : null
+  const fromDb =
+    input.profileStateAvatars !== undefined
+      ? (botId ? (input.profileStateAvatars?.get(botId) ?? null) : null)
+      : botId
+        ? ((await readProfileStateAvatars({ profileStateDbPath: input.profileStateDbPath }))?.get(botId) ?? null)
+        : null
   const avatar = fromDb?.avatar ?? face.avatar
   // Known drift: bot-sync stamped the database and copied `avatar.png` without touching `bot.json`.
   // With the database tier unavailable, the newer file plus a revision-less mascot proves it too.
   if (!fromDb && hasHome && classifyAvatarField(avatar) === 'mascot' && !face.hasRevision) {
-    const image = await io.stat(`${(home as string).replace(/\/+$/, '')}/avatar.png`)
-    if (image.exists && image.mtimeMs > face.mtimeMs) {
-      const file = await readAvatarFile(home as string, io, input.cache)
-      if (file) return { kind: 'dataUrl', value: file }
+    const base = (home as string).replace(/\/+$/, '')
+    const imagePath = `${base}/avatar.png`
+    // Only the drift file itself is evidence: a rejected `avatar.png` must never fall back to some
+    // older `avatar.jpg` sibling, and a symlink is never followed.
+    const link = await io.lstat(imagePath)
+    if (link.exists && !link.isSymlink && (await insideHome(io, base, imagePath))) {
+      const image = await io.stat(imagePath)
+      if (
+        image.exists &&
+        image.size >= 1 &&
+        image.size <= MAX_AVATAR_BYTES &&
+        image.mtimeMs > face.mtimeMs
+      ) {
+        const file = await readAvatarFile(base, io, input.cache, ['avatar.png'])
+        if (file) return { kind: 'dataUrl', value: file }
+      }
     }
   }
 

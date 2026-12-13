@@ -1249,3 +1249,34 @@ test('a still live failed worker is never treated as a resolved attempt', () => 
   assert.equal(liveGraph.flowNodes.find((node) => node.nodeId === 'worker:ctx_live_failed')?.status, 'failed')
 })
 
+test('a failed attempt known only from a cached detail is still recognised as exited history', () => {
+  const input = retryInput({
+    itemStatus: 'done',
+    attempts: [{ dispatchId: 'ctx_cached_fail', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 }],
+  })
+  // The worker row was released and is gone from `worker-list`; only the cached detail survives.
+  input.workers = []
+  input.workerDetails = {
+    ctx_cached_fail: {
+      dispatch: { status: 'failed', taskId: 'task_1', dispatchedAt: new Date(NOW - 30_000).toISOString() },
+    },
+  }
+  const graph = buildGraph(input)
+  assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_cached_fail'))
+})
+
+test('a cached-detail failure on an open item is still a live failure', () => {
+  const input = retryInput({
+    itemStatus: 'in_progress',
+    attempts: [{ dispatchId: 'ctx_cached_fail', taskId: 'task_1', state: 'failed', startedAt: NOW - 30_000 }],
+  })
+  input.workers = []
+  input.workerDetails = {
+    ctx_cached_fail: {
+      dispatch: { status: 'failed', taskId: 'task_1', dispatchedAt: new Date(NOW - 30_000).toISOString() },
+    },
+  }
+  const graph = buildGraph(input)
+  assert.equal(graph.flowNodes.find((node) => node.nodeId === 'worker:ctx_cached_fail')?.status, 'failed')
+})
+

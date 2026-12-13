@@ -69,7 +69,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       watchdogEnabled: settings?.watchdogEnabled ?? true,
       watchdogIntervalMinutes: settings?.watchdogIntervalMinutes ?? 5,
       watchdogAutoDispatch: settings?.watchdogAutoDispatch ?? true,
-      watchdogStaleHours: settings?.watchdogStaleHours ?? 4,
+      watchdogStaleHours: settings?.watchdogStaleHours ?? 24,
     }
   }
 
@@ -180,7 +180,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
               <div class="tf-field">
                 <label class="tf-field__label" for="tf-watchdog-stale">残留下游静默阈值（小时）</label>
                 <input class="tf-input" id="tf-watchdog-stale" type="number" min="1" max="168" step="1" data-field="watchdogStaleHours" value="${escapeHtml(String(current.watchdogStaleHours))}" />
-                <p class="tf-field__hint">下游会话只剩 planned 保活 Item 且静默超过该时长时判定为残留。</p>
+                <p class="tf-field__hint">上游已完结、或没有任何活跃绑定指向时，下游 planned 保活会话静默超过该时长才判定为残留。</p>
               </div>
               <div class="tf-field tf-field--inline">
                 <div class="tf-field__text">
@@ -245,7 +245,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       watchdogEnabled: watchdogOn?.checked ?? true,
       watchdogIntervalMinutes: Number(watchdogInterval?.value ?? 5),
       watchdogAutoDispatch: watchdogAuto?.checked ?? true,
-      watchdogStaleHours: Number(watchdogStale?.value ?? 4),
+      watchdogStaleHours: Number(watchdogStale?.value ?? 24),
     }
   }
 

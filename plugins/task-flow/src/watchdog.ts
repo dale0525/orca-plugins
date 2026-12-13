@@ -836,14 +836,12 @@ export function applyWatchdogState(
   return alerts.map((alert) => {
     const entry = stateEntry(alert, state[alert.id])
     const next: WatchdogAlert = { ...alert, attempts: entry.attempts ?? 0, status: 'open' }
-    // The second attempt keeps its own cooldown: the breaker only shows once that window is over.
-    const cooling =
-      entry.lastDispatchedAt !== undefined && now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
+    // A breaker / escalation is only real once the escalation mail actually landed: `escalatedAt` is
+    // written after a successful send, so a refused send can never make the drawer claim「已熔断」.
     if (entry.ignoredUntil !== undefined && entry.ignoredUntil > now) next.status = 'ignored'
-    else if ((entry.attempts ?? 0) >= alert.maxAttempts && !cooling) {
+    else if (entry.escalatedAt !== undefined) {
       next.status = alert.remediationMode === 'escalate_only' ? 'escalated' : 'circuit_broken'
-    } else if (entry.escalatedAt !== undefined) next.status = 'escalated'
-    else if ((entry.attempts ?? 0) > 0) next.status = 'auto_dispatched'
+    } else if ((entry.attempts ?? 0) > 0) next.status = 'auto_dispatched'
     if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
     return next
   })
