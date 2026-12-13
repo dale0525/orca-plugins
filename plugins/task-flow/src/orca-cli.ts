@@ -3,10 +3,10 @@
 // blanks the board. Writes go through `execFile` argument arrays only — never a shell string — and
 // multi-line bodies travel through a temporary file passed with `--body-file`.
 import { execFile as execFileCallback } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import type {
   BindingRow,
   ChangedFile,
@@ -388,11 +388,73 @@ export function messageIdOf(value: unknown): string {
 function changedFileOf(line: string): ChangedFile | null {
   if (line.length < 4) return null
   const code = line.slice(0, 2).trim() || '??'
-  let path = line.slice(3).trim()
-  const renameAt = path.indexOf(' -> ')
-  if (renameAt >= 0) path = path.slice(renameAt + 4).trim()
+  let rawPath = line.slice(3)
+  // Only a rename/copy carries `old -> new`; an ordinary untracked file literally named `a -> b`
+  // must not be truncated to `b`.
+  if (code.includes('R') || code.includes('C')) {
+    const renameAt = rawPath.indexOf(' -> ')
+    if (renameAt >= 0) rawPath = rawPath.slice(renameAt + 4)
+  }
+  const path = unquotePorcelainPath(rawPath)
   if (path.length === 0) return null
-  return { code, path: path.replace(/^"|"$/g, '') }
+  return { code, path }
+}
+
+/**
+ * Decodes a `git status --porcelain=v1` path. Git wraps paths with unusual bytes (non-ASCII, spaces,
+ * quotes, control chars) in C-style double quotes and escapes the bytes as `\\ooo` octal when
+ * `core.quotePath` is on (the default). Decoding lets a `.worktrees/feat 中文` entry match the real
+ * worktree path that `git worktree list --porcelain` reports unquoted.
+ */
+export function unquotePorcelainPath(raw: string): string {
+  const text = raw.trim()
+  if (!(text.length >= 2 && text.startsWith('"') && text.endsWith('"'))) return text
+  const inner = text.slice(1, -1)
+  const bytes: number[] = []
+  let literal = ''
+  const flush = () => {
+    if (literal.length === 0) return
+    for (const byte of Buffer.from(literal, 'utf8')) bytes.push(byte)
+    literal = ''
+  }
+  for (let index = 0; index < inner.length; index++) {
+    const ch = inner[index]
+    if (ch !== '\\') {
+      literal += ch
+      continue
+    }
+    const next = inner[index + 1]
+    if (next === undefined) {
+      literal += '\\'
+      continue
+    }
+    index++
+    flush()
+    switch (next) {
+      case 'a': bytes.push(0x07); break
+      case 'b': bytes.push(0x08); break
+      case 'f': bytes.push(0x0c); break
+      case 'n': bytes.push(0x0a); break
+      case 'r': bytes.push(0x0d); break
+      case 't': bytes.push(0x09); break
+      case 'v': bytes.push(0x0b); break
+      case '\\': bytes.push(0x5c); break
+      case '"': bytes.push(0x22); break
+      default:
+        if (next >= '0' && next <= '7') {
+          let octal = next
+          while (octal.length < 3 && index + 1 < inner.length && inner[index + 1] >= '0' && inner[index + 1] <= '7') {
+            octal += inner[index + 1]
+            index++
+          }
+          bytes.push(Number.parseInt(octal, 8))
+        } else {
+          literal += next
+        }
+    }
+  }
+  flush()
+  return Buffer.from(bytes).toString('utf8')
 }
 
 export function parsePorcelain(stdout: string): ChangedFile[] {
@@ -715,6 +777,70 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   }
 }
 
+/** Drop any trailing separator (but never the filesystem root itself). */
+function stripTrailingSep(target: string): string {
+  return target.length > 1 ? target.replace(/[\\/]+$/, '') : target
+}
+
+/**
+ * Realpath (falling back to `path.resolve`) with any trailing separator removed, so `/var` and
+ * `/private/var`, or `.worktrees/x/` and `.worktrees/x`, compare equal. Only the probed root and the
+ * registered worktree paths go through this — never an untracked entry, or a symlink pointing at a
+ * nested worktree would resolve to it and be wrongly whitelisted.
+ */
+function normalizeWorktreePath(target: string): string {
+  let resolved: string
+  try {
+    resolved = realpathSync(target)
+  } catch {
+    resolved = resolve(target)
+  }
+  return stripTrailingSep(resolved)
+}
+
+/** Windows paths compare case-insensitively; POSIX compares byte-for-byte. */
+function worktreePathKey(target: string): string {
+  return process.platform === 'win32' ? target.toLowerCase() : target
+}
+
+/**
+ * The registered worktrees nested *inside* the probed root (`git worktree list --porcelain`), minus
+ * the probed root itself. Only descendants matter: an untracked `.worktrees/<name>/` entry in the
+ * root's status can only name a worktree that lives under the root, and an ancestor worktree (when
+ * the probed path is itself a nested worktree) must never swallow its own untracked files.
+ *
+ * The output is blank-line-separated stanzas; a stanza carrying a `prunable` line names a worktree
+ * whose directory was deleted without `git worktree prune`, so its old path may since have been
+ * recreated as an ordinary directory — it is skipped rather than whitelisted. A failed command
+ * degrades to an empty list, so untracked entries are then reported untouched.
+ */
+async function nestedRegisteredWorktrees(
+  git: (args: string[]) => Promise<ExecFileResult>,
+  normalizedRoot: string,
+): Promise<string[]> {
+  let listed: ExecFileResult
+  try {
+    listed = await git(['worktree', 'list', '--porcelain'])
+  } catch {
+    return []
+  }
+  if (listed.code !== 0) return []
+  const rootKey = worktreePathKey(normalizedRoot)
+  const prefix = rootKey + sep
+  const nested: string[] = []
+  for (const stanza of listed.stdout.split(/\r?\n\r?\n/)) {
+    const lines = stanza.split('\n').map((line) => line.trim())
+    if (lines.some((line) => line.startsWith('prunable'))) continue
+    const worktreeLine = lines.find((line) => line.startsWith('worktree '))
+    if (!worktreeLine) continue
+    const raw = worktreeLine.slice('worktree '.length).trim()
+    if (raw.length === 0) continue
+    const key = worktreePathKey(normalizeWorktreePath(raw))
+    if (key !== rootKey && key.startsWith(prefix)) nested.push(key)
+  }
+  return nested
+}
+
 /**
  * Read-only Git probe of one worktree. A missing upstream, a detached HEAD or a path that is not a
  * repository degrades to explicit fields instead of an exception.
@@ -746,7 +872,25 @@ export async function probeGit(
     return { ...base, error: reason.slice(0, 300) || `git status 退出码 ${status.code}` }
   }
 
-  const changedFiles = parsePorcelain(status.stdout)
+  let changedFiles = parsePorcelain(status.stdout)
+  // A nested worktree Orca created under `<repo>/.worktrees/<name>` (when the repo does not ignore
+  // `.worktrees/`) surfaces as a single `?? .worktrees/<name>/` entry. Left alone it pins the main
+  // worktree permanently dirty and blocks closeout, so drop entries that name a registered nested
+  // worktree. Ordinary untracked files keep reporting dirty. Only probe when there is an untracked
+  // entry, and only trust `git worktree list` when it succeeds.
+  if (changedFiles.some((file) => file.code === '??')) {
+    const normalizedRoot = normalizeWorktreePath(path)
+    const nested = await nestedRegisteredWorktrees(git, normalizedRoot)
+    if (nested.length > 0) {
+      changedFiles = changedFiles.filter((file) => {
+        if (file.code !== '??') return true
+        // Lexical resolve against the normalized root — deliberately no realpath here, so a symlink
+        // entry pointing at a nested worktree is not dereferenced into a false whitelist match.
+        const entryKey = worktreePathKey(stripTrailingSep(resolve(normalizedRoot, file.path)))
+        return !nested.some((wt) => entryKey === wt || entryKey.startsWith(wt + sep))
+      })
+    }
+  }
   const branchResult = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
   const branch = branchResult.code === 0 ? branchResult.stdout.trim() || null : null
 

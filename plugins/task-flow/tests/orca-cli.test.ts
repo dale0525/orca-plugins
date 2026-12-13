@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -18,6 +19,7 @@ import {
   resolveActiveTerminal,
   resolveComspec,
   resolveOrcaBinary,
+  unquotePorcelainPath,
   type ExecFileFn,
   type ExecFileResult,
 } from '../src/orca-cli.ts'
@@ -43,6 +45,37 @@ function ok(stdout: string): ExecFileResult {
 
 function fail(stderr: string, code = 1): ExecFileResult {
   return { stdout: '', stderr, code }
+}
+
+/** A real ExecFileFn: actually shells out, so `probeGit` exercises the true git binary. */
+const realExecFile: ExecFileFn = async (file, args) => {
+  try {
+    const stdout = execFileSync(file, args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+    return { stdout, stderr: '', code: 0 }
+  } catch (error) {
+    const thrown = error as { stdout?: Buffer | string; stderr?: string; status?: number }
+    return {
+      stdout: thrown.stdout ? thrown.stdout.toString() : '',
+      stderr: thrown.stderr ?? '',
+      code: typeof thrown.status === 'number' ? thrown.status : 1,
+    }
+  }
+}
+
+function runGit(cwd: string, args: string[]): void {
+  execFileSync('git', ['-C', cwd, ...args], { stdio: ['ignore', 'ignore', 'pipe'] })
+}
+
+/** An initialised repo on a `main`-ish branch with one commit, so `git worktree add` has a base. */
+function makeGitRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-git-'))
+  runGit(root, ['init', '-q'])
+  runGit(root, ['config', 'user.email', 'test@example.com'])
+  runGit(root, ['config', 'user.name', 'Test'])
+  writeFileSync(join(root, 'README.md'), 'hello\n')
+  runGit(root, ['add', 'README.md'])
+  runGit(root, ['commit', '-qm', 'init'])
+  return root
 }
 
 test('every probe runs the real subcommand as an argument array, never a shell string', async () => {
@@ -181,6 +214,7 @@ test('worker stop, release and chat open are plain argument arrays with their ex
 test('a dirty worktree reports every changed file, the branch and the unpushed count', async () => {
   const { execFile, calls } = fakeExec((_file, args) => {
     if (args[2] === 'status') return ok(' M src/a.ts\n?? notes.md\nA  src/b.ts\n')
+    if (args[2] === 'worktree') return ok('')
     if (args[2] === 'rev-parse' && args[4] === '@{u}') return ok('origin/feat/x\n')
     if (args[2] === 'rev-parse') return ok('feat/x\n')
     return ok('2\t3\n')
@@ -197,7 +231,10 @@ test('a dirty worktree reports every changed file, the branch and the unpushed c
     { code: 'A', path: 'src/b.ts' },
   ])
   assert.deepEqual(calls[0]?.args, ['-C', '/repo/wt', 'status', '--porcelain=v1', '-uall'])
-  assert.deepEqual(calls[3]?.args, ['-C', '/repo/wt', 'rev-list', '--left-right', '--count', '@{u}...HEAD'])
+  assert.deepEqual(
+    calls.find((call) => call.args[2] === 'rev-list')?.args,
+    ['-C', '/repo/wt', 'rev-list', '--left-right', '--count', '@{u}...HEAD'],
+  )
 })
 
 test('a worktree without an upstream degrades to hasUpstream false and zero ahead', async () => {
@@ -229,6 +266,148 @@ test('porcelain parsing keeps rename targets and strips quotes', () => {
   ])
   assert.deepEqual(parsePorcelain('?? "with space.md"\n'), [{ code: '??', path: 'with space.md' }])
   assert.deepEqual(parsePorcelain(''), [])
+})
+
+test('probeGit ignores a registered nested worktree the repo does not gitignore', async () => {
+  const repo = makeGitRepo()
+  try {
+    runGit(repo, ['worktree', 'add', '.worktrees/feature-a', '-b', 'feature-a', '-q'])
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isRepo, true)
+    assert.equal(probe.isDirty, false)
+    assert.deepEqual(probe.changedFiles, [])
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit still flags an ordinary untracked file beside a nested worktree', async () => {
+  const repo = makeGitRepo()
+  try {
+    runGit(repo, ['worktree', 'add', '.worktrees/feature-a', '-b', 'feature-a', '-q'])
+    writeFileSync(join(repo, '.worktrees', 'stray.txt'), 'stray\n')
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isDirty, true)
+    assert.ok(probe.changedFiles.some((file) => file.code === '??' && file.path === '.worktrees/stray.txt'))
+    assert.equal(probe.changedFiles.some((file) => file.path.startsWith('.worktrees/feature-a')), false)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit ignores a nested worktree whose name has a space and Chinese characters', async () => {
+  const repo = makeGitRepo()
+  try {
+    // Force octal C-style quoting so the escape-decoding path is genuinely exercised, not bypassed.
+    runGit(repo, ['config', 'core.quotePath', 'true'])
+    runGit(repo, ['worktree', 'add', '.worktrees/feat 中文', '-b', 'feat-zh', '-q'])
+    const rawStatus = execFileSync('git', ['-C', repo, 'status', '--porcelain=v1', '-uall'], { encoding: 'utf8' })
+    assert.match(rawStatus, /\\[0-7]{3}/, 'core.quotePath makes git emit an octal-escaped UTF-8 path')
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isDirty, false)
+    assert.deepEqual(probe.changedFiles, [])
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit still reports a real change on the main worktree beside a nested worktree', async () => {
+  const repo = makeGitRepo()
+  try {
+    runGit(repo, ['worktree', 'add', '.worktrees/feature-a', '-b', 'feature-a', '-q'])
+    writeFileSync(join(repo, 'README.md'), 'hello\nmore\n')
+    writeFileSync(join(repo, 'plain.txt'), 'plain\n')
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isDirty, true)
+    assert.deepEqual(probe.changedFiles.map((file) => file.path).sort(), ['README.md', 'plain.txt'])
+    assert.equal(probe.changedFiles.some((file) => file.path.startsWith('.worktrees/')), false)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit never filters the probed worktree\'s own untracked files', async () => {
+  const repo = makeGitRepo()
+  try {
+    const child = join(repo, '.worktrees', 'feature-a')
+    runGit(repo, ['worktree', 'add', '.worktrees/feature-a', '-b', 'feature-a', '-q'])
+    writeFileSync(join(child, 'child-new.txt'), 'x\n')
+    const probe = await probeGit(realExecFile, child)
+    assert.equal(probe.isDirty, true)
+    assert.ok(probe.changedFiles.some((file) => file.path === 'child-new.txt'))
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit never whitelists an untracked symlink that points at a nested worktree', async () => {
+  const repo = makeGitRepo()
+  try {
+    runGit(repo, ['worktree', 'add', '.worktrees/feature-a', '-b', 'feature-a', '-q'])
+    // A lexical match must not dereference this symlink into the registered worktree.
+    symlinkSync(join('.worktrees', 'feature-a'), join(repo, 'link-to-wt'))
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isDirty, true)
+    assert.ok(probe.changedFiles.some((file) => file.code === '??' && file.path === 'link-to-wt'))
+    assert.equal(probe.changedFiles.some((file) => file.path.startsWith('.worktrees/feature-a')), false)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit does not whitelist a prunable worktree whose old path was recreated as a plain dir', async () => {
+  const repo = makeGitRepo()
+  try {
+    const wt = join(repo, '.worktrees', 'feature-a')
+    runGit(repo, ['worktree', 'add', '.worktrees/feature-a', '-b', 'feature-a', '-q'])
+    // Delete the worktree directory WITHOUT `git worktree prune`, then recreate it as a plain dir.
+    rmSync(wt, { recursive: true, force: true })
+    mkdirSync(wt, { recursive: true })
+    writeFileSync(join(wt, 'file.txt'), 'stray\n')
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isDirty, true)
+    assert.ok(probe.changedFiles.some((file) => file.path === '.worktrees/feature-a/file.txt'))
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit keeps an untracked .worktrees/foobar dir beside a registered .worktrees/foo', async () => {
+  const repo = makeGitRepo()
+  try {
+    runGit(repo, ['worktree', 'add', '.worktrees/foo', '-b', 'foo', '-q'])
+    mkdirSync(join(repo, '.worktrees', 'foobar'), { recursive: true })
+    writeFileSync(join(repo, '.worktrees', 'foobar', 'a.txt'), 'x\n')
+    const probe = await probeGit(realExecFile, repo)
+    assert.equal(probe.isDirty, true)
+    assert.ok(probe.changedFiles.some((file) => file.path === '.worktrees/foobar/a.txt'))
+    assert.equal(probe.changedFiles.some((file) => file.path.startsWith('.worktrees/foo/')), false)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('probeGit degrades to no filtering when git worktree list fails', async () => {
+  const { execFile } = fakeExec((_file, args) => {
+    if (args[2] === 'status') return ok('?? .worktrees/feature-a/\n')
+    if (args[2] === 'worktree') return fail('worktree list exploded')
+    if (args[2] === 'rev-parse' && args[4] === '@{u}') return fail('no upstream')
+    if (args[2] === 'rev-parse') return ok('main\n')
+    return fail('unexpected git call')
+  })
+  const probe = await probeGit(execFile, '/repo/wt')
+  assert.equal(probe.isDirty, true)
+  assert.ok(probe.changedFiles.some((file) => file.code === '??' && file.path === '.worktrees/feature-a/'))
+})
+
+test('unquotePorcelainPath decodes quotes, backslashes, tabs and octal UTF-8', () => {
+  assert.equal(unquotePorcelainPath('plain/path'), 'plain/path')
+  assert.equal(unquotePorcelainPath('"a b/c.txt"'), 'a b/c.txt')
+  assert.equal(unquotePorcelainPath('"quote\\"inside"'), 'quote"inside')
+  assert.equal(unquotePorcelainPath('"back\\\\slash"'), 'back\\slash')
+  assert.equal(unquotePorcelainPath('"tab\\there"'), 'tab\there')
+  // Octal UTF-8 for 中 (e4 b8 ad) and 文 (e6 96 87).
+  assert.equal(unquotePorcelainPath('".worktrees/feat \\344\\270\\255\\346\\226\\207/"'), '.worktrees/feat 中文/')
 })
 
 test('the binding table parser reads a Markdown table and skips anything else', () => {
