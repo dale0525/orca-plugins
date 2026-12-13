@@ -18,6 +18,43 @@
       ],
       "releases": [
         {
+          "version": "0.3.1",
+          "commit": "708146311ee4fd3f722e1d47c908bc5511a63dfe",
+          "contentHash": "6849a34a004b548076cdf23c8ac096b7ce762b26a36dbd1d5d818ffc5fb11ea5",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Bot 同步管理",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Bot 同步管理"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：刷新远端与本机差异"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：查看同步与待应用状态"
+            },
+            {
+              "kind": "commands",
+              "name": "Bot 同步管理：检查 Git 与 Magpie 环境"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Bot 同步"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "secrets:own",
+            "notifications:show"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.3.0",
           "commit": "ce926166a48a31cc5c5c3170d10c435301428575",
           "contentHash": "4c1bb6eec38b65f8b71c4cba1490fcc8638cc51d246c611a10e0265de315d49e",
@@ -647,6 +684,81 @@
         "community"
       ],
       "releases": [
+        {
+          "version": "0.4.1",
+          "commit": "30cbf2afeb73dbcbd3028b8fcbfea5d5ea382364",
+          "contentHash": "45c47207afe553cc2fdb0c722d3a9874ae123446256d07c2d9c085f5b84b557c",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Task Flow",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Task Flow"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开右侧会话关联面板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开全宽 5 列泳道看板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：立即刷新"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "customEditors",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "newFiles",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Task Flow"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "workspace:write",
+            "agent:read",
+            "notifications:show"
+          ],
+          "fileTypes": [
+            "taskflow"
+          ],
+          "editorFileTypes": [
+            "taskflow"
+          ],
+          "license": "MIT"
+        },
         {
           "version": "0.4.0",
           "commit": "8c74c6a0e720416b2f82f82a61f42f3fb28934fb",
