@@ -20,11 +20,13 @@ import type { PwLocator, PwPage } from './playwright-loader.ts'
 
 import type {
   ActionResult,
+  ColorScheme,
   ElementRef,
   Expectation,
   Finding,
   ProbeName,
 } from './driver.ts'
+import { PROBE_NAMES } from './driver.ts'
 
 export type { ActionResult, Expectation }
 
@@ -152,13 +154,13 @@ export async function resolveTarget(
  * @param page - the live page.
  * @param action - the action to take.
  * @param target - element index or text/CSS target; unused by `press`.
- * @param value - input text for `fill`, key name for `press`.
+ * @param value - input text for `fill`, the option for `select`, key name for `press`.
  * @param elements - the run's last element table.
  * @returns what was addressed and whether the page changed.
  */
 export async function performAction(
   page: PwPage,
-  action: 'click' | 'fill' | 'press' | 'scroll' | 'hover',
+  action: 'click' | 'fill' | 'select' | 'press' | 'scroll' | 'hover',
   target: TargetRef | undefined,
   value: string | undefined,
   elements: readonly ElementRef[],
@@ -181,6 +183,8 @@ export async function performAction(
   } else if (action === 'fill') {
     if (value === undefined) throw new Error('ux_audit: fill requires a value.')
     await locator.fill(value, { timeout: 10_000 })
+  } else if (action === 'select') {
+    await selectOption(locator, value)
   } else if (action === 'hover') {
     await locator.hover({ timeout: 10_000 })
   } else {
@@ -189,6 +193,42 @@ export async function performAction(
 
   const after = await page.content()
   return { target: label, changed: before !== after }
+}
+
+/**
+ * Pick one option of a native `<select>`, by option value first and visible label second.
+ *
+ * The match is decided inside the page rather than by guessing: a select whose option values are
+ * ids (`value="7"`) is normally addressed by its visible label ("北京"), and passing the label to
+ * `selectOption({ value })` would silently fail.
+ *
+ * @param locator - the resolved `<select>`.
+ * @param value - the option value or its visible label.
+ * @throws when the element is not a native select or no option matches.
+ */
+async function selectOption(locator: PwLocator, value: string | undefined): Promise<void> {
+  if (value === undefined || value === '') {
+    throw new Error('ux_audit: select requires a value: the option value or its visible label.')
+  }
+  const match = await locator.evaluate((element, wanted) => {
+    if (!(element instanceof HTMLSelectElement)) return 'not-a-select'
+    const options = Array.from(element.options)
+    if (options.some((option) => option.value === wanted)) return 'value'
+    if (options.some((option) => (option.textContent ?? '').trim() === wanted)) return 'label'
+    return options.map((option) => `${option.value}="${(option.textContent ?? '').trim()}"`).join(', ') || 'no options'
+  }, value)
+  if (match === 'not-a-select') {
+    throw new Error('ux_audit: select only supports a native <select> element; use click on a custom dropdown.')
+  }
+  if (match === 'value') {
+    await locator.selectOption({ value }, { timeout: 10_000 })
+    return
+  }
+  if (match === 'label') {
+    await locator.selectOption({ label: value }, { timeout: 10_000 })
+    return
+  }
+  throw new Error(`ux_audit: no <option> of the select matches "${value}"; available: ${match}.`)
 }
 
 /**
@@ -205,9 +245,8 @@ export async function checkExpectation(
   consoleErrorCount: number,
 ): Promise<string | undefined> {
   if (expect.visible !== undefined) {
-    const locator = page.getByText(expect.visible, { exact: false })
-    const count = await locator.count()
-    if (count === 0) return `expected "${expect.visible}" to be visible, but nothing matched`
+    const reason = await visibilityFailure(page, expect.visible)
+    if (reason !== undefined) return reason
   }
   if (expect.text !== undefined) {
     const body = await page.evaluate(() => document.body.innerText)
@@ -223,24 +262,90 @@ export async function checkExpectation(
   return undefined
 }
 
+/**
+ * Whether any of the first few matched nodes is really painted.
+ *
+ * `count()` only proves a node exists: a `display: none` or `visibility: hidden` node still
+ * matches its text, so an existence check would report a hidden control as present and pass a
+ * regression that hid it.
+ *
+ * @param locator - the candidate locator.
+ * @returns how many matched and whether at least one is visible.
+ */
+async function visibility(locator: PwLocator): Promise<{ count: number; visible: boolean }> {
+  const count = await locator.count()
+  const limit = Math.min(count, 20)
+  for (let index = 0; index < limit; index += 1) {
+    if (await locator.nth(index).isVisible()) return { count, visible: true }
+  }
+  return { count, visible: false }
+}
+
+/**
+ * Explain why `expect.visible` did not hold, or return undefined when it did.
+ *
+ * Text first (what a flow usually names), then the string as a CSS selector: a flow that targets
+ * `#dialog` should not have to switch syntax just because the target is an element rather than
+ * a label.
+ *
+ * @param page - the live page.
+ * @param text - the text or selector the flow expects to see.
+ * @returns the failure reason, or undefined when something matched and is visible.
+ */
+async function visibilityFailure(page: PwPage, text: string): Promise<string | undefined> {
+  const byText = await visibility(page.getByText(text, { exact: false }))
+  if (byText.visible) return undefined
+  if (byText.count > 0) {
+    return `expected "${text}" to be visible, but all ${byText.count} matched element(s) are hidden`
+  }
+  let bySelector: PwLocator | undefined
+  let bySelectorResult: { count: number; visible: boolean } | undefined
+  try {
+    bySelector = page.locator(text)
+    bySelectorResult = await visibility(bySelector)
+  } catch {
+    // Not a selector either: the text simply is not on the page.
+    bySelectorResult = undefined
+  }
+  if (bySelectorResult?.visible === true) return undefined
+  if (bySelectorResult !== undefined && bySelectorResult.count > 0) {
+    return `expected "${text}" to be visible, but all ${bySelectorResult.count} matched element(s) are hidden`
+  }
+  return `expected "${text}" to be visible, but nothing matched`
+}
+
+/** The actions a flow step can name. */
+export const FLOW_ACTIONS = [
+  'goto',
+  'viewport',
+  'colorScheme',
+  'click',
+  'fill',
+  'select',
+  'press',
+  'scroll',
+  'hover',
+  'hotkey',
+  'swipe',
+  'rotate',
+  'wait',
+  'assert',
+] as const
+
+/** One accepted flow action. */
+export type FlowAction = (typeof FLOW_ACTIONS)[number]
+
+/** The screenshot policies a step accepts. */
+export const FLOW_SCREENSHOTS = ['none', 'viewport', 'full'] as const
+
 /** One step of a replayable flow. */
 export type FlowStep = {
   readonly name: string
-  readonly action:
-    | 'goto'
-    | 'viewport'
-    | 'click'
-    | 'fill'
-    | 'press'
-    | 'scroll'
-    | 'hover'
-    | 'hotkey'
-    | 'swipe'
-    | 'rotate'
-    | 'wait'
-    | 'assert'
+  readonly action: FlowAction
   readonly url?: string
   readonly viewport?: 'desktop' | 'tablet' | 'mobile' | { readonly width: number; readonly height: number }
+  /** Colour scheme a `colorScheme` step switches to. */
+  readonly colorScheme?: ColorScheme
   readonly target?: string | number
   readonly value?: string
   readonly key?: string
@@ -255,6 +360,134 @@ export type FlowStep = {
   readonly probe?: readonly ProbeName[]
   readonly screenshot?: 'none' | 'viewport' | 'full'
   readonly refreshTree?: boolean
+}
+
+/** The viewport presets a step may name. */
+const STEP_VIEWPORTS = ['desktop', 'tablet', 'mobile'] as const
+
+/** The directions an action may name. */
+const STEP_DIRECTIONS = ['up', 'down', 'left', 'right'] as const
+
+/** The colour schemes a step may switch to. */
+const STEP_COLOR_SCHEMES = ['light', 'dark'] as const
+
+/**
+ * Validate one flow step array before it reaches a driver.
+ *
+ * The MCP server does not enforce `inputSchema`, so an unknown action or a string where a number
+ * belongs would otherwise reach a driver and fail with a much less actionable error (or silently
+ * do the wrong thing). Inline steps and flow files run through this same check, so a flow file
+ * cannot smuggle in a shape the inline path would reject.
+ *
+ * @param steps - the raw value from the tool call or the flow file.
+ * @param label - what to call the array in an error message.
+ * @returns the steps, narrowed.
+ * @throws when any step is malformed.
+ */
+export function validateFlowSteps(steps: unknown, label = 'steps'): FlowStep[] {
+  if (!Array.isArray(steps) || steps.length === 0) {
+    throw new Error(`ux_audit: ux_run_flow needs a non-empty ${label} array.`)
+  }
+  for (const [index, raw] of steps.entries()) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error(`ux_audit: step ${index} must be an object.`)
+    }
+    const step = raw as Record<string, unknown>
+    if (typeof step.name !== 'string' || step.name === '') {
+      throw new Error(`ux_audit: step ${index} has no name; every step needs one for the report.`)
+    }
+    if (typeof step.action !== 'string' || !FLOW_ACTIONS.includes(step.action as FlowAction)) {
+      throw new Error(
+        `ux_audit: step ${index} action must be one of ${FLOW_ACTIONS.join(', ')}; got "${String(step.action)}".`,
+      )
+    }
+    if (step.url !== undefined && typeof step.url !== 'string') {
+      throw new Error(`ux_audit: step ${index} url must be a string.`)
+    }
+    if (step.viewport !== undefined) {
+      if (typeof step.viewport === 'string') {
+        if (!STEP_VIEWPORTS.includes(step.viewport as (typeof STEP_VIEWPORTS)[number])) {
+          throw new Error(`ux_audit: step ${index} viewport must be one of ${STEP_VIEWPORTS.join(', ')}.`)
+        }
+      } else if (typeof step.viewport === 'object' && step.viewport !== null && !Array.isArray(step.viewport)) {
+        const viewport = step.viewport as Record<string, unknown>
+        for (const side of ['width', 'height'] as const) {
+          const value = viewport[side]
+          if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+            throw new Error(`ux_audit: step ${index} viewport.${side} must be a positive integer.`)
+          }
+        }
+      } else {
+        throw new Error(`ux_audit: step ${index} viewport must be a preset name or {width,height}.`)
+      }
+    }
+    if (step.colorScheme !== undefined) {
+      if (typeof step.colorScheme !== 'string' || !STEP_COLOR_SCHEMES.includes(step.colorScheme as ColorScheme)) {
+        throw new Error(`ux_audit: step ${index} colorScheme must be "light" or "dark".`)
+      }
+    }
+    if (step.action === 'colorScheme' && step.colorScheme === undefined) {
+      throw new Error(`ux_audit: step ${index} is a colorScheme step and needs a colorScheme value.`)
+    }
+    if (step.target !== undefined && typeof step.target !== 'string' && typeof step.target !== 'number') {
+      throw new Error(`ux_audit: step ${index} target must be a string or number.`)
+    }
+    if (step.value !== undefined && typeof step.value !== 'string') {
+      throw new Error(`ux_audit: step ${index} value must be a string.`)
+    }
+    if (step.key !== undefined && typeof step.key !== 'string') {
+      throw new Error(`ux_audit: step ${index} key must be a string.`)
+    }
+    if (step.keys !== undefined) {
+      if (!Array.isArray(step.keys) || step.keys.some((item) => typeof item !== 'string')) {
+        throw new Error(`ux_audit: step ${index} keys must be an array of strings.`)
+      }
+    }
+    for (const field of ['x', 'y', 'amount', 'durationMs', 'ms'] as const) {
+      const value = step[field]
+      if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) {
+        throw new Error(`ux_audit: step ${index} ${field} must be a finite number.`)
+      }
+    }
+    if (step.direction !== undefined) {
+      if (typeof step.direction !== 'string' || !STEP_DIRECTIONS.includes(step.direction as (typeof STEP_DIRECTIONS)[number])) {
+        throw new Error(`ux_audit: step ${index} direction must be one of ${STEP_DIRECTIONS.join(', ')}.`)
+      }
+    }
+    if (step.probe !== undefined) {
+      if (!Array.isArray(step.probe)) throw new Error(`ux_audit: step ${index} probe must be an array of probe names.`)
+      for (const item of step.probe) {
+        if (typeof item !== 'string' || !PROBE_NAMES.includes(item as ProbeName)) {
+          throw new Error(`ux_audit: unknown probe "${String(item)}" in step ${index}; use ${PROBE_NAMES.join(', ')}.`)
+        }
+      }
+    }
+    if (step.screenshot !== undefined) {
+      if (typeof step.screenshot !== 'string' || !FLOW_SCREENSHOTS.includes(step.screenshot as (typeof FLOW_SCREENSHOTS)[number])) {
+        throw new Error(`ux_audit: step ${index} screenshot must be one of ${FLOW_SCREENSHOTS.join(', ')}.`)
+      }
+    }
+    if (step.refreshTree !== undefined && typeof step.refreshTree !== 'boolean') {
+      throw new Error(`ux_audit: step ${index} refreshTree must be a boolean.`)
+    }
+    if (step.expect !== undefined) {
+      if (typeof step.expect !== 'object' || step.expect === null || Array.isArray(step.expect)) {
+        throw new Error(`ux_audit: step ${index} expect must be an object.`)
+      }
+      // Checked here rather than in the interpolator: a non-string expectation would otherwise
+      // surface as a bare `TypeError` from `String.prototype.replace`.
+      const expect = step.expect as Record<string, unknown>
+      for (const field of ['visible', 'text', 'url'] as const) {
+        if (expect[field] !== undefined && typeof expect[field] !== 'string') {
+          throw new Error(`ux_audit: step ${index} expect.${field} must be a string.`)
+        }
+      }
+      if (expect.noError !== undefined && typeof expect.noError !== 'boolean') {
+        throw new Error(`ux_audit: step ${index} expect.noError must be a boolean.`)
+      }
+    }
+  }
+  return steps as FlowStep[]
 }
 
 /**

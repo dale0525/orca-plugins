@@ -131,6 +131,8 @@ const FAKE_CONTEXT: PwBrowserContext = {
   newCDPSession: async () => {
     throw new Error('unused')
   },
+  routeFromHAR: async () => undefined,
+  route: async () => undefined,
   close: async () => undefined,
 }
 

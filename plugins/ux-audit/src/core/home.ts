@@ -14,8 +14,10 @@
  *
  * @module ux-audit/home
  */
-import { homedir } from 'node:os'
-import { join, posix, resolve, win32 } from 'node:path'
+import { rmSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join, posix, resolve, sep, win32 } from 'node:path'
 
 import type { UxAuditConfig } from './config.ts'
 
@@ -112,9 +114,115 @@ export function isProfileLockError(message: string): boolean {
  * The actionable message for a held profile directory.
  *
  * @param profileDir - the directory that could not be opened.
+ * @param profileName - the named profile, when the run asked for one.
  * @returns a message naming the fix.
  */
-export function profileLockMessage(profileDir: string): string {
-  return `ux_audit: Chrome profile 目录已被另一进程占用（${profileDir}）。`
-    + '请先调用 ux_close 或关闭正在运行的审计浏览器，或在 Orca 设置中指定独立的 profileDir。'
+export function profileLockMessage(profileDir: string, profileName?: string): string {
+  const subject = profileName === undefined ? 'Chrome profile 目录' : `命名 profile "${profileName}"`
+  return `ux_audit: ${subject}已被另一进程占用（${profileDir}）。`
+    + '请先调用 ux_close 释放该会话，或换一个 profileName；'
+    + '省略 profileName 时会使用独立的临时 profile，不会与其他会话争抢。'
+}
+
+/** The shape a `profileName` must have: a single path segment, never a path. */
+const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u
+
+/** Windows device names that are not usable as a directory name. */
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu
+
+/**
+ * Resolve a named profile directory under `<root>/profiles/`.
+ *
+ * A profile name is a directory name the caller chooses, so it is validated twice: the shape
+ * regex admits one segment only, and the resolved path is checked to still live under
+ * `<root>/profiles` — a name like `../..` must never reach the user's home directory.
+ *
+ * @param homeRoot - the plugin's data root.
+ * @param profileName - the name from the tool call or the flow file.
+ * @returns the absolute profile directory.
+ * @throws when the name is not a single safe path segment.
+ */
+export function resolveNamedProfileDir(homeRoot: string, profileName: string): string {
+  if (typeof profileName !== 'string' || !PROFILE_NAME_RE.test(profileName)) {
+    throw new Error(
+      `ux_audit: profileName "${String(profileName)}" is not a valid name; `
+      + 'use letters, digits, dot, dash or underscore, starting with a letter or digit (max 64).',
+    )
+  }
+  if (profileName === '.' || profileName === '..' || profileName.endsWith('.') || WINDOWS_RESERVED_RE.test(profileName)) {
+    throw new Error(`ux_audit: profileName "${profileName}" is a reserved name; pick another one.`)
+  }
+  const profilesRoot = join(homeRoot, 'profiles')
+  const target = resolve(profilesRoot, profileName)
+  const prefix = resolve(profilesRoot) + sep
+  if (!target.startsWith(prefix)) {
+    throw new Error(`ux_audit: profileName "${profileName}" escapes the profiles directory.`)
+  }
+  return target
+}
+
+/**
+ * Temporary directories this process created and still owns.
+ *
+ * Registered so a crash or a `deactivate()` that runs out of budget still removes the browser
+ * profile and the raw HAR — the raw HAR holds the very credentials the sanitised one removed.
+ */
+const ephemeralDirs = new Set<string>()
+let exitHookInstalled = false
+
+/** Remove every tracked temporary directory, synchronously, from the process `exit` hook. */
+function cleanupAllEphemeralDirsSync(): void {
+  for (const dir of ephemeralDirs) {
+    try {
+      // `rmSync`, not `rm`: an `exit` handler cannot await.
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Best effort: the process is already going away.
+    }
+  }
+  ephemeralDirs.clear()
+}
+
+/**
+ * Create a temporary directory that is cleaned up even if the plugin is torn down.
+ *
+ * @param prefix - the `mkdtemp` prefix, which names the purpose in `/tmp`.
+ * @returns the absolute directory.
+ */
+export async function createEphemeralDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  ephemeralDirs.add(dir)
+  if (!exitHookInstalled) {
+    exitHookInstalled = true
+    process.once('exit', cleanupAllEphemeralDirsSync)
+  }
+  return dir
+}
+
+/**
+ * Delete one temporary directory and forget it.
+ *
+ * Windows keeps a handle open for a moment after Chrome exits, so an `EBUSY`/`EPERM` is retried
+ * twice; anything else is a real failure the caller reports.
+ *
+ * @param dir - a directory returned by {@link createEphemeralDir}.
+ */
+export async function removeEphemeralDir(dir: string): Promise<void> {
+  let lastError: unknown
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await rm(dir, { recursive: true, force: true, maxRetries: 0 })
+      ephemeralDirs.delete(dir)
+      return
+    } catch (error) {
+      lastError = error
+      const code = (error as { code?: unknown } | undefined)?.code
+      if (code !== 'EBUSY' && code !== 'EPERM') break
+      // Only a retry that will actually happen is worth waiting for.
+      if (attempt < 2) await new Promise((resolveDelay) => setTimeout(resolveDelay, 150))
+    }
+  }
+  // Deliberately kept in `ephemeralDirs`: the process `exit` hook gets one more synchronous try,
+  // and dropping it here would silently give up on a directory that still holds a credential.
+  throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }

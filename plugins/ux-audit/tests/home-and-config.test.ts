@@ -3,16 +3,20 @@
  * and the settings → environment → home precedence.
  */
 import assert from 'node:assert/strict'
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 import { CONFIG_DEFAULTS, normalizeSettings } from '../src/core/config.ts'
 import {
+  createEphemeralDir,
   expandHomePath,
   isProfileLockError,
   profileLockMessage,
+  removeEphemeralDir,
   resolveAdbBin,
   resolveAuditHome,
+  resolveNamedProfileDir,
 } from '../src/core/home.ts'
 
 test('an empty settings record resolves to the documented defaults', () => {
@@ -142,4 +146,57 @@ test('a held Chrome profile is recognised and explained', () => {
   const message = profileLockMessage('/data/profile')
   assert.ok(message.includes('/data/profile'))
   assert.ok(message.includes('ux_close'))
+})
+
+test('a named profile resolves under <root>/profiles and never escapes it', () => {
+  assert.equal(
+    resolveNamedProfileDir('/data/ux', 'work'),
+    join(resolve('/data/ux'), 'profiles', 'work'),
+  )
+  assert.equal(
+    resolveNamedProfileDir('/data/ux', 'test-login_1'),
+    join(resolve('/data/ux'), 'profiles', 'test-login_1'),
+  )
+
+  for (const bad of ['', '.', '..', '../evil', 'a/b', 'a\\b', '.hidden', '-dash', 'a b', 'x'.repeat(65), 'a\u0000b', 'work.', 'a..']) {
+    assert.throws(() => resolveNamedProfileDir('/data/ux', bad), /profileName/u, `"${bad}" must be refused`)
+  }
+  for (const reserved of ['CON', 'nul', 'com1', 'LPT9']) {
+    assert.throws(() => resolveNamedProfileDir('/data/ux', reserved), /reserved name/u, `${reserved} is a device name`)
+  }
+})
+
+test('a held named profile is explained with the profile it names', () => {
+  const message = profileLockMessage('/data/ux/profiles/work', 'work')
+  assert.ok(message.includes('work'))
+  assert.ok(message.includes('/data/ux/profiles/work'))
+  assert.ok(message.includes('ux_close'))
+  assert.ok(message.includes('临时 profile'), 'the message points at the isolated alternative')
+})
+
+test('a temporary directory is created, tracked and removed', async () => {
+  const dir = await createEphemeralDir('ux-audit-test-')
+  assert.ok(existsSync(dir))
+  await removeEphemeralDir(dir)
+  assert.equal(existsSync(dir), false, 'the directory is gone, not merely emptied')
+  // Removing it twice is not an error: a failed open may clean up the same directory twice.
+  await removeEphemeralDir(dir)
+})
+
+test('a removal that fails is reported and can be retried', async () => {
+  const dir = await createEphemeralDir('ux-audit-test-stuck-')
+  writeFileSync(join(dir, 'keep.txt'), 'x')
+  // A non-writable directory cannot have its children unlinked, so `rm -rf` fails on the entry.
+  chmodSync(dir, 0o500)
+  try {
+    const started = Date.now()
+    await assert.rejects(removeEphemeralDir(dir), /ux-audit|EACCES|EPERM|permission/iu)
+    // Three attempts with a pause between them, and no fourth pause after the last failure.
+    assert.ok(Date.now() - started < 950, 'the retries are bounded')
+    assert.equal(existsSync(dir), true, 'the directory survives a failed removal for the exit fallback')
+  } finally {
+    chmodSync(dir, 0o700)
+  }
+  await removeEphemeralDir(dir)
+  assert.equal(existsSync(dir), false, 'the retry succeeds once the directory is removable again')
 })

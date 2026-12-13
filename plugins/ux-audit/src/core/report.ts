@@ -208,15 +208,17 @@ export async function writeReport(
  *
  * @param runsRoot - the `runs/` directory of the data root.
  * @param retentionDays - days to keep; `0` disables pruning.
- * @param activeRunId - the run to spare.
+ * @param activeRunIds - the runs to spare; several runs can be open at once, and deleting one of
+ *   them would remove the screenshots a live run is still writing into.
  * @returns the directories removed.
  */
 export async function pruneRuns(
   runsRoot: string,
   retentionDays: number,
-  activeRunId: string,
+  activeRunIds: string | ReadonlySet<string>,
 ): Promise<string[]> {
   if (retentionDays <= 0) return []
+  const spared = typeof activeRunIds === 'string' ? new Set([activeRunIds]) : activeRunIds
   let entries: string[]
   try {
     entries = await readdir(runsRoot)
@@ -226,7 +228,7 @@ export async function pruneRuns(
   const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000
   const removed: string[] = []
   for (const entry of entries) {
-    if (entry === activeRunId) continue
+    if (spared.has(entry)) continue
     const path = join(runsRoot, entry)
     try {
       const info = await stat(path)

@@ -1,15 +1,21 @@
 /**
- * The eight model-facing tools: schemas, instructions, handlers, and the session they drive.
+ * The nine model-facing tools: schemas, instructions, handlers, and the session they drive.
  *
- * Every tool body runs inside `session.exclusive()`, so an idle close or a cross-target switch can
- * never tear a driver down mid-operation. Two rules the tool layer owns rather than leaves to the
- * driver:
+ * Every tool body runs inside `session.exclusive(runId, …)`, so an idle close can never tear a
+ * driver down mid-operation, and two runs stay genuinely parallel instead of queueing behind each
+ * other. A run is named explicitly whenever several are open; a call that omits `runId` while two
+ * runs are live is an error rather than a guess, because acting on the wrong page is worse than
+ * asking.
+ *
+ * Three rules the tool layer owns rather than leaves to a driver:
  *
  *  - **One result inlines at most {@link MAX_INLINE_IMAGES} images.** Every capture is still
  *    written to disk and the value carries its path, so nothing is lost when the cap is hit.
  *  - **The probe default is `driver.capabilities.probes`**, not the full name list: a driver runs
  *    the probes it can actually decide, and an explicitly requested probe it cannot decide lands
  *    in `inconclusive`, never a fabricated pass.
+ *  - **A replay that missed anything failed.** `replayMisses` is never a footnote: an unrecorded
+ *    request means the run was not the offline run it claimed to be.
  *
  * The factory shape (`createUxAuditTools(deps)`) is what makes the toolset testable without a
  * browser and reusable by both the worker and an end-to-end harness.
@@ -17,12 +23,13 @@
  * @module ux-audit/mcp/tools
  */
 import { writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, extname, join, resolve } from 'node:path'
 
 import type { UxAuditConfig } from '../core/config.ts'
 import type {
   ActionName,
   AuditDriver,
+  ColorScheme,
   DriverCallContext,
   DriverShotOptions,
   Finding,
@@ -35,9 +42,24 @@ import type {
 } from '../core/driver.ts'
 import { ACTION_NAMES, PROBE_NAMES, STRESS_MODES } from '../core/driver.ts'
 import type { FlowStep, StepOutcome } from '../core/flow.ts'
-import { resolveAuditHome } from '../core/home.ts'
+import { validateFlowSteps } from '../core/flow.ts'
+import {
+  interpolateFlow,
+  loadFlowFile,
+  discoverFlowFiles,
+  type FlowDocument,
+  type LoadedFlow,
+} from '../core/flow-file.ts'
+import {
+  resolveNetworkConfig,
+  validateHarPath,
+  type HarSaveResult,
+  type NetworkMode,
+  type ReplayMiss,
+} from '../core/har.ts'
+import { expandHomePath, resolveAuditHome } from '../core/home.ts'
 import { ensureRunDirs, pruneRuns, writeReport } from '../core/report.ts'
-import { AuditSession, type AuditRun } from '../core/session.ts'
+import { AuditSession, type AuditRun, type CloseOutcome } from '../core/session.ts'
 import { MAX_INLINE_IMAGES } from '../core/shots.ts'
 import { AndroidDriver } from '../drivers/android.ts'
 import { IosDriver } from '../drivers/ios.ts'
@@ -52,9 +74,13 @@ export const DESKTOP_UNSUPPORTED =
 /** The rules handed to the model when it loads this toolset. */
 export const INSTRUCTIONS = [
   'Call ux_open first; it returns a runId and an element table. Default targetType is "web" (needs url); use "cdp", "android" or "ios" for other surfaces. Native desktop windows are outside this plugin: use orca-computer-use.',
+  'Every ux_open creates a new isolated run with its own temporary browser profile; name the run with runId as soon as more than one is open, since a call that omits runId while several runs are live is an error.',
+  'Pass profileName to reuse one persistent profile across runs (e.g. to keep a login); omit it to get a throwaway profile that is deleted when the run closes.',
   'Address elements by their index in that table, by visible text, or by screenshot pixel coordinates via x/y.',
   'ux_act refreshes the element table; indices from an older table may be stale.',
   'Probes the driver cannot decide come back under "inconclusive", never as a silent pass.',
+  'ux_run_flow replays inline steps or a flowPath file; pass vars to fill {{placeholders}} in either form. ux_run_suite runs a directory of flow files as an isolated regression suite.',
+  'networkMode "record" saves a sanitized HAR (cookies, tokens and credentials are stripped); networkMode "replay" serves the run from that HAR with no network at all, and any unrecorded request is reported in replayMisses as a failure.',
   'Screenshots are written under the run directory and returned inline as MCP image content blocks (at most 4 per result).',
   'Finish with ux_report, then ux_close to release the target.',
 ].join('\n')
@@ -81,8 +107,11 @@ interface ShotMeta {
 /** What the status bar shows about the session. */
 export type SessionState = {
   readonly active: boolean
+  /** How many runs are live; the status bar shows the count once there is more than one. */
+  readonly count: number
   readonly kind: TargetKind | null
   readonly runId: string | null
+  readonly runs: readonly { readonly runId: string; readonly kind: TargetKind }[]
 }
 
 /** Services the toolset needs. */
@@ -102,8 +131,14 @@ export type UxAuditTools = {
   readonly instructions: string
   readonly session: AuditSession
   callTool(name: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<CallToolResult>
-  /** Close the active run (or the one named); used by the `uxAudit.closeSession` command. */
-  closeSession(runId?: string): Promise<{ closed: boolean; runId: string }>
+  /** Close one run, or every run when no id is given; used by `uxAudit.closeSession`. */
+  closeSession(runId?: string): Promise<{
+    closed: boolean
+    runId: string
+    closedRunIds: string[]
+    /** Why a requested HAR was not written; the caller must not report a clean close. */
+    harError?: string
+  }>
   dispose(): Promise<void>
 }
 
@@ -111,10 +146,8 @@ const TARGET_KINDS = ['web', 'cdp', 'desktop', 'android', 'ios'] as const
 const VIEWPORT_NAMES = ['desktop', 'tablet', 'mobile'] as const
 const DIRECTIONS = ['up', 'down', 'left', 'right'] as const
 const SHOT_FORMATS = ['jpeg', 'png'] as const
-const FLOW_ACTIONS = [
-  'goto', 'viewport', 'click', 'fill', 'press', 'scroll', 'hover', 'hotkey', 'swipe', 'rotate', 'wait', 'assert',
-] as const
-const FLOW_SCREENSHOTS = ['none', 'viewport', 'full'] as const
+const NETWORK_MODES = ['live', 'record', 'replay'] as const
+const COLOR_SCHEMES = ['light', 'dark'] as const
 
 function enumValue<T extends string>(value: unknown, label: string, allowed: readonly T[]): T | undefined {
   if (value === undefined) return undefined
@@ -196,66 +229,33 @@ function probeNamesValue(value: unknown, label: string): ProbeName[] | undefined
 }
 
 /**
- * Validate one flow step before it reaches the driver.
+ * Read the `vars` dictionary a flow expands against.
  *
- * The MCP server does not enforce `inputSchema`, so an unknown action or a string where a number
- * belongs would otherwise reach a driver and fail with a much less actionable error (or silently
- * do the wrong thing).
+ * Scalars are stringified rather than refused: a port number or a boolean flag is a normal thing
+ * to template, while an object or an array has no meaningful textual form inside a URL or a label.
+ *
+ * @param value - the raw `vars` argument.
+ * @returns the string dictionary.
+ * @throws when a value cannot be rendered as text.
  */
-function validateFlowSteps(steps: unknown): void {
-  if (!Array.isArray(steps) || steps.length === 0) {
-    throw new Error('ux_audit: ux_run_flow needs a non-empty steps array.')
+function varsArg(value: unknown): Record<string, string> {
+  if (value === undefined || value === null) return {}
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('ux_audit: "vars" must be an object of string values.')
   }
-  for (const [index, raw] of steps.entries()) {
-    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-      throw new Error(`ux_audit: step ${index} must be an object.`)
+  const vars: Record<string, string> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof item === 'string') {
+      vars[key] = item
+      continue
     }
-    const step = raw as Record<string, unknown>
-    if (typeof step.name !== 'string' || step.name === '') {
-      throw new Error(`ux_audit: step ${index} has no name; every step needs one for the report.`)
+    if (typeof item === 'number' || typeof item === 'boolean') {
+      vars[key] = String(item)
+      continue
     }
-    if (enumValue(step.action, `step ${index} action`, FLOW_ACTIONS) === undefined) {
-      throw new Error(`ux_audit: step ${index} needs an action.`)
-    }
-    if (step.url !== undefined && typeof step.url !== 'string') {
-      throw new Error(`ux_audit: step ${index} url must be a string.`)
-    }
-    if (step.viewport !== undefined) {
-      if (typeof step.viewport === 'string') {
-        enumValue(step.viewport, `step ${index} viewport`, VIEWPORT_NAMES)
-      } else if (typeof step.viewport === 'object' && step.viewport !== null && !Array.isArray(step.viewport)) {
-        const viewport = step.viewport as Record<string, unknown>
-        positiveIntegerValue(viewport.width, `step ${index} viewport.width`)
-        positiveIntegerValue(viewport.height, `step ${index} viewport.height`)
-      } else {
-        throw new Error(`ux_audit: step ${index} viewport must be a preset name or {width,height}.`)
-      }
-    }
-    if (step.target !== undefined && typeof step.target !== 'string' && typeof step.target !== 'number') {
-      throw new Error(`ux_audit: step ${index} target must be a string or number.`)
-    }
-    if (step.value !== undefined && typeof step.value !== 'string') {
-      throw new Error(`ux_audit: step ${index} value must be a string.`)
-    }
-    if (step.key !== undefined && typeof step.key !== 'string') {
-      throw new Error(`ux_audit: step ${index} key must be a string.`)
-    }
-    stringArrayValue(step.keys, `step ${index} keys`)
-    if (step.x !== undefined) finiteNumberValue(step.x, `step ${index} x`)
-    if (step.y !== undefined) finiteNumberValue(step.y, `step ${index} y`)
-    if (step.direction !== undefined) enumValue(step.direction, `step ${index} direction`, DIRECTIONS)
-    if (step.amount !== undefined) finiteNumberValue(step.amount, `step ${index} amount`)
-    if (step.durationMs !== undefined) finiteNumberValue(step.durationMs, `step ${index} durationMs`)
-    if (step.ms !== undefined) finiteNumberValue(step.ms, `step ${index} ms`)
-    probeNamesValue(step.probe, `step ${index} probe`)
-    if (step.screenshot !== undefined) enumValue(step.screenshot, `step ${index} screenshot`, FLOW_SCREENSHOTS)
-    if (step.refreshTree !== undefined && typeof step.refreshTree !== 'boolean') {
-      throw new Error(`ux_audit: step ${index} refreshTree must be a boolean.`)
-    }
-    if (step.expect !== undefined && (typeof step.expect !== 'object' || step.expect === null || Array.isArray(step.expect))) {
-      throw new Error(`ux_audit: step ${index} expect must be an object.`)
-    }
+    throw new Error(`ux_audit: flow variable "${key}" must be a string, number or boolean.`)
   }
+  return vars
 }
 
 /** Build the {@link OpenTarget} from tool arguments. */
@@ -340,6 +340,13 @@ function toolError(error: unknown): CallToolResult {
   return { content: [{ type: 'text', text: message }], isError: true }
 }
 
+/** The message a replay that missed requests reports. */
+function replayMissMessage(misses: readonly ReplayMiss[], harPath: string | undefined): string {
+  const list = misses.map((miss) => `${miss.method} ${miss.url} (${miss.resourceType})`).join(', ')
+  return `ux_audit: replay missed ${misses.length} request(s) not recorded in ${harPath ?? 'the HAR'}: ${list}. `
+    + 'The run was not fully offline; re-record the HAR with networkMode: "record".'
+}
+
 /**
  * The tool schemas, advertised by `tools/list`.
  *
@@ -350,11 +357,11 @@ export const MCP_TOOLS: readonly McpTool[] = [
   {
     name: 'ux_open',
     description:
-      'Open a target for audit. Default targetType "web" loads a URL in the audit browser (desktop 1440x900 / '
-      + 'tablet 768x1024 / mobile 390x844). "cdp" attaches to a running Electron/Tauri/WebView2 app (cdpUrl) or an '
-      + 'Android debug WebView (androidWebView). "android"/"ios" drive native devices. "desktop" is not available in '
-      + 'this plugin; use orca-computer-use for native desktop windows. Returns a runId, an element table you can '
-      + 'address by index, and a screenshot.',
+      'Open a target for audit as a new isolated run. Default targetType "web" loads a URL in the audit browser (desktop '
+      + '1440x900 / tablet 768x1024 / mobile 390x844). "cdp" attaches to a running Electron/Tauri/WebView2 app (cdpUrl) or '
+      + 'an Android debug WebView (androidWebView). "android"/"ios" drive native devices. "desktop" is not available in '
+      + 'this plugin; use orca-computer-use for native desktop windows. Every call returns a new runId, an element table '
+      + 'you can address by index, and a screenshot.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -373,6 +380,17 @@ export const MCP_TOOLS: readonly McpTool[] = [
         width: { type: 'integer', description: 'Explicit viewport width, overriding the preset.' },
         height: { type: 'integer', description: 'Explicit viewport height, overriding the preset.' },
         headed: { type: 'boolean', description: 'Show the browser window for this run (web/cdp).' },
+        colorScheme: { type: 'string', enum: ['light', 'dark'], description: 'Emulated prefers-color-scheme for this run (web/cdp).' },
+        profileName: {
+          type: 'string',
+          description: 'Reuse a named persistent profile under <dataDir>/profiles/<name>. Omit for a temporary profile that is deleted when the run closes.',
+        },
+        networkMode: {
+          type: 'string',
+          enum: ['live', 'record', 'replay'],
+          description: 'Network behaviour for a "web" run: live, record into harPath (sanitized), or replay from harPath with no network.',
+        },
+        harPath: { type: 'string', description: 'HAR file for networkMode "record"/"replay"; plain .har only (not .zip).' },
       },
     },
   },
@@ -386,7 +404,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to capture; defaults to the active run.' },
+        runId: { type: 'string', description: 'Run to capture; defaults to the only active run.' },
         fullPage: { type: 'boolean', description: 'Capture the whole scrollable surface instead of the viewport.' },
         x: { type: 'integer', description: 'Clip left edge in screenshot pixels.' },
         y: { type: 'integer', description: 'Clip top edge in screenshot pixels.' },
@@ -402,13 +420,14 @@ export const MCP_TOOLS: readonly McpTool[] = [
     description:
       'Run deterministic checks and return findings with measured values: overflow, truncation, overlap, contrast, '
       + 'focus, console, touch-target (mobile/tablet: interactive targets under 44px) and safe-area (Android WebView: '
-      + 'controls inside the notch/gesture band). Omit `checks` to run exactly what the current driver can decide; a '
-      + 'requested check the driver cannot decide is returned under `inconclusive`, not as a silent pass.',
+      + 'controls inside the notch/gesture band). Contrast composites ancestor opacity and reports colours it cannot '
+      + 'read (oklch(), color-mix()) as inconclusive instead of guessing. Omit `checks` to run exactly what the current '
+      + 'driver can decide; a requested check the driver cannot decide is returned under `inconclusive`, not as a silent pass.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to probe; defaults to the active run.' },
+        runId: { type: 'string', description: 'Run to probe; defaults to the only active run.' },
         checks: {
           type: 'array',
           items: { type: 'string', enum: [...PROBE_NAMES] },
@@ -420,21 +439,23 @@ export const MCP_TOOLS: readonly McpTool[] = [
   {
     name: 'ux_act',
     description:
-      'Perform one action on the target — click, fill, press a key, scroll, hover, hotkey, or swipe — then return '
-      + 'the updated element table and a screenshot. Address the element by its index in the last element table, by '
-      + 'visible text, or by screenshot pixel coordinates via x/y (click/hover, any platform).',
+      'Perform one action on the target — click, fill, select an option, press a key, scroll, hover, hotkey, or swipe — '
+      + 'then return the updated element table and a screenshot. Address the element by its index in the last element '
+      + 'table, by visible text, or by screenshot pixel coordinates via x/y (click/hover, any platform). `scroll` without '
+      + 'a target scrolls the page; with a target and a direction/amount it scrolls that container.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to act on; defaults to the active run.' },
+        runId: { type: 'string', description: 'Run to act on; defaults to the only active run.' },
         action: { type: 'string', enum: [...ACTION_NAMES], description: 'The action to perform.' },
-        target: { type: 'string', description: 'Element index from the last table, or visible text / CSS selector. Not used by press/hotkey/swipe-by-coordinates.' },
-        value: { type: 'string', description: 'Text for fill, key name for press (e.g. Tab, Enter, Escape).' },
+        target: { type: 'string', description: 'Element index from the last table, or visible text / CSS selector. Not used by press/hotkey/swipe-by-coordinates/page scroll.' },
+        value: { type: 'string', description: 'Text for fill, option value or label for select, key name for press (e.g. Tab, Enter).' },
+        key: { type: 'string', description: 'Key name for press, e.g. "Enter"; takes precedence over value.' },
         x: { type: 'integer', description: 'Screenshot pixel X (fallback addressing for click/swipe start).' },
         y: { type: 'integer', description: 'Screenshot pixel Y (fallback addressing for click/swipe start).' },
-        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Direction for scroll/swipe.' },
-        amount: { type: 'integer', description: 'Steps/amount for scroll, or distance for swipe.' },
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Direction for scroll (default down) / swipe (default up).' },
+        amount: { type: 'integer', description: 'Pixels for scroll (default 400), or distance for swipe (default 300).' },
         keys: { type: 'array', items: { type: 'string' }, description: 'Key combo for hotkey, e.g. ["cmd","w"].' },
         durationMs: { type: 'integer', description: 'Swipe duration in milliseconds.' },
       },
@@ -452,7 +473,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to stress; defaults to the active run.' },
+        runId: { type: 'string', description: 'Run to stress; defaults to the only active run.' },
         selector: { type: 'string', description: 'Element index or visible text of the control to stress. Not required for "rotate".' },
         mode: { type: 'string', enum: [...STRESS_MODES], description: 'Which stress to apply.' },
         times: { type: 'integer', description: 'Clicks for rapid-click; defaults to 10.' },
@@ -465,19 +486,58 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: 'ux_run_flow',
     description:
       'Replay a fixed sequence of steps against one run and collect per-step evidence, so the same flow can be run '
-      + 'before and after a fix and the two probe results compared. Every step screenshot is written to disk; only '
-      + 'the last few are inlined. Stops at the first failure unless stopOnFailure is false. Steps support goto, '
-      + 'viewport, click/fill/press/scroll/hover/hotkey/swipe, rotate, wait and assert.',
+      + 'before and after a fix and the two probe results compared. Pass either inline `steps` (against an existing run) '
+      + 'or a `flowPath` JSON file; without a runId a flow file gets its own isolated run that is closed at the end. '
+      + '`vars` fills {{placeholders}} in either form. Every step screenshot is written to disk; only the last few are '
+      + 'inlined. Stops at the first failure unless stopOnFailure is false. Steps support goto, viewport, colorScheme, '
+      + 'click/fill/select/press/scroll/hover/hotkey/swipe, rotate, wait and assert.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to drive; defaults to the active run.' },
-        targetType: { type: 'string', enum: ['web', 'cdp', 'desktop', 'android', 'ios'], description: 'Expected target type; a mismatch is an error.' },
-        steps: { type: 'array', items: { type: 'object' }, description: 'Array of step objects: name, action, and the fields that action needs.' },
+        runId: {
+          type: 'string',
+          description: 'Run to drive. With inline steps it defaults to the only active run; with flowPath and no runId a dedicated run is created and closed.',
+        },
+        targetType: { type: 'string', enum: ['web', 'cdp', 'desktop', 'android', 'ios'], description: 'Expected target type for inline steps; overrides the flow file header when a flowPath is used.' },
+        steps: { type: 'array', items: { type: 'object' }, description: 'Inline steps: name, action, and the fields that action needs. Exactly one of steps/flowPath.' },
+        flowPath: { type: 'string', description: 'Flow file path (~ allowed). Exactly one of steps/flowPath.' },
+        vars: { type: 'object', description: 'Values for {{placeholder}} interpolation in either steps or the flow file.' },
+        networkMode: {
+          type: 'string',
+          enum: ['live', 'record', 'replay'],
+          description: 'Network mode for the run this call creates; defaults to the flow file networkPolicy. Not allowed with an existing runId.',
+        },
+        harPath: { type: 'string', description: 'HAR path, overriding the flow file harFile.' },
+        profileName: { type: 'string', description: 'Named profile for the run this call creates; omit for an isolated temporary profile.' },
+        headed: { type: 'boolean', description: 'Show the browser window for the run this call creates.' },
         stopOnFailure: { type: 'boolean', description: 'Stop at the first failed step; defaults to true.' },
       },
-      required: ['steps'],
+    },
+  },
+  {
+    name: 'ux_run_suite',
+    description:
+      'Run a regression suite of flow files. Each file gets its own isolated run (its own temporary profile, opened and '
+      + 'closed in turn), and one failing file never stops the next. Files marked `skip: true` are reported as skipped. '
+      + 'A file that declares networkPolicy "har-replay" replays its HAR offline; any request the HAR does not hold is '
+      + 'reported in replayMisses and fails that file. Returns a per-file summary with no inline images.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        flowsDir: { type: 'string', description: 'Directory of *.json flow files, run in file-name order. Exactly one of flowsDir/flowPaths.' },
+        flowPaths: { type: 'array', items: { type: 'string' }, description: 'Explicit ordered flow file paths. Exactly one of flowsDir/flowPaths.' },
+        vars: { type: 'object', description: 'Values for {{placeholder}} interpolation in every flow file.' },
+        networkMode: {
+          type: 'string',
+          enum: ['live', 'record', 'replay'],
+          description: 'Override the network mode for every flow; defaults to each file networkPolicy.',
+        },
+        profileName: { type: 'string', description: 'Named profile reused by each file in turn (the lock is released between files).' },
+        headed: { type: 'boolean', description: 'Show the browser window; defaults to the plugin setting.' },
+        stopOnFailure: { type: 'boolean', description: 'Stop a single file at its first failed step; other files still run.' },
+      },
     },
   },
   {
@@ -490,7 +550,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to report on; defaults to the active run.' },
+        runId: { type: 'string', description: 'Run to report on; defaults to the only active run.' },
         findings: {
           type: 'array',
           items: {
@@ -528,18 +588,47 @@ export const MCP_TOOLS: readonly McpTool[] = [
   {
     name: 'ux_close',
     description:
-      'Close the current audit target and release its resources (browser profile lock / CDP attach / adb forward / '
-      + 'logcat). Call this when an audit is finished; an idle session also closes itself after the configured '
-      + 'idle timeout.',
+      'Close one audit run and release its resources (browser profile lock / CDP attach / adb forward / logcat), or '
+      + 'every run with all: true. A run whose networkMode was "record" writes its sanitized HAR on close. Call this '
+      + 'when an audit is finished; an idle run also closes itself after the configured idle timeout.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        runId: { type: 'string', description: 'Run to close; defaults to the active run.' },
+        runId: { type: 'string', description: 'Run to close; defaults to the only active run.' },
+        all: { type: 'boolean', description: 'Close every active run; defaults to false.' },
       },
     },
   },
 ]
+
+/** What one executed flow produced, before it is turned into a tool result. */
+type FlowOutcome = {
+  readonly outcomes: StepOutcome[]
+  readonly findings: Finding[]
+  readonly inconclusive: InconclusiveItem[]
+  readonly saved: SavedShot[]
+  readonly failedAt: number
+}
+
+/** One entry of a `ux_run_suite` result. */
+type SuiteFlowResult = {
+  readonly flowPath: string
+  readonly name: string
+  readonly status: 'passed' | 'failed' | 'skipped'
+  readonly durationMs: number
+  readonly runId: string | null
+  readonly networkMode: NetworkMode | null
+  readonly harPath: string | null
+  readonly harSaved: HarSaveResult | null
+  readonly failedStep: { readonly index: number; readonly name: string; readonly reason: string } | null
+  readonly error: string | null
+  readonly replayMisses: readonly ReplayMiss[]
+  readonly shotPaths: string[]
+  readonly findings: Finding[]
+  readonly inconclusive: InconclusiveItem[]
+  readonly counts: Record<string, number>
+}
 
 /**
  * Build the toolset for one plugin instance.
@@ -565,11 +654,13 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   const session = new AuditSession(config, logger, makeDriver, { onClose: () => notifySession() })
 
   function notifySession(): void {
-    const run = session.current()
+    const runs = session.list()
     deps.onSessionChange?.({
-      active: run !== undefined,
-      kind: run?.driver.kind ?? null,
-      runId: run?.runId ?? null,
+      active: runs.length > 0,
+      count: runs.length,
+      kind: runs.length === 1 ? runs[0]?.driver.kind ?? null : null,
+      runId: runs.length === 1 ? runs[0]?.runId ?? null : null,
+      runs: runs.map((run) => ({ runId: run.runId, kind: run.driver.kind })),
     })
   }
 
@@ -577,17 +668,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     return { signal: signal ?? new AbortController().signal }
   }
 
-  /** Resolve the run a call refers to, defaulting to the active one. */
-  function requireRun(runId?: string): AuditRun {
-    const run = session.current()
-    if (run === undefined) throw new Error('ux_audit: no browser session is open. Call ux_open first.')
-    if (runId !== undefined && runId !== '' && runId !== run.runId) {
-      throw new Error(
-        `ux_audit: run "${runId}" is not the active run ("${run.runId}"). `
-        + 'Only one run is live at a time; call ux_open to start a new one.',
-      )
-    }
-    return run
+  /** The ids of every live run, so pruning spares all of them. */
+  function activeRunIds(): Set<string> {
+    return new Set(session.list().map((run) => run.runId))
   }
 
   /** Save one captured shot to the run directory. */
@@ -655,20 +738,38 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     }
     const preset = enumArg(args, 'viewport', VIEWPORT_NAMES) ?? config().defaultViewport
     const headed = booleanArg(args, 'headed') ?? config().headed
+    const colorScheme = enumArg(args, 'colorScheme', COLOR_SCHEMES)
+    const profileName = stringArg(args, 'profileName')
+    const networkMode = enumArg(args, 'networkMode', NETWORK_MODES) ?? 'live'
+    const requestedHarPath = stringArg(args, 'harPath')
+    // Normalised here exactly as `resolveNetworkConfig` does for ux_run_flow/ux_run_suite, so the
+    // path reported back to the caller is the absolute one that was actually used.
+    const harPath = requestedHarPath === undefined ? undefined : validateHarPath(requestedHarPath)
     const requested: ViewportRequest = width !== undefined && height !== undefined ? { width, height } : preset
     const target = openTargetOf(args)
     if (target.targetType === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
-    const { run, saved } = await session.exclusive(async () => {
-      const opened = await session.open(target, {
-        viewport: requested,
-        headed,
-        targetLongEdge: config().targetLongEdge,
-      }, call)
-      await pruneRuns(runsRoot(), config().runRetentionDays, opened.runId)
-      const shots = await captureRun(opened, 'open', call)
-      return { run: opened, saved: shots }
-    })
+    if (target.targetType !== 'web' && networkMode !== 'live') {
+      throw new Error(
+        `ux_audit: networkMode "${networkMode}" is only supported for targetType "web"; `
+        + `"${target.targetType}" runs cannot record or replay a HAR.`,
+      )
+    }
+    if (networkMode !== 'live' && harPath === undefined) {
+      throw new Error(`ux_audit: networkMode "${networkMode}" needs a harPath.`)
+    }
+
+    const run = await session.open(target, {
+      viewport: requested,
+      headed,
+      targetLongEdge: config().targetLongEdge,
+      ...(colorScheme === undefined ? {} : { colorScheme }),
+      ...(profileName === undefined ? {} : { profileName }),
+      networkMode,
+      ...(harPath === undefined ? {} : { harPath }),
+    }, call)
     notifySession()
+    await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
+    const saved = await session.exclusive(run.runId, (active) => captureRun(active, 'open', call))
     const routed = routeShots(saved)
     const descriptor = run.target
     const value = {
@@ -682,6 +783,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       docWidth: descriptor.docWidth,
       docHeight: descriptor.docHeight,
       overflowX: descriptor.overflowX,
+      ...(colorScheme === undefined ? {} : { colorScheme }),
+      profileMode: profileName === undefined ? 'ephemeral' : 'named',
+      ...(profileName === undefined ? {} : { profileName }),
+      networkMode,
+      ...(harPath === undefined ? {} : { harPath }),
       elements: run.elements,
       elementsTruncated: run.tree.truncated,
       ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
@@ -708,8 +814,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       throw new Error('ux_audit: ux_screenshot needs all of "x", "y", "width" and "height" for a clip, or none.')
     }
 
-    const { captured, saved } = await session.exclusive(async () => {
-      const active = requireRun(runId)
+    const { captured, saved } = await session.exclusive(runId, async (active) => {
       const clip = x !== undefined && y !== undefined && width !== undefined && height !== undefined
         ? { x, y, width, height }
         : undefined
@@ -746,8 +851,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   async function probeTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
     const runId = stringArg(args, 'runId')
     const requested = probeNamesValue(args.checks, '"checks"')
-    const report = await session.exclusive(async () => {
-      const run = requireRun(runId)
+    const report = await session.exclusive(runId, async (run) => {
       const checks: readonly ProbeName[] = requested === undefined || requested.length === 0
         ? run.driver.capabilities.probes
         : requested
@@ -763,18 +867,19 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     if (action === undefined) throw new Error('ux_audit: ux_act needs an action.')
     const target = stringArg(args, 'target')
     const valueArg = stringValueArg(args, 'value')
+    const key = stringArg(args, 'key')
     const x = numberArg(args, 'x')
     const y = numberArg(args, 'y')
     const direction = enumArg(args, 'direction', DIRECTIONS)
     const amount = numberArg(args, 'amount')
     const durationMs = numberArg(args, 'durationMs')
     const keys = stringArrayValue(args.keys, '"keys"')
-    const { result, run, saved } = await session.exclusive(async () => {
-      const active = requireRun(runId)
+    const { result, run, saved } = await session.exclusive(runId, async (active) => {
       const outcome = await active.driver.act({
         action: action as ActionName,
         ...(target === undefined ? {} : { target }),
         ...(valueArg === undefined ? {} : { value: valueArg }),
+        ...(key === undefined ? {} : { key }),
         ...(x === undefined ? {} : { x }),
         ...(y === undefined ? {} : { y }),
         ...(direction === undefined ? {} : { direction }),
@@ -815,8 +920,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const selector = stringArg(args, 'selector')
     const times = positiveIntegerArg(args, 'times')
     const length = positiveIntegerArg(args, 'length')
-    const { outcome, saved } = await session.exclusive(async () => {
-      const active = requireRun(runId)
+    const { outcome, saved } = await session.exclusive(runId, async (active) => {
       const result = await active.driver.stress({
         mode,
         ...(selector === undefined ? {} : { selector }),
@@ -840,9 +944,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     return content(value, routed.inline)
   }
 
-  /**
-   * Execute one flow step through the driver, collecting findings and inconclusive items.
-   */
+  /** Execute one flow step through the driver, collecting findings and inconclusive items. */
   async function runFlowStep(
     run: AuditRun,
     step: FlowStep,
@@ -858,6 +960,10 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     } else if (step.action === 'viewport') {
       if (driver.setViewport === undefined) throw new Error(`${driver.kind} does not support viewport switching`)
       await driver.setViewport(step.viewport ?? 'desktop', call)
+    } else if (step.action === 'colorScheme') {
+      if (step.colorScheme === undefined) throw new Error('colorScheme needs a colorScheme value')
+      if (driver.setColorScheme === undefined) throw new Error(`${driver.kind} does not support colour scheme switching`)
+      await driver.setColorScheme(step.colorScheme, call)
     } else if (step.action === 'rotate') {
       const outcome = await driver.stress({ mode: 'rotate' }, run.elements, call)
       findings.push(...outcome.findings)
@@ -894,103 +1000,533 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     }
   }
 
+  /** Run every step of one flow against one run. */
+  async function executeFlow(
+    active: AuditRun,
+    steps: readonly FlowStep[],
+    call: DriverCallContext,
+    stopOnFailure: boolean,
+  ): Promise<FlowOutcome> {
+    const results: StepOutcome[] = []
+    const findings: Finding[] = []
+    const inconclusive: InconclusiveItem[] = []
+    const shots: SavedShot[] = []
+    let firstFailure = -1
+
+    for (const [index, step] of steps.entries()) {
+      if (typeof step.name !== 'string' || step.name === '') {
+        throw new Error(`ux_audit: step ${index} has no name; every step needs one for the report.`)
+      }
+      const stepFindings: Finding[] = []
+      const stepInconclusive: InconclusiveItem[] = []
+      const stepShotPaths: string[] = []
+      let reason: string | undefined
+      const refreshTree = step.refreshTree ?? true
+
+      try {
+        await runFlowStep(active, step, call, stepFindings, stepInconclusive)
+      } catch (error) {
+        reason = error instanceof Error ? error.message : String(error)
+      }
+
+      if ((step.screenshot ?? 'viewport') !== 'none') {
+        const stepShots = await captureRun(
+          active,
+          `flow-${String(index + 1).padStart(2, '0')}-${slug(step.name)}`,
+          call,
+          step.screenshot === 'full',
+        )
+        stepShotPaths.push(...stepShots.map((shot) => shot.path))
+        shots.push(...stepShots)
+      }
+      if (refreshTree) {
+        const snapshot = await active.driver.readElements(call)
+        active.elements = snapshot.elements
+        active.tree = snapshot
+      }
+      active.target = active.driver.describeTarget()
+
+      const ok = reason === undefined && stepFindings.every((finding) => finding.severity !== 'P0')
+      results.push({
+        index,
+        name: step.name,
+        ok,
+        findings: stepFindings,
+        inconclusive: stepInconclusive,
+        shotPaths: stepShotPaths,
+        ...(reason === undefined ? {} : { reason }),
+      })
+      findings.push(...stepFindings)
+      inconclusive.push(...stepInconclusive)
+      if (!ok && firstFailure < 0) firstFailure = index
+      if (!ok && stopOnFailure) break
+    }
+    return { outcomes: results, findings, inconclusive, saved: shots, failedAt: firstFailure }
+  }
+
+  /** Build the target one flow file opens. */
+  function flowTarget(doc: FlowDocument, declaredTarget: TargetKind | undefined): OpenTarget {
+    const targetType: TargetKind = declaredTarget ?? doc.targetType ?? 'web'
+    if (targetType === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
+    const built: Record<string, unknown> = { targetType }
+    for (const key of ['url', 'cdpUrl', 'pageMatch', 'androidWebView', 'deviceId', 'appPackage', 'bundleId'] as const) {
+      const value = doc[key]
+      if (value !== undefined && value !== '') built[key] = value
+    }
+    if (targetType === 'web' && built.url === undefined && doc.steps[0]?.action !== 'goto') {
+      throw new Error(
+        'ux_audit: a web flow needs a "url", or a first step whose action is "goto".',
+      )
+    }
+    return built as OpenTarget
+  }
+
+  /** Everything one flow-file run needs, resolved before the browser starts. */
+  type FlowPlan = {
+    readonly flowName: string
+    readonly doc: FlowDocument
+    readonly steps: readonly FlowStep[]
+    readonly networkMode: NetworkMode
+    readonly harPath?: string
+  }
+
+  /** Resolve a loaded flow file into a plan, including its network mode and HAR path. */
+  function planFromLoaded(
+    loaded: LoadedFlow,
+    vars: Readonly<Record<string, string>>,
+    explicitMode: NetworkMode | undefined,
+    explicitHarPath: string | undefined,
+  ): FlowPlan {
+    const doc = interpolateFlow(loaded.doc, vars)
+    const network = resolveNetworkConfig({
+      ...(doc.networkPolicy === undefined ? {} : { policy: doc.networkPolicy }),
+      ...(doc.harFile === undefined ? {} : { flowHarFile: doc.harFile }),
+      flowDir: loaded.dir,
+      ...(explicitMode === undefined ? {} : { explicitMode }),
+      ...(explicitHarPath === undefined ? {} : { explicitHarPath }),
+    })
+    return {
+      flowName: doc.name ?? basename(loaded.path, extname(loaded.path)),
+      doc,
+      steps: doc.steps,
+      networkMode: network.mode,
+      ...(network.harPath === undefined ? {} : { harPath: network.harPath }),
+    }
+  }
+
+  /** Load a flow file and resolve it into a plan. */
+  async function planFlow(
+    flowPath: string,
+    vars: Readonly<Record<string, string>>,
+    explicitMode: NetworkMode | undefined,
+    explicitHarPath: string | undefined,
+  ): Promise<FlowPlan> {
+    return planFromLoaded(await loadFlowFile(flowPath), vars, explicitMode, explicitHarPath)
+  }
+
+  /** What one flow run reported, whether it owned its run or reused one. */
+  type FlowRun = {
+    readonly runId: string
+    readonly outcome: FlowOutcome
+    readonly networkMode: NetworkMode
+    readonly harPath?: string
+    readonly harSaved?: HarSaveResult
+    /** Why a requested HAR was not written; a run that was asked to record must say so. */
+    readonly harError?: string
+    readonly replayMisses: readonly ReplayMiss[]
+    readonly autoClosed: boolean
+  }
+
+  /** Run a plan in its own isolated run, closing it (and saving any HAR) at the end. */
+  async function runPlanInOwnRun(
+    plan: FlowPlan,
+    options: {
+      declaredTarget?: TargetKind
+      profileName?: string
+      headed?: boolean
+      stopOnFailure: boolean
+      call: DriverCallContext
+    },
+  ): Promise<FlowRun> {
+    const target = flowTarget(plan.doc, options.declaredTarget)
+    // Same gate as `ux_open`: an Android/iOS run cannot record or replay a HAR, and silently
+    // running it against the real network is the opposite of what the flow asked for.
+    if (target.targetType !== 'web' && plan.networkMode !== 'live') {
+      throw new Error(
+        `ux_audit: networkMode "${plan.networkMode}" is only supported for targetType "web"; `
+        + `"${target.targetType}" runs cannot record or replay a HAR.`,
+      )
+    }
+    const headed = options.headed ?? config().headed
+    const viewport: ViewportRequest = plan.doc.viewport ?? config().defaultViewport
+    const run = await session.open(target, {
+      viewport,
+      headed,
+      targetLongEdge: config().targetLongEdge,
+      ...(plan.doc.colorScheme === undefined ? {} : { colorScheme: plan.doc.colorScheme as ColorScheme }),
+      ...(options.profileName === undefined ? {} : { profileName: options.profileName }),
+      networkMode: plan.networkMode,
+      ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
+      ...(target.url === undefined ? { allowBlankUrl: true } : {}),
+    }, options.call)
+    notifySession()
+    await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
+    let outcome: FlowOutcome
+    try {
+      outcome = await session.exclusive(
+        run.runId,
+        (active) => executeFlow(active, plan.steps, options.call, options.stopOnFailure),
+      )
+    } catch (error) {
+      // A flow that threw before finishing still owns a browser, a profile and possibly a raw HAR.
+      await session.close('dispose', run.runId).catch((closeError: unknown) => {
+        logger.warn(`ux-audit: closing ${run.runId} after a failed flow failed: ${String(closeError)}`)
+      })
+      notifySession()
+      throw error
+    }
+    const closed = await session.close('user', run.runId).catch((error: unknown): CloseOutcome => {
+      logger.warn(`ux-audit: closing ${run.runId} after a flow failed: ${String(error)}`)
+      return { closed: false, runId: run.runId }
+    })
+    notifySession()
+    const replayMisses = run.driver.getReplayMisses?.() ?? []
+    const harSaved = closed.harSaved ?? run.driver.getLastHarSave?.()
+    const harError = closed.harError ?? run.driver.getLastHarSaveError?.()
+    return {
+      runId: run.runId,
+      outcome,
+      networkMode: plan.networkMode,
+      ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
+      ...(harSaved === undefined ? {} : { harSaved }),
+      ...(harError === undefined ? {} : { harError }),
+      replayMisses,
+      autoClosed: true,
+    }
+  }
+
+  /** Run a plan against an already open run. */
+  async function runPlanInExistingRun(
+    runId: string | undefined,
+    plan: FlowPlan,
+    options: { declaredTarget?: TargetKind; stopOnFailure: boolean; call: DriverCallContext },
+  ): Promise<FlowRun> {
+    if (options.declaredTarget !== undefined && options.declaredTarget === 'desktop') {
+      throw new Error(DESKTOP_UNSUPPORTED)
+    }
+    return await session.exclusive(runId, async (active) => {
+      if (options.declaredTarget !== undefined && options.declaredTarget !== active.driver.kind) {
+        throw new Error(
+          `ux_audit: flow declares targetType "${options.declaredTarget}" but the active run is "${active.driver.kind}".`,
+        )
+      }
+      const outcome = await executeFlow(active, plan.steps, options.call, options.stopOnFailure)
+      const replayMisses = active.driver.getReplayMisses?.() ?? []
+      const harSaved = active.driver.getLastHarSave?.()
+      const harError = active.driver.getLastHarSaveError?.()
+      return {
+        runId: active.runId,
+        outcome,
+        // A run that reported a miss is a replay run; otherwise the flow's own declaration is the
+        // most honest answer, since an existing run's mode is not readable from the driver.
+        networkMode: replayMisses.length > 0 ? 'replay' : plan.networkMode,
+        ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
+        ...(harSaved === undefined ? {} : { harSaved }),
+        ...(harError === undefined ? {} : { harError }),
+        replayMisses,
+        autoClosed: false,
+      }
+    })
+  }
+
+  /** Build the tool result one flow run reports. */
+  function flowResult(run: FlowRun, flowName: string): CallToolResult {
+    if (run.harError !== undefined) {
+      // The run was asked to record and lost its capture; reporting the steps as a success would
+      // hide a HAR that the next replay depends on.
+      throw new Error(
+        `${run.harError} (${run.outcome.outcomes.length} step(s) ran, first failing step: ${run.outcome.failedAt}).`,
+      )
+    }
+    if (run.replayMisses.length > 0) {
+      // A replay that had to abort a request was not the offline run it claimed to be; saying so
+      // is the whole point of recording a HAR.
+      throw new Error(
+        `${replayMissMessage(run.replayMisses, run.harPath)} `
+        + `(${run.outcome.outcomes.length} step(s) ran, first failing step: ${run.outcome.failedAt}).`,
+      )
+    }
+    const routed = routeShots(run.outcome.saved.slice(-MAX_INLINE_IMAGES))
+    return content({
+      runId: run.runId,
+      flowName,
+      networkMode: run.networkMode,
+      ...(run.harPath === undefined ? {} : { harPath: run.harPath }),
+      ...(run.harSaved === undefined ? {} : { harSaved: run.harSaved }),
+      replayMisses: run.replayMisses,
+      autoClosed: run.autoClosed,
+      steps: run.outcome.outcomes,
+      failedAt: run.outcome.failedAt,
+      findings: run.outcome.findings,
+      inconclusive: run.outcome.inconclusive,
+      shots: routed.inline.map(shotMeta),
+      note: routed.note,
+    }, routed.inline)
+  }
+
   /** `ux_run_flow`. */
   async function runFlowTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
     const runId = stringArg(args, 'runId')
     const declaredTarget = enumArg(args, 'targetType', TARGET_KINDS)
     if (declaredTarget === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
-    validateFlowSteps(args.steps)
-    const steps = args.steps as FlowStep[]
+    const flowPath = stringArg(args, 'flowPath')
+    const hasSteps = args.steps !== undefined
+    if (hasSteps === (flowPath !== undefined)) {
+      throw new Error('ux_audit: ux_run_flow needs exactly one of "steps" (inline) or "flowPath" (a flow file).')
+    }
+    const vars = varsArg(args.vars)
+    const explicitMode = enumArg(args, 'networkMode', NETWORK_MODES)
+    const explicitHarPath = stringArg(args, 'harPath')
+    const profileName = stringArg(args, 'profileName')
+    const headed = booleanArg(args, 'headed')
     const stopOnFailure = booleanArg(args, 'stopOnFailure') ?? true
 
-    const { outcomes, allFindings, allInconclusive, saved, failedAt, run } = await session.exclusive(async () => {
-      const active = requireRun(runId)
-      if (declaredTarget !== undefined && declaredTarget !== active.driver.kind) {
-        throw new Error(
-          `ux_audit: flow declares targetType "${declaredTarget}" but the active run is "${active.driver.kind}".`,
-        )
-      }
-      const results: StepOutcome[] = []
-      const findings: Finding[] = []
-      const inconclusive: InconclusiveItem[] = []
-      const shots: SavedShot[] = []
-      let firstFailure = -1
-
-      for (const [index, step] of steps.entries()) {
-        if (typeof step.name !== 'string' || step.name === '') {
-          throw new Error(`ux_audit: step ${index} has no name; every step needs one for the report.`)
-        }
-        const stepFindings: Finding[] = []
-        const stepInconclusive: InconclusiveItem[] = []
-        const stepShotPaths: string[] = []
-        let reason: string | undefined
-        const refreshTree = step.refreshTree ?? true
-
-        try {
-          await runFlowStep(active, step, call, stepFindings, stepInconclusive)
-        } catch (error) {
-          reason = error instanceof Error ? error.message : String(error)
-        }
-
-        if ((step.screenshot ?? 'viewport') !== 'none') {
-          const stepShots = await captureRun(
-            active,
-            `flow-${String(index + 1).padStart(2, '0')}-${slug(step.name)}`,
-            call,
-            step.screenshot === 'full',
+    if (flowPath !== undefined) {
+      const loaded = await loadFlowFile(flowPath)
+      const reusing = runId !== undefined && runId !== ''
+      if (reusing) {
+        // Everything below only applies to a run this call would create. Reusing an open run means
+        // its profile, its window mode and its network mode were decided at `ux_open`.
+        if (explicitMode === 'record' || explicitMode === 'replay') {
+          throw new Error(
+            `ux_audit: networkMode "${explicitMode}" only applies when ux_run_flow creates its own run; `
+            + `run "${runId}" already has its own network mode. Call ux_open with networkMode instead.`,
           )
-          stepShotPaths.push(...stepShots.map((shot) => shot.path))
-          shots.push(...stepShots)
         }
-        if (refreshTree) {
-          const snapshot = await active.driver.readElements(call)
-          active.elements = snapshot.elements
-          active.tree = snapshot
+        if (profileName !== undefined || headed !== undefined) {
+          throw new Error(
+            `ux_audit: profileName and headed only apply when ux_run_flow creates its own run; `
+            + `run "${runId}" already has them. Set them on ux_open instead.`,
+          )
         }
-        active.target = active.driver.describeTarget()
-
-        const ok = reason === undefined && stepFindings.every((finding) => finding.severity !== 'P0')
-        results.push({
-          index,
-          name: step.name,
-          ok,
-          findings: stepFindings,
-          inconclusive: stepInconclusive,
-          shotPaths: stepShotPaths,
-          ...(reason === undefined ? {} : { reason }),
-        })
-        findings.push(...stepFindings)
-        inconclusive.push(...stepInconclusive)
-        if (!ok && firstFailure < 0) firstFailure = index
-        if (!ok && stopOnFailure) break
+        const doc = interpolateFlow(loaded.doc, vars)
+        const run = await runPlanInExistingRun(runId, {
+          flowName: doc.name ?? basename(loaded.path, extname(loaded.path)),
+          doc,
+          steps: doc.steps,
+          networkMode: 'live',
+        }, { ...(declaredTarget === undefined ? {} : { declaredTarget }), stopOnFailure, call })
+        return flowResult(run, doc.name ?? basename(loaded.path, extname(loaded.path)))
       }
-      return {
-        outcomes: results,
-        allFindings: findings,
-        allInconclusive: inconclusive,
-        saved: shots,
-        failedAt: firstFailure,
-        run: active,
-      }
-    })
-
-    const routed = routeShots(saved.slice(-MAX_INLINE_IMAGES))
-    const value = {
-      runId: run.runId,
-      steps: outcomes,
-      failedAt,
-      findings: allFindings,
-      inconclusive: allInconclusive,
-      shots: routed.inline.map(shotMeta),
-      note: routed.note,
+      const plan = planFromLoaded(loaded, vars, explicitMode, explicitHarPath)
+      const run = await runPlanInOwnRun(plan, {
+        ...(declaredTarget === undefined ? {} : { declaredTarget }),
+        ...(profileName === undefined ? {} : { profileName }),
+        ...(headed === undefined ? {} : { headed }),
+        stopOnFailure,
+        call,
+      })
+      return flowResult(run, plan.flowName)
     }
-    return content(value, routed.inline)
+
+    if (explicitMode === 'record' || explicitMode === 'replay' || profileName !== undefined || headed !== undefined) {
+      throw new Error(
+        'ux_audit: networkMode, profileName and headed only apply when ux_run_flow opens its own run '
+        + '(pass flowPath without runId); set them on ux_open instead.',
+      )
+    }
+    const doc = interpolateFlow({ steps: validateFlowSteps(args.steps) }, vars)
+    const plan: FlowPlan = {
+      flowName: 'inline-flow',
+      doc,
+      steps: doc.steps,
+      networkMode: 'live',
+      ...(explicitHarPath === undefined ? {} : { harPath: explicitHarPath }),
+    }
+    const run = await runPlanInExistingRun(runId, plan, {
+      ...(declaredTarget === undefined ? {} : { declaredTarget }),
+      stopOnFailure,
+      call,
+    })
+    return flowResult(run, 'inline-flow')
+  }
+
+  /** Run one flow file as its own isolated suite entry, never throwing. */
+  async function runSuiteEntry(
+    flowPath: string,
+    options: {
+      vars: Readonly<Record<string, string>>
+      explicitMode?: NetworkMode
+      profileName?: string
+      headed?: boolean
+      stopOnFailure: boolean
+      call: DriverCallContext
+    },
+  ): Promise<SuiteFlowResult> {
+    const started = Date.now()
+    const base = {
+      flowPath,
+      name: basename(flowPath, extname(flowPath)),
+      shotPaths: [] as string[],
+      findings: [] as Finding[],
+      inconclusive: [] as InconclusiveItem[],
+      counts: { P0: 0, P1: 0 } as Record<string, number>,
+    }
+    let loaded: LoadedFlow
+    try {
+      loaded = await loadFlowFile(flowPath)
+    } catch (error) {
+      return {
+        ...base,
+        status: 'failed',
+        durationMs: Date.now() - started,
+        runId: null,
+        networkMode: null,
+        harPath: null,
+        harSaved: null,
+        failedStep: null,
+        error: error instanceof Error ? error.message : String(error),
+        replayMisses: [],
+      }
+    }
+    // `skip` is checked before interpolation and network resolution: a flow that is deliberately
+    // parked (no HAR recorded yet, env-specific variables not passed) is skipped, not failed.
+    if (loaded.doc.skip === true) {
+      return {
+        ...base,
+        name: loaded.doc.name ?? base.name,
+        status: 'skipped',
+        durationMs: Date.now() - started,
+        runId: null,
+        networkMode: null,
+        harPath: null,
+        harSaved: null,
+        failedStep: null,
+        error: loaded.doc.skipReason ?? null,
+        replayMisses: [],
+      }
+    }
+    let plan: FlowPlan
+    try {
+      plan = planFromLoaded(loaded, options.vars, options.explicitMode, undefined)
+    } catch (error) {
+      return {
+        ...base,
+        name: loaded.doc.name ?? base.name,
+        status: 'failed',
+        durationMs: Date.now() - started,
+        runId: null,
+        networkMode: null,
+        harPath: null,
+        harSaved: null,
+        failedStep: null,
+        error: error instanceof Error ? error.message : String(error),
+        replayMisses: [],
+      }
+    }
+    try {
+      const run = await runPlanInOwnRun(plan, {
+        ...(options.profileName === undefined ? {} : { profileName: options.profileName }),
+        ...(options.headed === undefined ? {} : { headed: options.headed }),
+        stopOnFailure: options.stopOnFailure,
+        call: options.call,
+      })
+      const counts: Record<string, number> = { P0: 0, P1: 0 }
+      for (const finding of run.outcome.findings) counts[finding.severity] = (counts[finding.severity] ?? 0) + 1
+      const failedStep = run.outcome.failedAt >= 0
+        ? run.outcome.outcomes[run.outcome.failedAt]
+        : undefined
+      const failure = run.harError
+        ?? (run.replayMisses.length > 0 ? replayMissMessage(run.replayMisses, run.harPath) : null)
+      return {
+        ...base,
+        name: plan.flowName,
+        status: failedStep === undefined && failure === null ? 'passed' : 'failed',
+        durationMs: Date.now() - started,
+        runId: run.runId,
+        networkMode: run.networkMode,
+        harPath: run.harPath ?? null,
+        harSaved: run.harSaved ?? null,
+        failedStep: failedStep === undefined
+          ? null
+          : {
+            index: failedStep.index,
+            name: failedStep.name,
+            // A step can fail on a P0 finding rather than on a thrown reason; name the finding
+            // instead of leaving an empty string.
+            reason: failedStep.reason
+              ?? failedStep.findings.find((finding) => finding.severity === 'P0')?.title
+              ?? '',
+          },
+        error: failure,
+        replayMisses: run.replayMisses,
+        shotPaths: run.outcome.saved.map((shot) => shot.path),
+        findings: run.outcome.findings,
+        inconclusive: run.outcome.inconclusive,
+        counts,
+      }
+    } catch (error) {
+      return {
+        ...base,
+        name: plan.flowName,
+        status: 'failed',
+        durationMs: Date.now() - started,
+        runId: null,
+        networkMode: plan.networkMode,
+        harPath: plan.harPath ?? null,
+        harSaved: null,
+        failedStep: null,
+        error: error instanceof Error ? error.message : String(error),
+        replayMisses: [],
+      }
+    }
+  }
+
+  /** `ux_run_suite`. */
+  async function runSuiteTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
+    const flowsDir = stringArg(args, 'flowsDir')
+    const flowPaths = stringArrayValue(args.flowPaths, '"flowPaths"')
+    const hasPaths = flowPaths !== undefined && flowPaths.length > 0
+    if ((flowsDir === undefined) === !hasPaths) {
+      throw new Error('ux_audit: ux_run_suite needs exactly one of "flowsDir" or a non-empty "flowPaths".')
+    }
+    const vars = varsArg(args.vars)
+    const explicitMode = enumArg(args, 'networkMode', NETWORK_MODES)
+    const profileName = stringArg(args, 'profileName')
+    const headed = booleanArg(args, 'headed')
+    const stopOnFailure = booleanArg(args, 'stopOnFailure') ?? true
+    const paths = flowsDir !== undefined
+      ? await discoverFlowFiles(flowsDir)
+      : (flowPaths ?? []).map((item) => resolve(expandHomePath(item)))
+    if (paths.length === 0) throw new Error('ux_audit: no flow files found to run.')
+
+    const started = Date.now()
+    const results: SuiteFlowResult[] = []
+    // Serial by design: every flow opens and closes its own browser, and one failing file must not
+    // abort the rest, so the loop continues whatever a single entry reported.
+    for (const flowPath of paths) {
+      results.push(await runSuiteEntry(flowPath, {
+        vars,
+        ...(explicitMode === undefined ? {} : { explicitMode }),
+        ...(profileName === undefined ? {} : { profileName }),
+        ...(headed === undefined ? {} : { headed }),
+        stopOnFailure,
+        call,
+      }))
+    }
+    return content({
+      total: results.length,
+      passed: results.filter((result) => result.status === 'passed').length,
+      failed: results.filter((result) => result.status === 'failed').length,
+      skipped: results.filter((result) => result.status === 'skipped').length,
+      durationMs: Date.now() - started,
+      results,
+    }, [])
   }
 
   /** `ux_report`. */
   async function reportTool(args: Record<string, unknown>): Promise<CallToolResult> {
-    const { runId, output } = await session.exclusive(async () => {
-      const run = requireRun(stringArg(args, 'runId'))
+    const { runId, output } = await session.exclusive(stringArg(args, 'runId'), async (run) => {
       if (!Array.isArray(args.findings)) throw new Error('ux_audit: ux_report needs a findings array.')
 
       const findings: Finding[] = args.findings.map((raw, index) => {
@@ -1074,13 +1610,35 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   /** `ux_close`. */
   async function closeTool(args: Record<string, unknown>): Promise<CallToolResult> {
     const runId = stringArg(args, 'runId')
-    const result = await session.exclusive(async () => {
-      const run = session.current()
-      const closed = await session.close('user', runId)
-      return { closed, runId: run?.runId ?? runId ?? '' }
-    })
+    const all = booleanArg(args, 'all') ?? false
+    if (all) {
+      const result = await session.closeAll('user')
+      notifySession()
+      // Every run did close, but a lost HAR must not be reported as a clean close: the caller
+      // would go on to replay a capture that does not exist.
+      if (result.harError !== undefined) {
+        throw new Error(
+          `${result.harError} (closed: ${result.closedRunIds.join(', ') || 'none'}).`,
+        )
+      }
+      return content({
+        closed: result.closedRunIds.length > 0,
+        runId: result.closedRunIds.at(-1) ?? '',
+        closedRunIds: result.closedRunIds,
+        ...(result.harSaved === undefined ? {} : { harSaved: result.harSaved }),
+      }, [])
+    }
+    const single = await session.close('user', runId)
     notifySession()
-    return content(result, [])
+    if (single.harError !== undefined) {
+      throw new Error(`${single.harError} (run "${single.runId}" is closed).`)
+    }
+    return content({
+      closed: single.closed,
+      runId: single.runId,
+      closedRunIds: single.closed ? [single.runId] : [],
+      ...(single.harSaved === undefined ? {} : { harSaved: single.harSaved }),
+    }, [])
   }
 
   const TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name))
@@ -1099,12 +1657,14 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         case 'ux_act': return await actTool(args, call)
         case 'ux_stress': return await stressTool(args, call)
         case 'ux_run_flow': return await runFlowTool(args, call)
+        case 'ux_run_suite': return await runSuiteTool(args, call)
         case 'ux_report': return await reportTool(args)
         case 'ux_close': return await closeTool(args)
         default:
           return toolError(new Error(`Unknown tool "${name}". Available: ${[...TOOL_NAMES].join(', ')}`))
       }
     } catch (error) {
+      notifySession()
       return toolError(error)
     }
   }
@@ -1115,13 +1675,24 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     session,
     callTool,
     async closeSession(runId?: string) {
-      const result = await session.exclusive(async () => {
-        const run = session.current()
-        const closed = await session.close('user', runId)
-        return { closed, runId: run?.runId ?? runId ?? '' }
-      })
+      if (runId !== undefined && runId !== '') {
+        const single = await session.close('user', runId)
+        notifySession()
+        return {
+          closed: single.closed,
+          runId: single.runId,
+          closedRunIds: single.closed ? [single.runId] : [],
+          ...(single.harError === undefined ? {} : { harError: single.harError }),
+        }
+      }
+      const all = await session.closeAll('user')
       notifySession()
-      return result
+      return {
+        closed: all.closedRunIds.length > 0,
+        runId: all.closedRunIds.at(-1) ?? '',
+        closedRunIds: all.closedRunIds,
+        ...(all.harError === undefined ? {} : { harError: all.harError }),
+      }
     },
     dispose: () => session.dispose(),
   }

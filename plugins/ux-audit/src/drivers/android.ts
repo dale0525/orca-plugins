@@ -466,11 +466,13 @@ export class AndroidDriver implements AuditDriver {
 
   async act(request: ActionRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<ActionResult> {
     if (request.action === 'press') {
-      const code = KEYEVENTS[request.value ?? '']
-      if (code === undefined) throw new Error(`ux_audit: key "${String(request.value)}" is not an allowed Android key.`)
+      // A flow step names the key as `key`; `value` stays accepted so a 0.1.0 flow keeps working.
+      const keyName = request.key ?? request.value ?? ''
+      const code = KEYEVENTS[keyName]
+      if (code === undefined) throw new Error(`ux_audit: key "${String(keyName)}" is not an allowed Android key.`)
       await this.adb(['shell', 'input', 'keyevent', code], call)
       this.treeDirty = true
-      return { target: `key:${request.value}`, changed: true }
+      return { target: `key:${keyName}`, changed: true }
     }
     if (request.action === 'scroll' || request.action === 'swipe') {
       const { x, y } = this.resolveDevicePoint(request, elements)

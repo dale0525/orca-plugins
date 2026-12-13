@@ -83,10 +83,19 @@ export const PROBE_NAMES = [
 export type ProbeName = (typeof PROBE_NAMES)[number]
 
 /** The actions `ux_act` and flow steps can perform. */
-export const ACTION_NAMES = ['click', 'fill', 'press', 'scroll', 'hover', 'hotkey', 'swipe'] as const
+export const ACTION_NAMES = ['click', 'fill', 'select', 'press', 'scroll', 'hover', 'hotkey', 'swipe'] as const
 
 /** One accepted action name. */
 export type ActionName = (typeof ACTION_NAMES)[number]
+
+/** The colour scheme a run or a step can emulate. */
+export type ColorScheme = 'light' | 'dark'
+
+/**
+ * Network behaviour and HAR bookkeeping live in `har.ts` (the module that owns what a saved HAR
+ * may contain); they are re-exported here so a driver imports one module for its whole contract.
+ */
+export type { HarSaveResult, HarSanitizeStats, NetworkMode, NetworkPolicy, ReplayMiss } from './har.ts'
 
 /** The stress modes `ux_stress` accepts. */
 export const STRESS_MODES = ['rapid-click', 'long-input', 'empty-submit', 'rotate'] as const
@@ -159,6 +168,23 @@ export type OpenOptions = {
   readonly headed: boolean
   /** Long edge the returned screenshot is scaled toward, best effort per driver. */
   readonly targetLongEdge: number
+  /** Emulated `prefers-color-scheme` for web/cdp runs. */
+  readonly colorScheme?: ColorScheme
+  /**
+   * Named persistent profile to reuse. Omitted means an isolated temporary profile that is
+   * deleted when the run closes: two runs of the same plugin must never fight over one Chrome
+   * `SingletonLock`.
+   */
+  readonly profileName?: string
+  /** `live` (default), `record` into `harPath`, or `replay` from it. */
+  readonly networkMode?: 'live' | 'record' | 'replay'
+  /** The HAR file a `record`/`replay` run writes to or reads from. */
+  readonly harPath?: string
+  /**
+   * Internal: a flow whose first step is `goto` may start the web context on `about:blank`, so
+   * the replay routes are mounted before the first navigation happens.
+   */
+  readonly allowBlankUrl?: boolean
 }
 
 /** A control-tree snapshot. */
@@ -285,6 +311,14 @@ export interface AuditDriver {
   /** Navigation and viewport control for flows; non-web drivers degrade or throw. */
   goto?(url: string, call: DriverCallContext): Promise<void>
   setViewport?(size: ViewportRequest, call: DriverCallContext): Promise<void>
+  /** Switch the emulated colour scheme for the rest of the run. */
+  setColorScheme?(scheme: ColorScheme, call: DriverCallContext): Promise<void>
+  /** Requests a `replay` run could not serve from its HAR; empty when nothing missed. */
+  getReplayMisses?(): readonly import('./har.ts').ReplayMiss[]
+  /** What the sanitised HAR save changed, once `close()` finished writing it. */
+  getLastHarSave?(): import('./har.ts').HarSaveResult | undefined
+  /** Why the last sanitised HAR save failed, when it did; read after `close()`. */
+  getLastHarSaveError?(): string | undefined
   /** Live read, for `ux_open` / `ux_act` / `ux_report`. */
   describeTarget(): TargetDescriptor
   /** Single idempotent cleanup entry (user close / switch / idle / dispose). */

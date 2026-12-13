@@ -27,11 +27,43 @@ export interface PwCdpSession {
 export interface PwLocator {
   count(): Promise<number>
   first(): PwLocator
+  nth(index: number): PwLocator
   click(options?: { timeout?: number; force?: boolean }): Promise<void>
   fill(value: string, options?: { timeout?: number }): Promise<void>
   hover(options?: { timeout?: number }): Promise<void>
   scrollIntoViewIfNeeded(options?: { timeout?: number }): Promise<void>
-  evaluate<T>(body: (element: never) => T): Promise<T>
+  selectOption(
+    values: string | { value?: string; label?: string; index?: number },
+    options?: { timeout?: number },
+  ): Promise<string[]>
+  isVisible(options?: { timeout?: number }): Promise<boolean>
+  evaluate<T, A = void>(body: (element: Element, arg: A) => T, arg?: A): Promise<T>
+}
+
+/** One request Playwright hands a route handler. */
+export interface PwRequest {
+  url(): string
+  method(): string
+  resourceType(): string
+  postData(): string | null
+  postDataBuffer(): Buffer | null
+  headersArray(): Promise<{ name: string; value: string }[]>
+  isNavigationRequest(): boolean
+  failure(): { errorText: string } | null
+}
+
+/** One intercepted request, as a route handler sees it. */
+export interface PwRoute {
+  request(): PwRequest
+  /** Hand the request to the next handler, optionally rewriting it first. */
+  fallback(options?: {
+    url?: string
+    method?: string
+    headers?: Record<string, string>
+    postData?: string | Buffer
+  }): Promise<void>
+  abort(errorCode?: string): Promise<void>
+  fulfill(options?: { status?: number; headers?: Record<string, string>; body?: string | Buffer }): Promise<void>
 }
 
 /** One browser page. */
@@ -47,12 +79,14 @@ export interface PwPage {
   locator(selector: string): PwLocator
   getByRole(role: string, options?: { name?: string | RegExp; exact?: boolean }): PwLocator
   getByText(text: string | RegExp, options?: { exact?: boolean }): PwLocator
+  emulateMedia(params: { colorScheme?: 'light' | 'dark' | 'no-preference' | null }): Promise<void>
   readonly keyboard: { press(key: string): Promise<void> }
   readonly mouse: {
     move(x: number, y: number, options?: { steps?: number }): Promise<void>
     down(): Promise<void>
     up(): Promise<void>
     click(x: number, y: number): Promise<void>
+    wheel(deltaX: number, deltaY: number): Promise<void>
   }
   on(event: string, listener: (...args: any[]) => void): unknown
   off(event: string, listener: (...args: any[]) => void): unknown
@@ -65,6 +99,16 @@ export interface PwBrowserContext {
   pages(): PwPage[]
   newPage(): Promise<PwPage>
   newCDPSession(page: PwPage): Promise<PwCdpSession>
+  /**
+   * Serve every request from a recorded HAR. `notFound: 'abort'` makes an unrecorded request fail
+   * loudly instead of reaching the network, which is what makes an offline replay meaningful.
+   */
+  routeFromHAR(
+    har: string,
+    options?: { notFound?: 'abort' | 'fallback'; update?: boolean; url?: string | RegExp },
+  ): Promise<void>
+  /** Register a route; handlers run newest-first, so a later route sees a request before an older one. */
+  route(url: string | RegExp, handler: (route: PwRoute) => Promise<void>): Promise<unknown>
   close(): Promise<void>
 }
 
@@ -85,6 +129,9 @@ export interface PlaywrightChromium {
       executablePath?: string
       channel?: string
       args?: string[]
+      colorScheme?: 'light' | 'dark'
+      /** Playwright records into this path and flushes it when the context closes. */
+      recordHar?: { path: string; content?: 'embed' | 'attach' | 'omit'; mode?: 'full' | 'minimal' }
     },
   ): Promise<PwBrowserContext>
   connectOverCDP(url: string, options?: { timeout?: number }): Promise<PwBrowser>

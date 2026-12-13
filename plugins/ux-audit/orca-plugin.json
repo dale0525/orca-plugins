@@ -5,10 +5,10 @@
   "id": "ux-audit",
   "publisher": "dale0525",
   "name": "UX 审计工具 (UX Audit)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/ux-audit",
-  "description": "跨平台（macOS & Windows）UX 审计 MCP 插件：为 Orca Agent 与 Bot 提供 Web、CDP（Electron/WebView）、Android 与 iOS 模拟器的自动截屏、DOM/控件树探针、交互剧本、压测与报告生成能力。",
+  "description": "跨平台（macOS & Windows）UX 审计 MCP 插件：为 Orca Agent 与 Bot 提供 Web、CDP（Electron/WebView）、Android 与 iOS 模拟器的自动截屏、DOM/控件树探针、交互剧本、压测、离线 HAR 回放回归与报告生成能力。",
   "engines": {
     "orca": ">=1.4.276"
   },
@@ -43,7 +43,7 @@
       },
       {
         "id": "uxAudit.closeSession",
-        "title": "UX 审计：关闭当前审计会话并释放浏览器",
+        "title": "UX 审计：关闭全部审计会话并释放浏览器",
         "when": "global"
       },
       {
@@ -126,7 +126,7 @@
       {
         "key": "dataDir",
         "title": "审计数据根目录（可选）",
-        "description": "存放 runs/ 与默认 profile/ 的根目录；留空使用 ~/.ux-audit（Windows 为 %USERPROFILE%\\.ux-audit）。",
+        "description": "存放 runs/ 与 profiles/ 的根目录；留空使用 ~/.ux-audit（Windows 为 %USERPROFILE%\\.ux-audit）。",
         "type": "string",
         "default": "",
         "maxLength": 1024,
@@ -134,12 +134,12 @@
       },
       {
         "key": "profileDir",
-        "title": "浏览器 Profile 目录（可选）",
-        "description": "用于持久化登录态的 Chrome/Edge 用户数据目录；留空使用 <数据根目录>/profile。",
+        "title": "浏览器 Profile 目录（兼容保留，可选）",
+        "description": "0.2.0 起默认使用隔离临时 profile 并在会话结束时删除，持久化登录态改用工具参数 profileName（存于 <数据根目录>/profiles/<name>）。此项仅为旧配置兼容保留，默认隔离模式下不再使用。",
         "type": "string",
         "default": "",
         "maxLength": 1024,
-        "placeholder": "留空使用 <数据根目录>/profile"
+        "placeholder": "留空使用隔离临时 profile"
       },
       {
         "key": "adbPath",

@@ -1,16 +1,16 @@
 /**
  * The MCP surface end to end, without a browser: the JSON-RPC dispatcher, the HTTP contract Orca's
- * bridge relies on, and the eight tools driven by a fake driver.
+ * bridge relies on, and the nine tools driven by a fake driver.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 
 import { normalizeSettings } from '../src/core/config.ts'
-import type { AuditDriver, TargetDescriptor } from '../src/core/driver.ts'
+import type { ActionRequest, AuditDriver, TargetDescriptor } from '../src/core/driver.ts'
 import { DEFAULT_MCP_PORT, MAX_BODY_BYTES, startMcpHttpServer } from '../src/mcp/http-server.ts'
 import { handleRpcMessage, negotiateProtocolVersion, type RpcContext } from '../src/mcp/rpc.ts'
 import { createUxAuditTools, DESKTOP_UNSUPPORTED, INSTRUCTIONS, type SessionState, type UxAuditTools } from '../src/mcp/tools.ts'
@@ -31,7 +31,16 @@ const PNG = Buffer.from(
   'base64',
 )
 
-type Recorder = { acts: string[]; closed: number; probes: string[][] }
+type Recorder = {
+  acts: string[]
+  requests: ActionRequest[]
+  closed: number
+  probes: string[][]
+  colorSchemes: string[]
+  opens: string[]
+  /** Texts whose `expect.visible` the fake driver reports as unsatisfied. */
+  missingText: Set<string>
+}
 
 function fakeDriver(recorder: Recorder): AuditDriver {
   return {
@@ -76,13 +85,18 @@ function fakeDriver(recorder: Recorder): AuditDriver {
     },
     async act(request) {
       recorder.acts.push(request.action)
+      recorder.requests.push(request)
       return { target: request.target ?? 'click', changed: true }
+    },
+    async setColorScheme(scheme) {
+      recorder.colorSchemes.push(scheme)
     },
     async stress(request) {
       return { observation: { mode: request.mode }, findings: [], inconclusive: [] }
     },
-    async checkExpectation() {
-      return undefined
+    async checkExpectation(expect) {
+      const text = expect.visible
+      return text !== undefined && recorder.missingText.has(text) ? `expected "${text}" to be visible` : undefined
     },
     async goto() {
       return undefined
@@ -99,20 +113,27 @@ function fakeDriver(recorder: Recorder): AuditDriver {
   }
 }
 
+function newRecorder(): Recorder {
+  return { acts: [], requests: [], closed: 0, probes: [], colorSchemes: [], opens: [], missingText: new Set() }
+}
+
 function makeTools(dataDir: string): { tools: UxAuditTools; recorder: Recorder } {
-  const recorder: Recorder = { acts: [], closed: 0, probes: [] }
+  const recorder = newRecorder()
   const config = normalizeSettings({ dataDir })
   const tools = createUxAuditTools({
     getConfig: () => config,
     logger: { info() {}, warn() {} },
-    makeDriver: () => fakeDriver(recorder),
+    makeDriver: (target) => {
+      recorder.opens.push(target.url ?? target.cdpUrl ?? target.targetType)
+      return fakeDriver(recorder)
+    },
   })
   return { tools, recorder }
 }
 
 /** A driver that returns `count` screenshots per capture, to exercise the inline cap. */
 function manyShotTools(dataDir: string, count: number): UxAuditTools {
-  const recorder: Recorder = { acts: [], closed: 0, probes: [] }
+  const recorder = newRecorder()
   const base = fakeDriver(recorder)
   const config = normalizeSettings({ dataDir })
   return createUxAuditTools({
@@ -135,7 +156,7 @@ function manyShotTools(dataDir: string, count: number): UxAuditTools {
 
 function contextFor(tools: UxAuditTools): RpcContext {
   return {
-    serverInfo: { name: 'ux-audit', version: '0.1.0' },
+    serverInfo: { name: 'ux-audit', version: '0.2.0' },
     instructions: tools.instructions,
     tools: tools.tools,
     callTool: (name, args, options) => tools.callTool(name, args, options),
@@ -223,7 +244,7 @@ test('a notification is answered with nothing and an unknown method with -32601'
   }
 })
 
-test('tools/list advertises exactly the eight tools, each closed to extra arguments', async () => {
+test('tools/list advertises exactly the nine tools, each closed to extra arguments', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-rpc-'))
   try {
     const { tools } = makeTools(dataDir)
@@ -232,14 +253,18 @@ test('tools/list advertises exactly the eight tools, each closed to extra argume
     const listed = (response.result as { tools: { name: string; inputSchema: { additionalProperties: boolean; required?: string[] } }[] }).tools
     assert.deepEqual(
       listed.map((tool) => tool.name),
-      ['ux_open', 'ux_screenshot', 'ux_probe', 'ux_act', 'ux_stress', 'ux_run_flow', 'ux_report', 'ux_close'],
+      ['ux_open', 'ux_screenshot', 'ux_probe', 'ux_act', 'ux_stress', 'ux_run_flow', 'ux_run_suite', 'ux_report', 'ux_close'],
     )
     for (const tool of listed) {
       assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} must refuse unknown arguments`)
     }
     assert.deepEqual(listed.find((tool) => tool.name === 'ux_act')?.inputSchema.required, ['action'])
     assert.deepEqual(listed.find((tool) => tool.name === 'ux_stress')?.inputSchema.required, ['mode'])
-    assert.deepEqual(listed.find((tool) => tool.name === 'ux_run_flow')?.inputSchema.required, ['steps'])
+    assert.equal(
+      listed.find((tool) => tool.name === 'ux_run_flow')?.inputSchema.required,
+      undefined,
+      'steps and flowPath are mutually exclusive, so the schema cannot require either',
+    )
     assert.deepEqual(listed.find((tool) => tool.name === 'ux_report')?.inputSchema.required, ['findings'])
     await tools.dispose()
   } finally {
@@ -247,7 +272,7 @@ test('tools/list advertises exactly the eight tools, each closed to extra argume
   }
 })
 
-test('the eight tools run in order and return text plus inline images', async () => {
+test('the tools run in order and return text plus inline images', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
   try {
     const { tools, recorder } = makeTools(dataDir)
@@ -380,7 +405,7 @@ test('argument validation rejects a half-specified clip and an unknown probe', a
 
     const wrongRun = await tools.callTool('ux_probe', { runId: 'other' })
     assert.equal(wrongRun.isError, true)
-    assert.match((wrongRun.content[0] as { text: string }).text, /is not the active run/u)
+    assert.match((wrongRun.content[0] as { text: string }).text, /run "other" is not open/u)
     await tools.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
@@ -409,7 +434,7 @@ test('at most four images are inlined, and the note says where the rest went', a
 test('an idle timeout closes the run and reports the session as inactive', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
   try {
-    const recorder: Recorder = { acts: [], closed: 0, probes: [] }
+    const recorder = newRecorder()
     const states: SessionState[] = []
     // The settings form cannot express a sub-second timeout; the session takes the raw number.
     const config = { ...normalizeSettings({ dataDir }), idleTimeoutSec: 0.05 }
@@ -425,6 +450,258 @@ test('an idle timeout closes the run and reports the session as inactive', async
     assert.equal(recorder.closed, 1, 'the idle timer closed the driver')
     assert.equal(states.at(-1)?.active, false, 'the status bar leaves the running state')
     assert.equal(states.at(-1)?.kind, null)
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_act forwards select, press-by-key and page scroll to the driver', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const { tools, recorder } = makeTools(dataDir)
+    await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture' })
+
+    const selected = await tools.callTool('ux_act', { action: 'select', target: '1', value: 'b' })
+    assert.equal(selected.isError, undefined)
+    assert.equal(recorder.requests.at(-1)?.action, 'select')
+    assert.equal(recorder.requests.at(-1)?.value, 'b')
+
+    await tools.callTool('ux_act', { action: 'press', key: 'Enter' })
+    assert.equal(recorder.requests.at(-1)?.key, 'Enter', 'press reads the key field')
+
+    await tools.callTool('ux_act', { action: 'scroll' })
+    assert.equal(recorder.requests.at(-1)?.action, 'scroll')
+    assert.equal(recorder.requests.at(-1)?.target, undefined, 'a scroll without a target scrolls the page')
+
+    const flowed = await tools.callTool('ux_run_flow', {
+      steps: [
+        { name: '切到深色', action: 'colorScheme', colorScheme: 'dark', screenshot: 'none' },
+        { name: '选中第二项', action: 'select', target: '1', value: 'b', screenshot: 'none' },
+        { name: '回车', action: 'press', key: 'Enter', screenshot: 'none' },
+      ],
+    })
+    assert.equal(JSON.parse((flowed.content[0] as { text: string }).text).failedAt, -1)
+    assert.deepEqual(recorder.colorSchemes, ['dark'])
+    assert.equal(recorder.requests.at(-1)?.key, 'Enter', 'a flow step reaches the driver with its key')
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_open reports the profile and network mode, and refuses a HAR mode without a path', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const { tools } = makeTools(dataDir)
+    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture' })
+    const openValue = JSON.parse((opened.content[0] as { text: string }).text) as {
+      profileMode: string
+      networkMode: string
+      colorScheme?: string
+    }
+    assert.equal(openValue.profileMode, 'ephemeral', 'no profileName means an isolated temporary profile')
+    assert.equal(openValue.networkMode, 'live')
+
+    const named = await tools.callTool('ux_open', {
+      targetType: 'web',
+      url: 'http://127.0.0.1/fixture',
+      profileName: 'work',
+      colorScheme: 'dark',
+    })
+    const namedValue = JSON.parse((named.content[0] as { text: string }).text) as {
+      profileMode: string
+      profileName: string
+      colorScheme: string
+    }
+    assert.equal(namedValue.profileMode, 'named')
+    assert.equal(namedValue.profileName, 'work')
+    assert.equal(namedValue.colorScheme, 'dark')
+
+    const noHar = await tools.callTool('ux_open', {
+      targetType: 'web',
+      url: 'http://127.0.0.1/fixture',
+      networkMode: 'record',
+    })
+    assert.equal(noHar.isError, true)
+    assert.match((noHar.content[0] as { text: string }).text, /needs a harPath/u)
+
+    const cdp = await tools.callTool('ux_open', {
+      targetType: 'cdp',
+      cdpUrl: 'http://127.0.0.1:9222',
+      networkMode: 'replay',
+      harPath: '/tmp/x.har',
+    })
+    assert.equal(cdp.isError, true)
+    assert.match((cdp.content[0] as { text: string }).text, /only supported for targetType "web"/u)
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_run_flow with flowPath and vars opens and closes its own run', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    const flowPath = join(flowsDir, 'login.json')
+    writeFileSync(flowPath, JSON.stringify({
+      name: 'login-{{env}}',
+      url: '{{baseUrl}}/login',
+      steps: [
+        { name: '打开 {{baseUrl}}', action: 'goto', url: '{{baseUrl}}/login', screenshot: 'none' },
+        { name: '等待', action: 'wait', ms: 1, screenshot: 'none' },
+      ],
+    }))
+    const { tools, recorder } = makeTools(dataDir)
+    const result = await tools.callTool('ux_run_flow', {
+      flowPath,
+      vars: { baseUrl: 'http://127.0.0.1:9999', env: 'prod' },
+    })
+    assert.equal(result.isError, undefined)
+    const value = JSON.parse((result.content[0] as { text: string }).text) as {
+      flowName: string
+      autoClosed: boolean
+      failedAt: number
+      steps: unknown[]
+    }
+    assert.equal(value.flowName, 'login-prod', 'the flow name is interpolated')
+    assert.equal(value.failedAt, -1)
+    assert.equal(value.steps.length, 2)
+    assert.equal(value.autoClosed, true)
+    assert.deepEqual(recorder.opens, ['http://127.0.0.1:9999/login'], 'the URL reached the driver substituted')
+    assert.equal(recorder.closed, 1, 'the dedicated run is closed at the end')
+    assert.equal(tools.session.size(), 0)
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_run_flow refuses both or neither of steps and flowPath, and a missing variable', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    const flowPath = join(flowsDir, 'vars.json')
+    writeFileSync(flowPath, JSON.stringify({
+      url: '{{baseUrl}}/x',
+      steps: [{ name: '打开', action: 'goto', url: '{{baseUrl}}/x', screenshot: 'none' }],
+    }))
+    const { tools } = makeTools(dataDir)
+    const both = await tools.callTool('ux_run_flow', {
+      flowPath,
+      steps: [{ name: '打开', action: 'goto', url: 'http://127.0.0.1/', screenshot: 'none' }],
+    })
+    assert.equal(both.isError, true)
+    assert.match((both.content[0] as { text: string }).text, /exactly one of "steps"/u)
+
+    const neither = await tools.callTool('ux_run_flow', {})
+    assert.equal(neither.isError, true)
+    assert.match((neither.content[0] as { text: string }).text, /exactly one of "steps"/u)
+
+    const missing = await tools.callTool('ux_run_flow', { flowPath })
+    assert.equal(missing.isError, true)
+    assert.match((missing.content[0] as { text: string }).text, /missing flow variable "baseUrl"/u)
+
+    const badAction = await tools.callTool('ux_run_flow', {
+      steps: [{ name: '传送', action: 'teleport', screenshot: 'none' }],
+    })
+    assert.equal(badAction.isError, true)
+    assert.match((badAction.content[0] as { text: string }).text, /action must be one of/u)
+    assert.equal(tools.session.size(), 0, 'a rejected flow never leaves a run behind')
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_run_suite runs files in order, keeps going after a failure, and counts skips', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-suite-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    writeFileSync(join(flowsDir, '01-ok.json'), JSON.stringify({
+      url: 'http://127.0.0.1/one',
+      steps: [{ name: '打开', action: 'goto', url: 'http://127.0.0.1/one', screenshot: 'none' }],
+    }))
+    writeFileSync(join(flowsDir, '02-bad.json'), JSON.stringify({
+      url: 'http://127.0.0.1/two',
+      steps: [{ name: '等待', action: 'wait', ms: 1, expect: { visible: 'never-there' }, screenshot: 'none' }],
+    }))
+    writeFileSync(join(flowsDir, '03-skip.json'), JSON.stringify({
+      skip: true,
+      skipReason: '还没准备好',
+      url: 'http://127.0.0.1/three',
+      steps: [{ name: '打开', action: 'goto', url: 'http://127.0.0.1/three', screenshot: 'none' }],
+    }))
+    writeFileSync(join(flowsDir, '04-har.json'), JSON.stringify({
+      networkPolicy: 'har-replay',
+      steps: [{ name: '打开', action: 'goto', url: 'http://127.0.0.1/four', screenshot: 'none' }],
+    }))
+    writeFileSync(join(flowsDir, 'notes.txt'), 'not a flow')
+
+    const { tools, recorder } = makeTools(dataDir)
+    recorder.missingText.add('never-there')
+    const result = await tools.callTool('ux_run_suite', { flowsDir })
+    assert.equal(result.isError, undefined)
+    const value = JSON.parse((result.content[0] as { text: string }).text) as {
+      total: number
+      passed: number
+      failed: number
+      skipped: number
+      results: {
+        name: string
+        status: string
+        failedStep: { index: number; name: string; reason: string } | null
+        error: string | null
+        runId: string | null
+        shotPaths: string[]
+      }[]
+    }
+    assert.equal(value.total, 4, 'the .txt file is not a flow')
+    assert.equal(value.passed, 1)
+    assert.equal(value.failed, 2)
+    assert.equal(value.skipped, 1)
+    assert.deepEqual(value.results.map((item) => item.name), ['01-ok', '02-bad', '03-skip', '04-har'])
+    assert.equal(value.results[1]?.failedStep?.index, 0, 'the failing step is named')
+    assert.match(value.results[3]?.error ?? '', /needs a harPath/u, 'a har-replay flow without a HAR fails loudly')
+    assert.deepEqual(
+      recorder.opens,
+      ['http://127.0.0.1/one', 'http://127.0.0.1/two'],
+      'the skipped file and the unplannable one never start a browser',
+    )
+    assert.equal(tools.session.size(), 0, 'every suite entry closed its run')
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_close needs a runId while several runs are live, and all: true closes them', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const { tools, recorder } = makeTools(dataDir)
+    const first = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/a' })
+    const second = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/b' })
+    const firstId = (JSON.parse((first.content[0] as { text: string }).text) as { runId: string }).runId
+    const secondId = (JSON.parse((second.content[0] as { text: string }).text) as { runId: string }).runId
+    assert.notEqual(firstId, secondId)
+
+    const ambiguous = await tools.callTool('ux_close', {})
+    assert.equal(ambiguous.isError, true)
+    assert.match((ambiguous.content[0] as { text: string }).text, /pass "runId"/u)
+
+    const closed = await tools.callTool('ux_close', { all: true })
+    const value = JSON.parse((closed.content[0] as { text: string }).text) as {
+      closed: boolean
+      closedRunIds: string[]
+    }
+    assert.equal(value.closed, true)
+    assert.deepEqual(value.closedRunIds, [firstId, secondId])
+    assert.equal(recorder.closed, 2, 'both drivers were closed')
+    assert.equal(tools.session.size(), 0)
     await tools.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
@@ -514,4 +791,115 @@ test('close() releases the port so it can be bound again immediately', async () 
   })
   assert.ok(rebound !== null)
   await rebound.close()
+})
+
+test('a non-web flow with a HAR network mode is refused before a browser starts', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    const flowPath = join(flowsDir, 'android-replay.json')
+    writeFileSync(flowPath, JSON.stringify({
+      targetType: 'android',
+      appPackage: 'com.example.app',
+      networkPolicy: 'har-replay',
+      harFile: './capture.har',
+      steps: [{ name: '打开', action: 'wait', ms: 1, screenshot: 'none' }],
+    }))
+    const { tools, recorder } = makeTools(dataDir)
+    const result = await tools.callTool('ux_run_flow', { flowPath })
+    assert.equal(result.isError, true)
+    assert.match((result.content[0] as { text: string }).text, /only supported for targetType "web"/u)
+    assert.deepEqual(recorder.opens, [], 'the gate fires before session.open')
+    assert.equal(tools.session.size(), 0)
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('a suite skips a parked flow without needing its variables or HAR', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-suite-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    writeFileSync(join(flowsDir, 'parked.json'), JSON.stringify({
+      skip: true,
+      skipReason: '等待录制',
+      networkPolicy: 'har-replay',
+      url: '{{baseUrl}}/parked',
+      steps: [{ name: '打开', action: 'goto', url: '{{baseUrl}}/parked', screenshot: 'none' }],
+    }))
+    const { tools, recorder } = makeTools(dataDir)
+    // No vars and no harFile: a non-skipped flow would fail on both. The skip must win.
+    const result = await tools.callTool('ux_run_suite', { flowsDir })
+    assert.equal(result.isError, undefined)
+    const value = JSON.parse((result.content[0] as { text: string }).text) as {
+      skipped: number
+      results: { name: string; status: string; error: string | null }[]
+    }
+    assert.equal(value.skipped, 1)
+    assert.equal(value.results[0]?.status, 'skipped')
+    assert.equal(value.results[0]?.error, '等待录制', 'the skip reason is kept')
+    assert.deepEqual(recorder.opens, [], 'a skipped flow never opens a browser')
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('ux_run_flow refuses profileName/headed when it reuses a run, and ux_open reports an absolute harPath', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    const flowPath = join(flowsDir, 'reuse.json')
+    writeFileSync(flowPath, JSON.stringify({
+      url: 'http://127.0.0.1/reuse',
+      steps: [{ name: '打开', action: 'goto', url: 'http://127.0.0.1/reuse', screenshot: 'none' }],
+    }))
+    const { tools } = makeTools(dataDir)
+    const opened = await tools.callTool('ux_open', {
+      targetType: 'web',
+      url: 'http://127.0.0.1/reuse',
+      networkMode: 'record',
+      harPath: 'relative/capture.har',
+    })
+    const openedValue = JSON.parse((opened.content[0] as { text: string }).text) as { runId: string; harPath: string }
+    assert.ok(isAbsolute(openedValue.harPath), 'the reported HAR path is normalised to an absolute one')
+    assert.ok(openedValue.harPath.endsWith(join('relative', 'capture.har')))
+
+    for (const extra of [{ profileName: 'work' }, { headed: true }]) {
+      const refused = await tools.callTool('ux_run_flow', { flowPath, runId: openedValue.runId, ...extra })
+      assert.equal(refused.isError, true)
+      assert.match((refused.content[0] as { text: string }).text, /only apply when ux_run_flow creates its own run/u)
+    }
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('a suite entry failed by a P0 probe names that finding as its reason', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-suite-'))
+  try {
+    const flowsDir = join(dataDir, 'flows')
+    mkdirSync(flowsDir, { recursive: true })
+    writeFileSync(join(flowsDir, 'p0.json'), JSON.stringify({
+      url: 'http://127.0.0.1/p0',
+      steps: [{ name: '检查溢出', action: 'wait', ms: 1, probe: ['overflow'], screenshot: 'none' }],
+    }))
+    const { tools } = makeTools(dataDir)
+    const result = await tools.callTool('ux_run_suite', { flowsDir })
+    const value = JSON.parse((result.content[0] as { text: string }).text) as {
+      failed: number
+      results: { status: string; failedStep: { index: number; name: string; reason: string } | null }[]
+    }
+    assert.equal(value.failed, 1)
+    assert.equal(value.results[0]?.status, 'failed')
+    assert.equal(value.results[0]?.failedStep?.reason, '内容被裁切且无法滚动查看', 'the P0 title becomes the reason')
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })

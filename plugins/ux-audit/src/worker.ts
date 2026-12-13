@@ -31,10 +31,26 @@ import { createUxAuditTools, type SessionState, type UxAuditTools } from './mcp/
 
 const STATUS_BAR_ID = 'ux-audit-status'
 const DEACTIVATE_BUDGET_MS = 1_500
-const FALLBACK_VERSION = '0.1.0'
+const FALLBACK_VERSION = '0.2.0'
 
 /** The status bar reflects one of three states; a run in progress is the middle one. */
-type Phase = 'idle' | 'active' | 'error'
+export type Phase = 'idle' | 'active' | 'error'
+
+/**
+ * The status bar text for one state.
+ *
+ * Pure and exported so the multi-run wording can be asserted without starting a browser: the
+ * worker test cannot open real runs, and this text is the only thing a person sees.
+ *
+ * @param state - the current phase, how many runs are live, and their platform when there is one.
+ * @returns the short label for the status bar item.
+ */
+export function statusBarText(state: { phase: Phase; count: number; kind: string | null }): string {
+  if (state.phase === 'error') return 'UX 端口冲突'
+  if (state.phase !== 'active') return 'UX 审计'
+  const subject = state.count > 1 ? `${state.count} 个会话` : state.kind ?? ''
+  return `UX 审计中 (${subject})`
+}
 
 let orca: OrcaWorkerApi | undefined
 let config: UxAuditConfig = normalizeSettings({})
@@ -44,6 +60,7 @@ let mcpError: string | undefined
 let mcpErrorCode: string | undefined
 let phase: Phase = 'idle'
 let activeKind: string | null = null
+let activeCount = 0
 let settingsListener: { dispose(): void } | undefined
 let commandDisposables: { dispose(): void }[] = []
 
@@ -88,7 +105,8 @@ function isAddressInUse(): boolean {
  */
 async function updateStatusBar(): Promise<void> {
   if (orca === undefined) return
-  const text = phase === 'error' ? 'UX 端口冲突' : phase === 'active' ? `UX 审计中 (${activeKind ?? ''})` : 'UX 审计'
+  const subject = activeCount > 1 ? `${activeCount} 个会话` : activeKind ?? ''
+  const text = statusBarText({ phase, count: activeCount, kind: activeKind })
   const tone = phase === 'error' ? 'danger' : phase === 'active' ? 'accent' : 'neutral'
   // The listener's own URL, not the requested port: with `UX_AUDIT_MCP_PORT=0` the configured
   // number is 0 and the real one is only known once bound.
@@ -96,7 +114,7 @@ async function updateStatusBar(): Promise<void> {
   const tooltip = phase === 'error'
     ? `${mcpError ?? `127.0.0.1:${resolveMcpPort()} 已被占用`}，点击查看或执行 uxAudit.restartMcp`
     : phase === 'active'
-    ? `正在审计 ${activeKind ?? ''} 目标；点击查看状态`
+    ? `正在审计 ${subject}；点击查看状态`
     : `UX Audit MCP 服务（${endpoint}），点击查看状态`
   try {
     await orca.host.call('statusBar.update', { id: STATUS_BAR_ID, text, tone, tooltip })
@@ -108,6 +126,7 @@ async function updateStatusBar(): Promise<void> {
 /** Apply a session change reported by the toolset. */
 function onSessionChange(state: SessionState): void {
   activeKind = state.kind
+  activeCount = state.count
   if (phase !== 'error') phase = state.active ? 'active' : 'idle'
   void updateStatusBar()
 }
@@ -184,8 +203,16 @@ async function statusLines(): Promise<string> {
   } catch (error) {
     lines.push(`浏览器：${error instanceof Error ? error.message : String(error)}`)
   }
-  const run = tools?.session.current()
-  lines.push(run === undefined ? '会话：空闲' : `会话：${run.driver.kind} · ${run.runId}`)
+  const runs = tools?.session.list() ?? []
+  lines.push(
+    runs.length === 0
+      ? '会话：空闲'
+      : runs.length === 1
+      ? `会话：${runs[0]?.driver.kind ?? ''} · ${runs[0]?.runId ?? ''}`
+      : `会话：${runs.length} 个并行会话\n${
+        runs.map((run) => `  · ${run.driver.kind} · ${run.runId}`).join('\n')
+      }`,
+  )
   lines.push(`数据目录：${home.root}（${home.source}）`)
   return lines.join('\n')
 }
@@ -224,7 +251,12 @@ export default async function activate(api: OrcaWorkerApi): Promise<void> {
     api.commands.register('uxAudit.closeSession', async () => {
       if (tools === undefined) return 'UX 审计：工具尚未就绪'
       const result = await tools.closeSession()
-      return result.closed ? `已关闭审计会话 ${result.runId}` : '当前没有打开的审计会话'
+      if (!result.closed) return '当前没有打开的审计会话'
+      const closed = result.closedRunIds.length > 1
+        ? `已关闭 ${result.closedRunIds.length} 个审计会话：${result.closedRunIds.join(', ')}`
+        : `已关闭审计会话 ${result.runId}`
+      // A run that was asked to record and lost its capture closed fine but is not a success.
+      return result.harError === undefined ? closed : `${closed}；但 HAR 写入失败：${result.harError}`
     }),
     api.commands.register('uxAudit.restartMcp', () => restartMcp(api)),
   ]
@@ -249,7 +281,7 @@ function restartMcp(api: OrcaWorkerApi): Promise<string> {
 async function restartMcpNow(api: OrcaWorkerApi): Promise<string> {
   await stopServer()
   const restarted = await startServer()
-  phase = restarted ? (tools?.session.current() === undefined ? 'idle' : 'active') : 'error'
+  phase = restarted ? (tools === undefined || tools.session.size() === 0 ? 'idle' : 'active') : 'error'
   await updateStatusBar()
   if (!restarted) {
     try {
@@ -294,5 +326,6 @@ export async function deactivate(): Promise<void> {
   mcpErrorCode = undefined
   phase = 'idle'
   activeKind = null
+  activeCount = 0
   orca = undefined
 }

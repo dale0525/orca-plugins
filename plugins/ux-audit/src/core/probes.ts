@@ -66,7 +66,11 @@ interface DomProbePayload {
       readonly fontSize: number
       readonly text: string
     }[]
+    /** Everything this probe could not decide, split by cause so the report can say which. */
     readonly skipped: number
+    readonly skippedComplexPaint: number
+    readonly skippedUnsupportedColor: number
+    readonly unsupportedColorSamples: string[]
   }
   readonly inspected: number
   readonly domTotal: number
@@ -157,11 +161,22 @@ export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): 
         },
       })
     }
-    if (payload.contrast.skipped > 0) {
+    if (payload.contrast.skippedComplexPaint > 0) {
       inconclusive.push({
         probe: 'contrast',
         reason: '背景为渐变、背景图、滤镜或混合模式，无法计算静态对比度',
-        count: payload.contrast.skipped,
+        count: payload.contrast.skippedComplexPaint,
+      })
+    }
+    if (payload.contrast.skippedUnsupportedColor > 0) {
+      // A colour space this probe cannot read is stated with a sample, never treated as white:
+      // `color-mix()` / `oklch()` text on white would otherwise "pass" without being measured.
+      inconclusive.push({
+        probe: 'contrast',
+        reason: `颜色使用了无法解析到 sRGB 的色空间（如 color-mix()/oklch()），未计算对比度；样本：${
+          payload.contrast.unsupportedColorSamples.join(' ; ') || '（未采样）'
+        }`,
+        count: payload.contrast.skippedUnsupportedColor,
       })
     }
   }
@@ -455,14 +470,58 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     }
   }
 
-  /** Parse `rgb()`/`rgba()` into components plus alpha. */
-  const parseColor = (value: string): { r: number; g: number; b: number; a: number } | undefined => {
-    const match = /rgba?\(([^)]+)\)/u.exec(value)
-    if (match === null || match[1] === undefined) return undefined
-    const parts = match[1].split(/[,/]/u).map((part) => Number.parseFloat(part.trim()))
-    const [r, g, b, a] = parts
-    if (r === undefined || g === undefined || b === undefined || Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return undefined
-    return { r, g, b, a: a === undefined || Number.isNaN(a) ? 1 : a }
+  type Rgba = { r: number; g: number; b: number; a: number }
+
+  /** What the page paints outside every element; a page with no background is white. */
+  const WHITE: Rgba = { r: 255, g: 255, b: 255, a: 1 }
+
+  /** A fully transparent layer, which contributes nothing to a composite. */
+  const CLEAR: Rgba = { r: 0, g: 0, b: 0, a: 0 }
+
+  /**
+   * Colour functions whose computed value is not an sRGB 0-255 triple.
+   *
+   * Chrome keeps `oklch()`/`lab()`/`color()` as written and resolves `color-mix()` to
+   * `color(srgb …)`, so none of them can be read as `rgb()`. They are reported as unsupported
+   * rather than guessed.
+   */
+  const UNSUPPORTED_COLOR_RE = /^(?:color-mix|color|oklch|oklab|lch|lab|hwb|device-cmyk)\(/u
+
+  /**
+   * Parse one computed colour into components plus alpha.
+   *
+   * Accepts both the legacy comma form and the modern space/slash form, with `%` alpha.
+   *
+   * @param value - the computed colour string.
+   * @returns the components, `'transparent'` when it paints nothing, or `'unsupported'`.
+   */
+  const parseColor = (value: string): Rgba | 'transparent' | 'unsupported' => {
+    const text = value.trim().toLowerCase()
+    if (text === '' || text === 'transparent') return 'transparent'
+    if (UNSUPPORTED_COLOR_RE.test(text)) return 'unsupported'
+    const match = /^rgba?\(([^)]+)\)$/u.exec(text)
+    if (match === null || match[1] === undefined) return 'unsupported'
+    const parts = match[1].split(/[,/\s]+/u).filter((part) => part !== '')
+    const channel = (raw: string | undefined): number | undefined => {
+      if (raw === undefined) return undefined
+      const numeric = Number.parseFloat(raw)
+      if (Number.isNaN(numeric)) return undefined
+      return raw.endsWith('%') ? (numeric / 100) * 255 : numeric
+    }
+    const alpha = (raw: string | undefined): number => {
+      if (raw === undefined) return 1
+      const numeric = Number.parseFloat(raw)
+      if (Number.isNaN(numeric)) return 1
+      const scaled = raw.endsWith('%') ? numeric / 100 : numeric
+      return Math.min(1, Math.max(0, scaled))
+    }
+    const r = channel(parts[0])
+    const g = channel(parts[1])
+    const b = channel(parts[2])
+    if (r === undefined || g === undefined || b === undefined) return 'unsupported'
+    const a = alpha(parts[3])
+    if (a === 0) return 'transparent'
+    return { r, g, b, a }
   }
 
   /** WCAG relative luminance of one opaque colour. */
@@ -475,12 +534,9 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
   }
 
   /** Composite `top` over `bottom` with source-over. */
-  const over = (
-    top: { r: number; g: number; b: number; a: number },
-    bottom: { r: number; g: number; b: number; a: number },
-  ): { r: number; g: number; b: number; a: number } => {
+  const over = (top: Rgba, bottom: Rgba): Rgba => {
     const a = top.a + bottom.a * (1 - top.a)
-    if (a === 0) return { r: 0, g: 0, b: 0, a: 0 }
+    if (a === 0) return CLEAR
     return {
       r: (top.r * top.a + bottom.r * bottom.a * (1 - top.a)) / a,
       g: (top.g * top.a + bottom.g * bottom.a * (1 - top.a)) / a,
@@ -490,35 +546,85 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
   }
 
   /**
-   * Resolve the colour actually painted behind one element.
+   * Measure the contrast of one text element against what is actually painted behind it.
    *
    * Real pages rarely set a background on the element that holds the text: a measured card had
-   * `backgroundColor: "rgba(0, 0, 0, 0)"` on the span and the white on an ancestor. A gradient or
-   * filter makes the value undecidable from computed styles at all, which is reported as skipped
-   * rather than guessed.
+   * `backgroundColor: "rgba(0, 0, 0, 0)"` on the span and the white on an ancestor. And an
+   * ancestor's `opacity` fades both the text and its background toward whatever is behind it, so
+   * black-on-white inside `opacity: .25` is genuinely near-invisible — the 0.1.0 probe compared
+   * the un-faded colours and called it a comfortable 21:1.
+   *
+   * The two buffers (background and foreground) are therefore composited from the inside out, each
+   * layer first multiplied by its own `opacity`, then placed over its parent's background, and
+   * finally both over white.
+   *
+   * @param element - the element that directly holds text.
+   * @returns the ratio, or why it could not be measured.
    */
-  const effectiveBackground = (
+  const contrastOf = (
     element: Element,
-  ): { color: { r: number; g: number; b: number; a: number } } | { skipped: true } => {
-    let acc: { r: number; g: number; b: number; a: number } = { r: 255, g: 255, b: 255, a: 1 }
-    const layers: { r: number; g: number; b: number; a: number }[] = []
+  ): { ratio: number } | { complexPaint: true } | { unsupported: string } | { invisible: true } => {
+    const chain: Element[] = []
     let node: Element | null = element
     while (node !== null) {
-      const style = getComputedStyle(node)
-      if (style.backgroundImage !== 'none') return { skipped: true }
-      if (style.backdropFilter !== 'none' && style.backdropFilter !== '') return { skipped: true }
-      if (style.mixBlendMode !== 'normal') return { skipped: true }
-      const parsed = parseColor(style.backgroundColor)
-      if (parsed !== undefined && parsed.a > 0) layers.push(parsed)
-      if (parsed !== undefined && parsed.a >= 1) break
+      chain.push(node)
       node = node.parentElement
     }
-    for (const layer of layers.reverse()) acc = over(layer, acc)
-    return { color: acc }
+    const backgrounds: Rgba[] = []
+    const opacities: number[] = []
+    let unsupported: string | undefined
+    for (const item of chain) {
+      const style = getComputedStyle(item)
+      if (style.backgroundImage !== 'none') return { complexPaint: true }
+      if (style.backdropFilter !== 'none' && style.backdropFilter !== '') return { complexPaint: true }
+      if (style.filter !== 'none' && style.filter !== '') return { complexPaint: true }
+      if (style.mixBlendMode !== 'normal') return { complexPaint: true }
+      const parsed = parseColor(style.backgroundColor)
+      if (parsed === 'unsupported') {
+        unsupported ??= `${selectorOf(item)} background-color: ${style.backgroundColor}`
+        backgrounds.push(CLEAR)
+      } else {
+        backgrounds.push(parsed === 'transparent' ? CLEAR : parsed)
+      }
+      const opacity = Number.parseFloat(style.opacity)
+      const clamped = Number.isNaN(opacity) ? 1 : Math.min(1, Math.max(0, opacity))
+      // `opacity` is not inherited, so a faded-out ancestor still leaves the child's own computed
+      // opacity at 1 and it passes `visible()`. A zero anywhere in the chain paints nothing at all:
+      // measuring it would report a fake 1:1 ratio, and calling it inconclusive would invent doubt.
+      if (clamped === 0) return { invisible: true }
+      opacities.push(clamped)
+    }
+    const ownStyle = getComputedStyle(element)
+    const foreground = parseColor(ownStyle.color)
+    if (foreground === 'unsupported') {
+      return { unsupported: unsupported ?? `${selectorOf(element)} color: ${ownStyle.color}` }
+    }
+    if (unsupported !== undefined) return { unsupported }
+
+    const ownBackground = backgrounds[0] ?? CLEAR
+    let backgroundBuffer: Rgba = ownBackground
+    let foregroundBuffer: Rgba = over(foreground === 'transparent' ? CLEAR : foreground, ownBackground)
+    for (let index = 0; index < chain.length; index += 1) {
+      const opacity = opacities[index] ?? 1
+      backgroundBuffer = { ...backgroundBuffer, a: backgroundBuffer.a * opacity }
+      foregroundBuffer = { ...foregroundBuffer, a: foregroundBuffer.a * opacity }
+      const parent = backgrounds[index + 1]
+      if (parent !== undefined) {
+        backgroundBuffer = over(backgroundBuffer, parent)
+        foregroundBuffer = over(foregroundBuffer, parent)
+      }
+    }
+    const finalBackground = over(backgroundBuffer, WHITE)
+    const finalForeground = over(foregroundBuffer, WHITE)
+    const light = luminance(finalForeground)
+    const dark = luminance(finalBackground)
+    return { ratio: (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05) }
   }
 
   const low: DomProbePayload['contrast']['low'] = []
-  let skipped = 0
+  let skippedComplexPaint = 0
+  let skippedUnsupportedColor = 0
+  const unsupportedColorSamples: string[] = []
   for (const element of all) {
     if (low.length >= 40) break
     if (!visible(element)) continue
@@ -527,21 +633,21 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     )
     if (!direct) continue
     const style = getComputedStyle(element)
-    const foreground = parseColor(style.color)
-    if (foreground === undefined) continue
-    const background = effectiveBackground(element)
-    if ('skipped' in background) {
-      skipped += 1
+    const outcome = contrastOf(element)
+    if ('invisible' in outcome) continue
+    if ('complexPaint' in outcome) {
+      skippedComplexPaint += 1
       continue
     }
-    const composited = foreground.a < 1 ? over(foreground, background.color) : foreground
-    const light = luminance(composited)
-    const dark = luminance(background.color)
-    const ratio = (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05)
+    if ('unsupported' in outcome) {
+      skippedUnsupportedColor += 1
+      if (unsupportedColorSamples.length < 5) unsupportedColorSamples.push(outcome.unsupported)
+      continue
+    }
     const fontSize = Number.parseFloat(style.fontSize)
     const threshold = fontSize >= 24 ? 3 : 4.5
-    if (ratio < threshold) {
-      low.push({ selector: selectorOf(element), ratio, fontSize, text: textOf(element) })
+    if (outcome.ratio < threshold) {
+      low.push({ selector: selectorOf(element), ratio: outcome.ratio, fontSize, text: textOf(element) })
     }
   }
 
@@ -554,7 +660,13 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     },
     truncation: { items: truncation },
     overlap: { pairs },
-    contrast: { low, skipped },
+    contrast: {
+      low,
+      skipped: skippedComplexPaint + skippedUnsupportedColor,
+      skippedComplexPaint,
+      skippedUnsupportedColor,
+      unsupportedColorSamples,
+    },
     inspected: all.length,
     domTotal,
   }

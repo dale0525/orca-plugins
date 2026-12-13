@@ -12,6 +12,7 @@ import { test } from 'node:test'
 import { mockHost, mountWorker, type MockHost, type TestWorker } from 'orca/testing'
 
 import * as workerModule from '../src/worker.ts'
+import { statusBarText } from '../src/worker.ts'
 
 const STATUS_BAR_ID = 'ux-audit-status'
 
@@ -90,7 +91,7 @@ test('activation binds the advertised endpoint and answers the MCP handshake', a
 
     const listed = await post(port, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
     const tools = (JSON.parse(listed.body) as { result: { tools: { name: string }[] } }).result.tools
-    assert.equal(tools.length, 8)
+    assert.equal(tools.length, 9)
 
     const status = await worker.command('uxAudit.showStatus')
     assert.ok(typeof status === 'string')
@@ -107,6 +108,13 @@ test('activation binds the advertised endpoint and answers the MCP handshake', a
     if (previous === undefined) delete process.env.UX_AUDIT_MCP_PORT
     else process.env.UX_AUDIT_MCP_PORT = previous
   }
+})
+
+test('the status bar names one platform or counts several live runs', () => {
+  assert.equal(statusBarText({ phase: 'idle', count: 0, kind: null }), 'UX 审计')
+  assert.equal(statusBarText({ phase: 'error', count: 0, kind: null }), 'UX 端口冲突')
+  assert.equal(statusBarText({ phase: 'active', count: 1, kind: 'web' }), 'UX 审计中 (web)')
+  assert.equal(statusBarText({ phase: 'active', count: 3, kind: null }), 'UX 审计中 (3 个会话)')
 })
 
 test('a port already in use degrades to a danger status bar and recovers on restart', async () => {
