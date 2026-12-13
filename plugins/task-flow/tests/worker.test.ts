@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, test } from 'node:test'
-import { mockHost, mountWorker, type MockHost, type TestWorker } from 'orca/testing'
+import { mockHost, mountWorker, hostError, type MockHost, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
@@ -22,7 +22,7 @@ import {
   type WorkerRuntime,
 } from '../src/runtime.ts'
 import { buildGraph } from '../src/graph-builder.ts'
-import { pluginDataDir } from '../src/board-file.ts'
+import { BOARD_FOLDER_NAME, pluginDataDir } from '../src/board-file.ts'
 import { NO_REPLY_HINT, PROTOCOL_MARKER } from '../src/protocol.ts'
 import type {
   BindingRow,
@@ -4899,5 +4899,605 @@ test('two consecutive Full Scans keep a dropped dispatch\'s settled detail (no c
     )
   } finally {
     await worker.deactivate()
+  }
+})
+
+// --- board project auto-hide (showBoardProjectInSidebar) --------------------------------------
+
+/** The board's own folder under a throw-away ORCA_USER_DATA_PATH. */
+function boardFolderOf(root: string): string {
+  return join(pluginDataDir({ ORCA_USER_DATA_PATH: root }), BOARD_FOLDER_NAME)
+}
+
+/** Waits until `predicate` holds, polling briefly, so a fire-and-forget sync can be observed. */
+async function waitUntil(predicate: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return
+    await delay(10)
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+const setHiddenCalls = (host: MockHost): { projectId: string; hidden: boolean }[] =>
+  host.callsOf('project.setHidden') as { projectId: string; hidden: boolean }[]
+
+test('first install hides the newly registered board project (default showBoardProjectInSidebar=false)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-register-'))
+  try {
+    const folder = boardFolderOf(root)
+    const target = state()
+    // Before the CLI registers the folder there is no board workspace; once it opens the editor the
+    // workspace appears — exactly the beat the poll must wait out.
+    const host = mockHost({
+      results: {
+        'workspace.list': () =>
+          target.editors.length > 0
+            ? {
+                workspaces: [
+                  { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+                ],
+                truncated: false,
+              }
+            : { workspaces: [], truncated: false },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'project.setHidden after first registration')
+      assert.equal(target.editors.length, 1, 'the CLI registered the board folder')
+      const calls = setHiddenCalls(host)
+      assert.equal(calls.length, 1, 'hidden exactly once, never twice')
+      assert.deepEqual(calls[0], { projectId: 'proj-tf', hidden: true })
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an existing board workspace is hidden on startup, and a re-open does not call setHidden again', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-existing-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'startup auto-hide')
+      assert.deepEqual(setHiddenCalls(host), [{ projectId: 'proj-tf', hidden: true }])
+      const answer = (await worker.command('taskFlow.openBoard')) as string
+      assert.match(answer, /已打开全宽看板/)
+      await delay(60)
+      assert.equal(setHiddenCalls(host).length, 1, 'the in-memory cache skipped the redundant setHidden on re-open')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('toggling showBoardProjectInSidebar applies the change immediately (false→true→false)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-toggle-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'startup hide (hidden:true)')
+      await worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: true })
+      await waitUntil(() => setHiddenCalls(host).some((call) => call.hidden === false), 'show project (hidden:false)')
+      await worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: false })
+      await waitUntil(
+        () => setHiddenCalls(host).length >= 3 && setHiddenCalls(host).at(-1)?.hidden === true,
+        'hide project again (hidden:true)',
+      )
+      assert.deepEqual(
+        setHiddenCalls(host).map((call) => call.hidden),
+        [true, false, true],
+        'one setHidden per state, no duplicates from the settings event echo',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a failing project.setHidden is logged and never blocks opening the board', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-fail-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'project.setHidden': () => {
+          throw hostError('action_failed', 'hide refused')
+        },
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => worker.logs.some((line) => line.includes('project.setHidden')), 'the setHidden failure is logged')
+      const answer = (await worker.command('taskFlow.openBoard')) as string
+      assert.match(answer, /已打开全宽看板/, 'the board still opens when hiding fails')
+      assert.equal(target.editors.length, 0, 'the native fast path opened it without the CLI')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// --- board project auto-hide: review round 1 edge cases ---------------------------------------
+
+/** Change a setting as a person would in Orca's own Settings: a store write + onDidChange, no saveSettings. */
+async function setSettingExternally(host: MockHost, key: string, value: unknown): Promise<void> {
+  const worker = (host as unknown as { worker: { call: (method: string, params: unknown) => Promise<unknown> } })
+    .worker
+  await worker.call('settings.set', { key, value })
+}
+
+test('a setting flipped while the first-install poll is still running wins (live read, no stale snapshot)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-live-'))
+  try {
+    const folder = boardFolderOf(root)
+    const target = state()
+    let reveal = false
+    const host = mockHost({
+      results: {
+        'workspace.list': () =>
+          reveal && target.editors.length > 0
+            ? {
+                workspaces: [
+                  { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+                ],
+                truncated: false,
+              }
+            : { workspaces: [], truncated: false },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await waitUntil(() => target.editors.length > 0, 'the CLI registers the board folder')
+      // Flip the setting DURING the poll, after the workspace row is still hidden from it.
+      await worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: true })
+      reveal = true
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'the late poll hides the project')
+      assert.deepEqual(
+        setHiddenCalls(host).map((call) => call.hidden),
+        [false],
+        'the live setting is read when the project appears: hidden:false, never the stale hidden:true',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('rapid overlapping toggles serialize and converge to the newest target', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-serial-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    let inFlight = 0
+    let maxInFlight = 0
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        // Slow enough that the second toggle lands while the first RPC is still in flight.
+        'project.setHidden': async (params: { projectId: string; hidden: boolean }) => {
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await delay(30)
+          inFlight -= 1
+          return { hostId: 'local', hidden: params.hidden }
+        },
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'startup hide')
+      // false (startup) → true (p1) → false (p2): the newest target is hidden:true.
+      const p1 = worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: true })
+      await delay(10)
+      const p2 = worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: false })
+      await Promise.all([p1, p2])
+      await waitUntil(() => inFlight === 0, 'all setHidden RPCs settle')
+      await delay(80)
+      const calls = setHiddenCalls(host)
+      assert.equal(maxInFlight, 1, 'RPCs for one project never overlap')
+      assert.equal(calls.at(-1)?.hidden, true, 'final hidden:true (the newest setting is false)')
+      assert.equal(host.data().settings.showBoardProjectInSidebar, false, 'the authoritative setting is false')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace.list failing falls back to project.list, matching only a local folder project', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-fallback-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': () => {
+          throw hostError('action_failed', 'workspace list unavailable')
+        },
+        'project.list': {
+          projects: [
+            // Same path, but a remote host copy must be ignored...
+            { id: 'remote-tf', name: 'Task Flow', kind: 'folder', hostId: 'ssh:remote', path: folder },
+            // ...and a local Git project that happens to share the path must be ignored too.
+            { id: 'local-git-tf', name: 'Task Flow', kind: 'git', hostId: 'local', path: folder },
+            { id: 'proj-tf', name: 'Task Flow', kind: 'folder', hostId: 'local', path: folder },
+          ],
+          truncated: false,
+        },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'the project.list fallback hides the local folder')
+      assert.deepEqual(setHiddenCalls(host).at(-1), { projectId: 'proj-tf', hidden: true })
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a host without project.setHidden is skipped safely (never hides, never throws)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-unsupported-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    // The mock worker facade's host.has is fixed by the registry, so wrap the real `orca` and make it
+    // report an older host that predates `project.setHidden`.
+    let runtime: WorkerRuntime | null = null
+    const module = {
+      default: (orca: OrcaWorkerApi) => {
+        const wrapped = {
+          ...orca,
+          host: {
+            ...orca.host,
+            has: (method: string) => (method === 'project.setHidden' ? false : orca.host.has(method)),
+          },
+        } as OrcaWorkerApi
+        runtime = createWorkerRuntime(wrapped, {
+          cli: fakeCli(state()),
+          now: () => Date.now(),
+          profileStateDbPath: null,
+          env: { ORCA_USER_DATA_PATH: root },
+        })
+      },
+      deactivate: () => runtime?.dispose(),
+    }
+    const worker = await mountWorker(module, { host })
+    try {
+      await settle(worker)
+      await delay(100)
+      assert.equal(setHiddenCalls(host).length, 0, 'no setHidden call on an unsupported host')
+      assert.ok(await worker.request('taskflow.getSnapshot', {}), 'the worker still serves snapshots')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('project.setHidden failing once is retried and then succeeds (state not poisoned)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-retry-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    let attempts = 0
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => {
+          attempts += 1
+          if (attempts === 1) throw hostError('action_failed', 'transient hide failure')
+          return { hostId: 'local', hidden: params.hidden }
+        },
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'the first (failing) attempt')
+      await worker.command('taskFlow.openBoard')
+      await waitUntil(() => setHiddenCalls(host).length >= 2, 'the retry after failure succeeds')
+      assert.equal(setHiddenCalls(host).length, 2)
+      // A third sync after success is deduped (lastApplied is remembered only on success).
+      await worker.command('taskFlow.openBoard')
+      await delay(80)
+      assert.equal(setHiddenCalls(host).length, 2, 'no redundant call once applied')
+      assert.deepEqual(setHiddenCalls(host).at(-1), { projectId: 'proj-tf', hidden: true })
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an external Settings change (onDidChange) re-syncs the sidebar visibility', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-external-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'startup hide')
+      await setSettingExternally(host, 'showBoardProjectInSidebar', true)
+      await waitUntil(() => setHiddenCalls(host).some((call) => call.hidden === false), 'external toggle shows the project')
+      assert.deepEqual(setHiddenCalls(host).map((call) => call.hidden), [true, false])
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('dispose() clears the first-install poll timer so it stops probing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-dispose-'))
+  try {
+    const target = state()
+    const host = mockHost({
+      results: {
+        // The workspace never appears, so the poll keeps waiting between attempts.
+        'workspace.list': { workspaces: [], truncated: false },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    await waitUntil(() => target.editors.length > 0, 'the CLI registers the board folder')
+    await delay(120) // let the poll run an attempt or two
+    await worker.deactivate()
+    await delay(60) // allow any in-flight probe to finish
+    const settledCalls = host.callsOf('workspace.list').length
+    await delay(450) // longer than one 200ms poll interval
+    assert.equal(host.callsOf('workspace.list').length, settledCalls, 'no further polls after dispose')
+    assert.equal(setHiddenCalls(host).length, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// --- board project auto-hide: review round 2 regressions --------------------------------------
+
+test('a same-value dedupe must not pin the flush promise (later toggles still fire)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-p0-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'project.setHidden': (params: { projectId: string; hidden: boolean }) => ({ hostId: 'local', hidden: params.hidden }),
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'startup hide (hidden:true)')
+      // openBoard hits the SAME target → the dedupe branch that used to leak the flush promise.
+      await worker.command('taskFlow.openBoard')
+      await delay(40)
+      // If the flush promise were pinned, this toggle would be swallowed and never emit hidden:false.
+      await worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: true })
+      await waitUntil(() => setHiddenCalls(host).some((call) => call.hidden === false), 'show project (hidden:false)')
+      await worker.request('taskflow.saveSettings', { showBoardProjectInSidebar: false })
+      await waitUntil(
+        () => setHiddenCalls(host).length >= 3 && setHiddenCalls(host).at(-1)?.hidden === true,
+        'hide project again (hidden:true)',
+      )
+      assert.deepEqual(
+        setHiddenCalls(host).map((call) => call.hidden),
+        [true, false, true],
+        'after a same-value dedupe, later toggles still reach project.setHidden in order',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a failed setHidden keeps flushing when a newer target arrives during the in-flight RPC', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-catch-'))
+  try {
+    const key = await storageKeyOf()
+    const folder = boardFolderOf(root)
+    let attempts = 0
+    const host = mockHost({
+      storage: { [key]: { cards: {}, watchdog: {}, todos: [], onboardingOpened: true } },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-board', kind: 'folder', name: 'Task Flow', path: folder, projectId: 'proj-tf', branch: null, hostId: 'local' },
+          ],
+          truncated: false,
+        },
+        // The first RPC is slow and fails; a newer target lands while it is still in flight.
+        'project.setHidden': async (params: { projectId: string; hidden: boolean }) => {
+          attempts += 1
+          const n = attempts
+          await delay(120)
+          if (n === 1) throw hostError('action_failed', 'transient hide failure')
+          return { hostId: 'local', hidden: params.hidden }
+        },
+      },
+    })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      await waitUntil(() => setHiddenCalls(host).length >= 1, 'the slow first (failing) RPC is in flight')
+      // Flip to showing the project while the failing hidden:true RPC is still running.
+      await setSettingExternally(host, 'showBoardProjectInSidebar', true)
+      await waitUntil(() => setHiddenCalls(host).length >= 2, 'the newest target is flushed after the failure')
+      await waitUntil(() => setHiddenCalls(host).at(-1)?.hidden === false, 'final applied hidden:false')
+      assert.deepEqual(
+        setHiddenCalls(host).map((call) => call.hidden),
+        [true, false],
+        'the failed hidden:true was followed by the newest hidden:false, not swallowed',
+      )
+      assert.equal(host.data().settings.showBoardProjectInSidebar, true, 'the newest setting is authoritative')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opening the board against an ancestor folder workspace never hides its project', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-vis-ancestor-'))
+  try {
+    const key = await storageKeyOf()
+    const dataDir = pluginDataDir({ ORCA_USER_DATA_PATH: root })
+    const host = onboardedHost(key)
+    // The registered folder is the plugin data dir (an ANCESTOR of the board file) and it carries a
+    // projectId: opening the board there must not hide that ancestor project.
+    host.respond('workspace.list', {
+      workspaces: [
+        { id: 'ws-ancestor', kind: 'folder', name: 'data', path: dataDir, projectId: 'ancestor-proj', branch: null, hostId: 'local' },
+      ],
+      truncated: false,
+    })
+    host.respond('workspace.open', { opened: true })
+    host.respond('editor.open', { opened: true })
+    const target = state()
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      const answer = (await worker.command('taskFlow.openBoard')) as string
+      assert.match(answer, /已打开全宽看板/)
+      const edits = host.callsOf('editor.open') as { path?: string }[]
+      assert.equal(edits.at(-1)?.path, 'Task Flow/board.taskflow', 'opened by its relative path inside the ancestor workspace')
+      await delay(80)
+      assert.equal(
+        setHiddenCalls(host).length,
+        0,
+        'an ancestor folder workspace project is never hidden (only the exact board-folder project is)',
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

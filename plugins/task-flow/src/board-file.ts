@@ -1,7 +1,7 @@
 // The full-width board needs a real file to open in an editor tab, and that file must never land in
 // the user's Git project. So the anchor document lives in this plugin's own data folder
 // (`<userData>/plugins-data/<pluginKey>/board.taskflow`), which Orca owns and Git ignores.
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -49,8 +49,9 @@ export function ensureBoardFile(dir: string): string {
 
 /**
  * Whether a workspace path is the board's folder. `workspace.list` echoes the path back the way the
- * platform spells it, so a trailing separator, `\` vs `/`, or Windows' case-insensitive drive must
- * not turn the one global board workspace into「未注册」on every click.
+ * platform spells it, so a trailing separator, `\` vs `/`, a Windows/macOS case difference, or a
+ * macOS `/var` → `/private/var` symlink must not turn the one global board workspace into「未注册」
+ * on every click.
  */
 export function sameFolderPath(
   left: string,
@@ -60,7 +61,14 @@ export function sameFolderPath(
   const fold = (value: string): string => {
     let text = value.trim().replace(/\\/g, '/')
     while (text.length > 1 && text.endsWith('/')) text = text.slice(0, -1)
-    return platform === 'win32' ? text.toLowerCase() : text
+    // Resolve a real path so a symlinked prefix (macOS /var → /private/var) compares equal; a path
+    // that does not exist yet cannot be resolved, so fall back to the literal spelling.
+    try {
+      if (text.length > 0 && existsSync(text)) text = realpathSync(text).replace(/\\/g, '/')
+    } catch {
+      // Keep the literal spelling when the path cannot be resolved.
+    }
+    return platform === 'darwin' || platform === 'win32' ? text.toLowerCase() : text
   }
   const a = fold(left)
   return a.length > 0 && a === fold(right)

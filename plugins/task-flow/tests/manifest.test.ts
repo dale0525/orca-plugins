@@ -20,8 +20,8 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
   }
 }
 
-test('the manifest is 0.5.8 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.5.8')
+test('the manifest is 0.5.9 and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, '0.5.9')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',
@@ -72,4 +72,11 @@ test('编排/收尾 Bot 的设置说明指向看板内可视化下拉，而非�
     assert.match(setting?.description ?? '', /可视化下拉/, `${key} points at the in-board picker`)
     assert.match(setting?.description ?? '', /高级手动覆写/, `${key} marks the field as an advanced override`)
   }
+})
+
+test('the showBoardProjectInSidebar setting is a boolean that defaults to false (auto-hide)', () => {
+  const setting = manifest.contributes.settings.find((entry) => entry.key === 'showBoardProjectInSidebar')
+  assert.ok(setting, 'the setting is declared')
+  assert.equal(setting?.type, 'boolean')
+  assert.equal(setting?.default, false)
 })

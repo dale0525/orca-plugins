@@ -3,11 +3,14 @@
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   BOARD_FILE_NAME,
+  BOARD_FOLDER_NAME,
   ensureBoardFile,
   PLUGIN_KEY,
   pluginDataDir,
+  sameFolderPath,
   type PathEnv,
 } from './board-file.ts'
 import {
@@ -111,6 +114,7 @@ export const DEFAULT_SETTINGS: SettingsView = {
   autoCollapseArchivedHours: 24,
   enablePromptProtocolHook: true,
   showHomeChat: false,
+  showBoardProjectInSidebar: false,
   orcaCli: '',
   watchdogEnabled: true,
   watchdogIntervalMinutes: 5,
@@ -193,6 +197,10 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
         : DEFAULT_SETTINGS.enablePromptProtocolHook,
     showHomeChat:
       typeof raw.showHomeChat === 'boolean' ? raw.showHomeChat : DEFAULT_SETTINGS.showHomeChat,
+    showBoardProjectInSidebar:
+      typeof raw.showBoardProjectInSidebar === 'boolean'
+        ? raw.showBoardProjectInSidebar
+        : DEFAULT_SETTINGS.showBoardProjectInSidebar,
     orcaCli: text(raw.orcaCli, DEFAULT_SETTINGS.orcaCli),
     watchdogEnabled:
       typeof raw.watchdogEnabled === 'boolean' ? raw.watchdogEnabled : DEFAULT_SETTINGS.watchdogEnabled,
@@ -832,6 +840,14 @@ function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   }
 }
 
+/** A `project.setHidden`-ready project id: trimmed, non-empty, and never the CLI's `repo:<uuid>` form. */
+export function normalizeProjectId(value: string | null | undefined): string | null {
+  const trimmed = (value ?? '').trim()
+  if (trimmed.length === 0) return null
+  if (trimmed.toLowerCase().startsWith('repo:')) return null
+  return trimmed
+}
+
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
   const now = deps.now ?? (() => Date.now())
   const decide = deps.decide ?? decidePromptHook
@@ -859,6 +875,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   >()
   /** `git status`-style state per worktree path, reused by the regular poll (see `cachedProbes`). */
   const gitProbeCache = new Map<string, GitProbe>()
+  /**
+   * The hidden state this runtime last actually applied per board projectId — written only after a
+   * successful `project.setHidden`, so a failed RPC stays retryable and never masquerades as applied.
+   * A repeat sync of the same value is a no-op, never a redundant RPC.
+   */
+  const lastAppliedHiddenByProjectId = new Map<string, boolean>()
+  /** The newest target `hidden` requested per board projectId; the serial flush loop always wins to it. */
+  const pendingHiddenByProjectId = new Map<string, boolean>()
+  /** The one in-flight flush loop per board projectId, so requests for it are serialized, not raced. */
+  const hiddenFlushPromise = new Map<string, Promise<void>>()
   let lastFlowNodes = new Map<string, FlowCardNode>()
   let lastFlowNodeCard: Record<string, string> = {}
   let selectedChatId: string | null = null
@@ -939,6 +965,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** A queued refresh that must bypass the minimum-gap cooldown (an explicit user write). */
   let refreshQueuedBypassGap = false
   let disposed = false
+  /** The first-install registration poll's pending timer and its wake-up, cleared on `dispose()`. */
+  let boardPollTimer: ReturnType<typeof setTimeout> | null = null
+  let boardPollCancel: (() => void) | null = null
+  /** The one in-flight first-install poll, so a second trigger reuses it instead of double-driving the timer. */
+  let boardPollPromise: Promise<void> | null = null
 
   /** When the last successful refresh finished, so the minimum-gap cooldown is measured from real work. */
   let lastRefreshFinishedAt = 0
@@ -953,7 +984,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** When the board was last opened, so the workspace change it causes is not double-counted. */
   let lastBoardOpenAt = 0
   /** The board workspace id last resolved, so a reopen skips `workspace.list` entirely. */
-  let boardWorkspaceCache: { workspaceId: string; relativePath: string; boardFilePath: string } | null = null
+  let boardWorkspaceCache: {
+    workspaceId: string
+    relativePath: string
+    boardFilePath: string
+    projectId: string | null
+  } | null = null
   /** A workspace change before this time is the jump/open we just caused, not a person switching. */
   let suppressWorkspaceChangeUntil = 0
   /** In-flight card jumps, so a double click resolves to the same promise instead of a second CLI. */
@@ -2260,6 +2296,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
+  /** Whether a host id names this machine's own Orca (`workspace.list` may omit it). */
+  const isLocalHost = (hostId: string | null | undefined): boolean => !hostId || hostId === 'local'
+
   /**
    * The folder workspace that owns the board file: an exact `dirname` match first, else the nearest
    * ancestor folder that contains it. The board file lives in `<pluginDataDir>/Task Flow/` while Orca
@@ -2269,10 +2308,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const findBoardWorkspace = async (
     boardFilePath: string,
-  ): Promise<{ id: string; relativePath: string } | null> => {
+  ): Promise<{ id: string; relativePath: string; projectId: string | null } | null> => {
     const cached = boardWorkspaceCache
     if (cached && cached.boardFilePath === boardFilePath) {
-      return { id: cached.workspaceId, relativePath: cached.relativePath }
+      return { id: cached.workspaceId, relativePath: cached.relativePath, projectId: cached.projectId }
     }
     const answer = await orca.host.call('workspace.list', {}).catch((error) => {
       orca.log(`task-flow: workspace.list 失败：${String(error)}`)
@@ -2285,9 +2324,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       process.platform === 'win32' || process.platform === 'darwin' ? value.toLowerCase() : value
     const board = norm(boardFilePath)
     const boardFolded = fold(board)
-    let best: { id: string; relativePath: string } | null = null
+    let best: { id: string; relativePath: string; projectId: string | null } | null = null
     for (const workspace of workspaces) {
-      if (workspace.kind !== 'folder' || typeof workspace.path !== 'string') continue
+      if (workspace.kind !== 'folder' || typeof workspace.path !== 'string' || !isLocalHost(workspace.hostId)) continue
       const ws = norm(workspace.path)
       if (ws.length === 0) continue
       const wsFolded = fold(ws)
@@ -2298,12 +2337,171 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const relativePath = board.slice(ws.length + 1)
       if (relativePath.length === 0) continue
       // The shortest relative path is the closest ancestor (the exact dirname match wins).
-      if (!best || relativePath.length < best.relativePath.length) best = { id: workspace.id, relativePath }
+      if (!best || relativePath.length < best.relativePath.length) {
+        best = { id: workspace.id, relativePath, projectId: normalizeProjectId(workspace.projectId) }
+      }
     }
     if (best) {
-      boardWorkspaceCache = { workspaceId: best.id, relativePath: best.relativePath, boardFilePath }
+      boardWorkspaceCache = {
+        workspaceId: best.id,
+        relativePath: best.relativePath,
+        boardFilePath,
+        projectId: best.projectId,
+      }
     }
     return best
+  }
+
+  /** The board's own folder, whose `projectId` we hide (independent of the open route above). */
+  const boardFolderPath = (): string => join(pluginDataDir(env), BOARD_FOLDER_NAME)
+
+  /**
+   * The board folder's `projectId` as `workspace.list`/`project.list` name it: a bare repo UUID, never
+   * the CLI's `repo:<uuid>` form. Matches only a local **folder** whose path is the board folder, so a
+   * remote host or a same-named Git project is never mistaken for it; `workspace.list` failing does
+   * not abort the `project.list` downgrade.
+   */
+  const resolveBoardProjectId = async (folderPath: string): Promise<string | null> => {
+    const answer = await orca.host.call('workspace.list', {}).catch((error) => {
+      orca.log(`task-flow: workspace.list 失败（解析看板项目）：${String(error)}`)
+      return null
+    })
+    const workspaces = answer?.workspaces ?? []
+    const hit = workspaces.find(
+      (workspace) =>
+        workspace.kind === 'folder' &&
+        isLocalHost(workspace.hostId) &&
+        sameFolderPath(workspace.path, folderPath),
+    )
+    const workspaceProjectId = normalizeProjectId(hit?.projectId)
+    if (workspaceProjectId) return workspaceProjectId
+    if (!orca.host.has('project.list')) return null
+    const listed = await orca.host.call('project.list', {}).catch((error) => {
+      orca.log(`task-flow: project.list 失败（解析看板项目）：${String(error)}`)
+      return null
+    })
+    const project = (listed?.projects ?? []).find(
+      (candidate) =>
+        candidate.kind === 'folder' &&
+        isLocalHost(candidate.hostId) &&
+        sameFolderPath(candidate.path, folderPath),
+    )
+    return normalizeProjectId(project?.id)
+  }
+
+  /**
+   * Applies one hidden state, serialized per projectId so rapid toggles never land out of order: a
+   * request records its target and hands off to the one in-flight flush loop, which always ends on
+   * the newest target. `lastAppliedHiddenByProjectId` is written only after a successful RPC, so a
+   * failed write stays retryable instead of being remembered as done. Never throws.
+   */
+  const flushBoardProjectHidden = (projectId: string): Promise<void> => {
+    const inFlight = hiddenFlushPromise.get(projectId)
+    if (inFlight) return inFlight
+    // Defer the body to a microtask so `hiddenFlushPromise.set()` below always runs before the body's
+    // finally. An inline async IIFE returns synchronously in the already-at-target dedupe case, whose
+    // finally would then delete-then-set and leave a settled Promise pinned in the map forever —
+    // deadlocking every later toggle on the `if (inFlight) return inFlight` branch.
+    const run = Promise.resolve().then(async () => {
+      try {
+        for (;;) {
+          if (disposed) return
+          const target = pendingHiddenByProjectId.get(projectId)
+          if (target === undefined) return
+          if (lastAppliedHiddenByProjectId.get(projectId) === target) {
+            pendingHiddenByProjectId.delete(projectId)
+            return
+          }
+          try {
+            await orca.host.call('project.setHidden', { projectId, hidden: target })
+            lastAppliedHiddenByProjectId.set(projectId, target)
+          } catch (error) {
+            orca.log(`task-flow: project.setHidden ${projectId} 失败：${String(error)}`)
+            // Stop only when no newer target arrived during the failed RPC; otherwise flush the newest.
+            if (pendingHiddenByProjectId.get(projectId) === target) return
+            continue
+          }
+          // A newer target may have arrived while the RPC was in flight: keep going until we match it.
+          if (pendingHiddenByProjectId.get(projectId) === target) {
+            pendingHiddenByProjectId.delete(projectId)
+            return
+          }
+        }
+      } finally {
+        if (hiddenFlushPromise.get(projectId) === run) hiddenFlushPromise.delete(projectId)
+      }
+    })
+    hiddenFlushPromise.set(projectId, run)
+    return run
+  }
+
+  /** Requests a hidden state for a board project, coalescing with any in-flight flush for it. */
+  const applyBoardProjectHidden = async (projectId: string, hidden: boolean): Promise<void> => {
+    pendingHiddenByProjectId.set(projectId, hidden)
+    await flushBoardProjectHidden(projectId)
+  }
+
+  /**
+   * Keeps Orca's sidebar in step with `showBoardProjectInSidebar`: the board's project is hidden by
+   * default (the full-width board is opened from the status bar, not the project list) and shown
+   * when the setting is on. Never blocks `openBoard()`: an unsupported host or a failed RPC is
+   * logged and skipped. `projectId` may be passed from the caller's own `workspace.list` lookup, so
+   * a repeat open does not query it again.
+   */
+  const syncBoardProjectVisibility = async (options?: { projectId?: string | null }): Promise<void> => {
+    if (disposed) return
+    if (!orca.host.has('project.setHidden')) return
+    const projectId = normalizeProjectId(options?.projectId) ?? (await resolveBoardProjectId(boardFolderPath()))
+    if (disposed || !projectId) return
+    await applyBoardProjectHidden(projectId, !settings.showBoardProjectInSidebar)
+  }
+
+  /** A cancellable 200ms wait, tracked so `dispose()` clears the pending timer and wakes the loop. */
+  const boardPollDelay = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      boardPollCancel = resolve
+      boardPollTimer = setTimeout(() => {
+        boardPollTimer = null
+        boardPollCancel = null
+        resolve()
+      }, ms)
+    })
+
+  /**
+   * First install only: the CLI registers the board folder a beat before its workspace appears in
+   * `workspace.list`. Poll briefly (up to 5 × 200ms), then hide it so the newly created project never
+   * lingers in the sidebar. Reads the live setting once the project is found (a toggle during the
+   * poll wins), stops on `dispose()` (the pending timer is cleared), and never blocks `openBoard()`.
+   */
+  const syncBoardProjectVisibilityAfterRegistration = (): Promise<void> => {
+    // A second trigger while a poll is in flight reuses it; otherwise two polls would overwrite the one
+    // shared boardPollTimer/boardPollCancel and one could be left uncleared on dispose.
+    const existing = boardPollPromise
+    if (existing) return existing
+    const run = Promise.resolve()
+      .then(async () => {
+        if (disposed) return
+        if (!orca.host.has('project.setHidden')) return
+        const folderPath = boardFolderPath()
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          if (disposed) return
+          const projectId = await resolveBoardProjectId(folderPath)
+          if (disposed) return
+          if (projectId) {
+            await applyBoardProjectHidden(projectId, !settings.showBoardProjectInSidebar)
+            return
+          }
+          // Last attempt found nothing: stop instead of waiting one more 200ms for nothing.
+          if (attempt === 4) return
+          await boardPollDelay(200)
+          if (disposed) return
+        }
+      })
+      .finally(() => {
+        if (boardPollPromise === run) boardPollPromise = null
+      })
+    boardPollPromise = run
+    return run
   }
 
   /** A click that cannot open the board must never look like a dead button: say why, on screen. */
@@ -2336,6 +2534,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     const workspace = await findBoardWorkspace(path)
     if (workspace) {
+      // Only an EXACT board-folder workspace (relativePath === BOARD_FILE_NAME) is the board's own
+      // project; an ancestor folder workspace (e.g. the plugin data dir) or a host row without a
+      // projectId must never be hidden. This keeps the sidebar in step with zero extra round-trips.
+      if (workspace.relativePath === BOARD_FILE_NAME && workspace.projectId) {
+        void syncBoardProjectVisibility({ projectId: workspace.projectId })
+      }
       const shown = await orca.host
         .call('workspace.open', { workspaceId: workspace.id })
         .then((result) => (result as { opened?: boolean } | null)?.opened === true)
@@ -2367,6 +2571,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // inside the workspace`), so the first run goes through the CLI, which accepts an absolute file
     // and never writes into a project repository.
     if (await getCli().openEditor(PLUGIN_KEY, path)) {
+      // First install: the new workspace may appear a beat later; hide its project once it does.
+      void syncBoardProjectVisibilityAfterRegistration()
       return { ok: true, message: `已打开全宽看板（锚点文件：${path}）`, workspaceFound: true }
     }
 
@@ -2752,6 +2958,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     forgetOrchestratorTerminals(next.orchestratorBot)
     settings = next
     if (changed.length > 0) forgetSettingsCaches(previous, next)
+    // A sidebar-visibility toggle must show up at once; the cache dedupes a concurrent onDidChange sync.
+    if (changed.includes('showBoardProjectInSidebar')) await syncBoardProjectVisibility()
     scheduleWatchdog()
     // A saved configuration is an explicit instruction: rebuild with fresh faces and Git state.
     const snapshot = await refresh(true)
@@ -3396,10 +3604,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   )
 
   disposables.push(
-    orca.settings.onDidChange(() => {
+    orca.settings.onDidChange((change) => {
       const previous = settings
       void loadSettings().then(() => {
+        if (disposed) return
         forgetSettingsCaches(previous, settings)
+        // A person flipping the sidebar toggle in Orca's own Settings hides/shows the board project now;
+        // the value check also catches a batched change that arrives under a different/absent key.
+        if (
+          change?.key === 'showBoardProjectInSidebar' ||
+          previous.showBoardProjectInSidebar !== settings.showBoardProjectInSidebar
+        ) {
+          void syncBoardProjectVisibility()
+        }
         scheduleWatchdog()
         // The new configuration decides the Bot faces and the Git probes: never serve the old caches.
         return refresh(true)
@@ -3420,6 +3637,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       .call('statusBar.update', { id: STATUS_BAR_ID, text: 'Task Flow', tone: 'neutral' })
       .catch(() => {})
     await ensureFirstRunBoard()
+    // Cover upgrades and restarts: if the board workspace already exists, sync its sidebar visibility
+    // once (this never creates a project — it is a no-op when the board is not registered).
+    void syncBoardProjectVisibility()
     await refresh()
     schedule(settings.refreshSeconds * 1000)
     scheduleWatchdog()
@@ -3437,6 +3657,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       debounceTimer = null
       gapTimer = null
       watchdogTimer = null
+      // Stop the first-install registration poll: clear its pending timer and wake its loop to exit.
+      if (boardPollTimer) clearTimeout(boardPollTimer)
+      boardPollTimer = null
+      boardPollCancel?.()
+      boardPollCancel = null
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
     },
