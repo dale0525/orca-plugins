@@ -8,7 +8,7 @@
 // Six steps: lock -> wait for Orca to exit -> consistent backup -> CAS-checked transaction ->
 // ownership-gated directory finalisation -> write the result and bring Orca back.
 import { execFile, spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -580,32 +580,93 @@ export function applyAvatarPatch(bot, patch) {
 /**
  * Mirrors the avatar fields bot-sync just wrote to `profile-state.db` into the Bot's own `bot.json`, so
  * the folder record never drifts from the registry. Only `avatar` and `avatarRevision` are replaced;
- * every other key is preserved. A missing or unreadable `bot.json` is left alone, and a file proven to
- * belong to a different Bot is never overwritten. The write is atomic: same-directory temp + rename.
+ * every other key is preserved. Every path is validated against symlinks first, so a pre-placed or
+ * dangling `bot.json` link can never redirect the write outside the Bot folder. A missing `bot.json`, a
+ * file that is not a regular file, or a file that does not prove ownership by this Bot is left alone.
+ * The write is atomic: a random same-directory temp file (exclusive, 0600) is renamed into place.
  */
 function syncBotJsonAvatar(job, update, log) {
   const folder = update.targetFolder
-  if (!FOLDER_RE.test(folder)) return
-  const file = join(job.botsRoot, folder, 'bot.json')
-  const existing = readJson(file)
-  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return
-  if (existing.id !== undefined && update.bot.id !== undefined && existing.id !== update.bot.id) {
-    log(`update-bot ${update.botName}: bot.json belongs to another Bot; left untouched`)
+  if (typeof folder !== 'string' || !FOLDER_RE.test(folder)) return
+  const bot = update.bot
+  // The queue entry and the Bot record must agree on the folder, or we would write the wrong file.
+  if (!bot || bot.folder !== folder) {
+    log(`update-bot ${update.botName}: target folder does not match the Bot folder; bot.json left untouched`)
     return
   }
-  const next = { ...existing, avatar: update.bot.avatar, avatarRevision: update.bot.avatarRevision }
-  const temp = `${file}.bot-sync.tmp`
+  let realBotsRoot
   try {
-    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    realBotsRoot = realpathSync(job.botsRoot)
+  } catch {
+    realBotsRoot = resolve(job.botsRoot)
+  }
+  const targetDir = join(job.botsRoot, folder)
+  // Gate 1: the Bot folder must be a real directory (never a symlink) inside the Bot root.
+  let dirStat
+  try {
+    dirStat = lstatSync(targetDir)
+  } catch {
+    return
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    log(`update-bot ${update.botName}: refused, the Bot folder is not a real directory`)
+    return
+  }
+  let realTargetDir
+  try {
+    realTargetDir = realpathSync(targetDir)
+  } catch (error) {
+    log(`update-bot ${update.botName}: refused, cannot resolve the Bot folder: ${error && error.message}`)
+    return
+  }
+  if (dirname(realTargetDir) !== realBotsRoot) {
+    log(`update-bot ${update.botName}: refused, the Bot folder is outside the Bot root`)
+    return
+  }
+  const file = join(targetDir, 'bot.json')
+  // Gate 2: bot.json must exist as a regular file (never a symlink) that resolves inside the folder.
+  let fileStat
+  try {
+    fileStat = lstatSync(file)
+  } catch {
+    return
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    log(`update-bot ${update.botName}: refused, bot.json is not a regular file`)
+    return
+  }
+  let realFile
+  try {
+    realFile = realpathSync(file)
+  } catch (error) {
+    log(`update-bot ${update.botName}: refused, cannot resolve bot.json: ${error && error.message}`)
+    return
+  }
+  if (dirname(realFile) !== realTargetDir) {
+    log(`update-bot ${update.botName}: refused, bot.json is outside the Bot folder`)
+    return
+  }
+  // Gate 3: bot.json must carry a string id that proves this Bot owns it.
+  const existing = readJson(realFile)
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return
+  if (typeof existing.id !== 'string' || typeof bot.id !== 'string' || existing.id !== bot.id) {
+    log(`update-bot ${update.botName}: bot.json cannot be proven to belong to this Bot; left untouched`)
+    return
+  }
+  const next = { ...existing, avatar: bot.avatar, avatarRevision: bot.avatarRevision }
+  const temp = `${file}.bot-sync-${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
     renameSync(temp, file)
     log(`update-bot ${update.botName}: synced bot.json avatar/avatarRevision`)
   } catch (error) {
+    log(`update-bot ${update.botName}: could not sync bot.json: ${error && error.message}`)
+  } finally {
     try {
       unlinkSync(temp)
     } catch {
-      // the temp file may never have been created
+      // the temp file was renamed into place or never created
     }
-    log(`update-bot ${update.botName}: could not sync bot.json: ${error && error.message}`)
   }
 }
 
@@ -1044,7 +1105,14 @@ async function main() {
     }
     db.close()
 
-    for (const update of botJsonUpdates) syncBotJsonAvatar(job, update, log)
+    for (const update of botJsonUpdates) {
+      try {
+        syncBotJsonAvatar(job, update, log)
+      } catch (error) {
+        // A non-fatal bot.json write must never block folder cleanup, queue draining or relaunch.
+        log(`update-bot ${update.botName}: bot.json sync threw: ${error && error.message}`)
+      }
+    }
     finaliseDirectories(job, job.ops, log)
     // A successful transaction always drains the queue, even when every op was already applied.
     rmSync(job.pendingQueuePath, { force: true })

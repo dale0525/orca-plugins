@@ -3,11 +3,14 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -606,6 +609,122 @@ test('switching an avatar back to a mascot updates bot.json too', async () => {
     assert.equal(onDisk.specialty, '写代码', 'an unrelated bot.json field survives')
   } finally {
     orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+function avatarUpdateOp(botId: string, value: string, overrides: Partial<PendingOp> = {}): PendingOp {
+  return {
+    id: `op-avatar-${Math.random().toString(16).slice(2, 10)}`,
+    kind: 'update-bot',
+    identityKey: 'b'.repeat(64),
+    botName: 'Alpha',
+    botId,
+    targetFolder: 'alpha-bot',
+    summary: '更新 Alpha 头像',
+    createdAt: Date.now(),
+    avatarPatch: { value },
+    ...overrides,
+  }
+}
+
+async function applyAvatarOp(fixture: Fixture, op: PendingOp): Promise<string> {
+  const orca = await spawnDummyOrca()
+  try {
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [op] })
+    const jobPath = writeJob(fixture, orca.pid, { ops: [op] })
+    await runHelper(jobPath)
+    await orca.exited
+    return (JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as { status: string }).status
+  } finally {
+    orca.exited.catch(() => undefined)
+  }
+}
+
+test('a bot.json owned by another Bot id is never rewritten', async () => {
+  const fixture = makeFixture()
+  try {
+    const botDir = join(fixture.botsRoot, 'alpha-bot')
+    const original = `${JSON.stringify(
+      { id: 'some-other-bot', name: 'Alpha', specialty: '保留', avatar: 'mascot:R3', avatarRevision: 2 },
+      null,
+      2,
+    )}\n`
+    writeFileSync(join(botDir, 'bot.json'), original)
+
+    const status = await applyAvatarOp(fixture, avatarUpdateOp('bot-alpha', 'upload:0011223344556677'))
+    assert.equal(status, 'succeeded')
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.avatar, 'upload:0011223344556677', 'the database still applies the avatar')
+    assert.equal(readFileSync(join(botDir, 'bot.json'), 'utf8'), original, 'a foreign bot.json is untouched')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a bot.json without an id is never rewritten', async () => {
+  const fixture = makeFixture()
+  try {
+    const botDir = join(fixture.botsRoot, 'alpha-bot')
+    const original = `${JSON.stringify({ name: 'Alpha', specialty: '保留', avatar: 'mascot:R3', avatarRevision: 2 }, null, 2)}\n`
+    writeFileSync(join(botDir, 'bot.json'), original)
+
+    const status = await applyAvatarOp(fixture, avatarUpdateOp('bot-alpha', 'upload:0011223344556677'))
+    assert.equal(status, 'succeeded')
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.avatar, 'upload:0011223344556677', 'the database still applies the avatar')
+    assert.equal(readFileSync(join(botDir, 'bot.json'), 'utf8'), original, 'an id-less bot.json is untouched')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a missing bot.json is skipped without creating one', async () => {
+  const fixture = makeFixture()
+  try {
+    const botDir = join(fixture.botsRoot, 'alpha-bot')
+    unlinkSync(join(botDir, 'bot.json'))
+
+    const status = await applyAvatarOp(fixture, avatarUpdateOp('bot-alpha', 'upload:0011223344556677'))
+    assert.equal(status, 'succeeded')
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.avatar, 'upload:0011223344556677', 'the database still applies the avatar')
+    assert.equal(existsSync(join(botDir, 'bot.json')), false, 'no bot.json is created from nothing')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a symlinked bot.json is refused and its target is never modified', async () => {
+  const fixture = makeFixture()
+  try {
+    const botDir = join(fixture.botsRoot, 'alpha-bot')
+    const targetFile = join(fixture.root, 'symlink-target.json')
+    const targetContent = `${JSON.stringify(
+      { id: 'bot-alpha', name: 'Alpha', avatar: 'mascot:R3', avatarRevision: 2 },
+      null,
+      2,
+    )}\n`
+    writeFileSync(targetFile, targetContent)
+    const linkPath = join(botDir, 'bot.json')
+    unlinkSync(linkPath)
+    symlinkSync(targetFile, linkPath)
+
+    const status = await applyAvatarOp(fixture, avatarUpdateOp('bot-alpha', 'upload:0011223344556677'))
+    assert.equal(status, 'succeeded')
+
+    const alpha = readLocalSnapshot(fixture.dbPath).bots.find((bot) => bot.id === 'bot-alpha')
+    assert.ok(alpha)
+    assert.equal(alpha.avatar, 'upload:0011223344556677', 'the database still applies the avatar')
+    assert.equal(lstatSync(linkPath).isSymbolicLink(), true, 'the bot.json symlink is left in place')
+    assert.equal(readFileSync(targetFile, 'utf8'), targetContent, 'the symlink target is never written through')
+  } finally {
     fixture.cleanup()
   }
 })
