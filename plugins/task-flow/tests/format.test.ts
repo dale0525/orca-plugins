@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { botOptionsHtml, flowStatusMeta, laneChipClass, laneDotClass, participantFaceSplit } from '../src/ui/format.ts'
+import {
+  botOptionsHtml,
+  flowStatusMeta,
+  laneChipClass,
+  laneDotClass,
+  participantFaceSplit,
+  projectOptionsHtml,
+  resolveTodoProject,
+} from '../src/ui/format.ts'
 
 // Aligned to Orca's native three-colour dots: working yellow, blocked/waiting deep orange-red,
 // needs-confirm green, done green.
@@ -104,4 +112,138 @@ test('bot options escape a hand-typed value so it cannot inject markup', () => {
   const html = botOptionsHtml([], '<img src=x onerror=alert(1)>', '（未配置）')
   assert.doesNotMatch(html, /<img/)
   assert.match(html, /&lt;img/)
+})
+
+// The project picker is the todo modal's「绑定项目」select. Its value is the stable project id, its
+// first option always means「不绑定项目」, and a saved binding the current list cannot resolve must
+// survive every repaint (never silently cleared).
+test('project options always start with the unbound choice', () => {
+  const html = projectOptionsHtml([], null)
+  assert.equal(html, '<option value="">不绑定项目</option>')
+})
+
+test('project options use the stable id as value and select by id', () => {
+  const projects = [
+    { id: 'repo-a', name: 'acme-web', path: '/work/acme-web' },
+    { id: 'repo-b', name: 'acme-api', path: '/work/acme-api' },
+  ]
+  const html = projectOptionsHtml(projects, { id: 'repo-b', name: 'acme-api' })
+  assert.match(html, /<option value="">不绑定项目<\/option>/)
+  assert.match(html, /<option value="repo-a">acme-web<\/option>/)
+  assert.match(html, /<option value="repo-b" selected>acme-api<\/option>/)
+  assert.doesNotMatch(html, /已保存，暂未识别/)
+})
+
+test('duplicate project names are disambiguated with the short path tail, falling back to the id', () => {
+  const projects = [
+    { id: 'repo-1', name: 'app', path: '/Users/me/work-a/app' },
+    { id: 'repo-2', name: 'app', path: '/Users/me/work-b/app' },
+    { id: 'repo-3', name: 'orphan' },
+    { id: 'repo-4', name: 'orphan' },
+  ]
+  const html = projectOptionsHtml(projects, null)
+  assert.match(html, />app \(work-a\/app\)</)
+  assert.match(html, />app \(work-b\/app\)</)
+  assert.match(html, />orphan \(repo-3\)</)
+  assert.match(html, />orphan \(repo-4\)</)
+})
+
+test('duplicate project names with the same path tail also get the id prefix', () => {
+  const projects = [
+    { id: '1111aaaa-01', name: 'app', path: '/Users/me/one/shared/app' },
+    { id: '2222bbbb-02', name: 'app', path: '/Users/me/two/shared/app' },
+  ]
+  const html = projectOptionsHtml(projects, null)
+  assert.match(html, />app \(1111aaaa\)</)
+  assert.match(html, />app \(2222bbbb\)</)
+  assert.doesNotMatch(html, />app \(shared\/app\)</, 'a colliding tail alone cannot tell them apart')
+})
+
+test('a saved binding missing from the current list stays selected instead of being cleared', () => {
+  const html = projectOptionsHtml(
+    [{ id: 'repo-a', name: 'acme-web' }],
+    { id: 'repo-gone', name: 'acme-api', path: '/work/acme-api' },
+  )
+  assert.match(
+    html,
+    /<option value="repo-gone" selected>acme-api（已保存，暂未识别）<\/option>/,
+    'the saved project is kept and marked unknown',
+  )
+  assert.match(html, /<option value="repo-a">acme-web<\/option>/)
+})
+
+test('project options escape names and ids so they cannot inject markup', () => {
+  const html = projectOptionsHtml(
+    [{ id: 'repo-<x>', name: '<img src=x onerror=alert(1)>' }],
+    { id: 'saved-<y>', name: '<script>' },
+  )
+  assert.doesNotMatch(html, /<img|<script/)
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/)
+  assert.match(html, /value="saved-&lt;y&gt;" selected>&lt;script&gt;（已保存，暂未识别）/)
+})
+
+
+test('project options escape quotes and ampersands in ids, names and path tails', () => {
+  const projects = [
+    { id: `repo-"a"&'b'`, name: `A&B "C" 'D'`, path: `/work/A&B "C" 'D'` },
+    { id: `repo-"c"&'d'`, name: `A&B "C" 'D'`, path: `/other/A&B "C" 'D'` },
+  ]
+  const html = projectOptionsHtml(projects, { id: `saved-"x"&'y'`, name: `Old & "New"'s` })
+  assert.doesNotMatch(html, /value="repo-"/, 'raw double quotes never reach an attribute')
+  assert.match(html, /value="repo-&quot;a&quot;&amp;&#39;b&#39;"/)
+  assert.match(html, /A&amp;B &quot;C&quot; &#39;D&#39;/)
+  assert.match(html, /value="saved-&quot;x&quot;&amp;&#39;y&#39;" selected>Old &amp; &quot;New&quot;&#39;s（已保存，暂未识别）/)
+})
+
+test('resolveTodoProject keeps a saved unknown project through switching away and a polled empty list', () => {
+  const snapshotProjects = [{ id: 'repo-web', name: 'acme-web' }]
+  const initial = { id: 'repo-gone', name: 'acme-api', path: '/work/acme-api' }
+  assert.equal(resolveTodoProject('', { snapshotProjects, modalInitialProject: initial }), null)
+  assert.deepEqual(
+    resolveTodoProject('repo-web', { snapshotProjects, modalInitialProject: initial }),
+    { id: 'repo-web', name: 'acme-web' },
+  )
+  // The saved project is missing from the live snapshot, but the modal's frozen options keep it.
+  assert.deepEqual(
+    resolveTodoProject('repo-gone', {
+      snapshotProjects: [],
+      modalProjectOptions: [initial],
+      modalCurrentProject: null,
+      modalInitialProject: initial,
+    }),
+    initial,
+  )
+  // Even when both the snapshot and frozen options are empty, the opened binding still resolves.
+  assert.deepEqual(
+    resolveTodoProject('repo-gone', {
+      snapshotProjects: [],
+      modalProjectOptions: [],
+      modalCurrentProject: null,
+      modalInitialProject: initial,
+    }),
+    initial,
+  )
+  // Switching to another project then back to the saved one works via the modal's current/initial state.
+  assert.deepEqual(
+    resolveTodoProject('repo-gone', {
+      snapshotProjects: [],
+      modalCurrentProject: null,
+      modalInitialProject: initial,
+    }),
+    initial,
+  )
+  // modalCurrentProject resolves before the opened binding does.
+  const current = { id: 'repo-cur', name: 'acme-infra' }
+  assert.deepEqual(
+    resolveTodoProject('repo-cur', {
+      snapshotProjects: [],
+      modalCurrentProject: current,
+      modalInitialProject: initial,
+    }),
+    current,
+  )
+  assert.equal(
+    resolveTodoProject('repo-unknown', { snapshotProjects, modalInitialProject: initial }),
+    null,
+  )
 })

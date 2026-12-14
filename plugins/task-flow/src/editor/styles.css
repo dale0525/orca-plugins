@@ -1182,6 +1182,19 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   flex: 0 0 auto;
 }
 
+.tf-todo-card__project {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-top: 6px;
+}
+
+/* The todo badge may use the whole card width (ellipsized past it), so a long project name never
+   pushes the card wider than its lane. */
+.tf-todo-card__project .tf-orch-project {
+  max-width: 100%;
+}
+
 .tf-todo-card__desc {
   margin-top: 6px;
   color: var(--tf-text-muted);

@@ -479,7 +479,7 @@ export function buildTodoCard(todo: LocalTodo, now: number): BoardCard {
     activityText,
     targetBots: [],
     participants: [],
-    projects: [],
+    projects: todo.project?.name ? [todo.project.name] : [],
     branches: [],
     activeWorkerCount: 0,
     workers: [],

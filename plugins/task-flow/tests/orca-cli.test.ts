@@ -1155,3 +1155,49 @@ test('bot chats / items drop --all in a Fast Poll and include it by default', as
   assert.deepEqual(calls[2]?.args, ['bot', 'item', 'list', '--bot', 'b1', '--all', '--json'])
   assert.deepEqual(calls[3]?.args, ['bot', 'item', 'list', '--bot', 'b1', '--json'])
 })
+
+test('repoList runs `orca repo list --json` and returns the parsed repos', async () => {
+  const { execFile, calls } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          repos: [
+            { id: 'repo-a', displayName: 'acme-web', kind: 'git', path: '/work/acme-web', hiddenAt: null },
+            { id: 'repo-b', displayName: 'acme-api', kind: 'git', path: '/work/acme-api', hiddenAt: 123 },
+          ],
+        },
+      }),
+    ),
+  )
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const repos = await cli.repoList()
+  assert.ok(repos !== null)
+  assert.deepEqual(repos.map((repo) => repo.id), ['repo-a', 'repo-b'])
+  assert.equal(repos[0]?.displayName, 'acme-web')
+  assert.equal(repos[1]?.hiddenAt, 123)
+  assert.deepEqual(calls[0]?.args, ['repo', 'list', '--json'])
+})
+
+test('repoList returns null on a failed probe or junk, but [] for a genuinely empty list', async () => {
+  const warnings: string[] = []
+  const failing = fakeExec(() => fail('no such command'))
+  const cli = createOrcaCli({ execFile: failing.execFile, orcaCli: '/opt/orca', onWarning: (m) => warnings.push(m) })
+  assert.equal(await cli.repoList(), null)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0] ?? '', /orca repo list 失败/)
+
+  const junk = fakeExec(() => ok('not json'))
+  const cli2 = createOrcaCli({ execFile: junk.execFile, orcaCli: '/opt/orca', onWarning: (m) => warnings.push(m) })
+  assert.equal(await cli2.repoList(), null)
+  assert.equal(warnings.length, 2)
+  assert.match(warnings[1] ?? '', /orca repo list 没有返回可解析的 JSON/)
+
+  const wrongShape = fakeExec(() => ok(JSON.stringify({ ok: true, result: { repos: 'nope' } })))
+  const cli3 = createOrcaCli({ execFile: wrongShape.execFile, orcaCli: '/opt/orca' })
+  assert.equal(await cli3.repoList(), null, 'a non-array repos payload is a failed probe, not an empty list')
+
+  const empty = fakeExec(() => ok(JSON.stringify({ ok: true, result: { repos: [] } })))
+  const cli4 = createOrcaCli({ execFile: empty.execFile, orcaCli: '/opt/orca' })
+  assert.deepEqual(await cli4.repoList(), [], 'a real empty repos array stays []')
+})

@@ -58,6 +58,7 @@ import type {
   GitProbe,
   LaneId,
   LocalTodo,
+  ProjectOption,
   RawBot,
   RawChat,
   RawItem,
@@ -72,6 +73,7 @@ import type {
   SettingsView,
   Snapshot,
   StoredCardState,
+  TodoProjectBinding,
   WatchdogAlert,
   WatchdogView,
 } from './protocol.ts'
@@ -87,6 +89,8 @@ const EVENT_DEBOUNCE_MS = 1500
 const MIN_REFRESH_GAP_MS = 5_000
 /** `bot list` metadata rarely changes: reuse it for five minutes unless a manual refresh / new bot forces a re-read. */
 const BOT_LIST_TTL_MS = 5 * 60_000
+/** Projects change even more rarely than bots: reuse the picker list for five minutes unless fresh is asked. */
+const PROJECT_LIST_TTL_MS = 5 * 60_000
 /** A live worker's detail barely changes between polls; re-fetch it at most once a minute or on a state change. */
 const WORKER_DETAIL_TTL_MS = 60_000
 /** After opening the board, the workspace change it causes must not fire an immediate refresh. */
@@ -287,6 +291,38 @@ function newTodoId(nowMs: number): string {
   return `todo-${nowMs.toString(36)}-${todoSeq}`
 }
 
+/** Validates one todo's project binding; a malformed id/name drops the whole binding. */
+export function sanitizeTodoProject(raw: unknown): TodoProjectBinding | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  const id = typeof record.id === 'string' ? record.id.trim() : ''
+  const name = typeof record.name === 'string' ? record.name.trim() : ''
+  if (!id || !name) return undefined
+  const path = typeof record.path === 'string' ? record.path.trim() : ''
+  const kind = record.kind === 'git' || record.kind === 'folder' ? record.kind : undefined
+  return {
+    id,
+    name,
+    ...(path ? { path } : {}),
+    ...(kind ? { kind } : {}),
+  }
+}
+
+/**
+ * The exact body a「开始」click mails to the orchestrator Bot. Unbound todos keep the original shape;
+ * a bound project is named on the first line (right after the optional target-bot routing line) so
+ * both the secretary and a person reading the new chat know which project the task belongs to.
+ */
+export function formatStartTodoBody(todo: LocalTodo): string {
+  const baseBody = todo.description ? `${todo.title}\n\n${todo.description}` : todo.title
+  const projectLine = todo.project
+    ? `关联项目：${todo.project.name}（${todo.project.path ? `路径：${todo.project.path}` : `id: ${todo.project.id}`}）`
+    : ''
+  const withProject = projectLine ? `${projectLine}\n${baseBody}` : baseBody
+  const routed = todo.targetBot ? `请交给 ${todo.targetBot} 处理：\n${withProject}` : withProject
+  return `${routed}\n\n${NO_REPLY_HINT}`
+}
+
 /** Keeps only well-shaped todos from persisted storage, never throwing on a hand-edited value. */
 export function sanitizeTodos(raw: unknown): LocalTodo[] {
   if (!Array.isArray(raw)) return []
@@ -297,6 +333,7 @@ export function sanitizeTodos(raw: unknown): LocalTodo[] {
     const id = typeof record.id === 'string' ? record.id.trim() : ''
     const title = typeof record.title === 'string' ? record.title.trim() : ''
     if (!id || !title) continue
+    const project = sanitizeTodoProject(record.project)
     out.push({
       id,
       title,
@@ -306,6 +343,7 @@ export function sanitizeTodos(raw: unknown): LocalTodo[] {
       ...(typeof record.targetBot === 'string' && record.targetBot.trim()
         ? { targetBot: record.targetBot.trim().slice(0, 64) }
         : {}),
+      ...(project ? { project } : {}),
       ...(typeof record.linkedChatId === 'string' && record.linkedChatId.trim()
         ? { linkedChatId: record.linkedChatId.trim() }
         : {}),
@@ -890,16 +928,21 @@ function stripDoneCardHeavy(card: BoardCard): BoardCard {
   return { ...card, workers: [], embeddedNodes: [] }
 }
 
-/** A last-resort trim when even the slim snapshot is over the safe cap (never fatal). Two phases:
- *  first slim only the「已完成」history; only if that still exceeds the cap trim every lane. */
+/** A last-resort trim when even the slim snapshot is over the safe cap (never fatal). Progressive:
+ *  first slim only the「已完成」history; then drop the project picker list; only if that still
+ *  exceeds the cap trim every lane's workers/embedded nodes. */
 export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   const doneSlim: Snapshot = {
     ...snapshot,
     cards: snapshot.cards.map(stripDoneCardHeavy),
   }
   if (Buffer.byteLength(JSON.stringify(doneSlim), 'utf8') <= SNAPSHOT_SAFE_BYTES) return doneSlim
+  const withoutProjects: Snapshot = { ...doneSlim, projects: [] }
+  if (Buffer.byteLength(JSON.stringify(withoutProjects), 'utf8') <= SNAPSHOT_SAFE_BYTES) {
+    return withoutProjects
+  }
   return {
-    ...snapshot,
+    ...withoutProjects,
     tree: snapshot.tree ? { ...slimTreeForSnapshot(snapshot.tree), nodes: [] } : null,
     cards: snapshot.cards.map((card) => ({ ...card, workers: [], embeddedNodes: [] })),
   }
@@ -1043,6 +1086,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let hasScannedFull = false
   /** `bot list` is near-static metadata: cache it for a few minutes (see `loadBots`). */
   let botListCache: { at: number; bots: RawBot[]; config: string } | null = null
+  /** The todo picker's slim project list and when it was read (five-minute TTL, see `loadProjects`). */
+  let projectListCache: { at: number; projects: ProjectOption[] } | null = null
+  /** The projects last loaded, carried on every snapshot built before the next refresh. */
+  let lastProjects: ProjectOption[] = []
   /** The canonical content signature of the last snapshot posted, to skip an identical re-push. */
   let lastPublishedSignature: string | null = null
   /** The last (text, tooltip, tone) posted to the status bar, to skip an identical re-call. */
@@ -1658,6 +1705,67 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return bots
   }
 
+  /**
+   * The projects the todo modal can bind: host `project.list` first, `orca repo list --json` as the
+   * fallback. Hidden projects and the board's own Task Flow folder are filtered out, rows are slimmed
+   * to `{ id, name, path?, kind? }` and sorted by name (case-insensitive). A failure on both routes
+   * never throws: it keeps the last good cache or an empty list, so the snapshot still refreshes.
+   */
+  const loadProjects = async (fresh: boolean): Promise<ProjectOption[]> => {
+    const cached = projectListCache
+    if (!fresh && cached && now() - cached.at < PROJECT_LIST_TTL_MS) return cached.projects
+    const boardFolder = boardFolderPath()
+    const isBoardFolder = (path: unknown): boolean =>
+      typeof path === 'string' && path.trim().length > 0 && sameFolderPath(path, boardFolder)
+    const finish = (rows: readonly unknown[]): ProjectOption[] => {
+      const byId = new Map<string, ProjectOption>()
+      for (const row of rows) {
+        const project = sanitizeTodoProject(row)
+        if (!project || byId.has(project.id)) continue
+        byId.set(project.id, project)
+      }
+      const projects = [...byId.values()].sort((left, right) => {
+        const byName = left.name.toLowerCase().localeCompare(right.name.toLowerCase())
+        if (byName !== 0) return byName
+        const byPath = (left.path ?? '').localeCompare(right.path ?? '')
+        if (byPath !== 0) return byPath
+        return left.id.localeCompare(right.id)
+      })
+      projectListCache = { at: now(), projects }
+      return projects
+    }
+    if (orca.host.has('project.list')) {
+      try {
+        const listed = await orca.host.call('project.list', {})
+        const rows = Array.isArray(listed?.projects) ? listed.projects : []
+        return finish(
+          rows
+            .filter((row) => row && typeof row === 'object' && row.hidden !== true && !isBoardFolder(row.path))
+            .map((row) => ({ id: row.id, name: row.name, path: row.path, kind: row.kind })),
+        )
+      } catch (error) {
+        orca.log(`task-flow: project.list 失败（项目列表降级到 orca repo list）：${String(error)}`)
+      }
+    }
+    try {
+      const repos = await getCli().repoList()
+      // `null` is a failed probe, distinct from a real empty list: keep the last good cache instead
+      // of overwriting it with an empty list for the next five minutes.
+      if (repos === null) {
+        orca.log('task-flow: orca repo list 失败（项目列表保留上次缓存）')
+        return cached?.projects ?? []
+      }
+      return finish(
+        repos
+          .filter((repo) => repo && repo.hiddenAt == null && !isBoardFolder(repo.path))
+          .map((repo) => ({ id: repo.id, name: repo.displayName, path: repo.path, kind: repo.kind })),
+      )
+    } catch (error) {
+      orca.log(`task-flow: orca repo list 失败（项目列表保留上次缓存）：${String(error)}`)
+      return cached?.projects ?? []
+    }
+  }
+
   const probePathsFor = (graph: GraphResult, worktrees: RawWorktree[]): string[] => {
     const paths: string[] = []
     const push = (path: string): void => {
@@ -1802,6 +1910,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       sessions: graph.sessions,
       bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
+      projects: lastProjects,
       orchestratorConfigured: graph.orchestratorConfigured,
       cliError: lastCliError,
       settings,
@@ -1813,7 +1922,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const buildSnapshot = async (fresh = false): Promise<Snapshot | null> => {
     warnings.length = 0
-    const { input, chatsByBot, itemsUnknownBots } = await collectInput(fresh)
+    const [{ input, chatsByBot, itemsUnknownBots }, projects] = await Promise.all([
+      collectInput(fresh),
+      loadProjects(fresh),
+    ])
+    lastProjects = projects
     // Seed the first build with the Git probes already in memory. If a walk finds every probe path
     // already cached (the common warm poll), the first graph is complete and is reused as-is — no
     // second `buildGraph`, no `git` child process.
@@ -3363,12 +3476,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await persist()
   }
 
-  handle('taskflow.createTodo', (async (input: { title: string; description?: string; targetBot?: string }) => {
+  handle('taskflow.createTodo', (async (input: {
+    title: string
+    description?: string
+    targetBot?: string
+    project?: TodoProjectBinding | null
+  }) => {
     const title = (input?.title ?? '').trim()
     if (title.length === 0) return { ok: false as const, message: '待办标题不能为空' }
     if (title.length > 200) return { ok: false as const, message: '待办标题过长（最多 200 字）' }
     const description = (input?.description ?? '').trim().slice(0, 4000)
     const targetBot = (input?.targetBot ?? '').trim().slice(0, 64)
+    const project = sanitizeTodoProject(input?.project)
     const ts = now()
     const todo: LocalTodo = {
       id: newTodoId(ts),
@@ -3377,13 +3496,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       createdAt: ts,
       updatedAt: ts,
       ...(targetBot ? { targetBot } : {}),
+      ...(project ? { project } : {}),
     }
     await setTodos([...stored.todos, todo])
     await refresh(false, { bypassGap: true })
     return { ok: true as const, todo }
   }))
 
-  handle('taskflow.updateTodo', (async (input: { id: string; title?: string; description?: string; targetBot?: string }) => {
+  handle('taskflow.updateTodo', (async (input: {
+    id: string
+    title?: string
+    description?: string
+    targetBot?: string
+    project?: TodoProjectBinding | null
+  }) => {
     const index = stored.todos.findIndex((todo) => todo.id === input?.id)
     if (index < 0) return { ok: false as const, message: '找不到该待办' }
     const current = stored.todos[index]!
@@ -3396,6 +3522,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const todo: LocalTodo = { ...current, title, description, updatedAt: now() }
     if (targetBot) todo.targetBot = targetBot
     else delete todo.targetBot
+    // `null` (or an invalid binding) clears the project; `undefined` keeps the existing binding.
+    if (input.project !== undefined) {
+      const project = sanitizeTodoProject(input.project)
+      if (project) todo.project = project
+      else delete todo.project
+    }
     const todos = stored.todos.slice()
     todos[index] = todo
     await setTodos(todos)
@@ -3422,12 +3554,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // crash mid-start can never leave a todo permanently locked「starting」on disk.
     startingTodos.add(todo.id)
     try {
-      // Never drop the title: a description, when present, is appended below it. An optional first
-      // bot is named on the very first line so the secretary can route without guessing.
-      const baseBody = todo.description ? `${todo.title}\n\n${todo.description}` : todo.title
-      // The board sends as `plugin:task-flow`, which has no inbox: say so, so the secretary answers in
-      // its own chat instead of failing an `orca orchestration reply` and showing the error to owner.
-      const body = `${todo.targetBot ? `请交给 ${todo.targetBot} 处理：\n${baseBody}` : baseBody}\n\n${NO_REPLY_HINT}`
+      // Never drop the title; a description, an optional first bot and a bound project are layered in
+      // the fixed order the body helper documents, and the no-inbox hint always closes the message.
+      const body = formatStartTodoBody(todo)
       // A brand-new chat via `--chat new`: never `orca bot new-chat`, which would reset the Home Chat.
       const sent = await getCli().sendHandoff({
         bot,

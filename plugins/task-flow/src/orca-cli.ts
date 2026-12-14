@@ -16,6 +16,7 @@ import type {
   RawChat,
   RawInboxMessage,
   RawItem,
+  RawRepo,
   RawTerminalTopology,
   RawVisualGroupNode,
   RawVisualLayout,
@@ -361,6 +362,10 @@ export type HandoffResult = { ok: boolean; message: string; messageId?: string }
 
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
+  /** `orca repo list --json`: Git projects registered in Orca (the fallback for the todo project picker).
+   *  Returns `null` on a failed / unparsable probe (distinct from a real empty list), so a caller can
+   *  keep its last good project cache instead of locking an empty list. */
+  repoList(): Promise<RawRepo[] | null>
   botChats(botId: string, options?: { all?: boolean }): Promise<RawChat[]>
   botItems(botId: string, options?: { all?: boolean }): Promise<RawItem[]>
   botWork(botId: string): Promise<RawWork[]>
@@ -702,6 +707,13 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
       lastError = null
       return listOf<RawBot>(value, 'bots')
+    },
+    async repoList() {
+      const value = await runJson(['repo', 'list', '--json'], 'orca repo list')
+      if (!value || typeof value !== 'object') return null
+      const rows = (value as Record<string, unknown>).repos
+      if (!Array.isArray(rows)) return null
+      return rows.filter((row) => row && typeof row === 'object') as RawRepo[]
     },
     async botChats(botId, options) {
       const all = options?.all ?? true
