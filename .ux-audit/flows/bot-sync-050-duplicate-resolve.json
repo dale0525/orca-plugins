@@ -1,0 +1,424 @@
+{
+  "name": "bot-sync-050-duplicate-resolve",
+  "description": "bot-sync 0.5.0 同名冲突处理 2A：列表页「处理重名」入口 → 独立 duplicate 视图（候选单选、保留/清理联动、二次确认重置、任意两副本对比含云端↔云端与同副本空态、双 Tab）→ 清理执行态 → 保留云端后自动跳 diff 页 + 成功 toast。可用 tests/ux-preview.mjs 的 ?scenario=list 以 vars.baseUrl 注入运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开列表页（duplicate 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=list&theme=light"
+    },
+    {
+      "name": "等待 mock 驱动渲染完成",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "重名卡片提供唯一主操作「处理重名」",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "列表页无「重命名」引导文案",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "点击「处理重名」进入处理视图",
+      "action": "click",
+      "target": "[data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]"
+    },
+    {
+      "name": "等待重名概览加载",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "顶部栏：返回键与冲突徽标",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-back\"]"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "顶部栏统计与冲突徽标文案",
+      "action": "assert",
+      "expect": {
+        "text": "检测到 3 个同名副本：本机 1 个 · 云端 2 个"
+      }
+    },
+    {
+      "name": "常驻「时间仅供参考」提示",
+      "action": "assert",
+      "expect": {
+        "text": "时间仅供参考，建议结合下方差异对比确认"
+      }
+    },
+    {
+      "name": "默认保留本机副本并标绿框",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-card-keep"
+      }
+    },
+    {
+      "name": "候选列表含待清理副本与徽标文案",
+      "action": "assert",
+      "expect": {
+        "text": "将被清理"
+      }
+    },
+    {
+      "name": "默认底部汇总与按钮禁用",
+      "action": "assert",
+      "expect": {
+        "text": "保留本机 duplicate-bot，清理云端 2 个多余副本（bots/duplicate-bot-ffffffff、bots/duplicate-bot-archive），随后返回列表页可重新发布同步"
+      }
+    },
+    {
+      "name": "点击候选卡正文（label）即选中该副本",
+      "action": "click",
+      "target": ".bs-duplicate-card:has(input[data-id=\"remote:bots/duplicate-bot-ffffffff\"]) .bs-duplicate-hit"
+    },
+    {
+      "name": "等待单选联动",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "正文区域点击后单选中该副本",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-keep\"][data-id=\"remote:bots/duplicate-bot-ffffffff\"]:checked"
+      }
+    },
+    {
+      "name": "点回本机副本恢复默认保留",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"local:duplicate-bot\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "未勾选确认时清理按钮禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirm\"][disabled]"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "切换保留为云端 archive 副本",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"remote:bots/duplicate-bot-archive\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "本机副本转为中性「保留，稍后对比」",
+      "action": "assert",
+      "expect": {
+        "text": "本机（保留，稍后对比）"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "底部汇总跟随保留项变化",
+      "action": "assert",
+      "expect": {
+        "text": "保留云端 bots/duplicate-bot-archive，清理其余 1 个云端副本（bots/duplicate-bot-ffffffff），随后自动进入同步对比页决定是否覆盖本机"
+      }
+    },
+    {
+      "name": "按钮文案跟随清理数量",
+      "action": "assert",
+      "expect": {
+        "text": "确认清理 1 个云端副本"
+      }
+    },
+    {
+      "name": "勾选二次确认后按钮解锁",
+      "action": "click",
+      "target": "[data-action=\"duplicate-confirmed\"]"
+    },
+    {
+      "name": "等待状态更新",
+      "action": "wait",
+      "ms": 200
+    },
+    {
+      "name": "确认后清理按钮可用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirm\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "再次切换保留项回本机副本",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"local:duplicate-bot\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "切换后二次确认自动取消勾选",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirmed\"]:not(:checked)"
+      }
+    },
+    {
+      "name": "切换后清理按钮重新禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirm\"][disabled]"
+      }
+    },
+    {
+      "name": "展开本机副本 2 行截断的简介",
+      "action": "click",
+      "target": "[data-action=\"duplicate-expand\"][data-id=\"local:duplicate-bot\"]"
+    },
+    {
+      "name": "等待展开重渲染",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "展开按钮不改变选中副本（label 与 button 已拆分）",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-keep\"][data-id=\"local:duplicate-bot\"]:checked"
+      }
+    },
+    {
+      "name": "展开后按钮转为收起",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-expand\"][data-id=\"local:duplicate-bot\"][aria-expanded=\"true\"]"
+      }
+    },
+    {
+      "name": "切换到文件清单对比 Tab",
+      "action": "click",
+      "target": "[data-action=\"duplicate-tab\"][data-tab=\"files\"]"
+    },
+    {
+      "name": "等待 Tab 切换",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "文件清单 Tab 标注差异项数",
+      "action": "assert",
+      "expect": {
+        "text": "文件清单对比（4 项差异）"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "文件清单 Tab 真实渲染差异条目",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-tabpanel .bs-file"
+      },
+      "probe": [
+        "overflow",
+        "overlap"
+      ]
+    },
+    {
+      "name": "切回 SOUL.md 逐行差异 Tab",
+      "action": "click",
+      "target": "[data-action=\"duplicate-tab\"][data-tab=\"soul\"]"
+    },
+    {
+      "name": "等待 Tab 切换",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "SOUL Tab 渲染逐行差异块",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-tabpanel .bs-hunk"
+      }
+    },
+    {
+      "name": "两下拉选到同一副本（左侧=本机）",
+      "action": "select",
+      "target": "[data-action=\"duplicate-select\"][data-side=\"left\"]",
+      "value": "local:duplicate-bot"
+    },
+    {
+      "name": "两下拉选到同一副本（右侧=本机）",
+      "action": "select",
+      "target": "[data-action=\"duplicate-select\"][data-side=\"right\"]",
+      "value": "local:duplicate-bot"
+    },
+    {
+      "name": "等待同副本对比结果",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "同副本给出友好空态提示",
+      "action": "assert",
+      "expect": {
+        "text": "左右两侧选择了同一份副本，换一份副本即可查看逐行差异与文件清单。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "改为云端↔云端对比（左）",
+      "action": "select",
+      "target": "[data-action=\"duplicate-select\"][data-side=\"left\"]",
+      "value": "remote:bots/duplicate-bot-ffffffff"
+    },
+    {
+      "name": "改为云端↔云端对比（右）",
+      "action": "select",
+      "target": "[data-action=\"duplicate-select\"][data-side=\"right\"]",
+      "value": "remote:bots/duplicate-bot-archive"
+    },
+    {
+      "name": "等待云端↔云端对比结果",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "云端↔云端对比渲染出差异",
+      "action": "assert",
+      "expect": {
+        "text": "共 2 个差异块"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "云端↔云端空态提示已消失",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-tabpanel .bs-hunk"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "选定保留第一个云端副本",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"remote:bots/duplicate-bot-ffffffff\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "汇总说明保留云端后将进入同步对比页",
+      "action": "assert",
+      "expect": {
+        "text": "保留云端 bots/duplicate-bot-ffffffff，清理其余 1 个云端副本（bots/duplicate-bot-archive），随后自动进入同步对比页决定是否覆盖本机"
+      }
+    },
+    {
+      "name": "勾选二次确认",
+      "action": "click",
+      "target": "[data-action=\"duplicate-confirmed\"]"
+    },
+    {
+      "name": "等待确认态",
+      "action": "wait",
+      "ms": 200
+    },
+    {
+      "name": "点击确认清理",
+      "action": "click",
+      "target": "[data-action=\"duplicate-confirm\"]"
+    },
+    {
+      "name": "点击后按钮即时切换为清理中文案",
+      "action": "assert",
+      "expect": {
+        "text": "正在清理多余云端副本并推送…"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "清理执行中进度条出现",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-commit .bs-progress"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "执行中清理按钮禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirm\"][disabled]"
+      }
+    },
+    {
+      "name": "执行中候选与确认控件全部禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirmed\"][disabled]"
+      }
+    },
+    {
+      "name": "等待清理任务完成",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "成功 toast 提示已解除重名锁定",
+      "action": "assert",
+      "expect": {
+        "text": "已清理 1 个多余云端副本，已解除重名锁定。"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "保留云端且双端各一时自动进入 diff 页",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"tab\"][data-tab=\"soul\"]"
+      },
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}

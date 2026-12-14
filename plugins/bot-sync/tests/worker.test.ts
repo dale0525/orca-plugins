@@ -165,6 +165,13 @@ test('every declared request is answered, and none of them is unknown_method', a
       () => worker.request('diff.getFilePage', { identityKey: unknownKey, offset: 0, limit: 10 }),
       () => worker.request('diff.getFilePreview', { identityKey: unknownKey, relPath: 'SOUL.md' }),
       () => worker.request('diff.getAvatarChunk', { identityKey: unknownKey, side: 'local', chunkIndex: 0 }),
+      () => worker.request('duplicate.getOverview', { identityKey: unknownKey }),
+      () =>
+        worker.request('duplicate.compare', {
+          identityKey: unknownKey,
+          leftCopyId: 'local:a',
+          rightCopyId: 'local:b',
+        }),
       () => worker.request('sync.setBotEnabled', { identityKey: unknownKey, enabled: true }),
       () => worker.request('pending.triggerSafeRestart', { confirm: true }),
     ]) {
@@ -193,6 +200,11 @@ test('every declared request is answered, and none of them is unknown_method', a
       await worker.request('sync.publishLocalBot', { identityKey: unknownKey }),
       await worker.request('sync.deleteRemoteBot', { identityKey: unknownKey, confirmDeleteRemote: true }),
       await worker.request('sync.resolveConflict', { strategy: 'abort' }),
+      await worker.request('duplicate.resolveRemote', {
+        identityKey: unknownKey,
+        keepCopyId: 'local:a',
+        removeRemoteDirs: ['bots/a'],
+      }),
     ]) {
       assert.equal(envelope.status, 'failed')
       assert.ok(envelope.error)

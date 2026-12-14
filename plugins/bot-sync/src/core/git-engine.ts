@@ -59,6 +59,8 @@ export class GitError extends Error {
   readonly code: number
   /** Set when Git failed for a reason the panel names and hints about, e.g. `push_protection`. */
   readonly failureCode?: string
+  /** Set when the failed repository write was undone, so the cache is exactly as it was. */
+  rolledBack = false
   constructor(phase: GitProgressPhase, code: number, message: string, failureCode?: string) {
     super(message)
     this.name = 'GitError'
@@ -195,6 +197,17 @@ export interface GitEngine {
     message: string,
     onProgress?: GitProgress,
   ): Promise<{ pushed: boolean; sha: string | null; committed: boolean }>
+  /**
+   * Delete every directory, commit and push once. Any failure rolls the cache back to the commit it
+   * started from, so a rejected push can never leave an unpushed “deleted” tree behind.
+   */
+  removePathsAndPush(
+    relDirs: readonly string[],
+    message: string,
+    onProgress?: GitProgress,
+  ): Promise<{ pushed: boolean; sha: string | null; removed: string[] }>
+  /** The newest commit touching `relDir`, or `null` when it has never been committed. */
+  lastCommitOf(relDir: string): Promise<{ iso: string; subject: string } | null>
   resolveConflict(
     strategy: 'abort' | 'reset-to-remote' | 'force-rebase-local',
     onProgress?: GitProgress,
@@ -487,6 +500,135 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         onProgress?.({ phase: 'pushing', message: 'pushed', percent: 100 })
         return { pushed: true, sha: await headSha(), committed }
       })
+    },
+
+    async removePathsAndPush(relDirs, message, onProgress) {
+      await ensureClone(onProgress)
+      return mutex.run(async () => {
+        if (!Array.isArray(relDirs) || relDirs.length === 0) {
+          throw new GitError('committing', 1, 'refusing to remove an empty set of paths')
+        }
+        const dirs = [...new Set(relDirs)]
+        // Every path is checked against the cache before anything is deleted: a traversal, a `.git`
+        // segment or a symlinked prefix can never reach Git metadata or a directory outside the cache.
+        for (const dir of dirs) {
+          if (typeof dir !== 'string' || dir.length === 0 || !resolveContainedPath(cacheDir, dir)) {
+            throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${String(dir)}`)
+          }
+          const segments = dir.replace(/\\/g, '/').split('/')
+          if (segments.includes('.git')) {
+            throw new GitError('committing', 1, `refusing to remove Git metadata: ${dir}`)
+          }
+        }
+        // The commit a rollback returns to; a brand-new empty repository has none yet, so an
+        // attempted cleanup there is refused rather than guessed at.
+        const beforeSha = await headSha()
+        if (!beforeSha) {
+          throw new GitError('committing', 1, 'refusing to rewrite an empty repository: no commit to roll back to')
+        }
+        // Only a pristine cache may be rewritten. A leftover from an earlier failed action must be
+        // committed or discarded by the person, never swept into this cleanup commit.
+        const status = await exec(['status', '--porcelain'], { cwd: cacheDir })
+        if (status.code !== 0) {
+          throw new GitError('committing', status.code, status.stderr.trim() || 'git status failed')
+        }
+        // `ensureClone()` may have just written its own baseline files into an old repository that
+        // lacked them. Only those worktree-side, unstaged baseline lines are tolerated: the two
+        // porcelain status characters stay untouched, and anything staged or otherwise dirty refuses.
+        const engineBaseline = /^(?: M|\?\?) \.(?:gitignore|gitattributes)$/
+        const dirty = status.stdout
+          .split(/\r?\n/)
+          .filter((line) => line.length > 0)
+          .filter((line) => !engineBaseline.test(line))
+        if (dirty.length > 0) {
+          throw new GitError(
+            'committing',
+            1,
+            'refusing to clean up in a dirty worktree: commit or discard the existing local changes first',
+          )
+        }
+        const rollback = async (): Promise<boolean> => {
+          // A rollback must never replace the original failure with its own: both steps are checked
+          // and any throw means the cache is not provably restored, so `rolledBack` stays false.
+          try {
+            const reset = await exec(['reset', '--hard', beforeSha], { cwd: cacheDir })
+            if (reset.code !== 0) return false
+            const clean = await exec(['clean', '-fd'], { cwd: cacheDir })
+            return clean.code === 0
+          } catch {
+            return false
+          }
+        }
+        const fail = async (error: unknown): Promise<never> => {
+          const rolledBack = await rollback()
+          const base =
+            error instanceof GitError
+              ? error
+              : new GitError('committing', 1, error instanceof Error ? error.message : String(error))
+          const wrapped = new GitError(base.phase, base.code, base.message, base.failureCode)
+          wrapped.rolledBack = rolledBack
+          throw wrapped
+        }
+        try {
+          onProgress?.({ phase: 'committing', message: '正在清理多余云端副本', percent: 0 })
+          for (const dir of dirs) {
+            const absolute = resolveContainedPath(cacheDir, dir)
+            if (!absolute) throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${dir}`)
+            rmSync(absolute, { recursive: true, force: true })
+          }
+          // Pathspec-limited staging: only the requested directories may enter this commit.
+          const add = await exec(['add', '-A', '--', ...dirs], { cwd: cacheDir })
+          if (add.code !== 0) throw new GitError('committing', add.code, add.stderr.trim() || 'git add failed')
+          const env = buildGitEnv(config.pat)
+          const configured = await exec(['config', 'user.email'], { cwd: cacheDir })
+          if (!configured.stdout.trim()) {
+            const name = config.authorName ?? 'bot-sync'
+            const email = config.authorEmail ?? 'bot-sync@orca.local'
+            env.GIT_AUTHOR_NAME = name
+            env.GIT_AUTHOR_EMAIL = email
+            env.GIT_COMMITTER_NAME = name
+            env.GIT_COMMITTER_EMAIL = email
+          }
+          const commit = await exec(['commit', '-m', message], { cwd: cacheDir, env })
+          if (commit.code !== 0) {
+            throw new GitError('committing', commit.code, commit.stderr.trim() || 'git commit failed')
+          }
+          onProgress?.({ phase: 'committing', message: '清理结果已提交', percent: 100 })
+          onProgress?.({ phase: 'pushing', message: '正在推送清理结果', percent: 0 })
+          const push = await exec(['push', '--progress', 'origin', '--', `HEAD:refs/heads/${config.branch}`], {
+            cwd: cacheDir,
+            phase: 'pushing',
+            onProgress,
+          })
+          if (push.code !== 0) {
+            const protection = detectPushProtection(push.stderr)
+            if (protection) {
+              throw new GitError('pushing', push.code, protection.message, 'push_protection')
+            }
+            throw new GitError('pushing', push.code, push.stderr.trim() || 'git push failed')
+          }
+          onProgress?.({ phase: 'pushing', message: '清理结果已推送', percent: 100 })
+          return { pushed: true, sha: await headSha(), removed: dirs }
+        } catch (error) {
+          return fail(error)
+        }
+      })
+    },
+
+    async lastCommitOf(relDir) {
+      if (typeof relDir !== 'string' || relDir.length === 0) return null
+      const directory = resolveContainedPath(cacheDir, relDir)
+      if (!directory || !existsSync(gitDir)) return null
+      // `git log` is read-only and safe alongside the serialized writers; shell is never involved and
+      // the path is separated from the options with `--`.
+      const result = await exec(['log', '-1', '--format=%cI%x09%s', '--', relDir], { cwd: cacheDir })
+      if (result.code !== 0) return null
+      const line = result.stdout.split('\n').find((entry) => entry.trim().length > 0)
+      if (!line) return null
+      const tab = line.indexOf('\t')
+      const iso = tab >= 0 ? line.slice(0, tab).trim() : line.trim()
+      const subject = tab >= 0 ? line.slice(tab + 1).trim() : ''
+      return iso.length > 0 ? { iso, subject } : null
     },
 
     async resolveConflict(strategy, onProgress) {

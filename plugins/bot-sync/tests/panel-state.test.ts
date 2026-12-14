@@ -4,9 +4,16 @@ import { test } from 'node:test'
 import {
   createInitialState,
   createDiffState,
+  createDuplicateState,
   reduce,
   selectCanTriggerRestart,
   selectDiffTabCounts,
+  selectDuplicateActionSummary,
+  selectDuplicateBusy,
+  selectDuplicateCopy,
+  selectDuplicateRemoveDirs,
+  selectDuplicateResolvedNotice,
+  selectDuplicateSubmitGate,
   selectFilterCounts,
   selectManualPort,
   selectSelectionSummary,
@@ -20,11 +27,13 @@ import {
   validateHeaderRows,
   type Bootstrap,
   type DiffOverview,
+  type DuplicateComparePayload,
+  type DuplicateOverviewPayload,
   type PanelState,
 } from '../src/panel/state.ts'
 import { renderPanel } from '../src/panel/render.ts'
 import { describeError } from '../src/panel/errors.ts'
-import type { AvatarDescriptor, BotListItem, FileDiffItem, LocalHttpMcpHeaderInfo, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
+import type { AvatarDescriptor, BotListItem, DuplicateCopySummary, FileDiffItem, LocalHttpMcpHeaderInfo, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
 
 function avatar(overrides: Partial<AvatarDescriptor> = {}): AvatarDescriptor {
   return {
@@ -1295,6 +1304,19 @@ test('every action the views render is handled by the panel glue', () => {
   states.push({ ...createInitialState(), phase: 'failed', fatal: 'boom' })
   states.push(reduce(configured(), { type: 'job/started', job: { jobId: 'j', status: 'running' } }))
   states.push(reduce(configured(), { type: 'error', error: { code: 'x', message: 'boom', retry: 'refresh' } }))
+  const duplicateCopies = standardDuplicateCopies()
+  duplicateCopies[0] = {
+    ...duplicateCopies[0],
+    description: 'A long description that must stay expandable in the candidate card.',
+    specialty: 'A long description that must stay expandable in the candidate card.',
+  }
+  const duplicateState = duplicatePanel(duplicateCopies)
+  states.push(duplicateState)
+  states.push(reduce(duplicateState, { type: 'duplicate/compare', compare: duplicateCompare() }))
+  states.push(reduce(duplicateState, { type: 'duplicate/loading', loading: true }))
+  states.push(reduce(duplicateState, { type: 'duplicate/failed', message: 'boom' }))
+  states.push(reduce(duplicateState, { type: 'duplicate/submitting', submitting: true }))
+  states.push(reduce(duplicateState, { type: 'duplicate/error', message: 'boom', rolledBack: true }))
 
   for (const state of states) {
     for (const action of renderedActions(renderPanel(state))) {
@@ -1408,4 +1430,445 @@ test('a duplicate card escapes hostile paths, is searchable by every conflicting
   const confirming = reduce(state, { type: 'delete/expand', identityKey: dup.identityKey })
   const confirmHtml = renderPanel(confirming)
   assert.doesNotMatch(confirmHtml, /确认从本机删除/, 'a duplicate never renders the delete confirmation box')
+})
+
+// --- duplicate resolution view -----------------------------------------------------------------
+
+function duplicateCopy(overrides: Partial<DuplicateCopySummary> = {}): DuplicateCopySummary {
+  return {
+    copyId: 'local:twin-a',
+    side: 'local',
+    path: 'twin-a',
+    description: 'Answers support tickets.',
+    specialty: 'Answers support tickets.',
+    fileCount: 12,
+    totalBytes: 48 * 1024,
+    mcpSummary: 'MCP: magpie (1)',
+    mcpServerCount: 1,
+    updatedAt: '2026-12-14T03:20:00.000Z',
+    metadataMissing: false,
+    ...overrides,
+  }
+}
+
+function standardDuplicateCopies(): DuplicateCopySummary[] {
+  return [
+    duplicateCopy(),
+    duplicateCopy({
+      copyId: 'remote:bots/twin-1',
+      side: 'remote',
+      path: 'bots/twin-1',
+      description: 'A cloud copy of the same Bot.',
+      specialty: 'A cloud copy of the same Bot.',
+      fileCount: 10,
+      totalBytes: 39 * 1024,
+      mcpSummary: 'MCP: 无',
+      mcpServerCount: 0,
+      updatedAt: '2026-12-10T01:15:00.000Z',
+      commitSubject: 'seed twin',
+      metadataMissing: undefined,
+    }),
+    duplicateCopy({
+      copyId: 'remote:bots/twin-2',
+      side: 'remote',
+      path: 'bots/twin-2',
+      description: 'An older cloud copy.',
+      specialty: 'An older cloud copy.',
+      fileCount: 4,
+      totalBytes: 11 * 1024,
+      mcpSummary: 'MCP: ux-audit (1)',
+      mcpServerCount: 1,
+      updatedAt: '2026-11-28T10:40:00.000Z',
+      commitSubject: 'archive twin',
+      metadataMissing: undefined,
+    }),
+  ]
+}
+
+function duplicateOverviewPayload(copies: DuplicateCopySummary[]): DuplicateOverviewPayload {
+  return {
+    identityKey: 'k-dup',
+    name: 'Twin Bot',
+    localCount: copies.filter((copy) => copy.side === 'local').length,
+    remoteCount: copies.filter((copy) => copy.side === 'remote').length,
+    copies,
+  }
+}
+
+function duplicatePanel(copies: DuplicateCopySummary[], options: { confirmed?: boolean } = {}): PanelState {
+  const twin = bot({
+    identityKey: 'k-dup',
+    name: 'Twin Bot',
+    status: 'duplicate',
+    duplicate: {
+      localFolders: copies.filter((copy) => copy.side === 'local').map((copy) => copy.path),
+      remoteDirs: copies.filter((copy) => copy.side === 'remote').map((copy) => copy.path),
+    },
+  })
+  let state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({ bots: [twin] }),
+  })
+  state = reduce(state, { type: 'duplicate/open', identityKey: 'k-dup', name: 'Twin Bot' })
+  state = reduce(state, { type: 'duplicate/overview', overview: duplicateOverviewPayload(copies) })
+  if (options.confirmed) state = reduce(state, { type: 'duplicate/confirmed', confirmed: true })
+  return state
+}
+
+function duplicateCompare(overrides: Partial<DuplicateComparePayload> = {}): DuplicateComparePayload {
+  return {
+    leftCopyId: 'local:twin-a',
+    rightCopyId: 'remote:bots/twin-1',
+    sameCopy: false,
+    soulHunks: [hunk()],
+    soulTotalHunks: 1,
+    fileDiffs: [
+      { relPath: 'skills/x/SKILL.md', status: 'modified', leftSize: 100, rightSize: 120, isBinary: false },
+      { relPath: 'notes/left.md', status: 'only-left', leftSize: 20, isBinary: false },
+      { relPath: 'notes/right.md', status: 'only-right', rightSize: 30, isBinary: true },
+    ],
+    avatarDiff: { changed: true, left: avatar(), right: avatar({ value: 'mascot:S9' }) },
+    ...overrides,
+  }
+}
+
+test('a duplicate card offers one cleanup action and never suggests renaming', () => {
+  const dup = bot({
+    status: 'duplicate',
+    duplicate: { localFolders: ['twin-a', 'twin-b'], remoteDirs: ['bots/twin-c'] },
+  })
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({ bots: [dup] }),
+  })
+  const html = renderPanel(state)
+  assert.match(html, /data-action="resolve-duplicate"/)
+  assert.match(html, /处理重名/)
+  assert.match(html, /检测到 3 个同名副本/)
+  assert.match(html, /请先清理多余副本后再同步/)
+  assert.doesNotMatch(html, /重命名/)
+  assert.doesNotMatch(renderPanel(state), /data-action="view-diff"/)
+
+  const hint = describeError({ code: 'duplicate_conflict', message: '冲突' }).hint ?? ''
+  assert.doesNotMatch(hint, /重命名/)
+  assert.match(hint, /处理重名/)
+})
+
+test('the duplicate state machine picks defaults and resets confirmation on a switch', () => {
+  const initial = createDuplicateState({ identityKey: 'k-dup', name: 'Twin Bot' })
+  assert.equal(initial.loading, true)
+  assert.equal(initial.localCount, 0)
+  assert.equal(initial.copies.length, 0)
+
+  const state = duplicatePanel(standardDuplicateCopies())
+  assert.equal(state.view, 'duplicate')
+  assert.ok(state.duplicate)
+  assert.equal(state.duplicate.loading, false)
+  assert.equal(state.duplicate.selectedKeepId, 'local:twin-a')
+  assert.equal(state.duplicate.leftCopyId, 'local:twin-a')
+  assert.equal(state.duplicate.rightCopyId, 'remote:bots/twin-1')
+  assert.deepEqual(selectDuplicateRemoveDirs(state), ['bots/twin-1', 'bots/twin-2'])
+  assert.equal(selectDuplicateCopy(state, 'local:twin-a')?.side, 'local')
+  assert.equal(selectDuplicateCopy(state, 'local:nope'), null)
+
+  const confirmed = reduce(state, { type: 'duplicate/confirmed', confirmed: true })
+  const switched = reduce(confirmed, { type: 'duplicate/keep', copyId: 'remote:bots/twin-1' })
+  assert.equal(switched.duplicate?.confirmed, false, 'a changed selection drops a stale confirmation')
+  assert.equal(switched.duplicate?.selectedKeepId, 'remote:bots/twin-1')
+  assert.equal(switched.duplicate?.leftCopyId, 'remote:bots/twin-1')
+  assert.equal(switched.duplicate?.rightCopyId, 'remote:bots/twin-2')
+  assert.deepEqual(selectDuplicateRemoveDirs(switched), ['bots/twin-2'])
+
+  const expanded = reduce(switched, { type: 'duplicate/expand', copyId: 'local:twin-a', expanded: true })
+  assert.equal(expanded.duplicate?.expandedCopyIds['local:twin-a'], true)
+  const collapsed = reduce(expanded, { type: 'duplicate/expand', copyId: 'local:twin-a', expanded: false })
+  assert.notEqual(collapsed.duplicate?.expandedCopyIds['local:twin-a'], true)
+
+  const same = reduce(state, { type: 'duplicate/compare-select', side: 'right', copyId: 'local:twin-a' })
+  assert.equal(same.duplicate?.leftCopyId, 'local:twin-a')
+  assert.equal(same.duplicate?.rightCopyId, 'local:twin-a')
+
+  assert.equal(reduce(state, { type: 'duplicate/keep', copyId: 'local:nope' }).duplicate?.selectedKeepId, 'local:twin-a')
+  assert.equal(
+    reduce(state, { type: 'duplicate/compare-select', side: 'left', copyId: 'nope' }).duplicate?.leftCopyId,
+    'local:twin-a',
+  )
+  assert.equal(reduce(state, { type: 'duplicate/tab', tab: 'files' }).duplicate?.activeTab, 'files')
+
+  const closed = reduce(state, { type: 'duplicate/close' })
+  assert.equal(closed.view, 'list')
+  assert.equal(closed.duplicate, null)
+
+  // Opening the sync diff from anywhere starts from a clean view: no stale duplicate state survives.
+  const opened = reduce(state, { type: 'diff/open', identityKey: 'k-dup', name: 'Twin Bot', specialty: null })
+  assert.equal(opened.view, 'diff')
+  assert.equal(opened.duplicate, null)
+})
+
+test('the confirm button waits for the checkbox, a removable copy and an idle panel', () => {
+  const confirmed = duplicatePanel(standardDuplicateCopies(), { confirmed: true })
+  assert.equal(selectDuplicateSubmitGate(confirmed).ok, true)
+  const html = renderPanel(confirmed)
+  assert.doesNotMatch(html, /data-action="duplicate-confirm" disabled/)
+  assert.match(html, /确认清理 2 个云端副本/)
+
+  const unchecked = duplicatePanel(standardDuplicateCopies())
+  assert.equal(selectDuplicateSubmitGate(unchecked).ok, false)
+  assert.match(selectDuplicateSubmitGate(unchecked).reason ?? '', /勾选确认/)
+  assert.match(renderPanel(unchecked), /data-action="duplicate-confirm" disabled/)
+
+  const noRemotes = duplicatePanel(
+    [
+      duplicateCopy(),
+      duplicateCopy({ copyId: 'local:twin-b', side: 'local', path: 'twin-b', metadataMissing: true }),
+    ],
+    { confirmed: true },
+  )
+  assert.equal(selectDuplicateSubmitGate(noRemotes).ok, false)
+  assert.match(selectDuplicateSubmitGate(noRemotes).reason ?? '', /没有多余云端副本/)
+  const noRemotesHtml = renderPanel(noRemotes)
+  assert.match(noRemotesHtml, /当前没有多余云端副本可清理/)
+  assert.match(noRemotesHtml, /data-action="duplicate-confirm" disabled/)
+
+  const submitting = reduce(confirmed, { type: 'duplicate/submitting', submitting: true })
+  assert.equal(selectDuplicateBusy(submitting), true)
+  assert.equal(selectDuplicateSubmitGate(submitting).ok, false)
+  // The label flips on the click itself, before any job envelope comes back.
+  assert.match(renderPanel(submitting), /正在清理多余云端副本并推送…/)
+  assert.match(renderPanel(submitting), /data-action="duplicate-confirm" disabled/)
+
+  const running = reduce(submitting, {
+    type: 'job/started',
+    job: {
+      jobId: 'job-dup',
+      status: 'running',
+      phase: 'pushing',
+      percent: 40,
+      message: '正在推送清理结果',
+    },
+  })
+  const runningHtml = renderPanel(running)
+  assert.equal(selectDuplicateBusy(running), true)
+  assert.match(runningHtml, /正在清理多余云端副本并推送…/)
+  assert.match(runningHtml, /data-action="duplicate-back" disabled/)
+  assert.match(runningHtml, /data-action="duplicate-confirm" disabled/)
+  assert.match(runningHtml, /bs-progress/)
+  assert.match(runningHtml, /正在推送远端 40% · 正在推送清理结果/)
+  assert.doesNotMatch(runningHtml, /拉取/, 'a cleanup never says it is fetching')
+
+  const stuttered = reduce(submitting, {
+    type: 'job/started',
+    job: { jobId: 'job-dup', status: 'running', phase: 'pushing', percent: 40, message: 'pushing' },
+  })
+  const stutteredHtml = renderPanel(stuttered)
+  assert.doesNotMatch(stutteredHtml, /· pushing/)
+  assert.doesNotMatch(stutteredHtml, /正在推送远端 40% · 正在推送远端/)
+  assert.equal(
+    selectDuplicateSubmitGate(reduce(confirmed, { type: 'job/started', job: { jobId: 'j2', status: 'running' } })).ok,
+    false,
+  )
+})
+
+test('the bottom summary tracks the exact retained and removable combination', () => {
+  const keepLocal = duplicatePanel(standardDuplicateCopies(), { confirmed: true })
+  assert.equal(selectDuplicateActionSummary(keepLocal).kind, 'keep-local')
+  assert.match(
+    renderPanel(keepLocal),
+    /保留本机 .*twin-a.*，清理云端 2 个多余副本（.*bots\/twin-1.*、.*bots\/twin-2.*），随后返回列表页可重新发布同步/,
+  )
+
+  const pureCloud = duplicatePanel(
+    standardDuplicateCopies().filter((copy) => copy.side === 'remote'),
+    { confirmed: true },
+  )
+  assert.equal(selectDuplicateActionSummary(pureCloud).kind, 'keep-remote-cloud-only')
+  const pureCloudHtml = renderPanel(pureCloud)
+  assert.match(
+    pureCloudHtml,
+    /保留云端 .*bots\/twin-1.*，清理其余 1 个云端副本（.*bots\/twin-2.*），随后返回列表页/,
+  )
+  assert.doesNotMatch(pureCloudHtml, /覆盖本机/)
+
+  const keepRemote = reduce(keepLocal, { type: 'duplicate/keep', copyId: 'remote:bots/twin-1' })
+  assert.equal(selectDuplicateActionSummary(keepRemote).kind, 'keep-remote')
+  const keepRemoteConfirmed = reduce(keepRemote, { type: 'duplicate/confirmed', confirmed: true })
+  assert.match(
+    renderPanel(keepRemoteConfirmed),
+    /保留云端 .*bots\/twin-1.*，清理其余 1 个云端副本（.*bots\/twin-2.*），随后自动进入同步对比页决定是否覆盖本机/,
+  )
+
+  const multiLocal = duplicatePanel([
+    duplicateCopy(),
+    duplicateCopy({ copyId: 'local:twin-b', side: 'local', path: 'twin-b' }),
+    duplicateCopy({ copyId: 'remote:bots/twin-1', side: 'remote', path: 'bots/twin-1' }),
+    duplicateCopy({ copyId: 'remote:bots/twin-2', side: 'remote', path: 'bots/twin-2' }),
+  ])
+  const multiLocalKeepRemote = reduce(multiLocal, {
+    type: 'duplicate/keep',
+    copyId: 'remote:bots/twin-1',
+  })
+  assert.equal(selectDuplicateActionSummary(multiLocalKeepRemote).kind, 'keep-remote-multi-local')
+  assert.match(
+    renderPanel(reduce(multiLocalKeepRemote, { type: 'duplicate/confirmed', confirmed: true })),
+    /清理其余 1 个云端副本（.*bots\/twin-2.*），随后返回列表页；本机尚存 2 个同名副本，仍需手动清理/,
+  )
+  assert.match(
+    renderPanel(multiLocal),
+    /保留本机 .*twin-a.*，清理云端 2 个多余副本.*本机尚存 2 个同名副本，仍需手动清理/,
+  )
+
+  const noRemotes = duplicatePanel(
+    [
+      duplicateCopy(),
+      duplicateCopy({ copyId: 'local:twin-b', side: 'local', path: 'twin-b' }),
+    ],
+    { confirmed: true },
+  )
+  assert.equal(selectDuplicateActionSummary(noRemotes).kind, 'no-remotes')
+  assert.match(renderPanel(noRemotes), /当前没有多余云端副本可清理/)
+})
+
+test('the duplicate view warns about local copies, metadata gaps and long candidate lists', () => {
+  const copies = [
+    duplicateCopy(),
+    duplicateCopy({ copyId: 'local:twin-b', side: 'local', path: 'twin-b', metadataMissing: true }),
+    duplicateCopy({ copyId: 'remote:bots/twin-1', side: 'remote', path: 'bots/twin-1', metadataMissing: undefined }),
+    duplicateCopy({ copyId: 'remote:bots/twin-2', side: 'remote', path: 'bots/twin-2', metadataMissing: undefined }),
+    duplicateCopy({ copyId: 'remote:bots/twin-3', side: 'remote', path: 'bots/twin-3', metadataMissing: undefined }),
+  ]
+  const html = renderPanel(duplicatePanel(copies))
+  assert.match(html, /检测到本机存在 2 个同名副本/)
+  assert.match(html, /若需清理本机多余副本，删除后需安全重启 Orca 生效/)
+  assert.match(html, /元数据缺失，无法自动删除，需手动处理/)
+  assert.match(html, /bs-duplicate-list bs-duplicate-list-scroll/)
+  assert.match(html, /检测到 5 个同名副本：本机 2 个 · 云端 3 个/)
+  assert.match(html, /参考更新/)
+  assert.match(html, /MCP: magpie \(1\)/)
+  assert.match(html, /时间仅供参考，建议结合下方差异对比确认/)
+  assert.doesNotMatch(html, /重命名/)
+  assert.doesNotMatch(html, /覆写本机/)
+})
+
+test('a candidate card never nests its expand button inside a label', () => {
+  const copies = [
+    duplicateCopy({
+      description: 'A very long description that forces the expand control to appear on this card.',
+      specialty: 'A very long description that forces the expand control to appear on this card.',
+    }),
+    duplicateCopy({
+      copyId: 'remote:bots/twin-1',
+      side: 'remote',
+      path: 'bots/twin-1',
+      description: 'A cloud copy of the same Bot.',
+      specialty: 'A cloud copy of the same Bot.',
+      metadataMissing: undefined,
+    }),
+  ]
+  const html = renderPanel(duplicatePanel(copies))
+  assert.match(html, /data-action="duplicate-expand"/)
+  assert.match(html, /input[^>]*type="radio"[^>]*data-action="duplicate-keep"/)
+  assert.doesNotMatch(html, /<label class="bs-duplicate-card/)
+
+  let labelDepth = 0
+  for (const match of html.matchAll(/<(\/?)(label|button)\b[^>]*>/gi)) {
+    const closing = match[1] === '/'
+    const tag = match[2].toLowerCase()
+    if (tag === 'label') {
+      labelDepth += closing ? -1 : 1
+    } else if (!closing && labelDepth > 0) {
+      assert.fail('a <button> is nested inside a <label>')
+    }
+  }
+  assert.equal(labelDepth, 0)
+})
+
+test('a cleanup that leaves local duplicates warns instead of claiming the lock is lifted', () => {
+  const success = selectDuplicateResolvedNotice(2, 0)
+  assert.equal(success.tone, 'success')
+  assert.match(success.text, /已解除重名锁定/)
+
+  const stillLocked = selectDuplicateResolvedNotice(1, 2)
+  assert.equal(stillLocked.tone, 'warning')
+  assert.match(stillLocked.text, /本机仍存在 2 个同名副本，仍处于重名冲突，请先清理本机重复项/)
+  assert.doesNotMatch(stillLocked.text, /已解除重名锁定/)
+})
+
+test('the comparison area renders both tabs, empty states, a push failure bar and escaped values', () => {
+  const hostile = '<img src=x onerror="alert(1)"><script>alert(2)</script>'
+  const base = duplicatePanel([
+    duplicateCopy({ path: hostile, description: hostile, specialty: hostile, commitSubject: hostile }),
+    duplicateCopy({ copyId: 'remote:bots/x', side: 'remote', path: 'bots/x', metadataMissing: undefined }),
+  ])
+
+  const sameCopy = reduce(
+    reduce(base, { type: 'duplicate/compare-select', side: 'right', copyId: 'local:twin-a' }),
+    {
+      type: 'duplicate/compare',
+      compare: duplicateCompare({
+        rightCopyId: 'local:twin-a',
+        sameCopy: true,
+        soulHunks: [],
+        soulTotalHunks: 0,
+        fileDiffs: [],
+      }),
+    },
+  )
+  const sameHtml = renderPanel(sameCopy)
+  assert.match(sameHtml, /请选择两份不同副本进行对比/)
+  assert.doesNotMatch(sameHtml, /<img src=x/)
+  assert.match(sameHtml, /&lt;img src=x/)
+  assert.match(sameHtml, /&lt;script&gt;alert/)
+  assert.doesNotMatch(sameHtml, /<script>alert/)
+
+  const soul = reduce(base, { type: 'duplicate/compare', compare: duplicateCompare() })
+  const soulHtml = renderPanel(soul)
+  assert.match(soulHtml, /SOUL\.md 逐行差异/)
+  assert.match(soulHtml, /左侧副本/)
+  assert.match(soulHtml, /右侧副本/)
+  assert.match(soulHtml, /bs-hunk/)
+  assert.match(soulHtml, /共 1 个差异块/)
+
+  const files = reduce(reduce(soul, { type: 'duplicate/tab', tab: 'files' }), {
+    type: 'duplicate/compare',
+    compare: duplicateCompare(),
+  })
+  const filesHtml = renderPanel(files)
+  assert.match(filesHtml, /文件清单对比/)
+  assert.match(filesHtml, /仅左侧存在/)
+  assert.match(filesHtml, /仅右侧存在/)
+  assert.match(filesHtml, /双侧差异/)
+  assert.match(filesHtml, /共 3 项差异/)
+  assert.match(filesHtml, /头像：有差异/)
+
+  const identicalFiles = reduce(files, {
+    type: 'duplicate/compare',
+    compare: duplicateCompare({ fileDiffs: [], avatarDiff: { changed: false, left: avatar(), right: avatar() } }),
+  })
+  const identicalHtml = renderPanel(identicalFiles)
+  assert.match(identicalHtml, /文件清单一致/)
+  assert.match(identicalHtml, /头像：一致/)
+
+  const failed = reduce(reduce(base, { type: 'duplicate/confirmed', confirmed: true }), {
+    type: 'duplicate/error',
+    message: '推送被拒绝：网络不可达',
+    rolledBack: true,
+  })
+  assert.equal(failed.duplicate?.errorRolledBack, true)
+  const failedHtml = renderPanel(failed)
+  assert.match(failedHtml, /推送被拒绝：网络不可达/)
+  assert.match(failedHtml, /已自动撤回本次本地提交，远端仓库未受影响，可稍后重试/)
+  assert.doesNotMatch(failedHtml, /data-action="duplicate-confirm" disabled/)
+
+  const unknownRollback = reduce(failed, {
+    type: 'duplicate/error',
+    message: '轮询中断',
+    rolledBack: false,
+  })
+  assert.equal(unknownRollback.duplicate?.errorRolledBack, false)
+  const unknownHtml = renderPanel(unknownRollback)
+  assert.match(unknownHtml, /未能确认本地提交已撤回，请先刷新确认远端与本地缓存状态，再决定是否重试/)
+  assert.doesNotMatch(unknownHtml, /已自动撤回本次本地提交/)
+
+  const comparedError = reduce(base, { type: 'duplicate/compare-failed', message: '对比失败' })
+  assert.match(renderPanel(comparedError), /副本对比失败/)
 })

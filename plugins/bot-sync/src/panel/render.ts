@@ -1,11 +1,13 @@
 // Pure view functions: state in, HTML out. Every interpolated value goes through `escapeHtml`, so a
 // Bot name or a file path taken from the repository can never inject markup.
-import type { AvatarDescriptor, BotListItem, BotSyncStatus, FileDiffItem, McpWarning, PendingOp, SoulDiffLine, SoulHunk, SyncDirection } from '../shared/types.ts'
+import type { AvatarDescriptor, BotListItem, BotSyncStatus, DuplicateCopySummary, DuplicateFileDiff, FileDiffItem, McpWarning, PendingOp, SoulDiffLine, SoulHunk, SyncDirection } from '../shared/types.ts'
 import type {
   BotFilter,
   DiffState,
   DiffTab,
   DirectionScope,
+  DuplicateActionSummary,
+  DuplicateState,
   FileCategory,
   FilePreview,
   HeaderRow,
@@ -22,6 +24,10 @@ import {
   listAvatarKey,
   selectActiveHeaderServer,
   selectDiffTabCounts,
+  selectDuplicateActionSummary,
+  selectDuplicateBusy,
+  selectDuplicateCopy,
+  selectDuplicateSubmitGate,
   selectFilterCounts,
   selectHeadersDirty,
   selectSelectionSummary,
@@ -353,13 +359,22 @@ function renderProgressBar(state: PanelState): string {
   const percent = clampPercent(job.percent)
   const phase = job.phase ? (PHASE_LABELS[job.phase] ?? job.phase) : '正在同步'
   const label = percent === null ? phase : `${phase} ${percent}%`
+  const message = (job.message ?? '').trim()
+  // The worker may repeat the phase wording as its message; showing it twice reads as a stutter.
+  const redundantMessage =
+    message === '' ||
+    message === phase ||
+    message === (job.phase ?? '') ||
+    phase.includes(message) ||
+    message.includes(phase)
+  const text = `${label}${redundantMessage ? '' : ` · ${message}`}`
   const bar =
     percent === null
       ? '<div class="bs-progress-bar bs-progress-indeterminate"></div>'
       : `<div class="bs-progress-bar" style="width:${percent}%"></div>`
   return `<div class="bs-progress-block">
   <div class="bs-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent ?? 0}" aria-label="${esc(label)}">${bar}</div>
-  <p class="bs-progress-text" aria-live="polite">${esc(label)}${job.message ? ` · ${esc(job.message)}` : ''}</p>
+  <p class="bs-progress-text" aria-live="polite">${esc(text)}</p>
 </div>`
 }
 
@@ -539,6 +554,13 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
       )
     }
   }
+  if (duplicate) {
+    // The one primary action a duplicated Bot offers: open the resolution view. No rename, no
+    // overwrite-local shortcut — cleanup is the only path out of the conflict.
+    actions.push(
+      `<button type="button" class="bs-btn bs-btn-sm bs-btn-primary" data-action="resolve-duplicate" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>处理重名</button>`,
+    )
+  }
   const checked = (bot.enabledLocally && bot.pendingOpKind !== 'delete-bot') || bot.pendingOpKind === 'create-bot'
   const checkedAttr = checked ? ' checked' : ''
   const checkLabel = duplicate ? '重名冲突，无法同步' : checked ? '本机已启用' : '勾选即在本机启用并拉取'
@@ -556,7 +578,7 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
     </div>
     <div class="bs-bot-side">${badge(status.tone, status.text)}</div>
   </div>
-  ${duplicate ? callout('warning', '重名冲突', `<p>检测到 ${duplicatePaths.length} 个同名 Bot（${esc(duplicatePaths.join('、'))}）。请先重命名或清理重复项后再同步。</p>`) : ''}
+  ${duplicate ? callout('warning', '重名冲突', `<p>检测到 ${duplicatePaths.length} 个同名副本（${esc(duplicatePaths.join('、'))}），请先清理多余副本后再同步。</p>`) : ''}
   <div class="bs-bot-actions">${actions.join('')}</div>
   ${duplicate ? '' : renderBotConfirm(state, bot)}
 </article>`
@@ -1121,6 +1143,285 @@ ${renderDiffBody(diff)}
 </main>`
 }
 
+// ---------------------------------------------------------------- duplicate resolution
+
+/** An ISO timestamp from the worker, shown in the same local format as every other time. */
+function formatIsoDateTime(value: string | null | undefined): string {
+  if (!value) return '时间未知'
+  const ts = Date.parse(value)
+  return Number.isFinite(ts) ? formatDateTime(ts) : value
+}
+
+function duplicateSideLabel(copy: DuplicateCopySummary): string {
+  return copy.side === 'local' ? '本机' : '云端'
+}
+
+function renderDuplicateCopyCard(
+  state: DuplicateState,
+  copy: DuplicateCopySummary,
+  summary: DuplicateActionSummary,
+  busy: boolean,
+  index: number,
+): string {
+  const keep = copy.copyId === state.selectedKeepId
+  const willRemove = copy.side === 'remote' && summary.removeRemoteDirs.includes(copy.path)
+  const localKeptNeutral = !keep && copy.side === 'local' && summary.keepSide === 'remote'
+  const classes = ['bs-duplicate-card']
+  if (keep) classes.push('bs-duplicate-card-keep')
+  if (willRemove) classes.push('bs-duplicate-card-remove')
+  const disabled = busy ? ' disabled' : ''
+  const description = copy.specialty ?? copy.description ?? '没有一句话定位'
+  const expanded = state.expandedCopyIds[copy.copyId] === true
+  const expandable = description.length > 48 || description.includes('\n')
+  const badges: string[] = []
+  if (keep) badges.push(badge('success', '选定保留'))
+  else if (willRemove) badges.push(badge('danger', '将被清理'))
+  else if (localKeptNeutral) badges.push(badge('muted', '本机（保留，稍后对比）'))
+  else if (copy.side === 'local') badges.push(badge('muted', '本机同名副本'))
+  if (copy.metadataMissing) badges.push(badge('warning', '元数据缺失'))
+  const timeTitle = copy.commitSubject ? ` title="最近提交：${esc(copy.commitSubject)}"` : ''
+  // The radio's `<label>` covers only the head and description. A `<button>` may not live inside a
+  // label, so the expand control and meta text stay siblings while the clickable area keeps its
+  // original feel.
+  const radioId = `bs-duplicate-radio-${index}`
+  return `<div class="${classes.join(' ')}">
+  <input id="${radioId}" type="radio" name="duplicate-keep" data-action="duplicate-keep" data-id="${esc(copy.copyId)}"${keep ? ' checked' : ''}${disabled} aria-label="保留${esc(duplicateSideLabel(copy))}副本 ${esc(copy.path)}">
+  <div class="bs-duplicate-main">
+    <label class="bs-duplicate-hit" for="${radioId}">
+      <span class="bs-duplicate-head">
+        <span class="bs-duplicate-id">
+          <span class="bs-duplicate-side">${esc(duplicateSideLabel(copy))}</span>
+          <code class="bs-mono bs-truncate" title="${esc(copy.path)}">${esc(copy.path)}</code>
+        </span>
+        <span class="bs-duplicate-badges">${badges.join('')}</span>
+      </span>
+      <span class="bs-duplicate-desc${expanded ? ' bs-duplicate-desc-open' : ''}">${esc(description)}</span>
+    </label>
+    ${expandable ? `<button type="button" class="bs-btn bs-btn-sm bs-btn-ghost bs-duplicate-expand" data-action="duplicate-expand" data-id="${esc(copy.copyId)}" aria-expanded="${expanded ? 'true' : 'false'}"${disabled}>${expanded ? '收起' : '展开'}</button>` : ''}
+    <p class="bs-duplicate-meta">${esc(`${copy.fileCount} 个文件 · ${formatBytes(copy.totalBytes)} · ${copy.mcpSummary}`)} · <span${timeTitle}>参考更新 ${esc(formatIsoDateTime(copy.updatedAt))}</span></p>
+    ${copy.metadataMissing ? '<p class="bs-warning bs-warning-warning">元数据缺失，无法自动删除，需手动处理</p>' : ''}
+  </div>
+</div>`
+}
+
+/** The hunk range in the two copies' own language: left copy and right copy, never local/remote. */
+function renderCopyHunkRange(hunk: SoulHunk): string {
+  const span = (start: number, count: number): string =>
+    count > 1 ? `L${start}–${start + count - 1}` : `L${start}`
+  return `左侧 ${span(hunk.oldStart, hunk.oldCount)} ↔ 右侧 ${span(hunk.newStart, hunk.newCount)}`
+}
+
+function renderCopyLegend(): string {
+  return `<div class="bs-diff-legend">
+  <span class="bs-legend-item bs-legend-local"><span class="bs-legend-mark" aria-hidden="true">−</span>左侧副本</span>
+  <span class="bs-legend-item bs-legend-remote"><span class="bs-legend-mark" aria-hidden="true">+</span>右侧副本</span>
+</div>`
+}
+
+function renderDuplicateHunks(hunks: readonly SoulHunk[]): string {
+  const header = `<div class="bs-line bs-line-cols" aria-hidden="true"><span class="bs-ln">左</span><span class="bs-ln">右</span><span class="bs-mark">±</span><code class="bs-code">内容</code></div>`
+  return hunks
+    .map(
+      (hunk) => `<section class="bs-hunk">
+  <div class="bs-hunk-head">
+    <code class="bs-hunk-header">${esc(hunk.header)}</code>
+    <span class="bs-hunk-range">${esc(renderCopyHunkRange(hunk))}</span>
+  </div>
+  <div class="bs-diff-lines">${header}${hunk.lines.map(renderDiffLine).join('')}</div>
+</section>`,
+    )
+    .join('')
+}
+
+const COPY_DIFF_LABELS: Record<DuplicateFileDiff['status'], { text: string; tone: BadgeTone }> = {
+  'only-left': { text: '仅左侧存在', tone: 'info' },
+  'only-right': { text: '仅右侧存在', tone: 'success' },
+  modified: { text: '双侧差异', tone: 'warning' },
+}
+
+function renderDuplicateFileRow(item: DuplicateFileDiff): string {
+  const label = COPY_DIFF_LABELS[item.status]
+  const sizes: string[] = []
+  if (item.leftSize !== undefined) sizes.push(`左侧 ${formatBytes(item.leftSize)}`)
+  if (item.rightSize !== undefined) sizes.push(`右侧 ${formatBytes(item.rightSize)}`)
+  return `<article class="bs-file">
+  <div class="bs-file-head">
+    <code class="bs-file-path" title="${esc(item.relPath)}">${esc(item.relPath)}</code>
+    <div class="bs-file-meta">
+      ${badge(label.tone, label.text)}
+      ${item.isBinary ? badge('muted', '二进制') : ''}
+      <span class="bs-file-sizes">${esc(sizes.join(' · '))}</span>
+    </div>
+  </div>
+</article>`
+}
+
+function renderDuplicateCompare(duplicate: DuplicateState, busy: boolean): string {
+  const disabled = busy ? ' disabled' : ''
+  const options = (selected: string): string =>
+    duplicate.copies
+      .map(
+        (copy) =>
+          `<option value="${esc(copy.copyId)}"${copy.copyId === selected ? ' selected' : ''}>${esc(`${duplicateSideLabel(copy)} · ${copy.path}`)}</option>`,
+      )
+      .join('')
+  const sameCopy = duplicate.leftCopyId === duplicate.rightCopyId
+  const compare = duplicate.compare
+  const fileCount = compare?.fileDiffs.length ?? 0
+  const filesLabel =
+    compare && !sameCopy ? `文件清单对比（${fileCount} 项差异）` : '文件清单对比'
+  const tabs = `
+  <div class="bs-tabs" role="tablist" aria-label="副本对比分类">
+    <button type="button" class="bs-tab${duplicate.activeTab === 'soul' ? ' bs-tab-on' : ''}" role="tab" aria-selected="${duplicate.activeTab === 'soul' ? 'true' : 'false'}" data-action="duplicate-tab" data-tab="soul">SOUL.md 逐行差异</button>
+    <button type="button" class="bs-tab${duplicate.activeTab === 'files' ? ' bs-tab-on' : ''}" role="tab" aria-selected="${duplicate.activeTab === 'files' ? 'true' : 'false'}" data-action="duplicate-tab" data-tab="files">${esc(filesLabel)}</button>
+  </div>`
+  let body: string
+  if (sameCopy) {
+    body = callout(
+      'info',
+      '请选择两份不同副本进行对比',
+      '<p>左右两侧选择了同一份副本，换一份副本即可查看逐行差异与文件清单。</p>',
+    )
+  } else if (duplicate.compareLoading) {
+    body = renderSkeleton(3)
+  } else if (duplicate.compareError) {
+    body = callout('danger', '副本对比失败', `<p>${esc(duplicate.compareError)}</p>`)
+  } else if (!compare) {
+    body = renderSkeleton(2)
+  } else if (duplicate.activeTab === 'soul') {
+    if (compare.soulHunks.length === 0) {
+      body = `<div class="bs-empty"><p class="bs-empty-title">SOUL.md 完全一致</p><p class="bs-muted">两份副本的 SOUL.md 逐行一致，没有需要对比的内容。</p></div>`
+    } else {
+      const truncated =
+        compare.soulHunks.length < compare.soulTotalHunks
+          ? `，仅展示前 ${compare.soulHunks.length} 个`
+          : ''
+      body = `${renderCopyLegend()}<p class="bs-hint">共 ${compare.soulTotalHunks} 个差异块${truncated}</p>${renderDuplicateHunks(compare.soulHunks)}`
+    }
+  } else {
+    const avatarLine = `<p class="bs-hint">头像：${compare.avatarDiff.changed ? '有差异（头像、颜色或服装不同）' : '一致'}</p>`
+    body =
+      compare.fileDiffs.length === 0
+        ? `${avatarLine}<div class="bs-empty"><p class="bs-empty-title">文件清单一致</p><p class="bs-muted">两份副本的普通文件清单与内容均一致。</p></div>`
+        : `${avatarLine}<p class="bs-hint">共 ${compare.fileDiffs.length} 项差异</p>${compare.fileDiffs.map(renderDuplicateFileRow).join('')}`
+  }
+  return `<section class="bs-duplicate-compare" aria-labelledby="bs-duplicate-compare-title">
+  <div class="bs-duplicate-compare-head">
+    <h2 class="bs-section-title" id="bs-duplicate-compare-title">任意两副本对比</h2>
+    <div class="bs-duplicate-selects">
+      <select class="bs-duplicate-select" data-action="duplicate-select" data-side="left" aria-label="左侧对比副本"${disabled}>${options(duplicate.leftCopyId)}</select>
+      <span class="bs-hint">对比</span>
+      <select class="bs-duplicate-select" data-action="duplicate-select" data-side="right" aria-label="右侧对比副本"${disabled}>${options(duplicate.rightCopyId)}</select>
+    </div>
+  </div>
+  ${tabs}
+  <div class="bs-duplicate-tabpanel" role="tabpanel">${body}</div>
+</section>`
+}
+
+function renderDuplicateActionText(summary: DuplicateActionSummary): string {
+  const code = (value: string): string =>
+    `<code class="bs-mono" title="${esc(value)}">${esc(value)}</code>`
+  if (summary.kind === 'no-keep') return '请选择要保留的副本'
+  const keep = code(summary.keepPath ?? '—')
+  if (summary.kind === 'no-remotes') {
+    return summary.keepSide === 'local'
+      ? `已选择保留本机 ${keep}，但当前没有多余云端副本可清理。`
+      : `已选择保留云端 ${keep}，但当前没有其他云端副本可清理。`
+  }
+  const dirs = summary.removeRemoteDirs.map(code).join('、')
+  if (summary.kind === 'keep-remote') {
+    return `保留云端 ${keep}，清理其余 ${summary.removableCount} 个云端副本（${dirs}），随后自动进入同步对比页决定是否覆盖本机`
+  }
+  if (summary.kind === 'keep-remote-cloud-only') {
+    return `保留云端 ${keep}，清理其余 ${summary.removableCount} 个云端副本（${dirs}），随后返回列表页`
+  }
+  if (summary.kind === 'keep-remote-multi-local') {
+    return `保留云端 ${keep}，清理其余 ${summary.removableCount} 个云端副本（${dirs}），随后返回列表页；本机尚存 ${summary.localCount} 个同名副本，仍需手动清理`
+  }
+  const localNote =
+    summary.localCount > 1
+      ? `随后返回列表页；本机尚存 ${summary.localCount} 个同名副本，仍需手动清理`
+      : '随后返回列表页可重新发布同步'
+  return `保留本机 ${keep}，清理云端 ${summary.removableCount} 个多余副本（${dirs}），${localNote}`
+}
+
+function renderDuplicateCommitBar(state: PanelState, duplicate: DuplicateState): string {
+  const busy = selectDuplicateBusy(state)
+  const gate = selectDuplicateSubmitGate(state)
+  const summary = selectDuplicateActionSummary(state)
+  const errorBlock = duplicate.error
+    ? callout(
+        'danger',
+        '清理失败',
+        `<p class="bs-error-message">${esc(duplicate.error)}</p><p class="bs-hint">${
+          duplicate.errorRolledBack
+            ? '已自动撤回本次本地提交，远端仓库未受影响，可稍后重试。'
+            : '未能确认本地提交已撤回，请先刷新确认远端与本地缓存状态，再决定是否重试。'
+        }</p>`,
+      )
+    : ''
+  const label = duplicate.submitting
+    ? '正在清理多余云端副本并推送…'
+    : `确认清理 ${summary.removableCount} 个云端副本`
+  const reason = !busy && gate.reason ? `<p class="bs-hint">${esc(gate.reason)}</p>` : ''
+  return `<footer class="bs-commit bs-duplicate-commit">
+${errorBlock}
+${renderProgressBar(state)}
+<p class="bs-action-summary" id="bs-duplicate-summary">${renderDuplicateActionText(summary)}</p>
+<div class="bs-duplicate-safety"><span class="bs-duplicate-safety-icon" aria-hidden="true">i</span><span>云端删除可在仓库提交历史中找回；若推送失败将自动撤回，不会弄乱仓库。</span></div>
+<div class="bs-duplicate-confirm">
+  <label class="bs-check bs-check-inline"><input type="checkbox" data-action="duplicate-confirmed" data-focus-key="duplicate-confirmed"${duplicate.confirmed ? ' checked' : ''}${busy ? ' disabled' : ''}> 我已确认保留项与待清理云端副本</label>
+  <button type="button" class="bs-btn bs-btn-danger" data-action="duplicate-confirm"${gate.ok ? '' : ' disabled'}>${esc(label)}</button>
+</div>
+${reason}
+</footer>`
+}
+
+function renderDuplicateView(state: PanelState): string {
+  const duplicate = state.duplicate
+  if (!duplicate) return renderListView(state)
+  const summary = selectDuplicateActionSummary(state)
+  const busy = selectDuplicateBusy(state)
+  const stats = duplicate.loading
+    ? '正在读取同名副本…'
+    : `检测到 ${duplicate.copies.length} 个同名副本：本机 ${duplicate.localCount} 个 · 云端 ${duplicate.remoteCount} 个`
+  const localWarning =
+    !duplicate.loading && duplicate.localCount > 1
+      ? callout(
+          'warning',
+          '本机存在多个同名副本',
+          `<p>检测到本机存在 ${duplicate.localCount} 个同名副本。云端多余副本可立即清理；若需清理本机多余副本，删除后需安全重启 Orca 生效。</p>`,
+        )
+      : ''
+  const content = duplicate.loading
+    ? renderSkeleton(4)
+    : duplicate.loadError
+      ? `<div class="bs-stack">${callout('danger', '无法读取重名冲突', `<p>${esc(duplicate.loadError)}</p>`)}<div class="bs-form-actions"><button type="button" class="bs-btn bs-btn-sm" data-action="duplicate-reload">重试</button></div></div>`
+      : `${localWarning}<section class="bs-duplicate-section" aria-labelledby="bs-duplicate-select-title">
+  <div class="bs-duplicate-section-head">
+    <h2 class="bs-section-title" id="bs-duplicate-select-title">选择要保留的副本</h2>
+    <span class="bs-hint">时间仅供参考，建议结合下方差异对比确认</span>
+  </div>
+  <div class="bs-duplicate-list${duplicate.copies.length >= 4 ? ' bs-duplicate-list-scroll' : ''}" role="radiogroup" aria-label="选择要保留的副本">${duplicate.copies.map((copy, index) => renderDuplicateCopyCard(duplicate, copy, summary, busy, index)).join('')}</div>
+</section>
+${renderDuplicateCompare(duplicate, busy)}`
+  return `<main class="bs-app bs-duplicate-app">
+<header class="bs-topbar bs-duplicate-top">
+  <button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="duplicate-back"${busy ? ' disabled' : ''}>← 返回列表</button>
+  <span class="bs-topbar-divider" aria-hidden="true"></span>
+  <div class="bs-topbar-main">
+    <p class="bs-topbar-title"><span class="bs-bot-name bs-truncate" title="${esc(duplicate.name)}">${esc(duplicate.name)}</span>${badge('danger', '重名冲突')}</p>
+  </div>
+  <p class="bs-duplicate-stats">${esc(stats)}</p>
+</header>
+<div class="bs-body bs-stack">
+${content}
+</div>
+${renderDuplicateCommitBar(state, duplicate)}
+</main>`
+}
+
 function renderRestartModal(state: PanelState): string {
   if (!state.restart.open) return ''
   const ops = state.pendingOps
@@ -1289,6 +1590,8 @@ export function renderPanel(state: PanelState): string {
       ? renderOnboarding(state)
       : state.view === 'diff'
         ? renderDiffView(state)
-        : renderListView(state)
+        : state.view === 'duplicate'
+          ? renderDuplicateView(state)
+          : renderListView(state)
   return `${body}${renderRestartModal(state)}${renderHeadersModal(state)}${renderToast(state)}`
 }

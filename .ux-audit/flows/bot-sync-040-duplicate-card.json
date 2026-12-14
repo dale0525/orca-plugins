@@ -1,6 +1,6 @@
 {
   "name": "bot-sync-040-duplicate-card",
-  "description": "bot-sync 0.4.0 仅名称身份改造：列表页「重名冲突」卡片。校验 badge/callout 渲染、勾选禁用、无同步动作按钮、被「有差异」筛选包含、搜索可命中，以及同列表其它卡片交互不受影响；可用 tests/ux-preview.mjs 的 ?scenario=list 以 vars.baseUrl 注入运行。",
+  "description": "bot-sync 0.4.0/0.5.0 仅名称身份改造：列表页「重名冲突」卡片。校验 badge/callout 渲染、勾选禁用、唯一主操作「处理重名」入口、被「有差异」筛选包含、搜索可命中，以及同列表其它卡片交互不受影响；可用 tests/ux-preview.mjs 的 ?scenario=list 以 vars.baseUrl 注入运行。",
   "targetType": "web",
   "viewport": {
     "width": 1440,
@@ -38,29 +38,43 @@
       "name": "重名冲突摘要准确（不再写双端一致）",
       "action": "assert",
       "expect": {
-        "text": "重名冲突：本机 2 个 / 远端 0 个目录"
+        "text": "重名冲突：本机 1 个 / 远端 2 个目录"
       }
     },
     {
       "name": "重名冲突卡片内呈现 warning callout",
       "action": "assert",
       "expect": {
-        "visible": "article.bs-bot:last-child .bs-callout-warning"
+        "visible": "article.bs-bot:has([data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]) .bs-callout-warning"
       },
       "screenshot": "viewport"
+    },
+    {
+      "name": "重名卡片提供唯一主操作「处理重名」",
+      "action": "assert",
+      "expect": {
+        "visible": "article.bs-bot:has([data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]) [data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]"
+      }
+    },
+    {
+      "name": "列表页无「重命名」入口文案",
+      "action": "assert",
+      "expect": {
+        "text": "处理重名"
+      }
     },
     {
       "name": "重名冲突卡片勾选禁用",
       "action": "assert",
       "expect": {
-        "visible": "article.bs-bot:last-child input[data-action=\"toggle-bot\"][disabled]"
+        "visible": "article.bs-bot:has([data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]) input[data-action=\"toggle-bot\"][disabled]"
       }
     },
     {
       "name": "勾选说明为无法同步",
       "action": "assert",
       "expect": {
-        "visible": "article.bs-bot:last-child label.bs-check[title=\"重名冲突，无法同步\"]"
+        "visible": "article.bs-bot:has([data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]) label.bs-check[title=\"重名冲突，无法同步\"]"
       }
     },
     {
@@ -119,10 +133,10 @@
       }
     },
     {
-      "name": "搜索第二碰撞目录名 duplicate-bot-2",
+      "name": "搜索第二碰撞目录名 duplicate-bot-archive",
       "action": "fill",
       "target": "input[data-action=\"search\"]",
-      "value": "duplicate-bot-2"
+      "value": "duplicate-bot-archive"
     },
     {
       "name": "等待搜索过滤",

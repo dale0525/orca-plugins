@@ -1,0 +1,173 @@
+{
+  "name": "bot-sync-050-duplicate-narrow-dark",
+  "description": "bot-sync 0.5.0 同名冲突处理 2A 边界场景窄侧边栏（390×844 深色）：N≥4 候选列表内部滚动、本机多副本重启警告与元数据缺失徽标、推送失败回滚错误条。数据取自 ?scenario=list 与 ?scenario=duplicate-error，可用 tests/ux-preview.mjs 以 vars.baseUrl 注入运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开列表页（390 深色）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=list&theme=dark"
+    },
+    {
+      "name": "等待渲染",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "进入 Gallery Bot（5 副本）处理视图",
+      "action": "click",
+      "target": "[data-action=\"resolve-duplicate\"][data-id=\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"]"
+    },
+    {
+      "name": "等待概览加载",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "窄幅五副本列表独立滚动",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-list-scroll"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "窄幅滚动候选列表到底部",
+      "action": "scroll",
+      "target": ".bs-duplicate-list-scroll",
+      "direction": "down",
+      "amount": 600
+    },
+    {
+      "name": "等待滚动",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "滚动后末位副本可选",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"remote:bots/gallery-bot-33333333\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "窄幅滚动后汇总联动正确",
+      "action": "assert",
+      "expect": {
+        "text": "保留云端 bots/gallery-bot-33333333，清理其余 2 个云端副本（bots/gallery-bot-11111111、bots/gallery-bot-22222222），随后返回列表页；本机尚存 2 个同名副本，仍需手动清理"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "滚动页面到底部（让对比区脱离粘底固定栏）",
+      "action": "scroll",
+      "direction": "down",
+      "amount": 900
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "窄幅 N≥4 无溢出/重叠",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "返回列表页",
+      "action": "click",
+      "target": "[data-action=\"duplicate-back\"]"
+    },
+    {
+      "name": "等待列表页",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "进入 Helper Bot（本机多副本）处理视图",
+      "action": "click",
+      "target": "[data-action=\"resolve-duplicate\"][data-id=\"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\"]"
+    },
+    {
+      "name": "等待概览加载",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "窄幅本机多副本重启警告可见",
+      "action": "assert",
+      "expect": {
+        "text": "若需清理本机多余副本，删除后需安全重启 Orca 生效。"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "滚动页面到底部再验重叠",
+      "action": "scroll",
+      "direction": "down",
+      "amount": 900
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "窄幅元数据缺失徽标与提示",
+      "action": "assert",
+      "expect": {
+        "text": "元数据缺失，无法自动删除，需手动处理"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "打开推送失败场景（预览驱动已自动触发首次失败）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=duplicate-error&theme=dark"
+    },
+    {
+      "name": "等待自动驱动完成首次失败推送",
+      "action": "wait",
+      "ms": 2400
+    },
+    {
+      "name": "窄幅失败错误条含回滚文案",
+      "action": "assert",
+      "expect": {
+        "text": "已自动撤回本次本地提交，远端仓库未受影响，可稍后重试。"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "窄幅错误态无溢出/重叠",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    }
+  ]
+}

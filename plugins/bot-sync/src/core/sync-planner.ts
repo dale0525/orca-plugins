@@ -1,7 +1,7 @@
 // The orchestration layer: merge both sides into one Bot list, compute what differs, then apply the
 // person's choices in three layers — files that take effect immediately, the repository, and the
 // cold queue that needs a restart.
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type {
@@ -11,7 +11,12 @@ import type {
   BotSyncMeta,
   BotSyncMetaPatch,
   BotSyncStatus,
+  DuplicateCompare,
+  DuplicateCopySummary,
+  DuplicateFileDiff,
   DuplicateInfo,
+  DuplicateOverview,
+  DuplicateResolveResult,
   FileDiffItem,
   LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
@@ -104,6 +109,9 @@ const DEFAULT_FILE_LIMIT = 50
 const MAX_FILE_LIMIT = 100
 const DEFAULT_PREVIEW_HUNKS = 10
 const MAX_PREVIEW_HUNKS = 30
+/** A duplicate comparison answers in one shot; both sides are bounded so the reply stays small. */
+const MAX_DUPLICATE_COMPARE_HUNKS = 50
+const MAX_DUPLICATE_FILE_DIFFS = 500
 const LONG_JOB_MS = 10_000
 
 type GitProgressEvent = { phase: string; message: string; percent?: number }
@@ -172,6 +180,10 @@ export interface LocalBotView {
   mcpWarnings: McpWarning[]
   /** Every non-plugin HTTP MCP server in the local tools file, for the header editor. */
   localHttpServers: LocalHttpMcpHeaderInfo[]
+  /** ISO 8601 of the newest syncable file (or `SOUL.md`) on disk: a read-only reference time. */
+  updatedAt: string
+  /** `bot.json` is missing or cannot be proven to own the folder, so the folder cannot be deleted automatically. */
+  metadataMissing: boolean
 }
 
 export interface RemoteBotView {
@@ -192,6 +204,10 @@ export interface BotPair {
   identityKey: string
   local: LocalBotView | null
   remote: RemoteBotView | null
+  /** Every local copy sharing this identity, in scan order (including `local`). */
+  locals: LocalBotView[]
+  /** Every remote copy sharing this identity, in listing order (including `remote`). */
+  remotes: RemoteBotView[]
   /** Set when two or more local Bots or remote dirs resolve to this identity; operations are blocked. */
   duplicate?: DuplicateInfo
 }
@@ -201,6 +217,32 @@ export interface PlannerState {
   repoHeadSha: string | null
   conflict: { active: boolean; message?: string }
   warnings: string[]
+}
+
+/** A copy id is unique across both sides, so one string can name any local folder or remote dir. */
+export function localDuplicateCopyId(folder: string): string {
+  return `local:${folder}`
+}
+
+export function remoteDuplicateCopyId(dir: string): string {
+  return `remote:${dir}`
+}
+
+/** Everything the duplicate view needs about one copy, before it is split into the public summary. */
+interface DuplicateCopyView {
+  summary: DuplicateCopySummary
+  soul: string
+  files: readonly { relPath: string; size: number; sha256: string; isBinary: boolean; normalizedTextSha256?: string }[]
+  avatar: AvatarDescriptor
+}
+
+function avatarDiffers(a: AvatarDescriptor, b: AvatarDescriptor): boolean {
+  return (
+    (a.value ?? '') !== (b.value ?? '') ||
+    (a.color ?? '') !== (b.color ?? '') ||
+    (a.outfit ?? '') !== (b.outfit ?? '') ||
+    (a.sha256 ?? '') !== (b.sha256 ?? '')
+  )
 }
 
 export interface SyncPlannerOptions {
@@ -345,6 +387,66 @@ function metaFromManifest(value: unknown): BotSyncMeta {
   if (value.itemsStale !== undefined) meta.itemsStale = value.itemsStale as BotSyncMeta['itemsStale']
   if (isObject(value.lookAround)) meta.lookAround = value.lookAround as BotSyncMeta['lookAround']
   return meta
+}
+
+/**
+ * The same read-only ownership proofs `apply-helper.mjs` needs before it deletes a Bot folder: a
+ * real (never symlinked) directory directly under the Bot root, plus a regular `bot.json` that
+ * resolves directly inside that folder and carries this Bot's own id. Anything less means the
+ * folder cannot be deleted automatically and the card must warn.
+ */
+function botMetadataMissing(botsRoot: string, botDir: string, botId: string): boolean {
+  try {
+    // Gate 1: the folder itself must be a real directory directly under the Bot root, so a symlink
+    // cannot redirect every following read (or a later delete) outside the managed tree.
+    const dirStat = lstatSync(botDir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return true
+    const realDir = realpathSync(botDir)
+    if (dirname(realDir) !== realpathSync(botsRoot)) return true
+    // Gate 2: bot.json must exist as a regular file (never a symlink) that resolves inside the folder.
+    const file = join(botDir, 'bot.json')
+    const fileStat = lstatSync(file)
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return true
+    const realFile = realpathSync(file)
+    if (dirname(realFile) !== realDir) return true
+    // Gate 3: bot.json must carry a string id that proves this Bot owns the folder.
+    const parsed = JSON.parse(readFileSync(realFile, 'utf8')) as unknown
+    if (!isObject(parsed)) return true
+    return typeof parsed.id !== 'string' || parsed.id !== botId
+  } catch {
+    return true
+  }
+}
+
+/** The newest modification time among the syncable files plus `SOUL.md`; `floor` keeps it non-zero. */
+function newestSyncMtime(
+  botDir: string,
+  files: readonly SyncableFile[],
+  soulFile: string,
+  floor: number,
+): number {
+  let newest = 0
+  for (const file of files) {
+    try {
+      newest = Math.max(newest, statSync(join(botDir, file.relPath)).mtimeMs)
+    } catch {
+      // a file that vanished between the scan and the stat only loses its reference time
+    }
+  }
+  try {
+    newest = Math.max(newest, statSync(soulFile).mtimeMs)
+  } catch {
+    // SOUL.md was just read, so this only ever happens on a race
+  }
+  // Only a Bot with no readable reference at all falls back to the scan time.
+  return newest > 0 ? newest : floor
+}
+
+/** `MCP: name、name (N)` / `MCP: 无`: the design card's one-line MCP summary. */
+function mcpSummaryOf(mcp: SyncMcpConfig): { summary: string; count: number } {
+  const names = mcp.servers.map((server) => server.name).sort()
+  if (names.length === 0) return { summary: 'MCP: 无', count: 0 }
+  return { summary: `MCP: ${names.join('、')} (${names.length})`, count: names.length }
 }
 
 export interface EffectiveLaunch {
@@ -575,6 +677,17 @@ export interface SyncPlanner {
   getLocalHttpMcpHeaders(input: {
     identityKey: string
   }): Promise<{ identityKey: string; botName: string; servers: LocalHttpMcpHeaderInfo[] }>
+  getDuplicateOverview(input: { identityKey: string }): Promise<DuplicateOverview>
+  compareDuplicateCopies(input: {
+    identityKey: string
+    leftCopyId: string
+    rightCopyId: string
+  }): Promise<DuplicateCompare>
+  resolveRemoteDuplicates(input: {
+    identityKey: string
+    keepCopyId: string
+    removeRemoteDirs: string[]
+  }): Promise<SyncJobEnvelope<DuplicateResolveResult>>
   saveLocalHttpMcpHeaders(input: {
     identityKey: string
     serverName: string
@@ -818,6 +931,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         }
       }
       const meta = metaFromRecord(bot)
+      const files = await scanSyncableFiles(botDir, scanOptions)
       views.push({
         identityKey: identity.identityKey,
         name: identity.name,
@@ -832,10 +946,12 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           ? (snapshot.agentLaunchChoices[meta.agent] ?? null)
           : null,
         avatar,
-        files: await scanSyncableFiles(botDir, scanOptions),
+        files,
         mcp: mcpSync.config,
         mcpWarnings: mcpSync.warnings,
         localHttpServers: localHttpServersOf(mcpRaw, syncHeaders),
+        updatedAt: new Date(newestSyncMtime(botDir, files, soulFile, now())).toISOString(),
+        metadataMissing: botMetadataMissing(options.botsRoot, botDir, String(bot.id)),
       })
     }
     return views
@@ -958,7 +1074,13 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     for (const key of keys) {
       const locals = localByKey.get(key) ?? []
       const remotes = remoteByKey.get(key) ?? []
-      const pair: BotPair = { identityKey: key, local: locals[0] ?? null, remote: remotes[0] ?? null }
+      const pair: BotPair = {
+        identityKey: key,
+        local: locals[0] ?? null,
+        remote: remotes[0] ?? null,
+        locals,
+        remotes,
+      }
       if (locals.length > 1 || remotes.length > 1) {
         pair.duplicate = {
           localFolders: locals.map((entry) => entry.folder),
@@ -966,7 +1088,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         }
         const name = pair.local?.name ?? pair.remote?.name ?? key
         warnings.push(
-          `「${name}」存在重名冲突：本机 ${locals.length} 个、远端 ${remotes.length} 个同名 Bot，需先重命名或清理重复项才能同步。`,
+          `「${name}」存在重名冲突：本机 ${locals.length} 个、远端 ${remotes.length} 个同名 Bot，请在「处理重名」中清理多余副本后再同步。`,
         )
       }
       pairs.push(pair)
@@ -1188,7 +1310,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const name = pair.local?.name ?? pair.remote?.name ?? pair.identityKey
       throw plannerError(
         'duplicate_conflict',
-        `「${name}」存在重名冲突（${duplicateLabel(pair)}），请先重命名或清理重复项后再操作。`,
+        `「${name}」存在重名冲突（${duplicateLabel(pair)}），请先清理多余副本后再操作。`,
       )
     }
   }
@@ -1225,6 +1347,81 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     if (!pair) throw plannerError('invalid_params', `unknown Bot ${identityKey}`)
     if (!options.allowDuplicate) assertNoDuplicate(pair)
     return pair
+  }
+
+  const duplicateNameOf = (pair: BotPair): string =>
+    pair.local?.name ?? pair.remote?.name ?? pair.identityKey
+
+  /** Every copy of one duplicated identity, locals first, with its read-only reference metadata. */
+  const duplicateCopyViews = async (
+    pair: BotPair,
+    git: GitEngine | null,
+  ): Promise<DuplicateCopyView[]> => {
+    const copies: DuplicateCopyView[] = []
+    for (const local of pair.locals) {
+      const mcp = mcpSummaryOf(local.mcp)
+      const avatarBytes = local.avatar.kind === 'upload' ? (local.avatar.byteLength ?? 0) : 0
+      copies.push({
+        summary: {
+          copyId: localDuplicateCopyId(local.folder),
+          side: 'local',
+          path: local.folder,
+          description: local.description,
+          specialty: local.specialty,
+          fileCount: local.files.length + 1 + (local.avatar.kind === 'upload' ? 1 : 0),
+          totalBytes:
+            local.files.reduce((total, file) => total + file.size, 0) +
+            Buffer.byteLength(local.soul, 'utf8') +
+            avatarBytes,
+          mcpSummary: mcp.summary,
+          mcpServerCount: mcp.count,
+          updatedAt: local.updatedAt,
+          metadataMissing: local.metadataMissing,
+        },
+        soul: local.soul,
+        files: local.files,
+        avatar: local.avatar,
+      })
+    }
+    for (const remote of pair.remotes) {
+      const commit = git ? await git.lastCommitOf(remote.dir) : null
+      const mcp = mcpSummaryOf(remote.mcp)
+      // The remote manifest only carries the avatar hash, so the byte count comes from the checked-out
+      // file itself: the totals must mean the same thing on both sides of the conflict.
+      let avatarBytes = remote.avatar.kind === 'upload' ? (remote.avatar.byteLength ?? 0) : 0
+      if (remote.avatar.kind === 'upload' && git && avatarBytes === 0) {
+        const avatarFile = resolveContainedPath(git.cacheDir, `${remote.dir}/avatar.png`)
+        if (avatarFile) {
+          try {
+            avatarBytes = statSync(avatarFile).size
+          } catch {
+            // a missing avatar.png only means the preview is unavailable
+          }
+        }
+      }
+      copies.push({
+        summary: {
+          copyId: remoteDuplicateCopyId(remote.dir),
+          side: 'remote',
+          path: remote.dir,
+          description: remote.description,
+          specialty: remote.specialty,
+          fileCount: remote.files.length + 1 + (remote.avatar.kind === 'upload' ? 1 : 0),
+          totalBytes:
+            remote.files.reduce((total, file) => total + file.size, 0) +
+            Buffer.byteLength(remote.soul, 'utf8') +
+            avatarBytes,
+          mcpSummary: mcp.summary,
+          mcpServerCount: mcp.count,
+          updatedAt: commit?.iso ?? null,
+          ...(commit?.subject ? { commitSubject: commit.subject } : {}),
+        },
+        soul: remote.soul,
+        files: remote.files,
+        avatar: remote.avatar,
+      })
+    }
+    return copies
   }
 
   const trimToBudget = <T>(payload: T, trim: (value: T) => boolean): T => {
@@ -1266,6 +1463,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           code: errorCodeOf(error),
           message: engine ? engine.redact(message) : message,
           retryable: false,
+          ...((error as { rolledBack?: boolean } | null)?.rolledBack ? { rolledBack: true } : {}),
         }
         rememberJob(jobId, envelope as SyncJobEnvelope)
         settle()
@@ -1679,6 +1877,215 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       invalidate()
       // Reading the Bot list must never start a clone: this is a purely local save.
       return { ok: true as const, headers: normalized, bots: await buildList(await probeMagpie(), false) }
+    },
+
+    async getDuplicateOverview(input) {
+      const identityKey = typeof input?.identityKey === 'string' ? input.identityKey : ''
+      if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识，无法读取重名冲突')
+      const pair = await findPair(identityKey, { allowDuplicate: true })
+      if (!pair.duplicate) {
+        throw plannerError('invalid_params', `「${duplicateNameOf(pair)}」没有重名冲突，无需处理`)
+      }
+      const git = await getEngine(config())
+      const copies = await duplicateCopyViews(pair, git)
+      return {
+        identityKey: pair.identityKey,
+        name: duplicateNameOf(pair),
+        localCount: pair.locals.length,
+        remoteCount: pair.remotes.length,
+        copies: copies.map((copy) => copy.summary),
+      }
+    },
+
+    async compareDuplicateCopies(input) {
+      const identityKey = typeof input?.identityKey === 'string' ? input.identityKey : ''
+      const leftCopyId = typeof input?.leftCopyId === 'string' ? input.leftCopyId : ''
+      const rightCopyId = typeof input?.rightCopyId === 'string' ? input.rightCopyId : ''
+      if (!identityKey || !leftCopyId || !rightCopyId) {
+        throw plannerError('invalid_params', '缺少 Bot 标识或对比副本')
+      }
+      const pair = await findPair(identityKey, { allowDuplicate: true })
+      if (!pair.duplicate) {
+        throw plannerError('invalid_params', `「${duplicateNameOf(pair)}」没有重名冲突，无需对比`)
+      }
+      const git = await getEngine(config())
+      const copies = await duplicateCopyViews(pair, git)
+      const left = copies.find((copy) => copy.summary.copyId === leftCopyId)
+      const right = copies.find((copy) => copy.summary.copyId === rightCopyId)
+      if (!left || !right) {
+        throw plannerError('invalid_params', '所选副本不属于当前重名冲突')
+      }
+      if (leftCopyId === rightCopyId) {
+        return {
+          leftCopyId,
+          rightCopyId,
+          sameCopy: true,
+          soulHunks: [],
+          soulTotalHunks: 0,
+          fileDiffs: [],
+          avatarDiff: { changed: false, left: left.avatar, right: right.avatar },
+        }
+      }
+      const soul = diffSoul(left.soul, right.soul)
+      const leftFiles = new Map(left.files.map((file) => [file.relPath, file]))
+      const rightFiles = new Map(right.files.map((file) => [file.relPath, file]))
+      const names = [...new Set([...leftFiles.keys(), ...rightFiles.keys()])].sort()
+      const fileDiffs: DuplicateFileDiff[] = []
+      for (const relPath of names) {
+        if (fileDiffs.length >= MAX_DUPLICATE_FILE_DIFFS) break
+        const leftFile = leftFiles.get(relPath)
+        const rightFile = rightFiles.get(relPath)
+        if (leftFile && rightFile) {
+          if (leftFile.sha256 === rightFile.sha256) continue
+          // Same rule as the sync diff: a text file that only differs in line endings reads the same.
+          if (
+            !leftFile.isBinary &&
+            !rightFile.isBinary &&
+            leftFile.normalizedTextSha256 !== undefined &&
+            leftFile.normalizedTextSha256 === rightFile.normalizedTextSha256
+          ) {
+            continue
+          }
+          fileDiffs.push({
+            relPath,
+            status: 'modified',
+            leftSize: leftFile.size,
+            rightSize: rightFile.size,
+            isBinary: leftFile.isBinary || rightFile.isBinary,
+          })
+          continue
+        }
+        if (leftFile) {
+          fileDiffs.push({
+            relPath,
+            status: 'only-left',
+            leftSize: leftFile.size,
+            isBinary: leftFile.isBinary,
+          })
+          continue
+        }
+        if (rightFile) {
+          fileDiffs.push({
+            relPath,
+            status: 'only-right',
+            rightSize: rightFile.size,
+            isBinary: rightFile.isBinary,
+          })
+        }
+      }
+      const compare: DuplicateCompare = {
+        leftCopyId,
+        rightCopyId,
+        sameCopy: false,
+        soulHunks: soul.hunks.slice(0, MAX_DUPLICATE_COMPARE_HUNKS).map(toPublicHunk),
+        soulTotalHunks: soul.hunks.length,
+        fileDiffs,
+        avatarDiff: { changed: avatarDiffers(left.avatar, right.avatar), left: left.avatar, right: right.avatar },
+      }
+      // The comparison crosses the same IPC boundary as every other payload and must honour the same cap.
+      return trimToBudget(compare, (value) => {
+        if (value.fileDiffs.length > 1) {
+          value.fileDiffs = value.fileDiffs.slice(0, Math.floor(value.fileDiffs.length / 2))
+          return true
+        }
+        if (value.soulHunks.length > 1) {
+          value.soulHunks = value.soulHunks.slice(0, Math.floor(value.soulHunks.length / 2))
+          return true
+        }
+        if (value.soulHunks.length === 1 && value.soulHunks[0].lines.length > 1) {
+          const hunk = value.soulHunks[0]
+          value.soulHunks = [{ ...hunk, lines: hunk.lines.slice(0, Math.max(1, Math.floor(hunk.lines.length / 2))) }]
+          return true
+        }
+        if (value.soulHunks.length === 1) {
+          const hunk = value.soulHunks[0]
+          const line = hunk.lines[0]
+          if (line && line.text.length > 64) {
+            value.soulHunks = [
+              { ...hunk, lines: [{ ...line, text: line.text.slice(0, Math.max(64, Math.floor(line.text.length / 2))) }] },
+            ]
+            return true
+          }
+        }
+        return false
+      })
+    },
+
+    async resolveRemoteDuplicates(input) {
+      const jobId = nextJobId()
+      const value = config()
+      return runJob(jobId, async () => {
+        const identityKey = typeof input?.identityKey === 'string' ? input.identityKey : ''
+        if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识，无法清理重名冲突')
+        const pair = await findPair(identityKey, { allowDuplicate: true })
+        if (!pair.duplicate) {
+          throw plannerError('invalid_params', `「${duplicateNameOf(pair)}」没有重名冲突，无需清理`)
+        }
+        const keepCopyId = typeof input.keepCopyId === 'string' ? input.keepCopyId : ''
+        const keepLocal = pair.locals.find((local) => localDuplicateCopyId(local.folder) === keepCopyId)
+        const keepRemote = pair.remotes.find((remote) => remoteDuplicateCopyId(remote.dir) === keepCopyId)
+        if (!keepLocal && !keepRemote) {
+          throw plannerError('invalid_params', '保留的副本不属于当前重名冲突')
+        }
+        const rawDirs = Array.isArray(input.removeRemoteDirs) ? input.removeRemoteDirs : null
+        if (!rawDirs || rawDirs.length === 0) {
+          throw plannerError('invalid_params', '没有指定要清理的云端副本')
+        }
+        if (rawDirs.some((dir) => typeof dir !== 'string' || dir.length === 0)) {
+          throw plannerError('invalid_params', '待清理的云端目录不合法')
+        }
+        const requested = [...new Set(rawDirs as string[])]
+        // The only legal set is exactly every remote copy except a kept remote one; keeping a local
+        // copy means every remote copy goes. A subset would leave the name duplicated remotely.
+        const expectedDirs = keepRemote
+          ? pair.remotes.filter((remote) => remote.dir !== keepRemote.dir).map((remote) => remote.dir)
+          : pair.remotes.map((remote) => remote.dir)
+        if (keepRemote && requested.includes(keepRemote.dir)) {
+          throw plannerError('invalid_params', '不能删除要保留的云端副本')
+        }
+        if (
+          expectedDirs.length === 0 ||
+          requested.length !== expectedDirs.length ||
+          expectedDirs.some((dir) => !requested.includes(dir))
+        ) {
+          throw plannerError(
+            'invalid_params',
+            expectedDirs.length === 0
+              ? '当前没有多余云端副本可清理'
+              : '待清理目录必须正好是当前冲突中除保留副本外的全部云端副本',
+          )
+        }
+        const git = await getEngine(value)
+        if (!git) throw plannerError('invalid_params', 'GitHub 仓库尚未配置')
+        const orderedDirs = expectedDirs.filter((dir) => requested.includes(dir))
+        const name = duplicateNameOf(pair)
+        await git.ensureClone(progressReporter(jobId))
+        await git.removePathsAndPush(
+          orderedDirs,
+          `bot-sync: 清理「${name}」的 ${orderedDirs.length} 个重复云端副本`,
+          progressReporter(jobId),
+        )
+        invalidate()
+        const state = await getState(false)
+        const nextPair = state.pairs.find((entry) => entry.identityKey === identityKey) ?? null
+        const remainingLocalDuplicates =
+          nextPair && nextPair.locals.length > 1 ? nextPair.locals.length : 0
+        // Only a clean one-local/one-remote pair can jump straight into the sync diff; every other
+        // outcome (no remote left, one remote left, or local copies still duplicated) stays in the list.
+        const nextView: 'diff' | 'list' =
+          nextPair &&
+          !nextPair.duplicate &&
+          nextPair.locals.length === 1 &&
+          nextPair.remotes.length === 1
+            ? 'diff'
+            : 'list'
+        return {
+          removedDirs: orderedDirs,
+          nextView,
+          remainingLocalDuplicates,
+          bots: await buildList(await probeMagpie(), false),
+        }
+      })
     },
 
     async getAvatarChunk(input) {

@@ -260,19 +260,184 @@ const BOTS = [
   {
     identityKey: 'f'.repeat(64),
     name: 'Duplicate Bot',
-    description: 'Appears twice on this machine.',
-    specialty: 'Appears twice on this machine.',
+    description: 'Appears once locally and twice in the repository.',
+    specialty: 'Appears once locally and twice in the repository.',
     presence: 'both',
     enabledLocally: true,
     status: 'duplicate',
     localFolder: 'duplicate-bot',
     remoteSlug: 'duplicate-bot-ffffffff',
-    duplicate: { localFolders: ['duplicate-bot', 'duplicate-bot-2'], remoteDirs: [] },
+    duplicate: {
+      localFolders: ['duplicate-bot'],
+      remoteDirs: ['bots/duplicate-bot-ffffffff', 'bots/duplicate-bot-archive'],
+    },
     avatar: { kind: 'mascot', value: 'mascot:Q1', color: '#fecaca', outfit: null, revision: 1 },
     diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
     updatedAt: 1_700_000_000_000,
   },
+  {
+    identityKey: 'g'.repeat(64),
+    name: 'Gallery Bot',
+    description: 'Has five copies, enough to scroll the candidate list.',
+    specialty: 'Has five copies, enough to scroll the candidate list.',
+    presence: 'both',
+    enabledLocally: true,
+    status: 'duplicate',
+    localFolder: 'gallery-bot',
+    duplicate: {
+      localFolders: ['gallery-bot', 'gallery-bot-2'],
+      remoteDirs: ['bots/gallery-bot-11111111', 'bots/gallery-bot-22222222', 'bots/gallery-bot-33333333'],
+    },
+    avatar: { kind: 'emoji', value: '🖼', color: null, outfit: null, revision: 1 },
+    diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+    updatedAt: 1_700_000_000_000,
+  },
+  {
+    identityKey: 'h'.repeat(64),
+    name: 'Helper Bot',
+    description: 'Two local folders share this name, one without usable metadata.',
+    specialty: 'Two local folders share this name, one without usable metadata.',
+    presence: 'both',
+    enabledLocally: true,
+    status: 'duplicate',
+    localFolder: 'helper-bot',
+    duplicate: {
+      localFolders: ['helper-bot', 'helper-bot-2'],
+      remoteDirs: ['bots/helper-bot-99999999', 'bots/helper-bot-backup'],
+    },
+    avatar: { kind: 'mascot', value: 'mascot:H4', color: '#bfdbfe', outfit: null, revision: 1 },
+    diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+    updatedAt: 1_700_000_000_000,
+  },
 ]
+
+// Duplicate-resolution demo data, keyed by identity. `bi` keeps the preview honest: the copy cards,
+// the summary and the removal set all come from this one list.
+const DUPLICATE_AVATARS = {
+  left: { kind: 'mascot', value: 'mascot:Q1', color: '#fecaca', outfit: 'detective', revision: 3 },
+  right: { kind: 'mascot', value: 'mascot:A7', color: '#fde68a', outfit: null, revision: 2 },
+}
+
+function duplicateCopy(input) {
+  return {
+    description: input.description ?? '一位克制严谨的发布助手。',
+    specialty: input.description ?? '一位克制严谨的发布助手。',
+    fileCount: input.fileCount ?? 10,
+    totalBytes: input.totalBytes ?? 39 * 1024,
+    mcpSummary: input.mcpSummary ?? 'MCP: stitch (1)',
+    mcpServerCount: input.mcpServerCount ?? 1,
+    updatedAt: input.updatedAt ?? '2026-12-10T09:15:00.000Z',
+    ...input,
+  }
+}
+
+const DUPLICATE_SETS = {
+  ['f'.repeat(64)]: {
+    identityKey: 'f'.repeat(64),
+    name: 'Duplicate Bot',
+    copies: [
+      duplicateCopy({
+        copyId: 'local:duplicate-bot',
+        side: 'local',
+        path: 'duplicate-bot',
+        description: '一位沉稳的发布助手：整理变更、核对发布清单、撰写发布说明，并在发布后回顾事故记录与待办事项，偏好简短、可核对的条目。',
+        fileCount: 12,
+        totalBytes: 48 * 1024 + 200,
+        updatedAt: '2026-12-14T11:20:00.000Z',
+      }),
+      duplicateCopy({
+        copyId: 'remote:bots/duplicate-bot-ffffffff',
+        side: 'remote',
+        path: 'bots/duplicate-bot-ffffffff',
+        description: '一位沉稳的发布助手：每周整理一次版本说明，偏好简短条目。',
+        fileCount: 10,
+        totalBytes: 39 * 1024 + 600,
+        commitSubject: 'bot-sync: update Duplicate Bot',
+      }),
+      duplicateCopy({
+        copyId: 'remote:bots/duplicate-bot-archive',
+        side: 'remote',
+        path: 'bots/duplicate-bot-archive',
+        description: '通用发布助手（历史初始化备份）。',
+        fileCount: 4,
+        totalBytes: 11 * 1024 + 400,
+        mcpSummary: 'MCP: 无',
+        mcpServerCount: 0,
+        updatedAt: '2026-11-28T18:40:00.000Z',
+        commitSubject: 'bot-sync: seed Duplicate Bot',
+      }),
+    ],
+  },
+  ['g'.repeat(64)]: {
+    identityKey: 'g'.repeat(64),
+    name: 'Gallery Bot',
+    copies: [
+      duplicateCopy({ copyId: 'local:gallery-bot', side: 'local', path: 'gallery-bot', fileCount: 9 }),
+      duplicateCopy({ copyId: 'local:gallery-bot-2', side: 'local', path: 'gallery-bot-2', fileCount: 7 }),
+      duplicateCopy({
+        copyId: 'remote:bots/gallery-bot-11111111',
+        side: 'remote',
+        path: 'bots/gallery-bot-11111111',
+        fileCount: 9,
+        commitSubject: 'bot-sync: update Gallery Bot',
+      }),
+      duplicateCopy({
+        copyId: 'remote:bots/gallery-bot-22222222',
+        side: 'remote',
+        path: 'bots/gallery-bot-22222222',
+        description: '通用画廊助手（第二份历史备份）。',
+        fileCount: 5,
+        updatedAt: '2026-11-20T08:05:00.000Z',
+        commitSubject: 'bot-sync: archive Gallery Bot',
+      }),
+      duplicateCopy({
+        copyId: 'remote:bots/gallery-bot-33333333',
+        side: 'remote',
+        path: 'bots/gallery-bot-33333333',
+        description: '通用画廊助手（早期实验版本）。',
+        fileCount: 3,
+        updatedAt: '2026-10-02T14:30:00.000Z',
+        commitSubject: 'bot-sync: seed Gallery Bot',
+      }),
+    ],
+  },
+  ['h'.repeat(64)]: {
+    identityKey: 'h'.repeat(64),
+    name: 'Helper Bot',
+    copies: [
+      duplicateCopy({ copyId: 'local:helper-bot', side: 'local', path: 'helper-bot', fileCount: 8 }),
+      duplicateCopy({
+        copyId: 'local:helper-bot-2',
+        side: 'local',
+        path: 'helper-bot-2',
+        description: '同名本机副本：目录仍保留旧的 SOUL.md，但没有可证明归属的 bot.json，无法自动删除，需要在文件系统里手动处理。',
+        fileCount: 6,
+        metadataMissing: true,
+        updatedAt: '2026-11-30T07:10:00.000Z',
+      }),
+      duplicateCopy({
+        copyId: 'remote:bots/helper-bot-99999999',
+        side: 'remote',
+        path: 'bots/helper-bot-99999999',
+        commitSubject: 'bot-sync: update Helper Bot',
+      }),
+      duplicateCopy({
+        copyId: 'remote:bots/helper-bot-backup',
+        side: 'remote',
+        path: 'bots/helper-bot-backup',
+        description: '通用助手（历史备份）。',
+        fileCount: 4,
+        updatedAt: '2026-11-10T16:45:00.000Z',
+        commitSubject: 'bot-sync: archive Helper Bot',
+      }),
+    ],
+  },
+}
+
+for (const entry of Object.values(DUPLICATE_SETS)) {
+  entry.localCount = entry.copies.filter((copy) => copy.side === 'local').length
+  entry.remoteCount = entry.copies.filter((copy) => copy.side === 'remote').length
+}
 
 const FILES = (() => {
   const items = []
@@ -359,6 +524,19 @@ const SOUL_HUNKS = [
     ],
   },
 ]
+
+const DUPLICATE_COMPARE = {
+  sameCopy: false,
+  soulHunks: SOUL_HUNKS.slice(0, 2),
+  soulTotalHunks: 2,
+  fileDiffs: [
+    { relPath: 'skills/release/SKILL.md', status: 'modified', leftSize: 2400, rightSize: 2680, isBinary: false },
+    { relPath: 'rules/release-checklist.md', status: 'only-left', leftSize: 1200, isBinary: false },
+    { relPath: 'templates/release-note.md', status: 'only-right', rightSize: 900, isBinary: false },
+    { relPath: 'corpus/history.pdf', status: 'modified', leftSize: 204800, rightSize: 210944, isBinary: true },
+  ],
+  avatarDiff: { changed: true, left: DUPLICATE_AVATARS.left, right: DUPLICATE_AVATARS.right },
+}
 
 const META_ITEMS = [
   { field: 'agent', label: 'Agent 运行时', localValue: 'pi', remoteValue: 'pi', requiresRestart: true },
@@ -638,6 +816,14 @@ const SCENARIOS = {
     ...BASE_SCENARIO,
     failRefresh: { code: 'push_protection', message: PUSH_PROTECTION_MESSAGE },
   },
+  // 1 local + 2 cloud copies; the walk ends in the sync diff after the cleanup.
+  duplicate: { ...BASE_SCENARIO },
+  // Five copies: the candidate list has to scroll inside its own 280px box.
+  'duplicate-many': { ...BASE_SCENARIO },
+  // Two local copies (one with unusable metadata) + two cloud copies; cleanup ends back on the list.
+  'duplicate-multi-local': { ...BASE_SCENARIO },
+  // The first cleanup push fails, the retry succeeds.
+  'duplicate-error': { ...BASE_SCENARIO, failDuplicateResolve: true },
 }
 
 const DRIVES = {
@@ -670,11 +856,40 @@ const DRIVES = {
   'pending-restart': ['[data-action="restart-open"]'],
   error: ['[data-action="refresh"]'],
   'push-protection': ['[data-action="refresh"]'],
+  duplicate: [
+    `[data-action="resolve-duplicate"][data-id="${'f'.repeat(64)}"]`,
+    '[data-action="duplicate-keep"][data-id="remote:bots/duplicate-bot-ffffffff"]',
+    '[data-action="duplicate-expand"][data-id="local:duplicate-bot"]',
+    '[data-action="duplicate-tab"][data-tab="files"]',
+    '[data-action="duplicate-tab"][data-tab="soul"]',
+    '[data-action="duplicate-confirmed"]',
+    '[data-action="duplicate-confirm"]',
+  ],
+  'duplicate-many': [
+    `[data-action="resolve-duplicate"][data-id="${'g'.repeat(64)}"]`,
+    '[data-action="duplicate-keep"][data-id="remote:bots/gallery-bot-11111111"]',
+  ],
+  'duplicate-multi-local': [
+    `[data-action="resolve-duplicate"][data-id="${'h'.repeat(64)}"]`,
+    '[data-action="duplicate-keep"][data-id="remote:bots/helper-bot-99999999"]',
+    '[data-action="duplicate-expand"][data-id="local:helper-bot-2"]',
+    '[data-action="duplicate-confirmed"]',
+    '[data-action="duplicate-confirm"]',
+  ],
+  'duplicate-error': [
+    `[data-action="resolve-duplicate"][data-id="${'f'.repeat(64)}"]`,
+    '[data-action="duplicate-keep"][data-id="remote:bots/duplicate-bot-ffffffff"]',
+    '[data-action="duplicate-confirmed"]',
+    '[data-action="duplicate-confirm"]',
+  ],
 }
 
 const PREVIEW_DATA = {
   scenarios: SCENARIOS,
   drives: DRIVES,
+  duplicates: DUPLICATE_SETS,
+  duplicateCompare: DUPLICATE_COMPARE,
+  duplicateAvatars: DUPLICATE_AVATARS,
   files: FILES,
   overview: OVERVIEW,
   images: IMAGES,
@@ -741,6 +956,10 @@ function previewMock() {
   const overview = clone(data.overview)
   const files = clone(data.files)
   const syncHeaders = clone(data.syncHeaders)
+  const duplicates = clone(data.duplicates)
+  const duplicateCompare = data.duplicateCompare
+  const duplicateAvatars = data.duplicateAvatars
+  let duplicateFailedOnce = false
 
   const serversFor = (identityKey) => (syncHeaders[identityKey] || []).map((server) => clone(server))
   const sortedPairs = (map) =>
@@ -782,9 +1001,12 @@ function previewMock() {
     const soulOffset = Math.max(Number(input.soulHunkOffset) || 0, 0)
     const soulLimit = Math.min(Math.max(Number(input.soulHunkLimit) || 20, 1), 50)
     const hunks = overview.soul.hunks.slice(soulOffset, soulOffset + soulLimit)
+    const duplicate = duplicates[input.identityKey]
     return {
       ...clone(overview),
       identityKey: input.identityKey,
+      // After a cleanup the panel jumps into the real diff: name it after the Bot it just resolved.
+      ...(duplicate ? { name: duplicate.name } : {}),
       soul: { ...clone(overview.soul), offset: soulOffset, hunks },
       files: { total: files.length, offset: 0, limit, items: files.slice(0, limit) },
       mcp: { ...clone(overview.mcp), localHttpServers: serversFor(input.identityKey) },
@@ -797,6 +1019,20 @@ function previewMock() {
       ['scanning', '正在扫描本机', 46],
       ['committing', '正在提交', 72],
       ['pushing', '正在推送远端', 91],
+    ]
+    for (const [phase, message, percent] of steps) {
+      emit('progress', { jobId, phase, message, percent })
+      await delay(140)
+    }
+  }
+
+  // A remote cleanup never fetches anything: it removes copies, commits and pushes, so the preview
+  // must not reuse the refresh wording ("正在拉取远端").
+  async function duplicateProgressJob(jobId) {
+    const steps = [
+      ['committing', '正在清理多余云端副本', 35],
+      ['committing', '清理结果已提交', 65],
+      ['pushing', '正在推送清理结果', 85],
     ]
     for (const [phase, message, percent] of steps) {
       emit('progress', { jobId, phase, message, percent })
@@ -985,6 +1221,98 @@ function previewMock() {
         truncatedByByteBudget: false,
         hunks,
       }
+    },
+    async 'duplicate.getOverview'(input) {
+      await delay(110)
+      const entry = duplicates[input.identityKey]
+      if (!entry) throw Object.assign(new Error('该 Bot 没有重名冲突，无需处理'), { code: 'invalid_params' })
+      return {
+        identityKey: entry.identityKey,
+        name: entry.name,
+        localCount: entry.copies.filter((copy) => copy.side === 'local').length,
+        remoteCount: entry.copies.filter((copy) => copy.side === 'remote').length,
+        copies: clone(entry.copies),
+      }
+    },
+    async 'duplicate.compare'(input) {
+      await delay(90)
+      const entry = duplicates[input.identityKey]
+      if (!entry) throw Object.assign(new Error('该 Bot 没有重名冲突，无需对比'), { code: 'invalid_params' })
+      const left = entry.copies.find((copy) => copy.copyId === input.leftCopyId)
+      const right = entry.copies.find((copy) => copy.copyId === input.rightCopyId)
+      if (!left || !right) {
+        throw Object.assign(new Error('所选副本不属于当前重名冲突'), { code: 'invalid_params' })
+      }
+      if (input.leftCopyId === input.rightCopyId) {
+        return {
+          leftCopyId: input.leftCopyId,
+          rightCopyId: input.rightCopyId,
+          sameCopy: true,
+          soulHunks: [],
+          soulTotalHunks: 0,
+          fileDiffs: [],
+          avatarDiff: { changed: false, left: duplicateAvatars.left, right: duplicateAvatars.left },
+        }
+      }
+      return { leftCopyId: input.leftCopyId, rightCopyId: input.rightCopyId, ...clone(duplicateCompare) }
+    },
+    async 'duplicate.resolveRemote'(input) {
+      const jobId = `job-duplicate-${Date.now()}`
+      await duplicateProgressJob(jobId)
+      // The error scenario proves both the rollback promise and that a retry is one click away.
+      if (scenario.failDuplicateResolve && !duplicateFailedOnce) {
+        duplicateFailedOnce = true
+        // The real worker answers a failed cleanup as an envelope; the preview must not throw.
+        return finishJob({
+          jobId,
+          status: 'failed',
+          error: {
+            code: 'push_protection',
+            message: '推送被 GitHub 拒绝：Push Protection 拦截了本次提交（演示数据，未联网）。',
+            rolledBack: true,
+          },
+        })
+      }
+      const entry = duplicates[input.identityKey]
+      if (!entry) throw Object.assign(new Error('该 Bot 没有重名冲突，无需清理'), { code: 'invalid_params' })
+      const remove = Array.isArray(input.removeRemoteDirs) ? input.removeRemoteDirs : []
+      entry.copies = entry.copies.filter(
+        (copy) => !(copy.side === 'remote' && remove.includes(copy.path)),
+      )
+      const localCount = entry.copies.filter((copy) => copy.side === 'local').length
+      const remoteCount = entry.copies.filter((copy) => copy.side === 'remote').length
+      const bot = findBot(input.identityKey)
+      if (bot) {
+        bot.diffCounts = { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 }
+        if (localCount > 1 || remoteCount > 1) {
+          bot.status = 'duplicate'
+          bot.duplicate = {
+            localFolders: entry.copies.filter((copy) => copy.side === 'local').map((copy) => copy.path),
+            remoteDirs: entry.copies.filter((copy) => copy.side === 'remote').map((copy) => copy.path),
+          }
+        } else {
+          delete bot.duplicate
+          bot.status =
+            localCount > 0 && remoteCount > 0 ? 'modified' : localCount > 0 ? 'local-only' : 'remote-only'
+        }
+        bot.presence = localCount > 0 && remoteCount > 0 ? 'both' : localCount > 0 ? 'local-only' : 'remote-only'
+        bot.enabledLocally = localCount > 0
+        if (localCount > 0) bot.localFolder = entry.copies.find((copy) => copy.side === 'local').path
+        if (remoteCount > 0) {
+          bot.remoteSlug = entry.copies.find((copy) => copy.side === 'remote').path.split('/').pop()
+        }
+      }
+      return finishJob({
+        jobId,
+        status: 'done',
+        result: {
+          removedDirs: remove,
+          // Only one local and one remote copy left can go straight into the sync diff.
+          nextView: localCount === 1 && remoteCount === 1 ? 'diff' : 'list',
+          remainingLocalDuplicates: localCount > 1 ? localCount : 0,
+          bots: state.bots,
+        },
+      })
     },
     async 'mcp.getSyncHeaders'(input) {
       await delay(90)

@@ -1,0 +1,121 @@
+{
+  "name": "bot-sync-050-duplicate-narrow-light",
+  "description": "bot-sync 0.5.0 同名冲突处理 2A 窄侧边栏（390×844 浅色）：列表页「处理重名」入口、冲突处理主视图（顶部栏折行、候选卡、对比双下拉不被路径文字遮挡）、云端↔云端对比、文件清单 Tab 不塌陷。可用 tests/ux-preview.mjs 的 ?scenario=list 以 vars.baseUrl 注入运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开列表页（390 浅色）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=list&theme=light"
+    },
+    {
+      "name": "等待渲染",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "窄幅列表页重名卡片仍有「处理重名」",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "列表页无横向溢出",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "console"
+      ]
+    },
+    {
+      "name": "进入重名处理视图",
+      "action": "click",
+      "target": "[data-action=\"resolve-duplicate\"][data-id=\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"]"
+    },
+    {
+      "name": "等待概览加载",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "窄幅顶部栏统计仍完整",
+      "action": "assert",
+      "expect": {
+        "text": "检测到 3 个同名副本：本机 1 个 · 云端 2 个"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "窄幅主视图无溢出/重叠",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "云端↔云端对比（左）",
+      "action": "select",
+      "target": "[data-action=\"duplicate-select\"][data-side=\"left\"]",
+      "value": "remote:bots/duplicate-bot-ffffffff"
+    },
+    {
+      "name": "云端↔云端对比（右）",
+      "action": "select",
+      "target": "[data-action=\"duplicate-select\"][data-side=\"right\"]",
+      "value": "remote:bots/duplicate-bot-archive"
+    },
+    {
+      "name": "等待对比结果",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "窄幅云端↔云端对比渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-tabpanel .bs-hunk"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "切换到文件清单 Tab",
+      "action": "click",
+      "target": "[data-action=\"duplicate-tab\"][data-tab=\"files\"]"
+    },
+    {
+      "name": "等待 Tab 切换",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "窄幅文件清单 Tab 不塌陷",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-tabpanel .bs-file"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "收尾探针无溢出",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    }
+  ]
+}
