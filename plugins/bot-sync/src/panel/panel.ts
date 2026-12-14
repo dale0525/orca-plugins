@@ -617,7 +617,6 @@ async function submitSelection(): Promise<void> {
           avatarChoice: diff.avatar.choice,
           mcpChoices: diff.mcp.choices,
           ...(manualPort === null ? {} : { manualMagpiePort: manualPort }),
-          ...(diff.identityConfirmed ? { confirmIdentityChange: true } : {}),
         },
         { timeoutMs: LONG_JOB_TIMEOUT_MS },
       ),
@@ -1078,10 +1077,6 @@ function onChange(event: Event): void {
   const action = target.dataset.action ?? ''
   if (action === 'toggle-bot') {
     onToggleBot(target)
-    return
-  }
-  if (action === 'identity-confirm') {
-    dispatch({ type: 'diff/identity-confirm', confirmed: target.checked })
     return
   }
   if (action === 'restart-confirmed') {

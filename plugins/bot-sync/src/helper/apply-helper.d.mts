@@ -5,6 +5,9 @@ export function safeRelaunchTarget(target: unknown, platform: string): boolean
 /** `process.env` with Orca's own Electron/Node flags removed. */
 export function buildRelaunchEnv(base?: Record<string, string | undefined>): Record<string, string | undefined>
 
+/** Name-only identity key shared with `computeIdentityKey` in `identity.ts`. */
+export function identityKeyOf(name: unknown): string
+
 export interface RelaunchDeps {
   execFileImpl?: (
     file: string,

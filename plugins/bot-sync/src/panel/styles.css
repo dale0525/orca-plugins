@@ -1076,10 +1076,6 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
   box-shadow: inset -10px 0 10px -12px color-mix(in srgb, var(--orca-foreground) 45%, transparent);
 }
 
-.bs-hunk-identity {
-  border-color: color-mix(in srgb, var(--bs-warning) 55%, transparent);
-}
-
 .bs-hunk-head {
   display: flex;
   flex-wrap: wrap;

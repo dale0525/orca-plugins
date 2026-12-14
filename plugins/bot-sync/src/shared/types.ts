@@ -14,6 +14,7 @@ export type BotSyncStatus =
   | 'pending-update'
   | 'pending-delete'
   | 'conflict'
+  | 'duplicate'
 
 export interface SyncConfig {
   owner: string
@@ -71,17 +72,27 @@ export interface BotSyncMetaPatch {
   lookAround?: BotSyncMeta['lookAround'] | null
 }
 
+/** Two or more Bots or repository folders that resolve to the same (name-only) identity. */
+export interface DuplicateInfo {
+  /** Every local Bot folder carrying this identity (empty when none). */
+  localFolders: string[]
+  /** Every remote repository directory carrying this identity (empty when none). */
+  remoteDirs: string[]
+}
+
 export interface BotListItem {
-  /** sha256(JSON.stringify([name.trim(), description ?? ''])) */
+  /** sha256(JSON.stringify([normalizeIdentityName(name)])): the Bot's name alone. */
   identityKey: string
   name: string
-  /** exact soulDescription() */
+  /** exact soulDescription() (display only; never part of the identity) */
   description: string | null
   /** exact soulSpecialty() (matches `orca bot list` For:) */
   specialty: string | null
   presence: BotPresence
   enabledLocally: boolean
   status: BotSyncStatus
+  /** Set when two or more Bots/folders share this identity; cannot be synced until deduplicated. */
+  duplicate?: DuplicateInfo
   localBotId?: string
   localFolder?: string
   remoteSlug?: string
@@ -116,8 +127,6 @@ export interface SoulHunk {
   newCount: number
   /** `@@ -a,b +c,d @@` */
   header: string
-  /** true when hunk overlaps first non-# paragraph */
-  touchesIdentityParagraph: boolean
   lines: SoulDiffLine[]
 }
 

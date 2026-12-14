@@ -97,8 +97,8 @@ Five views, all in one isolated HTML frame (`ui: "html"`, `whenHidden: "keep"`):
    banner, the amber “N 项变更待安全重启生效” bar, search, status filter chips and one card per Bot
    with its enable checkbox, avatar, `specialty`, diff summary and contextual actions.
 3. **差异审查** — sticky header with bulk presets, four tabs (`SOUL.md`, `文件`, `元数据与头像`,
-   `MCP 工具`) with per-item `远端→本机` / `本机→远端` / `跳过` choices, an amber identity-paragraph
-   confirmation, file pagination and on-demand inline diffs, and a sticky commit bar with the live
+   `MCP 工具`) with per-item `远端→本机` / `本机→远端` / `跳过` choices, file pagination and
+   on-demand inline diffs, and a sticky commit bar with the live
    hot / push / restart summary. The `MCP 工具` tab also lists every local HTTP MCP server with a
    `管理请求头` button that opens the request-header editor (add, reveal, edit and delete rows, with
    inline validation); a `仅本机` Bot with HTTP servers offers the same editor from its card.
@@ -146,8 +146,18 @@ second confirmation. Nothing is modified when Orca does not exit in time.
     └── files/               # skills/, corpus/ and other ordinary files
 ```
 
-`identityKey = sha256(JSON.stringify([name.trim(), soulDescription(soul) ?? '']))`, so two Bots with
-the same name but a different one-line description get different folders and never collide.
+`identityKey = sha256(JSON.stringify([normalizeIdentityName(name)]))` where `normalizeIdentityName` is
+`name.trim().normalize('NFC')` (case-sensitive), so a Bot's identity is its **name alone**. The one-line
+description (`soulDescription`, the first non-`#` paragraph of `SOUL.md`) is display-only: it no longer
+affects pairing, the folder slug, or whether two Bots collide, and editing the first paragraph is an
+ordinary `SOUL.md` change instead of an identity event.
+
+Two Bots (or two repository directories) with the same name therefore resolve to one identity: bot-sync
+reports them as a **duplicate conflict**, lists every colliding local folder / remote directory, and
+blocks push / pull / delete / enable for that entry until they are renamed or cleaned up — it never
+silently overwrites one with the other. A repository written by 0.3.x keeps its old
+`<ascii-base>-<description-hash>` directories; they still pair by `manifest.identity.name` and are
+renamed to the new name-only slug on the next push.
 
 ## Development
 

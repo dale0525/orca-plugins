@@ -13,6 +13,7 @@ import type {
   TargetBaselines,
 } from '../shared/types.ts'
 import type { CasBaseline, LocalSnapshot } from './local-store.ts'
+import { computeIdentityKey } from './identity.ts'
 
 export interface PendingQueue {
   schemaVersion: 1
@@ -45,10 +46,28 @@ export function loadQueue(queuePath: string): PendingQueue {
   if (!existsSync(queuePath)) return { schemaVersion: 1, ops: [] }
   try {
     const parsed = JSON.parse(readFileSync(queuePath, 'utf8')) as Partial<PendingQueue>
-    return {
-      schemaVersion: 1,
-      ops: Array.isArray(parsed.ops) ? (parsed.ops as PendingOp[]) : [],
+    const rawOps = Array.isArray(parsed.ops) ? (parsed.ops as PendingOp[]) : []
+    let ops: PendingOp[] = rawOps
+    // 0.3.1 queued ops carry the old name+description identityKey. Re-derive it from botName through
+    // the name-only formula, then fold the list through `enqueueOp` so two ops that collapse to one
+    // identity never coexist (e.g. a stale create-bot beside a fresh one).
+    try {
+      let normalised: PendingQueue = { schemaVersion: 1, ops: [] }
+      for (const raw of rawOps) {
+        if (!raw || typeof raw !== 'object') continue
+        const op = raw as PendingOp
+        if (typeof op.id !== 'string' || typeof op.kind !== 'string') continue
+        const next =
+          typeof op.botName === 'string' && op.botName.trim()
+            ? { ...op, identityKey: computeIdentityKey(op.botName) }
+            : op
+        normalised = enqueueOp(normalised, next)
+      }
+      ops = normalised.ops
+    } catch {
+      ops = rawOps
     }
+    return { schemaVersion: 1, ops }
   } catch {
     return { schemaVersion: 1, ops: [] }
   }
@@ -110,12 +129,20 @@ export function enqueueOp(
   if (incoming.kind === 'update-bot' && sameBot >= 0) {
     const existing = ops[sameBot]
     if (existing.kind === 'update-bot') {
-      ops[sameBot] = {
-        ...existing,
-        metaPatch: mergeMetaPatches(existing.metaPatch, incoming.metaPatch),
-        avatarPatch: mergePatches(existing.avatarPatch, incoming.avatarPatch),
-        summary: incoming.summary,
+      const sameTarget =
+        !existing.botId || !incoming.botId || existing.botId === incoming.botId
+      if (sameTarget) {
+        ops[sameBot] = {
+          ...existing,
+          metaPatch: mergeMetaPatches(existing.metaPatch, incoming.metaPatch),
+          avatarPatch: mergePatches(existing.avatarPatch, incoming.avatarPatch),
+          summary: incoming.summary,
+        }
+        return { schemaVersion: 1, ops }
       }
+      // Two legacy 0.3.1 updates sharing a name but carrying different botId are different Bots:
+      // never merge their patches across ids — keep both as independent queue entries.
+      ops.push(incoming)
       return { schemaVersion: 1, ops }
     }
     if (existing.kind === 'delete-bot') return { schemaVersion: 1, ops }

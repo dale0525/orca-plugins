@@ -9,7 +9,6 @@ import {
   selectDiffTabCounts,
   selectFilterCounts,
   selectManualPort,
-  selectNeedsIdentityConfirmation,
   selectSelectionSummary,
   selectSubmitGate,
   selectVisibleBots,
@@ -95,7 +94,6 @@ function hunk(overrides: Partial<SoulHunk> = {}): SoulHunk {
     newStart: 1,
     newCount: 2,
     header: '@@ -1,2 +1,2 @@',
-    touchesIdentityParagraph: true,
     lines: [
       { kind: 'remove', oldLine: 1, text: 'Old description' },
       { kind: 'add', newLine: 1, text: 'New description' },
@@ -343,33 +341,13 @@ test('the diff view keeps four tabs with their own counts and directions', () =>
   assert.equal(selectManualPort(reduce(withPort, { type: 'diff/manual-port', value: '70000' })), null)
 })
 
-test('a selection that rewrites the identity paragraph needs an explicit confirmation', () => {
+test('changing the first paragraph is submitted like any other hunk, with no identity gate', () => {
   const state = inDiff()
   const pulled = reduce(state, { type: 'diff/direction', scope: 'soul', id: 'h0:abc12345', direction: 'remote-to-local' })
   assert.ok(pulled.diff)
-  assert.equal(selectNeedsIdentityConfirmation(pulled.diff), true)
-  const blocked = selectSubmitGate(pulled)
-  assert.equal(blocked.ok, false)
-  assert.match(blocked.reason ?? '', /一句话定位/)
-
-  const confirmed = reduce(pulled, { type: 'diff/identity-confirm', confirmed: true })
-  assert.equal(selectSubmitGate(confirmed).ok, true)
-  assert.match(renderPanel(confirmed), /我已确认接受该身份描述变更/)
-
-  const unrelated = inDiff({
-    soul: {
-      identical: false,
-      eolOnlyDifference: false,
-      hasBareCrWarning: false,
-      totalHunks: 1,
-      offset: 0,
-      hunks: [hunk({ id: 'h1:def67890', touchesIdentityParagraph: false })],
-    },
-  })
-  const pushed = reduce(unrelated, { type: 'diff/direction', scope: 'soul', id: 'h1:def67890', direction: 'local-to-remote' })
-  assert.ok(pushed.diff)
-  assert.equal(selectNeedsIdentityConfirmation(pushed.diff), false)
-  assert.equal(selectSubmitGate(pushed).ok, true)
+  assert.equal(selectSubmitGate(pulled).ok, true)
+  assert.doesNotMatch(renderPanel(pulled), /我已确认接受该身份描述变更/)
+  assert.doesNotMatch(renderPanel(pulled), /identity 描述/)
 })
 
 test('deleting a local bot and restarting Orca both need a second confirmation', () => {
@@ -488,13 +466,31 @@ test('a conflict and the last apply result are shown once and can be dismissed',
 
 test('a running job blocks a second submission', () => {
   const state = reduce(inDiff(), { type: 'diff/preset', preset: 'remote-to-local' })
-  assert.equal(selectSubmitGate(state).ok, false, 'the identity paragraph is part of this preset')
-  const confirmed = reduce(state, { type: 'diff/identity-confirm', confirmed: true })
-  assert.equal(selectSubmitGate(confirmed).ok, true)
-  const busy = reduce(confirmed, { type: 'job/started', job: { jobId: 'job-9', status: 'running' } })
+  assert.equal(selectSubmitGate(state).ok, true)
+  const busy = reduce(state, { type: 'job/started', job: { jobId: 'job-9', status: 'running' } })
   const gate = selectSubmitGate(busy)
   assert.equal(gate.ok, false)
   assert.match(gate.reason ?? '', /另一个同步任务/)
+})
+
+test('a duplicate-name Bot shows a conflict with every path and disables its actions', () => {
+  const dup = bot({
+    status: 'duplicate',
+    duplicate: { localFolders: ['twin-a', 'twin-b'], remoteDirs: ['bots/twin-c'] },
+  })
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({ bots: [dup] }),
+  })
+  const html = renderPanel(state)
+  assert.match(html, /重名冲突/)
+  assert.match(html, /本机 twin-a/)
+  assert.match(html, /本机 twin-b/)
+  assert.match(html, /远端 bots\/twin-c/)
+  assert.doesNotMatch(html, /data-action="view-diff"/)
+  assert.match(html, /data-action="toggle-bot"[^>]*disabled/)
+  const filtered = reduce(state, { type: 'filter', filter: 'diff' })
+  assert.equal(selectVisibleBots(filtered).length, 1, 'the duplicate is visible under the diff filter')
 })
 
 test('every view renders and hostile text never becomes markup', () => {
@@ -939,7 +935,7 @@ test('a single-sided file preview explains which side the reader is looking at',
     preview: {
       ...TEXT_PREVIEW,
       relPath: 'notes/scratch.md',
-      hunks: [{ ...hunk({ id: 'p0', touchesIdentityParagraph: false, lines: [{ kind: 'remove', oldLine: 1, text: '## Checklist' }] }) }],
+      hunks: [{ ...hunk({ id: 'p0', lines: [{ kind: 'remove', oldLine: 1, text: '## Checklist' }] }) }],
     },
   })
   const localHtml = renderPanel(localOnly)
@@ -1384,4 +1380,32 @@ test('reloading the overview drops a direction for a server that no longer diffe
   })
   assert.equal(Object.hasOwn(reloaded.diff?.mcp.choices ?? {}, 'magpie'), false)
   assert.equal(selectSelectionSummary(reloaded.diff!).selected, 0)
+})
+
+test('a duplicate card escapes hostile paths, is searchable by every conflicting path, and shows no confirm box', () => {
+  const hostile = '<img src=x onerror="alert(1)">'
+  const dup = bot({
+    status: 'duplicate',
+    duplicate: { localFolders: ['twin-a', 'twin-b'], remoteDirs: ['bots/twin-c', hostile] },
+  })
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({ bots: [dup] }),
+  })
+  const html = renderPanel(state)
+  assert.doesNotMatch(html, /<img src=x/)
+  assert.match(html, /&lt;img src=x/)
+  assert.match(html, /重名冲突/)
+  assert.doesNotMatch(html, /双端一致/, 'a duplicate never claims the two sides agree')
+
+  const byFirst = reduce(state, { type: 'query', query: 'twin-a' })
+  assert.equal(selectVisibleBots(byFirst).length, 1)
+  const bySecond = reduce(state, { type: 'query', query: 'twin-b' })
+  assert.equal(selectVisibleBots(bySecond).length, 1, 'the second local conflict folder is searchable')
+  const byRemote = reduce(state, { type: 'query', query: 'bots/twin-c' })
+  assert.equal(selectVisibleBots(byRemote).length, 1, 'the remote conflict directory is searchable')
+
+  const confirming = reduce(state, { type: 'delete/expand', identityKey: dup.identityKey })
+  const confirmHtml = renderPanel(confirming)
+  assert.doesNotMatch(confirmHtml, /确认从本机删除/, 'a duplicate never renders the delete confirmation box')
 })

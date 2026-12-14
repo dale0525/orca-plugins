@@ -11,6 +11,7 @@ import type {
   BotSyncMeta,
   BotSyncMetaPatch,
   BotSyncStatus,
+  DuplicateInfo,
   FileDiffItem,
   LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
@@ -29,7 +30,6 @@ import {
   computeBotIdentity,
   deriveRemoteSlug,
   sha256Hex,
-  soulDescription,
   validatePortableRelPath,
   validateSyncConfig,
 } from './identity.ts'
@@ -192,6 +192,8 @@ export interface BotPair {
   identityKey: string
   local: LocalBotView | null
   remote: RemoteBotView | null
+  /** Set when two or more local Bots or remote dirs resolve to this identity; operations are blocked. */
+  duplicate?: DuplicateInfo
 }
 
 export interface PlannerState {
@@ -586,7 +588,6 @@ export interface SyncPlanner {
     avatarChoice: SyncDirection
     mcpChoices: Record<string, SyncDirection>
     manualMagpiePort?: number
-    confirmIdentityChange?: boolean
     commitMessage?: string
   }): Promise<
     SyncJobEnvelope<{
@@ -859,7 +860,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const soul = git.readFile(`${dir}/SOUL.md`)
       if (soul === null) continue
       const identityBlock = isObject(manifest.identity) ? manifest.identity : {}
-      const name = typeof identityBlock.name === 'string' ? identityBlock.name : slug
+      const name = typeof identityBlock.name === 'string' && identityBlock.name.trim() ? identityBlock.name : slug
       const identity = computeBotIdentity(name, soul)
       const mcpRaw = git.readFile(`${dir}/bot-tools.sync.json`)
       // A repository written by 0.2.0 still carries `credential` handles and may carry a hand-edited
@@ -938,21 +939,36 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     }
     const localViews = snapshot ? await readLocalBots(snapshot, warnings, git) : []
     const remoteViews = git ? await readRemoteBots(git, value) : []
-    const pairs: BotPair[] = []
-    const byKey = new Map<string, BotPair>()
+    // Group both sides by the name-only identity so a duplicate can never silently overwrite another
+    // entry: every local folder and remote dir that shares an identity is kept and reported together.
+    const localByKey = new Map<string, LocalBotView[]>()
     for (const local of localViews) {
-      const pair: BotPair = { identityKey: local.identityKey, local, remote: null }
-      byKey.set(local.identityKey, pair)
-      pairs.push(pair)
+      const list = localByKey.get(local.identityKey)
+      if (list) list.push(local)
+      else localByKey.set(local.identityKey, [local])
     }
+    const remoteByKey = new Map<string, RemoteBotView[]>()
     for (const remote of remoteViews) {
-      const existing = byKey.get(remote.identityKey)
-      if (existing) {
-        existing.remote = remote
-        continue
+      const list = remoteByKey.get(remote.identityKey)
+      if (list) list.push(remote)
+      else remoteByKey.set(remote.identityKey, [remote])
+    }
+    const keys = new Set<string>([...localByKey.keys(), ...remoteByKey.keys()])
+    const pairs: BotPair[] = []
+    for (const key of keys) {
+      const locals = localByKey.get(key) ?? []
+      const remotes = remoteByKey.get(key) ?? []
+      const pair: BotPair = { identityKey: key, local: locals[0] ?? null, remote: remotes[0] ?? null }
+      if (locals.length > 1 || remotes.length > 1) {
+        pair.duplicate = {
+          localFolders: locals.map((entry) => entry.folder),
+          remoteDirs: remotes.map((entry) => entry.dir),
+        }
+        const name = pair.local?.name ?? pair.remote?.name ?? key
+        warnings.push(
+          `「${name}」存在重名冲突：本机 ${locals.length} 个、远端 ${remotes.length} 个同名 Bot，需先重命名或清理重复项才能同步。`,
+        )
       }
-      const pair: BotPair = { identityKey: remote.identityKey, local: null, remote }
-      byKey.set(remote.identityKey, pair)
       pairs.push(pair)
     }
     let repoHeadSha: string | null = null
@@ -1100,6 +1116,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     counts: { soulHunks: number; filesChanged: number; metaFields: number; avatarChanged: boolean; mcpServers: number },
     conflictActive: boolean,
   ): BotSyncStatus => {
+    if (pair.duplicate) return 'duplicate'
     const pending = pendingFor(pendingOps, pair.identityKey)
     if (pending) {
       if (pending.kind === 'create-bot') return 'pending-create'
@@ -1127,15 +1144,18 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const name = pair.local?.name ?? pair.remote?.name ?? ''
       const description = pair.local?.description ?? pair.remote?.description ?? null
       const specialty = pair.local?.specialty ?? pair.remote?.specialty ?? null
+      const isDuplicate = Boolean(pair.duplicate)
       const soulHunks =
-        pair.local && pair.remote ? diffSoul(pair.local.soul, pair.remote.soul).hunks.length : 0
-      const counts = {
-        soulHunks,
-        filesChanged: fileDiffItems(pair).length,
-        metaFields: metaDiffs(pair).length,
-        avatarChanged: avatarChanged(pair),
-        mcpServers: mcpDiffs(pair, magpie).length,
-      }
+        !isDuplicate && pair.local && pair.remote ? diffSoul(pair.local.soul, pair.remote.soul).hunks.length : 0
+      const counts = isDuplicate
+        ? { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 }
+        : {
+            soulHunks,
+            filesChanged: fileDiffItems(pair).length,
+            metaFields: metaDiffs(pair).length,
+            avatarChanged: avatarChanged(pair),
+            mcpServers: mcpDiffs(pair, magpie).length,
+          }
       const pending = pendingFor(pendingOps, pair.identityKey)
       items.push({
         identityKey: pair.identityKey,
@@ -1145,11 +1165,12 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         presence: pair.local && pair.remote ? 'both' : pair.local ? 'local-only' : 'remote-only',
         enabledLocally: pair.local !== null,
         status: statusOf(pair, pendingOps, counts, state.conflict.active),
-        ...(pair.local ? { localBotId: pair.local.botId, localFolder: pair.local.folder } : {}),
-        ...(pair.remote ? { remoteSlug: pair.remote.slug } : {}),
+        ...(pair.duplicate ? { duplicate: pair.duplicate } : {}),
+        ...(!isDuplicate && pair.local ? { localBotId: pair.local.botId, localFolder: pair.local.folder } : {}),
+        ...(!isDuplicate && pair.remote ? { remoteSlug: pair.remote.slug } : {}),
         avatar: pair.local?.avatar ?? pair.remote?.avatar ?? { ...EMPTY_AVATAR },
         diffCounts: counts,
-        ...(pair.local ? { localHttpMcpCount: pair.local.localHttpServers.length } : {}),
+        ...(!isDuplicate && pair.local ? { localHttpMcpCount: pair.local.localHttpServers.length } : {}),
         ...(pending ? { pendingOpId: pending.id, pendingOpKind: pending.kind } : {}),
       })
     }
@@ -1157,10 +1178,52 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     return items
   }
 
-  const findPair = async (identityKey: string, clone = true): Promise<BotPair> => {
-    const state = await getState(clone)
+  const duplicateLabel = (pair: BotPair): string =>
+    [...(pair.duplicate?.localFolders.map((folder) => `本机文件夹 ${folder}`) ?? []),
+      ...(pair.duplicate?.remoteDirs.map((dir) => `远端目录 ${dir}`) ?? [])].join('、')
+
+  /** Refuse any sync action on a name that resolves to more than one Bot: never overwrite silently. */
+  const assertNoDuplicate = (pair: BotPair): void => {
+    if (pair.duplicate) {
+      const name = pair.local?.name ?? pair.remote?.name ?? pair.identityKey
+      throw plannerError(
+        'duplicate_conflict',
+        `「${name}」存在重名冲突（${duplicateLabel(pair)}），请先重命名或清理重复项后再操作。`,
+      )
+    }
+  }
+
+  /**
+   * Refuse to write a remote directory unless it is a clean, empty slot: any pre-existing path (a real
+   * directory, a dirty folder without a manifest, a file, or a symlink) would let a write or `git mv`
+   * clobber or nest into it. `resolveContainedPath` also rejects an escaping or symlinked path.
+   */
+  const assertRemoteDirFree = (git: GitEngine, dir: string, ownDir: string | null): void => {
+    if (ownDir && dir === ownDir) return
+    const target = resolveContainedPath(git.cacheDir, dir)
+    if (!target) {
+      throw plannerError('duplicate_conflict', `远端目录 ${dir} 超出仓库缓存或经过符号链接，无法写入。`)
+    }
+    let existing = true
+    try {
+      lstatSync(target)
+    } catch (error) {
+      if (error && (error as NodeJS.ErrnoException).code === 'ENOENT') existing = false
+      else throw plannerError('duplicate_conflict', `远端目录 ${dir} 状态异常，无法写入以免覆盖。`)
+    }
+    if (existing) {
+      throw plannerError('duplicate_conflict', `远端目录 ${dir} 已存在，无法写入以免覆盖。`)
+    }
+  }
+
+  const findPair = async (
+    identityKey: string,
+    options: { clone?: boolean; allowDuplicate?: boolean } = {},
+  ): Promise<BotPair> => {
+    const state = await getState(options.clone ?? true)
     const pair = state.pairs.find((entry) => entry.identityKey === identityKey)
     if (!pair) throw plannerError('invalid_params', `unknown Bot ${identityKey}`)
+    if (!options.allowDuplicate) assertNoDuplicate(pair)
     return pair
   }
 
@@ -1329,7 +1392,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         invalidate()
         const state = await getState(false)
         state.conflict = conflict
-        state.warnings = warnings
+        const mergedWarnings = [...state.warnings, ...warnings]
+        state.warnings = mergedWarnings
         const magpie = await probeMagpie()
         const bots = await buildList(magpie, false)
         lastSyncAt = now()
@@ -1338,7 +1402,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           repoHeadSha: state.repoHeadSha,
           lastSyncAt,
           pendingOps: queue().ops,
-          warnings,
+          warnings: mergedWarnings,
           conflict,
         }
       })
@@ -1558,7 +1622,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
     async getLocalHttpMcpHeaders(input) {
       // Same rule as avatars: reading the header list must never start a clone or a fetch.
-      const pair = await findPair(input.identityKey, false)
+      const pair = await findPair(input.identityKey, { clone: false })
       if (!pair.local) throw plannerError('invalid_params', '该 Bot 还没有本机目录，无法管理请求头')
       return {
         identityKey: pair.identityKey,
@@ -1568,7 +1632,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     },
 
     async saveLocalHttpMcpHeaders(input) {
-      const pair = await findPair(input.identityKey, false)
+      const pair = await findPair(input.identityKey, { clone: false })
       if (!pair.local) throw plannerError('invalid_params', '该 Bot 还没有本机目录，无法管理请求头')
       const mcpFile = join(pair.local.botDir, '.orca', 'bot-tools.json')
       const currentMcp = readJsonFile(mcpFile)
@@ -1619,7 +1683,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
     async getAvatarChunk(input) {
       // The list asks for avatars before any diff is open; never let that trigger a clone or a fetch.
-      const pair = await findPair(input.identityKey, false)
+      const pair = await findPair(input.identityKey, { clone: false, allowDuplicate: true })
       const side = input.side === 'remote' ? pair.remote : pair.local
       if (!side) return { available: false, chunkIndex: input.chunkIndex }
       const file =
@@ -1671,27 +1735,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         let remoteSoul = pair.remote?.soul ?? ''
         if (pair.local && pair.remote) {
           const diff = diffSoul(pair.local.soul, pair.remote.soul)
-          const identityTouched = diff.hunks.some(
-            (hunk) => hunk.touchesIdentityParagraph && (input.soulChoices[hunk.id] ?? 'skip') !== 'skip',
-          )
-          const localCandidate = reconstructTarget(diff.local, diff.remote, diff.hunks, input.soulChoices, 'local')
-          const remoteCandidate = reconstructTarget(diff.local, diff.remote, diff.hunks, input.soulChoices, 'remote')
-          const localDescriptionChanged = soulDescription(pair.local.soul) !== soulDescription(localCandidate)
-          const remoteDescriptionChanged = soulDescription(pair.remote.soul) !== soulDescription(remoteCandidate)
-          if (identityTouched || localDescriptionChanged || remoteDescriptionChanged) {
-            if (!input.confirmIdentityChange) {
-              throw plannerError('invalid_params', '这次选择会改变 Bot 的一句话定位，需要先确认身份变更')
-            }
-            if (localDescriptionChanged) {
-              warnings.push(`本机身份描述将变为「${soulDescription(localCandidate) ?? '未设置'}」`)
-            }
-            if (remoteDescriptionChanged) {
-              warnings.push(`远端身份描述将变为「${soulDescription(remoteCandidate) ?? '未设置'}」`)
-            }
-            if (identityTouched) warnings.push('已包含首段身份段落的改动')
-          }
-          localSoul = localCandidate
-          remoteSoul = remoteCandidate
+          localSoul = reconstructTarget(diff.local, diff.remote, diff.hunks, input.soulChoices, 'local')
+          remoteSoul = reconstructTarget(diff.local, diff.remote, diff.hunks, input.soulChoices, 'remote')
         }
 
         const magpie = await probeMagpie()
@@ -1948,6 +1993,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             const slug = deriveRemoteSlug(nextIdentity.name, nextIdentity.identityKey)
             const dir = remoteBotDirOf(value, slug)
             if (dir !== pair.remote.dir) {
+              assertRemoteDirFree(git, dir, null)
               await git.movePath(pair.remote.dir, dir)
             }
             writeRemoteBot(
@@ -2106,6 +2152,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         await git.ensureClone(progressReporter(jobId))
         const slug = deriveRemoteSlug(pair.local.name, pair.local.identityKey)
         const dir = remoteBotDirOf(value, slug)
+        assertRemoteDirFree(git, dir, pair.remote?.dir ?? null)
         const localAvatarFile = resolveContainedPath(pair.local.botDir, 'avatar.png')
         const avatarSource =
           pair.local.avatar.kind === 'upload' && localAvatarFile && existsSync(localAvatarFile)

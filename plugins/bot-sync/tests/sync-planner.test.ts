@@ -320,29 +320,27 @@ async function seedRemote(fixture: Fixture): Promise<Record<string, string>> {
   return slugs
 }
 
-test('the catalog merges by identity and keeps same-name Bots apart', async () => {
+test('same-name Bots on both sides become one conflict entry instead of silently overwriting', async () => {
   const fixture = makeFixture(baseLocalBots())
   try {
-    const slugs = await seedRemote(fixture)
+    await seedRemote(fixture)
     const planner = makePlanner(fixture)
     const job = await planner.refresh(false)
     assert.equal(job.status, 'done')
     const bots = job.result?.bots ?? []
-    assert.equal(bots.length, 4, 'Reviewer, the second Reviewer, Writer and the remote-only Ghost')
-
-    const reviewers = bots.filter((bot) => bot.name === 'Reviewer')
-    assert.equal(reviewers.length, 2)
-    const primary = reviewers.find((bot) => bot.description === 'Reviews pull requests for correctness.')
-    assert.ok(primary)
-    assert.equal(primary.presence, 'both')
-    assert.equal(primary.remoteSlug, slugs.reviewer)
-    assert.equal(primary.status, 'synced')
-
-    const secondary = reviewers.find((bot) => bot.description === 'Writes release notes.')
-    assert.ok(secondary)
-    assert.equal(secondary.presence, 'both')
-    assert.equal(secondary.remoteSlug, slugs.reviewerAlt)
-    assert.notEqual(secondary.identityKey, primary.identityKey)
+    // The two local Reviewers plus the remote Reviewer all share one name → a single conflict entry,
+    // alongside Writer (both) and the remote-only Ghost.
+    assert.equal(bots.length, 3)
+    const reviewer = bots.find((bot) => bot.name === 'Reviewer')
+    assert.ok(reviewer)
+    assert.equal(reviewer.status, 'duplicate')
+    assert.ok(reviewer.duplicate)
+    assert.deepEqual([...reviewer.duplicate.localFolders].sort(), ['reviewer', 'reviewer-2'])
+    assert.equal(reviewer.duplicate.remoteDirs.length, 1)
+    await assert.rejects(
+      () => planner.getDiffOverview({ identityKey: reviewer.identityKey }),
+      /重名冲突/,
+    )
 
     const writer = bots.find((bot) => bot.name === 'Writer')
     assert.ok(writer)
@@ -376,7 +374,6 @@ test('the diff overview, file pages and previews stay inside the response budget
     const overview = await planner.getDiffOverview({ identityKey: writer.identityKey })
     assert.equal(overview.name, 'Writer')
     assert.equal(overview.soul.totalHunks, 1)
-    assert.equal(overview.soul.hunks[0].touchesIdentityParagraph, false)
     assert.equal(overview.files.total, 3)
     assert.equal(overview.meta.items.length, 2)
     assert.equal(overview.avatar.changed, true)
@@ -723,7 +720,7 @@ test('a push rejected by GitHub Push Protection reports push_protection and the 
   }
 })
 
-test('an identity change needs an explicit confirmation', async () => {
+test('changing the first paragraph is an ordinary change, never blocked as an identity edit', async () => {
   const localSoul = '# Wrap\n\nA description that\nwraps here.\n'
   const remoteSoul = '# Wrap\n\nA description\nthat wraps here.\n'
   const fixture = makeFixture([
@@ -740,20 +737,18 @@ test('an identity change needs an explicit confirmation', async () => {
     const wrap = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Wrap')
     assert.ok(wrap)
     const overview = await planner.getDiffOverview({ identityKey: wrap.identityKey })
-    const identityHunk = overview.soul.hunks.find((entry) => entry.touchesIdentityParagraph)
-    assert.ok(identityHunk, 'the line-wrap difference sits in the first paragraph')
+    assert.ok(overview.soul.hunks.length >= 1, 'the line-wrap difference is a normal SOUL hunk')
 
-    const refused = await planner.applySelection({
+    const applied = await planner.applySelection({
       identityKey: wrap.identityKey,
-      soulChoices: { [identityHunk.id]: 'remote-to-local' },
+      soulChoices: { [overview.soul.hunks[0].id]: 'remote-to-local' },
       fileChoices: {},
       metaChoices: SKIP_META,
       avatarChoice: 'skip',
       mcpChoices: {},
     })
-    assert.equal(refused.status, 'failed')
-    assert.equal(refused.error?.code, 'invalid_params')
-    assert.match(refused.error?.message ?? '', /一句话定位/)
+    assert.equal(applied.status, 'done')
+    assert.equal(readFileSync(join(fixture.botsRoot, 'wrap', 'SOUL.md'), 'utf8'), remoteSoul)
   } finally {
     fixture.cleanup()
   }
@@ -1142,7 +1137,7 @@ test('a local-to-remote selection pushes metadata and uploads the avatar', async
   }
 })
 
-test('a first-paragraph local-to-remote selection renames the remote directory with git mv', async () => {
+test('a stale old-slug remote directory is migrated to the new name-only slug on push', async () => {
   const localSoul = '# Wrap\n\nA description that\nwraps here.\n'
   const remoteSoul = '# Wrap\n\nA description\nthat wraps here.\n'
   const fixture = makeFixture([
@@ -1162,8 +1157,8 @@ test('a first-paragraph local-to-remote selection renames the remote directory w
     const wrap = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Wrap')
     assert.ok(wrap)
     const overview = await planner.getDiffOverview({ identityKey: wrap.identityKey })
-    const hunk = overview.soul.hunks.find((entry) => entry.touchesIdentityParagraph)
-    assert.ok(hunk, 'the line-wrap difference sits in the first paragraph')
+    const hunk = overview.soul.hunks[0]
+    assert.ok(hunk)
 
     const applied = await planner.applySelection({
       identityKey: wrap.identityKey,
@@ -1172,7 +1167,6 @@ test('a first-paragraph local-to-remote selection renames the remote directory w
       metaChoices: SKIP_META,
       avatarChoice: 'skip',
       mcpChoices: {},
-      confirmIdentityChange: true,
     })
     assert.equal(applied.status, 'done')
     assert.ok(applied.result?.remotePushedSha)
@@ -1386,7 +1380,7 @@ test('bootstrap reads local state without starting a network clone', async () =>
   try {
     const planner = makePlanner(fixture)
     const extras = await planner.getBootstrapExtras()
-    assert.equal(extras.bots.length, 3)
+    assert.equal(extras.bots.length, 2)
     assert.equal(extras.activeJob, null)
     assert.equal(existsSync(join(fixture.root, 'planner-cache')), false)
   } finally {
@@ -2682,6 +2676,368 @@ test('a server without a usable url is never offered as a header target', async 
       overview.mcp.localHttpServers.map((server) => server.serverName),
       ['ux-audit'],
     )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// --- name-only identity: same-name pairing, duplicate conflicts and slug guards ------------------
+
+test('a local and remote Bot sharing a name but not a first paragraph is one Bot that syncs', async () => {
+  const fixture = makeFixture([
+    { id: 'bot-xray', name: 'Xray', folder: 'xray', agent: 'pi', soul: '# Xray\n\nLocal one-liner.\n', avatar: 'mascot:A1' },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    await seedRemoteBot(engine, { name: 'Xray', soul: '# Xray\n\nRemote one-liner.\n' })
+    await engine.commitAndPush('seed xray')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bots = refreshed.result?.bots ?? []
+    assert.equal(bots.length, 1, 'the same name is one Bot despite different first paragraphs')
+    assert.equal(bots[0].name, 'Xray')
+    assert.equal(bots[0].presence, 'both')
+    assert.equal(bots[0].status, 'modified')
+    const overview = await planner.getDiffOverview({ identityKey: bots[0].identityKey })
+    assert.ok(overview.soul.hunks.length >= 1, 'the first-paragraph difference is an ordinary hunk')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('two local Bots with the same name become one blocked conflict entry while other Bots stay usable', async () => {
+  const fixture = makeFixture([
+    { id: 'bot-twin-a', name: 'Twin', folder: 'twin-a', agent: 'pi', soul: '# Twin\n\nFirst.\n', avatar: 'mascot:A1' },
+    { id: 'bot-twin-b', name: 'Twin', folder: 'twin-b', agent: 'pi', soul: '# Twin\n\nSecond.\n', avatar: 'mascot:A1' },
+    { id: 'bot-okay', name: 'Okay', folder: 'okay', agent: 'pi', soul: '# Okay\n\nFine.\n', avatar: 'mascot:A1' },
+  ])
+  try {
+    const planner = makePlanner(fixture)
+    const extras = await planner.getBootstrapExtras()
+    const bots = extras.bots
+    const twin = bots.find((bot) => bot.name === 'Twin')
+    assert.ok(twin)
+    assert.equal(twin.status, 'duplicate')
+    assert.deepEqual([...(twin.duplicate?.localFolders ?? [])].sort(), ['twin-a', 'twin-b'])
+    assert.equal(twin.duplicate?.remoteDirs.length, 0)
+    await assert.rejects(() => planner.getDiffOverview({ identityKey: twin.identityKey }), /重名冲突/)
+    await assert.rejects(
+      () => planner.setBotEnabled({ identityKey: twin.identityKey, enabled: true }),
+      /重名冲突/,
+    )
+    const okay = bots.find((bot) => bot.name === 'Okay')
+    assert.ok(okay)
+    assert.equal(okay.status, 'local-only', 'an unrelated Bot still loads normally')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('two remote directories with the same manifest name become one blocked conflict entry', async () => {
+  const fixture = makeFixture([])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    const mk = (dir: string, soul: string): void => {
+      engine.writeFile(`bots/${dir}/SOUL.md`, soul)
+      const identity = computeBotIdentity('Twin', soul)
+      engine.writeFile(
+        `bots/${dir}/manifest.json`,
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            identity: {
+              name: 'Twin',
+              description: identity.description,
+              specialty: identity.specialty,
+              identityKey: identity.identityKey,
+            },
+            meta: { agent: 'pi' },
+            avatar: { kind: 'none', value: null, color: null, outfit: null, revision: 0 },
+            updatedAt: new Date(0).toISOString(),
+          },
+          null,
+          2,
+        )}\n`,
+      )
+    }
+    mk('twin-old-a', '# Twin\n\nAlpha copy.\n')
+    mk('twin-old-b', '# Twin\n\nBeta copy.\n')
+    await engine.commitAndPush('seed twins')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const twin = (refreshed.result?.bots ?? []).find((bot) => bot.name === 'Twin')
+    assert.ok(twin)
+    assert.equal(twin.status, 'duplicate')
+    assert.deepEqual([...(twin.duplicate?.remoteDirs ?? [])].sort(), ['bots/twin-old-a', 'bots/twin-old-b'])
+    await assert.rejects(
+      () => planner.setBotEnabled({ identityKey: twin.identityKey, enabled: true }),
+      /重名冲突/,
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('publishing a local Bot refuses to overwrite another Bot already at the same slug', async () => {
+  const bots = baseLocalBots()
+  const soloSoul = '# Solo\n\nSolo only.\n'
+  bots.push({ id: 'bot-solo', name: 'Solo', folder: 'solo', agent: 'pi', soul: soloSoul, avatar: 'mascot:A1' })
+  const fixture = makeFixture(bots)
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    const soloSlug = deriveRemoteSlug('Solo', computeBotIdentity('Solo', soloSoul).identityKey)
+    const intruderSoul = '# Intruder\n\nNot Solo.\n'
+    const intruder = computeBotIdentity('Intruder', intruderSoul)
+    engine.writeFile(`bots/${soloSlug}/SOUL.md`, intruderSoul)
+    engine.writeFile(
+      `bots/${soloSlug}/manifest.json`,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          identity: {
+            name: 'Intruder',
+            description: intruder.description,
+            specialty: intruder.specialty,
+            identityKey: intruder.identityKey,
+          },
+          meta: { agent: 'pi' },
+          avatar: { kind: 'none', value: null, color: null, outfit: null, revision: 0 },
+          updatedAt: new Date(0).toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+    )
+    await engine.commitAndPush('plant intruder')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const solo = (refreshed.result?.bots ?? []).find((bot) => bot.name === 'Solo')
+    assert.ok(solo)
+    assert.equal(solo.presence, 'local-only')
+    const result = await planner.publishLocalBot({ identityKey: solo.identityKey })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error?.code, 'duplicate_conflict')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a rename push refuses to overwrite a remote directory that already belongs to another Bot', async () => {
+  const localSoul = '# Wrap\n\nA description that\nwraps here.\n'
+  const remoteSoul = '# Wrap\n\nA description\nthat wraps here.\n'
+  const fixture = makeFixture([
+    { id: 'bot-wrap', name: 'Wrap', folder: 'wrap', agent: 'pi', soul: localSoul, avatar: 'mascot:A1' },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    const slug = await seedRemoteBot(engine, { name: 'Wrap', soul: remoteSoul })
+    await engine.commitAndPush('seed wrap')
+    await engine.syncPull()
+    await engine.movePath(`bots/${slug}`, 'bots/wrap-stale')
+    const nextSlug = deriveRemoteSlug('Wrap', computeBotIdentity('Wrap', localSoul).identityKey)
+    const otherSoul = '# Other\n\nOther bot.\n'
+    const other = computeBotIdentity('Other', otherSoul)
+    engine.writeFile(`bots/${nextSlug}/SOUL.md`, otherSoul)
+    engine.writeFile(
+      `bots/${nextSlug}/manifest.json`,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          identity: {
+            name: 'Other',
+            description: other.description,
+            specialty: other.specialty,
+            identityKey: other.identityKey,
+          },
+          meta: { agent: 'pi' },
+          avatar: { kind: 'none', value: null, color: null, outfit: null, revision: 0 },
+          updatedAt: new Date(0).toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+    )
+    await engine.commitAndPush('plant other')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const wrap = (refreshed.result?.bots ?? []).find((bot) => bot.name === 'Wrap')
+    assert.ok(wrap)
+    const overview = await planner.getDiffOverview({ identityKey: wrap.identityKey })
+    const result = await planner.applySelection({
+      identityKey: wrap.identityKey,
+      soulChoices: { [overview.soul.hunks[0].id]: 'local-to-remote' },
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: {},
+    })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error?.code, 'duplicate_conflict')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// --- review round 1: duplicate entry-point guards, dirty-dir/symlink write guards, refresh warnings --
+
+test('every read/write entry refuses a duplicate identity except the avatar thumbnail', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  try {
+    await seedRemote(fixture)
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const dup = (refreshed.result?.bots ?? []).find((bot) => bot.name === 'Reviewer')
+    assert.ok(dup)
+    assert.equal(dup.status, 'duplicate')
+    const key = dup.identityKey
+
+    await assert.rejects(() => planner.getFilePage({ identityKey: key, offset: 0, limit: 10 }), /重名冲突/)
+    await assert.rejects(() => planner.getFilePreview({ identityKey: key, relPath: 'SOUL.md' }), /重名冲突/)
+    await assert.rejects(() => planner.getLocalHttpMcpHeaders({ identityKey: key }), /重名冲突/)
+    await assert.rejects(
+      () => planner.saveLocalHttpMcpHeaders({ identityKey: key, serverName: 'x', headers: {} }),
+      /重名冲突/,
+    )
+
+    const applied = await planner.applySelection({
+      identityKey: key,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: {},
+    })
+    assert.equal(applied.status, 'failed')
+    assert.equal(applied.error?.code, 'duplicate_conflict')
+
+    const published = await planner.publishLocalBot({ identityKey: key })
+    assert.equal(published.status, 'failed')
+    assert.equal(published.error?.code, 'duplicate_conflict')
+
+    const deleted = await planner.deleteRemoteBot({ identityKey: key, confirmDeleteRemote: true })
+    assert.equal(deleted.status, 'failed')
+    assert.equal(deleted.error?.code, 'duplicate_conflict')
+
+    // The list still needs a thumbnail: getAvatarChunk is the one allowed duplicate read.
+    const chunk = await planner.getAvatarChunk({ identityKey: key, side: 'local', chunkIndex: 0 })
+    assert.equal(chunk.available, false, 'a mascot Reviewer has no uploaded avatar file, but the read is allowed')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('refresh surfaces the duplicate-name warning', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  try {
+    await seedRemote(fixture)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    assert.equal(job.status, 'done')
+    const warnings = job.result?.warnings ?? []
+    assert.ok(
+      warnings.some((warning) => warning.includes('重名冲突')),
+      'refresh must carry the duplicate-name warning instead of dropping it',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+async function seedWrapStale(
+  fixture: Fixture,
+  localSoul: string,
+  remoteSoul: string,
+): Promise<{ nextSlug: string }> {
+  const engine = seedEngine(fixture)
+  await engine.ensureClone()
+  const slug = await seedRemoteBot(engine, { name: 'Wrap', soul: remoteSoul })
+  await engine.commitAndPush('seed wrap')
+  await engine.syncPull()
+  await engine.movePath(`bots/${slug}`, 'bots/wrap-stale')
+  const nextSlug = deriveRemoteSlug('Wrap', computeBotIdentity('Wrap', localSoul).identityKey)
+  return { nextSlug }
+}
+
+test('a rename push refuses a dirty target directory without a manifest instead of nesting into it', async () => {
+  const localSoul = '# Wrap\n\nA description that\nwraps here.\n'
+  const remoteSoul = '# Wrap\n\nA description\nthat wraps here.\n'
+  const fixture = makeFixture([
+    { id: 'bot-wrap', name: 'Wrap', folder: 'wrap', agent: 'pi', soul: localSoul, avatar: 'mascot:A1' },
+  ])
+  try {
+    const { nextSlug } = await seedWrapStale(fixture, localSoul, remoteSoul)
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    engine.writeFile(`bots/${nextSlug}/stray.txt`, 'stray\n')
+    await engine.commitAndPush('plant a dirty directory without a manifest')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const wrap = (refreshed.result?.bots ?? []).find((bot) => bot.name === 'Wrap')
+    assert.ok(wrap)
+    const overview = await planner.getDiffOverview({ identityKey: wrap.identityKey })
+    const result = await planner.applySelection({
+      identityKey: wrap.identityKey,
+      soulChoices: { [overview.soul.hunks[0].id]: 'local-to-remote' },
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: {},
+    })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error?.code, 'duplicate_conflict')
+
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    assert.equal(check.readFile(`bots/${nextSlug}/stray.txt`), 'stray\n', 'the dirty directory is left untouched')
+    assert.equal(check.readFile(`bots/${nextSlug}/wrap-stale/SOUL.md`), null, 'nothing was nested into the dirty dir')
+    assert.ok(check.readFile('bots/wrap-stale/SOUL.md'), 'the source directory still exists')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a rename push refuses when the target slug path is a committed symlink', async () => {
+  const localSoul = '# Wrap\n\nA description that\nwraps here.\n'
+  const remoteSoul = '# Wrap\n\nA description\nthat wraps here.\n'
+  const fixture = makeFixture([
+    { id: 'bot-wrap', name: 'Wrap', folder: 'wrap', agent: 'pi', soul: localSoul, avatar: 'mascot:A1' },
+  ])
+  try {
+    const { nextSlug } = await seedWrapStale(fixture, localSoul, remoteSoul)
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    symlinkSync('wrap-stale', join(engine.cacheDir, 'bots', nextSlug))
+    await engine.commitAndPush('plant a symlink at the target slug')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const wrap = (refreshed.result?.bots ?? []).find((bot) => bot.name === 'Wrap')
+    assert.ok(wrap)
+    const overview = await planner.getDiffOverview({ identityKey: wrap.identityKey })
+    const result = await planner.applySelection({
+      identityKey: wrap.identityKey,
+      soulChoices: { [overview.soul.hunks[0].id]: 'local-to-remote' },
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: {},
+    })
+    assert.equal(result.status, 'failed')
+    assert.equal(result.error?.code, 'duplicate_conflict')
+
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    assert.ok(check.readFile('bots/wrap-stale/SOUL.md'), 'the source directory still exists')
+    assert.equal(check.readFile(`bots/${nextSlug}/SOUL.md`), null, 'the symlinked target is never written through')
   } finally {
     fixture.cleanup()
   }

@@ -24,7 +24,6 @@ import {
   selectDiffTabCounts,
   selectFilterCounts,
   selectHeadersDirty,
-  selectNeedsIdentityConfirmation,
   selectSelectionSummary,
   selectSubmitGate,
   selectVisibleBots,
@@ -82,6 +81,7 @@ const STATUS_LABELS: Record<BotSyncStatus, { text: string; tone: Tone }> = {
   'pending-update': { text: '待更新', tone: 'warning' },
   'pending-delete': { text: '待删除', tone: 'warning' },
   conflict: { text: '冲突', tone: 'danger' },
+  duplicate: { text: '重名冲突', tone: 'danger' },
 }
 
 const DIRECTION_LABELS: Record<SyncDirection, string> = {
@@ -322,9 +322,6 @@ function renderHunks(
 ): string {
   return hunks
     .map((hunk) => {
-      const identity = hunk.touchesIdentityParagraph
-        ? `<span class="bs-badge bs-badge-warning">身份段落</span>`
-        : ''
       const direction: SyncDirection = withSegments ? (choices[hunk.id] ?? 'skip') : 'skip'
       const pick =
         direction === 'remote-to-local'
@@ -337,11 +334,10 @@ function renderHunks(
         : ''
       const lines = hunk.lines.map(renderDiffLine).join('')
       const segment = withSegments ? renderSegment('direction', 'soul', hunk.id, direction) : ''
-      return `<section class="bs-hunk${hunk.touchesIdentityParagraph ? ' bs-hunk-identity' : ''}${pick ? pick.className : ''}">
+      return `<section class="bs-hunk${pick ? pick.className : ''}">
   <div class="bs-hunk-head">
     <code class="bs-hunk-header">${esc(hunk.header)}</code>
     <span class="bs-hunk-range">${esc(renderHunkRange(hunk, rangeSide))}</span>
-    ${identity}
     ${result}
     ${segment}
   </div>
@@ -494,6 +490,7 @@ function renderBotConfirm(state: PanelState, bot: BotListItem): string {
 
 function renderBotCard(state: PanelState, bot: BotListItem): string {
   const counts = bot.diffCounts
+  const duplicate = bot.duplicate
   const summaryParts = [
     counts.soulHunks > 0 ? `SOUL ${counts.soulHunks} 块` : '',
     counts.filesChanged > 0 ? `文件 ${counts.filesChanged}` : '',
@@ -501,43 +498,55 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
     counts.avatarChanged ? '头像' : '',
     counts.mcpServers > 0 ? `MCP ${counts.mcpServers}` : '',
   ].filter(Boolean)
-  const summary = summaryParts.length > 0 ? summaryParts.join(' · ') : '双端一致'
+  const summary = duplicate
+    ? `重名冲突：本机 ${duplicate.localFolders.length} 个 / 远端 ${duplicate.remoteDirs.length} 个目录`
+    : summaryParts.length > 0
+      ? summaryParts.join(' · ')
+      : '双端一致'
   const status = STATUS_LABELS[bot.status] ?? { text: bot.status, tone: 'muted' as BadgeTone }
   const description = bot.specialty ?? bot.description ?? '没有一句话定位'
+  const duplicatePaths = duplicate
+    ? [
+        ...duplicate.localFolders.map((folder) => `本机 ${folder}`),
+        ...duplicate.remoteDirs.map((dir) => `远端 ${dir}`),
+      ]
+    : []
   const actions: string[] = []
-  if (bot.presence === 'both') {
-    actions.push(
-      `<button type="button" class="bs-btn bs-btn-sm bs-btn-primary" data-action="view-diff" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>查看差异</button>`,
-    )
-  }
-  if (bot.presence === 'local-only') {
-    actions.push(
-      `<button type="button" class="bs-btn bs-btn-sm" data-action="publish" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>发布到远端</button>`,
-    )
-    if ((bot.localHttpMcpCount ?? 0) > 0) {
+  if (!duplicate) {
+    if (bot.presence === 'both') {
       actions.push(
-        `<button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="headers-open-bot" data-id="${esc(bot.identityKey)}" data-focus-key="headers-open:list:${esc(bot.identityKey)}"${renderJobButtonState(state)}>同步请求头</button>`,
+        `<button type="button" class="bs-btn bs-btn-sm bs-btn-primary" data-action="view-diff" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>查看差异</button>`,
+      )
+    }
+    if (bot.presence === 'local-only') {
+      actions.push(
+        `<button type="button" class="bs-btn bs-btn-sm" data-action="publish" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>发布到远端</button>`,
+      )
+      if ((bot.localHttpMcpCount ?? 0) > 0) {
+        actions.push(
+          `<button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="headers-open-bot" data-id="${esc(bot.identityKey)}" data-focus-key="headers-open:list:${esc(bot.identityKey)}"${renderJobButtonState(state)}>同步请求头</button>`,
+        )
+      }
+    }
+    if (bot.presence === 'remote-only') {
+      actions.push(
+        `<button type="button" class="bs-btn bs-btn-sm bs-btn-primary" data-action="enable-pull" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>启用并拉取</button>`,
+      )
+    }
+    if (bot.presence === 'both' || bot.presence === 'remote-only') {
+      actions.push(
+        `<button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="remote-delete-open" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>从远端移除</button>`,
       )
     }
   }
-  if (bot.presence === 'remote-only') {
-    actions.push(
-      `<button type="button" class="bs-btn bs-btn-sm bs-btn-primary" data-action="enable-pull" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>启用并拉取</button>`,
-    )
-  }
-  if (bot.presence === 'both' || bot.presence === 'remote-only') {
-    actions.push(
-      `<button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="remote-delete-open" data-id="${esc(bot.identityKey)}"${renderJobButtonState(state)}>从远端移除</button>`,
-    )
-  }
   const checked = (bot.enabledLocally && bot.pendingOpKind !== 'delete-bot') || bot.pendingOpKind === 'create-bot'
   const checkedAttr = checked ? ' checked' : ''
-  const checkLabel = checked ? '本机已启用' : '勾选即在本机启用并拉取'
-  const folderHint = bot.localFolder ?? bot.remoteSlug ?? ''
+  const checkLabel = duplicate ? '重名冲突，无法同步' : checked ? '本机已启用' : '勾选即在本机启用并拉取'
+  const folderHint = duplicate ? '' : bot.localFolder ?? bot.remoteSlug ?? ''
   return `<article class="bs-bot">
   <div class="bs-bot-head">
     <label class="bs-check" title="${esc(checkLabel)}">
-      <input type="checkbox" data-action="toggle-bot" data-id="${esc(bot.identityKey)}"${checkedAttr} aria-label="启用「${esc(bot.name)}」">
+      <input type="checkbox" data-action="toggle-bot" data-id="${esc(bot.identityKey)}"${checkedAttr}${duplicate ? ' disabled' : ''} aria-label="启用「${esc(bot.name)}」">
     </label>
     ${renderAvatarBadge(bot.avatar, 'sm', avatarUrlForBot(state, bot))}
     <div class="bs-bot-main">
@@ -547,8 +556,9 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
     </div>
     <div class="bs-bot-side">${badge(status.tone, status.text)}</div>
   </div>
+  ${duplicate ? callout('warning', '重名冲突', `<p>检测到 ${duplicatePaths.length} 个同名 Bot（${esc(duplicatePaths.join('、'))}）。请先重命名或清理重复项后再同步。</p>`) : ''}
   <div class="bs-bot-actions">${actions.join('')}</div>
-  ${renderBotConfirm(state, bot)}
+  ${duplicate ? '' : renderBotConfirm(state, bot)}
 </article>`
 }
 
@@ -713,7 +723,7 @@ function renderSoulTab(diff: DiffState): string {
       callout(
         'warning',
         '检测到孤立回车符',
-        '<p>SOUL.md 中存在单独的 <code class="bs-mono">\\r</code>，Orca 读取一句话定位时不会把它归一为换行，请谨慎选择身份段落的改动。</p>',
+        '<p>SOUL.md 中存在单独的 <code class="bs-mono">\\r</code>，Orca 读取一句话定位时不会把它归一为换行，请谨慎处理包含该段落的文本改动。</p>',
       ),
     )
   }
@@ -1074,15 +1084,6 @@ function renderDiffView(state: PanelState): string {
     const on = diff.tab === tab
     return `<button type="button" class="bs-tab${on ? ' bs-tab-on' : ''}" role="tab" id="bs-tab-${tab}" aria-selected="${on ? 'true' : 'false'}" aria-controls="bs-tabpanel" data-action="tab" data-tab="${tab}">${esc(TAB_LABELS[tab])} <span class="bs-tab-count">${counts[tab]}</span></button>`
   }).join('')
-  const identityWarning = selectNeedsIdentityConfirmation(diff)
-    ? `<div class="bs-banner bs-banner-warning" role="alert">
-  <div class="bs-banner-main">
-    <p class="bs-banner-title">这次选择会改动 Bot 的一句话定位</p>
-    <p class="bs-hint">所选差异块覆盖了 SOUL.md 的首个非标题段落，Orca 会用该段落作为 Bot 的 identity 描述。确认后才会提交。</p>
-    <label class="bs-check bs-check-inline"><input type="checkbox" data-action="identity-confirm"${diff.identityConfirmed ? ' checked' : ''}> 我已确认接受该身份描述变更</label>
-  </div>
-</div>`
-    : ''
   const gate = selectSubmitGate(state)
   const summary = selectSelectionSummary(diff)
   const disabledReason = gate.ok ? '' : gate.reason
@@ -1103,7 +1104,6 @@ ${renderError(state)}
   <button type="button" class="bs-btn bs-btn-sm" data-action="preset" data-preset="skip">全部跳过</button>
 </div>
 <p class="bs-hint">预设只作用于当前已加载的差异项。</p>
-${identityWarning}
 <div class="bs-tabs" role="tablist" aria-label="差异分类">${tabs}</div>
 <section class="bs-tabpanel" id="bs-tabpanel" role="tabpanel" aria-labelledby="bs-tab-${diff.tab}" data-scroll-key="tabpanel">
 ${renderDiffBody(diff)}

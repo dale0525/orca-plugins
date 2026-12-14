@@ -6,11 +6,13 @@ import {
   computeBotIdentity,
   computeIdentityKey,
   deriveRemoteSlug,
+  normalizeIdentityName,
   paragraphsOf,
   soulDescription,
   soulSpecialty,
   validatePortableRelPath,
 } from '../src/core/identity.ts'
+import { identityKeyOf } from '../src/helper/apply-helper.mjs'
 
 test('paragraphsOf folds CRLF, trims the whole text and joins wrapped lines', () => {
   assert.deepEqual(paragraphsOf('# Title\r\n\r\nHello\r\n  world\r\n'), ['# Title', 'Hello world'])
@@ -56,16 +58,34 @@ test('soulSpecialty truncates at 120 code points and prefers a space past the mi
   assert.equal(soulSpecialty(''), null)
 })
 
-test('same name with a different first paragraph yields a different identity and slug', () => {
+test('the first paragraph no longer changes identity or slug: same name wins', () => {
   const a = computeBotIdentity('Reviewer', '# Reviewer\n\nReviews pull requests.')
   const b = computeBotIdentity('Reviewer', '# Reviewer\n\nWrites release notes.')
-  assert.notEqual(a.identityKey, b.identityKey)
-  assert.equal(a.identityKey, computeIdentityKey('Reviewer', 'Reviews pull requests.'))
+  assert.equal(a.identityKey, b.identityKey)
+  assert.equal(a.identityKey, computeIdentityKey('Reviewer'))
   assert.match(a.identityKey, /^[0-9a-f]{64}$/)
   const slugA = deriveRemoteSlug(a.name, a.identityKey)
   const slugB = deriveRemoteSlug(b.name, b.identityKey)
-  assert.notEqual(slugA, slugB)
+  assert.equal(slugA, slugB)
   assert.match(slugA, /^reviewer-[0-9a-f]{8}$/)
+})
+
+test('different names yield different identity keys', () => {
+  assert.notEqual(computeIdentityKey('Reviewer'), computeIdentityKey('Writer'))
+})
+
+test('identity normalises surrounding whitespace and Unicode NFD/NFC', () => {
+  const composed = 'Caf\u00e9'
+  const decomposed = 'Cafe\u0301'
+  assert.notEqual(composed, decomposed)
+  assert.equal(computeIdentityKey(composed), computeIdentityKey(decomposed))
+  assert.equal(normalizeIdentityName('  Caf\u00e9  '), 'Caf\u00e9')
+  assert.equal(computeIdentityKey('  Caf\u00e9  '), computeIdentityKey('Caf\u00e9'))
+  assert.equal(computeIdentityKey(' \u7f51\u6587\u4f5c\u5bb6 '), computeIdentityKey('\u7f51\u6587\u4f5c\u5bb6'))
+})
+
+test('identity stays case-sensitive', () => {
+  assert.notEqual(computeIdentityKey('Reviewer'), computeIdentityKey('reviewer'))
 })
 
 test('identity ignores surrounding whitespace in the name', () => {
@@ -122,4 +142,39 @@ test('allocateUniqueFolder walks base, base-2 … and falls back to a short id',
     allocateUniqueFolder('bot', { taken: [...taken, 'bot-abc12345'], shortId: () => 'abc12345' }),
     'bot-abc12345-1',
   )
+})
+
+test('identity handles empty, whitespace-only, emoji, control and very long names deterministically', () => {
+  assert.equal(computeIdentityKey(''), computeIdentityKey('   '), 'empty and whitespace-only names share the empty identity')
+  assert.match(computeIdentityKey(''), /^[0-9a-f]{64}$/)
+  assert.notEqual(computeIdentityKey('🚀 Bot'), computeIdentityKey('🛰 Bot'))
+  const long = 'x'.repeat(5000)
+  assert.equal(computeIdentityKey(long), computeIdentityKey(`  ${long}  `))
+  assert.equal(computeIdentityKey('a\u0001b'), computeIdentityKey('a\u0001b'))
+  assert.match(computeIdentityKey(long), /^[0-9a-f]{64}$/)
+})
+
+test('computeIdentityKey (worker) and identityKeyOf (helper) are byte-for-byte identical', () => {
+  const samples = [
+    'Reviewer',
+    '  Writer  ',
+    'Café',
+    'Cafe\u0301',
+    '网文作家',
+    '🚀🛰',
+    '',
+    '   ',
+    'x'.repeat(300),
+    'a\u0001b',
+  ]
+  for (const name of samples) {
+    assert.equal(computeIdentityKey(name), identityKeyOf(name), `mismatch for ${JSON.stringify(name)}`)
+  }
+})
+
+test('identityKeyOf tolerates non-string input safely', () => {
+  assert.equal(identityKeyOf(undefined), computeIdentityKey(''))
+  assert.equal(identityKeyOf(null), computeIdentityKey(''))
+  assert.equal(identityKeyOf(123), computeIdentityKey('123'))
+  assert.equal(identityKeyOf('  X  '), computeIdentityKey('X'))
 })
