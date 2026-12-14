@@ -235,7 +235,6 @@ declare module 'orca' {
         avatarChoice: SyncDirection
         mcpChoices: Record<string, SyncDirection>
         manualMagpiePort?: number
-        confirmIdentityChange?: boolean
         commitMessage?: string
       }
       output: SyncJobEnvelope<{

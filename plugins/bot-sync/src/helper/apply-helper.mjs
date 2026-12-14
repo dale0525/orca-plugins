@@ -68,9 +68,6 @@ const BOT_AGENTS = new Set([
   'dsh',
   'qoder-cn',
 ])
-const STARTER_LINE =
-  /^Describe .+ here: what it is for, how it talks, and what it must never do\.$/
-
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
 function isAlive(pid) {
@@ -95,22 +92,8 @@ function sha256(text) {
   return createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex')
 }
 
-function paragraphsOf(soul) {
-  return soul
-    .replace(/\r\n/g, '\n')
-    .trim()
-    .split(/\n\s*\n/)
-    .map((paragraph) => paragraph.replace(/\s*\n\s*/g, ' ').trim())
-    .filter(Boolean)
-}
-
-function soulDescription(soul) {
-  const paragraph = paragraphsOf(soul).find((entry) => !entry.startsWith('#'))
-  return paragraph && !STARTER_LINE.test(paragraph) ? paragraph : null
-}
-
-function identityKeyOf(name, soul) {
-  return sha256(JSON.stringify([String(name).trim(), soulDescription(soul) ?? '']))
+export function identityKeyOf(name) {
+  return sha256(JSON.stringify([String(name ?? '').trim().normalize('NFC')]))
 }
 
 function readJson(file, fallback = null) {
@@ -336,22 +319,17 @@ export async function quitOrca(job, log, deps = {}) {
 }
 
 /**
- * A Bot that is not the queued target but already carries its `identityKey`, e.g. because Orca gave
- * an externally created duplicate the folder `<targetFolder>-2`. Needs the Bot root to read `SOUL.md`.
+ * A Bot that is not the queued target but already shares its `identityKey` (the same name), e.g.
+ * because Orca gave an externally created duplicate the folder `<targetFolder>-2`. Identity is the
+ * name alone, so no SOUL.md read is needed.
  */
-function findIdentityDuplicate(bots, deletedBotIds, botsRoot, identityKey, targetFolder) {
+function findIdentityDuplicate(bots, deletedBotIds, identityKey, targetFolder) {
   for (const bot of bots) {
     if (!bot || typeof bot.id !== 'string' || deletedBotIds.has(bot.id)) continue
     if (typeof bot.folder !== 'string' || !FOLDER_RE.test(bot.folder)) continue
     // The staged folder of the queued create carries the remote SOUL.md but no Bot record.
     if (bot.folder === targetFolder) continue
-    let soul = null
-    try {
-      soul = readFileSync(join(botsRoot, bot.folder, 'SOUL.md'), 'utf8')
-    } catch {
-      continue
-    }
-    if (identityKeyOf(bot.name, soul) === identityKey) return bot
+    if (identityKeyOf(bot.name) === identityKey) return bot
   }
   return null
 }
@@ -409,14 +387,12 @@ export function findTargetConflict(ops, bots, baselines, botsRoot) {
       if (occupant && !deletedBotIds.has(occupant.id)) {
         return `folder ${baseline.targetFolder} is already used by another Bot`
       }
-      if (typeof baseline.identityKey === 'string' && baseline.identityKey && botsRoot) {
-        const duplicate = findIdentityDuplicate(
-          bots,
-          deletedBotIds,
-          botsRoot,
-          baseline.identityKey,
-          baseline.targetFolder,
-        )
+      const identityCandidates = [identityKeyOf(op.botName)]
+      if (typeof baseline.identityKey === 'string' && baseline.identityKey) {
+        identityCandidates.push(baseline.identityKey)
+      }
+      for (const identityKey of identityCandidates) {
+        const duplicate = findIdentityDuplicate(bots, deletedBotIds, identityKey, baseline.targetFolder)
         if (duplicate) {
           return `Bot ${duplicate.id} already has the identity of the queued create of ${op.botName}`
         }
@@ -478,6 +454,13 @@ export function botFromCreateOp(op, job, group, existingBots) {
     throw new Error(`folder ${folder} is already used by another Bot`)
   }
   const name = sanitizeBotName(op.botName)
+  if (
+    existingBots.some(
+      (bot) => bot && typeof bot.name === 'string' && identityKeyOf(bot.name) === identityKeyOf(name),
+    )
+  ) {
+    throw new Error(`Bot「${name}」与已存在的 Bot 同名，无法创建重复身份`)
+  }
   const agent = typeof meta.agent === 'string' && BOT_AGENTS.has(meta.agent) ? meta.agent : 'pi'
   const sidebarOrder = existingBots.reduce(
     (highest, bot) => Math.max(highest, Number(bot && bot.sidebarOrder) || 0),
@@ -720,21 +703,42 @@ function finaliseDirectories(job, ops, log) {
       log(`delete-bot ${op.botName}: refused, folder is outside the Bot root`)
       continue
     }
-    const botJson = readJson(join(targetDir, 'bot.json'))
-    let owned = false
-    if (botJson && typeof botJson === 'object') {
-      owned = op.botId !== undefined && botJson.id === op.botId
-    } else {
-      const soulFile = join(targetDir, 'SOUL.md')
-      if (existsSync(soulFile)) {
-        try {
-          owned = identityKeyOf(op.botName, readFileSync(soulFile, 'utf8')) === op.identityKey
-        } catch {
-          owned = false
-        }
+    const botJsonPath = join(targetDir, 'bot.json')
+    // Gate 3: a valid, regular bot.json inside the folder whose id equals the queued Bot id is the
+    // ONLY proof of ownership. A missing bot.json is refused outright (there is no fallback); a
+    // symlinked, directory or invalid-JSON bot.json is refused instead of being trusted.
+    let botJsonStat
+    try {
+      botJsonStat = lstatSync(botJsonPath)
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        log(`delete-bot ${op.botName}: refused, bot.json is missing so the folder cannot be proven to belong to this Bot`)
+      } else {
+        log(`delete-bot ${op.botName}: refused, cannot stat bot.json: ${error && error.message}`)
       }
+      continue
     }
-    if (!owned) {
+    if (botJsonStat.isSymbolicLink() || !botJsonStat.isFile()) {
+      log(`delete-bot ${op.botName}: refused, bot.json is not a regular file`)
+      continue
+    }
+    let realBotJson
+    try {
+      realBotJson = realpathSync(botJsonPath)
+    } catch (error) {
+      log(`delete-bot ${op.botName}: refused, cannot resolve bot.json: ${error && error.message}`)
+      continue
+    }
+    if (dirname(realBotJson) !== realTarget) {
+      log(`delete-bot ${op.botName}: refused, bot.json is outside the Bot folder`)
+      continue
+    }
+    const botJson = readJson(realBotJson)
+    if (!botJson || typeof botJson !== 'object' || Array.isArray(botJson)) {
+      log(`delete-bot ${op.botName}: refused, bot.json is not a valid object`)
+      continue
+    }
+    if (typeof botJson.id !== 'string' || op.botId === undefined || botJson.id !== op.botId) {
       log(`delete-bot ${op.botName}: refused, the folder cannot be proven to belong to this Bot`)
       continue
     }

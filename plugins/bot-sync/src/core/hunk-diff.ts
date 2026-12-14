@@ -1,6 +1,5 @@
-// Line diff, hunk grouping and per-hunk reconstruction for SOUL.md. The output must survive a round
-// trip through `soulDescription()` untouched unless the person actually picked the paragraph hunk,
-// so everything here keeps the exact bytes of the lines it is not asked to change.
+// Line diff, hunk grouping and per-hunk reconstruction for SOUL.md. The output must preserve the
+// exact bytes of every line the person did not choose to change.
 import type { SoulDiffLine, SoulHunk, SyncDirection } from '../shared/types.ts'
 import { sha256Hex } from './identity.ts'
 
@@ -229,35 +228,6 @@ function changeBlocks(edits: LineEdit[]): ChangeBlock[] {
   return blocks
 }
 
-/** 0-based line range of the first paragraph that does not start with `#`, as `paragraphsOf` sees it. */
-export function firstNonHeadingParagraphRange(
-  lines: string[],
-): { start: number; end: number } | null {
-  let index = 0
-  while (index < lines.length) {
-    while (index < lines.length && lines[index].trim() === '') index += 1
-    if (index >= lines.length) return null
-    let end = index
-    while (end < lines.length && lines[end].trim() !== '') end += 1
-    const paragraph = lines
-      .slice(index, end)
-      .map((line) => line.replace(/\s*\n\s*/g, ' ').trim())
-      .join(' ')
-    if (!paragraph.startsWith('#')) return { start: index, end }
-    index = end
-  }
-  return null
-}
-
-function rangesOverlap(
-  a: { start: number; end: number } | null,
-  start: number,
-  end: number,
-): boolean {
-  if (!a) return false
-  return a.start < end && start < a.end
-}
-
 export function groupIntoHunks(
   edits: LineEdit[],
   local: DiffDocument,
@@ -275,8 +245,6 @@ export function groupIntoHunks(
       merged.push({ ...block })
     }
   }
-  const localParagraph = firstNonHeadingParagraphRange(local.lines)
-  const remoteParagraph = firstNonHeadingParagraphRange(remote.lines)
   return merged.map((block, index) => {
     const oldStartIndex = Math.max(0, block.oldStart - CONTEXT_LINES)
     const newStartIndex = Math.max(0, block.newStart - CONTEXT_LINES)
@@ -319,9 +287,6 @@ export function groupIntoHunks(
       newStart: newStartIndex + 1,
       newCount,
       header: `@@ -${oldStartIndex + 1},${oldCount} +${newStartIndex + 1},${newCount} @@`,
-      touchesIdentityParagraph:
-        rangesOverlap(localParagraph, oldStartIndex, oldEndIndex) ||
-        rangesOverlap(remoteParagraph, newStartIndex, newEndIndex),
       lines,
       oldStartIndex,
       newStartIndex,
@@ -329,10 +294,6 @@ export function groupIntoHunks(
       newLines,
     }
   })
-}
-
-export function detectIdentityImpact(hunks: SoulHunk[]): boolean {
-  return hunks.some((hunk) => hunk.touchesIdentityParagraph)
 }
 
 export function toPublicHunk(hunk: DiffHunk): SoulHunk {
@@ -343,7 +304,6 @@ export function toPublicHunk(hunk: DiffHunk): SoulHunk {
     newStart: hunk.newStart,
     newCount: hunk.newCount,
     header: hunk.header,
-    touchesIdentityParagraph: hunk.touchesIdentityParagraph,
     lines: hunk.lines,
   }
 }
@@ -354,9 +314,8 @@ function joinDocument(lines: string[], eol: Eol, trailingNewline: boolean): stri
 }
 
 /**
- * Rewrites one side from the other, hunk by hunk. A hunk nobody picked keeps the target's own lines,
- * so `soulDescription()` cannot drift by accident. `remote` output is always LF: the repository is
- * the shared, platform-neutral copy.
+ * Rewrites one side from the other, hunk by hunk. A hunk nobody picked keeps the target's own lines.
+ * `remote` output is always LF: the repository is the shared, platform-neutral copy.
  */
 export function reconstructTarget(
   local: DiffDocument,

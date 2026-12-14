@@ -110,14 +110,6 @@ test('nearby changes merge into one hunk with three lines of context', () => {
   assert.equal(CONTEXT_LINES, 3)
 })
 
-test('a hunk that covers the first paragraph is flagged as an identity change', () => {
-  const local = splitDocument(LOCAL_SOUL)
-  const remote = splitDocument(REMOTE_SOUL)
-  const hunks = groupIntoHunks(computeLineDiff(local, remote), local, remote)
-  assert.equal(hunks[0].touchesIdentityParagraph, true)
-  assert.equal(hunks[1].touchesIdentityParagraph, false)
-})
-
 test('reconstructTarget rewrites one side without touching the other', () => {
   const diff = diffSoul(LOCAL_SOUL, REMOTE_SOUL)
   const firstHunk = diff.hunks[0]
@@ -140,7 +132,7 @@ test('reconstructTarget pushes local lines into the repository with LF endings',
   const local = '# R\r\n\r\nOld description.\r\n\r\n## Body\r\n\r\nLocal body.\r\n'
   const remote = '# R\n\nOld description.\n\n## Body\n\nRemote body.\n'
   const diff = diffSoul(local, remote)
-  const bodyHunk = diff.hunks.find((hunk) => hunk.touchesIdentityParagraph === false)
+  const bodyHunk = diff.hunks[0]
   assert.ok(bodyHunk)
   const choices = { [bodyHunk.id]: 'local-to-remote' as const }
   const nextRemote = reconstructTarget(diff.local, diff.remote, diff.hunks, choices, 'remote')

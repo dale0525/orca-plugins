@@ -37,7 +37,7 @@ import {
   saveQueue,
   type ApplyJob,
 } from '../src/core/pending-queue.ts'
-import { soulDescription } from '../src/core/identity.ts'
+import { computeIdentityKey } from '../src/core/identity.ts'
 import type { PendingOp } from '../src/shared/types.ts'
 import {
   applyAvatarPatch,
@@ -989,7 +989,7 @@ test('a create-bot whose identityKey already exists on disk is a CAS conflict', 
   try {
     const alphaSoul = '# Alpha\n\nAlpha does a thing.\n'
     assert.equal(readFileSync(join(fixture.botsRoot, 'alpha-bot', 'SOUL.md'), 'utf8'), alphaSoul)
-    const identityKey = sha256(JSON.stringify(['Alpha', soulDescription(alphaSoul) ?? '']))
+    const identityKey = computeIdentityKey('Alpha')
     const snapshot = readLocalSnapshot(fixture.dbPath)
     const ops: PendingOp[] = [
       {
@@ -1009,10 +1009,10 @@ test('a create-bot whose identityKey already exists on disk is a CAS conflict', 
       String(findTargetConflict(ops, bots, baselines, fixture.botsRoot)),
       /Bot bot-alpha already has the identity of the queued create of Alpha/,
     )
-    assert.equal(
-      findTargetConflict(ops, bots, baselines),
-      null,
-      'without a Bot root the identity scan is skipped',
+    assert.match(
+      String(findTargetConflict(ops, bots, baselines)),
+      /Bot bot-alpha already has the identity of the queued create of Alpha/,
+      'the name-only identity scan no longer needs a Bot root',
     )
 
     // The case the folder check cannot see: the duplicate lives in a suffixed folder.
@@ -1355,6 +1355,129 @@ test('the helper refuses to delete a folder it cannot prove belongs to the Bot',
     assert.ok(existsSync(gammaDir), 'the folder stays when bot.json belongs to another Bot')
     const log = readFileSync(join(fixture.pluginDataDir, 'logs', 'apply.log'), 'utf8')
     assert.match(log, /refused, the folder cannot be proven to belong to this Bot/)
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('the helper refuses to delete a folder whose bot.json is missing', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const gammaDir = join(fixture.botsRoot, 'gamma-bot')
+    unlinkSync(join(gammaDir, 'bot.json'))
+    const deleteOp: PendingOp = {
+      id: 'op-delete-gamma',
+      kind: 'delete-bot',
+      identityKey: computeIdentityKey('Gamma'),
+      botName: 'Gamma',
+      botId: 'bot-gamma',
+      folderWorkspaceId: 'ws-gamma',
+      targetFolder: 'gamma-bot',
+      summary: '删除 Gamma',
+      createdAt: 0,
+    }
+    const jobPath = writeJob(fixture, orca.pid, { ops: [deleteOp] })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [deleteOp] })
+    await runHelper(jobPath)
+    await orca.exited
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as { status: string }
+    assert.equal(result.status, 'succeeded')
+    assert.ok(existsSync(gammaDir), 'a folder without bot.json is never deleted')
+    const log = readFileSync(join(fixture.pluginDataDir, 'logs', 'apply.log'), 'utf8')
+    assert.match(log, /bot\.json is missing so the folder cannot be proven/)
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('the helper refuses to delete a folder whose bot.json is a symlink', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const gammaDir = join(fixture.botsRoot, 'gamma-bot')
+    const botJson = join(gammaDir, 'bot.json')
+    unlinkSync(botJson)
+    symlinkSync(join(gammaDir, 'SOUL.md'), botJson)
+    const deleteOp: PendingOp = {
+      id: 'op-delete-gamma',
+      kind: 'delete-bot',
+      identityKey: computeIdentityKey('Gamma'),
+      botName: 'Gamma',
+      botId: 'bot-gamma',
+      folderWorkspaceId: 'ws-gamma',
+      targetFolder: 'gamma-bot',
+      summary: '删除 Gamma',
+      createdAt: 0,
+    }
+    const jobPath = writeJob(fixture, orca.pid, { ops: [deleteOp] })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [deleteOp] })
+    await runHelper(jobPath)
+    await orca.exited
+    assert.ok(existsSync(gammaDir), 'a symlinked bot.json never authorises deletion')
+    const log = readFileSync(join(fixture.pluginDataDir, 'logs', 'apply.log'), 'utf8')
+    assert.match(log, /bot\.json is not a regular file/)
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('the helper refuses to delete a folder whose bot.json is corrupt JSON', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const gammaDir = join(fixture.botsRoot, 'gamma-bot')
+    writeFileSync(join(gammaDir, 'bot.json'), '{ not valid json')
+    const deleteOp: PendingOp = {
+      id: 'op-delete-gamma',
+      kind: 'delete-bot',
+      identityKey: computeIdentityKey('Gamma'),
+      botName: 'Gamma',
+      botId: 'bot-gamma',
+      folderWorkspaceId: 'ws-gamma',
+      targetFolder: 'gamma-bot',
+      summary: '删除 Gamma',
+      createdAt: 0,
+    }
+    const jobPath = writeJob(fixture, orca.pid, { ops: [deleteOp] })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [deleteOp] })
+    await runHelper(jobPath)
+    await orca.exited
+    assert.ok(existsSync(gammaDir), 'corrupt bot.json never authorises deletion')
+    const log = readFileSync(join(fixture.pluginDataDir, 'logs', 'apply.log'), 'utf8')
+    assert.match(log, /bot\.json is not a valid object/)
+  } finally {
+    orca.exited.catch(() => undefined)
+    fixture.cleanup()
+  }
+})
+
+test('the helper deletes a folder only when a regular bot.json id matches the queued Bot', async () => {
+  const fixture = makeFixture()
+  const orca = await spawnDummyOrca()
+  try {
+    const gammaDir = join(fixture.botsRoot, 'gamma-bot')
+    const deleteOp: PendingOp = {
+      id: 'op-delete-gamma',
+      kind: 'delete-bot',
+      identityKey: computeIdentityKey('Gamma'),
+      botName: 'Gamma',
+      botId: 'bot-gamma',
+      folderWorkspaceId: 'ws-gamma',
+      targetFolder: 'gamma-bot',
+      summary: '删除 Gamma',
+      createdAt: 0,
+    }
+    const jobPath = writeJob(fixture, orca.pid, { ops: [deleteOp] })
+    saveQueue(fixture.queuePath, { schemaVersion: 1, ops: [deleteOp] })
+    await runHelper(jobPath)
+    await orca.exited
+    const result = JSON.parse(readFileSync(fixture.resultPath, 'utf8')) as { status: string }
+    assert.equal(result.status, 'succeeded')
+    assert.equal(existsSync(gammaDir), false, 'a valid bot.json whose id matches authorises deletion')
   } finally {
     orca.exited.catch(() => undefined)
     fixture.cleanup()
@@ -2040,6 +2163,35 @@ test('a queued agent switch never carries the previous launch into the new agent
   assert.deepEqual(merged.ops[0].metaPatch, { launch: { model: 'a', options: { effort: 'high' } } })
 })
 
+test('two legacy update-bot ops with the same name but different botId are never merged across ids', () => {
+  const update = (id: string, botId: string, metaPatch: PendingOp['metaPatch']): PendingOp => ({
+    id,
+    kind: 'update-bot',
+    identityKey: 'k'.repeat(64),
+    botName: 'Alpha',
+    botId,
+    targetFolder: 'alpha-bot',
+    summary: 'update',
+    createdAt: 1,
+    ...(metaPatch ? { metaPatch } : {}),
+  })
+  const kept = enqueueOp(
+    { schemaVersion: 1, ops: [update('op-1', 'bot-a', { itemsStale: 3 })] },
+    update('op-2', 'bot-b', { itemsStale: 7 }),
+  )
+  assert.equal(kept.ops.length, 2, 'different botId entries stay independent, never merged across ids')
+  assert.deepEqual(kept.ops.map((op) => op.botId).sort(), ['bot-a', 'bot-b'])
+  assert.deepEqual(kept.ops.find((op) => op.botId === 'bot-a')?.metaPatch, { itemsStale: 3 })
+  assert.deepEqual(kept.ops.find((op) => op.botId === 'bot-b')?.metaPatch, { itemsStale: 7 })
+
+  const merged = enqueueOp(
+    { schemaVersion: 1, ops: [update('op-1', 'bot-a', { itemsStale: 3 })] },
+    update('op-2', 'bot-a', { itemsStale: 7 }),
+  )
+  assert.equal(merged.ops.length, 1, 'the same botId still merges into one queued op')
+  assert.deepEqual(merged.ops[0].metaPatch, { itemsStale: 7 })
+})
+
 test('switching the agent without a launch patch clears the old launch picks', () => {
   const switched: Record<string, unknown> = { agent: 'pi', launch: { model: 'm1', options: { effort: 'high' } } }
   applyMetaPatch(switched, { agent: 'claude' })
@@ -2053,4 +2205,82 @@ test('switching the agent without a launch patch clears the old launch picks', (
   const untouched: Record<string, unknown> = { agent: 'pi', launch: { model: 'm1' } }
   applyMetaPatch(untouched, { itemsStale: 7 })
   assert.deepEqual(untouched.launch, { model: 'm1' }, 'an unchanged agent keeps its launch')
+})
+
+// --- 0.3.1 → 0.4.0 legacy queue & transaction defence ------------------------------------------
+
+test('loadQueue migrates legacy name+description identity keys and dedupes collapsed ops', () => {
+  const fixture = makeFixture()
+  try {
+    const legacyKey = (name: string, desc: string): string => sha256(JSON.stringify([name, desc]))
+    const legacy = {
+      schemaVersion: 1,
+      ops: [
+        { id: 'op-a', kind: 'create-bot', identityKey: legacyKey('Foo', 'Old desc'), botName: 'Foo', targetFolder: 'foo-bot', summary: 'create Foo', createdAt: 1 },
+        { id: 'op-b', kind: 'create-bot', identityKey: legacyKey('Foo', 'New desc'), botName: 'Foo', targetFolder: 'foo-bot', summary: 'create Foo again', createdAt: 2 },
+        { id: 'op-c', kind: 'delete-bot', identityKey: legacyKey('Bar', 'x'), botName: 'Bar', botId: 'bot-beta', folderWorkspaceId: 'ws-beta', targetFolder: 'beta-bot', summary: 'delete Bar', createdAt: 3 },
+      ],
+    }
+    writeFileSync(fixture.queuePath, JSON.stringify(legacy))
+    const queue = loadQueue(fixture.queuePath)
+    const fooOps = queue.ops.filter((op) => op.botName === 'Foo')
+    assert.equal(fooOps.length, 1, 'two legacy Foo creates collapse into a single create')
+    assert.equal(fooOps[0].identityKey, computeIdentityKey('Foo'), 'the legacy key is re-derived from the name')
+    assert.equal(queue.ops.find((op) => op.botName === 'Bar')?.identityKey, computeIdentityKey('Bar'))
+    assert.equal(queue.ops.length, 2, 'Foo (once) and Bar survive; no duplicate create remains')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('findTargetConflict blocks a create whose botName matches an existing Bot even if the baseline key is stale', () => {
+  const fixture = makeFixture()
+  try {
+    const snapshot = readLocalSnapshot(fixture.dbPath)
+    const bots = snapshot.bots as unknown as Record<string, unknown>[]
+    const staleKey = sha256(JSON.stringify(['Alpha', 'old description']))
+    const ops: PendingOp[] = [
+      {
+        id: 'op-create-alpha',
+        kind: 'create-bot',
+        identityKey: staleKey,
+        botName: 'Alpha',
+        targetFolder: 'delta-bot',
+        summary: 'create Alpha again',
+        createdAt: 0,
+      },
+    ]
+    const baselines = buildTargetBaselines(snapshot, ops)
+    assert.match(
+      String(findTargetConflict(ops, bots, baselines, fixture.botsRoot)),
+      /Bot bot-alpha already has the identity of the queued create of Alpha/,
+      'op.botName is checked through the name-only formula even when the baseline key is a stale 0.3.1 hash',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('botFromCreateOp refuses to create a second Bot with an existing name', () => {
+  const fixture = makeFixture()
+  try {
+    const existing = [{ id: 'bot-alpha', name: 'Alpha', folder: 'alpha-bot' }]
+    assert.throws(
+      () =>
+        botFromCreateOp(
+          {
+            kind: 'create-bot',
+            botName: 'Alpha',
+            targetFolder: 'alpha-2',
+            fullCreateSpec: { meta: { agent: 'pi' }, avatar: {} },
+          },
+          { botsRoot: fixture.botsRoot },
+          { id: 'group-bots' },
+          existing,
+        ),
+      /同名/,
+    )
+  } finally {
+    fixture.cleanup()
+  }
 })

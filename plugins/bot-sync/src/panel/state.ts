@@ -156,7 +156,6 @@ export interface DiffState {
   meta: MetaState
   avatar: AvatarState
   mcp: McpState
-  identityConfirmed: boolean
   submitting: boolean
 }
 
@@ -461,7 +460,6 @@ export function createDiffState(input: {
       choices: {},
       manualPort: '',
     },
-    identityConfirmed: false,
     submitting: false,
   }
 }
@@ -532,7 +530,6 @@ export type PanelAction =
   | { type: 'diff/meta-direction'; field: MetaFieldDiff['field']; direction: SyncDirection }
   | { type: 'diff/avatar-direction'; direction: SyncDirection }
   | { type: 'diff/preset'; preset: SyncDirection }
-  | { type: 'diff/identity-confirm'; confirmed: boolean }
   | { type: 'diff/manual-port'; value: string }
   | { type: 'diff/file-filter'; category?: FileCategory; query?: string }
   | { type: 'diff/file-page-loading'; loading: boolean }
@@ -996,9 +993,6 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
         avatar: { ...diff.avatar, choice: action.preset },
       }))
 
-    case 'diff/identity-confirm':
-      return withDiff(state, (diff) => ({ ...diff, identityConfirmed: action.confirmed }))
-
     case 'diff/manual-port':
       return withDiff(state, (diff) => ({ ...diff, mcp: { ...diff.mcp, manualPort: action.value } }))
 
@@ -1146,7 +1140,7 @@ export function listAvatarKey(
 function matchesFilter(bot: BotListItem, filter: BotFilter): boolean {
   switch (filter) {
     case 'diff':
-      return bot.status === 'modified' || bot.status === 'conflict'
+      return bot.status === 'modified' || bot.status === 'conflict' || bot.status === 'duplicate'
     case 'remote-only':
       return bot.presence === 'remote-only'
     case 'local-only':
@@ -1163,7 +1157,15 @@ export function selectVisibleBots(state: PanelState): BotListItem[] {
   return state.bots.filter((bot) => {
     if (!matchesFilter(bot, state.filter)) return false
     if (!query) return true
-    const haystack = [bot.name, bot.description ?? '', bot.specialty ?? '', bot.localFolder ?? '', bot.remoteSlug ?? '']
+    const haystack = [
+      bot.name,
+      bot.description ?? '',
+      bot.specialty ?? '',
+      bot.localFolder ?? '',
+      bot.remoteSlug ?? '',
+      ...(bot.duplicate?.localFolders ?? []),
+      ...(bot.duplicate?.remoteDirs ?? []),
+    ]
     return haystack.some((value) => value.toLowerCase().includes(query))
   })
 }
@@ -1234,12 +1236,6 @@ export function selectSelectionSummary(diff: DiffState): SelectionSummary {
   return { hot, push, cold, selected }
 }
 
-export function selectNeedsIdentityConfirmation(diff: DiffState): boolean {
-  return diff.soul.hunks.some(
-    (hunk) => hunk.touchesIdentityParagraph && (diff.soul.choices[hunk.id] ?? 'skip') !== 'skip',
-  )
-}
-
 export interface SubmitGate {
   ok: boolean
   reason: string | null
@@ -1251,9 +1247,6 @@ export function selectSubmitGate(state: PanelState): SubmitGate {
   if (diff.loading) return { ok: false, reason: '差异仍在加载' }
   if (diff.error) return { ok: false, reason: '差异加载失败，请重试' }
   if (state.job?.status === 'running') return { ok: false, reason: '另一个同步任务正在进行，请等待其完成' }
-  if (selectNeedsIdentityConfirmation(diff) && !diff.identityConfirmed) {
-    return { ok: false, reason: '本次选择会改动 Bot 的一句话定位，请先勾选确认' }
-  }
   if (diff.submitting) return { ok: false, reason: '正在提交所选变更…' }
   if (selectSelectionSummary(diff).selected === 0) return { ok: false, reason: '请至少选择一项变更方向' }
   return { ok: true, reason: null }

@@ -561,6 +561,15 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       const to = resolveContainedPath(cacheDir, toRelPath)
       if (!from || !to) throw new Error('refusing to move outside the repository cache')
       if (!existsSync(from)) return
+      // Never move onto a path that already exists: `git mv` would nest the source inside a real
+      // directory, and a symlink at `to` would redirect the move. Only a clean empty slot is allowed.
+      let targetStat = null
+      try {
+        targetStat = lstatSync(to)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+      }
+      if (targetStat) throw new Error(`refusing to move onto an existing path: ${toRelPath}`)
       mkdirSync(dirname(to), { recursive: true })
       if (existsSync(gitDir)) {
         const moved = await exec(['mv', '--', fromRelPath, toRelPath], { cwd: cacheDir })

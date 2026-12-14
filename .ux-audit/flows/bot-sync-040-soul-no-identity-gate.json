@@ -1,0 +1,24 @@
+{
+  "name": "bot-sync-040-soul-no-identity-gate",
+  "description": "bot-sync 0.4.0 仅名称身份改造：差异页移除「SOUL.md 首段 = 身份变更」强阻断门禁。校验无身份 badge/banner/复选框时，仅勾选首个非标题段落 hunk 即可提交并成功应用，且顶栏一句话定位展示完整；可用 tests/ux-preview.mjs 的 ?scenario=diff-soul 以 vars.baseUrl 注入运行。",
+  "targetType": "web",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开 SOUL.md 差异页（diff-soul 场景）", "action": "goto", "url": "{{baseUrl}}/?scenario=diff-soul" },
+    { "name": "等待 mock 驱动渲染完成", "action": "wait", "ms": 1800 },
+    { "name": "顶栏一句话定位展示完整", "action": "assert", "expect": { "text": "Reviews pull requests for correctness and maintainability." }, "screenshot": "full" },
+    { "name": "首段差异块存在", "action": "assert", "expect": { "visible": "[data-action=\"direction\"][data-scope=\"soul\"][data-id=\"h0:1a2b3c4d\"][data-direction=\"remote-to-local\"]" } },
+    { "name": "页面无身份 banner / 复选框（截图人工复核）", "action": "assert", "probe": ["overflow", "truncation", "overlap", "console"] },
+    { "name": "取消 mock 预选的第二段", "action": "click", "target": "[data-action=\"direction\"][data-id=\"h1:5e6f7a8b\"][data-direction=\"skip\"]" },
+    { "name": "等待重渲染", "action": "wait", "ms": 300 },
+    { "name": "仅勾选首段 hunk 远端→本机", "action": "click", "target": "[data-action=\"direction\"][data-scope=\"soul\"][data-id=\"h0:1a2b3c4d\"][data-direction=\"remote-to-local\"]" },
+    { "name": "等待重渲染", "action": "wait", "ms": 300 },
+    { "name": "首段选中即提交可用（不再需要身份确认）", "action": "assert", "expect": { "visible": "[data-action=\"submit\"]:not([disabled])" }, "screenshot": "full" },
+    { "name": "点击应用所选变更", "action": "click", "target": "[data-action=\"submit\"]" },
+    { "name": "等待应用完成", "action": "wait", "ms": 2000 },
+    { "name": "热生效回执出现", "action": "assert", "expect": { "text": "已应用所选变更" }, "screenshot": "viewport" },
+    { "name": "收尾无 console 报错", "action": "assert", "probe": ["console"] }
+  ]
+}

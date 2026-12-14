@@ -42,9 +42,14 @@ export function sha256Hex(input: string | Uint8Array): string {
   return createHash('sha256').update(input).digest('hex')
 }
 
-/** `sha256(JSON.stringify([name.trim(), soulDescription(soul) ?? '']))` */
-export function computeIdentityKey(name: string, description: string | null): string {
-  return sha256Hex(JSON.stringify([name.trim(), description ?? '']))
+/** Normalise a Bot name for identity: trim + NFC (macOS NFD vs Windows/Linux NFC). Case-sensitive. */
+export function normalizeIdentityName(name: string): string {
+  return name.trim().normalize('NFC')
+}
+
+/** `sha256(JSON.stringify([normalizeIdentityName(name)]))`: a Bot's identity is its name alone. */
+export function computeIdentityKey(name: string): string {
+  return sha256Hex(JSON.stringify([normalizeIdentityName(name)]))
 }
 
 export interface BotIdentity {
@@ -60,7 +65,7 @@ export function computeBotIdentity(name: string, soul: string): BotIdentity {
     name: name.trim(),
     description,
     specialty: soulSpecialty(soul),
-    identityKey: computeIdentityKey(name, description),
+    identityKey: computeIdentityKey(name),
   }
 }
 
@@ -77,7 +82,7 @@ export function asciiBaseFromName(name: string): string {
   return WINDOWS_DEVICE_RE.test(base) ? `bot-${base}` : base
 }
 
-/** `${asciiBase}-${identityKey.slice(0, 8)}`: same name with a different first paragraph never collides. */
+/** `${asciiBase}-${identityKey.slice(0, 8)}`: distinct names never collide; the same name shares a slug. */
 export function deriveRemoteSlug(name: string, identityKey: string): string {
   return `${asciiBaseFromName(name)}-${identityKey.slice(0, 8)}`
 }

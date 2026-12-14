@@ -257,6 +257,21 @@ const BOTS = [
     pendingOpKind: 'create-bot',
     updatedAt: 1_700_000_000_000,
   },
+  {
+    identityKey: 'f'.repeat(64),
+    name: 'Duplicate Bot',
+    description: 'Appears twice on this machine.',
+    specialty: 'Appears twice on this machine.',
+    presence: 'both',
+    enabledLocally: true,
+    status: 'duplicate',
+    localFolder: 'duplicate-bot',
+    remoteSlug: 'duplicate-bot-ffffffff',
+    duplicate: { localFolders: ['duplicate-bot', 'duplicate-bot-2'], remoteDirs: [] },
+    avatar: { kind: 'mascot', value: 'mascot:Q1', color: '#fecaca', outfit: null, revision: 1 },
+    diffCounts: { soulHunks: 0, filesChanged: 0, metaFields: 0, avatarChanged: false, mcpServers: 0 },
+    updatedAt: 1_700_000_000_000,
+  },
 ]
 
 const FILES = (() => {
@@ -304,7 +319,6 @@ const SOUL_HUNKS = [
     newStart: 1,
     newCount: 3,
     header: '@@ -1,3 +1,3 @@',
-    touchesIdentityParagraph: true,
     lines: [
       { kind: 'remove', oldLine: 1, text: 'Reviews pull requests for correctness.' },
       { kind: 'add', newLine: 1, text: 'Reviews pull requests for correctness and maintainability.' },
@@ -319,7 +333,6 @@ const SOUL_HUNKS = [
     newStart: 8,
     newCount: 7,
     header: '@@ -8,6 +8,7 @@',
-    touchesIdentityParagraph: false,
     lines: [
       { kind: 'context', oldLine: 8, newLine: 8, text: '- Read the diff before the description.' },
       { kind: 'context', oldLine: 9, newLine: 9, text: '- Prefer fewer, sharper comments.' },
@@ -337,7 +350,6 @@ const SOUL_HUNKS = [
     newStart: 22,
     newCount: 4,
     header: '@@ -21,4 +22,4 @@',
-    touchesIdentityParagraph: false,
     lines: [
       { kind: 'context', oldLine: 21, newLine: 22, text: 'Be brief.' },
       { kind: 'remove', oldLine: 22, text: 'Avoid em dashes.' },
@@ -929,7 +941,6 @@ function previewMock() {
               newStart: 1,
               newCount: 3,
               header: '@@ -1,3 +1,3 @@',
-              touchesIdentityParagraph: false,
               lines: [
                 sideLine(1, '## Checklist'),
                 sideLine(2, '- Run the tests once.'),
@@ -945,7 +956,6 @@ function previewMock() {
               newStart: 3,
               newCount: 3,
               header: '@@ -3,3 +3,3 @@',
-              touchesIdentityParagraph: false,
               lines: [
                 { kind: 'context', oldLine: 3, newLine: 3, text: '## Checklist' },
                 { kind: 'remove', oldLine: 4, text: '- Run the tests once.' },
@@ -960,7 +970,6 @@ function previewMock() {
               newStart: 12,
               newCount: 2,
               header: '@@ -12,2 +12,2 @@',
-              touchesIdentityParagraph: false,
               lines: [
                 { kind: 'remove', oldLine: 12, text: '- Mention the diff.' },
                 { kind: 'add', newLine: 12, text: '- Mention the diff and the verification command.' },
@@ -1049,14 +1058,6 @@ function previewMock() {
       }
     },
     async 'sync.applyDiffSelection'(input) {
-      const identityTouched = overview.soul.hunks.some(
-        (hunk) => hunk.touchesIdentityParagraph && (input.soulChoices || {})[hunk.id] && input.soulChoices[hunk.id] !== 'skip',
-      )
-      if (identityTouched && !input.confirmIdentityChange) {
-        throw Object.assign(new Error('这次选择会改变 Bot 的一句话定位，需要先确认身份变更'), {
-          code: 'invalid_params',
-        })
-      }
       await progressJob('job-apply')
       const hot =
         (count(input.soulChoices, 'remote-to-local') > 0 ? 1 : 0) +

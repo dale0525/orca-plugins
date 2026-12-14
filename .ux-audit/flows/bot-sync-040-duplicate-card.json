@@ -1,0 +1,198 @@
+{
+  "name": "bot-sync-040-duplicate-card",
+  "description": "bot-sync 0.4.0 仅名称身份改造：列表页「重名冲突」卡片。校验 badge/callout 渲染、勾选禁用、无同步动作按钮、被「有差异」筛选包含、搜索可命中，以及同列表其它卡片交互不受影响；可用 tests/ux-preview.mjs 的 ?scenario=list 以 vars.baseUrl 注入运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开列表页（list 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=list"
+    },
+    {
+      "name": "等待 mock 驱动渲染完成",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "列表渲染出 Bot 卡片",
+      "action": "assert",
+      "expect": {
+        "visible": "article.bs-bot"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "重名冲突 badge 文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "重名冲突"
+      }
+    },
+    {
+      "name": "重名冲突摘要准确（不再写双端一致）",
+      "action": "assert",
+      "expect": {
+        "text": "重名冲突：本机 2 个 / 远端 0 个目录"
+      }
+    },
+    {
+      "name": "重名冲突卡片内呈现 warning callout",
+      "action": "assert",
+      "expect": {
+        "visible": "article.bs-bot:last-child .bs-callout-warning"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "重名冲突卡片勾选禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "article.bs-bot:last-child input[data-action=\"toggle-bot\"][disabled]"
+      }
+    },
+    {
+      "name": "勾选说明为无法同步",
+      "action": "assert",
+      "expect": {
+        "visible": "article.bs-bot:last-child label.bs-check[title=\"重名冲突，无法同步\"]"
+      }
+    },
+    {
+      "name": "重名卡片路径信息不溢出/不截断",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "console"
+      ]
+    },
+    {
+      "name": "点击「有差异」筛选",
+      "action": "click",
+      "target": "[data-action=\"filter\"][data-filter=\"diff\"]"
+    },
+    {
+      "name": "等待筛选重渲染",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "重名冲突卡片被「有差异」包含",
+      "action": "assert",
+      "expect": {
+        "text": "Duplicate Bot"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "回到「全部」",
+      "action": "click",
+      "target": "[data-action=\"filter\"][data-filter=\"all\"]"
+    },
+    {
+      "name": "等待",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "搜索框输入 Duplicate",
+      "action": "fill",
+      "target": "input[data-action=\"search\"]",
+      "value": "Duplicate"
+    },
+    {
+      "name": "等待搜索过滤",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "搜索命中重名冲突卡片",
+      "action": "assert",
+      "expect": {
+        "text": "Duplicate Bot"
+      }
+    },
+    {
+      "name": "搜索第二碰撞目录名 duplicate-bot-2",
+      "action": "fill",
+      "target": "input[data-action=\"search\"]",
+      "value": "duplicate-bot-2"
+    },
+    {
+      "name": "等待搜索过滤",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "第二碰撞目录名可命中重名卡",
+      "action": "assert",
+      "expect": {
+        "text": "Duplicate Bot"
+      }
+    },
+    {
+      "name": "搜索无命中",
+      "action": "fill",
+      "target": "input[data-action=\"search\"]",
+      "value": "no-such-bot-zzz"
+    },
+    {
+      "name": "等待空态",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "无命中时给出空态文案",
+      "action": "assert",
+      "expect": {
+        "text": "没有匹配的 Bot"
+      }
+    },
+    {
+      "name": "清空搜索",
+      "action": "fill",
+      "target": "input[data-action=\"search\"]",
+      "value": ""
+    },
+    {
+      "name": "等待恢复",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "正常卡片勾选可进入删除确认",
+      "action": "click",
+      "target": "article.bs-bot:nth-of-type(2) label.bs-check"
+    },
+    {
+      "name": "等待确认条渲染",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "取消删除确认",
+      "action": "click",
+      "target": "[data-action=\"delete-cancel\"]"
+    },
+    {
+      "name": "等待",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "收尾无溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "overlap",
+        "console"
+      ]
+    }
+  ]
+}
