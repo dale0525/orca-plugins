@@ -21,6 +21,7 @@ import type {
   BindingRow,
   BoardCard,
   GitProbe,
+  RawAgent,
   RawBot,
   RawChat,
   RawInboxMessage,
@@ -31,6 +32,7 @@ import type {
   SessionRelationTree,
   WatchdogAlert,
 } from '../src/protocol.ts'
+import { NO_REPLY_HINT } from '../src/protocol.ts'
 
 const NOW = Date.parse('2024-05-01T12:00:00.000Z')
 const MINUTE = 60_000
@@ -420,7 +422,14 @@ test('a succeeded release_unknown worker stays a red line even with handoff evid
 test('a downstream chat whose root task is closed is an orphan the orchestrator should clean up', () => {
   const target = input({
     sessions: [
-      session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootClosed: true }),
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
     ],
   })
   const alerts = bySubKind(scan(target), 'orphan_downstream_chat')
@@ -428,7 +437,8 @@ test('a downstream chat whose root task is closed is an orphan the orchestrator 
   assert.equal(alerts[0]?.severity, 'warning')
   assert.equal(alerts[0]?.remediationMode, 'auto_orchestrator_cleanup')
   assert.equal(alerts[0]?.targetChatId, 'chat-pm')
-  assert.equal(alerts[0]?.routingChatId, 'chat-root')
+  assert.equal(alerts[0]?.routingChatId, 'chat-pm')
+  assert.equal(alerts[0]?.routingBotName, 'PM')
   assert.equal(alerts[0]?.targetBotName, 'PM')
 })
 
@@ -681,7 +691,16 @@ const alertsOf = (target: WatchdogScanInput, staleHours = 4) => scan(target, sta
 
 function orphanInput(): WatchdogScanInput {
   return input({
-    sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootClosed: true })],
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
   })
 }
 
@@ -698,8 +717,8 @@ test('an auto-dispatchable alert sends one structured watchdog handoff and recor
   assert.equal(handoffs.length, 1)
   const handoff = handoffs[0]!
   if (handoff.kind !== 'send_handoff') return
-  assert.equal(handoff.bot, 'Orch')
-  assert.equal(handoff.chat, 'chat-root')
+  assert.equal(handoff.bot, 'PM', 'the cleanup goes straight to the bot that owns the open Item')
+  assert.equal(handoff.chat, 'chat-pm')
   assert.match(handoff.subject, new RegExp(`\\${WATCHDOG_MARKER}`))
   assert.match(handoff.body, /自治处置成功请静默闭环/)
   assert.equal(plan.alerts[0]?.attempts, 1)
@@ -2063,7 +2082,16 @@ test('every sub-kind that can break its circuit carries a plain-language hint', 
       name: 'orphan downstream chat',
       subKind: 'orphan_downstream_chat',
       target: input({
-        sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootClosed: true })],
+        sessions: [
+          session({
+            chatId: 'chat-pm',
+            botId: 'bot-pm',
+            botName: 'PM',
+            rootClosed: true,
+            itemStatuses: ['planned'],
+            itemTitles: ['保活'],
+          }),
+        ],
       }),
     },
     {
@@ -2131,4 +2159,748 @@ test('a deleted ghost or a confirmed non-Git folder is never reported as an orph
     gitProbes: { '/repo/.worktrees/old': { ...cleanProbe('/repo/.worktrees/old'), isRepo: false } },
   })
   assert.deepEqual(bySubKind(scan(nonGit), 'orphan_worktree'), [], 'a confirmed non-Git folder is not「无上游分支」')
+})
+
+/* ------------------------------------------------------------------ 0.5.11: settled downstream */
+
+test('a settled downstream chat is never a leftover, whatever Orca reports for closed', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        rootReclaimed: true,
+        itemsKnown: true,
+        itemStatuses: [],
+        itemTitles: [],
+        activeWorkerCount: 0,
+        hasWorkingAgent: false,
+        closed: false,
+      }),
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_downstream_chat'), [])
+})
+
+test('an unknown item list is never read as zero open items', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootReclaimed: true,
+        itemsKnown: false,
+        itemStatuses: [],
+      }),
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_downstream_chat'), [])
+})
+
+test('a downstream chat with a working agent is busy, not a leftover', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+        hasWorkingAgent: true,
+      }),
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_downstream_chat'), [])
+})
+
+test('a real leftover is routed straight to its downstream bot, never to a closed root chat', () => {
+  const target = input({
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR, closed: true },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+    ],
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
+  })
+  const alerts = bySubKind(scan(target), 'orphan_downstream_chat')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.targetChatId, 'chat-pm')
+  assert.equal(alerts[0]?.routingBotName, 'PM', 'one hop to the bot that owns the open item')
+  assert.equal(alerts[0]?.routingChatId, 'chat-pm')
+  assert.equal(alerts[0]?.escalateChatId, undefined, 'a closed root is never an escalation target')
+
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts,
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
+  if (handoff?.kind !== 'send_handoff') return assert.fail('expected one cleanup handoff')
+  assert.equal(handoff.bot, 'PM')
+  assert.equal(handoff.chat, 'chat-pm')
+})
+
+test('an open root chat stays the escalation target while the cleanup goes downstream', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
+  })
+  const alerts = bySubKind(scan(target), 'orphan_downstream_chat')
+  assert.equal(alerts[0]?.routingChatId, 'chat-pm')
+  assert.equal(alerts[0]?.escalateChatId, 'chat-root', 'an open root chat is a valid escalation target')
+})
+
+test('collect derives itemsKnown and hasWorkingAgent from the probes it already has', () => {
+  const node = (patch: Partial<SessionNode> & { chatId: string }): SessionNode => ({
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: patch.chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW - HOUR,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node({
+    chatId: 'chat-pm',
+    items: [
+      { uid: 'i1', title: '已完成', status: 'done' },
+      { uid: 'i2', title: '已中止', status: 'canceled' },
+      { uid: 'i3', title: '已取消', status: 'cancelled' },
+    ] as SessionNode['items'],
+  })
+  const tree: SessionRelationTree = { root, nodes: [root, child], driftAlerts: [], generatedAt: NOW }
+  const collect = (patch: { unknownItemBots?: Set<string>; agents?: RawAgent[] }) =>
+    collectWatchdogInput({
+      orchestratorBot: 'Orch',
+      bots: [{ id: 'bot-orch', name: 'Orch' }],
+      chatsByBot: { 'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE }] },
+      worktrees: [],
+      workers: [],
+      workerDetails: {},
+      agents: patch.agents ?? [],
+      inbox: [],
+      bindings: [],
+      gitProbes: {},
+      trees: [tree],
+      cards: [],
+      unknownItemBots: patch.unknownItemBots,
+    })
+  const found = collect({}).sessions.find((entry) => entry.chatId === 'chat-pm')
+  assert.equal(found?.itemsKnown, true)
+  assert.equal(found?.hasWorkingAgent, false)
+  assert.deepEqual(found?.itemStatuses, [], 'done, canceled and cancelled are all finished')
+  const unknown = collect({ unknownItemBots: new Set(['bot-pm']) }).sessions.find(
+    (entry) => entry.chatId === 'chat-pm',
+  )
+  assert.equal(unknown?.itemsKnown, false, 'a failed bot item list makes the item state unknown')
+  const busy = collect({
+    agents: [{ orcaSessionId: 'chat-pm', state: 'working' }],
+  }).sessions.find((entry) => entry.chatId === 'chat-pm')
+  assert.equal(busy?.hasWorkingAgent, true)
+})
+
+/* ------------------------------------------------------------------ 0.5.11: rule self-consistency */
+
+test('a released binding never asks the orchestrator to unbind it again', () => {
+  const target = input({
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE },
+      { id: 'chat-gone', title: '旧任务', closed: true },
+    ],
+    sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
+    bindings: [{ sessionId: 'chat-root', status: 'released', targetChatId: 'chat-gone', subject: '旧任务' }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stale_binding'), [])
+})
+
+test('a stale binding whose owner chat is closed is never routed into that closed chat', () => {
+  const target = input({
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE, closed: true },
+      { id: 'chat-gone', title: '旧任务', closed: true },
+    ],
+    sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
+    bindings: [{ sessionId: 'chat-root', status: 'waiting_bot', targetChatId: 'chat-gone' }],
+  })
+  const alerts = bySubKind(scan(target), 'stale_binding')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.routingChatId, undefined, 'the orchestrator home takes the unbind instead')
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts,
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
+  if (handoff?.kind !== 'send_handoff') return assert.fail('expected one unbind handoff')
+  assert.equal(handoff.chat, undefined)
+  assert.equal(handoff.bot, 'Orch')
+})
+
+test('an in-progress item with a working agent of its own is not a ghost', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        hasWorkingAgent: true,
+        lastActivityAt: NOW - 40 * MINUTE,
+      }),
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'ghost_in_progress'), [])
+})
+
+test('an in-progress item whose linked worktree agent is working is not a ghost', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        lastActivityAt: NOW - 40 * MINUTE,
+      }),
+    ],
+    worktrees: [
+      {
+        worktreeId: 'wt-pm',
+        path: '/repo/.worktrees/pm',
+        repo: 'repo',
+        agents: [{ parentPaneKey: 'structured-agent-session-chat-pm:term-1', state: 'working' }],
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'ghost_in_progress'), [])
+})
+
+test('an in-progress item whose linked worktree agent moved a minute ago is not a ghost', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        lastActivityAt: NOW - 40 * MINUTE,
+      }),
+    ],
+    worktrees: [
+      {
+        worktreeId: 'wt-pm',
+        path: '/repo/.worktrees/pm',
+        repo: 'repo',
+        agents: [
+          {
+            parentPaneKey: 'structured-agent-session-chat-pm:term-1',
+            state: 'idle',
+            updatedAt: NOW - MINUTE,
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'ghost_in_progress'), [])
+})
+
+test('an in-progress item whose own agent row moved a minute ago is not a ghost', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        lastActivityAt: NOW - 40 * MINUTE,
+      }),
+    ],
+    agents: [{ orcaSessionId: 'chat-pm', state: 'idle', updatedAt: NOW - MINUTE }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'ghost_in_progress'), [])
+})
+
+test('a reply to a reclaimed root card is never chased', () => {
+  const target = input({
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch', rootReclaimed: true }),
+      session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootChatId: 'chat-root' }),
+    ],
+    inbox: [
+      {
+        id: 'reply-late',
+        from_handle: 'orca_session_id:chat-pm',
+        to_handle: 'orca_session_id:chat-root',
+        type: 'reply',
+        read: 0,
+        created_at: new Date(NOW - 10 * MINUTE).toISOString(),
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'reply_arrived_unrelayed'), [])
+})
+
+test('a quota resume whose root task already closed is history, not a finding', () => {
+  const target = input({
+    inbox: [quotaInbox(NOW - 10 * MINUTE)],
+    workers: [failedWorker],
+    workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch', closed: true }),
+      session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootChatId: 'chat-root' }),
+    ],
+    chats: [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+/* ------------------------------------------------------------------ 0.5.11: reused terminals */
+
+const reusedDetail = (patch: Partial<NonNullable<RawWorkerShow['dispatch']>> = {}, extra: Partial<RawWorkerShow> = {}): RawWorkerShow => ({
+  worker: { effects: [{ kind: 'terminal', id: 'structworker_1', action: 'reused' }] },
+  dispatch: {
+    processIncarnation: 'structured:chat-pm',
+    assigneePaneKey: 'structured-agent-session-chat-pm:term-1',
+    ...patch,
+  },
+  ...extra,
+})
+
+test('a reused terminal is traced to its session through the process incarnation', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_follow', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: { ctx_follow: reusedDetail({ assigneePaneKey: null }) },
+    chats: [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 50 * MINUTE }],
+    agents: [{ orcaSessionId: 'chat-pm', state: 'working', updatedAt: NOW - 10_000 }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [])
+})
+
+test('a reused terminal is traced through its assignee pane key when no incarnation is reported', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_follow', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: { ctx_follow: reusedDetail({ processIncarnation: null }) },
+    agents: [
+      {
+        orcaSessionId: 'chat-other',
+        paneKey: 'structured-agent-session-chat-pm:term-1',
+        state: 'working',
+        updatedAt: NOW - 10_000,
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [])
+})
+
+test('a reused terminal whose heartbeat or projection is fresh is not stalled', () => {
+  const variants: Partial<RawWorkerShow>[] = [
+    { dispatch: { ...reusedDetail().dispatch, lastHeartbeatAt: NOW - MINUTE } },
+    { dispatch: { ...reusedDetail().dispatch, progressUpdatedAt: NOW - 2 * MINUTE } },
+    { projection: { evidence: { lastObservedAt: NOW - 3 * MINUTE } } },
+    { projection: { liveness: { verdict: 'live', observedAt: NOW - 4 * MINUTE } } },
+  ]
+  for (const extra of variants) {
+    const target = input({
+      workers: [
+        { dispatchId: 'ctx_follow', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+      ],
+      workerDetails: { ctx_follow: { ...reusedDetail(), ...extra } },
+    })
+    assert.deepEqual(
+      bySubKind(scan(target), 'stalled_worker'),
+      [],
+      `a fresh activity stamp keeps the worker out of the red line: ${JSON.stringify(extra)}`,
+    )
+  }
+})
+
+test('a reused terminal with no activity evidence at all is still a real stall', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_follow', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: { ctx_follow: reusedDetail() },
+  })
+  const alerts = bySubKind(scan(target), 'stalled_worker')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.targetChatId, 'chat-pm')
+})
+
+/* ------------------------------------------------------------------ 0.5.11: debounce and hints */
+
+const redLine = (patch: Partial<WatchdogAlert>): WatchdogAlert =>
+  viewAlert({
+    kind: 'worker_stalled_or_orphan',
+    severity: 'critical',
+    remediationMode: 'escalate_only',
+    ...patch,
+  })
+
+test('a ghost red line needs two real cycles before it escalates', () => {
+  const ghost = redLine({
+    id: 'orphan_chat_or_item:ghost_in_progress:chat-pm',
+    subKind: 'ghost_in_progress',
+    title: '假忙 Item：PM',
+    detail: '会话 chat-pm 的 Item 处于 in_progress 但没有活跃 Worker',
+  })
+  const orchestrator = { botName: 'Orch', chatId: null }
+  const first = planWatchdogActions({ now: NOW, alerts: [ghost], state: {}, autoDispatch: true, orchestrator })
+  assert.deepEqual(first.actions, [], 'the first cycle only records the finding')
+  assert.equal(first.alerts[0]?.status, 'open')
+  assert.equal(first.state[ghost.id]?.seenCycles, 1)
+
+  const second = planWatchdogActions({
+    now: NOW + 5 * MINUTE,
+    alerts: [ghost],
+    state: first.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(second.actions.filter((action) => action.kind === 'send_handoff').length, 1)
+  assert.equal(second.alerts[0]?.status, 'escalated')
+})
+
+test('a stalled worker red line needs two real cycles before it escalates', () => {
+  const stalled = redLine({
+    id: 'worker_stalled_or_orphan:ctx_stuck',
+    subKind: 'stalled_worker',
+    title: 'Worker 疑似僵死：ctx_stuck',
+    detail: 'dispatch ctx_stuck 仍为 working，但已 40 分钟没有输出',
+    dispatchId: 'ctx_stuck',
+  })
+  const orchestrator = { botName: 'Orch', chatId: null }
+  const first = planWatchdogActions({ now: NOW, alerts: [stalled], state: {}, autoDispatch: true, orchestrator })
+  assert.deepEqual(first.actions, [])
+  assert.equal(first.alerts[0]?.status, 'open')
+
+  // A 15s refresh re-applies the persisted history and never reaches the planner at all, so the
+  // cycle count stays where it was (and the drawer keeps showing the finding for a person).
+  const refreshed = applyWatchdogState(first.alerts, first.state, NOW + 30_000)
+  assert.equal(first.state[stalled.id]?.seenCycles, 1)
+
+  const second = planWatchdogActions({
+    now: NOW + 5 * MINUTE,
+    alerts: refreshed,
+    state: first.state,
+    autoDispatch: true,
+    orchestrator,
+  })
+  assert.equal(second.actions.filter((action) => action.kind === 'send_handoff').length, 1)
+  assert.equal(second.alerts[0]?.status, 'escalated')
+})
+
+test('every watchdog nudge and escalation tells the bot not to reply', () => {
+  const handoffPlan = planWatchdogActions({
+    now: NOW,
+    alerts: alertsOf(orphanInput()),
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  const handoff = handoffPlan.actions.find((action) => action.kind === 'send_handoff')
+  if (handoff?.kind !== 'send_handoff') return assert.fail('expected one watchdog handoff')
+  assert.ok(handoff.body.includes(NO_REPLY_HINT), 'the nudge carries the no-reply hint')
+
+  const escalationPlan = planWatchdogActions({
+    now: NOW,
+    alerts: [redLine({ id: 'worker_stalled_or_orphan:ctx_x', subKind: 'unverifiable_worker', dispatchId: 'ctx_x', title: 'Worker 存活未知：ctx_x', detail: '红线' })],
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  const escalation = escalationPlan.actions.find((action) => action.kind === 'send_handoff')
+  if (escalation?.kind !== 'send_handoff') return assert.fail('expected one escalation handoff')
+  assert.ok(escalation.body.includes(NO_REPLY_HINT), 'the escalation carries the no-reply hint')
+})
+
+test('a person pressing retry is not held back by the two-cycle debounce', () => {
+  const ghost = redLine({
+    id: 'orphan_chat_or_item:ghost_in_progress:chat-pm',
+    subKind: 'ghost_in_progress',
+    title: '假忙 Item：PM',
+    detail: '会话 chat-pm 的 Item 处于 in_progress 但没有活跃 Worker',
+  })
+  const first = planWatchdogActions({
+    now: NOW,
+    alerts: [ghost],
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  assert.deepEqual(first.actions, [], 'the first real cycle still only records it')
+  const manual = planWatchdogActions({
+    now: NOW + MINUTE,
+    alerts: [ghost],
+    state: first.state,
+    autoDispatch: true,
+    countCycle: false,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  assert.equal(manual.actions.filter((action) => action.kind === 'send_handoff').length, 1, 'an explicit retry acts now')
+  assert.equal(manual.alerts[0]?.status, 'escalated')
+})
+
+/* --------------------------------------------------- 0.5.11 round 2: closed-root worker routing */
+
+test('a worker alert under a closed root chat never escalates into that closed chat', () => {
+  const cases: { subKind: string; worker: RawWorker }[] = [
+    {
+      subKind: 'stalled_worker',
+      worker: { dispatchId: 'ctx_stuck', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    },
+    {
+      subKind: 'unverifiable_worker',
+      worker: { dispatchId: 'ctx_stuck', state: 'working', liveness: 'unverifiable', startedAt: NOW - MINUTE },
+    },
+    {
+      subKind: 'reclaimable_worker',
+      worker: {
+        dispatchId: 'ctx_stuck',
+        state: 'succeeded',
+        liveness: 'exited',
+        terminalState: 'reclaimable',
+        startedAt: NOW - MINUTE,
+      },
+    },
+  ]
+  for (const { subKind, worker } of cases) {
+    const target = input({
+      chats: [
+        { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR, closed: true },
+        { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+      ],
+      sessions: [
+        session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch', closed: true }),
+        session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootChatId: 'chat-root' }),
+      ],
+      workers: [worker],
+      workerDetails: { ctx_stuck: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    })
+    const alerts = bySubKind(scan(target), subKind)
+    assert.equal(alerts.length, 1, `${subKind} is still reported`)
+    assert.equal(alerts[0]?.escalateChatId, undefined, `${subKind} must not target the closed root chat`)
+  }
+})
+
+/* --------------------------------------------------- 0.5.11 round 2: reused terminal session id */
+
+test('a non-structured process incarnation never becomes a session id and falls back to the pane key', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_pty', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: {
+      ctx_pty: {
+        worker: { effects: [{ kind: 'terminal', id: 'structworker_2', action: 'reused' }] },
+        dispatch: {
+          processIncarnation: 'pty:12345',
+          assigneePaneKey: 'structured-agent-session-chat-pm:term-1',
+        },
+      },
+    },
+    agents: [{ orcaSessionId: 'chat-pm', state: 'working', updatedAt: NOW - 10_000 }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [], 'the pane key still finds the live session')
+
+  const polluted = input({
+    workers: [
+      { dispatchId: 'ctx_pty', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: {
+      ctx_pty: {
+        worker: { effects: [{ kind: 'terminal', id: 'structworker_2', action: 'reused' }] },
+        dispatch: { processIncarnation: 'pty:12345' },
+      },
+    },
+  })
+  const alerts = bySubKind(scan(polluted), 'stalled_worker')
+  assert.equal(alerts.length, 1, 'a worker with no session evidence is still a stall')
+  assert.equal(alerts[0]?.targetChatId, undefined, 'a pty incarnation is never a chat id')
+})
+
+/* --------------------------------------------------- 0.5.11 round 2: shared worktree evidence */
+
+test('a working agent of another session in the main worktree never hides a real ghost', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        lastActivityAt: NOW - 40 * MINUTE,
+        workspacePaths: ['/repo'],
+      }),
+    ],
+    worktrees: [
+      {
+        worktreeId: 'wt-main',
+        path: '/repo',
+        repo: 'repo',
+        isMainWorktree: true,
+        agents: [{ orcaSessionId: 'chat-other', state: 'working', updatedAt: NOW - MINUTE }],
+      },
+    ],
+    agents: [{ orcaSessionId: 'chat-other', state: 'working', worktreeId: 'wt-main', updatedAt: NOW - MINUTE }],
+  })
+  const alerts = bySubKind(scan(target), 'ghost_in_progress')
+  assert.equal(alerts.length, 1, 'another session busy in the main worktree is not this session activity')
+})
+
+test('a shared worktree counts only this session agents, never another session working agent', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        lastActivityAt: NOW - 40 * MINUTE,
+      }),
+    ],
+    worktrees: [
+      {
+        worktreeId: 'wt-shared',
+        path: '/repo/.worktrees/shared',
+        repo: 'repo',
+        agents: [
+          {
+            orcaSessionId: 'chat-pm',
+            parentPaneKey: 'structured-agent-session-chat-pm:term-1',
+            state: 'exited',
+            updatedAt: NOW - 30 * MINUTE,
+          },
+          { orcaSessionId: 'chat-other', state: 'working', updatedAt: NOW - MINUTE },
+        ],
+      },
+    ],
+    agents: [{ orcaSessionId: 'chat-other', state: 'working', worktreeId: 'wt-shared', updatedAt: NOW - MINUTE }],
+  })
+  const alerts = bySubKind(scan(target), 'ghost_in_progress')
+  assert.equal(alerts.length, 1, 'the exited own agent is not busy evidence')
+})
+
+test('a parent pane key matches case-insensitively', () => {
+  const target = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['in_progress'],
+        itemTitles: ['写代码'],
+        lastActivityAt: NOW - 40 * MINUTE,
+      }),
+    ],
+    worktrees: [
+      {
+        worktreeId: 'wt-child',
+        path: '/repo/.worktrees/child',
+        repo: 'repo',
+        agents: [{ parentPaneKey: 'STRUCTURED-AGENT-SESSION-Chat-PM:term-1', state: 'working' }],
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'ghost_in_progress'), [])
+})
+
+/* --------------------------------------------------- 0.5.11 round 2: timestamps */
+
+test('a reused terminal whose projection stage was observed recently is not stalled', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_follow', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE },
+    ],
+    workerDetails: {
+      ctx_follow: {
+        ...reusedDetail(),
+        projection: { stage: { activity: 'generating', observedAt: NOW - 2 * MINUTE } },
+      },
+    },
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [])
+})
+
+test('a zero timestamp is never read as epoch activity', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_follow', state: 'working', liveness: 'live' },
+    ],
+    workerDetails: {
+      ctx_follow: {
+        worker: { effects: [{ kind: 'terminal', id: 'structworker_3', action: 'reused' }] },
+        dispatch: { processIncarnation: 'structured:chat-pm', lastHeartbeatAt: 0, progressUpdatedAt: 0 },
+        projection: { evidence: { lastObservedAt: 0 }, liveness: { observedAt: 0 } },
+      },
+    },
+    chats: [{ id: 'chat-pm', title: '执行任务' }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'stalled_worker'), [], 'zero is「unknown」, not 1970')
+})
+
+/* --------------------------------------------------- 0.5.11 round 2: quota root guards */
+
+test('a quota resume whose downstream root is closed is history', () => {
+  const target = input({
+    inbox: [quotaInbox(NOW - 10 * MINUTE)],
+    workers: [failedWorker],
+    workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    sessions: [
+      session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootClosed: true }),
+    ],
+    chats: [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+test('a quota resume whose coordinator chat is closed and has no tree is history', () => {
+  const target = input({
+    inbox: [quotaInbox(NOW - 10 * MINUTE)],
+    workers: [failedWorker],
+    workerDetails: {},
+    orchestratorChatIds: ['chat-root'],
+    chats: [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR, closed: true }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
 })

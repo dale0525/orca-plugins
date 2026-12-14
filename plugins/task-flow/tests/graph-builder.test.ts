@@ -5,10 +5,12 @@ import {
   cleanDisplayTitle,
   decideLane,
   detectDrift,
+  dispatchRefsOfLink,
   normalizeSessionId,
   normalizeWorkerState,
   resolveActiveFlow,
   resolveFocus,
+  workerTerminalSessionId,
   type GraphInput,
   type LaneFacts,
 } from '../src/graph-builder.ts'
@@ -2019,4 +2021,302 @@ test('the detail workspace branches (worktreeId / resolvedWorktreeId / effects) 
     soloCard({ workers: [], worktrees, workerDetails: { ctx_w: { worker: { startOptions: { repo: 'repoalpha' } } } } }),
   )
   assert.deepEqual(cardOf(viaStartOptions).projects, ['RepoAlpha'], 'repo case is normalised to the known spelling')
+})
+
+/* --------------------------------------------------- 0.5.11: latest link and follow-up attribution */
+
+function reusedTerminalInput(patch: Partial<GraphInput> = {}): GraphInput {
+  return chainInput({
+    itemsByBot: {
+      'bot-orch': [],
+      'bot-pm': [
+        {
+          uid: 'item-pm',
+          title: '执行 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-pm' },
+          links: [{ kind: 'dispatch', ref: 'ctx_old', latest: 'ctx_latest' }],
+        },
+      ],
+      'bot-exp': [],
+    },
+    workers: [
+      { dispatchId: 'ctx_old', state: 'succeeded', liveness: 'exited', agent: 'pi', startedAt: NOW - 9000 },
+      { dispatchId: 'ctx_latest', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 4000 },
+    ],
+    workerDetails: {
+      ctx_old: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+      ctx_latest: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+    },
+    worktrees: [
+      { worktreeId: 'wt-pm', path: '/repo/.worktrees/pm', repo: 'repo', branch: 'feat/pm', agents: [{ orcaSessionId: 'chat-pm' }] },
+    ],
+    gitProbes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
+    bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm' }],
+    ...patch,
+  })
+}
+
+test('dispatchRefsOfLink keeps both the original and the latest dispatch, deduplicated and trimmed', () => {
+  assert.deepEqual(dispatchRefsOfLink({ kind: 'dispatch', ref: 'ctx_old', latest: 'ctx_latest' }), ['ctx_old', 'ctx_latest'])
+  assert.deepEqual(dispatchRefsOfLink({ kind: 'dispatch', ref: 'ctx_old', latest: null }), ['ctx_old'])
+  assert.deepEqual(dispatchRefsOfLink({ kind: 'dispatch', ref: 'ctx_old', latest: 'ctx_old' }), ['ctx_old'])
+  assert.deepEqual(dispatchRefsOfLink({ kind: 'dispatch', ref: 'ctx_old', latest: '  ' }), ['ctx_old'])
+  assert.deepEqual(dispatchRefsOfLink({ kind: 'dispatch', ref: ' ' }), [])
+})
+
+test('an item whose original dispatch finished but whose latest is still running counts as busy', () => {
+  const graph = buildGraph(reusedTerminalInput())
+  const pm = graph.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')
+  assert.ok(pm)
+  assert.ok(
+    pm.workers.some((worker) => worker.dispatchId === 'ctx_latest'),
+    'the latest dispatch of the link belongs to the session',
+  )
+  assert.equal(pm.items.find((item) => item.itemId === 'item-pm')?.activeWorkerCount, 1)
+  assert.deepEqual(
+    graph.trees[0]!.driftAlerts.filter(
+      (alert) => alert.chatId === 'chat-pm' && alert.kind === 'item_in_progress_without_worker',
+    ),
+    [],
+    'a live latest dispatch is real work, never a fake-busy drift',
+  )
+})
+
+test('a follow-up or retry dispatch with no link of its own is attributed to its predecessor session', () => {
+  const graph = buildGraph(
+    reusedTerminalInput({
+      itemsByBot: {
+        'bot-orch': [],
+        'bot-pm': [
+          {
+            uid: 'item-pm',
+            title: '执行 Item',
+            status: 'in_progress',
+            chat: { id: 'chat-pm' },
+            links: [{ kind: 'dispatch', ref: 'ctx_base' }],
+          },
+        ],
+        'bot-exp': [],
+      },
+      workers: [
+        { dispatchId: 'ctx_base', state: 'succeeded', liveness: 'exited', agent: 'pi', startedAt: NOW - 9000 },
+        { dispatchId: 'ctx_follow', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 2000 },
+        { dispatchId: 'ctx_retry', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 1000 },
+        { dispatchId: 'ctx_handed', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 500 },
+      ],
+      workerDetails: {
+        ctx_base: {
+          worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] },
+          dispatch: { followUpOf: null },
+          handedOnTo: 'ctx_handed',
+        },
+        ctx_follow: { dispatch: { followUpOf: 'ctx_base' } },
+        ctx_retry: { dispatch: { retryOfDispatchId: 'ctx_base' } },
+        ctx_handed: { worker: { effects: [] } },
+      },
+    }),
+  )
+  const pm = graph.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')
+  assert.ok(pm)
+  assert.deepEqual(
+    pm.workers.map((worker) => worker.dispatchId).sort(),
+    ['ctx_base', 'ctx_follow', 'ctx_handed', 'ctx_retry'],
+    'the follow-up, retry and handed-on dispatches join the predecessor session',
+  )
+  assert.equal(pm.workers.filter((worker) => worker.active).length, 3)
+  assert.equal(pm.items.find((item) => item.itemId === 'item-pm')?.activeWorkerCount, 3)
+  assert.deepEqual(
+    graph.trees[0]!.driftAlerts.filter((alert) => alert.kind === 'item_in_progress_without_worker'),
+    [],
+  )
+})
+
+test('a follow-up / retry cycle that reaches no session terminates without attributing anyone', () => {
+  const graph = buildGraph(
+    reusedTerminalInput({
+      itemsByBot: { 'bot-orch': [], 'bot-pm': [], 'bot-exp': [] },
+      workers: [
+        { dispatchId: 'ctx_a', state: 'working', liveness: 'live', agent: 'pi' },
+        { dispatchId: 'ctx_b', state: 'working', liveness: 'live', agent: 'pi' },
+      ],
+      workerDetails: {
+        ctx_a: { dispatch: { followUpOf: 'ctx_b' } },
+        ctx_b: { dispatch: { retryOfDispatchId: 'ctx_a' } },
+      },
+    }),
+  )
+  for (const node of graph.trees[0]!.nodes) {
+    assert.deepEqual(node.workers, [], `no unlinked cycle reaches ${node.chatId}`)
+  }
+})
+
+/* ------------------------------------------ 0.5.11 round 2: item lineage and terminal session ids */
+
+test('an item with a settled dispatch of its own is never credited with another item live worker', () => {
+  const graph = buildGraph(
+    chainInput({
+      itemsByBot: {
+        'bot-orch': [],
+        'bot-pm': [
+          {
+            uid: 'item-a',
+            title: '卡住的 Item',
+            status: 'in_progress',
+            chat: { id: 'chat-pm' },
+            links: [{ kind: 'dispatch', ref: 'ctx_a' }],
+          },
+          {
+            uid: 'item-b',
+            title: '活跃的 Item',
+            status: 'in_progress',
+            chat: { id: 'chat-pm' },
+            links: [{ kind: 'dispatch', ref: 'ctx_b' }],
+          },
+        ],
+        'bot-exp': [],
+      },
+      workers: [
+        { dispatchId: 'ctx_a', state: 'succeeded', liveness: 'exited', agent: 'pi', startedAt: NOW - 9000 },
+        { dispatchId: 'ctx_b', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 4000 },
+      ],
+      workerDetails: {
+        ctx_a: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_b: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+      },
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm' }],
+      worktrees: [
+        { worktreeId: 'wt-pm', path: '/repo/.worktrees/pm', repo: 'repo', branch: 'feat/pm', agents: [{ orcaSessionId: 'chat-pm' }] },
+      ],
+      gitProbes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
+    }),
+  )
+  const pm = graph.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')
+  assert.ok(pm)
+  const itemOf = (title: string) => pm.items.find((item) => item.title === title)
+  assert.equal(itemOf('卡住的 Item')?.activeWorkerCount, 0, 'a settled dispatch is not another item live worker')
+  assert.equal(itemOf('卡住的 Item')?.workerCount, 1)
+  assert.equal(itemOf('活跃的 Item')?.activeWorkerCount, 1)
+  assert.equal(itemOf('活跃的 Item')?.workerCount, 1)
+  assert.ok(
+    pm.driftAlerts.some(
+      (alert) => alert.kind === 'item_in_progress_without_worker' && alert.detail.includes('卡住的 Item'),
+    ),
+    'the stuck item still raises its drift',
+  )
+  assert.equal(
+    pm.driftAlerts.filter((alert) => alert.kind === 'item_in_progress_without_worker').length,
+    1,
+    'the live item raises no drift',
+  )
+})
+
+test('a link.latest that reuses a child terminal is owned by that child session, never the parent', () => {
+  const graph = buildGraph(
+    chainInput({
+      itemsByBot: {
+        'bot-orch': [
+          {
+            uid: 'item-root',
+            title: '根 Item',
+            status: 'in_progress',
+            chat: { id: 'chat-root' },
+            links: [{ kind: 'dispatch', ref: 'ctx_old', latest: 'ctx_latest' }],
+          },
+        ],
+        'bot-pm': [],
+        'bot-exp': [],
+      },
+      workers: [
+        { dispatchId: 'ctx_old', state: 'succeeded', liveness: 'exited', agent: 'pi', startedAt: NOW - 9000 },
+        { dispatchId: 'ctx_latest', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 4000 },
+      ],
+      workerDetails: {
+        ctx_old: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-child' }] } },
+        ctx_latest: {
+          worker: { effects: [{ kind: 'terminal', id: 'structworker_4', action: 'reused' }] },
+          dispatch: { processIncarnation: 'structured:chat-child' },
+        },
+      },
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [],
+        'bot-exp': [{ id: 'chat-child', title: '子任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+      },
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-child' }],
+      worktrees: [
+        { worktreeId: 'wt-child', path: '/repo/.worktrees/child', repo: 'repo', branch: 'feat/child', agents: [{ orcaSessionId: 'chat-child' }] },
+      ],
+      gitProbes: { '/repo/.worktrees/child': cleanProbe('/repo/.worktrees/child', 'feat/child') },
+    }),
+  )
+  const root = graph.trees[0]!.root
+  const child = graph.trees[0]!.nodes.find((node) => node.chatId === 'chat-child')
+  assert.ok(child)
+  assert.deepEqual(
+    root.workers.map((worker) => worker.dispatchId),
+    [],
+    'the reused terminal never hangs off the parent session',
+  )
+  assert.deepEqual(child.workers.map((worker) => worker.dispatchId).sort(), ['ctx_latest', 'ctx_old'])
+  assert.equal(child.workers.filter((worker) => worker.active).length, 1)
+  assert.equal(root.items[0]?.activeWorkerCount, 1, 'the item still counts its own live lineage')
+})
+
+test('a multi-hop follow-up chain connects through a hop that already left worker-list', () => {
+  const graph = buildGraph(
+    reusedTerminalInput({
+      itemsByBot: {
+        'bot-orch': [],
+        'bot-pm': [
+          {
+            uid: 'item-pm',
+            title: '执行 Item',
+            status: 'in_progress',
+            chat: { id: 'chat-pm' },
+            links: [{ kind: 'dispatch', ref: 'ctx_base' }],
+          },
+        ],
+        'bot-exp': [],
+      },
+      workers: [
+        { dispatchId: 'ctx_base', state: 'succeeded', liveness: 'exited', agent: 'pi', startedAt: NOW - 9000 },
+        { dispatchId: 'ctx_live', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 1000 },
+      ],
+      workerDetails: {
+        ctx_base: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_mid: { worker: { effects: [] }, dispatch: { followUpOf: 'ctx_base' } },
+        ctx_live: { worker: { effects: [] }, dispatch: { followUpOf: 'ctx_mid' } },
+      },
+    }),
+  )
+  const pm = graph.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')
+  assert.ok(pm)
+  assert.equal(pm.workers.find((worker) => worker.dispatchId === 'ctx_live')?.active, true)
+  assert.equal(pm.items.find((item) => item.itemId === 'item-pm')?.activeWorkerCount, 1)
+  assert.deepEqual(
+    graph.trees[0]!.driftAlerts.filter((alert) => alert.kind === 'item_in_progress_without_worker'),
+    [],
+  )
+})
+
+test('workerTerminalSessionId reads effects, then a structured incarnation, then the assignee pane key', () => {
+  assert.equal(
+    workerTerminalSessionId({ worker: { effects: [{ kind: 'terminal', sessionId: 'orca_session_id:Chat-PM' }] } }),
+    'chat-pm',
+  )
+  assert.equal(workerTerminalSessionId({ dispatch: { processIncarnation: 'structured:chat-pm' } }), 'chat-pm')
+  assert.equal(
+    workerTerminalSessionId({ dispatch: { assigneePaneKey: 'structured-agent-session-chat-pm:term-1' } }),
+    'chat-pm',
+  )
+  assert.equal(workerTerminalSessionId({ dispatch: { processIncarnation: 'pty:12345' } }), null)
+  assert.equal(
+    workerTerminalSessionId({
+      dispatch: { processIncarnation: 'pty:12345', assigneePaneKey: 'structured-agent-session-chat-pm:term-1' },
+    }),
+    'chat-pm',
+  )
+  assert.equal(workerTerminalSessionId(undefined), null)
+  assert.equal(workerTerminalSessionId({ dispatch: { assigneePaneKey: 'structured-agent-session-' } }), null)
 })

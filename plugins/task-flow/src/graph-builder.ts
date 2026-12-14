@@ -3,6 +3,7 @@
 // directly testable.
 import {
   LANES,
+  CLOSED_ITEM_STATUSES,
   type AvatarInfo,
   type BindingRow,
   type BoardCard,
@@ -23,6 +24,7 @@ import {
   type RawChat,
   type RawInboxMessage,
   type RawItem,
+  type RawItemLink,
   type RawWork,
   type RawWorker,
   type RawWorkerShow,
@@ -161,6 +163,83 @@ export function mailCreatedAt(message: RawInboxMessage): number {
 }
 
 /**
+ * Every dispatch an item link really names. Orca moves an item to a follow-up / retry dispatch by
+ * rewriting `link.latest` instead of appending a new link, so reading `ref` alone keeps looking at
+ * the finished predecessor while the live terminal is invisible. Both ids are returned, deduplicated.
+ */
+export function dispatchRefsOfLink(link: RawItemLink): string[] {
+  const refs = [link.ref, link.latest]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .filter((value) => value.length > 0)
+  return [...new Set(refs)]
+}
+
+/**
+ * The bot chat a worker's terminal really lives in. A reused terminal (`action: "reused"`) carries no
+ * `effects[].sessionId`, but the dispatch still names its session: `structured:<sessionId> …` in
+ * `processIncarnation`, or `structured-agent-session-<sessionId>:…` in the assignee pane key. Any other
+ * incarnation (a `pty:`/`pid:` process) is not a session name at all and must never be read as one.
+ */
+export function workerTerminalSessionId(detail: RawWorkerShow | undefined): string | null {
+  const effect = detail?.worker?.effects?.find((row) => row.kind === 'terminal' && row.sessionId)?.sessionId
+  const fromEffect = normalizeSessionId(effect)
+  if (fromEffect) return fromEffect
+  const incarnation = (detail?.dispatch?.processIncarnation ?? '').trim()
+  const incarnationMatch = /^structured:\s*(\S+)$/i.exec(incarnation)
+  const fromIncarnation = incarnationMatch ? normalizeSessionId(incarnationMatch[1]) : null
+  if (fromIncarnation) return fromIncarnation
+  const paneKey = (detail?.dispatch?.assigneePaneKey ?? '').trim()
+  const fromPaneKey = /(?:^|:)structured-agent-session-([0-9A-Za-z_-]+)(?=:|$)/i.exec(paneKey)?.[1]
+  return fromPaneKey ? normalizeSessionId(fromPaneKey) : null
+}
+
+/**
+ * Attributes every dispatch that only names a predecessor (`followUpOf` / `retryOfDispatchId`, forward)
+ * or whose predecessor names it (`handedOnTo`, backward) to that predecessor's chat, in place. Walks the
+ * cached `workerDetails` keys too, so a multi-hop chain whose middle dispatch already left `worker-list`
+ * still connects. Cycle-safe: a pass only assigns a still-unowned dispatch, so it must terminate.
+ */
+export function propagateDispatchOwners(
+  ownerByDispatch: Map<string, string>,
+  workers: readonly RawWorker[],
+  workerDetails: Record<string, RawWorkerShow>,
+): void {
+  const candidates = new Set<string>()
+  for (const worker of workers) candidates.add(worker.dispatchId)
+  for (const dispatchId of Object.keys(workerDetails)) candidates.add(dispatchId)
+  const predecessorsOf = (dispatchId: string): string[] => {
+    const dispatch = workerDetails[dispatchId]?.dispatch
+    return [dispatch?.followUpOf, dispatch?.retryOfDispatchId]
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .filter((value) => value.length > 0)
+  }
+  // `successor -> its predecessors`, so「who handed its terminal over」is an O(1) lookup.
+  const handedOnFrom = new Map<string, string[]>()
+  for (const [dispatchId, detail] of Object.entries(workerDetails)) {
+    const successor = (detail?.handedOnTo ?? '').trim()
+    if (successor.length === 0) continue
+    const rows = handedOnFrom.get(successor) ?? []
+    rows.push(dispatchId)
+    handedOnFrom.set(successor, rows)
+  }
+  for (let pass = 0; pass <= 64; pass += 1) {
+    let assigned = false
+    for (const dispatchId of candidates) {
+      if (ownerByDispatch.has(dispatchId)) continue
+      let owner: string | undefined
+      for (const predecessor of [...predecessorsOf(dispatchId), ...(handedOnFrom.get(dispatchId) ?? [])]) {
+        owner = ownerByDispatch.get(predecessor)
+        if (owner) break
+      }
+      if (!owner) continue
+      ownerByDispatch.set(dispatchId, owner)
+      assigned = true
+    }
+    if (!assigned) break
+  }
+}
+
+/**
  * The orchestrator's own terminals: a worker running in one of its chats or in its bot home folder,
  * plus every session terminal that lives in its bot home (the orchestrator's own chat panes are
  * never workers, so `worker-list` alone would miss them). The prompt hook uses these to stay out of
@@ -184,9 +263,7 @@ function orchestratorTerminalIdsOf(
   }
   for (const worker of input.workers ?? []) {
     const detail = input.workerDetails[worker.dispatchId]
-    const sessionId = normalizeSessionId(
-      detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
-    )
+    const sessionId = workerTerminalSessionId(detail)
     const ownChat = Boolean(sessionId && orchestratorChatIds.has(sessionId))
     const ownWorkspace = botHomePaths.has(workspacePathOf(worker.workspace) ?? '')
     if (!ownChat && !ownWorkspace) continue
@@ -224,8 +301,6 @@ type NodeStats = {
 type Built = { node: SessionNode; stats: NodeStats }
 
 const OPEN_ITEM_STATUSES = new Set(['planned', 'in_progress', 'waiting', 'needs_you', 'blocked'])
-/** An item in one of these states is finished: its failed attempts are history, not live failure. */
-const CLOSED_ITEM_STATUSES = new Set(['done', 'canceled', 'cancelled'])
 /** A dispatch in one of these states covers an earlier failed attempt on the same item / task id. */
 const COVERING_ATTEMPT_STATES = new Set([
   'succeeded',
@@ -818,18 +893,20 @@ export function buildGraph(input: GraphInput): GraphResult {
       const closed = CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase())
       if (closed) closedItemUids.add(item.uid)
       for (const link of item.links ?? []) {
-        if (link.kind !== 'dispatch' || !link.ref) continue
-        const uids = itemUidsByDispatch.get(link.ref) ?? new Set<string>()
-        uids.add(item.uid)
-        itemUidsByDispatch.set(link.ref, uids)
-        const known = attemptByDispatch.get(link.ref)
-        attemptByDispatch.set(link.ref, {
-          dispatchId: link.ref,
-          state: known?.state ?? '',
-          taskId: known?.taskId ?? null,
-          at: Math.max(known?.at ?? 0, link.startedAt ?? 0),
-          live: known?.live ?? false,
-        })
+        if (link.kind !== 'dispatch') continue
+        for (const ref of dispatchRefsOfLink(link)) {
+          const uids = itemUidsByDispatch.get(ref) ?? new Set<string>()
+          uids.add(item.uid)
+          itemUidsByDispatch.set(ref, uids)
+          const known = attemptByDispatch.get(ref)
+          attemptByDispatch.set(ref, {
+            dispatchId: ref,
+            state: known?.state ?? '',
+            taskId: known?.taskId ?? null,
+            at: Math.max(known?.at ?? 0, link.startedAt ?? 0),
+            live: known?.live ?? false,
+          })
+        }
       }
     }
   }
@@ -1083,25 +1160,71 @@ export function buildGraph(input: GraphInput): GraphResult {
   // A dispatch belongs to the session it runs in: the child bot chat its worker terminal names. A
   // dispatch whose worker detail is unavailable stays with the chat that sent it.
   const dispatchIdsBySession = new Map<string, Set<string>>()
+  const ownerOfDispatch = new Map<string, string>()
+  const workerDispatchIds = new Set((input.workers ?? []).map((worker) => worker.dispatchId))
+  const linkedDispatchIds = new Set<string>()
   for (const [chatId, items] of itemsByChat) {
     for (const item of items) {
       for (const link of item.links ?? []) {
-        if (link.kind !== 'dispatch' || !link.ref) continue
-        const detail = input.workerDetails[link.ref]
-        // `effects` also names the worker's own internal conversation, which is not a bot chat. Only a
-        // session that really is a chat in the tree may take the dispatch over; anything else would
-        // hang the worker off a node that never exists and silently empty the parent's worker list.
-        const sessionId = normalizeSessionId(
-          detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
-        )
-        const childChat = sessionId && chatIndex.has(sessionId) ? sessionId : null
-        if (childChat) addEdge(chatId, childChat)
-        const owner = childChat ?? chatId
-        const owners = dispatchIdsBySession.get(owner) ?? new Set<string>()
-        owners.add(link.ref)
-        dispatchIdsBySession.set(owner, owners)
+        if (link.kind !== 'dispatch') continue
+        for (const ref of dispatchRefsOfLink(link)) {
+          linkedDispatchIds.add(ref)
+          // `effects` also names the worker's own internal conversation, which is not a bot chat. Only a
+          // session that really is a chat in the tree may take the dispatch over; anything else would
+          // hang the worker off a node that never exists and silently empty the parent's worker list.
+          const sessionId = workerTerminalSessionId(input.workerDetails[ref])
+          const childChat = sessionId && chatIndex.has(sessionId) ? sessionId : null
+          if (childChat) addEdge(chatId, childChat)
+          ownerOfDispatch.set(ref, childChat ?? chatId)
+        }
       }
     }
+  }
+
+  // A follow-up / retry dispatch reuses its predecessor's terminal, so Orca writes no link entry for
+  // it and `effects` carries no session: only `dispatch.followUpOf` / `retryOfDispatchId` (forward) or
+  // the predecessor's `handedOnTo` (backward) still name the chain. Attribute those dispatches to the
+  // session their predecessor runs in — otherwise the board reads zero active workers while one runs.
+  propagateDispatchOwners(ownerOfDispatch, input.workers ?? [], input.workerDetails ?? {})
+  for (const [dispatchId, owner] of ownerOfDispatch) {
+    // Node workers stay exactly the links plus the live `worker-list` rows: a cached detail that only
+    // bridged a multi-hop chain is ownership evidence, not a new conversation on the board.
+    if (!linkedDispatchIds.has(dispatchId) && !workerDispatchIds.has(dispatchId)) continue
+    const owners = dispatchIdsBySession.get(owner) ?? new Set<string>()
+    owners.add(dispatchId)
+    dispatchIdsBySession.set(owner, owners)
+  }
+
+  // `predecessor -> its successors`: the dispatch lineage an Item owns. A follow-up / retry / handed-on
+  // dispatch continues its predecessor's work on the same Item, so an Item's real activity is the
+  // activity of its own lineage — never another Item's Worker that happens to run in the same session.
+  const successorsByDispatch = new Map<string, Set<string>>()
+  const noteSuccessor = (predecessor: string, successor: string): void => {
+    const set = successorsByDispatch.get(predecessor) ?? new Set<string>()
+    set.add(successor)
+    successorsByDispatch.set(predecessor, set)
+  }
+  for (const [dispatchId, detail] of Object.entries(input.workerDetails ?? {})) {
+    const dispatch = detail?.dispatch
+    for (const predecessor of [dispatch?.followUpOf, dispatch?.retryOfDispatchId]) {
+      const id = typeof predecessor === 'string' ? predecessor.trim() : ''
+      if (id.length > 0) noteSuccessor(id, dispatchId)
+    }
+    const successor = (detail?.handedOnTo ?? '').trim()
+    if (successor.length > 0) noteSuccessor(dispatchId, successor)
+  }
+  const lineageOf = (seedIds: string[]): string[] => {
+    const seen = new Set<string>()
+    const queue = [...seedIds]
+    while (queue.length > 0) {
+      const dispatchId = queue.shift() as string
+      if (seen.has(dispatchId)) continue
+      seen.add(dispatchId)
+      for (const successor of successorsByDispatch.get(dispatchId) ?? []) {
+        if (!seen.has(successor)) queue.push(successor)
+      }
+    }
+    return [...seen]
   }
 
   for (const binding of input.bindings ?? []) {
@@ -1356,9 +1479,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       raw?.startedAt ??
       work?.startedAt ??
       (detail?.dispatch?.dispatchedAt ? Date.parse(detail.dispatch.dispatchedAt) : null)
-    const terminalSessionId = normalizeSessionId(
-      detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
-    )
+    const terminalSessionId = workerTerminalSessionId(detail)
     const workspacePath = workspaceIdentityOf(dispatchId).workspacePath
     return {
       dispatchId,
@@ -1426,13 +1547,17 @@ export function buildGraph(input: GraphInput): GraphResult {
     const sessionActiveWorkers = workers.filter((worker) => worker.active).length
 
     const itemNodes: ItemNode[] = items.map((item) => {
-      const links = (item.links ?? []).filter((link) => link.kind === 'dispatch' && link.ref)
-      const linkedWorkers = links.map((link) => buildWorkerNode(link.ref))
-      // An item with no dispatch of its own still runs in this session, so the session's live
-      // workers count: otherwise every in-progress item would look like a fake busy state.
-      const active = linkedWorkers.length > 0
-        ? linkedWorkers.filter((worker) => worker.active).length
-        : sessionActiveWorkers
+      const seedIds = [
+        ...new Set((item.links ?? []).filter((link) => link.kind === 'dispatch').flatMap(dispatchRefsOfLink)),
+      ]
+      // An Item's activity is its own dispatch lineage: the live Worker behind a follow-up must count,
+      // while a settled Item of the same session must never borrow another Item's running Worker.
+      const linkedDispatchIds = lineageOf(seedIds)
+      const linkedWorkers = linkedDispatchIds.map(buildWorkerNode)
+      // Only an Item with no dispatch of its own falls back to the session: it still ran here, and
+      // otherwise every such in-progress Item would look like a fake busy state.
+      const linkedActive = linkedWorkers.filter((worker) => worker.active).length
+      const active = seedIds.length > 0 ? linkedActive : sessionActiveWorkers
       return {
         itemId: item.uid,
         number: item.number ?? null,

@@ -14,6 +14,12 @@ export const LANE_TITLES: Record<LaneId, string> = {
   done: '已完成',
 }
 
+/**
+ * An Item in one of these states is finished: it can neither keep a session alive nor make it busy.
+ * Orca writes `canceled`, a bot may write `cancelled` — both spellings are the same terminal state.
+ */
+export const CLOSED_ITEM_STATUSES: ReadonlySet<string> = new Set(['done', 'canceled', 'cancelled'])
+
 /** The four drift alerts the graph detects on every refresh. */
 export type DriftAlertKind =
   | 'target_chat_closed_but_bound'
@@ -571,6 +577,11 @@ export type RawWorktree = {
         agentType?: string | null
         /** Last activity stamp; the watchdog reads it to tell a stalled worker from a quiet one. */
         updatedAt?: number | null
+        /**
+         * The agent's pane key. A structured agent session carries its chat as
+         * `structured-agent-session-<chatId>:…`, which is how a follow-up worker is traced back.
+         */
+        parentPaneKey?: string | null
       }[]
     | null
 }
@@ -597,6 +608,17 @@ export type RawWorkerShow = {
     progressNote?: string | null
     dispatchedAt?: string | null
     completedAt?: string | null
+    /** The dispatch this one continues (a `--follow-up-of` run reuses the predecessor terminal). */
+    followUpOf?: string | null
+    /** The dispatch this one retries (`--retry-of`). */
+    retryOfDispatchId?: string | null
+    /** `structured-agent-session-<sessionId>:…`, present even when `effects` names the pane only. */
+    assigneePaneKey?: string | null
+    /** `structured:<sessionId>` for a structured agent session. */
+    processIncarnation?: string | null
+    /** The real heartbeat of a reused terminal, which `worker-list` does not report. */
+    lastHeartbeatAt?: string | number | null
+    progressUpdatedAt?: string | number | null
   }
   worker?: {
     dispatchId?: string
@@ -615,8 +637,11 @@ export type RawWorkerShow = {
    */
   projection?: {
     workspace?: { id?: string | null } | null
-    liveness?: { verdict?: string | null; reason?: string | null } | null
+    liveness?: { verdict?: string | null; reason?: string | null; observedAt?: string | number | null } | null
     resource?: { state?: string | null; terminalState?: string | null } | null
+    /** The last observation behind the projection: real activity even when the chat stays quiet. */
+    evidence?: { lastObservedAt?: string | number | null } | null
+    stage?: { activity?: string | null; observedAt?: string | number | null } | null
   } | null
   /** The terminal resource, whose `worktreeId` names the worktree the worker runs in. */
   terminalResource?: { worktreeId?: string | null } | null

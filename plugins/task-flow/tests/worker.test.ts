@@ -8,12 +8,14 @@ import { mockHost, mountWorker, hostError, type MockHost, type TestWorker } from
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
+  chatCleanupFactsOf,
   closeoutReplySeen,
   createWorkerRuntime,
   deriveAgentsFromWorktrees,
   evictWorkerDetailCache,
   freshestProbes,
   mergeChatsWithClosedHistory,
+  isPermanentDeliveryFailure,
   mergeItemsWithClosedHistory,
   orderDispatchesForDetails,
   pathPresenceOf,
@@ -37,6 +39,8 @@ import type {
   RawWorker,
   RawWorkerShow,
   RawWorktree,
+  SessionNode,
+  SessionRelationTree,
 } from '../src/protocol.ts'
 
 const NOW = Date.now()
@@ -1506,7 +1510,7 @@ test('a reclaimable worker is released by the watchdog without mailing anyone', 
   }
 })
 
-test('a residual downstream chat is nudged to the orchestrator bot with the watchdog marker', async () => {
+test('a residual downstream chat is nudged straight to its own bot with the watchdog marker', async () => {
   const target = state()
   // A downstream chat whose worker still runs is not orphaned; only a settled tree is residual.
   settleDownstreamWorker(target)
@@ -1520,11 +1524,13 @@ test('a residual downstream chat is nudged to the orchestrator bot with the watc
     const result = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(result.ok, true)
     assert.equal(target.handoffs.length, 1)
-    assert.equal(target.handoffs[0]?.bot, 'Orch')
-    assert.equal(target.handoffs[0]?.chat, 'chat-root')
+    // Option A: one hop to the bot that owns the open Item, never the already closed root chat.
+    assert.equal(target.handoffs[0]?.bot, 'PM')
+    assert.equal(target.handoffs[0]?.chat, 'chat-pm')
     assert.match(target.handoffs[0]?.subject ?? '', /\[task-flow:watchdog\]/)
     assert.match(target.handoffs[0]?.body ?? '', /自治处置成功请静默闭环/)
-    // A nudge to the orchestrator means it is silently self-healing: hide it from the drawer.
+    assert.ok(target.handoffs[0]?.body.includes(NO_REPLY_HINT), 'the nudge tells the bot not to reply')
+    // A nudge to the downstream bot means it is silently self-healing: hide it from the drawer.
     assert.equal(result.watchdog.alerts.length, 0, 'the nudged chat is hidden while it self-heals')
     assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0 })
     const persisted = Object.values(worker.host.data().storage)[0] as {
@@ -5704,4 +5710,356 @@ test('opening the board against an ancestor folder workspace never hides its pro
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+/* ------------------------------------------------------------------ 0.5.11: delivery backoff */
+
+test('a permanent session-unreachable delivery error is told apart from a transient one', () => {
+  assert.equal(
+    isPermanentDeliveryFailure(
+      'session_caller_not_live: Agent session chat-dead has ended: its chat was closed. No message was sent.',
+    ),
+    true,
+  )
+  assert.equal(isPermanentDeliveryFailure('the chat was closed before the message was sent'), true)
+  assert.equal(isPermanentDeliveryFailure('no_active_sender_terminal: Could not determine the calling terminal'), false)
+  assert.equal(isPermanentDeliveryFailure('command timed out after 30000ms'), false)
+  assert.equal(isPermanentDeliveryFailure(''), false)
+})
+
+test('a permanently unreachable target is cooled down, never re-mailed every cycle', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.handoffError =
+    'session_caller_not_live: Agent session chat-dead has ended: its chat was closed. No message was sent.'
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(first.ok, true)
+    assert.equal(target.handoffs.length, 1)
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
+    }
+    const alertId = Object.keys(persisted.watchdog ?? {})[0] ?? ''
+    assert.ok(alertId.length > 0)
+    assert.equal(persisted.watchdog?.[alertId]?.attempts, 1, 'a permanent failure is still an attempt')
+    assert.equal(
+      typeof persisted.watchdog?.[alertId]?.lastDispatchedAt,
+      'number',
+      'and it starts the 15 minute cooldown',
+    )
+
+    // Five minutes later the same dead target must not be mailed again.
+    clock.value += 5 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1, 'the cooldown keeps a dead target from being re-mailed')
+    assert.ok(
+      worker.logs.some((line) => line.includes('目标不可达')),
+      'the permanent failure is reported once with its real reason',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a transient CLI failure never wipes the persisted watchdog history', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts[0]?.id ?? ''
+    assert.ok(alertId.length > 0)
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId })
+
+    // A broken CLI path: `botList` reports an error and one bot's item list fails. Neither is an
+    // answer, so the persisted「忽略 24h」must survive this refresh untouched.
+    target.botListError = 'command not found: orca'
+    target.itemsFailBots = ['bot-pm']
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { ignoredUntil?: number }>
+    }
+    assert.ok(
+      persisted.watchdog?.[alertId]?.ignoredUntil !== undefined,
+      'the 24 hour ignore survives a transient CLI failure',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a global finding escalates to the orchestrator home, never an arbitrary business chat', async () => {
+  const target = orphanWorktreeState()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    const escalation = target.handoffs.find((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:escalate]'),
+    )
+    assert.ok(escalation, 'the orphan worktree escalates once')
+    assert.equal(escalation?.chat, undefined, 'no --chat: the orchestrator home decides, not a stale chat')
+    assert.equal(escalation?.bot, 'Orch')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the watchdog never re-reports a chat the cleanup already reclaimed', async () => {
+  // The main case: the closeout state machine reclaimed a non-closed downstream chat (Condition B),
+  // and the very next watchdog cycle used to fire two useless cleanups and trip the breaker.
+  const target = state()
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    // The orchestrator's own chat is open in its home folder, so it stays a live root either way.
+    const home = target.worktrees.find((worktree) => worktree.botHome === true)
+    assert.ok(home)
+    home.agents = [{ orcaSessionId: 'chat-root' }]
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    // The downstream chat goes quiet but Orca keeps `closed: false` — exactly what really happens.
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const reclaimed = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(reclaimed.cards[0]?.cleanupState, 'reclaimed')
+    const handedOff = target.handoffs.length
+
+    clock.value += 6 * 60_000
+    const cycle = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(cycle.ok, true)
+    assert.equal(target.handoffs.length, handedOff, 'no cleanup nudge is mailed for a reclaimed chat')
+    assert.deepEqual(
+      cycle.watchdog.alerts.filter((alert) => alert.subKind === 'orphan_downstream_chat'),
+      [],
+    )
+    assert.equal(worker.host.callsOf('notifications.show').length, 0, 'no red line, no breaker, no notification')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/* --------------------------------------------------- 0.5.11 round 2: review fixes */
+
+test('a transient delivery error keeps the old retry semantics, a session-unreachable one does not', () => {
+  assert.equal(isPermanentDeliveryFailure('no_active_sender_terminal: Could not determine the calling terminal'), false)
+  assert.equal(isPermanentDeliveryFailure('worker stream has ended unexpectedly'), false, 'a bare「has ended」is not a closed chat')
+  assert.equal(isPermanentDeliveryFailure('Agent session chat-dead has ended: its chat was closed.'), true)
+  assert.equal(isPermanentDeliveryFailure('session_caller_not_live: no message sent'), true)
+})
+
+test('a permanently refused nudge is counted, cooled down, then trips the breaker onto an available target', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // A planned keepalive Item, so advancing the clock cannot trip the (unrelated) ghost red line.
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.handoffError = 'session_caller_not_live: Agent session chat-dead has ended: its chat was closed. No message was sent.'
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1)
+    const persisted = () => {
+      const storage = Object.values(worker.host.data().storage)[0] as {
+        watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
+      }
+      return { storage, alertId: Object.keys(storage.watchdog ?? {})[0] ?? '' }
+    }
+    const first = persisted()
+    assert.equal(first.storage.watchdog?.[first.alertId]?.attempts, 1)
+    const dispatchedAt = first.storage.watchdog?.[first.alertId]?.lastDispatchedAt
+
+    clock.value += 5 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1, 'the cooldown keeps a dead target from being re-mailed')
+
+    clock.value += 11 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 2, 'the second attempt is spent after the cooldown')
+    const second = persisted()
+    assert.equal(second.storage.watchdog?.[second.alertId]?.attempts, 2)
+    assert.notEqual(second.storage.watchdog?.[second.alertId]?.lastDispatchedAt, dispatchedAt)
+
+    // The target is reachable again: the breaker escalates to the orchestrator home, not the closed root.
+    target.handoffError = null
+    clock.value += 16 * 60_000
+    const broken = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(broken.ok, true)
+    assert.equal(target.handoffs.length, 3)
+    const escalation = target.handoffs[2]
+    assert.match(escalation?.subject ?? '', /\[task-flow:escalate\]/)
+    assert.equal(escalation?.chat, undefined, 'the closed root chat is never the escalation target')
+    assert.equal(
+      broken.watchdog.alerts.find((alert) => alert.status === 'circuit_broken') !== undefined,
+      true,
+      'the breaker surfaces once it really landed',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a refused escalation never locks the finding: the stamp survives only a real delivery', async () => {
+  const target = orphanWorktreeState()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.handoffError = 'session_caller_not_live: Agent session chat-dead has ended: its chat was closed. No message was sent.'
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
+    const refused = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1)
+    const persisted = () => {
+      const storage = Object.values(worker.host.data().storage)[0] as {
+        watchdog?: Record<string, { escalatedAt?: number; lastDispatchedAt?: number }>
+      }
+      return { storage, alertId: Object.keys(storage.watchdog ?? {})[0] ?? '' }
+    }
+    const failed = persisted()
+    assert.equal(failed.storage.watchdog?.[failed.alertId]?.escalatedAt, undefined, 'nothing is stamped for an undelivered escalation')
+    assert.equal(typeof failed.storage.watchdog?.[failed.alertId]?.lastDispatchedAt, 'number', 'the cooldown starts instead')
+    assert.equal(
+      refused.watchdog.alerts.find((alert) => alert.subKind === 'orphan_worktree')?.status,
+      'open',
+      'a refused red line is honestly still pending',
+    )
+    assert.equal(worker.host.callsOf('notifications.show').length, 0, 'no paired notification for a mail that never left')
+
+    clock.value += 5 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 1, 'the dead target is not re-mailed inside the cooldown')
+
+    // The target is reachable again: once the cooldown has passed the finding escalates for real.
+    target.handoffError = null
+    clock.value += 11 * 60_000
+    const delivered = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.handoffs.length, 2, 'a real delivery escalates exactly once')
+    assert.match(target.handoffs[1]?.subject ?? '', /\[task-flow:escalate\]/)
+    const stamped = persisted()
+    assert.equal(typeof stamped.storage.watchdog?.[stamped.alertId]?.escalatedAt, 'number')
+    assert.equal(
+      delivered.watchdog.alerts.find((alert) => alert.subKind === 'orphan_worktree')?.status,
+      'escalated',
+    )
+    assert.equal(worker.host.callsOf('notifications.show').length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('only a bot item list failure also protects the persisted suppression window', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = before.watchdog.alerts[0]?.id ?? ''
+    assert.ok(alertId.length > 0)
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId })
+
+    // `botList` stays healthy: only `bot item list` fails for the Bot that owns the alert.
+    target.itemsFailBots = ['bot-pm']
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { ignoredUntil?: number }>
+    }
+    assert.ok(
+      persisted.watchdog?.[alertId]?.ignoredUntil !== undefined,
+      'an unreadable item list is not an answer, so the 24 hour ignore survives',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('cleanup facts attribute a multi-hop follow-up worker so the chat is never reclaimed early', () => {
+  const node = (chatId: string, patch: Partial<SessionNode> = {}): SessionNode => ({
+    chatId,
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node('chat-root', { depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node('chat-pm')
+  const tree: SessionRelationTree = {
+    root,
+    nodes: [root, child],
+    flowNodes: [],
+    driftAlerts: [],
+    generatedAt: NOW,
+  }
+  const facts = chatCleanupFactsOf({
+    tree,
+    chatsByBot: { 'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW, closed: false }] },
+    itemsByBot: {
+      'bot-pm': [
+        {
+          uid: 'item-pm',
+          title: '执行 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-pm' },
+          links: [{ kind: 'dispatch', ref: 'ctx_base' }],
+        },
+      ],
+    },
+    workers: [{ dispatchId: 'ctx_live', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 60_000 }],
+    workerDetails: {
+      ctx_base: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] }, dispatch: { status: 'succeeded' } },
+      // A follow-up dispatch that left `worker-list` its predecessor named only by `followUpOf`.
+      ctx_live: { worker: { effects: [] }, dispatch: { followUpOf: 'ctx_base' } },
+    },
+    agents: [],
+    unknownItemBots: new Set(),
+    extraChatIds: [],
+  })
+  assert.equal(facts['chat-pm']?.activeWorkerCount, 1, 'a follow-up worker keeps its session busy')
+  assert.equal(facts['chat-pm']?.hasWorkingAgent, false)
 })

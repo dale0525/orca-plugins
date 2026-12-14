@@ -21,8 +21,8 @@ import {
   type ChatCleanupFacts,
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
-import { buildGraph, normalizeSessionId, normalizeWorkerState, resolveBot, slimTreeForSnapshot, type GraphInput, type GraphResult } from './graph-builder.ts'
-import { NO_REPLY_HINT, UNBIND_MARKER, snapshotSignature } from './protocol.ts'
+import { buildGraph, dispatchRefsOfLink, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { CLOSED_ITEM_STATUSES, NO_REPLY_HINT, UNBIND_MARKER, snapshotSignature } from './protocol.ts'
 import {
   createOrcaCli,
   pathPresenceOf,
@@ -41,6 +41,7 @@ import {
   scanWatchdog,
   watchdogSignature,
   watchdogView,
+  WATCHDOG_COOLDOWN_MS,
   WATCHDOG_IGNORE_MS,
   type WatchdogAction,
   type WatchdogAlertState,
@@ -342,7 +343,7 @@ function chatsBySession(chatsByBot: Record<string, RawChat[]>): Map<string, RawC
  * `openItemsCount` is `null` when the chat cannot be attributed to a Bot whose item list was reliably
  * read, so a「未知」chat can only be reclaimed through Condition A and never through a false「零个 Item」.
  */
-function chatCleanupFactsOf(input: {
+export function chatCleanupFactsOf(input: {
   tree: SessionRelationTree
   chatsByBot: Record<string, RawChat[]>
   itemsByBot: Record<string, RawItem[]>
@@ -373,18 +374,16 @@ function chatCleanupFactsOf(input: {
       const chatId = normalizeSessionId(item.chat?.id)
       if (!chatId) continue
       itemBotByChat.set(chatId, botId)
-      const open = !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+      const open = !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase())
       const current = openItemsByChat.get(chatId) ?? 0
       openItemsByChat.set(chatId, current + (open ? 1 : 0))
     }
   }
 
-  // dispatch -> its executing session (worker effects), so a Worker is attributed to the chat it runs in.
+  // dispatch -> its executing session (the worker terminal), so a Worker is attributed to the chat it runs in.
   const sessionByDispatch = new Map<string, string>()
   for (const [dispatchId, detail] of Object.entries(workerDetails)) {
-    const sid = normalizeSessionId(
-      detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId,
-    )
+    const sid = workerTerminalSessionId(detail)
     if (sid) sessionByDispatch.set(dispatchId, sid)
   }
   // dispatch -> owning chat, mirroring the tree: its executing session when that is a real chat, else the
@@ -395,13 +394,18 @@ function chatCleanupFactsOf(input: {
       const chatId = normalizeSessionId(item.chat?.id)
       if (!chatId) continue
       for (const link of item.links ?? []) {
-        if (link.kind !== 'dispatch' || !link.ref) continue
-        const sid = sessionByDispatch.get(link.ref)
-        ownerByDispatch.set(link.ref, sid && chatIndex.has(sid) ? sid : chatId)
+        if (link.kind !== 'dispatch') continue
+        for (const ref of dispatchRefsOfLink(link)) {
+          const sid = sessionByDispatch.get(ref)
+          ownerByDispatch.set(ref, sid && chatIndex.has(sid) ? sid : chatId)
+        }
       }
     }
   }
   const activeWorkerByChat = new Map<string, number>()
+  // A follow-up / retry worker keeps running after its predecessor left `worker-list` and Orca wrote no
+  // link for it: propagate the same ownership the tree does, so a still-busy chat is never reclaimed.
+  propagateDispatchOwners(ownerByDispatch, workers, workerDetails)
   for (const worker of workers) {
     if (normalizeWorkerState(worker.state) !== 'working') continue
     if ((worker.liveness ?? 'live') !== 'live') continue
@@ -587,9 +591,43 @@ export function mergeChatsWithClosedHistory(fresh: readonly RawChat[], cached: r
 export function mergeItemsWithClosedHistory(fresh: readonly RawItem[], cached: readonly RawItem[]): RawItem[] {
   const seen = new Set(fresh.map((item) => item.uid))
   const closedHistory = cached.filter(
-    (item) => CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase()) && !seen.has(item.uid),
+    (item) => CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()) && !seen.has(item.uid),
   )
   return closedHistory.length === 0 ? [...fresh] : [...fresh, ...closedHistory]
+}
+
+/**
+ * A delivery error the CLI will keep answering forever: the target chat no longer exists, so the same
+ * mail can never land and retrying it every cycle only produces a 5-minute error storm. The match is
+ * deliberately narrow — a bare「has ended」also shows up in transient stream / process errors — so only
+ * an exact session-not-live shape counts. Anything else keeps the old「roll back and retry」behaviour.
+ */
+export function isPermanentDeliveryFailure(message: string | null | undefined): boolean {
+  const text = (message ?? '').trim()
+  if (text.length === 0) return false
+  const lower = text.toLowerCase()
+  if (lower.includes('session_caller_not_live')) return true
+  if (lower.includes('chat was closed')) return true
+  if (lower.includes('chat has been closed')) return true
+  return /agent session\b[^\n]*\bhas ended/i.test(text)
+}
+
+/**
+ * Rolls back the terminal writes a planned-but-undelivered action made: an escalation stamp or a
+ * delegation window must only exist once the mail really left, otherwise a refused escalation would
+ * silently lock the finding (no re-mail, no escalation, no owner notification) forever.
+ */
+function restoreUndeliveredState(entry: WatchdogAlertState, previous: WatchdogAlertState | undefined): void {
+  if (previous?.escalatedAt !== undefined) entry.escalatedAt = previous.escalatedAt
+  else delete entry.escalatedAt
+  if (previous?.autoDelegated !== undefined) entry.autoDelegated = previous.autoDelegated
+  else delete entry.autoDelegated
+  if (previous?.autoDelegatedAt !== undefined) entry.autoDelegatedAt = previous.autoDelegatedAt
+  else delete entry.autoDelegatedAt
+  if (previous?.delegatedUntil !== undefined) entry.delegatedUntil = previous.delegatedUntil
+  else delete entry.delegatedUntil
+  if (previous?.delegatedChatId !== undefined) entry.delegatedChatId = previous.delegatedChatId
+  else delete entry.delegatedChatId
 }
 
 /** Whether a binding / inbox / bot home names a bot the cached `bot list` does not know. */
@@ -634,8 +672,6 @@ const SETTLED_DISPATCH_STATES = new Set([
   'error',
   'dead',
 ])
-const CLOSED_ITEM_STATES = new Set(['done', 'canceled', 'cancelled'])
-
 /**
  * Which dispatch ids are worth a `worker-show` probe, most important first. `bot item list` returns
  * every historical dispatch (hundreds), so a plain prefix would spend the whole budget on a closed
@@ -670,20 +706,22 @@ export function orderDispatchesForDetails(input: {
 
   for (const items of Object.values(input.itemsByBot)) {
     for (const item of items) {
-      const open = !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+      const open = !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase())
       const session = normalizeSessionId(item.chat?.id)
       const isRetained = open || (session !== null && retained.has(session))
       // Group by the owning session so one conversation with several Items cannot hog round 1;
       // fall back to the Item when the Item carries no chat.
       const groupKey = session ? `session:${session}` : `item:${item.uid}`
       for (const link of item.links ?? []) {
-        if (link.kind !== 'dispatch' || !link.ref) continue
-        const row = rowByDispatch.get(link.ref) ?? { dispatchId: link.ref, openItem: false, retained: false, at: 0 }
-        row.openItem = row.openItem || open
-        row.retained = row.retained || isRetained
-        row.at = Math.max(row.at, link.startedAt ?? 0, workerByDispatch.get(link.ref)?.startedAt ?? 0)
-        rowByDispatch.set(link.ref, row)
-        noteGroup(groupKey, link.ref)
+        if (link.kind !== 'dispatch') continue
+        for (const ref of dispatchRefsOfLink(link)) {
+          const row = rowByDispatch.get(ref) ?? { dispatchId: ref, openItem: false, retained: false, at: 0 }
+          row.openItem = row.openItem || open
+          row.retained = row.retained || isRetained
+          row.at = Math.max(row.at, link.startedAt ?? 0, workerByDispatch.get(ref)?.startedAt ?? 0)
+          rowByDispatch.set(ref, row)
+          noteGroup(groupKey, ref)
+        }
       }
     }
   }
@@ -1252,7 +1290,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
 
     const isOpenItem = (item: RawItem): boolean =>
-      !CLOSED_ITEM_STATES.has((item.status ?? '').trim().toLowerCase())
+      !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase())
     const isUnfinishedWork = (work: RawWork): boolean =>
       !SETTLED_DISPATCH_STATES.has((work.state ?? '').trim().toLowerCase())
     const addBotByName = (target: Set<string>, nameOrId: string | null | undefined): void => {
@@ -1409,7 +1447,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     for (const items of Object.values(itemsByBot)) {
       for (const item of items) {
         for (const link of item.links ?? []) {
-          if (link.kind === 'dispatch' && link.ref) linkedDispatchIds.add(link.ref)
+          if (link.kind !== 'dispatch') continue
+          for (const ref of dispatchRefsOfLink(link)) linkedDispatchIds.add(ref)
         }
       }
     }
@@ -1703,7 +1742,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * own, so the board's cadence and the watchdog's cadence stay independent. The persisted history
    * is re-applied on top, and history for a finding that is gone is dropped here.
    */
-  const scanForWatchdog = (graph: GraphResult, input: GraphInput, gitProbes: Record<string, GitProbe>): void => {
+  const scanForWatchdog = (
+    graph: GraphResult,
+    input: GraphInput,
+    gitProbes: Record<string, GitProbe>,
+    unknownItemBots: Set<string>,
+  ): void => {
     if (!settings.watchdogEnabled) {
       lastWatchdogAlerts = []
       lastWatchdogScanAt = null
@@ -1723,10 +1767,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         gitProbes,
         trees: graph.trees,
         cards: graph.cards,
+        unknownItemBots,
       }),
       { now: now(), staleHours: settings.watchdogStaleHours },
     )
-    stored = { ...stored, watchdog: pruneWatchdogState(stored.watchdog, found.map((alert) => alert.id)) }
+    // A round that could not read a Bot's items (or that lost the bot list) is not an answer: pruning
+    // now would erase a persisted「忽略 24h」/ delegation window over a transient CLI hiccup.
+    if (lastCliError === null && unknownItemBots.size === 0) {
+      stored = { ...stored, watchdog: pruneWatchdogState(stored.watchdog, found.map((alert) => alert.id)) }
+    }
     lastWatchdogScanAt = now()
     lastWatchdogAlerts = applyWatchdogState(found, stored.watchdog, now())
   }
@@ -1780,7 +1829,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       probes = { ...preloaded, ...fetched }
       graph = buildGraphFn({ ...input, gitProbes: probes })
     }
-    scanForWatchdog(graph, input, probes)
+    scanForWatchdog(graph, input, probes, itemsUnknownBots)
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
     lastItemsByBot = input.itemsByBot
@@ -1797,7 +1846,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // newest state from the cache instead of publishing the pre-cleanup probes.
       const latest = freshestProbes(probePaths, probes, gitProbeCache)
       graph = buildGraphFn({ ...input, gitProbes: latest, cardStates: stored.cards })
-      scanForWatchdog(graph, input, latest)
+      scanForWatchdog(graph, input, latest, itemsUnknownBots)
       snapshot = snapshotOf(graph, input)
     }
     return snapshot
@@ -2644,7 +2693,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   // --- health watchdog ---------------------------------------------------------------------
 
-  /** The configured orchestrator bot, resolved from the latest snapshot's bot list. */
+  /**
+   * The configured orchestrator bot. It never guesses a chat: an alert that carries no explicit
+   * `routingChatId` / `escalateChatId` is mailed to the orchestrator home（省略 `--chat`）, so a global
+   * finding can never pollute an unrelated business conversation or a stale one.
+   */
   const orchestratorTarget = (): { botName: string; chatId: string | null } | null => {
     const needle = settings.orchestratorBot.trim()
     if (needle.length === 0) return null
@@ -2654,8 +2707,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       bots.find((candidate) => candidate.name === needle) ??
       bots.find((candidate) => candidate.name.toLowerCase() === needle.toLowerCase())
     if (!bot) return { botName: needle, chatId: null }
-    const session = lastSnapshot?.sessions.find((candidate) => candidate.botId === bot.id)
-    return { botName: bot.name, chatId: session?.chatId ?? null }
+    return { botName: bot.name, chatId: null }
   }
 
   const publishWatchdog = async (snapshot: Snapshot | null): Promise<void> => {
@@ -2810,7 +2862,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         orchestrator: orchestratorTarget(),
       })
 
-      const failures = new Map<string, string>()
+      const failures = new Map<string, { message: string; kind: WatchdogAction['kind'] }>()
       for (const action of plan.actions) {
         if (disposed) break
         // The owner notification that pairs with a refused escalation would otherwise fire every
@@ -2819,13 +2871,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // A person's own delegation for this finding may already be on its way: never open a second
         // chat for it. Rolled back below like any other refused action, so the next cycle retries.
         if (action.kind === 'auto_delegate' && delegatingAlerts.has(action.alertId)) {
-          failures.set(action.alertId, '这条告警正在手动转交中')
+          failures.set(action.alertId, { message: '这条告警正在手动转交中', kind: action.kind })
           continue
         }
         if (action.kind === 'auto_delegate') delegatingAlerts.add(action.alertId)
         try {
           const result = await runWatchdogAction(action)
-          if (!result.delivered) failures.set(action.alertId, result.message ?? '未知原因')
+          if (!result.delivered) {
+            failures.set(action.alertId, { message: result.message ?? '未知原因', kind: action.kind })
+          }
           // Keep the chat the delegation opened, so the drawer can offer「立即前往对话」after a restart.
           else if (action.kind === 'auto_delegate' && result.newChatId) {
             const entry = plan.state[action.alertId]
@@ -2838,23 +2892,50 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // A refused mail or release is not an attempt: roll the planned progression back, surface the
       // real reason, and let the next scan retry. Otherwise a local CLI failure would masquerade as
       // 「已催办 2 次 → 已熔断需确认」 without a single message ever reaching the orchestrator.
-      for (const [alertId, error] of failures) {
+      for (const [alertId, failure] of failures) {
+        const error = failure.message
         const previous = state[alertId]
-        if (previous) plan.state[alertId] = previous
-        else delete plan.state[alertId]
+        const planned = plan.state[alertId]
+        const permanent = isPermanentDeliveryFailure(error)
+        // A permanent failure means the target chat is gone: re-mailing it next cycle would only repeat
+        // the same error every five minutes. Keep the attempt/cooldown that stops the storm, but roll
+        // back the terminal state the plan wrote for a mail that never landed.
+        const intendedEscalation =
+          failure.kind === 'auto_delegate' ||
+          (planned !== undefined &&
+            ((planned.escalatedAt !== undefined && planned.escalatedAt !== previous?.escalatedAt) ||
+              (planned.autoDelegated === true && previous?.autoDelegated !== true)))
+        if (permanent && planned) {
+          restoreUndeliveredState(planned, previous)
+          // An escalation / delegation that never left is not a delivered attempt: it must be able to
+          // escalate again. A silent nudge keeps its attempt so the two-strike breaker still applies.
+          const nextAttempts = intendedEscalation ? previous?.attempts : (previous?.attempts ?? 0) + 1
+          if (nextAttempts === undefined) delete planned.attempts
+          else planned.attempts = nextAttempts
+          planned.lastDispatchedAt = now()
+        } else if (previous) {
+          plan.state[alertId] = previous
+        } else {
+          delete plan.state[alertId]
+        }
         const prior = alerts.find((alert) => alert.id === alertId)
         const index = plan.alerts.findIndex((alert) => alert.id === alertId)
         if (prior && index >= 0) {
           const failed: WatchdogAlert = {
             ...prior,
-            attempts: previous?.attempts ?? prior.attempts,
-            lastActionMessage: `自动处置未送达，下次巡检将重试：${error}`,
+            attempts: permanent ? (previous?.attempts ?? 0) + (intendedEscalation ? 0 : 1) : prior.attempts,
+            lastActionMessage: permanent
+              ? `自动处置目标不可达，已按退避重试（${WATCHDOG_COOLDOWN_MS / 60_000} 分钟后）：${error}`
+              : `自动处置未送达，下次巡检将重试：${error}`,
           }
-          if (previous?.lastDispatchedAt !== undefined) failed.lastActionAt = previous.lastDispatchedAt
+          if (permanent) failed.lastActionAt = now()
+          else if (previous?.lastDispatchedAt !== undefined) failed.lastActionAt = previous.lastDispatchedAt
           else delete failed.lastActionAt
           plan.alerts[index] = failed
         }
-        const warning = `健康巡检自动处置未送达：${error}`
+        const warning = permanent
+          ? `健康巡检自动处置目标不可达，已按退避重试：${error}`
+          : `健康巡检自动处置未送达：${error}`
         noteWarning(warning)
         orca.log(`task-flow: ${warning}（告警 ${alertId}）`)
       }
@@ -2879,7 +2960,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
 
       // A manual trigger of one alert reports the real failure instead of a cheerful「巡检完成」.
-      const failedMessage = onlyAlertId ? failures.get(onlyAlertId) : undefined
+      const failedMessage = onlyAlertId ? failures.get(onlyAlertId)?.message : undefined
       const view = watchdogNowView()
       if (failedMessage) {
         return {

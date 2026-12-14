@@ -5,6 +5,7 @@
 // Nothing here deletes a worktree or a line of local code.
 import {
   CLEANUP_MARKER,
+  CLOSED_ITEM_STATUSES,
   isConfirmedNonGit,
   type CleanupOutcome,
   type CleanupRequest,
@@ -164,7 +165,7 @@ const ITEM_PRIORITY = ['blocked', 'needs_you', 'in_progress', 'waiting', 'planne
 function primaryItemOf(
   items: SessionRelationTree['root']['items'],
 ): DownstreamSession['primaryItem'] {
-  const open = items.filter((item) => item.status !== 'done' && item.status !== 'cancelled')
+  const open = items.filter((item) => !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()))
   const pool = open.length > 0 ? open : items
   if (pool.length === 0) return null
   const ranked = [...pool].sort((left, right) => {
@@ -190,7 +191,7 @@ function downstreamSessionsOf(tree: SessionRelationTree): DownstreamSession[] {
       depth: node.depth,
       closed: node.closed,
       openItemCount: node.items.filter(
-        (item) => item.status !== 'done' && item.status !== 'cancelled',
+        (item) => !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()),
       ).length,
       primaryItem: primaryItemOf(node.items),
     }))

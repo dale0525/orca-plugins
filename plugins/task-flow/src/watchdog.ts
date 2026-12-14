@@ -4,6 +4,7 @@
 // output, no clock it was not handed — so every rule below is directly testable. The only side
 // effects live in the runtime, which executes the actions this module plans.
 import {
+  CLOSED_ITEM_STATUSES,
   NO_REPLY_HINT,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
@@ -26,7 +27,7 @@ import {
   type WatchdogSubKind,
   type WatchdogView,
 } from './protocol.ts'
-import { normalizeSessionId, resolveBot, workspacePathOf } from './graph-builder.ts'
+import { normalizeSessionId, resolveBot, workerTerminalSessionId, workspacePathOf } from './graph-builder.ts'
 
 export { WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER }
 
@@ -48,6 +49,15 @@ export type WatchdogSession = {
   activeWorkerCount: number
   itemStatuses: string[]
   itemTitles: string[]
+  /**
+   * Whether this session's Items were really read. `false` means `bot item list` failed for its bot,
+   * so an empty `itemStatuses` is「unknown」, never evidence of「zero open Items」.
+   */
+  itemsKnown?: boolean
+  /** An `agent list` row for this chat is `working` right now: the bot is busy, not idle history. */
+  hasWorkingAgent?: boolean
+  /** The worktree paths this session owns, so an agent working inside one still counts as activity. */
+  workspacePaths?: string[]
 }
 
 /** One automatic attempt per alert, then the second trips the breaker. */
@@ -69,8 +79,6 @@ const STOPPED_WORKER_STATES = new Set(['failed', 'stopped', 'exited', 'cancelled
 const LIVE_WORKER_STATES = new Set(['working', 'ready', 'active', 'running', 'started', 'in_progress', 'in-progress'])
 /** A terminal state only counts as settled when it is on this explicit list. */
 const SETTLED_WORKER_STATES = new Set(['succeeded', 'failed', 'stopped', 'canceled', 'cancelled', 'abandoned'])
-/** An item in one of these states is finished: it can neither keep a session alive nor make it busy. */
-const CLOSED_ITEM_STATUSES = new Set(['done', 'canceled'])
 /** A binding whose status says the orchestrator is done with that chat, so it cannot keep it alive. */
 const INACTIVE_BINDING_STATUSES = new Set([
   'released',
@@ -124,6 +132,8 @@ export type WatchdogCollectSource = {
   gitProbes: Record<string, GitProbe>
   trees: SessionRelationTree[]
   cards: BoardCard[]
+  /** Bots whose `bot item list` failed this round: their Items are unknown, never empty. */
+  unknownItemBots?: Set<string>
 }
 
 export type WatchdogAlertState = {
@@ -200,6 +210,18 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
 }
 
+/**
+ * A chat id only when Orca still reports that chat open. Nothing is ever mailed into a closed chat:
+ * the CLI answers `session_caller_not_live`, the mail is lost, and the alert would retry forever.
+ */
+function resolveOpenChatId(
+  chatId: string | null | undefined,
+  chats: Map<string, RawChat>,
+): string | undefined {
+  if (!chatId) return undefined
+  return chats.get(chatId)?.closed === true ? undefined : chatId
+}
+
 /** An inbox body is either JSON (the worker's own escalation payload) or prose. */
 function payloadOf(body: string | null | undefined): Record<string, unknown> | null {
   const text = (body ?? '').trim()
@@ -212,11 +234,13 @@ function payloadOf(body: string | null | undefined): Record<string, unknown> | n
 }
 
 function stampOf(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
+  // A zero stamp is「unknown」for every Orca activity field: reading it as 1970 would make a quiet
+  // worker look stalled forever.
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null
   const text = textOf(value)
   if (text.length === 0) return null
   const parsed = Date.parse(text)
-  return Number.isFinite(parsed) ? parsed : null
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
 }
 
 function mailTime(message: RawInboxMessage): number {
@@ -243,9 +267,10 @@ function handedOnWorker(worker: RawWorker, detail: RawWorkerShow | undefined): b
 }
 
 function workerSessionOf(input: WatchdogScanInput, worker: RawWorker): string | null {
-  const detail = input.workerDetails[worker.dispatchId]
-  const handle = detail?.worker?.effects?.find((effect) => effect.kind === 'terminal' && effect.sessionId)?.sessionId
-  return normalizeSessionId(handle)
+  // One shared reader for every place that needs「which chat does this terminal run in」: `effects`,
+  // then a `structured:` process incarnation, then the `structured-agent-session-…` pane key. A
+  // `pty:`/`pid:` incarnation is not a session and never gets read as one.
+  return workerTerminalSessionId(input.workerDetails[worker.dispatchId])
 }
 
 function chatIndex(input: WatchdogScanInput): Map<string, RawChat> {
@@ -303,6 +328,13 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     : []
 
   const cards = new Map(source.cards.map((card) => [card.cardId, card]))
+  const unknownItemBots = source.unknownItemBots ?? new Set<string>()
+  // A downstream bot that is working its own turn is busy right now, whatever its chat bubble says.
+  const workingChats = new Set<string>()
+  for (const agent of source.agents) {
+    const id = normalizeSessionId(agent.orcaSessionId)
+    if (id && (agent.state ?? '').trim().toLowerCase() === 'working') workingChats.add(id)
+  }
   const sessions: WatchdogSession[] = []
   const seenSessions = new Set<string>()
   for (const tree of source.trees) {
@@ -331,6 +363,12 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
         activeWorkerCount: activeWorkerCount(node),
         itemStatuses: openItems.map((item) => item.status),
         itemTitles: openItems.map((item) => item.title),
+        // The same rule `chatCleanupFactsOf` uses: an Item list is known only when its bot was read.
+        itemsKnown: Boolean(node.botId) && !unknownItemBots.has(node.botId as string),
+        hasWorkingAgent: workingChats.has(node.chatId),
+        workspacePaths: node.worktrees
+          .map((worktree) => (worktree.path ?? '').trim())
+          .filter((path) => path.length > 0),
       })
     }
   }
@@ -458,6 +496,7 @@ function resumedSince(input: WatchdogScanInput, facts: QuotaFacts): boolean {
 
 function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
+  const chats = chatIndex(input)
   const orchestratorChats = new Set(input.orchestratorChatIds.map((id) => id.toLowerCase()))
   for (const message of input.inbox) {
     if ((message.type ?? '').trim().toLowerCase() !== 'escalation') continue
@@ -500,21 +539,39 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
       ? input.sessions.find((row) => row.chatId === coordinator)
       : undefined
     const downstream = workerRow ?? coordinatorRow
+    // A quota interruption on a task whose root card is already closed / reclaimed is history: the
+    // task was finished or abandoned elsewhere, so a late resume finding would only add noise.
+    const rootRow = downstream
+      ? input.sessions.find((row) => row.chatId === downstream.rootChatId)
+      : undefined
+    if (
+      downstream?.closed === true ||
+      downstream?.rootClosed === true ||
+      downstream?.rootReclaimed === true ||
+      rootRow?.closed === true ||
+      rootRow?.rootReclaimed === true ||
+      (downstream === undefined && coordinator !== null && chats.get(coordinator)?.closed === true)
+    ) {
+      continue
+    }
     const routedBot = downstream?.botName ?? downstream?.botId ?? null
+    const downstreamChatId = resolveOpenChatId(downstream?.chatId, chats)
+    const coordinatorChatId = resolveOpenChatId(
+      coordinator && orchestratorChats.has(coordinator) ? coordinator : null,
+      chats,
+    )
     // `routingBotName` and `routingChatId` are a pair: never pair one bot's name with another chat.
     const routingFields =
-      downstream && routedBot
+      downstream && routedBot && downstreamChatId
         ? {
             routingBotName: routedBot,
             targetBotName: routedBot,
-            routingChatId: downstream.chatId,
+            routingChatId: downstreamChatId,
           }
-        : coordinator && orchestratorChats.has(coordinator)
-          ? { routingChatId: coordinator }
+        : coordinatorChatId
+          ? { routingChatId: coordinatorChatId }
           : {}
-    const escalateChatId =
-      downstream?.rootChatId ??
-      (coordinator && orchestratorChats.has(coordinator) ? coordinator : null)
+    const escalateChatId = resolveOpenChatId(downstream?.rootChatId, chats) ?? coordinatorChatId
     alerts.push({
       id: `quota_resume_overdue:${dispatchId || taskId || message.id}`,
       kind: 'quota_resume_overdue',
@@ -559,9 +616,25 @@ function agentActivityOf(input: WatchdogScanInput, session: string | null): numb
   return latest
 }
 
+/** The newest activity of an agent row that sits on one of these terminal panes. */
+function paneActivityOf(input: WatchdogScanInput, detail: RawWorkerShow | undefined): number | null {
+  const panes = [detail?.dispatch?.assigneePaneKey, detail?.worker?.agentTerminalHandle]
+    .map((value) => textOf(value))
+    .filter((value) => value.length > 0)
+  if (panes.length === 0) return null
+  let latest: number | null = null
+  for (const agent of input.agents) {
+    if (!panes.includes(textOf(agent.paneKey))) continue
+    const stamp = stampOf(agent.updatedAt)
+    if (stamp !== null && (latest === null || stamp > latest)) latest = stamp
+  }
+  return latest
+}
+
 /**
  * The newest timestamp that really exists for one worker. A missing timestamp is `null`, never
- * `0`: an invented epoch would make every quiet worker look stalled forever.
+ * `0`: an invented epoch would make every quiet worker look stalled forever. A reused terminal
+ * reports its real activity in the heartbeat / projection fields, not in the chat bubble.
  */
 function lastActivityOf(
   input: WatchdogScanInput,
@@ -569,7 +642,18 @@ function lastActivityOf(
   chat: RawChat | undefined,
   worker: RawWorker,
 ): number | null {
-  const candidates = [chat?.lastActivityAt, agentActivityOf(input, session), worker.startedAt]
+  const detail = input.workerDetails[worker.dispatchId]
+  const candidates = [
+    chat?.lastActivityAt,
+    agentActivityOf(input, session),
+    paneActivityOf(input, detail),
+    worker.startedAt,
+    detail?.dispatch?.lastHeartbeatAt,
+    detail?.dispatch?.progressUpdatedAt,
+    detail?.projection?.evidence?.lastObservedAt,
+    detail?.projection?.liveness?.observedAt,
+    detail?.projection?.stage?.observedAt,
+  ]
   let latest: number | null = null
   for (const candidate of candidates) {
     const stamp = stampOf(candidate)
@@ -588,6 +672,8 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
     const detail = input.workerDetails[worker.dispatchId]
     const session = workerSessionOf(input, worker)
     const rootChatId = rootChatIdOf(input, session)
+    // The escalation target passes the same guard as every other routed id: a closed chat takes no mail.
+    const escalateChatId = resolveOpenChatId(rootChatId, chats)
     const chat = session ? chats.get(session) : undefined
     const lastActivityAt = lastActivityOf(input, session, chat, worker)
     const silentFor = lastActivityAt === null ? null : options.now - lastActivityAt
@@ -596,7 +682,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
       kind: 'worker_stalled_or_orphan' as const,
       dispatchId: worker.dispatchId,
       ...(session ? { targetChatId: session } : {}),
-      ...(rootChatId ? { escalateChatId: rootChatId } : {}),
+      ...(escalateChatId ? { escalateChatId } : {}),
       detectedAt: options.now,
       attempts: 0,
       maxAttempts: WATCHDOG_MAX_ATTEMPTS,
@@ -653,6 +739,65 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
 
 /* ------------------------------------------------------------------ probe 3: chats and items */
 
+/**
+ * A downstream session's own worktree evidence: an agent working in (or moving through) a worktree this
+ * session owns keeps the session busy even while its chat bubble stays quiet.
+ */
+function worktreeAgentEvidenceOf(
+  input: WatchdogScanInput,
+  session: WatchdogSession,
+): { busy: boolean; lastActivityAt: number | null } {
+  // A structured agent session names its chat inside the pane key: that is how a sub-worktree's
+  // agent is traced back to the bot conversation that spawned it. Pane keys are compared folded, so a
+  // differently-cased chat id still matches.
+  const marker = `structured-agent-session-${session.chatId.toLowerCase()}:`
+  const paths = new Set(session.workspacePaths ?? [])
+  const ownPanes = new Set<string>()
+  const dedicatedWorktreeIds = new Set<string>()
+  let busy = false
+  let latest: number | null = null
+  const consider = (agent: { state?: string | null; updatedAt?: number | null }): void => {
+    if ((agent.state ?? '').trim().toLowerCase() === 'working') busy = true
+    const stamp = stampOf(agent.updatedAt)
+    if (stamp !== null && (latest === null || stamp > latest)) latest = stamp
+  }
+  const matchesSession = (agent: {
+    parentPaneKey?: string | null
+    orcaSessionId?: string | null
+  }): boolean =>
+    (agent.parentPaneKey ?? '').toLowerCase().includes(marker) ||
+    normalizeSessionId(agent.orcaSessionId) === session.chatId
+  for (const worktree of input.worktrees) {
+    // A main worktree or a bot home hosts every session: only this session's own agents count there.
+    // A dedicated sub-worktree belongs to this session alone, so its whole folder is evidence (that is
+    // how a Worker running in it without its own session row is still seen).
+    const dedicated = worktree.isMainWorktree !== true && worktree.botHome !== true
+    const path = (worktree.path ?? '').trim()
+    const agents = worktree.agents ?? []
+    const ownAgents = agents.filter(matchesSession)
+    const ownedPath = dedicated && path.length > 0 && paths.has(path)
+    if (!ownedPath && ownAgents.length === 0) continue
+    if (ownedPath && worktree.worktreeId) dedicatedWorktreeIds.add(worktree.worktreeId)
+    for (const agent of ownedPath ? agents : ownAgents) {
+      consider(agent)
+      const pane = (agent.paneKey ?? '').trim().toLowerCase()
+      if (pane.length > 0) ownPanes.add(pane)
+    }
+  }
+  // An `agent list` row belongs to this session when it names the chat, sits on one of its own panes, or
+  // runs in one of its dedicated sub-worktrees — never because it merely shares a worktree with it.
+  for (const agent of input.agents) {
+    const pane = (agent.paneKey ?? '').trim().toLowerCase()
+    const own =
+      normalizeSessionId(agent.orcaSessionId) === session.chatId ||
+      (pane.length > 0 && ownPanes.has(pane)) ||
+      (agent.worktreeId !== undefined && agent.worktreeId !== null && dedicatedWorktreeIds.has(agent.worktreeId))
+    if (!own) continue
+    consider(agent)
+  }
+  return { busy, lastActivityAt: latest }
+}
+
 function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
@@ -662,12 +807,17 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
   const orchestrator = resolveBot(input.bots, input.orchestratorBot)
 
   for (const binding of input.bindings) {
+    // The remediation text itself tells the orchestrator to delete the row or set it to `released`:
+    // an inactive status therefore means「already unbound」and must never keep raising the alert.
+    if (INACTIVE_BINDING_STATUSES.has((binding.status ?? '').trim().toLowerCase())) continue
     const target = normalizeSessionId(binding.targetChatId)
     if (!target) continue
     const chat = chats.get(target)
     if (!chat || chat.closed !== true) continue
     const sessionId = normalizeSessionId(binding.sessionId)
     const owner = input.sessions.find((row) => row.chatId === sessionId)
+    // Never mail into a chat that is already closed: the unbind lands on the orchestrator home instead.
+    const routingChatId = resolveOpenChatId(owner?.rootChatId ?? sessionId, chats)
     alerts.push({
       id: `orphan_chat_or_item:stale_binding:${sessionId ?? 'unknown'}:${target}`,
       kind: 'orphan_chat_or_item',
@@ -678,7 +828,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       humanHint: '绑定表里还挂着一个已经关闭的会话；可一键交给编排 Bot 解绑，不会重开或删除任何会话。',
       remediationMode: 'auto_orchestrator_unbind',
       ...(sessionId ? { targetChatId: sessionId } : {}),
-      ...(sessionId ? { routingChatId: owner?.rootChatId ?? sessionId } : {}),
+      ...(routingChatId ? { routingChatId } : {}),
       ...(owner?.botName ? { targetBotName: owner.botName } : {}),
       detectedAt: options.now,
       attempts: 0,
@@ -690,11 +840,13 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
   for (const session of input.sessions) {
     if (session.home || session.closed) continue
     if (session.depth <= 0) continue
+    // Every routed id passes this guard: a closed chat takes no mail, so the finding goes to the
+    // orchestrator home (or a `--chat new` delegation) instead of a permanently refused send.
+    const escalateChatId = resolveOpenChatId(session.rootChatId, chats)
     const base = {
       kind: 'orphan_chat_or_item' as const,
       targetChatId: session.chatId,
-      routingChatId: session.rootChatId,
-      escalateChatId: session.rootChatId,
+      ...(escalateChatId ? { escalateChatId } : {}),
       ...(session.botName ? { targetBotName: session.botName } : {}),
       detectedAt: options.now,
       attempts: 0,
@@ -703,6 +855,8 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     }
 
     if (orchestrator && session.itemStatuses.includes('needs_you')) {
+      // Execution-layer: mail the downstream Bot that actually holds the noisy Item.
+      const routingChatId = resolveOpenChatId(session.chatId, chats)
       alerts.push({
         ...base,
         id: `orphan_chat_or_item:downstream_needs_you:${session.chatId}`,
@@ -712,9 +866,8 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         detail: `下游会话 ${session.chatId} 存在 needs-you Item「${session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
         humanHint: '下游把等你拍板的问题留在了自己会话里；可一键交给编排 Bot 改回 planned 并把问题转达给你。',
         remediationMode: 'auto_orchestrator_downgrade',
-        // Execution-layer: mail the downstream Bot that actually holds the noisy Item.
-        routingChatId: session.chatId,
-        ...(session.botName ? { routingBotName: session.botName } : {}),
+        ...(routingChatId ? { routingChatId } : {}),
+        ...(routingChatId && session.botName ? { routingBotName: session.botName } : {}),
       })
     }
 
@@ -728,16 +881,37 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         !INACTIVE_BINDING_STATUSES.has((binding.status ?? '').trim().toLowerCase()),
     )
     const upstreamOpen = !session.rootClosed && !session.rootReclaimed
+    const hasOpenItem = session.itemStatuses.length > 0
     const silentOnlyKeepalive =
       session.activeWorkerCount === 0 &&
-      session.itemStatuses.length > 0 &&
+      hasOpenItem &&
       session.itemStatuses.every((status) => status === 'planned') &&
       session.lastActivityAt !== null &&
       options.now - session.lastActivityAt > staleMs &&
       !(upstreamOpen && activelyBound)
     // A downstream tree that still runs a worker is not orphaned by its upstream closing.
     const upstreamGone = (session.rootClosed || session.rootReclaimed) && session.activeWorkerCount === 0
-    if (upstreamGone || silentOnlyKeepalive) {
+    // `cleanup-orchestrator` already treats a downstream chat that verifiably holds zero open Items,
+    // zero active Workers and no working Agent as settled — and Orca does not flip `chat.closed` for
+    // such a chat. Reading it as a leftover here is what mailed two useless cleanups and tripped the
+    // breaker.「未知不算零」: a failed `bot item list` is never evidence of an empty session either.
+    const settledDownstream =
+      session.closed === true ||
+      (session.itemsKnown !== false &&
+        !hasOpenItem &&
+        session.activeWorkerCount === 0 &&
+        session.hasWorkingAgent !== true)
+    const itemsUnknown = session.itemsKnown === false && !hasOpenItem
+    const leftover =
+      !settledDownstream &&
+      !itemsUnknown &&
+      session.hasWorkingAgent !== true &&
+      hasOpenItem &&
+      (upstreamGone || silentOnlyKeepalive)
+    if (leftover) {
+      // Option A: one hop to the Bot that owns the open Item closes it without a secretary round trip,
+      // and it stays valid even when the upstream root chat is already closed.
+      const routingChatId = session.botName ? resolveOpenChatId(session.chatId, chats) : undefined
       alerts.push({
         ...base,
         id: `orphan_chat_or_item:orphan_downstream_chat:${session.chatId}`,
@@ -749,14 +923,25 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
           : `下游会话 ${session.chatId} 已静默超过 ${Math.round(staleMs / 3_600_000)} 小时，只剩 planned 保活 Item，需要清理。`,
         humanHint: '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
         remediationMode: 'auto_orchestrator_cleanup',
+        ...(routingChatId && session.botName ? { routingChatId, routingBotName: session.botName } : {}),
       })
     }
 
+    const worktreeEvidence = worktreeAgentEvidenceOf(input, session)
+    const activityAt = [session.lastActivityAt, agentActivityOf(input, session.chatId), worktreeEvidence.lastActivityAt].reduce<number | null>(
+      (latest, candidate) => {
+        const stamp = stampOf(candidate)
+        return stamp !== null && (latest === null || stamp > latest) ? stamp : latest
+      },
+      null,
+    )
     const ghost =
       Boolean(orchestrator) &&
       session.itemStatuses.includes('in_progress') &&
       session.activeWorkerCount === 0 &&
-      (session.lastActivityAt === null || options.now - session.lastActivityAt > WATCHDOG_STALL_MS)
+      session.hasWorkingAgent !== true &&
+      !worktreeEvidence.busy &&
+      (activityAt === null || options.now - activityAt > WATCHDOG_STALL_MS)
     if (ghost) {
       alerts.push({
         ...base,
@@ -880,7 +1065,9 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
  */
 function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
-  const roots = input.sessions.filter((session) => session.depth === 0 && !session.closed)
+  const chats = chatIndex(input)
+  // A reclaimed root card is finished: a late reply arriving on it needs no relay chase.
+  const roots = input.sessions.filter((session) => session.depth === 0 && !session.closed && !session.rootReclaimed)
   if (roots.length === 0 || input.inbox.length === 0) return alerts
   const downstreamOfRoot = new Map<string, Set<string>>()
   for (const session of input.sessions) {
@@ -901,6 +1088,7 @@ function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOpt
       if (!from || !descendants.has(from)) continue
       const at = mailTime(message)
       if (at === 0 || options.now - at < REPLY_UNRELAYED_SILENT_MS) continue
+      const relayChatId = resolveOpenChatId(root.chatId, chats)
       alerts.push({
         id: `reply_arrived_unrelayed:${root.chatId}:${message.id}`,
         kind: 'orphan_chat_or_item',
@@ -911,9 +1099,9 @@ function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOpt
         humanHint: '下游已经回信，但结论一直没转达给你；可一键交给编排 Bot 补传（不会改写下游的原始结论）。',
         remediationMode: 'auto_orchestrator_relay',
         targetChatId: root.chatId,
-        routingChatId: root.chatId,
+        ...(relayChatId ? { routingChatId: relayChatId } : {}),
         sourceChatId: from,
-        escalateChatId: root.chatId,
+        ...(relayChatId ? { escalateChatId: relayChatId } : {}),
         ...(root.botName ? { routingBotName: root.botName } : {}),
         detectedAt: options.now,
         attempts: 0,
@@ -1161,6 +1349,9 @@ function watchdogHandoff(alert: WatchdogAlert, orchestrator: { botName: string; 
       '',
       '自治处置成功请静默闭环，无需打扰 owner；仅遇风险或无法处置时才升级。',
       `（第 ${attempt}/${alert.maxAttempts} 次自动催办；同一告警 15 分钟内不重复发送。）`,
+      '',
+      // The sender is `plugin:task-flow`, which has no inbox: replying only yields an error the owner sees.
+      NO_REPLY_HINT,
     ].join('\n'),
     type: 'handoff',
   }
@@ -1189,6 +1380,9 @@ function escalationHandoff(alert: WatchdogAlert, orchestrator: { botName: string
       '',
       reason,
       '请人工核实并给出结论；插件已同时提醒 owner。',
+      '',
+      // The escalation is sent as `plugin:task-flow`, which has no inbox of its own.
+      NO_REPLY_HINT,
     ].join('\n'),
     type: 'handoff',
   }
@@ -1230,6 +1424,17 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
 
     const attempts = entry.attempts ?? 0
     const redLine = alert.remediationMode === 'escalate_only'
+    // A ghost / stalled red line fires only after two real cycles, like `unverifiable_worker`: one
+    // snapshot of a worker that just started (or an Item whose link was not written yet) is not proof.
+    // A person pressing「重试」is an explicit instruction, so a manual single-alert retry acts at once.
+    const twoCycleDebounce =
+      (alert.subKind === 'ghost_in_progress' || alert.subKind === 'stalled_worker') &&
+      input.countCycle !== false
+    if (redLine && twoCycleDebounce && (entry.seenCycles ?? 0) < 2) {
+      next.status = 'open'
+      alerts.push(next)
+      continue
+    }
     const cooling =
       entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
     // The second attempt gets its own cooldown window: the breaker only trips once that window has
@@ -1279,6 +1484,15 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     }
 
     if (redLine || breakerTripped) {
+      // A red-line escalation whose last mail was permanently refused waits out the normal cooldown
+      // before retrying: the finding stays visible and un-stamped, but a dead target cannot produce a
+      // 5-minute error storm. Once the target is reachable again the escalation lands normally.
+      if (redLine && cooling && entry.escalatedAt === undefined) {
+        next.status = 'open'
+        if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
+        alerts.push(next)
+        continue
+      }
       next.status = redLine ? 'escalated' : 'circuit_broken'
       if (entry.escalatedAt === undefined) {
         entry.escalatedAt = input.now
