@@ -8,12 +8,25 @@ import type {
   ConfigForm,
   DiffTab,
   DirectionScope,
+  DuplicateResolvePayload,
   FileCategory,
   FormErrors,
   PanelAction,
   PanelState,
 } from './state.ts'
-import { createInitialState, hasFormErrors, listAvatarKey, reduce, selectManualPort, selectSubmitGate, validateConfigForm, validateHeaderRows } from './state.ts'
+import {
+  createInitialState,
+  hasFormErrors,
+  listAvatarKey,
+  reduce,
+  selectDuplicateActionSummary,
+  selectDuplicateResolvedNotice,
+  selectDuplicateSubmitGate,
+  selectManualPort,
+  selectSubmitGate,
+  validateConfigForm,
+  validateHeaderRows,
+} from './state.ts'
 import { describeError } from './errors.ts'
 import { renderPanel } from './render.ts'
 
@@ -24,7 +37,7 @@ const LONG_JOB_TIMEOUT_MS = 120_000
 /** Four avatar requests at a time: enough to fill a list quickly, few enough to stay polite. */
 const LIST_AVATAR_CONCURRENCY = 4
 
-type JobKind = 'refresh' | 'apply' | 'publish' | 'delete-remote' | 'conflict'
+type JobKind = 'refresh' | 'apply' | 'publish' | 'delete-remote' | 'conflict' | 'duplicate'
 type JobLike = SyncJobEnvelope
 type ApplyResult = { hotAppliedCount?: number; remotePushedSha?: string | null; queuedColdOpsCount?: number; warnings?: string[] }
 
@@ -332,6 +345,11 @@ function startPolling(kind: JobKind | null, jobId: string): void {
       stopPolling()
       dispatch({ type: 'job/finished', jobId, status: 'failed', message: describeError(error).message })
       dispatch({ type: 'error', error: describeError(error) })
+      if (kind === 'duplicate') {
+        // The poll itself failed, so nothing confirmed a rollback: the view must ask the person to
+        // verify instead of promising the remote is untouched.
+        dispatch({ type: 'duplicate/error', message: describeError(error).message, rolledBack: false })
+      }
     }
   }
   pollTimer = window.setTimeout(tick, JOB_POLL_MS)
@@ -345,11 +363,31 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
   dispatch({ type: 'job/finished', jobId: job.jobId, status: job.status === 'done' ? 'done' : 'failed' })
   if (job.status !== 'done') {
     const failure = job.error ?? { code: undefined, message: job.message ?? '同步任务失败' }
+    if (kind === 'duplicate') {
+      // The duplicate view owns its own error bar: it promises the rollback and offers a retry.
+      dispatch({ type: 'duplicate/error', message: failure.message, rolledBack: job.error?.rolledBack === true })
+      return
+    }
     dispatch({
       type: 'error',
       error: { code: failure.code, message: failure.message, hint: describeError({ code: failure.code }).hint },
     })
     if (kind === 'apply') dispatch({ type: 'diff/submitting', submitting: false })
+    return
+  }
+  if (kind === 'duplicate') {
+    const result = job.result as DuplicateResolvePayload | undefined
+    const identityKey = state.duplicate?.identityKey ?? null
+    const removedCount = result?.removedDirs.length ?? 0
+    const remaining = result?.remainingLocalDuplicates ?? 0
+    dispatch({ type: 'duplicate/submitting', submitting: false })
+    await loadBootstrap(false)
+    if (result?.nextView === 'diff' && identityKey) await openDiff(identityKey)
+    else dispatch({ type: 'duplicate/close' })
+    // One toast, not two: a success toast that a warning immediately overwrote would hide the fact
+    // that the cleanup did land. With local copies left the duplicate lock is still on.
+    const resolved = selectDuplicateResolvedNotice(removedCount, remaining)
+    notice(resolved.tone, resolved.text)
     return
   }
   if (kind === 'apply') {
@@ -372,6 +410,7 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
     publish: '已把本机 Bot 发布到远端仓库。',
     'delete-remote': '已从远端仓库移除该 Bot。',
     conflict: '已重新拉取远端最新状态。',
+    duplicate: '已清理多余云端副本。',
   }
   notice('success', kind ? messages[kind] : '后台同步任务已完成。')
   await loadBootstrap(false)
@@ -402,6 +441,10 @@ async function runJob(
     stopPolling()
     dispatch({ type: 'job/finished', jobId: `${kind}-pending`, status: 'failed' })
     const described = describeError(error)
+    if (kind === 'duplicate') {
+      dispatch({ type: 'duplicate/error', message: described.message, rolledBack: false })
+      return
+    }
     dispatch({ type: 'error', error: { ...described, retry: kind === 'refresh' ? 'refresh' : undefined } })
     if (kind === 'apply') dispatch({ type: 'diff/submitting', submitting: false })
   }
@@ -526,6 +569,93 @@ function closeDiff(): void {
   const identityKey = state.diff?.identityKey
   if (identityKey) releaseAvatarUrls(identityKey)
   dispatch({ type: 'diff/close' })
+}
+
+async function loadDuplicateOverview(identityKey: string): Promise<void> {
+  dispatch({ type: 'duplicate/loading', loading: true })
+  try {
+    const overview = await ask('duplicate.getOverview', { identityKey })
+    if (state.duplicate?.identityKey !== identityKey) return
+    dispatch({ type: 'duplicate/overview', overview })
+    await loadDuplicateCompare()
+  } catch (error) {
+    if (state.duplicate?.identityKey !== identityKey) return
+    dispatch({ type: 'duplicate/failed', message: describeError(error).message })
+  }
+}
+
+async function openDuplicate(identityKey: string): Promise<void> {
+  const bot = state.bots.find((entry) => entry.identityKey === identityKey)
+  if (!bot) return
+  dispatch({ type: 'duplicate/open', identityKey, name: bot.name })
+  await loadDuplicateOverview(identityKey)
+}
+
+function closeDuplicate(): void {
+  dispatch({ type: 'duplicate/close' })
+}
+
+/** Compare whatever the two selects currently name; a stale answer is dropped. */
+async function loadDuplicateCompare(): Promise<void> {
+  const duplicate = state.duplicate
+  if (!duplicate || !duplicate.leftCopyId || !duplicate.rightCopyId) return
+  const identityKey = duplicate.identityKey
+  const leftCopyId = duplicate.leftCopyId
+  const rightCopyId = duplicate.rightCopyId
+  dispatch({ type: 'duplicate/compare-loading', loading: true })
+  try {
+    const result = await ask('duplicate.compare', { identityKey, leftCopyId, rightCopyId })
+    const current = state.duplicate
+    if (!current || current.identityKey !== identityKey) return
+    if (current.leftCopyId !== leftCopyId || current.rightCopyId !== rightCopyId) return
+    dispatch({ type: 'duplicate/compare', compare: result })
+  } catch (error) {
+    // A slow answer for an abandoned selection must not overwrite the current comparison.
+    const current = state.duplicate
+    if (!current || current.identityKey !== identityKey) return
+    if (current.leftCopyId !== leftCopyId || current.rightCopyId !== rightCopyId) return
+    dispatch({ type: 'duplicate/compare-failed', message: describeError(error).message })
+  }
+}
+
+function toggleDuplicateExpand(copyId: string): void {
+  const duplicate = state.duplicate
+  if (!duplicate || !copyId) return
+  dispatch({
+    type: 'duplicate/expand',
+    copyId,
+    expanded: duplicate.expandedCopyIds[copyId] !== true,
+  })
+}
+
+async function submitDuplicate(): Promise<void> {
+  const duplicate = state.duplicate
+  if (!duplicate) return
+  const gate = selectDuplicateSubmitGate(state)
+  if (!gate.ok) {
+    notice('warning', gate.reason ?? '当前不能执行清理')
+    return
+  }
+  const summary = selectDuplicateActionSummary(state)
+  const keepCopyId = summary.keepCopyId
+  if (!keepCopyId || summary.removeRemoteDirs.length === 0) return
+  // Flip the button and clear the previous error before the request starts; waiting for the job
+  // envelope leaves the click looking ignored during a slow push.
+  dispatch({ type: 'duplicate/submitting', submitting: true })
+  await runJob(
+    'duplicate',
+    () =>
+      ask(
+        'duplicate.resolveRemote',
+        {
+          identityKey: duplicate.identityKey,
+          keepCopyId,
+          removeRemoteDirs: summary.removeRemoteDirs,
+        },
+        { timeoutMs: LONG_JOB_TIMEOUT_MS },
+      ),
+    '正在清理多余云端副本并推送…',
+  )
 }
 
 async function loadMoreSoul(): Promise<void> {
@@ -892,6 +1022,24 @@ function onClick(event: MouseEvent): void {
     case 'view-diff':
       void openDiff(id)
       break
+    case 'resolve-duplicate':
+      void openDuplicate(id)
+      break
+    case 'duplicate-back':
+      closeDuplicate()
+      break
+    case 'duplicate-reload':
+      if (state.duplicate) void openDuplicate(state.duplicate.identityKey)
+      break
+    case 'duplicate-expand':
+      toggleDuplicateExpand(id)
+      break
+    case 'duplicate-tab':
+      dispatch({ type: 'duplicate/tab', tab: (element.dataset.tab ?? 'soul') as 'soul' | 'files' })
+      break
+    case 'duplicate-confirm':
+      void submitDuplicate()
+      break
     case 'back':
       closeDiff()
       break
@@ -1073,6 +1221,18 @@ function onInput(event: Event): void {
 
 function onChange(event: Event): void {
   const target = event.target
+  if (target instanceof HTMLSelectElement) {
+    const action = target.dataset.action ?? ''
+    if (action === 'duplicate-select') {
+      dispatch({
+        type: 'duplicate/compare-select',
+        side: target.dataset.side === 'left' ? 'left' : 'right',
+        copyId: target.value,
+      })
+      void loadDuplicateCompare()
+    }
+    return
+  }
   if (!(target instanceof HTMLInputElement)) return
   const action = target.dataset.action ?? ''
   if (action === 'toggle-bot') {
@@ -1081,6 +1241,15 @@ function onChange(event: Event): void {
   }
   if (action === 'restart-confirmed') {
     dispatch({ type: 'restart/confirmed', confirmed: target.checked })
+    return
+  }
+  if (action === 'duplicate-confirmed') {
+    dispatch({ type: 'duplicate/confirmed', confirmed: target.checked })
+    return
+  }
+  if (action === 'duplicate-keep') {
+    dispatch({ type: 'duplicate/keep', copyId: target.dataset.id ?? '' })
+    void loadDuplicateCompare()
   }
 }
 

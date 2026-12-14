@@ -11,7 +11,7 @@ const HINTS: Record<string, string> = {
   push_protection:
     '请打开 GitHub 给出的放行链接确认后重试；也可以从 Bot 的 MCP 配置里移除明文凭据，或在仓库 Settings → Code security 关闭 Push Protection。',
   invalid_params: '参数不被接受，请检查所选内容后重试。',
-  duplicate_conflict: '该 Bot 与其它 Bot 同名（或多个目录同名），已阻止同步；请先重命名或清理重复项后再操作。',
+  duplicate_conflict: '该 Bot 与其它 Bot 同名（或多个目录同名），已阻止同步；请在列表中点击「处理重名」清理多余副本后再操作。',
   timeout: 'worker 响应超时，可稍后重试。',
   unavailable: '插件 worker 未运行，稍后重试。',
   unknown_method: 'worker 尚未注册该请求，请重启插件。',

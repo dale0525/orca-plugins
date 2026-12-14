@@ -80,6 +80,69 @@ export interface DuplicateInfo {
   remoteDirs: string[]
 }
 
+/**
+ * One local folder or remote repository directory that carries a duplicated name. `copyId` is unique
+ * across both sides (`local:<folder>` / `remote:<dir>`) so a person can name any one copy.
+ */
+export interface DuplicateCopySummary {
+  copyId: string
+  side: 'local' | 'remote'
+  /** The local Bot folder, or the repository-relative remote directory. */
+  path: string
+  description: string | null
+  specialty: string | null
+  /** Ordinary syncable files plus `SOUL.md` (and the avatar when it is an upload). */
+  fileCount: number
+  totalBytes: number
+  /** e.g. `MCP: magpie、ux-audit (2)`; `MCP: 无` when the Bot has none. */
+  mcpSummary: string
+  mcpServerCount: number
+  /** ISO 8601: newest sync-file mtime locally, newest commit time remotely. */
+  updatedAt: string | null
+  /** Remote only: the subject of the newest commit that touched the directory. */
+  commitSubject?: string
+  /** Local only: `bot.json` is missing or cannot be proven to own the folder, so it cannot be deleted automatically. */
+  metadataMissing?: boolean
+}
+
+export interface DuplicateOverview {
+  identityKey: string
+  name: string
+  localCount: number
+  remoteCount: number
+  /** Every copy, locals first, in a stable order. */
+  copies: DuplicateCopySummary[]
+}
+
+export interface DuplicateFileDiff {
+  relPath: string
+  status: 'only-left' | 'only-right' | 'modified'
+  leftSize?: number
+  rightSize?: number
+  isBinary: boolean
+}
+
+/** Read-only comparison of any two copies of one duplicated identity. */
+export interface DuplicateCompare {
+  leftCopyId: string
+  rightCopyId: string
+  sameCopy: boolean
+  soulHunks: SoulHunk[]
+  soulTotalHunks: number
+  fileDiffs: DuplicateFileDiff[]
+  avatarDiff: { changed: boolean; left: AvatarDescriptor; right: AvatarDescriptor }
+}
+
+/** What one atomic remote cleanup changed, and where the panel should go next. */
+export interface DuplicateResolveResult {
+  removedDirs: string[]
+  /** `diff` only when exactly one local and one remote copy remain; everything else is `list`. */
+  nextView: 'diff' | 'list'
+  /** Remaining same-name local copies when more than one survives; `0` otherwise. */
+  remainingLocalDuplicates: number
+  bots: BotListItem[]
+}
+
 export interface BotListItem {
   /** sha256(JSON.stringify([normalizeIdentityName(name)])): the Bot's name alone. */
   identityKey: string
@@ -272,5 +335,6 @@ export interface SyncJobEnvelope<T = unknown> {
   percent?: number
   message?: string
   result?: T
-  error?: { code: string; message: string; retryable?: boolean }
+  /** `rolledBack` is set when a failed repository write was undone before the error was returned. */
+  error?: { code: string; message: string; retryable?: boolean; rolledBack?: boolean }
 }

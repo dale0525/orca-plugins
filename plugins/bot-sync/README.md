@@ -1,8 +1,9 @@
 # Bot 同步管理 / Bot Sync
 
 An Orca `trusted-worker` plugin that keeps Orca Bots in sync across machines through a private
-GitHub repository and native Git: per-hunk `SOUL.md` merges, per-file choices, MCP port adaptation
-and a safe-restart queue for the changes Orca only reads at startup.
+GitHub repository and native Git: per-hunk `SOUL.md` merges, per-file choices, MCP port adaptation,
+a safe-restart queue for the changes Orca only reads at startup, and a duplicate-name resolver that
+cleans redundant cloud copies in one atomic, rollback-safe commit.
 
 ## Install
 
@@ -89,22 +90,32 @@ saved a token when `secrets.protection` is not `os-keyring`.
 
 ## Panel
 
-Five views, all in one isolated HTML frame (`ui: "html"`, `whenHidden: "keep"`):
+Six views, all in one isolated HTML frame (`ui: "html"`, `whenHidden: "keep"`):
 
 1. **未配置引导 / 设置** — repository form, PAT password field, Git and keychain health badges,
    “测试连接” and “保存并同步”, plus the private-repository warning.
 2. **总列表** — repository chip, refresh and settings, progress bar, last-apply banner, conflict
    banner, the amber “N 项变更待安全重启生效” bar, search, status filter chips and one card per Bot
-   with its enable checkbox, avatar, `specialty`, diff summary and contextual actions.
-3. **差异审查** — sticky header with bulk presets, four tabs (`SOUL.md`, `文件`, `元数据与头像`,
+   with its enable checkbox, avatar, `specialty`, diff summary and contextual actions. A Bot with a
+   duplicate name keeps its disabled checkbox and `重名冲突` badge and offers one primary action,
+   `处理重名`.
+3. **重名冲突处理** — a view isomorphic to the diff view for one duplicated name: a sticky header
+   (`← 返回列表`, Bot name, `重名冲突` badge, `本机 X 个 · 云端 Y 个`), a single-select list of every
+   copy (local folder or remote directory) with per-copy reference time, file count/size, MCP
+   summary and `bot.json` health, a read-only comparison of any two copies (`SOUL.md` hunks or file
+   list plus avatar), and a sticky footer with the exact retained/removed summary, the safety note,
+   a checkbox-gated `确认清理 N 个云端副本` button and the push-failure bar. Picking a cloud copy to
+   keep while one local copy exists can clean the rest and go straight to the sync diff; keeping a
+   local copy cleans every cloud copy and returns to the list. Local folders are never touched.
+4. **差异审查** — sticky header with bulk presets, four tabs (`SOUL.md`, `文件`, `元数据与头像`,
    `MCP 工具`) with per-item `远端→本机` / `本机→远端` / `跳过` choices, file pagination and
    on-demand inline diffs, and a sticky commit bar with the live
    hot / push / restart summary. The `MCP 工具` tab also lists every local HTTP MCP server with a
    `管理请求头` button that opens the request-header editor (add, reveal, edit and delete rows, with
    inline validation); a `仅本机` Bot with HTTP servers offers the same editor from its card.
-4. **待应用队列与安全重启** — every queued op with its own undo button, the restart risk statement
+5. **待应用队列与安全重启** — every queued op with its own undo button, the restart risk statement
    and a checkbox-gated “我已知晓，立即安全重启并应用”.
-5. **同步中 / 错误 / 冲突** — throttled progress, structured error callouts with a retry action and
+6. **同步中 / 错误 / 冲突** — throttled progress, structured error callouts with a retry action and
    a conflict banner that re-pulls the remote instead of overwriting.
 
 Themes come from the host `--orca-*` tokens; the only extra colours are `--bs-success` and
@@ -154,8 +165,16 @@ ordinary `SOUL.md` change instead of an identity event.
 
 Two Bots (or two repository directories) with the same name therefore resolve to one identity: bot-sync
 reports them as a **duplicate conflict**, lists every colliding local folder / remote directory, and
-blocks push / pull / delete / enable for that entry until they are renamed or cleaned up — it never
-silently overwrites one with the other. A repository written by 0.3.x keeps its old
+blocks push / pull / delete / enable for that entry until the extra copies are cleaned up — it never
+silently overwrites one with the other. The `处理重名` view keeps every copy (not just the first) with
+a scoped `copyId` (`local:<folder>` / `remote:<dir>`), compares any two of them read-only, and offers
+one atomic cleanup: every chosen remote directory is deleted, committed and pushed inside a single
+`git` mutex. If deleting, committing or pushing fails — offline, auth, non-fast-forward, Push
+Protection — the cache is reset to the commit the cleanup started from before the structured error
+(including `rolledBack: true`) is returned, so a failed cleanup never leaves an unpushed “deleted”
+tree and the button can simply be retried. Local Bot folders, `bot.json` and `profile-state.db` are
+never modified: a local folder whose `bot.json` cannot prove ownership is flagged `元数据缺失` and
+must be removed by hand (then restart Orca safely). A repository written by 0.3.x keeps its old
 `<ascii-base>-<description-hash>` directories; they still pair by `manifest.identity.name` and are
 renamed to the new name-only slug on the next push.
 
@@ -183,8 +202,15 @@ node plugins/bot-sync/tests/ux-preview.mjs --port 0
 # URL=http://127.0.0.1:<port>/
 ```
 
-Scenarios: `?scenario=onboarding|list|diff-soul|diff-files|diff-meta-avatar|diff-mcp|pending-restart|conflict|error`,
-theme: `?theme=light|dark`. `diff-meta-avatar` generates a real PNG so the chunked
+Scenarios: `?scenario=onboarding|list|diff-soul|diff-files|diff-meta-avatar|diff-mcp|mcp-headers|pending-restart|conflict|error|push-protection|duplicate|duplicate-many|duplicate-multi-local|duplicate-error`,
+theme: `?theme=light|dark`.
+
+`duplicate` opens a 1-local/2-cloud conflict and walks keep-switch, description expand, both
+comparison tabs, confirmation and the jump into the sync diff; `duplicate-many` has five copies so
+the candidate list scrolls inside its `max-height: 280px` box; `duplicate-multi-local` has two local
+copies (one `元数据缺失`) and two cloud copies and ends back on the list with the reminder toast;
+`duplicate-error` fails the first push so the rollback error bar is visible, and a second click on
+the same button succeeds. `diff-meta-avatar` generates a real PNG so the chunked
 `diff.getAvatarChunk` assembly is exercised against an actual image. Every control in the preview
 (checkboxes, tabs, per-hunk choices, file pagination, inline diffs, both confirmation dialogs,
 “测试连接” and “保存并同步”) drives the same state machine the panel runs in Orca.

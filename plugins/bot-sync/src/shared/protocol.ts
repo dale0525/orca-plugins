@@ -4,6 +4,9 @@ import type {
   ApplyHelperResult,
   AvatarDescriptor,
   BotListItem,
+  DuplicateCompare,
+  DuplicateOverview,
+  DuplicateResolveResult,
   FileDiffItem,
   LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
@@ -224,6 +227,29 @@ declare module 'orca' {
         headers: Record<string, string>
         bots: BotListItem[]
       }
+    }
+
+    'duplicate.getOverview': {
+      input: { identityKey: string }
+      output: DuplicateOverview
+    }
+
+    'duplicate.compare': {
+      input: {
+        identityKey: string
+        leftCopyId: string
+        rightCopyId: string
+      }
+      output: DuplicateCompare
+    }
+
+    'duplicate.resolveRemote': {
+      input: {
+        identityKey: string
+        keepCopyId: string
+        removeRemoteDirs: string[]
+      }
+      output: SyncJobEnvelope<DuplicateResolveResult>
     }
 
     'sync.applyDiffSelection': {

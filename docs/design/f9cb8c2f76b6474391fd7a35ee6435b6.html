@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>同名 Bot 冲突快速处理 - UI 设计师</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary": "#ffffff",
+            "secondary-fixed": "#7ffc97",
+            "primary-fixed-dim": "#c8c6c5",
+            "error-container": "#ffdad6",
+            "surface-dim": "#dbdad9",
+            "inverse-surface": "#303031",
+            "on-secondary-container": "#007230",
+            "on-tertiary": "#ffffff",
+            "primary-fixed": "#e5e2e1",
+            "primary-container": "#1c1b1b",
+            "tertiary-fixed-dim": "#cac6c4",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-container-highest": "#e3e2e2",
+            "on-tertiary-fixed-variant": "#484645",
+            "surface-tint": "#5f5e5e",
+            "on-primary-fixed-variant": "#474746",
+            "on-tertiary-fixed": "#1c1b1a",
+            "inverse-primary": "#c8c6c5",
+            "on-secondary": "#ffffff",
+            "surface-container": "#efeded",
+            "outline": "#747878",
+            "error": "#ba1a1a",
+            "surface-container-low": "#f5f3f3",
+            "on-surface": "#1b1c1c",
+            "tertiary-container": "#1c1b1a",
+            "on-primary-fixed": "#1c1b1b",
+            "on-background": "#1b1c1c",
+            "on-error": "#ffffff",
+            "surface": "#fbf9f9",
+            "secondary-container": "#7cf994",
+            "background": "#fbf9f9",
+            "surface-bright": "#fbf9f9",
+            "tertiary": "#000000",
+            "secondary": "#006e2d",
+            "outline-variant": "#c4c7c7",
+            "surface-container-high": "#e9e8e7",
+            "on-tertiary-container": "#868382",
+            "surface-variant": "#e3e2e2",
+            "inverse-on-surface": "#f2f0f0",
+            "on-surface-variant": "#444748",
+            "surface-container-lowest": "#ffffff",
+            "primary": "#000000",
+            "on-secondary-fixed-variant": "#005320",
+            "on-error-container": "#93000a",
+            "tertiary-fixed": "#e6e2df",
+            "on-secondary-fixed": "#002109",
+            "on-primary-container": "#858383"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "label-md": ["Geist"],
+            "body-lg": ["Geist"],
+            "headline-md": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "body-md": ["Geist"],
+            "headline-lg": ["Geist"],
+            "headline-sm": ["Geist"],
+            "label-sm": ["Geist"],
+            "body-sm": ["Geist"],
+            "mono-sm": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col">
+<!-- Shared TopNavBar -->
+<!-- 1. 顶部固定返回栏 -->
+<div class="sticky z-40 bg-surface-container-lowest border-b border-outline-variant px-4 py-3 top-0">
+<div class="max-w-5xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+<div class="flex items-center gap-3">
+<button class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-transparent text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-label-md text-label-md transition-colors" type="button">
+<span>← 返回列表</span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-2">
+<h1 class="font-headline-md text-headline-md text-on-surface">UI 设计师</h1>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-error-container text-on-error-container font-label-sm text-label-sm">重名冲突</span>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">检测到 3 个同名副本：本机 1 个 · 云端 2 个</p>
+</div>
+</div>
+<!-- Main Content -->
+<main class="flex-1 w-full max-w-5xl mx-auto px-4 py-4 space-y-5 pb-36">
+<!-- 2. 候选副本选择区 -->
+<section aria-labelledby="section-select-title" class="space-y-2.5">
+<div class="flex flex-wrap items-baseline justify-between gap-2">
+<h2 class="font-headline-sm text-headline-sm text-on-surface" id="section-select-title">选择要保留的副本</h2>
+<span class="font-body-sm text-body-sm text-on-surface-variant">时间仅供参考，建议结合下方差异对比确认</span>
+</div>
+<div class="space-y-2" id="replica-list">
+<!-- 卡片 1（当前选中） -->
+<label class="replica-card block cursor-pointer rounded-lg border-2 border-secondary bg-surface-container-lowest p-3.5 transition-colors hover:bg-surface-container-low" data-id="bot-5" data-path="bot-5" data-source="本机">
+<div class="flex items-start gap-3">
+<input checked="" class="mt-0.5 h-4 w-4 border-outline-variant text-primary focus:ring-0 focus:ring-offset-0" name="keep_replica" type="radio" value="bot-5"/>
+<div class="flex-1 min-w-0 space-y-1.5">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container text-on-surface font-label-sm text-label-sm">本机</span>
+<code class="font-mono-md text-mono-md text-on-surface font-medium">bot-5</code>
+</div>
+<span class="status-badge inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-secondary-container/40 text-on-secondary-container font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                  选定保留
+                </span>
+</div>
+<p class="font-body-md text-body-md text-on-surface leading-relaxed">一位克制严谨的 Stitch UI 设计师：严格遵循 1:1 项目绑定、极简语义下单、明暗分治与像素级可还原自审规范…</p>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant">12 个文件 · 48.2 KiB · MCP: stitch (1) · 参考更新 2026-12-14 11:20</div>
+</div>
+</div>
+</label>
+<!-- 卡片 2 -->
+<label class="replica-card block cursor-pointer rounded-lg border border-outline-variant bg-surface-container-lowest p-3.5 transition-colors hover:bg-surface-container-low" data-id="bot-c6e57568" data-path="orca/bots/bot-c6e57568" data-source="云端">
+<div class="flex items-start gap-3">
+<input class="mt-0.5 h-4 w-4 border-outline-variant text-primary focus:ring-0 focus:ring-offset-0" name="keep_replica" type="radio" value="bot-c6e57568"/>
+<div class="flex-1 min-w-0 space-y-1.5">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">云端</span>
+<code class="font-mono-md text-mono-md text-on-surface">orca/bots/bot-c6e57568</code>
+</div>
+<span class="status-badge inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-error-container text-on-error-container font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-error"></span>
+                  将被清理
+                </span>
+</div>
+<p class="font-body-md text-body-md text-on-surface-variant leading-relaxed">一位克制严谨的 Stitch UI 设计师：通过 Stitch MCP 完成界面设计与 HTML 导出…</p>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant">10 个文件 · 39.6 KiB · MCP: stitch (1) · 参考更新 2026-12-10 09:15</div>
+</div>
+</div>
+</label>
+<!-- 卡片 3 -->
+<label class="replica-card block cursor-pointer rounded-lg border border-outline-variant bg-surface-container-lowest p-3.5 transition-colors hover:bg-surface-container-low" data-id="bot-a1f2903c" data-path="orca/bots/bot-a1f2903c" data-source="云端">
+<div class="flex items-start gap-3">
+<input class="mt-0.5 h-4 w-4 border-outline-variant text-primary focus:ring-0 focus:ring-offset-0" name="keep_replica" type="radio" value="bot-a1f2903c"/>
+<div class="flex-1 min-w-0 space-y-1.5">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm">云端</span>
+<code class="font-mono-md text-mono-md text-on-surface">orca/bots/bot-a1f2903c</code>
+</div>
+<span class="status-badge inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-error-container text-on-error-container font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-error"></span>
+                  将被清理
+                </span>
+</div>
+<p class="font-body-md text-body-md text-on-surface-variant leading-relaxed">通用 UI 设计助手（历史初始化备份）…</p>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant">4 个文件 · 11.4 KiB · MCP: 无 · 参考更新 2026-11-28 18:40</div>
+</div>
+</div>
+</label>
+</div>
+</section>
+<!-- 3. 任意两副本对比区 -->
+<section aria-labelledby="section-diff-title" class="rounded-lg border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<!-- 顶部对比控制栏 -->
+<div class="px-4 py-3 bg-surface-container-low border-b border-outline-variant flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+<h2 class="font-headline-sm text-headline-sm text-on-surface" id="section-diff-title">任意两副本对比</h2>
+<div class="flex flex-wrap items-center gap-2">
+<select aria-label="左侧对比副本" class="rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1 font-mono-sm text-mono-sm text-on-surface focus:border-primary focus:ring-0" id="diff-left">
+<option selected="" value="bot-5">本机 · bot-5</option>
+<option value="bot-c6e57568">云端 · orca/bots/bot-c6e57568</option>
+<option value="bot-a1f2903c">云端 · orca/bots/bot-a1f2903c</option>
+</select>
+<span class="font-body-sm text-body-sm text-on-surface-variant">对比</span>
+<select aria-label="右侧对比副本" class="rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1 font-mono-sm text-mono-sm text-on-surface focus:border-primary focus:ring-0 pr-8" id="diff-right">
+<option value="bot-5">本机 · bot-5</option>
+<option selected="" value="bot-c6e57568">云端 · orca/bots/bot-c6e57568</option>
+<option value="bot-a1f2903c">云端 · orca/bots/bot-a1f2903c</option>
+</select>
+</div>
+</div>
+<!-- 选项卡 -->
+<div class="flex items-center gap-1 px-4 border-b border-outline-variant bg-surface-container-lowest">
+<button class="diff-tab px-3 py-2 font-label-md text-label-md text-on-surface border-b-2 border-primary" data-tab="soul" type="button">SOUL.md 逐行差异</button>
+<button class="diff-tab px-3 py-2 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent hover:text-on-surface" data-tab="files" type="button">文件清单对比 (4 项差异)</button>
+</div>
+<!-- SOUL.md 逐行文字 diff 代码块 -->
+<div class="overflow-x-auto bg-surface-container-lowest" id="tab-soul">
+<table class="w-full border-collapse font-mono-sm text-mono-sm">
+<tbody>
+<tr class="bg-surface-container-low text-on-surface-variant border-b border-outline-variant">
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">...</td>
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">...</td>
+<td class="px-3 py-1">@@ -1,6 +1,8 @@</td>
+</tr>
+<tr class="hover:bg-surface-container-low">
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">1</td>
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">1</td>
+<td class="px-3 py-1 text-on-surface whitespace-pre"> # UI 设计师 (SOUL.md)</td>
+</tr>
+<tr class="bg-error-container/40 text-on-error-container">
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">2</td>
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant"></td>
+<td class="px-3 py-1 whitespace-pre">-一位克制严谨的 Stitch UI 设计师：通过 Stitch MCP 完成界面设计与 HTML 导出。</td>
+</tr>
+<tr class="bg-secondary-container/30 text-on-secondary-container">
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant"></td>
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">2</td>
+<td class="px-3 py-1 whitespace-pre">+一位克制严谨的 Stitch UI 设计师：严格遵循 1:1 项目绑定、极简语义下单、明暗分治与像素级可还原自审规范。</td>
+</tr>
+<tr class="hover:bg-surface-container-low">
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">3</td>
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">3</td>
+<td class="px-3 py-1 text-on-surface whitespace-pre"> </td>
+</tr>
+<tr class="hover:bg-surface-container-low">
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">4</td>
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">4</td>
+<td class="px-3 py-1 text-on-surface whitespace-pre"> ## 核心工作原则</td>
+</tr>
+<tr class="bg-error-container/40 text-on-error-container">
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">5</td>
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant"></td>
+<td class="px-3 py-1 whitespace-pre">-1. 优先保证视觉完整度，按需生成多套配色方案。</td>
+</tr>
+<tr class="bg-secondary-container/30 text-on-secondary-container">
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant"></td>
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">5</td>
+<td class="px-3 py-1 whitespace-pre">+1. 严格执行 1:1 项目绑定，禁止跨项目混用历史视觉资产。</td>
+</tr>
+<tr class="bg-secondary-container/30 text-on-secondary-container">
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant"></td>
+<td class="w-10 px-2 py-1 text-right select-none border-r border-outline-variant">6</td>
+<td class="px-3 py-1 whitespace-pre">+2. 极简语义下单与明暗分治，输出前必须通过像素级可还原自审。</td>
+</tr>
+<tr class="hover:bg-surface-container-low">
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">6</td>
+<td class="w-10 px-2 py-1 text-right text-on-surface-variant select-none border-r border-outline-variant">7</td>
+<td class="px-3 py-1 text-on-surface whitespace-pre"> 3. 所有组件命名与结构保持扁平清晰。</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- 文件清单对比 (隐藏默认) -->
+<div class="hidden divide-y divide-outline-variant font-mono-sm text-mono-sm" id="tab-files">
+<div class="px-4 py-2 flex items-center justify-between bg-secondary-container/20 text-on-secondary-container">
+<span>+ rules/pixel-audit-checklist.md</span>
+<span>4.2 KiB (仅本机存在)</span>
+</div>
+<div class="px-4 py-2 flex items-center justify-between bg-secondary-container/20 text-on-secondary-container">
+<span>+ templates/stitch-1on1-binding.json</span>
+<span>4.4 KiB (仅本机存在)</span>
+</div>
+<div class="px-4 py-2 flex items-center justify-between hover:bg-surface-container-low text-on-surface">
+<span>~ SOUL.md</span>
+<span>已修改 (+2 / -2 行)</span>
+</div>
+<div class="px-4 py-2 flex items-center justify-between hover:bg-surface-container-low text-on-surface">
+<span>~ mcp.config.json</span>
+<span>同步一致 (stitch: 1)</span>
+</div>
+</div>
+</section>
+</main>
+<!-- 4. 底部固定清理确认栏 -->
+<footer class="fixed bottom-0 inset-x-0 z-40 bg-surface-container-low border-t border-outline-variant px-4 py-3">
+<div class="max-w-5xl mx-auto space-y-2.5">
+<!-- 动作汇总 & 安全感提示 -->
+<div class="flex flex-col md:flex-row md:items-center justify-between gap-2">
+<p class="font-body-md text-body-md text-on-surface" id="action-summary">
+          保留本机 <code class="font-mono-sm text-mono-sm bg-surface-container px-1 py-0.5 rounded">bot-5</code>，清理云端 2 个多余副本（<code class="font-mono-sm text-mono-sm bg-surface-container px-1 py-0.5 rounded">bot-c6e57568</code>、<code class="font-mono-sm text-mono-sm bg-surface-container px-1 py-0.5 rounded">bot-a1f2903c</code>），随后自动进入同步对比页
+        </p>
+</div>
+<div class="flex items-center gap-2 px-3 py-1.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface-variant font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="info">info</span>
+<span>云端删除可在仓库提交历史中找回；若推送失败将自动撤回，不会弄乱仓库。</span>
+</div>
+<!-- 防误点二次确认区 -->
+<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-0.5">
+<label class="inline-flex items-center gap-2 cursor-pointer select-none">
+<input class="h-4 w-4 rounded border-outline-variant text-primary focus:ring-0 focus:ring-offset-0" id="confirm-checkbox" type="checkbox"/>
+<span class="font-body-md text-body-md text-on-surface">我已确认保留项与待清理云端副本</span>
+</label>
+<button class="px-4 py-2 rounded bg-error text-on-error font-label-md text-label-md opacity-40 cursor-not-allowed transition-opacity" disabled="" id="confirm-btn" type="button">
+          确认清理 2 个云端副本
+        </button>
+</div>
+</div>
+</footer>
+<script>
+    (function () {
+      const radios = document.querySelectorAll('input[name="keep_replica"]');
+      const cards = document.querySelectorAll('.replica-card');
+      const checkbox = document.getElementById('confirm-checkbox');
+      const confirmBtn = document.getElementById('confirm-btn');
+      const tabs = document.querySelectorAll('.diff-tab');
+      const tabSoul = document.getElementById('tab-soul');
+      const tabFiles = document.getElementById('tab-files');
+
+      function updateCards() {
+        radios.forEach((radio) => {
+          const card = radio.closest('.replica-card');
+          const badge = card.querySelector('.status-badge');
+          if (radio.checked) {
+            card.classList.remove('border', 'border-outline-variant');
+            card.classList.add('border-2', 'border-secondary');
+            badge.className = 'status-badge inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-secondary-container/40 text-on-secondary-container font-label-sm text-label-sm';
+            badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>选定保留';
+          } else {
+            card.classList.remove('border-2', 'border-secondary');
+            card.classList.add('border', 'border-outline-variant');
+            badge.className = 'status-badge inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-error-container text-on-error-container font-label-sm text-label-sm';
+            badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-error"></span>将被清理';
+          }
+        });
+      }
+
+      radios.forEach((radio) => {
+        radio.addEventListener('change', updateCards);
+      });
+
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) {
+          confirmBtn.disabled = false;
+          confirmBtn.classList.remove('opacity-40', 'cursor-not-allowed');
+          confirmBtn.classList.add('hover:opacity-90');
+        } else {
+          confirmBtn.disabled = true;
+          confirmBtn.classList.add('opacity-40', 'cursor-not-allowed');
+          confirmBtn.classList.remove('hover:opacity-90');
+        }
+      });
+
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          tabs.forEach((t) => {
+            t.classList.remove('text-on-surface', 'border-primary');
+            t.classList.add('text-on-surface-variant', 'border-transparent');
+          });
+          tab.classList.add('text-on-surface', 'border-primary');
+          tab.classList.remove('text-on-surface-variant', 'border-transparent');
+
+          if (tab.dataset.tab === 'soul') {
+            tabSoul.classList.remove('hidden');
+            tabFiles.classList.add('hidden');
+          } else {
+            tabSoul.classList.add('hidden');
+            tabFiles.classList.remove('hidden');
+          }
+        });
+      });
+    })();
+  </script>
+</body></html>

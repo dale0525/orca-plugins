@@ -14,6 +14,9 @@ import type {
   ApplyHelperResult,
   AvatarDescriptor,
   BotListItem,
+  DuplicateCompare,
+  DuplicateCopySummary,
+  DuplicateResolveResult,
   FileDiffItem,
   LocalHttpMcpHeaderInfo,
   MagpieProbeResult,
@@ -30,8 +33,11 @@ export type DiffOverview = PluginRequestOutput<'diff.getOverview'>
 export type FilePage = PluginRequestOutput<'diff.getFilePage'>
 export type FilePreview = PluginRequestOutput<'diff.getFilePreview'>
 export type TestConnectionResult = PluginRequestOutput<'config.testConnection'>
+export type DuplicateOverviewPayload = PluginRequestOutput<'duplicate.getOverview'>
+export type DuplicateComparePayload = DuplicateCompare
+export type DuplicateResolvePayload = DuplicateResolveResult
 
-export type PanelView = 'onboarding' | 'list' | 'diff'
+export type PanelView = 'onboarding' | 'list' | 'diff' | 'duplicate'
 export type BotFilter = 'all' | 'diff' | 'remote-only' | 'local-only' | 'pending'
 export type DiffTab = 'soul' | 'files' | 'meta' | 'mcp'
 export type FileCategory = 'all' | 'skill' | 'corpus' | 'other'
@@ -166,6 +172,40 @@ export interface RestartState {
   message: string | null
 }
 
+export type DuplicateTab = 'soul' | 'files'
+
+/**
+ * The duplicate-resolution view: one selection of the copy to keep, one read-only comparison of any
+ * two copies, and the bottom confirmation for the atomic remote cleanup.
+ */
+export interface DuplicateState {
+  identityKey: string
+  name: string
+  loading: boolean
+  /** The overview could not be read; the view shows this instead of the copy list. */
+  loadError: string | null
+  localCount: number
+  remoteCount: number
+  copies: DuplicateCopySummary[]
+  selectedKeepId: string
+  expandedCopyIds: Record<string, boolean>
+  leftCopyId: string
+  rightCopyId: string
+  activeTab: DuplicateTab
+  compareLoading: boolean
+  compare: DuplicateComparePayload | null
+  compareError: string | null
+  confirmed: boolean
+  submitting: boolean
+  /** The last remote cleanup failed; the bottom bar says so and retry is offered again. */
+  error: string | null
+  /**
+   * Whether the failed cleanup itself confirmed the local commit was rolled back. Only then may the
+   * panel promise that the remote repository is untouched; an unknown rollback must ask to verify.
+   */
+  errorRolledBack: boolean
+}
+
 /** One editable row of the sync-header editor; the value is masked until revealed. */
 export interface HeaderRow {
   key: string
@@ -236,6 +276,7 @@ export interface PanelState {
   restart: RestartState
   syncHeaders: SyncHeadersState
   diff: DiffState | null
+  duplicate: DuplicateState | null
   /**
    * List avatars, keyed by content (`mascot:<id>:<color>` / `upload:<identityKey>:<side>:<sha256>`)
    * rather than by Bot, so one Mascot SVG serves every Bot that wears it. Object URLs are owned by
@@ -405,6 +446,7 @@ export function createInitialState(): PanelState {
     restart: { open: false, confirmed: false, launching: false, message: null },
     syncHeaders: emptySyncHeadersState(),
     diff: null,
+    duplicate: null,
     listAvatarUrls: {},
   }
 }
@@ -462,6 +504,37 @@ export function createDiffState(input: {
     },
     submitting: false,
   }
+}
+
+export function createDuplicateState(input: { identityKey: string; name: string }): DuplicateState {
+  return {
+    identityKey: input.identityKey,
+    name: input.name,
+    loading: true,
+    loadError: null,
+    localCount: 0,
+    remoteCount: 0,
+    copies: [],
+    selectedKeepId: '',
+    expandedCopyIds: {},
+    leftCopyId: '',
+    rightCopyId: '',
+    activeTab: 'soul',
+    compareLoading: false,
+    compare: null,
+    compareError: null,
+    confirmed: false,
+    submitting: false,
+    error: null,
+    errorRolledBack: false,
+  }
+}
+
+function duplicateCopyOf(
+  copies: readonly DuplicateCopySummary[],
+  copyId: string,
+): DuplicateCopySummary | null {
+  return copies.find((copy) => copy.copyId === copyId) ?? null
 }
 
 export type PanelAction =
@@ -544,6 +617,21 @@ export type PanelAction =
   | { type: 'diff/avatar-url'; side: 'local' | 'remote'; url: string | null }
   | { type: 'diff/avatar-loading'; side: 'local' | 'remote'; loading: boolean; error?: string | null }
   | { type: 'avatar/list-urls'; urls: Record<string, string> }
+  | { type: 'duplicate/open'; identityKey: string; name: string }
+  | { type: 'duplicate/close' }
+  | { type: 'duplicate/loading'; loading: boolean }
+  | { type: 'duplicate/failed'; message: string }
+  | { type: 'duplicate/overview'; overview: DuplicateOverviewPayload }
+  | { type: 'duplicate/keep'; copyId: string }
+  | { type: 'duplicate/expand'; copyId: string; expanded: boolean }
+  | { type: 'duplicate/compare-select'; side: 'left' | 'right'; copyId: string }
+  | { type: 'duplicate/compare-loading'; loading: boolean }
+  | { type: 'duplicate/compare'; compare: DuplicateComparePayload }
+  | { type: 'duplicate/compare-failed'; message: string }
+  | { type: 'duplicate/tab'; tab: DuplicateTab }
+  | { type: 'duplicate/confirmed'; confirmed: boolean }
+  | { type: 'duplicate/submitting'; submitting: boolean }
+  | { type: 'duplicate/error'; message: string | null; rolledBack?: boolean }
 
 function withDiff(state: PanelState, patch: (diff: DiffState) => DiffState): PanelState {
   if (!state.diff) return state
@@ -637,14 +725,24 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
               token: '',
             },
       }
-      if (!boot.configured) return { ...next, view: 'onboarding', diff: null }
+      if (!boot.configured) return { ...next, view: 'onboarding', diff: null, duplicate: null }
       const wanted: PanelView = state.view === 'onboarding' ? 'list' : state.view
       const keepDiff =
         wanted === 'diff' &&
         state.diff !== null &&
         boot.bots.some((bot) => bot.identityKey === state.diff?.identityKey)
       if (keepDiff) return { ...next, view: 'diff' }
-      return { ...next, view: wanted === 'diff' ? 'list' : wanted, diff: wanted === 'diff' ? null : state.diff }
+      const keepDuplicate =
+        wanted === 'duplicate' &&
+        state.duplicate !== null &&
+        boot.bots.some((bot) => bot.identityKey === state.duplicate?.identityKey)
+      if (keepDuplicate) return { ...next, view: 'duplicate' }
+      return {
+        ...next,
+        view: wanted === 'diff' || wanted === 'duplicate' ? 'list' : wanted,
+        diff: wanted === 'diff' ? null : state.diff,
+        duplicate: wanted === 'duplicate' ? null : state.duplicate,
+      }
     }
 
     case 'bootstrap/failed':
@@ -685,7 +783,11 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
       return { ...state, testing: false, testResult: action.result }
 
     case 'view/open':
-      return { ...state, view: action.view }
+      return {
+        ...state,
+        view: action.view,
+        ...(action.view === 'duplicate' ? {} : { duplicate: null }),
+      }
 
     case 'notice':
       return { ...state, notice: action.notice }
@@ -709,8 +811,17 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
       if (action.lastSyncAt !== undefined) next.lastSyncAt = action.lastSyncAt
       if (action.conflict) next.conflict = action.conflict
       const diff = next.diff
-      if (diff && !action.bots.some((bot) => bot.identityKey === diff.identityKey)) {
-        return { ...next, view: 'list', diff: null }
+      const duplicate = next.duplicate
+      const diffGone = Boolean(diff && !action.bots.some((bot) => bot.identityKey === diff.identityKey))
+      const duplicateGone = Boolean(
+        duplicate && !action.bots.some((bot) => bot.identityKey === duplicate.identityKey),
+      )
+      if (diffGone || duplicateGone) {
+        return {
+          ...next,
+          ...(diffGone ? { view: 'list' as const, diff: null } : {}),
+          ...(duplicateGone ? { view: 'list' as const, duplicate: null } : {}),
+        }
       }
       return next
     }
@@ -888,6 +999,7 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
         notice: null,
         deleteConfirm: null,
         remoteDeleteConfirm: null,
+        duplicate: null,
         diff: createDiffState(action),
       }
 
@@ -1111,8 +1223,173 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
     case 'avatar/list-urls':
       return { ...state, listAvatarUrls: action.urls }
 
+    case 'duplicate/open':
+      return {
+        ...state,
+        view: 'duplicate',
+        notice: null,
+        deleteConfirm: null,
+        remoteDeleteConfirm: null,
+        duplicate: createDuplicateState(action),
+      }
+
+    case 'duplicate/close':
+      return { ...state, view: 'list', duplicate: null }
+
+    case 'duplicate/loading':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        loading: action.loading,
+        loadError: null,
+      }))
+
+    case 'duplicate/failed':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        loading: false,
+        loadError: action.message,
+      }))
+
+    case 'duplicate/overview':
+      return withDuplicate(state, (duplicate) => {
+        const copies = action.overview.copies
+        const firstLocal = copies.find((copy) => copy.side === 'local') ?? null
+        const keepCopyId = firstLocal?.copyId ?? copies[0]?.copyId ?? ''
+        return {
+          ...duplicate,
+          name: action.overview.name || duplicate.name,
+          loading: false,
+          loadError: null,
+          localCount: action.overview.localCount,
+          remoteCount: action.overview.remoteCount,
+          copies,
+          selectedKeepId: keepCopyId,
+          expandedCopyIds: {},
+          ...defaultDuplicateCompare(copies, keepCopyId),
+          activeTab: 'soul',
+          compareLoading: false,
+          compare: null,
+          compareError: null,
+          confirmed: false,
+          submitting: false,
+          error: null,
+        }
+      })
+
+    case 'duplicate/keep':
+      return withDuplicate(state, (duplicate) => {
+        if (!duplicateCopyOf(duplicate.copies, action.copyId)) return duplicate
+        return {
+          ...duplicate,
+          selectedKeepId: action.copyId,
+          ...defaultDuplicateCompare(duplicate.copies, action.copyId),
+          compare: null,
+          compareError: null,
+          confirmed: false,
+          error: null,
+        }
+      })
+
+    case 'duplicate/expand':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        expandedCopyIds: { ...duplicate.expandedCopyIds, [action.copyId]: action.expanded },
+      }))
+
+    case 'duplicate/compare-select':
+      return withDuplicate(state, (duplicate) => {
+        if (!duplicateCopyOf(duplicate.copies, action.copyId)) return duplicate
+        return {
+          ...duplicate,
+          ...(action.side === 'left'
+            ? { leftCopyId: action.copyId }
+            : { rightCopyId: action.copyId }),
+          compare: null,
+          compareError: null,
+        }
+      })
+
+    case 'duplicate/compare-loading':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        compareLoading: action.loading,
+        ...(action.loading ? { compareError: null } : {}),
+      }))
+
+    case 'duplicate/compare':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        compareLoading: false,
+        compare: action.compare,
+        compareError: null,
+      }))
+
+    case 'duplicate/compare-failed':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        compareLoading: false,
+        compare: null,
+        compareError: action.message,
+      }))
+
+    case 'duplicate/tab':
+      return withDuplicate(state, (duplicate) => ({ ...duplicate, activeTab: action.tab }))
+
+    case 'duplicate/confirmed':
+      return withDuplicate(state, (duplicate) => ({ ...duplicate, confirmed: action.confirmed }))
+
+    case 'duplicate/submitting':
+      return withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        submitting: action.submitting,
+        ...(action.submitting ? { error: null, errorRolledBack: false } : {}),
+      }))
+
+    case 'duplicate/error': {
+      const failed = withDuplicate(state, (duplicate) => ({
+        ...duplicate,
+        submitting: false,
+        error: action.message,
+        errorRolledBack: action.message !== null && action.rolledBack === true,
+      }))
+      // The cleanup request is over, however it failed: a progress bar left running would keep every
+      // control disabled and make the promised retry impossible.
+      if (failed.job && failed.job.status === 'running') {
+        return { ...failed, job: { ...failed.job, status: 'failed' }, jobAwaitingRequest: false }
+      }
+      return failed
+    }
+
     default:
       return state
+  }
+}
+
+function withDuplicate(
+  state: PanelState,
+  patch: (duplicate: DuplicateState) => DuplicateState,
+): PanelState {
+  if (!state.duplicate) return state
+  return { ...state, duplicate: patch(state.duplicate) }
+}
+
+/**
+ * The comparison selects follow the selection: the kept copy on the left, the first copy about to be
+ * removed on the right — so the default view is the decision being made. With no removable copy, any
+ * other copy is still a more useful default than the same one on both sides.
+ */
+function defaultDuplicateCompare(
+  copies: readonly DuplicateCopySummary[],
+  keepCopyId: string,
+): { leftCopyId: string; rightCopyId: string } {
+  const keep = duplicateCopyOf(copies, keepCopyId)
+  const firstRemove = keep
+    ? copies.find((copy) => copy.side === 'remote' && copy.copyId !== keep.copyId)
+    : undefined
+  const firstOther = copies.find((copy) => copy.copyId !== keepCopyId)
+  return {
+    leftCopyId: keepCopyId,
+    rightCopyId: firstRemove?.copyId ?? firstOther?.copyId ?? keepCopyId,
   }
 }
 
@@ -1261,4 +1538,119 @@ export function selectManualPort(state: PanelState): number | null {
   if (!/^\d{1,5}$/.test(raw)) return null
   const port = Number(raw)
   return port >= 1 && port <= 65535 ? port : null
+}
+
+export function selectDuplicateCopy(
+  state: PanelState,
+  copyId: string | null | undefined,
+): DuplicateCopySummary | null {
+  if (!copyId) return null
+  return duplicateCopyOf(state.duplicate?.copies ?? [], copyId)
+}
+
+/** Every remote copy that the current selection would delete, in the list's own stable order. */
+export function selectDuplicateRemoveDirs(state: PanelState): string[] {
+  const duplicate = state.duplicate
+  if (!duplicate) return []
+  const keep = duplicateCopyOf(duplicate.copies, duplicate.selectedKeepId)
+  if (!keep) return []
+  return duplicate.copies
+    .filter((copy) => copy.side === 'remote' && copy.copyId !== keep.copyId)
+    .map((copy) => copy.path)
+}
+
+export type DuplicateSummaryKind =
+  | 'no-keep'
+  | 'keep-local'
+  | 'keep-remote'
+  | 'keep-remote-cloud-only'
+  | 'keep-remote-multi-local'
+  | 'no-remotes'
+
+/**
+ * What the bottom bar says, as data: `render.ts` only chooses the wording. Keeping the decision here
+ * means the summary, the enabled button and the removal list can never disagree.
+ */
+export interface DuplicateActionSummary {
+  kind: DuplicateSummaryKind
+  keepCopyId: string | null
+  keepPath: string | null
+  keepSide: 'local' | 'remote' | null
+  removeRemoteDirs: string[]
+  removableCount: number
+  localCount: number
+  remoteCount: number
+}
+
+export function selectDuplicateActionSummary(state: PanelState): DuplicateActionSummary {
+  const duplicate = state.duplicate
+  const empty: DuplicateActionSummary = {
+    kind: 'no-keep',
+    keepCopyId: null,
+    keepPath: null,
+    keepSide: null,
+    removeRemoteDirs: [],
+    removableCount: 0,
+    localCount: duplicate?.localCount ?? 0,
+    remoteCount: duplicate?.remoteCount ?? 0,
+  }
+  if (!duplicate) return empty
+  const keep = duplicateCopyOf(duplicate.copies, duplicate.selectedKeepId)
+  if (!keep) return empty
+  const removeRemoteDirs = selectDuplicateRemoveDirs(state)
+  const kind: DuplicateSummaryKind =
+    removeRemoteDirs.length === 0
+      ? 'no-remotes'
+      : keep.side === 'remote'
+        ? duplicate.localCount === 0
+          ? 'keep-remote-cloud-only'
+          : duplicate.localCount > 1
+            ? 'keep-remote-multi-local'
+            : 'keep-remote'
+        : 'keep-local'
+  return {
+    kind,
+    keepCopyId: keep.copyId,
+    keepPath: keep.path,
+    keepSide: keep.side,
+    removeRemoteDirs,
+    removableCount: removeRemoteDirs.length,
+    localCount: duplicate.localCount,
+    remoteCount: duplicate.remoteCount,
+  }
+}
+
+/**
+ * The toast after a successful remote cleanup. A cleanup that leaves several local copies has *not*
+ * lifted the duplicate lock, so it must never claim it did.
+ */
+export function selectDuplicateResolvedNotice(
+  removedCount: number,
+  remainingLocalDuplicates: number,
+): { tone: 'success' | 'warning'; text: string } {
+  if (remainingLocalDuplicates > 0) {
+    return {
+      tone: 'warning',
+      text: `已清理 ${removedCount} 个多余云端副本；本机仍存在 ${remainingLocalDuplicates} 个同名副本，仍处于重名冲突，请先清理本机重复项。`,
+    }
+  }
+  return { tone: 'success', text: `已清理 ${removedCount} 个多余云端副本，已解除重名锁定。` }
+}
+
+/** True while the cleanup request is in flight: every control that could race with it is disabled. */
+export function selectDuplicateBusy(state: PanelState): boolean {
+  return Boolean(state.duplicate?.submitting || state.job?.status === 'running')
+}
+
+export function selectDuplicateSubmitGate(state: PanelState): SubmitGate {
+  const duplicate = state.duplicate
+  if (!duplicate) return { ok: false, reason: '尚未打开重名处理' }
+  if (duplicate.loading) return { ok: false, reason: '冲突详情仍在加载' }
+  if (duplicate.loadError) return { ok: false, reason: '冲突详情加载失败，请返回列表重试' }
+  const summary = selectDuplicateActionSummary(state)
+  if (!summary.keepCopyId) return { ok: false, reason: '请先选择要保留的副本' }
+  if (summary.removableCount === 0) return { ok: false, reason: '当前没有多余云端副本可清理' }
+  if (selectDuplicateBusy(state)) return { ok: false, reason: '正在清理多余云端副本，请等待完成' }
+  if (!duplicate.confirmed) return { ok: false, reason: '请勾选确认保留项与待清理云端副本' }
+  return { ok: true, reason: null }
 }

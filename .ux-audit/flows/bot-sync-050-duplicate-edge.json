@@ -1,0 +1,294 @@
+{
+  "name": "bot-sync-050-duplicate-edge",
+  "description": "bot-sync 0.5.0 同名冲突处理 2A 边界场景（深色 1440，数据取自 ?scenario=list 与 ?scenario=duplicate-error）：五个副本时 280px 候选列表内部滚动且底部固定栏联动、本机多副本重启警告 + 元数据缺失徽标 + 仅剩多本机时回列表 warning toast、推送失败回滚错误条与一键重试。可用 tests/ux-preview.mjs 以 vars.baseUrl 注入运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开列表页（深色）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=list&theme=dark"
+    },
+    {
+      "name": "等待渲染",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "进入 Gallery Bot（5 副本）处理视图",
+      "action": "click",
+      "target": "[data-action=\"resolve-duplicate\"][data-id=\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"]"
+    },
+    {
+      "name": "等待概览加载",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "五个副本使用独立滚动列表",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-list-scroll"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "五个副本统计正确",
+      "action": "assert",
+      "expect": {
+        "text": "检测到 5 个同名副本：本机 2 个 · 云端 3 个"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "滚动候选列表到底部",
+      "action": "scroll",
+      "target": ".bs-duplicate-list-scroll",
+      "direction": "down",
+      "amount": 600
+    },
+    {
+      "name": "等待滚动",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "滚动后列表末位副本可选",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"remote:bots/gallery-bot-33333333\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "滚动后底部固定栏联动正确",
+      "action": "assert",
+      "expect": {
+        "text": "保留云端 bots/gallery-bot-33333333，清理其余 2 个云端副本（bots/gallery-bot-11111111、bots/gallery-bot-22222222），随后返回列表页；本机尚存 2 个同名副本，仍需手动清理"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "N≥4 场景无溢出与重叠",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "返回列表页",
+      "action": "click",
+      "target": "[data-action=\"duplicate-back\"]"
+    },
+    {
+      "name": "等待列表页",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "进入 Helper Bot（本机多副本）处理视图",
+      "action": "click",
+      "target": "[data-action=\"resolve-duplicate\"][data-id=\"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\"]"
+    },
+    {
+      "name": "等待概览加载",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "本机多副本重启警告 callout",
+      "action": "assert",
+      "expect": {
+        "text": "若需清理本机多余副本，删除后需安全重启 Orca 生效。"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "缺元数据的本机卡片带警告徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-card .bs-badge-warning"
+      }
+    },
+    {
+      "name": "缺元数据卡片给出明确提示",
+      "action": "assert",
+      "expect": {
+        "text": "元数据缺失，无法自动删除，需手动处理"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "展开缺元数据的本机副本简介",
+      "action": "click",
+      "target": "[data-action=\"duplicate-expand\"][data-id=\"local:helper-bot-2\"]"
+    },
+    {
+      "name": "等待展开重渲染",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "展开后可见收起按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-expand\"][data-id=\"local:helper-bot-2\"][aria-expanded=\"true\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "保留云端副本",
+      "action": "click",
+      "target": "[data-action=\"duplicate-keep\"][data-id=\"remote:bots/helper-bot-99999999\"]"
+    },
+    {
+      "name": "等待联动重渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "汇总提示本机仍有同名副本需手动清理",
+      "action": "assert",
+      "expect": {
+        "text": "保留云端 bots/helper-bot-99999999，清理其余 1 个云端副本（bots/helper-bot-backup），随后返回列表页；本机尚存 2 个同名副本，仍需手动清理"
+      }
+    },
+    {
+      "name": "勾选二次确认",
+      "action": "click",
+      "target": "[data-action=\"duplicate-confirmed\"]"
+    },
+    {
+      "name": "等待确认态",
+      "action": "wait",
+      "ms": 200
+    },
+    {
+      "name": "点击确认清理",
+      "action": "click",
+      "target": "[data-action=\"duplicate-confirm\"]"
+    },
+    {
+      "name": "清理执行中",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "执行中确认控件禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirmed\"][disabled]"
+      }
+    },
+    {
+      "name": "等待清理完成",
+      "action": "wait",
+      "ms": 1800
+    },
+    {
+      "name": "仅剩多本机时自动回列表页 warning toast",
+      "action": "assert",
+      "expect": {
+        "text": "已清理 1 个多余云端副本；本机仍存在 2 个同名副本，仍处于重名冲突，请先清理本机重复项。"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "回到列表页",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"filter\"][data-filter=\"all\"]"
+      },
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "打开推送失败场景（预览驱动已自动触发首次失败）",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=duplicate-error&theme=dark"
+    },
+    {
+      "name": "等待自动驱动进入处理视图并完成首次失败推送",
+      "action": "wait",
+      "ms": 2400
+    },
+    {
+      "name": "底部操作栏上方出现失败错误条",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-duplicate-commit .bs-callout-danger"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "错误条含回滚安抚文案",
+      "action": "assert",
+      "expect": {
+        "text": "已自动撤回本次本地提交，远端仓库未受影响，可稍后重试。"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "console"
+      ]
+    },
+    {
+      "name": "失败后清理按钮可再次点击重试",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"duplicate-confirm\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "点击重试",
+      "action": "click",
+      "target": "[data-action=\"duplicate-confirm\"]"
+    },
+    {
+      "name": "等待重试完成",
+      "action": "wait",
+      "ms": 2200
+    },
+    {
+      "name": "重试成功后 toast 并解除重名锁定",
+      "action": "assert",
+      "expect": {
+        "text": "已清理 1 个多余云端副本，已解除重名锁定。"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "重试成功进入 diff 页",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"tab\"][data-tab=\"soul\"]"
+      },
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}

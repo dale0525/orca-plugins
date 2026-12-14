@@ -1858,6 +1858,320 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
   margin: 0;
 }
 
+/* ---------------------------------------------------------------- duplicate resolution */
+
+/* The duplicate topbar follows the design: back, divider, name + badge on the left, the copy count
+   on the right (it wraps under the name in a narrow sidebar). */
+.bs-duplicate-top {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.bs-topbar-divider {
+  width: 1px;
+  height: 16px;
+  flex: 0 0 auto;
+  background: var(--orca-border);
+}
+
+.bs-duplicate-stats {
+  margin: 0;
+  color: var(--orca-muted-foreground);
+  font-size: 11px;
+  line-height: 1.5;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.bs-duplicate-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.bs-duplicate-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.bs-duplicate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* With four or more copies the list scrolls inside itself, so the comparison stays reachable. */
+.bs-duplicate-list-scroll {
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--orca-foreground) 30%, transparent) transparent;
+}
+
+.bs-duplicate-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 2px solid var(--orca-border);
+  border-radius: var(--bs-radius);
+  background: var(--orca-card);
+  color: var(--orca-card-foreground);
+  cursor: default;
+  min-width: 0;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.bs-duplicate-card:hover {
+  background: var(--orca-muted);
+}
+
+.bs-duplicate-card input[type='radio'] {
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  flex: 0 0 auto;
+  accent-color: var(--orca-primary);
+  cursor: pointer;
+}
+
+.bs-duplicate-card input[type='radio']:focus-visible {
+  outline: 2px solid var(--orca-ring);
+  outline-offset: 2px;
+}
+
+/* The kept copy is the only green frame; every copy that would be deleted keeps the red tint. */
+.bs-duplicate-card-keep {
+  border-color: var(--bs-success);
+  background: color-mix(in srgb, var(--bs-success-soft) 45%, var(--orca-card));
+}
+
+.bs-duplicate-card-remove {
+  border-color: color-mix(in srgb, var(--bs-danger) 45%, var(--orca-border));
+}
+
+.bs-duplicate-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+/* Only this label is clickable: a button may never sit inside it, so the card itself is not a label. */
+.bs-duplicate-hit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.bs-duplicate-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.bs-duplicate-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.bs-duplicate-id .bs-truncate {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.bs-duplicate-side {
+  display: inline-flex;
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-muted);
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.bs-duplicate-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.bs-duplicate-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.bs-duplicate-desc-open {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.bs-duplicate-expand {
+  align-self: flex-start;
+}
+
+.bs-duplicate-meta {
+  margin: 0;
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--orca-muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.bs-duplicate-compare {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius);
+  background: var(--orca-card);
+  color: var(--orca-card-foreground);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.bs-duplicate-compare-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  background: var(--orca-muted);
+  border-bottom: 1px solid var(--orca-border);
+  min-width: 0;
+}
+
+.bs-duplicate-selects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* `appearance: auto` keeps the native arrow, and the matching right padding keeps it clear of the
+   longest path in a narrow sidebar. */
+.bs-duplicate-select {
+  appearance: auto;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 28px 4px 8px;
+  border: 1px solid var(--orca-input, var(--orca-border));
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-background);
+  color: var(--orca-foreground);
+  font-family: var(--orca-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.bs-duplicate-select:focus-visible {
+  outline: 2px solid var(--orca-ring);
+  outline-offset: 0;
+  border-color: var(--orca-ring);
+}
+
+.bs-duplicate-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.bs-duplicate-tabpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  min-width: 0;
+}
+
+.bs-duplicate-commit {
+  gap: 8px;
+}
+
+/* The duplicate footer always stacks (summary, safety bar, confirmation row) like its design; the
+   diff view's wide-screen row layout would scatter the error callout next to the summary. */
+.bs-commit.bs-duplicate-commit {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+}
+
+.bs-action-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.bs-duplicate-safety {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-card);
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+.bs-duplicate-safety-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.bs-duplicate-confirm {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-duplicate-confirm .bs-btn {
+  width: 100%;
+}
+
 /* ---------------------------------------------------------------- responsive */
 
 @media (min-width: 520px) {
@@ -1885,6 +2199,27 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
   }
 
   .bs-commit .bs-btn-block {
+    width: auto;
+  }
+
+  .bs-duplicate-compare-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .bs-duplicate-stats {
+    margin-left: auto;
+    text-align: right;
+  }
+
+  .bs-duplicate-confirm {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .bs-duplicate-confirm .bs-btn {
     width: auto;
   }
 

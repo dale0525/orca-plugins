@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -3038,6 +3038,590 @@ test('a rename push refuses when the target slug path is a committed symlink', a
     await check.ensureClone()
     assert.ok(check.readFile('bots/wrap-stale/SOUL.md'), 'the source directory still exists')
     assert.equal(check.readFile(`bots/${nextSlug}/SOUL.md`), null, 'the symlinked target is never written through')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// --- duplicate resolution: every copy kept, any pair comparable, atomic remote cleanup ----------
+
+const ALPHA_LOCAL_SOUL = '# Alpha\n\nA local alpha.\n'
+const ALPHA_LOCAL_SECOND_SOUL = '# Alpha\n\nAnother local alpha copy.\n'
+const ALPHA_REMOTE_SOUL = '# Alpha\n\nA remote alpha.\n'
+
+function alphaLocalSeeds(): LocalBotSeed[] {
+  return [
+    {
+      id: 'bot-alpha',
+      name: 'Alpha',
+      folder: 'alpha',
+      agent: 'pi',
+      soul: ALPHA_LOCAL_SOUL,
+      avatar: 'mascot:A1',
+      files: { 'notes/common.md': 'shared local\n', 'notes/left.md': 'left only\n' },
+    },
+    {
+      id: 'bot-alpha-2',
+      name: 'Alpha',
+      folder: 'alpha-2',
+      agent: 'pi',
+      soul: ALPHA_LOCAL_SECOND_SOUL,
+      avatar: 'mascot:A1',
+    },
+  ]
+}
+
+async function seedTwoAlphaRemotes(engine: GitEngine): Promise<{ archived: string; current: string }> {
+  await engine.ensureClone()
+  const firstSlug = await seedRemoteBot(engine, {
+    name: 'Alpha',
+    soul: ALPHA_REMOTE_SOUL,
+    avatar: { kind: 'mascot', value: 'mascot:B2', color: '#f4c4cf', outfit: null, revision: 2 },
+    files: { 'notes/common.md': 'shared remote\n', 'notes/right.md': 'right only\n' },
+    mcp: {
+      schemaVersion: 1,
+      servers: [
+        { name: 'magpie', url: 'http://127.0.0.1:43123/mcp', transport: 'http' },
+        { name: 'ux-audit', command: 'node', args: ['lib/mcp.js'] },
+      ],
+    },
+  })
+  await engine.commitAndPush('seed the first alpha copy')
+  const archived = 'bots/alpha-0000aaaa'
+  await engine.movePath(`bots/${firstSlug}`, archived)
+  await engine.commitAndPush('archive the first alpha copy')
+  const currentSlug = await seedRemoteBot(engine, {
+    name: 'Alpha',
+    soul: '# Alpha\n\nA second remote alpha.\n',
+    avatar: { kind: 'mascot', value: 'mascot:C3', color: null, outfit: null, revision: 1 },
+    files: { 'notes/common.md': 'shared remote two\n' },
+  })
+  await engine.commitAndPush('seed the second alpha copy')
+  return { archived, current: `bots/${currentSlug}` }
+}
+
+function rejectPushes(remoteDir: string): void {
+  const hook = join(remoteDir, 'hooks', 'pre-receive')
+  writeFileSync(
+    hook,
+    [
+      '#!/bin/sh',
+      'cat >/dev/null',
+      'echo "remote: error: GH013: Repository rule violations found for refs/heads/main." >&2',
+      'echo "remote: - Push cannot contain secrets" >&2',
+      'exit 1',
+      '',
+    ].join('\n'),
+  )
+  chmodSync(hook, 0o755)
+}
+
+test('the duplicate overview keeps every copy with its own copyId and read-only metadata', async () => {
+  const fixture = makeFixture(alphaLocalSeeds())
+  try {
+    const referenceTime = new Date('2026-01-02T03:04:05.000Z')
+    for (const relPath of ['SOUL.md', 'notes/common.md', 'notes/left.md']) {
+      utimesSync(join(fixture.botsRoot, 'alpha', relPath), referenceTime, referenceTime)
+    }
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    assert.equal(job.status, 'done')
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha?.duplicate)
+    assert.equal(alpha.duplicate.localFolders.length, 2)
+    assert.equal(alpha.duplicate.remoteDirs.length, 2)
+
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    assert.equal(overview.name, 'Alpha')
+    assert.equal(overview.localCount, 2)
+    assert.equal(overview.remoteCount, 2)
+    assert.equal(overview.copies.length, 4)
+    assert.deepEqual(
+      overview.copies.filter((copy) => copy.side === 'local').map((copy) => copy.copyId).sort(),
+      ['local:alpha', 'local:alpha-2'],
+    )
+    assert.deepEqual(
+      overview.copies.filter((copy) => copy.side === 'remote').map((copy) => copy.copyId).sort(),
+      [`remote:${dirs.archived}`, `remote:${dirs.current}`].sort(),
+    )
+
+    const localAlpha = overview.copies.find((copy) => copy.copyId === 'local:alpha')
+    assert.ok(localAlpha)
+    assert.equal(localAlpha.fileCount, 3, 'two ordinary files plus SOUL.md')
+    assert.ok(localAlpha.totalBytes > 0)
+    assert.equal(localAlpha.mcpSummary, 'MCP: 无')
+    assert.equal(localAlpha.metadataMissing, false)
+    // The reference time is the newest sync-file mtime, not the moment of the scan.
+    assert.equal(localAlpha.updatedAt, referenceTime.toISOString())
+
+    const archived = overview.copies.find((copy) => copy.copyId === `remote:${dirs.archived}`)
+    assert.ok(archived)
+    assert.equal(archived.fileCount, 3, 'two ordinary files plus SOUL.md')
+    assert.equal(archived.mcpSummary, 'MCP: magpie、ux-audit (2)')
+    assert.equal(archived.mcpServerCount, 2)
+    assert.equal(archived.commitSubject, 'archive the first alpha copy')
+    assert.equal(Number.isNaN(Date.parse(archived.updatedAt ?? '')), false)
+    assert.equal(archived.metadataMissing, undefined, 'only a local folder can be metadata-missing')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a local copy is metadata-missing exactly when apply-helper could not delete it', async () => {
+  const seeds: LocalBotSeed[] = [
+    { id: 'bot-alpha-ok', name: 'Alpha', folder: 'alpha-ok', agent: 'pi', soul: ALPHA_LOCAL_SOUL, avatar: null },
+    { id: 'bot-alpha-none', name: 'Alpha', folder: 'alpha-none', agent: 'pi', soul: ALPHA_LOCAL_SOUL, avatar: null },
+    { id: 'bot-alpha-linked', name: 'Alpha', folder: 'alpha-linked', agent: 'pi', soul: ALPHA_LOCAL_SOUL, avatar: null },
+    { id: 'bot-alpha-json-link', name: 'Alpha', folder: 'alpha-json-link', agent: 'pi', soul: ALPHA_LOCAL_SOUL, avatar: null },
+    { id: 'bot-alpha-bad-json', name: 'Alpha', folder: 'alpha-bad-json', agent: 'pi', soul: ALPHA_LOCAL_SOUL, avatar: null },
+    { id: 'bot-alpha-wrong-id', name: 'Alpha', folder: 'alpha-wrong-id', agent: 'pi', soul: ALPHA_LOCAL_SOUL, avatar: null },
+  ]
+  const fixture = makeFixture(seeds)
+  try {
+    const dir = (folder: string): string => join(fixture.botsRoot, folder)
+    // A missing bot.json.
+    rmSync(join(dir('alpha-none'), 'bot.json'))
+    // The folder itself is a symlink to a directory outside the managed Bot root.
+    const elsewhere = join(fixture.root, 'elsewhere')
+    mkdirSync(elsewhere, { recursive: true })
+    writeFileSync(join(elsewhere, 'SOUL.md'), ALPHA_LOCAL_SOUL)
+    writeFileSync(join(elsewhere, 'bot.json'), JSON.stringify({ id: 'bot-alpha-linked', name: 'Alpha' }))
+    rmSync(dir('alpha-linked'), { recursive: true, force: true })
+    symlinkSync(elsewhere, dir('alpha-linked'))
+    // A bot.json that is a symlink, even to a valid sibling manifest.
+    rmSync(join(dir('alpha-json-link'), 'bot.json'))
+    symlinkSync(join(dir('alpha-ok'), 'bot.json'), join(dir('alpha-json-link'), 'bot.json'))
+    // Invalid JSON and a valid manifest naming another Bot.
+    writeFileSync(join(dir('alpha-bad-json'), 'bot.json'), '{ this is not json')
+    writeFileSync(
+      join(dir('alpha-wrong-id'), 'bot.json'),
+      `${JSON.stringify({ id: 'bot-someone-else', name: 'Alpha' })}\n`,
+    )
+
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    engine.writeFile('README.md', 'the remote must not be empty for a refresh\n')
+    await engine.commitAndPush('seed the remote')
+
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    assert.equal(job.status, 'done', job.error?.message)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha?.duplicate)
+    assert.equal(alpha.duplicate.localFolders.length, seeds.length)
+
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    const flags = Object.fromEntries(
+      overview.copies.map((copy) => [copy.copyId, copy.metadataMissing === true]),
+    )
+    assert.equal(flags['local:alpha-ok'], false, 'a real directory with an owned manifest is deletable')
+    assert.equal(flags['local:alpha-none'], true, 'no bot.json means it cannot be deleted automatically')
+    assert.equal(flags['local:alpha-linked'], true, 'a symlinked Bot folder may not be deleted')
+    assert.equal(flags['local:alpha-json-link'], true, 'a symlinked bot.json may not be deleted')
+    assert.equal(flags['local:alpha-bad-json'], true, 'invalid JSON may not be deleted')
+    assert.equal(flags['local:alpha-wrong-id'], true, 'a manifest for another Bot may not be deleted')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('remote upload avatars contribute their real file size to the copy totals', async () => {
+  const fixture = makeFixture(alphaLocalSeeds())
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5])
+    const soul = '# Alpha\n\nA remote alpha with an uploaded avatar.\n'
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    const slug = await seedRemoteBot(engine, {
+      name: 'Alpha',
+      soul,
+      avatar: { kind: 'upload', value: 'a'.repeat(64), color: null, outfit: null, revision: 1 },
+      avatarPng: png,
+      files: { 'notes/one.md': 'one\n' },
+    })
+    await engine.commitAndPush('seed the avatar copy')
+
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    const copy = overview.copies.find((entry) => entry.copyId === `remote:bots/${slug}`)
+    assert.ok(copy)
+    assert.equal(copy.fileCount, 3, 'SOUL.md, one ordinary file and avatar.png')
+    assert.equal(
+      copy.totalBytes,
+      Buffer.byteLength(soul, 'utf8') + Buffer.byteLength('one\n', 'utf8') + png.length,
+      'the upload byte count comes from the checked-out avatar.png',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a duplicate comparison answer is trimmed under the IPC response budget', async () => {
+  const hugeA = `# Huge\n\n${'a'.repeat(600 * 1024)}A\n`
+  const hugeB = `# Huge\n\n${'a'.repeat(600 * 1024)}B\n`
+  const fixture = makeFixture([
+    { id: 'bot-huge-a', name: 'Huge', folder: 'huge-a', agent: 'pi', soul: hugeA, avatar: null },
+    { id: 'bot-huge-b', name: 'Huge', folder: 'huge-b', agent: 'pi', soul: hugeB, avatar: null },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    engine.writeFile('README.md', 'seed\n')
+    await engine.commitAndPush('seed the remote')
+
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const huge = (job.result?.bots ?? []).find((bot) => bot.name === 'Huge')
+    assert.ok(huge?.duplicate)
+    const overview = await planner.getDuplicateOverview({ identityKey: huge.identityKey })
+    const compare = await planner.compareDuplicateCopies({
+      identityKey: huge.identityKey,
+      leftCopyId: overview.copies[0].copyId,
+      rightCopyId: overview.copies[1].copyId,
+    })
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(compare)) < 500 * 1024,
+      'the trimmed comparison must fit the response budget',
+    )
+    assert.ok(compare.soulHunks.length >= 1, 'the user still receives a tail to inspect')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('any two duplicate copies can be compared, including cloud-to-cloud and the same copy', async () => {
+  const fixture = makeFixture(alphaLocalSeeds())
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    const localA = overview.copies.find((copy) => copy.copyId === 'local:alpha')
+    const localB = overview.copies.find((copy) => copy.copyId === 'local:alpha-2')
+    const archived = overview.copies.find((copy) => copy.copyId === `remote:${dirs.archived}`)
+    const current = overview.copies.find((copy) => copy.copyId === `remote:${dirs.current}`)
+    assert.ok(localA && localB && archived && current)
+
+    const same = await planner.compareDuplicateCopies({
+      identityKey: alpha.identityKey,
+      leftCopyId: localA.copyId,
+      rightCopyId: localA.copyId,
+    })
+    assert.equal(same.sameCopy, true)
+    assert.deepEqual(same.soulHunks, [])
+    assert.deepEqual(same.fileDiffs, [])
+
+    const localVsLocal = await planner.compareDuplicateCopies({
+      identityKey: alpha.identityKey,
+      leftCopyId: localA.copyId,
+      rightCopyId: localB.copyId,
+    })
+    assert.equal(localVsLocal.sameCopy, false)
+    assert.ok(localVsLocal.soulHunks.length >= 1, 'two local copies with different SOUL.md differ')
+    assert.equal(localVsLocal.avatarDiff.changed, false)
+
+    const cloudVsCloud = await planner.compareDuplicateCopies({
+      identityKey: alpha.identityKey,
+      leftCopyId: archived.copyId,
+      rightCopyId: current.copyId,
+    })
+    assert.equal(cloudVsCloud.sameCopy, false)
+    assert.ok(cloudVsCloud.soulHunks.length >= 1)
+    assert.equal(cloudVsCloud.avatarDiff.changed, true)
+    assert.deepEqual(
+      cloudVsCloud.fileDiffs.map((item) => [item.relPath, item.status]).sort(),
+      [
+        ['notes/common.md', 'modified'],
+        ['notes/right.md', 'only-left'],
+      ].sort(),
+    )
+
+    const localVsCloud = await planner.compareDuplicateCopies({
+      identityKey: alpha.identityKey,
+      leftCopyId: localA.copyId,
+      rightCopyId: archived.copyId,
+    })
+    assert.equal(localVsCloud.sameCopy, false)
+    assert.equal(localVsCloud.avatarDiff.changed, true)
+    assert.deepEqual(
+      localVsCloud.fileDiffs.map((item) => [item.relPath, item.status]).sort(),
+      [
+        ['notes/common.md', 'modified'],
+        ['notes/left.md', 'only-left'],
+        ['notes/right.md', 'only-right'],
+      ].sort(),
+    )
+
+    await assert.rejects(
+      () =>
+        planner.compareDuplicateCopies({
+          identityKey: alpha.identityKey,
+          leftCopyId: 'local:not-a-copy',
+          rightCopyId: archived.copyId,
+        }),
+      /不属于当前重名冲突/,
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('keeping a remote copy cleans the other cloud copies and routes straight to the diff', async () => {
+  const fixture = makeFixture(alphaLocalSeeds().filter((seed) => seed.folder === 'alpha'))
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    const keep = overview.copies.find((copy) => copy.copyId === `remote:${dirs.archived}`)
+    assert.ok(keep)
+
+    const resolveJob = await planner.resolveRemoteDuplicates({
+      identityKey: alpha.identityKey,
+      keepCopyId: keep.copyId,
+      removeRemoteDirs: [dirs.current],
+    })
+    assert.equal(resolveJob.status, 'done')
+    const result = resolveJob.result
+    assert.ok(result)
+    assert.deepEqual(result.removedDirs, [dirs.current])
+    assert.equal(result.nextView, 'diff', 'one local and one remote copy remain')
+    assert.equal(result.remainingLocalDuplicates, 0)
+    const next = result.bots.find((bot) => bot.identityKey === alpha.identityKey)
+    assert.ok(next)
+    assert.equal(next.duplicate, undefined)
+    assert.equal(next.status, 'modified')
+    assert.equal(next.presence, 'both')
+    assert.ok(existsSync(join(fixture.botsRoot, 'alpha')), 'the local Bot folder is never touched')
+    await assert.rejects(
+      () => planner.getDuplicateOverview({ identityKey: alpha.identityKey }),
+      /没有重名冲突/,
+    )
+
+    const reader = createGitEngine({
+      owner: CONFIG.owner,
+      repo: CONFIG.repo,
+      branch: CONFIG.branch,
+      pat: null,
+      cacheRoot: join(fixture.root, 'reader-cache'),
+      remoteUrl: fixture.remoteDir,
+    })
+    await reader.ensureClone()
+    assert.ok(reader.readFile(`${dirs.archived}/SOUL.md`))
+    assert.equal(reader.readFile(`${dirs.current}/SOUL.md`), null)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('keeping a local copy cleans every cloud copy and returns to the list', async () => {
+  const fixture = makeFixture(alphaLocalSeeds().filter((seed) => seed.folder === 'alpha'))
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+
+    const resolveJob = await planner.resolveRemoteDuplicates({
+      identityKey: alpha.identityKey,
+      keepCopyId: 'local:alpha',
+      removeRemoteDirs: [dirs.archived, dirs.current],
+    })
+    assert.equal(resolveJob.status, 'done')
+    const result = resolveJob.result
+    assert.ok(result)
+    assert.deepEqual([...result.removedDirs].sort(), [dirs.archived, dirs.current].sort())
+    assert.equal(result.nextView, 'list', 'no remote copy remains, so there is nothing to diff')
+    assert.equal(result.remainingLocalDuplicates, 0)
+    const next = result.bots.find((bot) => bot.identityKey === alpha.identityKey)
+    assert.ok(next)
+    assert.equal(next.status, 'local-only')
+    assert.equal(next.presence, 'local-only')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('multi-local duplicates keep the list route and report the copies that remain', async () => {
+  const fixture = makeFixture(alphaLocalSeeds())
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+
+    const resolveJob = await planner.resolveRemoteDuplicates({
+      identityKey: alpha.identityKey,
+      keepCopyId: `remote:${dirs.archived}`,
+      removeRemoteDirs: [dirs.current],
+    })
+    assert.equal(resolveJob.status, 'done')
+    const result = resolveJob.result
+    assert.ok(result)
+    assert.equal(result.nextView, 'list')
+    assert.equal(result.remainingLocalDuplicates, 2)
+    const next = result.bots.find((bot) => bot.identityKey === alpha.identityKey)
+    assert.ok(next)
+    assert.equal(next.status, 'duplicate')
+    assert.deepEqual([...(next.duplicate?.localFolders ?? [])].sort(), ['alpha', 'alpha-2'])
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a cloud-only duplicate keeps the best copy and returns to the list', async () => {
+  const fixture = makeFixture([])
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    assert.equal(overview.localCount, 0)
+    assert.equal(overview.remoteCount, 2)
+
+    const keep = overview.copies.find((copy) => copy.copyId === `remote:${dirs.archived}`)
+    assert.ok(keep)
+    const resolveJob = await planner.resolveRemoteDuplicates({
+      identityKey: alpha.identityKey,
+      keepCopyId: keep.copyId,
+      removeRemoteDirs: [dirs.current],
+    })
+    assert.ok(resolveJob.result)
+    assert.equal(resolveJob.result.nextView, 'list')
+    assert.equal(resolveJob.result.remainingLocalDuplicates, 0)
+    const next = resolveJob.result.bots.find((bot) => bot.identityKey === alpha.identityKey)
+    assert.ok(next)
+    assert.equal(next.status, 'remote-only')
+    assert.equal(next.duplicate, undefined)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('the cleanup refuses a keep copy outside the conflict, a partial set and any traversal', async () => {
+  const fixture = makeFixture(alphaLocalSeeds())
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+
+    // Every refusal arrives as a failed job envelope (the worker never throws into the frame).
+    const refused = async (
+      input: { identityKey: string; keepCopyId: string; removeRemoteDirs: string[] },
+      pattern: RegExp,
+    ): Promise<void> => {
+      const refusedJob = await planner.resolveRemoteDuplicates(input)
+      assert.equal(refusedJob.status, 'failed', `expected a refusal for ${JSON.stringify(input)}`)
+      assert.match(refusedJob.error?.message ?? '', pattern)
+    }
+
+    await refused(
+      {
+        identityKey: alpha.identityKey,
+        keepCopyId: 'local:not-a-copy',
+        removeRemoteDirs: [dirs.archived, dirs.current],
+      },
+      /不属于当前重名冲突/,
+    )
+    await refused(
+      { identityKey: alpha.identityKey, keepCopyId: 'local:alpha', removeRemoteDirs: [] },
+      /没有指定要清理的云端副本/,
+    )
+    await refused(
+      { identityKey: alpha.identityKey, keepCopyId: 'local:alpha', removeRemoteDirs: [dirs.archived] },
+      /必须正好是/,
+    )
+    await refused(
+      {
+        identityKey: alpha.identityKey,
+        keepCopyId: `remote:${dirs.archived}`,
+        removeRemoteDirs: [dirs.archived, dirs.current],
+      },
+      /不能删除要保留的云端副本/,
+    )
+    await refused(
+      {
+        identityKey: alpha.identityKey,
+        keepCopyId: 'local:alpha',
+        removeRemoteDirs: ['../../etc', dirs.current],
+      },
+      /必须正好是/,
+    )
+    await refused(
+      {
+        identityKey: alpha.identityKey,
+        keepCopyId: 'local:alpha',
+        removeRemoteDirs: [dirs.archived, 42 as unknown as string],
+      },
+      /待清理的云端目录不合法/,
+    )
+
+    // All those refusals deleted nothing.
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    assert.equal(overview.copies.length, 4)
+    assert.ok(existsSync(join(fixture.botsRoot, 'alpha')))
+    assert.ok(existsSync(join(fixture.botsRoot, 'alpha-2')))
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a rejected cleanup push reports the rollback and leaves the repository untouched', async () => {
+  const fixture = makeFixture(alphaLocalSeeds())
+  try {
+    const engine = seedEngine(fixture)
+    const dirs = await seedTwoAlphaRemotes(engine)
+    rejectPushes(fixture.remoteDir)
+    const planner = makePlanner(fixture)
+    const job = await planner.refresh(false)
+    const alpha = (job.result?.bots ?? []).find((bot) => bot.name === 'Alpha')
+    assert.ok(alpha)
+
+    const resolveJob = await planner.resolveRemoteDuplicates({
+      identityKey: alpha.identityKey,
+      keepCopyId: `remote:${dirs.archived}`,
+      removeRemoteDirs: [dirs.current],
+    })
+    assert.equal(resolveJob.status, 'failed')
+    assert.equal(resolveJob.error?.code, 'push_protection')
+    assert.equal(resolveJob.error?.rolledBack, true)
+
+    // The cache still sees all four copies: a failed cleanup never looks like a successful delete.
+    const overview = await planner.getDuplicateOverview({ identityKey: alpha.identityKey })
+    assert.equal(overview.copies.length, 4)
+
+    const reader = createGitEngine({
+      owner: CONFIG.owner,
+      repo: CONFIG.repo,
+      branch: CONFIG.branch,
+      pat: null,
+      cacheRoot: join(fixture.root, 'reader-cache'),
+      remoteUrl: fixture.remoteDir,
+    })
+    await reader.ensureClone()
+    assert.ok(reader.readFile(`${dirs.archived}/SOUL.md`))
+    assert.ok(reader.readFile(`${dirs.current}/SOUL.md`))
   } finally {
     fixture.cleanup()
   }

@@ -8,6 +8,7 @@ import {
   basicAuthToken,
   buildGitEnv,
   createGitEngine,
+  defaultGitRunner,
   detectPushProtection,
   redactSecret,
   GitError,
@@ -420,6 +421,295 @@ test('a push blocked by Push Protection throws a named GitError with the unblock
       assert.ok(!error.message.includes(PAT), 'the token never reaches the message')
       return true
     })
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+// --- duplicate resolution: read-only commit reference and atomic cleanup -------------------------
+
+test('lastCommitOf names the newest commit that touched a directory and nothing else', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    assert.equal(await engine.lastCommitOf('bots/missing'), null, 'an unborn path has no commit')
+
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n')
+    await engine.commitAndPush('seed alpha')
+    engine.writeFile('bots/beta/SOUL.md', '# Beta\n')
+    await engine.commitAndPush('seed beta')
+
+    const alpha = await engine.lastCommitOf('bots/alpha')
+    assert.ok(alpha)
+    assert.match(alpha.subject, /seed alpha/)
+    assert.equal(Number.isNaN(Date.parse(alpha.iso)), false, 'the reference time is a real ISO timestamp')
+
+    const beta = await engine.lastCommitOf('bots/beta')
+    assert.ok(beta)
+    assert.match(beta.subject, /seed beta/)
+
+    // A path outside the cache is refused before Git ever runs.
+    assert.equal(await engine.lastCommitOf('../outside'), null)
+    assert.equal(await engine.lastCommitOf(''), null)
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('removePathsAndPush deletes every copy in one commit and one push', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    for (const slug of ['alpha', 'alpha-old', 'alpha-other']) {
+      engine.writeFile(`bots/${slug}/SOUL.md`, `# Alpha ${slug}\n`)
+    }
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+    assert.ok(before)
+
+    const progress: ProgressEntry[] = []
+    const result = await engine.removePathsAndPush(
+      ['bots/alpha-old', 'bots/alpha-other'],
+      'bot-sync: remove duplicate copies',
+      (entry) => progress.push(entry),
+    )
+    assert.deepEqual([...result.removed].sort(), ['bots/alpha-old', 'bots/alpha-other'])
+    assert.equal(result.pushed, true)
+    assert.ok(result.sha)
+    assert.notEqual(result.sha, before)
+    assert.equal(existsSync(join(engine.cacheDir, 'bots/alpha-old')), false)
+    assert.equal(existsSync(join(engine.cacheDir, 'bots/alpha-other')), false)
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha/SOUL.md')), 'the kept copy stays')
+    assert.equal(git(['rev-list', '--count', `${before}..HEAD`], engine.cacheDir).trim(), '1')
+    assert.ok(progress.some((entry) => entry.phase === 'pushing'))
+    assert.ok(progress.some((entry) => entry.phase === 'committing'))
+
+    const reader = engineFor(workspace, 'cache-b')
+    await reader.ensureClone()
+    assert.equal(reader.readFile('bots/alpha-old/SOUL.md'), null)
+    assert.equal(reader.readFile('bots/alpha-other/SOUL.md'), null)
+    assert.ok(reader.readFile('bots/alpha/SOUL.md'))
+    assert.match(git(['log', '--oneline'], workspace.remoteDir), /remove duplicate copies/)
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('a rejected cleanup push rolls HEAD and every deleted directory back', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    for (const slug of ['alpha', 'alpha-old', 'alpha-other']) {
+      engine.writeFile(`bots/${slug}/SOUL.md`, `# Alpha ${slug}\n`)
+    }
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+    assert.ok(before)
+
+    rejectPushes(workspace.remoteDir)
+    await assert.rejects(
+      engine.removePathsAndPush(['bots/alpha-old', 'bots/alpha-other'], 'cleanup duplicates'),
+      (error: unknown) => {
+        assert.ok(error instanceof GitError)
+        assert.equal(error.failureCode, 'push_protection')
+        assert.equal(error.rolledBack, true, 'the caller is told the cache was restored')
+        return true
+      },
+    )
+
+    assert.equal(await engine.headSha(), before, 'HEAD never moves past the failed cleanup')
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha-old/SOUL.md')))
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha-other/SOUL.md')))
+    assert.equal(
+      git(['rev-list', '--count', 'origin/main..HEAD'], engine.cacheDir).trim(),
+      '0',
+      'no ahead commit is left to make a refresh show a phantom deletion',
+    )
+    assert.equal(git(['status', '--porcelain'], engine.cacheDir).trim(), '', 'the worktree is clean')
+
+    const reader = engineFor(workspace, 'cache-b')
+    await reader.ensureClone()
+    assert.ok(reader.readFile('bots/alpha-old/SOUL.md'), 'the remote still holds every copy')
+    assert.ok(reader.readFile('bots/alpha-other/SOUL.md'))
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('removePathsAndPush refuses Git metadata paths even inside the cache', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n')
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+
+    for (const dir of ['.git', 'bots/alpha/.git', '.git/hooks']) {
+      await assert.rejects(engine.removePathsAndPush([dir], 'metadata'), /Git metadata/)
+    }
+    assert.equal(await engine.headSha(), before, 'no refusal touched the repository')
+    assert.ok(existsSync(join(engine.cacheDir, '.git')), 'Git metadata still exists')
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha/SOUL.md')))
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('removePathsAndPush refuses a dirty worktree instead of sweeping it into the cleanup', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    for (const slug of ['alpha', 'alpha-old']) engine.writeFile(`bots/${slug}/SOUL.md`, `# ${slug}\n`)
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+
+    // An unrelated leftover from an earlier action: exactly what a blind `git add -A` would commit.
+    engine.writeFile('bots/alpha/unrelated-leftover.txt', 'not part of this cleanup\n')
+    await assert.rejects(
+      engine.removePathsAndPush(['bots/alpha-old'], 'cleanup duplicates'),
+      /dirty worktree/,
+    )
+
+    assert.equal(await engine.headSha(), before, 'nothing was committed')
+    assert.equal(
+      readFileSync(join(engine.cacheDir, 'bots/alpha/unrelated-leftover.txt'), 'utf8'),
+      'not part of this cleanup\n',
+      'the unrelated file is neither deleted nor committed',
+    )
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha-old/SOUL.md')), 'no directory was deleted')
+    assert.match(git(['status', '--porcelain'], engine.cacheDir), /unrelated-leftover\.txt/)
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('removePathsAndPush tolerates the baseline files ensureClone writes into an old repository', async () => {
+  const workspace = makeWorkspace()
+  try {
+    // Build the repository with plain git: the engine would add its baseline files to the seed commit,
+    // and this regression is about an existing repository that never had them.
+    const seed = join(workspace.root, 'seed-worktree')
+    git(['clone', '--', workspace.remoteDir, seed], workspace.root)
+    git(['config', 'user.email', 'seed@example.test'], seed)
+    git(['config', 'user.name', 'Seed'], seed)
+    for (const slug of ['alpha', 'alpha-old', 'alpha-other']) {
+      mkdirSync(join(seed, 'bots', slug), { recursive: true })
+      writeFileSync(join(seed, 'bots', slug, 'SOUL.md'), `# Alpha ${slug}\n`)
+    }
+    git(['add', '-A'], seed)
+    git(['commit', '-m', 'seed the old repository'], seed)
+    git(['push', 'origin', 'HEAD:refs/heads/main'], seed)
+
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    const before = await engine.headSha()
+    assert.ok(before)
+    assert.ok(existsSync(join(engine.cacheDir, '.gitignore')), 'ensureClone created the baseline .gitignore')
+    assert.ok(existsSync(join(engine.cacheDir, '.gitattributes')), 'ensureClone created the baseline .gitattributes')
+    const beforeStatus = git(['status', '--porcelain'], engine.cacheDir)
+    assert.match(beforeStatus, /^\?\? \.gitignore$/m)
+    assert.match(beforeStatus, /^\?\? \.gitattributes$/m)
+
+    const result = await engine.removePathsAndPush(['bots/alpha-old', 'bots/alpha-other'], 'cleanup duplicates')
+    assert.equal(result.pushed, true)
+    const committed = git(['show', '--name-status', '--format=', 'HEAD'], engine.cacheDir)
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .sort()
+    assert.deepEqual(
+      committed,
+      ['D\tbots/alpha-old/SOUL.md', 'D\tbots/alpha-other/SOUL.md'],
+      'the cleanup commit contains only the requested deletions, never the engine baseline files',
+    )
+    assert.doesNotMatch(committed.join('\n'), /\.git(ignore|attributes)/)
+    assert.equal(git(['rev-list', '--count', `${before}..HEAD`], engine.cacheDir).trim(), '1')
+
+    // The tolerated files are still engine-owned worktree state, not part of this commit or the remote.
+    const afterStatus = git(['status', '--porcelain'], engine.cacheDir)
+    assert.match(afterStatus, /^\?\? \.gitignore$/m)
+    assert.match(afterStatus, /^\?\? \.gitattributes$/m)
+    assert.doesNotMatch(git(['ls-tree', '--name-only', 'HEAD'], workspace.remoteDir), /\.git(ignore|attributes)/)
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('a failed cleanup rollback also removes untracked residue from the attempt', async () => {
+  const workspace = makeWorkspace()
+  try {
+    let engine: GitEngine
+    let injectResidue = false
+    engine = createGitEngine({
+      owner: 'example',
+      repo: 'bots',
+      branch: 'main',
+      pat: null,
+      cacheRoot: join(workspace.root, 'cache-a'),
+      remoteUrl: workspace.remoteDir,
+      // Simulate a tool leaving a file behind between the clean check and the push failure: only the
+      // rollback's `git clean -fd` can take it back out.
+      run: async (args, options) => {
+        if (injectResidue && args[0] === 'push') {
+          writeFileSync(join(engine.cacheDir, 'bots/alpha-old/leftover.tmp'), 'residue\n')
+        }
+        return defaultGitRunner(args, options)
+      },
+    })
+    await engine.ensureClone()
+    for (const slug of ['alpha', 'alpha-old']) engine.writeFile(`bots/${slug}/SOUL.md`, `# ${slug}\n`)
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+    injectResidue = true
+
+    rejectPushes(workspace.remoteDir)
+    await assert.rejects(
+      engine.removePathsAndPush(['bots/alpha-old'], 'cleanup duplicates'),
+      (error: unknown) => {
+        assert.ok(error instanceof GitError)
+        assert.equal(error.rolledBack, true)
+        return true
+      },
+    )
+
+    assert.equal(await engine.headSha(), before)
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha-old/SOUL.md')))
+    assert.equal(existsSync(join(engine.cacheDir, 'bots/alpha-old/leftover.tmp')), false)
+    assert.equal(git(['status', '--porcelain'], engine.cacheDir).trim(), '')
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('removePathsAndPush refuses an empty set, escapes and symlinked targets', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n')
+    await engine.commitAndPush('seed')
+
+    await assert.rejects(engine.removePathsAndPush([], 'nothing'), /empty set of paths/)
+    await assert.rejects(engine.removePathsAndPush(['../outside'], 'escape'), /outside the repository cache/)
+    await assert.rejects(
+      engine.removePathsAndPush(['bots/../../outside'], 'traversal'),
+      /outside the repository cache/,
+    )
+
+    const outside = join(workspace.root, 'outside-target')
+    mkdirSync(outside, { recursive: true })
+    symlinkSync(outside, join(engine.cacheDir, 'bots', 'linked'))
+    await assert.rejects(
+      engine.removePathsAndPush(['bots/linked/file.txt'], 'symlink'),
+      /outside the repository cache/,
+    )
+
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha/SOUL.md')), 'no refusal deleted anything')
+    assert.ok(existsSync(outside), 'nothing outside the cache was touched')
   } finally {
     workspace.cleanup()
   }

@@ -281,6 +281,40 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
+  orca.panels.handle('duplicate.getOverview', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法读取重名冲突')
+    return planner.getDuplicateOverview({ identityKey })
+  })
+
+  orca.panels.handle('duplicate.compare', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    const leftCopyId = typeof input?.leftCopyId === 'string' ? input.leftCopyId : ''
+    const rightCopyId = typeof input?.rightCopyId === 'string' ? input.rightCopyId : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法对比副本')
+    if (!leftCopyId || !rightCopyId) throw invalidParams('缺少要对比的两份副本')
+    return planner.compareDuplicateCopies({ identityKey, leftCopyId, rightCopyId })
+  })
+
+  orca.panels.handle('duplicate.resolveRemote', async (input) => {
+    await refreshSettings()
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    const keepCopyId = typeof input?.keepCopyId === 'string' ? input.keepCopyId : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法清理重名冲突')
+    if (!keepCopyId) throw invalidParams('缺少要保留的副本')
+    const dirs = input?.removeRemoteDirs as unknown
+    if (!Array.isArray(dirs) || dirs.some((dir) => typeof dir !== 'string')) {
+      throw invalidParams('待清理的云端目录必须是字符串数组')
+    }
+    const job = await planner.resolveRemoteDuplicates({
+      identityKey,
+      keepCopyId,
+      removeRemoteDirs: dirs as string[],
+    })
+    await updateStatusBar()
+    return job
+  })
+
   orca.panels.handle('sync.applyDiffSelection', async (input) => {
     await refreshSettings()
     const job = await planner.applySelection(input)
