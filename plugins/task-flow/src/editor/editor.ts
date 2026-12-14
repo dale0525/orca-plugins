@@ -13,7 +13,9 @@ import {
   type FlowCardNode,
   type FlowCardStatus,
   type LaneId,
+  type ProjectOption,
   type Snapshot,
+  type TodoProjectBinding,
   type WorktreeNode,
 } from '../protocol.ts'
 import { heartbeatNeedsReload, loadRepaintPlan, localSelectionFor } from './board-sync.ts'
@@ -29,6 +31,8 @@ import {
   itemStatusLabel,
   laneDotClass,
   participantFaceSplit,
+  projectOptionsHtml,
+  resolveTodoProject,
   todoClock,
   workerLabel,
   workerLine,
@@ -165,6 +169,12 @@ type TodoModalState = {
   description: string
   /** Optional first-round bot name; empty means「由小秘书自动判断」. */
   targetBot: string
+  /** Optional bound project; null means「不绑定项目」. */
+  project: TodoProjectBinding | null
+  /** The binding the todo had when the modal opened, kept so switching away and back never clears it. */
+  initialProject: TodoProjectBinding | null
+  /** The project options rendered into the picker when the modal opened (polls cannot shift them). */
+  projectOptions: ProjectOption[]
 }
 let todoModal: TodoModalState | null = null
 /** Whether the todo modal's DOM is currently built, so a poll never rewrites it and steals input. */
@@ -299,6 +309,14 @@ function todoCardHtml(card: BoardCard): string {
   const todo = card.todo
   if (!todo) return ''
   const starting = todo.starting === true || startingTodoIds.has(todo.id)
+  const boundProject = todo.project
+  const projectName = boundProject?.name || card.projects[0] || ''
+  const projectTitle = boundProject
+    ? `${boundProject.name}${boundProject.path ? ` · ${boundProject.path}` : ''}`
+    : projectName
+  const projectBadge = projectName
+    ? `<div class="tf-todo-card__project"><span class="tf-orch-project tf-mono-sm tf-truncate" title="${escapeHtml(projectTitle)}">${escapeHtml(projectName)}</span></div>`
+    : ''
   const description = todo.description
     ? `<div class="tf-todo-card__desc" title="${escapeHtml(todo.description)}">${escapeHtml(todo.description)}</div>`
     : ''
@@ -317,6 +335,7 @@ function todoCardHtml(card: BoardCard): string {
         <button class="tf-icon-btn" type="button" data-action="delete-todo" data-todo-id="${escapeHtml(todo.id)}" title="删除" aria-label="删除待办">${icon('trash', 14)}</button>
       </div>
     </div>
+    ${projectBadge}
     ${description}
     <div class="tf-todo-card__foot">
       <span class="tf-todo-card__time" title="${escapeHtml(todoClock(todo.createdAt, Date.now()))}">${escapeHtml(todoClock(todo.createdAt, Date.now()))}</span>
@@ -1268,6 +1287,16 @@ function updateTodoSubmitState(): void {
   submit.disabled = todoBusy || titleInput.value.trim().length === 0
 }
 
+/** Resolve the project picker's value using the live snapshot plus the modal's own frozen options. */
+function resolveModalTodoProject(value: string): TodoProjectBinding | null {
+  return resolveTodoProject(value, {
+    snapshotProjects: snapshot?.projects ?? [],
+    modalProjectOptions: todoModal?.projectOptions ?? [],
+    modalCurrentProject: todoModal?.project ?? null,
+    modalInitialProject: todoModal?.initialProject ?? null,
+  })
+}
+
 function botSelectOptions(selected: string): string {
   const bots = snapshot?.bots ?? []
   const orchestrator = (snapshot?.settings.orchestratorBot ?? '').trim().toLowerCase()
@@ -1321,7 +1350,17 @@ function renderTodoModal(force = false): void {
           </div>
           <div class="tf-field">
             <label class="tf-field__label" for="tf-todo-bot-input">指定首轮处理 Bot（可选）</label>
-            <select id="tf-todo-bot-input" class="tf-input tf-select" data-role="todo-bot-select">${botSelectOptions(todoModal.targetBot)}</select>
+            <div class="tf-select-wrap">
+              <select id="tf-todo-bot-input" class="tf-input tf-select" data-role="todo-bot-select">${botSelectOptions(todoModal.targetBot)}</select>
+              <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
+            </div>
+          </div>
+          <div class="tf-field">
+            <label class="tf-field__label" for="tf-todo-project-input">绑定项目（可选）</label>
+            <div class="tf-select-wrap">
+              <select id="tf-todo-project-input" class="tf-input tf-select" data-role="todo-project-select">${projectOptionsHtml(todoModal.projectOptions, todoModal.project)}</select>
+              <span class="tf-select-wrap__chevron">${icon('chevron-down', 14)}</span>
+            </div>
           </div>
           <p class="tf-todo-hint">创建后加入「待办」列，点击「开始」即可在后台创建编排会话并留在当前看板。</p>
           ${todoError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(todoError)}</span></div>` : ''}
@@ -1339,11 +1378,20 @@ function renderTodoModal(force = false): void {
 }
 
 function openTodoModal(mode: 'create' | 'edit', card?: BoardCard): void {
+  const initialProject = mode === 'edit' && card?.todo ? (card.todo.project ?? null) : null
   todoModal = {
     mode,
     ...(mode === 'edit' && card?.todo
-      ? { id: card.todo.id, title: card.todo.title, description: card.todo.description, targetBot: card.todo.targetBot ?? '' }
+      ? {
+          id: card.todo.id,
+          title: card.todo.title,
+          description: card.todo.description,
+          targetBot: card.todo.targetBot ?? '',
+        }
       : { title: '', description: '', targetBot: '' }),
+    project: initialProject,
+    initialProject,
+    projectOptions: [...(snapshot?.projects ?? [])],
   }
   todoModalRendered = false
   todoBusy = false
@@ -1369,9 +1417,11 @@ async function submitTodo(): Promise<void> {
   const titleInput = todoModalRoot.querySelector<HTMLInputElement>('[data-role="todo-title-input"]')
   const descInput = todoModalRoot.querySelector<HTMLTextAreaElement>('[data-role="todo-desc-input"]')
   const botInput = todoModalRoot.querySelector<HTMLSelectElement>('[data-role="todo-bot-select"]')
+  const projectInput = todoModalRoot.querySelector<HTMLSelectElement>('[data-role="todo-project-select"]')
   const title = titleInput?.value.trim() ?? ''
   const description = descInput?.value ?? ''
   const targetBot = botInput?.value ?? todoModal.targetBot
+  const selectedProject = resolveModalTodoProject(projectInput?.value ?? todoModal.project?.id ?? '')
   if (title.length === 0) {
     const validation = todoModalRoot.querySelector<HTMLElement>('[data-role="todo-validation"]')
     validation?.classList.remove('tf-hidden')
@@ -1386,7 +1436,8 @@ async function submitTodo(): Promise<void> {
     submit.textContent = todoModal.mode === 'edit' ? '保存中…' : '创建中…'
   }
   try {
-    const submitTarget = { targetBot }
+    // `project: null` explicitly clears the binding on edit; on create it simply means「不绑定项目」.
+    const submitTarget = { targetBot, project: selectedProject }
     const answer =
       todoModal.mode === 'edit' && todoModal.id
         ? await orca.plugin.request('taskflow.updateTodo', { id: todoModal.id, title, description, ...submitTarget })
@@ -1396,6 +1447,7 @@ async function submitTodo(): Promise<void> {
       todoError = answer.message ?? '保存失败'
       todoModal.title = title
       todoModal.description = description
+      todoModal.project = selectedProject
       renderTodoModal(true)
       return
     }
@@ -1408,6 +1460,7 @@ async function submitTodo(): Promise<void> {
     todoError = `保存失败：${failure instanceof Error ? failure.message : String(failure)}`
     todoModal.title = title
     todoModal.description = description
+    todoModal.project = selectedProject
     renderTodoModal(true)
   }
 }
@@ -2116,6 +2169,9 @@ todoModalRoot.addEventListener('change', (event) => {
   const target = event.target as HTMLElement | null
   if (target?.dataset.role === 'todo-bot-select' && todoModal) {
     todoModal.targetBot = (target as HTMLSelectElement).value
+  }
+  if (target?.dataset.role === 'todo-project-select' && todoModal) {
+    todoModal.project = resolveModalTodoProject((target as HTMLSelectElement).value)
   }
 })
 

@@ -1,6 +1,6 @@
 // Small, pure presentation helpers shared by the full-width board's surfaces. Every string here is
 // derived from the snapshot alone, so every card words the same state the same way.
-import type { FlowCardStatus, LaneId, WorkerNode } from '../protocol.ts'
+import type { FlowCardStatus, LaneId, ProjectOption, TodoProjectBinding, WorkerNode } from '../protocol.ts'
 
 export function escapeHtml(value: string): string {
   return value
@@ -204,4 +204,88 @@ export function botOptionsHtml(
     )
   }
   return options.join('')
+}
+
+/** The short tail of a project path (`父目录/末段`), used to tell same-named projects apart. */
+function projectPathTail(path: string | undefined): string {
+  if (!path) return ''
+  const parts = path.replace(/\\/g, '/').split('/').filter((part) => part.length > 0)
+  return parts.slice(-2).join('/')
+}
+
+/**
+ * The `<option>` list for a todo's「绑定项目」picker. Values are the stable project ids (never the
+ * name), so renaming a project never breaks an existing binding. Same-named projects get a short
+ * path tail (or id prefix) to tell them apart, and a saved binding the current list cannot resolve
+ * is kept as「已保存，暂未识别」instead of silently clearing what the person already chose.
+ */
+export function projectOptionsHtml(
+  projects: readonly ProjectOption[],
+  selected?: TodoProjectBinding | null,
+): string {
+  const nameCounts = new Map<string, number>()
+  const tailCounts = new Map<string, number>()
+  for (const project of projects) {
+    const name = project.name.trim()
+    if (name.length === 0) continue
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+    const tail = projectPathTail(project.path)
+    if (tail.length > 0) {
+      const key = `${name}\u0000${tail}`
+      tailCounts.set(key, (tailCounts.get(key) ?? 0) + 1)
+    }
+  }
+  const options = ['<option value="">不绑定项目</option>']
+  const selectedId = (selected?.id ?? '').trim()
+  let known = false
+  for (const project of projects) {
+    const name = project.name.trim() || project.id
+    const duplicate = (nameCounts.get(name) ?? 0) > 1
+    const tail = projectPathTail(project.path)
+    // A same-named pair gets its path tail to tell them apart; if even that tail collides, the id
+    // prefix is appended so two options never render identical labels.
+    const suffix =
+      tail.length > 0 && (tailCounts.get(`${name}\u0000${tail}`) ?? 0) === 1
+        ? tail
+        : project.id.slice(0, 8)
+    const label = duplicate ? `${name} (${suffix})` : name
+    const isSelected = selectedId.length > 0 && project.id === selectedId
+    if (isSelected) known = true
+    options.push(
+      `<option value="${escapeHtml(project.id)}"${isSelected ? ' selected' : ''}>${escapeHtml(label)}</option>`,
+    )
+  }
+  if (selected && selectedId.length > 0 && !known) {
+    const savedName = selected.name.trim() || selectedId
+    options.push(
+      `<option value="${escapeHtml(selectedId)}" selected>${escapeHtml(savedName)}（已保存，暂未识别）</option>`,
+    )
+  }
+  return options.join('')
+}
+
+/**
+ * Resolve the project picker's value back to a full binding. The lookup order keeps a saved project
+ * that is missing from the current list alive: the options rendered when the modal opened and the
+ * binding the todo already had still resolve it after switching away/back, or after a poll ships an
+ * empty `projects` list while the modal stays open.
+ */
+export function resolveTodoProject(
+  value: string,
+  sources: {
+    snapshotProjects?: readonly ProjectOption[]
+    modalProjectOptions?: readonly ProjectOption[]
+    modalCurrentProject?: TodoProjectBinding | null
+    modalInitialProject?: TodoProjectBinding | null
+  },
+): TodoProjectBinding | null {
+  const id = value.trim()
+  if (id.length === 0) return null
+  for (const list of [sources.snapshotProjects, sources.modalProjectOptions]) {
+    const found = list?.find((project) => project.id === id)
+    if (found) return found
+  }
+  if (sources.modalCurrentProject && sources.modalCurrentProject.id === id) return sources.modalCurrentProject
+  if (sources.modalInitialProject && sources.modalInitialProject.id === id) return sources.modalInitialProject
+  return null
 }

@@ -305,3 +305,51 @@ test('hard trim falls to phase 2 only when the active lanes themselves exceed th
   const active = trimmed.cards.find((entry) => entry.cardId === 'active')!
   assert.equal(active.embeddedNodes.length, 0, 'phase 2 trims the active lane only after phase 1 cannot help')
 })
+
+test('hard trim phase 2 also drops the project picker list so it cannot push the snapshot over the cap', () => {
+  const base = snapshotOfCards([
+    boardCard('done', 'done', 1),
+    boardCard('active', 'in_progress', 120),
+  ])
+  const withProjects: Snapshot = {
+    ...base,
+    projects: Array.from({ length: 400 }, (_, index) => ({
+      id: `repo-${index}`,
+      name: `Project ${index}`,
+      path: `/workspace/${'deep/'.repeat(20)}project-${index}`,
+      kind: 'git' as const,
+    })),
+  }
+  const trimmed = hardTrimSnapshot(withProjects)
+  assert.deepEqual(trimmed.projects, [], 'the picker list is the first non-card payload dropped in phase 2')
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+})
+
+
+test('hard trim drops the project picker list before trimming active-card detail', () => {
+  const base = snapshotOfCards([
+    boardCard('done', 'done', 1),
+    boardCard('active', 'in_progress', 5),
+  ])
+  const withProjects: Snapshot = {
+    ...base,
+    projects: Array.from({ length: 1500 }, (_, index) => ({
+      id: `repo-${index}`,
+      name: `Project ${index}`,
+      path: `/workspace/${'deep/'.repeat(20)}project-${index}`,
+      kind: 'git' as const,
+    })),
+  }
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(withProjects), 'utf8') > 200 * 1024,
+    'the project list alone pushes the snapshot over the cap',
+  )
+  const trimmed = hardTrimSnapshot(withProjects)
+  assert.deepEqual(trimmed.projects, [], 'the picker list is dropped before active-card detail')
+  assert.equal(
+    trimmed.cards.find((card) => card.cardId === 'active')?.embeddedNodes.length,
+    5,
+    'active-card detail survives when dropping projects already fits the budget',
+  )
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+})

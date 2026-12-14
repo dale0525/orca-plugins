@@ -161,16 +161,25 @@
     }
   }
 
-  function todo(id, title, description, minutesAgo, targetBot) {
+  function todo(id, title, description, minutesAgo, targetBot, project) {
     return {
       id: id,
       title: title,
       description: description,
       targetBot: targetBot || '',
+      ...(project ? { project: project } : {}),
       createdAt: NOW - minutesAgo * MINUTE,
       updatedAt: NOW - minutesAgo * MINUTE,
     }
   }
+
+  /* The selectable projects the todo modal's「绑定项目」picker lists (the runtime filters hidden
+     projects and the board's own Task Flow folder before shipping this list). */
+  const projects = [
+    { id: 'repo-acme-web', name: 'acme-web', path: '/workspace/acme-web', kind: 'git' },
+    { id: 'repo-acme-api', name: 'acme-api', path: '/workspace/acme-api', kind: 'git' },
+    { id: 'repo-taskflow-ide', name: 'taskflow-ide', path: '/workspace/taskflow-ide', kind: 'folder' },
+  ]
 
   function card(patch) {
     return {
@@ -225,7 +234,7 @@
       title: entry.title,
       lane: 'unassigned',
       subStatus: entry.starting ? '创建编排会话中…' : '待分配',
-      projects: [],
+      projects: entry.project && entry.project.name ? [entry.project.name] : [],
       branches: [],
       updatedAt: entry.updatedAt,
       todo: entry,
@@ -234,9 +243,9 @@
 
   /* ---- 待分配 local todos -------------------------------------------------- */
   let todos = [
-    todo('todo-pkce', '补齐 OAuth2 PKCE 降级单测', '覆盖无 PKCE 场景与过期回调的降级路径', 25, '调研专家'),
+    todo('todo-pkce', '补齐 OAuth2 PKCE 降级单测', '覆盖无 PKCE 场景与过期回调的降级路径', 25, '调研专家', projects[0]),
     todo('todo-virtual', '优化看板长列表虚拟滚动', '超 50 条会话时保持 60fps 平滑滚动', 80),
-    todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155),
+    todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155, '', projects[1]),
   ]
 
   /* ---- the snapshot tree's own flow nodes (still part of the protocol payload) ----
@@ -879,6 +888,7 @@
     sessions: buildSessions(),
     bots,
     todos: todos,
+    projects: projects,
     orchestratorConfigured: true,
     cliError: null,
     settings,
@@ -896,6 +906,7 @@
       sessions: [],
       bots,
       todos: todos,
+      projects: projects,
       orchestratorConfigured: false,
       cliError: null,
       settings: { ...settings, orchestratorBot: '', closeoutBot: '' },
@@ -916,6 +927,7 @@
       sessions: [],
       bots: [],
       todos: todos,
+      projects: projects,
       orchestratorConfigured: false,
       cliError:
         '找不到可执行的 orca CLI（尝试路径：/Applications/Orca.app/Contents/Resources/bin/orca；spawn ENOENT）。请在 Task Flow 设置的「orca 命令路径」里填写本机 orca 的绝对路径，或确认 Orca 已正确安装。',
@@ -934,6 +946,7 @@
     sessions: [],
     bots,
     todos: [],
+    projects: [],
     orchestratorConfigured: true,
     cliError: null,
     settings,
@@ -1019,7 +1032,18 @@
         const title = (input?.title ?? '').trim()
         if (!title) return { ok: false, message: '待办标题不能为空' }
         todoSeq += 1
-        const entry = todo('todo-new-' + todoSeq, title, input?.description ?? '', 0, input?.targetBot ?? '')
+        const project =
+          input?.project && typeof input.project === 'object' && input.project.id && input.project.name
+            ? input.project
+            : undefined
+        const entry = todo(
+          'todo-new-' + todoSeq,
+          title,
+          input?.description ?? '',
+          0,
+          input?.targetBot ?? '',
+          project,
+        )
         todos.push(entry)
         snapshot.todos = todos
         snapshot.cards = buildCards()
@@ -1034,6 +1058,14 @@
         if (input.targetBot !== undefined) {
           if (input.targetBot) entry.targetBot = input.targetBot
           else delete entry.targetBot
+        }
+        // `null` clears the binding; `undefined` keeps it, mirroring the worker's updateTodo contract.
+        if (input.project !== undefined) {
+          if (input.project && typeof input.project === 'object' && input.project.id && input.project.name) {
+            entry.project = input.project
+          } else {
+            delete entry.project
+          }
         }
         entry.updatedAt = Date.now()
         snapshot.todos = todos
@@ -1063,7 +1095,7 @@
           lane: 'in_progress',
           subStatus: '进行中',
           activityText: '小秘书正在创建首轮编排，稍后转入推进中',
-          projects: [],
+          projects: entry.project && entry.project.name ? [entry.project.name] : [],
           branches: [],
           waitingSince: Date.now(),
           updatedAt: Date.now(),

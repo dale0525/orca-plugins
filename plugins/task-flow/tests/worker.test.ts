@@ -35,6 +35,7 @@ import type {
   RawChat,
   RawInboxMessage,
   RawItem,
+  RawRepo,
   RawWork,
   RawWorker,
   RawWorkerShow,
@@ -61,6 +62,10 @@ type FakeState = {
   agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
+  /** Rows `orca repo list --json` returns (the project picker's CLI fallback). */
+  repos: RawRepo[]
+  /** When set, `repoList` returns `null` (a failed probe), the way a broken CLI path would. */
+  repoListError: string | null
   probes: Record<string, GitProbe>
   /** When set, every `gitProbe` throws this message, the way a broken CLI path would. */
   probeError: string | null
@@ -79,6 +84,7 @@ type FakeState = {
   editors: string[]
   editorOpenFails: boolean
   botListCalls: number
+  repoListCalls: number
   /** Every collectInput, counted at `worktreePs` (always called once per poll, unlike the cached botList). */
   pollCalls: number
   /** Per-bot `botChats` fetch counts, so a Fast Poll can be proven to skip an idle bot. */
@@ -187,6 +193,8 @@ function state(): FakeState {
     agents: [],
     inbox: [],
     bindings: [],
+    repos: [],
+    repoListError: null,
     probes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
     probeError: null,
     stops: [],
@@ -199,6 +207,7 @@ function state(): FakeState {
     editors: [],
     editorOpenFails: false,
     botListCalls: 0,
+    repoListCalls: 0,
     pollCalls: 0,
     chatsFetch: {},
     itemsFetch: {},
@@ -228,6 +237,11 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     lastError() {
       return target.botListError
+    },
+    async repoList() {
+      target.repoListCalls += 1
+      if (target.repoListError !== null) return null
+      return clone(target.repos)
     },
     async botChats(botId, options) {
       target.chatsFetch[botId] = (target.chatsFetch[botId] ?? 0) + 1
@@ -6321,6 +6335,347 @@ test('a retried delegation that fails keeps the old closeout chat id', async () 
       'chat-closeout',
       'a failed retry must not lose the handle to the chat the earlier attempt left behind',
     )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+/* ------------------------------------------------------------------ 0.5.13 todo project binding */
+
+test('the snapshot ships slim projects from host project.list, filtering hidden and keeping repo: ids', async () => {
+  const host = mockHost({
+    results: {
+      'project.list': {
+        projects: [
+          { id: 'repo:zeta', name: 'acme-web', kind: 'git', hostId: 'local', path: '/w/acme-web' },
+          { id: 'repo:alpha', name: 'acme-api', kind: 'git', hostId: 'local', path: '/w/acme-api' },
+          { id: 'repo:hidden', name: 'Hidden', kind: 'git', hostId: 'local', path: '/w/hidden', hidden: true },
+          { id: 'repo:alpha', name: 'Duplicate', kind: 'git', hostId: 'local', path: '/w/dup' },
+          {
+            id: 'repo:board',
+            name: 'Task Flow',
+            kind: 'folder',
+            hostId: 'local',
+            path: boardFolderOf(TEST_DATA_ROOT),
+            hidden: false,
+          },
+        ],
+        truncated: false,
+      },
+    },
+  })
+  const target = state()
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(snapshot.projects, [
+      { id: 'repo:alpha', name: 'acme-api', path: '/w/acme-api', kind: 'git' },
+      { id: 'repo:zeta', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+    ])
+    assert.equal(target.repoListCalls, 0, 'the host API answered, so the CLI fallback is never called')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('project.list failing falls back to orca repo list, filtering hiddenAt and the board folder', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-projects-'))
+  try {
+    const folder = boardFolderOf(root)
+    const host = mockHost({
+      results: {
+        'project.list': () => {
+          throw hostError('action_failed', 'project list unavailable')
+        },
+      },
+    })
+    const target = state()
+    target.repos = [
+      { id: 'repo:web', displayName: 'acme-web', kind: 'git', path: '/w/acme-web', hiddenAt: null },
+      { id: 'repo:plugins', displayName: 'acme-api', kind: 'git', path: '/w/acme-api' },
+      { id: 'repo:hidden', displayName: 'Hidden', kind: 'git', path: '/w/hidden', hiddenAt: 123 },
+      { id: 'repo:board', displayName: 'Task Flow', kind: 'folder', path: folder, hiddenAt: null },
+      { id: 'repo:nameless', displayName: '  ', kind: 'git', path: '/w/x' },
+    ]
+    const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
+    try {
+      await settle(worker)
+      const snapshot = await worker.request('taskflow.getSnapshot', {})
+      assert.deepEqual(snapshot.projects, [
+        { id: 'repo:plugins', name: 'acme-api', path: '/w/acme-api', kind: 'git' },
+        { id: 'repo:web', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+      ])
+      assert.equal(target.repoListCalls, 1)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a host without project.list falls back to orca repo list', async () => {
+  const host = mockHost()
+  const target = state()
+  target.repos = [{ id: 'repo:only', displayName: 'Only', kind: 'git', path: '/w/only', hiddenAt: null }]
+  let runtime: WorkerRuntime | null = null
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
+      const wrapped = {
+        ...orca,
+        host: {
+          ...orca.host,
+          has: (method: string) => (method === 'project.list' ? false : orca.host.has(method)),
+        },
+      } as OrcaWorkerApi
+      runtime = createWorkerRuntime(wrapped, {
+        cli: fakeCli(target),
+        now: () => Date.now(),
+        profileStateDbPath: null,
+        env: { ORCA_USER_DATA_PATH: TEST_DATA_ROOT },
+        minRefreshGapMs: 0,
+        pathPresence: () => 'present',
+      })
+    },
+    deactivate: () => runtime?.dispose(),
+  }
+  const worker = await mountWorker(module, { host })
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(snapshot.projects, [
+      { id: 'repo:only', name: 'Only', path: '/w/only', kind: 'git' },
+    ])
+    assert.equal(target.repoListCalls, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('both project sources failing yields an empty project list without breaking the snapshot', async () => {
+  const host = mockHost({
+    results: {
+      'project.list': () => {
+        throw hostError('action_failed', 'project list down')
+      },
+    },
+  })
+  const target = state()
+  target.repoListError = 'repo list down'
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(snapshot.projects, [])
+    assert.ok(snapshot.cards.length > 0, 'the snapshot still renders its cards')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('sanitizeTodos keeps a valid project, drops malformed fields, and tolerates old todos', () => {
+  const out = sanitizeTodos([
+    {
+      id: 't1',
+      title: '带项目',
+      description: '',
+      createdAt: 1,
+      updatedAt: 1,
+      project: { id: ' repo-1 ', name: ' acme-web ', path: ' /w/acme-web ', kind: 'git' },
+    },
+    { id: 't2', title: '缺 id', description: '', createdAt: 2, updatedAt: 2, project: { id: '', name: 'NoId' } },
+    { id: 't3', title: '缺 name', description: '', createdAt: 3, updatedAt: 3, project: { id: 'repo-3', name: '  ' } },
+    {
+      id: 't4',
+      title: '坏字段',
+      description: '',
+      createdAt: 4,
+      updatedAt: 4,
+      project: { id: 'repo-4', name: 'Bad', path: '', kind: 'svn' },
+    },
+    { id: 't5', title: '旧数据', description: '', createdAt: 5, updatedAt: 5 },
+  ])
+  assert.deepEqual(out[0]?.project, { id: 'repo-1', name: 'acme-web', path: '/w/acme-web', kind: 'git' })
+  assert.equal(out[1]?.project, undefined)
+  assert.equal(out[2]?.project, undefined)
+  assert.deepEqual(out[3]?.project, { id: 'repo-4', name: 'Bad' })
+  assert.equal('project' in out[4]!, false, 'old todos without a project stay unbound')
+})
+
+test('todo create/update persists, changes, keeps and clears the project binding', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const project = { id: 'repo-1', name: 'acme-web', path: '/w/acme-web', kind: 'git' as const }
+    const created = await worker.request('taskflow.createTodo', {
+      title: '绑定项目',
+      description: '',
+      project,
+    })
+    assert.equal(created.ok, true)
+    assert.deepEqual(created.todo?.project, project)
+    const id = created.todo?.id as string
+
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    let card = snapshot.cards.find((candidate) => candidate.cardId === id)
+    assert.deepEqual(card?.todo?.project, project)
+    assert.deepEqual(card?.projects, ['acme-web'], 'the bound project joins the top repo filter and search')
+
+    const kept = await worker.request('taskflow.updateTodo', { id, title: '改标题' })
+    assert.deepEqual(kept.todo?.project, project, 'omitting project keeps the existing binding')
+
+    const changed = await worker.request('taskflow.updateTodo', {
+      id,
+      project: { id: 'repo-2', name: 'acme-api', kind: 'folder' },
+    })
+    assert.deepEqual(changed.todo?.project, { id: 'repo-2', name: 'acme-api', kind: 'folder' })
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(snapshot.cards.find((candidate) => candidate.cardId === id)?.projects, ['acme-api'])
+
+    const cleared = await worker.request('taskflow.updateTodo', { id, project: null })
+    assert.equal(cleared.todo?.project, undefined, 'an explicit null clears the binding')
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    card = snapshot.cards.find((candidate) => candidate.cardId === id)
+    assert.deepEqual(card?.projects, [])
+    assert.equal('project' in (card?.todo ?? {}), false)
+
+    const invalidCreate = await worker.request('taskflow.createTodo', {
+      title: '无效项目',
+      project: { id: '', name: 'NoId' },
+    })
+    assert.equal(invalidCreate.todo?.project, undefined)
+
+    await worker.request('taskflow.updateTodo', { id, project: { id: 'repo-3', name: 'acme-web' } })
+    const invalidUpdate = await worker.request('taskflow.updateTodo', {
+      id,
+      project: { id: '', name: 'NoId' },
+    })
+    assert.equal(invalidUpdate.todo?.project, undefined, 'an invalid project on update clears the binding')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('startTodo attaches the bound project without changing the unbound handoff body', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const run = async (input: {
+      title: string
+      description?: string
+      targetBot?: string
+      project?: { id: string; name: string; path?: string; kind?: 'git' | 'folder' }
+    }): Promise<HandoffInput> => {
+      const created = await worker.request('taskflow.createTodo', input)
+      const started = await worker.request('taskflow.startTodo', { id: created.todo?.id as string })
+      assert.equal(started.ok, true)
+      return target.handoffs[target.handoffs.length - 1]!
+    }
+
+    const cases: [
+      {
+        title: string
+        description?: string
+        targetBot?: string
+        project?: { id: string; name: string; path?: string; kind?: 'git' | 'folder' }
+      },
+      string,
+    ][] = [
+      [{ title: '无项目无描述' }, `无项目无描述\n\n${NO_REPLY_HINT}`],
+      [
+        { title: '无项目有描述', description: '正文内容' },
+        `无项目有描述\n\n正文内容\n\n${NO_REPLY_HINT}`,
+      ],
+      [
+        { title: '无项目有 Bot', targetBot: '调研专家' },
+        `请交给 调研专家 处理：\n无项目有 Bot\n\n${NO_REPLY_HINT}`,
+      ],
+      [
+        { title: '有项目无 Bot', project: { id: 'repo-1', name: 'acme-web', path: '/w/acme-web', kind: 'git' } },
+        `关联项目：acme-web（路径：/w/acme-web）\n有项目无 Bot\n\n${NO_REPLY_HINT}`,
+      ],
+      [
+        {
+          title: '有项目有描述',
+          description: '正文内容',
+          project: { id: 'repo-1', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+        },
+        `关联项目：acme-web（路径：/w/acme-web）\n有项目有描述\n\n正文内容\n\n${NO_REPLY_HINT}`,
+      ],
+      [
+        {
+          title: '有项目有 Bot',
+          targetBot: '调研专家',
+          project: { id: 'repo-1', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+        },
+        `请交给 调研专家 处理：\n关联项目：acme-web（路径：/w/acme-web）\n有项目有 Bot\n\n${NO_REPLY_HINT}`,
+      ],
+      [
+        { title: '有项目无路径', project: { id: 'repo-2', name: 'acme-api' } },
+        `关联项目：acme-api（id: repo-2）\n有项目无路径\n\n${NO_REPLY_HINT}`,
+      ],
+    ]
+    for (const [input, expectedBody] of cases) {
+      const handoff = await run(input)
+      assert.equal(handoff.chat, 'new')
+      assert.equal(handoff.subject, input.title, 'the subject stays the todo title')
+      assert.equal(handoff.body, expectedBody)
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+test('a failed project refresh keeps the last good cache and recovers once the source answers again', async () => {
+  let failHost = false
+  let hostProjects = [
+    { id: 'repo:web', name: 'acme-web', kind: 'git', hostId: 'local', path: '/w/acme-web' },
+  ]
+  const host = mockHost({
+    results: {
+      'project.list': () => {
+        if (failHost) throw hostError('action_failed', 'project list down')
+        return { projects: hostProjects, truncated: false }
+      },
+    },
+  })
+  const target = state()
+  target.repoListError = 'repo list down'
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(snapshot.projects, [
+      { id: 'repo:web', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+    ])
+
+    // Both sources fail on a fresh refresh: the cached list survives and is never overwritten with [].
+    failHost = true
+    snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.deepEqual(snapshot.projects, [
+      { id: 'repo:web', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+    ])
+    assert.equal(target.repoListCalls, 1, 'the CLI fallback was attempted')
+    snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.deepEqual(snapshot.projects, [
+      { id: 'repo:web', name: 'acme-web', path: '/w/acme-web', kind: 'git' },
+    ], 'a non-fresh read still serves the preserved cache, not a locked empty list')
+
+    // Recovery: the next fresh read replaces the cache with the new list.
+    failHost = false
+    hostProjects = [
+      { id: 'repo:api', name: 'acme-api', kind: 'git', hostId: 'local', path: '/w/acme-api' },
+    ]
+    snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.deepEqual(snapshot.projects, [
+      { id: 'repo:api', name: 'acme-api', path: '/w/acme-api', kind: 'git' },
+    ])
   } finally {
     await worker.deactivate()
   }

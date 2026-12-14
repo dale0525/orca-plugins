@@ -216,6 +216,20 @@ export type FlowCardNode = {
   activeWorkerCount?: number
 }
 
+/**
+ * A slim project row shipped to the board for the todo's「绑定项目」picker. `id` is the stable Orca
+ * project id (`project.list` / `repo list`), never a display name, so a rename keeps the binding.
+ */
+export type ProjectOption = {
+  id: string
+  name: string
+  path?: string
+  kind?: 'git' | 'folder'
+}
+
+/** A todo's bound project: the same slim shape as a picker option. */
+export type TodoProjectBinding = ProjectOption
+
 /** A local, not-yet-started todo that fills the「待分配」lane. */
 export type LocalTodo = {
   id: string
@@ -225,6 +239,8 @@ export type LocalTodo = {
   updatedAt: number
   /** Optional first-round bot the secretary should hand this todo's first chat to. */
   targetBot?: string
+  /** Optional project this todo belongs to; attached to the orchestrator handoff on start. */
+  project?: TodoProjectBinding
   /** Set while a new orchestrator chat is being created, so a double click cannot create two. */
   starting?: boolean
   /** The orchestrator chat a started todo landed in, when the CLI reports it. */
@@ -471,6 +487,8 @@ export type Snapshot = {
   bots: { id: string; name: string; agent: string | null }[]
   /** The local「待分配」todos, so the board can render them without a full re-read. */
   todos: LocalTodo[]
+  /** Selectable projects for the todo modal's「绑定项目」picker (hidden/board folders already filtered). */
+  projects?: ProjectOption[]
   /** False until an orchestrator bot is configured: the board then shows only local todos. */
   orchestratorConfigured: boolean
   /**
@@ -510,6 +528,15 @@ export type RawBot = {
   agent?: string | null
   paused?: boolean
   specialty?: string | null
+}
+
+/** One row of `orca repo list --json` (a Git project registered in Orca). */
+export type RawRepo = {
+  id?: string | null
+  displayName?: string | null
+  kind?: string | null
+  path?: string | null
+  hiddenAt?: number | null
 }
 
 export type RawChat = {
@@ -845,11 +872,18 @@ declare module 'orca' {
       output: { ok: boolean; message: string; highlightedNodeId: string | null }
     }
     'taskflow.createTodo': {
-      input: { title: string; description?: string; targetBot?: string }
+      input: { title: string; description?: string; targetBot?: string; project?: TodoProjectBinding | null }
       output: { ok: boolean; todo?: LocalTodo; message?: string }
     }
     'taskflow.updateTodo': {
-      input: { id: string; title?: string; description?: string; targetBot?: string }
+      input: {
+        id: string
+        title?: string
+        description?: string
+        targetBot?: string
+        /** `null` clears the binding; `undefined` keeps the existing one. */
+        project?: TodoProjectBinding | null
+      }
       output: { ok: boolean; todo?: LocalTodo; message?: string }
     }
     'taskflow.deleteTodo': {
