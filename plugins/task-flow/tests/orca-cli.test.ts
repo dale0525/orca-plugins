@@ -243,7 +243,10 @@ test('a worktree without an upstream degrades to hasUpstream false and zero ahea
   const { execFile, calls } = fakeExec((_file, args) => {
     if (args[2] === 'status') return ok('')
     if (args[2] === 'rev-parse' && args[4] === '@{u}') return fail('fatal: no upstream configured')
-    if (args[2] === 'rev-parse') return ok('main\n')
+    if (args[2] === 'rev-parse' && args[4] === 'HEAD') return ok('main\n')
+    // No remote-tracking ref for this branch and no remote at all: a purely local branch.
+    if (args[2] === 'rev-parse') return fail('fatal: Needed a single revision')
+    if (args[2] === 'remote') return ok('')
     return fail('unexpected git call')
   })
   const probe = await probeGit(execFile, '/repo/wt')
@@ -251,7 +254,197 @@ test('a worktree without an upstream degrades to hasUpstream false and zero ahea
   assert.equal(probe.aheadCount, 0)
   assert.equal(probe.isDirty, false)
   assert.equal(probe.error, undefined)
-  assert.equal(calls.length, 3, 'no rev-list is attempted without an upstream')
+  assert.equal(
+    calls.some((call) => call.args[2] === 'rev-list'),
+    false,
+    'no rev-list is attempted without an upstream',
+  )
+})
+
+/** A git fake where `@{u}` is unset and only the given remote-tracking refs exist. */
+function fakeUnconfiguredUpstream(
+  options: { branch: string; trackingRef?: string; remotes: string[]; revList?: ExecFileResult },
+): { execFile: ExecFileFn; calls: Call[] } {
+  return fakeExec((_file, args) => {
+    if (args[2] === 'status') return ok('')
+    if (args[2] === 'rev-parse' && args[4] === '@{u}') return fail('fatal: no upstream configured for branch')
+    if (args[2] === 'rev-parse' && args[4] === 'HEAD') return ok(`${options.branch}\n`)
+    if (args[2] === 'rev-parse' && options.trackingRef && args[5] === options.trackingRef) return ok('abc123\n')
+    if (args[2] === 'rev-parse') return fail('fatal: Needed a single revision')
+    if (args[2] === 'remote') return ok(`${options.remotes.join('\n')}\n`)
+    if (args[2] === 'rev-list') return options.revList ?? ok('0\t0\n')
+    return fail('unexpected git call')
+  })
+}
+
+test('a branch pushed without -u counts as having an upstream through refs/remotes/origin/<branch>', async () => {
+  // `git push origin main` leaves `refs/remotes/origin/main` behind without any `branch.main.merge`
+  // config, so `@{u}` fails on a repo that is in fact fully pushed. Blocking that card was the bug.
+  const { execFile, calls } = fakeUnconfiguredUpstream({
+    branch: 'main',
+    trackingRef: 'refs/remotes/origin/main',
+    remotes: ['origin'],
+  })
+  const probe = await probeGit(execFile, '/repo/main')
+  assert.equal(probe.hasUpstream, true)
+  assert.equal(probe.aheadCount, 0)
+  assert.equal(probe.isDirty, false)
+  assert.equal(probe.error, undefined)
+  assert.deepEqual(
+    calls.find((call) => call.args[2] === 'rev-list')?.args,
+    ['-C', '/repo/main', 'rev-list', '--left-right', '--count', 'refs/remotes/origin/main...HEAD'],
+  )
+})
+
+test('the remote-tracking fallback still counts the commits the remote does not have', async () => {
+  const { execFile } = fakeUnconfiguredUpstream({
+    branch: 'main',
+    trackingRef: 'refs/remotes/origin/main',
+    remotes: ['origin'],
+    revList: ok('0\t2\n'),
+  })
+  const probe = await probeGit(execFile, '/repo/main')
+  assert.equal(probe.hasUpstream, true)
+  assert.equal(probe.aheadCount, 2)
+})
+
+test('a single non-origin remote is used as the tracking fallback', async () => {
+  const { execFile, calls } = fakeUnconfiguredUpstream({
+    branch: 'main',
+    trackingRef: 'refs/remotes/upstream/main',
+    remotes: ['upstream'],
+  })
+  const probe = await probeGit(execFile, '/repo/main')
+  assert.equal(probe.hasUpstream, true)
+  assert.equal(probe.aheadCount, 0)
+  assert.deepEqual(
+    calls.find((call) => call.args[2] === 'rev-list')?.args,
+    ['-C', '/repo/main', 'rev-list', '--left-right', '--count', 'refs/remotes/upstream/main...HEAD'],
+  )
+})
+
+test('several non-origin remotes are ambiguous, so no tracking ref is guessed', async () => {
+  const { execFile, calls } = fakeUnconfiguredUpstream({
+    branch: 'main',
+    trackingRef: 'refs/remotes/foo/main',
+    remotes: ['foo', 'bar'],
+  })
+  const probe = await probeGit(execFile, '/repo/main')
+  assert.equal(probe.hasUpstream, false)
+  assert.equal(probe.aheadCount, 0)
+  assert.equal(calls.some((call) => call.args[2] === 'rev-list'), false)
+})
+
+test('an unpushed local branch stays without an upstream even when origin exists', async () => {
+  const { execFile } = fakeUnconfiguredUpstream({ branch: 'feat-local', remotes: ['origin'] })
+  const probe = await probeGit(execFile, '/repo/wt')
+  assert.equal(probe.hasUpstream, false)
+  assert.equal(probe.aheadCount, 0)
+})
+
+test('a detached HEAD never looks up refs/remotes/origin/HEAD', async () => {
+  const { execFile, calls } = fakeUnconfiguredUpstream({
+    branch: 'HEAD',
+    trackingRef: 'refs/remotes/origin/HEAD',
+    remotes: ['origin'],
+  })
+  const probe = await probeGit(execFile, '/repo/wt')
+  assert.equal(probe.hasUpstream, false)
+  assert.equal(probe.aheadCount, 0)
+  assert.equal(
+    calls.some((call) => call.args[5] === 'refs/remotes/origin/HEAD'),
+    false,
+    'a detached HEAD has no branch to track',
+  )
+})
+
+test('a failing rev-list keeps the conservative hasUpstream false', async () => {
+  const { execFile } = fakeUnconfiguredUpstream({
+    branch: 'main',
+    trackingRef: 'refs/remotes/origin/main',
+    remotes: ['origin'],
+    revList: fail('fatal: bad revision'),
+  })
+  const probe = await probeGit(execFile, '/repo/main')
+  assert.equal(probe.hasUpstream, false)
+  assert.equal(probe.aheadCount, 0)
+})
+
+for (const malformed of ['', '   ', '3', 'foo\tbar', '0\t2\t9']) {
+  test(`a rev-list exit 0 with malformed output ${JSON.stringify(malformed)} is never trusted`, async () => {
+    // `code === 0` alone proves nothing: an unparsable count must not be read as「pushed」.
+    const { execFile } = fakeUnconfiguredUpstream({
+      branch: 'main',
+      trackingRef: 'refs/remotes/origin/main',
+      remotes: ['origin'],
+      revList: ok(`${malformed}\n`),
+    })
+    const probe = await probeGit(execFile, '/repo/main')
+    assert.equal(probe.hasUpstream, false)
+    assert.equal(probe.aheadCount, 0)
+  })
+}
+
+test('origin plus another remote never falls back to the second one', async () => {
+  // With two remotes there is no way to know which one this branch belongs to: an existing
+  // `upstream/main` must not be borrowed just because `origin/main` is missing.
+  const { execFile, calls } = fakeUnconfiguredUpstream({
+    branch: 'main',
+    trackingRef: 'refs/remotes/upstream/main',
+    remotes: ['origin', 'upstream'],
+  })
+  const probe = await probeGit(execFile, '/repo/main')
+  assert.equal(probe.hasUpstream, false)
+  assert.equal(probe.aheadCount, 0)
+  assert.equal(calls.some((call) => call.args[2] === 'rev-list'), false)
+})
+
+test('a branch name with a slash resolves its own remote-tracking ref', async () => {
+  const { execFile, calls } = fakeUnconfiguredUpstream({
+    branch: 'feat/foo',
+    trackingRef: 'refs/remotes/origin/feat/foo',
+    remotes: ['origin'],
+  })
+  const probe = await probeGit(execFile, '/repo/wt')
+  assert.equal(probe.hasUpstream, true)
+  assert.equal(probe.aheadCount, 0)
+  assert.deepEqual(
+    calls.find((call) => call.args[2] === 'rev-list')?.args,
+    ['-C', '/repo/wt', 'rev-list', '--left-right', '--count', 'refs/remotes/origin/feat/foo...HEAD'],
+  )
+})
+
+test('a real repo pushed without -u is clean and counts only the commits after that push', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-pushed-'))
+  try {
+    const remote = join(root, 'origin.git')
+    const local = join(root, 'local')
+    runGit(root, ['init', '--bare', '-q', remote])
+    mkdirSync(local)
+    runGit(local, ['init', '-q', '-b', 'main'])
+    runGit(local, ['config', 'user.email', 'test@example.com'])
+    runGit(local, ['config', 'user.name', 'Test'])
+    writeFileSync(join(local, 'README.md'), 'hello\n')
+    runGit(local, ['add', 'README.md'])
+    runGit(local, ['commit', '-qm', 'init'])
+    runGit(local, ['remote', 'add', 'origin', remote])
+    // Deliberately no `-u`: this is the exact shape that used to be judged「没有上游分支」.
+    runGit(local, ['push', '-q', 'origin', 'main'])
+
+    const pushed = await probeGit(realExecFile, local)
+    assert.equal(pushed.branch, 'main')
+    assert.equal(pushed.hasUpstream, true)
+    assert.equal(pushed.aheadCount, 0)
+    assert.equal(pushed.isDirty, false)
+
+    writeFileSync(join(local, 'README.md'), 'hello\nmore\n')
+    runGit(local, ['commit', '-qam', 'local only'])
+    const ahead = await probeGit(realExecFile, local)
+    assert.equal(ahead.hasUpstream, true)
+    assert.equal(ahead.aheadCount, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('a path that is not a repository is reported as non-Git with no probe error', async () => {

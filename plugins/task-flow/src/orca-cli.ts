@@ -955,6 +955,30 @@ async function nestedRegisteredWorktrees(
 }
 
 /**
+ * The remote-tracking ref that stands in for a missing `@{u}`, or '' when there is no unambiguous one.
+ * `refs/remotes/origin/<branch>` is the standard shape; only a single non-origin remote is trusted as a
+ * fallback, because with two of them there is no way to know which one this branch belongs to.
+ */
+async function trackingRefFor(
+  git: (args: string[]) => Promise<ExecFileResult>,
+  branch: string,
+): Promise<string> {
+  const originRef = `refs/remotes/origin/${branch}`
+  if ((await git(['rev-parse', '--verify', '--quiet', originRef])).code === 0) return originRef
+  const remotesResult = await git(['remote'])
+  if (remotesResult.code !== 0) return ''
+  const remotes = remotesResult.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (remotes.length !== 1) return ''
+  const remote = remotes[0]!
+  if (remote === 'origin') return ''
+  const remoteRef = `refs/remotes/${remote}/${branch}`
+  return (await git(['rev-parse', '--verify', '--quiet', remoteRef])).code === 0 ? remoteRef : ''
+}
+
+/**
  * Read-only Git probe of one worktree. A missing upstream, a detached HEAD or a path that is not a
  * repository degrades to explicit fields instead of an exception.
  */
@@ -1024,15 +1048,29 @@ export async function probeGit(
   const branchResult = await git(['rev-parse', '--abbrev-ref', 'HEAD'])
   const branch = branchResult.code === 0 ? branchResult.stdout.trim() || null : null
 
-  const upstreamResult = await git(['rev-parse', '--abbrev-ref', '@{u}'])
-  const hasUpstream = upstreamResult.code === 0 && upstreamResult.stdout.trim().length > 0
+  // A branch can be in sync with its remote without any `branch.<name>.merge` config: `git push origin
+  // main` (no `-u`) leaves `refs/remotes/origin/main` behind while `@{u}` still fails. Treating that
+  // repo as「没有上游分支」blocked a clean, fully pushed worktree forever, so fall back to the very
+  // ref `@{u}` would have named. Anything ambiguous (detached HEAD, no matching remote-tracking ref,
+  // several remotes) keeps `hasUpstream: false` — the conservative answer.
+  let upstreamRef = ''
+  const explicitUpstream = await git(['rev-parse', '--abbrev-ref', '@{u}'])
+  if (explicitUpstream.code === 0 && explicitUpstream.stdout.trim().length > 0) {
+    upstreamRef = '@{u}'
+  } else if (branch && branch !== 'HEAD') {
+    upstreamRef = await trackingRefFor(git, branch)
+  }
+  let hasUpstream = false
   let aheadCount = 0
-  if (hasUpstream) {
-    const aheadResult = await git(['rev-list', '--left-right', '--count', '@{u}...HEAD'])
-    if (aheadResult.code === 0) {
-      const parts = aheadResult.stdout.trim().split(/\s+/)
-      const ahead = Number(parts[1] ?? '0')
-      aheadCount = Number.isFinite(ahead) ? ahead : 0
+  if (upstreamRef) {
+    const aheadResult = await git(['rev-list', '--left-right', '--count', `${upstreamRef}...HEAD`])
+    // A tracking ref that cannot be diffed proves nothing: report「no upstream」rather than a pushed
+    // branch nobody verified. The count is parsed strictly, so an exit 0 with empty or malformed stdout
+    // (`""`, `"3"`, `"foo\tbar"`) can never be read as「0 commits behind, fully pushed」.
+    const match = aheadResult.stdout.trim().match(/^(\d+)\s+(\d+)$/)
+    if (aheadResult.code === 0 && match) {
+      hasUpstream = true
+      aheadCount = Number(match[2])
     }
   }
 

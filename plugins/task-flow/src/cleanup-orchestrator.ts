@@ -65,6 +65,12 @@ export type ExecuteCleanupInput = {
   fallbackChat: { botId: string; botName: string; chatId: string; lastSaid?: string | null } | null
   /** Extra sessions to close too, such as the closeout bot's temporary chat. */
   extraChats?: { botId: string; botName: string; chatId: string }[]
+  /**
+   * The closeout chat id the card already carried (a `blocked` card keeps the chat a previous
+   * delegation left behind). A retried delegation closes it, and a failed retry keeps it in the state
+   * so the handle is never lost.
+   */
+  previousCloseoutChatId?: string
   io: CleanupIo
 }
 
@@ -364,6 +370,15 @@ export function buildCloseoutRequestBody(input: {
       for (const file of worktree.changedFiles) lines.push(`    - ${file.code} ${file.path}`)
     }
   }
+  const missingUpstream = worktrees.filter((worktree) => !worktree.probeError && !worktree.hasUpstream)
+  if (missingUpstream.length > 0) {
+    lines.push('')
+    lines.push('## 上游跟踪（必须先补设）')
+    lines.push(`- 下列 worktree 当前没有可用的上游跟踪：${missingUpstream.map((worktree) => worktree.path).join('、')}`)
+    lines.push('- 分支缺少 `@{u}` 配置时，请执行 `git push -u <remote> <branch>`；确认远端已有同名分支时，改用 `git branch --set-upstream-to=<remote>/<branch> <branch>` 建立关联。')
+    lines.push('- 不补设上游跟踪，插件复检会以「没有上游分支」再次拦截收尾，卡片会重新回到异常阻塞。')
+    lines.push('- 若该仓库确实没有任何远端，请明确说明原因并停下，不要凭空创建远端。')
+  }
   lines.push('')
   lines.push('## 完成后的回报')
   lines.push('- 请直接在本会话输出最终结果消息：每个 worktree 的最终 HEAD、是否已推送、是否已合并、是否已清理。')
@@ -418,7 +433,8 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           cleanupState: 'blocked',
           message,
           pendingChatIds: [],
-          state: cleanupStateOf(request, 'blocked', now, message, []),
+          // The delegation never started, so the chat the previous attempt left behind stays tracked.
+          state: cleanupStateOf(request, 'blocked', now, message, [], input.previousCloseoutChatId),
           warnings,
         }
       }
@@ -444,7 +460,8 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           cleanupState: 'blocked',
           message,
           pendingChatIds: [],
-          state: cleanupStateOf(request, 'blocked', now, message, []),
+          // No new closeout chat exists, so the old handle must survive for the next retry.
+          state: cleanupStateOf(request, 'blocked', now, message, [], input.previousCloseoutChatId),
           warnings,
         }
       }
@@ -458,6 +475,34 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       // A reused executor chat may already hold an old reply: remember it, so only a new one counts as
       // the closeout reporting back.
       const baseline = chat === 'new' ? undefined : (input.fallbackChat?.lastSaid ?? '')
+      // A retried delegation must not orphan the chat the previous attempt left behind: close every
+      // leftover chat now, strictly excluding the chat this delegation just created (a reused executor
+      // chat *is* the new closeout chat) and deduping by normalised id. A failed close only warns —
+      // the new delegation already owns the card.
+      const createdId = normalizeSessionId(closeoutChatId) ?? closeoutChatId
+      const seenOrphans = new Set<string>()
+      for (const orphan of input.extraChats ?? []) {
+        const orphanId = normalizeSessionId(orphan.chatId) ?? orphan.chatId
+        if (orphanId.length === 0 || orphanId === createdId || seenOrphans.has(orphanId)) continue
+        seenOrphans.add(orphanId)
+        const closed = await io.sendHandoff({
+          bot: orphan.botName || orphan.botId || orphan.chatId,
+          chat: orphan.chatId,
+          subject: `${CLEANUP_MARKER} 关闭会话`,
+          body: buildCleanupHandoffBody({
+            chatId: orphan.chatId,
+            botId: orphan.botId,
+            botName: orphan.botName,
+            title: orphan.chatId,
+            depth: 99,
+            closed: false,
+            openItemCount: 0,
+            primaryItem: null,
+          }),
+          type: 'handoff',
+        })
+        if (!closed.ok) warnings.push(`向旧收尾会话 ${orphan.chatId} 发送清理 handoff 失败：${closed.message}`)
+      }
       return {
         cardId: request.cardId,
         cleanupState: 'closing_out',
@@ -489,8 +534,11 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
     if (!ok) warnings.push(`释放 Worker ${worker.dispatchId} 失败`)
   }
 
+  const handoffIds = new Set(
+    plan.handoffs.map((session) => normalizeSessionId(session.chatId) ?? session.chatId),
+  )
   const extra: DownstreamSession[] = (input.extraChats ?? [])
-    .filter((chat) => !plan.handoffs.some((session) => session.chatId === chat.chatId))
+    .filter((chat) => !handoffIds.has(normalizeSessionId(chat.chatId) ?? chat.chatId))
     .map((chat) => ({
       chatId: chat.chatId,
       botId: chat.botId,

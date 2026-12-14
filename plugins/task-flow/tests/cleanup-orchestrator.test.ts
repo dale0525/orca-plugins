@@ -1274,3 +1274,80 @@ test('a main worktree plus a non-Git folder downgrades tier B and never mentions
   assert.doesNotMatch(body, /\/repo\/plain/, 'a confirmed non-Git folder never appears in the closeout request')
   assert.match(body, /严禁删除主 worktree/)
 })
+
+/* ---------------------------------- 0.5.12: pushed-without-`-u` main worktree + upstream guidance */
+
+test('a main worktree pushed without -u is clean and continues the cleanup', () => {
+  // `probeGit` now resolves `refs/remotes/origin/main` when `@{u}` is unset, so a fully pushed main
+  // worktree reports `hasUpstream: true, aheadCount: 0`. That exact probe used to read「没有上游分支」
+  // and pinned the card in「异常阻塞」no matter what the closeout bot did.
+  const built = tree({ pm: { worktrees: [wt('/repo/main', { isMainWorktree: true, branch: 'main' })] } })
+  const probe: GitProbe = {
+    path: '/repo/main',
+    isRepo: true,
+    branch: 'main',
+    hasUpstream: true,
+    aheadCount: 0,
+    isDirty: false,
+    changedFiles: [],
+  }
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: built, gitProbes: { '/repo/main': probe } })
+  assert.equal(inspection.isClean, true)
+  assert.deepEqual(inspection.reasons, [])
+
+  const advanced = advanceCleanup({
+    state: {
+      state: 'closing_out',
+      mode: 'delegate_closeout_then_clean',
+      startedAt: NOW,
+      updatedAt: NOW,
+      pendingChatIds: [],
+      closeoutChatId: 'chat-closeout',
+      closeoutTier: 'A',
+    },
+    chatsClosed: {},
+    gitProbes: { '/repo/main': probe },
+    worktreePaths: ['/repo/main'],
+    closeoutReplyObserved: true,
+    now: NOW + 2000,
+  })
+  assert.deepEqual(advanced.actions, ['continue_clean'], 'a pushed main worktree never re-blocks the card')
+})
+
+test('the closeout request tells the bot to configure a missing upstream', () => {
+  const built = tree({ pm: { worktrees: [wt('/repo/.worktrees/pm', { branch: 'feat/pm', hasUpstream: false })] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: {
+      '/repo/.worktrees/pm': {
+        path: '/repo/.worktrees/pm',
+        isRepo: true,
+        branch: 'feat/pm',
+        hasUpstream: false,
+        aheadCount: 0,
+        isDirty: true,
+        changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+      },
+    },
+  })
+  const body = buildCloseoutRequestBody({ inspection, tree: built, tier: 'A' })
+  assert.match(body, /git push -u/, 'the request names the push -u way to set an upstream')
+  assert.match(body, /git branch --set-upstream-to=/, 'and the set-upstream-to way for an existing remote branch')
+  assert.match(body, /\/repo\/\.worktrees\/pm/, 'the worktree missing its upstream is named')
+  assert.match(body, /没有上游分支|上游跟踪/, 'the request says the plugin re-check will block without it')
+  assert.match(body, /没有任何远端/, 'a repo with no remote at all must stop and say why')
+})
+
+test('a fully pushed closeout request carries no redundant upstream guidance', () => {
+  const built = tree({ pm: { worktrees: [wt('/repo/.worktrees/pm', { branch: 'feat/pm' })] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
+  })
+  const body = buildCloseoutRequestBody({ inspection, tree: built, tier: 'A' })
+  assert.doesNotMatch(body, /set-upstream-to/)
+  assert.doesNotMatch(body, /git push -u/)
+  assert.doesNotMatch(body, /上游跟踪/)
+})

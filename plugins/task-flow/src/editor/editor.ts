@@ -43,6 +43,7 @@ import {
   mainWorktreeNote,
   paginateDoneCards,
   shouldLoadMoreOnScroll,
+  showsCleanupStrip,
   submitButtonState,
   tierBAllowed,
   worktreeRoleLabel,
@@ -280,9 +281,12 @@ function cleanupStrip(card: BoardCard): string {
     case 'reclaimed':
       return `<div class="tf-card__cleanup"><span class="tf-card__cleanup-text"><span class="tf-success">${icon('check-circle', 13)}</span> 已回收</span></div>`
     case 'blocked': {
+      // In「异常阻塞」the card's own activity line already prints exactly this message, so repeating it
+      // in the strip would show it twice: keep a short label and the「查看」link to the details.
+      const duplicated = card.lane === 'blocked'
       const reason = card.cleanupMessage ? `清理异常：${card.cleanupMessage}` : '清理异常'
       return `<div class="tf-card__cleanup tf-card__cleanup--error">
-        <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
+        <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(duplicated ? '收尾未完成' : reason)}</span>
         <button class="tf-card__cleanup-link" type="button" data-action="inspect" data-card-id="${escapeHtml(card.cardId)}">查看</button>
       </div>`
     }
@@ -481,7 +485,7 @@ function orchidCardHtml(card: BoardCard): string {
     .map((participant) => branchRowHtml(card, participant))
     .join('')
   const delivered = deliveredRowHtml(card)
-  const cleanup = card.lane === 'done' ? cleanupStrip(card) : ''
+  const cleanup = showsCleanupStrip(card.lane, card.cleanupState) ? cleanupStrip(card) : ''
   // A main card in「待你确认」says so itself, and only its still-open downstream branches keep a
   // compact「已回传」dot. A card in the finish-line transition says「收尾中」instead of「推进中」.
   const cleaning = card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning'

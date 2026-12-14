@@ -1911,6 +1911,31 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
+  /**
+   * The closeout chat a previous cleanup delegated and left behind (a `blocked` card keeps its
+   * `cleanup.closeoutChatId`). A later cleanup must close it too, or the delegated bot's chat lingers
+   * forever. The owning bot comes from the chat list; only when the chat is unknown does the configured
+   * closeout bot stand in. A chat Orca already closed is skipped — there is nothing left to close, and
+   * mailing it would only wake a dead chat.
+   */
+  const orphanCloseoutChats = (
+    cardId: string,
+    snapshot: Snapshot,
+  ): { botId: string; botName: string; chatId: string }[] => {
+    const closeoutChatId = cardState(cardId).cleanup?.closeoutChatId
+    if (!closeoutChatId) return []
+    const wanted = closeoutChatId.toLowerCase()
+    for (const [botId, chats] of Object.entries(lastChatsByBot)) {
+      const known = chats.find((candidate) => candidate.id.toLowerCase() === wanted)
+      if (!known) continue
+      if (known.closed === true) return []
+      const bot = snapshot.bots.find((candidate) => candidate.id === botId)
+      return [{ botId, botName: bot?.name ?? botId, chatId: closeoutChatId }]
+    }
+    const target = settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null
+    return target ? [{ ...target, chatId: closeoutChatId }] : []
+  }
+
   /** The bot that owns this orchestrator session: the configured one, else the card's own bot. */
   const orchestratorBotNameFor = (card: BoardCard, snapshot: Snapshot): string | null => {
     const fromSetting = settings.orchestratorBot.trim()
@@ -2073,9 +2098,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           inspection,
           closeoutBot: closeoutTarget,
           fallbackChat: firstLevelChat(card, snapshot),
-          ...(closeoutChatId && closeoutTarget
-            ? { extraChats: [{ ...closeoutTarget, chatId: closeoutChatId }] }
-            : {}),
+          // The same lookup a user-started cleanup uses: the closeout chat's own bot when the chat list
+          // still names it (skipping a chat Orca already closed), else the configured closeout bot.
+          extraChats: orphanCloseoutChats(card.cardId, snapshot),
           io: cleanupIo(),
         })
         nextState = { ...state, cleanup: result.state }
@@ -3122,6 +3147,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       inspection,
       closeoutBot: settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null,
       fallbackChat: firstLevelChat(card, snapshot),
+      extraChats: orphanCloseoutChats(card.cardId, snapshot),
+      previousCloseoutChatId: cardState(card.cardId).cleanup?.closeoutChatId,
       io: cleanupIo(),
     })
     await setCardState(card.cardId, { ...cardState(card.cardId), cleanup: result.state })
@@ -3162,6 +3189,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       inspection,
       closeoutBot: settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null,
       fallbackChat: firstLevelChat(card, snapshot),
+      extraChats: orphanCloseoutChats(input.cardId, snapshot),
+      previousCloseoutChatId: cardState(input.cardId).cleanup?.closeoutChatId,
       io: cleanupIo(),
     })
     await setCardState(input.cardId, { ...cardState(input.cardId), cleanup: result.state })

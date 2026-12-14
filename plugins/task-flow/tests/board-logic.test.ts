@@ -9,6 +9,7 @@ import {
   mainWorktreeNote,
   paginateDoneCards,
   shouldLoadMoreOnScroll,
+  showsCleanupStrip,
   submitButtonState,
   tierBAllowed,
   worktreeRoleLabel,
@@ -145,4 +146,15 @@ test('an EACCES worktree keeps the classic dirty modal, never the 0-worktree「s
   assert.equal(classifyCloseoutModal(view), 'dirty', 'an unprobeable worktree must not be hidden as a 0-worktree stop-workers case')
   assert.deepEqual(gitWorktrees(view).map((entry) => entry.path), ['/repo/locked'], 'EACCES stays in the protected Git set')
   assert.equal(worktreeRoleLabel(locked), '子 worktree', 'an EACCES worktree is never labeled「非 Git 目录」')
+})
+
+test('a blocked cleanup still shows its cleanup strip, so its「查看」link is reachable', () => {
+  assert.equal(showsCleanupStrip('done', 'reclaimed'), true, '「已完成」cards keep their strip')
+  assert.equal(
+    showsCleanupStrip('blocked', 'blocked'),
+    true,
+    'a blocked cleanup lands in「异常阻塞」: hiding the strip made its「查看」button unreachable',
+  )
+  assert.equal(showsCleanupStrip('needs_confirm', 'idle'), false, 'an ordinary card has no cleanup strip')
+  assert.equal(showsCleanupStrip('done', 'idle'), true, 'the done strip itself decides what to render')
 })

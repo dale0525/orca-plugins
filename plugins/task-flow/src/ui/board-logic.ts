@@ -1,7 +1,7 @@
 // Pure, DOM-free helpers the board and its closeout modal rely on: done-lane pagination, closeout
 // modal classification, the tier-B guard and the loading-state labels. Keeping them here (not inline
 // in the editor) makes every decision unit-testable without a browser.
-import { isConfirmedNonGit, type CloseoutInspection, type WorktreeNode } from '../protocol.ts'
+import { isConfirmedNonGit, type CleanupState, type CloseoutInspection, type LaneId, type WorktreeNode } from '../protocol.ts'
 
 /** First screen of「已完成」and each「加载更多」step. */
 export const DONE_PAGE_SIZE = 10
@@ -134,4 +134,12 @@ export function finishButtonState(
 /** A submit button's state while a request is in flight. */
 export function submitButtonState(busy: boolean, idleLabel: string): { busy: boolean; label: string } {
   return { busy, label: busy ? '处理中…' : idleLabel }
+}
+
+/**
+ * Whether a card shows its cleanup strip.「已完成」cards always did, but a `blocked` cleanup lands in
+ * 「异常阻塞」, where the strip — and its「查看」link to the closeout details — used to be unreachable.
+ */
+export function showsCleanupStrip(lane: LaneId, cleanupState: CleanupState): boolean {
+  return lane === 'done' || cleanupState === 'blocked'
 }

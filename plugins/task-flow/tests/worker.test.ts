@@ -114,6 +114,11 @@ type FakeState = {
   handoffGate: { promise: Promise<void> } | null
   /** Narrows which handoff the gate holds; null holds the very next one (the old behaviour). */
   handoffGateWhen: ((input: HandoffInput) => boolean) | null
+  /**
+   * Per-handoff delivery failure, as Orca reports for a chat that no longer exists. Narrower than
+   * `handoffError` (which fails every mail), so one dead chat can be proven not to block a cascade.
+   */
+  handoffFailWhen: ((input: HandoffInput) => boolean) | null
 }
 
 function cleanProbe(path: string, branch: string): GitProbe {
@@ -208,6 +213,7 @@ function state(): FakeState {
     probedPaths: [],
     handoffGate: null,
     handoffGateWhen: null,
+    handoffFailWhen: null,
   }
 }
 
@@ -301,6 +307,7 @@ function fakeCli(target: FakeState): OrcaCli {
     async sendHandoff(input) {
       target.handoffs.push(clone(input))
       if (target.handoffError !== null) return { ok: false, message: target.handoffError }
+      if (target.handoffFailWhen?.(input)) return { ok: false, message: 'chat was closed' }
       const gate = target.handoffGate
       if (gate && (!target.handoffGateWhen || target.handoffGateWhen(input))) {
         // Disarm before awaiting, so a later handoff never waits on a gate that was already released.
@@ -6062,4 +6069,259 @@ test('cleanup facts attribute a multi-hop follow-up worker so the chat is never 
   })
   assert.equal(facts['chat-pm']?.activeWorkerCount, 1, 'a follow-up worker keeps its session busy')
   assert.equal(facts['chat-pm']?.hasWorkingAgent, false)
+})
+
+// --- 0.5.12: an orphan closeout chat left behind by a blocked cleanup -------------------------
+
+/**
+ * Drives the card into「异常阻塞」through a delegated closeout whose bot reported back while the
+ * worktree was still dirty, so the stored cleanup keeps its `closeoutChatId`.
+ */
+async function blockedByDelegatedCloseout(worker: TestWorker, target: FakeState): Promise<void> {
+  await worker.request('taskflow.saveSettings', { closeoutBot: 'Closeout' })
+  const delegated = await worker.request('taskflow.executeCleanup', {
+    cardId: 'chat-root',
+    mode: 'delegate_closeout_then_clean',
+    closeoutTier: 'A',
+  })
+  assert.equal(delegated.cleanupState, 'closing_out')
+  assert.equal(delegated.closeoutChatId, 'chat-closeout')
+  // The closeout bot reports back while the worktree is still dirty: the re-probe blocks the card and
+  // the stored cleanup keeps the closeout chat id.
+  target.chatsByBot['bot-closeout'] = [
+    { id: 'chat-closeout', title: '收尾', lastSaid: '已处理', lastActivityAt: Date.now() + 5000, home: false, closed: false },
+  ]
+  let cleanupState: string = delegated.cleanupState
+  for (let attempt = 0; attempt < 60 && cleanupState !== 'blocked'; attempt += 1) {
+    await delay(25)
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    cleanupState = snapshot.cards.find((card) => card.cardId === 'chat-root')?.cleanupState ?? ''
+  }
+  assert.equal(cleanupState, 'blocked', 'the still-dirty worktree blocks the card')
+}
+
+test('a card left blocked by a delegated closeout still closes that orphan closeout chat on a drag to done', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  // A clean MAIN worktree reclaims with zero dialogs, so the drag reaches the plain auto_clean path.
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 0,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+
+    // The owner cleans the worktree by hand and drags the card to「已完成」.
+    target.probes['/repo/.worktrees/pm'] = cleanProbe('/repo/.worktrees/pm', 'feat/pm')
+    target.handoffs.length = 0
+    const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(answer.requiresInspection, false)
+    assert.ok(
+      target.handoffs.some((handoff) => handoff.chat === 'chat-closeout'),
+      'the orphan closeout chat from the earlier blocked cleanup is closed too',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a keep-changes cleanup closes the orphan closeout chat exactly once', async () => {
+  const target = state()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 0,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+    target.handoffs.length = 0
+    const kept = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'keep_changes_close_sessions',
+    })
+    assert.equal(kept.cleanupState, 'cleaning')
+    assert.equal(
+      target.handoffs.filter((handoff) => handoff.chat === 'chat-closeout').length,
+      1,
+      'the leftover closeout chat is closed once, never mailed twice',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a retry still runs the cascade when the leftover closeout chat is already gone', async () => {
+  const target = state()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 0,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+    // The owner closed the closeout chat by hand, so a Fast Poll reading its bot without `--all` no
+    // longer lists it. An unknown chat must never break the retry.
+    target.chatsByBot['bot-closeout'] = []
+    target.handoffs.length = 0
+    const kept = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'keep_changes_close_sessions',
+    })
+    assert.equal(kept.cleanupState, 'cleaning', 'the retry still runs')
+    assert.equal(
+      target.handoffs.some((handoff) => handoff.chat === 'chat-pm'),
+      true,
+      'the normal downstream cascade is untouched',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- review round 1: retried delegation, and closed / dead leftover closeout chats -------------
+
+/** A card whose only worktree is dirty, so a delegated closeout is the only way to finish it. */
+function dirtyCloseoutTarget(): FakeState {
+  const target = state()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 0,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  return target
+}
+
+test('a closeout chat already marked closed is not mailed again', async () => {
+  const target = dirtyCloseoutTarget()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+    // The owner closed the closeout chat and a full scan read its Bot with `--all`, so the cached chat
+    // list says `closed: true`. Mailing it again would only wake a dead chat.
+    target.chatsByBot['bot-closeout'] = [
+      { id: 'chat-closeout', title: '收尾', lastActivityAt: NOW, home: false, closed: true },
+    ]
+    await worker.request('taskflow.saveSettings', {})
+    target.handoffs.length = 0
+    const kept = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'keep_changes_close_sessions',
+    })
+    assert.equal(kept.cleanupState, 'cleaning')
+    assert.equal(
+      target.handoffs.some((handoff) => handoff.chat === 'chat-closeout'),
+      false,
+      'a chat Orca already closed gets no second cleanup handoff',
+    )
+    assert.equal(target.handoffs.some((handoff) => handoff.chat === 'chat-pm'), true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a dead closeout chat whose handoff fails never blocks the cascade', async () => {
+  const target = dirtyCloseoutTarget()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+    // The chat is gone from every list and Orca rejects the mail: only a warning may come of it.
+    target.chatsByBot['bot-closeout'] = []
+    target.handoffFailWhen = (input) => input.chat === 'chat-closeout'
+    target.handoffs.length = 0
+    const kept = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'keep_changes_close_sessions',
+    })
+    assert.equal(kept.cleanupState, 'cleaning', 'a failed close of a dead chat never blocks the cascade')
+    assert.equal(target.handoffs.some((handoff) => handoff.chat === 'chat-pm'), true)
+    assert.match(kept.message, /发送清理 handoff 失败/, 'the failure is reported as a warning')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a retried delegation closes the old orphan closeout chat and never the new one', async () => {
+  const target = dirtyCloseoutTarget()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+    // The retry starts a *new* closeout chat; the chat the blocked attempt left behind must still go.
+    target.handoffReceipt = { message: 'chat-closeout-new' }
+    target.handoffs.length = 0
+    const retried = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(retried.cleanupState, 'closing_out')
+    assert.equal(retried.closeoutChatId, 'chat-closeout-new')
+    const cleanupMails = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    )
+    assert.deepEqual(
+      cleanupMails.map((handoff) => handoff.chat),
+      ['chat-closeout'],
+      'only the leftover closeout chat is closed',
+    )
+    assert.equal(
+      target.handoffs.some((handoff) => handoff.chat === 'chat-closeout-new'),
+      false,
+      'the chat this delegation just created is never closed',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a retried delegation that fails keeps the old closeout chat id', async () => {
+  const target = dirtyCloseoutTarget()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await blockedByDelegatedCloseout(worker, target)
+    target.handoffError = 'orca orchestration send 失败'
+    const retried = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(retried.cleanupState, 'blocked')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { closeoutChatId?: string } }>
+    }
+    assert.equal(
+      persisted.cards?.['chat-root']?.cleanup?.closeoutChatId,
+      'chat-closeout',
+      'a failed retry must not lose the handle to the chat the earlier attempt left behind',
+    )
+  } finally {
+    await worker.deactivate()
+  }
 })
