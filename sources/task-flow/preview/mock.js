@@ -733,10 +733,12 @@
     settings.closeoutBot = ''
   }
 
-  /* Four findings a person actually needs to act on — one open, one already broken, one red-line
-     worktree and one unverifiable worker. Auto-handled items are hidden so the drawer stays
-     zero-noise; the preview RPCs below mutate these in place so「立即处置」and「交给小秘书处理」
-     make the card vanish, drop the pill count and (for a delegation) add a real「推进中」card. */
+  /* Three tiers of representative findings: a red-line unverifiable worker (critical), a broken
+     downstream-chat cleanup and a reclaimable worker (warning), plus the two low-noise drawer-only
+     hints — 2B (covered by a later run) and 4A (idle worktree). Auto-handled items are hidden so the
+     drawer stays zero-noise; the preview RPCs below mutate these in place so「立即处置」/「交给小秘书
+     处理」/「不再提醒」make the card vanish, drop the pill count and (for a delegation) add a real
+     「推进中」card. */
   const watchdogAlerts = [
     {
       id: 'worker_stalled_or_orphan:ctx-codex-180',
@@ -765,6 +767,7 @@
       remediationMode: 'escalate_only',
       targetChatId: 'chat-pm',
       dispatchId: 'ctx-claude-204',
+      stateSignature: 'ctx-claude-204:unverifiable',
       detectedAt: NOW - 6 * MINUTE,
       attempts: 0,
       maxAttempts: 2,
@@ -784,6 +787,7 @@
       targetChatId: 'chat-legacy',
       routingChatId: 'chat-root',
       targetBotName: 'UX Auditor',
+      stateSignature: 'chat-legacy:orphan',
       detectedAt: NOW - 4 * MINUTE,
       attempts: 2,
       maxAttempts: 2,
@@ -792,44 +796,95 @@
       lastActionMessage: '已升级给编排 Bot 与 owner',
     },
     {
+      id: 'quota_resume_overdue:ctx-codex-212',
+      kind: 'quota_resume_overdue',
+      subKind: 'quota_resume_overdue',
+      severity: 'info',
+      title: '额度恢复未续跑（已有后续助手）：ctx-codex-212',
+      detail:
+        '额度限流已于 ' +
+        new Date(NOW - 18 * MINUTE).toISOString() +
+        ' 恢复，但同任务树已有后续运行/成功助手（ctx_e269e0f852c5），已暂停自动催办，请确认原限流任务是否已被替代。',
+      humanHint: '同任务树已有后续运行/成功助手（ctx_e269e0f852c5），已暂停自动催办，请确认原限流任务是否已被替代。',
+      remediationMode: 'drawer_only',
+      targetChatId: 'chat-fe',
+      dispatchId: 'ctx-codex-212',
+      coveringDispatchId: 'ctx_e269e0f852c5',
+      stateSignature: 'quota_resume_overdue|ctx-codex-212|info|failed||ctx_e269e0f852c5',
+      detectedAt: NOW - 12 * MINUTE,
+      attempts: 0,
+      maxAttempts: 2,
+      status: 'open',
+    },
+    {
+      id: 'quota_resume_overdue:ctx-codex-301',
+      kind: 'quota_resume_overdue',
+      subKind: 'quota_resume_overdue',
+      severity: 'critical',
+      title: '额度恢复未续跑：ctx-codex-301',
+      detail:
+        '额度限流已于 ' +
+        new Date(NOW - 22 * MINUTE).toISOString() +
+        ' 恢复，dispatch ctx-codex-301 已终止，之后没有新的派发或回信。',
+      humanHint: '未能定位归属执行子会话，已暂停自动催办；可在抽屉手动点击交由编排 Bot 新建对话转派。',
+      remediationMode: 'auto_orchestrator_resume',
+      routingFallbackReason: '未能定位归属执行子会话',
+      stateSignature: 'quota_resume_overdue|ctx-codex-301|critical|failed||',
+      detectedAt: NOW - 7 * MINUTE,
+      attempts: 0,
+      maxAttempts: 2,
+      status: 'open',
+    },
+    {
       id: 'orphan_worktree:/workspace/acme-api',
       kind: 'orphan_worktree',
       subKind: 'orphan_worktree',
-      severity: 'warning',
-      title: '残留 Worktree：fix/webhook-retry',
-      detail: '/workspace/acme-api（fix/webhook-retry）无活跃 Worker、无未关闭会话关联，当前存在未提交改动 1 个文件、未推送提交 2 个。红线项：插件绝不自动删除任何 worktree 或分支。',
-      humanHint: '无活跃任务关联的独立工作树；不会自动委派或清理，可按需一键交给编排 Bot 核查是否已合入。',
-      remediationMode: 'escalate_only',
+      severity: 'info',
+      title: '闲置 Worktree：fix/webhook-retry',
+      detail: '/workspace/acme-api（fix/webhook-retry）无活跃 Worker、无未关闭会话关联，当前存在未提交改动 1 个文件、未推送提交 2 个。只报告：插件绝不自动删除任何 worktree 或分支。',
+      humanHint: '无活跃任务关联的独立工作树，属于低噪提示：只展示在巡检抽屉，不会自动委派或清理，可按需交给编排 Bot 核查是否已合入。',
+      remediationMode: 'drawer_only',
       worktreePath: '/workspace/acme-api',
+      stateSignature: 'worktree:/workspace/acme-api:1:2',
       detectedAt: NOW - 3 * MINUTE,
       attempts: 0,
       maxAttempts: 2,
-      status: 'escalated',
-      lastActionAt: NOW - 3 * MINUTE,
-      lastActionMessage: '已升级给编排 Bot 与 owner',
+      status: 'open',
     },
   ]
   let watchdogLastScanAt = NOW - 2 * MINUTE
+  // Permanent「不再提醒」entries: hidden from the drawer and counted separately from the 24h
+  // temporary ignore (which keeps the alert visible with an「已忽略 24h」chip).
+  const permanentlyIgnoredIds = new Set()
 
   // The drawer and pill only show findings a person must handle. Auto-handled / silently cooling /
   // already-delegated items are hidden here, mirroring the real `watchdogView` filter.
   function visibleWatchdogAlerts() {
     return watchdogAlerts.filter(
-      (alert) => alert.status !== 'auto_dispatched' && alert.status !== 'delegated',
+      (alert) =>
+        alert.status !== 'auto_dispatched' &&
+        alert.status !== 'delegated' &&
+        !permanentlyIgnoredIds.has(alert.id),
     )
   }
 
   function watchdogView() {
     const alerts = visibleWatchdogAlerts()
+    const critical = alerts.filter((alert) => alert.severity === 'critical').length
+    const warning = alerts.filter((alert) => alert.severity === 'warning').length
+    const info = alerts.filter((alert) => alert.severity === 'info').length
     return {
       enabled: settings.watchdogEnabled !== false,
       lastScanAt: watchdogLastScanAt,
       alerts,
       counts: {
-        total: alerts.length,
-        critical: alerts.filter((alert) => alert.severity === 'critical').length,
-        warning: alerts.filter((alert) => alert.severity === 'warning').length,
+        // `total` is strictly `critical + warning`: low-noise hints never inflate it.
+        total: critical + warning,
+        critical,
+        warning,
+        info,
       },
+      permanentlyIgnoredCount: watchdogAlerts.filter((alert) => permanentlyIgnoredIds.has(alert.id)).length,
     }
   }
 
@@ -911,7 +966,7 @@
       cliError: null,
       settings: { ...settings, orchestratorBot: '', closeoutBot: '' },
       statusBar: { needsConfirm: 0, blocked: 0 },
-      watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+      watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
       warnings: [],
     }
   }
@@ -933,7 +988,7 @@
         '找不到可执行的 orca CLI（尝试路径：/Applications/Orca.app/Contents/Resources/bin/orca；spawn ENOENT）。请在 Task Flow 设置的「orca 命令路径」里填写本机 orca 的绝对路径，或确认 Orca 已正确安装。',
       settings: { ...settings, orchestratorBot: '小秘书', orcaCli: '/opt/homebrew/bin/orca' },
       statusBar: { needsConfirm: 0, blocked: 0 },
-      watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+      watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
       warnings: [],
     }
   }
@@ -951,7 +1006,7 @@
     cliError: null,
     settings,
     statusBar: { needsConfirm: 0, blocked: 0 },
-    watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+    watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
     warnings: [],
   }
 
@@ -1114,12 +1169,15 @@
       case 'taskflow.runWatchdogNow': {
         watchdogLastScanAt = Date.now()
         const view = watchdogView()
+        const infoCount = view.counts.info ?? 0
         return {
           ok: true,
           message:
-            view.alerts.length === 0
+            view.counts.total === 0 && infoCount === 0
               ? '巡检完成：当前没有需要处理的巡检异常'
-              : `巡检完成：发现 ${view.alerts.length} 项待处理，其中 ${view.counts.critical} 项红线待人工核实`,
+              : `巡检完成：发现 ${view.counts.total} 项待处理${
+                  view.counts.critical > 0 ? `，其中 ${view.counts.critical} 项红线待人工核实` : ''
+                }${infoCount > 0 ? `，另有 ${infoCount} 条低噪提示` : ''}`,
           scannedAt: watchdogLastScanAt,
           watchdog: view,
         }
@@ -1145,8 +1203,46 @@
       case 'taskflow.ignoreWatchdogAlert': {
         const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)
         if (!alert) return { ok: false, message: '这条告警已经消失', watchdog: watchdogView() }
+        if (input?.permanent === true) {
+          permanentlyIgnoredIds.add(alert.id)
+          return {
+            ok: true,
+            message: '已设为不再提醒，状态变化后会自动恢复',
+            watchdog: watchdogView(),
+          }
+        }
+        const hours =
+          typeof input?.hours === 'number' && Number.isFinite(input.hours)
+            ? Math.max(1, Math.min(168, input.hours))
+            : 24
         alert.status = 'ignored'
-        return { ok: true, message: '已忽略该告警 24 小时，状态变化后会自动解除', watchdog: watchdogView() }
+        return {
+          ok: true,
+          message: `已忽略该告警 ${hours} 小时，状态变化后会自动解除`,
+          watchdog: watchdogView(),
+        }
+      }
+      case 'taskflow.restoreWatchdogIgnored': {
+        if (input?.alertId) {
+          const restored = permanentlyIgnoredIds.delete(input.alertId)
+          return {
+            ok: true,
+            restoredCount: restored ? 1 : 0,
+            message: restored ? '已撤销不再提醒' : '这条巡检项当前没有被设为不再提醒',
+            watchdog: watchdogView(),
+          }
+        }
+        const restoredCount = permanentlyIgnoredIds.size
+        permanentlyIgnoredIds.clear()
+        return {
+          ok: true,
+          restoredCount,
+          message:
+            restoredCount > 0
+              ? `已恢复 ${restoredCount} 条不再提醒的巡检项`
+              : '当前没有不再提醒的巡检项',
+          watchdog: watchdogView(),
+        }
       }
       case 'taskflow.delegateWatchdogToOrchestrator': {
         const alert = watchdogAlerts.find((entry) => entry.id === input?.alertId)

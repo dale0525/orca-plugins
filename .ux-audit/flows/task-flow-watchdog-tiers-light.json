@@ -1,0 +1,103 @@
+{
+  "name": "task-flow-watchdog-tiers-light",
+  "description": "task-flow Issue #8 亮色 1280×800 巡检抽屉回归：三层级视觉（低噪提示中性卡片/灰标）、3A 兜底卡、忽略 24h 与永久不再提醒解耦、5 秒撤销 Toast、底部恢复条与顶栏中性灰低噪态「巡检 · N 条提示」。",
+  "targetType": "web",
+  "viewport": { "width": 1280, "height": 800 },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开亮色巡检抽屉初态",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&open=watchdog&width=1280",
+      "expect": { "visible": "健康巡检" },
+      "screenshot": "viewport"
+    },
+    { "name": "等待首屏巡检快照渲染", "action": "wait", "ms": 600 },
+    { "name": "初态无横向溢出与 console 报错", "action": "assert", "probe": ["overflow", "console"] },
+    { "name": "低噪提示徽标与红线兜底卡可见", "action": "assert", "expect": { "visible": "低噪提示" } },
+    { "name": "3A 无归属兜底红线卡 ctx-codex-301 可见", "action": "assert", "expect": { "visible": "额度恢复未续跑：ctx-codex-301" } },
+    {
+      "name": "对 warning 卡执行忽略 24h",
+      "action": "click",
+      "target": "[data-action=\"ignore\"][data-alert-id=\"worker_stalled_or_orphan:ctx-codex-180\"]"
+    },
+    { "name": "等待忽略 24h 生效", "action": "wait", "ms": 500 },
+    { "name": "卡片显示已忽略 24h 徽标", "action": "assert", "expect": { "visible": "已忽略 24h" } },
+    {
+      "name": "对 info 卡执行不再提醒",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"quota_resume_overdue:ctx-codex-212\"]"
+    },
+    { "name": "等待不再提醒生效并弹出撤销 Toast", "action": "wait", "ms": 500 },
+    {
+      "name": "底部恢复条仅统计永久不再提醒 1 条且撤销 Toast 可见",
+      "action": "assert",
+      "expect": { "visible": "已设不再提醒 1 条" },
+      "screenshot": "viewport"
+    },
+    { "name": "撤销 Toast 按钮可见", "action": "assert", "expect": { "visible": "[data-role=\"toast-action\"]" } },
+    {
+      "name": "依次不再提醒剩余三条强告警",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 450 },
+    {
+      "name": "忽略红线卡 ctx-claude-204",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"worker_stalled_or_orphan:ctx-claude-204\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 450 },
+    {
+      "name": "忽略警告卡 ctx-codex-180",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"worker_stalled_or_orphan:ctx-codex-180\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 450 },
+    {
+      "name": "忽略警告卡残留会话",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"orphan_chat_or_item:orphan_downstream_chat:chat-legacy\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 500 },
+    {
+      "name": "仅剩低噪提示时亮色抽屉与恢复条",
+      "action": "assert",
+      "expect": { "visible": "已设不再提醒 5 条" },
+      "screenshot": "viewport"
+    },
+    { "name": "关闭抽屉回看板", "action": "click", "target": "[data-role=\"watchdog-close\"]" },
+    { "name": "等待抽屉关闭", "action": "wait", "ms": 500 },
+    {
+      "name": "亮色顶栏中性灰低噪态：巡检 · 1 条提示",
+      "action": "assert",
+      "expect": { "visible": "巡检 · 1 条提示" },
+      "screenshot": "viewport"
+    },
+    { "name": "顶栏与看板无溢出无 console 报错", "action": "assert", "probe": ["overflow", "console"] },
+    { "name": "重新打开抽屉静默最后一条低噪提示", "action": "click", "target": "#watchdog-pill" },
+    { "name": "等待抽屉打开", "action": "wait", "ms": 500 },
+    {
+      "name": "对最后一条低噪提示执行不再提醒",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"orphan_worktree:/workspace/acme-api\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 500 },
+    {
+      "name": "全部静默后恢复条显示 6 条",
+      "action": "assert",
+      "expect": { "visible": "已设不再提醒 6 条" },
+      "screenshot": "viewport"
+    },
+    { "name": "关闭抽屉", "action": "click", "target": "[data-role=\"watchdog-close\"]" },
+    { "name": "等待抽屉关闭", "action": "wait", "ms": 500 },
+    {
+      "name": "全部静默后顶栏恢复安静隐藏（无巡检胶囊）",
+      "action": "assert",
+      "expect": { "visible": "创建待办" },
+      "screenshot": "viewport"
+    },
+    { "name": "收尾无溢出无 console 报错", "action": "assert", "probe": ["overflow", "console"] }
+  ]
+}

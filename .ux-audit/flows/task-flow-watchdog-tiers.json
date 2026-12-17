@@ -1,0 +1,138 @@
+{
+  "name": "task-flow-watchdog-tiers",
+  "description": "task-flow Issue #8 巡检抽屉三层级（critical > warning > info 低噪提示）、3A 无归属兜底（不出现立即处置）、忽略 24h 与永久不再提醒解耦、5 秒撤销 Toast（含关抽屉后撤销无幽灵遮罩）、底部恢复条与顶栏中性灰低噪态。运行于项目自带 preview（vars.baseUrl）。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开暗色巡检抽屉初态",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&open=watchdog",
+      "expect": { "visible": "健康巡检" },
+      "screenshot": "viewport"
+    },
+    { "name": "等待首屏巡检快照渲染", "action": "wait", "ms": 600 },
+    { "name": "初态无横向溢出与 console 报错", "action": "assert", "probe": ["overflow", "console"] },
+    { "name": "低噪提示徽标可见", "action": "assert", "expect": { "visible": "低噪提示" } },
+    { "name": "红线组首卡 ctx-codex-301 可见", "action": "assert", "expect": { "visible": "额度恢复未续跑：ctx-codex-301" } },
+    {
+      "name": "3A 无归属兜底卡有不再提醒按钮",
+      "action": "assert",
+      "expect": { "visible": "[data-action=\"ignore-permanent\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]" }
+    },
+    {
+      "name": "滚动抽屉到底部检查分组与卡片排序",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 2400
+    },
+    { "name": "等待底部滚动稳定", "action": "wait", "ms": 300 },
+    {
+      "name": "底部截图：低噪-only 分组与闲置 Worktree 最后",
+      "action": "assert",
+      "expect": { "visible": "闲置 Worktree：fix/webhook-retry" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "滚回抽屉顶部",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "up",
+      "amount": 2400
+    },
+    { "name": "等待滚回顶部", "action": "wait", "ms": 300 },
+    {
+      "name": "对 warning 卡执行忽略 24h",
+      "action": "click",
+      "target": "[data-action=\"ignore\"][data-alert-id=\"worker_stalled_or_orphan:ctx-codex-180\"]"
+    },
+    { "name": "等待忽略 24h 生效", "action": "wait", "ms": 500 },
+    { "name": "卡片显示已忽略 24h 徽标", "action": "assert", "expect": { "visible": "已忽略 24h" } },
+    {
+      "name": "对 info 卡执行不再提醒",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"quota_resume_overdue:ctx-codex-212\"]"
+    },
+    { "name": "等待不再提醒生效并弹出撤销 Toast", "action": "wait", "ms": 500 },
+    {
+      "name": "底部恢复条仅统计永久不再提醒 1 条（不混入忽略 24h）",
+      "action": "assert",
+      "expect": { "visible": "已设不再提醒 1 条" },
+      "screenshot": "viewport"
+    },
+    { "name": "撤销 Toast 按钮可见", "action": "assert", "expect": { "visible": "[data-role=\"toast-action\"]" } },
+    { "name": "点击 Toast 撤销", "action": "click", "target": "[data-role=\"toast-action\"]" },
+    { "name": "等待撤销完成", "action": "wait", "ms": 500 },
+    { "name": "撤销反馈 Toast 出现", "action": "assert", "expect": { "text": "已撤销不再提醒" } },
+    { "name": "被撤销的 info 卡恢复显示", "action": "assert", "expect": { "visible": "额度恢复未续跑（已有后续助手）：ctx-codex-212" } },
+    {
+      "name": "边界：点击不再提醒后立即关闭抽屉",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]"
+    },
+    { "name": "立即关闭巡检抽屉", "action": "click", "target": "[data-role=\"watchdog-close\"]" },
+    { "name": "等待关闭与 Toast 出现", "action": "wait", "ms": 600 },
+    { "name": "抽屉关闭后撤销 Toast 仍可见可点", "action": "assert", "expect": { "visible": "[data-role=\"toast-action\"]" }, "screenshot": "viewport" },
+    { "name": "5 秒内点击 Toast 撤销", "action": "click", "target": "[data-role=\"toast-action\"]" },
+    { "name": "等待撤销请求完成", "action": "wait", "ms": 600 },
+    { "name": "撤销成功反馈出现", "action": "assert", "expect": { "text": "已撤销不再提醒" }, "screenshot": "viewport" },
+    { "name": "顶栏巡检计数恢复为 4", "action": "assert", "expect": { "visible": "巡检 4" } },
+    { "name": "重新打开抽屉", "action": "click", "target": "#watchdog-pill" },
+    { "name": "等待抽屉重开", "action": "wait", "ms": 500 },
+    {
+      "name": "恢复后的红线卡与头部计数正确且无幽灵遮罩",
+      "action": "assert",
+      "expect": { "visible": "额度恢复未续跑：ctx-codex-301" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "忽略剩余红线卡 ctx-codex-301",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 450 },
+    {
+      "name": "忽略红线卡 ctx-claude-204",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"worker_stalled_or_orphan:ctx-claude-204\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 450 },
+    {
+      "name": "忽略警告卡 ctx-codex-180",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"worker_stalled_or_orphan:ctx-codex-180\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 450 },
+    {
+      "name": "忽略警告卡残留会话",
+      "action": "click",
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"orphan_chat_or_item:orphan_downstream_chat:chat-legacy\"]"
+    },
+    { "name": "等待忽略生效", "action": "wait", "ms": 500 },
+    {
+      "name": "仅剩 info 低噪提示时的抽屉与底部恢复条",
+      "action": "assert",
+      "expect": { "visible": "已设不再提醒 4 条" },
+      "screenshot": "viewport"
+    },
+    { "name": "关闭抽屉回看板", "action": "click", "target": "[data-role=\"watchdog-close\"]" },
+    { "name": "等待抽屉关闭", "action": "wait", "ms": 500 },
+    {
+      "name": "顶栏切换为中性灰低噪提示态：巡检 · 2 条提示",
+      "action": "assert",
+      "expect": { "visible": "巡检 · 2 条提示" },
+      "screenshot": "viewport"
+    },
+    { "name": "顶栏与看板无溢出无 console 报错", "action": "assert", "probe": ["overflow", "console"] },
+    { "name": "重新打开抽屉测试全部恢复", "action": "click", "target": "#watchdog-pill" },
+    { "name": "等待抽屉打开", "action": "wait", "ms": 500 },
+    { "name": "点击底部全部恢复", "action": "click", "target": "[data-action=\"restore-all-ignored\"]" },
+    { "name": "等待全部恢复完成", "action": "wait", "ms": 600 },
+    { "name": "全部恢复反馈 Toast 出现", "action": "assert", "expect": { "text": "已恢复 4 条不再提醒的巡检项" }, "screenshot": "viewport" },
+    { "name": "红线卡恢复展示", "action": "assert", "expect": { "visible": "额度恢复未续跑：ctx-codex-301" } },
+    { "name": "收尾无溢出无 console 报错", "action": "assert", "probe": ["overflow", "console"] }
+  ]
+}

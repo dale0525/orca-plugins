@@ -25,8 +25,11 @@ import type {
   RawTerminalRow,
   RawWork,
   RawWorker,
+  RawWorkerProjection,
   RawWorkerShow,
   RawWorktree,
+  WatchdogProbeFailures,
+  WorkerReleaseResult,
 } from './protocol.ts'
 
 export type ExecFileResult = { stdout: string; stderr: string; code: number }
@@ -380,7 +383,11 @@ export type OrcaCli = {
   gitProbe(path: string): Promise<GitProbe>
   readBindings(path: string): Promise<BindingRow[]>
   stopWorker(dispatchId: string): Promise<boolean>
-  releaseWorker(dispatchId: string): Promise<boolean>
+  /**
+   * `orca orchestration worker-release --json`: the CLI's own answer, not just an exit code. A
+   * retained terminal exits 0 yet did **not** release, so `ok` is derived from `state`.
+   */
+  releaseWorker(dispatchId: string): Promise<WorkerReleaseResult>
   sendHandoff(input: HandoffInput): Promise<HandoffResult>
   openChat(botId: string, chatId: string): Promise<boolean>
   /** `orca terminal switch <handle>`: the CLI fallback when a terminal focus call fails. */
@@ -400,6 +407,12 @@ export type OrcaCli = {
    * lets a caller tell「真实 0 个 Item」apart from「没读到」before it decides a session is settled.
    */
   botItemsFailedBots?(): Set<string>
+  /**
+   * Which read-only probes failed on their most recent call (non-zero exit, timeout, unparsable JSON
+   * or a payload of the wrong shape). A failed probe still returns an empty list, so this snapshot is
+   * what keeps that silence honest and stops a scan from pruning state it simply could not read.
+   */
+  probeFailures(): WatchdogProbeFailures
 }
 
 export type OrcaCliOptions = {
@@ -440,6 +453,112 @@ function listOf<T>(value: unknown, key: string): T[] {
   if (!value || typeof value !== 'object') return []
   const rows = (value as Record<string, unknown>)[key]
   return Array.isArray(rows) ? (rows.filter((row) => row && typeof row === 'object') as T[]) : []
+}
+
+/** A record from an untyped CLI payload, or `null` when the value is not a plain object. */
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+/** A non-blank string field, or `null` when it is absent or of another type. */
+function stringOf(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null
+}
+
+/**
+ * The array a probe's payload carries, or `null` when the payload is not the shape we can read (a
+ * failed command, a malformed body, or a schema that moved the array away). `null` is deliberately
+ * distinct from `[]`: an unreadable probe must never look like「nothing there」.
+ */
+function rowsOf<T>(value: unknown, key: string): T[] | null {
+  const record = recordOf(value)
+  if (!record) return null
+  const rows = record[key]
+  if (!Array.isArray(rows)) return null
+  return rows.filter((row) => row && typeof row === 'object') as T[]
+}
+
+/**
+ * The payload of an `orca --json` response, read even when the envelope says `ok: false` (a
+ * `release_unknown` answer carries its `state` inside that envelope). Returns `null` for plain text.
+ */
+function jsonPayload(stdout: string): Record<string, unknown> | null {
+  const text = stdout.trim()
+  if (text.length === 0) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const record = recordOf(parsed)
+  if (!record) return null
+  return recordOf(record.result) ?? record
+}
+
+/**
+ * One `worker-list` row normalised to `RawWorker`. `--full --json` drops the flat `agent` / `terminal`
+ * / `workspace` / `host` / `outcome` / `liveness` fields the older concise view printed and carries
+ * them inside `projection`, so those are derived back here; an older runtime that still prints the
+ * flat row (and no projection) reads through the same code, with every missing field safely `null`.
+ *
+ * `terminalState` keeps the CLI's own release-state verdict (`active` / `reclaimable` / `retained` /
+ * `release_pending` / `release_unknown` / `released`): `projection.resource.state` is the ownership
+ * state (`owned` / `released` / `transferred`), which the watchdog does not read as a terminal state,
+ * so it is only the fallback when the top-level field is absent.
+ */
+function workerOf(value: unknown): RawWorker | null {
+  const row = recordOf(value)
+  if (!row) return null
+  const projection = recordOf(row.projection)
+  const projectionResource = recordOf(projection?.resource)
+  const resource = recordOf(row.resource)
+  const provider = recordOf(projection?.provider)
+  const workspace = recordOf(projection?.workspace)
+  const host = recordOf(projection?.host)
+  const dispatch = recordOf(row.dispatch)
+  const worker = recordOf(row.worker)
+  const workerState = stringOf(row.workerState)
+  const dispatchStatus = stringOf(row.dispatchStatus)
+  const providerId = stringOf(provider?.id)
+  const providerModel = stringOf(provider?.model)
+  const projectionOutcome = stringOf(projection?.outcome)
+  const taskId = stringOf(row.taskId)
+  return {
+    dispatchId: stringOf(row.dispatchId) ?? '',
+    ...(taskId ? { taskId } : {}),
+    state: workerState ?? dispatchStatus ?? stringOf(row.state) ?? '',
+    outcome:
+      stringOf(row.outcome) ??
+      (projectionOutcome && projectionOutcome !== workerState ? projectionOutcome : null),
+    liveness: stringOf(recordOf(projection?.liveness)?.verdict) ?? stringOf(row.liveness) ?? null,
+    agent:
+      stringOf(row.agent) ??
+      (providerId ? `${providerId}${providerModel ? `/${providerModel}` : ''}` : null),
+    terminal: stringOf(row.terminal) ?? stringOf(row.agentTerminalHandle) ?? null,
+    terminalState:
+      stringOf(row.terminalState) ??
+      stringOf(resource?.terminalState) ??
+      stringOf(projectionResource?.terminalState) ??
+      stringOf(projectionResource?.state) ??
+      null,
+    workspace:
+      stringOf(row.workspace) ?? stringOf(workspace?.id) ?? stringOf(resource?.worktreeId) ?? null,
+    host: stringOf(row.host) ?? stringOf(host?.id) ?? null,
+    startedAt: typeof row.startedAt === 'number' ? row.startedAt : null,
+    runId: stringOf(row.runId) ?? null,
+    workerState,
+    dispatchStatus,
+    retainedReason:
+      stringOf(resource?.retainedReason) ?? stringOf(projectionResource?.retainedReason) ?? null,
+    autoReleaseAt:
+      stringOf(resource?.autoReleaseAt) ?? stringOf(projectionResource?.autoReleaseAt) ?? null,
+    dispatchedAt: stringOf(row.dispatchedAt) ?? stringOf(dispatch?.dispatchedAt) ?? null,
+    createdAt: stringOf(row.createdAt) ?? stringOf(worker?.createdAt) ?? null,
+    projection: projection as RawWorkerProjection | null,
+  }
 }
 
 /**
@@ -662,6 +781,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
    * round, and an unchanged file never needs to be re-read or re-parsed.
    */
   let bindingsCache: { path: string; mtimeMs: number; size: number; rows: BindingRow[] } | null = null
+  /** The last outcome of each read-only probe (see `OrcaCli.probeFailures`). */
+  const probeFailed = { workerList: false, inbox: false, worktreePs: false }
 
   const run = async (
     args: string[],
@@ -696,6 +817,15 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     botItemsFailedBots() {
       return new Set(botItemsFailed)
+    },
+    probeFailures() {
+      return {
+        workerList: probeFailed.workerList,
+        inbox: probeFailed.inbox,
+        worktreePs: probeFailed.worktreePs,
+        botList: lastError !== null,
+        botItemsBots: [...botItemsFailed],
+      }
     },
     async botList() {
       const result = await run(['bot', 'list', '--json'])
@@ -757,25 +887,35 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       )
     },
     async worktreePs(limit) {
-      return listOf<RawWorktree>(
+      const rows = rowsOf<RawWorktree>(
         await runJson(['worktree', 'ps', '--limit', String(limit), '--json'], 'orca worktree ps'),
         'worktrees',
       )
+      probeFailed.worktreePs = rows === null
+      return rows ?? []
     },
     async orchestrationInbox(limit) {
-      return listOf<RawInboxMessage>(
+      // Rows pass through whole: `run_id` and `payload` (the worker_done receipt) must survive.
+      const rows = rowsOf<RawInboxMessage>(
         await runJson(
           ['orchestration', 'inbox', '--limit', String(limit), '--full', '--json'],
           'orca orchestration inbox',
         ),
         'messages',
       )
+      probeFailed.inbox = rows === null
+      return rows ?? []
     },
     async orchestrationWorkerList() {
-      return listOf<RawWorker>(
-        await runJson(['orchestration', 'worker-list', '--json'], 'orca orchestration worker-list'),
+      const rows = rowsOf<unknown>(
+        await runJson(
+          ['orchestration', 'worker-list', '--full', '--json'],
+          'orca orchestration worker-list',
+        ),
         'workers',
       )
+      probeFailed.workerList = rows === null
+      return (rows ?? []).map(workerOf).filter((worker): worker is RawWorker => worker !== null)
     },
     async orchestrationWorkerShow(dispatchId) {
       // A dispatch an old item links to may legitimately be gone; the graph then keeps that worker
@@ -851,10 +991,36 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async releaseWorker(dispatchId) {
       const result = await run(['orchestration', 'worker-release', '--dispatch', dispatchId, '--json'])
-      if (result.code !== 0) {
-        warn(`worker-release ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
+      const payload = jsonPayload(result.stdout)
+      const state = stringOf(payload?.state)
+      const reason = stringOf(payload?.reason)
+      const processAction = stringOf(payload?.processAction)
+      const stderrSnippet = result.stderr.trim().slice(0, 300)
+      // Released, pending and already-released are the outcomes that really released (or are on their
+      // way). `retained` is Orca's settled「did not release」answer and exits 0, so it is `ok: false`.
+      if (state === 'released' || state === 'already_released' || state === 'release_pending') {
+        return { ok: true, state, reason, processAction }
       }
-      return result.code === 0
+      if (state === 'retained') {
+        return { ok: false, state: 'retained', reason, processAction }
+      }
+      if (state === 'release_unknown') {
+        const error = stringOf(payload?.lastError) ?? (stderrSnippet.length > 0 ? stderrSnippet : null)
+        warn(`worker-release ${dispatchId} 失败：${error ?? '释放结果未知'}`)
+        return { ok: false, state: 'release_unknown', reason, processAction, error }
+      }
+      if (result.code === 0 && state === null) {
+        // An older CLI prints no JSON for a release: its exit code is the whole answer.
+        return { ok: true, state: 'released' }
+      }
+      const error =
+        stderrSnippet.length > 0
+          ? stderrSnippet
+          : state
+            ? `未知的释放状态：${state}`
+            : `退出码 ${result.code}`
+      warn(`worker-release ${dispatchId} 失败：${error}`)
+      return { ok: false, state: 'error', error }
     },
     async sendHandoff(input) {
       const dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-body-'))

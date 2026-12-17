@@ -4,10 +4,12 @@ import {
   applyWatchdogState,
   buildDelegationToOrchestrator,
   collectWatchdogInput,
+  isHarmlessAbandonedResidual,
   planWatchdogActions,
   pruneWatchdogState,
   scanWatchdog,
   watchdogSignature,
+  watchdogStateSignature,
   watchdogView,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_IGNORE_MS,
@@ -25,12 +27,15 @@ import type {
   RawBot,
   RawChat,
   RawInboxMessage,
+  RawItem,
+  RawWork,
   RawWorker,
   RawWorkerShow,
   RawWorktree,
   SessionNode,
   SessionRelationTree,
   WatchdogAlert,
+  WatchdogDispatchOwner,
 } from '../src/protocol.ts'
 import { NO_REPLY_HINT } from '../src/protocol.ts'
 
@@ -571,8 +576,9 @@ test('a clean orphan worktree is reported with a clean verdict and never deleted
   const alerts = bySubKind(scan(target), 'orphan_worktree')
   assert.equal(alerts.length, 1)
   assert.equal(alerts[0]?.kind, 'orphan_worktree')
-  assert.equal(alerts[0]?.severity, 'warning')
-  assert.equal(alerts[0]?.remediationMode, 'escalate_only')
+  // Issue #8 4A: a leftover worktree is drawer-only info, never an escalation.
+  assert.equal(alerts[0]?.severity, 'info')
+  assert.equal(alerts[0]?.remediationMode, 'drawer_only')
   assert.equal(alerts[0]?.worktreePath, '/repo/.worktrees/old')
   assert.match(alerts[0]?.detail ?? '', /干净/)
 })
@@ -593,7 +599,9 @@ test('a dirty orphan worktree says what is unsaved and still stays on the red li
   })
   const alerts = bySubKind(scan(target), 'orphan_worktree')
   assert.equal(alerts.length, 1)
-  assert.equal(alerts[0]?.remediationMode, 'escalate_only')
+  // Issue #8 4A: even a dirty leftover worktree stays drawer-only.
+  assert.equal(alerts[0]?.severity, 'info')
+  assert.equal(alerts[0]?.remediationMode, 'drawer_only')
   assert.match(alerts[0]?.detail ?? '', /未提交改动/)
   assert.match(alerts[0]?.detail ?? '', /未推送提交/)
   assert.match(alerts[0]?.detail ?? '', /无上游分支/)
@@ -791,11 +799,12 @@ test('a second failed attempt trips the two-strike breaker into one escalation a
 })
 
 test('a red-line alert only ever gets a single escalation, even with auto dispatch on', () => {
+  // Issue #8 4A: `orphan_worktree` is drawer-only now, so the red-line fixture is a real red line.
   const alerts = alertsOf(
     input({
-      worktrees: [worktree()],
-      chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
-      gitProbes: { '/repo/.worktrees/old': cleanProbe('/repo/.worktrees/old') },
+      workers: [
+        { dispatchId: 'ctx_unknown', state: 'working', liveness: 'unverifiable', startedAt: NOW - MINUTE },
+      ],
     }),
   )
   const first = planWatchdogActions({
@@ -1027,6 +1036,8 @@ function quotaInterrupted(): WatchdogScanInput {
   return input({
     inbox: [quotaInbox(resumeAt), watchdogNudge(resumeAt)],
     workers: [failedWorker],
+    // Issue #8 3A: the execution-layer nudge needs a real executor sub-session to route to.
+    workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
     sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
     chats: [
       { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
@@ -1343,6 +1354,11 @@ function viewAlert(patch: Partial<WatchdogAlert> & { id: string }): WatchdogAler
     title: patch.id,
     detail: 'detail',
     remediationMode: 'auto_orchestrator_cleanup',
+    // Issue #8 3A: execution-layer autonomy needs a real executor Bot sub-session; without it the
+    // planner refuses to fall back to the orchestrator home chat.
+    targetBotName: 'PM',
+    routingBotName: 'PM',
+    routingChatId: 'chat-pm',
     detectedAt: NOW,
     attempts: 0,
     maxAttempts: 2,
@@ -1367,15 +1383,17 @@ test('the view hides an auto-dispatched alert from the list and the counts', () 
     ],
     { enabled: true, lastScanAt: NOW },
   )
+  // Issue #8 4A: the view is always sorted critical > warning > info.
   assert.deepEqual(view.alerts.map((alert) => alert.id), [
-    'open-warning',
-    'broken-warning',
     'escalated-critical',
+    'broken-warning',
     'ignored-warning',
+    'open-warning',
   ])
   assert.equal(view.counts.total, 4)
   assert.equal(view.counts.critical, 1, 'the hidden auto-dispatched critical is not counted')
   assert.equal(view.counts.warning, 3)
+  assert.equal(view.counts.info, 0)
   assert.equal(view.lastScanAt, NOW)
 })
 
@@ -1388,7 +1406,7 @@ test('a view with only auto-dispatched alerts is empty, so the pill disappears',
     { enabled: true, lastScanAt: NOW },
   )
   assert.deepEqual(view.alerts, [])
-  assert.deepEqual(view.counts, { total: 0, critical: 0, warning: 0 })
+  assert.deepEqual(view.counts, { total: 0, critical: 0, warning: 0, info: 0 })
 })
 
 /* ------------------------------------------------------------------ split routing + relay probe */
@@ -1709,12 +1727,12 @@ const unverifiable: WatchdogAlert = {
   status: 'open',
 }
 
-test('a manual delegation is plain language, names the real ids and never carries a watchdog marker', () => {
+test('a manual delegation is pure orchestration-layer text and never carries a watchdog marker', () => {
   const cases: { alert: WatchdogAlert; subject: string; needles: string[] }[] = [
     {
       alert: unverifiable,
       subject: '排查并结案存活未知的 Worker ctx_pm',
-      needles: ['ctx_pm', 'worker-stop', 'worker-abandon', '不要删除任何代码或 worktree'],
+      needles: ['ctx_pm', '转派给对应执行 Bot', '不强杀未知进程', '不删未提交代码', '不要删除任何代码或 worktree'],
     },
     {
       alert: viewAlert({
@@ -1728,7 +1746,7 @@ test('a manual delegation is plain language, names the real ids and never carrie
         dispatchId: 'ctx_pm',
       }),
       subject: '排查疑似僵死的 Worker ctx_pm',
-      needles: ['ctx_pm', '40 分钟没有输出', 'worker-stop', '不要删除任何代码或 worktree'],
+      needles: ['ctx_pm', '40 分钟没有输出', '转派给对应执行 Bot', '不强杀未知进程'],
     },
     {
       alert: viewAlert({
@@ -1741,7 +1759,7 @@ test('a manual delegation is plain language, names the real ids and never carrie
         worktreePath: '/repo/.worktrees/pm',
       }),
       subject: '核查残留 Worktree /repo/.worktrees/pm',
-      needles: ['/repo/.worktrees/pm', '严禁盲目丢弃本地改动'],
+      needles: ['/repo/.worktrees/pm', '严禁盲目丢弃本地改动', '转派给对应执行 Bot'],
     },
     {
       alert: viewAlert({
@@ -1755,7 +1773,7 @@ test('a manual delegation is plain language, names the real ids and never carrie
         targetBotName: 'PM',
       }),
       subject: '核查假忙状态 Item（PM）',
-      needles: ['chat-pm', '改回 planned 或 done'],
+      needles: ['chat-pm', '改回 planned 或 done', '转派给对应执行 Bot'],
     },
     {
       alert: viewAlert({
@@ -1769,18 +1787,23 @@ test('a manual delegation is plain language, names the real ids and never carrie
         dispatchId: 'ctx_pm',
       }),
       subject: '排查额度恢复后未续跑的 Worker ctx_pm',
-      needles: ['ctx_pm', '--retry-of', 'worker-stop'],
+      needles: ['ctx_pm', '转派给对应执行 Bot', '无损结案'],
     },
     {
       alert: viewAlert({ id: 'orphan_chat_or_item:stale_binding:chat-x:chat-y', title: '失效绑定：chat-y' }),
       subject: '协助处理巡检异常：失效绑定：chat-y',
-      needles: ['安全前提下直接处置闭环'],
+      needles: ['转派给对应执行 Bot', '安全前提下由执行 Bot 处置闭环'],
     },
   ]
+  const forbidden = ['worker-show', 'worker-read', 'worker-stop', 'worker-abandon', '--retry-of', 'git status', 'git commit']
   for (const { alert, subject, needles } of cases) {
     const delegation = buildDelegationToOrchestrator(alert)
     assert.equal(delegation.subject, subject)
+    assert.match(delegation.body, /请勿直接执行底层 Worker\/Git CLI 命令/)
     for (const needle of needles) assert.ok(delegation.body.includes(needle), `${alert.subKind} 缺 ${needle}`)
+    for (const token of forbidden) {
+      assert.equal(delegation.body.includes(token), false, `${alert.subKind} 不得指挥编排 Bot 执行 ${token}`)
+    }
     const text = `${delegation.subject}\n${delegation.body}`
     assert.equal(text.includes(WATCHDOG_MARKER), false, `${alert.subKind} 不得带 watchdog 静默标记`)
     assert.equal(text.includes(WATCHDOG_ESCALATE_MARKER), false, `${alert.subKind} 不得带升级标记`)
@@ -1793,7 +1816,9 @@ test('A1 auto delegation states its read-only boundary and still carries no watc
   assert.match(worker.body, /ctx_pm/)
   assert.match(worker.body, /只读核查/)
   assert.match(worker.body, /没有任何残留未提交\/未推送改动/)
-  assert.match(worker.body, /worker-stop/)
+  assert.match(worker.body, /转派给对应执行 Bot/)
+  assert.match(worker.body, /不强杀未知进程/)
+  assert.match(worker.body, /不删未提交代码/)
   assert.match(worker.body, /严禁删除任何代码或 worktree/)
   assert.match(worker.body, /让我拍板/)
 
@@ -1808,8 +1833,13 @@ test('A1 auto delegation states its read-only boundary and still carries no watc
   )
   assert.match(breaker.subject, /已熔断/)
   assert.match(breaker.body, /只读排查/)
+  assert.match(breaker.body, /转派给对应执行 Bot/)
   assert.match(breaker.body, /严禁删除任何代码、分支或 worktree/)
+  const forbidden = ['worker-show', 'worker-read', 'worker-stop', 'worker-abandon', '--retry-of', 'git status', 'git commit']
   for (const delegation of [worker, breaker]) {
+    for (const token of forbidden) {
+      assert.equal(delegation.body.includes(token), false, `auto delegation 不得指挥编排 Bot 执行 ${token}`)
+    }
     const text = `${delegation.subject}\n${delegation.body}`
     assert.equal(text.includes(WATCHDOG_MARKER), false)
     assert.equal(text.includes(WATCHDOG_ESCALATE_MARKER), false)
@@ -1831,6 +1861,7 @@ test('a delegated alert is hidden, never re-dispatched and reappears only after 
     total: 0,
     critical: 0,
     warning: 0,
+    info: 0,
   })
 
   // Inside the window neither a re-dispatch nor an escalation is planned, with auto-delegate on too.
@@ -1916,19 +1947,21 @@ test('A1 delegates at most one alert per cycle, so a restart storm cannot open a
 })
 
 test('A1 never auto-delegates an orphan worktree, however long it has been seen', () => {
+  // Issue #8 4A: an orphan worktree is a drawer-only info card: no escalation, no delegation, no notify.
   const worktree = viewAlert({
     id: 'orphan_worktree:/repo/.worktrees/pm',
     kind: 'orphan_worktree',
     subKind: 'orphan_worktree',
+    severity: 'info',
     title: '残留 Worktree：feat/pm',
     detail: '/repo/.worktrees/pm 干净',
-    remediationMode: 'escalate_only',
+    remediationMode: 'drawer_only',
     worktreePath: '/repo/.worktrees/pm',
   })
   const state: WatchdogState = { [worktree.id]: { signature: watchdogSignature(worktree), seenCycles: 5 } }
   const plan = planA1([worktree], state)
-  assert.deepEqual(autoDelegations(plan), [])
-  assert.equal(plan.alerts[0]?.status, 'escalated')
+  assert.deepEqual(plan.actions, [])
+  assert.equal(plan.alerts[0]?.status, 'open')
 })
 
 test('A1 replaces the breaker escalation instead of mailing the orchestrator twice', () => {
@@ -2353,7 +2386,9 @@ test('a stale binding whose owner chat is closed is never routed into that close
   })
   const alerts = bySubKind(scan(target), 'stale_binding')
   assert.equal(alerts.length, 1)
-  assert.equal(alerts[0]?.routingChatId, undefined, 'the orchestrator home takes the unbind instead')
+  assert.equal(alerts[0]?.routingChatId, undefined, 'a closed chat is never a routing target')
+  // Issue #8 3A: orchestration-layer autonomy never naked-mails the orchestrator home chat when its
+  // task rootChatId is missing; it stays in the drawer with a fallback reason instead.
   const plan = planWatchdogActions({
     now: NOW,
     alerts,
@@ -2361,10 +2396,9 @@ test('a stale binding whose owner chat is closed is never routed into that close
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: null },
   })
-  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
-  if (handoff?.kind !== 'send_handoff') return assert.fail('expected one unbind handoff')
-  assert.equal(handoff.chat, undefined)
-  assert.equal(handoff.bot, 'Orch')
+  assert.deepEqual(plan.actions, [])
+  assert.equal(plan.alerts[0]?.status, 'open')
+  assert.ok((plan.alerts[0]?.routingFallbackReason ?? '').length > 0)
 })
 
 test('an in-progress item with a working agent of its own is not a ghost', () => {
@@ -2903,4 +2937,1274 @@ test('a quota resume whose coordinator chat is closed and has no tree is history
     chats: [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR, closed: true }],
   })
   assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+/* ------------------------------------------------------------------ Issue #8 Step 1B */
+
+function abandonedResidualWorker(patch: Partial<RawWorker> = {}): RawWorker {
+  return {
+    dispatchId: 'ctx_old',
+    state: 'abandoned',
+    liveness: 'unverifiable',
+    terminalState: 'retained',
+    retainedReason: 'identity_unproven',
+    workspace: 'wt-1::/repo/.worktrees/old',
+    startedAt: NOW - 3 * HOUR,
+    ...patch,
+  }
+}
+
+/* ---------------------------------------------------------------- 1A */
+
+test('1A: an abandoned retained(identity_unproven) worker with no active agent is silent and does not hold its worktree', () => {
+  const target = input({
+    workers: [abandonedResidualWorker()],
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { '/repo/.worktrees/old': cleanProbe('/repo/.worktrees/old') },
+  })
+  const worker = target.workers[0]!
+  assert.equal(isHarmlessAbandonedResidual(target, worker, undefined), true)
+  assert.deepEqual(bySubKind(scan(target), 'unverifiable_worker'), [])
+  const orphans = bySubKind(scan(target), 'orphan_worktree')
+  assert.equal(orphans.length, 1, 'a harmless residual must not block its worktree from the orphan list')
+  assert.equal(orphans[0]?.severity, 'info')
+})
+
+test('1A: an abandoned residual whose worktree still has a working agent is not silent', () => {
+  const target = input({
+    workers: [abandonedResidualWorker()],
+    worktrees: [worktree({ agents: [{ orcaSessionId: 'chat-old', state: 'working' }] })],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+  })
+  assert.equal(isHarmlessAbandonedResidual(target, target.workers[0]!, undefined), false)
+  const alerts = bySubKind(scan(target), 'unverifiable_worker')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.severity, 'critical')
+})
+
+test('1A: a non-abandoned unverifiable worker and any release_unknown stay red lines', () => {
+  const nonAbandoned = input({
+    workers: [abandonedResidualWorker({ state: 'working', startedAt: NOW - MINUTE })],
+  })
+  assert.equal(bySubKind(scan(nonAbandoned), 'unverifiable_worker').length, 1)
+  const releaseUnknown = input({
+    workers: [abandonedResidualWorker({ terminalState: 'release_unknown' })],
+  })
+  const alerts = bySubKind(scan(releaseUnknown), 'unverifiable_worker')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.severity, 'critical')
+})
+
+test('1A: projection attention.requiresAction=false also proves an abandoned retained residual is harmless', () => {
+  const viaWorkerProjection = input({
+    workers: [abandonedResidualWorker({ retainedReason: null, projection: { attention: { requiresAction: false } } })],
+  })
+  assert.equal(
+    isHarmlessAbandonedResidual(viaWorkerProjection, viaWorkerProjection.workers[0]!, undefined),
+    true,
+  )
+  assert.deepEqual(bySubKind(scan(viaWorkerProjection), 'unverifiable_worker'), [])
+
+  const viaDetail = input({
+    workers: [abandonedResidualWorker({ retainedReason: null })],
+    workerDetails: {
+      ctx_old: { projection: { attention: { requiresAction: false } } } as unknown as RawWorkerShow,
+    },
+  })
+  assert.equal(
+    isHarmlessAbandonedResidual(viaDetail, viaDetail.workers[0]!, viaDetail.workerDetails.ctx_old),
+    true,
+  )
+})
+
+test('1A: worker-list projection handed_on / transferred suppresses without a worker-show detail', () => {
+  for (const projection of [{ liveness: { reason: 'handed_on' } }, { resource: { state: 'transferred' } }]) {
+    const target = input({
+      workers: [{ dispatchId: 'ctx_h', state: 'succeeded', liveness: 'unverifiable', projection }],
+    })
+    assert.deepEqual(bySubKind(scan(target), 'unverifiable_worker'), [])
+  }
+})
+
+/* ---------------------------------------------------------------- 2B */
+
+test('2B: a helper whose real startedAt comes from dispatchedAt clears the quota alert', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const target = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [
+      failedWorker,
+      {
+        dispatchId: 'ctx_next',
+        taskId: 'task_1',
+        state: 'working',
+        liveness: 'live',
+        dispatchedAt: new Date(resumeAt + MINUTE).toISOString(),
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+test('2B: item link startedAt + dispatchOwners start time counts as a real helper start', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const items: RawItem[] = [
+    {
+      uid: 'i1',
+      title: '任务',
+      status: 'in_progress',
+      chat: { id: 'chat-pm' },
+      links: [
+        { kind: 'dispatch', ref: 'ctx_pm', startedAt: resumeAt - 5 * MINUTE },
+        { kind: 'dispatch', ref: 'ctx_next', startedAt: resumeAt + MINUTE },
+      ],
+    },
+  ]
+  const owners: Record<string, WatchdogDispatchOwner> = {
+    ctx_next: {
+      dispatchId: 'ctx_next',
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      chatOpen: true,
+      rootChatId: 'chat-root',
+      startedAt: resumeAt + MINUTE,
+    },
+  }
+  const target = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [failedWorker, { dispatchId: 'ctx_next', taskId: 'task_2', state: 'working', liveness: 'live' }],
+    itemsByBot: { 'bot-pm': items },
+    dispatchOwners: owners,
+    sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
+    chats: [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+test('2B: explicit retryOf / handedOnTo chains clear the quota alert', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const retry = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [failedWorker, { dispatchId: 'ctx_next', taskId: 'task_9', state: 'working', liveness: 'live' }],
+    workerDetails: { ctx_next: { dispatch: { retryOfDispatchId: 'ctx_pm' } } },
+  })
+  assert.deepEqual(bySubKind(scan(retry), 'quota_resume_overdue'), [])
+  const handed = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [failedWorker],
+    workerDetails: { ctx_pm: { handedOnTo: 'ctx_next' } },
+  })
+  assert.deepEqual(bySubKind(scan(handed), 'quota_resume_overdue'), [])
+})
+
+test('2B: a closed owning item or a later helper on the same item / task clears the quota alert', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const closedItem: RawItem = {
+    uid: 'i1',
+    title: '任务',
+    status: 'done',
+    chat: { id: 'chat-pm' },
+    links: [{ kind: 'dispatch', ref: 'ctx_pm', startedAt: resumeAt - HOUR }],
+  }
+  const closed = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [failedWorker],
+    itemsByBot: { 'bot-pm': [closedItem] },
+  })
+  assert.deepEqual(bySubKind(scan(closed), 'quota_resume_overdue'), [])
+
+  const openItem: RawItem = {
+    uid: 'i2',
+    title: '任务',
+    status: 'in_progress',
+    chat: { id: 'chat-pm' },
+    links: [
+      { kind: 'dispatch', ref: 'ctx_pm' },
+      { kind: 'dispatch', ref: 'ctx_next' },
+    ],
+  }
+  const takenOver = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [
+      failedWorker,
+      { dispatchId: 'ctx_next', taskId: 'task_2', state: 'succeeded', liveness: 'exited', startedAt: resumeAt + MINUTE },
+    ],
+    itemsByBot: { 'bot-pm': [openItem] },
+  })
+  assert.deepEqual(bySubKind(scan(takenOver), 'quota_resume_overdue'), [])
+
+  const sameTask = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [
+      failedWorker,
+      { dispatchId: 'ctx_next', taskId: 'task_1', state: 'succeeded', liveness: 'exited', startedAt: resumeAt + MINUTE },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(sameTask), 'quota_resume_overdue'), [])
+})
+
+test('2B: a to_handle=run:<id> quota mail resolves its coordinator and sees a reply in a deeper subtree', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const owners: Record<string, WatchdogDispatchOwner> = {
+    ctx_pm: {
+      dispatchId: 'ctx_pm',
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      chatOpen: true,
+      rootChatId: 'chat-root',
+    },
+  }
+  const target = input({
+    inbox: [
+      quotaInbox(resumeAt, { to_handle: 'run:run-123' }),
+      {
+        id: 'msg-reply',
+        from_handle: 'orca_session_id:chat-pm',
+        to_handle: 'orca_session_id:chat-sub',
+        type: 'reply',
+        subject: '续跑完成',
+        body: '已处理 ctx_pm',
+        created_at: new Date(resumeAt + 2 * MINUTE).toISOString(),
+      },
+    ],
+    workers: [failedWorker],
+    dispatchOwners: owners,
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }),
+      session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootChatId: 'chat-root', depth: 1, parentChatId: 'chat-root' }),
+      session({ chatId: 'chat-sub', botId: 'bot-sub', botName: 'Sub', rootChatId: 'chat-root', depth: 2, parentChatId: 'chat-pm' }),
+    ],
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-sub', title: '子任务', lastActivityAt: NOW - HOUR },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+test('2B: same-run later helper downgrades to a drawer-only info card with coveringDispatchId', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const target = input({
+    inbox: [quotaInbox(resumeAt, { run_id: 'run-1' })],
+    workers: [
+      { ...failedWorker, runId: 'run-1', workspace: 'wt::/repo/a' },
+      {
+        dispatchId: 'ctx_next',
+        taskId: 'task_2',
+        state: 'working',
+        liveness: 'live',
+        runId: 'run-1',
+        startedAt: resumeAt + MINUTE,
+        workspace: 'wt::/repo/a',
+      },
+    ],
+  })
+  const alerts = bySubKind(scan(target), 'quota_resume_overdue')
+  assert.equal(alerts.length, 1)
+  const alert = alerts[0]!
+  assert.equal(alert.severity, 'info')
+  assert.equal(alert.remediationMode, 'drawer_only')
+  assert.equal(alert.coveringDispatchId, 'ctx_next')
+  assert.match(alert.detail, /同任务树已有后续运行\/成功助手（ctx_next）/)
+  assert.match(alert.humanHint ?? '', /已暂停自动催办/)
+})
+
+test('2B: a weak-evidence info card expires once the covering activity is older than the window', () => {
+  const resumeAt = NOW - 30 * HOUR
+  const target = input({
+    inbox: [quotaInbox(resumeAt, { run_id: 'run-1' })],
+    workers: [
+      { ...failedWorker, runId: 'run-1', startedAt: resumeAt - HOUR },
+      {
+        dispatchId: 'ctx_next',
+        taskId: 'task_2',
+        state: 'working',
+        liveness: 'live',
+        runId: 'run-1',
+        startedAt: resumeAt + MINUTE,
+      },
+    ],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+test('2B: weak evidence prefers a helper in the same normalized workspace (Windows paths fold)', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const target = input({
+    inbox: [quotaInbox(resumeAt, { run_id: 'run-1' })],
+    workers: [
+      { ...failedWorker, runId: 'run-1', workspace: 'wt::D:\\Repo\\A' },
+      {
+        dispatchId: 'ctx_other',
+        taskId: 'task_2',
+        state: 'working',
+        liveness: 'live',
+        runId: 'run-1',
+        startedAt: resumeAt + 5 * MINUTE,
+        workspace: 'wt::/repo/other',
+      },
+      {
+        dispatchId: 'ctx_same',
+        taskId: 'task_3',
+        state: 'working',
+        liveness: 'live',
+        runId: 'run-1',
+        startedAt: resumeAt + MINUTE,
+        workspace: 'wt::d:/repo/a',
+      },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.equal(alert?.severity, 'info')
+  assert.equal(alert?.coveringDispatchId, 'ctx_same')
+})
+
+test('2B: released + requiresAction=false alone never clears or downgrades an overdue quota resume', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const target = input({
+    inbox: [quotaInbox(resumeAt, { body: quotaBody(resumeAt, { dispatchId: 'ctx_rel' }) })],
+    workers: [
+      {
+        dispatchId: 'ctx_rel',
+        taskId: 'task_9',
+        state: 'failed',
+        liveness: 'live',
+        terminalState: 'released',
+        projection: { attention: { requiresAction: false } },
+        startedAt: NOW - 2 * HOUR,
+      },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.ok(alert)
+  assert.equal(alert.severity, 'critical')
+  assert.equal(alert.remediationMode, 'auto_orchestrator_resume')
+})
+
+test('2B: an inbox quota escalation older than the lookback window is ignored', () => {
+  const resumeAt = NOW - 100 * HOUR
+  const target = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [{ ...failedWorker, startedAt: resumeAt - HOUR }],
+  })
+  assert.deepEqual(bySubKind(scan(target), 'quota_resume_overdue'), [])
+})
+
+/* ---------------------------------------------------------------- 3A */
+
+test('3A: a run:<id> quota mail routes to the executor Bot sub-session and never sets targetChatId to run:', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const owners: Record<string, WatchdogDispatchOwner> = {
+    ctx_pm: {
+      dispatchId: 'ctx_pm',
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      chatOpen: true,
+      rootChatId: 'chat-root',
+    },
+  }
+  const target = input({
+    inbox: [quotaInbox(resumeAt, { to_handle: 'run:run-123' })],
+    workers: [failedWorker],
+    dispatchOwners: owners,
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }),
+      session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM', rootChatId: 'chat-root' }),
+    ],
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.ok(alert)
+  assert.equal(alert.routingBotName, 'PM')
+  assert.equal(alert.routingChatId, 'chat-pm')
+  assert.equal(alert.escalateChatId, 'chat-root')
+  assert.equal(alert.targetChatId?.startsWith('run:'), false)
+  assert.equal(alert.targetChatId, 'chat-pm')
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts: [alert],
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
+  })
+  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
+  if (handoff?.kind !== 'send_handoff') return assert.fail('expected one routed handoff')
+  assert.equal(handoff.bot, 'PM')
+  assert.equal(handoff.chat, 'chat-pm')
+})
+
+test('3A: dispatchOwners for a same-run sibling dispatch supplies the routing', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const owners: Record<string, WatchdogDispatchOwner> = {
+    ctx_sib: {
+      dispatchId: 'ctx_sib',
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      chatOpen: true,
+      rootChatId: 'chat-root',
+    },
+  }
+  const target = input({
+    inbox: [quotaInbox(resumeAt)],
+    workers: [
+      { ...failedWorker, runId: 'run-9' },
+      {
+        dispatchId: 'ctx_sib',
+        taskId: 'task_9',
+        state: 'succeeded',
+        liveness: 'exited',
+        startedAt: NOW - 3 * HOUR,
+        runId: 'run-9',
+      },
+    ],
+    dispatchOwners: owners,
+    chats: [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR }],
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.ok(alert)
+  assert.equal(alert.routingBotName, 'PM')
+  assert.equal(alert.routingChatId, 'chat-pm')
+})
+
+test('3A: execution-layer alerts with no executor routing stay open and never mail the orchestrator home', () => {
+  const unrouted = viewAlert({
+    id: 'orphan_chat_or_item:orphan_downstream_chat:chat-pm',
+    routingBotName: undefined,
+    routingChatId: undefined,
+  })
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts: [unrouted],
+    state: {},
+    autoDispatch: true,
+    autoDelegate: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
+  })
+  assert.deepEqual(plan.actions, [])
+  assert.equal(plan.alerts[0]?.status, 'open')
+  assert.equal(plan.alerts[0]?.attempts, 0)
+  assert.ok((plan.alerts[0]?.routingFallbackReason ?? '').length > 0)
+  assert.match(plan.alerts[0]?.humanHint ?? '', /手动点击交由编排 Bot 新建对话转派/)
+
+  const orchestratorOnly = viewAlert({
+    id: 'orphan_chat_or_item:orphan_downstream_chat:chat-x',
+    routingBotName: 'Orch',
+    routingChatId: 'chat-orch-home',
+  })
+  const state: WatchdogState = {
+    [orchestratorOnly.id]: {
+      signature: watchdogSignature(orchestratorOnly),
+      attempts: 2,
+      lastDispatchedAt: NOW - 40 * MINUTE,
+      seenCycles: 3,
+    },
+  }
+  const blocked = planWatchdogActions({
+    now: NOW,
+    alerts: [orchestratorOnly],
+    state,
+    autoDispatch: true,
+    autoDelegate: true,
+    countCycle: false,
+    orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
+  })
+  assert.deepEqual(blocked.actions, [])
+  assert.equal(blocked.alerts[0]?.status, 'open')
+  assert.equal(blocked.alerts[0]?.attempts, 2)
+  assert.match(blocked.alerts[0]?.routingFallbackReason ?? '', /零执行编排 Bot/)
+})
+
+test('3A: orchestration-layer autonomy with no root chat never naked-mails the orchestrator home', () => {
+  const alert = viewAlert({
+    id: 'orphan_chat_or_item:stale_binding:chat-root:chat-gone',
+    subKind: 'stale_binding',
+    remediationMode: 'auto_orchestrator_unbind',
+    routingChatId: undefined,
+  })
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts: [alert],
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
+  })
+  assert.deepEqual(plan.actions, [])
+  assert.equal(plan.alerts[0]?.status, 'open')
+  assert.equal(plan.alerts[0]?.attempts, 0)
+  assert.ok((plan.alerts[0]?.routingFallbackReason ?? '').length > 0)
+})
+
+test('3A: info / drawer_only alerts never nudge, delegate, escalate, notify or trip the breaker', () => {
+  const cases = [
+    viewAlert({ id: 'info-1', severity: 'info', remediationMode: 'drawer_only' }),
+    viewAlert({ id: 'info-2', severity: 'warning', remediationMode: 'drawer_only' }),
+    viewAlert({ id: 'info-3', severity: 'info', remediationMode: 'auto_orchestrator_cleanup' }),
+  ]
+  for (const alert of cases) {
+    const state: WatchdogState = {
+      [alert.id]: {
+        signature: watchdogSignature(alert),
+        attempts: 2,
+        lastDispatchedAt: NOW - 40 * MINUTE,
+        seenCycles: 5,
+      },
+    }
+    const plan = planWatchdogActions({
+      now: NOW,
+      alerts: [alert],
+      state,
+      autoDispatch: true,
+      autoDelegate: true,
+      orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
+    })
+    assert.deepEqual(plan.actions, [], `${alert.id} must produce no actions`)
+    assert.equal(plan.alerts[0]?.status, 'open')
+    assert.equal(plan.alerts[0]?.attempts, 2)
+  }
+})
+
+test('3A: worker alerts fill targetChatId / targetBotName / escalateChatId from dispatchOwners', () => {
+  const owners: Record<string, WatchdogDispatchOwner> = {
+    ctx_stuck: {
+      dispatchId: 'ctx_stuck',
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      chatOpen: true,
+      rootChatId: 'chat-root',
+    },
+  }
+  const target = input({
+    workers: [{ dispatchId: 'ctx_stuck', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE }],
+    dispatchOwners: owners,
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'stalled_worker')[0]
+  assert.ok(alert)
+  assert.equal(alert.targetChatId, 'chat-pm')
+  assert.equal(alert.targetBotName, 'PM')
+  assert.equal(alert.escalateChatId, 'chat-root')
+})
+
+test('3A: manual delegation to the orchestrator states the zero-execution boundary', () => {
+  const delegation = buildDelegationToOrchestrator(unverifiable)
+  assert.match(delegation.body, /请勿直接执行底层 Worker\/Git CLI 命令/)
+  assert.match(delegation.body, /转派给对应执行 Bot/)
+})
+
+/* ---------------------------------------------------------------- 4A */
+
+test('4A: stateSignature is stable across volatile fields and changes with real worktree facts', () => {
+  const base = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { '/repo/.worktrees/old': cleanProbe('/repo/.worktrees/old') },
+  })
+  const alert = bySubKind(scan(base), 'orphan_worktree')[0]!
+  assert.ok(alert.stateSignature)
+  assert.equal(watchdogStateSignature(alert), alert.stateSignature)
+  assert.equal(watchdogStateSignature({ ...alert, detectedAt: NOW + HOUR, attempts: 2 }), alert.stateSignature)
+
+  const dirty = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: {
+      '/repo/.worktrees/old': {
+        ...cleanProbe('/repo/.worktrees/old'),
+        isDirty: true,
+        changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+      },
+    },
+  })
+  const dirtyAlert = bySubKind(scan(dirty), 'orphan_worktree')[0]!
+  assert.notEqual(dirtyAlert.stateSignature, alert.stateSignature)
+})
+
+test('4A: a permanent ignore hides across 24h and restarts until the state signature changes, then revives', () => {
+  const baseTarget = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { '/repo/.worktrees/old': cleanProbe('/repo/.worktrees/old') },
+  })
+  const alert = bySubKind(scan(baseTarget), 'orphan_worktree')[0]!
+  const state: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: alert.kind,
+      permanentlyIgnoredSignature: alert.stateSignature,
+    },
+  }
+  const hidden = applyWatchdogState([alert], state, NOW + 48 * HOUR)
+  assert.equal(hidden[0]?.status, 'ignored')
+  const hiddenView = watchdogView(hidden, { enabled: true, lastScanAt: NOW + 48 * HOUR, state })
+  assert.deepEqual(hiddenView.alerts, [])
+  assert.equal(hiddenView.permanentlyIgnoredCount, 1)
+  assert.deepEqual(hiddenView.counts, { total: 0, critical: 0, warning: 0, info: 0 })
+
+  const dirtyTarget = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: {
+      '/repo/.worktrees/old': {
+        ...cleanProbe('/repo/.worktrees/old'),
+        isDirty: true,
+        changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+      },
+    },
+  })
+  const revivedAlert = bySubKind(scan(dirtyTarget), 'orphan_worktree')[0]!
+  assert.notEqual(revivedAlert.stateSignature, alert.stateSignature)
+  const revived = applyWatchdogState([revivedAlert], state, NOW + 48 * HOUR)
+  assert.equal(revived[0]?.status, 'open')
+  const revivedView = watchdogView(revived, { enabled: true, lastScanAt: NOW + 48 * HOUR, state })
+  assert.equal(revivedView.alerts.length, 1)
+  assert.equal(revivedView.permanentlyIgnoredCount, 0)
+  const plan = planWatchdogActions({
+    now: NOW + 48 * HOUR,
+    alerts: [revivedAlert],
+    state,
+    autoDispatch: false,
+    orchestrator: null,
+  })
+  assert.equal(plan.state[revivedAlert.id]?.permanentlyIgnoredSignature, undefined)
+  assert.equal(plan.alerts[0]?.status, 'open')
+})
+
+test('4A: permanentlyIgnoredCount never counts a 24h temporary ignore', () => {
+  const permanent = viewAlert({ id: 'perm', severity: 'warning' })
+  const temporary = viewAlert({ id: 'temp', severity: 'warning' })
+  const state: WatchdogState = {
+    perm: {
+      signature: watchdogSignature(permanent),
+      kind: permanent.kind,
+      permanentlyIgnoredSignature: watchdogStateSignature(permanent),
+    },
+    temp: { signature: watchdogSignature(temporary), kind: temporary.kind, ignoredUntil: NOW + HOUR },
+  }
+  const applied = applyWatchdogState([permanent, temporary], state, NOW)
+  const view = watchdogView(applied, { enabled: true, lastScanAt: NOW, state })
+  assert.deepEqual(view.alerts.map((alert) => alert.id), ['temp'])
+  assert.equal(view.permanentlyIgnoredCount, 1)
+  assert.equal(view.counts.total, 1)
+  assert.equal(view.counts.warning, 1)
+  assert.equal(view.counts.info, 0)
+})
+
+test('4A: counts.total is strictly critical + warning and never includes info', () => {
+  const alerts = [
+    viewAlert({ id: 'info-a', severity: 'info', remediationMode: 'drawer_only' }),
+    viewAlert({ id: 'critical-a', severity: 'critical', remediationMode: 'escalate_only' }),
+    viewAlert({ id: 'warning-a', severity: 'warning' }),
+  ]
+  const view = watchdogView(alerts, { enabled: true, lastScanAt: NOW })
+  assert.deepEqual(view.alerts.map((alert) => alert.id), ['critical-a', 'warning-a', 'info-a'])
+  assert.deepEqual(view.counts, { total: 2, critical: 1, warning: 1, info: 1 })
+})
+
+test('4A: scanWatchdog orders warning findings above info findings', () => {
+  const target = input({
+    worktrees: [worktree()],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { '/repo/.worktrees/old': cleanProbe('/repo/.worktrees/old') },
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
+  })
+  const alerts = scan(target)
+  const warningIndex = alerts.findIndex((alert) => alert.severity === 'warning')
+  const infoIndex = alerts.findIndex((alert) => alert.severity === 'info')
+  assert.ok(warningIndex >= 0 && infoIndex > warningIndex)
+})
+
+test('4A: observation.agentWait exempts a silent worker from stalled_worker', () => {
+  const waiting = input({
+    workers: [{ dispatchId: 'ctx_wait', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE }],
+    workerDetails: { ctx_wait: { observation: { agentWait: { reason: 'waiting_agent' } } } },
+  })
+  assert.deepEqual(bySubKind(scan(waiting), 'stalled_worker'), [])
+
+  const notWaiting = input({
+    workers: [{ dispatchId: 'ctx_wait', state: 'working', liveness: 'live', startedAt: NOW - 40 * MINUTE }],
+    workerDetails: { ctx_wait: { observation: { agentWait: false } } },
+  })
+  assert.equal(bySubKind(scan(notWaiting), 'stalled_worker').length, 1)
+})
+
+test('4A: Windows worktree paths fold so busy paths and worktree evidence still match', () => {
+  const target = input({
+    workers: [
+      {
+        dispatchId: 'ctx_win',
+        state: 'working',
+        liveness: 'live',
+        workspace: 'wt-win::D:\\Foo\\bar',
+        startedAt: NOW - MINUTE,
+      },
+    ],
+    worktrees: [
+      {
+        worktreeId: 'wt-win',
+        path: 'd:/foo/bar',
+        branch: 'feat/x',
+        isMainWorktree: false,
+        botHome: false,
+        agents: [{ orcaSessionId: 'chat-old' }],
+      },
+    ],
+    chats: [{ id: 'chat-old', title: '旧任务', closed: true }],
+    gitProbes: { 'd:/foo/bar': cleanProbe('d:/foo/bar') },
+  })
+  assert.deepEqual(bySubKind(scan(target), 'orphan_worktree'), [])
+
+  const residual = abandonedResidualWorker({ workspace: 'wt-win::D:\\Foo\\bar' })
+  const withActive = input({
+    workers: [residual],
+    worktrees: [
+      {
+        worktreeId: 'wt-win',
+        path: 'd:/foo/bar',
+        agents: [{ orcaSessionId: 'chat-old', state: 'working' }],
+      },
+    ],
+  })
+  assert.equal(isHarmlessAbandonedResidual(withActive, residual, undefined), false)
+})
+
+test('4A: pruneWatchdogState protects entries whose probe failed, by kind and by legacy id prefix', () => {
+  const state: WatchdogState = {
+    'worker_stalled_or_orphan:ctx_1': { signature: 's', kind: 'worker_stalled_or_orphan', attempts: 1 },
+    'quota_resume_overdue:ctx_q': { signature: 's' },
+    'orphan_chat_or_item:stale_binding:chat-root:chat-gone': { signature: 's', kind: 'orphan_chat_or_item' },
+    'orphan_chat_or_item:ghost_in_progress:chat-pm': { signature: 's', kind: 'orphan_chat_or_item' },
+    'orphan_worktree:/repo/x': { signature: 's', kind: 'orphan_worktree' },
+    'reply_arrived_unrelayed:chat-root:msg-1': { signature: 's' },
+  }
+  const keys = (probes: Parameters<typeof pruneWatchdogState>[2]) =>
+    Object.keys(pruneWatchdogState(state, [], probes)).sort()
+  assert.deepEqual(keys({ workerList: true }), ['quota_resume_overdue:ctx_q', 'worker_stalled_or_orphan:ctx_1'])
+  assert.deepEqual(keys({ inbox: true }), [
+    'quota_resume_overdue:ctx_q',
+    'reply_arrived_unrelayed:chat-root:msg-1',
+  ])
+  assert.deepEqual(keys({ worktreePs: true }), [
+    'orphan_chat_or_item:ghost_in_progress:chat-pm',
+    'orphan_chat_or_item:stale_binding:chat-root:chat-gone',
+    'orphan_worktree:/repo/x',
+    'worker_stalled_or_orphan:ctx_1',
+  ])
+  assert.deepEqual(keys({ botList: true }), [
+    'orphan_chat_or_item:ghost_in_progress:chat-pm',
+    'orphan_chat_or_item:stale_binding:chat-root:chat-gone',
+    'orphan_worktree:/repo/x',
+    'quota_resume_overdue:ctx_q',
+    'reply_arrived_unrelayed:chat-root:msg-1',
+    'worker_stalled_or_orphan:ctx_1',
+  ])
+  assert.deepEqual(keys({ botItemsBots: ['bot-pm'] }), [
+    'orphan_chat_or_item:ghost_in_progress:chat-pm',
+    'orphan_chat_or_item:stale_binding:chat-root:chat-gone',
+    'quota_resume_overdue:ctx_q',
+    'reply_arrived_unrelayed:chat-root:msg-1',
+  ])
+  assert.deepEqual(keys({}), [])
+  assert.deepEqual(Object.keys(pruneWatchdogState(state, ['orphan_worktree:/repo/x'])), [
+    'orphan_worktree:/repo/x',
+  ])
+})
+
+test('collectWatchdogInput derives dispatchOwners from itemsByBot + workByBot + chats', () => {
+  const node = (patch: Partial<SessionNode> & { chatId: string }): SessionNode => ({
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: patch.chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW - MINUTE,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node({ chatId: 'chat-pm' })
+  const tree: SessionRelationTree = { root, nodes: [root, child], driftAlerts: [], generatedAt: NOW }
+  const startedAt = NOW - 3 * HOUR
+  const items: RawItem[] = [
+    {
+      uid: 'i1',
+      title: '任务',
+      status: 'done',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm', startedAt }],
+    },
+  ]
+  const works: RawWork[] = [
+    { id: 'w1', title: '工作', state: 'done', dispatchId: 'ctx_work', startedAt: startedAt + MINUTE },
+  ]
+  const collected = collectWatchdogInput({
+    orchestratorBot: 'Orch',
+    bots: [
+      { id: 'bot-orch', name: 'Orch' },
+      { id: 'bot-pm', name: 'PM' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE }],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - MINUTE }],
+    },
+    worktrees: [],
+    workers: [],
+    workerDetails: {},
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    trees: [tree],
+    cards: [],
+    itemsByBot: { 'bot-pm': items },
+    workByBot: { 'bot-pm': works },
+  })
+  const owners = collected.dispatchOwners as unknown as Record<string, WatchdogDispatchOwner>
+  assert.ok(owners)
+  const itemOwner = owners['ctx_pm']
+  assert.ok(itemOwner)
+  assert.equal(itemOwner.botName, 'PM')
+  assert.equal(itemOwner.chatId, 'chat-pm')
+  assert.equal(itemOwner.rootChatId, 'chat-root')
+  assert.equal(itemOwner.chatOpen, true)
+  assert.equal(itemOwner.itemClosed, true)
+  assert.deepEqual(itemOwner.itemUids, ['i1'])
+  assert.equal(itemOwner.startedAt, startedAt)
+  const workOwner = owners['ctx_work']
+  assert.ok(workOwner)
+  assert.equal(workOwner.botName, 'PM')
+  assert.equal(workOwner.startedAt, startedAt + MINUTE)
+})
+
+/* ---------------------------------------------------------------- Round 1 backend fixes */
+
+test('P1-1: execution-layer alerts carry routing fallback text from the scan itself', () => {
+  const unowned = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
+    chats: [{ id: 'chat-pm', title: 'PM Home', home: true, lastActivityAt: NOW - HOUR }],
+  })
+  const alert = bySubKind(scan(unowned), 'orphan_downstream_chat')[0]
+  assert.ok(alert)
+  assert.match(alert.routingFallbackReason ?? '', /未能定位归属执行子会话/)
+  assert.match(alert.humanHint ?? '', /手动点击交由编排 Bot 新建对话转派/)
+  // A 15s refresh re-applies the fresh scan: the fallback text must never be wiped.
+  const refreshed = applyWatchdogState(scan(unowned), {}, NOW + 15_000)
+  assert.match(refreshed[0]?.routingFallbackReason ?? '', /未能定位归属执行子会话/)
+  assert.match(refreshed[0]?.humanHint ?? '', /手动点击交由编排 Bot 新建对话转派/)
+
+  const orchestratorOnly = input({
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-orch',
+        botName: 'Orch',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
+    chats: [{ id: 'chat-pm', title: '编排子会话', lastActivityAt: NOW - HOUR }],
+  })
+  const orchestratorAlert = bySubKind(scan(orchestratorOnly), 'orphan_downstream_chat')[0]
+  assert.ok(orchestratorAlert)
+  assert.match(orchestratorAlert.routingFallbackReason ?? '', /零执行编排 Bot/)
+  assert.match(orchestratorAlert.humanHint ?? '', /已暂停自动催办/)
+})
+
+test('P1-3: deriveDispatchOwners propagates full ownership along follow-up / retry / handoff chains', () => {
+  const node = (patch: Partial<SessionNode> & { chatId: string }): SessionNode => ({
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: patch.chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW - MINUTE,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node({ chatId: 'chat-pm' })
+  const tree: SessionRelationTree = { root, nodes: [root, child], driftAlerts: [], generatedAt: NOW }
+  const startedAt = NOW - 3 * HOUR
+  const items: RawItem[] = [
+    {
+      uid: 'i1',
+      title: '任务',
+      status: 'done',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_a', startedAt }],
+    },
+  ]
+  const works: RawWork[] = [
+    { id: 'w1', title: '工作', state: 'done', dispatchId: 'ctx_b', startedAt: startedAt + MINUTE },
+  ]
+  const collected = collectWatchdogInput({
+    orchestratorBot: 'Orch',
+    bots: [
+      { id: 'bot-orch', name: 'Orch' },
+      { id: 'bot-pm', name: 'PM' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE }],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', closed: true, lastActivityAt: NOW - MINUTE }],
+    },
+    worktrees: [],
+    workers: [{ dispatchId: 'ctx_b', state: 'working', liveness: 'live' }],
+    workerDetails: {
+      ctx_a: { handedOnTo: 'ctx_handoff' },
+      ctx_b: { dispatch: { followUpOf: 'ctx_a' }, worker: { dispatchId: 'ctx_b', state: 'working' } },
+      ctx_c: { dispatch: { retryOfDispatchId: 'ctx_b' }, worker: { dispatchId: 'ctx_c', state: 'working' } },
+      ctx_handoff: { dispatch: {}, worker: { dispatchId: 'ctx_handoff', state: 'working' } },
+    },
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    trees: [tree],
+    cards: [],
+    itemsByBot: { 'bot-pm': items },
+    workByBot: { 'bot-pm': works },
+  })
+  const owners = collected.dispatchOwners as unknown as Record<string, WatchdogDispatchOwner>
+  for (const id of ['ctx_a', 'ctx_b', 'ctx_c', 'ctx_handoff']) {
+    const owner = owners[id]
+    assert.ok(owner, `${id} owner exists`)
+    assert.equal(owner.botId, 'bot-pm')
+    assert.equal(owner.botName, 'PM')
+    assert.equal(owner.chatId, 'chat-pm')
+    assert.equal(owner.rootChatId, 'chat-root')
+    assert.equal(owner.chatOpen, false, 'closed chat state is inherited')
+    assert.deepEqual(owner.itemUids, ['i1'])
+    assert.equal(owner.itemClosed, true)
+  }
+  assert.equal(owners['ctx_b']?.startedAt, startedAt + MINUTE, 'own work start is kept over the predecessor')
+})
+
+test('P1-3: deriveDispatchOwners backfills an empty chatId when a later seed knows the chat', () => {
+  const node = (patch: Partial<SessionNode> & { chatId: string }): SessionNode => ({
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: patch.chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW - MINUTE,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node({ chatId: 'chat-pm' })
+  const tree: SessionRelationTree = { root, nodes: [root, child], driftAlerts: [], generatedAt: NOW }
+  const collected = collectWatchdogInput({
+    orchestratorBot: 'Orch',
+    bots: [
+      { id: 'bot-orch', name: 'Orch' },
+      { id: 'bot-pm', name: 'PM' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - MINUTE }],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - MINUTE }],
+    },
+    worktrees: [],
+    workers: [],
+    workerDetails: {},
+    agents: [],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    trees: [tree],
+    cards: [],
+    itemsByBot: {
+      'bot-pm': [
+        { uid: 'i-no-chat', title: '无会话', status: 'planned', links: [{ kind: 'dispatch', ref: 'ctx_back' }] },
+        {
+          uid: 'i-with-chat',
+          title: '有会话',
+          status: 'done',
+          chat: { id: 'chat-pm' },
+          links: [{ kind: 'dispatch', ref: 'ctx_back' }],
+        },
+      ],
+    },
+  })
+  const owners = collected.dispatchOwners as unknown as Record<string, WatchdogDispatchOwner>
+  const owner = owners['ctx_back']
+  assert.ok(owner)
+  assert.equal(owner.chatId, 'chat-pm', 'empty chatId is backfilled from the later seed')
+  assert.equal(owner.rootChatId, 'chat-root')
+  assert.equal(owner.chatOpen, true)
+  assert.deepEqual(owner.itemUids, ['i-no-chat', 'i-with-chat'])
+})
+
+test('P1-3: resolveOwnerForDispatch reads a run id from cached workerDetails when the row left worker-list', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const owners: Record<string, WatchdogDispatchOwner> = {
+    ctx_old: {
+      dispatchId: 'ctx_old',
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      chatOpen: true,
+      rootChatId: 'chat-root',
+    },
+  }
+  const target = input({
+    inbox: [
+      quotaInbox(resumeAt, {
+        run_id: 'run-9',
+        body: quotaBody(resumeAt, { dispatchId: 'ctx_new' }),
+      }),
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_old',
+        taskId: 'task_1',
+        state: 'failed',
+        liveness: 'live',
+        runId: 'run-9',
+        startedAt: NOW - 2 * HOUR,
+      },
+    ],
+    workerDetails: { ctx_new: { dispatch: { runId: 'run-9' } } },
+    dispatchOwners: owners,
+    sessions: rootAndPm(),
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - HOUR },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.ok(alert)
+  assert.equal(alert.routingBotName, 'PM')
+  assert.equal(alert.routingChatId, 'chat-pm')
+})
+
+test('P1-4: a retained release state stops automatic retries and stays visible across apply', () => {
+  const target = input({
+    workers: [
+      { dispatchId: 'ctx_r', state: 'succeeded', liveness: 'exited', terminalState: 'reclaimable' },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'reclaimable_worker')[0]!
+  const state: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: alert.kind,
+      attempts: 0,
+      lastDispatchedAt: NOW,
+      retainedReason: 'identity_unproven',
+      retainedSignature: watchdogStateSignature(alert),
+    },
+  }
+  const plan = planWatchdogActions({
+    now: NOW + 20 * MINUTE,
+    alerts: [alert],
+    state,
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  assert.deepEqual(plan.actions, [], 'no repeated release while the retained signature is unchanged')
+  assert.equal(plan.alerts[0]?.status, 'open')
+  assert.match(plan.alerts[0]?.lastActionMessage ?? '', /identity_unproven/)
+  const applied = applyWatchdogState([alert], state, NOW + 20 * MINUTE)
+  assert.equal(applied[0]?.status, 'open')
+  assert.match(applied[0]?.lastActionMessage ?? '', /终端受平台保护处于保留态（identity_unproven）/)
+  assert.match(applied[0]?.humanHint ?? '', /已停止自动重复释放/)
+
+  // A real state-signature change clears the stale marker and allows another automatic attempt.
+  const changed = input({
+    workers: [
+      {
+        dispatchId: 'ctx_r',
+        state: 'succeeded',
+        liveness: 'exited',
+        terminalState: 'reclaimable',
+        retainedReason: 'user_kept',
+      },
+    ],
+  })
+  const changedAlert = bySubKind(scan(changed), 'reclaimable_worker')[0]!
+  assert.notEqual(watchdogStateSignature(changedAlert), watchdogStateSignature(alert))
+  const retry = planWatchdogActions({
+    now: NOW + 20 * MINUTE,
+    alerts: [changedAlert],
+    state,
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  assert.equal(retry.actions.filter((action) => action.kind === 'release_worker').length, 1)
+  assert.equal(retry.state[changedAlert.id]?.retainedReason, undefined)
+  assert.equal(retry.state[changedAlert.id]?.retainedSignature, undefined)
+})
+
+test('P1-6: worktreePsFailed keeps an abandoned retained residual out of the harmless shortcut', () => {
+  const residual = abandonedResidualWorker()
+  const failed = input({ workers: [residual], worktrees: [], worktreePsFailed: true })
+  assert.equal(isHarmlessAbandonedResidual(failed, residual, undefined), false)
+  const healthy = input({ workers: [residual], worktrees: [] })
+  assert.equal(isHarmlessAbandonedResidual(healthy, residual, undefined), true)
+})
+
+test('P2-2: a Bot Home chat is never chosen as a routing target', () => {
+  const target = input({
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-pm', title: 'PM Home', home: true, lastActivityAt: NOW - HOUR },
+    ],
+    sessions: [
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        itemStatuses: ['planned'],
+        itemTitles: ['保活'],
+      }),
+    ],
+  })
+  const alert = bySubKind(scan(target), 'orphan_downstream_chat')[0]
+  assert.ok(alert)
+  assert.equal(alert.routingChatId, undefined)
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts: [alert],
+    state: {},
+    autoDispatch: true,
+    orchestrator: { botName: 'Orch', chatId: null },
+  })
+  assert.deepEqual(plan.actions, [])
+  assert.ok((plan.alerts[0]?.routingFallbackReason ?? '').length > 0)
+})
+
+test('P2-3: a run_id fallback prefers the stopped worker over an active helper', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const target = input({
+    inbox: [
+      quotaInbox(resumeAt, {
+        run_id: 'run-1',
+        body: quotaBody(resumeAt, { dispatchId: undefined }),
+      }),
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_active',
+        taskId: 'task_1',
+        state: 'working',
+        liveness: 'live',
+        runId: 'run-1',
+        startedAt: resumeAt - 2 * HOUR,
+      },
+      {
+        dispatchId: 'ctx_stopped',
+        taskId: 'task_1',
+        state: 'failed',
+        liveness: 'live',
+        runId: 'run-1',
+        startedAt: resumeAt - HOUR,
+      },
+    ],
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.ok(alert)
+  assert.equal(alert.dispatchId, 'ctx_stopped')
+})
+
+test('P2-3: an active helper in any live worker state counts as taking the task over', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  for (const state of ['running', 'active', 'started', 'in_progress']) {
+    const target = input({
+      inbox: [quotaInbox(resumeAt)],
+      workers: [
+        failedWorker,
+        {
+          dispatchId: 'ctx_next',
+          taskId: 'task_1',
+          state,
+          liveness: 'live',
+          startedAt: resumeAt + MINUTE,
+        },
+      ],
+    })
+    assert.deepEqual(
+      bySubKind(scan(target), 'quota_resume_overdue'),
+      [],
+      `${state} helper must clear the quota alert`,
+    )
+  }
+})
+
+test('P2-3: weak covering activity reads dispatch.completedAt from cached worker details', () => {
+  const resumeAt = NOW - 30 * HOUR
+  const target = input({
+    inbox: [quotaInbox(resumeAt, { run_id: 'run-1' })],
+    workers: [{ ...failedWorker, runId: 'run-1', startedAt: resumeAt - HOUR }],
+    workerDetails: {
+      ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+      ctx_next: {
+        dispatch: {
+          runId: 'run-1',
+          dispatchedAt: new Date(resumeAt + MINUTE).toISOString(),
+          completedAt: new Date(NOW - HOUR).toISOString(),
+        },
+        worker: { state: 'succeeded' },
+      },
+    },
+  })
+  const alert = bySubKind(scan(target), 'quota_resume_overdue')[0]
+  assert.ok(alert)
+  assert.equal(alert.severity, 'info')
+  assert.equal(alert.coveringDispatchId, 'ctx_next')
+})
+
+test('P2-5: retainedReason falls back to worker.projection.resource.retainedReason', () => {
+  const residual = abandonedResidualWorker({
+    retainedReason: null,
+    projection: { resource: { retainedReason: 'identity_unproven' } },
+  })
+  const target = input({ workers: [residual] })
+  assert.equal(isHarmlessAbandonedResidual(target, residual, undefined), true)
 })

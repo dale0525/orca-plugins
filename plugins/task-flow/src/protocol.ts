@@ -93,6 +93,26 @@ export function isConfirmedNonGit(worktree: {
   return worktree.isRepo === false && !worktree.probeError && !worktree.error
 }
 
+/**
+ * The one cross-platform path comparison key: trimmed, `\` folded to `/`, trailing slashes dropped
+ * (POSIX root `/` and a Windows drive root `c:/` keep theirs), and a Windows drive path or UNC path
+ * lowercased whole — macOS/Linux paths keep their case. Watchdog, runtime and graph-builder all
+ * compare paths through this, so two spellings of the same folder can never read as two folders.
+ */
+export function normalizePathForCompare(raw: string): string {
+  let value = raw.trim().replace(/\\/g, '/')
+  if (value === '') return ''
+  if (value === '/') return '/'
+  // Windows drive root (`c:/` or `c:\\`) keeps one slash; anything else drops trailing slashes.
+  if (/^[a-zA-Z]:\/+$/.test(value)) value = `${value.slice(0, 2)}/`
+  else {
+    const stripped = value.replace(/\/+$/, '')
+    value = stripped === '' ? '/' : stripped
+  }
+  if (/^[a-zA-Z]:(?:\/|$)/.test(value) || /^\/\/[^/]/.test(value)) return value.toLowerCase()
+  return value
+}
+
 export type DriftAlert = {
   kind: DriftAlertKind
   chatId: string | null
@@ -425,8 +445,14 @@ export type WatchdogRemediationMode =
   | 'auto_orchestrator_downgrade'
   | 'auto_orchestrator_relay'
   | 'escalate_only'
+  /**
+   * Drawer-only, low-noise finding (a 2B weak-evidence hint or an `orphan_worktree`): never auto-
+   * nudges, never auto-delegates, never escalates, never trips the breaker and never shows a desktop
+   * notification. It is shown in the drawer and nowhere else.
+   */
+  | 'drawer_only'
 
-export type WatchdogSeverity = 'critical' | 'warning'
+export type WatchdogSeverity = 'critical' | 'warning' | 'info'
 
 export type WatchdogAlertStatus =
   | 'open'
@@ -461,6 +487,15 @@ export type WatchdogAlert = {
   sourceChatId?: string
   dispatchId?: string
   worktreePath?: string
+  /**
+   * The alert's stable semantic state signature: what「不再提醒」is bound to, and what tells the
+   * watchdog that the underlying state really changed so a permanently ignored alert revives.
+   */
+  stateSignature?: string
+  /** For a 2B weak-evidence hint: the later run / succeeded helper dispatch covering the same task tree. */
+  coveringDispatchId?: string
+  /** For 3A: why no valid executor bot chat could be routed to, in one human line. */
+  routingFallbackReason?: string
   detectedAt: number
   attempts: number
   maxAttempts: number
@@ -474,7 +509,56 @@ export type WatchdogView = {
   enabled: boolean
   lastScanAt: number | null
   alerts: WatchdogAlert[]
-  counts: { total: number; critical: number; warning: number }
+  /**
+   * `total` is strictly `critical + warning` and never includes `info` (the drawer-only tier).
+   * `info` is optional only so Step 0 keeps every existing construction site valid; the watchdog
+   * always fills it once the `info` tier lands.
+   */
+  counts: { total: number; critical: number; warning: number; info?: number }
+  /**
+   * How many currently active alerts are hidden by a permanent「不再提醒」. Never counts the 24h
+   * temporary ignore entries — only the permanent ones, so the drawer's「全部恢复」names a real number.
+   */
+  permanentlyIgnoredCount?: number
+}
+
+/** The outcome of a CLI worker-release probe, one state per real answer Orca can give. */
+export type WorkerReleaseState =
+  | 'released'
+  | 'already_released'
+  | 'release_pending'
+  | 'retained'
+  | 'release_unknown'
+  | 'error'
+
+export type WorkerReleaseResult = {
+  ok: boolean
+  state: WorkerReleaseState
+  reason?: string | null
+  processAction?: string | null
+  error?: string | null
+}
+
+/** Which read-only probes failed on this scan, so an empty result is never read as「nothing wrong」. */
+export type WatchdogProbeFailures = {
+  workerList?: boolean
+  inbox?: boolean
+  worktreePs?: boolean
+  botList?: boolean
+  botItemsBots?: string[]
+}
+
+/** Who owns a dispatch: the bot chat that started it and the root chat its alerts escalate to. */
+export type WatchdogDispatchOwner = {
+  dispatchId: string
+  botId: string
+  botName: string
+  chatId: string | null
+  chatOpen: boolean
+  rootChatId: string | null
+  itemClosed?: boolean
+  itemUids?: string[]
+  startedAt?: number | null
 }
 
 export type Snapshot = {
@@ -508,6 +592,9 @@ export type Snapshot = {
  * `detectedAt`) are dropped so two snapshots that differ only in「when」compare equal. Both the
  * worker (dedup a byte-identical push, answer a heartbeat) and the board (decide whether a heartbeat
  * means it is behind) must use this exact function, or a clock tick would look like new content.
+ * Every watchdog business field — `counts.info`, `permanentlyIgnoredCount`, an alert's `severity`
+ * and its `stateSignature` — is kept, so a tier/ignore/semantic-state change always moves the
+ * signature and the board repaints.
  */
 export function snapshotSignature(snapshot: Snapshot): string {
   return JSON.stringify(snapshot, (key, value) => {
@@ -613,6 +700,15 @@ export type RawWorktree = {
     | null
 }
 
+/** The read-only projection `worker-list --full --json` carries on a worker row. */
+export type RawWorkerProjection = {
+  liveness?: { verdict?: string | null; reason?: string | null; observedAt?: string | null; source?: string | null } | null
+  resource?: { state?: string | null; retainedReason?: string | null; autoReleaseAt?: string | null } | null
+  evidence?: { durable?: unknown; liveStatus?: string | null; lastObservedAt?: string | null } | null
+  attention?: { categories?: string[]; requiresAction?: boolean | null } | null
+  nextAction?: { kind?: string | null } | null
+}
+
 export type RawWorker = {
   dispatchId: string
   taskId?: string
@@ -625,6 +721,15 @@ export type RawWorker = {
   workspace?: string | null
   host?: string | null
   startedAt?: number | null
+  /** Present on `worker-list --full --json`; absent on older CLIs. */
+  runId?: string | null
+  workerState?: string | null
+  dispatchStatus?: string | null
+  retainedReason?: string | null
+  autoReleaseAt?: string | null
+  dispatchedAt?: string | null
+  createdAt?: string | null
+  projection?: RawWorkerProjection | null
 }
 
 export type RawWorkerShow = {
@@ -678,6 +783,13 @@ export type RawWorkerShow = {
   } | null
   /** Non-null when a follow-up dispatch took over this worker's terminal. */
   handedOnTo?: string | null
+  /** `worker-show --full`'s own addressability answer; absent on older CLIs. */
+  observation?: {
+    status?: string | null
+    exactWorker?: boolean | null
+    addressable?: boolean | null
+    agentWait?: unknown
+  } | null
 }
 
 export type RawAgent = {
@@ -704,6 +816,8 @@ export type RawInboxMessage = {
   thread_id?: string | null
   created_at?: string | null
   read?: number | null
+  run_id?: string | null
+  payload?: unknown
 }
 
 /** One row of an orchestrator bot's read-only `memory/session-bindings.md` table (legacy 1:1 or new 1:N). */
@@ -860,8 +974,14 @@ declare module 'orca' {
       output: { ok: boolean; message: string; watchdog: WatchdogView }
     }
     'taskflow.ignoreWatchdogAlert': {
-      input: { alertId: string; hours?: number }
+      /** `hours` is the 24h temporary ignore; `permanent` hides it until its state signature changes. */
+      input: { alertId: string; hours?: number; permanent?: boolean }
       output: { ok: boolean; message: string; watchdog: WatchdogView }
+    }
+    'taskflow.restoreWatchdogIgnored': {
+      /** With `alertId`: undo one toast「撤销」; without it: restore every permanently ignored alert. */
+      input: { alertId?: string } | undefined
+      output: { ok: boolean; restoredCount: number; watchdog: WatchdogView; message?: string }
     }
     'taskflow.delegateWatchdogToOrchestrator': {
       input: { alertId: string }

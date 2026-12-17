@@ -9,6 +9,7 @@ import {
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
   isConfirmedNonGit,
+  normalizePathForCompare,
   type BindingRow,
   type BoardCard,
   type GitProbe,
@@ -16,6 +17,8 @@ import {
   type RawBot,
   type RawChat,
   type RawInboxMessage,
+  type RawItem,
+  type RawWork,
   type RawWorker,
   type RawWorkerShow,
   type RawWorktree,
@@ -23,11 +26,20 @@ import {
   type SessionRelationTree,
   type WatchdogAlert,
   type WatchdogAlertStatus,
+  type WatchdogDispatchOwner,
+  type WatchdogKind,
+  type WatchdogProbeFailures,
   type WatchdogRemediationMode,
   type WatchdogSubKind,
   type WatchdogView,
 } from './protocol.ts'
-import { normalizeSessionId, resolveBot, workerTerminalSessionId, workspacePathOf } from './graph-builder.ts'
+import {
+  dispatchRefsOfLink,
+  normalizeSessionId,
+  resolveBot,
+  workerTerminalSessionId,
+  workspacePathOf,
+} from './graph-builder.ts'
 
 export { WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER }
 
@@ -58,6 +70,8 @@ export type WatchdogSession = {
   hasWorkingAgent?: boolean
   /** The worktree paths this session owns, so an agent working inside one still counts as activity. */
   workspacePaths?: string[]
+  /** The session that spawned this one, when the tree knows it: lets `chainChatIds` walk any depth. */
+  parentChatId?: string | null
 }
 
 /** One automatic attempt per alert, then the second trips the breaker. */
@@ -74,9 +88,21 @@ export const WATCHDOG_COOLDOWN_MS = 15 * 60_000
 export const WATCHDOG_IGNORE_MS = 24 * 3_600_000
 /** An orphan worktree is never younger than a day, whatever the stale setting says. */
 const WORKTREE_MIN_STALE_HOURS = 24
+const HOUR_MS = 3_600_000
+const EXECUTION_LAYER_MODES = new Set<WatchdogRemediationMode>([
+  'auto_orchestrator_resume',
+  'auto_orchestrator_cleanup',
+  'auto_orchestrator_downgrade',
+])
+const ORCHESTRATION_LAYER_MODES = new Set<WatchdogRemediationMode>([
+  'auto_orchestrator_unbind',
+  'auto_orchestrator_relay',
+])
 
 const STOPPED_WORKER_STATES = new Set(['failed', 'stopped', 'exited', 'cancelled', 'canceled', 'error', 'dead'])
 const LIVE_WORKER_STATES = new Set(['working', 'ready', 'active', 'running', 'started', 'in_progress', 'in-progress'])
+/** States of a helper that really took the task over: aligned with the live worker states. */
+const ACTIVE_HELPER_STATES = LIVE_WORKER_STATES
 /** A terminal state only counts as settled when it is on this explicit list. */
 const SETTLED_WORKER_STATES = new Set(['succeeded', 'failed', 'stopped', 'canceled', 'cancelled', 'abandoned'])
 /** A binding whose status says the orchestrator is done with that chat, so it cannot keep it alive. */
@@ -111,7 +137,20 @@ export type WatchdogScanInput = {
   bindings: BindingRow[]
   worktrees: RawWorktree[]
   gitProbes: Record<string, GitProbe>
+  /** Who owns each dispatch (executor bot chat + task root chat), keyed by dispatch id. */
+  dispatchOwners?: WatchdogDispatchOwners
+  /** Per-bot Item rows, so a dispatch can be tied to its Item and closed state. */
+  itemsByBot?: Record<string, RawItem[]>
+  /** Per-bot Work rows, carrying each dispatch's real `startedAt`. */
+  workByBot?: Record<string, RawWork[]>
+  /** `worktree ps` failed this round: worktree evidence is unknown, never「no active agent」. */
+  worktreePsFailed?: boolean
 }
+
+/** `dispatchOwners` may be handed over as a plain record or a Map. */
+export type WatchdogDispatchOwners =
+  | Record<string, WatchdogDispatchOwner>
+  | Map<string, WatchdogDispatchOwner>
 
 export type WatchdogScanOptions = {
   now: number
@@ -134,6 +173,10 @@ export type WatchdogCollectSource = {
   cards: BoardCard[]
   /** Bots whose `bot item list` failed this round: their Items are unknown, never empty. */
   unknownItemBots?: Set<string>
+  dispatchOwners?: WatchdogDispatchOwners
+  itemsByBot?: Record<string, RawItem[]>
+  workByBot?: Record<string, RawWork[]>
+  worktreePsFailed?: boolean
 }
 
 export type WatchdogAlertState = {
@@ -152,6 +195,17 @@ export type WatchdogAlertState = {
   /** Set once A1 auto-delegated this fingerprint: it is never auto-delegated a second time. */
   autoDelegated?: boolean
   autoDelegatedAt?: number
+  /** The alert family this history belongs to, so pruning can protect it by kind. */
+  kind?: WatchdogKind
+  /**
+   * The state signature a permanent「不再提醒」was bound to. Equal → hidden forever (across 24h and
+   * restarts); different → the underlying state really changed, so the alert revives.
+   */
+  permanentlyIgnoredSignature?: string
+  /** Why a terminal was retained, persisted so a 15s refresh never loses the reason. */
+  retainedReason?: string
+  /** The state signature that was retained: equal → stop auto-releasing until the state changes. */
+  retainedSignature?: string
 }
 
 export type WatchdogState = Record<string, WatchdogAlertState>
@@ -211,19 +265,22 @@ function recordOf(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * A chat id only when Orca still reports that chat open. Nothing is ever mailed into a closed chat:
- * the CLI answers `session_caller_not_live`, the mail is lost, and the alert would retry forever.
+ * A chat id only when Orca still reports that chat open and it is not the Bot Home chat. Nothing is
+ * ever mailed into a closed chat (`session_caller_not_live`), and an orchestration action must never
+ * land in a Bot's Home chat even when `showHomeChat` is on or a binding points there.
  */
 function resolveOpenChatId(
   chatId: string | null | undefined,
   chats: Map<string, RawChat>,
 ): string | undefined {
   if (!chatId) return undefined
-  return chats.get(chatId)?.closed === true ? undefined : chatId
+  const chat = chats.get(chatId)
+  if (chat?.closed === true || chat?.home === true) return undefined
+  return chatId
 }
 
 /** An inbox body is either JSON (the worker's own escalation payload) or prose. */
-function payloadOf(body: string | null | undefined): Record<string, unknown> | null {
+function payloadOfBody(body: string | null | undefined): Record<string, unknown> | null {
   const text = (body ?? '').trim()
   if (!text.startsWith('{')) return null
   try {
@@ -233,12 +290,42 @@ function payloadOf(body: string | null | undefined): Record<string, unknown> | n
   }
 }
 
+/**
+ * The structured payload of one inbox message: its own `payload` field first (object or JSON string),
+ * then the legacy JSON `body` the worker escalations used to carry. Prose stays prose for the time
+ * parser.
+ */
+function payloadOf(message: RawInboxMessage | string | null | undefined): Record<string, unknown> | null {
+  if (typeof message === 'string' || message === null || message === undefined) return payloadOfBody(message)
+  const direct = recordOf(message.payload)
+  if (direct) return direct
+  const raw = textOf(message.payload)
+  if (raw.length > 0) {
+    const parsed = payloadOfBody(raw)
+    if (parsed) return parsed
+  }
+  return payloadOfBody(message.body)
+}
+
 function stampOf(value: unknown): number | null {
   // A zero stamp is「unknown」for every Orca activity field: reading it as 1970 would make a quiet
   // worker look stalled forever.
   if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null
   const text = textOf(value)
   if (text.length === 0) return null
+  const parsed = Date.parse(text)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+/** Like `stampOf`, but also reads an epoch-ms string (`"1714564800000"`). */
+function epochStampOf(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null
+  const text = textOf(value)
+  if (text.length === 0) return null
+  if (/^\d{10,}$/.test(text)) {
+    const numeric = Number(text)
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : null
+  }
   const parsed = Date.parse(text)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null
 }
@@ -261,9 +348,193 @@ function workerStateOf(worker: RawWorker): string {
 function handedOnWorker(worker: RawWorker, detail: RawWorkerShow | undefined): boolean {
   if (workerStateOf(worker) !== 'succeeded') return false
   if (textOf(detail?.handedOnTo)) return true
+  // `worker-list --full` also carries the projection, so the handoff is read even when the 12-row
+  // `worker-show` detail was truncated away.
+  const workerProjection = recordOf(worker.projection)
+  const workerLiveness = recordOf(workerProjection?.liveness)
+  const workerResource = recordOf(workerProjection?.resource)
   if (textOf(detail?.projection?.liveness?.reason).toLowerCase() === 'handed_on') return true
   if (textOf(detail?.projection?.resource?.state).toLowerCase() === 'transferred') return true
+  if (textOf(workerLiveness?.reason).toLowerCase() === 'handed_on') return true
+  if (textOf(workerResource?.state).toLowerCase() === 'transferred') return true
   return false
+}
+
+/** The terminal state a worker row or its detail reports, lowercased. */
+function terminalStateOf(worker: RawWorker, detail: RawWorkerShow | undefined): string {
+  const fromWorker = textOf(worker.terminalState).toLowerCase()
+  if (fromWorker) return fromWorker
+  const detailProjection = recordOf(detail?.projection)
+  const detailResource = recordOf(detailProjection?.resource)
+  return textOf(detailResource?.terminalState).toLowerCase()
+}
+
+/** Why a retained terminal was kept, lowercased. */
+function retainedReasonOf(worker: RawWorker, detail: RawWorkerShow | undefined): string {
+  const fromWorker = textOf(worker.retainedReason).toLowerCase()
+  if (fromWorker) return fromWorker
+  const workerProjection = recordOf(worker.projection)
+  const workerResource = recordOf(workerProjection?.resource)
+  const fromProjection = textOf(workerResource?.retainedReason).toLowerCase()
+  if (fromProjection) return fromProjection
+  const detailProjection = recordOf(detail?.projection)
+  const detailResource = recordOf(detailProjection?.resource)
+  return textOf(detailResource?.retainedReason).toLowerCase()
+}
+
+/** `requiresAction === false` on either the worker row or its detail projection. */
+function attentionRequiresActionFalse(worker: RawWorker, detail: RawWorkerShow | undefined): boolean {
+  const workerProjection = recordOf(worker.projection)
+  const workerAttention = recordOf(workerProjection?.attention)
+  if (workerAttention?.requiresAction === false) return true
+  const detailProjection = recordOf(detail?.projection)
+  const detailAttention = recordOf(detailProjection?.attention)
+  return detailAttention?.requiresAction === false
+}
+
+/**
+ * 1A: an `abandoned` worker whose terminal was `retained` only because identity could not be proven,
+ * and whose worktree has no active agent, is harmless history across an Orca restart — never a
+ * `release_unknown` red line and never something that holds its worktree off the orphan list.
+ */
+export function isHarmlessAbandonedResidual(
+  input: WatchdogScanInput,
+  worker: RawWorker,
+  detail: RawWorkerShow | undefined,
+): boolean {
+  // `worktree ps` failed: worktree agent evidence is unknown, so never assume「no active agent」.
+  if (input.worktreePsFailed === true) return false
+  if (workerStateOf(worker) !== 'abandoned') return false
+  if (terminalStateOf(worker, detail) !== 'retained') return false
+  const reason = retainedReasonOf(worker, detail)
+  if (reason !== 'identity_unproven' && !attentionRequiresActionFalse(worker, detail)) return false
+  return !worktreeHasActiveAgentFor(input, worker)
+}
+
+/** Whether the worker's own worktree still has a `working` / `ready` agent in it. */
+function worktreeHasActiveAgentFor(input: WatchdogScanInput, worker: RawWorker): boolean {
+  const rawPath = workspacePathOf(worker.workspace)
+  if (!rawPath) return false
+  const target = normalizePathForCompare(rawPath)
+  const matches = input.worktrees.filter(
+    (worktree) => normalizePathForCompare(worktree.path ?? '') === target,
+  )
+  if (matches.length === 0) return false
+  for (const worktree of matches) {
+    for (const agent of worktree.agents ?? []) {
+      const state = (agent.state ?? '').trim().toLowerCase()
+      if (state === 'working' || state === 'ready') return true
+    }
+    const worktreeId = worktree.worktreeId
+    if (!worktreeId) continue
+    for (const agent of input.agents) {
+      if ((agent.worktreeId ?? '') !== worktreeId) continue
+      const state = (agent.state ?? '').trim().toLowerCase()
+      if (state === 'working' || state === 'ready') return true
+    }
+  }
+  return false
+}
+
+/* ------------------------------------------------------------------ dispatch ownership */
+
+function dispatchOwnerMap(input: WatchdogScanInput): Map<string, WatchdogDispatchOwner> {
+  const raw = input.dispatchOwners
+  if (!raw) return new Map()
+  if (raw instanceof Map) return raw
+  return new Map(Object.entries(raw))
+}
+
+function botNameOfId(input: WatchdogScanInput, botId: string | null | undefined): string {
+  const id = textOf(botId)
+  if (!id) return ''
+  return textOf(input.bots.find((bot) => bot.id === id)?.name) || id
+}
+
+/** A real chat id: never a `run:<id>` handle (those are not addressable chats). */
+function realChatId(value: string | null | undefined): string | undefined {
+  const text = textOf(value)
+  if (!text) return undefined
+  if (/^run:/i.test(text)) return undefined
+  return normalizeSessionId(text) ?? undefined
+}
+
+/**
+ * Who owns one dispatch: the direct `dispatchOwners` entry, or a sibling dispatch of the same run
+ * when the exact id has no row (a retry / follow-up keeps the run's owner).
+ */
+function resolveOwnerForDispatch(
+  input: WatchdogScanInput,
+  dispatchId: string | null | undefined,
+): WatchdogDispatchOwner | null {
+  const id = textOf(dispatchId)
+  if (!id) return null
+  const owners = dispatchOwnerMap(input)
+  const direct = owners.get(id)
+  if (direct) return direct
+  const runOfDispatch = (candidate: string): string => {
+    const row = input.workers.find((workerRow) => workerRow.dispatchId === candidate)
+    const fromRow = textOf(row?.runId)
+    if (fromRow) return fromRow
+    // A predecessor may have slid out of `worker-list`: its cached detail still carries the run id.
+    const detail = input.workerDetails[candidate]
+    const detailDispatch = recordOf(detail?.dispatch)
+    const detailWorker = recordOf(detail?.worker)
+    return textOf(detailDispatch?.runId) || textOf(detailWorker?.runId)
+  }
+  const runId = runOfDispatch(id)
+  if (!runId) return null
+  for (const [candidateId, owner] of owners) {
+    if (candidateId === id) continue
+    if (runOfDispatch(candidateId) === runId) return owner
+  }
+  for (const sibling of input.workers) {
+    if (sibling.dispatchId === id) continue
+    if (textOf(sibling.runId) !== runId) continue
+    const owner = owners.get(sibling.dispatchId)
+    if (owner) return owner
+  }
+  return null
+}
+
+/** The worker's real start time, in priority order, never an invented epoch. */
+function workerStartedAtOf(input: WatchdogScanInput, worker: RawWorker): number | null {
+  return startedAtOfDispatch(input, worker.dispatchId, worker)
+}
+
+function startedAtOfDispatch(
+  input: WatchdogScanInput,
+  dispatchId: string,
+  worker?: RawWorker | null,
+): number | null {
+  const detail = input.workerDetails[dispatchId]
+  const row = worker ?? input.workers.find((candidate) => candidate.dispatchId === dispatchId) ?? null
+  const owner = resolveOwnerForDispatch(input, dispatchId)
+  const detailWorker = recordOf(detail?.worker)
+  const candidates: unknown[] = [
+    detail?.dispatch?.dispatchedAt,
+    detailWorker?.createdAt,
+    row?.dispatchedAt,
+    row?.createdAt,
+    owner?.startedAt,
+    row?.startedAt,
+    row?.projection?.evidence?.lastObservedAt,
+  ]
+  for (const candidate of candidates) {
+    const stamp = epochStampOf(candidate)
+    if (stamp !== null) return stamp
+  }
+  return null
+}
+
+function isOrchestratorBotName(input: WatchdogScanInput, name: string | null | undefined): boolean {
+  const candidate = textOf(name).toLowerCase()
+  if (!candidate) return false
+  const selector = input.orchestratorBot.trim()
+  if (!selector) return false
+  if (candidate === selector.toLowerCase()) return true
+  const bot = resolveBot(input.bots, input.orchestratorBot)
+  return bot !== null && candidate === bot.name.trim().toLowerCase()
 }
 
 function workerSessionOf(input: WatchdogScanInput, worker: RawWorker): string | null {
@@ -300,6 +571,186 @@ function activeWorkerCount(node: SessionNode): number {
 }
 
 /* ------------------------------------------------------------------ input folding */
+
+/**
+ * Derives dispatch ownership from the per-bot Item and Work lists the graph already fetched: who
+ * started each dispatch, its real `startedAt`, and whether the Item it belongs to is closed.
+ */
+function deriveDispatchOwners(
+  source: WatchdogCollectSource,
+  sessions: WatchdogSession[],
+): Record<string, WatchdogDispatchOwner> {
+  const owners: Record<string, WatchdogDispatchOwner> = {}
+  const rootByChat = new Map<string, string>()
+  for (const row of sessions) rootByChat.set(row.chatId, row.rootChatId)
+  const closedChats = new Map<string, boolean>()
+  for (const rows of Object.values(source.chatsByBot)) {
+    for (const chat of rows) {
+      const id = normalizeSessionId(chat.id)
+      if (id) closedChats.set(id, chat.closed === true)
+    }
+  }
+  const botNameById = new Map(source.bots.map((bot) => [bot.id, bot.name]))
+  const ensure = (
+    dispatchId: string,
+    botId: string,
+    rawChatId: string | null | undefined,
+    patch: { itemUid?: string; itemClosed?: boolean; startedAt?: number | null },
+  ): void => {
+    const existing = owners[dispatchId]
+    const seedChat = realChatId(rawChatId)
+    // Backfill a missing chat when a later seed knows the real sub-session; never overwrite a known one.
+    const chat = existing?.chatId ?? seedChat ?? null
+    const chatOpen = chat ? closedChats.get(chat) !== true : existing?.chatOpen ?? false
+    const rootChatId =
+      existing?.rootChatId ?? (chat ? (rootByChat.get(chat) ?? chat) : null)
+    const next: WatchdogDispatchOwner = existing
+      ? {
+          ...existing,
+          botId: existing.botId || botId,
+          botName: existing.botName || botNameById.get(botId) || botId,
+          chatId: chat,
+          chatOpen,
+          rootChatId,
+        }
+      : {
+          dispatchId,
+          botId,
+          botName: botNameById.get(botId) ?? botId,
+          chatId: chat,
+          chatOpen,
+          rootChatId,
+        }
+    if (patch.itemClosed !== undefined) {
+      next.itemClosed = existing?.itemClosed === false ? false : patch.itemClosed
+    }
+    if (patch.itemUid) {
+      const uids = new Set(existing?.itemUids ?? [])
+      uids.add(patch.itemUid)
+      next.itemUids = [...uids]
+    }
+    if (patch.startedAt !== undefined && patch.startedAt !== null && patch.startedAt > 0) {
+      next.startedAt = Math.max(existing?.startedAt ?? 0, patch.startedAt)
+    }
+    owners[dispatchId] = next
+  }
+
+  for (const [botId, items] of Object.entries(source.itemsByBot ?? {})) {
+    for (const item of items) {
+      const itemChatId = realChatId(item.chat?.id)
+      const itemClosed = CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase())
+      for (const link of item.links ?? []) {
+        if (link.kind !== 'dispatch') continue
+        for (const ref of dispatchRefsOfLink(link)) {
+          ensure(ref, botId, itemChatId, {
+            itemUid: item.uid,
+            itemClosed,
+            startedAt: epochStampOf(link.startedAt),
+          })
+        }
+      }
+    }
+  }
+  for (const [botId, works] of Object.entries(source.workByBot ?? {})) {
+    for (const work of works) {
+      const dispatchId = textOf(work.dispatchId)
+      if (!dispatchId) continue
+      ensure(dispatchId, botId, null, { startedAt: epochStampOf(work.startedAt) })
+    }
+  }
+
+  // Propagate full ownership along follow-up / retry / handoff chains, so a continuation dispatch
+  // inherits bot, chat, root chat, Item and closed state even when only its predecessor was linked.
+  const predecessorsOf = new Map<string, Set<string>>()
+  const addPredecessor = (target: string, predecessor: string): void => {
+    if (!target || !predecessor || target === predecessor) return
+    const rows = predecessorsOf.get(target) ?? new Set<string>()
+    rows.add(predecessor)
+    predecessorsOf.set(target, rows)
+  }
+  const linkRecord = (dispatchId: string, record: Record<string, unknown> | null): void => {
+    if (!dispatchId || !record) return
+    for (const key of ['followUpOf', 'retryOfDispatchId']) {
+      const predecessor = textOf(record[key])
+      if (predecessor) addPredecessor(dispatchId, predecessor)
+    }
+    const successor = textOf(record.handedOnTo)
+    if (successor) addPredecessor(successor, dispatchId)
+  }
+  const candidates = new Set<string>(Object.keys(owners))
+  for (const worker of source.workers ?? []) {
+    if (!worker.dispatchId) continue
+    candidates.add(worker.dispatchId)
+    linkRecord(worker.dispatchId, recordOf(worker))
+  }
+  for (const [dispatchId, detail] of Object.entries(source.workerDetails ?? {})) {
+    if (!dispatchId) continue
+    candidates.add(dispatchId)
+    linkRecord(dispatchId, recordOf(detail?.dispatch))
+    linkRecord(dispatchId, recordOf(detail))
+  }
+  const mergeInherited = (
+    dispatchId: string,
+    existing: WatchdogDispatchOwner | undefined,
+    inherited: WatchdogDispatchOwner,
+  ): WatchdogDispatchOwner | null => {
+    if (!existing) return { ...inherited, dispatchId }
+    const chatId = existing.chatId ?? inherited.chatId
+    const rootChatId = existing.rootChatId ?? inherited.rootChatId
+    const itemUids =
+      inherited.itemUids !== undefined || existing.itemUids !== undefined
+        ? [...new Set([...(inherited.itemUids ?? []), ...(existing.itemUids ?? [])])]
+        : undefined
+    const itemClosed =
+      existing.itemClosed === false || inherited.itemClosed === false
+        ? false
+        : existing.itemClosed ?? inherited.itemClosed
+    const startedAt =
+      existing.startedAt !== undefined && existing.startedAt !== null
+        ? Math.max(existing.startedAt, inherited.startedAt ?? 0)
+        : inherited.startedAt
+    const next: WatchdogDispatchOwner = {
+      ...inherited,
+      ...existing,
+      dispatchId,
+      botId: existing.botId || inherited.botId,
+      botName: existing.botName || inherited.botName,
+      chatId,
+      chatOpen: chatId ? (existing.chatId ? existing.chatOpen : inherited.chatOpen) : existing.chatOpen,
+      rootChatId,
+      ...(itemUids !== undefined ? { itemUids } : {}),
+      ...(itemClosed !== undefined ? { itemClosed } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    }
+    const changed =
+      next.botId !== existing.botId ||
+      next.botName !== existing.botName ||
+      next.chatId !== existing.chatId ||
+      next.chatOpen !== existing.chatOpen ||
+      next.rootChatId !== existing.rootChatId ||
+      next.itemClosed !== existing.itemClosed ||
+      (next.itemUids?.length ?? 0) !== (existing.itemUids?.length ?? 0) ||
+      next.startedAt !== existing.startedAt
+    return changed ? next : null
+  }
+  for (let pass = 0; pass <= 64; pass += 1) {
+    let assigned = false
+    for (const dispatchId of candidates) {
+      const existing = owners[dispatchId]
+      for (const predecessor of predecessorsOf.get(dispatchId) ?? []) {
+        const inherited = owners[predecessor]
+        if (!inherited) continue
+        const next = mergeInherited(dispatchId, existing, inherited)
+        if (!next) continue
+        owners[dispatchId] = next
+        assigned = true
+        break
+      }
+    }
+    if (!assigned) break
+  }
+  return owners
+}
 
 /** Folds the graph the snapshot already built into the flat rows the probes read. */
 export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogScanInput {
@@ -342,6 +793,14 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     const card = cards.get(rootId)
     const rootClosed = tree.root.closed
     const rootReclaimed = card ? card.cleanupState === 'reclaimed' || card.archived : false
+    const parentByChat = new Map<string, string>()
+    const walkParents = (node: SessionNode): void => {
+      for (const child of node.children ?? []) {
+        if (!parentByChat.has(child.chatId)) parentByChat.set(child.chatId, node.chatId)
+        walkParents(child)
+      }
+    }
+    walkParents(tree.root)
     for (const node of tree.nodes) {
       if (seenSessions.has(node.chatId)) continue
       seenSessions.add(node.chatId)
@@ -369,9 +828,14 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
         workspacePaths: node.worktrees
           .map((worktree) => (worktree.path ?? '').trim())
           .filter((path) => path.length > 0),
+        parentChatId: parentByChat.get(node.chatId) ?? null,
       })
     }
   }
+
+  const derivedOwners =
+    source.dispatchOwners ??
+    (source.itemsByBot || source.workByBot ? deriveDispatchOwners(source, sessions) : undefined)
 
   return {
     orchestratorBot: source.orchestratorBot,
@@ -386,6 +850,10 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     bindings: source.bindings,
     worktrees: source.worktrees,
     gitProbes: source.gitProbes,
+    ...(derivedOwners ? { dispatchOwners: derivedOwners } : {}),
+    ...(source.itemsByBot ? { itemsByBot: source.itemsByBot } : {}),
+    ...(source.workByBot ? { workByBot: source.workByBot } : {}),
+    ...(source.worktreePsFailed === true ? { worktreePsFailed: true } : {}),
   }
 }
 
@@ -434,11 +902,44 @@ function isWatchdogMail(message: RawInboxMessage): boolean {
   return text.includes(WATCHDOG_MARKER) || text.includes(WATCHDOG_ESCALATE_MARKER)
 }
 
-/** The interrupted task's own chain, so an unrelated downstream reply is not read as a resume. */
-function chainChatIds(input: WatchdogScanInput, rootChatId: string): Set<string> {
-  const ids = new Set<string>([rootChatId])
+/**
+ * The interrupted task's own chain, walking downward from any depth: a coordinator that is itself a
+ * depth-1 / depth-2 session still reaches every descendant in its subtree.
+ */
+function chainChatIds(input: WatchdogScanInput, startChatId: string): Set<string> {
+  const ids = new Set<string>([startChatId])
+  const children = new Map<string, string[]>()
+  const link = (parent: string, child: string): void => {
+    if (parent === child) return
+    const rows = children.get(parent) ?? []
+    if (!rows.includes(child)) rows.push(child)
+    children.set(parent, rows)
+  }
+  const hasParentInfo = input.sessions.some((row) => textOf(row.parentChatId).length > 0)
   for (const row of input.sessions) {
-    if (row.rootChatId === rootChatId) ids.add(row.chatId)
+    const parent = textOf(row.parentChatId)
+    if (parent) link(parent, row.chatId)
+    // The flattened model always knows the tree root: rows rooted at the start chat are its subtree.
+    if (row.chatId !== startChatId && row.rootChatId === startChatId) link(startChatId, row.chatId)
+  }
+  const startRow = input.sessions.find((row) => row.chatId === startChatId)
+  if (!hasParentInfo && startRow && startRow.rootChatId !== startChatId) {
+    // No explicit parent links: deeper rows in the same root tree are the only subtree evidence.
+    for (const row of input.sessions) {
+      if (row.chatId === startChatId) continue
+      if (row.rootChatId === startRow.rootChatId && row.depth > startRow.depth) {
+        link(startChatId, row.chatId)
+      }
+    }
+  }
+  const queue = [startChatId]
+  while (queue.length > 0) {
+    const current = queue.shift() as string
+    for (const child of children.get(current) ?? []) {
+      if (ids.has(child)) continue
+      ids.add(child)
+      queue.push(child)
+    }
   }
   return ids
 }
@@ -450,19 +951,39 @@ function rootChatIdOf(input: WatchdogScanInput, chatId: string | null): string |
 }
 
 /**
- * Whether anything moved after the reset: a follow-up dispatch, a reply, or the interrupted
- * session speaking again. Only deterministic evidence counts — never a fuzzy timestamp.
+ * The session a quota mail's coordinator really is. A `to_handle=run:<id>` is not a chat: it is
+ * resolved through the dispatch owner (or the worker's own session root), never mailed as a chat.
+ */
+function coordinatorChatOf(
+  input: WatchdogScanInput,
+  message: RawInboxMessage,
+  dispatchId: string | null,
+  worker: RawWorker | null,
+): string | null {
+  const rawTo = textOf(message.to_handle)
+  const normalizedTo = normalizeSessionId(message.to_handle)
+  const toIsRun = /^run:/i.test(rawTo) || /^run:/i.test(normalizedTo ?? '')
+  if (!toIsRun) return normalizedTo ?? normalizeSessionId(message.from_handle)
+  const owner = resolveOwnerForDispatch(input, dispatchId)
+  const fromOwner = realChatId(owner?.chatId) ?? realChatId(owner?.rootChatId)
+  if (fromOwner) return fromOwner
+  const workerRow = worker ??
+    (textOf(message.run_id)
+      ? (input.workers.find((row) => textOf(row.runId) === textOf(message.run_id)) ?? null)
+      : null)
+  if (workerRow) {
+    const session = workerSessionOf(input, workerRow)
+    if (session) return rootChatIdOf(input, session) ?? session
+  }
+  return null
+}
+
+/**
+ * Whether anything moved after the reset: a reply, or the interrupted session speaking again. Only
+ * deterministic evidence counts — never a fuzzy timestamp.
  */
 function resumedSince(input: WatchdogScanInput, facts: QuotaFacts): boolean {
   const interruptedChat = facts.worker ? workerSessionOf(input, facts.worker) : null
-  for (const worker of input.workers) {
-    if (worker.dispatchId === facts.dispatchId) continue
-    const startedAt = worker.startedAt ?? 0
-    if (startedAt <= facts.resumeAt) continue
-    if (facts.taskId && worker.taskId === facts.taskId) return true
-    if (facts.dispatchId && worker.dispatchId.startsWith(`${facts.dispatchId}_`)) return true
-    if (interruptedChat && workerSessionOf(input, worker) === interruptedChat) return true
-  }
   const chain = facts.coordinator ? chainChatIds(input, facts.coordinator) : new Set<string>()
   for (const message of input.inbox) {
     if (message.id === facts.message.id) continue
@@ -494,26 +1015,282 @@ function resumedSince(input: WatchdogScanInput, facts: QuotaFacts): boolean {
   return false
 }
 
+/* ---------------------------------------------------------------- 2B evidence helpers */
+
+type HelperCandidate = {
+  dispatchId: string
+  taskId: string
+  runId: string
+  state: string
+  startedAt: number | null
+  workspace: string | null
+}
+
+/** Every dispatch we know of, from `worker-list` and from `worker-show` details not in the list. */
+function helperCandidates(input: WatchdogScanInput): HelperCandidate[] {
+  const byDispatch = new Map<string, HelperCandidate>()
+  for (const worker of input.workers) {
+    const detail = input.workerDetails[worker.dispatchId]
+    const detailWorker = recordOf(detail?.worker)
+    const detailDispatch = recordOf(detail?.dispatch)
+    byDispatch.set(worker.dispatchId, {
+      dispatchId: worker.dispatchId,
+      taskId: textOf(worker.taskId) || textOf(detailDispatch?.taskId),
+      runId:
+        textOf(worker.runId) || textOf(detailDispatch?.runId) || textOf(detailWorker?.runId),
+      state: workerStateOf(worker) || textOf(detailWorker?.state).toLowerCase(),
+      startedAt: workerStartedAtOf(input, worker),
+      workspace: workspacePathOf(worker.workspace),
+    })
+  }
+  for (const [dispatchId, detail] of Object.entries(input.workerDetails)) {
+    if (byDispatch.has(dispatchId)) continue
+    const detailWorker = recordOf(detail?.worker)
+    const detailDispatch = recordOf(detail?.dispatch)
+    const state = textOf(detailWorker?.state) || textOf(detailDispatch?.status)
+    byDispatch.set(dispatchId, {
+      dispatchId,
+      taskId: textOf(detailDispatch?.taskId),
+      runId: textOf(detailDispatch?.runId) || textOf(detailWorker?.runId),
+      state: state.toLowerCase(),
+      startedAt: startedAtOfDispatch(input, dispatchId),
+      workspace: null,
+    })
+  }
+  return [...byDispatch.values()]
+}
+
+function helperTookOver(candidate: HelperCandidate, resumeAt: number): boolean {
+  if (candidate.startedAt === null || candidate.startedAt <= resumeAt) return false
+  return ACTIVE_HELPER_STATES.has(candidate.state) || candidate.state === 'succeeded'
+}
+
+function isRetryOrFollowUpOf(input: WatchdogScanInput, dispatchId: string, target: string): boolean {
+  const detail = input.workerDetails[dispatchId]
+  const worker = input.workers.find((row) => row.dispatchId === dispatchId)
+  const sources: unknown[] = [detail?.dispatch, recordOf(worker), recordOf(detail)]
+  for (const source of sources) {
+    const record = recordOf(source)
+    if (!record) continue
+    if (textOf(record.retryOfDispatchId) === target) return true
+    if (textOf(record.followUpOf) === target) return true
+  }
+  return false
+}
+
+/** Strong evidence 1: an explicit retry / follow-up / handed-on chain names this dispatch. */
+function hasExplicitResumeChain(input: WatchdogScanInput, facts: QuotaFacts): boolean {
+  const target = facts.dispatchId
+  if (!target) return false
+  const oldWorker = facts.worker
+  const oldDetail = oldWorker ? input.workerDetails[oldWorker.dispatchId] : input.workerDetails[target]
+  if (oldDetail && textOf(oldDetail.handedOnTo)) return true
+  if (oldWorker && textOf(recordOf(oldWorker)?.handedOnTo)) return true
+  if (oldWorker && handedOnWorker(oldWorker, oldDetail)) return true
+  const dispatchIds = new Set<string>([
+    ...input.workers.map((row) => row.dispatchId),
+    ...Object.keys(input.workerDetails),
+  ])
+  for (const dispatchId of dispatchIds) {
+    if (dispatchId === target) continue
+    if (isRetryOrFollowUpOf(input, dispatchId, target)) return true
+  }
+  return false
+}
+
+function itemsOfDispatch(
+  input: WatchdogScanInput,
+  dispatchId: string | null,
+  owner: WatchdogDispatchOwner | null,
+): RawItem[] {
+  const items: RawItem[] = []
+  const seen = new Set<string>()
+  const push = (item: RawItem): void => {
+    if (seen.has(item.uid)) return
+    seen.add(item.uid)
+    items.push(item)
+  }
+  for (const rows of Object.values(input.itemsByBot ?? {})) {
+    for (const item of rows) {
+      const refs = (item.links ?? []).flatMap((link) =>
+        link.kind === 'dispatch' ? dispatchRefsOfLink(link) : [],
+      )
+      if (dispatchId && refs.includes(dispatchId)) push(item)
+      else if (owner?.itemUids?.includes(item.uid)) push(item)
+    }
+  }
+  return items
+}
+
+/** Strong evidence 2: the owning Item is closed, or a later helper took that same Item over. */
+function itemResumedEvidence(input: WatchdogScanInput, facts: QuotaFacts): boolean {
+  const owner = resolveOwnerForDispatch(input, facts.dispatchId)
+  if (owner?.itemClosed === true) return true
+  const items = itemsOfDispatch(input, facts.dispatchId, owner)
+  if (items.length === 0) return false
+  if (items.some((item) => CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()))) return true
+  const helpers = helperCandidates(input)
+  for (const item of items) {
+    const refs = new Set(
+      (item.links ?? []).flatMap((link) =>
+        link.kind === 'dispatch' ? dispatchRefsOfLink(link) : [],
+      ),
+    )
+    for (const helper of helpers) {
+      if (helper.dispatchId === facts.dispatchId) continue
+      if (!refs.has(helper.dispatchId)) continue
+      if (helperTookOver(helper, facts.resumeAt)) return true
+    }
+  }
+  return false
+}
+
+/** Strong evidence 3: a later active / succeeded helper carries the same taskId. */
+function taskResumedEvidence(input: WatchdogScanInput, facts: QuotaFacts): boolean {
+  if (!facts.taskId) return false
+  for (const helper of helperCandidates(input)) {
+    if (helper.dispatchId === facts.dispatchId) continue
+    if (helper.taskId !== facts.taskId) continue
+    if (helperTookOver(helper, facts.resumeAt)) return true
+  }
+  return false
+}
+
+/**
+ * Weak evidence: the same runId has a later active / succeeded helper (same workspace preferred). It
+ * is never proof the original task was replaced, so it only downgrades to a drawer-only info card.
+ */
+function weakCoveringHelper(
+  input: WatchdogScanInput,
+  facts: QuotaFacts,
+  worker: RawWorker | null,
+): HelperCandidate | null {
+  const runId = textOf(facts.message.run_id) || textOf(worker?.runId)
+  if (!runId) return null
+  const candidates = helperCandidates(input).filter(
+    (helper) =>
+      helper.dispatchId !== facts.dispatchId &&
+      helper.runId === runId &&
+      helperTookOver(helper, facts.resumeAt),
+  )
+  if (candidates.length === 0) return null
+  const rawWorkspace = worker ? workspacePathOf(worker.workspace) : null
+  const normalizedWorkspace = rawWorkspace ? normalizePathForCompare(rawWorkspace) : null
+  let pool = candidates
+  if (normalizedWorkspace) {
+    const sameWorkspace = candidates.filter(
+      (helper) =>
+        helper.workspace !== null &&
+        normalizePathForCompare(helper.workspace) === normalizedWorkspace,
+    )
+    if (sameWorkspace.length > 0) pool = sameWorkspace
+  }
+  return pool.reduce<HelperCandidate | null>((latest, helper) => {
+    if (latest === null) return helper
+    return (helper.startedAt ?? 0) > (latest.startedAt ?? 0) ? helper : latest
+  }, null)
+}
+
+function coveringActivityAtOf(input: WatchdogScanInput, covering: HelperCandidate): number {
+  const worker = input.workers.find((row) => row.dispatchId === covering.dispatchId)
+  const detail = input.workerDetails[covering.dispatchId]
+  let activity: number | null = null
+  if (worker) {
+    const session = workerSessionOf(input, worker)
+    const chat = session ? chatIndex(input).get(session) : undefined
+    activity = lastActivityOf(input, session, chat, worker)
+  }
+  const completedAt = stampOf(detail?.dispatch?.completedAt)
+  return Math.max(activity ?? 0, covering.startedAt ?? 0, completedAt ?? 0)
+}
+
+/* ---------------------------------------------------------------- 3A routing helpers */
+
+type RoutingCandidate = {
+  botName?: string | null
+  chatId?: string | null
+  rootChatId?: string | null
+  open?: boolean
+}
+
+type PickedRouting = { botName: string; chatId: string; rootChatId?: string }
+
+function pickRoutingCandidate(
+  input: WatchdogScanInput,
+  candidates: RoutingCandidate[],
+  chats: Map<string, RawChat>,
+): PickedRouting | null {
+  const usable: PickedRouting[] = []
+  for (const candidate of candidates) {
+    if (candidate.open === false) continue
+    const botName = textOf(candidate.botName)
+    const chatId = realChatId(candidate.chatId)
+    if (!botName || !chatId) continue
+    if (resolveOpenChatId(chatId, chats) === undefined) continue
+    usable.push({ botName, chatId, rootChatId: realChatId(candidate.rootChatId) })
+  }
+  // Prefer a real executor Bot's task sub-session; the zero-execution orchestrator is only a fallback
+  // candidate so the planner can name it in `routingFallbackReason` and refuse to mail it.
+  const executor = usable.find((candidate) => !isOrchestratorBotName(input, candidate.botName))
+  return executor ?? usable[0] ?? null
+}
+
+/**
+ * Why an execution-layer alert cannot be auto-nudged: it needs a real non-orchestrator executor Bot's
+ * unclosed sub-session (`routingBotName && routingBotName !== orchestratorBotName && routingChatId`).
+ * Shared by the scan (so the fallback text survives every 15s refresh) and the planner.
+ */
+function invalidExecutionRouting(
+  routing: { botName?: string | null; chatId?: string | null },
+  orchestratorBotName: string | null | undefined,
+): { reason: string; hint: string } | null {
+  const botName = textOf(routing.botName)
+  const chatId = realChatId(routing.chatId)
+  const orchestratorName = textOf(orchestratorBotName)
+  const sameAsOrchestrator =
+    botName.length > 0 &&
+    orchestratorName.length > 0 &&
+    botName.toLowerCase() === orchestratorName.toLowerCase()
+  if (chatId && botName.length > 0 && !sameAsOrchestrator) return null
+  return {
+    reason: sameAsOrchestrator
+      ? `唯一候选是零执行编排 Bot（${botName}），已拒绝向编排 Bot Home Chat 自动催办`
+      : '未能定位归属执行子会话',
+    hint: '未能定位归属执行子会话，已暂停自动催办；可在抽屉手动点击交由编排 Bot 新建对话转派。',
+  }
+}
+
 function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
   const orchestratorChats = new Set(input.orchestratorChatIds.map((id) => id.toLowerCase()))
+  const staleMs = Math.max(1, options.staleHours) * HOUR_MS
   for (const message of input.inbox) {
     if ((message.type ?? '').trim().toLowerCase() !== 'escalation') continue
-    const payload = payloadOf(message.body)
+    const payload = payloadOf(message)
     const text = `${message.subject ?? ''}\n${message.body ?? ''}`
     if (!looksLikeUsageLimit(payload, text)) continue
     const resumeAt = resumeTimeOf(payload, text)
     if (resumeAt === null) continue
     if (options.now < resumeAt + WATCHDOG_RESUME_BUFFER_MS) continue
+    // An inbox keeps months of history: a limit that reset days ago is settled history, not a finding.
+    if (options.now - resumeAt > Math.max(72 * HOUR_MS, staleMs * 3)) continue
 
-    const dispatchId =
+    let dispatchId =
       textOf(payload?.dispatchId ?? payload?.dispatch_id) || (text.match(/ctx_[A-Za-z0-9_-]+/)?.[0] ?? '')
     const taskId = textOf(payload?.taskId ?? payload?.task_id) || (text.match(/task_[A-Za-z0-9_-]+/)?.[0] ?? '')
+    if (!dispatchId && textOf(message.run_id)) {
+      const byRun = input.workers.filter((row) => textOf(row.runId) === textOf(message.run_id))
+      // Prefer a stopped worker: an active helper in the same run is the covering attempt, not the
+      // interrupted dispatch this quota mail is about.
+      const stopped = byRun.find((row) => STOPPED_WORKER_STATES.has(workerStateOf(row)))
+      const match = stopped ?? byRun[0]
+      if (match) dispatchId = match.dispatchId
+    }
     const worker = dispatchId ? (input.workers.find((row) => row.dispatchId === dispatchId) ?? null) : null
     if (worker && !STOPPED_WORKER_STATES.has(workerStateOf(worker))) continue
 
-    const coordinator = normalizeSessionId(message.to_handle) ?? normalizeSessionId(message.from_handle)
+    const coordinator = coordinatorChatOf(input, message, dispatchId || null, worker)
     const facts: QuotaFacts = {
       message,
       resumeAt,
@@ -522,13 +1299,7 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
       coordinator,
       worker,
     }
-    if (resumedSince(input, facts)) continue
 
-    const unverifiable = (worker?.liveness ?? '').trim().toLowerCase() === 'unverifiable'
-    const remediationMode: WatchdogRemediationMode = unverifiable
-      ? 'escalate_only'
-      : 'auto_orchestrator_resume'
-    const stateWord = worker ? `停在 ${workerStateOf(worker)}` : '已不存在'
     const workerSession = worker ? workerSessionOf(input, worker) : null
     const workerRow = workerSession
       ? input.sessions.find((row) => row.chatId === workerSession)
@@ -554,29 +1325,109 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
     ) {
       continue
     }
-    const routedBot = downstream?.botName ?? downstream?.botId ?? null
-    const downstreamChatId = resolveOpenChatId(downstream?.chatId, chats)
-    const coordinatorChatId = resolveOpenChatId(
-      coordinator && orchestratorChats.has(coordinator) ? coordinator : null,
+
+    // Strong evidence: someone provably took the task over — the alert is simply gone.
+    if (hasExplicitResumeChain(input, facts)) continue
+    if (itemResumedEvidence(input, facts)) continue
+    if (taskResumedEvidence(input, facts)) continue
+    if (resumedSince(input, facts)) continue
+
+    // Weak evidence: a later helper in the same run tree. Never proof on its own, so it downgrades to
+    // a low-noise info card that expires on its own once that covering activity is old enough.
+    const covering = weakCoveringHelper(input, facts, worker)
+    if (covering) {
+      const coveringActivityAt = coveringActivityAtOf(input, covering)
+      if (options.now - coveringActivityAt > Math.max(24 * HOUR_MS, staleMs)) continue
+    }
+
+    const unverifiable = (worker?.liveness ?? '').trim().toLowerCase() === 'unverifiable'
+    const owner = resolveOwnerForDispatch(input, dispatchId)
+    const ownerCandidate: RoutingCandidate | null = owner
+      ? {
+          botName: textOf(owner.botName) || botNameOfId(input, owner.botId),
+          chatId: owner.chatId,
+          rootChatId: owner.rootChatId,
+          open: owner.chatOpen !== false,
+        }
+      : null
+    const rowCandidate = (row: WatchdogSession | undefined): RoutingCandidate | null =>
+      row
+        ? {
+            botName: row.botName ?? row.botId,
+            chatId: row.chatId,
+            rootChatId: row.rootChatId,
+            open: row.closed !== true,
+          }
+        : null
+    const routing = pickRoutingCandidate(
+      input,
+      [ownerCandidate, rowCandidate(workerRow), rowCandidate(coordinatorRow)].filter(
+        (candidate): candidate is RoutingCandidate => candidate !== null,
+      ),
       chats,
     )
-    // `routingBotName` and `routingChatId` are a pair: never pair one bot's name with another chat.
-    const routingFields =
-      downstream && routedBot && downstreamChatId
-        ? {
-            routingBotName: routedBot,
-            targetBotName: routedBot,
-            routingChatId: downstreamChatId,
-          }
-        : coordinatorChatId
-          ? { routingChatId: coordinatorChatId }
-          : {}
-    const escalateChatId = resolveOpenChatId(downstream?.rootChatId, chats) ?? coordinatorChatId
+    const coordinatorReal = realChatId(coordinator)
+    const coordinatorChatId = resolveOpenChatId(
+      coordinatorReal && orchestratorChats.has(coordinatorReal) ? coordinatorReal : null,
+      chats,
+    )
+    const escalateChatId =
+      resolveOpenChatId(realChatId(owner?.rootChatId) ?? realChatId(downstream?.rootChatId), chats) ??
+      coordinatorChatId
+    const targetChatId = coordinatorReal ?? routing?.chatId ?? escalateChatId
+
+    const workerState = worker ? workerStateOf(worker) : ''
+    const terminalState = worker ? terminalStateOf(worker, input.workerDetails[worker.dispatchId]) : ''
+
+    if (covering) {
+      const severity = 'info' as const
+      const coveringId = covering.dispatchId
+      alerts.push({
+        id: `quota_resume_overdue:${dispatchId || taskId || message.id}`,
+        kind: 'quota_resume_overdue',
+        subKind: 'quota_resume_overdue',
+        severity,
+        title: `额度恢复未续跑（已有后续助手）：${dispatchId || taskId || message.id}`,
+        detail: `额度限流已于 ${new Date(resumeAt).toISOString()} 恢复，但同任务树已有后续运行/成功助手（${coveringId}），已暂停自动催办，请确认原限流任务是否已被替代。`,
+        humanHint: `同任务树已有后续运行/成功助手（${coveringId}），已暂停自动催办，请确认原限流任务是否已被替代。`,
+        remediationMode: 'drawer_only',
+        coveringDispatchId: coveringId,
+        stateSignature: [
+          'quota_resume_overdue',
+          dispatchId || '',
+          severity,
+          workerState,
+          terminalState,
+          coveringId,
+        ].join('|'),
+        ...(targetChatId ? { targetChatId } : {}),
+        ...(escalateChatId ? { escalateChatId } : {}),
+        ...(routing
+          ? {
+              routingBotName: routing.botName,
+              routingChatId: routing.chatId,
+              targetBotName: routing.botName,
+            }
+          : {}),
+        ...(dispatchId ? { dispatchId } : {}),
+        detectedAt: options.now,
+        attempts: 0,
+        maxAttempts: WATCHDOG_MAX_ATTEMPTS,
+        status: 'open',
+      })
+      continue
+    }
+
+    const remediationMode: WatchdogRemediationMode = unverifiable
+      ? 'escalate_only'
+      : 'auto_orchestrator_resume'
+    const severity = 'critical' as const
+    const stateWord = worker ? `停在 ${workerState}` : '已不存在'
     alerts.push({
       id: `quota_resume_overdue:${dispatchId || taskId || message.id}`,
       kind: 'quota_resume_overdue',
       subKind: 'quota_resume_overdue',
-      severity: 'critical',
+      severity,
       title: `额度恢复未续跑：${dispatchId || taskId || message.id}`,
       detail: [
         `额度限流已于 ${new Date(resumeAt).toISOString()} 恢复（含 ${WATCHDOG_RESUME_BUFFER_MS / 60_000} 分钟缓冲），`,
@@ -589,9 +1440,23 @@ function quotaAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wa
         ? '额度已恢复，但这个 Worker 之后没有新的派发或回信；可一键交给编排 Bot 核实是否还需续跑，插件不会自动重派。'
         : '额度已恢复但之后没有新的派发或回信；可一键交给编排 Bot 核实是否还需续跑，插件不会自动重派。',
       remediationMode,
-      ...(coordinator ? { targetChatId: coordinator } : {}),
+      stateSignature: [
+        'quota_resume_overdue',
+        dispatchId || '',
+        severity,
+        workerState,
+        terminalState,
+        '',
+      ].join('|'),
+      ...(targetChatId ? { targetChatId } : {}),
       ...(escalateChatId ? { escalateChatId } : {}),
-      ...routingFields,
+      ...(routing
+        ? {
+            routingBotName: routing.botName,
+            routingChatId: routing.chatId,
+            targetBotName: routing.botName,
+          }
+        : {}),
       ...(dispatchId ? { dispatchId } : {}),
       detectedAt: options.now,
       attempts: 0,
@@ -647,7 +1512,7 @@ function lastActivityOf(
     chat?.lastActivityAt,
     agentActivityOf(input, session),
     paneActivityOf(input, detail),
-    worker.startedAt,
+    workerStartedAtOf(input, worker),
     detail?.dispatch?.lastHeartbeatAt,
     detail?.dispatch?.progressUpdatedAt,
     detail?.projection?.evidence?.lastObservedAt,
@@ -662,26 +1527,45 @@ function lastActivityOf(
   return latest
 }
 
+/** Whether `worker-show` says the worker is legitimately waiting on an agent (never stalled). */
+function hasAgentWait(detail: RawWorkerShow | undefined): boolean {
+  const wait = detail?.observation?.agentWait
+  return wait !== undefined && wait !== null && wait !== false && wait !== ''
+}
+
 function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
   for (const worker of input.workers) {
     const state = workerStateOf(worker)
     const liveness = (worker.liveness ?? 'live').trim().toLowerCase()
-    const terminalState = (worker.terminalState ?? '').trim().toLowerCase()
     const detail = input.workerDetails[worker.dispatchId]
+    const terminalState = terminalStateOf(worker, detail)
     const session = workerSessionOf(input, worker)
+    const sessionRow = session ? input.sessions.find((row) => row.chatId === session) : undefined
+    const owner = resolveOwnerForDispatch(input, worker.dispatchId)
+    const ownerBotName = textOf(owner?.botName) || botNameOfId(input, owner?.botId)
+    const ownerChatId = realChatId(owner?.chatId)
+    const targetChatId = ownerChatId ?? realChatId(session) ?? realChatId(owner?.rootChatId)
+    const targetBotName = ownerBotName || textOf(sessionRow?.botName)
     const rootChatId = rootChatIdOf(input, session)
     // The escalation target passes the same guard as every other routed id: a closed chat takes no mail.
-    const escalateChatId = resolveOpenChatId(rootChatId, chats)
+    const escalateChatId = resolveOpenChatId(
+      realChatId(owner?.rootChatId) ?? realChatId(rootChatId) ?? ownerChatId,
+      chats,
+    )
     const chat = session ? chats.get(session) : undefined
     const lastActivityAt = lastActivityOf(input, session, chat, worker)
     const silentFor = lastActivityAt === null ? null : options.now - lastActivityAt
+    const retainedReason = retainedReasonOf(worker, detail)
+    const workerSignature = (subKind: WatchdogAlert['subKind']): string =>
+      [subKind, worker.dispatchId, state, terminalState, liveness, retainedReason].join('|')
     const base = {
       id: `worker_stalled_or_orphan:${worker.dispatchId}`,
       kind: 'worker_stalled_or_orphan' as const,
       dispatchId: worker.dispatchId,
-      ...(session ? { targetChatId: session } : {}),
+      ...(targetChatId ? { targetChatId } : {}),
+      ...(targetBotName ? { targetBotName } : {}),
       ...(escalateChatId ? { escalateChatId } : {}),
       detectedAt: options.now,
       attempts: 0,
@@ -693,6 +1577,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
       // A succeeded worker whose terminal a follow-up dispatch took over is settled history, not a
       // live unknown: it must not raise the red line, accumulate cycles, or trigger a delegation.
       // `release_unknown` stays a red line on its own, so it is never suppressed here.
+      if (isHarmlessAbandonedResidual(input, worker, detail)) continue
       if (liveness === 'unverifiable' && terminalState !== 'release_unknown' && handedOnWorker(worker, detail)) {
         continue
       }
@@ -700,6 +1585,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
         ...base,
         subKind: 'unverifiable_worker',
         severity: 'critical',
+        stateSignature: workerSignature('unverifiable_worker'),
         title: `Worker 存活未知：${worker.dispatchId}`,
         detail: `dispatch ${worker.dispatchId} 的存活状态无法核实（liveness=${liveness || 'unknown'}，terminalState=${terminalState || 'unknown'}），属红线：插件不会盲杀或自动重派。`,
         humanHint:
@@ -715,6 +1601,7 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
         ...base,
         subKind: 'reclaimable_worker',
         severity: 'warning',
+        stateSignature: workerSignature('reclaimable_worker'),
         title: `可安全释放的残留 Worker：${worker.dispatchId}`,
         detail: `dispatch ${worker.dispatchId} 已终结（state=${state || 'unknown'}）且终端标记为 reclaimable，可直接 worker-release，不涉及代码或分支。`,
         remediationMode: 'auto_release_worker',
@@ -722,11 +1609,17 @@ function workerAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): W
       continue
     }
 
-    if (LIVE_WORKER_STATES.has(state) && silentFor !== null && silentFor > WATCHDOG_STALL_MS) {
+    if (
+      !hasAgentWait(detail) &&
+      LIVE_WORKER_STATES.has(state) &&
+      silentFor !== null &&
+      silentFor > WATCHDOG_STALL_MS
+    ) {
       alerts.push({
         ...base,
         subKind: 'stalled_worker',
         severity: 'critical',
+        stateSignature: workerSignature('stalled_worker'),
         title: `Worker 疑似僵死：${worker.dispatchId}`,
         detail: `dispatch ${worker.dispatchId} 仍为 ${state}，但已 ${Math.round(silentFor / 60_000)} 分钟没有输出，属红线：需人工核实后再决定终止或重派。`,
         humanHint: '运行长时间无新输出；可一键交给编排 Bot 查看日志并决定停止或续跑。',
@@ -751,7 +1644,7 @@ function worktreeAgentEvidenceOf(
   // agent is traced back to the bot conversation that spawned it. Pane keys are compared folded, so a
   // differently-cased chat id still matches.
   const marker = `structured-agent-session-${session.chatId.toLowerCase()}:`
-  const paths = new Set(session.workspacePaths ?? [])
+  const paths = new Set((session.workspacePaths ?? []).map((path) => normalizePathForCompare(path)))
   const ownPanes = new Set<string>()
   const dedicatedWorktreeIds = new Set<string>()
   let busy = false
@@ -772,7 +1665,7 @@ function worktreeAgentEvidenceOf(
     // A dedicated sub-worktree belongs to this session alone, so its whole folder is evidence (that is
     // how a Worker running in it without its own session row is still seen).
     const dedicated = worktree.isMainWorktree !== true && worktree.botHome !== true
-    const path = (worktree.path ?? '').trim()
+    const path = normalizePathForCompare(worktree.path ?? '')
     const agents = worktree.agents ?? []
     const ownAgents = agents.filter(matchesSession)
     const ownedPath = dedicated && path.length > 0 && paths.has(path)
@@ -818,11 +1711,20 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     const owner = input.sessions.find((row) => row.chatId === sessionId)
     // Never mail into a chat that is already closed: the unbind lands on the orchestrator home instead.
     const routingChatId = resolveOpenChatId(owner?.rootChatId ?? sessionId, chats)
+    const ownerItemStatuses = [...(owner?.itemStatuses ?? [])].sort()
     alerts.push({
       id: `orphan_chat_or_item:stale_binding:${sessionId ?? 'unknown'}:${target}`,
       kind: 'orphan_chat_or_item',
       subKind: 'stale_binding',
       severity: 'warning',
+      stateSignature: [
+        'stale_binding',
+        sessionId ?? '',
+        String(ownerItemStatuses.length),
+        ownerItemStatuses.join(','),
+        String(owner?.activeWorkerCount ?? 0),
+        textOf(binding.status).toLowerCase(),
+      ].join('|'),
       title: `失效绑定：${target}`,
       detail: `绑定表里 ${sessionId ?? '（未知会话）'} 仍指向已关闭会话 ${target}${binding.subject ? `（${binding.subject}）` : ''}，需要解绑。`,
       humanHint: '绑定表里还挂着一个已经关闭的会话；可一键交给编排 Bot 解绑，不会重开或删除任何会话。',
@@ -843,6 +1745,23 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     // Every routed id passes this guard: a closed chat takes no mail, so the finding goes to the
     // orchestrator home (or a `--chat new` delegation) instead of a permanently refused send.
     const escalateChatId = resolveOpenChatId(session.rootChatId, chats)
+    const openItemCount = session.itemStatuses.length
+    const itemStatusSummary = [...session.itemStatuses].sort().join(',')
+    const activeBinding = input.bindings.find(
+      (binding) =>
+        normalizeSessionId(binding.targetChatId) === session.chatId &&
+        !INACTIVE_BINDING_STATUSES.has((binding.status ?? '').trim().toLowerCase()),
+    )
+    const bindingStatus = activeBinding ? textOf(activeBinding.status).toLowerCase() : ''
+    const chatSignature = (subKind: WatchdogAlert['subKind']): string =>
+      [
+        subKind,
+        session.chatId,
+        String(openItemCount),
+        itemStatusSummary,
+        String(session.activeWorkerCount),
+        bindingStatus,
+      ].join('|')
     const base = {
       kind: 'orphan_chat_or_item' as const,
       targetChatId: session.chatId,
@@ -862,6 +1781,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         id: `orphan_chat_or_item:downstream_needs_you:${session.chatId}`,
         subKind: 'downstream_needs_you',
         severity: 'warning',
+        stateSignature: chatSignature('downstream_needs_you'),
         title: `下游误设待你确认：${session.botName ?? session.chatId}`,
         detail: `下游会话 ${session.chatId} 存在 needs-you Item「${session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
         humanHint: '下游把等你拍板的问题留在了自己会话里；可一键交给编排 Bot 改回 planned 并把问题转达给你。',
@@ -875,11 +1795,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     // `waiting_bot`, …) means the orchestrator is normally waiting on a person or a bot. Such a
     // keepalive is never an orphan just because it has been silent for a few hours; only an upstream
     // that is really gone, or a silent chat nobody binds, may be cleaned up.
-    const activelyBound = input.bindings.some(
-      (binding) =>
-        normalizeSessionId(binding.targetChatId) === session.chatId &&
-        !INACTIVE_BINDING_STATUSES.has((binding.status ?? '').trim().toLowerCase()),
-    )
+    const activelyBound = activeBinding !== undefined
     const upstreamOpen = !session.rootClosed && !session.rootReclaimed
     const hasOpenItem = session.itemStatuses.length > 0
     const silentOnlyKeepalive =
@@ -917,6 +1833,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         id: `orphan_chat_or_item:orphan_downstream_chat:${session.chatId}`,
         subKind: 'orphan_downstream_chat',
         severity: 'warning',
+        stateSignature: chatSignature('orphan_downstream_chat'),
         title: `残留下游会话：${session.botName ?? session.chatId}`,
         detail: upstreamGone
           ? `下游会话 ${session.chatId} 的上游任务已${session.rootClosed ? '关闭' : '回收'}，它仍未关闭，需要清理。`
@@ -948,6 +1865,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         id: `orphan_chat_or_item:ghost_in_progress:${session.chatId}`,
         subKind: 'ghost_in_progress',
         severity: 'critical',
+        stateSignature: chatSignature('ghost_in_progress'),
         title: `假忙 Item：${session.botName ?? session.chatId}`,
         detail: `会话 ${session.chatId} 的 Item「${session.itemTitles[session.itemStatuses.indexOf('in_progress')] ?? ''}」处于 in_progress，但关联树没有活跃 Worker 且已超过 15 分钟无活动，属红线。`,
         humanHint: '任务标为进行中但已无活跃 Worker；可一键交给编排 Bot 核实并修正状态。',
@@ -964,11 +1882,22 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
  * A worker that still owns its worktree: anything not settled or stopped, plus a worker whose
  * liveness could not be verified (killing or reclaiming that one would be blind).
  */
-function holdsWorktree(worker: RawWorker): boolean {
+function holdsWorktree(input: WatchdogScanInput, worker: RawWorker): boolean {
+  if (isHarmlessAbandonedResidual(input, worker, input.workerDetails[worker.dispatchId])) return false
   const liveness = (worker.liveness ?? 'live').trim().toLowerCase()
   if (liveness === 'unverifiable') return true
   const state = workerStateOf(worker)
   return !SETTLED_WORKER_STATES.has(state) && !STOPPED_WORKER_STATES.has(state)
+}
+
+function gitProbeOf(input: WatchdogScanInput, path: string): GitProbe | undefined {
+  const exact = input.gitProbes[path]
+  if (exact) return exact
+  const target = normalizePathForCompare(path)
+  for (const [key, probe] of Object.entries(input.gitProbes)) {
+    if (normalizePathForCompare(key) === target) return probe
+  }
+  return undefined
 }
 
 function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
@@ -977,16 +1906,17 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
   const staleMs = Math.max(WORKTREE_MIN_STALE_HOURS, options.staleHours) * 3_600_000
   const busyPaths = new Set(
     input.workers
-      .filter((worker) => holdsWorktree(worker))
+      .filter((worker) => holdsWorktree(input, worker))
       .map((worker) => workspacePathOf(worker.workspace))
-      .filter((path): path is string => Boolean(path)),
+      .map((path) => (path ? normalizePathForCompare(path) : ''))
+      .filter((path) => path.length > 0),
   )
 
   for (const worktree of input.worktrees) {
     const path = (worktree.path ?? '').trim()
     if (path.length === 0) continue
     if (worktree.isMainWorktree === true || worktree.botHome === true) continue
-    if (busyPaths.has(path)) continue
+    if (busyPaths.has(normalizePathForCompare(path))) continue
     const worktreeAgents = worktree.agents ?? []
     const agentRows = input.agents.filter((agent) => (agent.worktreeId ?? '') === worktree.worktreeId)
     // A folder Orca never opened a session in is not this plugin's business.
@@ -1018,7 +1948,7 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
       if (options.now - Math.max(...activities) <= staleMs) continue
     }
 
-    const probe = input.gitProbes[path]
+    const probe = gitProbeOf(input, path)
     // A ghost gone from disk, or a confirmed non-Git folder, is not an orphan worktree to report:
     // skip it so it is never mislabeled「无上游分支」.
     if (probe?.missing) continue
@@ -1041,11 +1971,24 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
       id: `orphan_worktree:${path}`,
       kind: 'orphan_worktree',
       subKind: 'orphan_worktree',
-      severity: 'warning',
+      // 4A: a leftover worktree is a drawer-only, low-noise finding: never auto-nudged, escalated,
+      // auto-delegated, notified or counted into the red dot.
+      severity: 'info',
+      stateSignature: [
+        'orphan_worktree',
+        normalizePathForCompare(path),
+        String(probe?.isRepo ?? ''),
+        textOf(worktree.branch),
+        String(probe?.isDirty === true),
+        String(probe?.changedFiles?.length ?? 0),
+        String(probe?.aheadCount ?? 0),
+        [...openAgentStates].sort().join(','),
+      ].join('|'),
       title: `残留 Worktree：${branch}`,
       detail: `${path}（${branch}）无活跃 Worker、无未关闭会话关联，当前${verdict}。红线项：插件绝不自动删除任何 worktree 或分支。`,
-      humanHint: '无活跃任务关联的独立工作树；不会自动委派或清理，可按需一键交给编排 Bot 核查是否已合入。',
-      remediationMode: 'escalate_only',
+      humanHint:
+        '无活跃任务关联的独立工作树；仅在抽屉展示，不会自动催办、升级或清理，可按需手动交给编排 Bot 核查是否已合入。',
+      remediationMode: 'drawer_only',
       worktreePath: path,
       detectedAt: options.now,
       attempts: 0,
@@ -1094,6 +2037,14 @@ function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOpt
         kind: 'orphan_chat_or_item',
         subKind: 'reply_arrived_unrelayed',
         severity: 'warning',
+        stateSignature: [
+          'reply_arrived_unrelayed',
+          root.chatId,
+          String(root.itemStatuses.length),
+          [...root.itemStatuses].sort().join(','),
+          String(root.activeWorkerCount),
+          '',
+        ].join('|'),
         title: `回信未转达：${root.botName ?? root.chatId}`,
         detail: `下游会话 ${from} 回了信${message.subject ? `（${message.subject}）` : ''}，已超过 ${Math.round(REPLY_UNRELAYED_SILENT_MS / 60_000)} 分钟未转达给 owner，请${root.botName ?? '编排 Bot'}补传回信。`,
         humanHint: '下游已经回信，但结论一直没转达给你；可一键交给编排 Bot 补传（不会改写下游的原始结论）。',
@@ -1115,7 +2066,7 @@ function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOpt
 
 /* ------------------------------------------------------------------ the scan */
 
-const SEVERITY_RANK: Record<WatchdogAlert['severity'], number> = { critical: 0, warning: 1 }
+const SEVERITY_RANK: Record<WatchdogAlert['severity'], number> = { critical: 0, warning: 1, info: 2 }
 const SUBKIND_ORDER: WatchdogSubKind[] = [
   'quota_resume_overdue',
   'reclaimable_worker',
@@ -1142,18 +2093,79 @@ export function scanWatchdog(input: WatchdogScanInput, options: WatchdogScanOpti
   for (const alert of found) {
     if (!unique.has(alert.id)) unique.set(alert.id, alert)
   }
-  return [...unique.values()].sort(
-    (left, right) =>
-      SEVERITY_RANK[left.severity] - SEVERITY_RANK[right.severity] ||
-      SUBKIND_ORDER.indexOf(left.subKind) - SUBKIND_ORDER.indexOf(right.subKind) ||
-      left.id.localeCompare(right.id),
+  const alerts = [...unique.values()]
+  // Persist the execution-layer fallback text at scan time: `applyWatchdogState` re-applies fresh scan
+  // alerts every 15s, so a planner-only fallback would be wiped before the user sees it.
+  const orchestratorName = resolveBot(input.bots, input.orchestratorBot)?.name ?? input.orchestratorBot
+  if (textOf(orchestratorName).length > 0) {
+    for (const alert of alerts) {
+      if (!EXECUTION_LAYER_MODES.has(alert.remediationMode)) continue
+      const fallback = invalidExecutionRouting(
+        { botName: alert.routingBotName, chatId: alert.routingChatId },
+        orchestratorName,
+      )
+      if (!fallback) continue
+      alert.routingFallbackReason = fallback.reason
+      alert.humanHint = fallback.hint
+    }
+  }
+  return alerts.sort(compareWatchdogAlerts)
+}
+
+function compareWatchdogAlerts(left: WatchdogAlert, right: WatchdogAlert): number {
+  return (
+    SEVERITY_RANK[left.severity] - SEVERITY_RANK[right.severity] ||
+    SUBKIND_ORDER.indexOf(left.subKind) - SUBKIND_ORDER.indexOf(right.subKind) ||
+    left.id.localeCompare(right.id)
   )
 }
 
-/** The view both surfaces read: counts derived from the alerts, never stored. */
+/**
+ * The stable semantic state signature: what a permanent「不再提醒」is bound to. Volatile per-cycle
+ * fields (relative durations, timestamps, attempts) are never part of it; a real change to the
+ * underlying facts (a new dirty file, an unpushed commit, a new covering dispatch) changes it and
+ * revives the alert.
+ */
+export function watchdogStateSignature(alert: WatchdogAlert): string {
+  if (alert.stateSignature) return alert.stateSignature
+  switch (alert.subKind) {
+    case 'orphan_worktree':
+      return [
+        'orphan_worktree',
+        normalizePathForCompare(alert.worktreePath ?? ''),
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+      ].join('|')
+    case 'quota_resume_overdue':
+      return [
+        'quota_resume_overdue',
+        alert.dispatchId ?? '',
+        alert.severity,
+        '',
+        '',
+        alert.coveringDispatchId ?? '',
+      ].join('|')
+    case 'unverifiable_worker':
+    case 'reclaimable_worker':
+    case 'stalled_worker':
+      return [alert.subKind, alert.dispatchId ?? '', '', '', '', ''].join('|')
+    default:
+      return [alert.subKind, alert.targetChatId ?? '', '', '', '', ''].join('|')
+  }
+}
+
+/**
+ * The view both surfaces read: counts derived from the alerts, never stored.
+ * `counts.total` is strictly `critical + warning` (never includes the `info` drawer tier), and
+ * `permanentlyIgnoredCount` only names permanent ignores — never the 24h `ignoredUntil` ones.
+ */
 export function watchdogView(
   alerts: WatchdogAlert[],
-  options: { enabled: boolean; lastScanAt: number | null },
+  options: { enabled: boolean; lastScanAt: number | null; state?: WatchdogState },
 ): WatchdogView {
   // A project the watchdog has already handled on its own — or is silently cooling down before a
   // second attempt — is not something a person needs to see. Hiding `auto_dispatched` here keeps the
@@ -1162,18 +2174,29 @@ export function watchdogView(
   // reappears the moment it escalates to `circuit_broken`. `delegated` is hidden for the same reason:
   // a person just handed it to the orchestrator, so the red dot must not keep nagging while it is
   // being fixed. `open` / `escalated` / `circuit_broken` and a manually `ignored` alert stay visible.
-  const visible = alerts.filter(
-    (alert) => alert.status !== 'auto_dispatched' && alert.status !== 'delegated',
-  )
+  const state = options.state ?? {}
+  const isPermanentlyIgnored = (alert: WatchdogAlert): boolean => {
+    const entry = state[alert.id]
+    if (!entry?.permanentlyIgnoredSignature) return false
+    return entry.permanentlyIgnoredSignature === watchdogStateSignature(alert)
+  }
+  const visible = alerts
+    .filter(
+      (alert) =>
+        alert.status !== 'auto_dispatched' &&
+        alert.status !== 'delegated' &&
+        !isPermanentlyIgnored(alert),
+    )
+    .sort(compareWatchdogAlerts)
+  const critical = visible.filter((alert) => alert.severity === 'critical').length
+  const warning = visible.filter((alert) => alert.severity === 'warning').length
+  const info = visible.filter((alert) => alert.severity === 'info').length
   return {
     enabled: options.enabled,
     lastScanAt: options.lastScanAt,
     alerts: visible,
-    counts: {
-      total: visible.length,
-      critical: visible.filter((alert) => alert.severity === 'critical').length,
-      warning: visible.filter((alert) => alert.severity === 'warning').length,
-    },
+    counts: { total: critical + warning, critical, warning, info },
+    permanentlyIgnoredCount: alerts.filter(isPermanentlyIgnored).length,
   }
 }
 
@@ -1185,65 +2208,71 @@ export type DelegationMode = 'manual' | 'auto'
 /**
  * What the drawer's「交给 <编排 Bot> 处理」button — and A1's auto-delegation — send. It is a *standard*
  * orchestration task, never a `[task-flow:watchdog]` silent self-heal nudge, so the orchestrator opens
- * a real「推进中」task, routes it to whichever specialist bot fits, and reports back. The text never
- * names a bot (the caller addresses the configured orchestrator) and never carries a watchdog marker.
- * `auto` adds A1's explicit action boundary: read-only first, and close the case only when the process
- * is truly gone and nothing would be lost — never delete code or a worktree.
+ * a real「推进中」task and routes it to whichever specialist bot fits. The orchestrator is a
+ * zero-execution coordinator: every mode tells it not to run underlying Worker/Git CLI commands and to
+ * delegate the concrete read-only check, resume or lossless closeout to an executor Bot instead. The
+ * text never names a bot (the caller addresses the configured orchestrator) and never carries a
+ * watchdog marker.
  */
 export function buildDelegationToOrchestrator(
   alert: WatchdogAlert,
   options: { mode?: DelegationMode } = {},
 ): { subject: string; body: string } {
-  const draft = delegationDraft(alert, options.mode ?? 'manual')
+  const mode = options.mode ?? 'manual'
+  const draft = delegationDraft(alert, mode)
   // The board sends as `plugin:task-flow`, which has no inbox. Orca still auto-attaches a
   // `[Reply: orca orchestration reply --id …]` hint to such mail, and a bot that follows it only
   // produces an "unreachable sender" error the owner then sees — so every delegation says not to.
   return { subject: draft.subject, body: `${draft.body}\n\n${NO_REPLY_HINT}` }
 }
 
+/** The pure orchestration-layer boundary shared by every delegation branch. */
+const ORCHESTRATION_BOUNDARY =
+  '请勿直接执行底层 Worker/Git CLI 命令，也不要自行终止、重派或结案；请结合上下文研判，并将具体的只读核查、续跑或无损结案转派给对应执行 Bot（如项目经理），由执行 Bot 遵守不强杀未知进程、不删未提交代码的安全边界。'
+
 function delegationDraft(alert: WatchdogAlert, mode: DelegationMode): { subject: string; body: string } {
   if (mode === 'auto') {
     if (alert.subKind === 'unverifiable_worker') {
       return {
         subject: `只读排查连续 2 个巡检周期存活未知的 Worker ${alert.dispatchId ?? ''}`,
-        body: `这是连续 2 个巡检周期都发现的存活未知 Worker（dispatch ${alert.dispatchId ?? ''}）：${alert.detail} 请先只读核查：它属于哪个任务、目前是否还在运行、对应工作区是否有未提交或未推送改动（可查 worker-show / worker-read 与 git 状态）。动作边界：只有在确认进程已彻底退出、原任务不再需要继续且没有任何残留未提交/未推送改动时，才允许执行 worker-stop（若返回 stop_unknown 则 worker-abandon）安全结案并汇报结果，严禁删除任何代码或 worktree。只要它仍在运行、仍有残留改动或存在任何不确定，就一律不要动手结案，直接整理清晰现状与可选方案让我拍板。`,
+        body: `这是连续 2 个巡检周期都发现的存活未知 Worker（dispatch ${alert.dispatchId ?? ''}）：${alert.detail} ${ORCHESTRATION_BOUNDARY}请让执行 Bot 只读核查：它属于哪个任务、目前是否还在运行、对应工作区是否有未提交或未推送改动；只有在确认进程已彻底退出、原任务不再需要继续且没有任何残留未提交/未推送改动时，才由执行 Bot 无损结案并汇报结果，严禁删除任何代码或 worktree。只要它仍在运行、仍有残留改动或存在任何不确定，就整理清晰现状与可选方案让我拍板。`,
       }
     }
     return {
       subject: `只读排查自动恢复失败已熔断的异常：${alert.title}`,
-      body: `这是自动恢复连续失败后熔断的巡检异常：${alert.title}。${alert.detail} 请先只读排查现状与成因（哪一步失败、相关 Worker/会话/Item 当前的真实状态）。动作边界：只有在确认相关进程已彻底退出且没有残留未提交/未推送改动时，才允许无损结案（worker-stop / worker-abandon，或修正明显失真的 Item 状态），严禁删除任何代码、分支或 worktree；其余情况一律只汇报现状与可选方案，等我拍板。`,
+      body: `这是自动恢复连续失败后熔断的巡检异常：${alert.title}。${alert.detail} ${ORCHESTRATION_BOUNDARY}请让执行 Bot 只读排查现状与成因（哪一步失败、相关 Worker/会话/Item 当前的真实状态）；只有在确认相关进程已彻底退出且没有残留未提交/未推送改动时，才由执行 Bot 无损结案（或修正明显失真的 Item 状态），严禁删除任何代码、分支或 worktree；其余情况一律只汇报现状与可选方案，等我拍板。`,
     }
   }
   switch (alert.subKind) {
     case 'unverifiable_worker':
       return {
         subject: `排查并结案存活未知的 Worker ${alert.dispatchId ?? ''}`,
-        body: `请帮我查一下 dispatch ${alert.dispatchId ?? ''} 是哪个任务、目前还在不在跑（可查 worker-show / worker-read）；如果已经停了或不再需要继续，请执行 worker-stop（若返回 stop_unknown 再执行 worker-abandon）结案，不要删除任何代码或 worktree，处理完把结果告诉我。`,
+        body: `请帮我核查 dispatch ${alert.dispatchId ?? ''} 是哪个任务、目前还在不在跑。${ORCHESTRATION_BOUNDARY}请让执行 Bot 在确认进程已彻底退出且原任务不再需要继续后无损结案，不要删除任何代码或 worktree，处理完把结果告诉我。`,
       }
     case 'stalled_worker':
       return {
         subject: `排查疑似僵死的 Worker ${alert.dispatchId ?? ''}`,
-        body: `请帮我查一下 dispatch ${alert.dispatchId ?? ''}（${alert.detail}）目前是不是卡死了（可查 worker-show / worker-read）；如果确实僵死无进展且不再需要，请执行 worker-stop（若 stop_unknown 再 worker-abandon）结案，如需续跑请说明方案，不要删除任何代码或 worktree，并把结论告诉我。`,
+        body: `请帮我核查 dispatch ${alert.dispatchId ?? ''}（${alert.detail}）目前是不是卡死了。${ORCHESTRATION_BOUNDARY}如需续跑请让执行 Bot 说明方案，处理完把结论告诉我。`,
       }
     case 'orphan_worktree':
       return {
         subject: `核查残留 Worktree ${alert.worktreePath ?? ''}`,
-        body: `请帮我核查残留 worktree ${alert.worktreePath ?? ''}（${alert.detail}）对应的改动是否已经合入主分支或还需要保留；如果干净且已合入请直接安全清理，若有未提交/未推送改动请给出精准提交或处置建议，严禁盲目丢弃本地改动，处理完告诉我结果。`,
+        body: `请帮我核查残留 worktree ${alert.worktreePath ?? ''}（${alert.detail}）对应的改动是否已经合入主分支或还需要保留。${ORCHESTRATION_BOUNDARY}若已干净且已合入，由执行 Bot 安全清理；若有未提交/未推送改动须给出精准提交或处置建议，严禁盲目丢弃本地改动，处理完告诉我结果。`,
       }
     case 'ghost_in_progress':
       return {
         subject: `核查假忙状态 Item（${alert.targetBotName ?? alert.targetChatId ?? ''}）`,
-        body: `请帮我核查会话 ${alert.targetChatId ?? ''} 名下的假忙 Item（${alert.detail}），确认它实际是已完工、卡住还是误标，修正它的状态（改回 planned 或 done）并把结果告诉我。`,
+        body: `请帮我核查会话 ${alert.targetChatId ?? ''} 名下的假忙 Item（${alert.detail}），确认它实际是已完工、卡住还是误标。${ORCHESTRATION_BOUNDARY}请让执行 Bot 在核实后修正它的状态（改回 planned 或 done）并把结果告诉我。`,
       }
     case 'quota_resume_overdue':
       return {
         subject: `排查额度恢复后未续跑的 Worker ${alert.dispatchId ?? ''}`,
-        body: `请帮我核查额度限流中断后未续跑的 dispatch ${alert.dispatchId ?? ''}（${alert.detail}），确认它是否已退出以及原任务是否还需继续；若需要请按 --retry-of 续跑，若不需要请安全结案（worker-stop / worker-abandon），处理完把结果告诉我。`,
+        body: `请帮我核查额度限流中断后未续跑的 dispatch ${alert.dispatchId ?? ''}（${alert.detail}），确认它是否已退出以及原任务是否还需继续。${ORCHESTRATION_BOUNDARY}若需要续跑或无需继续，均由执行 Bot 按安全边界处理，处理完把结果告诉我。`,
       }
     default:
       return {
         subject: `协助处理巡检异常：${alert.title}`,
-        body: `请帮我核查并处理这条巡检异常：${alert.detail}。安全前提下直接处置闭环，如有风险请列出选项让我拍板，并把结果告诉我。`,
+        body: `请帮我核查并处理这条巡检异常：${alert.detail}。${ORCHESTRATION_BOUNDARY}安全前提下由执行 Bot 处置闭环，如有风险请列出选项让我拍板，并把结果告诉我。`,
       }
   }
 }
@@ -1252,8 +2281,16 @@ function delegationDraft(alert: WatchdogAlert, mode: DelegationMode): { subject:
 
 function stateEntry(alert: WatchdogAlert, previous: WatchdogAlertState | undefined): WatchdogAlertState {
   const signature = watchdogSignature(alert)
-  if (previous && previous.signature === signature) return { ...previous }
-  return { signature, attempts: 0 }
+  if (previous && previous.signature === signature) {
+    return { ...previous, kind: previous.kind ?? alert.kind }
+  }
+  const next: WatchdogAlertState = { signature, attempts: 0, kind: alert.kind }
+  // A permanent ignore is bound to the semantic state signature, not to the alert shape: keep it
+  // across a shape change so `applyWatchdogState` can compare it against the new state signature.
+  if (previous?.permanentlyIgnoredSignature !== undefined) {
+    next.permanentlyIgnoredSignature = previous.permanentlyIgnoredSignature
+  }
+  return next
 }
 
 /** Re-applies the persisted history to a fresh scan, so the drawer shows the real attempt count. */
@@ -1265,10 +2302,19 @@ export function applyWatchdogState(
   return alerts.map((alert) => {
     const entry = stateEntry(alert, state[alert.id])
     const next: WatchdogAlert = { ...alert, attempts: entry.attempts ?? 0, status: 'open' }
+    const stateSignature = watchdogStateSignature(alert)
     // A breaker / escalation is only real once the escalation mail actually landed: `escalatedAt` is
     // written after a successful send, so a refused send can never make the drawer claim「已熔断」.
     // A manual delegation outranks both: the person already asked the orchestrator to take it over.
     if (entry.delegatedUntil !== undefined && entry.delegatedUntil > now) next.status = 'delegated'
+    // A permanent「不再提醒」hides the alert forever (across 24h and restarts) while its semantic
+    // state is unchanged; a changed state signature revives it immediately.
+    else if (
+      entry.permanentlyIgnoredSignature !== undefined &&
+      entry.permanentlyIgnoredSignature === stateSignature
+    ) {
+      next.status = 'ignored'
+    }
     else if (entry.ignoredUntil !== undefined && entry.ignoredUntil > now) next.status = 'ignored'
     // A finding A1 already delegated once comes back into the drawer after its window instead of
     // being hidden forever as「已自动处理」: it is never auto-delegated again, so a person must see it.
@@ -1281,16 +2327,78 @@ export function applyWatchdogState(
       next.status = alert.remediationMode === 'escalate_only' ? 'escalated' : 'circuit_broken'
     } else if ((entry.attempts ?? 0) > 0) next.status = 'auto_dispatched'
     if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
+    // A retained terminal converged: surface why it is protected and that automatic release stopped,
+    // across every 15s refresh, until the state signature changes or a person retries by hand.
+    if (entry.retainedReason !== undefined && entry.retainedSignature === stateSignature) {
+      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+    }
     return next
   })
 }
 
-/** Drops history for alerts that disappeared: a fixed problem must not remember its attempts. */
-export function pruneWatchdogState(state: WatchdogState, liveIds: string[]): WatchdogState {
+function inferredKindOfAlertId(id: string): WatchdogKind | null {
+  if (id.startsWith('quota_resume_overdue:')) return 'quota_resume_overdue'
+  if (id.startsWith('worker_stalled_or_orphan:')) return 'worker_stalled_or_orphan'
+  if (id.startsWith('orphan_chat_or_item:')) return 'orphan_chat_or_item'
+  if (id.startsWith('reply_arrived_unrelayed:')) return 'orphan_chat_or_item'
+  if (id.startsWith('orphan_worktree:')) return 'orphan_worktree'
+  return null
+}
+
+function protectedByFailedProbe(
+  id: string,
+  entry: WatchdogAlertState,
+  failedProbes: WatchdogProbeFailures,
+): boolean {
+  // A failed `bot list` is a full-scan degradation: every persisted record is kept, whatever its kind.
+  if (failedProbes.botList === true) return true
+  const kind = entry.kind ?? inferredKindOfAlertId(id)
+  const isReplyUnrelayed = id.startsWith('reply_arrived_unrelayed:')
+  const isGhostInProgress = id.includes(':ghost_in_progress:')
+  const isStaleBinding = id.includes(':stale_binding:')
+  if (
+    failedProbes.workerList === true &&
+    (kind === 'worker_stalled_or_orphan' || kind === 'quota_resume_overdue')
+  ) {
+    return true
+  }
+  if (failedProbes.inbox === true && (kind === 'quota_resume_overdue' || isReplyUnrelayed)) {
+    return true
+  }
+  if (
+    failedProbes.worktreePs === true &&
+    (kind === 'orphan_worktree' ||
+      kind === 'worker_stalled_or_orphan' ||
+      isGhostInProgress ||
+      isStaleBinding)
+  ) {
+    return true
+  }
+  if (
+    (failedProbes.botItemsBots?.length ?? 0) > 0 &&
+    (kind === 'orphan_chat_or_item' || kind === 'quota_resume_overdue')
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Drops history for alerts that disappeared: a fixed problem must not remember its attempts. A probe
+ * that failed this round is not an answer, so its alert kinds are protected from pruning.
+ */
+export function pruneWatchdogState(
+  state: WatchdogState,
+  liveIds: string[],
+  failedProbes?: WatchdogProbeFailures,
+): WatchdogState {
   const live = new Set(liveIds)
   const next: WatchdogState = {}
   for (const [id, entry] of Object.entries(state)) {
-    if (live.has(id)) next[id] = entry
+    if (live.has(id) || (failedProbes && protectedByFailedProbe(id, entry, failedProbes))) {
+      next[id] = entry
+    }
   }
   return next
 }
@@ -1416,10 +2524,77 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       continue
     }
 
+    const stateSignature = watchdogStateSignature(alert)
+    if (entry.permanentlyIgnoredSignature !== undefined) {
+      if (entry.permanentlyIgnoredSignature === stateSignature) {
+        next.status = 'ignored'
+        alerts.push(next)
+        continue
+      }
+      // The underlying state really changed: the permanent ignore is stale, so revive the alert and
+      // drop the dead marker from the persisted state.
+      delete entry.permanentlyIgnoredSignature
+    }
+
     if (entry.ignoredUntil !== undefined && entry.ignoredUntil > input.now) {
       next.status = 'ignored'
       alerts.push(next)
       continue
+    }
+
+    // A retained marker is bound to the semantic state signature: a real state change makes it stale.
+    if (entry.retainedReason !== undefined && entry.retainedSignature !== stateSignature) {
+      delete entry.retainedReason
+      delete entry.retainedSignature
+    }
+    // A terminal Orca retained is a settled answer: never spawn `worker-release` again every 15 minutes
+    // for the same unchanged state. Only a state change or a manual retry clears this guard.
+    if (
+      alert.remediationMode === 'auto_release_worker' &&
+      entry.retainedReason !== undefined &&
+      entry.retainedSignature === stateSignature
+    ) {
+      next.status = 'open'
+      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
+      alerts.push(next)
+      continue
+    }
+
+    // Drawer-only / info findings never auto-nudge, auto-delegate, escalate, notify or trip the breaker.
+    if (alert.severity === 'info' || alert.remediationMode === 'drawer_only') {
+      next.status = 'open'
+      alerts.push(next)
+      continue
+    }
+
+    // 3A: execution-layer autonomy may only mail a real executor Bot sub-session; orchestration-layer
+    // autonomy may only mail a real unclosed task root chat. Never fall back to the orchestrator Home.
+    const executionMode = EXECUTION_LAYER_MODES.has(alert.remediationMode)
+    const orchestrationMode = ORCHESTRATION_LAYER_MODES.has(alert.remediationMode)
+    if (orchestrator !== null && (executionMode || orchestrationMode)) {
+      const routingChatId = realChatId(alert.routingChatId)
+      const notHomeChat =
+        routingChatId !== undefined &&
+        (orchestrator.chatId === null || routingChatId !== orchestrator.chatId)
+      const executionFallback = executionMode
+        ? invalidExecutionRouting(
+            { botName: alert.routingBotName, chatId: alert.routingChatId },
+            orchestrator.botName,
+          )
+        : null
+      const orchestrationInvalid = orchestrationMode && !(Boolean(routingChatId) && notHomeChat)
+      if (executionFallback || orchestrationInvalid) {
+        next.status = 'open'
+        next.routingFallbackReason = executionFallback?.reason ?? '未能定位未关闭的任务会话 rootChatId'
+        next.humanHint =
+          executionFallback?.hint ??
+          '未能定位未关闭的任务会话，已暂停自动催办；可在抽屉手动点击交由编排 Bot 新建对话转派。'
+        if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
+        alerts.push(next)
+        continue
+      }
     }
 
     const attempts = entry.attempts ?? 0

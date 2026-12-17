@@ -81,6 +81,9 @@ const orchestratorDot = must('orchestrator-dot')
 const errorBar = must('board-error')
 const noteBar = must('board-note')
 const toastElement = must('toast')
+// The floating toast must stay above every overlay and remain clickable/announced while the board
+// is made inert under a drawer or modal, so it lives directly on the body.
+document.body.appendChild(toastElement)
 const modalRoot = must('modal-root')
 const todoModalRoot = must('todo-modal-root')
 const drawerRoot = must('drawer-root')
@@ -218,13 +221,19 @@ const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
   onJump: ({ chatId }) => {
     if (chatId) void orca.plugin.request('taskflow.openNode', { chatId, ...(botIdForChat(chatId) ? { botId: botIdForChat(chatId) } : {}) })
   },
+  onToast: (message, action, ms) => {
+    if (action) showActionToast(message, action.label, action.onClick, ms ?? 5000)
+    else showToast(message, ms ?? 3000)
+  },
 })
 
 /** The「巡检 N」pill is absent until the scan actually finds something. */
 function renderWatchdogPill(): void {
   const watchdog = snapshot?.watchdog
-  const total = watchdog?.enabled ? watchdog.counts.total : 0
-  if (!watchdog || total === 0) {
+  // Strong findings are strictly `critical + warning`: low-noise hints never turn the pill red/yellow.
+  const strongTotal = watchdog?.enabled ? watchdog.counts.total : 0
+  const infoCount = watchdog?.enabled ? (watchdog.counts.info ?? 0) : 0
+  if (!watchdog || (strongTotal === 0 && infoCount === 0)) {
     watchdogPill.classList.add('tf-hidden')
     watchdogPill.innerHTML = ''
     watchdogPill.removeAttribute('title')
@@ -232,10 +241,21 @@ function renderWatchdogPill(): void {
     watchdogPill.removeAttribute('aria-label')
     return
   }
-  const critical = watchdog.counts.critical
-  watchdogPill.className = `tf-watchdog-pill ${critical > 0 ? 'tf-watchdog-pill--danger' : 'tf-watchdog-pill--warning'}`
-  watchdogPill.innerHTML = `${icon('warning', 12)}<span>巡检 ${total}</span>`
-  const title = `健康巡检：${critical} 项红线 · ${total - critical} 项待处置（点击查看）`
+  if (strongTotal > 0) {
+    const critical = watchdog.counts.critical
+    watchdogPill.className = `tf-watchdog-pill ${critical > 0 ? 'tf-watchdog-pill--danger' : 'tf-watchdog-pill--warning'}`
+    watchdogPill.innerHTML = `<span class="tf-watchdog-pill__dot" aria-hidden="true"></span><span>巡检 ${strongTotal}</span>`
+    const title = `健康巡检：${critical} 项红线 · ${strongTotal - critical} 项待处置${
+      infoCount > 0 ? ` · ${infoCount} 条低噪提示` : ''
+    }（点击查看）`
+    watchdogPill.title = title
+    watchdogPill.setAttribute('aria-label', title)
+    return
+  }
+  // Only low-noise hints left: a neutral pill with no red/yellow dot keeps the top bar quiet.
+  watchdogPill.className = 'tf-watchdog-pill tf-watchdog-pill--info'
+  watchdogPill.innerHTML = `<span>巡检 · ${infoCount} 条提示</span>`
+  const title = `健康巡检：${infoCount} 条低噪提示（点击查看）`
   watchdogPill.title = title
   watchdogPill.setAttribute('aria-label', title)
 }

@@ -37,8 +37,19 @@
   margin: 0;
 }
 
+/* The subtitle wraps gracefully instead of clipping a half glyph at 340px: normal counts stay on
+   one line, extreme counts break onto a second line with zero lost text. */
 .tf-drawer__sub {
   margin: 2px 0 0;
+  white-space: normal;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* The watchdog header keeps the title + subtitle column shrinkable without truncating the subtitle. */
+.tf-wd-drawer__headtext {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .tf-drawer__body {
@@ -290,6 +301,23 @@
   color: var(--tf-warning);
 }
 
+/* Low-noise hints never paint a red/yellow dot on the top bar: neutral surface and muted text. */
+.tf-watchdog-pill--info {
+  border-color: var(--tf-border);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+}
+
+.tf-watchdog-pill--info:hover {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+/* The drawer opens above the board (z-index 80): its undo toast must sit on top of the overlay. */
+body > .tf-toast {
+  z-index: 90;
+}
+
 .tf-wd-toolbar {
   display: flex;
   align-items: center;
@@ -380,6 +408,48 @@
   border-top: 1px solid var(--tf-border);
 }
 
+/* Three severity tiers: red line and warning get a soft tinted surface with a left accent line;
+   the low-noise info card stays neutral (border + lane surface) so it never competes with them. */
+.tf-wd-card--critical {
+  border-left: 2px solid var(--tf-danger-line);
+  padding-left: 10px;
+  background: color-mix(in srgb, var(--tf-danger-soft) 45%, var(--tf-surface));
+}
+
+.tf-wd-card--warning {
+  border-left: 2px solid var(--tf-warning-line);
+  padding-left: 10px;
+  background: color-mix(in srgb, var(--tf-warning-soft) 45%, var(--tf-surface));
+}
+
+.tf-wd-card--info {
+  border-left: 2px solid var(--tf-border);
+  padding-left: 10px;
+  background: var(--tf-lane);
+}
+
+.tf-wd-card--info .tf-wd-card__hint {
+  border-left-color: var(--tf-border);
+}
+
+/* Muted「低噪提示」badge: the same neutral chip as a plain chip, kept for a semantic hook. */
+.tf-wd-badge--info {
+  border-color: var(--tf-border);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+}
+
+/* Dark neutral grey text for the low-noise badge and top-bar pill: #a3aebd on the raised dark
+   surface clears WCAG AA (≈ 6.1:1), up from #8b949e's ≈ 4.45:1 on the same chip. */
+html.dark .tf-wd-badge--info,
+html.dark .tf-watchdog-pill--info {
+  color: #a3aebd;
+}
+
+html.dark .tf-watchdog-pill--info:hover {
+  color: var(--tf-text);
+}
+
 .tf-wd-card__head {
   display: flex;
   align-items: center;
@@ -419,6 +489,14 @@
   line-height: 16px;
 }
 
+/* Last action / retained reason: a quiet secondary status line that never competes with the hint. */
+.tf-wd-card__status {
+  margin: 0;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .tf-wd-card__foot {
   display: flex;
   align-items: center;
@@ -430,27 +508,82 @@
 .tf-wd-card__actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex-wrap: wrap;
+}
+
+/*「忽略 24h + 不再提醒」are one inseparable secondary group: if the row must wrap, the pair moves
+   together to the second line instead of stranding a single orphan button. */
+.tf-wd-card__secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
 }
 
 .tf-wd-card__btn {
   height: 24px;
-  padding: 0 8px;
+  padding: 0 6px;
   font-size: 11px;
+  white-space: nowrap;
 }
 
 /* The one high-contrast main action on a red-line / breaker card: bigger than the secondary
    buttons so「交给 <编排 Bot> 处理」is unmistakably the thing to press. */
 .tf-wd-card__btn--primary {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 7px;
   font-weight: 600;
 }
 
 .tf-wd-card__btn--primary:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/*「不再提醒」is a deliberately quiet ghost action next to「忽略 24h」. */
+.tf-wd-card__btn--muted {
+  color: var(--tf-text-muted);
+  font-weight: 400;
+}
+
+/* The drawer footer's collapsed restore bar: only rendered while permanent ignores exist. */
+.tf-wd-restore {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  border-top: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-wd-restore__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  text-decoration: underline;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tf-wd-restore__action:hover:not(:disabled) {
+  background: var(--tf-hover);
+  color: var(--tf-text);
 }
 
 .tf-wd-empty {

@@ -43,6 +43,8 @@ import type {
   SessionNode,
   SessionRelationTree,
   Snapshot,
+  WatchdogProbeFailures,
+  WorkerReleaseResult,
 } from '../src/protocol.ts'
 
 const NOW = Date.now()
@@ -72,6 +74,8 @@ type FakeState = {
   probeError: string | null
   stops: string[]
   releases: string[]
+  /** Per-dispatch `worker-release` answers; a missing dispatch defaults to `released`. */
+  releaseResults: Record<string, WorkerReleaseResult>
   handoffs: HandoffInput[]
   /** When set, every `sendHandoff` fails the way the CLI does without a sender terminal. */
   handoffError: string | null
@@ -101,6 +105,10 @@ type FakeState = {
   botListError: string | null
   /** Bot ids whose `bot item list` should fail (as a broken CLI would): their chats' items become「未知」. */
   itemsFailBots: string[]
+  /** Read-only probes that fail this round (empty list + probeFailures flag), like a real CLI hiccup. */
+  workerListFails: boolean
+  inboxFails: boolean
+  worktreePsFails: boolean
   /**
    * A one-shot hold on one `gitProbe` call, so a test can interleave a user action with a running
    * poll. The regular poll reuses the cached Git state, so a poll only probes while it decides a
@@ -200,6 +208,7 @@ function state(): FakeState {
     probeError: null,
     stops: [],
     releases: [],
+    releaseResults: {},
     handoffs: [],
     handoffError: null,
     handoffReceipt: null,
@@ -217,6 +226,9 @@ function state(): FakeState {
     terminalLayoutCalls: 0,
     botListError: null,
     itemsFailBots: [],
+    workerListFails: false,
+    inboxFails: false,
+    worktreePsFails: false,
     gate: null,
     probeInPoll: 0,
     probesHeld: 0,
@@ -266,6 +278,15 @@ function fakeCli(target: FakeState): OrcaCli {
     botItemsFailedBots() {
       return new Set(target.itemsFailBots)
     },
+    probeFailures(): WatchdogProbeFailures {
+      return {
+        workerList: target.workerListFails,
+        inbox: target.inboxFails,
+        worktreePs: target.worktreePsFails,
+        botList: target.botListError !== null,
+        botItemsBots: [...target.itemsFailBots],
+      }
+    },
     async botWork(botId) {
       return clone(target.workByBot[botId] ?? [])
     },
@@ -273,13 +294,13 @@ function fakeCli(target: FakeState): OrcaCli {
       target.pollCalls += 1
       target.pollTimes.push(Date.now())
       target.probeInPoll = 0
-      return clone(target.worktrees)
+      return target.worktreePsFails ? [] : clone(target.worktrees)
     },
     async orchestrationInbox() {
-      return clone(target.inbox)
+      return target.inboxFails ? [] : clone(target.inbox)
     },
     async orchestrationWorkerList() {
-      return clone(target.workers)
+      return target.workerListFails ? [] : clone(target.workers)
     },
     async orchestrationWorkerShow(dispatchId) {
       target.shows.push(dispatchId)
@@ -317,7 +338,7 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async releaseWorker(dispatchId) {
       target.releases.push(dispatchId)
-      return true
+      return clone(target.releaseResults[dispatchId] ?? { ok: true, state: 'released' as const })
     },
     async sendHandoff(input) {
       target.handoffs.push(clone(input))
@@ -1486,7 +1507,7 @@ test('the snapshot carries a quiet health watchdog view when nothing is wrong', 
     await settle(worker)
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.equal(snapshot.watchdog.enabled, true)
-    assert.deepEqual(snapshot.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    assert.deepEqual(snapshot.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 })
     assert.deepEqual(snapshot.watchdog.alerts, [])
     assert.equal(snapshot.settings.watchdogIntervalMinutes, 5)
     assert.equal(snapshot.settings.watchdogAutoDispatch, true)
@@ -1519,7 +1540,7 @@ test('a reclaimable worker is released by the watchdog without mailing anyone', 
     assert.equal(target.handoffs.length, 0, 'a safe release needs no orchestrator round trip')
     // The worker was auto-released, so it is handled: it must not clutter the drawer or the pill.
     assert.equal(result.watchdog.alerts.length, 0, 'a released worker is hidden from the drawer')
-    assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 })
     // The attempt is still persisted, so a still-broken finding can escalate after its cooldown.
     const persisted = Object.values(worker.host.data().storage)[0] as {
       watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
@@ -1554,7 +1575,7 @@ test('a residual downstream chat is nudged straight to its own bot with the watc
     assert.ok(target.handoffs[0]?.body.includes(NO_REPLY_HINT), 'the nudge tells the bot not to reply')
     // A nudge to the downstream bot means it is silently self-healing: hide it from the drawer.
     assert.equal(result.watchdog.alerts.length, 0, 'the nudged chat is hidden while it self-heals')
-    assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 })
     const persisted = Object.values(worker.host.data().storage)[0] as {
       watchdog?: Record<string, { attempts?: number }>
     }
@@ -1568,7 +1589,7 @@ test('a residual downstream chat is nudged straight to its own bot with the watc
   }
 })
 
-test('a critical watchdog finding shows up in the status bar, a warning does not', async () => {
+test('a critical watchdog finding shows up in the status bar with a danger tone', async () => {
   const target = state()
   // The downstream item claims to be in progress, but its tree has no live worker and went quiet.
   target.workers = []
@@ -1740,7 +1761,8 @@ test('a dirty orphan worktree is reported with its real Git state, never as clea
     assert.match(alert?.detail ?? '', /未推送提交 2 个/)
     assert.match(alert?.detail ?? '', /无上游分支/)
     assert.doesNotMatch(alert?.detail ?? '', /干净/)
-    assert.equal(alert?.remediationMode, 'escalate_only')
+    assert.equal(alert?.severity, 'info', '4A: a leftover worktree is a low-noise drawer-only hint')
+    assert.equal(alert?.remediationMode, 'drawer_only')
     assert.deepEqual(target.stops, [], 'nothing is deleted or stopped automatically')
   } finally {
     await worker.deactivate()
@@ -1805,6 +1827,11 @@ test('a person ignoring an alert mid-cycle keeps the ignore after the cycle pers
     clearTimeout(watchdog)
     target.handoffGate = null
     assert.equal(result.ok, true)
+    assert.equal(
+      result.watchdog.alerts.find((candidate) => candidate.id === alertId)?.status,
+      'ignored',
+      'the returned cycle view already reflects the concurrent ignore',
+    )
 
     const persisted = Object.values(worker.host.data().storage)[0] as {
       watchdog?: Record<string, { attempts?: number; ignoredUntil?: number }>
@@ -2290,17 +2317,32 @@ function handedOnShow(owner = 'ctx_next'): RawWorkerShow {
   }
 }
 
-test('a succeeded worker handed to a follow-up is probed and never shown as a live unknown', async () => {
+test('a succeeded worker handed to a follow-up is settled by worker-list projection and never shown as a live unknown', async () => {
   const target = state()
   target.workers = [
-    { dispatchId: 'ctx_old', taskId: 'task_old', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
+    {
+      dispatchId: 'ctx_old',
+      taskId: 'task_old',
+      state: 'succeeded',
+      liveness: 'unverifiable',
+      agent: 'pi',
+      // `worker-list --full` already carries the projection, so no `worker-show` is needed.
+      projection: {
+        liveness: { verdict: 'unverifiable', reason: 'handed_on' },
+        resource: { state: 'transferred' },
+      },
+    },
   ]
-  target.workerDetails = { ctx_old: handedOnShow('ctx_next') }
+  target.workerDetails = {}
   const { worker } = await mount(target)
   try {
     await settle(worker)
     const snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.ok(target.shows.includes('ctx_old'), 'a settled-but-unverifiable worker is probed to read the handoff')
+    assert.equal(
+      target.shows.includes('ctx_old'),
+      false,
+      'the handoff is read from worker-list --full without spending a worker-show probe',
+    )
     assert.equal(
       snapshot.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
       false,
@@ -2314,20 +2356,20 @@ test('a succeeded worker handed to a follow-up is probed and never shown as a li
 test('a succeeded worker with no handoff evidence stays a live-unknown red line', async () => {
   const target = state()
   target.workers = [
-    { dispatchId: 'ctx_stuck', taskId: 'task_stuck', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
-  ]
-  target.workerDetails = {
-    ctx_stuck: {
-      dispatch: { status: 'completed', completedAt: new Date(NOW - 60_000).toISOString() },
+    {
+      dispatchId: 'ctx_stuck',
+      taskId: 'task_stuck',
+      state: 'succeeded',
+      liveness: 'unverifiable',
+      agent: 'pi',
       projection: { liveness: { verdict: 'unverifiable' }, resource: { state: 'owned' } },
-      handedOnTo: null,
     },
-  }
+  ]
+  target.workerDetails = {}
   const { worker } = await mount(target)
   try {
     await settle(worker)
     const snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.ok(target.shows.includes('ctx_stuck'), 'the unknown is probed, but the probe proves nothing safe')
     assert.equal(
       snapshot.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
       true,
@@ -2444,6 +2486,16 @@ test('a cached snapshot with no handoff proof is bypassed once the worker is suc
 
 test('a worker-show that fails on the first round is retried next round and the red line clears once the handoff is proven', async () => {
   const target = state()
+  // An open Item keeps the dispatch probe-eligible even after it settled.
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_x' }],
+    },
+  ]
   target.workers = [
     { dispatchId: 'ctx_x', taskId: 'task_x', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
   ]
@@ -2471,6 +2523,15 @@ test('a worker-show that fails on the first round is retried next round and the 
 
 test('a proven handed-on terminal is cached, so a second refresh issues no extra worker-show call', async () => {
   const target = state()
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_x' }],
+    },
+  ]
   target.workers = [
     { dispatchId: 'ctx_x', taskId: 'task_x', state: 'succeeded', liveness: 'unverifiable', agent: 'pi' },
   ]
@@ -2671,18 +2732,18 @@ test('a silently handled alert stays hidden through both cooldowns, then surface
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
 
     const first = await worker.request('taskflow.runWatchdogNow', {})
-    assert.deepEqual(first.watchdog.counts, { total: 0, critical: 0, warning: 0 }, 'fully auto-handled: no pill noise')
+    assert.deepEqual(first.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 }, 'fully auto-handled: no pill noise')
     assert.equal(target.handoffs.length, 1, 'attempt 1 is mailed silently')
 
     clock.value += 16 * 60_000
     const second = await worker.request('taskflow.runWatchdogNow', {})
-    assert.deepEqual(second.watchdog.counts, { total: 0, critical: 0, warning: 0 }, 'still hidden on the second silent attempt')
+    assert.deepEqual(second.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 }, 'still hidden on the second silent attempt')
     assert.equal(target.handoffs.length, 2, 'attempt 2 is mailed after its own cooldown')
 
     clock.value += 16 * 60_000
     const broken = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(target.handoffs.length, 3, 'the second cooldown expires into one escalation')
-    assert.deepEqual(broken.watchdog.counts, { total: 1, critical: 0, warning: 1 }, 'a real breaker surfaces again in the pill')
+    assert.deepEqual(broken.watchdog.counts, { total: 1, critical: 0, warning: 1, info: 0 }, 'a real breaker surfaces again in the pill')
     const alert = broken.watchdog.alerts.find((entry) => entry.id.startsWith('orphan_chat_or_item:orphan_downstream_chat'))
     assert.equal(alert?.status, 'circuit_broken', 'the still-broken finding reappears as a breaker')
     assert.equal(worker.host.callsOf('notifications.show').length, 1, 'the owner is reminded exactly once')
@@ -3452,9 +3513,10 @@ test('a red-line alert is handed over as a standard orchestration task and hidde
 
     // Hidden from the drawer and the pill, and the history knows who took it over.
     assert.deepEqual(delegated.watchdog.alerts, [])
-    assert.deepEqual(delegated.watchdog.counts, { total: 0, critical: 0, warning: 0 })
+    assert.deepEqual(delegated.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 })
     const entry = storedWatchdog(worker)[alertId]
     assert.equal(entry?.delegatedChatId, 'chat-closeout')
+    assert.equal(entry?.kind, 'worker_stalled_or_orphan', 'the delegation records the alert kind')
     assert.equal(typeof entry?.delegatedUntil, 'number')
     assert.ok((entry?.delegatedUntil as number) > Date.now(), 'the 24h suppression window is persisted')
 
@@ -5823,19 +5885,25 @@ test('a transient CLI failure never wipes the persisted watchdog history', async
 })
 
 test('a global finding escalates to the orchestrator home, never an arbitrary business chat', async () => {
-  const target = orphanWorktreeState()
-  target.chatsByBot['bot-orch'] = [
-    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  const target = state()
+  target.bots = [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }]
+  target.chatsByBot = { 'bot-orch': [] }
+  target.itemsByBot = { 'bot-orch': [] }
+  target.workByBot = {}
+  target.worktrees = [
+    { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
   ]
+  target.workers = [unverifiableWorker()]
+  target.workerDetails = {}
   const { worker } = await mount(target)
   try {
     await settle(worker)
-    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogAutoDelegate: false })
     await worker.request('taskflow.runWatchdogNow', {})
     const escalation = target.handoffs.find((handoff) =>
       (handoff.subject ?? '').includes('[task-flow:escalate]'),
     )
-    assert.ok(escalation, 'the orphan worktree escalates once')
+    assert.ok(escalation, 'the global red-line finding escalates once')
     assert.equal(escalation?.chat, undefined, 'no --chat: the orchestrator home decides, not a stale chat')
     assert.equal(escalation?.bot, 'Orch')
   } finally {
@@ -5952,10 +6020,16 @@ test('a permanently refused nudge is counted, cooled down, then trips the breake
 })
 
 test('a refused escalation never locks the finding: the stamp survives only a real delivery', async () => {
-  const target = orphanWorktreeState()
-  target.chatsByBot['bot-orch'] = [
-    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  const target = state()
+  target.bots = [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }]
+  target.chatsByBot = { 'bot-orch': [] }
+  target.itemsByBot = { 'bot-orch': [] }
+  target.workByBot = {}
+  target.worktrees = [
+    { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
   ]
+  target.workers = [unverifiableWorker()]
+  target.workerDetails = {}
   target.handoffError = 'session_caller_not_live: Agent session chat-dead has ended: its chat was closed. No message was sent.'
   const clock = { value: Date.now() }
   const { worker } = await mount(target, { now: () => clock.value })
@@ -5974,7 +6048,7 @@ test('a refused escalation never locks the finding: the stamp survives only a re
     assert.equal(failed.storage.watchdog?.[failed.alertId]?.escalatedAt, undefined, 'nothing is stamped for an undelivered escalation')
     assert.equal(typeof failed.storage.watchdog?.[failed.alertId]?.lastDispatchedAt, 'number', 'the cooldown starts instead')
     assert.equal(
-      refused.watchdog.alerts.find((alert) => alert.subKind === 'orphan_worktree')?.status,
+      refused.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.status,
       'open',
       'a refused red line is honestly still pending',
     )
@@ -5993,7 +6067,7 @@ test('a refused escalation never locks the finding: the stamp survives only a re
     const stamped = persisted()
     assert.equal(typeof stamped.storage.watchdog?.[stamped.alertId]?.escalatedAt, 'number')
     assert.equal(
-      delivered.watchdog.alerts.find((alert) => alert.subKind === 'orphan_worktree')?.status,
+      delivered.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.status,
       'escalated',
     )
     assert.equal(worker.host.callsOf('notifications.show').length, 1)
@@ -6682,7 +6756,6 @@ test('a failed project refresh keeps the last good cache and recovers once the s
   }
 })
 
-
 /* ------------------------------------------------ backend resource-use optimisations (P1/P2) */
 
 test('the heartbeat returns the cached published signature without re-serializing the snapshot', async () => {
@@ -7124,6 +7197,639 @@ test('orchestratorOwnTerminals enforces its 256-entry FIFO hard cap', async () =
     assert.equal(newest.kind, 'continue')
     if (newest.kind !== 'continue') return
     assert.equal(newest.event.prompt, prompt, 'the newest terminal stays inside the cap')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+/* ------------------------------------------- Issue #8: Step 2 integration wiring */
+
+test('scenario 8: a transient probe failure preserves every persisted watchdog field and recovers without a storm', async () => {
+  const key = await storageKeyOf()
+  const future = NOW + 3_600_000
+  const seededEntry = (kind: string) => ({
+    signature: `sig-${kind}`,
+    kind,
+    attempts: 1,
+    ignoredUntil: future,
+    permanentlyIgnoredSignature: `perm-${kind}`,
+    autoDelegated: true,
+    autoDelegatedAt: NOW - 2000,
+    escalatedAt: NOW - 1000,
+  })
+  const seeded = {
+    'quota_resume_overdue:ctx_q': seededEntry('quota_resume_overdue'),
+    'reply_arrived_unrelayed:chat-root:msg-r': seededEntry('orphan_chat_or_item'),
+    'orphan_worktree:/repo/.worktrees/old': seededEntry('orphan_worktree'),
+  }
+  const host = mockHost({
+    storage: {
+      [key]: { cards: {}, watchdog: seeded, todos: [], onboardingOpened: true },
+    },
+  })
+  const target = state()
+  target.workers = [unverifiableWorker()]
+  // Every read-only probe fails from the start: the per-kind guard must protect all seeded entries.
+  target.workerListFails = true
+  target.inboxFails = true
+  target.worktreePsFails = true
+  target.botListError = 'command not found: orca'
+  target.itemsFailBots = ['bot-orch', 'bot-pm', 'bot-closeout']
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.runWatchdogNow', {})
+    const afterFailure = storedWatchdog(worker)
+    for (const [id, entry] of Object.entries(seeded)) {
+      assert.deepEqual(afterFailure[id], entry, `the ${entry.kind} entry survives its probe failure intact`)
+    }
+
+    // Probes recover: the real worker finding appears and can be ignored for 24h.
+    target.workerListFails = false
+    target.inboxFails = false
+    target.worktreePsFails = false
+    target.botListError = null
+    target.itemsFailBots = []
+    const healthy = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertId = healthy.watchdog.alerts.find((alert) => alert.subKind === 'unverifiable_worker')?.id ?? ''
+    assert.ok(alertId.length > 0)
+    const ignored = await worker.request('taskflow.ignoreWatchdogAlert', { alertId, hours: 24 })
+    assert.equal(ignored.ok, true)
+
+    // One transient failure round again: the persisted 24h ignore (and its kind) must survive.
+    target.workerListFails = true
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    await worker.request('taskflow.runWatchdogNow', {})
+    const preserved = storedWatchdog(worker)[alertId]
+    assert.equal(typeof preserved?.ignoredUntil, 'number', 'the real 24h ignore survives the failed probe round')
+    assert.equal(preserved?.kind, 'worker_stalled_or_orphan')
+
+    // Next round recovers: the ignore is applied again and nothing storms.
+    target.workerListFails = false
+    const recovered = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(recovered.ok, true)
+    assert.equal(target.handoffs.length, 0)
+    assert.equal(target.releases.length, 0)
+    assert.equal(worker.host.callsOf('notifications.show').length, 0)
+    assert.equal(
+      recovered.watchdog.alerts.find((alert) => alert.id === alertId)?.status,
+      'ignored',
+      'the surviving ignore is applied again once the probes recover',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('scenario 9: 20 handed_on workers read from worker-list --full raise no truncation false alarms', async () => {
+  const target = state()
+  target.itemsByBot = { 'bot-orch': [], 'bot-pm': [], 'bot-closeout': [] }
+  target.workers = Array.from({ length: 20 }, (_, index) => ({
+    dispatchId: `ctx_h${index}`,
+    taskId: `task_h${index}`,
+    state: 'succeeded',
+    liveness: 'unverifiable',
+    agent: 'pi',
+    projection: {
+      liveness: { verdict: 'unverifiable', reason: 'handed_on' },
+      resource: { state: 'transferred' },
+    },
+  }))
+  target.workerDetails = {}
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      snapshot.watchdog.alerts.filter((alert) => alert.subKind === 'unverifiable_worker').length,
+      0,
+      'every handed_on row is recognized from the worker-list projection, beyond the old 12-row cap',
+    )
+    assert.equal(
+      target.shows.filter((id) => id.startsWith('ctx_h')).length,
+      0,
+      'no worker-show probe is spent on a projection that already proves the handoff',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a retained worker-release answer is never booked as success and never fakes the 2-strike breaker', async () => {
+  const target = state()
+  target.itemsByBot = { 'bot-orch': [], 'bot-pm': [], 'bot-closeout': [] }
+  target.workers = [
+    {
+      dispatchId: 'ctx_pm',
+      state: 'succeeded',
+      liveness: 'exited',
+      terminalState: 'reclaimable',
+      agent: 'pi',
+      startedAt: NOW - 60_000,
+      terminal: 'term-pm',
+    },
+  ]
+  target.workerDetails = {}
+  target.releaseResults = {
+    ctx_pm: { ok: false, state: 'retained', reason: 'identity_unproven' },
+  }
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(first.ok, true)
+    assert.deepEqual(target.releases, ['ctx_pm'])
+    const alert = first.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm')
+    assert.ok(alert, 'a retained terminal stays visible instead of pretending to be handled')
+    assert.notEqual(alert?.status, 'auto_dispatched')
+    assert.notEqual(alert?.status, 'circuit_broken')
+    assert.match(alert?.lastActionMessage ?? '', /retained/)
+    assert.match(alert?.lastActionMessage ?? '', /identity_unproven/)
+    assert.match(alert?.humanHint ?? '', /已停止自动重复释放/)
+    const retainedEntry = storedWatchdog(worker)['worker_stalled_or_orphan:ctx_pm']
+    assert.equal(retainedEntry?.attempts ?? 0, 0)
+    assert.equal(retainedEntry?.escalatedAt, undefined)
+    assert.equal(retainedEntry?.retainedReason, 'identity_unproven')
+    assert.equal(typeof retainedEntry?.retainedSignature, 'string')
+
+    // A 15s refresh keeps the retained reason visible instead of wiping it.
+    const refreshed = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const refreshedAlert = refreshed.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm')
+    assert.match(refreshedAlert?.lastActionMessage ?? '', /终端受平台保护处于保留态（identity_unproven）/)
+    assert.match(refreshedAlert?.humanHint ?? '', /已停止自动重复释放/)
+
+    // Inside the cooldown the same retained terminal is not hammered again.
+    const second = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.releases.length, 1)
+    assert.equal(
+      second.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'),
+      false,
+    )
+
+    // After the cooldown the unchanged retained state still converges: no repeated release spawns.
+    clock.value += 16 * 60_000
+    const third = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.releases.length, 1, 'the same retained state is never re-released every 15 minutes')
+    assert.equal(storedWatchdog(worker)['worker_stalled_or_orphan:ctx_pm']?.attempts ?? 0, 0)
+    assert.equal(
+      third.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'),
+      false,
+      'a retained terminal can never trip the breaker',
+    )
+    assert.match(
+      third.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm')?.lastActionMessage ?? '',
+      /已停止自动重复释放/,
+    )
+
+    // A manual retry clears the retained marker and tries once more.
+    const alertId = 'worker_stalled_or_orphan:ctx_pm'
+    const retried = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(target.releases.length, 2, 'a manual retry is an explicit instruction')
+    assert.equal(retried.ok, false, 'the release is still retained, so the retry reports the real reason')
+    assert.match(retried.message, /retained/)
+    assert.equal(storedWatchdog(worker)[alertId]?.retainedReason, 'identity_unproven')
+
+    // A real state-signature change allows automatic release again once the cooldown passes.
+    target.workers[0]!.retainedReason = 'user_kept'
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    clock.value += 16 * 60_000
+    const changed = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(target.releases.length, 3)
+    assert.equal(
+      changed.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'),
+      false,
+    )
+    assert.equal(worker.host.callsOf('notifications.show').length, 0)
+
+    // A manual retry whose release finally succeeds clears the retained markers from history.
+    target.releaseResults = { ctx_pm: { ok: true, state: 'released' } }
+    const released = await worker.request('taskflow.triggerWatchdogAction', { alertId })
+    assert.equal(released.ok, true)
+    assert.equal(target.releases.length, 4)
+    assert.equal(storedWatchdog(worker)[alertId]?.retainedReason, undefined)
+    assert.equal(storedWatchdog(worker)[alertId]?.retainedSignature, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a low-noise info alert never produces a status bar red dot, warning tone or notification', async () => {
+  const target = orphanWorktreeState()
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: false,
+    aheadCount: 2,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.deepEqual(snapshot.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 1 })
+    const alert = snapshot.watchdog.alerts.find((entry) => entry.subKind === 'orphan_worktree')
+    assert.equal(alert?.severity, 'info')
+    const cycle = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(cycle.ok, true)
+    assert.equal(target.handoffs.length, 0)
+    assert.equal(target.releases.length, 0)
+    assert.equal(worker.host.callsOf('notifications.show').length, 0)
+    const updates = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
+    for (const update of updates) {
+      assert.doesNotMatch(update.text, /巡检/, 'info never enters the status bar')
+      assert.equal(update.tone, 'neutral', 'info never turns the status bar into warning or danger')
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('permanent ignore survives 24h and concurrent cycles, counts only permanent entries, and revives on state change', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    ...target.chatsByBot['bot-pm'],
+    { id: 'chat-old', title: '旧任务', lastActivityAt: NOW - 3 * 24 * 3_600_000, home: false, closed: true },
+  ]
+  target.worktrees.push({
+    worktreeId: 'wt-old',
+    path: '/repo/.worktrees/old',
+    repo: 'repo',
+    branch: 'feat/old',
+    agents: [{ orcaSessionId: 'chat-old' }],
+  })
+  target.probes['/repo/.worktrees/old'] = cleanProbe('/repo/.worktrees/old', 'feat/old')
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertA = before.watchdog.alerts.find((entry) => entry.subKind === 'orphan_downstream_chat')
+    const alertB = before.watchdog.alerts.find((entry) => entry.subKind === 'orphan_worktree')
+    assert.ok(alertA && alertB)
+    assert.equal(alertA.severity, 'warning')
+    assert.equal(alertB.severity, 'info')
+
+    // Permanent ignore on A: stored with a state signature, never with a 24h window.
+    const permA = await worker.request('taskflow.ignoreWatchdogAlert', {
+      alertId: alertA.id,
+      permanent: true,
+    })
+    assert.equal(permA.ok, true)
+    assert.equal(permA.watchdog.alerts.some((entry) => entry.id === alertA.id), false)
+    assert.equal(permA.watchdog.permanentlyIgnoredCount, 1)
+    const storedA = storedWatchdog(worker)[alertA.id]
+    assert.equal(typeof storedA?.permanentlyIgnoredSignature, 'string')
+    assert.equal(storedA?.ignoredUntil, undefined, 'permanent ignore never mixes with the 24h window')
+    assert.equal(storedA?.kind, 'orphan_chat_or_item')
+
+    // A 24h temporary ignore on B is never counted as permanent.
+    const tempB = await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alertB.id, hours: 24 })
+    assert.equal(tempB.watchdog.permanentlyIgnoredCount, 1)
+    assert.equal(tempB.watchdog.alerts.find((entry) => entry.id === alertB.id)?.status, 'ignored')
+    assert.equal(storedWatchdog(worker)[alertB.id]?.permanentlyIgnoredSignature, undefined)
+    assert.equal(typeof storedWatchdog(worker)[alertB.id]?.ignoredUntil, 'number')
+
+    // Across 24h A stays hidden; B's temporary ignore expires on its own.
+    clock.value += 25 * 3_600_000
+    const later = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(later.watchdog.alerts.some((entry) => entry.id === alertA.id), false)
+    assert.equal(later.watchdog.permanentlyIgnoredCount, 1)
+    assert.equal(later.watchdog.alerts.find((entry) => entry.id === alertB.id)?.status, 'open')
+
+    // Full restore clears only permanent ignores, never an active 24h temp ignore.
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alertB.id, hours: 24 })
+    const restoredOne = await worker.request('taskflow.restoreWatchdogIgnored', {})
+    assert.equal(restoredOne.restoredCount, 1)
+    assert.equal(restoredOne.watchdog.permanentlyIgnoredCount, 0)
+    assert.ok(restoredOne.watchdog.alerts.some((entry) => entry.id === alertA.id))
+    assert.equal(restoredOne.watchdog.alerts.find((entry) => entry.id === alertB.id)?.status, 'ignored')
+    assert.equal(typeof storedWatchdog(worker)[alertB.id]?.ignoredUntil, 'number')
+
+    // Permanent ignore both, then full restore reports the real count.
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alertA.id, permanent: true })
+    const permB = await worker.request('taskflow.ignoreWatchdogAlert', {
+      alertId: alertB.id,
+      permanent: true,
+    })
+    assert.equal(permB.watchdog.permanentlyIgnoredCount, 2)
+    assert.equal(storedWatchdog(worker)[alertB.id]?.ignoredUntil, undefined)
+    const restoredBoth = await worker.request('taskflow.restoreWatchdogIgnored', undefined)
+    assert.equal(restoredBoth.restoredCount, 2)
+    assert.equal(restoredBoth.watchdog.permanentlyIgnoredCount, 0)
+
+    // Single undo (the 5s toast) restores just that one alert.
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alertA.id, permanent: true })
+    const undo = await worker.request('taskflow.restoreWatchdogIgnored', { alertId: alertA.id })
+    assert.equal(undo.restoredCount, 1)
+    assert.ok(undo.watchdog.alerts.some((entry) => entry.id === alertA.id))
+
+    // A real state signature change revives a permanently ignored alert on its own.
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alertB.id, permanent: true })
+    const hiddenB = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(hiddenB.watchdog.alerts.some((entry) => entry.id === alertB.id), false)
+    target.probes['/repo/.worktrees/old'] = {
+      ...cleanProbe('/repo/.worktrees/old', 'feat/old'),
+      isDirty: true,
+      changedFiles: [{ code: 'M', path: 'src/old.ts' }],
+    }
+    const revived = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.ok(revived.watchdog.alerts.some((entry) => entry.id === alertB.id))
+    assert.equal(revived.watchdog.permanentlyIgnoredCount, 0)
+
+    // A concurrent cycle that was already mailing must not overwrite a user's permanent ignore.
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.handoffGate = { promise: held }
+    const watchdog = setTimeout(() => release(), 1500)
+    const cycle = worker.request('taskflow.runWatchdogNow', {})
+    for (let attempt = 0; attempt < 100 && target.handoffs.length === 0; attempt += 1) await delay(5)
+    assert.equal(target.handoffs.length, 1, 'the cycle is held inside the handoff it planned')
+    const concurrent = await worker.request('taskflow.ignoreWatchdogAlert', {
+      alertId: alertA.id,
+      permanent: true,
+    })
+    assert.equal(concurrent.ok, true)
+    release()
+    const cycleResult = await cycle
+    clearTimeout(watchdog)
+    target.handoffGate = null
+    assert.equal(
+      cycleResult.watchdog.alerts.some((entry) => entry.id === alertA.id),
+      false,
+      'the returned cycle view already hides the concurrently ignored alert',
+    )
+    assert.equal(cycleResult.watchdog.permanentlyIgnoredCount, 1)
+    const afterCycle = storedWatchdog(worker)[alertA.id]
+    assert.equal(
+      typeof afterCycle?.permanentlyIgnoredSignature,
+      'string',
+      'the cycle merge preserves the concurrent permanent ignore',
+    )
+    assert.equal(afterCycle?.ignoredUntil, undefined)
+    const finalSnapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(finalSnapshot.watchdog.alerts.some((entry) => entry.id === alertA.id), false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('scenario 3A: a quota escalation routes to its owner executor sub-session and an unowned one never mails the secretary home', async () => {
+  const resumeAt = NOW - 2 * 3_600_000
+  const quotaMessage = (id: string, runId: string, dispatchId: string) => ({
+    id,
+    type: 'escalation',
+    from_handle: 'bot:项目经理',
+    to_handle: `run:${runId}`,
+    run_id: runId,
+    created_at: new Date(resumeAt + 60_000).toISOString(),
+    subject: '额度限流',
+    body: `Usage limit reached. resetsAt: ${new Date(resumeAt).toISOString()}`,
+    payload: {
+      failureKind: 'usageLimit',
+      resetsAt: new Date(resumeAt).toISOString(),
+      dispatchId,
+    },
+  })
+
+  // Part A: the dispatch is owned by 项目经理's sub-session via itemsByBot.
+  const routed = state()
+  routed.bots = [
+    { id: 'bot-sec', name: '小秘书', agent: 'pi' },
+    { id: 'bot-pm', name: '项目经理', agent: 'pi' },
+  ]
+  routed.chatsByBot = {
+    'bot-sec': [{ id: 'chat-home', title: '小秘书', home: true, closed: false, lastActivityAt: NOW - 1000 }],
+    'bot-pm': [
+      { id: 'chat-pm', title: '执行任务', home: false, closed: false, lastActivityAt: resumeAt - 60_000 },
+    ],
+  }
+  routed.itemsByBot = {
+    'bot-sec': [],
+    'bot-pm': [
+      {
+        uid: 'item-q',
+        title: '限流任务',
+        status: 'planned',
+        chat: { id: 'chat-pm' },
+        links: [{ kind: 'dispatch', ref: 'ctx_q' }],
+      },
+    ],
+  }
+  routed.workByBot = {}
+  routed.worktrees = [
+    { worktreeId: 'bot-home', path: '/repo/bots/sec', repo: 'Bots', branch: '', bot: '小秘书', botHome: true },
+  ]
+  routed.workers = [
+    {
+      dispatchId: 'ctx_q',
+      runId: 'run_42',
+      state: 'failed',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: 'wt-pm::/repo/.worktrees/pm',
+      startedAt: NOW - 3 * 3_600_000,
+    },
+  ]
+  routed.workerDetails = {}
+  routed.inbox = [quotaMessage('msg-quota-1', 'run_42', 'ctx_q')]
+  const { worker: routedWorker } = await mount(routed)
+  try {
+    await settle(routedWorker)
+    await routedWorker.request('taskflow.saveSettings', { orchestratorBot: '小秘书' })
+    const result = await routedWorker.request('taskflow.runWatchdogNow', {})
+    assert.equal(result.ok, true)
+    assert.equal(routed.handoffs.length, 1)
+    assert.equal(routed.handoffs[0]?.bot, '项目经理', 'routed to the owning executor bot')
+    assert.equal(routed.handoffs[0]?.chat, 'chat-pm', 'routed to its real sub-session, not Home Chat')
+    assert.notEqual(routed.handoffs[0]?.bot, '小秘书', 'never mailed to the secretary Home Chat')
+  } finally {
+    await routedWorker.deactivate()
+  }
+
+  // Part B: no owner at all — an execution-layer exception must never mail the orchestrator home.
+  const unowned = state()
+  unowned.bots = [{ id: 'bot-sec', name: '小秘书', agent: 'pi' }]
+  unowned.chatsByBot = {
+    'bot-sec': [{ id: 'chat-home', title: '小秘书', home: true, closed: false, lastActivityAt: NOW - 1000 }],
+  }
+  unowned.itemsByBot = { 'bot-sec': [] }
+  unowned.workByBot = {}
+  unowned.worktrees = [
+    { worktreeId: 'bot-home', path: '/repo/bots/sec', repo: 'Bots', branch: '', bot: '小秘书', botHome: true },
+  ]
+  unowned.workers = [
+    {
+      dispatchId: 'ctx_orphan',
+      runId: 'run_orphan',
+      state: 'failed',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: 'wt-x::/repo/.worktrees/orphan',
+      startedAt: NOW - 3 * 3_600_000,
+    },
+  ]
+  unowned.workerDetails = {}
+  unowned.inbox = [quotaMessage('msg-quota-2', 'run_orphan', 'ctx_orphan')]
+  const { worker: unownedWorker } = await mount(unowned)
+  try {
+    await settle(unownedWorker)
+    await unownedWorker.request('taskflow.saveSettings', { orchestratorBot: '小秘书' })
+    const result = await unownedWorker.request('taskflow.runWatchdogNow', {})
+    assert.equal(result.ok, true)
+    assert.equal(unowned.handoffs.length, 0, 'no execution-layer mail falls back to the secretary Home Chat')
+    assert.equal(unownedWorker.host.callsOf('notifications.show').length, 0)
+    const alert = result.watchdog.alerts.find((entry) => entry.subKind === 'quota_resume_overdue')
+    assert.ok(alert)
+    assert.equal(alert?.status, 'open', 'unroutable execution exception stays visible and never escalates')
+    assert.notEqual(alert?.status, 'circuit_broken')
+    assert.ok((alert?.routingFallbackReason ?? '').length > 0)
+    assert.match(alert?.humanHint ?? '', /手动点击交由编排 Bot 新建对话转派/)
+    const refreshed = await unownedWorker.request('taskflow.getSnapshot', { refresh: true })
+    const refreshedAlert = refreshed.watchdog.alerts.find((entry) => entry.subKind === 'quota_resume_overdue')
+    assert.ok((refreshedAlert?.routingFallbackReason ?? '').length > 0, '15s refresh keeps the fallback reason')
+    assert.match(refreshedAlert?.humanHint ?? '', /手动点击交由编排 Bot 新建对话转派/)
+  } finally {
+    await unownedWorker.deactivate()
+  }
+})
+
+/* ---------------------------------------------------------------- Round 1 backend fixes */
+
+test('P1-5: a restore that lands mid-cycle is reflected in the returned watchdog view', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    ...target.chatsByBot['bot-pm'],
+    { id: 'chat-old', title: '旧任务', lastActivityAt: NOW - 3 * 24 * 3_600_000, home: false, closed: true },
+  ]
+  target.worktrees.push({
+    worktreeId: 'wt-old',
+    path: '/repo/.worktrees/old',
+    repo: 'repo',
+    branch: 'feat/old',
+    agents: [{ orcaSessionId: 'chat-old' }],
+  })
+  target.probes['/repo/.worktrees/old'] = cleanProbe('/repo/.worktrees/old', 'feat/old')
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alertA = before.watchdog.alerts.find((entry) => entry.subKind === 'orphan_downstream_chat')
+    const alertB = before.watchdog.alerts.find((entry) => entry.subKind === 'orphan_worktree')
+    assert.ok(alertA && alertB)
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alertB.id, permanent: true })
+
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    target.handoffGate = { promise: held }
+    const watchdog = setTimeout(() => release(), 1500)
+    const cycle = worker.request('taskflow.runWatchdogNow', {})
+    for (let attempt = 0; attempt < 100 && target.handoffs.length === 0; attempt += 1) await delay(5)
+    assert.equal(target.handoffs.length, 1, 'the cycle is held inside the handoff it planned')
+    const restored = await worker.request('taskflow.restoreWatchdogIgnored', { alertId: alertB.id })
+    assert.equal(restored.restoredCount, 1)
+    release()
+    const result = await cycle
+    clearTimeout(watchdog)
+    target.handoffGate = null
+    const restoredAlert = result.watchdog.alerts.find((entry) => entry.id === alertB.id)
+    assert.ok(restoredAlert, 'the restored alert is visible immediately in the cycle result')
+    assert.notEqual(restoredAlert?.status, 'ignored')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P1-6: worktreePs failure keeps an abandoned retained residual visible', async () => {
+  const target = state()
+  target.itemsByBot = { 'bot-orch': [], 'bot-pm': [], 'bot-closeout': [] }
+  target.workers = [
+    {
+      dispatchId: 'ctx_residual',
+      state: 'abandoned',
+      liveness: 'unverifiable',
+      terminalState: 'retained',
+      retainedReason: 'identity_unproven',
+      agent: 'pi',
+      workspace: 'wt-pm::/repo/.worktrees/pm',
+      startedAt: NOW - 3 * 3_600_000,
+    },
+  ]
+  target.workerDetails = {}
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const healthy = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      healthy.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      false,
+      'a harmless abandoned residual is silent while worktree evidence is healthy',
+    )
+    target.worktreePsFails = true
+    const degraded = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      degraded.watchdog.alerts.some((alert) => alert.subKind === 'unverifiable_worker'),
+      true,
+      'a failed worktreePs probe must not assume there is no active agent',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P2-4: restoreWatchdogIgnored counts only live restored alerts and sweeps stale permanent markers', async () => {
+  const key = await storageKeyOf()
+  const staleId = 'worker_stalled_or_orphan:ctx_gone'
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {
+          [staleId]: {
+            signature: 'sig-gone',
+            kind: 'worker_stalled_or_orphan',
+            permanentlyIgnoredSignature: 'perm-gone',
+          },
+        },
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = orphanWorktreeState()
+  target.workerListFails = true
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    const before = await worker.request('taskflow.getSnapshot', { refresh: true })
+    const alert = before.watchdog.alerts.find((entry) => entry.subKind === 'orphan_worktree')
+    assert.ok(alert)
+    assert.ok(storedWatchdog(worker)[staleId], 'the failed probe keeps the stale entry until restore')
+    await worker.request('taskflow.ignoreWatchdogAlert', { alertId: alert.id, permanent: true })
+    const restored = await worker.request('taskflow.restoreWatchdogIgnored', {})
+    assert.equal(restored.restoredCount, 1, 'only the live alert is counted')
+    assert.equal(
+      storedWatchdog(worker)[staleId]?.permanentlyIgnoredSignature,
+      undefined,
+      'the stale permanent marker is swept',
+    )
+    assert.equal(storedWatchdog(worker)[alert.id]?.permanentlyIgnoredSignature, undefined)
   } finally {
     await worker.deactivate()
   }

@@ -1,7 +1,13 @@
 // The shared health-watchdog drawer both surfaces open from their compact「巡检 N」pill. It groups
 // the four probe families into the same carbon-grey 1px cards the settings drawer uses, and it is
 // the only place a person sees a red-line alert — the pill itself stays silent when nothing is wrong.
-import type { Snapshot, WatchdogAlert, WatchdogKind, WatchdogView } from '../protocol.ts'
+import type {
+  Snapshot,
+  WatchdogAlert,
+  WatchdogKind,
+  WatchdogSeverity,
+  WatchdogView,
+} from '../protocol.ts'
 import { escapeHtml, relativeTime } from './format.ts'
 import { icon } from './icons.ts'
 
@@ -13,6 +19,15 @@ export type WatchdogDrawerHost = {
   onWatchdog(view: WatchdogView): void
   /** Reveal the chat or the worktree an alert is about. */
   onJump(target: { chatId?: string; worktreePath?: string }): void
+  /**
+   * Bottom-floating status line, optionally with one action button (the 5s「撤销」toast). The host
+   * wires this to the board's existing toast so the drawer never grows a second toast of its own.
+   */
+  onToast?(
+    message: string,
+    action?: { label: string; onClick: () => void },
+    ms?: number,
+  ): void
 }
 
 export type WatchdogDrawer = {
@@ -76,6 +91,10 @@ export function watchdogDrawerSignature(input: {
   })
 }
 
+/** Card order inside every group and across groups: red line → warning → low-noise hint. */
+const SEVERITY_RANK: Record<WatchdogSeverity, number> = { critical: 0, warning: 1, info: 2 }
+const severityRank = (alert: WatchdogAlert): number => SEVERITY_RANK[alert.severity] ?? 1
+
 /** The configured orchestrator bot's display name, or '' when none is set. */
 function orchestratorNameOf(snapshot: Snapshot | null): string {
   const needle = (snapshot?.settings.orchestratorBot ?? '').trim()
@@ -95,46 +114,77 @@ function statusBadge(alert: WatchdogAlert): string {
     case 'ignored':
       return `<span class="tf-chip tf-chip--md tf-label-sm">已忽略 24h</span>`
     default:
+      if (alert.severity === 'info') {
+        return `<span class="tf-chip tf-chip--md tf-wd-badge--info tf-label-sm">低噪提示</span>`
+      }
       return `<span class="tf-chip tf-chip--md tf-chip--warning tf-label-sm">待处理</span>`
   }
 }
 
 function cardHtml(alert: WatchdogAlert, delegateTo: string, busy: boolean, now = Date.now()): string {
   const redLine = alert.remediationMode === 'escalate_only'
-  const jumpable = Boolean(alert.targetChatId)
-  const canAct = !redLine && alert.status !== 'ignored'
+  const drawerOnly = alert.remediationMode === 'drawer_only'
+  // An execution-layer finding with no routable owner chat cannot be auto-nudged; pressing「立即处置」
+  // would only spin and return 0 actions, so the real path is the one-click handoff to the orchestrator.
+  const routingBlocked = Boolean(alert.routingFallbackReason)
+  // `run:` targets are internal markers, not chats a person can be sent to.
+  const jumpable = Boolean(alert.targetChatId) && !(alert.targetChatId ?? '').startsWith('run:')
+  // A low-noise hint never offers「立即处置 / 手动重试」: it is shown in the drawer and nowhere else.
+  const canAct = !redLine && !drawerOnly && !routingBlocked && alert.status !== 'ignored'
   // A broken circuit is no longer「立即处置」: pressing it is an explicit manual retry.
   const actLabel = alert.status === 'circuit_broken' ? '手动重试' : '立即处置'
   // Red lines and breakers cannot be handled by the plugin at all, so the one action a person gets is
   // handing the finding to the orchestrator bot — which routes it to the right specialist and reports
-  // back. Everything else keeps its ordinary「立即处置」.
-  const handOff = redLine || alert.status === 'circuit_broken'
+  // back. A drawer-only hint keeps that handoff too, just as a calm secondary button.
+  const handOff = redLine || alert.status === 'circuit_broken' || drawerOnly || routingBlocked
   // Every breaker / red line must say why in plain language: a probe that ships no hint still gets a
   // calm one-liner instead of a bare technical detail.
-  const hint = alert.humanHint ?? (handOff ? '这项插件不会自动处置；可一键交给编排 Bot 核查现状并在安全前提下结案。' : '')
+  const hint =
+    alert.humanHint ??
+    (redLine || alert.status === 'circuit_broken'
+      ? '这项插件不会自动处置；可一键交给编排 Bot 核查现状并在安全前提下结案。'
+      : '')
+  // Surface the last action / retained reason as a quiet status line, unless it merely repeats the hint.
+  const lastAction = (alert.lastActionMessage ?? '').trim()
+  const showLastAction = lastAction.length > 0 && lastAction !== (alert.humanHint ?? '').trim()
   const target = delegateTo.length > 0 ? delegateTo : '编排 Bot'
   const delegateTitle = delegateTo.length > 0 ? `交给 ${delegateTo} 处理` : '请先在配置中选择编排 Bot'
+  const dotClass =
+    alert.severity === 'critical'
+      ? 'tf-dot--danger'
+      : alert.severity === 'warning'
+        ? 'tf-dot--warning'
+        : 'tf-dot--idle'
+  // Low-noise hints keep the handoff as a quiet secondary action instead of a loud primary CTA.
+  const delegateClass =
+    alert.severity === 'info'
+      ? 'tf-secondary-btn tf-wd-card__btn'
+      : 'tf-primary-btn tf-wd-card__btn tf-wd-card__btn--primary'
   return `<article class="tf-wd-card tf-wd-card--${alert.severity}" data-alert-id="${escapeHtml(alert.id)}">
     <div class="tf-wd-card__head">
-      <span class="tf-dot tf-dot--8 ${alert.severity === 'critical' ? 'tf-dot--danger' : 'tf-dot--warning'}"></span>
+      <span class="tf-dot tf-dot--8 ${dotClass}"></span>
       <h3 class="tf-title-sm tf-wd-card__title" title="${escapeHtml(alert.title)}">${escapeHtml(alert.title)}</h3>
       ${statusBadge(alert)}
     </div>
     <p class="tf-wd-card__detail">${escapeHtml(alert.detail)}</p>
     ${hint ? `<p class="tf-wd-card__hint">${escapeHtml(hint)}</p>` : ''}
+    ${showLastAction ? `<p class="tf-wd-card__status">${escapeHtml(lastAction)}</p>` : ''}
     <div class="tf-wd-card__foot">
       <span class="tf-label-sm tf-muted">${redLine ? '红线：不会自动处置' : `检测于 ${escapeHtml(relativeTime(alert.detectedAt, now))}`}</span>
       <div class="tf-wd-card__actions">
         ${
           handOff
-            ? `<button class="tf-primary-btn tf-wd-card__btn tf-wd-card__btn--primary" type="button" data-action="delegate" data-alert-id="${escapeHtml(alert.id)}"${
+            ? `<button class="${delegateClass}" type="button" data-action="delegate" data-alert-id="${escapeHtml(alert.id)}"${
                 delegateTo.length === 0 || busy ? ' disabled' : ''
               } title="${escapeHtml(delegateTitle)}">交给 ${escapeHtml(target)} 处理</button>`
             : ''
         }
         ${canAct ? `<button class="tf-secondary-btn tf-wd-card__btn" type="button" data-action="act" data-alert-id="${escapeHtml(alert.id)}">${actLabel}</button>` : ''}
         ${jumpable ? `<button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="jump" data-alert-id="${escapeHtml(alert.id)}">跳转定位</button>` : ''}
-        <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="ignore" data-alert-id="${escapeHtml(alert.id)}">忽略 24h</button>
+        <span class="tf-wd-card__secondary">
+          <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="ignore" data-alert-id="${escapeHtml(alert.id)}">忽略 24h</button>
+          <button class="tf-ghost-btn tf-wd-card__btn tf-wd-card__btn--muted" type="button" data-action="ignore-permanent" data-alert-id="${escapeHtml(alert.id)}" title="当前状态不变时不再提醒；状态变化时自动恢复">不再提醒</button>
+        </span>
       </div>
     </div>
   </article>`
@@ -156,6 +206,8 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
   let lastFocused: HTMLElement | null = null
   let view: WatchdogView | null = null
   let lastRenderedSignature: string | null = null
+  /** Alerts hidden optimistically while their permanent-ignore request is on the wire. */
+  const optimisticHidden = new Set<string>()
 
   const currentView = (): WatchdogView | null => view ?? host.snapshot()?.watchdog ?? null
 
@@ -170,35 +222,68 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       now: at,
     })
 
+  /** The view with optimistic hides applied, so the header and the top-bar pill count agree at once. */
+  const optimisticView = (watchdog: WatchdogView): WatchdogView => {
+    const alerts = watchdog.alerts.filter((alert) => !optimisticHidden.has(alert.id))
+    const critical = alerts.filter((alert) => alert.severity === 'critical').length
+    const warning = alerts.filter((alert) => alert.severity === 'warning').length
+    const info = alerts.filter((alert) => alert.severity === 'info').length
+    const hiddenCount = watchdog.alerts.length - alerts.length
+    return {
+      ...watchdog,
+      alerts,
+      counts: { total: critical + warning, critical, warning, info },
+      ...(hiddenCount > 0
+        ? { permanentlyIgnoredCount: (watchdog.permanentlyIgnoredCount ?? 0) + hiddenCount }
+        : {}),
+    }
+  }
+
   const render = (): void => {
     const renderedAt = Date.now()
     const watchdog = currentView()
-    const alerts = watchdog?.alerts ?? []
-    const critical = watchdog?.counts.critical ?? 0
+    const alerts = (watchdog?.alerts ?? []).filter((alert) => !optimisticHidden.has(alert.id))
+    const critical = alerts.filter((alert) => alert.severity === 'critical').length
+    const warning = alerts.filter((alert) => alert.severity === 'warning').length
+    const info = alerts.filter((alert) => alert.severity === 'info').length
+    const permanentlyIgnored = watchdog?.permanentlyIgnoredCount ?? 0
     const delegateTo = orchestratorNameOf(host.snapshot())
-    const groups = GROUPS.map((group) => {
-      const rows = alerts.filter((alert) => alert.kind === group.kind)
-      if (rows.length === 0) return ''
-      return `<section class="tf-field-group tf-wd-group">
+    // Critical groups lead and a group holding only low-noise hints trails every strong finding; the
+    // cards inside a group keep the same critical > warning > info order.
+    const groups = GROUPS.map((group, index) => {
+      const rows = alerts
+        .filter((alert) => alert.kind === group.kind)
+        .slice()
+        .sort((a, b) => severityRank(a) - severityRank(b))
+      return { group, rows, index }
+    })
+      .filter((entry) => entry.rows.length > 0)
+      .sort((a, b) => severityRank(a.rows[0]!) - severityRank(b.rows[0]!) || a.index - b.index)
+      .map(({ group, rows }) => `<section class="tf-field-group tf-wd-group">
         <header class="tf-wd-group__head">
           <span class="tf-label-md tf-wd-group__title">${escapeHtml(group.title)}</span>
           <span class="tf-label-sm tf-muted">${rows.length}</span>
         </header>
         <div class="tf-wd-group__body">${rows.map((alert) => cardHtml(alert, delegateTo, busy(), renderedAt)).join('')}</div>
-      </section>`
-    }).join('')
+      </section>`)
+      .join('')
     const scanned = watchdog?.lastScanAt ? relativeTime(watchdog.lastScanAt, renderedAt) : '尚未巡检'
+    // Compact count segments keep the subtitle on one line at 340px; the full readable sentence
+    // lives in `title` so nothing is lost when a count grows long or a tier is empty.
+    const subParts = [`最近扫描 ${scanned}`]
+    if (critical > 0) subParts.push(`红线 ${critical}`)
+    if (warning > 0) subParts.push(`待处置 ${warning}`)
+    if (info > 0) subParts.push(`低噪 ${info}`)
+    if (subParts.length === 1) subParts.push('暂无异常')
+    const subText = subParts.join(' · ')
+    const subTitle = `最近扫描：${scanned} · ${critical} 项红线 · ${warning} 项待处置 · ${info} 条低噪提示`
     root.innerHTML = `
       <div class="tf-drawer-backdrop" data-role="watchdog-backdrop">
         <section class="tf-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-watchdog-title" tabindex="-1">
           <header class="tf-drawer__head">
-            <div class="tf-truncate">
+            <div class="tf-wd-drawer__headtext">
               <h2 class="tf-headline-sm tf-drawer__title" id="tf-watchdog-title">健康巡检</h2>
-              <p class="tf-label-sm tf-muted tf-drawer__sub">最近扫描：${escapeHtml(scanned)}${
-                alerts.length > 0
-                  ? ` · ${critical} 项红线 · ${alerts.length - critical} 项待处置`
-                  : ' · 暂无异常'
-              }</p>
+              <p class="tf-label-sm tf-muted tf-drawer__sub" title="${escapeHtml(subTitle)}">${escapeHtml(subText)}</p>
             </div>
             <button class="tf-icon-btn" type="button" data-role="watchdog-close" aria-label="关闭健康巡检" title="关闭">
               ${icon('close', 16)}
@@ -235,6 +320,16 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
                 : groups
             }
           </div>
+          ${
+            permanentlyIgnored > 0
+              ? `<footer class="tf-wd-restore">
+                  <span>已设不再提醒 ${permanentlyIgnored} 条 · </span>
+                  <button class="tf-wd-restore__action" type="button" data-action="restore-all-ignored"${
+                    busy() ? ' disabled' : ''
+                  }>全部恢复</button>
+                </footer>`
+              : ''
+          }
         </section>
       </div>
     `
@@ -249,6 +344,7 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     noticeChatId = null
     error = null
     lastRenderedSignature = null
+    optimisticHidden.clear()
     root.classList.add('tf-hidden')
     root.innerHTML = ''
     host.onLockChange?.()
@@ -335,6 +431,116 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     }
   }
 
+  /**「不再提醒」: hide the card at once, then confirm with the runtime and offer a 5s undo toast. */
+  const ignorePermanent = async (alertId: string): Promise<void> => {
+    if (busy()) return
+    const before = currentView()
+    if (!before || !before.alerts.some((alert) => alert.id === alertId)) return
+    optimisticHidden.add(alertId)
+    notice = null
+    noticeChatId = null
+    error = null
+    const optimistic = optimisticView(before)
+    view = optimistic
+    host.onWatchdog(optimistic)
+    inFlight += 1
+    render()
+    try {
+      const answer = await orca.plugin.request(
+        'taskflow.ignoreWatchdogAlert',
+        { alertId, permanent: true },
+        { timeoutMs: 60_000 },
+      )
+      optimisticHidden.delete(alertId)
+      view = answer.watchdog
+      host.onWatchdog(answer.watchdog)
+      if (answer.ok) {
+        host.onToast?.(
+          '已设为不再提醒（状态变化时自动恢复）',
+          {
+            label: '撤销',
+            onClick: () => {
+              void undoPermanentIgnore(alertId)
+            },
+          },
+          5000,
+        )
+      } else {
+        error = answer.message || '设为不再提醒失败'
+      }
+    } catch (failure) {
+      optimisticHidden.delete(alertId)
+      view = before
+      host.onWatchdog(before)
+      error = `巡检操作失败：${failure instanceof Error ? failure.message : String(failure)}`
+    } finally {
+      inFlight -= 1
+      if (open) render()
+    }
+  }
+
+  /** The toast's「撤销」: restore the one alert that was just set to「不再提醒」. */
+  const undoPermanentIgnore = async (alertId: string): Promise<void> => {
+    if (busy()) return
+    inFlight += 1
+    error = null
+    // The toast can be clicked after the drawer was closed: only re-render when it is still open,
+    // otherwise the stale overlay would be put back over the surface the person returned to.
+    if (open) render()
+    try {
+      const answer = await orca.plugin.request(
+        'taskflow.restoreWatchdogIgnored',
+        { alertId },
+        { timeoutMs: 60_000 },
+      )
+      optimisticHidden.delete(alertId)
+      view = answer.watchdog
+      host.onWatchdog(answer.watchdog)
+      if (answer.ok) {
+        notice = null
+        noticeChatId = null
+        host.onToast?.('已撤销不再提醒', undefined, 2500)
+      } else {
+        error = answer.message || '撤销不再提醒失败'
+      }
+    } catch (failure) {
+      error = `巡检操作失败：${failure instanceof Error ? failure.message : String(failure)}`
+    } finally {
+      inFlight -= 1
+      if (open) render()
+    }
+  }
+
+  /** The drawer footer's「全部恢复」: bring back every permanently ignored alert at once. */
+  const restoreAllIgnored = async (): Promise<void> => {
+    if (busy()) return
+    inFlight += 1
+    notice = null
+    noticeChatId = null
+    error = null
+    render()
+    try {
+      const answer = await orca.plugin.request(
+        'taskflow.restoreWatchdogIgnored',
+        {},
+        { timeoutMs: 60_000 },
+      )
+      optimisticHidden.clear()
+      view = answer.watchdog
+      host.onWatchdog(answer.watchdog)
+      if (answer.ok) {
+        host.onToast?.(`已恢复 ${answer.restoredCount} 条不再提醒的巡检项`, undefined, 3000)
+      } else {
+        error = answer.message || '恢复不再提醒失败'
+      }
+    } catch (failure) {
+      error = `巡检操作失败：${failure instanceof Error ? failure.message : String(failure)}`
+    } finally {
+      inFlight -= 1
+      if (open) render()
+    }
+  }
+
   root.addEventListener('click', (event) => {
     const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-role], [data-action]')
     if (!target) return
@@ -366,6 +572,14 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       // Closing first keeps the overlay off the surface the person is being sent to.
       close()
       host.onJump({ chatId })
+      return
+    }
+    if (action === 'ignore-permanent') {
+      void ignorePermanent(alertId)
+      return
+    }
+    if (action === 'restore-all-ignored') {
+      void restoreAllIgnored()
       return
     }
     if (action === 'act' || action === 'ignore' || action === 'delegate') {

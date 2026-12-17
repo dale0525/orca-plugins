@@ -25,6 +25,7 @@ import {
   type ExecFileFn,
   type ExecFileResult,
 } from '../src/orca-cli.ts'
+import type { WorkerReleaseResult } from '../src/protocol.ts'
 
 type Call = { file: string; args: string[] }
 
@@ -207,9 +208,15 @@ test('worker stop, release and chat open are plain argument arrays with their ex
   })
   const cli = createOrcaCli({ execFile })
   assert.equal(await cli.stopWorker('ctx_1'), true)
-  assert.equal(await cli.releaseWorker('ctx_2'), false)
+  // A non-zero exit with no JSON payload is an error, never a silent「released」.
+  assert.deepEqual(await cli.releaseWorker('ctx_2'), {
+    ok: false,
+    state: 'error',
+    error: 'already released',
+  })
   assert.equal(await cli.openChat('b1', 'c1'), true)
   assert.deepEqual(calls[0]?.args, ['orchestration', 'worker-stop', '--dispatch', 'ctx_1', '--json'])
+  assert.deepEqual(calls[1]?.args, ['orchestration', 'worker-release', '--dispatch', 'ctx_2', '--json'])
   assert.deepEqual(calls[2]?.args, ['bot', 'chats', 'open', 'c1', '--focus', '--json', '--bot', 'b1'])
 })
 
@@ -1238,4 +1245,461 @@ test('repoList returns null on a failed probe or junk, but [] for a genuinely em
   const empty = fakeExec(() => ok(JSON.stringify({ ok: true, result: { repos: [] } })))
   const cli4 = createOrcaCli({ execFile: empty.execFile, orcaCli: '/opt/orca' })
   assert.deepEqual(await cli4.repoList(), [], 'a real empty repos array stays []')
+})
+
+// --- worker-list --full, inbox/show passthrough, release semantics and probe failures --------
+
+test('worker-list --full --json extracts runId, workerState, retention and the projection', async () => {
+  const { execFile, calls } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          workers: [
+            {
+              dispatchId: 'ctx_full',
+              taskId: 'task_full',
+              runId: 'run_full',
+              workerState: 'succeeded',
+              dispatchStatus: 'completed',
+              agentTerminalHandle: 'term_full',
+              terminalState: 'reclaimable',
+              resource: {
+                ownershipState: 'owned',
+                releaseState: 'retained',
+                retainedReason: 'user_kept',
+                autoReleaseAt: '2026-12-17 07:00:00',
+                worktreeId: 'wt::/repo/wt',
+              },
+              projection: {
+                provider: { id: 'pi', model: 'magpie/remote-magpie/group/deepseek-flash' },
+                host: { kind: 'local', id: 'local' },
+                workspace: { id: 'wt::/repo/wt' },
+                outcome: 'succeeded',
+                liveness: {
+                  verdict: 'exited',
+                  reason: 'settled',
+                  observedAt: 1797489005149,
+                  source: 'resource_release',
+                },
+                resource: { state: 'owned' },
+                evidence: { durable: true, liveStatus: 'unavailable', lastObservedAt: 1797488985887 },
+                attention: { categories: ['root_completion'], requiresAction: false },
+              },
+            },
+          ],
+        },
+      }),
+    ),
+  )
+  const cli = createOrcaCli({ execFile })
+  const workers = await cli.orchestrationWorkerList()
+  assert.deepEqual(calls[0]?.args, ['orchestration', 'worker-list', '--full', '--json'])
+  assert.equal(workers.length, 1)
+  const worker = workers[0]!
+  assert.equal(worker.dispatchId, 'ctx_full')
+  assert.equal(worker.taskId, 'task_full')
+  assert.equal(worker.runId, 'run_full')
+  assert.equal(worker.workerState, 'succeeded')
+  assert.equal(worker.dispatchStatus, 'completed')
+  assert.equal(worker.state, 'succeeded')
+  assert.equal(worker.liveness, 'exited')
+  // The CLI's release-state verdict stays `terminalState`; projection.resource.state is ownership.
+  assert.equal(worker.terminalState, 'reclaimable')
+  assert.equal(worker.retainedReason, 'user_kept')
+  assert.equal(worker.autoReleaseAt, '2026-12-17 07:00:00')
+  assert.equal(worker.terminal, 'term_full')
+  assert.equal(worker.agent, 'pi/magpie/remote-magpie/group/deepseek-flash')
+  assert.equal(worker.workspace, 'wt::/repo/wt')
+  assert.equal(worker.host, 'local')
+  assert.equal(worker.projection?.liveness?.verdict, 'exited')
+  assert.equal(worker.projection?.resource?.state, 'owned')
+  assert.equal(worker.projection?.evidence?.liveStatus, 'unavailable')
+  assert.deepEqual(worker.projection?.attention?.categories, ['root_completion'])
+  assert.equal(cli.probeFailures().workerList, false)
+})
+
+test('worker-list nested fallbacks fill retention and timestamps without a top-level field', async () => {
+  const { execFile } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          workers: [
+            {
+              dispatchId: 'ctx_nested',
+              state: 'succeeded',
+              workerState: 'succeeded',
+              dispatch: { dispatchedAt: '2026-12-17T06:00:00Z' },
+              worker: { createdAt: '2026-12-17T05:59:00Z' },
+              projection: {
+                resource: {
+                  state: 'retained',
+                  retainedReason: 'identity_unproven',
+                  autoReleaseAt: '2026-12-17T07:00:00Z',
+                },
+              },
+            },
+          ],
+        },
+      }),
+    ),
+  )
+  const workers = await createOrcaCli({ execFile }).orchestrationWorkerList()
+  const worker = workers[0]!
+  assert.equal(worker.state, 'succeeded')
+  assert.equal(worker.terminalState, 'retained')
+  assert.equal(worker.retainedReason, 'identity_unproven')
+  assert.equal(worker.autoReleaseAt, '2026-12-17T07:00:00Z')
+  assert.equal(worker.dispatchedAt, '2026-12-17T06:00:00Z')
+  assert.equal(worker.createdAt, '2026-12-17T05:59:00Z')
+})
+
+test('an older concise worker-list row still maps without throwing', async () => {
+  const { execFile } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          workers: [
+            {
+              dispatchId: 'ctx_old',
+              taskId: 'task_old',
+              state: 'working',
+              outcome: 'in_progress',
+              liveness: 'live',
+              agent: 'pi/magpie',
+              terminal: 'term_old',
+              terminalState: 'active',
+              workspace: 'wt::/repo/old',
+              host: 'local',
+            },
+            { dispatchId: 'ctx_bare' },
+          ],
+        },
+      }),
+    ),
+  )
+  const workers = await createOrcaCli({ execFile }).orchestrationWorkerList()
+  assert.equal(workers.length, 2)
+  const old = workers[0]!
+  assert.equal(old.state, 'working')
+  assert.equal(old.outcome, 'in_progress')
+  assert.equal(old.liveness, 'live')
+  assert.equal(old.agent, 'pi/magpie')
+  assert.equal(old.terminal, 'term_old')
+  assert.equal(old.terminalState, 'active')
+  assert.equal(old.workspace, 'wt::/repo/old')
+  assert.equal(old.host, 'local')
+  assert.equal(old.runId, null)
+  assert.equal(old.workerState, null)
+  assert.equal(old.dispatchStatus, null)
+  assert.equal(old.retainedReason, null)
+  assert.equal(old.autoReleaseAt, null)
+  assert.equal(old.dispatchedAt, null)
+  assert.equal(old.createdAt, null)
+  assert.equal(old.projection, null)
+  const bare = workers[1]!
+  assert.equal(bare.dispatchId, 'ctx_bare')
+  assert.equal(bare.state, '')
+  assert.equal(bare.liveness, null)
+  assert.equal(bare.terminalState, null)
+  assert.equal(bare.agent, null)
+})
+
+test('orchestrationInbox passes run_id and payload through untouched', async () => {
+  const payload = { taskId: 'task_1', dispatchId: 'ctx_1', outcome: 'succeeded' }
+  const { execFile, calls } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          messages: [
+            {
+              id: 'msg_1',
+              run_id: 'run_1',
+              from_handle: 'structworker_1',
+              to_handle: 'run:run_1',
+              type: 'worker_done',
+              payload,
+              created_at: '2026-12-17T06:00:00Z',
+              read: 1,
+            },
+          ],
+        },
+      }),
+    ),
+  )
+  const messages = await createOrcaCli({ execFile }).orchestrationInbox(60)
+  assert.deepEqual(calls[0]?.args, ['orchestration', 'inbox', '--limit', '60', '--full', '--json'])
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0]?.run_id, 'run_1')
+  assert.deepEqual(messages[0]?.payload, payload)
+  assert.equal(messages[0]?.type, 'worker_done')
+})
+
+test('orchestrationWorkerShow passes observation.agentWait through untouched', async () => {
+  const agentWait = { kind: 'prompt', evidence: 'hook', since: '2026-12-17T06:00:00Z' }
+  const { execFile, calls } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          dispatch: { id: 'ctx_obs' },
+          observation: { status: 'live', exactWorker: true, addressable: true, agentWait },
+        },
+      }),
+    ),
+  )
+  const show = await createOrcaCli({ execFile }).orchestrationWorkerShow('ctx_obs')
+  assert.deepEqual(calls[0]?.args, [
+    'orchestration',
+    'worker-show',
+    '--dispatch',
+    'ctx_obs',
+    '--full',
+    '--json',
+  ])
+  assert.equal(show?.observation?.status, 'live')
+  assert.equal(show?.observation?.exactWorker, true)
+  assert.equal(show?.observation?.addressable, true)
+  assert.deepEqual(show?.observation?.agentWait, agentWait)
+})
+
+test('releaseWorker reads the CLI state, not just the exit code', async () => {
+  const cases: { name: string; response: ExecFileResult; expected: WorkerReleaseResult }[] = [
+    {
+      name: 'released',
+      response: ok(
+        JSON.stringify({
+          ok: true,
+          result: { dispatchId: 'ctx_r', state: 'released', reason: null, processAction: 'closed' },
+        }),
+      ),
+      expected: { ok: true, state: 'released', reason: null, processAction: 'closed' },
+    },
+    {
+      name: 'already_released (top-level shape)',
+      response: ok(
+        JSON.stringify({ state: 'already_released', reason: 'released_before', processAction: 'none' }),
+      ),
+      expected: { ok: true, state: 'already_released', reason: 'released_before', processAction: 'none' },
+    },
+    {
+      name: 'release_pending',
+      response: ok(
+        JSON.stringify({
+          ok: true,
+          result: { state: 'release_pending', reason: 'releasing', processAction: 'pending' },
+        }),
+      ),
+      expected: { ok: true, state: 'release_pending', reason: 'releasing', processAction: 'pending' },
+    },
+    {
+      // Orca exits 0 for a retained terminal: a boolean exit-code read would call this「released」.
+      name: 'retained exits 0 but did not release',
+      response: ok(
+        JSON.stringify({
+          ok: true,
+          result: { state: 'retained', reason: 'identity_unproven', processAction: 'none' },
+        }),
+      ),
+      expected: { ok: false, state: 'retained', reason: 'identity_unproven', processAction: 'none' },
+    },
+    {
+      name: 'release_unknown exits 1 inside an ok:false envelope',
+      response: {
+        stdout: JSON.stringify({
+          ok: false,
+          result: {
+            state: 'release_unknown',
+            reason: 'timeout',
+            processAction: 'close',
+            lastError: 'no answer from host',
+          },
+        }),
+        stderr: 'release_unknown: Release of ctx_r is unconfirmed.',
+        code: 1,
+      },
+      expected: {
+        ok: false,
+        state: 'release_unknown',
+        reason: 'timeout',
+        processAction: 'close',
+        error: 'no answer from host',
+      },
+    },
+    {
+      name: 'non-zero exit with no JSON is an error',
+      response: fail('spawn orca ENOENT'),
+      expected: { ok: false, state: 'error', error: 'spawn orca ENOENT' },
+    },
+    {
+      name: 'an older CLI that prints plain text on exit 0 counts as released',
+      response: ok('Worker ctx_r terminal [released]'),
+      expected: { ok: true, state: 'released' },
+    },
+  ]
+  for (const item of cases) {
+    const { execFile, calls } = fakeExec(() => item.response)
+    const cli = createOrcaCli({ execFile })
+    assert.deepEqual(await cli.releaseWorker('ctx_r'), item.expected, item.name)
+    assert.deepEqual(
+      calls[0]?.args,
+      ['orchestration', 'worker-release', '--dispatch', 'ctx_r', '--json'],
+      item.name,
+    )
+  }
+})
+
+test('probeFailures flags a failed probe and clears once it answers again', async () => {
+  let mode: 'fail' | 'malformed' | 'ok' = 'fail'
+  const { execFile } = fakeExec((_file, args) => {
+    if (mode === 'fail') return fail('boom')
+    if (mode === 'malformed') return ok('not json')
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return ok(JSON.stringify({ ok: true, result: { bots: [{ id: 'b1', name: 'B1' }] } }))
+    }
+    if (args[0] === 'worktree') {
+      return ok(JSON.stringify({ ok: true, result: { worktrees: [{ worktreeId: 'wt', path: '/r' }] } }))
+    }
+    if (args[1] === 'worker-list') {
+      return ok(JSON.stringify({ ok: true, result: { workers: [{ dispatchId: 'ctx_1', workerState: 'ready' }] } }))
+    }
+    if (args[1] === 'inbox') return ok(JSON.stringify({ ok: true, result: { messages: [{ id: 'm1' }] } }))
+    return ok(JSON.stringify({ ok: true, result: {} }))
+  })
+  const cli = createOrcaCli({ execFile })
+
+  // Fresh snapshot: nothing has failed before the first call.
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: false,
+    inbox: false,
+    worktreePs: false,
+    botList: false,
+    botItemsBots: [],
+  })
+  assert.notEqual(cli.probeFailures(), cli.probeFailures(), 'each call returns a fresh snapshot')
+
+  // Every probe fails (non-zero exit): all four flags turn true.
+  await cli.orchestrationWorkerList()
+  await cli.orchestrationInbox(60)
+  await cli.worktreePs(300)
+  await cli.botList()
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: true,
+    inbox: true,
+    worktreePs: true,
+    botList: true,
+    botItemsBots: [],
+  })
+
+  // An unparsable answer is still a failure, never an empty success.
+  mode = 'malformed'
+  await cli.orchestrationWorkerList()
+  await cli.orchestrationInbox(60)
+  await cli.worktreePs(300)
+  await cli.botList()
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: true,
+    inbox: true,
+    worktreePs: true,
+    botList: true,
+    botItemsBots: [],
+  })
+
+  // Each probe answers again: its flag clears on its own, independently of the others.
+  mode = 'ok'
+  await cli.orchestrationWorkerList()
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: false,
+    inbox: true,
+    worktreePs: true,
+    botList: true,
+    botItemsBots: [],
+  })
+  await cli.orchestrationInbox(60)
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: false,
+    inbox: false,
+    worktreePs: true,
+    botList: true,
+    botItemsBots: [],
+  })
+  await cli.worktreePs(300)
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: false,
+    inbox: false,
+    worktreePs: false,
+    botList: true,
+    botItemsBots: [],
+  })
+  await cli.botList()
+  assert.deepEqual(cli.probeFailures(), {
+    workerList: false,
+    inbox: false,
+    worktreePs: false,
+    botList: false,
+    botItemsBots: [],
+  })
+})
+
+test('an unreadable payload counts as a probe failure while a real empty list does not', async () => {
+  const wrongShape = fakeExec(() => ok(JSON.stringify({ ok: true, result: {} }))).execFile
+  const cliWrong = createOrcaCli({ execFile: wrongShape })
+  assert.deepEqual(await cliWrong.orchestrationWorkerList(), [])
+  assert.equal(
+    cliWrong.probeFailures().workerList,
+    true,
+    'a payload with no workers array is a failed read, not「0 个 Worker」',
+  )
+
+  const empty = fakeExec(() => ok(JSON.stringify({ ok: true, result: { workers: [] } }))).execFile
+  const cliEmpty = createOrcaCli({ execFile: empty })
+  assert.deepEqual(await cliEmpty.orchestrationWorkerList(), [])
+  assert.equal(cliEmpty.probeFailures().workerList, false, 'a real empty array is a successful read')
+})
+
+test('probeFailures reports the bots whose item fetch failed alongside the probes', async () => {
+  const { execFile } = fakeExec((_file, args) => {
+    if (args[0] === 'bot' && args[1] === 'item') return fail('items exploded')
+    return ok(JSON.stringify({ ok: true, result: { bots: [] } }))
+  })
+  const cli = createOrcaCli({ execFile })
+  await cli.botItems('b1')
+  assert.deepEqual(cli.probeFailures().botItemsBots, ['b1'])
+})
+
+test('P2-5: terminalState falls back through resource and projection resource before ownership state', async () => {
+  const { execFile } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          workers: [
+            {
+              dispatchId: 'ctx_resource',
+              state: 'succeeded',
+              resource: { state: 'owned', terminalState: 'retained' },
+              projection: { resource: { state: 'owned', terminalState: 'reclaimable' } },
+            },
+            {
+              dispatchId: 'ctx_projection',
+              state: 'succeeded',
+              projection: { resource: { state: 'owned', terminalState: 'retained' } },
+            },
+            {
+              dispatchId: 'ctx_state',
+              state: 'succeeded',
+              projection: { resource: { state: 'retained' } },
+            },
+          ],
+        },
+      }),
+    ),
+  )
+  const workers = await createOrcaCli({ execFile }).orchestrationWorkerList()
+  assert.equal(workers.find((worker) => worker.dispatchId === 'ctx_resource')?.terminalState, 'retained')
+  assert.equal(workers.find((worker) => worker.dispatchId === 'ctx_projection')?.terminalState, 'retained')
+  assert.equal(workers.find((worker) => worker.dispatchId === 'ctx_state')?.terminalState, 'retained')
 })

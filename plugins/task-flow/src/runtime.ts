@@ -22,7 +22,13 @@ import {
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
 import { buildGraph, dispatchRefsOfLink, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, type GraphInput, type GraphResult } from './graph-builder.ts'
-import { CLOSED_ITEM_STATUSES, NO_REPLY_HINT, UNBIND_MARKER, snapshotSignature } from './protocol.ts'
+import {
+  CLOSED_ITEM_STATUSES,
+  NO_REPLY_HINT,
+  UNBIND_MARKER,
+  normalizePathForCompare,
+  snapshotSignature,
+} from './protocol.ts'
 import {
   createOrcaCli,
   pathPresenceOf,
@@ -40,6 +46,7 @@ import {
   pruneWatchdogState,
   scanWatchdog,
   watchdogSignature,
+  watchdogStateSignature,
   watchdogView,
   WATCHDOG_COOLDOWN_MS,
   WATCHDOG_IGNORE_MS,
@@ -75,6 +82,7 @@ import type {
   StoredCardState,
   TodoProjectBinding,
   WatchdogAlert,
+  WatchdogProbeFailures,
   WatchdogView,
 } from './protocol.ts'
 
@@ -105,8 +113,6 @@ const MAX_BOTS = 16
 const MAX_WORKER_DETAILS = 12
 /** Upper bound on the settled-detail cache; a periodic wipe is forbidden (it drops live cards). */
 const MAX_WORKER_DETAIL_CACHE = 500
-/** How many succeeded-but-unverifiable workers we (re)probe per refresh to prove a handoff. */
-const MAX_UNVERIFIABLE_DETAILS = 12
 /** At most this many `worker-show` probes run at once in one refresh, so a cold start or a failing
  *  CLI can never fan the detail probes out into a CLI storm. */
 const MAX_WORKER_DETAIL_CONCURRENCY = 6
@@ -189,7 +195,7 @@ export function freshestProbes(
 ): Record<string, GitProbe> {
   const merged: Record<string, GitProbe> = { ...probes }
   for (const path of paths) {
-    const newest = cache.get(path)
+    const newest = cache.get(path) ?? cache.get(normalizePathForCompare(path))
     if (newest) merged[path] = newest
   }
   return merged
@@ -716,6 +722,16 @@ const SETTLED_DISPATCH_STATES = new Set([
   'error',
   'dead',
 ])
+/** A worker that is still running right now: its detail is what carries `observation.agentWait`. */
+const LIVE_WORKER_STATES = new Set([
+  'working',
+  'ready',
+  'active',
+  'running',
+  'started',
+  'in_progress',
+  'in-progress',
+])
 /**
  * Which dispatch ids are worth a `worker-show` probe, most important first. `bot item list` returns
  * every historical dispatch (hundreds), so a plain prefix would spend the whole budget on a closed
@@ -736,10 +752,13 @@ export function orderDispatchesForDetails(input: {
   cachedDispatchIds?: Set<string>
   /** Session ids on cards still shown on the board, so a done Item on a live card is reserved. */
   retainedSessionChatIds?: Set<string>
+  /** Quota-interrupted workers the watchdog must still read (their session / resume evidence). */
+  priorityDispatchIds?: Set<string>
 }): string[] {
   const workerByDispatch = new Map(input.workers.map((worker) => [worker.dispatchId, worker]))
   const cached = input.cachedDispatchIds ?? new Set<string>()
   const retained = input.retainedSessionChatIds ?? new Set<string>()
+  const priority = input.priorityDispatchIds ?? new Set<string>()
 
   type Row = { dispatchId: string; openItem: boolean; retained: boolean; at: number }
   const rowByDispatch = new Map<string, Row>()
@@ -784,17 +803,35 @@ export function orderDispatchesForDetails(input: {
     const worker = workerByDispatch.get(dispatchId)
     if (worker) {
       const state = (worker.state ?? '').trim().toLowerCase()
+      // An abandoned worker is historical residue: its terminal/retained reason already ride on
+      // `worker-list --full`, so probing it would only spend the budget a live worker needs.
+      if (state === 'abandoned') return 2
       const live = (worker.liveness ?? 'live') === 'live'
+      if (LIVE_WORKER_STATES.has(state) || priority.has(dispatchId)) return 0
       if (live || !SETTLED_DISPATCH_STATES.has(state)) return 0
     }
+    if (priority.has(dispatchId)) return 0
     return row.openItem || row.retained ? 1 : 2
+  }
+  /** Inside tier 0: a running worker first, then a quota-interrupted worker, then other unsettled. */
+  const rankOf = (dispatchId: string): number => {
+    const worker = workerByDispatch.get(dispatchId)
+    const state = worker ? (worker.state ?? '').trim().toLowerCase() : ''
+    if (worker && LIVE_WORKER_STATES.has(state)) return 0
+    if (priority.has(dispatchId)) return 1
+    return 2
   }
 
   // Tier 2 is closed history that is not on any board card: its detail changes nothing the person
   // sees, so probing it again every 15s is a pure CLI storm. Only tiers 0/1 are worth a probe.
   const flat = [...rowByDispatch.keys()]
     .filter((dispatchId) => !cached.has(dispatchId) && tierOf(dispatchId) < 2)
-    .sort((left, right) => tierOf(left) - tierOf(right) || rowByDispatch.get(right)!.at - rowByDispatch.get(left)!.at)
+    .sort(
+      (left, right) =>
+        tierOf(left) - tierOf(right) ||
+        rankOf(left) - rankOf(right) ||
+        rowByDispatch.get(right)!.at - rowByDispatch.get(left)!.at,
+    )
 
   // A group that already has an effective cached detail counts as covered, so its first-round slot
   // goes to a group that has none yet — that is what rotates >12 cards across rounds.
@@ -824,6 +861,39 @@ export function orderDispatchesForDetails(input: {
   // Pass 2: the rest, still in global (tier then recency) order.
   for (const dispatchId of flat) push(dispatchId)
   return ordered
+}
+
+/** Dispatches named by a quota-limit escalation: their details are what proves their session / resume state. */
+function quotaPriorityDispatchIds(inbox: RawInboxMessage[], workers: RawWorker[]): Set<string> {
+  const ids = new Set<string>()
+  const byRun = new Map<string, string[]>()
+  for (const worker of workers) {
+    const runId = (worker.runId ?? '').trim()
+    if (!runId) continue
+    const list = byRun.get(runId) ?? []
+    list.push(worker.dispatchId)
+    byRun.set(runId, list)
+  }
+  for (const message of inbox) {
+    const payload = message.payload
+    const payloadText =
+      typeof payload === 'string' ? payload : payload ? JSON.stringify(payload) : ''
+    const text = `${message.subject ?? ''}\n${message.body ?? ''}\n${payloadText}`
+    if (!/usage\s*limit|usagelimit|usage_limit|\bresetsAt\b|\bcontinuesAt\b|resets_at|continues_at/i.test(text)) {
+      continue
+    }
+    for (const match of text.matchAll(/ctx_[A-Za-z0-9_-]+/g)) ids.add(match[0])
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>
+      for (const key of ['dispatchId', 'dispatch_id']) {
+        const value = record[key]
+        if (typeof value === 'string' && value.trim().length > 0) ids.add(value.trim())
+      }
+    }
+    const runId = (message.run_id ?? '').trim()
+    if (runId) for (const id of byRun.get(runId) ?? []) ids.add(id)
+  }
+  return ids
 }
 
 /** Two cleanup records name the same run when the stamp the user's action set is unchanged. */
@@ -899,6 +969,49 @@ function mergeWatchdogState(
     if (entry.delegatedChatId !== before?.delegatedChatId) {
       if (entry.delegatedChatId === undefined) delete next.delegatedChatId
       else next.delegatedChatId = entry.delegatedChatId
+      changed = true
+    }
+    // A permanent「不再提醒」/ its kind is protected exactly like `ignoredUntil`: when a user clicked
+    //「不再提醒」or「撤销/恢复」while this cycle was mailing, `current` is newer than `before` and must
+    // win. Only a change this cycle itself made (current still equals `before`) is applied.
+    if (entry.permanentlyIgnoredSignature !== before?.permanentlyIgnoredSignature) {
+      if (current.permanentlyIgnoredSignature === before?.permanentlyIgnoredSignature) {
+        if (entry.permanentlyIgnoredSignature === undefined) delete next.permanentlyIgnoredSignature
+        else next.permanentlyIgnoredSignature = entry.permanentlyIgnoredSignature
+        changed = true
+      }
+    }
+    if (entry.kind !== before?.kind) {
+      if (current.kind === before?.kind) {
+        if (entry.kind === undefined) delete next.kind
+        else next.kind = entry.kind
+        changed = true
+      }
+    }
+    // Retained-release convergence is only ever written by a watchdog cycle (serialized), so the
+    // planned value wins; a manual retry strips it from `before`, which must still clear `current`.
+    if (entry.retainedReason !== before?.retainedReason) {
+      if (entry.retainedReason === undefined) delete next.retainedReason
+      else next.retainedReason = entry.retainedReason
+      changed = true
+    } else if (
+      entry.retainedReason === undefined &&
+      before?.retainedReason === undefined &&
+      current.retainedReason !== undefined
+    ) {
+      delete next.retainedReason
+      changed = true
+    }
+    if (entry.retainedSignature !== before?.retainedSignature) {
+      if (entry.retainedSignature === undefined) delete next.retainedSignature
+      else next.retainedSignature = entry.retainedSignature
+      changed = true
+    } else if (
+      entry.retainedSignature === undefined &&
+      before?.retainedSignature === undefined &&
+      current.retainedSignature !== undefined
+    ) {
+      delete next.retainedSignature
       changed = true
     }
     if (!changed) continue
@@ -1362,12 +1475,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // fields): derive `agents` from it instead of spending ~600ms on a duplicate CLI call.
     const agents = deriveAgentsFromWorktrees(worktrees)
     lastWorktreePaths = new Set(
-      worktrees.map((worktree) => worktree.path).filter((path): path is string => Boolean(path)),
+      worktrees
+        .map((worktree) => normalizePathForCompare(worktree.path ?? ''))
+        .filter((path) => path.length > 0),
     )
     // A checkout re-created on the same path is a different worktree: a probe left over from a path
     // that no longer exists must never satisfy the cache again (it is re-probed when it comes back).
     for (const path of gitProbeCache.keys()) {
-      if (!lastWorktreePaths.has(path)) {
+      if (!lastWorktreePaths.has(normalizePathForCompare(path))) {
         gitProbeCache.delete(path)
         gitProbeFreshAt.delete(path)
         gitProbeAt.delete(path)
@@ -1446,7 +1561,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const bot = resolveBot(bots, worktree.bot)
       if (!bot) continue
       const set = botHomePathsByBot.get(bot.id) ?? new Set<string>()
-      set.add((worktree.path ?? '').replace(/\/+$/, ''))
+      const homePath = normalizePathForCompare(worktree.path ?? '')
+      if (homePath.length > 0) set.add(homePath)
       botHomePathsByBot.set(bot.id, set)
       if ((worktree.agents ?? []).some((agent) => (agent.state ?? '').toLowerCase() === 'working')) {
         activeBotIds.add(bot.id)
@@ -1455,7 +1571,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const workerPath = (workspace: string | null | undefined): string => {
       const text = workspace ?? ''
       const after = text.includes('::') ? text.slice(text.indexOf('::') + 2) : text
-      return after.replace(/\/+$/, '')
+      return normalizePathForCompare(after)
     }
     const botsWithLiveWorker = new Set<string>()
     for (const worker of workers) {
@@ -1608,21 +1724,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // The probe budget goes to the dispatches that can still change the board, not to the first
     // twelve ids `bot item list` happens to return. An Item that already has an effective cached
     // detail yields its first-round slot to a group that has none, so >12 cards keep rotating in.
+    // Running workers (for `observation.agentWait`) and quota-interrupted workers rank first; a
+    // handed-on terminal needs no probe because `worker-list --full` already carries its projection.
+    const quotaDispatchIds = quotaPriorityDispatchIds(inbox, workers)
     const baseDispatches = orderDispatchesForDetails({
       itemsByBot,
       workers,
       cachedDispatchIds: effectiveCachedDispatchIds,
       retainedSessionChatIds,
+      priorityDispatchIds: quotaDispatchIds,
     }).slice(0, MAX_WORKER_DETAILS)
-    // A succeeded-but-unverifiable worker is only a live-unknown red line when it did NOT hand its
-    // terminal to a follow-up dispatch, and `worker-list` cannot prove that handoff on its own. Probe
-    // those few rows so the watchdog reads the projection instead of guessing — bounded so a cold
-    // start or a failing CLI cannot fan out: a per-round cap plus a concurrency limit below.
-    const unverifiableDispatches = workers
-      .filter((worker) => isSucceededUnverifiable(worker))
-      .map((worker) => worker.dispatchId)
-      .slice(0, MAX_UNVERIFIABLE_DETAILS)
-    const detailDispatches = [...new Set([...baseDispatches, ...unverifiableDispatches])]
+    const detailDispatches = [...new Set(baseDispatches)]
     // Serve everything we can from cache first. A stale handoff entry is bypassed and re-probed; a
     // settled detail never changes, and a live one is reused for the 60s TTL unless its state moved on.
     const toProbe: string[] = []
@@ -1652,9 +1764,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         workerDetailState.set(dispatchId, workerStateOf.get(dispatchId) ?? '')
       }
     })
-    // Reuse every cached settled detail for the dispatches the current cards link to: a dispatch that
-    // long ago left the `worker-list` 100-row window still names its project, at zero extra CLI cost.
-    for (const dispatchId of linkedDispatchIds) {
+    // Reuse every cached settled detail for the dispatches the current cards link to, plus every
+    // dispatch `worker-list` or a quota escalation still names: a dispatch that long ago left the
+    // `worker-list` 100-row window still names its project, at zero extra CLI cost.
+    const cachedDetailCandidates = new Set<string>([
+      ...linkedDispatchIds,
+      ...workers.map((worker) => worker.dispatchId),
+      ...quotaDispatchIds,
+    ])
+    for (const dispatchId of cachedDetailCandidates) {
       if (workerDetails[dispatchId]) continue
       // Never serve a stale (pre-handoff) detail to a linked dispatch: it must be re-probed instead
       // of resurrecting an unproven「已成功但存活不可核」row for a card that still links it.
@@ -1852,16 +1970,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const probePathsFor = (graph: GraphResult, worktrees: RawWorktree[]): string[] => {
     const paths: string[] = []
+    const seen = new Set<string>()
     const push = (path: string): void => {
       const trimmed = path.trim()
-      if (trimmed.length > 0 && !paths.includes(trimmed)) paths.push(trimmed)
+      const key = normalizePathForCompare(trimmed)
+      if (trimmed.length > 0 && key.length > 0 && !seen.has(key)) {
+        seen.add(key)
+        paths.push(trimmed)
+      }
     }
     const treePaths = (tree: GraphResult['trees'][number]): void => {
       for (const node of tree.nodes) {
         for (const worktree of node.worktrees) {
           // A deleted historical sub-worktree is a ghost: `git status` there only fails every poll
           // and eats the 24-path budget. Probe it only while the checkout still exists on disk.
-          if (!lastWorktreePaths.has(worktree.path) && !existsSync(worktree.path)) continue
+          if (!lastWorktreePaths.has(normalizePathForCompare(worktree.path)) && !existsSync(worktree.path)) {
+            continue
+          }
           push(worktree.path)
         }
       }
@@ -1898,10 +2023,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const path = paths[next++]!
         const probe = await client.gitProbe(path)
         probes[path] = probe
-        gitProbeCache.set(path, probe)
-        gitProbeAt.set(path, now())
-        if (markFresh) gitProbeFreshAt.set(path, now())
-        else gitProbeFreshAt.delete(path)
+        const key = normalizePathForCompare(path)
+        gitProbeCache.set(key, probe)
+        gitProbeAt.set(key, now())
+        if (markFresh) gitProbeFreshAt.set(key, now())
+        else gitProbeFreshAt.delete(key)
       }
     }
     await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, paths.length) }, worker))
@@ -1911,9 +2037,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** Drops cached Git probes for paths whose checkout a cleanup action just touched. */
   const invalidateGitProbes = (paths: Iterable<string>): void => {
     for (const path of paths) {
-      gitProbeCache.delete(path)
-      gitProbeFreshAt.delete(path)
-      gitProbeAt.delete(path)
+      const key = normalizePathForCompare(path)
+      gitProbeCache.delete(key)
+      gitProbeFreshAt.delete(key)
+      gitProbeAt.delete(key)
     }
   }
 
@@ -1946,6 +2073,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     watchdogView(lastWatchdogAlerts, {
       enabled: settings.watchdogEnabled,
       lastScanAt: lastWatchdogScanAt,
+      state: stored.watchdog,
     })
 
   /**
@@ -1964,6 +2092,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       lastWatchdogScanAt = null
       return
     }
+    // A round whose probes failed is not an answer: prune protects the alert kinds each failed probe
+    // covers, so a transient CLI hiccup never erases persisted「忽略 24h」/「不再提醒」/ delegation
+    // windows. Always prune through the per-kind guard instead of an all-or-nothing skip.
+    const client = getCli()
+    const reported = client.probeFailures()
+    const probeFailures: WatchdogProbeFailures = {
+      ...reported,
+      botList: reported.botList === true || lastCliError !== null,
+      botItemsBots: [...new Set([...(reported.botItemsBots ?? []), ...unknownItemBots])],
+    }
     const found = scanWatchdog(
       collectWatchdogInput({
         orchestratorBot: settings.orchestratorBot,
@@ -1979,13 +2117,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         trees: graph.trees,
         cards: graph.cards,
         unknownItemBots,
+        itemsByBot: input.itemsByBot,
+        workByBot: input.workByBot,
+        worktreePsFailed: probeFailures.worktreePs === true,
       }),
       { now: now(), staleHours: settings.watchdogStaleHours },
     )
-    // A round that could not read a Bot's items (or that lost the bot list) is not an answer: pruning
-    // now would erase a persisted「忽略 24h」/ delegation window over a transient CLI hiccup.
-    if (lastCliError === null && unknownItemBots.size === 0) {
-      stored = { ...stored, watchdog: pruneWatchdogState(stored.watchdog, found.map((alert) => alert.id)) }
+    stored = {
+      ...stored,
+      watchdog: pruneWatchdogState(stored.watchdog, found.map((alert) => alert.id), probeFailures),
     }
     lastWatchdogScanAt = now()
     lastWatchdogAlerts = applyWatchdogState(found, stored.watchdog, now())
@@ -2032,19 +2172,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // already cached (the common warm poll), the first graph is complete and is reused as-is — no
     // second `buildGraph`, no `git` child process.
     const preloaded: Record<string, GitProbe> = {}
-    if (!fresh) for (const [path, probe] of gitProbeCache) preloaded[path] = probe
+    if (!fresh) {
+      for (const worktree of input.worktrees) {
+        const rawPath = (worktree.path ?? '').trim()
+        if (rawPath.length === 0) continue
+        const cached = gitProbeCache.get(normalizePathForCompare(rawPath))
+        if (cached) preloaded[rawPath] = cached
+      }
+    }
     const firstPass = buildGraphFn({ ...input, gitProbes: preloaded })
     const probePaths = probePathsFor(firstPass, input.worktrees)
     const watchdogGitTtlMs = Math.max(60_000, settings.watchdogIntervalMinutes * 60_000)
     const staleForWatchdog = (path: string): boolean => {
-      const probedAt = gitProbeAt.get(path)
+      const probedAt = gitProbeAt.get(normalizePathForCompare(path))
       return probedAt === undefined || now() - probedAt >= watchdogGitTtlMs
     }
     const missing = fresh
       ? probePaths
       : watchdogScan
-        ? probePaths.filter((path) => !gitProbeCache.has(path) || staleForWatchdog(path))
-        : probePaths.filter((path) => !gitProbeCache.has(path))
+        ? probePaths.filter(
+            (path) =>
+              !gitProbeCache.has(normalizePathForCompare(path)) || staleForWatchdog(path),
+          )
+        : probePaths.filter((path) => !gitProbeCache.has(normalizePathForCompare(path)))
     let graph = firstPass
     let probes = preloaded
     if (missing.length > 0) {
@@ -2086,12 +2236,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const updateStatusBar = async (snapshot: Snapshot): Promise<void> => {
     const { needsConfirm, blocked } = snapshot.statusBar
     const critical = snapshot.watchdog.counts.critical
+    const warning = snapshot.watchdog.counts.warning
+    // Only strong findings (critical / warning, i.e. `counts.total`) ever move the status bar; the
+    // low-noise `info` drawer tier must never produce a red dot, warning tone or notification.
+    const strong = critical + warning
     const parts: string[] = []
     if (needsConfirm > 0) parts.push(`待确认 ${needsConfirm}`)
     if (blocked > 0) parts.push(`阻塞 ${blocked}`)
-    if (critical > 0) parts.push(`巡检 ${critical}`)
+    if (strong > 0) parts.push(`巡检 ${strong}`)
     const text = parts.length > 0 ? parts.join(' · ') : 'Task Flow'
-    const tone = blocked > 0 || critical > 0 ? 'danger' : needsConfirm > 0 ? 'warning' : 'neutral'
+    const tone =
+      blocked > 0 || critical > 0
+        ? 'danger'
+        : needsConfirm > 0 || warning > 0
+          ? 'warning'
+          : 'neutral'
     const tooltip =
       parts.length > 0 ? `${parts.join('，')}（点击打开全宽看板）` : 'Task Flow：暂无待确认或阻塞'
     // A status bar repaint is a cross-process host call: skip it when nothing actually changed.
@@ -2105,7 +2264,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const client = getCli()
     return {
       stopWorker: (dispatchId) => client.stopWorker(dispatchId),
-      releaseWorker: (dispatchId) => client.releaseWorker(dispatchId),
+      releaseWorker: async (dispatchId) => {
+        const result = await client.releaseWorker(dispatchId)
+        if (!result.ok) {
+          const reason = result.reason ?? result.error ?? null
+          orca.log(
+            `task-flow: 清理阶段释放 Worker ${dispatchId} 未完成（${result.state}${reason ? ` (${reason})` : ''}）`,
+          )
+        }
+        return result.ok
+      },
       sendHandoff: (input) => client.sendHandoff(input),
       resolveNewChatId: (sent) => resolveNewChatId(client, sent),
       now,
@@ -2260,8 +2428,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const probes: Record<string, GitProbe> = {}
     const missing: string[] = []
     for (const path of live) {
-      const cached = gitProbeCache.get(path)
-      const probedAt = gitProbeFreshAt.get(path)
+      const key = normalizePathForCompare(path)
+      const cached = gitProbeCache.get(key)
+      const probedAt = gitProbeFreshAt.get(key)
       if (cached && probedAt !== undefined && at - probedAt <= GIT_PROBE_FRESH_WINDOW_MS) {
         probes[path] = cached
       } else {
@@ -2739,7 +2908,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return null
     })
     const workspaces = answer?.workspaces ?? []
-    const norm = (value: string): string => value.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    const norm = (value: string): string => normalizePathForCompare(value)
     // macOS/Windows compare folder paths case-insensitively; fold, then slice the original by length.
     const fold = (value: string): string =>
       process.platform === 'win32' || process.platform === 'darwin' ? value.toLowerCase() : value
@@ -3066,14 +3235,45 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const runWatchdogAction = async (
     action: WatchdogAction,
-  ): Promise<{ delivered: boolean; message: string | null; newChatId?: string | null }> => {
+  ): Promise<{
+    delivered: boolean
+    message: string | null
+    newChatId?: string | null
+    /** A settled non-success answer (retained terminal): never retried into a fake breaker. */
+    retained?: boolean
+    /** Why the terminal was retained, persisted so automatic release converges. */
+    retainedReason?: string
+  }> => {
     const client = getCli()
     switch (action.kind) {
       case 'release_worker': {
-        const released = await client.releaseWorker(action.dispatchId)
-        return released
-          ? { delivered: true, message: `已释放终态 Worker ${action.dispatchId}` }
-          : { delivered: false, message: `释放 Worker ${action.dispatchId} 失败` }
+        const result = await client.releaseWorker(action.dispatchId)
+        if (
+          result.state === 'released' ||
+          result.state === 'already_released' ||
+          result.state === 'release_pending'
+        ) {
+          const message =
+            result.state === 'released'
+              ? `已释放终态 Worker ${action.dispatchId}`
+              : result.state === 'already_released'
+                ? `Worker ${action.dispatchId} 已处于释放状态`
+                : `Worker ${action.dispatchId} 释放进行中`
+          return { delivered: true, message }
+        }
+        if (result.state === 'retained') {
+          // Orca exits 0 for a retained terminal: it settled on「did not release」. Never book that as
+          // a successful attempt (which would burn the 2-strike breaker for nothing); surface why.
+          const reason = result.reason ?? result.processAction ?? null
+          return {
+            delivered: false,
+            retained: true,
+            retainedReason: result.reason ?? 'retained',
+            message: `Worker ${action.dispatchId} 终端被 Orca 保留（retained${reason ? ` (${reason})` : ''}），未释放`,
+          }
+        }
+        const error = result.error ?? result.reason ?? result.processAction ?? result.state
+        return { delivered: false, message: `释放 Worker ${action.dispatchId} 失败（${result.state}）：${error}` }
       }
       case 'auto_delegate': {
         // A1: a standard orchestration task, so the orchestrator opens a real「推进中」card.
@@ -3161,9 +3361,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // What the drawer/pill shows before this pass runs, so the closing message can say precisely
       // how many visible findings were auto-handled and hidden.
       const visibleBefore = new Set(
-        watchdogView(alerts, { enabled: true, lastScanAt: null }).alerts.map((alert) => alert.id),
+        watchdogView(alerts, { enabled: true, lastScanAt: null, state: stored.watchdog }).alerts.map(
+          (alert) => alert.id,
+        ),
       )
 
+      const baseline = stored.watchdog
       const state: WatchdogState = { ...stored.watchdog }
       if (onlyAlertId) {
         // A manual retry is an explicit instruction: it bypasses both the cooldown and the ignore.
@@ -3172,6 +3375,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           state[onlyAlertId] = {
             signature: entry.signature,
             attempts: entry.attempts,
+            ...(entry.kind !== undefined ? { kind: entry.kind } : {}),
             ...(entry.escalatedAt !== undefined ? { escalatedAt: entry.escalatedAt } : {}),
             // A1 history is never reset by a manual retry: a fingerprint auto-delegated once must not
             // be auto-delegated again just because someone pressed a button.
@@ -3195,11 +3399,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       })
 
       const failures = new Map<string, { message: string; kind: WatchdogAction['kind'] }>()
+      /** Settled non-successes (a retained terminal): converged, never retried into a fake breaker. */
+      const retainedAlerts = new Map<string, { message: string; reason: string }>()
       for (const action of plan.actions) {
         if (disposed) break
         // The owner notification that pairs with a refused escalation would otherwise fire every
         // cycle without anything ever being delivered: skip it when its alert's mail did not leave.
-        if (action.kind === 'notify' && failures.has(action.alertId)) continue
+        if (action.kind === 'notify' && (failures.has(action.alertId) || retainedAlerts.has(action.alertId))) {
+          continue
+        }
         // A person's own delegation for this finding may already be on its way: never open a second
         // chat for it. Rolled back below like any other refused action, so the next cycle retries.
         if (action.kind === 'auto_delegate' && delegatingAlerts.has(action.alertId)) {
@@ -3209,7 +3417,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (action.kind === 'auto_delegate') delegatingAlerts.add(action.alertId)
         try {
           const result = await runWatchdogAction(action)
-          if (!result.delivered) {
+          if (result.retained) {
+            retainedAlerts.set(action.alertId, {
+              message: result.message ?? 'Worker 终端被 Orca 保留，未释放',
+              reason: result.retainedReason ?? 'retained',
+            })
+          } else if (!result.delivered) {
             failures.set(action.alertId, { message: result.message ?? '未知原因', kind: action.kind })
           }
           // Keep the chat the delegation opened, so the drawer can offer「立即前往对话」after a restart.
@@ -3220,6 +3433,33 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         } finally {
           if (action.kind === 'auto_delegate') delegatingAlerts.delete(action.alertId)
         }
+      }
+      // A retained terminal is a real, settled answer from Orca (exit 0): the worker was NOT released.
+      // Do not increment `attempts` (so the 2-strike breaker can never be faked), persist the reason and
+      // state signature so the next cycles converge instead of re-spawning release every 15 minutes.
+      for (const [alertId, info] of retainedAlerts) {
+        const previous = state[alertId]
+        const planned = plan.state[alertId]
+        const prior = alerts.find((alert) => alert.id === alertId)
+        const stateSignature = prior ? (prior.stateSignature ?? watchdogStateSignature(prior)) : ''
+        if (planned) {
+          if (previous?.attempts === undefined) delete planned.attempts
+          else planned.attempts = previous.attempts
+          planned.lastDispatchedAt = now()
+          planned.retainedReason = info.reason
+          planned.retainedSignature = stateSignature
+        }
+        const index = plan.alerts.findIndex((alert) => alert.id === alertId)
+        if (prior && index >= 0) {
+          plan.alerts[index] = {
+            ...prior,
+            attempts: previous?.attempts ?? 0,
+            lastActionAt: now(),
+            lastActionMessage: info.message,
+          }
+        }
+        noteWarning(info.message)
+        orca.log(`task-flow: ${info.message}（告警 ${alertId}）`)
       }
       // A refused mail or release is not an attempt: roll the planned progression back, surface the
       // real reason, and let the next scan retry. Otherwise a local CLI failure would masquerade as
@@ -3278,12 +3518,33 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // Merge into the newest history instead of overwriting it: a「忽略 24h」or a manual retry that
       // landed while this cycle was mailing must survive, so only the fields this cycle changed are
       // applied, and only for the alerts it actually acted on.
-      const previousWatchdog = stored.watchdog
-      const merged = mergeWatchdogState(previousWatchdog, plan.state, state)
+      const latestState = stored.watchdog
+      const merged = mergeWatchdogState(latestState, plan.state, state)
       stored = { ...stored, watchdog: merged }
+      // Re-derive the view from the *newest* merged state instead of assigning the stale plan output:
+      // a concurrent「撤销」「全部恢复」「忽略 24h」「不再提醒」must show up immediately, with no
+      // one-refresh flicker. Only this cycle's own action message is carried over, and only when the
+      // alert's state was not concurrently reset.
+      const applied = applyWatchdogState(alerts, merged, now())
+      const plannedById = new Map(plan.alerts.map((alert) => [alert.id, alert]))
+      const changedConcurrently = (id: string): boolean => {
+        const before = baseline[id]
+        const current = latestState[id]
+        if (!before && !current) return false
+        return JSON.stringify(before ?? null) !== JSON.stringify(current ?? null)
+      }
+      const withPlanMessage = (alert: WatchdogAlert): WatchdogAlert => {
+        const planned = plannedById.get(alert.id)
+        if (!planned?.lastActionMessage || changedConcurrently(alert.id)) return alert
+        return { ...alert, lastActionMessage: planned.lastActionMessage }
+      }
+      const appliedById = new Map(applied.map((alert) => [alert.id, alert]))
       lastWatchdogAlerts = onlyAlertId
-        ? lastWatchdogAlerts.map((alert) => plan.alerts.find((next) => next.id === alert.id) ?? alert)
-        : plan.alerts
+        ? lastWatchdogAlerts.map((alert) => {
+            const recomputed = appliedById.get(alert.id)
+            return recomputed ? withPlanMessage(recomputed) : alert
+          })
+        : applied.map(withPlanMessage)
       // Compare against what storage actually holds (including any in-memory prune from a prior
       // regular poll): a quiet cycle writes nothing, while a real/pruned delta lands exactly once.
       if (JSON.stringify(stored.watchdog) !== lastPersistedWatchdogJson) await persist()
@@ -3296,6 +3557,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
       // A manual trigger of one alert reports the real failure instead of a cheerful「巡检完成」.
       const failedMessage = onlyAlertId ? failures.get(onlyAlertId)?.message : undefined
+      const retainedMessage = onlyAlertId ? retainedAlerts.get(onlyAlertId)?.message : undefined
       const view = watchdogNowView()
       if (failedMessage) {
         return {
@@ -3303,6 +3565,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           message: `自动处置未送达，已保留原状态：${failedMessage}`,
           watchdog: view,
         }
+      }
+      if (retainedMessage) {
+        return { ok: false, message: retainedMessage, watchdog: view }
       }
       // Keep the summary honest about what the *filtered* view actually shows: an auto-handled item
       // vanishes from the drawer, so「发现 N 项异常」over an empty list would contradict it.
@@ -3880,30 +4145,113 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { ok: result.ok, message: result.message, watchdog: result.watchdog }
   }))
 
-  handle('taskflow.ignoreWatchdogAlert', (async (input: { alertId: string; hours?: number }) => {
-    const alertId = (input?.alertId ?? '').trim()
-    const alert = lastWatchdogAlerts.find((candidate) => candidate.id === alertId)
-    if (!alert) {
-      return { ok: false as const, message: '这条告警已经消失', watchdog: watchdogNowView() }
-    }
-    const hours = clampNumber(input?.hours, WATCHDOG_IGNORE_MS / 3_600_000, 1, 168)
-    const signature = watchdogSignature(alert)
-    const previous = stored.watchdog[alertId]
-    const entry: WatchdogAlertState = {
-      ...(previous && previous.signature === signature ? previous : {}),
-      signature,
-      ignoredUntil: now() + hours * 3_600_000,
-    }
-    stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
-    lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
-    await persist()
-    await publishWatchdog(lastSnapshot)
-    return {
-      ok: true as const,
-      message: `已忽略该告警 ${hours} 小时，状态变化后会自动解除`,
-      watchdog: watchdogNowView(),
-    }
-  }))
+  handle(
+    'taskflow.ignoreWatchdogAlert',
+    (async (input: { alertId: string; hours?: number; permanent?: boolean }) => {
+      const alertId = (input?.alertId ?? '').trim()
+      const alert = lastWatchdogAlerts.find((candidate) => candidate.id === alertId)
+      if (!alert) {
+        return { ok: false as const, message: '这条告警已经消失', watchdog: watchdogNowView() }
+      }
+      const signature = watchdogSignature(alert)
+      const previous = stored.watchdog[alertId]
+      const base: WatchdogAlertState = {
+        ...(previous && previous.signature === signature ? previous : {}),
+        signature,
+        kind: alert.kind,
+      }
+      if (input?.permanent === true) {
+        // Permanent「不再提醒」binds to the semantic state signature (never the 24h window): clear
+        // `ignoredUntil` so it can never be confused with a temporary ignore or counted as one.
+        const entry: WatchdogAlertState = {
+          ...base,
+          permanentlyIgnoredSignature: alert.stateSignature ?? watchdogStateSignature(alert),
+        }
+        delete entry.ignoredUntil
+        stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
+        lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
+        await persist()
+        await publishWatchdog(lastSnapshot)
+        return {
+          ok: true as const,
+          message: '已设为不再提醒，底层状态变化后会自动恢复',
+          watchdog: watchdogNowView(),
+        }
+      }
+      const hours = clampNumber(input?.hours, WATCHDOG_IGNORE_MS / 3_600_000, 1, 168)
+      const entry: WatchdogAlertState = {
+        ...base,
+        ignoredUntil: now() + hours * 3_600_000,
+      }
+      // A temporary ignore must never keep a stale permanent marker (it would inflate the permanent
+      // count and survive the 24h window).
+      delete entry.permanentlyIgnoredSignature
+      stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
+      lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
+      await persist()
+      await publishWatchdog(lastSnapshot)
+      return {
+        ok: true as const,
+        message: `已忽略该告警 ${hours} 小时，状态变化后会自动解除`,
+        watchdog: watchdogNowView(),
+      }
+    }),
+  )
+
+  handle(
+    'taskflow.restoreWatchdogIgnored',
+    (async (input: { alertId?: string } | undefined) => {
+      const alertId = (input?.alertId ?? '').trim()
+      const next: WatchdogState = { ...stored.watchdog }
+      const activeById = new Map(lastWatchdogAlerts.map((alert) => [alert.id, alert]))
+      const hasScanResults = lastWatchdogAlerts.length > 0
+      let clearedCount = 0
+      let restoredCount = 0
+      const matchesActive = (id: string, signature: string): boolean => {
+        const alert = activeById.get(id)
+        return alert !== undefined && signature === watchdogStateSignature(alert)
+      }
+      const clearPermanent = (id: string, countIt: boolean): void => {
+        const entry = next[id]
+        if (!entry || entry.permanentlyIgnoredSignature === undefined) return
+        const signature = entry.permanentlyIgnoredSignature
+        const active = hasScanResults && matchesActive(id, signature)
+        // On a single undo, stale markers elsewhere are still cleaned up, but a live permanent ignore
+        // on another alert is left untouched.
+        if (!countIt && active) return
+        const copy: WatchdogAlertState = { ...entry }
+        delete copy.permanentlyIgnoredSignature
+        next[id] = copy
+        clearedCount += 1
+        if (active) restoredCount += 1
+      }
+      if (alertId.length > 0) {
+        // Sweep stale markers left behind by alerts that no longer exist or changed state.
+        if (hasScanResults) {
+          for (const id of Object.keys(next)) {
+            if (id === alertId) continue
+            const entry = next[id]
+            if (!entry?.permanentlyIgnoredSignature) continue
+            if (!matchesActive(id, entry.permanentlyIgnoredSignature)) clearPermanent(id, false)
+          }
+        }
+        clearPermanent(alertId, true)
+      } else {
+        for (const id of Object.keys(next)) clearPermanent(id, true)
+      }
+      // With no scan result yet, fall back to the number of cleared entries.
+      if (!hasScanResults) restoredCount = clearedCount
+      stored = { ...stored, watchdog: next }
+      lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
+      await persist()
+      await publishWatchdog(lastSnapshot)
+      const message =
+        restoredCount > 0
+          ? `已恢复 ${restoredCount} 条不再提醒的巡检项`
+          : '没有需要恢复的不再提醒巡检项'
+      return { ok: true as const, restoredCount, watchdog: watchdogNowView(), message }
+    }),
+  )
 
   handle('taskflow.delegateWatchdogToOrchestrator', (async (input: { alertId: string }) => {
     const alertId = (input?.alertId ?? '').trim()
@@ -3964,6 +4312,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const entry: WatchdogAlertState = {
         ...(previous && previous.signature === signature ? previous : {}),
         signature,
+        kind: alert.kind,
         delegatedUntil: now() + WATCHDOG_IGNORE_MS,
       }
       if (newChatId) entry.delegatedChatId = newChatId
