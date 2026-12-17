@@ -386,6 +386,32 @@ function chatsBySession(chatsByBot: Record<string, RawChat[]>): Map<string, RawC
 }
 
 /**
+ * The body of the one-time finish-line「unbind」handoff. A positively non-Home orchestrator session
+ * (`settleOpenItems`) is also asked to close out every still-open Item it owns: the board cannot close
+ * another session's chat tab, and `orca bot item done` only runs inside that bot's own session, so the
+ * secretary must do it itself. A Home chat — or a root chat whose tree we cannot inspect — keeps the
+ * original delete-bindings-only semantics, so a Home chat's Items are never touched. No variant ever
+ * claims a chat tab is auto-closed.
+ */
+export function buildUnbindBody(sessionId: string, settleOpenItems: boolean): string {
+  const lines = [`${UNBIND_MARKER} 清理全部绑定`]
+  if (settleOpenItems) {
+    lines.push(
+      `编排会话 ${sessionId} 已收尾完成，请完成以下收尾（仅针对本会话 ${sessionId}）：`,
+      `1. 静默删除 memory/session-bindings.md 中 session_id = ${sessionId} 的全部绑定行。`,
+      `2. 将归属本编排会话 ${sessionId} 名下的全部未关闭 Item 逐一执行 orca bot item done 结清；仅限本会话，绝不触碰其它会话的 Item。`,
+      '3. 不启动新任务 / 新 Worker，不删除代码 / 分支 / worktree，静默结束本轮（NO_REPLY）。',
+    )
+  } else {
+    lines.push(
+      `编排会话 ${sessionId} 已收尾完成，请静默删除 memory/session-bindings.md 中 session_id = ${sessionId} 的全部绑定行。`,
+    )
+  }
+  lines.push('这是 task-flow 系统自治通道，无需打扰 owner；如无把握请忽略本条。')
+  return lines.join('\n')
+}
+
+/**
  * Per-chat facts the `cleaning` gate reads: open Items, live Workers, a `working` Agent, last activity.
  * It does NOT rely on `tree.nodes` alone: the current `cleanup.pendingChatIds` and `closeoutChatId` from a
  * `delegate_closeout_then_clean` run are extra chats that may never enter the tree, so every fact is
@@ -2346,20 +2372,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return lastTrees.get(card.cardId)?.root.botName ?? null
   }
 
-  /** The finish-line自治 unbind: tell the secretary to silently drop every binding row for this session. */
+  /** The finish-line自治 unbind: tell the secretary to silently drop every binding row for this session
+   *  (and, for a non-Home session, to settle its own open Items). */
   const sendUnbind = async (card: BoardCard, snapshot: Snapshot): Promise<boolean> => {
     const bot = orchestratorBotNameFor(card, snapshot)
     if (!bot) return false
     const sessionId = card.orchestratorChatId
+    // Only a positively non-Home root chat may be told to settle its open Items: `root.home === false`.
+    // A Home chat, or a card whose tree we cannot inspect (undefined), is conservatively left with the
+    // delete-bindings-only instruction so a Home chat's Items are never touched.
+    const settleOpenItems = lastTrees.get(card.cardId)?.root.home === false
     const sent = await getCli().sendHandoff({
       bot,
       chat: sessionId,
       subject: `${UNBIND_MARKER} 清理全部绑定`,
-      body: [
-        `${UNBIND_MARKER} 清理全部绑定`,
-        `编排会话 ${sessionId} 已收尾完成，请静默删除 memory/session-bindings.md 中 session_id = ${sessionId} 的全部绑定行。`,
-        '这是 task-flow 系统自治通道，无需打扰 owner；如无把握请忽略本条。',
-      ].join('\n'),
+      body: buildUnbindBody(sessionId, settleOpenItems),
       type: 'handoff',
     })
     return sent.ok

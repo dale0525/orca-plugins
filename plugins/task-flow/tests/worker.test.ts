@@ -8,6 +8,7 @@ import { mockHost, mountWorker, hostError, type MockHost, type TestWorker } from
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
+  buildUnbindBody,
   chatCleanupFactsOf,
   closeoutReplySeen,
   createWorkerRuntime,
@@ -3141,6 +3142,10 @@ test('reclaiming a card auto-unbinds the secretary exactly once', async () => {
     assert.equal(unbinds.length, 1, 'a reclaim fires exactly one finish-line unbind')
     assert.equal(unbinds[0]?.bot, 'Orch')
     assert.equal(unbinds[0]?.chat, 'chat-root')
+    // A non-Home orchestrator session must both drop the binding rows AND settle its own open Items.
+    assert.match(unbinds[0]?.body ?? '', /删除 memory\/session-bindings\.md/, '非 Home：仍要删绑定行')
+    assert.match(unbinds[0]?.body ?? '', /全部未关闭 Item 逐一执行 orca bot item done 结清/, '非 Home：结清本会话未关闭 Item')
+    assert.match(unbinds[0]?.body ?? '', /仅限本会话/, '结清只限本会话')
     // A further refresh must not re-mail it.
     await runtime()?.refresh()
     assert.equal(
@@ -3148,6 +3153,55 @@ test('reclaiming a card auto-unbinds the secretary exactly once', async () => {
       1,
       'the unboundSent guard stops a second unbind',
     )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('buildUnbindBody keeps the delete-bindings-only semantics for a Home chat', () => {
+  const settle = buildUnbindBody('chat-root', true)
+  assert.match(settle, /删除 memory\/session-bindings\.md/, 'non-Home body still drops binding rows')
+  assert.match(settle, /全部未关闭 Item 逐一执行 orca bot item done 结清/, 'non-Home body settles its open Items')
+  assert.match(settle, /仅限本会话/, 'settle is scoped to this session')
+
+  const home = buildUnbindBody('chat-root', false)
+  assert.match(home, /删除 memory\/session-bindings\.md/, 'Home body keeps the delete-bindings step')
+  assert.doesNotMatch(home, /item done|结清|未关闭 Item/, 'Home body must NOT settle open Items')
+})
+
+test('reclaiming a Home-chat card only drops bindings and never settles Items', async () => {
+  // The orchestrator's root chat is its own Home chat, shown because showHomeChat is on. The unbind it
+  // fires on reclaim must keep the delete-bindings-only semantics and never tell the bot to settle Items.
+  const target = state()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '主聊天', lastActivityAt: NOW - 1000, home: true, closed: false },
+  ]
+  settleDownstreamWorker(target)
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', showHomeChat: true })
+    await runtime()?.refresh()
+    assert.equal(
+      (await worker.request('taskflow.getSnapshot', {})).cards.find((card) => card.cardId === 'chat-root')?.lane,
+      'in_progress',
+      'the Home-chat card is shown while the setting is on',
+    )
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+    ]
+    // A Home-chat card settles its cleanup over a couple of polls in this fake host; keep polling until
+    // it reclaims and mails the one-time unbind.
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await runtime()?.refresh()
+      const card = (await worker.request('taskflow.getSnapshot', {})).cards.find((c) => c.cardId === 'chat-root')
+      if (card?.cleanupState === 'reclaimed') break
+    }
+    const unbinds = target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]'))
+    assert.equal(unbinds.length, 1, 'the Home-chat reclaim still fires the one-time unbind')
+    assert.match(unbinds[0]?.body ?? '', /删除 memory\/session-bindings\.md/, 'Home：仍要删绑定行')
+    assert.doesNotMatch(unbinds[0]?.body ?? '', /item done|结清|未关闭 Item/, 'Home：严禁结清 Item')
   } finally {
     await worker.deactivate()
   }
