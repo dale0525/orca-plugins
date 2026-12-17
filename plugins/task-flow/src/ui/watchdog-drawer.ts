@@ -7,8 +7,8 @@ import { icon } from './icons.ts'
 
 export type WatchdogDrawerHost = {
   snapshot(): Snapshot | null
-  /** The surface the drawer covers: hidden from assistive tech and made inert while it is open. */
-  background?: HTMLElement
+  /** Called when the drawer opens or closes so the owner can recompute the board lock. */
+  onLockChange?(): void
   /** Called with the fresh view after every action, so the top bar's pill stays in step. */
   onWatchdog(view: WatchdogView): void
   /** Reveal the chat or the worktree an alert is about. */
@@ -34,6 +34,48 @@ const GROUPS: { kind: WatchdogKind; title: string; hint: string }[] = [
 const FOCUSABLE =
   'button:not(:disabled), [tabindex]:not([tabindex="-1"])'
 
+/**
+ * A light content key for the open drawer: the fields `render()` actually shows, including the
+ * formatted relative-time labels (`1m ago`) but minus raw volatile clocks that jitter within a
+ * minute. An unchanged key means a 15s poll must not rebuild `root.innerHTML` and steal focus; a
+ * minute rollover changes the label and therefore repaints normally.
+ */
+export function watchdogDrawerSignature(input: {
+  watchdog: WatchdogView | null
+  delegateTo: string
+  busy: boolean
+  notice: string | null
+  noticeChatId: string | null
+  error: string | null
+  now?: number
+}): string {
+  const alerts = input.watchdog?.alerts ?? []
+  const at = input.now ?? Date.now()
+  return JSON.stringify({
+    alerts: alerts.map((alert) => [
+      alert.id,
+      alert.kind,
+      alert.severity,
+      alert.title,
+      alert.detail,
+      alert.humanHint ?? '',
+      alert.remediationMode,
+      alert.status,
+      alert.attempts,
+      alert.maxAttempts,
+      alert.targetChatId ?? '',
+      alert.remediationMode === 'escalate_only' ? '' : relativeTime(alert.detectedAt, at),
+    ]),
+    scanned: input.watchdog?.lastScanAt ? relativeTime(input.watchdog.lastScanAt, at) : '尚未巡检',
+    critical: input.watchdog?.counts.critical ?? 0,
+    delegateTo: input.delegateTo,
+    busy: input.busy,
+    notice: input.notice,
+    noticeChatId: input.noticeChatId,
+    error: input.error,
+  })
+}
+
 /** The configured orchestrator bot's display name, or '' when none is set. */
 function orchestratorNameOf(snapshot: Snapshot | null): string {
   const needle = (snapshot?.settings.orchestratorBot ?? '').trim()
@@ -57,7 +99,7 @@ function statusBadge(alert: WatchdogAlert): string {
   }
 }
 
-function cardHtml(alert: WatchdogAlert, delegateTo: string, busy: boolean): string {
+function cardHtml(alert: WatchdogAlert, delegateTo: string, busy: boolean, now = Date.now()): string {
   const redLine = alert.remediationMode === 'escalate_only'
   const jumpable = Boolean(alert.targetChatId)
   const canAct = !redLine && alert.status !== 'ignored'
@@ -81,7 +123,7 @@ function cardHtml(alert: WatchdogAlert, delegateTo: string, busy: boolean): stri
     <p class="tf-wd-card__detail">${escapeHtml(alert.detail)}</p>
     ${hint ? `<p class="tf-wd-card__hint">${escapeHtml(hint)}</p>` : ''}
     <div class="tf-wd-card__foot">
-      <span class="tf-label-sm tf-muted">${redLine ? '红线：不会自动处置' : `检测于 ${escapeHtml(relativeTime(alert.detectedAt, Date.now()))}`}</span>
+      <span class="tf-label-sm tf-muted">${redLine ? '红线：不会自动处置' : `检测于 ${escapeHtml(relativeTime(alert.detectedAt, now))}`}</span>
       <div class="tf-wd-card__actions">
         ${
           handOff
@@ -113,10 +155,23 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
   let error: string | null = null
   let lastFocused: HTMLElement | null = null
   let view: WatchdogView | null = null
+  let lastRenderedSignature: string | null = null
 
   const currentView = (): WatchdogView | null => view ?? host.snapshot()?.watchdog ?? null
 
+  const signatureNow = (at = Date.now()): string =>
+    watchdogDrawerSignature({
+      watchdog: currentView(),
+      delegateTo: orchestratorNameOf(host.snapshot()),
+      busy: busy(),
+      notice,
+      noticeChatId,
+      error,
+      now: at,
+    })
+
   const render = (): void => {
+    const renderedAt = Date.now()
     const watchdog = currentView()
     const alerts = watchdog?.alerts ?? []
     const critical = watchdog?.counts.critical ?? 0
@@ -129,10 +184,10 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
           <span class="tf-label-md tf-wd-group__title">${escapeHtml(group.title)}</span>
           <span class="tf-label-sm tf-muted">${rows.length}</span>
         </header>
-        <div class="tf-wd-group__body">${rows.map((alert) => cardHtml(alert, delegateTo, busy())).join('')}</div>
+        <div class="tf-wd-group__body">${rows.map((alert) => cardHtml(alert, delegateTo, busy(), renderedAt)).join('')}</div>
       </section>`
     }).join('')
-    const scanned = watchdog?.lastScanAt ? relativeTime(watchdog.lastScanAt, Date.now()) : '尚未巡检'
+    const scanned = watchdog?.lastScanAt ? relativeTime(watchdog.lastScanAt, renderedAt) : '尚未巡检'
     root.innerHTML = `
       <div class="tf-drawer-backdrop" data-role="watchdog-backdrop">
         <section class="tf-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-watchdog-title" tabindex="-1">
@@ -184,14 +239,7 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       </div>
     `
     root.classList.remove('tf-hidden')
-  }
-
-  const lockBackground = (locked: boolean): void => {
-    const background = host.background
-    if (!background) return
-    if (locked) background.setAttribute('aria-hidden', 'true')
-    else background.removeAttribute('aria-hidden')
-    background.classList.toggle('tf-locked', locked)
+    lastRenderedSignature = signatureNow(renderedAt)
   }
 
   const close = (): void => {
@@ -200,9 +248,10 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     notice = null
     noticeChatId = null
     error = null
+    lastRenderedSignature = null
     root.classList.add('tf-hidden')
     root.innerHTML = ''
-    lockBackground(false)
+    host.onLockChange?.()
     lastFocused?.focus()
     lastFocused = null
   }
@@ -358,7 +407,7 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       error = null
       view = host.snapshot()?.watchdog ?? null
       lastFocused = trigger ?? (document.activeElement as HTMLElement | null)
-      lockBackground(true)
+      host.onLockChange?.()
       render()
       root.querySelector<HTMLElement>('.tf-drawer')?.focus()
     },
@@ -367,6 +416,7 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     refresh() {
       if (!open) return
       view = host.snapshot()?.watchdog ?? view
+      if (signatureNow(Date.now()) === lastRenderedSignature) return
       render()
     },
   }

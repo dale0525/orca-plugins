@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "全宽 5 列 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话主卡 + 紧凑内嵌下游的 1:N 展示，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",

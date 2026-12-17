@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { snapshotSignature, type Snapshot } from '../src/protocol.ts'
-import { heartbeatNeedsReload, loadRepaintPlan, localSelectionFor } from '../src/editor/board-sync.ts'
+import {
+  heartbeatNeedsReload,
+  loadRepaintPlan,
+  localSelectionFor,
+  overlayOpenFor,
+  shouldDeferColumnsRender,
+} from '../src/editor/board-sync.ts'
 
 /** A minimal snapshot-shaped object: the helpers only read the fields asserted below. */
 function snapshotStub(overrides: Record<string, unknown> = {}): Snapshot {
@@ -100,4 +106,24 @@ test('localSelectionFor returns the owning card chat and nothing for an unknown 
   assert.equal(localSelectionFor(next, 'chat-b'), 'chat-b')
   assert.equal(localSelectionFor(next, 'chat-z'), null)
   assert.equal(localSelectionFor(null, 'chat-a'), null)
+})
+
+test('shouldDeferColumnsRender defers for a drag or an open overlay and flushes otherwise', () => {
+  assert.equal(shouldDeferColumnsRender({ dragging: false, overlayOpen: false }), false)
+  assert.equal(shouldDeferColumnsRender({ dragging: true, overlayOpen: false }), true)
+  assert.equal(shouldDeferColumnsRender({ dragging: false, overlayOpen: true }), true)
+  assert.equal(shouldDeferColumnsRender({ dragging: true, overlayOpen: true }), true)
+})
+
+test('an open settings or watchdog drawer defers column repaint and closing it releases the flush', () => {
+  const overlay = (modalOpen: boolean, drawerOpen: boolean, watchdogDrawerOpen: boolean): boolean =>
+    shouldDeferColumnsRender({
+      dragging: false,
+      overlayOpen: overlayOpenFor({ modalOpen, drawerOpen, watchdogDrawerOpen }),
+    })
+  assert.equal(overlay(true, false, false), true, 'a modal defers columns')
+  assert.equal(overlay(false, true, false), true, 'the settings drawer defers columns')
+  assert.equal(overlay(false, false, true), true, 'the watchdog drawer defers columns')
+  assert.equal(overlay(false, true, true), true, 'two open drawers still defer')
+  assert.equal(overlay(false, false, false), false, 'closing the last drawer releases the deferred flush')
 })

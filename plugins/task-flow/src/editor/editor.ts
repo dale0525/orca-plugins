@@ -18,7 +18,13 @@ import {
   type TodoProjectBinding,
   type WorktreeNode,
 } from '../protocol.ts'
-import { heartbeatNeedsReload, loadRepaintPlan, localSelectionFor } from './board-sync.ts'
+import {
+  heartbeatNeedsReload,
+  loadRepaintPlan,
+  localSelectionFor,
+  overlayOpenFor,
+  shouldDeferColumnsRender,
+} from './board-sync.ts'
 import { avatarHtml } from '../ui/avatar.ts'
 import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
@@ -111,7 +117,7 @@ let collapseOld = true
 let draggingCardId: string | null = null
 let dragSourceLane: LaneId | null = null
 let dropLane: LaneId | null = null
-/** A poll that lands mid-drag defers the column rebuild until the drag ends. */
+/** A poll that lands mid-drag or behind a modal defers the column rebuild until it can be seen. */
 let pendingColumnsRender = false
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let toastAction: (() => void) | null = null
@@ -183,9 +189,15 @@ let todoBusy = false
 let todoError: string | null = null
 let todoLastFocus: HTMLElement | null = null
 
+/** A drawer opening/closing updates the board lock and releases any deferred column repaint. */
+function handleOverlayLockChange(): void {
+  refreshBoardLock()
+  flushDeferredColumns()
+}
+
 const drawer = mountSettingsDrawer(drawerRoot, {
   snapshot: () => snapshot,
-  background: board,
+  onLockChange: handleOverlayLockChange,
   onSaved: () => {
     showToast('配置已保存', 1500)
     void load(true)
@@ -198,7 +210,7 @@ const drawer = mountSettingsDrawer(drawerRoot, {
 
 const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
   snapshot: () => snapshot,
-  background: board,
+  onLockChange: handleOverlayLockChange,
   onWatchdog: (watchdog) => {
     if (snapshot) snapshot = { ...snapshot, watchdog }
     renderWatchdogPill()
@@ -898,10 +910,23 @@ function renderRefresh(): void {
 function render(): void {
   renderTopbar()
   renderFilters()
-  // A poll landing mid-drag must never tear down the source card or its drop slot; the rebuild is
-  // deferred until `dragend` finishes the gesture.
-  if (draggingCardId !== null) pendingColumnsRender = true
-  else renderColumns()
+  // A poll landing mid-drag must never tear down the source card or its drop slot, and a repaint
+  // behind an open modal is invisible work: defer both until the gesture/modal finishes.
+  if (
+    shouldDeferColumnsRender({
+      dragging: draggingCardId !== null,
+      overlayOpen: overlayOpenFor({
+        modalOpen: Boolean(modal || todoModal),
+        drawerOpen: drawer.isOpen(),
+        watchdogDrawerOpen: watchdogDrawer.isOpen(),
+      }),
+    })
+  ) {
+    pendingColumnsRender = true
+  } else {
+    pendingColumnsRender = false
+    renderColumns()
+  }
   renderError()
   renderNote()
   renderRefresh()
@@ -945,8 +970,14 @@ function hideToast(): void {
 
 /* ------------------------------------------------------------------ board lock */
 
+/** Guarded so a repaint that changes no lock state never touches the board's attributes again. */
+let lastBoardLocked = false
+
+/** One lock owner for every overlay: modals and both drawers all write through this single state. */
 function refreshBoardLock(): void {
-  const locked = Boolean(modal || todoModal)
+  const locked = Boolean(modal || todoModal || drawer.isOpen() || watchdogDrawer.isOpen())
+  if (locked === lastBoardLocked) return
+  lastBoardLocked = locked
   if (locked) {
     board.setAttribute('aria-hidden', 'true')
     board.classList.add('tf-locked')
@@ -954,6 +985,25 @@ function refreshBoardLock(): void {
     board.removeAttribute('aria-hidden')
     board.classList.remove('tf-locked')
   }
+}
+
+/** Run a repaint deferred while dragging or behind a modal as soon as the board is visible again. */
+function flushDeferredColumns(): void {
+  if (!pendingColumnsRender) return
+  if (
+    shouldDeferColumnsRender({
+      dragging: draggingCardId !== null,
+      overlayOpen: overlayOpenFor({
+        modalOpen: Boolean(modal || todoModal),
+        drawerOpen: drawer.isOpen(),
+        watchdogDrawerOpen: watchdogDrawer.isOpen(),
+      }),
+    })
+  ) {
+    return
+  }
+  pendingColumnsRender = false
+  renderColumns()
 }
 
 /* ------------------------------------------------------------------ modal (view C) */
@@ -1243,6 +1293,7 @@ function closeModal(): void {
   modalBusyAction = null
   modalError = null
   renderModal()
+  flushDeferredColumns()
   modalLastFocus?.focus()
   modalLastFocus = null
 }
@@ -1408,6 +1459,7 @@ function closeTodoModal(): void {
   todoBusy = false
   todoError = null
   renderTodoModal()
+  flushDeferredColumns()
   todoLastFocus?.focus()
   todoLastFocus = null
 }
@@ -1856,10 +1908,7 @@ columns.addEventListener('dragstart', (event) => {
 columns.addEventListener('dragend', () => {
   clearDrag()
   // Flush any column rebuild a poll deferred while the drag was live.
-  if (pendingColumnsRender) {
-    pendingColumnsRender = false
-    renderColumns()
-  }
+  flushDeferredColumns()
 })
 
 columns.addEventListener('dragover', (event) => {

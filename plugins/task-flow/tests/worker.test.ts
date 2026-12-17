@@ -26,7 +26,7 @@ import {
 } from '../src/runtime.ts'
 import { buildGraph } from '../src/graph-builder.ts'
 import { BOARD_FOLDER_NAME, pluginDataDir } from '../src/board-file.ts'
-import { NO_REPLY_HINT, PROTOCOL_MARKER } from '../src/protocol.ts'
+import { NO_REPLY_HINT, PROTOCOL_MARKER, snapshotSignature } from '../src/protocol.ts'
 import type {
   BindingRow,
   GitProbe,
@@ -42,6 +42,7 @@ import type {
   RawWorktree,
   SessionNode,
   SessionRelationTree,
+  Snapshot,
 } from '../src/protocol.ts'
 
 const NOW = Date.now()
@@ -6676,6 +6677,453 @@ test('a failed project refresh keeps the last good cache and recovers once the s
     assert.deepEqual(snapshot.projects, [
       { id: 'repo:api', name: 'acme-api', path: '/w/acme-api', kind: 'git' },
     ])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+/* ------------------------------------------------ backend resource-use optimisations (P1/P2) */
+
+test('the heartbeat returns the cached published signature without re-serializing the snapshot', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    const beat = await worker.request('taskflow.heartbeat', {})
+    assert.equal(beat.signature, snapshotSignature(snapshot), 'the heartbeat matches the last published snapshot')
+
+    const original = JSON.stringify
+    let calls = 0
+    JSON.stringify = function (this: unknown, ...args: Parameters<typeof JSON.stringify>) {
+      calls += 1
+      return original.apply(this, args)
+    } as typeof JSON.stringify
+    try {
+      const first = await worker.request('taskflow.heartbeat', {})
+      const second = await worker.request('taskflow.heartbeat', {})
+      assert.equal(first.signature, beat.signature)
+      assert.equal(second.signature, beat.signature)
+      assert.equal(calls, 0, 'repeated heartbeats reuse the cached signature instead of serializing the snapshot')
+    } finally {
+      JSON.stringify = original
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the scheduled watchdog cycle reuses static caches but full-scans closed chats and still releases a reclaimable worker', async (t) => {
+  const target = state()
+  target.workers = [
+    {
+      dispatchId: 'ctx_pm',
+      state: 'succeeded',
+      liveness: 'exited',
+      terminalState: 'reclaimable',
+      agent: 'pi',
+      startedAt: NOW - 60_000,
+      terminal: 'term-pm',
+    },
+  ]
+  const home = target.worktrees.find((worktree) => worktree.botHome === true)
+  assert.ok(home)
+  home.agents = [{ orcaSessionId: 'chat-root' }]
+  const realSetTimeout = globalThis.setTimeout.bind(globalThis)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { worker } = await mount(target, {
+    host: mockHost({ settings: { orchestratorBot: 'Orch', watchdogIntervalMinutes: 1 } }),
+  })
+  try {
+    for (let attempt = 0; attempt < 100 && worker.host.callsOf('statusBar.update').length < 2; attempt += 1) {
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 10))
+    }
+    assert.ok(worker.host.callsOf('statusBar.update').length >= 2, 'the initial snapshot landed')
+    const botListBefore = target.botListCalls
+    const repoListBefore = target.repoListCalls
+    target.probeInPoll = 0
+    const probedBefore = target.probedPaths.length
+    // A closed chat + stale binding added after startup: only a full scan (--all) can see it.
+    target.chatsByBot['bot-orch'].push({
+      id: 'chat-old',
+      title: '旧会话',
+      lastActivityAt: NOW - 5000,
+      home: false,
+      closed: true,
+    })
+    target.bindings = [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-old', subject: '旧任务' }]
+
+    t.mock.timers.tick(60_000)
+    const persistedHasStaleBinding = (): boolean => {
+      const persisted = Object.values(worker.host.data().storage)[0] as
+        | { watchdog?: Record<string, unknown> }
+        | undefined
+      return Object.keys(persisted?.watchdog ?? {}).some((id) => id.includes('stale_binding'))
+    }
+    const deadline = Date.now() + 3000
+    while (
+      (target.releases.length === 0 || !persistedHasStaleBinding()) &&
+      Date.now() < deadline
+    ) {
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 10))
+    }
+    assert.deepEqual(target.releases, ['ctx_pm'], 'the scheduled scan still detects and releases the reclaimable worker')
+    assert.ok(persistedHasStaleBinding(), 'the scheduled full scan found the stale binding on a closed chat')
+    assert.equal(target.botListCalls, botListBefore, 'the scheduled watchdog reuses the cached bot list')
+    assert.equal(target.repoListCalls, repoListBefore, 'the scheduled watchdog reuses the cached project list')
+    assert.equal(target.probedPaths.length, probedBefore, 'the scheduled watchdog reuses the Git probe cache')
+    assert.equal(target.probeInPoll, 0, 'no git child process was spawned by the scheduled cycle')
+  } finally {
+    await worker.deactivate()
+    t.mock.timers.reset()
+  }
+})
+
+test('a quiet watchdog cycle with no state change does not rewrite storage', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', { refresh: false })
+    const before = worker.host.callsOf('storage.set').length
+    const again = await worker.request('taskflow.runWatchdogNow', { refresh: false })
+    assert.equal(again.ok, true)
+    assert.equal(
+      worker.host.callsOf('storage.set').length,
+      before,
+      'an unchanged watchdog state skips the storage write',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('advancing several cleanup cards in one poll persists their state in a single write', async () => {
+  const target = state()
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务一', lastActivityAt: NOW - 1000, home: false, closed: false },
+    { id: 'chat-root2', title: '根任务二', lastActivityAt: NOW - 1000, home: false, closed: false },
+  ]
+  target.itemsByBot['bot-orch'] = [
+    { uid: 'item-root', title: '根 Item 一', status: 'in_progress', chat: { id: 'chat-root' } },
+    { uid: 'item-root2', title: '根 Item 二', status: 'in_progress', chat: { id: 'chat-root2' } },
+  ]
+  target.itemsByBot['bot-pm'] = []
+  target.workers = []
+  target.workByBot = {}
+  const { worker, runtime } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root2', mode: 'auto_clean' })
+    const before = worker.host.callsOf('storage.set').length
+    await runtime()?.refresh()
+    assert.equal(
+      worker.host.callsOf('storage.set').length - before,
+      1,
+      'two cards advancing their cleanup state write storage exactly once',
+    )
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const reclaimed = snapshot.cards.filter(
+      (card) => (card.cardId === 'chat-root' || card.cardId === 'chat-root2') && card.cleanupState === 'reclaimed',
+    )
+    assert.equal(reclaimed.length, 2, 'both cards really advanced to reclaimed')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('deleting a Bot prunes its cached avatar bytes so getAvatar returns null', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskflow-avatar-prune-'))
+  try {
+    const home = join(root, 'bot-home')
+    mkdirSync(home, { recursive: true })
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 4, 4, 4])
+    writeFileSync(join(home, 'bot.json'), JSON.stringify({ avatar: 'upload:gone', avatarRevision: 1 }))
+    writeFileSync(join(home, 'avatar.png'), png)
+    const target = state()
+    target.worktrees.find((worktree) => worktree.botHome === true)!.path = home
+    const { worker, runtime } = await mount(target, { profileStateDbPath: null })
+    try {
+      await settle(worker)
+      const before = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(before.dataUrl, `data:image/png;base64,${png.toString('base64')}`)
+
+      target.bots = target.bots.filter((bot) => bot.id !== 'bot-orch')
+      await runtime()?.refresh(true)
+      const after = await worker.request('taskflow.getAvatar', { botId: 'bot-orch' })
+      assert.equal(after.dataUrl, null, 'a deleted Bot no longer keeps its base64 avatar in memory')
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('inspectCleanup reuses the just-refreshed Git probe and re-probes after a cleanup invalidates it', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.probes['/repo/.worktrees/pm'] = {
+      ...cleanProbe('/repo/.worktrees/pm', 'feat/pm'),
+      isDirty: true,
+      changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+    }
+    target.probeInPoll = 0
+    target.probedPaths.length = 0
+    const inspection = await worker.request('taskflow.inspectCleanup', { cardId: 'chat-root' })
+    assert.equal(
+      inspection.worktrees.find((worktree) => worktree.path === '/repo/.worktrees/pm')?.isDirty,
+      true,
+      'the cleanup invalidated the old probe, so the changed worktree is re-probed',
+    )
+    assert.equal(target.probeInPoll, 1, 'the pre-flight reuses the refresh probe instead of probing the same path twice')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('moveCard reuses a fresh probe and does not double-probe the pre-flight path', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    target.probeInPoll = 0
+    target.probedPaths.length = 0
+    const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(answer.requiresInspection, false)
+    assert.equal(answer.lane, 'done')
+    assert.equal(
+      target.probedPaths.filter((path) => path === '/repo/.worktrees/pm').length,
+      1,
+      'the pre-flight reused the fresh probe; only the post-cleanup refresh probes once',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a stale event-only orchestrator terminal is pruned on a full scan, a fresh one survives', async () => {
+  const target = state()
+  const clock = { value: Date.now() }
+  const { worker, runtime } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'bot-home',
+      paneKey: 'pane-new',
+      terminalId: 'term-new',
+      sessionId: 'sess-new',
+      state: 'working',
+      receivedAt: clock.value,
+    })
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:BBBB (orca_session_id:chat-pm) (handoff) ────',
+      'Subject: 回报',
+      '',
+      '下游把结论回传给编排 Bot。',
+    ].join('\n')
+    const fire = (terminalId: string) =>
+      worker.hooks.fire('agent.prompt.before', { agent: 'pi', terminalId, prompt, inputKind: 'orchestration' })
+    await runtime()?.refresh(true)
+    const fresh = await fire('term-new')
+    assert.equal(fresh.kind, 'continue')
+    if (fresh.kind !== 'continue') return
+    assert.equal(fresh.event.prompt, prompt, 'a freshly registered terminal survives the full-scan prune')
+
+    clock.value += 10 * 60_000
+    await runtime()?.refresh(false, { bypassGap: true, watchdogScan: true })
+    const stale = await fire('term-new')
+    assert.equal(stale.kind, 'continue')
+    if (stale.kind !== 'continue') return
+    assert.ok(
+      stale.event.prompt.includes(PROTOCOL_MARKER),
+      'a terminal absent from the full scan past the grace window is pruned and gated as downstream',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+test('a scheduled watchdog scan reuses static TTL caches, full-scans closed chats and re-probes stale Git', async () => {
+  const clock = { value: Date.now() }
+  const target = state()
+  const home = target.worktrees.find((worktree) => worktree.botHome === true)
+  assert.ok(home)
+  home.agents = [{ orcaSessionId: 'chat-root' }]
+  const host = mockHost({
+    settings: {
+      orchestratorBot: 'Orch',
+      watchdogIntervalMinutes: 1,
+      watchdogAutoDispatch: false,
+    },
+  })
+  const { worker } = await mount(target, {
+    host,
+    now: () => clock.value,
+    minRefreshGapMs: 60_000,
+  })
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    const botListBefore = target.botListCalls
+    const repoListBefore = target.repoListCalls
+    target.chatsByBot['bot-orch'].push({
+      id: 'chat-old',
+      title: '旧会话',
+      lastActivityAt: clock.value - 5000,
+      home: false,
+      closed: true,
+    })
+    target.bindings = [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-old', subject: '旧任务' }]
+    target.probedPaths.length = 0
+    target.probeInPoll = 0
+    // Past the 1-minute watchdog Git TTL, still inside the 5-minute static metadata TTLs.
+    clock.value += 2 * 60_000
+    const result = await worker.request('taskflow.runWatchdogNow', { refresh: false })
+    assert.equal(result.ok, true)
+    assert.equal(target.botListCalls, botListBefore, 'an unexpired bot list cache is reused')
+    assert.equal(target.repoListCalls, repoListBefore, 'an unexpired project list cache is reused')
+    assert.ok(target.probedPaths.includes('/repo/.worktrees/pm'), 'the expired Git probe is refreshed')
+    assert.ok(
+      result.watchdog.alerts.some((alert) => alert.subKind === 'stale_binding'),
+      'the watchdog full scan reads closed chats and finds the stale binding',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('heartbeat reports the newest snapshot signature even while the board is inactive', async () => {
+  const clock = { value: Date.now() }
+  const target = state()
+  const { worker, runtime } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    const before = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    const oldSignature = snapshotSignature(before)
+    const postsBefore = worker.posts.filter((post) => post.event === 'taskflow.snapshot').length
+
+    clock.value += 120_000
+    target.chatsByBot['bot-orch']![0]!.title = '新的根任务标题'
+    target.itemsByBot['bot-orch']![0]!.title = '新的根 Item 标题'
+    await runtime()?.refresh()
+    assert.equal(
+      worker.posts.filter((post) => post.event === 'taskflow.snapshot').length,
+      postsBefore,
+      'an inactive board does not receive a push',
+    )
+    const after = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    const newSignature = snapshotSignature(after)
+    assert.notEqual(newSignature, oldSignature, 'the snapshot really changed')
+    const beat = await worker.request('taskflow.heartbeat', {})
+    assert.equal(
+      beat.signature,
+      newSignature,
+      'the heartbeat reports the newest snapshot signature, not the last posted one',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a watchdog cycle persists a prior poll watchdog prune once and skips the next quiet cycle', async () => {
+  const key = await storageKeyOf()
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {
+          'orphan_chat_or_item:stale_binding:chat-root:chat-old': {
+            signature: 'old-signature',
+            attempts: 1,
+            lastDispatchedAt: NOW - 1000,
+          },
+        },
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    const before = worker.host.callsOf('storage.set').length
+    const first = await worker.request('taskflow.runWatchdogNow', { refresh: false })
+    assert.equal(first.ok, true)
+    const afterFirst = worker.host.callsOf('storage.set').length
+    assert.equal(afterFirst - before, 1, 'the pruned watchdog history is persisted exactly once')
+    const persisted = Object.values(worker.host.data().storage)[0] as { watchdog?: Record<string, unknown> }
+    assert.deepEqual(Object.keys(persisted.watchdog ?? {}), [], 'the stale alert history is gone from storage')
+
+    const second = await worker.request('taskflow.runWatchdogNow', { refresh: false })
+    assert.equal(second.ok, true)
+    assert.equal(
+      worker.host.callsOf('storage.set').length,
+      afterFirst,
+      'a follow-up cycle with no watchdog state change skips persist',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('orchestratorOwnTerminals enforces its 256-entry FIFO hard cap', async () => {
+  const target = state()
+  const { worker, runtime } = await mount(target, {
+    host: mockHost({ settings: { orchestratorBot: 'Orch' } }),
+    eventDebounceMs: 60_000,
+  })
+  try {
+    await settle(worker)
+    await settlePolls(target)
+    for (let index = 0; index < 300; index += 1) {
+      await worker.emit('agent.status.changed', {
+        workspaceId: 'bot-home',
+        sessionId: `sess-${index}`,
+        paneKey: `pane-${index}`,
+        terminalId: `term-${index}`,
+        state: 'working',
+        receivedAt: NOW,
+      })
+    }
+    await runtime()?.refresh(false, { bypassGap: true, watchdogScan: true })
+    const prompt = [
+      '──── From: ORCA_SESSION_ID:BBBB (orca_session_id:chat-pm) (handoff) ────',
+      'Subject: 回报',
+      '',
+      '下游把结论回传给编排 Bot。',
+    ].join('\n')
+    const fire = (terminalId: string) =>
+      worker.hooks.fire('agent.prompt.before', { agent: 'pi', terminalId, prompt, inputKind: 'orchestration' })
+
+    const oldest = await fire('term-0')
+    assert.equal(oldest.kind, 'continue')
+    if (oldest.kind !== 'continue') return
+    assert.ok(
+      oldest.event.prompt.includes(PROTOCOL_MARKER),
+      'the oldest terminal beyond the cap is evicted and gated as downstream',
+    )
+    const newest = await fire('term-299')
+    assert.equal(newest.kind, 'continue')
+    if (newest.kind !== 'continue') return
+    assert.equal(newest.event.prompt, prompt, 'the newest terminal stays inside the cap')
   } finally {
     await worker.deactivate()
   }

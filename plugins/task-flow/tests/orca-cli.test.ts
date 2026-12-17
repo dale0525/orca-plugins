@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -731,6 +731,44 @@ test('a real binding file is read read-only', async () => {
     const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
     const rows = await cli.readBindings(path)
     assert.deepEqual(rows, [{ sessionId: 'chat-a', status: 'active', targetChatId: 'chat-b' }])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('readBindings caches by path + mtime + size and hands out uncoupled copies', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-bindings-cache-'))
+  try {
+    const path = join(root, 'session-bindings.md')
+    const table = (chatId: string) =>
+      `| session_id | status | target_chat_id |\n| --- | --- | --- |\n| ${chatId} | active | chat-b |\n`
+    writeFileSync(path, table('chat-a'), 'utf8')
+    utimesSync(path, new Date(1_000_000), new Date(1_000_000))
+    const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
+
+    const first = await cli.readBindings(path)
+    assert.equal(first[0]?.sessionId, 'chat-a')
+    first[0]!.sessionId = 'mutated'
+    const cached = await cli.readBindings(path)
+    assert.equal(cached[0]?.sessionId, 'chat-a', 'mutating the returned rows never poisons the cache')
+
+    // Same byte size, different mtime: the cache must invalidate on the stat change alone.
+    writeFileSync(path, table('chat-c'), 'utf8')
+    utimesSync(path, new Date(2_000_000), new Date(2_000_000))
+    const mtimeChanged = await cli.readBindings(path)
+    assert.equal(mtimeChanged[0]?.sessionId, 'chat-c')
+
+    // Different size, same mtime: size alone also invalidates.
+    writeFileSync(path, `${table('chat-d')}\n`, 'utf8')
+    utimesSync(path, new Date(2_000_000), new Date(2_000_000))
+    const sizeChanged = await cli.readBindings(path)
+    assert.equal(sizeChanged[0]?.sessionId, 'chat-d')
+
+    rmSync(path)
+    assert.deepEqual(await cli.readBindings(path), [], 'a vanished file returns [] and drops the cache')
+    writeFileSync(path, table('chat-e'), 'utf8')
+    const recreated = await cli.readBindings(path)
+    assert.equal(recreated[0]?.sessionId, 'chat-e', 'a re-created file is read fresh, never from the dropped cache')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

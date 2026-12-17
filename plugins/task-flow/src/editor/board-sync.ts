@@ -34,3 +34,25 @@ export function loadRepaintPlan(state: {
 export function localSelectionFor(snapshot: Snapshot | null, chatId: string): string | null {
   return snapshot?.cards.find((card) => card.orchestratorChatId === chatId)?.orchestratorChatId ?? null
 }
+
+/**
+ * Whether any overlay (a closeout/todo modal or either drawer) currently covers the board. Keeping
+ * the drawer state here lets the board defer its column repaint behind an open drawer and flush it
+ * when the last overlay closes.
+ */
+export function overlayOpenFor(state: {
+  modalOpen: boolean
+  drawerOpen: boolean
+  watchdogDrawerOpen: boolean
+}): boolean {
+  return state.modalOpen || state.drawerOpen || state.watchdogDrawerOpen
+}
+
+/**
+ * Whether a snapshot-driven column repaint must wait: mid-drag it would tear down the source card,
+ * and while a modal or drawer covers the board the repaint is invisible work behind the overlay. The
+ * deferred repaint is flushed as soon as neither holds.
+ */
+export function shouldDeferColumnsRender(state: { dragging: boolean; overlayOpen: boolean }): boolean {
+  return state.dragging || state.overlayOpen
+}

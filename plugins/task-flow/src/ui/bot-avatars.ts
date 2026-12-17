@@ -7,14 +7,25 @@ import { isSafeAvatarDataUrl } from './avatar.ts'
 
 export type AvatarFetch = (botId: string) => Promise<{ dataUrl: string | null; fingerprint: string | null }>
 
+export type HydrateOptions = {
+  /** Injectable clock so a unit test can prove the negative-cache TTL without waiting. */
+  now?: () => number
+  /** How long a failed `getAvatar` is remembered before the next render may retry. */
+  negativeTtlMs?: number
+}
+
 /** The most bot faces a long-lived panel or board ever remembers, so the cache cannot grow forever. */
 const MAX_CACHE = 256
+/** A failed lookup is retried after a minute instead of on every board repaint. */
+const DEFAULT_NEGATIVE_TTL_MS = 60_000
 
 /** `botId` → the last resolved face and the fingerprint it answered, so a new fingerprint for the
  *  same bot replaces the stale bytes instead of piling up a second entry. */
 const cache = new Map<string, { fingerprint: string; dataUrl: string }>()
 /** Keys with a request in flight, so a burst of identical cards fires only one `getAvatar`. */
 const inflight = new Set<string>()
+/** `botId::fingerprint` → timestamp until which a failed lookup must not be retried. */
+const negativeCache = new Map<string, number>()
 
 const keyOf = (botId: string, fingerprint: string): string => `${botId}::${fingerprint}`
 
@@ -24,6 +35,15 @@ function evictBotAvatars(): void {
     const oldest = cache.keys().next().value
     if (oldest === undefined) break
     cache.delete(oldest)
+  }
+}
+
+/** Keep the negative cache bounded too, so a long-lived panel with changing bots cannot grow forever. */
+function evictNegativeCache(): void {
+  while (negativeCache.size > MAX_CACHE) {
+    const oldest = negativeCache.keys().next().value
+    if (oldest === undefined) break
+    negativeCache.delete(oldest)
   }
 }
 
@@ -42,7 +62,9 @@ function fillImage(element: HTMLElement, dataUrl: string): void {
  * its bytes are known. The same `botId + fingerprint` is resolved exactly once; concurrent cards and
  * later re-renders are served from the in-memory cache.
  */
-export function hydrateBotAvatars(root: ParentNode, fetch: AvatarFetch): void {
+export function hydrateBotAvatars(root: ParentNode, fetch: AvatarFetch, options: HydrateOptions = {}): void {
+  const now = options.now ?? Date.now
+  const negativeTtlMs = options.negativeTtlMs ?? DEFAULT_NEGATIVE_TTL_MS
   const placeholders = root.querySelectorAll<HTMLElement>('[data-bot-avatar]')
   for (const element of placeholders) {
     const botId = element.dataset.botId ?? ''
@@ -55,12 +77,27 @@ export function hydrateBotAvatars(root: ParentNode, fetch: AvatarFetch): void {
       continue
     }
     if (inflight.has(key)) continue
+    const retryAfter = negativeCache.get(key)
+    if (retryAfter !== undefined) {
+      if (retryAfter > now()) continue
+      negativeCache.delete(key)
+    }
     inflight.add(key)
+    const rememberFailure = (): void => {
+      if (negativeTtlMs > 0) {
+        negativeCache.set(key, now() + negativeTtlMs)
+        evictNegativeCache()
+      }
+    }
     void fetch(botId)
       .then((answer) => {
         inflight.delete(key)
         const dataUrl = answer?.dataUrl
-        if (!dataUrl || !isSafeAvatarDataUrl(dataUrl)) return
+        if (!dataUrl || !isSafeAvatarDataUrl(dataUrl)) {
+          rememberFailure()
+          return
+        }
+        negativeCache.delete(key)
         const resolvedFingerprint = answer?.fingerprint ?? fingerprint
         cache.set(botId, { fingerprint: resolvedFingerprint, dataUrl })
         evictBotAvatars()
@@ -74,6 +111,7 @@ export function hydrateBotAvatars(root: ParentNode, fetch: AvatarFetch): void {
       })
       .catch(() => {
         inflight.delete(key)
+        rememberFailure()
       })
   }
 }

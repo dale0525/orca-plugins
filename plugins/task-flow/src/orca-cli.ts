@@ -657,6 +657,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   let lastError: string | null = null
   /** Bot ids whose last `bot item list` did not parse or exited non-zero (see `botItemsFailedBots`). */
   const botItemsFailed = new Set<string>()
+  /**
+   * Parsed `session-bindings.md` keyed by path + mtime + size: the 15s poll reads this file every
+   * round, and an unchanged file never needs to be re-read or re-parsed.
+   */
+  let bindingsCache: { path: string; mtimeMs: number; size: number; rows: BindingRow[] } | null = null
 
   const run = async (
     args: string[],
@@ -808,13 +813,32 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async readBindings(path) {
       try {
-        // A `stat` first keeps a huge or special file from being read at all.
+        // A `stat` first keeps a huge or special file from being read at all, and lets an unchanged
+        // file reuse the parsed rows without touching disk.
         const info = await stat(path)
-        if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) return []
+        if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) {
+          bindingsCache = null
+          return []
+        }
+        if (
+          bindingsCache &&
+          bindingsCache.path === path &&
+          bindingsCache.mtimeMs === info.mtimeMs &&
+          bindingsCache.size === info.size
+        ) {
+          // Hand out shallow copies, so a caller mutating a row never poisons the cache.
+          return bindingsCache.rows.map((row) => ({ ...row }))
+        }
         const text = await readFile(path, 'utf8')
-        if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) return []
-        return parseBindingTable(text)
+        if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) {
+          bindingsCache = null
+          return []
+        }
+        const rows = parseBindingTable(text)
+        bindingsCache = { path, mtimeMs: info.mtimeMs, size: info.size, rows }
+        return rows.map((row) => ({ ...row }))
       } catch {
+        bindingsCache = null
         return []
       }
     },

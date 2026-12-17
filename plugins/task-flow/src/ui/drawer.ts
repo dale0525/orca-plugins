@@ -10,8 +10,13 @@ export type DrawerHost = {
   onSaved(settings: SettingsView): void
   /** The fresh view after「立即巡检」, so the surface's pill stays in step. */
   onScanned?(watchdog: WatchdogView): void
-  /** The surface the drawer covers: hidden from assistive tech and made inert while it is open. */
-  background?: HTMLElement
+  /** Called when the drawer opens or closes so the owner can recompute the board lock. */
+  onLockChange?(): void
+}
+
+/** The bot list fields the two `<select>`s render, so an unchanged poll skips rewriting them. */
+export function botListSignature(bots: readonly { id: string; name: string }[] | undefined): string {
+  return (bots ?? []).map((bot) => `${bot.id}\u0000${bot.name}`).join('\u0001')
 }
 
 type FormValues = Pick<
@@ -46,6 +51,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   let saving = false
   let error: string | null = null
   let lastFocused: HTMLElement | null = null
+  let lastBotSignature: string | null = null
 
   const botOptions = (selected: string): string => botOptionsHtml(host.snapshot()?.bots ?? [], selected, '（未配置）')
 
@@ -225,23 +231,17 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       </div>
     `
     root.classList.remove('tf-hidden')
-  }
-
-  const lockBackground = (locked: boolean): void => {
-    const background = host.background
-    if (!background) return
-    if (locked) background.setAttribute('aria-hidden', 'true')
-    else background.removeAttribute('aria-hidden')
-    background.classList.toggle('tf-locked', locked)
+    lastBotSignature = botListSignature(host.snapshot()?.bots)
   }
 
   const close = (): void => {
     open = false
     saving = false
     error = null
+    lastBotSignature = null
     root.classList.add('tf-hidden')
     root.innerHTML = ''
-    lockBackground(false)
+    host.onLockChange?.()
     lastFocused?.focus()
     lastFocused = null
   }
@@ -363,7 +363,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       saving = false
       error = null
       lastFocused = document.activeElement as HTMLElement | null
-      lockBackground(true)
+      host.onLockChange?.()
       render()
       // The panel itself takes focus: whatever the person clicks next, `Esc` still closes it.
       const panel = root.querySelector<HTMLElement>('.tf-drawer')
@@ -376,6 +376,9 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       if (!open) return
       const snapshot = host.snapshot()
       if (!snapshot) return
+      const signature = botListSignature(snapshot.bots)
+      if (signature === lastBotSignature) return
+      lastBotSignature = signature
       const active = document.activeElement
       const field = active instanceof HTMLElement ? active.dataset.field : undefined
       // Only the bot lists can change under an open drawer; keep the rest of the form as typed.

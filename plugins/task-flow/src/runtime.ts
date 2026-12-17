@@ -113,6 +113,12 @@ const MAX_WORKER_DETAIL_CONCURRENCY = 6
 const MAX_PROBED_WORKTREES = 24
 /** How many `gitProbe` subprocesses a single `probeAll` may run at once. */
 const PROBE_CONCURRENCY = 6
+/** A pre-flight inspection may reuse a Git probe taken this recently instead of spawning git again. */
+const GIT_PROBE_FRESH_WINDOW_MS = 5_000
+/** Event-registered orchestrator terminals younger than this survive a full-scan prune (not yet seen by a poll). */
+const ORCHESTRATOR_OWN_TERMINAL_GRACE_MS = 5 * 60_000
+/** Hard cap for event-registered orchestrator terminals, so a long-lived worker cannot grow unbounded. */
+const MAX_ORCHESTRATOR_OWN_TERMINALS = 256
 
 export const DEFAULT_SETTINGS: SettingsView = {
   orchestratorBot: '',
@@ -168,7 +174,7 @@ export { pathPresenceOf } from './orca-cli.ts'
 
 export type WorkerRuntime = {
   /** `fresh` bypasses the in-memory Git and Bot-face caches, even if a poll is already running. */
-  refresh(fresh?: boolean, options?: { bypassGap?: boolean }): Promise<Snapshot | null>
+  refresh(fresh?: boolean, options?: { bypassGap?: boolean; watchdogScan?: boolean }): Promise<Snapshot | null>
   dispose(): void
 }
 
@@ -973,6 +979,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
   let stored: StoredState = { cards: {}, watchdog: {}, todos: [] }
+  /** The watchdog JSON last actually written to / loaded from storage, so quiet cycles skip writes. */
+  let lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
   const avatarCache: AvatarCache = new Map()
   const botAvatars: Record<string, AvatarInfo> = {}
   /** The real (possibly huge) bot avatar bytes, keyed by bot id, served on demand via `getAvatar`. */
@@ -984,6 +992,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   >()
   /** `git status`-style state per worktree path, reused by the regular poll (see `cachedProbes`). */
   const gitProbeCache = new Map<string, GitProbe>()
+  /** When each cached probe was taken, so a pre-flight can reuse a just-finished refresh's probe. */
+  const gitProbeFreshAt = new Map<string, number>()
+  /** Last probe time per path (all probes, fresh or not), so the watchdog scan can re-probe stale Git state. */
+  const gitProbeAt = new Map<string, number>()
   /**
    * The hidden state this runtime last actually applied per board projectId — written only after a
    * successful `project.setHidden`, so a failed RPC stays retryable and never masquerades as applied.
@@ -1033,6 +1045,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * downstream bot sends the orchestrator would be read as a dispatch and get the protocol injected.
    */
   const orchestratorOwnTerminals = new Set<string>()
+  /** When each own terminal was last registered, so an event-only id is not pruned before a poll sees it. */
+  const orchestratorOwnTerminalAt = new Map<string, number>()
   let orchestratorOwnTerminalsFor = ''
   /** The bot home worktree ids, to tell the orchestrator's own agent events from downstream ones. */
   let lastOrchestratorWorkspaceIds = new Set<string>()
@@ -1068,9 +1082,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let inFlight: Promise<Snapshot | null> | null = null
   /** Whether the run being shared right now was asked to bypass the Git/avatar caches. */
   let inFlightFresh = false
+  /** Whether the run being shared right now is a watchdog consistency scan. */
+  let inFlightWatchdogScan = false
   let refreshQueued = false
-  /** A queued refresh that must bypass the caches (manual refresh / watchdog / settings change). */
+  /** A queued refresh that must bypass the caches (manual refresh / settings change). */
   let refreshQueuedFresh = false
+  /** A queued refresh that must run a watchdog consistency scan (fullScan + stale Git re-probe). */
+  let refreshQueuedWatchdogScan = false
   /** A queued refresh that must bypass the minimum-gap cooldown (an explicit user write). */
   let refreshQueuedBypassGap = false
   let disposed = false
@@ -1090,8 +1108,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let projectListCache: { at: number; projects: ProjectOption[] } | null = null
   /** The projects last loaded, carried on every snapshot built before the next refresh. */
   let lastProjects: ProjectOption[] = []
-  /** The canonical content signature of the last snapshot posted, to skip an identical re-push. */
+  /** The canonical content signature of the last snapshot actually posted, for push dedup. */
   let lastPublishedSignature: string | null = null
+  /** The signature of `lastSnapshot`, kept strictly 1:1 so a heartbeat never reports a stale one. */
+  let lastSnapshotSignature: string | null = null
   /** The last (text, tooltip, tone) posted to the status bar, to skip an identical re-call. */
   let lastStatusBarSignature: string | null = null
   /** When the board was last opened, so the workspace change it causes is not double-counted. */
@@ -1124,10 +1144,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!warnings.includes(message)) warnings.push(message)
   }
 
+  /** Keeps `orchestratorOwnTerminals` truly bounded: FIFO (Set insertion order) drops the oldest ids. */
+  const trimOrchestratorOwnTerminalsToCap = (): void => {
+    while (orchestratorOwnTerminals.size > MAX_ORCHESTRATOR_OWN_TERMINALS) {
+      const oldest = orchestratorOwnTerminals.values().next().value as string | undefined
+      if (oldest === undefined) break
+      orchestratorOwnTerminals.delete(oldest)
+      orchestratorOwnTerminalAt.delete(oldest)
+    }
+  }
+
   /** Folds a terminal, pane or session handle to the bare lowercase id the hook compares on. */
   const noteOrchestratorTerminal = (handle: string | null | undefined): void => {
     const id = normalizeSessionId(handle)
-    if (id) orchestratorOwnTerminals.add(id)
+    if (!id) return
+    orchestratorOwnTerminals.add(id)
+    orchestratorOwnTerminalAt.set(id, now())
+    trimOrchestratorOwnTerminalsToCap()
   }
 
   /**
@@ -1138,7 +1171,26 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const forgetOrchestratorTerminals = (orchestratorBot: string): void => {
     if (orchestratorOwnTerminalsFor === orchestratorBot) return
     orchestratorOwnTerminals.clear()
+    orchestratorOwnTerminalAt.clear()
     orchestratorOwnTerminalsFor = orchestratorBot
+  }
+
+  /**
+   * Trims the long-lived own-terminal cache on a full scan. An id still present in the current
+   * agents/chats snapshot is kept; an event-only id gets a grace window so it can never be dropped
+   * before the poll that observes it; everything else is pruned. The FIFO hard cap then guarantees
+   * the set never grows beyond MAX_ORCHESTRATOR_OWN_TERMINALS.
+   */
+  const pruneOrchestratorOwnTerminals = (active: ReadonlySet<string>): void => {
+    const at = now()
+    for (const id of [...orchestratorOwnTerminals]) {
+      if (active.has(id)) continue
+      const seenAt = orchestratorOwnTerminalAt.get(id) ?? 0
+      if (at - seenAt < ORCHESTRATOR_OWN_TERMINAL_GRACE_MS) continue
+      orchestratorOwnTerminals.delete(id)
+      orchestratorOwnTerminalAt.delete(id)
+    }
+    trimOrchestratorOwnTerminalsToCap()
   }
 
   const isOrchestratorWorkspace = (workspaceId: string | null | undefined): boolean => {
@@ -1190,9 +1242,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const boardActive = (): boolean => now() - lastBoardRequestAt < BOARD_ACTIVE_MS
 
   const persist = async (): Promise<void> => {
-    await orca.storage.set(STORAGE_KEY, stored as never).catch((error) => {
+    const watchdogJson = JSON.stringify(stored.watchdog)
+    try {
+      await orca.storage.set(STORAGE_KEY, stored as never)
+      lastPersistedWatchdogJson = watchdogJson
+    } catch (error) {
       orca.log(`task-flow: 保存清理追踪态失败：${String(error)}`)
-    })
+    }
   }
 
   const cardState = (cardId: string): StoredCardState => stored.cards[cardId] ?? {}
@@ -1220,7 +1276,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   ): Promise<void> => {
     const at = now()
     for (const botId of botFaceCache.keys()) {
-      if (!bots.some((bot) => bot.id === botId)) botFaceCache.delete(botId)
+      if (bots.some((bot) => bot.id === botId)) continue
+      botFaceCache.delete(botId)
+      // The face bytes are ~700KB of base64 per Bot: a deleted Bot must not stay resident forever.
+      delete botAvatars[botId]
+      avatarDataCache.delete(botId)
     }
     const stale = bots.filter((bot) => {
       const cached = botFaceCache.get(bot.id)
@@ -1272,13 +1332,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const collectInput = async (
     fresh = false,
     retryBotList = true,
+    fullScanRequested = false,
   ): Promise<{
     input: GraphInput
     chatsByBot: Record<string, RawChat[]>
     itemsUnknownBots: Set<string>
+    fullScan: boolean
+    activeOrchestratorTerminals: Set<string>
   }> => {
     const client = getCli()
-    const fullScan = fresh || !hasScannedFull
+    const fullScan = fresh || fullScanRequested || !hasScannedFull
     const bots = await loadBots(fresh)
     // A failed probe still answers with an empty list: the diagnostic is what tells「没有 Bot」
     // apart from「orca 跑不起来」, so the board can say which one it is.
@@ -1304,7 +1367,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // A checkout re-created on the same path is a different worktree: a probe left over from a path
     // that no longer exists must never satisfy the cache again (it is re-probed when it comes back).
     for (const path of gitProbeCache.keys()) {
-      if (!lastWorktreePaths.has(path)) gitProbeCache.delete(path)
+      if (!lastWorktreePaths.has(path)) {
+        gitProbeCache.delete(path)
+        gitProbeFreshAt.delete(path)
+        gitProbeAt.delete(path)
+      }
     }
 
     const botHomes = orchestrator
@@ -1320,10 +1387,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         orca.host.call('agents.list', { workspaceId: worktree.worktreeId }).catch(() => null),
       ),
     )
+    const activeOrchestratorTerminals = new Set<string>()
+    const noteActiveOrchestratorTerminal = (handle: string | null | undefined): void => {
+      const id = normalizeSessionId(handle)
+      if (id) activeOrchestratorTerminals.add(id)
+    }
     for (const list of homeAgents) {
       for (const agent of list?.agents ?? []) {
         noteOrchestratorTerminal(agent.sessionId)
         noteOrchestratorTerminal(agent.terminalId)
+        noteActiveOrchestratorTerminal(agent.sessionId)
+        noteActiveOrchestratorTerminal(agent.terminalId)
+        const record = agent as unknown as Record<string, unknown>
+        noteActiveOrchestratorTerminal(typeof record.orcaSessionId === 'string' ? record.orcaSessionId : null)
+        noteActiveOrchestratorTerminal(typeof record.paneKey === 'string' ? record.paneKey : null)
+      }
+    }
+    for (const worktree of botHomes) {
+      for (const agent of worktree.agents ?? []) {
+        noteActiveOrchestratorTerminal(agent.orcaSessionId)
+        noteActiveOrchestratorTerminal(agent.paneKey)
+        noteActiveOrchestratorTerminal(agent.parentPaneKey)
       }
     }
     const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
@@ -1333,7 +1417,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // five-minute cache is stale: drop it and re-read once, so a newly created bot is never missed.
     if (!fresh && botListCache && retryBotList && hasUnknownBot(bots, bindings, inbox, worktrees)) {
       botListCache = null
-      return collectInput(fresh, false)
+      return collectInput(fresh, false, fullScanRequested)
     }
 
     const isOpenItem = (item: RawItem): boolean =>
@@ -1680,7 +1764,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
 
     if (fullScan) hasScannedFull = true
-    return { input, chatsByBot, itemsUnknownBots }
+    return { input, chatsByBot, itemsUnknownBots, fullScan, activeOrchestratorTerminals }
   }
 
   /** `bot list` is near-static metadata: reuse it for five minutes unless a manual refresh / new bot forces a re-read. */
@@ -1800,7 +1884,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return paths.slice(0, MAX_PROBED_WORKTREES)
   }
 
-  const probeAll = async (paths: string[]): Promise<Record<string, GitProbe>> => {
+  const probeAll = async (
+    paths: string[],
+    markFresh = true,
+  ): Promise<Record<string, GitProbe>> => {
     const client = getCli()
     const probes: Record<string, GitProbe> = {}
     // Bound the fan-out: a card can own dozens of worktrees, and probing them all at once would spawn
@@ -1812,11 +1899,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const probe = await client.gitProbe(path)
         probes[path] = probe
         gitProbeCache.set(path, probe)
+        gitProbeAt.set(path, now())
+        if (markFresh) gitProbeFreshAt.set(path, now())
+        else gitProbeFreshAt.delete(path)
       }
     }
     await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, paths.length) }, worker))
     return probes
   }
+
+  /** Drops cached Git probes for paths whose checkout a cleanup action just touched. */
+  const invalidateGitProbes = (paths: Iterable<string>): void => {
+    for (const path of paths) {
+      gitProbeCache.delete(path)
+      gitProbeFreshAt.delete(path)
+      gitProbeAt.delete(path)
+    }
+  }
+
+  /** Every worktree path a card's tree owns, for probe-cache invalidation after a cleanup action. */
+  const treeWorktreePaths = (tree: SessionRelationTree): string[] =>
+    [...new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))]
 
   /**
    * Everything the hook must treat as the orchestrator's own: its workers' terminals, the session
@@ -1920,12 +2023,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     })
   }
 
-  const buildSnapshot = async (fresh = false): Promise<Snapshot | null> => {
+  const buildSnapshot = async (fresh = false, watchdogScan = false): Promise<Snapshot | null> => {
     warnings.length = 0
-    const [{ input, chatsByBot, itemsUnknownBots }, projects] = await Promise.all([
-      collectInput(fresh),
-      loadProjects(fresh),
-    ])
+    const [{ input, chatsByBot, itemsUnknownBots, fullScan, activeOrchestratorTerminals }, projects] =
+      await Promise.all([collectInput(fresh, true, watchdogScan), loadProjects(fresh)])
     lastProjects = projects
     // Seed the first build with the Git probes already in memory. If a walk finds every probe path
     // already cached (the common warm poll), the first graph is complete and is reused as-is — no
@@ -1934,13 +2035,30 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!fresh) for (const [path, probe] of gitProbeCache) preloaded[path] = probe
     const firstPass = buildGraphFn({ ...input, gitProbes: preloaded })
     const probePaths = probePathsFor(firstPass, input.worktrees)
-    const missing = fresh ? probePaths : probePaths.filter((path) => !gitProbeCache.has(path))
+    const watchdogGitTtlMs = Math.max(60_000, settings.watchdogIntervalMinutes * 60_000)
+    const staleForWatchdog = (path: string): boolean => {
+      const probedAt = gitProbeAt.get(path)
+      return probedAt === undefined || now() - probedAt >= watchdogGitTtlMs
+    }
+    const missing = fresh
+      ? probePaths
+      : watchdogScan
+        ? probePaths.filter((path) => !gitProbeCache.has(path) || staleForWatchdog(path))
+        : probePaths.filter((path) => !gitProbeCache.has(path))
     let graph = firstPass
     let probes = preloaded
     if (missing.length > 0) {
-      const fetched = await probeAll(missing)
+      const fetched = await probeAll(missing, !fresh)
       probes = { ...preloaded, ...fetched }
       graph = buildGraphFn({ ...input, gitProbes: probes })
+    }
+    if (fullScan) {
+      const activeOwnTerminals = new Set(activeOrchestratorTerminals)
+      for (const handle of [...graph.orchestrator.chatIds, ...graph.orchestrator.terminalIds]) {
+        const id = normalizeSessionId(handle)
+        if (id) activeOwnTerminals.add(id)
+      }
+      pruneOrchestratorOwnTerminals(activeOwnTerminals)
     }
     scanForWatchdog(graph, input, probes, itemsUnknownBots)
     let snapshot = snapshotOf(graph, input)
@@ -1953,7 +2071,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastWorkerDetails = input.workerDetails
 
     // A cleanup that finished in this very refresh must not be published one poll late.
-    const changed = await advanceCleanups(snapshot)
+    const changed = await advanceCleanups(snapshot, !fresh)
     if (changed) {
       // `advanceCleanups` re-probes the worktrees it decided on, so the rebuilt snapshot takes that
       // newest state from the cache instead of publishing the pre-cleanup probes.
@@ -2138,14 +2256,31 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // A worktree the closeout already deleted must never reach the modal or the closeout request:
     // probing it only invents a Git error and asks the closeout bot to clean a folder that is gone.
     const { live, ghosts } = liveWorktreePaths(tree)
-    const probes = await probeAll(live)
+    const at = now()
+    const probes: Record<string, GitProbe> = {}
+    const missing: string[] = []
+    for (const path of live) {
+      const cached = gitProbeCache.get(path)
+      const probedAt = gitProbeFreshAt.get(path)
+      if (cached && probedAt !== undefined && at - probedAt <= GIT_PROBE_FRESH_WINDOW_MS) {
+        probes[path] = cached
+      } else {
+        missing.push(path)
+      }
+    }
+    if (missing.length > 0) Object.assign(probes, await probeAll(missing))
     return inspectCleanup({ cardId, tree, gitProbes: probes, excludePaths: ghosts })
   }
 
-  const advanceCleanups = async (snapshot: Snapshot): Promise<boolean> => {
+  const advanceCleanups = async (snapshot: Snapshot, markProbesFresh = true): Promise<boolean> => {
     const closedMap = chatsClosedMap(lastChatsByBot)
     const byId = chatsBySession(lastChatsByBot)
     let changed = false
+    /** Card updates collected across the loop, persisted once at the end (P2-1). */
+    const pendingCards = new Map<
+      string,
+      { nextState: StoredCardState; expectedCleanup: NonNullable<StoredCardState['cleanup']> }
+    >()
     for (const card of snapshot.cards) {
       const state = cardState(card.cardId)
         if (!state.cleanup) continue
@@ -2161,7 +2296,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // `cleaning` card ignores `gitProbes`, and a `closing_out` card still waiting needs nothing. This
       // avoids re-probing every worktree of every in-flight cleanup on every poll.
       const probes =
-        state.cleanup.state === 'closing_out' && closeoutReplyObserved ? await probeAll(worktreePaths) : {}
+        state.cleanup.state === 'closing_out' && closeoutReplyObserved
+          ? await probeAll(worktreePaths, markProbesFresh)
+          : {}
       // A user action (a drag out of「已完成」, a new cleanup mode) that landed while the probes ran
       // owns the card now: this pass must not stop a worker, mail a handoff or post progress for
       // the cleanup it was tracking.
@@ -2216,6 +2353,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           extraChats: orphanCloseoutChats(card.cardId, snapshot),
           io: cleanupIo(),
         })
+        // A cleanup action just changed the worktree world: never let the next pre-flight reuse a
+        // probe taken before it (a commit or worktree deletion must be re-probed fresh).
+        invalidateGitProbes(treeWorktreePaths(tree))
         nextState = { ...state, cleanup: result.state }
         if (superseded()) {
           orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次清理进度`)
@@ -2269,33 +2409,76 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次写入`)
           continue
         }
-        await setCardState(card.cardId, nextState)
+        pendingCards.set(card.cardId, { nextState, expectedCleanup: state.cleanup! })
+      }
+    }
+    if (pendingCards.size > 0) {
+      let nextCards = stored.cards
+      for (const [cardId, pending] of pendingCards) {
+        // Re-check against the newest stored state right before the single batched write, so a
+        // user action that landed while this loop awaited still wins.
+        if (!sameCleanup(cardState(cardId).cleanup, pending.expectedCleanup)) {
+          orca.log(`task-flow: 卡片 ${cardId} 的清理状态已被更新的操作接管，跳过本次写入`)
+          continue
+        }
+        if (nextCards === stored.cards) nextCards = { ...stored.cards }
+        nextCards[cardId] = pending.nextState
         changed = true
+      }
+      if (changed) {
+        stored = { ...stored, cards: nextCards }
+        await persist()
       }
     }
     return changed
   }
 
-  const publish = async (snapshot: Snapshot): Promise<void> => {
-    lastSnapshot = snapshot
+  /**
+   * The one snapshot push path shared by `publish` and `publishWatchdog`. Writing `lastSnapshot`
+   * always invalidates `lastSnapshotSignature`, so a heartbeat is strictly 1:1 with the newest
+   * snapshot even while the board is inactive; `lastPublishedSignature` records only the content
+   * actually posted to the board, for push dedup. The signature is computed once before any size
+   * serialization, so an unchanged 15s tick costs no full JSON round-trip.
+   */
+  const pushSnapshot = async (
+    next: Snapshot,
+    oversizedMessage: (bytes: number, after: number) => string,
+  ): Promise<void> => {
+    lastSnapshot = next
     lastSnapshotAt = now()
-    await updateStatusBar(snapshot)
+    lastSnapshotSignature = null
+    await updateStatusBar(next)
     if (!boardActive()) return
+    let signature = snapshotSignature(next)
+    if (signature === lastPublishedSignature) {
+      lastSnapshotSignature = signature
+      return
+    }
     // Guard the host's 256 KiB post cap: even the slim snapshot is measured, and a pathological one is
     // trimmed further with a log line instead of silently being dropped on the wire.
-    let payload = snapshot
+    let payload = next
     const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8')
     if (bytes > SNAPSHOT_SAFE_BYTES) {
-      payload = hardTrimSnapshot(snapshot)
+      payload = hardTrimSnapshot(next)
       const after = Buffer.byteLength(JSON.stringify(payload), 'utf8')
-      orca.log(`task-flow: snapshot 过大（${bytes} 字节 > ${SNAPSHOT_SAFE_BYTES}），已裁剪到 ${after} 字节再推送`)
+      orca.log(oversizedMessage(bytes, after))
+      signature = snapshotSignature(payload)
     }
-    // A push that only differs in「when」is pure DOM churn on the board: skip it when the content is
-    // byte-identical to what the board already has (a fresh `getSnapshot` still returns it).
-    const signature = snapshotSignature(payload)
-    if (signature === lastPublishedSignature) return
+    if (signature === lastPublishedSignature) {
+      if (payload === next) lastSnapshotSignature = signature
+      return
+    }
     lastPublishedSignature = signature
+    if (payload === next) lastSnapshotSignature = signature
     orca.panels.post('taskflow.snapshot', payload)
+  }
+
+  const publish = async (snapshot: Snapshot): Promise<void> => {
+    await pushSnapshot(
+      snapshot,
+      (bytes, after) =>
+        `task-flow: snapshot 过大（${bytes} 字节 > ${SNAPSHOT_SAFE_BYTES}），已裁剪到 ${after} 字节再推送`,
+    )
   }
 
   /** Hold one background refresh until the minimum gap elapses; coalesces every trigger into it. */
@@ -2307,11 +2490,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }, remaining)
   }
 
-  const refresh = async (fresh = false, options?: { bypassGap?: boolean }): Promise<Snapshot | null> => {
+  const refresh = async (
+    fresh = false,
+    options?: { bypassGap?: boolean; watchdogScan?: boolean },
+  ): Promise<Snapshot | null> => {
     if (disposed) return lastSnapshot
-    // A manual/fresh refresh (and an explicit user write) must never wait on the background cooldown,
-    // and it supersedes any deferred background run.
-    if (fresh || options?.bypassGap) {
+    const watchdogScan = options?.watchdogScan === true
+    // A manual/fresh refresh (and an explicit user write / watchdog scan) must never wait on the
+    // background cooldown, and it supersedes any deferred background run.
+    if (fresh || options?.bypassGap || watchdogScan) {
       if (gapTimer) {
         clearTimeout(gapTimer)
         gapTimer = null
@@ -2329,20 +2516,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (inFlight) {
       // Every caller that arrives mid-refresh queues exactly one more run behind it, so no refresh
       // intent is lost when the running pass already collected its input (an event, a todo write or a
-      // drag would otherwise wait a whole poll). A caller that asked for fresh data marks that queued
-      // run fresh, and must never receive the cached snapshot of the run in flight.
+      // drag would otherwise wait a whole poll). A caller that asked for fresh data or a watchdog
+      // consistency scan marks that queued run and must never receive the cached snapshot of the run
+      // in flight.
       refreshQueued = true
       if (fresh) refreshQueuedFresh = true
-      if (options?.bypassGap) refreshQueuedBypassGap = true
+      if (options?.bypassGap || watchdogScan) refreshQueuedBypassGap = true
+      if (watchdogScan) refreshQueuedWatchdogScan = true
       const wantsFreshRun = fresh && !inFlightFresh
-      if (!wantsFreshRun) return await inFlight
+      const wantsWatchdogRun = watchdogScan && !inFlightWatchdogScan
+      if (!wantsFreshRun && !wantsWatchdogRun) return await inFlight
       await inFlight
       // The run we awaited starts the queued refresh synchronously in its own `finally`, so `inFlight`
-      // is now that fresh run — await it instead of starting a third one. If it could not start (the
-      // worker was disposed meanwhile), the last published snapshot is all there is.
+      // is now that fresh/watchdog run — await it instead of starting a third one. If it could not
+      // start (the worker was disposed meanwhile), the last published snapshot is all there is.
       return inFlight ? await inFlight : lastSnapshot
     }
     inFlightFresh = fresh
+    inFlightWatchdogScan = watchdogScan
     inFlight = (async () => {
       try {
         // A manual/first-run fresh refresh must re-probe the binary: a person who just installed or
@@ -2350,7 +2541,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (fresh && !deps.cli && (lastCliError !== null || settings.orcaCli === '')) {
           cli = null
         }
-        const snapshot = await buildSnapshot(fresh)
+        const snapshot = await buildSnapshot(fresh, watchdogScan)
         if (snapshot) await publish(snapshot)
         return snapshot
       } catch (error) {
@@ -2363,16 +2554,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     } finally {
       inFlight = null
       inFlightFresh = false
+      inFlightWatchdogScan = false
       lastRefreshFinishedAt = now()
       if (refreshQueued && !disposed) {
         refreshQueued = false
         const queuedFresh = refreshQueuedFresh
+        const queuedWatchdogScan = refreshQueuedWatchdogScan
         const queuedBypassGap = refreshQueuedBypassGap
         refreshQueuedFresh = false
+        refreshQueuedWatchdogScan = false
         refreshQueuedBypassGap = false
         if (queuedFresh) {
           // A person's manual refresh never waits on the cooldown.
           void refresh(true)
+        } else if (queuedWatchdogScan) {
+          // A watchdog scan must always land its fullScan / stale Git re-probe without the cooldown.
+          void refresh(false, { bypassGap: true, watchdogScan: true })
         } else if (queuedBypassGap) {
           // An explicit user write queued behind the running pass must land at once, not 5s later.
           void refresh(false, { bypassGap: true })
@@ -2410,7 +2607,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const forgetSettingsCaches = (previous: SettingsView, next: SettingsView): void => {
     botFaceCache.clear()
-    if (previous.orcaCli !== next.orcaCli) gitProbeCache.clear()
+    if (previous.orcaCli !== next.orcaCli) {
+      gitProbeCache.clear()
+      gitProbeFreshAt.clear()
+      gitProbeAt.clear()
+    }
   }
 
   const loadSettings = async (): Promise<void> => {
@@ -2440,6 +2641,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
       }
     }
+    lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
   }
 
   /**
@@ -2852,22 +3054,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const base = snapshot ?? lastSnapshot
     if (!base) return
     const next: Snapshot = { ...base, watchdog: watchdogNowView() }
-    lastSnapshot = next
-    lastSnapshotAt = now()
-    await updateStatusBar(next)
-    if (!boardActive()) return
-    let payload = next
-    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > SNAPSHOT_SAFE_BYTES) {
-      payload = hardTrimSnapshot(next)
-      orca.log(`task-flow: watchdog snapshot 过大，已裁剪后再推送`)
-    }
     // The watchdog push goes through the same content signature as `publish`, so a pure「巡检时间」
     // tick does not repaint the board and the next regular push is not re-sent just because this path
     // bypassed the dedup. Updating the shared signature here keeps the two paths in lockstep.
-    const signature = snapshotSignature(payload)
-    if (signature === lastPublishedSignature) return
-    lastPublishedSignature = signature
-    orca.panels.post('taskflow.snapshot', payload)
+    await pushSnapshot(next, () => `task-flow: watchdog snapshot 过大，已裁剪后再推送`)
   }
 
   /**
@@ -2938,6 +3128,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const runWatchdogCycle = async (
     onlyAlertId?: string,
+    options?: { fresh?: boolean },
   ): Promise<{ ok: boolean; message: string; watchdog: WatchdogView }> => {
     if (disposed) {
       return { ok: false, message: '插件已停止，巡检不再执行', watchdog: watchdogNowView() }
@@ -2950,8 +3141,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     watchdogRunning = true
     try {
-      // The scan period is the one place the Git state is re-probed on a schedule.
-      const snapshot = await refresh(true)
+      // A manual retry keeps the original fresh semantics (re-read static metadata, Bot faces and
+      // every Git probe). The scheduled period reuses static TTL caches, but still runs a full
+      // consistency scan (closed chats, memory pruning) and re-probes only stale Git state.
+      const fresh = options?.fresh !== false
+      const snapshot = await refresh(fresh, fresh ? undefined : { bypassGap: true, watchdogScan: true })
       if (disposed) {
         return { ok: false, message: '插件已停止，巡检不再执行', watchdog: watchdogNowView() }
       }
@@ -3084,12 +3278,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // Merge into the newest history instead of overwriting it: a「忽略 24h」or a manual retry that
       // landed while this cycle was mailing must survive, so only the fields this cycle changed are
       // applied, and only for the alerts it actually acted on.
-      const merged = mergeWatchdogState(stored.watchdog, plan.state, state)
+      const previousWatchdog = stored.watchdog
+      const merged = mergeWatchdogState(previousWatchdog, plan.state, state)
       stored = { ...stored, watchdog: merged }
       lastWatchdogAlerts = onlyAlertId
         ? lastWatchdogAlerts.map((alert) => plan.alerts.find((next) => next.id === alert.id) ?? alert)
         : plan.alerts
-      await persist()
+      // Compare against what storage actually holds (including any in-memory prune from a prior
+      // regular poll): a quiet cycle writes nothing, while a real/pruned delta lands exactly once.
+      if (JSON.stringify(stored.watchdog) !== lastPersistedWatchdogJson) await persist()
       await publishWatchdog(snapshot)
       // A delegation opened a real orchestration chat: rebuild in the background so its card reaches
       // 「推进中」without waiting for the next cycle.
@@ -3132,7 +3329,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     watchdogTimer = null
     if (disposed || !settings.watchdogEnabled) return
     watchdogTimer = setTimeout(() => {
-      void runWatchdogCycle().finally(() => scheduleWatchdog())
+      void runWatchdogCycle(undefined, { fresh: false }).finally(() => scheduleWatchdog())
     }, Math.max(1, settings.watchdogIntervalMinutes) * 60_000)
   }
 
@@ -3170,9 +3367,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   // tell「no business change」from「we are behind」and only pull in the second case.
   handle('taskflow.heartbeat', (async () => {
     lastBoardRequestAt = now()
+    // `lastSnapshotSignature` is strictly 1:1 with `lastSnapshot`; it is computed once lazily when a
+    // snapshot push did not already do so (e.g. an inactive-board update), never re-serialized per beat.
+    if (lastSnapshotSignature === null && lastSnapshot) {
+      lastSnapshotSignature = snapshotSignature(lastSnapshot)
+    }
     return {
       ok: true as const,
-      signature: lastSnapshot ? snapshotSignature(lastSnapshot) : lastPublishedSignature,
+      signature: lastSnapshotSignature,
       generatedAt: lastSnapshot ? String(lastSnapshot.generatedAt) : '',
     }
   }))
@@ -3264,6 +3466,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       previousCloseoutChatId: cardState(card.cardId).cleanup?.closeoutChatId,
       io: cleanupIo(),
     })
+    invalidateGitProbes(treeWorktreePaths(tree))
     await setCardState(card.cardId, { ...cardState(card.cardId), cleanup: result.state })
     await maybeUnbindAfterCleanup(card.cardId, snapshot, result.pendingChatIds)
     await refresh(false, { bypassGap: true })
@@ -3306,6 +3509,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       previousCloseoutChatId: cardState(input.cardId).cleanup?.closeoutChatId,
       io: cleanupIo(),
     })
+    invalidateGitProbes(treeWorktreePaths(tree))
     await setCardState(input.cardId, { ...cardState(input.cardId), cleanup: result.state })
     await maybeUnbindAfterCleanup(input.cardId, snapshot, result.pendingChatIds)
     orca.panels.post('taskflow.cleanupProgress', {
@@ -3638,8 +3842,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }))
 
-  handle('taskflow.runWatchdogNow', (async () => {
-    const result = await runWatchdogCycle()
+  handle('taskflow.runWatchdogNow', (async (input: { refresh?: boolean } | undefined) => {
+    // A person's immediate scan keeps the fresh semantics unless the caller explicitly opts into
+    // reusing the caches (the scheduled period passes `{ fresh: false }`).
+    const result = await runWatchdogCycle(undefined, { fresh: input?.refresh !== false })
     return {
       ok: result.ok,
       message: result.message,
@@ -3941,6 +4147,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       boardPollCancel = null
       for (const disposable of disposables) disposable.dispose()
       disposables.length = 0
+      lastSnapshot = null
+      lastSnapshotAt = 0
+      lastPublishedSignature = null
+      lastSnapshotSignature = null
+      lastStatusBarSignature = null
+      orchestratorOwnTerminals.clear()
+      orchestratorOwnTerminalAt.clear()
+      gitProbeCache.clear()
+      gitProbeFreshAt.clear()
+      gitProbeAt.clear()
+      botFaceCache.clear()
+      avatarDataCache.clear()
     },
   }
 }

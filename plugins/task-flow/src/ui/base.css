@@ -744,6 +744,18 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   animation-play-state: paused !important;
 }
 
+/*
+ * While a modal or drawer locks the board, every animation behind the overlay is frozen too: the
+ * backdrop no longer blurs the board, and running the breathing/pulse dots underneath would keep
+ * repainting the whole board at 60–120fps on the GPU for nothing. Scoped to `.tf-board` so spinners
+ * inside the overlay (e.g. the closeout submit spinner) keep spinning.
+ */
+.tf-board.tf-locked *,
+.tf-board.tf-locked *::before,
+.tf-board.tf-locked *::after {
+  animation-play-state: paused !important;
+}
+
 /* A card whose jump is in flight: a light busy hint that never shifts layout. */
 .tf-card[aria-busy='true'] {
   cursor: progress;

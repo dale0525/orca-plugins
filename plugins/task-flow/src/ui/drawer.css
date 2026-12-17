@@ -7,8 +7,7 @@
   z-index: 80;
   display: flex;
   justify-content: flex-end;
-  background: color-mix(in srgb, var(--tf-canvas) 68%, transparent);
-  backdrop-filter: blur(2px);
+  background: color-mix(in srgb, var(--tf-canvas) 76%, transparent);
 }
 
 .tf-drawer {
