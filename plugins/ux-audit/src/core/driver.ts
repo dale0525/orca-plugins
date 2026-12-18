@@ -56,6 +56,20 @@ export type InconclusiveItem = {
   readonly probe: string
   readonly reason: string
   readonly count: number
+  /** Optional context so a caller can say which element/check was skipped. */
+  readonly title?: string
+  readonly selector?: string
+  readonly note?: string
+}
+
+/** Options that shape one element-table read. */
+export type ElementReadOptions = { readonly refresh?: boolean }
+
+/** Options that shape one probe run. */
+export type ProbeOptions = {
+  readonly minTouchTargetCssPx?: number
+  readonly minTouchTargetDp?: number
+  readonly refresh?: boolean
 }
 
 /** Result of one probe run: findings plus what could not be decided. */
@@ -185,6 +199,8 @@ export type OpenOptions = {
    * the replay routes are mounted before the first navigation happens.
    */
   readonly allowBlankUrl?: boolean
+  /** How long a native `uiautomator dump` may take before falling back (Android). */
+  readonly dumpTimeoutMs?: number
 }
 
 /** A control-tree snapshot. */
@@ -197,6 +213,8 @@ export type ElementSnapshot = {
   readonly dumpMs?: number
   /** Semantic tree is sparse (Flutter/self-drawn); the model should fall back to coordinates. */
   readonly treeSparse?: boolean
+  /** Why reading the tree failed, when it did; the previous tree may have been reused. */
+  readonly treeError?: string
 }
 
 /** One action to perform, addressed by index / text / pixel. */
@@ -213,6 +231,10 @@ export type ActionRequest = {
   readonly direction?: 'up' | 'down' | 'left' | 'right'
   readonly amount?: number
   readonly durationMs?: number
+  /** Option index for `select`, when the target exposes an option list by position. */
+  readonly optionIndex?: number
+  /** Ask the driver to re-read the element table after the action. */
+  readonly refresh?: boolean
 }
 
 /** What one action resolved to and what changed. */
@@ -303,8 +325,8 @@ export interface AuditDriver {
   screenshot(options: DriverShotOptions, call: DriverCallContext): Promise<CaptureResult>
   /** Feedback after a shot is stored, so coordinate spaces align. */
   syncShotFrame?(width: number, height: number): void
-  readElements(call: DriverCallContext): Promise<ElementSnapshot>
-  probe(checks: readonly ProbeName[], call: DriverCallContext): Promise<ProbeReport>
+  readElements(call: DriverCallContext, options?: ElementReadOptions): Promise<ElementSnapshot>
+  probe(checks: readonly ProbeName[], call: DriverCallContext, options?: ProbeOptions): Promise<ProbeReport>
   act(request: ActionRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<ActionResult>
   stress(request: StressRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<StressOutcome>
   checkExpectation(expect: Expectation, call: DriverCallContext): Promise<string | undefined>

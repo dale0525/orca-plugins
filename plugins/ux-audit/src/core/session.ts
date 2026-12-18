@@ -190,13 +190,16 @@ export class AuditSession {
         const active = open.map((item) => item.run.runId)
         throw new Error(
           `ux_audit: run "${runId}" is not open (active runs: ${active.length === 0 ? 'none' : active.join(', ')}). `
-          + 'Call ux_open to start a new run.',
+          + 'Call ux_open to start a new run. （会话也可能因空闲超时 `idleTimeoutSec` 被自动关闭；可调大该设置，或重新 `ux_open`。）',
         )
       }
       return slot.run
     }
     if (open.length === 0) {
-      throw new Error('ux_audit: no audit session is open. Call ux_open first.')
+      throw new Error(
+        'ux_audit: no audit session is open. Call ux_open first. '
+        + '（会话也可能因空闲超时 `idleTimeoutSec` 被自动关闭；可调大该设置，或重新 `ux_open`。）',
+      )
     }
     const only = open[0]
     if (open.length === 1 && only !== undefined) return only.run

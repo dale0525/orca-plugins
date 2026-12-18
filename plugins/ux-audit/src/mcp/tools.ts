@@ -35,6 +35,7 @@ import type {
   Finding,
   InconclusiveItem,
   OpenTarget,
+  ProbeOptions,
   ProbeName,
   ProbeReport,
   TargetKind,
@@ -205,6 +206,32 @@ function positiveIntegerValue(value: unknown, label: string): number {
 function positiveIntegerArg(args: Record<string, unknown>, key: string): number | undefined {
   const value = args[key]
   return value === undefined ? undefined : positiveIntegerValue(value, `"${key}"`)
+}
+
+function nonNegativeIntegerArg(args: Record<string, unknown>, key: string): number | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  const number = finiteNumberValue(value, `"${key}"`)
+  if (!Number.isInteger(number) || number < 0) {
+    throw new Error(`ux_audit: "${key}" must be a non-negative integer.`)
+  }
+  return number
+}
+
+/** Read the optional `settleMs` wait, validated to 0..60000. */
+function settleMsArg(args: Record<string, unknown>): number | undefined {
+  const value = args.settleMs
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 60000) {
+    throw new Error('ux_audit: "settleMs" must be an integer between 0 and 60000.')
+  }
+  return value
+}
+
+/** Wait before a capture/action so a just-triggered transition can settle; capped at 10s. */
+async function settleDelay(ms: number | undefined): Promise<void> {
+  if (ms === undefined || ms <= 0) return
+  await new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10000)))
 }
 
 function stringArrayValue(value: unknown, label: string): string[] | undefined {
@@ -391,6 +418,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
           description: 'Network behaviour for a "web" run: live, record into harPath (sanitized), or replay from harPath with no network.',
         },
         harPath: { type: 'string', description: 'HAR file for networkMode "record"/"replay"; plain .har only (not .zip).' },
+        dumpTimeoutMs: { type: 'integer', minimum: 1, description: 'uiautomator dump 超时毫秒（Android），默认 12000。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 60000, description: '打开后、截图前等待的毫秒数，用于让页面稳定；默认 0。' },
       },
     },
   },
@@ -412,6 +441,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         height: { type: 'integer', description: 'Clip height in screenshot pixels.' },
         scale: { type: 'number', description: 'Explicit scale; 1 keeps original pixels. Defaults to the long-edge setting.' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: 'Encoder; defaults to jpeg.' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 60000, description: '截图前等待的毫秒数，用于让页面稳定；默认 0。' },
       },
     },
   },
@@ -433,6 +463,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
           items: { type: 'string', enum: [...PROBE_NAMES] },
           description: 'Which probes to run; omit to run the driver capability set.',
         },
+        settleMs: { type: 'integer', minimum: 0, maximum: 60000, description: '探测前等待的毫秒数，用于让页面稳定；默认 0。' },
+        minTouchTargetCssPx: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 CSS 像素尺寸；默认按平台约定。' },
+        minTouchTargetDp: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 dp（移动端）；默认按平台约定。' },
+        refresh: { type: 'boolean', description: '探测前强制刷新元素树。' },
       },
     },
   },
@@ -458,6 +492,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
         amount: { type: 'integer', description: 'Pixels for scroll (default 400), or distance for swipe (default 300).' },
         keys: { type: 'array', items: { type: 'string' }, description: 'Key combo for hotkey, e.g. ["cmd","w"].' },
         durationMs: { type: 'integer', description: 'Swipe duration in milliseconds.' },
+        optionIndex: { type: 'integer', minimum: 0, description: 'select 动作按位置选择选项时的下标（从 0 开始）。' },
+        refresh: { type: 'boolean', description: '动作后强制刷新元素树。' },
       },
       required: ['action'],
     },
@@ -576,10 +612,13 @@ export const MCP_TOOLS: readonly McpTool[] = [
               probe: { type: 'string' },
               reason: { type: 'string' },
               count: { type: 'integer' },
+              title: { type: 'string' },
+              selector: { type: 'string' },
+              note: { type: 'string' },
             },
             required: ['probe', 'reason', 'count'],
           },
-          description: 'Array of {probe, reason, count} for checks that could not decide.',
+          description: 'Array of {probe, reason, count} for checks that could not decide; title/selector/note are optional context.',
         },
       },
       required: ['findings'],
@@ -745,6 +784,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     // Normalised here exactly as `resolveNetworkConfig` does for ux_run_flow/ux_run_suite, so the
     // path reported back to the caller is the absolute one that was actually used.
     const harPath = requestedHarPath === undefined ? undefined : validateHarPath(requestedHarPath)
+    const dumpTimeoutMs = positiveIntegerArg(args, 'dumpTimeoutMs')
+    const settleMs = settleMsArg(args)
     const requested: ViewportRequest = width !== undefined && height !== undefined ? { width, height } : preset
     const target = openTargetOf(args)
     if (target.targetType === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
@@ -766,9 +807,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       ...(profileName === undefined ? {} : { profileName }),
       networkMode,
       ...(harPath === undefined ? {} : { harPath }),
+      ...(dumpTimeoutMs === undefined ? {} : { dumpTimeoutMs }),
     }, call)
     notifySession()
     await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
+    await settleDelay(settleMs)
     const saved = await session.exclusive(run.runId, (active) => captureRun(active, 'open', call))
     const routed = routeShots(saved)
     const descriptor = run.target
@@ -809,6 +852,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const scale = numberArg(args, 'scale')
     const format = enumArg(args, 'format', SHOT_FORMATS)
     const fullPage = booleanArg(args, 'fullPage') ?? false
+    const settleMs = settleMsArg(args)
     const clipParts = [x, y, width, height].filter((value) => value !== undefined).length
     if (clipParts !== 0 && clipParts !== 4) {
       throw new Error('ux_audit: ux_screenshot needs all of "x", "y", "width" and "height" for a clip, or none.')
@@ -825,6 +869,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(format === undefined ? {} : { format }),
         targetLongEdge: config().targetLongEdge,
       }
+      await settleDelay(settleMs)
       const result = await active.driver.screenshot(options, call)
       const seq = String((active.shotSeq += 1)).padStart(3, '0')
       const shots = await Promise.all(
@@ -851,11 +896,21 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   async function probeTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
     const runId = stringArg(args, 'runId')
     const requested = probeNamesValue(args.checks, '"checks"')
+    const settleMs = settleMsArg(args)
+    const minTouchTargetCssPx = positiveIntegerArg(args, 'minTouchTargetCssPx')
+    const minTouchTargetDp = positiveIntegerArg(args, 'minTouchTargetDp')
+    const refresh = booleanArg(args, 'refresh')
+    await settleDelay(settleMs)
     const report = await session.exclusive(runId, async (run) => {
       const checks: readonly ProbeName[] = requested === undefined || requested.length === 0
         ? run.driver.capabilities.probes
         : requested
-      return run.driver.probe(checks, call)
+      const probeOptions: ProbeOptions = {
+        ...(minTouchTargetCssPx === undefined ? {} : { minTouchTargetCssPx }),
+        ...(minTouchTargetDp === undefined ? {} : { minTouchTargetDp }),
+        ...(refresh === true ? { refresh: true } : {}),
+      }
+      return run.driver.probe(checks, call, probeOptions)
     })
     return content(summarise(report), [])
   }
@@ -874,6 +929,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const amount = numberArg(args, 'amount')
     const durationMs = numberArg(args, 'durationMs')
     const keys = stringArrayValue(args.keys, '"keys"')
+    const optionIndex = nonNegativeIntegerArg(args, 'optionIndex')
+    const refresh = booleanArg(args, 'refresh')
     const { result, run, saved } = await session.exclusive(runId, async (active) => {
       const outcome = await active.driver.act({
         action: action as ActionName,
@@ -886,8 +943,10 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(amount === undefined ? {} : { amount }),
         ...(keys === undefined ? {} : { keys }),
         ...(durationMs === undefined ? {} : { durationMs }),
+        ...(optionIndex === undefined ? {} : { optionIndex }),
+        ...(refresh === true ? { refresh: true } : {}),
       }, active.elements, call)
-      const snapshot = await active.driver.readElements(call)
+      const snapshot = await active.driver.readElements(call, { refresh: refresh === true })
       active.elements = snapshot.elements
       active.tree = snapshot
       active.target = active.driver.describeTarget()
@@ -1073,9 +1132,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const value = doc[key]
       if (value !== undefined && value !== '') built[key] = value
     }
-    if (targetType === 'web' && built.url === undefined && doc.steps[0]?.action !== 'goto') {
+    if (targetType === 'web' && built.url === undefined && !doc.steps.some((step) => step.action === 'goto')) {
       throw new Error(
-        'ux_audit: a web flow needs a "url", or a first step whose action is "goto".',
+        'ux_audit: a web flow needs a "url", or a step whose action is "goto".',
       )
     }
     return built as OpenTarget
@@ -1577,7 +1636,23 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           if (typeof item.count !== 'number' || !Number.isInteger(item.count) || item.count < 0) {
             throw new Error(`ux_audit: inconclusive item ${index} count must be a non-negative integer.`)
           }
-          return { probe: item.probe, reason: item.reason, count: item.count }
+          if (item.title !== undefined && typeof item.title !== 'string') {
+            throw new Error(`ux_audit: inconclusive item ${index} title must be a string.`)
+          }
+          if (item.selector !== undefined && typeof item.selector !== 'string') {
+            throw new Error(`ux_audit: inconclusive item ${index} selector must be a string.`)
+          }
+          if (item.note !== undefined && typeof item.note !== 'string') {
+            throw new Error(`ux_audit: inconclusive item ${index} note must be a string.`)
+          }
+          return {
+            probe: item.probe,
+            reason: item.reason,
+            count: item.count,
+            ...(item.title === undefined ? {} : { title: item.title }),
+            ...(item.selector === undefined ? {} : { selector: item.selector }),
+            ...(item.note === undefined ? {} : { note: item.note }),
+          }
         })
       const descriptor = run.target
       const written = await writeReport(
