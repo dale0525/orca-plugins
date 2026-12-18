@@ -13,7 +13,7 @@
  *    size back through `syncShotFrame`, and every tap/swipe is reverse-mapped from that size to
  *    the current rotation's effective display size. Skipping this drifts the bottom-right corner
  *    on 1440p phones.
- *  - **A tree dump costs ~2.7s.** So the dump has an 8s timeout, a stale-tree fallback, and a
+ *  - **A tree dump costs ~2.7s.** So the dump has a 12s timeout, a stale-tree fallback, and a
  *    `refreshTree: false` opt-out for flow steps that do not need the tree.
  *
  * Every subprocess goes through `core/process.ts`, so `windowsHide` is always set (no console
@@ -32,6 +32,7 @@ import type {
   DriverCapabilities,
   DriverShotOptions,
   ElementRef,
+  ElementReadOptions,
   ElementSnapshot,
   Expectation,
   Finding,
@@ -39,6 +40,7 @@ import type {
   OpenOptions,
   OpenTarget,
   ProbeName,
+  ProbeOptions,
   ProbeReport,
   StressOutcome,
   StressRequest,
@@ -65,8 +67,8 @@ const SCREENCAP = ['exec-out', 'screencap', '-p']
 const DUMP_TTY = ['exec-out', 'uiautomator', 'dump', '/dev/tty']
 /** Fallback dump path; a constant, never derived from input. */
 const DUMP_FILE = '/data/local/tmp/ux-audit-ui.xml'
-/** Tree dump timeout; measured single-dump baseline is ~2.7s. */
-const DUMP_TIMEOUT_MS = 8_000
+/** Tree dump timeout; measured single-dump baseline is ~2.7s, and the device idle cap is ~10s. */
+const DEFAULT_DUMP_TIMEOUT_MS = 12_000
 
 /** Fields entering the device shell, each constrained by its own shape. */
 const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/u
@@ -91,6 +93,9 @@ const ANDROID_PROBES: readonly ProbeName[] = [
   'overflow', 'truncation', 'overlap', 'contrast', 'focus', 'console', 'touch-target', 'safe-area',
 ]
 
+/** Probes whose verdict depends on reading the control tree; a failed dump makes them inconclusive. */
+const TREE_DEPENDENT_PROBES: readonly ProbeName[] = ['overflow', 'overlap', 'touch-target', 'safe-area', 'focus']
+
 /** Geometry policy for the Android control tree. */
 const POLICY: GeometryPolicy = {
   menuRoles: [],
@@ -103,6 +108,7 @@ const POLICY: GeometryPolicy = {
 export type UiNode = {
   readonly index: number
   readonly text: string
+  readonly contentDesc: string
   readonly resourceId: string
   readonly className: string
   readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
@@ -120,6 +126,14 @@ type Screen = {
   readonly effWidth: number
   readonly effHeight: number
   readonly density: number
+}
+
+/** One control-tree read: nodes plus timing, and why it failed when it did. */
+type TreeDump = {
+  readonly nodes: UiNode[]
+  readonly dumpMs: number
+  readonly stale?: boolean
+  readonly treeError?: string
 }
 
 /** What the driver factory carries in. */
@@ -202,6 +216,7 @@ export function parseUiXml(xml: string): UiNode[] {
     const node: UiNode = {
       index: nodes.length,
       text: attr(attrs, 'text'),
+      contentDesc: attr(attrs, 'content-desc'),
       resourceId: attr(attrs, 'resource-id'),
       className: attr(attrs, 'class'),
       bounds: parseBounds(attr(attrs, 'bounds')),
@@ -217,6 +232,21 @@ export function parseUiXml(xml: string): UiNode[] {
     if (!selfClosing) stack.push(index)
   }
   return nodes
+}
+
+/**
+ * The visible label for one node: `text` → `content-desc` → `resource-id`.
+ *
+ * Content descriptions carry the human-readable name for icon-only controls that have no visible
+ * `text`, so they must outrank the opaque `resource-id`.
+ *
+ * @param node - the parsed node (or any object carrying the three fields).
+ * @returns the first non-empty field, or `''` when all are empty.
+ */
+export function elementName(node: Pick<UiNode, 'text' | 'contentDesc' | 'resourceId'>): string {
+  if (node.text !== '') return node.text
+  if (node.contentDesc !== '') return node.contentDesc
+  return node.resourceId
 }
 
 /**
@@ -264,6 +294,83 @@ export function parseImeFrame(text: string): { x: number; y: number; width: numb
   const x2 = Number(match[3])
   const y2 = Number(match[4])
   return { x: x1, y: y1, width: Math.max(0, x2 - x1), height: Math.max(0, y2 - y1) }
+}
+
+/** Why a `uiautomator dump` produced no usable hierarchy. */
+export type DumpFailureKind = 'idle' | 'contention' | 'connection' | 'empty' | 'unknown'
+
+/** One clear sentence per failure kind, so a dump failure is never mistaken for a real empty page. */
+const DUMP_FAILURE_LABELS: Record<DumpFailureKind, string> = {
+  idle: 'uiautomator 等待设备空闲超时（could not get idle state），界面动画或频繁刷新时常见；请待界面稳定后重试或增大 dumpTimeoutMs',
+  contention: 'uiautomator 被其它进程占用或与本插件争抢（外部 adb/uiautomator 冲突），请关闭其它 uiautomator dump 后重试',
+  connection: 'adb 连接异常（设备离线/未授权/adb 服务断开），请检查 adb devices 与设备连接',
+  empty: 'uiautomator 返回空 hierarchy（无控件或窗口尚未就绪），并非页面真实 0 元素',
+  unknown: 'uiautomator dump 失败（原因未知）',
+}
+
+/**
+ * Classify why a dump produced no usable hierarchy, from its combined stdout/stderr.
+ *
+ * The three failure families are separately actionable: an idle timeout means wait for the UI to
+ * settle (or raise the timeout), a contention means another `uiautomator`/`adb` call holds the
+ * device, and a connection error means the transport is down. Collapsing them into "dump failed"
+ * would send the caller looking in the wrong place. A whitespace-only output is an empty hierarchy,
+ * which is a failure (not a genuinely empty page).
+ *
+ * @param text - the combined dump output/error text.
+ * @returns the failure kind.
+ */
+export function classifyDumpFailure(text: string): DumpFailureKind {
+  const lower = text.toLowerCase()
+  if (lower.includes('could not get idle state')) return 'idle'
+  if (/(?:another|already|busy|in use|in-use)[^\n]*(?:uiautomator|adb|dump)|uiautomator[^\n]*(?:already|another|busy|not connected|could not connect)/u.test(lower)) {
+    return 'contention'
+  }
+  if (/device (?:offline|unauthorized|not found)|no devices?\/?emulators|error: device|cannot connect to daemon|adb server failed|failed to connect|device not found/u.test(lower)) {
+    return 'connection'
+  }
+  if (text.trim() === '') return 'empty'
+  return 'unknown'
+}
+
+/**
+ * The clear status sentence for one dump-failure kind.
+ *
+ * @param kind - the classified kind.
+ * @returns the human-readable reason, which becomes `ElementSnapshot.treeError`.
+ */
+export function describeDumpFailure(kind: DumpFailureKind): string {
+  return DUMP_FAILURE_LABELS[kind]
+}
+
+/** Best-effort message of a thrown value. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Whether a cached tree may be reused instead of dumping again.
+ *
+ * The dump costs ~2.7s, so a cached, clean tree is reused; an explicit `refresh` always wins, and a
+ * dirty tree (something changed the screen) must be re-read.
+ *
+ * @param treeDirty - whether an action changed the screen since the last dump.
+ * @param hasCache - whether a previous tree is cached.
+ * @param refresh - whether the caller asked to force a re-dump.
+ * @returns true when the cache can be returned as-is.
+ */
+export function shouldReuseTree(treeDirty: boolean, hasCache: boolean, refresh: boolean): boolean {
+  return !refresh && !treeDirty && hasCache
+}
+
+/**
+ * The touch-target threshold in dp, defaulting to the 48dp platform convention.
+ *
+ * @param options - the probe options, if any.
+ * @returns the effective minimum size in dp.
+ */
+export function touchTargetThresholdDp(options?: ProbeOptions | undefined): number {
+  return options?.minTouchTargetDp ?? 48
 }
 
 /** Whether two rects intersect with at least 2px on both axes. */
@@ -314,6 +421,39 @@ function swipeTarget(
   return [x + distance, y]
 }
 
+/**
+ * Pick the element a text/button target names, preferring a real control over description text.
+ *
+ * A plain `includes` match lets an explanatory label that merely mentions the word (e.g. a static
+ * "点击登录按钮继续" caption) win over the actual, interactable "登录" button. The order is
+ * therefore: exact + interactive → exact → interactive substring → plain substring.
+ *
+ * @param elements - the element table.
+ * @param target - the text to match.
+ * @returns the chosen element, or undefined when nothing matches.
+ */
+export function pickTextMatch(elements: readonly ElementRef[], target: string): ElementRef | undefined {
+  const exact = (entry: ElementRef): boolean => entry.name === target
+  const contains = (entry: ElementRef): boolean => entry.name.includes(target)
+  const interactive = (entry: ElementRef): boolean => entry.interactive === true
+  return (
+    elements.find((entry) => exact(entry) && interactive(entry))
+    ?? elements.find(exact)
+    ?? elements.find((entry) => interactive(entry) && contains(entry))
+    ?? elements.find(contains)
+  )
+}
+
+/**
+ * Default swipe origin: the screen centre, for a `swipe`/`scroll` that passes only a direction.
+ *
+ * @param screen - the effective display size in device pixels.
+ * @returns the centre point, in device pixels.
+ */
+export function defaultSwipePoint(screen: { readonly effWidth: number; readonly effHeight: number }): { x: number; y: number } {
+  return { x: Math.round(screen.effWidth / 2), y: Math.round(screen.effHeight / 2) }
+}
+
 /** Resolve a point from explicit coords or an element. */
 function resolvePoint(request: ActionRequest, elements: readonly ElementRef[]): { x: number; y: number } {
   if (request.x !== undefined && request.y !== undefined) return { x: request.x, y: request.y }
@@ -321,7 +461,7 @@ function resolvePoint(request: ActionRequest, elements: readonly ElementRef[]): 
     const numeric = Number(request.target)
     const element = Number.isInteger(numeric) && String(numeric) === request.target
       ? elements[numeric]
-      : elements.find((entry) => entry.name.includes(request.target as string))
+      : pickTextMatch(elements, request.target)
     if (element === undefined) throw new Error(`ux_audit: target "${request.target}" is not in the element table.`)
     return { x: element.rect.x + element.rect.width / 2, y: element.rect.y + element.rect.height / 2 }
   }
@@ -346,8 +486,9 @@ export class AndroidDriver implements AuditDriver {
   private screen: Screen | undefined
   private shotWidth = 0
   private shotHeight = 0
-  private lastTree: { nodes: UiNode[]; dumpMs: number } | undefined
+  private lastTree: { nodes: UiNode[]; dumpMs: number; treeError?: string } | undefined
   private treeDirty = true
+  private dumpTimeoutMs = DEFAULT_DUMP_TIMEOUT_MS
   private logcat: ChildLike | undefined
   private logEvents: LogEvent[] = []
   private logBuffer = ''
@@ -359,10 +500,11 @@ export class AndroidDriver implements AuditDriver {
     this.options = options
   }
 
-  async open(target: OpenTarget, _options: OpenOptions, call: DriverCallContext): Promise<TargetDescriptor> {
+  async open(target: OpenTarget, options: OpenOptions, call: DriverCallContext): Promise<TargetDescriptor> {
     // A same-kind reopen reuses this instance, so whatever the previous run left behind — an
     // `adb logcat` stream above all — has to go before a second one is started.
     await this.close('switch')
+    this.dumpTimeoutMs = options.dumpTimeoutMs ?? DEFAULT_DUMP_TIMEOUT_MS
     this.serial = await this.resolveDevice(target.deviceId)
     this.pkg = target.appPackage !== undefined && target.appPackage !== '' ? assertPackage(target.appPackage) : ''
     this.screen = await this.readScreen()
@@ -393,12 +535,12 @@ export class AndroidDriver implements AuditDriver {
     this.shotHeight = height
   }
 
-  async readElements(call: DriverCallContext): Promise<ElementSnapshot> {
-    const tree = await this.dumpTree(call)
+  async readElements(call: DriverCallContext, options?: ElementReadOptions): Promise<ElementSnapshot> {
+    const tree = await this.dumpTree(call, options?.refresh === true)
     const elements = tree.nodes.map((node, index): ElementRef => ({
       index,
       role: node.className,
-      name: (node.text !== '' ? node.text : node.resourceId).slice(0, 60),
+      name: elementName(node).slice(0, 60),
       selector: node.resourceId !== '' ? node.resourceId : node.className,
       rect: this.toShotRect(node.bounds),
       ...(node.resourceId === '' ? {} : { resourceId: node.resourceId }),
@@ -411,15 +553,22 @@ export class AndroidDriver implements AuditDriver {
       truncated: elements.length >= MAX_ELEMENTS_PER_TABLE,
       stale: tree.stale === true,
       dumpMs: tree.dumpMs,
-      ...(sparse ? { treeSparse: true } : {}),
+      ...(sparse && tree.treeError === undefined ? { treeSparse: true } : {}),
+      ...(tree.treeError === undefined ? {} : { treeError: tree.treeError }),
     }
   }
 
-  async probe(checks: readonly ProbeName[], call: DriverCallContext): Promise<ProbeReport> {
+  async probe(checks: readonly ProbeName[], call: DriverCallContext, options?: ProbeOptions): Promise<ProbeReport> {
     const findings: Finding[] = []
     const inconclusive: InconclusiveItem[] = []
-    const tree = await this.dumpTree(call)
+    const tree = await this.dumpTree(call, options?.refresh === true)
     const nodes = this.toNodes(tree.nodes)
+    if (tree.treeError !== undefined) {
+      const treeChecks = checks.filter((check) => TREE_DEPENDENT_PROBES.includes(check))
+      if (treeChecks.length > 0) {
+        inconclusive.push(...inconclusiveFor(treeChecks, `元素树读取失败：${tree.treeError}`))
+      }
+    }
 
     if (checks.includes('overflow')) {
       findings.push(...probeOverflow(nodes, this.screenWidth(), this.screenHeight(), POLICY).findings)
@@ -429,17 +578,18 @@ export class AndroidDriver implements AuditDriver {
     }
     if (checks.includes('touch-target')) {
       const density = this.screen?.density ?? 160
+      const minDp = touchTargetThresholdDp(options)
       for (const node of tree.nodes) {
         if (!(node.clickable && node.enabled)) continue
         const wDp = (node.bounds.width * 160) / density
         const hDp = (node.bounds.height * 160) / density
-        if (wDp < 48 || hDp < 48) {
+        if (wDp < minDp || hDp < minDp) {
           findings.push({
             probe: 'touch-target',
             severity: 'P1',
             title: '触控热区过小',
             selector: node.resourceId !== '' ? node.resourceId : node.className,
-            detail: { widthDp: Math.round(wDp), heightDp: Math.round(hDp), minDp: 48, text: node.text.slice(0, 60) },
+            detail: { widthDp: Math.round(wDp), heightDp: Math.round(hDp), minDp, text: node.text.slice(0, 60) },
           })
         }
       }
@@ -475,7 +625,7 @@ export class AndroidDriver implements AuditDriver {
       return { target: `key:${keyName}`, changed: true }
     }
     if (request.action === 'scroll' || request.action === 'swipe') {
-      const { x, y } = this.resolveDevicePoint(request, elements)
+      const { x, y } = this.resolveSwipePoint(request, elements)
       const distance = request.amount ?? 300
       const [x2, y2] = swipeTarget(x, y, request.direction ?? 'up', distance)
       await this.adb(
@@ -548,12 +698,19 @@ export class AndroidDriver implements AuditDriver {
 
   async checkExpectation(expect: Expectation, call: DriverCallContext): Promise<string | undefined> {
     const tree = await this.dumpTree(call)
-    const joined = tree.nodes.map((node) => `${node.text} ${node.resourceId}`).join('\n')
+    const needsTree = expect.visible !== undefined || expect.text !== undefined
+    // A failed dump means "we could not look", never "the page is empty". Failing here (instead of
+    // matching against an empty table) is the whole point of surfacing `treeError`.
+    if (tree.treeError !== undefined && tree.nodes.length === 0) {
+      if (needsTree) return `无法校验：元素树读取失败（${tree.treeError}），当前仅能读取前台活跃窗口`
+    }
+    const joined = tree.nodes.map((node) => `${node.text} ${node.contentDesc} ${node.resourceId}`).join('\n')
+    const windowNote = '（注：Android uiautomator 当前仅能读取前台活跃窗口）'
     if (expect.text !== undefined && !joined.includes(expect.text)) {
-      return `expected on-screen text to contain "${expect.text}"`
+      return `expected on-screen text to contain "${expect.text}"${windowNote}`
     }
     if (expect.visible !== undefined && !joined.includes(expect.visible)) {
-      return `expected "${expect.visible}" to be visible`
+      return `expected "${expect.visible}" to be visible${windowNote}`
     }
     if (expect.url !== undefined) return 'Android native screens have no URL to assert'
     return undefined
@@ -625,6 +782,19 @@ export class AndroidDriver implements AuditDriver {
     return this.toDevice(point.x, point.y)
   }
 
+  /** Resolve a swipe/scroll origin: explicit point, element, or the screen centre by default. */
+  private resolveSwipePoint(request: ActionRequest, elements: readonly ElementRef[]): { x: number; y: number } {
+    if (request.x !== undefined && request.y !== undefined) return this.toDevice(request.x, request.y)
+    if (request.target === undefined) {
+      return defaultSwipePoint({
+        effWidth: this.screen?.effWidth ?? this.screenWidth(),
+        effHeight: this.screen?.effHeight ?? this.screenHeight(),
+      })
+    }
+    const point = resolvePoint(request, elements)
+    return this.toDevice(point.x, point.y)
+  }
+
   /** Capture the screen to PNG bytes. */
   private async capture(call: DriverCallContext): Promise<Buffer> {
     const { stdout } = await this.adbRaw([...SCREENCAP], 15_000, call)
@@ -659,29 +829,35 @@ export class AndroidDriver implements AuditDriver {
     return code === 90 ? 1 : code === 180 ? 2 : code === 270 ? 3 : 0
   }
 
-  /** Dump and parse the control tree, with timeout + stale fallback. */
-  private async dumpTree(call: DriverCallContext): Promise<{ nodes: UiNode[]; dumpMs: number; stale?: boolean }> {
-    if (!this.treeDirty && this.lastTree !== undefined) return this.lastTree
+  /** Dump and parse the control tree, with timeout, failure classification, and stale fallback. */
+  private async dumpTree(call: DriverCallContext, refresh = false): Promise<TreeDump> {
+    if (this.lastTree !== undefined && shouldReuseTree(this.treeDirty, true, refresh)) return this.lastTree
     const started = Date.now()
     let xml: string | undefined
+    let errors = ''
     try {
-      xml = await this.adbText([...DUMP_TTY], DUMP_TIMEOUT_MS, call)
-    } catch {
+      xml = await this.adbText([...DUMP_TTY], this.dumpTimeoutMs, call)
+    } catch (error) {
+      errors += `\n${errorText(error)}`
       try {
-        await this.adbRaw(['shell', 'uiautomator', 'dump', DUMP_FILE], DUMP_TIMEOUT_MS, call)
-        xml = await this.adbText(['shell', 'cat', DUMP_FILE], DUMP_TIMEOUT_MS, call)
+        await this.adbRaw(['shell', 'uiautomator', 'dump', DUMP_FILE], this.dumpTimeoutMs, call)
+        xml = await this.adbText(['shell', 'cat', DUMP_FILE], this.dumpTimeoutMs, call)
         await this.adbRaw(['shell', 'rm', '-f', DUMP_FILE], 5_000, call).catch(() => undefined)
-      } catch {
+      } catch (fallbackError) {
+        errors += `\n${errorText(fallbackError)}`
         xml = undefined
       }
     }
     const dumpMs = Date.now() - started
     if (xml === undefined || !xml.includes('<hierarchy')) {
-      if (this.lastTree !== undefined) {
-        this.treeDirty = false
-        return { nodes: this.lastTree.nodes, dumpMs, stale: true }
-      }
-      throw new Error('ux_audit: uiautomator dump timed out or returned no hierarchy.')
+      // No hierarchy is a failure, not an empty page: classify why and keep the run usable.
+      const kind = classifyDumpFailure(`${errors}\n${xml ?? ''}`)
+      const treeError = describeDumpFailure(kind)
+      const previousGood = this.lastTree !== undefined && this.lastTree.treeError === undefined
+      const nodes = previousGood ? this.lastTree?.nodes ?? [] : []
+      this.lastTree = { nodes, dumpMs, treeError }
+      this.treeDirty = false
+      return previousGood ? { nodes, dumpMs, stale: true, treeError } : { nodes, dumpMs, treeError }
     }
     const nodes = parseUiXml(xml)
     this.lastTree = { nodes, dumpMs }
@@ -694,7 +870,7 @@ export class AndroidDriver implements AuditDriver {
     return nodes.map((node) => ({
       index: node.index,
       role: node.className,
-      label: node.text !== '' ? node.text : node.resourceId,
+      label: elementName(node),
       rect: this.toShotRect(node.bounds),
       ...(node.parentIndex === undefined ? {} : { parentIndex: node.parentIndex }),
       interactive: node.clickable && node.enabled,
