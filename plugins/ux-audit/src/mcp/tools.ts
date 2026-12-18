@@ -29,6 +29,7 @@ import type { UxAuditConfig } from '../core/config.ts'
 import type {
   ActionName,
   AuditDriver,
+  CaptureResult,
   ColorScheme,
   DriverCallContext,
   DriverShotOptions,
@@ -94,6 +95,8 @@ interface SavedShot {
   readonly width: number
   readonly height: number
   readonly data: Buffer
+  /** Set when this shot is one band of a split full-page capture. */
+  readonly segment?: { readonly index: number; readonly total: number; readonly top: number }
 }
 
 /** The metadata shape written into the JSON text block. */
@@ -103,6 +106,8 @@ interface ShotMeta {
   readonly bytes: number
   readonly width: number
   readonly height: number
+  /** Carried through from {@link SavedShot.segment} so a caller can line shots up with bands. */
+  readonly segment?: { readonly index: number; readonly total: number; readonly top: number }
 }
 
 /** What the status bar shows about the session. */
@@ -234,6 +239,25 @@ async function settleDelay(ms: number | undefined): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10000)))
 }
 
+/** The default per-call wall-clock budget that keeps a run under a 60s client timeout. */
+export const DEFAULT_TIME_BUDGET_MS = 45000
+
+/**
+ * Read `timeBudgetMs`: a whole-millisecond wall-clock budget, `0` disabling it.
+ *
+ * The default of {@link DEFAULT_TIME_BUDGET_MS} is deliberately below 60s so a flow or suite
+ * that outgrows the client's request timeout still returns its completed work as `partial`
+ * instead of losing everything.
+ */
+function timeBudgetArg(args: Record<string, unknown>): number {
+  const value = args.timeBudgetMs
+  if (value === undefined) return DEFAULT_TIME_BUDGET_MS
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 600000) {
+    throw new Error('ux_audit: "timeBudgetMs" must be an integer between 0 and 600000.')
+  }
+  return value
+}
+
 function stringArrayValue(value: unknown, label: string): string[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
@@ -349,6 +373,7 @@ function shotMeta(shot: SavedShot): ShotMeta {
     bytes: shot.bytes,
     width: shot.width,
     height: shot.height,
+    ...(shot.segment === undefined ? {} : { segment: shot.segment }),
   }
 }
 
@@ -548,6 +573,17 @@ export const MCP_TOOLS: readonly McpTool[] = [
         profileName: { type: 'string', description: 'Named profile for the run this call creates; omit for an isolated temporary profile.' },
         headed: { type: 'boolean', description: 'Show the browser window for the run this call creates.' },
         stopOnFailure: { type: 'boolean', description: 'Stop at the first failed step; defaults to true.' },
+        timeBudgetMs: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 600000,
+          description: '整个调用（含建跑开销）的壁钟预算毫秒；默认 45000，0 表示不限制。触及预算时优雅收尾并返回 status "partial"、truncatedByTimeBudget 与 nextStepIndex，已完成步骤保留。',
+        },
+        fromStep: {
+          type: 'integer',
+          minimum: 0,
+          description: '从第几步开始执行（0 起，默认 0）；与已有 runId 一起用于从 partial 的 nextStepIndex 续跑。',
+        },
       },
     },
   },
@@ -573,6 +609,16 @@ export const MCP_TOOLS: readonly McpTool[] = [
         profileName: { type: 'string', description: 'Named profile reused by each file in turn (the lock is released between files).' },
         headed: { type: 'boolean', description: 'Show the browser window; defaults to the plugin setting.' },
         stopOnFailure: { type: 'boolean', description: 'Stop a single file at its first failed step; other files still run.' },
+        timeBudgetMs: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 600000,
+          description: '整个套件的壁钟预算毫秒；默认 45000，0 表示不限制。按文件边界检查：时间不足则不启动下一个文件，未启动文件列入 remainingFlows，返回 status "partial"。',
+        },
+        fromFlow: {
+          type: ['integer', 'string'],
+          description: '从哪个文件开始（0 起索引或文件名，默认 0）；用于从 partial 的 nextFlowIndex 继续。',
+        },
       },
     },
   },
@@ -641,6 +687,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
   },
 ]
 
+/** How one flow ended: a complete pass, a real failure, or a budget/abort truncation. */
+type FlowStatus = 'passed' | 'failed' | 'partial'
+
 /** What one executed flow produced, before it is turned into a tool result. */
 type FlowOutcome = {
   readonly outcomes: StepOutcome[]
@@ -648,13 +697,19 @@ type FlowOutcome = {
   readonly inconclusive: InconclusiveItem[]
   readonly saved: SavedShot[]
   readonly failedAt: number
+  readonly status: FlowStatus
+  /** True when a wall-clock budget or external abort stopped the loop before the last step. */
+  readonly truncatedByTimeBudget: boolean
+  /** The 0-based step to resume from; null when the flow ran to completion. */
+  readonly nextStepIndex: number | null
+  readonly truncationReason?: string
 }
 
 /** One entry of a `ux_run_suite` result. */
 type SuiteFlowResult = {
   readonly flowPath: string
   readonly name: string
-  readonly status: 'passed' | 'failed' | 'skipped'
+  readonly status: 'passed' | 'failed' | 'skipped' | 'partial'
   readonly durationMs: number
   readonly runId: string | null
   readonly networkMode: NetworkMode | null
@@ -667,6 +722,11 @@ type SuiteFlowResult = {
   readonly findings: Finding[]
   readonly inconclusive: InconclusiveItem[]
   readonly counts: Record<string, number>
+  /** Present and true when this file's own flow budget/abort left it unfinished. */
+  readonly truncatedByTimeBudget?: boolean
+  readonly nextStepIndex?: number | null
+  /** Where the partial results were written, when a partial file was persisted. */
+  readonly partialPath?: string
 }
 
 /**
@@ -720,7 +780,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       mediaType: 'image/jpeg' | 'image/png'
       width: number
       height: number
-      segment?: { index: number; total: number }
+      segment?: { index: number; total: number; top: number }
     },
     label: string,
   ): Promise<SavedShot> {
@@ -736,7 +796,28 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       width: shot.width,
       height: shot.height,
       data: shot.data,
+      ...(shot.segment === undefined ? {} : { segment: shot.segment }),
     }
+  }
+
+  /**
+   * Derive the full-page band plan the caller saw, from the segment metadata the driver returned.
+   *
+   * Each band's height is the CSS distance to the next band's top (or the page bottom for the
+   * last), so the numbers stay in page coordinates even though each image is scaled on capture.
+   */
+  function bandsOf(captured: CaptureResult): { top: number; height: number }[] | undefined {
+    const segments = captured.shots
+      .map((shot) => shot.segment)
+      .filter((segment): segment is NonNullable<typeof segment> => segment !== undefined)
+    if (segments.length === 0) return undefined
+    return segments.map((segment, index) => {
+      const next = segments[index + 1]
+      const height = next === undefined
+        ? Math.max(1, captured.pageHeight - segment.top)
+        : Math.max(1, next.top - segment.top)
+      return { top: segment.top, height }
+    })
   }
 
   /** Capture the target and save every band, then align coordinate spaces. */
@@ -857,11 +938,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     if (clipParts !== 0 && clipParts !== 4) {
       throw new Error('ux_audit: ux_screenshot needs all of "x", "y", "width" and "height" for a clip, or none.')
     }
+    const clip = x !== undefined && y !== undefined && width !== undefined && height !== undefined
+      ? { x, y, width, height }
+      : undefined
 
     const { captured, saved } = await session.exclusive(runId, async (active) => {
-      const clip = x !== undefined && y !== undefined && width !== undefined && height !== undefined
-        ? { x, y, width, height }
-        : undefined
       const options: DriverShotOptions = {
         fullPage,
         ...(clip === undefined ? {} : { clip }),
@@ -881,11 +962,14 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     })
 
     const routed = routeShots(saved)
+    const bands = fullPage ? bandsOf(captured) : undefined
     const value = {
       pageWidth: captured.pageWidth,
       pageHeight: captured.pageHeight,
       scale: Number(captured.scale.toFixed(3)),
       split: captured.split,
+      ...(clip === undefined ? {} : { clip }),
+      ...(bands === undefined ? {} : { bands }),
       shots: routed.inline.map(shotMeta),
       note: routed.note,
     }
@@ -1065,14 +1149,36 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     steps: readonly FlowStep[],
     call: DriverCallContext,
     stopOnFailure: boolean,
+    options: { fromStep?: number; deadline?: number } = {},
   ): Promise<FlowOutcome> {
     const results: StepOutcome[] = []
     const findings: Finding[] = []
     const inconclusive: InconclusiveItem[] = []
     const shots: SavedShot[] = []
     let firstFailure = -1
+    const startIndex = options.fromStep ?? 0
+    const deadline = options.deadline
+    let truncated = false
+    let nextStepIndex: number | null = null
+    let truncationReason: string | undefined
 
-    for (const [index, step] of steps.entries()) {
+    for (let index = startIndex; index < steps.length; index += 1) {
+      // Budget and abort are checked only at step boundaries: cutting a step off mid-flight would
+      // tear browser/page state the resumed step cannot recover from.
+      if (deadline !== undefined && Date.now() >= deadline) {
+        truncated = true
+        nextStepIndex = index
+        truncationReason = 'time budget exhausted'
+        break
+      }
+      if (call.signal.aborted) {
+        truncated = true
+        nextStepIndex = index
+        truncationReason = 'aborted'
+        break
+      }
+      const step = steps[index]
+      if (step === undefined) break
       if (typeof step.name !== 'string' || step.name === '') {
         throw new Error(`ux_audit: step ${index} has no name; every step needs one for the report.`)
       }
@@ -1118,9 +1224,56 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       findings.push(...stepFindings)
       inconclusive.push(...stepInconclusive)
       if (!ok && firstFailure < 0) firstFailure = index
+      // An abort that lands during the last step still finished the flow; only a remaining step
+      // makes this a partial result.
+      if (call.signal.aborted && index < steps.length - 1) {
+        truncated = true
+        nextStepIndex = index + 1
+        truncationReason = 'aborted'
+        break
+      }
       if (!ok && stopOnFailure) break
     }
-    return { outcomes: results, findings, inconclusive, saved: shots, failedAt: firstFailure }
+    const status: FlowStatus = truncated ? 'partial' : firstFailure >= 0 ? 'failed' : 'passed'
+    return {
+      outcomes: results,
+      findings,
+      inconclusive,
+      saved: shots,
+      failedAt: firstFailure,
+      status,
+      truncatedByTimeBudget: truncated,
+      nextStepIndex: truncated ? nextStepIndex : null,
+      ...(truncationReason === undefined ? {} : { truncationReason }),
+    }
+  }
+
+  /**
+   * Persist the completed part of a truncated flow to its run directory.
+   *
+   * A client that timed out has already lost the tool response; the file on disk is what lets a
+   * person or a follow-up run see where the flow stopped and what it found first.
+   */
+  async function persistPartial(run: AuditRun, outcome: FlowOutcome): Promise<string | undefined> {
+    try {
+      const { runDir } = await ensureRunDirs(runsRoot(), run.runId)
+      const path = join(runDir, `flow-partial-${Date.now()}.json`)
+      await writeFile(path, JSON.stringify({
+        runId: run.runId,
+        writtenAt: new Date().toISOString(),
+        truncatedByTimeBudget: true,
+        nextStepIndex: outcome.nextStepIndex,
+        reason: outcome.truncationReason ?? null,
+        steps: outcome.outcomes,
+        findings: outcome.findings,
+        inconclusive: outcome.inconclusive,
+        shotPaths: outcome.saved.map((shot) => shot.path),
+      }))
+      return path
+    } catch (error) {
+      logger.warn(`ux-audit: writing partial results for ${run.runId} failed: ${String(error)}`)
+      return undefined
+    }
   }
 
   /** Build the target one flow file opens. */
@@ -1194,9 +1347,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     readonly harError?: string
     readonly replayMisses: readonly ReplayMiss[]
     readonly autoClosed: boolean
+    /** Where a truncated flow's completed part was persisted, when one was written. */
+    readonly partialPath?: string
   }
 
-  /** Run a plan in its own isolated run, closing it (and saving any HAR) at the end. */
+  /** Run a plan in its own isolated run, closing it (and saving any HAR) at the end unless it was truncated. */
   async function runPlanInOwnRun(
     plan: FlowPlan,
     options: {
@@ -1205,6 +1360,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       headed?: boolean
       stopOnFailure: boolean
       call: DriverCallContext
+      fromStep?: number
+      deadline?: number
     },
   ): Promise<FlowRun> {
     const target = flowTarget(plan.doc, options.declaredTarget)
@@ -1234,7 +1391,10 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     try {
       outcome = await session.exclusive(
         run.runId,
-        (active) => executeFlow(active, plan.steps, options.call, options.stopOnFailure),
+        (active) => executeFlow(active, plan.steps, options.call, options.stopOnFailure, {
+          ...(options.fromStep === undefined ? {} : { fromStep: options.fromStep }),
+          ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+        }),
       )
     } catch (error) {
       // A flow that threw before finishing still owns a browser, a profile and possibly a raw HAR.
@@ -1243,6 +1403,22 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       })
       notifySession()
       throw error
+    }
+    // A truncated flow keeps its run open so the caller can resume with runId + fromStep; the
+    // idle timer (idleTimeoutSec) is the backstop that reclaims it if they never do.
+    if (outcome.truncatedByTimeBudget) {
+      const partialPath = await persistPartial(run, outcome)
+      notifySession()
+      const replayMisses = run.driver.getReplayMisses?.() ?? []
+      return {
+        runId: run.runId,
+        outcome,
+        networkMode: plan.networkMode,
+        ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
+        replayMisses,
+        autoClosed: false,
+        ...(partialPath === undefined ? {} : { partialPath }),
+      }
     }
     const closed = await session.close('user', run.runId).catch((error: unknown): CloseOutcome => {
       logger.warn(`ux-audit: closing ${run.runId} after a flow failed: ${String(error)}`)
@@ -1268,7 +1444,13 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   async function runPlanInExistingRun(
     runId: string | undefined,
     plan: FlowPlan,
-    options: { declaredTarget?: TargetKind; stopOnFailure: boolean; call: DriverCallContext },
+    options: {
+      declaredTarget?: TargetKind
+      stopOnFailure: boolean
+      call: DriverCallContext
+      fromStep?: number
+      deadline?: number
+    },
   ): Promise<FlowRun> {
     if (options.declaredTarget !== undefined && options.declaredTarget === 'desktop') {
       throw new Error(DESKTOP_UNSUPPORTED)
@@ -1279,10 +1461,14 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           `ux_audit: flow declares targetType "${options.declaredTarget}" but the active run is "${active.driver.kind}".`,
         )
       }
-      const outcome = await executeFlow(active, plan.steps, options.call, options.stopOnFailure)
+      const outcome = await executeFlow(active, plan.steps, options.call, options.stopOnFailure, {
+        ...(options.fromStep === undefined ? {} : { fromStep: options.fromStep }),
+        ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+      })
       const replayMisses = active.driver.getReplayMisses?.() ?? []
       const harSaved = active.driver.getLastHarSave?.()
       const harError = active.driver.getLastHarSaveError?.()
+      const partialPath = outcome.truncatedByTimeBudget ? await persistPartial(active, outcome) : undefined
       return {
         runId: active.runId,
         outcome,
@@ -1294,36 +1480,47 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(harError === undefined ? {} : { harError }),
         replayMisses,
         autoClosed: false,
+        ...(partialPath === undefined ? {} : { partialPath }),
       }
     })
   }
 
   /** Build the tool result one flow run reports. */
   function flowResult(run: FlowRun, flowName: string): CallToolResult {
-    if (run.harError !== undefined) {
-      // The run was asked to record and lost its capture; reporting the steps as a success would
-      // hide a HAR that the next replay depends on.
-      throw new Error(
-        `${run.harError} (${run.outcome.outcomes.length} step(s) ran, first failing step: ${run.outcome.failedAt}).`,
-      )
-    }
-    if (run.replayMisses.length > 0) {
-      // A replay that had to abort a request was not the offline run it claimed to be; saying so
-      // is the whole point of recording a HAR.
-      throw new Error(
-        `${replayMissMessage(run.replayMisses, run.harPath)} `
-        + `(${run.outcome.outcomes.length} step(s) ran, first failing step: ${run.outcome.failedAt}).`,
-      )
+    const partial = run.outcome.truncatedByTimeBudget
+    // A truncated run is not a claim that the flow passed; its incomplete HAR (if any) is reported
+    // in the payload rather than thrown, so the completed steps are not lost.
+    if (!partial) {
+      if (run.harError !== undefined) {
+        // The run was asked to record and lost its capture; reporting the steps as a success would
+        // hide a HAR that the next replay depends on.
+        throw new Error(
+          `${run.harError} (${run.outcome.outcomes.length} step(s) ran, first failing step: ${run.outcome.failedAt}).`,
+        )
+      }
+      if (run.replayMisses.length > 0) {
+        // A replay that had to abort a request was not the offline run it claimed to be; saying so
+        // is the whole point of recording a HAR.
+        throw new Error(
+          `${replayMissMessage(run.replayMisses, run.harPath)} `
+          + `(${run.outcome.outcomes.length} step(s) ran, first failing step: ${run.outcome.failedAt}).`,
+        )
+      }
     }
     const routed = routeShots(run.outcome.saved.slice(-MAX_INLINE_IMAGES))
     return content({
       runId: run.runId,
       flowName,
+      status: run.outcome.status,
       networkMode: run.networkMode,
       ...(run.harPath === undefined ? {} : { harPath: run.harPath }),
       ...(run.harSaved === undefined ? {} : { harSaved: run.harSaved }),
       replayMisses: run.replayMisses,
       autoClosed: run.autoClosed,
+      truncatedByTimeBudget: partial,
+      nextStepIndex: run.outcome.nextStepIndex,
+      ...(partial && run.partialPath !== undefined ? { partialPath: run.partialPath } : {}),
+      ...(partial && run.outcome.truncationReason !== undefined ? { truncationReason: run.outcome.truncationReason } : {}),
       steps: run.outcome.outcomes,
       failedAt: run.outcome.failedAt,
       findings: run.outcome.findings,
@@ -1349,6 +1546,18 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const profileName = stringArg(args, 'profileName')
     const headed = booleanArg(args, 'headed')
     const stopOnFailure = booleanArg(args, 'stopOnFailure') ?? true
+    // The budget covers the whole call including opening a run, so a slow browser launch does not
+    // push the response past the client's 60s request timeout.
+    const timeBudgetMs = timeBudgetArg(args)
+    const fromStep = nonNegativeIntegerArg(args, 'fromStep') ?? 0
+    const startedAt = Date.now()
+    const deadline = timeBudgetMs > 0 ? startedAt + timeBudgetMs : undefined
+    const budgetOptions = {
+      stopOnFailure,
+      call,
+      fromStep,
+      ...(deadline === undefined ? {} : { deadline }),
+    }
 
     if (flowPath !== undefined) {
       const loaded = await loadFlowFile(flowPath)
@@ -1369,21 +1578,22 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           )
         }
         const doc = interpolateFlow(loaded.doc, vars)
+        assertResumeStep(fromStep, doc.steps.length)
         const run = await runPlanInExistingRun(runId, {
           flowName: doc.name ?? basename(loaded.path, extname(loaded.path)),
           doc,
           steps: doc.steps,
           networkMode: 'live',
-        }, { ...(declaredTarget === undefined ? {} : { declaredTarget }), stopOnFailure, call })
+        }, { ...(declaredTarget === undefined ? {} : { declaredTarget }), ...budgetOptions })
         return flowResult(run, doc.name ?? basename(loaded.path, extname(loaded.path)))
       }
       const plan = planFromLoaded(loaded, vars, explicitMode, explicitHarPath)
+      assertResumeStep(fromStep, plan.steps.length)
       const run = await runPlanInOwnRun(plan, {
         ...(declaredTarget === undefined ? {} : { declaredTarget }),
         ...(profileName === undefined ? {} : { profileName }),
         ...(headed === undefined ? {} : { headed }),
-        stopOnFailure,
-        call,
+        ...budgetOptions,
       })
       return flowResult(run, plan.flowName)
     }
@@ -1402,12 +1612,21 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       networkMode: 'live',
       ...(explicitHarPath === undefined ? {} : { harPath: explicitHarPath }),
     }
+    assertResumeStep(fromStep, plan.steps.length)
     const run = await runPlanInExistingRun(runId, plan, {
       ...(declaredTarget === undefined ? {} : { declaredTarget }),
-      stopOnFailure,
-      call,
+      ...budgetOptions,
     })
     return flowResult(run, 'inline-flow')
+  }
+
+  /** Refuse a `fromStep` that is past the end of the flow, naming the valid range. */
+  function assertResumeStep(fromStep: number, stepCount: number): void {
+    if (fromStep >= stepCount) {
+      throw new Error(
+        `ux_audit: "fromStep" ${fromStep} is out of range; the flow has ${stepCount} step(s) (valid 0..${stepCount - 1}).`,
+      )
+    }
   }
 
   /** Run one flow file as its own isolated suite entry, never throwing. */
@@ -1420,6 +1639,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       headed?: boolean
       stopOnFailure: boolean
       call: DriverCallContext
+      deadline?: number
     },
   ): Promise<SuiteFlowResult> {
     const started = Date.now()
@@ -1489,23 +1709,31 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(options.headed === undefined ? {} : { headed: options.headed }),
         stopOnFailure: options.stopOnFailure,
         call: options.call,
+        ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
       })
       const counts: Record<string, number> = { P0: 0, P1: 0 }
       for (const finding of run.outcome.findings) counts[finding.severity] = (counts[finding.severity] ?? 0) + 1
-      const failedStep = run.outcome.failedAt >= 0
+      const partial = run.outcome.status === 'partial'
+      const failedStep = !partial && run.outcome.failedAt >= 0
         ? run.outcome.outcomes[run.outcome.failedAt]
         : undefined
-      const failure = run.harError
-        ?? (run.replayMisses.length > 0 ? replayMissMessage(run.replayMisses, run.harPath) : null)
+      const failure = partial
+        ? null
+        : run.harError
+          ?? (run.replayMisses.length > 0 ? replayMissMessage(run.replayMisses, run.harPath) : null)
       return {
         ...base,
         name: plan.flowName,
-        status: failedStep === undefined && failure === null ? 'passed' : 'failed',
+        status: partial ? 'partial' : failedStep === undefined && failure === null ? 'passed' : 'failed',
         durationMs: Date.now() - started,
         runId: run.runId,
         networkMode: run.networkMode,
         harPath: run.harPath ?? null,
         harSaved: run.harSaved ?? null,
+        ...(partial
+          ? { truncatedByTimeBudget: true, nextStepIndex: run.outcome.nextStepIndex }
+          : {}),
+        ...(run.partialPath === undefined ? {} : { partialPath: run.partialPath }),
         failedStep: failedStep === undefined
           ? null
           : {
@@ -1554,33 +1782,96 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const profileName = stringArg(args, 'profileName')
     const headed = booleanArg(args, 'headed')
     const stopOnFailure = booleanArg(args, 'stopOnFailure') ?? true
+    const timeBudgetMs = timeBudgetArg(args)
     const paths = flowsDir !== undefined
       ? await discoverFlowFiles(flowsDir)
       : (flowPaths ?? []).map((item) => resolve(expandHomePath(item)))
     if (paths.length === 0) throw new Error('ux_audit: no flow files found to run.')
-
+    const fromFlowIndex = resolveFromFlow(args.fromFlow, paths)
     const started = Date.now()
+    const deadline = timeBudgetMs > 0 ? started + timeBudgetMs : undefined
+
     const results: SuiteFlowResult[] = []
+    let truncated = false
+    let nextFlowIndex: number | undefined
+    let remainingFlows: string[] | undefined
     // Serial by design: every flow opens and closes its own browser, and one failing file must not
-    // abort the rest, so the loop continues whatever a single entry reported.
-    for (const flowPath of paths) {
-      results.push(await runSuiteEntry(flowPath, {
+    // abort the rest. The budget is checked at each file boundary, before the next file starts.
+    for (let index = fromFlowIndex; index < paths.length; index += 1) {
+      const flowPath = paths[index]
+      if (flowPath === undefined) continue
+      if (deadline !== undefined && Date.now() >= deadline) {
+        truncated = true
+        nextFlowIndex = index
+        remainingFlows = paths.slice(index)
+        break
+      }
+      if (call.signal.aborted) {
+        truncated = true
+        nextFlowIndex = index
+        remainingFlows = paths.slice(index)
+        break
+      }
+      const entry = await runSuiteEntry(flowPath, {
         vars,
         ...(explicitMode === undefined ? {} : { explicitMode }),
         ...(profileName === undefined ? {} : { profileName }),
         ...(headed === undefined ? {} : { headed }),
         stopOnFailure,
         call,
-      }))
+        ...(deadline === undefined ? {} : { deadline }),
+      })
+      results.push(entry)
+      if (entry.status === 'partial') {
+        // A file truncated by its own budget/abort stops the suite: the remaining time is gone and
+        // resuming starts from this file (its run is kept open with a runId + nextStepIndex).
+        truncated = true
+        nextFlowIndex = index
+        remainingFlows = paths.slice(index)
+        break
+      }
     }
     return content({
-      total: results.length,
+      total: paths.length,
+      status: truncated ? 'partial' : results.some((result) => result.status === 'failed') ? 'failed' : 'passed',
       passed: results.filter((result) => result.status === 'passed').length,
       failed: results.filter((result) => result.status === 'failed').length,
       skipped: results.filter((result) => result.status === 'skipped').length,
+      partial: results.filter((result) => result.status === 'partial').length,
+      truncatedByTimeBudget: truncated,
+      ...(truncated && nextFlowIndex !== undefined ? { nextFlowIndex } : {}),
+      ...(truncated && remainingFlows !== undefined ? { remainingFlows } : {}),
       durationMs: Date.now() - started,
       results,
     }, [])
+  }
+
+  /**
+   * Resolve `fromFlow` (a 0-based index or a file name) to a start index in `paths`.
+   *
+   * Accepts the file's base name with or without extension, or its full path, so a caller that
+   * only knows the flow file it wants to resume from does not have to count files first.
+   */
+  function resolveFromFlow(raw: unknown, paths: readonly string[]): number {
+    if (raw === undefined) return 0
+    if (typeof raw === 'number') {
+      if (!Number.isInteger(raw) || raw < 0) {
+        throw new Error('ux_audit: "fromFlow" index must be a non-negative integer.')
+      }
+      if (raw >= paths.length) {
+        throw new Error(
+          `ux_audit: "fromFlow" ${raw} is out of range; the suite has ${paths.length} flow file(s) (valid 0..${paths.length - 1}).`,
+        )
+      }
+      return raw
+    }
+    if (typeof raw === 'string') {
+      const found = paths.findIndex((path) =>
+        basename(path) === raw || basename(path, extname(path)) === raw || path === raw)
+      if (found < 0) throw new Error(`ux_audit: "fromFlow" "${raw}" did not match any flow file in the suite.`)
+      return found
+    }
+    throw new Error('ux_audit: "fromFlow" must be a file index (integer) or a file name (string).')
   }
 
   /** `ux_report`. */
