@@ -86,9 +86,9 @@ import {
   runSafeAreaProbe,
   runTouchTargetProbe,
 } from '../core/probes.ts'
-import { capture } from '../core/shots.ts'
+import { capture, isViewportCapture, mapShotPoint, nextShotFrame } from '../core/shots.ts'
 import { runStress } from '../core/stress.ts'
-import { checkExpectation as checkDomExpectation, performAction, resolveTarget } from '../core/flow.ts'
+import { checkExpectation as checkDomExpectation, normalizeHotkeyKeys, performAction, resolveTarget } from '../core/flow.ts'
 
 /**
  * Named profiles currently held by a live run of this process.
@@ -330,6 +330,8 @@ export class PlaywrightDriver implements AuditDriver {
   /** Final normalized screenshot size, set by `syncShotFrame`. */
   private shotWidth = 0
   private shotHeight = 0
+  /** Whether the most recent `screenshot` was a plain viewport capture (the only kind that frames coordinates). */
+  private lastCaptureViewportOnly = false
   /** Last target descriptor fields that do not need a live page read. */
   private label = ''
   /** Cached descriptor, refreshed on open and after each state change. */
@@ -673,6 +675,9 @@ export class PlaywrightDriver implements AuditDriver {
 
   async screenshot(options: DriverShotOptions, _call: DriverCallContext): Promise<CaptureResult> {
     const page = this.requirePage()
+    // Only a plain viewport capture aligns screenshot pixels with CSS pixels; a clip or full-page
+    // capture is a different geometry and must not move the coordinate frame (see `syncShotFrame`).
+    this.lastCaptureViewportOnly = isViewportCapture(options)
     return capture(page, {
       fullPage: options.fullPage,
       ...(options.clip === undefined ? {} : { clip: options.clip }),
@@ -683,8 +688,15 @@ export class PlaywrightDriver implements AuditDriver {
   }
 
   syncShotFrame(width: number, height: number): void {
-    this.shotWidth = width
-    this.shotHeight = height
+    // `ux_open`/`ux_act` capture a viewport shot and each `ux_screenshot` follows whatever it asked
+    // for; a clip or full-page shot would otherwise leave pointToViewport dividing by that image's
+    // size, so only a viewport capture is allowed to move the frame.
+    const frame = nextShotFrame(
+      { width: this.shotWidth, height: this.shotHeight },
+      { viewportOnly: this.lastCaptureViewportOnly, shot: { width, height } },
+    )
+    this.shotWidth = frame.width
+    this.shotHeight = frame.height
   }
 
   /**
@@ -699,11 +711,12 @@ export class PlaywrightDriver implements AuditDriver {
    * @returns the point in viewport pixels.
    */
   private pointToViewport(x: number, y: number): { x: number; y: number } {
-    const { width: vw, height: vh } = this.viewport
-    if (vw > 0 && vh > 0 && this.shotWidth > 0 && this.shotHeight > 0) {
-      return { x: Math.round((x * vw) / this.shotWidth), y: Math.round((y * vh) / this.shotHeight) }
-    }
-    return { x, y }
+    return mapShotPoint(
+      x,
+      y,
+      { width: this.shotWidth, height: this.shotHeight },
+      this.viewport,
+    )
   }
 
   async readElements(_call: DriverCallContext): Promise<ElementSnapshot> {
@@ -773,9 +786,10 @@ export class PlaywrightDriver implements AuditDriver {
       if (request.keys === undefined || request.keys.length === 0) {
         throw new Error('ux_audit: hotkey needs a keys array, e.g. ["Control","a"].')
       }
-      await page.keyboard.press(request.keys.join('+'))
+      const keys = normalizeHotkeyKeys(request.keys)
+      await page.keyboard.press(keys.join('+'))
       await this.refreshDescriptor()
-      return { target: `hotkey:${request.keys.join('+')}`, changed: true }
+      return { target: `hotkey:${keys.join('+')}`, changed: true }
     }
     if (request.action === 'swipe') {
       const size = page.viewportSize() ?? { width: this.viewport.width, height: this.viewport.height }
@@ -792,7 +806,7 @@ export class PlaywrightDriver implements AuditDriver {
     }
     const action = request.action
     if (action === 'select') {
-      const selected = await performAction(page, 'select', targetOf(request.target), request.value, elements)
+      const selected = await performAction(page, 'select', targetOf(request.target), request.value, elements, request.optionIndex)
       await this.refreshDescriptor()
       return { target: selected.target, changed: selected.changed }
     }

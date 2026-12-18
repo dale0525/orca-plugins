@@ -149,6 +149,89 @@ export async function resolveTarget(
 }
 
 /**
+ * Normalize a hotkey chord's key names to Playwright's `keyboard.press` vocabulary.
+ *
+ * A flow written by a human names modifiers by habit (`cmd`, `ctrl`, `alt`, `option`) and single
+ * keys in lowercase (`tab`, `enter`), but Playwright only accepts the canonical `Meta`/`Control`/
+ * `Alt`/`Shift` modifier names and the `Tab`/`Enter`/... key names. Anything else passes through
+ * unchanged, so a single character such as `w` stays `w`.
+ *
+ * @param keys - the chord's keys, modifier first (e.g. `['cmd', 'w']`).
+ * @returns the same chord in canonical names.
+ */
+export function normalizeHotkeyKeys(keys: readonly string[]): string[] {
+  const MODIFIERS: Record<string, string> = {
+    cmd: 'Meta',
+    command: 'Meta',
+    meta: 'Meta',
+    ctrl: 'Control',
+    control: 'Control',
+    alt: 'Alt',
+    option: 'Alt',
+    shift: 'Shift',
+  }
+  const KEYS: Record<string, string> = {
+    tab: 'Tab',
+    enter: 'Enter',
+    escape: 'Escape',
+    space: 'Space',
+    backspace: 'Backspace',
+    delete: 'Delete',
+    arrowup: 'ArrowUp',
+    arrowdown: 'ArrowDown',
+    arrowleft: 'ArrowLeft',
+    arrowright: 'ArrowRight',
+    pageup: 'PageUp',
+    pagedown: 'PageDown',
+    home: 'Home',
+    end: 'End',
+  }
+  return keys.map((key) => {
+    const lower = key.toLowerCase()
+    return MODIFIERS[lower] ?? KEYS[lower] ?? key
+  })
+}
+
+/** One option offered by a native `<select>`, reduced to what the matcher needs. */
+export type SelectOption = { readonly value: string; readonly label: string }
+
+/** How `decideSelect` resolved a wanted string against a select's options. */
+export type SelectDecision =
+  | { readonly by: 'value' }
+  | { readonly by: 'label' }
+  | { readonly by: 'ambiguous-label'; readonly count: number }
+  | { readonly by: 'none' }
+
+/**
+ * Decide how to address one option: exact value first (the empty string included), then an exact
+ * visible label. A label that matches several options is ambiguous — the caller must fall back to
+ * `optionIndex` — and a total miss is a hard error, never a silent success.
+ *
+ * Kept pure so the precedence rules are testable without a browser.
+ *
+ * @param options - the select's options.
+ * @param wanted - the requested value or visible label; the empty string is a real value.
+ * @returns how to address the option.
+ */
+export function decideSelect(options: readonly SelectOption[], wanted: string): SelectDecision {
+  if (options.some((option) => option.value === wanted)) return { by: 'value' }
+  const labels = options.filter((option) => option.label === wanted)
+  if (labels.length === 1) return { by: 'label' }
+  if (labels.length > 1) return { by: 'ambiguous-label', count: labels.length }
+  return { by: 'none' }
+}
+
+/**
+ * Format a select's options for an error message.
+ *
+ * @param options - the select's options.
+ * @returns `value="label", ...` or `no options`.
+ */
+function describeOptions(options: readonly SelectOption[]): string {
+  return options.map((option) => `${option.value}="${option.label}"`).join(', ') || 'no options'
+}
+
+/**
  * Perform one DOM action and report whether the page responded.
  *
  * @param page - the live page.
@@ -156,6 +239,7 @@ export async function resolveTarget(
  * @param target - element index or text/CSS target; unused by `press`.
  * @param value - input text for `fill`, the option for `select`, key name for `press`.
  * @param elements - the run's last element table.
+ * @param optionIndex - for `select`, the 0-based option position; wins over `value` when given.
  * @returns what was addressed and whether the page changed.
  */
 export async function performAction(
@@ -164,6 +248,7 @@ export async function performAction(
   target: TargetRef | undefined,
   value: string | undefined,
   elements: readonly ElementRef[],
+  optionIndex?: number,
 ): Promise<ActionResult> {
   const before = await page.content()
   if (action === 'press') {
@@ -184,7 +269,7 @@ export async function performAction(
     if (value === undefined) throw new Error('ux_audit: fill requires a value.')
     await locator.fill(value, { timeout: 10_000 })
   } else if (action === 'select') {
-    await selectOption(locator, value)
+    await selectOption(locator, value, optionIndex)
   } else if (action === 'hover') {
     await locator.hover({ timeout: 10_000 })
   } else {
@@ -196,39 +281,63 @@ export async function performAction(
 }
 
 /**
- * Pick one option of a native `<select>`, by option value first and visible label second.
+ * Pick one option of a native `<select>` by position, exact value (empty string included) or
+ * exact visible label.
  *
- * The match is decided inside the page rather than by guessing: a select whose option values are
- * ids (`value="7"`) is normally addressed by its visible label ("北京"), and passing the label to
- * `selectOption({ value })` would silently fail.
+ * The match is decided from the options read out of the page rather than by guessing: a select
+ * whose option values are ids (`value="7"`) is normally addressed by its visible label ("北京"),
+ * and passing the label to `selectOption({ value })` would silently fail. `optionIndex` wins when
+ * given, which is the only way to disambiguate a label that repeats.
  *
  * @param locator - the resolved `<select>`.
- * @param value - the option value or its visible label.
- * @throws when the element is not a native select or no option matches.
+ * @param value - the option value (the empty string selects an empty/placeholder option) or its visible label.
+ * @param optionIndex - the 0-based option position; wins over `value` when given.
+ * @throws when the element is not a native select, the index is out of range, or no option matches.
  */
-async function selectOption(locator: PwLocator, value: string | undefined): Promise<void> {
-  if (value === undefined || value === '') {
-    throw new Error('ux_audit: select requires a value: the option value or its visible label.')
-  }
-  const match = await locator.evaluate((element, wanted) => {
-    if (!(element instanceof HTMLSelectElement)) return 'not-a-select'
-    const options = Array.from(element.options)
-    if (options.some((option) => option.value === wanted)) return 'value'
-    if (options.some((option) => (option.textContent ?? '').trim() === wanted)) return 'label'
-    return options.map((option) => `${option.value}="${(option.textContent ?? '').trim()}"`).join(', ') || 'no options'
-  }, value)
-  if (match === 'not-a-select') {
+async function selectOption(
+  locator: PwLocator,
+  value: string | undefined,
+  optionIndex?: number,
+): Promise<void> {
+  const info = await locator.evaluate((element) => {
+    if (!(element instanceof HTMLSelectElement)) return { select: false, options: [] as SelectOption[] }
+    const options = Array.from(element.options).map((option) => ({
+      value: option.value,
+      label: (option.textContent ?? '').trim(),
+    }))
+    return { select: true, options }
+  })
+  if (!info.select) {
     throw new Error('ux_audit: select only supports a native <select> element; use click on a custom dropdown.')
   }
-  if (match === 'value') {
+  const options = info.options
+  if (optionIndex !== undefined) {
+    if (optionIndex < 0 || optionIndex >= options.length) {
+      throw new Error(
+        `ux_audit: optionIndex ${optionIndex} is out of range; the select has ${options.length} option(s): ${describeOptions(options)}.`,
+      )
+    }
+    await locator.selectOption({ index: optionIndex }, { timeout: 10_000 })
+    return
+  }
+  if (value === undefined) {
+    throw new Error('ux_audit: select requires a value (the option value or visible label) or an optionIndex.')
+  }
+  const decision = decideSelect(options, value)
+  if (decision.by === 'value') {
     await locator.selectOption({ value }, { timeout: 10_000 })
     return
   }
-  if (match === 'label') {
+  if (decision.by === 'label') {
     await locator.selectOption({ label: value }, { timeout: 10_000 })
     return
   }
-  throw new Error(`ux_audit: no <option> of the select matches "${value}"; available: ${match}.`)
+  if (decision.by === 'ambiguous-label') {
+    throw new Error(
+      `ux_audit: "${value}" matches ${decision.count} options by label; pass optionIndex to pick one. Available: ${describeOptions(options)}.`,
+    )
+  }
+  throw new Error(`ux_audit: no <option> of the select matches "${value}"; available: ${describeOptions(options)}.`)
 }
 
 /**
