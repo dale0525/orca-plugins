@@ -19,7 +19,7 @@
  */
 import type { PwPage } from './playwright-loader.ts'
 
-import type { ConsoleEvent, Finding, ProbeName, ProbeReport } from './driver.ts'
+import type { ConsoleEvent, Finding, ProbeName, ProbeOptions, ProbeReport } from './driver.ts'
 
 /** DOM elements scanned per in-page pass; high enough that ordinary pages are fully covered. */
 const MAX_SCAN_ELEMENTS = 5000
@@ -30,11 +30,122 @@ const PIXEL_TOLERANCE = 2
 /** Fraction of the smaller element's area that counts as a real overlap. */
 const OVERLAP_RATIO = 0.2
 
-/** Tabs pressed during one focus sample. */
-const FOCUS_STEPS = 25
+/** Tabs pressed during one focus sample. Upper bound only; the walk stops on a repeat. */
+const FOCUS_STEPS = 60
 
 /** Console events kept per run. */
 const MAX_CONSOLE_EVENTS = 200
+
+/** Facts needed to judge one screen-reader-only element, decoupled from a live DOM. */
+export type ScreenReaderOnlyFact = {
+  readonly clip: string
+  readonly clipPath: string
+  readonly position: string
+  readonly width: number
+  readonly height: number
+  readonly left: number
+  readonly top: number
+}
+
+/**
+ * Whether an element is hidden from sight but kept for assistive tech (`sr-only`/`visually-hidden`).
+ *
+ * Such a node carries real text and a real `scrollWidth`, so a naive overflow/truncation read
+ * reports it as broken. The patterns below are the conventional ways to hide it — a clipped
+ * `rect(0,0,0,0)`, a `clip-path`, or a 1px absolutely-positioned box parked off-screen. The in-page
+ * probe mirrors this predicate because `page.evaluate` cannot see module scope.
+ *
+ * @param fact - the element's computed clip/position and rect.
+ * @returns whether the element is invisible to sighted users but exposed to assistive tech.
+ */
+export function isScreenReaderOnly(fact: ScreenReaderOnlyFact): boolean {
+  const clip = fact.clip.trim()
+  if (
+    clip !== '' && clip !== 'auto'
+    && /rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/u.test(clip)
+  ) {
+    return true
+  }
+  const clipPath = fact.clipPath.trim()
+  if (clipPath !== '' && clipPath !== 'none') return true
+  if (fact.position === 'absolute' || fact.position === 'fixed') {
+    if (fact.width <= 1 || fact.height <= 1) return true
+    if (fact.left < -1000 || fact.top < -1000) return true
+  }
+  return fact.width <= 1 && fact.height <= 1
+}
+
+/** One geometric overlap between two interactive elements, with the facts needed to judge it. */
+export type OverlapCandidate = {
+  readonly a: string
+  readonly b: string
+  readonly ratio: number
+  readonly aPointerEventsNone: boolean
+  readonly bPointerEventsNone: boolean
+  readonly aHidden: boolean
+  readonly bHidden: boolean
+  readonly aBackgroundLocked: boolean
+  readonly bBackgroundLocked: boolean
+  readonly aPosition: string
+  readonly bPosition: string
+  readonly aInScrollable: boolean
+  readonly bInScrollable: boolean
+  /** Which of the two has the smaller area — the one a click is most likely aimed at. */
+  readonly smaller: 'a' | 'b'
+  /** At the smaller element's centre, which element `elementFromPoint` returned. */
+  readonly topAtSmallerCenter: 'a' | 'b' | 'other'
+}
+
+/** What an overlap candidate turns out to be: a real click-steal, or an excluded case. */
+export type OverlapVerdict =
+  | { readonly report: true; readonly occluded: string; readonly occludedBy: string; readonly ratio: number }
+  | { readonly report: false; readonly reason: string }
+
+/**
+ * Decide whether a geometric overlap is a real click-steal worth a P0, or an excluded case.
+ *
+ * The noise sources a naive rectangle intersection flags, all excluded here:
+ *  - an element that paints nothing to clicks (`pointer-events: none`) or is hidden from AT
+ *    (`aria-hidden`/`inert`) cannot meaningfully "win" a click;
+ *  - a background layer locked by a modal overlay — the overlay, not the sibling, owns the click;
+ *  - a third element sitting on top of both (a backdrop or decoration), which is judged on its own
+ *    pairs instead;
+ *  - the smaller element winning the hit-test at its own centre — it is reachable, so no steal;
+ *  - a `fixed`/`sticky` header occluding scrollable content, which is the normal intermediate
+ *    state of a page scrolled partway, not a defect.
+ *
+ * What remains is a transparent or absolutely-positioned interactive hotspot covering a sibling
+ * control so the click lands on the wrong element; the verdict names both, so the report can say
+ * who occludes whom.
+ *
+ * @param candidate - the pair's geometry and hit-test facts.
+ * @returns a report verdict with the occluder/occluded, or an exclusion reason.
+ */
+export function classifyOverlapPair(candidate: OverlapCandidate): OverlapVerdict {
+  if (candidate.aPointerEventsNone || candidate.bPointerEventsNone) {
+    return { report: false, reason: 'pointer-events:none 的元素不接收点击，无法抢占' }
+  }
+  if (candidate.aHidden || candidate.bHidden) {
+    return { report: false, reason: 'aria-hidden/inert 元素不参与交互遮挡' }
+  }
+  if (candidate.aBackgroundLocked || candidate.bBackgroundLocked) {
+    return { report: false, reason: '模态遮罩锁定的背景层' }
+  }
+  if (candidate.topAtSmallerCenter === 'other') {
+    return { report: false, reason: '重叠区被第三个元素覆盖（遮罩或装饰层）' }
+  }
+  if (candidate.topAtSmallerCenter === candidate.smaller) {
+    return { report: false, reason: '较小元素自身位于顶层，可正常点击' }
+  }
+  const occluded = candidate.smaller === 'a' ? candidate.a : candidate.b
+  const occludedBy = candidate.smaller === 'a' ? candidate.b : candidate.a
+  const occluderPosition = candidate.smaller === 'a' ? candidate.bPosition : candidate.aPosition
+  const occludedInScroll = candidate.smaller === 'a' ? candidate.aInScrollable : candidate.bInScrollable
+  if ((occluderPosition === 'fixed' || occluderPosition === 'sticky') && occludedInScroll) {
+    return { report: false, reason: 'fixed/sticky 元素遮挡可滚动内容的正常中间态' }
+  }
+  return { report: true, occluded, occludedBy, ratio: candidate.ratio }
+}
 
 /** Raw shape one in-page pass returns; mirrored by the page-side literal. */
 interface DomProbePayload {
@@ -50,14 +161,10 @@ interface DomProbePayload {
     }[]
   }
   readonly truncation: {
-    readonly items: { readonly selector: string; readonly text: string }[]
+    readonly items: { readonly selector: string; readonly text: string; readonly accessibleLabel: boolean }[]
   }
   readonly overlap: {
-    readonly pairs: {
-      readonly a: string
-      readonly b: string
-      readonly ratio: number
-    }[]
+    readonly candidates: OverlapCandidate[]
   }
   readonly contrast: {
     readonly low: {
@@ -70,6 +177,7 @@ interface DomProbePayload {
     readonly skipped: number
     readonly skippedComplexPaint: number
     readonly skippedUnsupportedColor: number
+    readonly complexPaintSamples: string[]
     readonly unsupportedColorSamples: string[]
   }
   readonly inspected: number
@@ -81,9 +189,17 @@ interface DomProbePayload {
  *
  * @param page - the live page.
  * @param checks - which probes to run; unknown names are filtered by the caller.
+ * @param _options - probe-wide options; DOM probes take none yet, but the signature mirrors the driver contract.
  * @returns findings plus the counts of what was skipped.
  */
-export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): Promise<ProbeReport> {
+export async function runDomProbes(
+  page: PwPage,
+  checks: readonly ProbeName[],
+  _options?: ProbeOptions,
+): Promise<ProbeReport> {
+  // Layout shifts while a webfont is still loading; wait for it (bounded in-page, 2.5s) so a
+  // truncation/overflow read does not measure a fallback-font intermediate layout.
+  await waitForFonts(page)
   const payload = await page.evaluate(domProbeScript, {
     maxElements: MAX_SCAN_ELEMENTS,
     tolerance: PIXEL_TOLERANCE,
@@ -124,6 +240,9 @@ export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): 
 
   if (checks.includes('truncation')) {
     for (const item of payload.truncation.items) {
+      // A value exposed in full through `title`/`aria-label` is not lost to assistive tech even
+      // though CSS clips it with an ellipsis, so it is not reported as information loss.
+      if (item.accessibleLabel) continue
       findings.push({
         probe: 'truncation',
         severity: 'P1',
@@ -135,13 +254,15 @@ export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): 
   }
 
   if (checks.includes('overlap')) {
-    for (const pair of payload.overlap.pairs) {
+    for (const candidate of payload.overlap.candidates) {
+      const verdict = classifyOverlapPair(candidate)
+      if (verdict.report === false) continue
       findings.push({
         probe: 'overlap',
         severity: 'P0',
-        title: '两个可交互元素重叠',
-        selector: pair.a,
-        detail: { other: pair.b, ratio: Number(pair.ratio.toFixed(3)) },
+        title: '可交互热区被其它元素遮挡，点击可能被抢',
+        selector: verdict.occluded,
+        detail: { occludedBy: verdict.occludedBy, ratio: Number(verdict.ratio.toFixed(3)) },
       })
     }
   }
@@ -164,7 +285,9 @@ export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): 
     if (payload.contrast.skippedComplexPaint > 0) {
       inconclusive.push({
         probe: 'contrast',
-        reason: '背景为渐变、背景图、滤镜或混合模式，无法计算静态对比度',
+        reason: `文本直接绘制在渐变/图片/滤镜之上，无法静态计算对比度；样本：${
+          payload.contrast.complexPaintSamples.join(' ; ') || '（未采样）'
+        }`,
         count: payload.contrast.skippedComplexPaint,
       })
     }
@@ -193,6 +316,37 @@ export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): 
 }
 
 /**
+ * Wait for webfonts to settle before measuring, bounded so a stalled font never hangs the probe.
+ *
+ * Runs the `document.fonts.ready` wait inside the page, raced against a 2.5s timer. A page with no
+ * Font Loading API resolves immediately.
+ *
+ * @param page - the live page.
+ */
+async function waitForFonts(page: PwPage): Promise<void> {
+  try {
+    await page.evaluate(fontsReadyScript, {})
+  } catch {
+    // Font readiness is best-effort; measuring a fallback layout beats failing the whole probe.
+  }
+}
+
+/**
+ * In-page body for {@link waitForFonts}. Self-contained by contract.
+ *
+ * @param _options - unused; present so the signature matches other probe scripts.
+ * @returns a promise that settles when fonts are ready or 2.5s have passed.
+ */
+function fontsReadyScript(_options: Record<string, never>): Promise<void> {
+  const fonts = (document as Document & { fonts?: { ready?: Promise<unknown> } }).fonts
+  if (fonts === undefined || fonts.ready === undefined) return Promise.resolve()
+  const timeout = new Promise<void>((resolve) => {
+    setTimeout(resolve, 2500)
+  })
+  return Promise.race([fonts.ready.then(() => undefined), timeout])
+}
+
+/**
  * Sample the keyboard focus order and the modal focus contract.
  *
  * The two rules that look like defects and are not:
@@ -203,6 +357,11 @@ export async function runDomProbes(page: PwPage, checks: readonly ProbeName[]): 
  * What is reported: a modal that never takes focus, focus escaping an open modal into the
  * background, a keyboard trap, and a control that receives focus with no visible indication.
  *
+ * The walk stops as soon as a Tab lands on an element it has already visited (the sequence has
+ * cycled), instead of pressing a fixed count; a legitimate focus cycle inside an open modal is a
+ * designed trap and is not reported as a keyboard trap. The page's original focus is restored
+ * afterwards on a best-effort basis.
+ *
  * @param page - the live page.
  * @returns findings plus the observed sequence for the report.
  */
@@ -210,6 +369,7 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
   const findings: Finding[] = []
   const sequence: string[] = []
 
+  const initial = await page.evaluate(captureActiveElementScript)
   const modal = await page.evaluate(modalProbeScript)
   if (modal.present && !modal.focusInside) {
     findings.push({
@@ -221,16 +381,23 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
     })
   }
 
-  // Walk Tab until the sequence repeats a full cycle. A page with three controls cycles
-  // a→b→c→BODY→a, and visiting an element again is the *normal* outcome, not a trap. A trap is
-  // narrower: focus reaches the same element and the page holds no way out — the cycle contains
-  // exactly one focusable element while other focusable elements exist outside the cycle.
+  // Walk Tab until a previously visited identity recurs (the ring has cycled). Visiting an element
+  // again is the *normal* outcome of a wrap, not a trap; the trap test below is narrower.
   const focusedStyles = new Map<string, string>()
+  const insideModalByIdentity = new Map<string, boolean>()
+  let escaped = false
   for (let step = 0; step < FOCUS_STEPS; step += 1) {
     await page.keyboard.press('Tab')
     const state = await page.evaluate(focusStateScript)
+    const stop = shouldStopFocusWalk(sequence, state.identity)
     sequence.push(state.identity)
-    if (state.identity === '' || state.identity === 'BODY') continue
+    if (state.identity !== '' && !insideModalByIdentity.has(state.identity)) {
+      insideModalByIdentity.set(state.identity, state.insideModal)
+    }
+    if (state.identity === '' || state.identity === 'BODY') {
+      if (stop) break
+      continue
+    }
     if (!focusedStyles.has(state.selector)) focusedStyles.set(state.selector, state.style)
     if (modal.present && !state.insideModal) {
       findings.push({
@@ -240,19 +407,34 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
         selector: state.selector,
         detail: { identity: state.identity, modal: modal.selector },
       })
+      escaped = true
       break
+    }
+    if (stop) break
+  }
+
+  if (!escaped) {
+    const trapped = detectTrap(sequence, await page.evaluate(focusableCountScript))
+    if (trapped !== undefined) {
+      const insideModal = insideModalByIdentity.get(trapped.selector) === true
+      if (!isLegalModalFocusCycle(modal.present, insideModal)) {
+        findings.push({
+          probe: 'focus',
+          severity: 'P0',
+          title: '键盘焦点陷入循环，无法离开该区域',
+          selector: trapped.selector,
+          detail: { cycleLength: trapped.cycle, focusableOnPage: trapped.focusable },
+        })
+      }
     }
   }
 
-  const trapped = detectTrap(sequence, await page.evaluate(focusableCountScript))
-  if (trapped !== undefined) {
-    findings.push({
-      probe: 'focus',
-      severity: 'P0',
-      title: '键盘焦点陷入循环，无法离开该区域',
-      selector: trapped.selector,
-      detail: { cycleLength: trapped.cycle, focusableOnPage: trapped.focusable },
-    })
+  // Restore where focus started; the walk moved it. Best-effort: a vanished element falls back to
+  // blurring whatever the walk left focused.
+  try {
+    await page.evaluate(restoreFocusScript, initial)
+  } catch {
+    // Restoring focus is cosmetic; never fail the probe over it.
   }
 
   // Baseline: every focusable control's style while nothing is focused. Compared against the
@@ -269,18 +451,82 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
     })
   }
 
-  return {
-    findings,
-    inconclusive: noIndicator.skipped > 0
-      ? [{
-        probe: 'focus',
-        reason: '部分控件在 Tab 序列中未出现（可能被遮挡或不在首屏），未做焦点样式比对',
-        count: noIndicator.skipped,
-      }]
-      : [],
-    truncated: 0,
-    sequence,
+  const inconclusive: { probe: string; reason: string; count: number }[] = [{
+    probe: 'focus',
+    reason: 'focus 探针发送了真实 Tab 按键，可能触发表单 focusout/校验并改变页面状态',
+    count: 1,
+  }]
+  if (noIndicator.skipped > 0) {
+    inconclusive.push({
+      probe: 'focus',
+      reason: '部分控件在 Tab 序列中未出现（可能被遮挡或不在首屏），未做焦点样式比对',
+      count: noIndicator.skipped,
+    })
   }
+
+  return { findings, inconclusive, truncated: 0, sequence }
+}
+
+/**
+ * Whether the Tab walk has come back to an element it already visited and should stop.
+ *
+ * @param sequence - identities observed so far, in order (not including `nextIdentity`).
+ * @param nextIdentity - the identity just read from the page.
+ * @returns whether pressing Tab again would only repeat the ring.
+ */
+export function shouldStopFocusWalk(sequence: readonly string[], nextIdentity: string): boolean {
+  if (nextIdentity === '') {
+    return sequence.length > 0 && sequence[sequence.length - 1] === ''
+  }
+  return sequence.includes(nextIdentity)
+}
+
+/**
+ * Whether a detected trap is a legitimate focus cycle inside an open modal.
+ *
+ * A modal that keeps Tab within itself is the intended behaviour of a focus trap, so it must not be
+ * reported as a keyboard trap; a trap anywhere else, or when no modal is open, is a real defect.
+ *
+ * @param modalPresent - whether a modal is open.
+ * @param trappedInsideModal - whether the trapped element lives inside that modal.
+ * @returns whether the trap is the designed, legal case.
+ */
+export function isLegalModalFocusCycle(modalPresent: boolean, trappedInsideModal: boolean): boolean {
+  return modalPresent && trappedInsideModal
+}
+
+/** In-page result: the element that held focus before the walk started. */
+interface ActiveElementInfo {
+  readonly id: string
+  readonly tag: string
+}
+
+/**
+ * Record the active element so the walk can put focus back. Self-contained by contract.
+ *
+ * @returns the active element's id (may be empty) and tag.
+ */
+function captureActiveElementScript(): ActiveElementInfo {
+  const active = document.activeElement
+  if (active === null || active === document.body) return { id: '', tag: '' }
+  return { id: active.getAttribute('id') ?? '', tag: active.tagName.toLowerCase() }
+}
+
+/**
+ * Put focus back where it started, or at least clear it. Self-contained by contract.
+ *
+ * @param options - the recorded active element (id preferred over tag).
+ */
+function restoreFocusScript(options: ActiveElementInfo): void {
+  if (options.id !== '') {
+    const target = document.getElementById(options.id)
+    if (target !== null && typeof (target as HTMLElement).focus === 'function') {
+      ;(target as HTMLElement).focus()
+      return
+    }
+  }
+  const active = document.activeElement
+  if (active !== null && typeof (active as HTMLElement).blur === 'function') (active as HTMLElement).blur()
 }
 
 /**
@@ -352,6 +598,21 @@ export function attachConsoleListeners(page: PwPage, sink: ConsoleEvent[]): () =
 }
 
 /**
+ * Whether a captured console/network event is navigation/unload noise rather than a real failure.
+ *
+ * When a page unloads or navigates, in-flight `blob:` and `data:` requests are cancelled and the
+ * browser reports `net::ERR_ABORTED`; that is expected teardown, not a broken resource. Real load
+ * failures (a missing script, a 404, `net::ERR_FAILED`) never match here and are kept.
+ *
+ * @param event - one captured event.
+ * @returns whether it should be dropped as teardown noise.
+ */
+export function consoleEventIsNoise(event: ConsoleEvent): boolean {
+  if (!/ERR_ABORTED/u.test(event.text)) return false
+  return /(?:blob|data):/iu.test(event.url) || /(?:blob|data):/iu.test(event.text)
+}
+
+/**
  * Translate accumulated console events into findings.
  *
  * @param events - everything captured for the run so far.
@@ -360,6 +621,7 @@ export function attachConsoleListeners(page: PwPage, sink: ConsoleEvent[]): () =
 export function consoleFindings(events: readonly ConsoleEvent[]): Finding[] {
   const grouped = new Map<string, { count: number; kind: string; text: string; url: string }>()
   for (const event of events) {
+    if (consoleEventIsNoise(event)) continue
     const key = `${event.kind}: ${event.text} @ ${event.url}`
     const seen = grouped.get(key)
     if (seen !== undefined) seen.count += 1
@@ -408,6 +670,78 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0
   }
 
+  /** Mirror of the exported `isScreenReaderOnly` (page.evaluate cannot see module scope). */
+  const screenReaderOnly = (style: CSSStyleDeclaration, rect: DOMRect): boolean => {
+    const clip = (style.clip ?? '').trim()
+    if (
+      clip !== '' && clip !== 'auto'
+      && /rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)/u.test(clip)
+    ) {
+      return true
+    }
+    const clipPath = (style.clipPath ?? '').trim()
+    if (clipPath !== '' && clipPath !== 'none') return true
+    if (style.position === 'absolute' || style.position === 'fixed') {
+      if (rect.width <= 1 || rect.height <= 1) return true
+      if (rect.left < -1000 || rect.top < -1000) return true
+    }
+    return rect.width <= 1 && rect.height <= 1
+  }
+
+  /** Whether an element or any ancestor is hidden from assistive tech (`aria-hidden`/`inert`). */
+  const hiddenFromAT = (element: Element): boolean => {
+    let node: Element | null = element
+    let guard = 0
+    while (node !== null && guard < 64) {
+      if (node.getAttribute('aria-hidden') === 'true') return true
+      if (node.getAttribute('inert') !== null) return true
+      node = node.parentElement
+      guard += 1
+    }
+    return false
+  }
+
+  /** Whether an element sits inside a container that scrolls on either axis. */
+  const insideScrollable = (element: Element): boolean => {
+    let node: Element | null = element.parentElement
+    let guard = 0
+    while (node !== null && guard < 64) {
+      const style = getComputedStyle(node)
+      if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight + tolerance) {
+        return true
+      }
+      if ((style.overflowX === 'auto' || style.overflowX === 'scroll') && node.scrollWidth > node.clientWidth + tolerance) {
+        return true
+      }
+      node = node.parentElement
+      guard += 1
+    }
+    return false
+  }
+
+  /** Whether `title`/`aria-label` on the element or an ancestor already exposes the full value. */
+  const hasAccessibleFullText = (element: Element): boolean => {
+    let node: Element | null = element
+    let guard = 0
+    while (node !== null && guard < 64) {
+      const title = (node.getAttribute('title') ?? '').trim()
+      const label = (node.getAttribute('aria-label') ?? '').trim()
+      if (title !== '' || label !== '') return true
+      node = node.parentElement
+      guard += 1
+    }
+    return false
+  }
+
+  // An open modal whose overlay intercepts clicks makes every control outside it unreachable.
+  const modal = Array.from(
+    document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open]'),
+  ).find((element) => {
+    const rect = element.getBoundingClientRect()
+    const style = getComputedStyle(element)
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none'
+  }) ?? null
+
   /** All elements in the document, capped so a pathological DOM cannot stall the page. */
   const nodes = document.querySelectorAll('*')
   const domTotal = nodes.length
@@ -419,6 +753,10 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     if (clipped.length >= 40) break
     if (!visible(element)) continue
     const style = getComputedStyle(element)
+    const rect = element.getBoundingClientRect()
+    // An `sr-only`/`visually-hidden` node (clipped rect, clip-path, or a 1px off-screen box) holds
+    // real text but is invisible on purpose; reporting its scrollWidth as clipped is a false P0.
+    if (screenReaderOnly(style, rect)) continue
     const overflowX = style.overflowX
     // An ellipsis is the author's stated intent to clip, and `truncation` reports it at P1;
     // treating it as clipping here would double-report the same element at P0 and P1. Measured on
@@ -442,16 +780,22 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     const style = getComputedStyle(element)
     if (style.textOverflow !== 'ellipsis') continue
     if (element.scrollWidth <= element.clientWidth + tolerance) continue
-    truncation.push({ selector: selectorOf(element), text: textOf(element) })
+    const rect = element.getBoundingClientRect()
+    if (screenReaderOnly(style, rect)) continue
+    truncation.push({
+      selector: selectorOf(element),
+      text: textOf(element),
+      accessibleLabel: hasAccessibleFullText(element),
+    })
   }
 
   const interactive = Array.from(document.querySelectorAll(INTERACTIVE))
     .filter((element) => visible(element))
     .slice(0, 60)
-  const pairs: DomProbePayload['overlap']['pairs'] = []
+  const candidates: OverlapCandidate[] = []
   for (let i = 0; i < interactive.length; i += 1) {
     for (let j = i + 1; j < interactive.length; j += 1) {
-      if (pairs.length >= 20) break
+      if (candidates.length >= 60) break
       const a = interactive[i]
       const b = interactive[j]
       if (a === undefined || b === undefined) continue
@@ -461,12 +805,44 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
       const width = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left)
       const height = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top)
       if (width <= 0 || height <= 0) continue
-      const smaller = Math.min(ra.width * ra.height, rb.width * rb.height)
-      if (smaller <= 0) continue
-      const ratio = (width * height) / smaller
-      if (ratio > options.overlapRatio) {
-        pairs.push({ a: selectorOf(a), b: selectorOf(b), ratio })
+      const areaA = ra.width * ra.height
+      const areaB = rb.width * rb.height
+      const smallerArea = Math.min(areaA, areaB)
+      if (smallerArea <= 0) continue
+      const ratio = (width * height) / smallerArea
+      if (ratio <= options.overlapRatio) continue
+      // Which control the click is most likely aimed at: the smaller one, at its own centre.
+      const smaller: 'a' | 'b' = areaA <= areaB ? 'a' : 'b'
+      const smallerRect = smaller === 'a' ? ra : rb
+      const cx = smallerRect.left + smallerRect.width / 2
+      const cy = smallerRect.top + smallerRect.height / 2
+      let topAtSmallerCenter: 'a' | 'b' | 'other' = 'other'
+      if (cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight) {
+        const top = document.elementFromPoint(cx, cy)
+        if (top !== null) {
+          if (top === a || a.contains(top)) topAtSmallerCenter = 'a'
+          else if (top === b || b.contains(top)) topAtSmallerCenter = 'b'
+        }
       }
+      const styleA = getComputedStyle(a)
+      const styleB = getComputedStyle(b)
+      candidates.push({
+        a: selectorOf(a),
+        b: selectorOf(b),
+        ratio,
+        aPointerEventsNone: styleA.pointerEvents === 'none',
+        bPointerEventsNone: styleB.pointerEvents === 'none',
+        aHidden: hiddenFromAT(a),
+        bHidden: hiddenFromAT(b),
+        aBackgroundLocked: modal !== null && !modal.contains(a),
+        bBackgroundLocked: modal !== null && !modal.contains(b),
+        aPosition: styleA.position,
+        bPosition: styleB.position,
+        aInScrollable: insideScrollable(a),
+        bInScrollable: insideScrollable(b),
+        smaller,
+        topAtSmallerCenter,
+      })
     }
   }
 
@@ -479,26 +855,48 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
   const CLEAR: Rgba = { r: 0, g: 0, b: 0, a: 0 }
 
   /**
-   * Colour functions whose computed value is not an sRGB 0-255 triple.
+   * Resolve one computed colour string to sRGB, parsed once per unique string.
    *
-   * Chrome keeps `oklch()`/`lab()`/`color()` as written and resolves `color-mix()` to
-   * `color(srgb …)`, so none of them can be read as `rgb()`. They are reported as unsupported
-   * rather than guessed.
+   * `oklch()`/`lab()`/`color()`/`hwb()`/`color-mix()` all compute to a string `rgb()` parsing
+   * cannot read. A 1×1 Canvas 2D context resolves them to real device sRGB bytes; a sentinel value
+   * written into `fillStyle` first tells an *illegal* colour apart (assigning it leaves `fillStyle`
+   * unchanged) so garbage is reported unsupported rather than silently read as the sentinel.
    */
-  const UNSUPPORTED_COLOR_RE = /^(?:color-mix|color|oklch|oklab|lch|lab|hwb|device-cmyk)\(/u
+  const colorCache = new Map<string, Rgba | 'transparent' | 'unsupported'>()
+  const SENTINEL = 'rgb(1, 2, 3)'
+  let canvasContext: CanvasRenderingContext2D | null | undefined
+  const resolveViaCanvas = (value: string): Rgba | 'transparent' | 'unsupported' => {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return 'unsupported'
+    if (canvasContext === undefined) {
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = 1
+        canvas.height = 1
+        canvasContext = canvas.getContext('2d', { willReadFrequently: true })
+      } catch {
+        canvasContext = null
+      }
+    }
+    if (canvasContext === null || canvasContext === undefined) return 'unsupported'
+    try {
+      canvasContext.clearRect(0, 0, 1, 1)
+      canvasContext.fillStyle = SENTINEL
+      const before = canvasContext.fillStyle
+      canvasContext.fillStyle = value
+      // An illegal colour string is ignored, leaving the sentinel visible in `fillStyle`.
+      if (canvasContext.fillStyle === before) return 'unsupported'
+      canvasContext.fillRect(0, 0, 1, 1)
+      const data = canvasContext.getImageData(0, 0, 1, 1).data
+      const alpha = (data[3] ?? 0) / 255
+      if (alpha === 0) return 'transparent'
+      return { r: data[0] ?? 0, g: data[1] ?? 0, b: data[2] ?? 0, a: alpha }
+    } catch {
+      return 'unsupported'
+    }
+  }
 
-  /**
-   * Parse one computed colour into components plus alpha.
-   *
-   * Accepts both the legacy comma form and the modern space/slash form, with `%` alpha.
-   *
-   * @param value - the computed colour string.
-   * @returns the components, `'transparent'` when it paints nothing, or `'unsupported'`.
-   */
-  const parseColor = (value: string): Rgba | 'transparent' | 'unsupported' => {
-    const text = value.trim().toLowerCase()
-    if (text === '' || text === 'transparent') return 'transparent'
-    if (UNSUPPORTED_COLOR_RE.test(text)) return 'unsupported'
+  /** Parse the legacy `rgb()`/`rgba()` forms exactly, without the canvas. */
+  const parseRgbString = (text: string): Rgba | 'transparent' | 'unsupported' => {
     const match = /^rgba?\(([^)]+)\)$/u.exec(text)
     if (match === null || match[1] === undefined) return 'unsupported'
     const parts = match[1].split(/[,/\s]+/u).filter((part) => part !== '')
@@ -522,6 +920,28 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
     const a = alpha(parts[3])
     if (a === 0) return 'transparent'
     return { r, g, b, a }
+  }
+
+  /**
+   * Parse one computed colour into components plus alpha.
+   *
+   * `rgb()`/`rgba()` are read directly; every other colour syntax (hsl, oklch, lab, hwb, color(),
+   * color-mix()) is resolved through the canvas. Results are cached by the raw string so a page
+   * that repeats one `oklch()` colour pays for the canvas once.
+   *
+   * @param value - the computed colour string.
+   * @returns the components, `'transparent'` when it paints nothing, or `'unsupported'`.
+   */
+  const parseColor = (value: string): Rgba | 'transparent' | 'unsupported' => {
+    const text = value.trim().toLowerCase()
+    const cached = colorCache.get(text)
+    if (cached !== undefined) return cached
+    let result: Rgba | 'transparent' | 'unsupported'
+    if (text === '' || text === 'transparent') result = 'transparent'
+    else if (/^rgba?\(/u.test(text)) result = parseRgbString(text)
+    else result = resolveViaCanvas(text)
+    colorCache.set(text, result)
+    return result
   }
 
   /** WCAG relative luminance of one opaque colour. */
@@ -548,74 +968,68 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
   /**
    * Measure the contrast of one text element against what is actually painted behind it.
    *
-   * Real pages rarely set a background on the element that holds the text: a measured card had
-   * `backgroundColor: "rgba(0, 0, 0, 0)"` on the span and the white on an ancestor. And an
-   * ancestor's `opacity` fades both the text and its background toward whatever is behind it, so
-   * black-on-white inside `opacity: .25` is genuinely near-invisible — the 0.1.0 probe compared
-   * the un-faded colours and called it a comfortable 21:1.
-   *
-   * The two buffers (background and foreground) are therefore composited from the inside out, each
-   * layer first multiplied by its own `opacity`, then placed over its parent's background, and
-   * finally both over white.
+   * Backgrounds are composited from the element outward, each layer first multiplied by its own
+   * `opacity`, so black-on-white inside `opacity: .25` is measured as the near-invisible pair it
+   * really is. The walk stops the moment the composited background becomes fully opaque: layers
+   * further out (an ancestor's background image, filter, or blend mode) can no longer show through,
+   * so they must not make the whole element `inconclusive`. Complex paint is only undecidable while
+   * it is still visible behind the text — i.e. before an opaque layer is reached.
    *
    * @param element - the element that directly holds text.
    * @returns the ratio, or why it could not be measured.
    */
   const contrastOf = (
     element: Element,
-  ): { ratio: number } | { complexPaint: true } | { unsupported: string } | { invisible: true } => {
+  ): { ratio: number } | { complexPaint: string } | { unsupported: string } | { invisible: true } => {
     const chain: Element[] = []
     let node: Element | null = element
     while (node !== null) {
       chain.push(node)
       node = node.parentElement
     }
-    const backgrounds: Rgba[] = []
-    const opacities: number[] = []
-    let unsupported: string | undefined
+    const ownStyle = getComputedStyle(element)
+    const foregroundRaw = parseColor(ownStyle.color)
+    if (foregroundRaw === 'unsupported') {
+      return { unsupported: `${selectorOf(element)} color: ${ownStyle.color}` }
+    }
+    let foreground: Rgba = foregroundRaw === 'transparent' ? CLEAR : foregroundRaw
+    let background: Rgba = CLEAR
     for (const item of chain) {
       const style = getComputedStyle(item)
-      if (style.backgroundImage !== 'none') return { complexPaint: true }
-      if (style.backdropFilter !== 'none' && style.backdropFilter !== '') return { complexPaint: true }
-      if (style.filter !== 'none' && style.filter !== '') return { complexPaint: true }
-      if (style.mixBlendMode !== 'normal') return { complexPaint: true }
+      const opacityRaw = Number.parseFloat(style.opacity)
+      const opacity = Number.isNaN(opacityRaw) ? 1 : Math.min(1, Math.max(0, opacityRaw))
+      // `opacity` is not inherited, so a faded-out ancestor still leaves the child's own computed
+      // opacity at 1. A zero anywhere in the chain paints nothing at all: measuring it would report
+      // a fake 1:1 ratio, and calling it inconclusive would invent doubt.
+      if (opacity === 0) return { invisible: true }
+      const opaque = background.a >= 1 - 1e-6
+      if (!opaque) {
+        if (style.backgroundImage !== 'none') {
+          return { complexPaint: `${selectorOf(item)} background-image: ${style.backgroundImage}` }
+        }
+        if (style.backdropFilter !== 'none' && style.backdropFilter !== '') {
+          return { complexPaint: `${selectorOf(item)} backdrop-filter: ${style.backdropFilter}` }
+        }
+        if (style.filter !== 'none' && style.filter !== '') {
+          return { complexPaint: `${selectorOf(item)} filter: ${style.filter}` }
+        }
+        if (style.mixBlendMode !== 'normal' && style.mixBlendMode !== '') {
+          return { complexPaint: `${selectorOf(item)} mix-blend-mode: ${style.mixBlendMode}` }
+        }
+      }
       const parsed = parseColor(style.backgroundColor)
       if (parsed === 'unsupported') {
-        unsupported ??= `${selectorOf(item)} background-color: ${style.backgroundColor}`
-        backgrounds.push(CLEAR)
-      } else {
-        backgrounds.push(parsed === 'transparent' ? CLEAR : parsed)
+        return { unsupported: `${selectorOf(item)} background-color: ${style.backgroundColor}` }
       }
-      const opacity = Number.parseFloat(style.opacity)
-      const clamped = Number.isNaN(opacity) ? 1 : Math.min(1, Math.max(0, opacity))
-      // `opacity` is not inherited, so a faded-out ancestor still leaves the child's own computed
-      // opacity at 1 and it passes `visible()`. A zero anywhere in the chain paints nothing at all:
-      // measuring it would report a fake 1:1 ratio, and calling it inconclusive would invent doubt.
-      if (clamped === 0) return { invisible: true }
-      opacities.push(clamped)
+      const layer: Rgba = parsed === 'transparent' ? CLEAR : parsed
+      foreground = over(foreground, layer)
+      background = over(background, layer)
+      foreground = { ...foreground, a: foreground.a * opacity }
+      background = { ...background, a: background.a * opacity }
+      if (background.a >= 1 - 1e-6) break
     }
-    const ownStyle = getComputedStyle(element)
-    const foreground = parseColor(ownStyle.color)
-    if (foreground === 'unsupported') {
-      return { unsupported: unsupported ?? `${selectorOf(element)} color: ${ownStyle.color}` }
-    }
-    if (unsupported !== undefined) return { unsupported }
-
-    const ownBackground = backgrounds[0] ?? CLEAR
-    let backgroundBuffer: Rgba = ownBackground
-    let foregroundBuffer: Rgba = over(foreground === 'transparent' ? CLEAR : foreground, ownBackground)
-    for (let index = 0; index < chain.length; index += 1) {
-      const opacity = opacities[index] ?? 1
-      backgroundBuffer = { ...backgroundBuffer, a: backgroundBuffer.a * opacity }
-      foregroundBuffer = { ...foregroundBuffer, a: foregroundBuffer.a * opacity }
-      const parent = backgrounds[index + 1]
-      if (parent !== undefined) {
-        backgroundBuffer = over(backgroundBuffer, parent)
-        foregroundBuffer = over(foregroundBuffer, parent)
-      }
-    }
-    const finalBackground = over(backgroundBuffer, WHITE)
-    const finalForeground = over(foregroundBuffer, WHITE)
+    const finalBackground = over(background, WHITE)
+    const finalForeground = over(foreground, WHITE)
     const light = luminance(finalForeground)
     const dark = luminance(finalBackground)
     return { ratio: (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05) }
@@ -624,19 +1038,31 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
   const low: DomProbePayload['contrast']['low'] = []
   let skippedComplexPaint = 0
   let skippedUnsupportedColor = 0
+  const complexPaintSamples: string[] = []
   const unsupportedColorSamples: string[] = []
+  const TEXT_RE = /[\p{L}\p{N}]/u
   for (const element of all) {
     if (low.length >= 40) break
     if (!visible(element)) continue
+    const disabledByAttr = typeof (element as Element).closest === 'function'
+      && (element as Element).closest('[disabled],[aria-disabled="true"]') !== null
+    // WCAG exempts disabled controls; decorative/watermark text (aria-hidden, presentation role, or
+    // pure separators with no letters/digits) carries no information to hold to a contrast minimum.
+    if (disabledByAttr) continue
+    if (hiddenFromAT(element)) continue
+    const role = element.getAttribute('role')
+    if (role === 'presentation' || role === 'none') continue
     const direct = Array.from(element.childNodes).some(
       (child) => child.nodeType === 3 && (child.textContent ?? '').trim() !== '',
     )
     if (!direct) continue
+    if (!TEXT_RE.test((element.textContent ?? ''))) continue
     const style = getComputedStyle(element)
     const outcome = contrastOf(element)
     if ('invisible' in outcome) continue
     if ('complexPaint' in outcome) {
       skippedComplexPaint += 1
+      if (complexPaintSamples.length < 5) complexPaintSamples.push(outcome.complexPaint)
       continue
     }
     if ('unsupported' in outcome) {
@@ -659,12 +1085,13 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
       clipped,
     },
     truncation: { items: truncation },
-    overlap: { pairs },
+    overlap: { candidates },
     contrast: {
       low,
       skipped: skippedComplexPaint + skippedUnsupportedColor,
       skippedComplexPaint,
       skippedUnsupportedColor,
+      complexPaintSamples,
       unsupportedColorSamples,
     },
     inspected: all.length,
@@ -774,7 +1201,7 @@ export function detectTrap(
   focusable: number,
 ): { selector: string; cycle: number; focusable: number } | undefined {
   const real = sequence.filter((identity) => identity !== '' && identity !== 'BODY')
-  if (real.length < 3) return undefined
+  if (real.length < 2) return undefined
   const distinct = new Set(real)
   // The cycle is the shortest repeating tail; with a single distinct element and more than one
   // focusable control on the page, Tab cannot leave it.
@@ -842,7 +1269,7 @@ function blurredStylesScript(): { selector: string; style: string; text: string 
 const TOUCH_TARGET_MIN = 44
 
 /**
- * Scan interactive elements for touch targets smaller than {@link TOUCH_TARGET_MIN}.
+ * Scan interactive elements for touch targets smaller than the configured minimum.
  *
  * Only meaningful at mobile/tablet viewports. The one false positive the design has to avoid is
  * an inline link inside a paragraph — `<p>… <a>服务条款</a> …</p>` — whose clickable box is the
@@ -852,60 +1279,18 @@ const TOUCH_TARGET_MIN = 44
  * (`inline-block`/`block`/`flex`) is not exempt.
  *
  * @param page - the live page.
+ * @param options - probe options; `minTouchTargetCssPx` overrides the 44px default.
  * @returns findings for undersized interactive targets.
  */
-export async function runTouchTargetProbe(page: PwPage): Promise<ProbeReport> {
-  const payload = await page.evaluate(touchTargetScript, { min: TOUCH_TARGET_MIN })
+export async function runTouchTargetProbe(page: PwPage, options?: ProbeOptions): Promise<ProbeReport> {
+  const min = options?.minTouchTargetCssPx ?? TOUCH_TARGET_MIN
+  const payload = await page.evaluate(touchTargetScript, { min })
   const findings: Finding[] = payload.small.map((item) => ({
     probe: 'touch-target',
     severity: 'P1',
     title: '触控热区过小',
     selector: item.selector,
-    detail: { width: item.width, height: item.height, min: TOUCH_TARGET_MIN, text: item.text },
-  }))
-  return { findings, inconclusive: [], truncated: 0 }
-}
-
-/**
- * Measure WebView safe-area insets and find interactive elements that fall into them.
- *
- * Reads `env(safe-area-inset-*)` through a throwaway `position: fixed` node, then compares each
- * visible interactive element against the unsafe bands the insets imply. A full-bleed container
- * that spans the whole band is excluded, so only a control that genuinely sits under the
- * notch/gesture bar is reported.
- *
- * When every inset is `0px` the probe cannot decide (the page may not be edge-to-edge, or the
- * host container already padded it), and returns `inconclusive` rather than moving native
- * `nonDecorInsets` into DOM coordinates, which would misreport against a WebView the native
- * layout already avoided.
- *
- * @param page - the live page.
- * @returns findings for controls in the unsafe area, or one inconclusive item.
- */
-export async function runSafeAreaProbe(page: PwPage): Promise<ProbeReport> {
-  const payload = await page.evaluate(safeAreaScript, {})
-  if (payload.maxInset === 0) {
-    return {
-      findings: [],
-      inconclusive: [{
-        probe: 'safe-area',
-        reason: 'WebView env(safe-area-inset-*) 均为 0px（页面可能未开启 edge-to-edge / viewport-fit=cover，或宿主原生容器已做安全区避让）',
-        count: 1,
-      }],
-      truncated: 0,
-    }
-  }
-  const findings: Finding[] = payload.hits.map((hit) => ({
-    probe: 'safe-area',
-    severity: 'P1',
-    title: '交互元素进入 WebView 安全区外',
-    selector: hit.selector,
-    detail: {
-      edge: hit.edge,
-      insetPx: hit.insetPx,
-      rect: `[${hit.rect.x},${hit.rect.y} ${hit.rect.width}x${hit.rect.height}]`,
-      text: hit.text,
-    },
+    detail: { width: item.width, height: item.height, min, text: item.text },
   }))
   return { findings, inconclusive: [], truncated: 0 }
 }
@@ -987,6 +1372,50 @@ interface SafeAreaPayload {
     readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
     readonly text: string
   }[]
+}
+
+/**
+ * Measure WebView safe-area insets and find interactive elements that fall into them.
+ *
+ * Reads `env(safe-area-inset-*)` through a throwaway `position: fixed` node, then compares each
+ * visible interactive element against the unsafe bands the insets imply. A full-bleed container
+ * that spans the whole band is excluded, so only a control that genuinely sits under the
+ * notch/gesture bar is reported.
+ *
+ * When every inset is `0px` the probe cannot decide (the page may not be edge-to-edge, or the
+ * host container already padded it), and returns `inconclusive` rather than moving native
+ * `nonDecorInsets` into DOM coordinates, which would misreport against a WebView the native
+ * layout already avoided.
+ *
+ * @param page - the live page.
+ * @returns findings for controls in the unsafe area, or one inconclusive item.
+ */
+export async function runSafeAreaProbe(page: PwPage): Promise<ProbeReport> {
+  const payload = await page.evaluate(safeAreaScript, {})
+  if (payload.maxInset === 0) {
+    return {
+      findings: [],
+      inconclusive: [{
+        probe: 'safe-area',
+        reason: 'WebView env(safe-area-inset-*) 均为 0px（页面可能未开启 edge-to-edge / viewport-fit=cover，或宿主原生容器已做安全区避让）',
+        count: 1,
+      }],
+      truncated: 0,
+    }
+  }
+  const findings: Finding[] = payload.hits.map((hit) => ({
+    probe: 'safe-area',
+    severity: 'P1',
+    title: '交互元素进入 WebView 安全区外',
+    selector: hit.selector,
+    detail: {
+      edge: hit.edge,
+      insetPx: hit.insetPx,
+      rect: `[${hit.rect.x},${hit.rect.y} ${hit.rect.width}x${hit.rect.height}]`,
+      text: hit.text,
+    },
+  }))
+  return { findings, inconclusive: [], truncated: 0 }
 }
 
 /**
