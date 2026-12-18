@@ -124,6 +124,79 @@ export interface CaptureResult {
 }
 
 /**
+ * The screenshot→viewport coordinate frame established by the most recent viewport capture.
+ *
+ * A clip or full-page capture is a different geometry (a crop, or a multi-band stack), so it must
+ * not move this frame; only a plain viewport screenshot aligns screenshot pixels with CSS pixels.
+ */
+export interface ShotFrame {
+  readonly width: number
+  readonly height: number
+}
+
+/**
+ * Whether a capture is a plain viewport screenshot (no clip, not full page).
+ *
+ * Only these establish the coordinate frame; a clip or full-page capture would otherwise leave
+ * `pointToViewport` dividing by the wrong dimensions and misplace every subsequent click.
+ *
+ * @param options - the capture request.
+ * @returns true only for a viewport screenshot.
+ */
+export function isViewportCapture(options: { readonly fullPage?: boolean; readonly clip?: unknown }): boolean {
+  return options.fullPage !== true && options.clip === undefined
+}
+
+/**
+ * The coordinate frame to keep after a capture.
+ *
+ * A viewport screenshot replaces the frame with the encoded first-shot size (which already folds
+ * in the capture scale); every other capture leaves the previous frame untouched. With no frame
+ * yet the point is passed through unchanged, so keeping the current frame is always safe.
+ *
+ * @param current - the frame in force before this capture.
+ * @param capture - whether the capture was a viewport screenshot, and its encoded first-shot size.
+ * @returns the frame after the capture.
+ */
+export function nextShotFrame(
+  current: ShotFrame,
+  capture: { readonly viewportOnly: boolean; readonly shot?: ShotFrame },
+): ShotFrame {
+  if (!capture.viewportOnly) return current
+  const shot = capture.shot
+  if (shot === undefined) return current
+  return { width: shot.width, height: shot.height }
+}
+
+/**
+ * Map a screenshot-pixel point to viewport (CSS) pixels.
+ *
+ * Captures are scaled toward `targetLongEdge` (desktop 1440 is captured at 1280), so a point read
+ * off the returned image must be divided by that factor before it addresses the live page. With
+ * no frame or viewport synced yet the point is passed through unchanged.
+ *
+ * @param x - x in the most recent screenshot's pixels.
+ * @param y - y in the most recent screenshot's pixels.
+ * @param frame - the screenshot frame in force.
+ * @param viewport - the live viewport size in CSS pixels.
+ * @returns the point in viewport pixels.
+ */
+export function mapShotPoint(
+  x: number,
+  y: number,
+  frame: ShotFrame,
+  viewport: ShotFrame,
+): { x: number; y: number } {
+  if (viewport.width > 0 && viewport.height > 0 && frame.width > 0 && frame.height > 0) {
+    return {
+      x: Math.round((x * viewport.width) / frame.width),
+      y: Math.round((y * viewport.height) / frame.height),
+    }
+  }
+  return { x, y }
+}
+
+/**
  * Read a JPEG or PNG's pixel dimensions from its header.
  *
  * The CDP reply carries base64 but no geometry, and the scale factor does not round-trip exactly
