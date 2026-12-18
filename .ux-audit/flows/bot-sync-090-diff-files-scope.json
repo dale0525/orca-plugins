@@ -1,0 +1,48 @@
+{
+  "name": "bot-sync-090-diff-files-scope",
+  "description": "Issue #9 差异审查「文件」页同步范围摘要与管理区（默认预选 本机→远端、展开管理区、移出 skills/ 内联提示、非法/红线路径内联校验）。基于 tests/ux-preview.mjs 的 ?scenario=diff-files-scope（内置驱动会走完整交互），以 vars.baseUrl 运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 diff-files-scope 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=diff-files-scope&theme=light"
+    },
+    {
+      "name": "等待内置驱动完成完整交互",
+      "action": "wait",
+      "ms": 3600
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "text": "同步范围"
+      }
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": "[data-action=\"tab\"][data-tab=\"files\"]"
+      }
+    },
+    {
+      "name": "无溢出 / 无控制台错误 / 无截断",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "truncation"
+      ]
+    }
+  ]
+}

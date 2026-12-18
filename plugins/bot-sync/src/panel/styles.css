@@ -7,6 +7,8 @@
   --bs-warning: #92400e;
   /* Dark red on a light tint: ≥ 5:1 against the danger-soft background in the light theme. */
   --bs-danger: #b91c1c;
+  /* Danger callout titles: #991b1b is ~5.5:1 on danger-soft in the light theme. */
+  --bs-danger-title: #991b1b;
   --bs-success-soft: color-mix(in srgb, var(--bs-success) 12%, transparent);
   --bs-warning-soft: color-mix(in srgb, var(--bs-warning) 12%, transparent);
   --bs-danger-soft: color-mix(in srgb, var(--bs-danger) 14%, transparent);
@@ -21,6 +23,7 @@ html.dark {
   --bs-warning: #fbbf24;
   /* A bright red is the only one that clears 6.5:1 on the dark danger-soft background. */
   --bs-danger: #fca5a5;
+  --bs-danger-title: var(--bs-danger);
 }
 
 *,
@@ -439,7 +442,15 @@ body {
 }
 
 .bs-callout-danger .bs-callout-title {
-  color: var(--bs-danger);
+  color: var(--bs-danger-title);
+}
+
+/* P1-A: helper text inside the error rollback bar and the residue confirmation keeps a high-contrast
+   ink (--orca-foreground ≈ 9:1 in dark); this is intentionally not a global .bs-hint change. */
+.bs-callout-danger .bs-hint,
+.bs-residue-confirm .bs-hint,
+.bs-residue-confirm .bs-residue-totals {
+  color: var(--orca-foreground);
 }
 
 /* ---------------------------------------------------------------- banners */
@@ -2170,6 +2181,301 @@ html.dark .bs-side-overwritten .bs-meta-side-title {
 
 .bs-duplicate-confirm .bs-btn {
   width: 100%;
+}
+
+/* ---------------------------------------------------------------- sync scope, unsynced, residue, 2A cleanup */
+
+.bs-bot-scope-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 0;
+}
+
+.bs-scope,
+.bs-residue,
+.bs-cleanup,
+.bs-unsynced {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-scope {
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-card);
+  color: var(--orca-card-foreground);
+  padding: 8px 10px;
+}
+
+.bs-scope-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.bs-scope-main,
+.bs-residue-main,
+.bs-unsynced-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.bs-scope-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.bs-scope-meta {
+  font-size: 11px;
+  color: var(--orca-muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.bs-scope-actions,
+.bs-residue-actions,
+.bs-unsynced-actions,
+.bs-cleanup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-scope-error {
+  margin: 0;
+}
+
+.bs-scope-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--orca-border);
+  min-width: 0;
+}
+
+.bs-scope-rules,
+.bs-residue-list,
+.bs-unsynced-list,
+.bs-unsynced-items,
+.bs-residue-paths {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bs-scope-rule,
+.bs-residue-row,
+.bs-unsynced-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-background);
+  min-width: 0;
+}
+
+.bs-scope-rule-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.bs-scope-hint {
+  margin: 0;
+  padding: 5px 8px;
+  border-left: 3px solid var(--bs-warning);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-warning-soft);
+  color: var(--bs-warning);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.bs-scope-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-scope-add .bs-input {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.bs-unsynced-toggle {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--orca-border);
+  border-radius: var(--bs-radius-sm);
+  background: var(--orca-muted);
+  color: var(--orca-foreground);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.bs-unsynced-toggle:hover {
+  background: var(--orca-accent);
+}
+
+.bs-unsynced-toggle:focus-visible {
+  outline: 2px solid var(--orca-ring);
+  outline-offset: -2px;
+}
+
+.bs-unsynced-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.bs-unsynced-cta {
+  flex: 0 0 auto;
+  color: var(--orca-muted-foreground);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.bs-unsynced-list {
+  padding-left: 8px;
+  border-left: 2px solid var(--orca-border);
+}
+
+.bs-unsynced-detail {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--orca-border);
+  min-width: 0;
+}
+
+.bs-unsynced-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+  min-width: 0;
+}
+
+.bs-residue {
+  border: 1px solid color-mix(in srgb, var(--bs-warning) 45%, transparent);
+  border-radius: var(--bs-radius-sm);
+  background: var(--bs-warning-soft);
+  padding: 8px 10px;
+}
+
+.bs-residue-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.bs-residue-row {
+  background: var(--orca-card);
+}
+
+.bs-residue-confirm {
+  /* Opaque mix so the amber residue banner never bleeds through the 14% red tint. */
+  background: color-mix(in srgb, var(--bs-danger) 14%, var(--orca-card));
+}
+
+.bs-residue-paths {
+  gap: 2px;
+  font-size: 11px;
+}
+
+.bs-residue-paths li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-residue-totals {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.bs-cleanup-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.bs-cleanup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bs-cleanup-warn-text {
+  color: var(--bs-warning);
+  font-weight: 600;
+}
+
+.bs-cleanup-confirm {
+  background: var(--bs-danger-soft);
+}
+
+/* P3: the confirmation checkbox row sits on the same left edge as the copy and buttons. */
+.bs-residue-confirm .bs-check.bs-check-inline,
+.bs-cleanup-confirm .bs-check.bs-check-inline {
+  align-self: stretch;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.bs-cleanup-second-warn {
+  margin: 0;
+  color: var(--bs-warning);
+  font-size: 11px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 /* ---------------------------------------------------------------- responsive */

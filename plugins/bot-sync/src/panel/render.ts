@@ -3,6 +3,7 @@
 import type { AvatarDescriptor, BotListItem, BotSyncStatus, DuplicateCopySummary, DuplicateFileDiff, FileDiffItem, McpWarning, PendingOp, SoulDiffLine, SoulHunk, SyncDirection } from '../shared/types.ts'
 import type {
   BotFilter,
+  CleanupItemState,
   DiffState,
   DiffTab,
   DirectionScope,
@@ -14,7 +15,9 @@ import type {
   HeaderRowError,
   PanelState,
   PreviewEntry,
+  ScopeState,
   Tone,
+  UnsyncedDetailState,
 } from './state.ts'
 import {
   DIFF_TABS,
@@ -565,6 +568,16 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
   const checkedAttr = checked ? ' checked' : ''
   const checkLabel = duplicate ? '重名冲突，无法同步' : checked ? '本机已启用' : '勾选即在本机启用并拉取'
   const folderHint = duplicate ? '' : bot.localFolder ?? bot.remoteSlug ?? ''
+  const scopeBadges: string[] = []
+  if ((bot.residueCount ?? 0) > 0) {
+    scopeBadges.push(badge('muted', `云端含 ${bot.residueCount} 项未同步历史文件`))
+  }
+  if ((bot.unsyncedCount ?? 0) > 0) {
+    scopeBadges.push(badge('muted', `本机含 ${bot.unsyncedCount} 项未同步文件`))
+  }
+  if ((bot.localOldCopyCount ?? 0) > 0) {
+    scopeBadges.push(badge('muted', `本机含 ${bot.localOldCopyCount} 项云端已清理旧副本`))
+  }
   return `<article class="bs-bot">
   <div class="bs-bot-head">
     <label class="bs-check" title="${esc(checkLabel)}">
@@ -575,6 +588,7 @@ function renderBotCard(state: PanelState, bot: BotListItem): string {
       <p class="bs-bot-name" title="${esc(bot.name)}">${esc(bot.name)}</p>
       <p class="bs-bot-specialty" title="${esc(description)}">${esc(description)}</p>
       <p class="bs-bot-counts">${esc(summary)}${folderHint ? ` · <code class="bs-mono" title="${esc(folderHint)}">${esc(folderHint)}</code>` : ''}</p>
+      ${scopeBadges.length > 0 ? `<p class="bs-bot-scope-badges">${scopeBadges.join('')}</p>` : ''}
     </div>
     <div class="bs-bot-side">${badge(status.tone, status.text)}</div>
   </div>
@@ -879,6 +893,333 @@ function renderFileRow(diff: DiffState, item: FileDiffItem): string {
 </article>`
 }
 
+// ---------------------------------------------------------------- sync scope, unsynced, residue, 2A cleanup
+
+/** Default paths are directories and read better with a trailing slash; custom rules stay literal. */
+function scopeDisplayPath(path: string, isDefault: boolean): string {
+  return isDefault ? `${path}/` : path
+}
+
+function renderScopeDirection(direction: SyncDirection): string {
+  const options: SyncDirection[] = ['remote-to-local', 'local-to-remote', 'skip']
+  const buttons = options
+    .map((value) => {
+      const on = value === direction
+      return `<button type="button" class="bs-seg-btn${on ? ' bs-seg-btn-on' : ''}" data-action="scope-direction" data-direction="${value}" aria-pressed="${on ? 'true' : 'false'}">${esc(DIRECTION_LABELS[value])}</button>`
+    })
+    .join('')
+  return `<div class="bs-seg" role="group" aria-label="同步范围差异方向">${buttons}</div>`
+}
+
+function renderScopeRule(input: {
+  path: string
+  kind: 'default' | 'include' | 'exclude'
+  excluded: boolean
+  saving: boolean
+}): string {
+  const label = scopeDisplayPath(input.path, input.kind === 'default')
+  let statusBadge: string
+  let action: string
+  let actionLabel: string
+  if (input.kind === 'default' && input.excluded) {
+    statusBadge = badge('warning', '已移出')
+    action = 'scope-reset'
+    actionLabel = '恢复默认'
+  } else if (input.kind === 'default') {
+    statusBadge = badge('muted', '默认纳入')
+    action = 'scope-exclude'
+    actionLabel = '移出同步'
+  } else if (input.kind === 'include') {
+    statusBadge = badge('info', '额外纳入')
+    action = 'scope-reset'
+    actionLabel = '撤销规则'
+  } else {
+    statusBadge = badge('warning', '已排除')
+    action = 'scope-reset'
+    actionLabel = '撤销规则'
+  }
+  return `<li class="bs-scope-rule">
+  <div class="bs-scope-rule-main">
+    <code class="bs-mono bs-truncate" title="${esc(input.path)}">${esc(label)}</code>
+    ${statusBadge}
+  </div>
+  <button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="${action}" data-path="${esc(input.path)}"${input.saving ? ' disabled' : ''}>${esc(actionLabel)}</button>
+</li>`
+}
+
+function renderScopeManager(scope: ScopeState): string {
+  const rules: string[] = []
+  for (const path of scope.defaultInclude) {
+    rules.push(
+      renderScopeRule({
+        path,
+        kind: 'default',
+        excluded: scope.exclude.includes(path),
+        saving: scope.saving,
+      }),
+    )
+  }
+  for (const path of scope.include) {
+    if (scope.defaultInclude.includes(path) || scope.exclude.includes(path)) continue
+    rules.push(renderScopeRule({ path, kind: 'include', excluded: false, saving: scope.saving }))
+  }
+  for (const path of scope.exclude) {
+    if (scope.defaultInclude.includes(path)) continue
+    rules.push(renderScopeRule({ path, kind: 'exclude', excluded: true, saving: scope.saving }))
+  }
+  // Revision clause 3: removing skills/ stays allowed, but the consequence is spelled out inline.
+  const skillsHint = scope.exclude.includes('skills')
+    ? `<p class="bs-scope-hint" role="note">移出 <code class="bs-mono">skills/</code> 后，该 Bot 的技能包将不再跨设备同步</p>`
+    : ''
+  const draftError = scope.draftError
+    ? `<p class="bs-field-error" role="alert">${esc(scope.draftError)}</p>`
+    : ''
+  return `<div class="bs-scope-manager">
+  <p class="bs-hint">同步范围随 Bot 一起同步到其他设备；默认纳入 skills/、corpus/，可额外纳入或移出顶层目录与文件。</p>
+  <ul class="bs-scope-rules">${rules.join('')}</ul>
+  ${skillsHint}
+  <div class="bs-scope-add">
+    <input class="bs-input bs-input-mono${scope.draftError ? ' bs-input-invalid' : ''}" type="text" value="${esc(scope.draft)}" placeholder="如 references、templates、reports" aria-label="要纳入同步的目录或文件" data-action="scope-draft" data-focus-key="scope-draft" autocomplete="off" spellcheck="false">
+    <button type="button" class="bs-btn bs-btn-sm" data-action="scope-include"${scope.saving ? ' disabled' : ''}>加入同步</button>
+  </div>
+  ${draftError}
+</div>`
+}
+
+function renderScopeSection(diff: DiffState): string {
+  const scope = diff.scope
+  if (!scope.available) return ''
+  const defaults = scope.defaultInclude.map((path) => scopeDisplayPath(path, true)).join('、') || '—'
+  const changedBadge = scope.changed
+    ? badge('warning', scope.conflict ? '同步范围双端冲突' : '同步范围有差异')
+    : ''
+  const errorBlock = scope.error
+    ? `<p class="bs-field-error bs-scope-error" role="alert">${esc(scope.error)}</p>`
+    : ''
+  return `<section class="bs-scope" aria-label="同步范围">
+  <div class="bs-scope-summary">
+    <div class="bs-scope-main">
+      <span class="bs-scope-title">同步范围</span>
+      <span class="bs-scope-meta">默认同步 <code class="bs-mono">${esc(defaults)}</code></span>
+      <span class="bs-scope-meta">额外纳入 ${scope.include.length} 项</span>
+      <span class="bs-scope-meta">已排除 ${scope.exclude.length} 项</span>
+      ${changedBadge}
+    </div>
+    <div class="bs-scope-actions">
+      ${scope.changed ? renderScopeDirection(scope.direction) : ''}
+      <button type="button" class="bs-btn bs-btn-sm" data-action="scope-toggle" aria-expanded="${scope.expanded ? 'true' : 'false'}">管理同步范围 ${scope.expanded ? '▴' : '▾'}</button>
+    </div>
+  </div>
+  ${errorBlock}
+  ${scope.expanded ? renderScopeManager(scope) : ''}
+</section>`
+}
+
+function renderUnsyncedDetail(detail: UnsyncedDetailState): string {
+  if (detail.error) {
+    return `<div class="bs-unsynced-detail">${callout('danger', '明细加载失败', `<p>${esc(detail.error)}</p>`)}</div>`
+  }
+  if (detail.loading) return `<div class="bs-unsynced-detail">${renderSkeleton(2)}</div>`
+  const items = detail.items
+    .map(
+      (item) =>
+        `<li class="bs-unsynced-item"><code class="bs-mono bs-truncate" title="${esc(item.relPath)}">${esc(item.relPath)}</code><span class="bs-hint">${esc(formatBytes(item.size))}</span></li>`,
+    )
+    .join('')
+  const from = detail.total === 0 ? 0 : detail.offset + 1
+  const to = detail.offset + detail.items.length
+  const hasPrev = detail.offset > 0
+  const hasNext = to < detail.total
+  const pager =
+    detail.total > detail.limit
+      ? `<div class="bs-pager">
+  <button type="button" class="bs-btn bs-btn-sm" data-action="unsynced-detail-page" data-path="${esc(detail.path)}" data-offset="${Math.max(0, detail.offset - detail.limit)}"${hasPrev ? '' : ' disabled'}>上一页</button>
+  <span class="bs-hint">共 ${detail.total} 项，当前显示 ${from}–${to} 项</span>
+  <button type="button" class="bs-btn bs-btn-sm" data-action="unsynced-detail-page" data-path="${esc(detail.path)}" data-offset="${detail.offset + detail.limit}"${hasNext ? '' : ' disabled'}>下一页</button>
+</div>`
+      : `<p class="bs-hint">共 ${detail.total} 项</p>`
+  return `<div class="bs-unsynced-detail">
+  ${items ? `<ul class="bs-unsynced-items">${items}</ul>` : ''}
+  ${pager}
+</div>`
+}
+
+function renderUnsyncedSection(diff: DiffState): string {
+  const unsynced = diff.unsynced
+  if (!unsynced.available || unsynced.groups.length === 0) return ''
+  const rows = unsynced.groups
+    .map((group) => {
+      const open = unsynced.detail?.path === group.path
+      return `<li class="bs-unsynced-row">
+  <div class="bs-unsynced-main">
+    <code class="bs-mono bs-truncate" title="${esc(group.path)}">${esc(group.path)}</code>
+    ${badge(group.kind === 'dir' ? 'muted' : 'info', group.kind === 'dir' ? '目录' : '文件')}
+    <span class="bs-hint">${group.fileCount} 个文件 · ${esc(formatBytes(group.totalBytes))}</span>
+  </div>
+  <div class="bs-unsynced-actions">
+    <button type="button" class="bs-btn bs-btn-sm bs-btn-ghost" data-action="unsynced-detail" data-path="${esc(group.path)}" aria-expanded="${open ? 'true' : 'false'}">${open ? '收起明细' : '查看明细'}</button>
+    <button type="button" class="bs-btn bs-btn-sm" data-action="unsynced-include" data-path="${esc(group.path)}"${diff.scope.saving ? ' disabled' : ''}>加入同步</button>
+  </div>
+  ${open && unsynced.detail ? renderUnsyncedDetail(unsynced.detail) : ''}
+</li>`
+    })
+    .join('')
+  return `<section class="bs-unsynced" aria-label="本机未同步的目录与文件">
+  <button type="button" class="bs-unsynced-toggle" data-action="unsynced-toggle" aria-expanded="${unsynced.expanded ? 'true' : 'false'}">
+    <span class="bs-unsynced-title">本机未同步的目录与文件（${unsynced.total} 项）</span>
+    <span class="bs-unsynced-cta">${unsynced.expanded ? '收起 ▴' : '展开 ▾'}</span>
+  </button>
+  ${unsynced.expanded ? `<ul class="bs-unsynced-list">${rows}</ul>` : ''}
+</section>`
+}
+
+function renderResidueError(diff: DiffState): string {
+  const error = diff.residue.error
+  if (!error) return ''
+  const retry =
+    error.retryPaths.length > 0 && !diff.residue.submitting
+      ? `<div class="bs-form-actions"><button type="button" class="bs-btn bs-btn-sm" data-action="residue-retry">重试清理</button></div>`
+      : ''
+  const rollback = error.rolledBack
+    ? '已自动撤回本次本地提交，远端仓库未受影响，可重试。'
+    : '未能确认本地提交已撤回，请先刷新确认远端与本地缓存状态，再决定是否重试。'
+  return callout(
+    'danger',
+    '清理云端旧副本失败',
+    `<p class="bs-error-message">${esc(error.message)}</p><p class="bs-hint">${esc(rollback)}</p>${retry}`,
+  )
+}
+
+function renderResidueConfirm(diff: DiffState): string {
+  const residue = diff.residue
+  const paths = residue.confirmPaths
+  if (!paths || paths.length === 0) return ''
+  const wanted = new Set(paths)
+  const groups = residue.groups.filter((group) => wanted.has(group.path))
+  if (groups.length === 0) return ''
+  const totalFiles = groups.reduce((sum, group) => sum + group.fileCount, 0)
+  const totalBytes = groups.reduce((sum, group) => sum + group.totalBytes, 0)
+  const canConfirm = residue.confirmed && !residue.submitting
+  const list = groups
+    .map(
+      (group) =>
+        `<li><code class="bs-mono bs-truncate" title="${esc(group.path)}">${esc(group.path)}</code> <span class="bs-hint">${group.fileCount} 个文件 · ${esc(formatBytes(group.totalBytes))}</span></li>`,
+    )
+    .join('')
+  return `<div class="bs-confirm bs-confirm-danger bs-residue-confirm" role="region" aria-label="确认清理云端旧副本">
+  <p class="bs-confirm-title">确认清理 ${groups.length} 个云端旧副本（共 ${totalFiles} 个文件）？</p>
+  <p class="bs-hint">仅删除云端私有仓库中的旧副本，绝不修改或删除本机文件。删除可在仓库提交历史中找回；若推送失败会自动撤回。</p>
+  <ul class="bs-residue-paths">${list}</ul>
+  <p class="bs-residue-totals">将删除 <strong>${groups.length}</strong> 个目录或文件、共 <strong>${totalFiles}</strong> 个文件（${esc(formatBytes(totalBytes))}）。</p>
+  <label class="bs-check bs-check-inline"><input type="checkbox" data-action="residue-confirmed" data-focus-key="residue-confirmed"${residue.confirmed ? ' checked' : ''}${residue.submitting ? ' disabled' : ''}> 我已确认清理上述云端旧副本</label>
+  <div class="bs-form-actions">
+    <button type="button" class="bs-btn bs-btn-sm bs-btn-danger" data-action="residue-confirm"${canConfirm ? '' : ' disabled'}>${residue.submitting ? '正在清理…' : `确认清理 ${groups.length} 个云端旧副本`}</button>
+    <button type="button" class="bs-btn bs-btn-sm" data-action="residue-cancel"${residue.submitting ? ' disabled' : ''}>取消</button>
+  </div>
+</div>`
+}
+
+function renderResidueSection(diff: DiffState): string {
+  const residue = diff.residue
+  if (!residue.available || residue.groups.length === 0) return ''
+  const totalBytes = residue.groups.reduce((sum, group) => sum + group.totalBytes, 0)
+  const rows = residue.groups
+    .map(
+      (group) => `<li class="bs-residue-row">
+  <div class="bs-residue-main">
+    <code class="bs-mono bs-truncate" title="${esc(group.path)}">${esc(group.path)}</code>
+    ${badge(group.kind === 'dir' ? 'muted' : 'info', group.kind === 'dir' ? '目录' : '文件')}
+    <span class="bs-hint">${group.fileCount} 个文件 · ${esc(formatBytes(group.totalBytes))}</span>
+  </div>
+  <div class="bs-residue-actions">
+    <button type="button" class="bs-btn bs-btn-sm" data-action="residue-include" data-path="${esc(group.path)}"${residue.including[group.path] ? ' disabled' : ''}>保留并纳入同步</button>
+    <button type="button" class="bs-btn bs-btn-sm bs-btn-danger" data-action="residue-clean" data-path="${esc(group.path)}"${residue.submitting ? ' disabled' : ''}>清理云端旧副本</button>
+  </div>
+</li>`,
+    )
+    .join('')
+  const includeError = residue.includeError
+    ? `<p class="bs-field-error" role="alert">${esc(residue.includeError)}</p>`
+    : ''
+  return `<section class="bs-residue" aria-label="云端残留旧副本">
+  <div class="bs-residue-head">
+    <div class="bs-residue-main">
+      <span class="bs-meta-label">云端残留旧副本</span>
+      ${badge('warning', `云端含 ${residue.total} 项未同步历史文件`)}
+      <span class="bs-hint">${residue.groups.length} 个目录或文件 · 共 ${esc(formatBytes(totalBytes))}</span>
+    </div>
+    <button type="button" class="bs-btn bs-btn-sm bs-btn-danger" data-action="residue-clean-all"${residue.submitting ? ' disabled' : ''}>清理全部未同步云端旧文件</button>
+  </div>
+  <p class="bs-hint">这些文件位于云端私有仓库中、已不在同步范围内。可保留并纳入同步，或仅清理云端旧副本；清理不会修改或删除本机文件。</p>
+  <ul class="bs-residue-list">${rows}</ul>
+  ${includeError}
+  ${renderResidueError(diff)}
+  ${renderResidueConfirm(diff)}
+</section>`
+}
+
+function renderCleanupConfirm(item: CleanupItemState): string {
+  const prompt = item.prompt
+  // `safe === false` covers both a coarse cleanup record (no file digests to compare, X may be 0)
+  // and a verified mismatch: both need the second warning before a local deletion.
+  const secondWarning = prompt.newOrModifiedCount > 0 || !prompt.safe
+    ? prompt.coarse
+      ? `<p class="bs-cleanup-second-warn" role="alert">含 ${prompt.localFileCount} 个本机文件（该清理记录为粗略记录，无法逐文件比对），删除后无法通过 bot-sync 恢复</p>`
+      : `<p class="bs-cleanup-second-warn" role="alert">含 ${prompt.newOrModifiedCount} 个本机新增/修改文件，删除后无法通过 bot-sync 恢复</p>`
+    : ''
+  return `<div class="bs-confirm bs-confirm-danger bs-cleanup-confirm" role="region" aria-label="确认清理本机旧副本">
+  <p class="bs-confirm-title">确认清理本机旧副本 <code class="bs-mono">${esc(prompt.path)}</code>（${prompt.localFileCount} 个文件）？</p>
+  <p class="bs-hint">仅删除本机文件；云端仓库不会受影响。</p>
+  ${secondWarning}
+  <label class="bs-check bs-check-inline"><input type="checkbox" data-action="cleanup-confirmed" data-path="${esc(prompt.path)}" data-focus-key="cleanup-confirmed:${esc(prompt.path)}"${item.confirmed ? ' checked' : ''}${item.submitting ? ' disabled' : ''}> 我已确认清理本机旧副本</label>
+  <div class="bs-form-actions">
+    <button type="button" class="bs-btn bs-btn-sm bs-btn-danger" data-action="cleanup-confirm" data-path="${esc(prompt.path)}"${item.confirmed && !item.submitting ? '' : ' disabled'}>${item.submitting ? '正在清理…' : '确认清理本机旧副本'}</button>
+    <button type="button" class="bs-btn bs-btn-sm" data-action="cleanup-cancel" data-path="${esc(prompt.path)}"${item.submitting ? ' disabled' : ''}>取消</button>
+  </div>
+</div>`
+}
+
+function renderCleanupCard(item: CleanupItemState): string {
+  const prompt = item.prompt
+  const X = prompt.newOrModifiedCount
+  const Y = prompt.localFileCount
+  const title = prompt.safe
+    ? '云端已清理该路径，本机副本与清理时一致'
+    : prompt.coarse
+      ? '云端已清理该路径，本机旧副本无法逐文件比对'
+      : '云端已清理该路径，本机包含新增或修改过的文件'
+  const meta = `<p class="bs-hint">路径 <code class="bs-mono">${esc(prompt.path)}</code> · 清理时间 ${esc(formatIsoDateTime(prompt.cleanedAt))}</p>`
+  const body = prompt.safe
+    ? `<p>云端仓库已清理 <code class="bs-mono">${esc(prompt.path)}</code> 的旧副本；本机还剩 <strong>${Y}</strong> 个文件，与清理时完全一致，可清理本机旧副本，或保留本机文件（不再提示）。</p>`
+    : prompt.coarse
+      ? `<p class="bs-cleanup-warn-text">本机共 ${Y} 个文件（该清理记录为粗略记录，无法逐文件比对，请谨慎处理）</p><p>清理本机旧副本会删除这 ${Y} 个文件，且无法通过 bot-sync 恢复。</p>`
+      : `<p class="bs-cleanup-warn-text">包含 ${X} 个本机新增或修改过的文件（共 ${Y} 个文件）</p><p>清理本机旧副本会删除这 ${Y} 个文件，且无法通过 bot-sync 恢复。</p>`
+  const confirm = item.confirming ? renderCleanupConfirm(item) : ''
+  const error = item.error ? `<p class="bs-field-error" role="alert">${esc(item.error)}</p>` : ''
+  return `<article class="bs-cleanup-card bs-cleanup-card-${prompt.safe ? 'safe' : 'warn'}">
+  ${callout(prompt.safe ? 'success' : 'warning', title, `${meta}${body}`)}
+  <div class="bs-cleanup-actions">
+    <button type="button" class="bs-btn bs-btn-sm bs-btn-danger" data-action="cleanup-clean-open" data-path="${esc(prompt.path)}"${item.submitting ? ' disabled' : ''}>清理本机旧副本</button>
+    <button type="button" class="bs-btn bs-btn-sm" data-action="cleanup-keep" data-path="${esc(prompt.path)}"${item.submitting ? ' disabled' : ''}>保留本机文件（不再提示）</button>
+  </div>
+  ${confirm}
+  ${error}
+</article>`
+}
+
+function renderCleanupSection(diff: DiffState): string {
+  const cleanup = diff.cleanup
+  if (!cleanup.available || cleanup.items.length === 0) return ''
+  const cards = cleanup.items.map((item) => renderCleanupCard(item)).join('')
+  return `<section class="bs-cleanup" aria-label="本机旧副本清理提示">
+  <div class="bs-cleanup-head">
+    <span class="bs-meta-label">云端已清理的本机旧副本</span>
+    <span class="bs-hint">${cleanup.items.length} 项待决定</span>
+  </div>
+  ${cards}
+</section>`
+}
+
 function renderFilesTab(diff: DiffState): string {
   const chips = FILE_CATEGORIES.map((category) => {
     const on = diff.files.category === category
@@ -901,7 +1242,10 @@ function renderFilesTab(diff: DiffState): string {
     diff.files.items.length === 0 && !diff.files.loading
       ? `<div class="bs-empty"><p class="bs-empty-title">没有匹配的文件差异</p><p class="bs-muted">调整分类或路径搜索关键词。</p></div>`
       : ''
-  return `<div class="bs-file-filters">
+  return `${renderScopeSection(diff)}
+${renderResidueSection(diff)}
+${renderCleanupSection(diff)}
+<div class="bs-file-filters">
   <div class="bs-chips" role="group" aria-label="文件分类">${chips}</div>
   <input class="bs-input bs-search" type="search" placeholder="按路径搜索" aria-label="按路径搜索" value="${esc(diff.files.query)}" data-action="file-search" data-focus-key="file-search" autocomplete="off" spellcheck="false">
 </div>
@@ -909,7 +1253,8 @@ ${pager}
 ${diff.files.loading ? renderSkeleton(3) : ''}
 <section class="bs-file-list" aria-label="文件差异">${rows}</section>
 ${empty}
-${diff.files.total > diff.files.limit ? pager : ''}`
+${diff.files.total > diff.files.limit ? pager : ''}
+${renderUnsyncedSection(diff)}`
 }
 
 function renderMetaTab(diff: DiffState): string {

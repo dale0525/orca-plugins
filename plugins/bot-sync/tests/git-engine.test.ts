@@ -714,3 +714,217 @@ test('removePathsAndPush refuses an empty set, escapes and symlinked targets', a
     workspace.cleanup()
   }
 })
+
+// ---------------------------------------------------------------- atomic remote cleanup (Issue #9)
+
+test('applyRemoteCleanupAndPush deletes exact residue files and writes metadata in one commit', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n\nKept.\n')
+    engine.writeFile('bots/alpha/manifest.json', '{"schemaVersion":1,"meta":{"agent":"pi"}}\n')
+    engine.writeFile('bots/alpha/files/reports/a.txt', 'a\n')
+    engine.writeFile('bots/alpha/files/reports/b.txt', 'b\n')
+    engine.writeFile('bots/alpha/files/skills/keep/SKILL.md', '# keep\n')
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+    assert.ok(before)
+
+    const nextManifest = `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        meta: { agent: 'pi' },
+        syncScope: { schemaVersion: 1, include: [], exclude: [] },
+      },
+      null,
+      2,
+    )}\n`
+    const cleanupLog = `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        events: {
+          reports: {
+            cleanupId: 'cleanup-1',
+            cleanedAt: '2026-01-01T00:00:00.000Z',
+            path: 'reports',
+            fileCount: 2,
+            totalBytes: 4,
+            files: [],
+            coarse: true,
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`
+    const progress: ProgressEntry[] = []
+    const result = await engine.applyRemoteCleanupAndPush(
+      {
+        botDir: 'bots/alpha',
+        removePaths: ['bots/alpha/files/reports/a.txt', 'bots/alpha/files/reports/b.txt'],
+        writeFiles: {
+          'bots/alpha/manifest.json': nextManifest,
+          'bots/alpha/cleanup.json': cleanupLog,
+        },
+        message: 'bot-sync: clean residue',
+      },
+      (entry) => progress.push(entry),
+    )
+    assert.deepEqual(result.removed, ['bots/alpha/files/reports/a.txt', 'bots/alpha/files/reports/b.txt'])
+    assert.equal(result.pushed, true)
+    assert.notEqual(result.sha, before)
+    assert.equal(git(['rev-list', '--count', `${before}..HEAD`], engine.cacheDir).trim(), '1')
+    assert.ok(progress.some((entry) => entry.phase === 'pushing'))
+
+    assert.equal(existsSync(join(engine.cacheDir, 'bots/alpha/files/reports/a.txt')), false)
+    assert.equal(existsSync(join(engine.cacheDir, 'bots/alpha/files/reports/b.txt')), false)
+    assert.equal(engine.readFile('bots/alpha/files/skills/keep/SKILL.md'), '# keep\n')
+    assert.equal(engine.readFile('bots/alpha/SOUL.md'), '# Alpha\n\nKept.\n')
+    assert.equal(engine.readFile('bots/alpha/cleanup.json'), cleanupLog)
+    assert.equal(engine.readFile('bots/alpha/manifest.json'), nextManifest)
+
+    const reader = engineFor(workspace, 'cache-b')
+    await reader.ensureClone()
+    assert.equal(reader.readFile('bots/alpha/files/reports/a.txt'), null)
+    assert.equal(reader.readFile('bots/alpha/files/reports/b.txt'), null)
+    assert.equal(reader.readFile('bots/alpha/cleanup.json'), cleanupLog)
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('a rejected atomic cleanup rolls the files and metadata back and leaves the worktree clean', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n')
+    engine.writeFile('bots/alpha/manifest.json', '{"schemaVersion":1}\n')
+    engine.writeFile('bots/alpha/files/reports/a.txt', 'a\n')
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+    assert.ok(before)
+
+    rejectPushes(workspace.remoteDir)
+    await assert.rejects(
+      engine.applyRemoteCleanupAndPush({
+        botDir: 'bots/alpha',
+        removePaths: ['bots/alpha/files/reports/a.txt'],
+        writeFiles: {
+          'bots/alpha/manifest.json': '{"schemaVersion":1,"syncScope":{"schemaVersion":1,"include":[],"exclude":[]}}\n',
+          'bots/alpha/cleanup.json': '{"schemaVersion":1,"events":{}}\n',
+        },
+        message: 'bot-sync: clean residue',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof GitError)
+        assert.equal(error.failureCode, 'push_protection')
+        assert.equal(error.rolledBack, true)
+        return true
+      },
+    )
+    assert.equal(await engine.headSha(), before)
+    assert.equal(engine.readFile('bots/alpha/manifest.json'), '{"schemaVersion":1}\n')
+    assert.equal(engine.readFile('bots/alpha/cleanup.json'), null, 'the new tombstone file is rolled back')
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha/files/reports/a.txt')))
+    assert.equal(git(['status', '--porcelain'], engine.cacheDir).trim(), '')
+    assert.equal(git(['rev-list', '--count', 'origin/main..HEAD'], engine.cacheDir).trim(), '0')
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('applyRemoteCleanupAndPush only allows removing files under <botDir>/files/', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    engine.writeFile('bots/alpha/SOUL.md', '# Alpha\n')
+    engine.writeFile('bots/alpha/files/corpus/a.txt', 'a\n')
+    engine.writeFile('bots/beta/files/corpus/b.txt', 'b\n')
+    await engine.commitAndPush('seed')
+    const before = await engine.headSha()
+
+    for (const removePath of [
+      'bots/alpha/SOUL.md',
+      'bots/alpha/manifest.json',
+      'bots/beta/files/corpus/b.txt',
+      'bots/alpha/files/../SOUL.md',
+      'bots/alpha/files/corpus/../../SOUL.md',
+      'bots/alpha/files/.git/config',
+      '../outside',
+    ]) {
+      await assert.rejects(
+        engine.applyRemoteCleanupAndPush({
+          botDir: 'bots/alpha',
+          removePaths: [removePath],
+          message: 'bad cleanup',
+        }),
+        /refusing|outside/,
+        `${removePath} must be refused`,
+      )
+    }
+    await assert.rejects(
+      engine.applyRemoteCleanupAndPush({
+        botDir: 'bots/alpha',
+        removePaths: [],
+        writeFiles: { 'bots/alpha/files/corpus/a.txt': 'rewritten\n' },
+        message: 'metadata inside files',
+      }),
+      /metadata outside/,
+    )
+    await assert.rejects(
+      engine.applyRemoteCleanupAndPush({
+        botDir: 'bots/alpha',
+        removePaths: [],
+        writeFiles: { 'bots/beta/manifest.json': '{}\n' },
+        message: 'metadata outside bot',
+      }),
+      /metadata outside/,
+    )
+    await assert.rejects(
+      engine.applyRemoteCleanupAndPush({ botDir: 'bots/alpha', removePaths: [], message: 'empty' }),
+      /empty remote cleanup/,
+    )
+    assert.equal(await engine.headSha(), before)
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/alpha/files/corpus/a.txt')))
+    assert.ok(existsSync(join(engine.cacheDir, 'bots/beta/files/corpus/b.txt')))
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('applyRemoteCleanupAndPush refuses a symlinked cleanup target and leaves the outside file intact', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const engine = engineFor(workspace, 'cache-a')
+    await engine.ensureClone()
+    const outsideFile = join(workspace.root, 'outside-secret.txt')
+    writeFileSync(outsideFile, 'secret\n')
+    mkdirSync(join(engine.cacheDir, 'bots', 'alpha', 'files', 'reports'), { recursive: true })
+    engine.writeFile('bots/alpha/files/reports/a.txt', 'a\n')
+    symlinkSync(outsideFile, join(engine.cacheDir, 'bots', 'alpha', 'files', 'reports', 'link.txt'))
+    await engine.commitAndPush('seed with a committed symlink')
+    const before = await engine.headSha()
+    assert.ok(before)
+
+    await assert.rejects(
+      engine.applyRemoteCleanupAndPush({
+        botDir: 'bots/alpha',
+        removePaths: ['bots/alpha/files/reports/link.txt'],
+        message: 'bot-sync: clean residue',
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof GitError)
+        assert.match(error.message, /symlink|refusing/)
+        return true
+      },
+    )
+    assert.equal(readFileSync(outsideFile, 'utf8'), 'secret\n', 'the symlink target outside the repo is untouched')
+    assert.equal(await engine.headSha(), before)
+    assert.equal(git(['status', '--porcelain'], engine.cacheDir).trim(), '')
+  } finally {
+    workspace.cleanup()
+  }
+})

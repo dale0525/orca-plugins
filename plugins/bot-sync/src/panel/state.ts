@@ -14,6 +14,7 @@ import type {
   ApplyHelperResult,
   AvatarDescriptor,
   BotListItem,
+  CleanupPrompt,
   DuplicateCompare,
   DuplicateCopySummary,
   DuplicateResolveResult,
@@ -23,9 +24,13 @@ import type {
   McpServerDiff,
   MetaFieldDiff,
   PendingOp,
+  ResidueGroup,
+  ScopeSummary,
   SoulHunk,
   SyncConfig,
   SyncDirection,
+  SyncScope,
+  UnsyncedGroup,
 } from '../shared/types.ts'
 
 export type Bootstrap = PluginRequestOutput<'sync.getBootstrap'>
@@ -36,6 +41,12 @@ export type TestConnectionResult = PluginRequestOutput<'config.testConnection'>
 export type DuplicateOverviewPayload = PluginRequestOutput<'duplicate.getOverview'>
 export type DuplicateComparePayload = DuplicateCompare
 export type DuplicateResolvePayload = DuplicateResolveResult
+export type ScopeSetPayload = PluginRequestOutput<'scope.set'>
+export type UnsyncedPagePayload = PluginRequestOutput<'scope.getUnsyncedPage'>
+export type ResidueIncludePayload = PluginRequestOutput<'residue.include'>
+export type ResidueCleanPayload = PluginRequestOutput<'residue.clean'>
+export type CleanupCleanLocalPayload = PluginRequestOutput<'cleanup.cleanLocal'>
+export type CleanupKeepLocalPayload = PluginRequestOutput<'cleanup.keepLocal'>
 
 export type PanelView = 'onboarding' | 'list' | 'diff' | 'duplicate'
 export type BotFilter = 'all' | 'diff' | 'remote-only' | 'local-only' | 'pending'
@@ -49,6 +60,7 @@ export const DIFF_TABS: readonly DiffTab[] = ['soul', 'files', 'meta', 'mcp']
 export const FILE_CATEGORIES: readonly FileCategory[] = ['all', 'skill', 'corpus', 'other']
 export const FILE_PAGE_SIZE = 50
 export const SOUL_PAGE_SIZE = 20
+export const UNSYNCED_PAGE_SIZE = 20
 // The header limits come from the one shared declaration the worker uses too.
 export { MAX_SYNC_HEADERS, MAX_SYNC_HEADER_VALUE } from '../shared/sync-headers-validation.ts'
 
@@ -149,6 +161,80 @@ export interface AvatarState {
   errors: { local: string | null; remote: string | null }
 }
 
+/** The sync-scope summary, its local/remote rule diff and the "管理同步范围" editor state. */
+export interface ScopeState {
+  available: boolean
+  defaultInclude: string[]
+  include: string[]
+  exclude: string[]
+  changed: boolean
+  conflict: boolean
+  defaultDirection: SyncDirection
+  direction: SyncDirection
+  expanded: boolean
+  draft: string
+  draftError: string | null
+  saving: boolean
+  error: string | null
+  /** Snapshot of the rules before an optimistic edit, used to roll back a refused change. */
+  rollback: { include: string[]; exclude: string[] } | null
+}
+
+export interface UnsyncedDetailItem {
+  relPath: string
+  size: number
+}
+
+export interface UnsyncedDetailState {
+  path: string
+  loading: boolean
+  offset: number
+  limit: number
+  total: number
+  items: UnsyncedDetailItem[]
+  error: string | null
+}
+
+export interface UnsyncedState {
+  available: boolean
+  total: number
+  groups: UnsyncedGroup[]
+  expanded: boolean
+  detail: UnsyncedDetailState | null
+}
+
+export interface ResidueErrorState {
+  message: string
+  rolledBack: boolean
+  retryPaths: string[]
+}
+
+export interface ResidueState {
+  available: boolean
+  total: number
+  groups: ResidueGroup[]
+  /** The paths the open second-confirmation box would clean; null when no box is open. */
+  confirmPaths: string[] | null
+  confirmed: boolean
+  submitting: boolean
+  error: ResidueErrorState | null
+  including: Record<string, boolean>
+  includeError: string | null
+}
+
+export interface CleanupItemState {
+  prompt: CleanupPrompt
+  confirming: boolean
+  confirmed: boolean
+  submitting: boolean
+  error: string | null
+}
+
+export interface CleanupState {
+  available: boolean
+  items: CleanupItemState[]
+}
+
 export interface DiffState {
   identityKey: string
   name: string
@@ -162,6 +248,10 @@ export interface DiffState {
   meta: MetaState
   avatar: AvatarState
   mcp: McpState
+  scope: ScopeState
+  unsynced: UnsyncedState
+  residue: ResidueState
+  cleanup: CleanupState
   submitting: boolean
 }
 
@@ -296,6 +386,127 @@ const EMPTY_AVATAR: AvatarDescriptor = {
 const EMPTY_CONFIG: SyncConfig = { owner: '', repo: '', branch: 'main', folder: '' }
 
 const EMPTY_FORM_ERRORS: FormErrors = { owner: null, repo: null, branch: null, folder: null }
+
+function emptyScopeState(): ScopeState {
+  return {
+    available: false,
+    defaultInclude: [],
+    include: [],
+    exclude: [],
+    changed: false,
+    conflict: false,
+    defaultDirection: 'skip',
+    direction: 'skip',
+    expanded: false,
+    draft: '',
+    draftError: null,
+    saving: false,
+    error: null,
+    rollback: null,
+  }
+}
+
+function emptyUnsyncedState(): UnsyncedState {
+  return { available: false, total: 0, groups: [], expanded: false, detail: null }
+}
+
+function emptyResidueState(): ResidueState {
+  return {
+    available: false,
+    total: 0,
+    groups: [],
+    confirmPaths: null,
+    confirmed: false,
+    submitting: false,
+    error: null,
+    including: {},
+    includeError: null,
+  }
+}
+
+function emptyCleanupState(): CleanupState {
+  return { available: false, items: [] }
+}
+
+/** Top-level names bot-sync owns through its own channels and never syncs as ordinary files. */
+const SCOPE_RED_LINE: ReadonlySet<string> = new Set([
+  'SOUL.md',
+  'avatar.png',
+  'bot.json',
+  'MEMORY.md',
+  'memory',
+  'AGENTS.md',
+  'CLAUDE.md',
+  '.git',
+  '.agents',
+  '.claude',
+  '.orca',
+  '.bot-sync-pending-create',
+])
+
+export interface ScopePathCheck {
+  ok: boolean
+  path: string
+  error: string | null
+}
+
+/** Trim and drop a trailing slash so `skills/` and `skills` are the same rule. */
+export function normalizeScopePath(raw: string): string {
+  return raw.trim().replace(/\/+$/g, '')
+}
+
+/** Mirrors the worker's path rules closely enough to refuse obvious bad input before any request. */
+export function validateScopePath(raw: string): ScopePathCheck {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return { ok: false, path: '', error: '请填写要纳入同步的目录或文件' }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { ok: false, path: '', error: '路径不能包含控制字符' }
+  }
+  if (trimmed.includes('\\')) return { ok: false, path: '', error: '请使用 / 分隔路径，不能包含反斜杠' }
+  if (/^[A-Za-z]:/.test(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('~')) {
+    return { ok: false, path: '', error: '只能填写 Bot 目录内的相对路径（不能使用绝对路径或 ~）' }
+  }
+  const normalized = normalizeScopePath(trimmed)
+  if (normalized.length === 0) {
+    return { ok: false, path: '', error: '只能填写 Bot 目录内的相对路径（不能使用绝对路径或 ~）' }
+  }
+  const segments = normalized.split('/')
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return { ok: false, path: '', error: '路径不能包含 . 或 .. 片段（越界引用）' }
+  }
+  const top = segments[0]
+  if (SCOPE_RED_LINE.has(top)) {
+    return { ok: false, path: '', error: `「${top}」由 bot-sync 专用通道管理，不能纳入同步范围` }
+  }
+  return { ok: true, path: normalized, error: null }
+}
+
+function uniquePaths(paths: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of paths) {
+    const path = normalizeScopePath(raw)
+    if (path.length === 0 || seen.has(path)) continue
+    seen.add(path)
+    out.push(path)
+  }
+  return out
+}
+
+/** Whether a path is currently inside the effective sync scope. */
+export function scopeIncludesPath(
+  scope: Pick<ScopeState, 'defaultInclude' | 'include' | 'exclude'>,
+  path: string,
+): boolean {
+  const normalized = normalizeScopePath(path)
+  if (scope.exclude.includes(normalized)) return false
+  return scope.defaultInclude.includes(normalized) || scope.include.includes(normalized)
+}
+
+/** Revision clause 3: removing `skills` needs a clear inline warning, but is still allowed. */
+export function selectScopeSkillsExcluded(scope: ScopeState): boolean {
+  return scope.exclude.includes('skills')
+}
 
 function emptySyncHeadersState(): SyncHeadersState {
   return {
@@ -502,6 +713,10 @@ export function createDiffState(input: {
       choices: {},
       manualPort: '',
     },
+    scope: emptyScopeState(),
+    unsynced: emptyUnsyncedState(),
+    residue: emptyResidueState(),
+    cleanup: emptyCleanupState(),
     submitting: false,
   }
 }
@@ -616,6 +831,41 @@ export type PanelAction =
   | { type: 'diff/submitting'; submitting: boolean }
   | { type: 'diff/avatar-url'; side: 'local' | 'remote'; url: string | null }
   | { type: 'diff/avatar-loading'; side: 'local' | 'remote'; loading: boolean; error?: string | null }
+  | { type: 'scope/toggle' }
+  | { type: 'scope/draft'; value: string }
+  | { type: 'scope/include'; path: string }
+  | { type: 'scope/exclude'; path: string }
+  | { type: 'scope/reset'; path: string }
+  | { type: 'scope/direction'; direction: SyncDirection }
+  | { type: 'scope/saved'; scope: SyncScope; summary: ScopeSummary; bots?: BotListItem[] }
+  | { type: 'scope/failed'; message: string }
+  | { type: 'unsynced/toggle' }
+  | { type: 'unsynced/detail-loading'; path: string; offset: number }
+  | { type: 'unsynced/detail-page'; path: string; page: UnsyncedPagePayload }
+  | { type: 'unsynced/detail-failed'; path: string; message: string }
+  | { type: 'unsynced/detail-close' }
+  | { type: 'residue/confirm-open'; paths: string[] }
+  | { type: 'residue/confirm-close' }
+  | { type: 'residue/confirmed'; confirmed: boolean }
+  | { type: 'residue/submitting'; submitting: boolean; paths?: string[] }
+  | { type: 'residue/cleaned'; removed: string[]; bots?: BotListItem[] }
+  | { type: 'residue/clean-failed'; message: string; rolledBack?: boolean }
+  | { type: 'residue/including'; path: string; including: boolean }
+  | {
+      type: 'residue/included'
+      path: string
+      scope: SyncScope
+      summary: ScopeSummary
+      bots?: BotListItem[]
+    }
+  | { type: 'residue/include-failed'; path: string; message: string }
+  | { type: 'cleanup/confirm-open'; path: string }
+  | { type: 'cleanup/confirm-close'; path: string }
+  | { type: 'cleanup/confirmed'; path: string; confirmed: boolean }
+  | { type: 'cleanup/submitting'; path: string; submitting: boolean }
+  | { type: 'cleanup/cleaned'; path: string; removed: boolean; bots?: BotListItem[] }
+  | { type: 'cleanup/kept'; path: string; bots?: BotListItem[] }
+  | { type: 'cleanup/failed'; path: string; message: string }
   | { type: 'avatar/list-urls'; urls: Record<string, string> }
   | { type: 'duplicate/open'; identityKey: string; name: string }
   | { type: 'duplicate/close' }
@@ -676,6 +926,93 @@ function patchHeaderRow(
 
 function headersForServer(servers: LocalHttpMcpHeaderInfo[], serverName: string): Record<string, string> {
   return servers.find((server) => server.serverName === serverName)?.headers ?? {}
+}
+
+function overviewScopeState(previous: ScopeState, scope: DiffOverview['scope']): ScopeState {
+  if (!scope) return { ...emptyScopeState(), expanded: previous.expanded }
+  const defaultInclude = uniquePaths(scope.summary.defaultInclude)
+  const include = uniquePaths(scope.summary.include)
+  const exclude = uniquePaths(scope.summary.exclude)
+  const defaultDirection = scope.diff.defaultDirection ?? 'skip'
+  // Revision clause 1: the backend default is the preselected direction (local-only change →
+  // `local-to-remote`, both-side conflict → `skip`); a reload keeps a direction the user already
+  // chose while the scope still differs.
+  const keepDirection =
+    previous.available && previous.changed && scope.diff.changed ? previous.direction : defaultDirection
+  return {
+    available: true,
+    defaultInclude,
+    include,
+    exclude,
+    changed: scope.diff.changed,
+    conflict: scope.diff.conflict,
+    defaultDirection,
+    direction: keepDirection,
+    expanded: previous.expanded,
+    draft: '',
+    draftError: null,
+    saving: false,
+    error: null,
+    rollback: null,
+  }
+}
+
+function overviewUnsyncedState(
+  previous: UnsyncedState,
+  unsynced: DiffOverview['unsynced'],
+): UnsyncedState {
+  if (!unsynced) {
+    return { available: false, total: 0, groups: [], expanded: previous.expanded, detail: null }
+  }
+  const groups = unsynced.groups ?? []
+  const total = unsynced.total ?? groups.reduce((sum, group) => sum + group.fileCount, 0)
+  const detail =
+    previous.detail && groups.some((group) => group.path === previous.detail?.path)
+      ? previous.detail
+      : null
+  return { available: true, total, groups, expanded: previous.expanded, detail }
+}
+
+function overviewResidueState(previous: ResidueState, residue: DiffOverview['residue']): ResidueState {
+  if (!residue) return emptyResidueState()
+  const groups = residue.groups ?? []
+  const total = residue.total ?? groups.reduce((sum, group) => sum + group.fileCount, 0)
+  const live = new Set(groups.map((group) => group.path))
+  const keptPaths = previous.confirmPaths ? previous.confirmPaths.filter((path) => live.has(path)) : []
+  const keepError =
+    previous.error && previous.error.retryPaths.some((path) => live.has(path)) ? previous.error : null
+  return {
+    available: true,
+    total,
+    groups,
+    confirmPaths: keptPaths.length > 0 ? keptPaths : null,
+    confirmed: keptPaths.length > 0 ? previous.confirmed : false,
+    submitting: false,
+    error: keepError,
+    including: {},
+    includeError: null,
+  }
+}
+
+function overviewCleanupState(
+  previous: CleanupState,
+  prompts: DiffOverview['cleanupPrompts'],
+): CleanupState {
+  const list = prompts ?? []
+  if (list.length === 0) return emptyCleanupState()
+  const previousByPath = new Map(previous.items.map((item) => [item.prompt.path, item]))
+  const items = list.map((prompt) => {
+    const before = previousByPath.get(prompt.path)
+    const keep = before && before.prompt.cleanupId === prompt.cleanupId ? before : null
+    return {
+      prompt,
+      confirming: keep ? keep.confirming : false,
+      confirmed: keep ? keep.confirmed : false,
+      submitting: false,
+      error: keep ? keep.error : null,
+    }
+  })
+  return { available: true, items }
 }
 
 export function reduce(state: PanelState, action: PanelAction): PanelState {
@@ -1069,6 +1406,10 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
               ),
             },
           },
+          scope: overviewScopeState(diff.scope, overview.scope),
+          unsynced: overviewUnsyncedState(diff.unsynced, overview.unsynced),
+          residue: overviewResidueState(diff.residue, overview.residue),
+          cleanup: overviewCleanupState(diff.cleanup, overview.cleanupPrompts),
         }
       })
 
@@ -1360,6 +1701,477 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
       return failed
     }
 
+    case 'scope/toggle':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        scope: { ...diff.scope, expanded: !diff.scope.expanded },
+      }))
+
+    case 'scope/draft':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        scope: { ...diff.scope, draft: action.value, draftError: null },
+      }))
+
+    case 'scope/include':
+      return withDiff(state, (diff) => {
+        const scope = diff.scope
+        if (!scope.available) return diff
+        const check = validateScopePath(action.path)
+        if (!check.ok) {
+          return { ...diff, scope: { ...scope, draftError: check.error, error: null } }
+        }
+        const path = check.path
+        const alreadyIncluded =
+          (scope.defaultInclude.includes(path) || scope.include.includes(path)) &&
+          !scope.exclude.includes(path)
+        const include = uniquePaths([...scope.include, path]).filter(
+          (entry) => !scope.defaultInclude.includes(entry),
+        )
+        const exclude = scope.exclude.filter((entry) => entry !== path)
+        const clearDraft = normalizeScopePath(scope.draft) === path
+        const draft = clearDraft ? '' : scope.draft
+        if (alreadyIncluded) {
+          return { ...diff, scope: { ...scope, draft, draftError: null, error: null } }
+        }
+        return {
+          ...diff,
+          scope: {
+            ...scope,
+            include,
+            exclude,
+            rollback: scope.rollback ?? { include: [...scope.include], exclude: [...scope.exclude] },
+            saving: true,
+            draft,
+            draftError: null,
+            error: null,
+          },
+        }
+      })
+
+    case 'scope/exclude':
+      return withDiff(state, (diff) => {
+        const scope = diff.scope
+        if (!scope.available) return diff
+        const check = validateScopePath(action.path)
+        if (!check.ok) {
+          return { ...diff, scope: { ...scope, draftError: check.error, error: null } }
+        }
+        const path = check.path
+        const exclude = uniquePaths([...scope.exclude, path])
+        const include = scope.include.filter((entry) => entry !== path)
+        if (
+          JSON.stringify(exclude) === JSON.stringify(scope.exclude) &&
+          JSON.stringify(include) === JSON.stringify(scope.include)
+        ) {
+          return { ...diff, scope: { ...scope, draftError: null, error: null } }
+        }
+        return {
+          ...diff,
+          scope: {
+            ...scope,
+            include,
+            exclude,
+            rollback: scope.rollback ?? { include: [...scope.include], exclude: [...scope.exclude] },
+            saving: true,
+            draftError: null,
+            error: null,
+          },
+        }
+      })
+
+    case 'scope/reset':
+      return withDiff(state, (diff) => {
+        const scope = diff.scope
+        if (!scope.available) return diff
+        const path = normalizeScopePath(action.path)
+        if (path.length === 0) return diff
+        const include = scope.include.filter((entry) => entry !== path)
+        const exclude = scope.exclude.filter((entry) => entry !== path)
+        if (
+          JSON.stringify(include) === JSON.stringify(scope.include) &&
+          JSON.stringify(exclude) === JSON.stringify(scope.exclude)
+        ) {
+          return { ...diff, scope: { ...scope, error: null } }
+        }
+        return {
+          ...diff,
+          scope: {
+            ...scope,
+            include,
+            exclude,
+            rollback: scope.rollback ?? { include: [...scope.include], exclude: [...scope.exclude] },
+            saving: true,
+            error: null,
+          },
+        }
+      })
+
+    case 'scope/direction':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        scope: { ...diff.scope, direction: action.direction },
+      }))
+
+    case 'scope/saved': {
+      const defaultInclude = uniquePaths(action.summary.defaultInclude)
+      const include = uniquePaths(action.summary.include)
+      const exclude = uniquePaths(action.summary.exclude)
+      const next = withDiff(state, (diff) => {
+        const groups = diff.unsynced.groups.filter(
+          (group) => !scopeIncludesPath({ defaultInclude, include, exclude }, group.path),
+        )
+        const unsyncedTotal = groups.reduce((sum, group) => sum + group.fileCount, 0)
+        return {
+          ...diff,
+          scope: {
+            ...diff.scope,
+            available: true,
+            defaultInclude,
+            include,
+            exclude,
+            saving: false,
+            draftError: null,
+            error: null,
+            rollback: null,
+          },
+          unsynced: {
+            ...diff.unsynced,
+            groups,
+            total: unsyncedTotal,
+            detail:
+              diff.unsynced.detail && groups.some((group) => group.path === diff.unsynced.detail?.path)
+                ? diff.unsynced.detail
+                : null,
+          },
+        }
+      })
+      return action.bots ? { ...next, bots: action.bots } : next
+    }
+
+    case 'scope/failed':
+      return withDiff(state, (diff) => {
+        const scope = diff.scope
+        const rollback = scope.rollback
+        return {
+          ...diff,
+          scope: {
+            ...scope,
+            include: rollback ? rollback.include : scope.include,
+            exclude: rollback ? rollback.exclude : scope.exclude,
+            rollback: null,
+            saving: false,
+            draftError: null,
+            error: action.message,
+          },
+        }
+      })
+
+    case 'unsynced/toggle':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        unsynced: { ...diff.unsynced, expanded: !diff.unsynced.expanded },
+      }))
+
+    case 'unsynced/detail-loading':
+      return withDiff(state, (diff) => {
+        const previous = diff.unsynced.detail
+        const same = previous && previous.path === action.path
+        return {
+          ...diff,
+          unsynced: {
+            ...diff.unsynced,
+            detail: {
+              path: action.path,
+              loading: true,
+              offset: action.offset,
+              limit: previous?.limit ?? UNSYNCED_PAGE_SIZE,
+              total: same ? previous.total : 0,
+              items: same ? previous.items : [],
+              error: null,
+            },
+          },
+        }
+      })
+
+    case 'unsynced/detail-page':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        unsynced: {
+          ...diff.unsynced,
+          detail: {
+            path: action.path,
+            loading: false,
+            offset: action.page.offset,
+            limit: action.page.limit,
+            total: action.page.total,
+            items: action.page.items,
+            error: null,
+          },
+        },
+      }))
+
+    case 'unsynced/detail-failed':
+      return withDiff(state, (diff) => {
+        const previous = diff.unsynced.detail
+        const base =
+          previous && previous.path === action.path
+            ? previous
+            : {
+                path: action.path,
+                loading: false,
+                offset: 0,
+                limit: UNSYNCED_PAGE_SIZE,
+                total: 0,
+                items: [],
+                error: null,
+              }
+        return {
+          ...diff,
+          unsynced: {
+            ...diff.unsynced,
+            detail: { ...base, loading: false, error: action.message },
+          },
+        }
+      })
+
+    case 'unsynced/detail-close':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        unsynced: { ...diff.unsynced, detail: null },
+      }))
+
+    case 'residue/confirm-open':
+      return withDiff(state, (diff) => {
+        const live = new Set(action.paths)
+        const paths = diff.residue.groups
+          .map((group) => group.path)
+          .filter((path) => live.has(path))
+        if (paths.length === 0) return diff
+        return {
+          ...diff,
+          residue: { ...diff.residue, confirmPaths: paths, confirmed: false, error: null },
+        }
+      })
+
+    case 'residue/confirm-close':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        residue: { ...diff.residue, confirmPaths: null, confirmed: false },
+      }))
+
+    case 'residue/confirmed':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        residue: { ...diff.residue, confirmed: action.confirmed },
+      }))
+
+    case 'residue/submitting':
+      return withDiff(state, (diff) => {
+        const residue = diff.residue
+        if (!action.submitting) {
+          return { ...diff, residue: { ...residue, submitting: false } }
+        }
+        const paths = action.paths ?? residue.confirmPaths
+        return {
+          ...diff,
+          residue: {
+            ...residue,
+            submitting: true,
+            error: null,
+            confirmPaths: paths && paths.length > 0 ? paths : null,
+            confirmed: true,
+          },
+        }
+      })
+
+    case 'residue/cleaned': {
+      const removed = new Set(action.removed)
+      const next = withDiff(state, (diff) => {
+        const groups = diff.residue.groups.filter((group) => !removed.has(group.path))
+        const total = groups.reduce((sum, group) => sum + group.fileCount, 0)
+        return {
+          ...diff,
+          residue: {
+            ...diff.residue,
+            groups,
+            total,
+            confirmPaths: null,
+            confirmed: false,
+            submitting: false,
+            error: null,
+            including: {},
+            includeError: null,
+          },
+        }
+      })
+      return action.bots ? { ...next, bots: action.bots } : next
+    }
+
+    case 'residue/clean-failed':
+      return withDiff(state, (diff) => {
+        const residue = diff.residue
+        return {
+          ...diff,
+          residue: {
+            ...residue,
+            submitting: false,
+            confirmed: false,
+            confirmPaths: null,
+            error: {
+              message: action.message,
+              rolledBack: action.rolledBack === true,
+              retryPaths: residue.confirmPaths ?? [],
+            },
+          },
+        }
+      })
+
+    case 'residue/including':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        residue: {
+          ...diff.residue,
+          including: { ...diff.residue.including, [action.path]: action.including },
+          includeError: action.including ? null : diff.residue.includeError,
+        },
+      }))
+
+    case 'residue/included': {
+      const defaultInclude = uniquePaths(action.summary.defaultInclude)
+      const include = uniquePaths(action.summary.include)
+      const exclude = uniquePaths(action.summary.exclude)
+      const next = withDiff(state, (diff) => {
+        const groups = diff.residue.groups.filter((group) => group.path !== action.path)
+        const total = groups.reduce((sum, group) => sum + group.fileCount, 0)
+        const including = { ...diff.residue.including }
+        delete including[action.path]
+        return {
+          ...diff,
+          scope: {
+            ...diff.scope,
+            available: true,
+            defaultInclude,
+            include,
+            exclude,
+          },
+          residue: {
+            ...diff.residue,
+            groups,
+            total,
+            including,
+            includeError: null,
+          },
+        }
+      })
+      return action.bots ? { ...next, bots: action.bots } : next
+    }
+
+    case 'residue/include-failed':
+      return withDiff(state, (diff) => {
+        const including = { ...diff.residue.including }
+        delete including[action.path]
+        return {
+          ...diff,
+          residue: { ...diff.residue, including, includeError: action.message },
+        }
+      })
+
+    case 'cleanup/confirm-open':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.map((item) =>
+            item.prompt.path === action.path
+              ? { ...item, confirming: true, confirmed: false, error: null }
+              : item,
+          ),
+        },
+      }))
+
+    case 'cleanup/confirm-close':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.map((item) =>
+            item.prompt.path === action.path
+              ? { ...item, confirming: false, confirmed: false }
+              : item,
+          ),
+        },
+      }))
+
+    case 'cleanup/confirmed':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.map((item) =>
+            item.prompt.path === action.path ? { ...item, confirmed: action.confirmed } : item,
+          ),
+        },
+      }))
+
+    case 'cleanup/submitting':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.map((item) =>
+            item.prompt.path === action.path
+              ? {
+                  ...item,
+                  submitting: action.submitting,
+                  ...(action.submitting ? { error: null } : {}),
+                }
+              : item,
+          ),
+        },
+      }))
+
+    case 'cleanup/cleaned': {
+      const next = withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.filter((item) => item.prompt.path !== action.path),
+        },
+      }))
+      return action.bots ? { ...next, bots: action.bots } : next
+    }
+
+    case 'cleanup/kept': {
+      const next = withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.filter((item) => item.prompt.path !== action.path),
+        },
+      }))
+      return action.bots ? { ...next, bots: action.bots } : next
+    }
+
+    case 'cleanup/failed':
+      return withDiff(state, (diff) => ({
+        ...diff,
+        cleanup: {
+          ...diff.cleanup,
+          items: diff.cleanup.items.map((item) =>
+            item.prompt.path === action.path
+              ? {
+                  ...item,
+                  submitting: false,
+                  confirming: false,
+                  confirmed: false,
+                  error: action.message,
+                }
+              : item,
+          ),
+        },
+      }))
+
     default:
       return state
   }
@@ -1496,8 +2308,11 @@ export function selectSelectionSummary(diff: DiffState): SelectionSummary {
   const mcpLocal = countDirections(diff.mcp.choices, 'local-to-remote')
   const avatarRemote = diff.avatar.changed && diff.avatar.choice === 'remote-to-local' ? 1 : 0
   const avatarLocal = diff.avatar.changed && diff.avatar.choice === 'local-to-remote' ? 1 : 0
-  const hot = (soulRemote > 0 ? 1 : 0) + fileRemote + avatarRemote + mcpRemote
-  const push = soulLocal + fileLocal + metaLocal + avatarLocal + mcpLocal
+  const scopeActive = diff.scope.available && diff.scope.changed && diff.scope.direction !== 'skip'
+  const scopeRemote = scopeActive && diff.scope.direction === 'remote-to-local' ? 1 : 0
+  const scopeLocal = scopeActive && diff.scope.direction === 'local-to-remote' ? 1 : 0
+  const hot = (soulRemote > 0 ? 1 : 0) + fileRemote + avatarRemote + mcpRemote + scopeRemote
+  const push = soulLocal + fileLocal + metaLocal + avatarLocal + mcpLocal + scopeLocal
   const cold = (metaRemote > 0 ? 1 : 0) + avatarRemote
   const selected =
     soulRemote +
@@ -1509,8 +2324,53 @@ export function selectSelectionSummary(diff: DiffState): SelectionSummary {
     mcpRemote +
     mcpLocal +
     avatarRemote +
-    avatarLocal
+    avatarLocal +
+    scopeRemote +
+    scopeLocal
   return { hot, push, cold, selected }
+}
+
+/** The residue groups the open second-confirmation box would delete. */
+export function selectResidueConfirmGroups(state: PanelState): ResidueGroup[] {
+  const residue = state.diff?.residue
+  if (!residue || !residue.confirmPaths) return []
+  const wanted = new Set(residue.confirmPaths)
+  return residue.groups.filter((group) => wanted.has(group.path))
+}
+
+export function selectResidueCleanGate(state: PanelState): SubmitGate {
+  const diff = state.diff
+  if (!diff) return { ok: false, reason: '尚未打开差异审查' }
+  const residue = diff.residue
+  if (!residue.confirmPaths || residue.confirmPaths.length === 0) {
+    return { ok: false, reason: '请选择要清理的云端旧副本' }
+  }
+  if (residue.submitting || state.job?.status === 'running') {
+    return { ok: false, reason: '正在清理云端旧副本，请等待完成' }
+  }
+  if (!residue.confirmed) return { ok: false, reason: '请勾选确认清理云端旧副本' }
+  return { ok: true, reason: null }
+}
+
+/** The toast after a successful cloud-residue cleanup: only cloud copies were removed. */
+export function selectResidueCleanedNotice(removedCount: number): { tone: 'success'; text: string } {
+  return {
+    tone: 'success',
+    text: `云端旧副本已清理，本机文件已保留（${removedCount} 项）。`,
+  }
+}
+
+export function selectCleanupGate(state: PanelState, path: string): SubmitGate {
+  const diff = state.diff
+  if (!diff) return { ok: false, reason: '尚未打开差异审查' }
+  const item = diff.cleanup.items.find((entry) => entry.prompt.path === path)
+  if (!item) return { ok: false, reason: '该路径没有待清理的本机旧副本' }
+  if (item.submitting || state.job?.status === 'running') {
+    return { ok: false, reason: '正在清理本机旧副本，请等待完成' }
+  }
+  if (!item.confirming) return { ok: false, reason: '请先打开确认区' }
+  if (!item.confirmed) return { ok: false, reason: '请勾选确认清理本机旧副本' }
+  return { ok: true, reason: null }
 }
 
 export interface SubmitGate {

@@ -10,7 +10,9 @@ import {
   categoryOf,
   hashFile,
   isExcludedPath,
+  listUnsyncedFiles,
   scanSyncableFiles,
+  scanUnsyncedCandidates,
 } from '../src/core/filter.ts'
 import { MAX_GITIGNORE_BYTES } from '../src/core/gitignore.ts'
 
@@ -88,7 +90,16 @@ test('scanSyncableFiles skips symlinks, derived files and binary-hostile names',
     const files = await scanSyncableFiles(botDir)
     assert.deepEqual(
       files.map((file) => file.relPath),
+      ['corpus/chapter.txt', 'corpus/scan.bin', 'skills/review/SKILL.md'],
+      'by default only the skills/ and corpus/ whitelist syncs; notes/ stays home',
+    )
+    const scoped = await scanSyncableFiles(botDir, {
+      scope: { schemaVersion: 1, include: ['notes'], exclude: [] },
+    })
+    assert.deepEqual(
+      scoped.map((file) => file.relPath),
       ['corpus/chapter.txt', 'corpus/scan.bin', 'notes/n.md', 'skills/review/SKILL.md'],
+      'an included top-level folder enters the sync candidates',
     )
     const scan = files.find((file) => file.relPath === 'corpus/scan.bin')
     assert.equal(scan?.isBinary, true, 'a NUL byte in the first 8 KiB marks the file binary')
@@ -282,13 +293,14 @@ test('a symlinked or oversized .gitignore never governs the local scan', async (
   const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-gitignore-safety-'))
   const outside = join(tmpdir(), `bot-sync-outside-rules-${process.pid}-${Date.now()}`)
   try {
+    mkdirSync(join(botDir, 'skills'), { recursive: true })
     writeFileSync(outside, 'secret.txt\n')
-    writeFileSync(join(botDir, 'secret.txt'), 'kept\n')
+    writeFileSync(join(botDir, 'skills', 'secret.txt'), 'kept\n')
     symlinkSync(outside, join(botDir, '.gitignore'))
     const linked = await scanSyncableFiles(botDir)
     assert.deepEqual(
       linked.map((file) => file.relPath),
-      ['secret.txt'],
+      ['skills/secret.txt'],
       'a symlinked rule file is skipped by the walk and never read',
     )
 
@@ -297,7 +309,7 @@ test('a symlinked or oversized .gitignore never governs the local scan', async (
     const oversized = await scanSyncableFiles(botDir)
     assert.deepEqual(
       oversized.map((file) => file.relPath),
-      ['.gitignore', 'secret.txt'],
+      ['skills/secret.txt'],
       'an oversized rule file is skipped whole instead of being obeyed',
     )
   } finally {
@@ -319,6 +331,146 @@ test('a repository-root .gitignore is matched in the same frame as the Bot folde
       ['corpus/keep.md'],
       'anchored rules of the repository ignore file are relative to the Bot file root',
     )
+  } finally {
+    rmSync(botDir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------- scope whitelist (Issue #9)
+
+test('reports and references are unsynced candidates while logs, taskflow files and top-level dot entries are filtered as noise', async () => {
+  const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-scope-default-'))
+  try {
+    mkdirSync(join(botDir, 'skills', 'review'), { recursive: true })
+    mkdirSync(join(botDir, 'corpus'), { recursive: true })
+    mkdirSync(join(botDir, 'reports', '2026'), { recursive: true })
+    mkdirSync(join(botDir, 'inventory'), { recursive: true })
+    mkdirSync(join(botDir, 'references'), { recursive: true })
+    mkdirSync(join(botDir, 'memory'), { recursive: true })
+    mkdirSync(join(botDir, '.tool'), { recursive: true })
+    writeFileSync(join(botDir, 'skills', 'review', 'SKILL.md'), '# review\n')
+    writeFileSync(join(botDir, 'corpus', 'chapter.txt'), '正文\n')
+    writeFileSync(join(botDir, 'reports', '2026', 'summary.html'), '<html></html>\n')
+    writeFileSync(join(botDir, 'reports', 'run.err'), 'noise\n')
+    writeFileSync(join(botDir, 'reports', 'run.log'), 'log\n')
+    writeFileSync(join(botDir, 'inventory', 'assets.json'), '{}\n')
+    writeFileSync(join(botDir, 'references', 'ref.md'), 'ref\n')
+    writeFileSync(join(botDir, 'notes.md'), 'note\n')
+    writeFileSync(join(botDir, 'build.err'), 'error\n')
+    writeFileSync(join(botDir, 'build.ERR'), 'error\n')
+    writeFileSync(join(botDir, 'build.out'), 'output\n')
+    writeFileSync(join(botDir, 'session.taskflow'), '{}\n')
+    writeFileSync(join(botDir, '.gitignore'), '*.log\n')
+    writeFileSync(join(botDir, '.tool', 'state.json'), '{}\n')
+    writeFileSync(join(botDir, 'MEMORY.md'), '- fact\n')
+    writeFileSync(join(botDir, 'memory', 'topic.md'), '# topic\n')
+
+    const files = await scanSyncableFiles(botDir)
+    assert.deepEqual(files.map((file) => file.relPath), ['corpus/chapter.txt', 'skills/review/SKILL.md'])
+
+    const unsynced = scanUnsyncedCandidates(botDir, { schemaVersion: 1, include: [], exclude: [] })
+    assert.deepEqual(unsynced.groups, [
+      { path: 'inventory', kind: 'dir', fileCount: 1, totalBytes: 3 },
+      { path: 'notes.md', kind: 'file', fileCount: 1, totalBytes: 5 },
+      { path: 'references', kind: 'dir', fileCount: 1, totalBytes: 4 },
+      { path: 'reports', kind: 'dir', fileCount: 2, totalBytes: Buffer.byteLength('<html></html>\n') + 4 },
+    ])
+    assert.equal(unsynced.total, 5)
+    const unsyncedFiles = listUnsyncedFiles(botDir, { schemaVersion: 1, include: [], exclude: [] })
+    for (const noise of [
+      'build.err',
+      'build.ERR',
+      'build.out',
+      'session.taskflow',
+      '.gitignore',
+      '.tool/state.json',
+      'reports/run.err',
+    ]) {
+      assert.equal(unsyncedFiles.some((file) => file.relPath === noise), false, `${noise} is noise, not a candidate`)
+    }
+    assert.equal(
+      unsyncedFiles.some((file) => file.relPath.startsWith('skills/') || file.relPath.startsWith('corpus/')),
+      false,
+      'in-scope files are never reported as unsynced candidates',
+    )
+    assert.equal(
+      unsyncedFiles.some((file) => file.relPath === 'MEMORY.md' || file.relPath.startsWith('memory/')),
+      false,
+      'red lines are never reported as unsynced candidates',
+    )
+  } finally {
+    rmSync(botDir, { recursive: true, force: true })
+  }
+})
+
+test('an explicitly included folder syncs and .gitignore still applies inside it', async () => {
+  const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-scope-include-'))
+  try {
+    mkdirSync(join(botDir, 'reports', 'tmp'), { recursive: true })
+    mkdirSync(join(botDir, 'skills', 'a'), { recursive: true })
+    writeFileSync(join(botDir, 'reports', '.gitignore'), 'tmp/\n*.draft\n')
+    writeFileSync(join(botDir, 'reports', 'summary.html'), '<html></html>\n')
+    writeFileSync(join(botDir, 'reports', 'notes.draft'), 'draft\n')
+    writeFileSync(join(botDir, 'reports', 'tmp', 'scratch.txt'), 'scratch\n')
+    writeFileSync(join(botDir, 'skills', 'a', 'SKILL.md'), '# a\n')
+
+    const scope = { schemaVersion: 1 as const, include: ['reports'], exclude: [] }
+    const files = await scanSyncableFiles(botDir, { scope })
+    assert.deepEqual(
+      files.map((file) => file.relPath),
+      ['reports/.gitignore', 'reports/summary.html', 'skills/a/SKILL.md'],
+      'the .gitignore inside an included folder still filters its own tree',
+    )
+
+    const excluded = await scanSyncableFiles(botDir, {
+      scope: { schemaVersion: 1, include: ['reports'], exclude: ['reports/tmp', 'skills'] },
+    })
+    assert.deepEqual(excluded.map((file) => file.relPath), ['reports/.gitignore', 'reports/summary.html'])
+
+    const unsynced = scanUnsyncedCandidates(botDir, {
+      schemaVersion: 1,
+      include: ['reports'],
+      exclude: ['skills'],
+    })
+    assert.deepEqual(
+      unsynced.groups.map((group) => `${group.path}:${group.kind}:${group.fileCount}`),
+      ['skills:dir:1'],
+      'an explicitly excluded default folder becomes an unsynced candidate group',
+    )
+  } finally {
+    rmSync(botDir, { recursive: true, force: true })
+  }
+})
+
+test('a root .gitignore keeps filtering inside included folders and symlinks are never counted', async () => {
+  const botDir = mkdtempSync(join(tmpdir(), 'bot-sync-scope-root-ignore-'))
+  try {
+    mkdirSync(join(botDir, 'skills'), { recursive: true })
+    mkdirSync(join(botDir, 'corpus', 'tmp'), { recursive: true })
+    mkdirSync(join(botDir, 'reports'), { recursive: true })
+    writeFileSync(join(botDir, 'skills', 'keep.md'), 'keep\n')
+    writeFileSync(join(botDir, 'skills', 'drop.log'), 'log\n')
+    writeFileSync(join(botDir, 'corpus', 'tmp', 'x.md'), 'x\n')
+    writeFileSync(join(botDir, 'corpus', 'keep.md'), 'keep\n')
+    writeFileSync(join(botDir, 'reports', 'real.md'), 'real\n')
+    symlinkSync(join(botDir, 'reports'), join(botDir, 'linked-reports'))
+    symlinkSync(join(botDir, 'reports', 'real.md'), join(botDir, 'skills', 'linked.md'))
+
+    const files = await scanSyncableFiles(botDir, { rootGitignore: '*.log\ncorpus/tmp/\n' })
+    assert.deepEqual(
+      files.map((file) => file.relPath),
+      ['corpus/keep.md', 'skills/keep.md'],
+      'the repository root layer applies inside the default folders too',
+    )
+
+    const unsyncedFiles = listUnsyncedFiles(botDir, { schemaVersion: 1, include: [], exclude: [] })
+    assert.deepEqual(
+      unsyncedFiles.map((file) => file.relPath),
+      ['reports/real.md'],
+      'a symlinked directory or file is skipped instead of followed',
+    )
+    const unsynced = scanUnsyncedCandidates(botDir, { schemaVersion: 1, include: [], exclude: [] })
+    assert.equal(unsynced.groups[0].totalBytes, Buffer.byteLength('real\n'))
   } finally {
     rmSync(botDir, { recursive: true, force: true })
   }

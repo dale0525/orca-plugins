@@ -11,6 +11,10 @@ import type {
   BotSyncMeta,
   BotSyncMetaPatch,
   BotSyncStatus,
+  CleanupEvent,
+  CleanupEventFile,
+  CleanupLog,
+  CleanupPrompt,
   DuplicateCompare,
   DuplicateCopySummary,
   DuplicateFileDiff,
@@ -24,10 +28,15 @@ import type {
   McpWarning,
   MetaFieldDiff,
   PendingOp,
+  ResidueGroup,
+  ScopeDiff,
+  ScopeSummary,
   SoulHunk,
   SyncConfig,
   SyncDirection,
   SyncJobEnvelope,
+  SyncScope,
+  UnsyncedGroup,
 } from '../shared/types.ts'
 import {
   BOT_FOLDER_RE,
@@ -43,9 +52,38 @@ import {
   categoryOf,
   hashFile,
   isExcludedPath,
+  listUnsyncedFiles,
   scanSyncableFiles,
+  scanUnsyncedCandidates,
   type SyncableFile,
 } from './filter.ts'
+import {
+  EMPTY_SYNC_SCOPE,
+  ScopeError,
+  copyScope,
+  isPathInScope,
+  mayContainScopedPath,
+  normalizeScope,
+  parseScope,
+  scopeSummary,
+  scopesEqual,
+  topLevelOf,
+} from './scope.ts'
+import {
+  deleteScopeEntry,
+  readScopeEntry,
+  writeLocalScope,
+  writeScopeEntry,
+} from './scope-store.ts'
+import {
+  boundCleanupEvent,
+  deleteCleanupAcksForIdentity,
+  parseCleanupLog,
+  readCleanupAck,
+  serializeCleanupLog,
+  upsertCleanupEvent,
+  writeCleanupAck,
+} from './cleanup-store.ts'
 import { diffSoul, reconstructTarget, toPublicHunk } from './hunk-diff.ts'
 import { canonicalJson } from './canonical-json.ts'
 import { createGitEngine, type GitEngine } from './git-engine.ts'
@@ -112,6 +150,7 @@ const MAX_PREVIEW_HUNKS = 30
 /** A duplicate comparison answers in one shot; both sides are bounded so the reply stays small. */
 const MAX_DUPLICATE_COMPARE_HUNKS = 50
 const MAX_DUPLICATE_FILE_DIFFS = 500
+const MAX_UNSYNCED_PAGE_LIMIT = 100
 const LONG_JOB_MS = 10_000
 
 type GitProgressEvent = { phase: string; message: string; percent?: number }
@@ -184,6 +223,10 @@ export interface LocalBotView {
   updatedAt: string
   /** `bot.json` is missing or cannot be proven to own the folder, so the folder cannot be deleted automatically. */
   metadataMissing: boolean
+  /** The sync scope rule set this machine currently applies to the Bot. */
+  scope: SyncScope
+  /** Local paths that are not in scope, aggregated by top-level directory/file. */
+  unsynced: { total: number; groups: UnsyncedGroup[] }
 }
 
 export interface RemoteBotView {
@@ -198,6 +241,11 @@ export interface RemoteBotView {
   avatar: AvatarDescriptor
   files: RemoteFileMeta[]
   mcp: SyncMcpConfig
+  /** The scope stored in `manifest.json`; absent in older repositories means the default whitelist. */
+  scope: SyncScope
+  /** Files physically present under `files/` that the scope no longer includes. */
+  residue: { total: number; groups: ResidueGroup[] }
+  cleanupLog: CleanupLog
 }
 
 export interface BotPair {
@@ -315,6 +363,10 @@ export interface DiffOverviewPayload {
   meta: { items: MetaFieldDiff[] }
   avatar: { changed: boolean; local: AvatarDescriptor; remote: AvatarDescriptor }
   mcp: { items: McpServerDiff[]; magpie: MagpieProbeResult; localHttpServers: LocalHttpMcpHeaderInfo[] }
+  scope: { summary: ScopeSummary; diff: ScopeDiff }
+  unsynced: { total: number; groups: UnsyncedGroup[] }
+  residue: { total: number; groups: ResidueGroup[] }
+  cleanupPrompts: CleanupPrompt[]
 }
 
 const EMPTY_AVATAR: AvatarDescriptor = {
@@ -700,6 +752,7 @@ export interface SyncPlanner {
     metaChoices: Record<MetaFieldDiff['field'], SyncDirection>
     avatarChoice: SyncDirection
     mcpChoices: Record<string, SyncDirection>
+    scopeChoices?: SyncDirection
     manualMagpiePort?: number
     commitMessage?: string
   }): Promise<
@@ -711,6 +764,41 @@ export interface SyncPlanner {
       warnings: string[]
     }>
   >
+  setScope(input: {
+    identityKey: string
+    include?: string[]
+    exclude?: string[]
+  }): Promise<{ ok: true; scope: SyncScope; summary: ScopeSummary; bots: BotListItem[] }>
+  getUnsyncedPage(input: {
+    identityKey: string
+    path?: string
+    offset: number
+    limit: number
+  }): Promise<{
+    total: number
+    offset: number
+    limit: number
+    items: { relPath: string; size: number }[]
+  }>
+  cleanResidue(input: {
+    identityKey: string
+    paths: string[]
+    confirm: true
+  }): Promise<SyncJobEnvelope<{ removed: string[]; cleanupIds: Record<string, string>; bots: BotListItem[] }>>
+  includeResidue(input: {
+    identityKey: string
+    paths: string[]
+  }): Promise<{ ok: true; scope: SyncScope; summary: ScopeSummary; bots: BotListItem[] }>
+  cleanLocalOldCopy(input: {
+    identityKey: string
+    path: string
+    confirm: true
+  }): Promise<{ ok: true; removed: boolean; path: string; bots: BotListItem[] }>
+  keepLocalOldCopy(input: {
+    identityKey: string
+    path: string
+    cleanupId: string
+  }): Promise<{ ok: true; bots: BotListItem[] }>
   setBotEnabled(input: {
     identityKey: string
     enabled: boolean
@@ -763,6 +851,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
   const queuePath = join(options.pluginDataDir, 'pending-ops.json')
   const resultPath = join(options.pluginDataDir, 'last-apply-result.json')
   const syncHeadersFile = syncHeadersPathOf(options.pluginDataDir)
+  const scopeStoreFile = join(options.pluginDataDir, 'sync-scope.json')
+  const cleanupAckFile = join(options.pluginDataDir, 'cleanup-acks.json')
   const jobs = new Map<string, SyncJobEnvelope>()
   let activeJob: SyncJobEnvelope | null = null
   let cachedState: PlannerState | null = null
@@ -808,6 +898,207 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
   const invalidate = (): void => {
     cachedState = null
+  }
+
+  /**
+   * The cross-machine scope rules. Both sides agreeing refreshes a drifted baseline; only the remote
+   * having changed is adopted automatically; anything else is left for the person to decide.
+   */
+  const reconcileScope = (identityKey: string, remoteScope: SyncScope | null): SyncScope => {
+    const entry = readScopeEntry(scopeStoreFile, identityKey)
+    if (!remoteScope) return entry.local
+    if (scopesEqual(entry.local, remoteScope)) {
+      if (!scopesEqual(entry.local, entry.baseline)) {
+        writeScopeEntry(scopeStoreFile, identityKey, { baseline: entry.local })
+      }
+      return entry.local
+    }
+    if (scopesEqual(entry.local, entry.baseline)) {
+      writeScopeEntry(scopeStoreFile, identityKey, { local: remoteScope, baseline: remoteScope })
+      return copyScope(remoteScope)
+    }
+    return entry.local
+  }
+
+  const scopeDiffOf = (identityKey: string, remote: RemoteBotView | null): ScopeDiff => {
+    const entry = readScopeEntry(scopeStoreFile, identityKey)
+    const local = copyScope(entry.local)
+    const remoteScope = remote ? copyScope(remote.scope) : copyScope(EMPTY_SYNC_SCOPE)
+    const localChanged = !scopesEqual(local, entry.baseline)
+    const remoteChanged = !scopesEqual(remoteScope, entry.baseline)
+    if (scopesEqual(local, remoteScope)) {
+      return { changed: false, local, remote: remoteScope, conflict: false, defaultDirection: 'skip' }
+    }
+    if (localChanged && remoteChanged) {
+      return { changed: true, local, remote: remoteScope, conflict: true, defaultDirection: 'skip' }
+    }
+    if (localChanged && !remoteChanged) {
+      return { changed: true, local, remote: remoteScope, conflict: false, defaultDirection: 'local-to-remote' }
+    }
+    return { changed: true, local, remote: remoteScope, conflict: false, defaultDirection: 'skip' }
+  }
+
+  const localFilesUnder = (botDir: string, relPath: string): { relPath: string; absPath: string; size: number }[] => {
+    const target = resolveContainedPath(botDir, relPath)
+    if (!target) return []
+    let stat
+    try {
+      stat = lstatSync(target)
+    } catch {
+      return []
+    }
+    if (stat.isSymbolicLink()) return []
+    if (stat.isFile()) {
+      if (isExcludedPath(relPath)) return []
+      return [{ relPath, absPath: target, size: stat.size }]
+    }
+    if (!stat.isDirectory()) return []
+    const found: { relPath: string; absPath: string; size: number }[] = []
+    const walk = (dir: string, prefix: string): void => {
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        const childRel = `${prefix}/${entry.name}`
+        if (isExcludedPath(childRel)) continue
+        const full = join(dir, entry.name)
+        let childStat
+        try {
+          childStat = lstatSync(full)
+        } catch {
+          continue
+        }
+        if (childStat.isSymbolicLink()) continue
+        if (childStat.isDirectory()) {
+          walk(full, childRel)
+          continue
+        }
+        if (!childStat.isFile()) continue
+        found.push({ relPath: childRel, absPath: full, size: childStat.size })
+      }
+    }
+    walk(target, relPath)
+    found.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+    return found
+  }
+
+  const ownEvent = (log: CleanupLog, path: string): CleanupEvent | null => {
+    if (!Object.hasOwn(log.events, path)) return null
+    const event = log.events[path]
+    return event && event.path === path ? event : null
+  }
+
+  /** 2A: old local copies whose remote cleanup tombstone has not been acknowledged on this machine. */
+  const cleanupPromptsOf = async (pair: BotPair, localScope: SyncScope): Promise<CleanupPrompt[]> => {
+    const local = pair.local
+    const remote = pair.remote
+    if (!local || !remote) return []
+    const events = Object.values(remote.cleanupLog.events)
+    if (events.length === 0) return []
+    const prompts: CleanupPrompt[] = []
+    for (const event of events) {
+      if (!validatePortableRelPath(event.path).ok) continue
+      if (isExcludedPath(event.path)) continue
+      if (isPathInScope(event.path, localScope)) continue
+      if (readCleanupAck(cleanupAckFile, pair.identityKey, event.path) === event.cleanupId) continue
+      const target = resolveContainedPath(local.botDir, event.path)
+      if (!target) continue
+      let stat
+      try {
+        stat = lstatSync(target)
+      } catch {
+        continue
+      }
+      if (stat.isSymbolicLink()) continue
+      if (!stat.isFile() && !stat.isDirectory()) continue
+      const localFiles = localFilesUnder(local.botDir, event.path)
+      const localFileCount = localFiles.length
+      let newOrModifiedCount = 0
+      if (event.coarse === true) {
+        newOrModifiedCount = localFileCount
+      } else {
+        const expected = new Map(event.files.map((file) => [file.relPath, file.sha256]))
+        for (const file of localFiles) {
+          const expectedSha = expected.get(file.relPath)
+          if (expectedSha === undefined) {
+            newOrModifiedCount += 1
+            continue
+          }
+          try {
+            const digest = await hashFile(file.absPath)
+            if (digest.sha256 !== expectedSha) newOrModifiedCount += 1
+          } catch {
+            newOrModifiedCount += 1
+          }
+        }
+      }
+      prompts.push({
+        path: event.path,
+        cleanupId: event.cleanupId,
+        cleanedAt: event.cleanedAt,
+        localFileCount,
+        newOrModifiedCount,
+        safe: newOrModifiedCount === 0 && event.coarse !== true,
+        coarse: event.coarse === true,
+      })
+    }
+    prompts.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    return prompts
+  }
+
+  const normalizeScopePatch = (
+    input: { include?: string[]; exclude?: string[] },
+    current: SyncScope,
+  ): SyncScope => {
+    try {
+      return normalizeScope({
+        include: input.include === undefined ? current.include : input.include,
+        exclude: input.exclude === undefined ? current.exclude : input.exclude,
+      })
+    } catch (error) {
+      if (error instanceof ScopeError) {
+        throw plannerError('invalid_params', `同步范围规则不合法：${error.message}`)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Every regular file under one requested remote path that is currently outside the scope: either a
+   * red-line name or a path the scope does not include. Symlinks and `.git` are never collected.
+   */
+  const collectRemoteResidueFiles = (
+    git: GitEngine,
+    remoteDir: string,
+    localScope: SyncScope,
+    requestedPath: string,
+    alreadyCollected: Set<string>,
+  ): { relPath: string; repoPath: string; absolute: string }[] => {
+    const filesRoot = `${remoteDir}/files`
+    const found: { relPath: string; repoPath: string; absolute: string }[] = []
+    for (const repoPath of git.listFiles(filesRoot)) {
+      if (!repoPath.startsWith(`${filesRoot}/`)) continue
+      const relPath = repoPath.slice(`${filesRoot}/`.length)
+      if (relPath !== requestedPath && !relPath.startsWith(`${requestedPath}/`)) continue
+      if (alreadyCollected.has(repoPath)) continue
+      if (!validatePortableRelPath(relPath).ok) continue
+      if (isPathInScope(relPath, localScope) && !isExcludedPath(relPath)) continue
+      const absolute = resolveContainedPath(git.cacheDir, repoPath)
+      if (!absolute) continue
+      let stat
+      try {
+        stat = lstatSync(absolute)
+      } catch {
+        continue
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) continue
+      found.push({ relPath, repoPath, absolute })
+    }
+    found.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+    return found
   }
 
   /**
@@ -894,6 +1185,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     snapshot: LocalSnapshot,
     warnings: string[],
     git: GitEngine | null,
+    effectiveScopes: Map<string, SyncScope>,
   ): Promise<LocalBotView[]> => {
     // The repository's own `.gitignore` is the one both machines share, so it also governs the local
     // scan; a Bot's own `.gitignore` files are picked up by the walk itself.
@@ -916,6 +1208,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         continue
       }
       const identity = computeBotIdentity(typeof bot.name === 'string' ? bot.name : bot.folder, soul)
+      const scope = effectiveScopes.get(identity.identityKey) ?? readScopeEntry(scopeStoreFile, identity.identityKey).local
       const mcpRaw = readJsonFile(join(botDir, '.orca', 'bot-tools.json'))
       const syncHeaders = readSyncHeadersForFolder(syncHeadersFile, bot.folder)
       const mcpSync = toSyncMcpConfig(mcpRaw, { syncHeaders })
@@ -931,7 +1224,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         }
       }
       const meta = metaFromRecord(bot)
-      const files = await scanSyncableFiles(botDir, scanOptions)
+      const files = await scanSyncableFiles(botDir, { ...scanOptions, scope })
+      const unsynced = scanUnsyncedCandidates(botDir, scope)
       views.push({
         identityKey: identity.identityKey,
         name: identity.name,
@@ -952,6 +1246,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         localHttpServers: localHttpServersOf(mcpRaw, syncHeaders),
         updatedAt: new Date(newestSyncMtime(botDir, files, soulFile, now())).toISOString(),
         metadataMissing: botMetadataMissing(options.botsRoot, botDir, String(bot.id)),
+        scope: copyScope(scope),
+        unsynced: { total: unsynced.total, groups: unsynced.groups },
       })
     }
     return views
@@ -985,6 +1281,14 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         ? normalizeSyncMcpConfig(parseJsonText(mcpRaw))
         : { schemaVersion: 1, servers: [] }
       const files: RemoteFileMeta[] = []
+      // The manifest keeps the remote's own rule set (so `scopeDiffOf` can see a two-sided change),
+      // but classification uses the reconciled local-effective scope: a local exclude not yet pushed
+      // must surface remote files as residue, and a local include not yet pushed must surface them as
+      // ordinary file differences instead of a residue banner.
+      const scope = parseScope(manifest.syncScope)
+      const effectiveScope = reconcileScope(identity.identityKey, scope)
+      const residueGroups = new Map<string, ResidueGroup>()
+      let residueTotal = 0
       const filesDir = `${dir}/files`
       const listed = git.listFiles(filesDir)
       // A history that once committed `__pycache__/*.pyc` must stop polluting the diff. The very same
@@ -1008,10 +1312,32 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       }
       for (const relPath of listed) {
         const relative = relPath.slice(`${filesDir}/`.length)
-        if (!isSafeRelPath(relative)) continue
-        if (isIgnoredPath(layers, relative, false)) continue
+        if (!validatePortableRelPath(relative).ok) continue
+        // Red lines and dedicated-channel names are never listed nor offered as residue.
+        if (isExcludedPath(relative)) continue
         const absolute = resolveContainedPath(git.cacheDir, relPath)
-        if (!absolute || !existsSync(absolute)) continue
+        if (!absolute) continue
+        let stat
+        try {
+          stat = lstatSync(absolute)
+        } catch {
+          continue
+        }
+        if (stat.isSymbolicLink() || !stat.isFile()) continue
+        if (!isPathInScope(relative, effectiveScope)) {
+          residueTotal += 1
+          const top = topLevelOf(relative)
+          const kind: ResidueGroup['kind'] = relative === top ? 'file' : 'dir'
+          const existing = residueGroups.get(top)
+          if (existing) {
+            existing.fileCount += 1
+            existing.totalBytes += stat.size
+          } else {
+            residueGroups.set(top, { path: top, kind, fileCount: 1, totalBytes: stat.size })
+          }
+          continue
+        }
+        if (isIgnoredPath(layers, relative, false)) continue
         let digest
         try {
           digest = await hashFile(absolute)
@@ -1026,6 +1352,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           ...(digest.normalizedTextSha256 ? { normalizedTextSha256: digest.normalizedTextSha256 } : {}),
         })
       }
+      const cleanupLog = parseCleanupLog(git.readFile(`${dir}/cleanup.json`))
       views.push({
         identityKey: identity.identityKey,
         name: identity.name,
@@ -1038,6 +1365,12 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         avatar: avatarFromManifest(manifest.avatar),
         files,
         mcp,
+        scope,
+        residue: {
+          total: residueTotal,
+          groups: [...residueGroups.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+        },
+        cleanupLog,
       })
     }
     return views
@@ -1053,8 +1386,16 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         warnings.push(`无法读取本机 Bot 注册表：${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    const localViews = snapshot ? await readLocalBots(snapshot, warnings, git) : []
     const remoteViews = git ? await readRemoteBots(git, value) : []
+    const remoteScopeByKey = new Map<string, SyncScope>()
+    for (const remote of remoteViews) {
+      if (!remoteScopeByKey.has(remote.identityKey)) remoteScopeByKey.set(remote.identityKey, remote.scope)
+    }
+    const effectiveScopes = new Map<string, SyncScope>()
+    for (const [key, remoteScope] of remoteScopeByKey) {
+      effectiveScopes.set(key, reconcileScope(key, remoteScope))
+    }
+    const localViews = snapshot ? await readLocalBots(snapshot, warnings, git, effectiveScopes) : []
     // Group both sides by the name-only identity so a duplicate can never silently overwrite another
     // entry: every local folder and remote dir that shares an identity is kept and reported together.
     const localByKey = new Map<string, LocalBotView[]>()
@@ -1237,6 +1578,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     pendingOps: PendingOp[],
     counts: { soulHunks: number; filesChanged: number; metaFields: number; avatarChanged: boolean; mcpServers: number },
     conflictActive: boolean,
+    scopeChanged: boolean,
   ): BotSyncStatus => {
     if (pair.duplicate) return 'duplicate'
     const pending = pendingFor(pendingOps, pair.identityKey)
@@ -1252,7 +1594,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         counts.filesChanged > 0 ||
         counts.metaFields > 0 ||
         counts.avatarChanged ||
-        counts.mcpServers > 0
+        counts.mcpServers > 0 ||
+        scopeChanged
       return anyDiff ? 'modified' : 'synced'
     }
     return pair.local ? 'local-only' : 'remote-only'
@@ -1279,6 +1622,10 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             mcpServers: mcpDiffs(pair, magpie).length,
           }
       const pending = pendingFor(pendingOps, pair.identityKey)
+      const scopeDiff = scopeDiffOf(pair.identityKey, pair.remote)
+      const cleanupPrompts = isDuplicate
+        ? []
+        : await cleanupPromptsOf(pair, scopeDiff.local)
       items.push({
         identityKey: pair.identityKey,
         name,
@@ -1286,7 +1633,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         specialty,
         presence: pair.local && pair.remote ? 'both' : pair.local ? 'local-only' : 'remote-only',
         enabledLocally: pair.local !== null,
-        status: statusOf(pair, pendingOps, counts, state.conflict.active),
+        status: statusOf(pair, pendingOps, counts, state.conflict.active, scopeDiff.changed),
         ...(pair.duplicate ? { duplicate: pair.duplicate } : {}),
         ...(!isDuplicate && pair.local ? { localBotId: pair.local.botId, localFolder: pair.local.folder } : {}),
         ...(!isDuplicate && pair.remote ? { remoteSlug: pair.remote.slug } : {}),
@@ -1294,6 +1641,9 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         diffCounts: counts,
         ...(!isDuplicate && pair.local ? { localHttpMcpCount: pair.local.localHttpServers.length } : {}),
         ...(pending ? { pendingOpId: pending.id, pendingOpKind: pending.kind } : {}),
+        residueCount: pair.remote?.residue.total ?? 0,
+        unsyncedCount: pair.local?.unsynced.total ?? 0,
+        localOldCopyCount: cleanupPrompts.length,
       })
     }
     items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -1493,6 +1843,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     meta: BotSyncMeta,
     avatar: AvatarDescriptor,
     avatarSha: string | null,
+    scope: SyncScope,
   ): Record<string, unknown> => {
     const identity = computeBotIdentity(pair.local?.name ?? pair.remote?.name ?? '', soul)
     return {
@@ -1512,6 +1863,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         revision: avatar.revision,
         ...(avatar.kind === 'upload' && avatarSha ? { file: 'avatar.png', sha256: avatarSha } : {}),
       },
+      syncScope: scope,
       updatedAt: new Date(now()).toISOString(),
     }
   }
@@ -1527,11 +1879,12 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     avatarSource: string | null,
     avatarSha: string | null,
     keepAvatarFile: boolean,
+    scope: SyncScope,
   ): void => {
     git.writeFile(`${dir}/SOUL.md`, soul)
     git.writeFile(
       `${dir}/manifest.json`,
-      `${JSON.stringify(manifestFor(pair, soul, meta, avatar, avatar.kind === 'upload' ? avatarSha : null), null, 2)}\n`,
+      `${JSON.stringify(manifestFor(pair, soul, meta, avatar, avatar.kind === 'upload' ? avatarSha : null, scope), null, 2)}\n`,
     )
     if (avatarSource) git.copyFileTo(`${dir}/avatar.png`, avatarSource)
     else if (!keepAvatarFile) git.removePath(`${dir}/avatar.png`)
@@ -1629,6 +1982,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           ? diffSoul(pair.local.soul, pair.remote.soul)
           : { identical: true, eolOnlyDifference: false, hasBareCrWarning: false, hunks: [] }
       const files = fileDiffItems(pair)
+      const scopeDiff = scopeDiffOf(pair.identityKey, pair.remote)
+      const cleanupPrompts = await cleanupPromptsOf(pair, scopeDiff.local)
       const payload: DiffOverviewPayload = {
         identityKey: pair.identityKey,
         name: pair.local?.name ?? pair.remote?.name ?? '',
@@ -1653,8 +2008,36 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           remote: pair.remote?.avatar ?? { ...EMPTY_AVATAR },
         },
         mcp: { items: mcpDiffs(pair, magpie), magpie, localHttpServers: pair.local?.localHttpServers ?? [] },
+        scope: { summary: scopeSummary(scopeDiff.local), diff: scopeDiff },
+        unsynced: {
+          total: pair.local?.unsynced.total ?? 0,
+          groups: pair.local?.unsynced.groups ?? [],
+        },
+        residue: {
+          total: pair.remote?.residue.total ?? 0,
+          groups: pair.remote?.residue.groups ?? [],
+        },
+        cleanupPrompts,
       }
       return trimToBudget(payload, (value) => {
+        if (value.cleanupPrompts.length > 1) {
+          value.cleanupPrompts = value.cleanupPrompts.slice(0, Math.floor(value.cleanupPrompts.length / 2))
+          return true
+        }
+        if (value.residue.groups.length > 1) {
+          value.residue = {
+            total: value.residue.total,
+            groups: value.residue.groups.slice(0, Math.floor(value.residue.groups.length / 2)),
+          }
+          return true
+        }
+        if (value.unsynced.groups.length > 1) {
+          value.unsynced = {
+            total: value.unsynced.total,
+            groups: value.unsynced.groups.slice(0, Math.floor(value.unsynced.groups.length / 2)),
+          }
+          return true
+        }
         if (value.files.items.length > 1) {
           value.files.items = value.files.items.slice(0, Math.floor(value.files.items.length / 2))
           value.files.limit = value.files.items.length
@@ -2129,6 +2512,13 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         const warnings: string[] = []
         let hotAppliedCount = 0
         const report = progressReporter(jobId)
+        const scopeDiff = scopeDiffOf(pair.identityKey, pair.remote)
+        const scopeChoice = input.scopeChoices ?? 'skip'
+        const localScope = copyScope(scopeDiff.local)
+        const remoteScope = copyScope(scopeDiff.remote)
+        const remoteScopeTarget = scopeChoice === 'local-to-remote' ? copyScope(localScope) : copyScope(remoteScope)
+        const scopeRemoteChanged =
+          scopeChoice === 'local-to-remote' && !scopesEqual(localScope, remoteScope)
 
         for (const relPath of Object.keys(input.fileChoices ?? {})) {
           if (!isSafeRelPath(relPath)) {
@@ -2393,7 +2783,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             remoteMetaChanged ||
             remoteAvatarChanged ||
             remoteFileOps.length > 0 ||
-            remoteMcpChanged
+            remoteMcpChanged ||
+            scopeRemoteChanged
           if (remoteChanged) {
             const name = pair.local.name || pair.remote.name
             const nextIdentity = computeBotIdentity(name, remoteSoul)
@@ -2414,6 +2805,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
               remoteAvatarSource,
               remoteAvatarSha,
               keepRemoteAvatarFile,
+              remoteScopeTarget,
             )
             for (const operation of remoteFileOps) {
               if (operation.sourcePath) git.copyFileTo(`${dir}/files/${operation.relPath}`, operation.sourcePath)
@@ -2427,6 +2819,14 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             remotePushedSha = pushed.sha
           }
           applyHeaderOps(pair.local.folder, pushedHeaderOps, droppedRemoteServers)
+        }
+
+        if (pair.remote) {
+          if (scopeChoice === 'remote-to-local') {
+            writeScopeEntry(scopeStoreFile, pair.identityKey, { local: remoteScope, baseline: remoteScope })
+          } else if (scopeChoice === 'local-to-remote' && git && pair.local) {
+            writeScopeEntry(scopeStoreFile, pair.identityKey, { baseline: localScope })
+          }
         }
 
         invalidate()
@@ -2498,6 +2898,10 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           if (Object.keys(headers).length > 0) setOwnKey(createdHeaders, server.name, headers)
         }
         replaceSyncHeadersForFolder(syncHeadersFile, folder, createdHeaders)
+        writeScopeEntry(scopeStoreFile, pair.identityKey, {
+          local: pair.remote.scope,
+          baseline: pair.remote.scope,
+        })
         for (const copy of copies) copyIntoBotDir(botDir, copy.relPath, copy.sourcePath)
         stagePendingCreate(botDir, pair.remote.name)
         const op: PendingOp = {
@@ -2539,6 +2943,8 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const record = snapshot?.bots.find((bot) => bot.id === pair.local?.botId)
       if (record && typeof record.folderWorkspaceId === 'string') op.folderWorkspaceId = record.folderWorkspaceId
       saveQueue(queuePath, enqueueOp(ops, op, { stagedDirOf }))
+      deleteScopeEntry(scopeStoreFile, pair.identityKey)
+      deleteCleanupAcksForIdentity(cleanupAckFile, pair.identityKey)
       invalidate()
       return {
         ok: true as const,
@@ -2566,6 +2972,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
             ? localAvatarFile
             : null
         const avatarSha = avatarSource ? (await hashFile(avatarSource)).sha256 : null
+        const localScope = readScopeEntry(scopeStoreFile, pair.local.identityKey).local
         writeRemoteBot(
           git,
           pair,
@@ -2577,6 +2984,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           avatarSource,
           avatarSha,
           false,
+          localScope,
         )
         for (const file of pair.local.files) {
           if (!isSafeRelPath(file.relPath)) continue
@@ -2589,6 +2997,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
         )
         // Only a push that really landed may claim these headers locally.
         applyHeaderOps(pair.local.folder, publishedHeaderOps(pair.local.mcp.servers), [])
+        writeScopeEntry(scopeStoreFile, pair.identityKey, { local: localScope, baseline: localScope })
         invalidate()
         return {
           remoteSlug: slug,
@@ -2614,9 +3023,295 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           `bot-sync: remove ${pair.remote.name} from the repository`,
           progressReporter(jobId),
         )
+        deleteScopeEntry(scopeStoreFile, pair.identityKey)
+        deleteCleanupAcksForIdentity(cleanupAckFile, pair.identityKey)
         invalidate()
         return { pushedSha: pushed.sha ?? '', bots: await buildList(await probeMagpie()) }
       })
+    },
+
+    async setScope(input) {
+      const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+      if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识')
+      await findPair(identityKey, { clone: false })
+      const current = readScopeEntry(scopeStoreFile, identityKey).local
+      const next = normalizeScopePatch(input, current)
+      if (!scopesEqual(current, next)) writeLocalScope(scopeStoreFile, identityKey, next)
+      invalidate()
+      return {
+        ok: true as const,
+        scope: next,
+        summary: scopeSummary(next),
+        bots: await buildList(await probeMagpie(), false),
+      }
+    },
+
+    async getUnsyncedPage(input) {
+      const pair = await findPair(input.identityKey, { clone: false })
+      const offset = Math.max(0, Math.trunc(Number.isFinite(input.offset) ? input.offset : 0))
+      const limit = Math.min(
+        MAX_UNSYNCED_PAGE_LIMIT,
+        Math.max(1, Math.trunc(Number.isFinite(input.limit) ? input.limit : MAX_UNSYNCED_PAGE_LIMIT)),
+      )
+      if (!pair.local) return { total: 0, offset, limit, items: [] }
+      let filterPath: string | null = null
+      if (input.path !== undefined) {
+        if (typeof input.path !== 'string' || !validatePortableRelPath(input.path).ok) {
+          throw plannerError('invalid_params', '未同步目录路径不合法')
+        }
+        filterPath = input.path
+      }
+      const scope = readScopeEntry(scopeStoreFile, pair.identityKey).local
+      const allFiles = listUnsyncedFiles(pair.local.botDir, scope)
+      const files = filterPath
+        ? allFiles.filter(
+            (file) => file.relPath === filterPath || file.relPath.startsWith(`${filterPath}/`),
+          )
+        : allFiles
+      const items = files.slice(offset, offset + limit)
+      return trimToBudget(
+        { total: files.length, offset, limit, items },
+        (value) => {
+          if (value.items.length <= 1) return false
+          value.items = value.items.slice(0, Math.floor(value.items.length / 2))
+          return true
+        },
+      )
+    },
+
+    async cleanResidue(input) {
+      const jobId = nextJobId()
+      const value = config()
+      return runJob(jobId, async () => {
+        if (input?.confirm !== true) {
+          throw plannerError('invalid_params', '清理云端旧副本需要二次确认')
+        }
+        const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+        if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识')
+        if (!Array.isArray(input.paths) || input.paths.length === 0) {
+          throw plannerError('invalid_params', '没有指定要清理的云端旧副本路径')
+        }
+        const pair = await findPair(identityKey)
+        if (!pair.remote) throw plannerError('invalid_params', '云端不存在该 Bot，无法清理云端旧副本')
+        const git = await getEngine(value)
+        if (!git) throw plannerError('invalid_params', 'GitHub 仓库尚未配置')
+        const scopeDiff = scopeDiffOf(identityKey, pair.remote)
+        if (scopeDiff.conflict) {
+          throw plannerError('invalid_params', '请先解决规则冲突再清理云端旧副本')
+        }
+        const localScope = copyScope(scopeDiff.local)
+        const requestedPaths: string[] = []
+        for (const rawPath of input.paths) {
+          if (typeof rawPath !== 'string' || !validatePortableRelPath(rawPath).ok) {
+            throw plannerError('invalid_params', `云端旧副本路径不合法：${String(rawPath)}`)
+          }
+          const segments = rawPath.split('/')
+          if (segments.includes('.git')) {
+            throw plannerError('invalid_params', `禁止清理 Git 元数据：${rawPath}`)
+          }
+          if (isPathInScope(rawPath, localScope) && !isExcludedPath(rawPath)) {
+            throw plannerError('invalid_params', `${rawPath} 仍在同步范围内，无需作为云端旧副本清理`)
+          }
+          const target = resolveContainedPath(git.cacheDir, `${pair.remote.dir}/files/${rawPath}`)
+          if (!target) {
+            throw plannerError('invalid_params', `${rawPath} 超出仓库缓存或经过符号链接，无法清理`)
+          }
+          if (!requestedPaths.includes(rawPath)) requestedPaths.push(rawPath)
+        }
+        const report = progressReporter(jobId)
+        let cleanupLog = pair.remote.cleanupLog
+        const removed: string[] = []
+        const cleanupIds: Record<string, string> = {}
+        const removeRepoPaths: string[] = []
+        const collected = new Set<string>()
+        for (const requestedPath of requestedPaths) {
+          const files = collectRemoteResidueFiles(git, pair.remote.dir, localScope, requestedPath, collected)
+          if (files.length === 0) continue
+          const eventFiles: CleanupEventFile[] = []
+          let totalBytes = 0
+          for (const file of files) {
+            collected.add(file.repoPath)
+            removeRepoPaths.push(file.repoPath)
+            const digest = await hashFile(file.absolute)
+            totalBytes += digest.size
+            eventFiles.push({ relPath: file.relPath, sha256: digest.sha256, size: digest.size })
+          }
+          const cleanupId = globalThis.crypto.randomUUID()
+          const event: CleanupEvent = boundCleanupEvent({
+            cleanupId,
+            cleanedAt: new Date(now()).toISOString(),
+            path: requestedPath,
+            fileCount: eventFiles.length,
+            totalBytes,
+            files: eventFiles,
+          })
+          cleanupLog = upsertCleanupEvent(cleanupLog, event)
+          removed.push(requestedPath)
+          cleanupIds[requestedPath] = cleanupId
+        }
+        const scopeWillChange = !scopesEqual(localScope, pair.remote.scope)
+        if (removeRepoPaths.length === 0 && !scopeWillChange) {
+          writeScopeEntry(scopeStoreFile, identityKey, { local: localScope, baseline: localScope })
+          invalidate()
+          return { removed, cleanupIds, bots: await buildList(await probeMagpie()) }
+        }
+        const manifestPath = `${pair.remote.dir}/manifest.json`
+        const manifestRaw = git.readFile(manifestPath)
+        const manifest = parseJsonText(manifestRaw ?? '')
+        if (!isObject(manifest)) {
+          throw plannerError('action_failed', '远端 manifest.json 无法解析，未执行清理')
+        }
+        const writeFiles: Record<string, string> = {
+          [manifestPath]: `${JSON.stringify({ ...manifest, syncScope: localScope }, null, 2)}\n`,
+        }
+        if (removed.length > 0) {
+          writeFiles[`${pair.remote.dir}/cleanup.json`] = serializeCleanupLog(cleanupLog)
+        }
+        await git.applyRemoteCleanupAndPush(
+          {
+            botDir: pair.remote.dir,
+            removePaths: removeRepoPaths,
+            writeFiles,
+            message: `bot-sync: 清理「${pair.remote.name}」的云端旧副本`,
+          },
+          report,
+        )
+        writeScopeEntry(scopeStoreFile, identityKey, { local: localScope, baseline: localScope })
+        for (const path of removed) {
+          writeCleanupAck(cleanupAckFile, identityKey, path, cleanupIds[path])
+        }
+        invalidate()
+        return { removed, cleanupIds, bots: await buildList(await probeMagpie()) }
+      })
+    },
+
+    async includeResidue(input) {
+      const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+      if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识')
+      if (!Array.isArray(input.paths) || input.paths.length === 0) {
+        throw plannerError('invalid_params', '没有指定要纳入同步的路径')
+      }
+      await findPair(identityKey, { clone: false })
+      const current = readScopeEntry(scopeStoreFile, identityKey).local
+      let normalizedPaths: string[]
+      try {
+        normalizedPaths = normalizeScope({ include: input.paths, exclude: [] }).include
+      } catch (error) {
+        if (error instanceof ScopeError) {
+          throw plannerError('invalid_params', `同步范围规则不合法：${error.message}`)
+        }
+        throw error
+      }
+      const nextExclude = current.exclude.filter(
+        (entry) => !normalizedPaths.some((path) => path === entry || path.startsWith(`${entry}/`)),
+      )
+      const next = normalizeScope({
+        include: [...current.include, ...normalizedPaths],
+        exclude: nextExclude,
+      })
+      if (!scopesEqual(current, next)) writeLocalScope(scopeStoreFile, identityKey, next)
+      invalidate()
+      return {
+        ok: true as const,
+        scope: next,
+        summary: scopeSummary(next),
+        bots: await buildList(await probeMagpie(), false),
+      }
+    },
+
+    async cleanLocalOldCopy(input) {
+      if (input?.confirm !== true) {
+        throw plannerError('invalid_params', '清理本机旧副本需要二次确认')
+      }
+      const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+      if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识')
+      const relPath = typeof input?.path === 'string' ? input.path : ''
+      if (!validatePortableRelPath(relPath).ok) {
+        throw plannerError('invalid_params', '清理路径不是合法的相对路径')
+      }
+      if (isExcludedPath(relPath)) {
+        throw plannerError('invalid_params', '系统红线路径不可作为旧副本清理')
+      }
+      const pair = await findPair(identityKey, { clone: false })
+      if (!pair.local) throw plannerError('invalid_params', '该 Bot 没有本机目录，无法清理本机旧副本')
+      const scope = readScopeEntry(scopeStoreFile, identityKey).local
+      if (isPathInScope(relPath, scope)) {
+        throw plannerError('invalid_params', '该路径仍在同步范围内，不能作为本机旧副本清理')
+      }
+      if (mayContainScopedPath(relPath, scope)) {
+        throw plannerError('invalid_params', '该路径或其下仍有同步范围内的路径，不能整体清理')
+      }
+      const target = resolveContainedPath(pair.local.botDir, relPath)
+      if (!target) {
+        throw plannerError('invalid_params', '清理路径超出 Bot 目录或经过符号链接')
+      }
+      let stat
+      try {
+        stat = lstatSync(target)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          const event = pair.remote ? ownEvent(pair.remote.cleanupLog, relPath) : null
+          if (event) writeCleanupAck(cleanupAckFile, identityKey, relPath, event.cleanupId)
+          invalidate()
+          return {
+            ok: true as const,
+            removed: false,
+            path: relPath,
+            bots: await buildList(await probeMagpie(), false),
+          }
+        }
+        throw plannerError(
+          'action_failed',
+          `无法读取要清理的本机路径：${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      if (stat.isSymbolicLink()) {
+        throw plannerError('invalid_params', '清理目标不能是符号链接')
+      }
+      if (!stat.isFile() && !stat.isDirectory()) {
+        throw plannerError('invalid_params', '清理目标不是普通文件或目录')
+      }
+      if (stat.isDirectory()) {
+        const inside = localFilesUnder(pair.local.botDir, relPath)
+        if (inside.some((file) => isPathInScope(file.relPath, scope))) {
+          throw plannerError('invalid_params', '该路径下仍有同步范围内的文件，不能整体清理')
+        }
+      }
+      try {
+        rmSync(target, { recursive: true, force: true })
+      } catch (error) {
+        throw plannerError(
+          'action_failed',
+          `清理本机旧副本失败：${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      const event = pair.remote ? ownEvent(pair.remote.cleanupLog, relPath) : null
+      if (event) writeCleanupAck(cleanupAckFile, identityKey, relPath, event.cleanupId)
+      invalidate()
+      return {
+        ok: true as const,
+        removed: true,
+        path: relPath,
+        bots: await buildList(await probeMagpie(), false),
+      }
+    },
+
+    async keepLocalOldCopy(input) {
+      const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+      if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识')
+      const relPath = typeof input?.path === 'string' ? input.path : ''
+      if (!validatePortableRelPath(relPath).ok) {
+        throw plannerError('invalid_params', '保留路径不是合法的相对路径')
+      }
+      if (isExcludedPath(relPath)) {
+        throw plannerError('invalid_params', '系统红线路径不可作为旧副本保留标记')
+      }
+      const cleanupId = typeof input?.cleanupId === 'string' ? input.cleanupId : ''
+      if (!cleanupId) throw plannerError('invalid_params', '缺少清理事件标识')
+      await findPair(identityKey, { clone: false })
+      writeCleanupAck(cleanupAckFile, identityKey, relPath, cleanupId)
+      invalidate()
+      return { ok: true as const, bots: await buildList(await probeMagpie(), false) }
     },
 
     async resolveConflict(input) {

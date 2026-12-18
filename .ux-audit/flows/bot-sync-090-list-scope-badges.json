@@ -1,0 +1,48 @@
+{
+  "name": "bot-sync-090-list-scope-badges",
+  "description": "Issue #9 总列表卡片非阻塞徽标（云端未同步历史文件 / 本机未同步文件 / 本机已清理旧副本），零计数 Bot 不渲染占位。基于 ?scenario=list-scope-badges，以 vars.baseUrl 运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 list-scope-badges 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=list-scope-badges&theme=light"
+    },
+    {
+      "name": "等待内置驱动完成完整交互",
+      "action": "wait",
+      "ms": 3600
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "text": "云端含"
+      }
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": ".bs-bot-scope-badges"
+      }
+    },
+    {
+      "name": "无溢出 / 无控制台错误 / 无截断",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "truncation"
+      ]
+    }
+  ]
+}

@@ -15,14 +15,18 @@ import type {
   PanelState,
 } from './state.ts'
 import {
+  UNSYNCED_PAGE_SIZE,
   createInitialState,
   hasFormErrors,
   listAvatarKey,
   reduce,
+  selectCleanupGate,
   selectDuplicateActionSummary,
   selectDuplicateResolvedNotice,
   selectDuplicateSubmitGate,
   selectManualPort,
+  selectResidueCleanGate,
+  selectResidueCleanedNotice,
   selectSubmitGate,
   validateConfigForm,
   validateHeaderRows,
@@ -37,7 +41,7 @@ const LONG_JOB_TIMEOUT_MS = 120_000
 /** Four avatar requests at a time: enough to fill a list quickly, few enough to stay polite. */
 const LIST_AVATAR_CONCURRENCY = 4
 
-type JobKind = 'refresh' | 'apply' | 'publish' | 'delete-remote' | 'conflict' | 'duplicate'
+type JobKind = 'refresh' | 'apply' | 'publish' | 'delete-remote' | 'conflict' | 'duplicate' | 'residue'
 type JobLike = SyncJobEnvelope
 type ApplyResult = { hotAppliedCount?: number; remotePushedSha?: string | null; queuedColdOpsCount?: number; warnings?: string[] }
 
@@ -57,6 +61,8 @@ const listAvatarUrls = new Map<string, string>()
 const listAvatarQueue: (() => Promise<void>)[] = []
 const listAvatarInFlight = new Set<string>()
 let listAvatarRunning = 0
+/** Guards scope edits against a slow response overwriting a newer one. */
+let scopeRequestId = 0
 /** The control that opened whichever modal is open; focus returns to it when it closes. */
 let modalTrigger: HTMLElement | null = null
 /** The same control's stable `data-focus-key`, which survives the re-render that destroys the node. */
@@ -350,6 +356,9 @@ function startPolling(kind: JobKind | null, jobId: string): void {
         // verify instead of promising the remote is untouched.
         dispatch({ type: 'duplicate/error', message: describeError(error).message, rolledBack: false })
       }
+      if (kind === 'residue') {
+        dispatch({ type: 'residue/clean-failed', message: describeError(error).message, rolledBack: false })
+      }
     }
   }
   pollTimer = window.setTimeout(tick, JOB_POLL_MS)
@@ -366,6 +375,10 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
     if (kind === 'duplicate') {
       // The duplicate view owns its own error bar: it promises the rollback and offers a retry.
       dispatch({ type: 'duplicate/error', message: failure.message, rolledBack: job.error?.rolledBack === true })
+      return
+    }
+    if (kind === 'residue') {
+      dispatch({ type: 'residue/clean-failed', message: failure.message, rolledBack: job.error?.rolledBack === true })
       return
     }
     dispatch({
@@ -404,6 +417,17 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
     await loadBootstrap(false)
     return
   }
+  if (kind === 'residue') {
+    const result = job.result as { removed?: string[]; bots?: BotListItem[] } | undefined
+    const identityKey = state.diff?.identityKey ?? null
+    const removed = result?.removed ?? []
+    dispatch({ type: 'residue/cleaned', removed, ...(result?.bots ? { bots: result.bots } : {}) })
+    const cleanedNotice = selectResidueCleanedNotice(removed.length)
+    notice(cleanedNotice.tone, cleanedNotice.text)
+    await loadBootstrap(false)
+    if (identityKey && state.diff?.identityKey === identityKey) await loadOverview(identityKey)
+    return
+  }
   const messages: Record<JobKind, string> = {
     refresh: '已刷新远端与本机差异。',
     apply: '已应用所选变更。',
@@ -411,6 +435,7 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
     'delete-remote': '已从远端仓库移除该 Bot。',
     conflict: '已重新拉取远端最新状态。',
     duplicate: '已清理多余云端副本。',
+    residue: '云端旧副本已清理，本机文件已保留。',
   }
   notice('success', kind ? messages[kind] : '后台同步任务已完成。')
   await loadBootstrap(false)
@@ -443,6 +468,10 @@ async function runJob(
     const described = describeError(error)
     if (kind === 'duplicate') {
       dispatch({ type: 'duplicate/error', message: described.message, rolledBack: false })
+      return
+    }
+    if (kind === 'residue') {
+      dispatch({ type: 'residue/clean-failed', message: described.message, rolledBack: false })
       return
     }
     dispatch({ type: 'error', error: { ...described, retry: kind === 'refresh' ? 'refresh' : undefined } })
@@ -724,6 +753,161 @@ async function togglePreview(relPath: string): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- sync scope, unsynced, residue, 2A cleanup
+
+function applyScopeRule(
+  action: Extract<PanelAction, { type: 'scope/include' | 'scope/exclude' | 'scope/reset' }>,
+): void {
+  const before = state.diff?.scope
+  if (!before || !before.available) return
+  const signature = (scope: { include: string[]; exclude: string[] }): string =>
+    `${JSON.stringify(scope.include)}|${JSON.stringify(scope.exclude)}`
+  const previous = signature(before)
+  dispatch(action)
+  const after = state.diff?.scope
+  if (!after || !after.available) return
+  // A local validation error leaves the rules untouched: no request to send.
+  if (signature(after) === previous) return
+  void saveScope()
+}
+
+async function saveScope(): Promise<void> {
+  const diff = state.diff
+  if (!diff || !diff.scope.available) return
+  const identityKey = diff.identityKey
+  const include = [...diff.scope.include]
+  const exclude = [...diff.scope.exclude]
+  const requestId = ++scopeRequestId
+  try {
+    const result = await ask('scope.set', { identityKey, include, exclude })
+    if (requestId !== scopeRequestId || state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'scope/saved', scope: result.scope, summary: result.summary, bots: result.bots })
+    await loadOverview(identityKey)
+  } catch (error) {
+    if (requestId !== scopeRequestId || state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'scope/failed', message: describeError(error).message })
+  }
+}
+
+async function loadUnsyncedPage(path: string, offset: number): Promise<void> {
+  const diff = state.diff
+  if (!diff) return
+  const identityKey = diff.identityKey
+  dispatch({ type: 'unsynced/detail-loading', path, offset })
+  try {
+    const page = await ask('scope.getUnsyncedPage', {
+      identityKey,
+      ...(path ? { path } : {}),
+      offset,
+      limit: UNSYNCED_PAGE_SIZE,
+    })
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'unsynced/detail-page', path, page })
+  } catch (error) {
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'unsynced/detail-failed', path, message: describeError(error).message })
+  }
+}
+
+function toggleUnsyncedDetail(path: string): void {
+  const diff = state.diff
+  if (!diff || !path) return
+  if (diff.unsynced.detail?.path === path) {
+    dispatch({ type: 'unsynced/detail-close' })
+    return
+  }
+  void loadUnsyncedPage(path, 0)
+}
+
+function openResidueConfirm(paths: string[]): void {
+  dispatch({ type: 'residue/confirm-open', paths })
+}
+
+function submitResidueClean(paths: string[]): void {
+  const diff = state.diff
+  if (!diff || !diff.residue.available) return
+  if (paths.length === 0) return
+  if (state.job?.status === 'running' || diff.residue.submitting) return
+  const identityKey = diff.identityKey
+  dispatch({ type: 'residue/submitting', submitting: true, paths })
+  void runJob(
+    'residue',
+    () =>
+      ask(
+        'residue.clean',
+        { identityKey, paths, confirm: true },
+        { timeoutMs: LONG_JOB_TIMEOUT_MS },
+      ),
+    '正在清理云端旧副本并推送…',
+  )
+}
+
+async function includeResiduePath(path: string): Promise<void> {
+  const diff = state.diff
+  if (!diff || !path) return
+  const identityKey = diff.identityKey
+  dispatch({ type: 'residue/including', path, including: true })
+  try {
+    const result = await ask('residue.include', { identityKey, paths: [path] })
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({
+      type: 'residue/included',
+      path,
+      scope: result.scope,
+      summary: result.summary,
+      bots: result.bots,
+    })
+    notice('success', `已保留云端旧副本并纳入同步范围：${path}。`)
+    await loadOverview(identityKey)
+  } catch (error) {
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'residue/include-failed', path, message: describeError(error).message })
+  }
+}
+
+async function cleanLocalOldCopy(path: string): Promise<void> {
+  const diff = state.diff
+  if (!diff || !path) return
+  const gate = selectCleanupGate(state, path)
+  if (!gate.ok) {
+    notice('warning', gate.reason ?? '当前不能清理本机旧副本')
+    return
+  }
+  const identityKey = diff.identityKey
+  dispatch({ type: 'cleanup/submitting', path, submitting: true })
+  try {
+    const result = await ask('cleanup.cleanLocal', { identityKey, path, confirm: true })
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'cleanup/cleaned', path, removed: result.removed, bots: result.bots })
+    notice('success', result.removed ? `已清理本机旧副本：${path}。` : `本机旧副本已不存在：${path}。`)
+    await loadBootstrap(false)
+    if (state.diff?.identityKey === identityKey) await loadOverview(identityKey)
+  } catch (error) {
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'cleanup/failed', path, message: describeError(error).message })
+  }
+}
+
+async function keepLocalOldCopy(path: string): Promise<void> {
+  const diff = state.diff
+  if (!diff || !path) return
+  const item = diff.cleanup.items.find((entry) => entry.prompt.path === path)
+  if (!item || item.submitting) return
+  const identityKey = diff.identityKey
+  const cleanupId = item.prompt.cleanupId
+  dispatch({ type: 'cleanup/submitting', path, submitting: true })
+  try {
+    const result = await ask('cleanup.keepLocal', { identityKey, path, cleanupId })
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'cleanup/kept', path, bots: result.bots })
+    notice('info', `已保留本机文件，不再提示：${path}。`)
+    await loadBootstrap(false)
+  } catch (error) {
+    if (state.diff?.identityKey !== identityKey) return
+    dispatch({ type: 'cleanup/failed', path, message: describeError(error).message })
+  }
+}
+
 async function submitSelection(): Promise<void> {
   const diff = state.diff
   if (!diff) return
@@ -746,6 +930,7 @@ async function submitSelection(): Promise<void> {
           metaChoices: diff.meta.choices as Record<MetaFieldDiff['field'], SyncDirection>,
           avatarChoice: diff.avatar.choice,
           mcpChoices: diff.mcp.choices,
+          ...(diff.scope.available ? { scopeChoices: diff.scope.direction } : {}),
           ...(manualPort === null ? {} : { manualMagpiePort: manualPort }),
         },
         { timeoutMs: LONG_JOB_TIMEOUT_MS },
@@ -1083,6 +1268,74 @@ function onClick(event: MouseEvent): void {
     case 'preview-toggle':
       void togglePreview(element.dataset.path ?? '')
       break
+    case 'scope-toggle':
+      dispatch({ type: 'scope/toggle' })
+      break
+    case 'scope-include':
+      applyScopeRule({ type: 'scope/include', path: state.diff?.scope.draft ?? '' })
+      break
+    case 'scope-exclude':
+      applyScopeRule({ type: 'scope/exclude', path: element.dataset.path ?? '' })
+      break
+    case 'scope-reset':
+      applyScopeRule({ type: 'scope/reset', path: element.dataset.path ?? '' })
+      break
+    case 'scope-direction':
+      dispatch({
+        type: 'scope/direction',
+        direction: (element.dataset.direction ?? 'skip') as SyncDirection,
+      })
+      break
+    case 'unsynced-toggle':
+      dispatch({ type: 'unsynced/toggle' })
+      break
+    case 'unsynced-detail':
+      toggleUnsyncedDetail(element.dataset.path ?? '')
+      break
+    case 'unsynced-detail-page':
+      void loadUnsyncedPage(element.dataset.path ?? '', Number(element.dataset.offset ?? '0'))
+      break
+    case 'unsynced-include':
+      applyScopeRule({ type: 'scope/include', path: element.dataset.path ?? '' })
+      break
+    case 'residue-include':
+      void includeResiduePath(element.dataset.path ?? '')
+      break
+    case 'residue-clean':
+      openResidueConfirm([element.dataset.path ?? ''])
+      break
+    case 'residue-clean-all':
+      openResidueConfirm(state.diff?.residue.groups.map((group) => group.path) ?? [])
+      break
+    case 'residue-cancel':
+      dispatch({ type: 'residue/confirm-close' })
+      break
+    case 'residue-confirm': {
+      const gate = selectResidueCleanGate(state)
+      if (!gate.ok) {
+        notice('warning', gate.reason ?? '当前不能清理云端旧副本')
+        break
+      }
+      submitResidueClean(state.diff?.residue.confirmPaths ?? [])
+      break
+    }
+    case 'residue-retry': {
+      const error = state.diff?.residue.error
+      if (error && error.retryPaths.length > 0) submitResidueClean(error.retryPaths)
+      break
+    }
+    case 'cleanup-clean-open':
+      dispatch({ type: 'cleanup/confirm-open', path: element.dataset.path ?? '' })
+      break
+    case 'cleanup-cancel':
+      dispatch({ type: 'cleanup/confirm-close', path: element.dataset.path ?? '' })
+      break
+    case 'cleanup-confirm':
+      void cleanLocalOldCopy(element.dataset.path ?? '')
+      break
+    case 'cleanup-keep':
+      void keepLocalOldCopy(element.dataset.path ?? '')
+      break
     case 'submit':
       void submitSelection()
       break
@@ -1206,6 +1459,10 @@ function onInput(event: Event): void {
     scheduleFilePage()
     return
   }
+  if (action === 'scope-draft') {
+    dispatch({ type: 'scope/draft', value: target.value })
+    return
+  }
   if (action === 'manual-port') {
     dispatch({ type: 'diff/manual-port', value: target.value })
     return
@@ -1245,6 +1502,18 @@ function onChange(event: Event): void {
   }
   if (action === 'duplicate-confirmed') {
     dispatch({ type: 'duplicate/confirmed', confirmed: target.checked })
+    return
+  }
+  if (action === 'residue-confirmed') {
+    dispatch({ type: 'residue/confirmed', confirmed: target.checked })
+    return
+  }
+  if (action === 'cleanup-confirmed') {
+    dispatch({
+      type: 'cleanup/confirmed',
+      path: target.dataset.path ?? '',
+      confirmed: target.checked,
+    })
     return
   }
   if (action === 'duplicate-keep') {

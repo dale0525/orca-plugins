@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -10,6 +10,8 @@ import { createGitEngine, type GitEngine } from '../src/core/git-engine.ts'
 import { computeBotIdentity, deriveRemoteSlug } from '../src/core/identity.ts'
 import { LARGE_TEXT_THRESHOLD } from '../src/core/filter.ts'
 import { computeContentHash } from '../src/core/local-store.ts'
+import { readScopeEntry } from '../src/core/scope-store.ts'
+import { parseCleanupLog, readCleanupAck } from '../src/core/cleanup-store.ts'
 import { loadQueue } from '../src/core/pending-queue.ts'
 import {
   readSyncHeadersForFolder,
@@ -171,6 +173,7 @@ interface RemoteBotSeed {
   files?: Record<string, string>
   mcp?: unknown
   avatarPng?: Buffer
+  syncScope?: unknown
 }
 
 async function seedRemoteBot(engine: GitEngine, seed: RemoteBotSeed): Promise<string> {
@@ -191,6 +194,7 @@ async function seedRemoteBot(engine: GitEngine, seed: RemoteBotSeed): Promise<st
         },
         meta: seed.meta ?? { agent: 'pi' },
         avatar: seed.avatar ?? { kind: 'none', value: null, color: null, outfit: null, revision: 0 },
+        ...(seed.syncScope !== undefined ? { syncScope: seed.syncScope } : {}),
         updatedAt: new Date(0).toISOString(),
       },
       null,
@@ -3058,7 +3062,7 @@ function alphaLocalSeeds(): LocalBotSeed[] {
       agent: 'pi',
       soul: ALPHA_LOCAL_SOUL,
       avatar: 'mascot:A1',
-      files: { 'notes/common.md': 'shared local\n', 'notes/left.md': 'left only\n' },
+      files: { 'skills/notes/common.md': 'shared local\n', 'skills/notes/left.md': 'left only\n' },
     },
     {
       id: 'bot-alpha-2',
@@ -3077,7 +3081,7 @@ async function seedTwoAlphaRemotes(engine: GitEngine): Promise<{ archived: strin
     name: 'Alpha',
     soul: ALPHA_REMOTE_SOUL,
     avatar: { kind: 'mascot', value: 'mascot:B2', color: '#f4c4cf', outfit: null, revision: 2 },
-    files: { 'notes/common.md': 'shared remote\n', 'notes/right.md': 'right only\n' },
+    files: { 'skills/notes/common.md': 'shared remote\n', 'skills/notes/right.md': 'right only\n' },
     mcp: {
       schemaVersion: 1,
       servers: [
@@ -3094,7 +3098,7 @@ async function seedTwoAlphaRemotes(engine: GitEngine): Promise<{ archived: strin
     name: 'Alpha',
     soul: '# Alpha\n\nA second remote alpha.\n',
     avatar: { kind: 'mascot', value: 'mascot:C3', color: null, outfit: null, revision: 1 },
-    files: { 'notes/common.md': 'shared remote two\n' },
+    files: { 'skills/notes/common.md': 'shared remote two\n' },
   })
   await engine.commitAndPush('seed the second alpha copy')
   return { archived, current: `bots/${currentSlug}` }
@@ -3120,7 +3124,7 @@ test('the duplicate overview keeps every copy with its own copyId and read-only 
   const fixture = makeFixture(alphaLocalSeeds())
   try {
     const referenceTime = new Date('2026-01-02T03:04:05.000Z')
-    for (const relPath of ['SOUL.md', 'notes/common.md', 'notes/left.md']) {
+    for (const relPath of ['SOUL.md', 'skills/notes/common.md', 'skills/notes/left.md']) {
       utimesSync(join(fixture.botsRoot, 'alpha', relPath), referenceTime, referenceTime)
     }
     const engine = seedEngine(fixture)
@@ -3239,7 +3243,7 @@ test('remote upload avatars contribute their real file size to the copy totals',
       soul,
       avatar: { kind: 'upload', value: 'a'.repeat(64), color: null, outfit: null, revision: 1 },
       avatarPng: png,
-      files: { 'notes/one.md': 'one\n' },
+      files: { 'skills/notes/one.md': 'one\n' },
     })
     await engine.commitAndPush('seed the avatar copy')
 
@@ -3339,8 +3343,8 @@ test('any two duplicate copies can be compared, including cloud-to-cloud and the
     assert.deepEqual(
       cloudVsCloud.fileDiffs.map((item) => [item.relPath, item.status]).sort(),
       [
-        ['notes/common.md', 'modified'],
-        ['notes/right.md', 'only-left'],
+        ['skills/notes/common.md', 'modified'],
+        ['skills/notes/right.md', 'only-left'],
       ].sort(),
     )
 
@@ -3354,9 +3358,9 @@ test('any two duplicate copies can be compared, including cloud-to-cloud and the
     assert.deepEqual(
       localVsCloud.fileDiffs.map((item) => [item.relPath, item.status]).sort(),
       [
-        ['notes/common.md', 'modified'],
-        ['notes/left.md', 'only-left'],
-        ['notes/right.md', 'only-right'],
+        ['skills/notes/common.md', 'modified'],
+        ['skills/notes/left.md', 'only-left'],
+        ['skills/notes/right.md', 'only-right'],
       ].sort(),
     )
 
@@ -3622,6 +3626,862 @@ test('a rejected cleanup push reports the rollback and leaves the repository unt
     await reader.ensureClone()
     assert.ok(reader.readFile(`${dirs.archived}/SOUL.md`))
     assert.ok(reader.readFile(`${dirs.current}/SOUL.md`))
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------- Issue #9: scope, residue, 2A cleanup
+
+const SCOPED_SOUL = '# Scoped\n\nA bot with a scope.\n'
+const EMPTY_SCOPE = { schemaVersion: 1, include: [], exclude: [] }
+
+function scopedLocalSeed(files: Record<string, string>): LocalBotSeed {
+  return {
+    id: 'bot-scoped',
+    name: 'Scoped',
+    folder: 'scoped',
+    agent: 'pi',
+    soul: SCOPED_SOUL,
+    avatar: null,
+    files,
+  }
+}
+
+async function seedScopedRemote(fixture: Fixture, seed: Partial<RemoteBotSeed> = {}): Promise<string> {
+  const engine = seedEngine(fixture)
+  await engine.ensureClone()
+  const slug = await seedRemoteBot(engine, {
+    name: 'Scoped',
+    soul: SCOPED_SOUL,
+    files: { 'skills/a/SKILL.md': '# a\n' },
+    ...seed,
+  })
+  await engine.commitAndPush('seed scoped bot')
+  return slug
+}
+
+function scopeStorePath(fixture: Fixture): string {
+  return join(fixture.pluginDataDir, 'sync-scope.json')
+}
+
+function cleanupAckPath(fixture: Fixture): string {
+  return join(fixture.pluginDataDir, 'cleanup-acks.json')
+}
+
+test('a local-only scope change defaults to local-to-remote and pushes the rule in the same commit', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/r1.txt': 'r1\n',
+      'reports/r2.txt': 'r2\n',
+    }),
+  ])
+  try {
+    const slug = await seedScopedRemote(fixture)
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+    assert.equal(bot.unsyncedCount, 2)
+    assert.equal(bot.residueCount, 0)
+    assert.equal(bot.localOldCopyCount, 0)
+
+    const initial = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.deepEqual(initial.scope?.summary, {
+      defaultInclude: ['skills', 'corpus'],
+      include: [],
+      exclude: [],
+    })
+    assert.equal(initial.scope?.diff.changed, false)
+    assert.equal(initial.unsynced?.total, 2)
+    assert.deepEqual(initial.unsynced?.groups, [
+      { path: 'reports', kind: 'dir', fileCount: 2, totalBytes: 6 },
+    ])
+    assert.equal(initial.residue?.total, 0)
+
+    const saved = await planner.setScope({ identityKey: bot.identityKey, include: ['reports'] })
+    assert.deepEqual(saved.scope.include, ['reports'])
+    assert.deepEqual(saved.summary.include, ['reports'])
+    assert.equal(saved.bots.find((entry) => entry.identityKey === bot.identityKey)?.unsyncedCount, 0)
+
+    const afterScope = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(afterScope.scope?.diff.changed, true)
+    assert.equal(afterScope.scope?.diff.conflict, false)
+    assert.equal(afterScope.scope?.diff.defaultDirection, 'local-to-remote')
+    assert.deepEqual(
+      afterScope.files.items.map((item) => `${item.relPath}:${item.change}`),
+      ['reports/r1.txt:added-local', 'reports/r2.txt:added-local'],
+    )
+
+    const applied = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: {},
+      scopeChoices: 'local-to-remote',
+    })
+    assert.equal(applied.status, 'done', applied.error?.message)
+    assert.ok(applied.result?.remotePushedSha, 'a rule change alone triggers a commit and push')
+
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    const manifest = JSON.parse(check.readFile(`bots/${slug}/manifest.json`) ?? '{}') as {
+      syncScope?: { include?: string[]; exclude?: string[] }
+    }
+    assert.deepEqual(manifest.syncScope?.include, ['reports'])
+    assert.deepEqual(manifest.syncScope?.exclude, [])
+
+    const entry = readScopeEntry(scopeStorePath(fixture), bot.identityKey)
+    assert.deepEqual(entry.local.include, ['reports'])
+    assert.deepEqual(entry.baseline.include, ['reports'])
+    assert.equal(statSync(scopeStorePath(fixture)).mode & 0o777, 0o600, 'the scope store is owner-only')
+
+    const afterRefresh = await planner.refresh(false)
+    const nextBot = (afterRefresh.result?.bots ?? []).find((entry) => entry.identityKey === bot.identityKey)
+    assert.ok(nextBot)
+    const finalOverview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(finalOverview.scope?.diff.changed, false)
+    assert.equal(finalOverview.files.total, 2, 'only the two local report files still need a file push')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a remote-only scope change is adopted automatically on refresh', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/r.txt': 'r\n',
+    }),
+  ])
+  try {
+    await seedScopedRemote(fixture, {
+      syncScope: { schemaVersion: 1, include: ['reports'], exclude: [] },
+      files: { 'skills/a/SKILL.md': '# a\n', 'reports/r.txt': 'r\n' },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    const entry = readScopeEntry(scopeStorePath(fixture), bot.identityKey)
+    assert.deepEqual(entry.local.include, ['reports'])
+    assert.deepEqual(entry.baseline.include, ['reports'])
+
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.scope?.diff.changed, false)
+    assert.deepEqual(overview.scope?.summary.include, ['reports'])
+    assert.equal(overview.unsynced?.total, 0, 'the adopted rule makes reports/ a synced folder')
+    assert.equal(overview.files.total, 0, 'identical files mean no diff after adopting the rule')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a two-sided scope conflict defaults to skip and residue.clean refuses until it is resolved', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/old.txt': 'old\n',
+    }),
+  ])
+  try {
+    const slug = await seedScopedRemote(fixture, {
+      files: { 'skills/a/SKILL.md': '# a\n', 'reports/old.txt': 'old\n' },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    // Establish a baseline both machines agree on.
+    await planner.setScope({ identityKey: bot.identityKey, include: ['alpha'] })
+    const pushed = await planner.applySelection({
+      identityKey: bot.identityKey,
+      soulChoices: {},
+      fileChoices: {},
+      metaChoices: SKIP_META,
+      avatarChoice: 'skip',
+      mcpChoices: {},
+      scopeChoices: 'local-to-remote',
+    })
+    assert.equal(pushed.status, 'done', pushed.error?.message)
+
+    // The remote side changes the rule independently.
+    const remoteWriter = checkEngine(fixture)
+    await remoteWriter.ensureClone()
+    const manifestPath = `bots/${slug}/manifest.json`
+    const manifest = JSON.parse(remoteWriter.readFile(manifestPath) ?? '{}') as Record<string, unknown>
+    manifest.syncScope = { schemaVersion: 1, include: ['beta'], exclude: [] }
+    remoteWriter.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+    await remoteWriter.commitAndPush('remote rule change')
+
+    // This machine changes it too.
+    await planner.setScope({ identityKey: bot.identityKey, include: ['gamma'] })
+    await planner.refresh(false)
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.scope?.diff.changed, true)
+    assert.equal(overview.scope?.diff.conflict, true)
+    assert.equal(overview.scope?.diff.defaultDirection, 'skip')
+    assert.deepEqual(overview.scope?.diff.local.include, ['gamma'])
+    assert.deepEqual(overview.scope?.diff.remote.include, ['beta'])
+    assert.equal(overview.residue?.total, 1)
+
+    const refused = await planner.cleanResidue({
+      identityKey: bot.identityKey,
+      paths: ['reports'],
+      confirm: true,
+    })
+    assert.equal(refused.status, 'failed')
+    assert.equal(refused.error?.code, 'invalid_params')
+    assert.match(refused.error?.message ?? '', /请先解决规则冲突/)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('scope.set and residue.include refuse red lines and allow explicitly excluding skills/', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n', 'reports/r.txt': 'r\n' }),
+  ])
+  try {
+    await seedScopedRemote(fixture)
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    for (const bad of ['MEMORY.md', 'memory/topic.md', '.orca/bot-tools.json', 'SOUL.md', 'avatar.png', '../outside', '/etc/passwd', '.git']) {
+      await assert.rejects(
+        () => planner.setScope({ identityKey: bot.identityKey, include: [bad] }),
+        (error: unknown) => {
+          assert.equal((error as { code?: string }).code, 'invalid_params', bad)
+          return true
+        },
+      )
+      await assert.rejects(
+        () => planner.includeResidue({ identityKey: bot.identityKey, paths: [bad] }),
+        (error: unknown) => {
+          assert.equal((error as { code?: string }).code, 'invalid_params', bad)
+          return true
+        },
+      )
+    }
+
+    const excluded = await planner.setScope({ identityKey: bot.identityKey, exclude: ['skills'] })
+    assert.deepEqual(excluded.scope.exclude, ['skills'])
+    assert.deepEqual(excluded.summary.defaultInclude, ['skills', 'corpus'])
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.unsynced?.total, 2, 'skills/a/SKILL.md and reports/r.txt are both unsynced')
+    assert.deepEqual(
+      overview.unsynced?.groups.map((group) => group.path),
+      ['reports', 'skills'],
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('residue groups aggregate by top-level path and the overview stays under the 512 KiB budget', async () => {
+  const longName = (index: number): string => `f${String(index).padStart(4, '0')}-${'x'.repeat(220)}.log`
+  const remoteFiles: Record<string, string> = { 'skills/a/SKILL.md': '# a\n' }
+  for (let index = 0; index < 2000; index += 1) remoteFiles[longName(index)] = 'x\n'
+  remoteFiles['reports/r1.txt'] = 'r1\n'
+  remoteFiles['reports/r2.txt'] = 'r2\n'
+  const fixture = makeFixture([scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n' })])
+  try {
+    await seedScopedRemote(fixture, { files: remoteFiles })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+    assert.equal(bot.residueCount, 2002)
+
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.residue?.total, 2002)
+    assert.ok((overview.residue?.groups.length ?? 0) > 0)
+    assert.ok((overview.residue?.groups.length ?? 0) < 2002, 'groups are trimmed to fit the budget')
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(overview)) < 512 * 1024,
+      'the trimmed overview stays under the IPC response budget',
+    )
+    assert.ok(
+      overview.residue?.groups.every((group) => group.kind === 'file' && group.fileCount === 1),
+      'the trimmed groups keep their aggregate shape',
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('scope.getUnsyncedPage paginates local unsynced files with a hard limit of 100', async () => {
+  const files: Record<string, string> = { 'skills/a/SKILL.md': '# a\n', 'build.log': 'log\n' }
+  for (let index = 0; index < 150; index += 1) {
+    files[`reports/r${String(index).padStart(3, '0')}.txt`] = `report ${index}\n`
+  }
+  const fixture = makeFixture([scopedLocalSeed(files)])
+  try {
+    await seedScopedRemote(fixture)
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+    assert.equal(bot.unsyncedCount, 151)
+
+    const first = await planner.getUnsyncedPage({
+      identityKey: bot.identityKey,
+      path: 'reports',
+      offset: 0,
+      limit: 500,
+    })
+    assert.equal(first.limit, 100, 'the page limit is clamped to 100')
+    assert.equal(first.total, 150)
+    assert.equal(first.items.length, 100)
+    assert.equal(first.items[0].relPath, 'reports/r000.txt')
+    assert.equal(first.items[0].size, Buffer.byteLength('report 0\n'))
+
+    const second = await planner.getUnsyncedPage({
+      identityKey: bot.identityKey,
+      path: 'reports',
+      offset: 100,
+      limit: 100,
+    })
+    assert.equal(second.total, 150)
+    assert.equal(second.items.length, 50)
+    assert.equal(second.items[49].relPath, 'reports/r149.txt')
+
+    const all = await planner.getUnsyncedPage({ identityKey: bot.identityKey, offset: 0, limit: 10 })
+    assert.equal(all.total, 151)
+    assert.equal(all.items[0].relPath, 'build.log')
+
+    const missing = await planner.getUnsyncedPage({
+      identityKey: bot.identityKey,
+      path: 'no-such-dir',
+      offset: 0,
+      limit: 10,
+    })
+    assert.equal(missing.total, 0)
+    assert.deepEqual(missing.items, [])
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('residue.clean atomically deletes remote residue, writes manifest.syncScope and cleanup.json, and acks the initiator', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/old1.txt': 'old one\n',
+      'reports/old2.txt': 'old two\n',
+    }),
+  ])
+  try {
+    const slug = await seedScopedRemote(fixture, {
+      files: {
+        'skills/a/SKILL.md': '# a\n',
+        'reports/old1.txt': 'old one\n',
+        'reports/old2.txt': 'old two\n',
+      },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    // A local-only rule change (no conflict): the cleanup commit must also publish this scope.
+    await planner.setScope({ identityKey: bot.identityKey, exclude: ['corpus/tmp'] })
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.scope?.diff.defaultDirection, 'local-to-remote')
+    assert.equal(overview.residue?.total, 2)
+    assert.deepEqual(overview.residue?.groups, [
+      { path: 'reports', kind: 'dir', fileCount: 2, totalBytes: 16 },
+    ])
+
+    const job = await planner.cleanResidue({
+      identityKey: bot.identityKey,
+      paths: ['reports'],
+      confirm: true,
+    })
+    assert.equal(job.status, 'done', job.error?.message)
+    const result = job.result
+    assert.ok(result)
+    assert.deepEqual(result.removed, ['reports'])
+    assert.ok(result.cleanupIds.reports)
+    assert.equal(result.bots.find((entry) => entry.identityKey === bot.identityKey)?.residueCount, 0)
+
+    // Local files are never touched by a cloud cleanup.
+    assert.equal(readFileSync(join(fixture.botsRoot, 'scoped', 'reports', 'old1.txt'), 'utf8'), 'old one\n')
+    assert.equal(readFileSync(join(fixture.botsRoot, 'scoped', 'reports', 'old2.txt'), 'utf8'), 'old two\n')
+
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    assert.equal(check.readFile(`bots/${slug}/files/reports/old1.txt`), null)
+    assert.equal(check.readFile(`bots/${slug}/files/reports/old2.txt`), null)
+    assert.equal(check.readFile(`bots/${slug}/files/skills/a/SKILL.md`), '# a\n')
+    const manifest = JSON.parse(check.readFile(`bots/${slug}/manifest.json`) ?? '{}') as {
+      syncScope?: { exclude?: string[] }
+    }
+    assert.deepEqual(manifest.syncScope?.exclude, ['corpus/tmp'], 'the local rule is published in the same commit')
+    const log = parseCleanupLog(check.readFile(`bots/${slug}/cleanup.json`))
+    const event = log.events.reports
+    assert.ok(event)
+    assert.equal(event.cleanupId, result.cleanupIds.reports)
+    assert.equal(event.path, 'reports')
+    assert.equal(event.fileCount, 2)
+    assert.equal(event.totalBytes, 16)
+    assert.deepEqual(
+      event.files.map((file) => [file.relPath, file.sha256]),
+      [
+        ['reports/old1.txt', createHash('sha256').update('old one\n').digest('hex')],
+        ['reports/old2.txt', createHash('sha256').update('old two\n').digest('hex')],
+      ],
+    )
+
+    const entry = readScopeEntry(scopeStorePath(fixture), bot.identityKey)
+    assert.deepEqual(entry.local.exclude, ['corpus/tmp'])
+    assert.deepEqual(entry.baseline.exclude, ['corpus/tmp'])
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), event.cleanupId)
+    assert.equal(statSync(cleanupAckPath(fixture)).mode & 0o777, 0o600)
+
+    const after = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(after.residue?.total, 0)
+    assert.equal(after.cleanupPrompts?.length, 0, 'the initiating machine is never prompted about its own cleanup')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a failed residue.clean push rolls back and can be retried successfully', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n', 'reports/old.txt': 'old\n' }),
+  ])
+  try {
+    const slug = await seedScopedRemote(fixture, {
+      files: { 'skills/a/SKILL.md': '# a\n', 'reports/old.txt': 'old\n' },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    const hook = join(fixture.remoteDir, 'hooks', 'pre-receive')
+    rejectPushes(fixture.remoteDir)
+    const failed = await planner.cleanResidue({
+      identityKey: bot.identityKey,
+      paths: ['reports'],
+      confirm: true,
+    })
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.error?.rolledBack, true)
+    assert.equal(failed.error?.code, 'push_protection')
+
+    const check = checkEngine(fixture)
+    await check.ensureClone()
+    assert.ok(check.readFile(`bots/${slug}/files/reports/old.txt`), 'the remote file survives the failed push')
+    assert.equal(check.readFile(`bots/${slug}/cleanup.json`), null)
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), null)
+    assert.deepEqual(readScopeEntry(scopeStorePath(fixture), bot.identityKey).baseline.include, [])
+
+    rmSync(hook)
+    const retried = await planner.cleanResidue({
+      identityKey: bot.identityKey,
+      paths: ['reports'],
+      confirm: true,
+    })
+    assert.equal(retried.status, 'done', retried.error?.message)
+    assert.deepEqual(retried.result?.removed, ['reports'])
+
+    const after = checkEngine(fixture)
+    await after.ensureClone()
+    assert.equal(after.readFile(`bots/${slug}/files/reports/old.txt`), null)
+    assert.ok(parseCleanupLog(after.readFile(`bots/${slug}/cleanup.json`)).events.reports)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('2A prompts grade pure old copies versus local additions or changes, and keepLocal persists', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/old1.txt': 'old one\n',
+      'reports/old2.txt': 'old two\n',
+    }),
+  ])
+  try {
+    const slug = await seedScopedRemote(fixture, {
+      files: {
+        'skills/a/SKILL.md': '# a\n',
+        'reports/old1.txt': 'old one\n',
+        'reports/old2.txt': 'old two\n',
+      },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    const job = await planner.cleanResidue({ identityKey: bot.identityKey, paths: ['reports'], confirm: true })
+    assert.equal(job.status, 'done', job.error?.message)
+    const cleanupId = job.result?.cleanupIds.reports
+    assert.ok(cleanupId)
+
+    // Another machine has no local ack yet: it sees the tombstone and compares its local files.
+    rmSync(cleanupAckPath(fixture), { force: true })
+    await planner.refresh(false)
+    const pure = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(pure.cleanupPrompts?.length, 1)
+    const purePrompt = pure.cleanupPrompts?.[0]
+    assert.ok(purePrompt)
+    assert.equal(purePrompt.path, 'reports')
+    assert.equal(purePrompt.cleanupId, cleanupId)
+    assert.equal(purePrompt.localFileCount, 2)
+    assert.equal(purePrompt.newOrModifiedCount, 0)
+    assert.equal(purePrompt.safe, true)
+    assert.equal(purePrompt.coarse, false)
+    assert.equal(
+      pure.cleanupPrompts?.some((prompt) => JSON.stringify(prompt).includes('old one')),
+      false,
+      'prompts never carry file contents',
+    )
+
+    // One file changed and one file added locally: the prompt must warn.
+    writeFileSync(join(fixture.botsRoot, 'scoped', 'reports', 'old1.txt'), 'changed locally\n')
+    writeFileSync(join(fixture.botsRoot, 'scoped', 'reports', 'new.txt'), 'new locally\n')
+    const risky = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    const riskyPrompt = risky.cleanupPrompts?.[0]
+    assert.ok(riskyPrompt)
+    assert.equal(riskyPrompt.localFileCount, 3)
+    assert.equal(riskyPrompt.newOrModifiedCount, 2)
+    assert.equal(riskyPrompt.safe, false)
+
+    const kept = await planner.keepLocalOldCopy({
+      identityKey: bot.identityKey,
+      path: 'reports',
+      cleanupId,
+    })
+    assert.equal(kept.ok, true)
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), cleanupId)
+    assert.equal((await planner.getDiffOverview({ identityKey: bot.identityKey })).cleanupPrompts?.length, 0)
+
+    // A fresh planner instance reads the same persisted ack.
+    const secondPlanner = makePlanner(fixture)
+    await secondPlanner.refresh(false)
+    assert.equal((await secondPlanner.getDiffOverview({ identityKey: bot.identityKey })).cleanupPrompts?.length, 0)
+
+    // A later cleanup on the remote creates a new cleanupId: the old ack must not suppress it.
+    const writer = checkEngine(fixture)
+    await writer.ensureClone()
+    writer.writeFile(`bots/${slug}/files/reports/old2.txt`, 'old two\n')
+    await writer.commitAndPush('put reports back on the remote')
+    await planner.refresh(false)
+    const secondJob = await planner.cleanResidue({
+      identityKey: bot.identityKey,
+      paths: ['reports'],
+      confirm: true,
+    })
+    assert.equal(secondJob.status, 'done', secondJob.error?.message)
+    const secondCleanupId = secondJob.result?.cleanupIds.reports
+    assert.ok(secondCleanupId)
+    assert.notEqual(secondCleanupId, cleanupId)
+
+    // Simulate a third machine (no ack for the new event): the prompt returns with the new id.
+    rmSync(cleanupAckPath(fixture), { force: true })
+    await planner.refresh(false)
+    const again = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(again.cleanupPrompts?.length, 1)
+    assert.equal(again.cleanupPrompts?.[0].cleanupId, secondCleanupId)
+
+    // Re-adding the path to sync retires the old prompt without needing an ack.
+    await planner.includeResidue({ identityKey: bot.identityKey, paths: ['reports'] })
+    assert.equal((await planner.getDiffOverview({ identityKey: bot.identityKey })).cleanupPrompts?.length, 0)
+    const inScope = await planner.setScope({ identityKey: bot.identityKey, include: ['reports'] })
+    assert.deepEqual(inScope.scope.include, ['reports'])
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a coarse tombstone prompt is always unsafe and counts every local file as unverifiable', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n', 'reports/a.txt': 'a\n', 'reports/b.txt': 'b\n' }),
+  ])
+  try {
+    const slug = await seedScopedRemote(fixture, { files: { 'skills/a/SKILL.md': '# a\n' } })
+    const engine = checkEngine(fixture)
+    await engine.ensureClone()
+    engine.writeFile(
+      `bots/${slug}/cleanup.json`,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          events: {
+            reports: {
+              cleanupId: 'coarse-event',
+              cleanedAt: '2026-01-01T00:00:00.000Z',
+              path: 'reports',
+              fileCount: 2500,
+              totalBytes: 1024,
+              files: [],
+              coarse: true,
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    )
+    await engine.commitAndPush('seed coarse tombstone')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    const prompt = overview.cleanupPrompts?.[0]
+    assert.ok(prompt)
+    assert.equal(prompt.coarse, true)
+    assert.equal(prompt.safe, false)
+    assert.equal(prompt.localFileCount, 2)
+    assert.equal(prompt.newOrModifiedCount, 2)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('cleanup.cleanLocal deletes a local old copy safely, is idempotent, and refuses unsafe targets', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/old.txt': 'old\n',
+      'MEMORY.md': '- fact\n',
+    }),
+  ])
+  try {
+    await seedScopedRemote(fixture, {
+      files: { 'skills/a/SKILL.md': '# a\n', 'reports/old.txt': 'old\n' },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+    const job = await planner.cleanResidue({ identityKey: bot.identityKey, paths: ['reports'], confirm: true })
+    assert.equal(job.status, 'done', job.error?.message)
+    const cleanupId = job.result?.cleanupIds.reports
+    assert.ok(cleanupId)
+
+    // Simulate a second machine with the same local folder but no ack.
+    rmSync(cleanupAckPath(fixture), { force: true })
+    await planner.refresh(false)
+    assert.equal((await planner.getDiffOverview({ identityKey: bot.identityKey })).cleanupPrompts?.length, 1)
+
+    const cleaned = await planner.cleanLocalOldCopy({
+      identityKey: bot.identityKey,
+      path: 'reports',
+      confirm: true,
+    })
+    assert.equal(cleaned.ok, true)
+    assert.equal(cleaned.removed, true)
+    assert.equal(cleaned.path, 'reports')
+    assert.equal(existsSync(join(fixture.botsRoot, 'scoped', 'reports')), false)
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), cleanupId)
+    assert.equal((await planner.getDiffOverview({ identityKey: bot.identityKey })).cleanupPrompts?.length, 0)
+
+    const idempotent = await planner.cleanLocalOldCopy({
+      identityKey: bot.identityKey,
+      path: 'reports',
+      confirm: true,
+    })
+    assert.equal(idempotent.ok, true)
+    assert.equal(idempotent.removed, false, 'a missing path converges idempotently')
+
+    const outside = join(fixture.root, 'outside-dir')
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, 'keep.txt'), 'keep\n')
+    symlinkSync(outside, join(fixture.botsRoot, 'scoped', 'linked-reports'))
+
+    const cases: [string, string][] = [
+      ['linked-reports', '符号链接'],
+      ['../outside-dir', '合法'],
+      ['skills/a/SKILL.md', '同步范围'],
+      ['MEMORY.md', '红线'],
+    ]
+    for (const [path, pattern] of cases) {
+      await assert.rejects(
+        () => planner.cleanLocalOldCopy({ identityKey: bot.identityKey, path, confirm: true }),
+        (error: unknown) => {
+          assert.equal((error as { code?: string }).code, 'invalid_params', path)
+          assert.match((error as { message?: string }).message ?? '', new RegExp(pattern))
+          return true
+        },
+      )
+    }
+    await assert.rejects(
+      () => planner.cleanLocalOldCopy({ identityKey: bot.identityKey, path: 'reports', confirm: false as never }),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, 'invalid_params')
+        return true
+      },
+    )
+    assert.ok(existsSync(join(outside, 'keep.txt')), 'a symlinked target is never followed or deleted')
+    assert.ok(existsSync(join(fixture.botsRoot, 'scoped', 'skills/a/SKILL.md')), 'in-scope files are never deleted')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('deleting a Bot cleans its scope store and cleanup acks idempotently', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n', 'reports/r.txt': 'r\n' }),
+  ])
+  try {
+    await seedScopedRemote(fixture, { files: { 'skills/a/SKILL.md': '# a\n' } })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    await planner.setScope({ identityKey: bot.identityKey, include: ['reports'] })
+    await planner.keepLocalOldCopy({ identityKey: bot.identityKey, path: 'reports', cleanupId: 'event-1' })
+    assert.deepEqual(readScopeEntry(scopeStorePath(fixture), bot.identityKey).local.include, ['reports'])
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), 'event-1')
+
+    const deletedRemote = await planner.deleteRemoteBot({
+      identityKey: bot.identityKey,
+      confirmDeleteRemote: true,
+    })
+    assert.equal(deletedRemote.status, 'done', deletedRemote.error?.message)
+    assert.deepEqual(readScopeEntry(scopeStorePath(fixture), bot.identityKey).local.include, [])
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), null)
+
+    // Deleting the local Bot (queued pending op) also clears the stores; repeating is harmless.
+    await planner.setScope({ identityKey: bot.identityKey, include: ['reports'] })
+    await planner.keepLocalOldCopy({ identityKey: bot.identityKey, path: 'reports', cleanupId: 'event-2' })
+    const disabled = await planner.setBotEnabled({
+      identityKey: bot.identityKey,
+      enabled: false,
+      confirmDelete: true,
+    })
+    assert.equal(disabled.ok, true)
+    assert.deepEqual(readScopeEntry(scopeStorePath(fixture), bot.identityKey).local.include, [])
+    assert.equal(readCleanupAck(cleanupAckPath(fixture), bot.identityKey, 'reports'), null)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+// ---------------------------------------------------------------- fix round 1 regressions
+
+test('a local unpushed exclude classifies remote files in that folder as residue, not a file diff', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n', 'corpus/keep.txt': 'keep\n' }),
+  ])
+  try {
+    await seedScopedRemote(fixture, {
+      files: { 'skills/a/SKILL.md': '# a\n', 'corpus/keep.txt': 'keep\n' },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    await planner.setScope({ identityKey: bot.identityKey, exclude: ['corpus'] })
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.scope?.diff.defaultDirection, 'local-to-remote')
+    assert.equal(
+      overview.files.items.some((item) => item.relPath.startsWith('corpus/')),
+      false,
+      'a local exclude not yet pushed must not keep the remote folder in the normal file diff',
+    )
+    assert.equal(overview.residue?.total, 1)
+    assert.deepEqual(overview.residue?.groups, [
+      { path: 'corpus', kind: 'dir', fileCount: 1, totalBytes: 5 },
+    ])
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a local unpushed include classifies existing remote files as ordinary diffs with no residue banner', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({ 'skills/a/SKILL.md': '# a\n', 'reports/r1.txt': 'local\n' }),
+  ])
+  try {
+    await seedScopedRemote(fixture, {
+      files: {
+        'skills/a/SKILL.md': '# a\n',
+        'reports/r1.txt': 'remote\n',
+        'reports/r2.txt': 'r2\n',
+      },
+    })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+    const before = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(before.residue?.total, 2, 'before the local include, remote reports files are residue')
+
+    await planner.setScope({ identityKey: bot.identityKey, include: ['reports'] })
+    const overview = await planner.getDiffOverview({ identityKey: bot.identityKey })
+    assert.equal(overview.scope?.diff.defaultDirection, 'local-to-remote')
+    assert.equal(overview.residue?.total, 0, 'a local include not yet pushed is not a residue banner')
+    assert.deepEqual(overview.residue?.groups, [])
+    assert.deepEqual(
+      overview.files.items.map((item) => `${item.relPath}:${item.change}`),
+      ['reports/r1.txt:modified', 'reports/r2.txt:added-remote'],
+    )
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('cleanup.cleanLocal refuses a parent folder that still contains an included nested path', async () => {
+  const fixture = makeFixture([
+    scopedLocalSeed({
+      'skills/a/SKILL.md': '# a\n',
+      'reports/keep/a.txt': 'keep\n',
+      'reports/old/b.txt': 'old\n',
+    }),
+  ])
+  try {
+    await seedScopedRemote(fixture, { files: { 'skills/a/SKILL.md': '# a\n' } })
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    const bot = (refreshed.result?.bots ?? []).find((entry) => entry.name === 'Scoped')
+    assert.ok(bot)
+
+    await planner.setScope({ identityKey: bot.identityKey, include: ['reports/keep'] })
+    await assert.rejects(
+      () =>
+        planner.cleanLocalOldCopy({
+          identityKey: bot.identityKey,
+          path: 'reports',
+          confirm: true,
+        }),
+      (error: unknown) => {
+        assert.equal((error as { code?: string }).code, 'invalid_params')
+        assert.match((error as { message?: string }).message ?? '', /同步范围/)
+        return true
+      },
+    )
+    assert.ok(
+      existsSync(join(fixture.botsRoot, 'scoped', 'reports', 'keep', 'a.txt')),
+      'the nested in-scope file survives the refused cleanup',
+    )
+    assert.ok(existsSync(join(fixture.botsRoot, 'scoped', 'reports', 'old', 'b.txt')))
+
+    await planner.setScope({ identityKey: bot.identityKey, include: [] })
+    const cleaned = await planner.cleanLocalOldCopy({
+      identityKey: bot.identityKey,
+      path: 'reports',
+      confirm: true,
+    })
+    assert.equal(cleaned.ok, true)
+    assert.equal(cleaned.removed, true)
+    assert.equal(existsSync(join(fixture.botsRoot, 'scoped', 'reports')), false)
   } finally {
     fixture.cleanup()
   }

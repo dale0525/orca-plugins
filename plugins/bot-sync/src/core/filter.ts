@@ -12,6 +12,14 @@ import {
   shouldPruneIgnoredDir,
   type GitignoreLayer,
 } from './gitignore.ts'
+import {
+  EMPTY_SYNC_SCOPE,
+  isFullyInScopeDir,
+  isPathInScope,
+  mayContainScopedPath,
+  topLevelOf,
+} from './scope.ts'
+import type { SyncScope, UnsyncedGroup } from '../shared/types.ts'
 
 /** Top-level names that never sync, whatever their content. */
 export const TOP_LEVEL_EXCLUDED: ReadonlySet<string> = new Set([
@@ -32,7 +40,7 @@ export const TOP_LEVEL_EXCLUDED: ReadonlySet<string> = new Set([
  * difference. Project-specific build output (`dist`, `build`, `.env`) is deliberately absent: only
  * the Bot's own `.gitignore` may exclude those.
  */
-const ANY_LEVEL_EXCLUDED_NAMES: ReadonlySet<string> = new Set([
+export const ANY_LEVEL_EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   '.git',
   '.DS_Store',
   'Thumbs.db',
@@ -58,11 +66,11 @@ const ANY_LEVEL_EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   '__MACOSX',
 ])
 
-const ANY_LEVEL_EXCLUDED_SUFFIX_RE =
+export const ANY_LEVEL_EXCLUDED_SUFFIX_RE =
   /\.(?:sqlite|sqlite-wal|sqlite-shm|db|db-wal|db-shm|pyc|pyo|pyd|swp|swo|swn|tmp|bak|orig)$/i
 
 /** Editor leftovers: `notes.md~` and Emacs lock files `.#notes.md`. */
-const ANY_LEVEL_EXCLUDED_NAME_RES: readonly RegExp[] = [/~$/, /^\.#/]
+export const ANY_LEVEL_EXCLUDED_NAME_RES: readonly RegExp[] = [/~$/, /^\.#/]
 
 /** Handled by their own channel (hunk diff / avatar transfer / MCP adapter), never by the file scan. */
 export const DEDICATED_CHANNEL_PATHS: ReadonlySet<string> = new Set([
@@ -205,6 +213,8 @@ export interface ScanSyncableOptions {
    * sync repository's root `.gitignore`, so both sides of a diff judge the same paths the same way.
    */
   rootGitignore?: string
+  /** Which paths may cross machines; defaults to the `skills/` + `corpus/` whitelist. */
+  scope?: SyncScope
 }
 
 /**
@@ -216,6 +226,7 @@ export async function scanSyncableFiles(
   botDir: string,
   options: ScanSyncableOptions = {},
 ): Promise<SyncableFile[]> {
+  const scope = options.scope ?? EMPTY_SYNC_SCOPE
   const found: string[] = []
   const layers: GitignoreLayer[] = []
   if (options.rootGitignore) {
@@ -253,12 +264,16 @@ export async function scanSyncableFiles(
         }
         if (stat.isSymbolicLink()) continue
         if (stat.isDirectory()) {
+          // A directory that cannot hold a scoped path (an out-of-scope `reports/`, a red line) is
+          // never opened; an include deeper inside keeps the walk going.
+          if (!mayContainScopedPath(relPath, scope)) continue
           // A huge `node_modules` is never opened; a `!` that could re-include something below keeps
           // the walk going so the negation is still honoured.
           if (!shouldPruneIgnoredDir(layers, relPath)) walk(fullPath, relPath)
           continue
         }
         if (!stat.isFile()) continue
+        if (!isPathInScope(relPath, scope)) continue
         if (isIgnoredPath(layers, relPath, false)) continue
         if (!validatePortableRelPath(relPath).ok) continue
         found.push(relPath)
@@ -282,4 +297,87 @@ export async function scanSyncableFiles(
   await Promise.all(workers)
   files.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
   return files
+}
+
+export interface UnsyncedCandidateFile {
+  relPath: string
+  size: number
+}
+
+export interface UnsyncedScanResult {
+  /** Total files across every group. */
+  total: number
+  groups: UnsyncedGroup[]
+}
+
+const UNSYNCED_NOISE_SUFFIX_RE = /\.(?:err|out|taskflow)$/i
+
+function collectUnsyncedFiles(botDir: string, scope: SyncScope): UnsyncedCandidateFile[] {
+  const files: UnsyncedCandidateFile[] = []
+  const walk = (dir: string, prefix: string): void => {
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
+      // A top-level dot entry (`.gitignore`, `.tool`) is never a useful sync candidate.
+      if (prefix === '' && entry.name.startsWith('.')) continue
+      if (isExcludedPath(relPath)) continue
+      const fullPath = join(dir, entry.name)
+      let stat
+      try {
+        stat = lstatSync(fullPath)
+      } catch {
+        continue
+      }
+      if (stat.isSymbolicLink()) continue
+      if (stat.isDirectory()) {
+        if (isFullyInScopeDir(relPath, scope)) continue
+        walk(fullPath, relPath)
+        continue
+      }
+      if (!stat.isFile()) continue
+      // Loose run-time noise (`*.err`, `*.out`, `*.taskflow`) is not a sync candidate either.
+      if (UNSYNCED_NOISE_SUFFIX_RE.test(entry.name)) continue
+      if (isPathInScope(relPath, scope)) continue
+      if (!validatePortableRelPath(relPath).ok) continue
+      files.push({ relPath, size: stat.size })
+    }
+  }
+  walk(botDir, '')
+  files.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+  return files
+}
+
+/** Every unsynced local file, sorted; used by the paginated detail view. */
+export function listUnsyncedFiles(botDir: string, scope: SyncScope): UnsyncedCandidateFile[] {
+  return collectUnsyncedFiles(botDir, scope)
+}
+
+/**
+ * Local paths that are not red lines, not run-time noise and not inside the sync scope, aggregated by
+ * top-level directory or top-level file. Only `lstat`/`readdir` metadata is read: no file content is
+ * ever opened, so a Bot with hundreds of report files still answers instantly.
+ */
+export function scanUnsyncedCandidates(botDir: string, scope: SyncScope): UnsyncedScanResult {
+  const files = collectUnsyncedFiles(botDir, scope)
+  const groups = new Map<string, UnsyncedGroup>()
+  for (const file of files) {
+    const path = topLevelOf(file.relPath)
+    const kind: UnsyncedGroup['kind'] = file.relPath === path ? 'file' : 'dir'
+    const existing = groups.get(path)
+    if (existing) {
+      existing.fileCount += 1
+      existing.totalBytes += file.size
+    } else {
+      groups.set(path, { path, kind, fileCount: 1, totalBytes: file.size })
+    }
+  }
+  return {
+    total: files.length,
+    groups: [...groups.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+  }
 }

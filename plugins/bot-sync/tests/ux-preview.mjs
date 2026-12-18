@@ -10,8 +10,10 @@
 //   open "http://127.0.0.1:<port>/?scenario=diff-files&theme=dark"
 //
 // Scenarios: onboarding, list, diff-soul, diff-files, diff-meta-avatar, diff-mcp, pending-restart,
-// conflict, error, push-protection, mcp-headers. Every demo value is generic: no personal paths, Bot names,
-// tokens or repository names.
+// conflict, error, push-protection, mcp-headers, duplicate, duplicate-many, duplicate-multi-local,
+// duplicate-error, diff-files-scope, diff-files-unsynced, diff-files-residue,
+// diff-files-cleanup-local, residue-error, list-scope-badges. Every demo value is generic: no
+// personal paths, Bot names, tokens or repository names.
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -763,6 +765,97 @@ const PUSH_PROTECTION_MESSAGE =
     ].join('\n'),
   )?.message ?? 'GitHub Push Protection 拦截了本次推送'
 
+// ---------------------------------------------------------------------------- sync scope demo data
+
+function scopeDemo(input = {}) {
+  return {
+    summary: {
+      defaultInclude: ['skills', 'corpus'],
+      include: input.include ?? [],
+      exclude: input.exclude ?? [],
+    },
+    remote: input.remote ?? { schemaVersion: 1, include: [], exclude: [] },
+    conflict: input.conflict ?? false,
+  }
+}
+
+const SCOPE_DEMO = scopeDemo({
+  include: ['references'],
+  exclude: ['templates'],
+  remote: { schemaVersion: 1, include: [], exclude: [] },
+})
+
+function unsyncedItemsFor(path, count, baseSize) {
+  return Array.from({ length: count }, (_, index) => ({
+    relPath: `${path}/${path}-${String(index + 1).padStart(3, '0')}.md`,
+    size: baseSize + index * 37,
+  }))
+}
+
+const UNSYNCED_DEMO = {
+  total: 67,
+  groups: [
+    { path: 'references', kind: 'dir', fileCount: 12, totalBytes: 88 * 1024 },
+    { path: 'templates', kind: 'dir', fileCount: 9, totalBytes: 31 * 1024 },
+    { path: 'reports', kind: 'dir', fileCount: 45, totalBytes: 210 * 1024 },
+    { path: 'notes.md', kind: 'file', fileCount: 1, totalBytes: 2048 },
+  ],
+}
+
+const UNSYNCED_DETAILS_DEMO = {
+  references: unsyncedItemsFor('references', 12, 1024),
+  templates: unsyncedItemsFor('templates', 9, 900),
+  reports: unsyncedItemsFor('reports', 45, 2048),
+  'notes.md': [{ relPath: 'notes.md', size: 2048 }],
+}
+
+const RESIDUE_DEMO = {
+  total: 23,
+  groups: [
+    { path: 'references/old', kind: 'dir', fileCount: 14, totalBytes: 64 * 1024 },
+    { path: 'templates/legacy', kind: 'dir', fileCount: 8, totalBytes: 22 * 1024 },
+    { path: 'reports/2024', kind: 'dir', fileCount: 1, totalBytes: 3 * 1024 },
+  ],
+}
+
+const CLEANUP_PROMPTS_DEMO = [
+  {
+    path: 'references',
+    cleanupId: 'cl-demo-1',
+    cleanedAt: '2026-12-01T08:00:00.000Z',
+    localFileCount: 6,
+    newOrModifiedCount: 0,
+    safe: true,
+    coarse: false,
+  },
+  {
+    path: 'templates',
+    cleanupId: 'cl-demo-2',
+    cleanedAt: '2026-12-02T09:30:00.000Z',
+    localFileCount: 9,
+    newOrModifiedCount: 3,
+    safe: false,
+    coarse: false,
+  },
+  {
+    path: 'reports',
+    cleanupId: 'cl-demo-3',
+    cleanedAt: '2026-12-03T11:20:00.000Z',
+    localFileCount: 12,
+    newOrModifiedCount: 12,
+    safe: false,
+    coarse: true,
+  },
+]
+
+const SCOPE_BADGE_BOTS = BOTS.map((bot, index) => {
+  if (index === 0) return { ...bot, residueCount: 12, unsyncedCount: 5, localOldCopyCount: 2 }
+  if (index === 1) return { ...bot, residueCount: 0, unsyncedCount: 0, localOldCopyCount: 0 }
+  if (index === 2) return { ...bot, residueCount: 3 }
+  if (index === 3) return { ...bot, unsyncedCount: 7 }
+  return bot
+})
+
 const BASE_SCENARIO = {
   configured: true,
   config: { owner: 'octo-org', repo: 'bots-repo', branch: 'main', folder: 'bots' },
@@ -824,6 +917,32 @@ const SCENARIOS = {
   'duplicate-multi-local': { ...BASE_SCENARIO },
   // The first cleanup push fails, the retry succeeds.
   'duplicate-error': { ...BASE_SCENARIO, failDuplicateResolve: true },
+  // Scope summary + expanded manager: exclude skills (hint), reset, include, revoke, invalid draft.
+  'diff-files-scope': { ...BASE_SCENARIO, scope: SCOPE_DEMO },
+  // Local unsynced candidates: collapsed section expanded, details paged, one group included.
+  'diff-files-unsynced': {
+    ...BASE_SCENARIO,
+    scope: scopeDemo({}),
+    unsynced: UNSYNCED_DEMO,
+    unsyncedDetails: UNSYNCED_DETAILS_DEMO,
+  },
+  // Cloud residue banner: keep-and-include one group, then batch clean with the checkbox ticked.
+  'diff-files-residue': { ...BASE_SCENARIO, scope: scopeDemo({}), residue: RESIDUE_DEMO },
+  // 2A local old-copy prompts: safe (green) and unsafe (warning) cards, second warning in confirm.
+  'diff-files-cleanup-local': {
+    ...BASE_SCENARIO,
+    scope: scopeDemo({}),
+    cleanupPrompts: CLEANUP_PROMPTS_DEMO,
+  },
+  // Residue cleanup push fails once (rollback error bar), then retry succeeds.
+  'residue-error': {
+    ...BASE_SCENARIO,
+    scope: scopeDemo({}),
+    residue: RESIDUE_DEMO,
+    failResidueOnce: true,
+  },
+  // List cards with mild scope badges; Bots with zero counts render no badge placeholder.
+  'list-scope-badges': { ...BASE_SCENARIO, bots: SCOPE_BADGE_BOTS },
 }
 
 const DRIVES = {
@@ -882,6 +1001,52 @@ const DRIVES = {
     '[data-action="duplicate-confirmed"]',
     '[data-action="duplicate-confirm"]',
   ],
+  'diff-files-scope': [
+    `[data-action="view-diff"][data-id="${'a'.repeat(64)}"]`,
+    '[data-action="tab"][data-tab="files"]',
+    '[data-action="scope-toggle"]',
+    '[data-action="scope-exclude"][data-path="skills"]',
+    '[data-action="scope-reset"][data-path="skills"]',
+    { selector: '[data-action="scope-draft"]', value: 'templates' },
+    '[data-action="scope-include"]',
+    '[data-action="scope-reset"][data-path="templates"]',
+    { selector: '[data-action="scope-draft"]', value: '../outside' },
+    '[data-action="scope-include"]',
+  ],
+  'diff-files-unsynced': [
+    `[data-action="view-diff"][data-id="${'a'.repeat(64)}"]`,
+    '[data-action="tab"][data-tab="files"]',
+    '[data-action="unsynced-toggle"]',
+    '[data-action="unsynced-detail"][data-path="references"]',
+    '[data-action="unsynced-include"][data-path="templates"]',
+    '[data-action="unsynced-detail"][data-path="reports"]',
+    '[data-action="unsynced-detail-page"][data-path="reports"][data-offset="20"]',
+  ],
+  'diff-files-residue': [
+    `[data-action="view-diff"][data-id="${'a'.repeat(64)}"]`,
+    '[data-action="tab"][data-tab="files"]',
+    '[data-action="residue-clean"][data-path="references/old"]',
+    '[data-action="residue-cancel"]',
+    '[data-action="residue-include"][data-path="reports/2024"]',
+    '[data-action="residue-clean-all"]',
+    '[data-action="residue-confirmed"]',
+  ],
+  'diff-files-cleanup-local': [
+    `[data-action="view-diff"][data-id="${'a'.repeat(64)}"]`,
+    '[data-action="tab"][data-tab="files"]',
+    '[data-action="cleanup-clean-open"][data-path="templates"]',
+    '[data-action="cleanup-confirmed"][data-path="templates"]',
+  ],
+  'residue-error': [
+    `[data-action="view-diff"][data-id="${'a'.repeat(64)}"]`,
+    '[data-action="tab"][data-tab="files"]',
+    '[data-action="residue-clean"][data-path="references/old"]',
+    '[data-action="residue-confirmed"]',
+    '[data-action="residue-confirm"]',
+    { wait: 600 },
+    '[data-action="residue-retry"]',
+  ],
+  'list-scope-badges': [],
 }
 
 const PREVIEW_DATA = {
@@ -960,6 +1125,57 @@ function previewMock() {
   const duplicateCompare = data.duplicateCompare
   const duplicateAvatars = data.duplicateAvatars
   let duplicateFailedOnce = false
+  const scopeState = scenario.scope ? clone(scenario.scope) : null
+  const unsyncedState = scenario.unsynced ? clone(scenario.unsynced) : null
+  const unsyncedDetails = scenario.unsyncedDetails ? clone(scenario.unsyncedDetails) : {}
+  const residueState = scenario.residue ? clone(scenario.residue) : null
+  let cleanupState = scenario.cleanupPrompts ? clone(scenario.cleanupPrompts) : []
+  let residueFailedOnce = false
+
+  const normalizeScopePath = (value) => String(value || '').trim().replace(/\/+$/g, '')
+  const localScope = () => ({
+    schemaVersion: 1,
+    include: [...(scopeState ? scopeState.summary.include : [])],
+    exclude: [...(scopeState ? scopeState.summary.exclude : [])],
+  })
+  function scopePayload() {
+    if (!scopeState) return null
+    const local = localScope()
+    const remote = scopeState.remote || { schemaVersion: 1, include: [], exclude: [] }
+    const changed = JSON.stringify(local) !== JSON.stringify(remote)
+    const conflict = Boolean(scopeState.conflict)
+    return {
+      summary: clone(scopeState.summary),
+      diff: {
+        changed,
+        local,
+        remote: clone(remote),
+        conflict,
+        defaultDirection: conflict ? 'skip' : changed ? 'local-to-remote' : 'skip',
+      },
+    }
+  }
+  function unsyncedPayload() {
+    if (!unsyncedState) return null
+    const groups = clone(unsyncedState.groups)
+    return { total: groups.reduce((sum, group) => sum + group.fileCount, 0), groups }
+  }
+  function residuePayload() {
+    if (!residueState) return null
+    const groups = clone(residueState.groups)
+    return { total: groups.reduce((sum, group) => sum + group.fileCount, 0), groups }
+  }
+  function cleanupPayload() {
+    if (!cleanupState || cleanupState.length === 0) return null
+    return clone(cleanupState)
+  }
+  function refreshBotScopeCounts(identityKey) {
+    const bot = findBot(identityKey)
+    if (!bot) return
+    if (unsyncedState) bot.unsyncedCount = unsyncedState.groups.reduce((sum, group) => sum + group.fileCount, 0)
+    if (residueState) bot.residueCount = residueState.groups.reduce((sum, group) => sum + group.fileCount, 0)
+    bot.localOldCopyCount = cleanupState.length
+  }
 
   const serversFor = (identityKey) => (syncHeaders[identityKey] || []).map((server) => clone(server))
   const sortedPairs = (map) =>
@@ -1002,6 +1218,10 @@ function previewMock() {
     const soulLimit = Math.min(Math.max(Number(input.soulHunkLimit) || 20, 1), 50)
     const hunks = overview.soul.hunks.slice(soulOffset, soulOffset + soulLimit)
     const duplicate = duplicates[input.identityKey]
+    const scope = scopePayload()
+    const unsynced = unsyncedPayload()
+    const residue = residuePayload()
+    const cleanupPrompts = cleanupPayload()
     return {
       ...clone(overview),
       identityKey: input.identityKey,
@@ -1010,6 +1230,10 @@ function previewMock() {
       soul: { ...clone(overview.soul), offset: soulOffset, hunks },
       files: { total: files.length, offset: 0, limit, items: files.slice(0, limit) },
       mcp: { ...clone(overview.mcp), localHttpServers: serversFor(input.identityKey) },
+      ...(scope ? { scope } : {}),
+      ...(unsynced ? { unsynced } : {}),
+      ...(residue ? { residue } : {}),
+      ...(cleanupPrompts ? { cleanupPrompts } : {}),
     }
   }
 
@@ -1037,6 +1261,18 @@ function previewMock() {
     for (const [phase, message, percent] of steps) {
       emit('progress', { jobId, phase, message, percent })
       await delay(140)
+    }
+  }
+
+  async function residueProgressJob(jobId) {
+    const steps = [
+      ['committing', '正在清理云端旧副本', 35],
+      ['committing', '清理结果已提交', 65],
+      ['pushing', '正在推送清理结果', 85],
+    ]
+    for (const [phase, message, percent] of steps) {
+      emit('progress', { jobId, phase, message, percent })
+      await delay(120)
     }
   }
 
@@ -1501,6 +1737,109 @@ function previewMock() {
       state.conflict = { active: false }
       return finishJob({ jobId: 'job-conflict', status: 'done', result: { bots: state.bots, repoHeadSha: state.repoHeadSha } })
     },
+    async 'scope.set'(input) {
+      await delay(70)
+      if (!scopeState) throw Object.assign(new Error('当前 Bot 没有同步范围信息'), { code: 'invalid_params' })
+      const include = Array.isArray(input.include)
+        ? input.include.map(normalizeScopePath)
+        : scopeState.summary.include
+      const exclude = Array.isArray(input.exclude)
+        ? input.exclude.map(normalizeScopePath)
+        : scopeState.summary.exclude
+      for (const path of [...include, ...exclude]) {
+        if (!path || path.startsWith('/') || path.split('/').some((segment) => segment === '..' || segment === '.')) {
+          throw Object.assign(new Error(`路径「${path}」不合法`), { code: 'invalid_params' })
+        }
+      }
+      scopeState.summary.include = [
+        ...new Set(include.filter((path) => !scopeState.summary.defaultInclude.includes(path))),
+      ]
+      scopeState.summary.exclude = [...new Set(exclude)]
+      if (unsyncedState) {
+        const inScope = (path) =>
+          !scopeState.summary.exclude.includes(path) &&
+          (scopeState.summary.defaultInclude.includes(path) || scopeState.summary.include.includes(path))
+        unsyncedState.groups = unsyncedState.groups.filter((group) => !inScope(group.path))
+      }
+      refreshBotScopeCounts(input.identityKey)
+      return { ok: true, scope: localScope(), summary: clone(scopeState.summary), bots: state.bots }
+    },
+    async 'scope.getUnsyncedPage'(input) {
+      await delay(80)
+      const all = input.path
+        ? (unsyncedDetails[input.path] || [])
+        : Object.values(unsyncedDetails).flat()
+      const offset = Math.max(Number(input.offset) || 0, 0)
+      const limit = Math.min(Math.max(Number(input.limit) || 20, 1), 100)
+      return { total: all.length, offset, limit, items: clone(all.slice(offset, offset + limit)) }
+    },
+    async 'residue.clean'(input) {
+      const jobId = `job-residue-${Date.now()}`
+      await residueProgressJob(jobId)
+      if (scenario.failResidueOnce && !residueFailedOnce) {
+        residueFailedOnce = true
+        return finishJob({
+          jobId,
+          status: 'failed',
+          error: {
+            code: 'network_error',
+            message: '推送被拒绝：无法连接 github.com（演示数据，未联网）。',
+            rolledBack: true,
+          },
+        })
+      }
+      if (!residueState) {
+        throw Object.assign(new Error('当前 Bot 没有云端残留'), { code: 'invalid_params' })
+      }
+      const wanted = new Set(Array.isArray(input.paths) ? input.paths : [])
+      const removed = residueState.groups
+        .filter((group) => wanted.has(group.path))
+        .map((group) => group.path)
+      residueState.groups = residueState.groups.filter((group) => !wanted.has(group.path))
+      const cleanupIds = {}
+      // The initiating machine records an ack for every cleanup it performs, so its own overview must
+      // not bounce a 2A local old-copy prompt for the same path. Only other machines see that prompt.
+      cleanupState = cleanupState.filter((entry) => !removed.includes(entry.path))
+      for (const path of removed) {
+        cleanupIds[path] = `cl-demo-${Date.now()}-${path}`
+      }
+      refreshBotScopeCounts(input.identityKey)
+      return finishJob({ jobId, status: 'done', result: { removed, cleanupIds, bots: state.bots } })
+    },
+    async 'residue.include'(input) {
+      await delay(80)
+      if (!residueState || !scopeState) {
+        throw Object.assign(new Error('当前 Bot 没有云端残留或同步范围信息'), { code: 'invalid_params' })
+      }
+      const paths = Array.isArray(input.paths) ? input.paths.map(normalizeScopePath) : []
+      for (const path of paths) {
+        if (!scopeState.summary.include.includes(path)) scopeState.summary.include.push(path)
+        scopeState.summary.exclude = scopeState.summary.exclude.filter((entry) => entry !== path)
+      }
+      residueState.groups = residueState.groups.filter((group) => !paths.includes(group.path))
+      refreshBotScopeCounts(input.identityKey)
+      return { ok: true, scope: localScope(), summary: clone(scopeState.summary), bots: state.bots }
+    },
+    async 'cleanup.cleanLocal'(input) {
+      await delay(110)
+      const prompt = cleanupState.find((entry) => entry.path === input.path)
+      if (!prompt) {
+        throw Object.assign(new Error('该路径没有待清理的本机旧副本'), { code: 'invalid_params' })
+      }
+      cleanupState = cleanupState.filter((entry) => entry.path !== input.path)
+      refreshBotScopeCounts(input.identityKey)
+      return { ok: true, removed: true, path: input.path, bots: state.bots }
+    },
+    async 'cleanup.keepLocal'(input) {
+      await delay(110)
+      const prompt = cleanupState.find((entry) => entry.path === input.path)
+      if (!prompt) {
+        throw Object.assign(new Error('该路径没有待清理的本机旧副本'), { code: 'invalid_params' })
+      }
+      cleanupState = cleanupState.filter((entry) => entry.path !== input.path)
+      refreshBotScopeCounts(input.identityKey)
+      return { ok: true, bots: state.bots }
+    },
     async 'pending.cancel'(input) {
       await delay(120)
       const op = state.pendingOps.find((entry) => entry.id === input.opId)
@@ -1597,14 +1936,26 @@ function previewMock() {
   let step = 0
   const runStep = () => {
     if (step >= selectors.length) return
-    const selector = selectors[step]
+    const spec = selectors[step]
     step += 1
+    if (typeof spec === 'object' && spec !== null && spec.wait !== undefined) {
+      setTimeout(runStep, Number(spec.wait) || 0)
+      return
+    }
+    const selector = typeof spec === 'string' ? spec : spec.selector
+    const value = typeof spec === 'object' && spec !== null ? spec.value : undefined
     const deadline = Date.now() + 5000
     const attempt = () => {
       const element = document.querySelector(selector)
       if (element) {
-        element.click()
-        setTimeout(runStep, 180)
+        if (value !== undefined && 'value' in element) {
+          element.focus()
+          element.value = value
+          element.dispatchEvent(new Event('input', { bubbles: true }))
+        } else {
+          element.click()
+        }
+        setTimeout(runStep, 240)
         return
       }
       if (Date.now() > deadline) {

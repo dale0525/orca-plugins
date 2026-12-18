@@ -7,6 +7,7 @@ import {
   createDuplicateState,
   reduce,
   selectCanTriggerRestart,
+  selectCleanupGate,
   selectDiffTabCounts,
   selectDuplicateActionSummary,
   selectDuplicateBusy,
@@ -16,6 +17,10 @@ import {
   selectDuplicateSubmitGate,
   selectFilterCounts,
   selectManualPort,
+  selectResidueCleanGate,
+  selectResidueCleanedNotice,
+  selectResidueConfirmGroups,
+  selectScopeSkillsExcluded,
   selectSelectionSummary,
   selectSubmitGate,
   selectVisibleBots,
@@ -25,6 +30,7 @@ import {
   selectHeadersDirty,
   validateConfigForm,
   validateHeaderRows,
+  UNSYNCED_PAGE_SIZE,
   type Bootstrap,
   type DiffOverview,
   type DuplicateComparePayload,
@@ -33,7 +39,7 @@ import {
 } from '../src/panel/state.ts'
 import { renderPanel } from '../src/panel/render.ts'
 import { describeError } from '../src/panel/errors.ts'
-import type { AvatarDescriptor, BotListItem, DuplicateCopySummary, FileDiffItem, LocalHttpMcpHeaderInfo, McpServerDiff, MetaFieldDiff, PendingOp, SoulHunk } from '../src/shared/types.ts'
+import type { AvatarDescriptor, BotListItem, CleanupPrompt, DuplicateCopySummary, FileDiffItem, LocalHttpMcpHeaderInfo, McpServerDiff, MetaFieldDiff, PendingOp, ResidueGroup, ScopeSummary, SoulHunk, SyncScope, UnsyncedGroup } from '../src/shared/types.ts'
 
 function avatar(overrides: Partial<AvatarDescriptor> = {}): AvatarDescriptor {
   return {
@@ -174,6 +180,55 @@ function overview(overrides: Partial<DiffOverview> = {}): DiffOverview {
       magpie: { found: false, baseUrl: null, source: 'none', warning: '未探测到本机 magpie 端口' },
       localHttpServers: [],
     },
+    ...overrides,
+  }
+}
+
+function scopeSummary(overrides: Partial<ScopeSummary> = {}): ScopeSummary {
+  return { defaultInclude: ['skills', 'corpus'], include: [], exclude: [], ...overrides }
+}
+
+function scopeOverview(
+  overrides: {
+    summary?: Partial<ScopeSummary>
+    changed?: boolean
+    conflict?: boolean
+    defaultDirection?: 'remote-to-local' | 'local-to-remote' | 'skip'
+    local?: SyncScope
+    remote?: SyncScope
+  } = {},
+): NonNullable<DiffOverview['scope']> {
+  const summary = scopeSummary(overrides.summary)
+  const local: SyncScope = overrides.local ?? {
+    schemaVersion: 1,
+    include: [...summary.include],
+    exclude: [...summary.exclude],
+  }
+  const remote: SyncScope = overrides.remote ?? { schemaVersion: 1, include: [], exclude: [] }
+  const changed = overrides.changed ?? JSON.stringify(local) !== JSON.stringify(remote)
+  const conflict = overrides.conflict ?? false
+  const defaultDirection =
+    overrides.defaultDirection ?? (conflict ? 'skip' : changed ? 'local-to-remote' : 'skip')
+  return { summary, diff: { changed, local, remote, conflict, defaultDirection } }
+}
+
+function unsyncedGroup(overrides: Partial<UnsyncedGroup> = {}): UnsyncedGroup {
+  return { path: 'references', kind: 'dir', fileCount: 12, totalBytes: 88 * 1024, ...overrides }
+}
+
+function residueGroup(overrides: Partial<ResidueGroup> = {}): ResidueGroup {
+  return { path: 'references/old', kind: 'dir', fileCount: 14, totalBytes: 64 * 1024, ...overrides }
+}
+
+function cleanupPrompt(overrides: Partial<CleanupPrompt> = {}): CleanupPrompt {
+  return {
+    path: 'references',
+    cleanupId: 'cl-1',
+    cleanedAt: '2026-12-01T08:00:00.000Z',
+    localFileCount: 6,
+    newOrModifiedCount: 0,
+    safe: true,
+    coarse: false,
     ...overrides,
   }
 }
@@ -1295,6 +1350,30 @@ test('every action the views render is handled by the panel glue', () => {
   for (const tab of ['soul', 'files', 'meta', 'mcp'] as const) {
     states.push(reduce(inDiff(), { type: 'diff/tab', tab }))
   }
+  const scoped = reduce(
+    inDiff({
+      scope: scopeOverview({ summary: { include: ['references'], exclude: ['templates'] } }),
+      unsynced: { total: 12, groups: [unsyncedGroup()] },
+      residue: { total: 14, groups: [residueGroup()] },
+      cleanupPrompts: [cleanupPrompt()],
+    }),
+    { type: 'diff/tab', tab: 'files' },
+  )
+  states.push(scoped)
+  states.push(reduce(scoped, { type: 'scope/toggle' }))
+  states.push(reduce(scoped, { type: 'unsynced/toggle' }))
+  states.push(
+    reduce(reduce(scoped, { type: 'unsynced/toggle' }), {
+      type: 'unsynced/detail-loading',
+      path: 'references',
+      offset: 0,
+    }),
+  )
+  const residueConfirm = reduce(scoped, { type: 'residue/confirm-open', paths: ['references/old'] })
+  states.push(residueConfirm)
+  states.push(reduce(residueConfirm, { type: 'residue/confirmed', confirmed: true }))
+  states.push(reduce(scoped, { type: 'cleanup/confirm-open', path: 'references' }))
+  states.push(reduce(scoped, { type: 'cleanup/confirmed', path: 'references', confirmed: true }))
   states.push(
     reduce(
       withServers([localServer({ headers: { Authorization: 'Bearer x' } })]),
@@ -1871,4 +1950,466 @@ test('the comparison area renders both tabs, empty states, a push failure bar an
 
   const comparedError = reduce(base, { type: 'duplicate/compare-failed', message: '对比失败' })
   assert.match(renderPanel(comparedError), /副本对比失败/)
+})
+
+// ---------------------------------------------------------------- sync scope, unsynced, residue, 2A cleanup
+
+test('the scope summary preselects the backend default and edits rules inline', () => {
+  const withScope = (scope: NonNullable<DiffOverview['scope']>) =>
+    reduce(inDiff({ scope }), { type: 'diff/tab', tab: 'files' })
+
+  // Revision clause 1: a single-side local change preselects local-to-remote.
+  const localOnly = withScope(
+    scopeOverview({
+      summary: { include: ['references'], exclude: ['templates'] },
+      changed: true,
+      defaultDirection: 'local-to-remote',
+    }),
+  )
+  assert.ok(localOnly.diff)
+  assert.equal(localOnly.diff.scope.direction, 'local-to-remote')
+  assert.equal(localOnly.diff.scope.expanded, false)
+  const collapsed = renderPanel(localOnly)
+  assert.match(collapsed, /同步范围/)
+  assert.match(collapsed, /默认同步 <code class="bs-mono">skills\/、corpus\/<\/code>/)
+  assert.match(collapsed, /额外纳入 1 项/)
+  assert.match(collapsed, /已排除 1 项/)
+  assert.match(collapsed, /管理同步范围/)
+  assert.match(
+    collapsed,
+    /data-action="scope-direction" data-direction="local-to-remote" aria-pressed="true"/,
+  )
+  assert.doesNotMatch(collapsed, /data-action="scope-draft"/, 'the manager is collapsed by default')
+  assert.equal(selectSelectionSummary(localOnly.diff).push, 1, 'the scope direction counts as a push')
+
+  // Revision clause 1: a both-side conflict preselects skip.
+  const conflict = withScope(
+    scopeOverview({ changed: true, conflict: true, defaultDirection: 'skip' }),
+  )
+  assert.equal(conflict.diff?.scope.direction, 'skip')
+  assert.match(renderPanel(conflict), /同步范围双端冲突/)
+  assert.equal(selectSelectionSummary(conflict.diff!).selected, 0)
+
+  // Expanding the manager lists default and custom rules plus the add row.
+  const expanded = reduce(localOnly, { type: 'scope/toggle' })
+  const expandedHtml = renderPanel(expanded)
+  assert.match(expandedHtml, /data-action="scope-draft"/)
+  assert.match(expandedHtml, /data-action="scope-exclude" data-path="skills"/)
+  assert.match(expandedHtml, /data-action="scope-reset" data-path="references"/)
+  assert.match(expandedHtml, /data-action="scope-reset" data-path="templates"/)
+  assert.match(expandedHtml, /撤销规则/)
+  assert.match(expandedHtml, /移出同步/)
+
+  // Include a new path (the draft is trimmed), then save.
+  const typed = reduce(expanded, { type: 'scope/draft', value: 'reports/' })
+  const included = reduce(typed, { type: 'scope/include', path: 'reports/' })
+  assert.ok(included.diff)
+  assert.deepEqual(included.diff.scope.include, ['references', 'reports'])
+  assert.equal(included.diff.scope.draft, '')
+  assert.equal(included.diff.scope.saving, true)
+  const saved = reduce(included, {
+    type: 'scope/saved',
+    scope: { schemaVersion: 1, include: ['references', 'reports'], exclude: ['templates'] },
+    summary: scopeSummary({ include: ['references', 'reports'], exclude: ['templates'] }),
+  })
+  assert.equal(saved.diff?.scope.saving, false)
+  assert.deepEqual(saved.diff?.scope.include, ['references', 'reports'])
+  assert.match(renderPanel(saved), /额外纳入 2 项/)
+
+  // Revision clause 3: excluding skills is allowed and shows a clear inline hint.
+  const excluded = reduce(saved, { type: 'scope/exclude', path: 'skills' })
+  assert.equal(excluded.diff?.scope.exclude.includes('skills'), true)
+  assert.equal(selectScopeSkillsExcluded(excluded.diff!.scope), true)
+  const excludedHtml = renderPanel(excluded)
+  assert.match(
+    excludedHtml,
+    /移出 <code class="bs-mono">skills\/<\/code> 后，该 Bot 的技能包将不再跨设备同步/,
+  )
+  assert.match(excludedHtml, /data-action="scope-reset" data-path="skills"/)
+
+  // Reset restores the default and removes the hint.
+  const restored = reduce(excluded, { type: 'scope/reset', path: 'skills' })
+  assert.equal(restored.diff?.scope.exclude.includes('skills'), false)
+  assert.doesNotMatch(renderPanel(restored), /该 Bot 的技能包将不再跨设备同步/)
+
+  // Illegal paths (red line, absolute, ..) are refused inline without touching the rules.
+  for (const bad of ['../outside', '/etc/passwd', 'C:\\temp', 'SOUL.md', '']) {
+    const result = reduce(restored, { type: 'scope/include', path: bad })
+    assert.ok(result.diff?.scope.draftError, `expected an inline error for ${JSON.stringify(bad)}`)
+    assert.deepEqual(result.diff?.scope.include, restored.diff?.scope.include)
+  }
+  const invalidHtml = renderPanel(
+    reduce(reduce(restored, { type: 'scope/draft', value: '../outside' }), {
+      type: 'scope/include',
+      path: '../outside',
+    }),
+  )
+  assert.match(invalidHtml, /路径不能包含 \. 或 \.\. 片段/)
+  assert.match(invalidHtml, /bs-input-invalid/)
+
+  // A non-empty invalid path gets a specific reason; only a truly empty input gets the generic hint.
+  const outside = reduce(restored, { type: 'scope/include', path: '../outside' })
+  assert.match(outside.diff?.scope.draftError ?? '', /越界引用/)
+  assert.doesNotMatch(
+    outside.diff?.scope.draftError ?? '',
+    /请填写要纳入同步的目录或文件/,
+  )
+  const absolute = reduce(restored, { type: 'scope/include', path: '/etc/passwd' })
+  assert.match(absolute.diff?.scope.draftError ?? '', /绝对路径/)
+  assert.doesNotMatch(absolute.diff?.scope.draftError ?? '', /请填写要纳入同步的目录或文件/)
+  const emptyDraft = reduce(restored, { type: 'scope/include', path: '   ' })
+  assert.equal(emptyDraft.diff?.scope.draftError, '请填写要纳入同步的目录或文件')
+
+  // A worker invalid_params failure rolls the optimistic edit back and shows the error inline.
+  const pending = reduce(restored, { type: 'scope/include', path: 'templates' })
+  assert.equal(pending.diff?.scope.include.includes('templates'), true)
+  const failed = reduce(pending, { type: 'scope/failed', message: '「templates」不被接受' })
+  assert.equal(failed.diff?.scope.include.includes('templates'), false)
+  assert.equal(failed.diff?.scope.exclude.includes('templates'), true)
+  assert.equal(failed.diff?.scope.saving, false)
+  assert.equal(failed.diff?.scope.error, '「templates」不被接受')
+  assert.match(renderPanel(failed), /「templates」不被接受/)
+})
+
+test('unsynced candidates stay collapsed, page their details and include into the scope', () => {
+  const groups = [
+    unsyncedGroup({ path: 'references', fileCount: 12, totalBytes: 88 * 1024 }),
+    unsyncedGroup({ path: 'reports', fileCount: 45, totalBytes: 210 * 1024 }),
+    unsyncedGroup({ path: 'notes.md', kind: 'file', fileCount: 1, totalBytes: 2048 }),
+  ]
+  const state = reduce(
+    inDiff({ scope: scopeOverview({ summary: {} }), unsynced: { total: 58, groups } }),
+    { type: 'diff/tab', tab: 'files' },
+  )
+  const collapsed = renderPanel(state)
+  assert.match(collapsed, /本机未同步的目录与文件（58 项）/)
+  assert.match(collapsed, /data-action="unsynced-toggle"/)
+  assert.doesNotMatch(collapsed, /data-action="unsynced-include"/, 'collapsed by default')
+
+  const expanded = reduce(state, { type: 'unsynced/toggle' })
+  const expandedHtml = renderPanel(expanded)
+  assert.match(expandedHtml, /data-action="unsynced-include" data-path="reports"/)
+  assert.match(expandedHtml, /45 个文件 · 210 KiB/)
+
+  const loading = reduce(expanded, { type: 'unsynced/detail-loading', path: 'reports', offset: 0 })
+  assert.match(renderPanel(loading), /bs-skeleton/)
+  const items = Array.from({ length: UNSYNCED_PAGE_SIZE }, (_, index) => ({
+    relPath: `reports/entry-${index}.md`,
+    size: 1024,
+  }))
+  const page = reduce(loading, {
+    type: 'unsynced/detail-page',
+    path: 'reports',
+    page: { total: 45, offset: 0, limit: UNSYNCED_PAGE_SIZE, items },
+  })
+  const pageHtml = renderPanel(page)
+  assert.match(pageHtml, /reports\/entry-0\.md/)
+  assert.match(pageHtml, /共 45 项，当前显示 1–20 项/)
+  assert.match(pageHtml, /data-action="unsynced-detail-page" data-path="reports" data-offset="20"/)
+
+  // Including the group updates the scope and removes the group from the unsynced list.
+  const included = reduce(page, { type: 'scope/include', path: 'reports' })
+  assert.equal(included.diff?.scope.include.includes('reports'), true)
+  assert.equal(included.diff?.scope.saving, true)
+  const saved = reduce(included, {
+    type: 'scope/saved',
+    scope: { schemaVersion: 1, include: ['reports'], exclude: [] },
+    summary: scopeSummary({ include: ['reports'] }),
+  })
+  assert.equal(saved.diff?.unsynced.groups.some((group) => group.path === 'reports'), false)
+  assert.equal(saved.diff?.unsynced.total, 13)
+  assert.match(renderPanel(saved), /本机未同步的目录与文件（13 项）/)
+
+  // Empty unsynced renders no placeholder section at all.
+  const empty = reduce(inDiff({ unsynced: { total: 0, groups: [] } }), {
+    type: 'diff/tab',
+    tab: 'files',
+  })
+  assert.doesNotMatch(renderPanel(empty), /bs-unsynced/)
+})
+
+test('cloud residue cleaning needs a checked confirmation and rolls back on failure', () => {
+  const groups = [
+    residueGroup({ path: 'references/old', fileCount: 14, totalBytes: 64 * 1024 }),
+    residueGroup({ path: 'templates/legacy', fileCount: 8, totalBytes: 22 * 1024 }),
+  ]
+  const state = reduce(inDiff({ residue: { total: 22, groups } }), {
+    type: 'diff/tab',
+    tab: 'files',
+  })
+  const html = renderPanel(state)
+  assert.match(html, /云端残留旧副本/)
+  assert.match(html, /云端含 22 项未同步历史文件/)
+  assert.match(html, /data-action="residue-include" data-path="references\/old"/)
+  assert.match(html, /data-action="residue-clean" data-path="references\/old"/)
+  assert.match(html, /data-action="residue-clean-all"/)
+  assert.doesNotMatch(html, /data-action="residue-confirm"/)
+
+  // Single-dir confirmation: checkbox-gated second confirmation.
+  const opened = reduce(state, { type: 'residue/confirm-open', paths: ['references/old'] })
+  assert.deepEqual(opened.diff?.residue.confirmPaths, ['references/old'])
+  assert.equal(selectResidueCleanGate(opened).ok, false)
+  assert.match(selectResidueCleanGate(opened).reason ?? '', /勾选确认/)
+  const openedHtml = renderPanel(opened)
+  assert.match(openedHtml, /仅删除云端私有仓库中的旧副本，绝不修改或删除本机文件/)
+  assert.match(openedHtml, /将删除 <strong>1<\/strong> 个目录或文件、共 <strong>14<\/strong> 个文件/)
+  assert.match(openedHtml, /data-action="residue-confirm" disabled/)
+  assert.match(
+    openedHtml,
+    /class="bs-confirm bs-confirm-danger bs-residue-confirm" role="region" aria-label="确认清理云端旧副本"/,
+  )
+  assert.doesNotMatch(openedHtml, /bs-residue-confirm" role="dialog"/)
+
+  const confirmed = reduce(opened, { type: 'residue/confirmed', confirmed: true })
+  assert.equal(selectResidueCleanGate(confirmed).ok, true)
+  assert.doesNotMatch(renderPanel(confirmed), /data-action="residue-confirm" disabled/)
+
+  // Batch clean covers every remaining group and lists the totals.
+  const batch = reduce(confirmed, {
+    type: 'residue/confirm-open',
+    paths: groups.map((group) => group.path),
+  })
+  assert.deepEqual(
+    selectResidueConfirmGroups(batch).map((group) => group.path),
+    ['references/old', 'templates/legacy'],
+  )
+  assert.equal(batch.diff?.residue.confirmed, false, 'opening a new confirmation drops a stale checkbox')
+  const batchHtml = renderPanel(reduce(batch, { type: 'residue/confirmed', confirmed: true }))
+  assert.match(batchHtml, /确认清理 2 个云端旧副本（共 22 个文件）？/)
+  assert.match(batchHtml, /共 <strong>22<\/strong> 个文件（86\.0 KiB）/) 
+
+  // Clean success removes the groups and clears the confirmation.
+  const cleaned = reduce(confirmed, {
+    type: 'residue/cleaned',
+    removed: ['references/old'],
+    bots: [bot({ residueCount: 8 })],
+  })
+  assert.deepEqual(cleaned.diff?.residue.groups.map((group) => group.path), ['templates/legacy'])
+  assert.equal(cleaned.diff?.residue.total, 8)
+  assert.equal(cleaned.diff?.residue.confirmPaths, null)
+  assert.equal(cleaned.bots[0].residueCount, 8)
+
+  // A failed clean keeps the paths for retry and promises the rollback.
+  const submitting = reduce(confirmed, {
+    type: 'residue/submitting',
+    submitting: true,
+    paths: ['references/old'],
+  })
+  assert.match(renderPanel(submitting), /正在清理…/)
+  const failed = reduce(submitting, {
+    type: 'residue/clean-failed',
+    message: '推送被拒绝',
+    rolledBack: true,
+  })
+  assert.equal(failed.diff?.residue.submitting, false)
+  assert.deepEqual(failed.diff?.residue.error?.retryPaths, ['references/old'])
+  const failedHtml = renderPanel(failed)
+  assert.match(failedHtml, /推送被拒绝/)
+  assert.match(failedHtml, /已自动撤回本次本地提交，远端仓库未受影响，可重试/)
+  assert.match(failedHtml, /data-action="residue-retry"/)
+  const retried = reduce(failed, {
+    type: 'residue/submitting',
+    submitting: true,
+    paths: ['references/old'],
+  })
+  assert.equal(retried.diff?.residue.error, null)
+  assert.equal(retried.diff?.residue.submitting, true)
+
+  const unknownRollback = reduce(submitting, {
+    type: 'residue/clean-failed',
+    message: '轮询中断',
+    rolledBack: false,
+  })
+  assert.match(renderPanel(unknownRollback), /未能确认本地提交已撤回/)
+
+  // Keep-and-include adds the path to the scope and removes the residue group.
+  const including = reduce(state, {
+    type: 'residue/including',
+    path: 'templates/legacy',
+    including: true,
+  })
+  const included = reduce(including, {
+    type: 'residue/included',
+    path: 'templates/legacy',
+    scope: { schemaVersion: 1, include: ['templates/legacy'], exclude: [] },
+    summary: scopeSummary({ include: ['templates/legacy'] }),
+  })
+  assert.deepEqual(included.diff?.residue.groups.map((group) => group.path), ['references/old'])
+  assert.equal(included.diff?.scope.include.includes('templates/legacy'), true)
+  assert.equal(included.diff?.residue.including['templates/legacy'], undefined)
+
+  const includeFailed = reduce(including, {
+    type: 'residue/include-failed',
+    path: 'templates/legacy',
+    message: '范围更新失败',
+  })
+  assert.match(renderPanel(includeFailed), /范围更新失败/)
+  assert.equal(includeFailed.diff?.residue.including['templates/legacy'], undefined)
+
+  // A successful cleanup says both that the cloud copies were removed and that local files stay.
+  const cleanedNotice = selectResidueCleanedNotice(2)
+  assert.equal(cleanedNotice.tone, 'success')
+  assert.match(cleanedNotice.text, /云端旧副本已清理，本机文件已保留/)
+  assert.match(cleanedNotice.text, /2 项/)
+})
+
+test('2A local old-copy cleanup cards separate safe and unsafe prompts and gate deletion', () => {
+  const prompts = [
+    cleanupPrompt({ path: 'references', cleanupId: 'cl-1', localFileCount: 6, newOrModifiedCount: 0, safe: true }),
+    cleanupPrompt({ path: 'templates', cleanupId: 'cl-2', localFileCount: 9, newOrModifiedCount: 3, safe: false }),
+  ]
+  const state = reduce(inDiff({ cleanupPrompts: prompts }), { type: 'diff/tab', tab: 'files' })
+  const html = renderPanel(state)
+  assert.match(html, /云端已清理的本机旧副本/)
+  assert.match(html, /bs-cleanup-card-safe/)
+  assert.match(html, /bs-cleanup-card-warn/)
+  assert.match(html, /包含 3 个本机新增或修改过的文件（共 9 个文件）/)
+  assert.match(html, /data-action="cleanup-clean-open" data-path="templates"/)
+  assert.match(html, /data-action="cleanup-keep" data-path="references"/)
+  assert.match(html, /保留本机文件（不再提示）/)
+  assert.doesNotMatch(html, /含 3 个本机新增\/修改文件，删除后无法通过 bot-sync 恢复/)
+
+  // Opening the confirmation for the unsafe prompt adds the second warning and gates the button.
+  const opened = reduce(state, { type: 'cleanup/confirm-open', path: 'templates' })
+  assert.equal(selectCleanupGate(opened, 'templates').ok, false)
+  assert.match(selectCleanupGate(opened, 'templates').reason ?? '', /勾选确认/)
+  const openedHtml = renderPanel(opened)
+  assert.match(openedHtml, /含 3 个本机新增\/修改文件，删除后无法通过 bot-sync 恢复/)
+  assert.match(openedHtml, /data-action="cleanup-confirm" data-path="templates" disabled/)
+  assert.match(
+    openedHtml,
+    /class="bs-confirm bs-confirm-danger bs-cleanup-confirm" role="region" aria-label="确认清理本机旧副本"/,
+  )
+  assert.doesNotMatch(openedHtml, /bs-cleanup-confirm" role="dialog"/)
+
+  const confirmed = reduce(opened, { type: 'cleanup/confirmed', path: 'templates', confirmed: true })
+  assert.equal(selectCleanupGate(confirmed, 'templates').ok, true)
+  assert.doesNotMatch(
+    renderPanel(confirmed),
+    /data-action="cleanup-confirm" data-path="templates" disabled/,
+  )
+
+  // The safe prompt needs no second warning.
+  const safeOpened = reduce(
+    reduce(state, { type: 'cleanup/confirm-open', path: 'references' }),
+    { type: 'cleanup/confirmed', path: 'references', confirmed: true },
+  )
+  const safeHtml = renderPanel(safeOpened)
+  assert.doesNotMatch(safeHtml, /含 0 个本机新增\/修改文件/)
+  assert.match(safeHtml, /确认清理本机旧副本/)
+
+  // Clean and keep each remove exactly their prompt.
+  const cleaned = reduce(confirmed, {
+    type: 'cleanup/cleaned',
+    path: 'templates',
+    removed: true,
+    bots: [bot({ localOldCopyCount: 1 })],
+  })
+  assert.deepEqual(cleaned.diff?.cleanup.items.map((item) => item.prompt.path), ['references'])
+  const kept = reduce(cleaned, {
+    type: 'cleanup/kept',
+    path: 'references',
+    bots: [bot({ localOldCopyCount: 0 })],
+  })
+  assert.equal(kept.diff?.cleanup.items.length, 0)
+  assert.doesNotMatch(renderPanel(kept), /bs-cleanup-card/)
+
+  // A cleanup failure stays inline on that card and clears the submitting state.
+  const failed = reduce(confirmed, {
+    type: 'cleanup/failed',
+    path: 'templates',
+    message: '文件被占用，无法删除',
+  })
+  assert.equal(selectCleanupGate(failed, 'templates').ok, false)
+  assert.match(renderPanel(failed), /文件被占用，无法删除/)
+  assert.equal(
+    failed.diff?.cleanup.items.find((item) => item.prompt.path === 'templates')?.submitting,
+    false,
+  )
+
+  // An empty prompt list renders no placeholder section.
+  const empty = reduce(inDiff({ cleanupPrompts: [] }), { type: 'diff/tab', tab: 'files' })
+  assert.doesNotMatch(renderPanel(empty), /bs-cleanup/)
+
+  // Coarse cleanup records: X=Y, so the card must not claim "X new/modified" and the confirmation
+  // warns even when newOrModifiedCount is 0.
+  const coarsePrompts = [
+    cleanupPrompt({ path: 'reports', cleanupId: 'cl-3', localFileCount: 4, newOrModifiedCount: 4, safe: false, coarse: true }),
+    cleanupPrompt({ path: 'archive', cleanupId: 'cl-4', localFileCount: 0, newOrModifiedCount: 0, safe: false, coarse: true }),
+  ]
+  const coarseState = reduce(inDiff({ cleanupPrompts: coarsePrompts }), { type: 'diff/tab', tab: 'files' })
+  const coarseHtml = renderPanel(coarseState)
+  assert.match(coarseHtml, /本机共 4 个文件（该清理记录为粗略记录，无法逐文件比对，请谨慎处理）/)
+  assert.match(coarseHtml, /本机共 0 个文件（该清理记录为粗略记录，无法逐文件比对，请谨慎处理）/)
+  assert.doesNotMatch(coarseHtml, /包含 4 个本机新增或修改过的文件/)
+  assert.match(coarseHtml, /bs-cleanup-card-warn/)
+  assert.match(coarseHtml, /data-action="cleanup-clean-open" data-path="reports"/)
+  assert.match(coarseHtml, /data-action="cleanup-keep" data-path="reports"/)
+
+  const coarseOpened = reduce(coarseState, { type: 'cleanup/confirm-open', path: 'reports' })
+  const coarseConfirmHtml = renderPanel(coarseOpened)
+  assert.match(
+    coarseConfirmHtml,
+    /含 4 个本机文件（该清理记录为粗略记录，无法逐文件比对），删除后无法通过 bot-sync 恢复/,
+  )
+  assert.doesNotMatch(coarseConfirmHtml, /含 4 个本机新增\/修改文件/)
+
+  // A coarse record with localFileCount 0 and newOrModifiedCount 0 is still unsafe (safe=false):
+  // the second warning must still be shown.
+  const zeroOpened = reduce(coarseState, { type: 'cleanup/confirm-open', path: 'archive' })
+  const zeroConfirmHtml = renderPanel(zeroOpened)
+  assert.match(
+    zeroConfirmHtml,
+    /含 0 个本机文件（该清理记录为粗略记录，无法逐文件比对），删除后无法通过 bot-sync 恢复/,
+  )
+})
+
+test('list cards show mild scope badges and omit them when the counts are zero', () => {
+  const state = reduce(createInitialState(), {
+    type: 'bootstrap/loaded',
+    bootstrap: bootstrap({
+      bots: [
+        bot({ identityKey: 'k1', name: 'Residue Bot', residueCount: 12, unsyncedCount: 5, localOldCopyCount: 2 }),
+        bot({ identityKey: 'k2', name: 'Clean Bot', residueCount: 0, unsyncedCount: 0, localOldCopyCount: 0 }),
+        bot({ identityKey: 'k3', name: 'Legacy Bot' }),
+      ],
+    }),
+  })
+  const html = renderPanel(state)
+  assert.match(html, /云端含 12 项未同步历史文件/)
+  assert.match(html, /本机含 5 项未同步文件/)
+  assert.match(html, /本机含 2 项云端已清理旧副本/)
+  assert.equal(
+    (html.match(/bs-bot-scope-badges/g) ?? []).length,
+    1,
+    'only the Bot with counts renders the badge row',
+  )
+  assert.match(html, /Clean Bot/)
+  assert.match(html, /Legacy Bot/)
+})
+
+test('the files tab adds no placeholder sections when scope data is absent or empty', () => {
+  const plain = reduce(inDiff(), { type: 'diff/tab', tab: 'files' })
+  const plainHtml = renderPanel(plain)
+  assert.doesNotMatch(plainHtml, /bs-scope/)
+  assert.doesNotMatch(plainHtml, /bs-unsynced/)
+  assert.doesNotMatch(plainHtml, /bs-residue/)
+  assert.doesNotMatch(plainHtml, /bs-cleanup/)
+
+  const empty = reduce(
+    inDiff({
+      scope: scopeOverview({ summary: {} }),
+      unsynced: { total: 0, groups: [] },
+      residue: { total: 0, groups: [] },
+      cleanupPrompts: [],
+    }),
+    { type: 'diff/tab', tab: 'files' },
+  )
+  const emptyHtml = renderPanel(empty)
+  assert.match(emptyHtml, /同步范围/, 'the summary bar stays when the scope block exists')
+  assert.match(emptyHtml, /额外纳入 0 项/)
+  assert.match(emptyHtml, /已排除 0 项/)
+  assert.doesNotMatch(emptyHtml, /bs-unsynced/)
+  assert.doesNotMatch(emptyHtml, /bs-residue/)
+  assert.doesNotMatch(emptyHtml, /bs-cleanup/)
 })

@@ -23,6 +23,78 @@ export interface SyncConfig {
   folder: string
 }
 
+/** Which Bot folders sync, on top of the fixed default `['skills', 'corpus']` set. */
+export interface SyncScope {
+  schemaVersion: 1
+  include: string[]
+  exclude: string[]
+}
+
+export interface ScopeSummary {
+  defaultInclude: string[]
+  include: string[]
+  exclude: string[]
+}
+
+export interface ScopeDiff {
+  changed: boolean
+  local: SyncScope
+  remote: SyncScope
+  /** Both sides changed the scope and the two values differ. */
+  conflict: boolean
+  /** `local-to-remote` for a local-only change; `skip` on conflict or no change. */
+  defaultDirection: SyncDirection
+}
+
+export interface UnsyncedGroup {
+  /** Top-level directory or top-level relative file. */
+  path: string
+  kind: 'dir' | 'file'
+  fileCount: number
+  totalBytes: number
+}
+
+export interface ResidueGroup {
+  path: string
+  kind: 'dir' | 'file'
+  fileCount: number
+  totalBytes: number
+}
+
+export interface CleanupEventFile {
+  relPath: string
+  sha256: string
+  size: number
+}
+
+export interface CleanupEvent {
+  cleanupId: string
+  cleanedAt: string
+  path: string
+  fileCount: number
+  totalBytes: number
+  files: CleanupEventFile[]
+  coarse?: boolean
+}
+
+export interface CleanupLog {
+  schemaVersion: 1
+  events: Record<string, CleanupEvent>
+}
+
+export interface CleanupPrompt {
+  path: string
+  cleanupId: string
+  cleanedAt: string
+  /** Y: every local file under this path. */
+  localFileCount: number
+  /** X: files added or changed (sha256 differs) remotely since the cleanup. */
+  newOrModifiedCount: number
+  /** X === 0 && !coarse */
+  safe: boolean
+  coarse: boolean
+}
+
 export interface MagpieProbeResult {
   found: boolean
   /** e.g. "http://127.0.0.1:43123" */
@@ -171,6 +243,12 @@ export interface BotListItem {
   pendingOpKind?: PendingOpKind
   /** How many non-plugin HTTP MCP servers this Bot has locally; 0 or absent means none. */
   localHttpMcpCount?: number
+  /** Remote historical files outside the sync scope (total across groups). */
+  residueCount?: number
+  /** Local files that are unsynced candidates. */
+  unsyncedCount?: number
+  /** Local old copies waiting for a cleanup decision. */
+  localOldCopyCount?: number
   updatedAt?: number
 }
 

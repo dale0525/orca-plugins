@@ -1,0 +1,48 @@
+{
+  "name": "bot-sync-090-diff-files-cleanup-local",
+  "description": "Issue #9 2A 本机旧副本两态卡片（纯旧副本安全 / 含新增修改警示）与清理二次确认二次警示。基于 ?scenario=diff-files-cleanup-local（内置驱动走完整交互），以 vars.baseUrl 运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 diff-files-cleanup-local 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=diff-files-cleanup-local&theme=light"
+    },
+    {
+      "name": "等待内置驱动完成完整交互",
+      "action": "wait",
+      "ms": 3600
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "text": "云端已清理的本机旧副本"
+      }
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": "[data-action=\"tab\"][data-tab=\"files\"]"
+      }
+    },
+    {
+      "name": "无溢出 / 无控制台错误 / 无截断",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "truncation"
+      ]
+    }
+  ]
+}

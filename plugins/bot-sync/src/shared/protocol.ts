@@ -4,6 +4,7 @@ import type {
   ApplyHelperResult,
   AvatarDescriptor,
   BotListItem,
+  CleanupPrompt,
   DuplicateCompare,
   DuplicateOverview,
   DuplicateResolveResult,
@@ -13,10 +14,15 @@ import type {
   McpServerDiff,
   MetaFieldDiff,
   PendingOp,
+  ResidueGroup,
+  ScopeDiff,
+  ScopeSummary,
   SoulHunk,
   SyncConfig,
   SyncDirection,
   SyncJobEnvelope,
+  SyncScope,
+  UnsyncedGroup,
 } from './types.ts'
 
 declare module 'orca' {
@@ -131,6 +137,10 @@ declare module 'orca' {
           /** Every local non-plugin HTTP MCP server, with or without a diff. */
           localHttpServers: LocalHttpMcpHeaderInfo[]
         }
+        scope?: { summary: ScopeSummary; diff: ScopeDiff }
+        unsynced?: { total: number; groups: UnsyncedGroup[] }
+        residue?: { total: number; groups: ResidueGroup[] }
+        cleanupPrompts?: CleanupPrompt[]
       }
     }
 
@@ -260,6 +270,7 @@ declare module 'orca' {
         metaChoices: Record<MetaFieldDiff['field'], SyncDirection>
         avatarChoice: SyncDirection
         mcpChoices: Record<string, SyncDirection>
+        scopeChoices?: SyncDirection
         manualMagpiePort?: number
         commitMessage?: string
       }
@@ -313,6 +324,45 @@ declare module 'orca' {
     'sync.resolveConflict': {
       input: { strategy: 'abort' | 'reset-to-remote' | 'force-rebase-local' }
       output: SyncJobEnvelope<{ bots: BotListItem[]; repoHeadSha: string | null }>
+    }
+
+    'scope.set': {
+      input: { identityKey: string; include?: string[]; exclude?: string[] }
+      output: { ok: true; scope: SyncScope; summary: ScopeSummary; bots: BotListItem[] }
+    }
+
+    'scope.getUnsyncedPage': {
+      input: { identityKey: string; path?: string; offset: number; limit: number }
+      output: {
+        total: number
+        offset: number
+        limit: number
+        items: { relPath: string; size: number }[]
+      }
+    }
+
+    'residue.clean': {
+      input: { identityKey: string; paths: string[]; confirm: true }
+      output: SyncJobEnvelope<{
+        removed: string[]
+        cleanupIds: Record<string, string>
+        bots: BotListItem[]
+      }>
+    }
+
+    'residue.include': {
+      input: { identityKey: string; paths: string[] }
+      output: { ok: true; scope: SyncScope; summary: ScopeSummary; bots: BotListItem[] }
+    }
+
+    'cleanup.cleanLocal': {
+      input: { identityKey: string; path: string; confirm: true }
+      output: { ok: true; removed: boolean; path: string; bots: BotListItem[] }
+    }
+
+    'cleanup.keepLocal': {
+      input: { identityKey: string; path: string; cleanupId: string }
+      output: { ok: true; bots: BotListItem[] }
     }
 
     'pending.cancel': {

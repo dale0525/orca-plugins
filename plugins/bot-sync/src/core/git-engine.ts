@@ -175,6 +175,16 @@ export interface GitEngineConfig {
   run?: GitRunner
 }
 
+/** One atomic remote cleanup: exact files to delete under `<botDir>/files/` plus metadata writes. */
+export interface RemoteCleanupCommit {
+  botDir: string
+  /** Repository-relative file paths, every one strictly under `<botDir>/files/`. */
+  removePaths: readonly string[]
+  /** Repository-relative metadata files under `<botDir>` (never under `files/`). */
+  writeFiles?: Record<string, string | Uint8Array>
+  message: string
+}
+
 export interface GitEngine {
   readonly cacheDir: string
   readonly remoteUrl: string
@@ -204,6 +214,14 @@ export interface GitEngine {
   removePathsAndPush(
     relDirs: readonly string[],
     message: string,
+    onProgress?: GitProgress,
+  ): Promise<{ pushed: boolean; sha: string | null; removed: string[] }>
+  /**
+   * Remove exact files under `<botDir>/files/` and write metadata files under `<botDir>` in one
+   * atomic commit. Any failure rolls the whole cache back to the commit it started from.
+   */
+  applyRemoteCleanupAndPush(
+    input: RemoteCleanupCommit,
     onProgress?: GitProgress,
   ): Promise<{ pushed: boolean; sha: string | null; removed: string[] }>
   /** The newest commit touching `relDir`, or `null` when it has never been committed. */
@@ -609,6 +627,185 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
           }
           onProgress?.({ phase: 'pushing', message: '清理结果已推送', percent: 100 })
           return { pushed: true, sha: await headSha(), removed: dirs }
+        } catch (error) {
+          return fail(error)
+        }
+      })
+    },
+
+    async applyRemoteCleanupAndPush(input, onProgress) {
+      await ensureClone(onProgress)
+      return mutex.run(async () => {
+        const botDir = typeof input?.botDir === 'string' ? input.botDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : ''
+        if (botDir.length === 0 || botDir.split('/').includes('.git')) {
+          throw new GitError('committing', 1, `refusing an invalid Bot directory: ${String(input?.botDir)}`)
+        }
+        const filesPrefix = `${botDir}/files/`
+        const removePaths = [...new Set(input.removePaths ?? [])]
+        const writeFiles = input.writeFiles ?? {}
+        if (removePaths.length === 0 && Object.keys(writeFiles).length === 0) {
+          throw new GitError('committing', 1, 'refusing an empty remote cleanup')
+        }
+        if (!resolveContainedPath(cacheDir, botDir)) {
+          throw new GitError('committing', 1, `refusing to write outside the repository cache: ${botDir}`)
+        }
+        for (const relPath of removePaths) {
+          if (typeof relPath !== 'string' || relPath.length === 0) {
+            throw new GitError('committing', 1, `refusing to remove an empty path: ${String(relPath)}`)
+          }
+          const segments = relPath.replace(/\\/g, '/').split('/')
+          if (segments.includes('.git') || segments.includes('..') || segments.includes('.')) {
+            throw new GitError('committing', 1, `refusing an unsafe cleanup path: ${relPath}`)
+          }
+          if (!relPath.startsWith(filesPrefix) || relPath.length <= filesPrefix.length) {
+            throw new GitError('committing', 1, `refusing to remove outside ${filesPrefix}: ${relPath}`)
+          }
+          const absolute = resolveContainedPath(cacheDir, relPath)
+          if (!absolute) {
+            let lexicalStat = null
+            try {
+              lexicalStat = lstatSync(join(cacheDir, relPath))
+            } catch {
+              lexicalStat = null
+            }
+            if (lexicalStat?.isSymbolicLink()) {
+              throw new GitError('committing', 1, `refusing to remove a symlink: ${relPath}`)
+            }
+            throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${relPath}`)
+          }
+          // Defence in depth: `resolveContainedPath` already refuses symlinked segments, and the
+          // explicit `lstat` here also refuses a symlink or special file as the delete target.
+          let targetStat = null
+          try {
+            targetStat = lstatSync(absolute)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+              throw new GitError('committing', 1, `refusing to inspect cleanup target: ${relPath}`)
+            }
+          }
+          if (targetStat && (targetStat.isSymbolicLink() || (!targetStat.isFile() && !targetStat.isDirectory()))) {
+            throw new GitError('committing', 1, `refusing to remove a symlink or special file: ${relPath}`)
+          }
+        }
+        for (const [relPath, content] of Object.entries(writeFiles)) {
+          const segments = relPath.replace(/\\/g, '/').split('/')
+          if (
+            typeof relPath !== 'string' ||
+            relPath.length === 0 ||
+            segments.includes('.git') ||
+            segments.includes('..') ||
+            segments.includes('.') ||
+            !relPath.startsWith(`${botDir}/`) ||
+            relPath.startsWith(filesPrefix)
+          ) {
+            throw new GitError('committing', 1, `refusing to write metadata outside ${botDir}: ${relPath}`)
+          }
+          if (!resolveContainedPath(cacheDir, relPath)) {
+            throw new GitError('committing', 1, `refusing to write outside the repository cache: ${relPath}`)
+          }
+          if (typeof content !== 'string' && !(content instanceof Uint8Array)) {
+            throw new GitError('committing', 1, `refusing a non-text metadata write: ${relPath}`)
+          }
+        }
+        const beforeSha = await headSha()
+        if (!beforeSha) {
+          throw new GitError('committing', 1, 'refusing to rewrite an empty repository: no commit to roll back to')
+        }
+        const status = await exec(['status', '--porcelain'], { cwd: cacheDir })
+        if (status.code !== 0) {
+          throw new GitError('committing', status.code, status.stderr.trim() || 'git status failed')
+        }
+        const engineBaseline = /^(?: M|\?\?) \.(?:gitignore|gitattributes)$/
+        const dirty = status.stdout
+          .split(/\r?\n/)
+          .filter((line) => line.length > 0)
+          .filter((line) => !engineBaseline.test(line))
+        if (dirty.length > 0) {
+          throw new GitError(
+            'committing',
+            1,
+            'refusing to clean up in a dirty worktree: commit or discard the existing local changes first',
+          )
+        }
+        const rollback = async (): Promise<boolean> => {
+          try {
+            const reset = await exec(['reset', '--hard', beforeSha], { cwd: cacheDir })
+            if (reset.code !== 0) return false
+            const clean = await exec(['clean', '-fd'], { cwd: cacheDir })
+            return clean.code === 0
+          } catch {
+            return false
+          }
+        }
+        const fail = async (error: unknown): Promise<never> => {
+          const rolledBack = await rollback()
+          const base =
+            error instanceof GitError
+              ? error
+              : new GitError('committing', 1, error instanceof Error ? error.message : String(error))
+          const wrapped = new GitError(base.phase, base.code, base.message, base.failureCode)
+          wrapped.rolledBack = rolledBack
+          throw wrapped
+        }
+        try {
+          onProgress?.({ phase: 'committing', message: '正在清理云端旧副本', percent: 0 })
+          for (const relPath of removePaths) {
+            const absolute = resolveContainedPath(cacheDir, relPath)
+            if (!absolute) throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${relPath}`)
+            let targetStat = null
+            try {
+              targetStat = lstatSync(absolute)
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                throw new GitError('committing', 1, `refusing to inspect cleanup target: ${relPath}`)
+              }
+            }
+            if (targetStat?.isSymbolicLink()) {
+              throw new GitError('committing', 1, `refusing to remove a symlink: ${relPath}`)
+            }
+            if (targetStat && !targetStat.isFile() && !targetStat.isDirectory()) {
+              throw new GitError('committing', 1, `refusing to remove a special file: ${relPath}`)
+            }
+            if (targetStat) rmSync(absolute, { recursive: true, force: true })
+          }
+          for (const [relPath, content] of Object.entries(writeFiles)) {
+            const absolute = resolveContainedPath(cacheDir, relPath)
+            if (!absolute) throw new GitError('committing', 1, `refusing to write outside the repository cache: ${relPath}`)
+            mkdirSync(dirname(absolute), { recursive: true })
+            writeFileSync(absolute, content)
+          }
+          const add = await exec(['add', '-A', '--', botDir], { cwd: cacheDir })
+          if (add.code !== 0) throw new GitError('committing', add.code, add.stderr.trim() || 'git add failed')
+          const env = buildGitEnv(config.pat)
+          const configured = await exec(['config', 'user.email'], { cwd: cacheDir })
+          if (!configured.stdout.trim()) {
+            const name = config.authorName ?? 'bot-sync'
+            const email = config.authorEmail ?? 'bot-sync@orca.local'
+            env.GIT_AUTHOR_NAME = name
+            env.GIT_AUTHOR_EMAIL = email
+            env.GIT_COMMITTER_NAME = name
+            env.GIT_COMMITTER_EMAIL = email
+          }
+          const commit = await exec(['commit', '-m', input.message], { cwd: cacheDir, env })
+          if (commit.code !== 0) {
+            throw new GitError('committing', commit.code, commit.stderr.trim() || 'git commit failed')
+          }
+          onProgress?.({ phase: 'committing', message: '清理结果已提交', percent: 100 })
+          onProgress?.({ phase: 'pushing', message: '正在推送清理结果', percent: 0 })
+          const push = await exec(['push', '--progress', 'origin', '--', `HEAD:refs/heads/${config.branch}`], {
+            cwd: cacheDir,
+            phase: 'pushing',
+            onProgress,
+          })
+          if (push.code !== 0) {
+            const protection = detectPushProtection(push.stderr)
+            if (protection) {
+              throw new GitError('pushing', push.code, protection.message, 'push_protection')
+            }
+            throw new GitError('pushing', push.code, push.stderr.trim() || 'git push failed')
+          }
+          onProgress?.({ phase: 'pushing', message: '清理结果已推送', percent: 100 })
+          return { pushed: true, sha: await headSha(), removed: removePaths }
         } catch (error) {
           return fail(error)
         }

@@ -344,6 +344,88 @@ export default function activate(orca: OrcaWorkerApi): void {
     return planner.resolveConflict(input)
   })
 
+  orca.panels.handle('scope.set', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法保存同步范围')
+    const include = input?.include as unknown
+    const exclude = input?.exclude as unknown
+    if (include !== undefined && (!Array.isArray(include) || include.some((entry) => typeof entry !== 'string'))) {
+      throw invalidParams('额外纳入同步的路径必须是字符串数组')
+    }
+    if (exclude !== undefined && (!Array.isArray(exclude) || exclude.some((entry) => typeof entry !== 'string'))) {
+      throw invalidParams('排除同步的路径必须是字符串数组')
+    }
+    return planner.setScope({
+      identityKey,
+      ...(include !== undefined ? { include: include as string[] } : {}),
+      ...(exclude !== undefined ? { exclude: exclude as string[] } : {}),
+    })
+  })
+
+  orca.panels.handle('scope.getUnsyncedPage', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法读取未同步文件')
+    const path = input?.path as unknown
+    if (path !== undefined && typeof path !== 'string') {
+      throw invalidParams('未同步目录路径必须是字符串')
+    }
+    return planner.getUnsyncedPage({
+      identityKey,
+      ...(typeof path === 'string' ? { path } : {}),
+      offset: typeof input?.offset === 'number' ? input.offset : 0,
+      limit: typeof input?.limit === 'number' ? input.limit : 100,
+    })
+  })
+
+  orca.panels.handle('residue.clean', async (input) => {
+    await refreshSettings()
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法清理云端旧副本')
+    if (input?.confirm !== true) throw invalidParams('清理云端旧副本需要显式确认')
+    const paths = input?.paths as unknown
+    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) {
+      throw invalidParams('待清理的云端旧副本路径必须是字符串数组')
+    }
+    const job = await planner.cleanResidue({
+      identityKey,
+      paths: paths as string[],
+      confirm: true,
+    })
+    await updateStatusBar()
+    return job
+  })
+
+  orca.panels.handle('residue.include', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法纳入同步')
+    const paths = input?.paths as unknown
+    if (!Array.isArray(paths) || paths.some((entry) => typeof entry !== 'string')) {
+      throw invalidParams('要纳入同步的路径必须是字符串数组')
+    }
+    return planner.includeResidue({ identityKey, paths: paths as string[] })
+  })
+
+  orca.panels.handle('cleanup.cleanLocal', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法清理本机旧副本')
+    if (input?.confirm !== true) throw invalidParams('清理本机旧副本需要显式确认')
+    const path = typeof input?.path === 'string' ? input.path : ''
+    if (!path) throw invalidParams('缺少要清理的本机旧副本路径')
+    const result = await planner.cleanLocalOldCopy({ identityKey, path, confirm: true })
+    await updateStatusBar()
+    return result
+  })
+
+  orca.panels.handle('cleanup.keepLocal', async (input) => {
+    const identityKey = typeof input?.identityKey === 'string' ? input.identityKey.trim() : ''
+    if (!identityKey) throw invalidParams('缺少 Bot 标识，无法保留本机旧副本')
+    const path = typeof input?.path === 'string' ? input.path : ''
+    if (!path) throw invalidParams('缺少要保留的本机旧副本路径')
+    const cleanupId = typeof input?.cleanupId === 'string' ? input.cleanupId : ''
+    if (!cleanupId) throw invalidParams('缺少清理事件标识，无法保留本机旧副本')
+    return planner.keepLocalOldCopy({ identityKey, path, cleanupId })
+  })
+
   orca.panels.handle('pending.cancel', async (input) => {
     const result = await planner.cancelPending(input.opId)
     await updateStatusBar()

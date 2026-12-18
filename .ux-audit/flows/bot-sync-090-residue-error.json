@@ -1,0 +1,48 @@
+{
+  "name": "bot-sync-090-residue-error",
+  "description": "Issue #9 云端残留清理推送失败的安全回滚错误条 + 重试成功闭环。基于 ?scenario=residue-error（内置驱动走完整交互），以 vars.baseUrl 运行。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 residue-error 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/?scenario=residue-error&theme=light"
+    },
+    {
+      "name": "等待内置驱动完成完整交互",
+      "action": "wait",
+      "ms": 3600
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "text": "云端残留旧副本"
+      }
+    },
+    {
+      "name": "断言关键状态渲染",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": "[data-action=\"tab\"][data-tab=\"files\"]"
+      }
+    },
+    {
+      "name": "无溢出 / 无控制台错误 / 无截断",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "truncation"
+      ]
+    }
+  ]
+}
