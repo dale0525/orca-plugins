@@ -464,6 +464,8 @@ export type FlowStep = {
   readonly direction?: 'up' | 'down' | 'left' | 'right'
   readonly amount?: number
   readonly durationMs?: number
+  /** For `select`: the 0-based option position, used when value/label cannot disambiguate. */
+  readonly optionIndex?: number
   readonly ms?: number
   readonly expect?: Expectation
   readonly probe?: readonly ProbeName[]
@@ -556,6 +558,11 @@ export function validateFlowSteps(steps: unknown, label = 'steps'): FlowStep[] {
       const value = step[field]
       if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value))) {
         throw new Error(`ux_audit: step ${index} ${field} must be a finite number.`)
+      }
+    }
+    if (step.optionIndex !== undefined) {
+      if (typeof step.optionIndex !== 'number' || !Number.isInteger(step.optionIndex) || step.optionIndex < 0) {
+        throw new Error(`ux_audit: step ${index} optionIndex must be a non-negative integer.`)
       }
     }
     if (step.direction !== undefined) {

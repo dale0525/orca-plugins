@@ -147,6 +147,24 @@ export function classifyOverlapPair(candidate: OverlapCandidate): OverlapVerdict
   return { report: true, occluded, occludedBy, ratio: candidate.ratio }
 }
 
+/**
+ * Whether an element is part of a document-scrolled page (the viewport is the scroll container).
+ *
+ * `insideScrollable` only looked for an overflow auto/scroll ancestor; on an ordinary page the
+ * scroll happens at the document level, so a fixed/sticky header covering normal-flow content must
+ * still count as "over a scrolling page" and be exempted from the overlap P0. A `position: fixed`
+ * subtree does not move with the document, so it is excluded.
+ *
+ * Mirrored inside `domProbeScript` (which cannot see module scope).
+ *
+ * @param docScrollable - whether the document itself can scroll.
+ * @param insideFixedSubtree - whether the element or an ancestor is `position: fixed`.
+ * @returns whether document scroll moves this element.
+ */
+export function elementInDocumentScroll(docScrollable: boolean, insideFixedSubtree: boolean): boolean {
+  return docScrollable && !insideFixedSubtree
+}
+
 /** Raw shape one in-page pass returns; mirrored by the page-side literal. */
 interface DomProbePayload {
   readonly overflow: {
@@ -369,7 +387,7 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
   const findings: Finding[] = []
   const sequence: string[] = []
 
-  const initial = await page.evaluate(captureActiveElementScript)
+  await page.evaluate(markInitialFocusScript)
   const modal = await page.evaluate(modalProbeScript)
   if (modal.present && !modal.focusInside) {
     findings.push({
@@ -385,6 +403,7 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
   // again is the *normal* outcome of a wrap, not a trap; the trap test below is narrower.
   const focusedStyles = new Map<string, string>()
   const insideModalByIdentity = new Map<string, boolean>()
+  const selectorByIdentity = new Map<string, string>()
   let escaped = false
   for (let step = 0; step < FOCUS_STEPS; step += 1) {
     await page.keyboard.press('Tab')
@@ -393,6 +412,9 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
     sequence.push(state.identity)
     if (state.identity !== '' && !insideModalByIdentity.has(state.identity)) {
       insideModalByIdentity.set(state.identity, state.insideModal)
+    }
+    if (state.identity !== '' && state.identity !== 'BODY' && state.selector !== '') {
+      selectorByIdentity.set(state.identity, state.selector)
     }
     if (state.identity === '' || state.identity === 'BODY') {
       if (stop) break
@@ -422,24 +444,21 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
           probe: 'focus',
           severity: 'P0',
           title: '键盘焦点陷入循环，无法离开该区域',
-          selector: trapped.selector,
+          selector: selectorByIdentity.get(trapped.selector) ?? trapped.selector,
           detail: { cycleLength: trapped.cycle, focusableOnPage: trapped.focusable },
         })
       }
     }
   }
 
-  // Restore where focus started; the walk moved it. Best-effort: a vanished element falls back to
-  // blurring whatever the walk left focused.
+  // Baseline first: blur whatever the walk left focused and read each control's blurred style.
+  // Then restore the original focus, so the baseline blur cannot immediately undo the restore.
+  const blurred = await page.evaluate(blurredStylesScript)
   try {
-    await page.evaluate(restoreFocusScript, initial)
+    await page.evaluate(restoreFocusScript)
   } catch {
     // Restoring focus is cosmetic; never fail the probe over it.
   }
-
-  // Baseline: every focusable control's style while nothing is focused. Compared against the
-  // style each control showed under a real Tab press above.
-  const blurred = await page.evaluate(blurredStylesScript)
   const noIndicator = compareFocusStyles(focusedStyles, blurred)
   for (const item of noIndicator.items) {
     findings.push({
@@ -495,38 +514,39 @@ export function isLegalModalFocusCycle(modalPresent: boolean, trappedInsideModal
   return modalPresent && trappedInsideModal
 }
 
-/** In-page result: the element that held focus before the walk started. */
-interface ActiveElementInfo {
-  readonly id: string
-  readonly tag: string
-}
-
 /**
- * Record the active element so the walk can put focus back. Self-contained by contract.
+ * Mark the element that holds focus before the walk so it can be restored afterwards.
  *
- * @returns the active element's id (may be empty) and tag.
+ * A temporary `data-ux-focus-restore` attribute is used rather than an id/tag lookup: a DOM id may
+ * be absent or duplicated, and an ancestor title cannot identify the exact node. Body/null focus
+ * needs no marker. Self-contained by contract.
  */
-function captureActiveElementScript(): ActiveElementInfo {
+export function markInitialFocusScript(): void {
   const active = document.activeElement
-  if (active === null || active === document.body) return { id: '', tag: '' }
-  return { id: active.getAttribute('id') ?? '', tag: active.tagName.toLowerCase() }
+  if (active === null || active === document.body) return
+  active.setAttribute('data-ux-focus-restore', '1')
 }
 
 /**
- * Put focus back where it started, or at least clear it. Self-contained by contract.
+ * Put focus back on the marked element and strip every temporary probe attribute.
  *
- * @param options - the recorded active element (id preferred over tag).
+ * The marker is removed whether or not focus succeeded, so the page carries no residue. When
+ * nothing was marked (initial focus was body) the walk's focus is cleared instead.
+ * Self-contained by contract.
  */
-function restoreFocusScript(options: ActiveElementInfo): void {
-  if (options.id !== '') {
-    const target = document.getElementById(options.id)
-    if (target !== null && typeof (target as HTMLElement).focus === 'function') {
-      ;(target as HTMLElement).focus()
-      return
-    }
+export function restoreFocusScript(): void {
+  const marked = Array.from(document.querySelectorAll('[data-ux-focus-restore]'))
+  for (const node of marked) {
+    if (typeof (node as HTMLElement).focus === 'function') (node as HTMLElement).focus()
+    node.removeAttribute('data-ux-focus-restore')
   }
-  const active = document.activeElement
-  if (active !== null && typeof (active as HTMLElement).blur === 'function') (active as HTMLElement).blur()
+  if (marked.length === 0) {
+    const active = document.activeElement
+    if (active !== null && typeof (active as HTMLElement).blur === 'function') (active as HTMLElement).blur()
+  }
+  for (const node of Array.from(document.querySelectorAll('[data-ux-focus-id]'))) {
+    node.removeAttribute('data-ux-focus-id')
+  }
 }
 
 /**
@@ -716,17 +736,41 @@ function domProbeScript(options: { maxElements: number; tolerance: number; overl
       node = node.parentElement
       guard += 1
     }
-    return false
+    // Document-level scroll: the viewport is the scroll container, not an overflow ancestor.
+    const doc = document.documentElement
+    const docScrollable = doc.scrollHeight > doc.clientHeight + tolerance
+      || (document.body !== null && document.body.scrollHeight > document.body.clientHeight + tolerance)
+    if (!docScrollable) return false
+    // A fixed subtree does not move with the document, so it is not scrolling content.
+    let probe: Element | null = element
+    let fixedGuard = 0
+    while (probe !== null && fixedGuard < 64) {
+      if (getComputedStyle(probe).position === 'fixed') return false
+      probe = probe.parentElement
+      fixedGuard += 1
+    }
+    return true
   }
 
-  /** Whether `title`/`aria-label` on the element or an ancestor already exposes the full value. */
+  /**
+   * Whether `title`/`aria-label` exposes the full value.
+   *
+   * The element's own attribute always exempts it. An ancestor's attribute only exempts when its
+   * length is at least the element's visible text length (and non-empty): otherwise a short generic
+   * tooltip on a container would silence every truncation inside it.
+   */
   const hasAccessibleFullText = (element: Element): boolean => {
-    let node: Element | null = element
+    const ownTitle = (element.getAttribute('title') ?? '').trim()
+    const ownLabel = (element.getAttribute('aria-label') ?? '').trim()
+    if (ownTitle !== '' || ownLabel !== '') return true
+    const visibleLength = (element.textContent ?? '').replace(/\s+/gu, ' ').trim().length
+    let node: Element | null = element.parentElement
     let guard = 0
     while (node !== null && guard < 64) {
       const title = (node.getAttribute('title') ?? '').trim()
       const label = (node.getAttribute('aria-label') ?? '').trim()
-      if (title !== '' || label !== '') return true
+      if (title !== '' && title.length >= visibleLength) return true
+      if (label !== '' && label.length >= visibleLength) return true
       node = node.parentElement
       guard += 1
     }
@@ -1153,15 +1197,31 @@ interface FocusState {
  * indicator" on every default button. Measured on a plain `<button>`: `focus()` leaves
  * `outline-style: none` while a Tab press yields `outline-style: auto`.
  *
+ * Each element is given a unique `data-ux-focus-id` on first sight, so two controls with the same
+ * tag and no id are never merged into one identity by the walk, the trap test or the modal check.
+ * `BODY` keeps a fixed identity so a normal wrap back to the body stays recognisable.
  * Self-contained by contract.
  *
  * @returns the focused element's identity, its modal membership, and its style.
  */
-function focusStateScript(): FocusState {
+export function focusStateScript(): FocusState {
   const active = document.activeElement
   if (active === null) return { identity: '', selector: '', insideModal: false, style: '' }
+  let identity: string
+  if (active.tagName === 'BODY') {
+    identity = 'BODY'
+  } else {
+    let assigned = active.getAttribute('data-ux-focus-id')
+    if (assigned === null || assigned === '') {
+      const store = document as Document & { __uxFocusSeq?: number }
+      const next = (store.__uxFocusSeq ?? 0) + 1
+      store.__uxFocusSeq = next
+      assigned = `f${next}`
+      active.setAttribute('data-ux-focus-id', assigned)
+    }
+    identity = assigned
+  }
   const id = active.getAttribute('id')
-  const identity = id !== null && id !== '' ? id : active.tagName
   const cls = active.getAttribute('class')
   const first = cls === null ? '' : cls.trim().split(/\s+/u)[0] ?? ''
   const selector = id !== null && id !== ''

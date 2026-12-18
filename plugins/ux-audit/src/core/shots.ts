@@ -34,7 +34,7 @@ export interface Shot {
   readonly mediaType: 'image/jpeg' | 'image/png'
   readonly width: number
   readonly height: number
-  /** 1-based segment number and its source band, present only when split. */
+  /** 1-based band position within a full-page capture; present for every full-page band (single included). */
   readonly segment?: { readonly index: number; readonly total: number; readonly top: number }
 }
 
@@ -299,11 +299,7 @@ export async function capture(page: PwPage, options: CaptureOptions): Promise<Ca
   for (const [index, band] of bands.entries()) {
     const clip = { x: 0, y: band.top, width: size.width, height: band.height }
     const shot = await captureBand(page, clip, scale, format, mediaType)
-    shots.push(
-      bands.length === 1
-        ? shot
-        : { ...shot, segment: { index: index + 1, total: bands.length, top: band.top } },
-    )
+    shots.push({ ...shot, segment: { index: index + 1, total: bands.length, top: band.top } })
   }
   return { shots, pageWidth: size.width, pageHeight: size.height, scale, split: bands.length > 1 }
 }

@@ -69,6 +69,18 @@ const DUMP_TTY = ['exec-out', 'uiautomator', 'dump', '/dev/tty']
 const DUMP_FILE = '/data/local/tmp/ux-audit-ui.xml'
 /** Tree dump timeout; measured single-dump baseline is ~2.7s, and the device idle cap is ~10s. */
 const DEFAULT_DUMP_TIMEOUT_MS = 12_000
+/** Hard ceiling for a caller-supplied dump timeout, so one slow device cannot stall a run. */
+const MAX_DUMP_TIMEOUT_MS = 60_000
+
+/**
+ * Resolve the effective Android dump timeout, clamped to the 60s ceiling.
+ *
+ * @param requested - the caller-supplied `dumpTimeoutMs`, if any.
+ * @returns the timeout in milliseconds.
+ */
+export function resolveDumpTimeoutMs(requested?: number): number {
+  return Math.min(requested ?? DEFAULT_DUMP_TIMEOUT_MS, MAX_DUMP_TIMEOUT_MS)
+}
 
 /** Fields entering the device shell, each constrained by its own shape. */
 const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/u
@@ -507,7 +519,7 @@ export class AndroidDriver implements AuditDriver {
     // A same-kind reopen reuses this instance, so whatever the previous run left behind — an
     // `adb logcat` stream above all — has to go before a second one is started.
     await this.close('switch')
-    this.dumpTimeoutMs = options.dumpTimeoutMs ?? DEFAULT_DUMP_TIMEOUT_MS
+    this.dumpTimeoutMs = resolveDumpTimeoutMs(options.dumpTimeoutMs)
     this.serial = await this.resolveDevice(target.deviceId)
     this.pkg = target.appPackage !== undefined && target.appPackage !== '' ? assertPackage(target.appPackage) : ''
     this.screen = await this.readScreen()
@@ -566,46 +578,50 @@ export class AndroidDriver implements AuditDriver {
     const inconclusive: InconclusiveItem[] = []
     const tree = await this.dumpTree(call, options?.refresh === true)
     const nodes = this.toNodes(tree.nodes)
-    if (tree.treeError !== undefined) {
+    const treeUsable = tree.treeError === undefined
+    if (!treeUsable) {
       const treeChecks = checks.filter((check) => TREE_DEPENDENT_PROBES.includes(check))
       if (treeChecks.length > 0) {
         inconclusive.push(...inconclusiveFor(treeChecks, `元素树读取失败：${tree.treeError}`))
       }
     }
 
-    if (checks.includes('overflow')) {
-      findings.push(...probeOverflow(nodes, this.screenWidth(), this.screenHeight(), POLICY).findings)
-    }
-    if (checks.includes('overlap')) {
-      findings.push(...probeOverlap(nodes, POLICY).findings)
-    }
-    if (checks.includes('touch-target')) {
-      const density = this.screen?.density ?? 160
-      const minDp = touchTargetThresholdDp(options)
-      for (const node of tree.nodes) {
-        if (!(node.clickable && node.enabled)) continue
-        const wDp = (node.bounds.width * 160) / density
-        const hDp = (node.bounds.height * 160) / density
-        if (wDp < minDp || hDp < minDp) {
-          findings.push({
-            probe: 'touch-target',
-            severity: 'P1',
-            title: '触控热区过小',
-            selector: node.resourceId !== '' ? node.resourceId : node.className,
-            detail: { widthDp: Math.round(wDp), heightDp: Math.round(hDp), minDp, text: node.text.slice(0, 60) },
-          })
+    // A failed dump may have reused a stale tree; never turn stale nodes into definite findings.
+    if (treeUsable) {
+      if (checks.includes('overflow')) {
+        findings.push(...probeOverflow(nodes, this.screenWidth(), this.screenHeight(), POLICY).findings)
+      }
+      if (checks.includes('overlap')) {
+        findings.push(...probeOverlap(nodes, POLICY).findings)
+      }
+      if (checks.includes('touch-target')) {
+        const density = this.screen?.density ?? 160
+        const minDp = touchTargetThresholdDp(options)
+        for (const node of tree.nodes) {
+          if (!(node.clickable && node.enabled)) continue
+          const wDp = (node.bounds.width * 160) / density
+          const hDp = (node.bounds.height * 160) / density
+          if (wDp < minDp || hDp < minDp) {
+            findings.push({
+              probe: 'touch-target',
+              severity: 'P1',
+              title: '触控热区过小',
+              selector: node.resourceId !== '' ? node.resourceId : node.className,
+              detail: { widthDp: Math.round(wDp), heightDp: Math.round(hDp), minDp, text: node.text.slice(0, 60) },
+            })
+          }
         }
       }
-    }
-    if (checks.includes('safe-area')) {
-      const report = await this.probeSafeArea(tree.nodes, call)
-      findings.push(...report.findings)
-      inconclusive.push(...report.inconclusive)
-    }
-    if (checks.includes('focus')) {
-      const report = await this.probeFocus(tree.nodes, call)
-      findings.push(...report.findings)
-      inconclusive.push(...report.inconclusive)
+      if (checks.includes('safe-area')) {
+        const report = await this.probeSafeArea(tree.nodes, call)
+        findings.push(...report.findings)
+        inconclusive.push(...report.inconclusive)
+      }
+      if (checks.includes('focus')) {
+        const report = await this.probeFocus(tree.nodes, call)
+        findings.push(...report.findings)
+        inconclusive.push(...report.inconclusive)
+      }
     }
     if (checks.includes('console')) {
       findings.push(...logFindings(this.logEvents))
@@ -702,10 +718,12 @@ export class AndroidDriver implements AuditDriver {
   async checkExpectation(expect: Expectation, call: DriverCallContext): Promise<string | undefined> {
     const tree = await this.dumpTree(call)
     const needsTree = expect.visible !== undefined || expect.text !== undefined
-    // A failed dump means "we could not look", never "the page is empty". Failing here (instead of
-    // matching against an empty table) is the whole point of surfacing `treeError`.
-    if (tree.treeError !== undefined && tree.nodes.length === 0) {
-      if (needsTree) return `无法校验：元素树读取失败（${tree.treeError}），当前仅能读取前台活跃窗口`
+    // A failed dump means "we could not look", never "the page is empty". This guard also covers a
+    // stale tree: reusing old nodes cannot prove the current screen matches, so a tree-dependent
+    // assertion must fail rather than pass on stale data.
+    if (tree.treeError !== undefined && needsTree) {
+      const staleNote = tree.stale === true || tree.nodes.length > 0 ? '（复用的旧元素树无法校验）' : ''
+      return `无法校验：元素树读取失败${staleNote}（${tree.treeError}），当前仅能读取前台活跃窗口`
     }
     const joined = tree.nodes.map((node) => `${node.text} ${node.contentDesc} ${node.resourceId}`).join('\n')
     const windowNote = '（注：Android uiautomator 当前仅能读取前台活跃窗口）'
@@ -859,7 +877,9 @@ export class AndroidDriver implements AuditDriver {
       const previousGood = this.lastTree !== undefined && this.lastTree.treeError === undefined
       const nodes = previousGood ? this.lastTree?.nodes ?? [] : []
       this.lastTree = { nodes, dumpMs, treeError }
-      this.treeDirty = false
+      // Keep the tree dirty so the next read/probe retries the dump instead of serving a cached
+      // failure as if it were a clean snapshot.
+      this.treeDirty = true
       return previousGood ? { nodes, dumpMs, stale: true, treeError } : { nodes, dumpMs, treeError }
     }
     const nodes = parseUiXml(xml)

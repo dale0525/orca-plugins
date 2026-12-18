@@ -223,20 +223,20 @@ function nonNegativeIntegerArg(args: Record<string, unknown>, key: string): numb
   return number
 }
 
-/** Read the optional `settleMs` wait, validated to 0..60000. */
+/** Read the optional `settleMs` wait, validated to 0..10000. */
 function settleMsArg(args: Record<string, unknown>): number | undefined {
   const value = args.settleMs
   if (value === undefined) return undefined
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 60000) {
-    throw new Error('ux_audit: "settleMs" must be an integer between 0 and 60000.')
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 10000) {
+    throw new Error('ux_audit: "settleMs" must be an integer between 0 and 10000.')
   }
   return value
 }
 
-/** Wait before a capture/action so a just-triggered transition can settle; capped at 10s. */
+/** Wait before a capture/action so a just-triggered transition can settle; the value is honoured in full (validated to 10s). */
 async function settleDelay(ms: number | undefined): Promise<void> {
   if (ms === undefined || ms <= 0) return
-  await new Promise((resolve) => setTimeout(resolve, Math.min(ms, 10000)))
+  await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /** The default per-call wall-clock budget that keeps a run under a 60s client timeout. */
@@ -443,8 +443,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
           description: 'Network behaviour for a "web" run: live, record into harPath (sanitized), or replay from harPath with no network.',
         },
         harPath: { type: 'string', description: 'HAR file for networkMode "record"/"replay"; plain .har only (not .zip).' },
-        dumpTimeoutMs: { type: 'integer', minimum: 1, description: 'uiautomator dump 超时毫秒（Android），默认 12000。' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 60000, description: '打开后、截图前等待的毫秒数，用于让页面稳定；默认 0。' },
+        dumpTimeoutMs: { type: 'integer', minimum: 1, maximum: 60000, description: 'uiautomator dump 超时毫秒（Android），默认 12000。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '打开后等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
       },
     },
   },
@@ -466,7 +466,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         height: { type: 'integer', description: 'Clip height in screenshot pixels.' },
         scale: { type: 'number', description: 'Explicit scale; 1 keeps original pixels. Defaults to the long-edge setting.' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: 'Encoder; defaults to jpeg.' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 60000, description: '截图前等待的毫秒数，用于让页面稳定；默认 0。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '截图前等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
       },
     },
   },
@@ -488,7 +488,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
           items: { type: 'string', enum: [...PROBE_NAMES] },
           description: 'Which probes to run; omit to run the driver capability set.',
         },
-        settleMs: { type: 'integer', minimum: 0, maximum: 60000, description: '探测前等待的毫秒数，用于让页面稳定；默认 0。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '探测前等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
         minTouchTargetCssPx: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 CSS 像素尺寸；默认按平台约定。' },
         minTouchTargetDp: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 dp（移动端）；默认按平台约定。' },
         refresh: { type: 'boolean', description: '探测前强制刷新元素树。' },
@@ -698,8 +698,10 @@ type FlowOutcome = {
   readonly saved: SavedShot[]
   readonly failedAt: number
   readonly status: FlowStatus
-  /** True when a wall-clock budget or external abort stopped the loop before the last step. */
+  /** True only when the wall-clock budget stopped the loop before the last step. */
   readonly truncatedByTimeBudget: boolean
+  /** True when an external abort (client cancel) stopped the loop before the last step. */
+  readonly aborted: boolean
   /** The 0-based step to resume from; null when the flow ran to completion. */
   readonly nextStepIndex: number | null
   readonly truncationReason?: string
@@ -722,11 +724,19 @@ type SuiteFlowResult = {
   readonly findings: Finding[]
   readonly inconclusive: InconclusiveItem[]
   readonly counts: Record<string, number>
-  /** Present and true when this file's own flow budget/abort left it unfinished. */
+  /** Present and true when this file's own flow budget left it unfinished. */
   readonly truncatedByTimeBudget?: boolean
+  /** Present and true when an external abort left this file unfinished. */
+  readonly aborted?: boolean
   readonly nextStepIndex?: number | null
   /** Where the partial results were written, when a partial file was persisted. */
   readonly partialPath?: string
+  /** Why the element tree could not be read, when it could not. */
+  readonly treeError?: string
+  /** Why a requested HAR was not written, when it was not. */
+  readonly harError?: string
+  /** 0-based index of the first failing step, retained even when a later budget made the file partial. */
+  readonly failedAt?: number
 }
 
 /**
@@ -806,11 +816,13 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
    * Each band's height is the CSS distance to the next band's top (or the page bottom for the
    * last), so the numbers stay in page coordinates even though each image is scaled on capture.
    */
-  function bandsOf(captured: CaptureResult): { top: number; height: number }[] | undefined {
+  function bandsOf(captured: CaptureResult): { top: number; height: number }[] {
     const segments = captured.shots
       .map((shot) => shot.segment)
       .filter((segment): segment is NonNullable<typeof segment> => segment !== undefined)
-    if (segments.length === 0) return undefined
+    // A full-page capture that fits in one band carries a single band spanning the page; fake or
+    // native drivers that omit segment metadata still get the complete band plan.
+    if (segments.length === 0) return [{ top: 0, height: Math.max(1, captured.pageHeight) }]
     return segments.map((segment, index) => {
       const next = segments[index + 1]
       const height = next === undefined
@@ -892,8 +904,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     }, call)
     notifySession()
     await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
-    await settleDelay(settleMs)
-    const saved = await session.exclusive(run.runId, (active) => captureRun(active, 'open', call))
+    // Settle inside the exclusive section so the idle timer is paused during the wait.
+    const saved = await session.exclusive(run.runId, async (active) => {
+      await settleDelay(settleMs)
+      return captureRun(active, 'open', call)
+    })
     const routed = routeShots(saved)
     const descriptor = run.target
     const value = {
@@ -917,6 +932,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
       ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
       ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
+      ...(run.tree.treeError === undefined ? {} : { treeError: run.tree.treeError }),
       shots: routed.inline.map(shotMeta),
       note: routed.note,
     }
@@ -984,8 +1000,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const minTouchTargetCssPx = positiveIntegerArg(args, 'minTouchTargetCssPx')
     const minTouchTargetDp = positiveIntegerArg(args, 'minTouchTargetDp')
     const refresh = booleanArg(args, 'refresh')
-    await settleDelay(settleMs)
     const report = await session.exclusive(runId, async (run) => {
+      // Settle inside the exclusive section so the idle timer is paused during the wait.
+      await settleDelay(settleMs)
       const checks: readonly ProbeName[] = requested === undefined || requested.length === 0
         ? run.driver.capabilities.probes
         : requested
@@ -1049,6 +1066,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
       ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
       ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
+      ...(run.tree.treeError === undefined ? {} : { treeError: run.tree.treeError }),
       shots: routed.inline.map(shotMeta),
       note: routed.note,
     }
@@ -1129,6 +1147,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(step.direction === undefined ? {} : { direction: step.direction }),
         ...(step.amount === undefined ? {} : { amount: step.amount }),
         ...(step.durationMs === undefined ? {} : { durationMs: step.durationMs }),
+        ...(step.optionIndex === undefined ? {} : { optionIndex: step.optionIndex }),
       }, run.elements, call)
     }
 
@@ -1159,6 +1178,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const startIndex = options.fromStep ?? 0
     const deadline = options.deadline
     let truncated = false
+    let aborted = false
     let nextStepIndex: number | null = null
     let truncationReason: string | undefined
 
@@ -1172,7 +1192,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         break
       }
       if (call.signal.aborted) {
-        truncated = true
+        aborted = true
         nextStepIndex = index
         truncationReason = 'aborted'
         break
@@ -1227,14 +1247,15 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       // An abort that lands during the last step still finished the flow; only a remaining step
       // makes this a partial result.
       if (call.signal.aborted && index < steps.length - 1) {
-        truncated = true
+        aborted = true
         nextStepIndex = index + 1
         truncationReason = 'aborted'
         break
       }
       if (!ok && stopOnFailure) break
     }
-    const status: FlowStatus = truncated ? 'partial' : firstFailure >= 0 ? 'failed' : 'passed'
+    const stopped = truncated || aborted
+    const status: FlowStatus = stopped ? 'partial' : firstFailure >= 0 ? 'failed' : 'passed'
     return {
       outcomes: results,
       findings,
@@ -1243,7 +1264,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       failedAt: firstFailure,
       status,
       truncatedByTimeBudget: truncated,
-      nextStepIndex: truncated ? nextStepIndex : null,
+      aborted,
+      nextStepIndex: stopped ? nextStepIndex : null,
       ...(truncationReason === undefined ? {} : { truncationReason }),
     }
   }
@@ -1261,7 +1283,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       await writeFile(path, JSON.stringify({
         runId: run.runId,
         writtenAt: new Date().toISOString(),
-        truncatedByTimeBudget: true,
+        truncatedByTimeBudget: outcome.truncatedByTimeBudget,
+        aborted: outcome.aborted,
         nextStepIndex: outcome.nextStepIndex,
         reason: outcome.truncationReason ?? null,
         steps: outcome.outcomes,
@@ -1345,6 +1368,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     readonly harSaved?: HarSaveResult
     /** Why a requested HAR was not written; a run that was asked to record must say so. */
     readonly harError?: string
+    /** Why the element tree could not be read, when it could not; surfaced instead of a silent empty table. */
+    readonly treeError?: string
     readonly replayMisses: readonly ReplayMiss[]
     readonly autoClosed: boolean
     /** Where a truncated flow's completed part was persisted, when one was written. */
@@ -1406,15 +1431,19 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     }
     // A truncated flow keeps its run open so the caller can resume with runId + fromStep; the
     // idle timer (idleTimeoutSec) is the backstop that reclaims it if they never do.
-    if (outcome.truncatedByTimeBudget) {
+    if (outcome.truncatedByTimeBudget || outcome.aborted) {
       const partialPath = await persistPartial(run, outcome)
       notifySession()
       const replayMisses = run.driver.getReplayMisses?.() ?? []
+      const treeError = run.tree.treeError
+      const harError = run.driver.getLastHarSaveError?.()
       return {
         runId: run.runId,
         outcome,
         networkMode: plan.networkMode,
         ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
+        ...(harError === undefined ? {} : { harError }),
+        ...(treeError === undefined ? {} : { treeError }),
         replayMisses,
         autoClosed: false,
         ...(partialPath === undefined ? {} : { partialPath }),
@@ -1428,6 +1457,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const replayMisses = run.driver.getReplayMisses?.() ?? []
     const harSaved = closed.harSaved ?? run.driver.getLastHarSave?.()
     const harError = closed.harError ?? run.driver.getLastHarSaveError?.()
+    const treeError = run.tree.treeError
     return {
       runId: run.runId,
       outcome,
@@ -1435,6 +1465,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
       ...(harSaved === undefined ? {} : { harSaved }),
       ...(harError === undefined ? {} : { harError }),
+      ...(treeError === undefined ? {} : { treeError }),
       replayMisses,
       autoClosed: true,
     }
@@ -1468,7 +1499,10 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const replayMisses = active.driver.getReplayMisses?.() ?? []
       const harSaved = active.driver.getLastHarSave?.()
       const harError = active.driver.getLastHarSaveError?.()
-      const partialPath = outcome.truncatedByTimeBudget ? await persistPartial(active, outcome) : undefined
+      const treeError = active.tree.treeError
+      const partialPath = outcome.truncatedByTimeBudget || outcome.aborted
+        ? await persistPartial(active, outcome)
+        : undefined
       return {
         runId: active.runId,
         outcome,
@@ -1478,6 +1512,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
         ...(harSaved === undefined ? {} : { harSaved }),
         ...(harError === undefined ? {} : { harError }),
+        ...(treeError === undefined ? {} : { treeError }),
         replayMisses,
         autoClosed: false,
         ...(partialPath === undefined ? {} : { partialPath }),
@@ -1487,7 +1522,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
 
   /** Build the tool result one flow run reports. */
   function flowResult(run: FlowRun, flowName: string): CallToolResult {
-    const partial = run.outcome.truncatedByTimeBudget
+    const partial = run.outcome.truncatedByTimeBudget || run.outcome.aborted
     // A truncated run is not a claim that the flow passed; its incomplete HAR (if any) is reported
     // in the payload rather than thrown, so the completed steps are not lost.
     if (!partial) {
@@ -1515,9 +1550,12 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       networkMode: run.networkMode,
       ...(run.harPath === undefined ? {} : { harPath: run.harPath }),
       ...(run.harSaved === undefined ? {} : { harSaved: run.harSaved }),
+      ...(run.harError === undefined ? {} : { harError: run.harError }),
+      ...(run.treeError === undefined ? {} : { treeError: run.treeError }),
       replayMisses: run.replayMisses,
       autoClosed: run.autoClosed,
-      truncatedByTimeBudget: partial,
+      truncatedByTimeBudget: run.outcome.truncatedByTimeBudget,
+      ...(run.outcome.aborted ? { aborted: true } : {}),
       nextStepIndex: run.outcome.nextStepIndex,
       ...(partial && run.partialPath !== undefined ? { partialPath: run.partialPath } : {}),
       ...(partial && run.outcome.truncationReason !== undefined ? { truncationReason: run.outcome.truncationReason } : {}),
@@ -1714,7 +1752,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const counts: Record<string, number> = { P0: 0, P1: 0 }
       for (const finding of run.outcome.findings) counts[finding.severity] = (counts[finding.severity] ?? 0) + 1
       const partial = run.outcome.status === 'partial'
-      const failedStep = !partial && run.outcome.failedAt >= 0
+      // Keep the failure info even when a later budget/abort made the file partial: the failing
+      // step happened before the truncation and must not vanish from the summary.
+      const failedStep = run.outcome.failedAt >= 0
         ? run.outcome.outcomes[run.outcome.failedAt]
         : undefined
       const failure = partial
@@ -1731,9 +1771,16 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         harPath: run.harPath ?? null,
         harSaved: run.harSaved ?? null,
         ...(partial
-          ? { truncatedByTimeBudget: true, nextStepIndex: run.outcome.nextStepIndex }
+          ? {
+            truncatedByTimeBudget: run.outcome.truncatedByTimeBudget,
+            ...(run.outcome.aborted ? { aborted: true } : {}),
+            nextStepIndex: run.outcome.nextStepIndex,
+          }
           : {}),
         ...(run.partialPath === undefined ? {} : { partialPath: run.partialPath }),
+        ...(run.harError === undefined ? {} : { harError: run.harError }),
+        ...(run.treeError === undefined ? {} : { treeError: run.treeError }),
+        ...(run.outcome.failedAt >= 0 ? { failedAt: run.outcome.failedAt } : {}),
         failedStep: failedStep === undefined
           ? null
           : {
@@ -1792,7 +1839,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const deadline = timeBudgetMs > 0 ? started + timeBudgetMs : undefined
 
     const results: SuiteFlowResult[] = []
-    let truncated = false
+    let truncatedByBudget = false
+    let aborted = false
     let nextFlowIndex: number | undefined
     let remainingFlows: string[] | undefined
     // Serial by design: every flow opens and closes its own browser, and one failing file must not
@@ -1801,13 +1849,13 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const flowPath = paths[index]
       if (flowPath === undefined) continue
       if (deadline !== undefined && Date.now() >= deadline) {
-        truncated = true
+        truncatedByBudget = true
         nextFlowIndex = index
         remainingFlows = paths.slice(index)
         break
       }
       if (call.signal.aborted) {
-        truncated = true
+        aborted = true
         nextFlowIndex = index
         remainingFlows = paths.slice(index)
         break
@@ -1825,22 +1873,26 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       if (entry.status === 'partial') {
         // A file truncated by its own budget/abort stops the suite: the remaining time is gone and
         // resuming starts from this file (its run is kept open with a runId + nextStepIndex).
-        truncated = true
+        if (entry.truncatedByTimeBudget === true) truncatedByBudget = true
+        else if (entry.aborted === true) aborted = true
+        else truncatedByBudget = true
         nextFlowIndex = index
         remainingFlows = paths.slice(index)
         break
       }
     }
+    const stopped = truncatedByBudget || aborted
     return content({
       total: paths.length,
-      status: truncated ? 'partial' : results.some((result) => result.status === 'failed') ? 'failed' : 'passed',
+      status: stopped ? 'partial' : results.some((result) => result.status === 'failed') ? 'failed' : 'passed',
       passed: results.filter((result) => result.status === 'passed').length,
       failed: results.filter((result) => result.status === 'failed').length,
       skipped: results.filter((result) => result.status === 'skipped').length,
       partial: results.filter((result) => result.status === 'partial').length,
-      truncatedByTimeBudget: truncated,
-      ...(truncated && nextFlowIndex !== undefined ? { nextFlowIndex } : {}),
-      ...(truncated && remainingFlows !== undefined ? { remainingFlows } : {}),
+      truncatedByTimeBudget: truncatedByBudget,
+      ...(aborted ? { aborted: true } : {}),
+      ...(stopped && nextFlowIndex !== undefined ? { nextFlowIndex } : {}),
+      ...(stopped && remainingFlows !== undefined ? { remainingFlows } : {}),
       durationMs: Date.now() - started,
       results,
     }, [])
