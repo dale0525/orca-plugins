@@ -70,6 +70,7 @@ import type {
   OpenOptions,
   OpenTarget,
   ProbeName,
+  ProbeOptions,
   ProbeReport,
   StressOutcome,
   StressRequest,
@@ -725,7 +726,7 @@ export class PlaywrightDriver implements AuditDriver {
     return { elements, truncated: elements.length >= MAX_ELEMENTS_PER_TABLE }
   }
 
-  async probe(checks: readonly ProbeName[], _call: DriverCallContext): Promise<ProbeReport> {
+  async probe(checks: readonly ProbeName[], _call: DriverCallContext, options?: ProbeOptions): Promise<ProbeReport> {
     const page = this.requirePage()
     const findings = []
     const inconclusive = []
@@ -741,7 +742,7 @@ export class PlaywrightDriver implements AuditDriver {
     }
     if (checks.includes('touch-target')) {
       if (this.touch) {
-        const report = await runTouchTargetProbe(page)
+        const report = await runTouchTargetProbe(page, options)
         findings.push(...report.findings)
         inconclusive.push(...report.inconclusive)
       } else {

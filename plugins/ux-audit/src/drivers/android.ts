@@ -366,6 +366,9 @@ export function shouldReuseTree(treeDirty: boolean, hasCache: boolean, refresh: 
 /**
  * The touch-target threshold in dp, defaulting to the 48dp platform convention.
  *
+ * Android measures in device dp, so the web-only `minTouchTargetCssPx` option is ignored here;
+ * only `minTouchTargetDp` applies.
+ *
  * @param options - the probe options, if any.
  * @returns the effective minimum size in dp.
  */
