@@ -9,6 +9,7 @@ export type WorkbenchSettings = {
   autoStartServer?: boolean
   defaultPort?: number
   enableLanReader?: boolean
+  enableLanAccess?: boolean
   lanReaderPort?: number
   /** The effective Zhuque detector key — the plugin's stored secret, else the ambient
    *  variable; empty means the detector is off. */
@@ -30,6 +31,8 @@ export type ServerState = {
   token: string | null
   adopted: boolean
   healthy: boolean
+  lanEnabled: boolean
+  lanUrls: string[]
 }
 
 export type ServerEntryResolution = {
@@ -81,6 +84,8 @@ type StoredServer = {
 const READY_TIMEOUT_MS = 5000
 const HEALTH_TIMEOUT_MS = 800
 const STOP_TIMEOUT_MS = 3000
+/** The fixed default port a main checkout binds when LAN access is on and defaultPort is 0. */
+const LAN_ACCESS_DEFAULT_PORT = 17890
 const FALLBACK_SERVER_ENTRY = fileURLToPath(new URL('../runtime/server/bin/novel-workbench-server.mjs', import.meta.url))
 
 function sleepDefault(ms: number): Promise<void> {
@@ -109,6 +114,24 @@ function readJson(path: string): Record<string, unknown> | null {
 
 function trimUrl(url: string): string {
   return String(url || '').replace(/\/+$/, '')
+}
+
+/** Copies the LAN fields a ready line or `/api/health` reported onto a state, when present. */
+function applyLan(
+  target: { lanEnabled: boolean; lanUrls: string[] },
+  source: Record<string, any> | null | undefined,
+): void {
+  if (!source) return
+  if (typeof source.lanEnabled === 'boolean') target.lanEnabled = source.lanEnabled
+  if (Array.isArray(source.lanUrls)) {
+    target.lanUrls = source.lanUrls.filter((value: unknown): value is string => typeof value === 'string' && value !== '')
+  }
+}
+
+function lanInfo(source: Record<string, any> | null | undefined): { lanEnabled: boolean; lanUrls: string[] } {
+  const info = { lanEnabled: false, lanUrls: [] as string[] }
+  applyLan(info, source)
+  return info
 }
 
 /** Enough of a fingerprint to tell two apart in a log, and useless as a key. */
@@ -220,6 +243,8 @@ export function createServerManager(options: ServerManagerOptions) {
   const bridgeToken = options.bridgeToken
   const states = new Map<string, ServerState>()
   const inflight = new Map<string, Promise<ServerState>>()
+  /** Tail of the restart queue per root, so two restarts of one root never interleave. */
+  const restartQueue = new Map<string, Promise<ServerState>>()
   const safeRealpath = (path: string): string | null => {
     try {
       return realpath(path)
@@ -327,6 +352,7 @@ export function createServerManager(options: ServerManagerOptions) {
     token: string | null,
     adopted: boolean,
     healthy: boolean,
+    lanSource?: Record<string, any> | null,
   ): ServerState {
     const port = Number(candidate.port)
     return {
@@ -339,6 +365,7 @@ export function createServerManager(options: ServerManagerOptions) {
       token,
       adopted,
       healthy,
+      ...lanInfo(lanSource),
     }
   }
 
@@ -357,7 +384,7 @@ export function createServerManager(options: ServerManagerOptions) {
     if (health && health.ok === true && typeof health.root === 'string') {
       const healthRoot = safeRealpath(health.root) ?? health.root
       if (healthRoot === rootKey) {
-        const state = toState(rootKey, workspace, candidate, token, true, true)
+        const state = toState(rootKey, workspace, candidate, token, true, true, health)
         state.pid = Number(health.pid ?? state.pid)
         state.url = trimUrl(String(health.url || state.url))
         state.port = Number(health.port ?? state.port)
@@ -380,7 +407,7 @@ export function createServerManager(options: ServerManagerOptions) {
         if (!retry || retry.ok !== true || typeof retry.root !== 'string') continue
         const retryRoot = safeRealpath(retry.root)
         if (retryRoot === rootKey) {
-          const state = toState(rootKey, workspace, candidate, token, true, true)
+          const state = toState(rootKey, workspace, candidate, token, true, true, retry)
           state.pid = Number(retry.pid ?? state.pid)
           state.url = trimUrl(String(retry.url || state.url))
           state.port = Number(retry.port ?? state.port)
@@ -419,7 +446,15 @@ export function createServerManager(options: ServerManagerOptions) {
     if (resolution.fallback) {
       log(`workbench server for ${rootKey} uses the plugin's built entry ${entry}`)
     }
-    const port = choosePort(rootKey, settings)
+    const configuredPort = Number(settings.defaultPort)
+    const mainCheckout = isMainCheckout(rootKey)
+    const lanAccess = settings.enableLanAccess === true
+    let port = choosePort(rootKey, settings)
+    let autoIncrementPort = false
+    if (lanAccess && mainCheckout && !(Number.isInteger(configuredPort) && configuredPort > 0)) {
+      port = LAN_ACCESS_DEFAULT_PORT
+      autoIncrementPort = true
+    }
     const token = bridgeToken
     const args = [
       entry,
@@ -428,7 +463,9 @@ export function createServerManager(options: ServerManagerOptions) {
       '--workspace-id', workspace.workspaceId,
       '--bridge-url', bridgeUrl,
     ]
-    if (settings.enableLanReader === true && isMainCheckout(rootKey)) {
+    if (lanAccess) args.push('--lan-access')
+    if (autoIncrementPort) args.push('--port-auto-increment')
+    if (settings.enableLanReader === true && mainCheckout) {
       args.push('--lan', '--lan-port', String(Number(settings.lanReaderPort) || 10000))
     }
     // The runtime only ever reads the key from the environment; the worker hands us the
@@ -524,6 +561,10 @@ export function createServerManager(options: ServerManagerOptions) {
       token,
       adopted: false,
       healthy: true,
+      ...lanInfo(ready),
+    }
+    if (typeof ready.lanEnabled !== 'boolean' || !Array.isArray(ready.lanUrls)) {
+      applyLan(state, await probeHealth(state.url))
     }
     states.set(rootKey, state)
     await writeStoredServer(state, keyFingerprint)
@@ -609,7 +650,7 @@ export function createServerManager(options: ServerManagerOptions) {
     return { stopped: true, pid }
   }
 
-  async function restartServer(workspace: ServerWorkspace): Promise<ServerState> {
+  async function restartServerOnce(workspace: ServerWorkspace): Promise<ServerState> {
     await stopForWorkspace(workspace.path)
     const rootKey = safeRealpath(workspace.path) ?? workspace.path
     const stored = await readStoredServers()
@@ -633,6 +674,28 @@ export function createServerManager(options: ServerManagerOptions) {
     await unlink(recordPath(rootKey)).catch(() => {})
     await forgetStoredServer(rootKey)
     return ensureServer(workspace)
+  }
+
+  /**
+   * Serialize restarts of the same root.
+   *
+   * Two restarts racing on one root would each run `stopForWorkspace`, and the second could kill
+   * the process the first just spawned (or see it alive and throw `server_still_running`). Queueing
+   * per root makes them run one after another, so each restart stops only the server it replaces.
+   *
+   * @param workspace - the workspace whose server restarts.
+   * @returns the state of the server this restart spawned.
+   */
+  async function restartServer(workspace: ServerWorkspace): Promise<ServerState> {
+    const rootKey = safeRealpath(workspace.path) ?? workspace.path
+    const previous = restartQueue.get(rootKey) ?? Promise.resolve(null as unknown as ServerState)
+    const task = previous.catch(() => null).then(() => restartServerOnce(workspace))
+    restartQueue.set(rootKey, task)
+    try {
+      return await task
+    } finally {
+      if (restartQueue.get(rootKey) === task) restartQueue.delete(rootKey)
+    }
   }
 
   /**
@@ -685,7 +748,9 @@ export function createServerManager(options: ServerManagerOptions) {
     const memory = states.get(rootKey)
     if (memory) {
       const health = await probeHealth(memory.url)
-      return health ? memory : null
+      if (!health) return null
+      applyLan(memory, health)
+      return memory
     }
     const stored = await readStoredServers()
     const diskEntry = readJson(recordPath(rootKey)) as StoredServer | null
@@ -703,6 +768,7 @@ export function createServerManager(options: ServerManagerOptions) {
       token: typeof stored[rootKey]?.token === 'string' ? stored[rootKey].token : null,
       adopted: true,
       healthy: true,
+      ...lanInfo(health),
     }
   }
 

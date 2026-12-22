@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'orca/testing'
-import { openWorkbench, type CliResult } from '../src/browser-pane.ts'
+import { closeStaleWorkbenchTabs, openWorkbench, type CliResult } from '../src/browser-pane.ts'
 
 type Run = (args: string[]) => Promise<CliResult>
 
@@ -185,4 +185,76 @@ test('a nested worktree path is passed through to every tab selector unchanged',
   const url = new URL(create[create.indexOf('--url') + 1])
   assert.equal(url.origin, 'http://127.0.0.1:41730')
   assert.equal(url.searchParams.get('workspace_id'), 'ws-nested')
+})
+
+test('closeStaleWorkbenchTabs closes only tabs on the old origin for this workspace', async () => {
+  const calls: string[][] = []
+  const run: Run = async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') {
+      return listResult([
+        { url: 'http://127.0.0.1:4173/?workspace_id=ws-1&theme=auto', browserPageId: 'page-stale-1' },
+        { url: 'http://127.0.0.1:4173/?workspace_id=ws-1', browserPageId: 'page-stale-2' },
+        { url: 'http://127.0.0.1:4173/?workspace_id=ws-other', browserPageId: 'page-other-workspace' },
+        { url: 'http://127.0.0.1:4174/?workspace_id=ws-1', browserPageId: 'page-new-origin' },
+        { url: 'http://127.0.0.1:4173/', browserPageId: 'page-manual' },
+      ])
+    }
+    return ok(JSON.stringify({ ok: true, result: {} }))
+  }
+  const result = await closeStaleWorkbenchTabs('http://127.0.0.1:4173', 'ws-1', { run })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.closed, ['page-stale-1', 'page-stale-2'])
+  const closes = calls.filter((args) => args[1] === 'close')
+  assert.equal(closes.length, 2)
+  assert.equal(closes[0][closes[0].indexOf('--page') + 1], 'page-stale-1')
+  assert.equal(closes[1][closes[1].indexOf('--page') + 1], 'page-stale-2')
+  assert.equal(closes.some((args) => args.includes('page-other-workspace')), false)
+  assert.equal(closes.some((args) => args.includes('page-new-origin')), false)
+  assert.equal(closes.some((args) => args.includes('page-manual')), false)
+})
+
+test('closeStaleWorkbenchTabs passes the worktree selector to both list and close', async () => {
+  const calls: string[][] = []
+  const run: Run = async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') {
+      return listResult([
+        { url: 'http://127.0.0.1:4173/?workspace_id=ws-1', browserPageId: 'page-stale' },
+      ])
+    }
+    return ok(JSON.stringify({ ok: true, result: {} }))
+  }
+  const result = await closeStaleWorkbenchTabs('http://127.0.0.1:4173', 'ws-1', {
+    worktreeSelector: 'folder:bot-1',
+    run,
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.closed, ['page-stale'])
+  const list = calls.find((args) => args[1] === 'list')
+  if (!list) throw new Error('expected a tab list call')
+  assert.equal(list[list.indexOf('--worktree') + 1], 'folder:bot-1')
+  const close = calls.find((args) => args[1] === 'close')
+  if (!close) throw new Error('expected a tab close call')
+  assert.equal(close[close.indexOf('--worktree') + 1], 'folder:bot-1')
+})
+
+test('closeStaleWorkbenchTabs reports a failed list and keeps closing after one close fails', async () => {
+  const run: Run = async (args) => {
+    if (args[1] === 'list') {
+      return listResult([
+        { url: 'http://127.0.0.1:4173/?workspace_id=ws-1', browserPageId: 'page-fail' },
+        { url: 'http://127.0.0.1:4173/?workspace_id=ws-1', browserPageId: 'page-ok' },
+      ])
+    }
+    if (args.includes('page-fail')) return fail('close failed')
+    return ok(JSON.stringify({ ok: true, result: {} }))
+  }
+  const result = await closeStaleWorkbenchTabs('http://127.0.0.1:4173', 'ws-1', { run })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.closed, ['page-ok'])
+
+  const failedList = await closeStaleWorkbenchTabs('http://127.0.0.1:4173', 'ws-1', { run: async () => fail('no cli') })
+  assert.equal(failedList.ok, false)
+  assert.equal(failedList.reason, 'tab_list_failed')
 })

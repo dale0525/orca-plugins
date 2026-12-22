@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto'
+import { statSync } from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { startBridgeServer, type BridgeServer } from './bridge-server.ts'
-import { createServerManager, type WorkbenchSettings } from './server-manager.ts'
-import { openWorkbench } from './browser-pane.ts'
+import { createServerManager, type ServerState, type WorkbenchSettings } from './server-manager.ts'
+import { closeStaleWorkbenchTabs, openWorkbench } from './browser-pane.ts'
 import { createAgentDispatcher, createCliRunner, type DispatchRequest } from './agent-dispatch.ts'
 import { createPromptHook } from './prompt-hook.ts'
 import { DEFAULT_MCP_PORT, startMcpHttpServer, type McpHttpServer } from './mcp-http-server.ts'
@@ -44,6 +45,15 @@ type Runtime = {
 
 let runtime: Runtime | null = null
 let settingsCache: Record<string, any> = {}
+/** The `enableLanAccess` value the running servers were last reconciled to. */
+let lastAppliedLanAccess = false
+/** Serializes settings-change handling so overlapping events never restart concurrently. */
+let settingsChangeChain: Promise<void> = Promise.resolve()
+/** A short timer that folds rapid successive settings changes into one pass. */
+let settingsChangeTimer: ReturnType<typeof setTimeout> | null = null
+let settingsChangePending = false
+/** How long a burst of settings events is collected before the latest target is applied. */
+const SETTINGS_CHANGE_DEBOUNCE_MS = 50
 /** The key the server process will spawn with: the stored secret, else the ambient variable. */
 let effectiveZhuqueApiKey = ''
 
@@ -68,9 +78,74 @@ function workbenchSettings(): WorkbenchSettings {
     autoStartServer: settingsCache.autoStartServer !== false,
     defaultPort: Number(settingsCache.defaultPort) || 0,
     enableLanReader: settingsCache.enableLanReader === true,
+    enableLanAccess: settingsCache.enableLanAccess === true,
     lanReaderPort: Number(settingsCache.lanReaderPort) || 10000,
     zhuqueApiKey: effectiveZhuqueApiKey,
   }
+}
+
+/**
+ * The notification text for a LAN access switch change.
+ *
+ * @param enabled - whether LAN access is now on.
+ * @param lanUrls - the LAN URLs the restarted server reported, if any.
+ * @returns the message shown to the writer.
+ */
+export function lanAccessNotification(enabled: boolean, lanUrls: string[]): string {
+  if (!enabled) return '已关闭局域网访问，已恢复仅本机访问'
+  const urls = Array.isArray(lanUrls)
+    ? lanUrls.filter((url) => typeof url === 'string' && url !== '')
+    : []
+  if (urls.length > 0) return `已开启局域网访问：${urls.join(', ')}`
+  return '已开启局域网访问，但未检测到可用局域网地址，请检查网络连接'
+}
+
+/**
+ * The `lan:` line `novelWorkbench.showStatus` prints, covering all three states.
+ *
+ * @param server - the workspace's server state, or null when it is not running.
+ * @returns the status line.
+ */
+export function lanStatusLine(server: { lanEnabled: boolean; lanUrls: string[] } | null): string {
+  if (!server || server.lanEnabled !== true) return 'lan: 未开启'
+  if (Array.isArray(server.lanUrls) && server.lanUrls.length > 0) return `lan: ${server.lanUrls.join(', ')}`
+  return 'lan: 未检测到可用局域网地址，请检查网络连接'
+}
+
+/**
+ * Whether a root is the main checkout (a real `.git` directory), the one that owns port 17890.
+ *
+ * @param root - the workspace root.
+ * @returns true when `.git` is a directory.
+ */
+function isMainCheckoutRoot(root: string): boolean {
+  try {
+    return statSync(`${root}/.git`).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Pick the LAN URLs a notification should show: the main checkout (or port 17890) first, then the
+ * active workspace, then any restarted server that reported addresses. A worktree's random port
+ * must not win over the main checkout's bookmark-friendly one.
+ *
+ * @param servers - the servers that were just restarted or started.
+ * @param activeWorkspaceId - the workspace the writer is looking at, if any.
+ * @returns the URLs to show, or null when none reported any.
+ */
+export function selectLanUrls(
+  servers: { workspaceId: string; rootKey: string; port: number; lanUrls: string[] }[],
+  activeWorkspaceId: string | null,
+): string[] | null {
+  const withUrls = servers.filter((server) => Array.isArray(server.lanUrls) && server.lanUrls.length > 0)
+  if (withUrls.length === 0) return null
+  const preferred = withUrls.find((server) => isMainCheckoutRoot(server.rootKey))
+    ?? withUrls.find((server) => server.port === 17890)
+    ?? withUrls.find((server) => server.workspaceId === activeWorkspaceId)
+    ?? withUrls[0]
+  return preferred.lanUrls
 }
 
 function detectSettings() {
@@ -163,6 +238,124 @@ async function restartRunningServers(state: Runtime): Promise<void> {
     }
   }
   await state.servers.adoptAndReconcile(keyFingerprint(effectiveZhuqueApiKey))
+}
+
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin
+  } catch {
+    return null
+  }
+}
+
+function minimalWorkspaceForServer(server: ServerState): WorkspaceInfo {
+  return {
+    workspaceId: server.workspaceId,
+    path: server.path,
+    hostId: 'local',
+    kind: 'worktree',
+    branch: null,
+    worksRoot: server.rootKey,
+    worksRootValid: true,
+    isNovelWorksRoot: true,
+    isLinkedBotWindow: false,
+    isWorkbenchWindow: true,
+    paneWorktreeSelector: `path:${server.path}`,
+    terminals: [],
+  }
+}
+
+/**
+ * Restart one workspace's server, open (or reuse) its workbench tab, and close any tab still
+ * pointing at the previous origin. Shared by `novelWorkbench.restartServer` and the automatic
+ * restart when LAN access is switched on or off.
+ *
+ * @param state - the runtime.
+ * @param workspace - the workspace whose server restarts.
+ * @returns the new server state, the open result, and the previous URL when one was running.
+ */
+async function restartServerAndReconcile(
+  state: Runtime,
+  workspace: WorkspaceInfo,
+  options: { open?: boolean } = {},
+): Promise<{ server: ServerState; opened: Record<string, unknown>; previousUrl: string | null }> {
+  const previous = await state.servers.statusForWorkspace(workspace.worksRoot)
+  const previousUrl = previous?.url ?? null
+  const server = await state.servers.restartServer({ workspaceId: workspace.workspaceId, path: workspace.worksRoot })
+  let opened: Record<string, unknown> = { ok: false, skipped: true }
+  if (options.open !== false) {
+    opened = await openWorkbench({
+      serverUrl: server.url,
+      workspaceId: workspace.workspaceId,
+      workspacePath: workspace.path,
+      worktreeSelector: workspace.paneWorktreeSelector,
+      splitDirection: splitDirection(),
+      theme: 'auto',
+    })
+  }
+  if (previousUrl !== null) {
+    const oldOrigin = originOf(previousUrl)
+    const newOrigin = originOf(server.url)
+    if (oldOrigin && newOrigin && oldOrigin !== newOrigin) {
+      await closeStaleWorkbenchTabs(oldOrigin, workspace.workspaceId, {
+        worktreeSelector: workspace.paneWorktreeSelector,
+      })
+    }
+  }
+  return { server, opened, previousUrl }
+}
+
+/**
+ * Apply a change to the `enableLanAccess` setting: restart every running server, or start the
+ * active workspace's server when auto-start is on, then notify the writer. A failed restart is
+ * logged and reported, never thrown at the settings change.
+ *
+ * @param state - the runtime.
+ * @param enabled - whether LAN access is now on.
+ */
+async function handleLanAccessChange(state: Runtime, enabled: boolean): Promise<void> {
+  const running = [...state.servers.states.values()]
+  const activeId = state.activeWorkspace?.workspaceId ?? null
+  const handledRoots = new Set<string>()
+  const restarted: ServerState[] = []
+  let failed = false
+  for (const server of running) {
+    if (handledRoots.has(server.rootKey)) continue
+    handledRoots.add(server.rootKey)
+    const workspace = state.workspaces.get(server.workspaceId) ?? minimalWorkspaceForServer(server)
+    // Only the workspace the writer is looking at may steal focus; a server running in a
+    // background window is restarted and its stale tab closed, never brought forward.
+    const focus = activeId !== null && server.workspaceId === activeId
+    try {
+      const result = await restartServerAndReconcile(state, workspace, { open: focus })
+      restarted.push(result.server)
+    } catch (error) {
+      failed = true
+      log(`restart after enableLanAccess changed failed for ${server.rootKey}: ${String(error)}`)
+      await notify(state, '网文创作工作台', `重启失败：${String(error)}`)
+    }
+  }
+  const active = state.activeWorkspace
+  if (
+    active && active.isWorkbenchWindow && active.worksRootValid
+    && !running.some((server) => server.workspaceId === active.workspaceId)
+    && workbenchSettings().autoStartServer
+  ) {
+    try {
+      const ensured = await state.servers.ensureServer({ workspaceId: active.workspaceId, path: active.worksRoot })
+      restarted.push(ensured)
+    } catch (error) {
+      failed = true
+      log(`auto-start after enableLanAccess changed failed for ${active.worksRoot}: ${String(error)}`)
+      await notify(state, '网文创作工作台', `重启失败：${String(error)}`)
+    }
+  }
+  if (failed) return
+  if (enabled && restarted.length === 0 && !workbenchSettings().autoStartServer) {
+    await notify(state, '网文创作工作台', '设置已保存，工作台服务启动后生效')
+    return
+  }
+  await notify(state, '网文创作工作台', lanAccessNotification(enabled, selectLanUrls(restarted, activeId) ?? []))
 }
 
 async function listAgents(state: Runtime, workspaceId: string): Promise<Record<string, unknown>[]> {
@@ -346,6 +539,10 @@ function promptHookHandler(state: Runtime) {
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await loadSettings(orca)
+  lastAppliedLanAccess = settingsCache.enableLanAccess === true
+  settingsChangeChain = Promise.resolve()
+  settingsChangePending = false
+  settingsChangeTimer = null
   const bridgeToken = await resolveBridgeToken(orca)
   const holder: { current: Runtime | null } = { current: null }
 
@@ -458,16 +655,45 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return null
   })
 
-  state.disposables.push(orca.settings.onDidChange(() => {
-    void loadSettings(orca).then(async () => {
-      state.corpusDir = await resolveCorpusDir(orca, detectSettings())
-      state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())
-      // Before the workspace refresh, which may start a server: a new key must be in the
-      // settings the server spawns with, and a changed one restarts the servers already up.
-      await zhuqueKey.migrate()
-      await refreshWorkspace(state)
-    })
-  }))
+  const applySettings = async (): Promise<void> => {
+    await loadSettings(orca)
+    state.corpusDir = await resolveCorpusDir(orca, detectSettings())
+    state.discoveredWorksRoot = await resolveWorksRoot(orca, detectSettings())
+    // Before the workspace refresh, which may start a server: a new key must be in the
+    // settings the server spawns with, and a changed one restarts the servers already up.
+    await zhuqueKey.migrate()
+    const nextLanAccess = settingsCache.enableLanAccess === true
+    // Compare against the value the running servers were last reconciled to, not the value
+    // whichever event happened to see: a rapid on/off burst that lands back on the last target
+    // changes nothing and restarts nothing.
+    if (nextLanAccess !== lastAppliedLanAccess) {
+      lastAppliedLanAccess = nextLanAccess
+      await handleLanAccessChange(state, nextLanAccess)
+    }
+    await refreshWorkspace(state)
+  }
+
+  const scheduleSettings = (): void => {
+    settingsChangePending = true
+    if (settingsChangeTimer !== null) return
+    settingsChangeTimer = setTimeout(() => {
+      settingsChangeTimer = null
+      if (!settingsChangePending) return
+      settingsChangePending = false
+      settingsChangeChain = settingsChangeChain
+        .then(applySettings)
+        .catch((error) => { log(`settings change handling failed: ${String(error)}`) })
+    }, SETTINGS_CHANGE_DEBOUNCE_MS)
+  }
+
+  state.disposables.push({
+    dispose: () => {
+      if (settingsChangeTimer !== null) clearTimeout(settingsChangeTimer)
+      settingsChangeTimer = null
+      settingsChangePending = false
+    },
+  })
+  state.disposables.push(orca.settings.onDidChange(scheduleSettings))
   state.disposables.push(orca.hooks.on('agent.prompt.before', promptHookHandler(state)))
 
   state.disposables.push(orca.events.on('workspace.changed', async ({ context }) => {
@@ -556,15 +782,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!workspace || !workspace.isWorkbenchWindow) return '当前工作区不是网文创作工作台窗口'
     if (!workspace.worksRootValid) return `作品仓库不可用：${workspace.worksRoot}。请检查设置 novelRepoPath。`
     try {
-      const server = await state.servers.restartServer({ workspaceId: workspace.workspaceId, path: workspace.worksRoot })
-      const opened = await openWorkbench({
-        serverUrl: server.url,
-        workspaceId: workspace.workspaceId,
-        workspacePath: workspace.path,
-        worktreeSelector: workspace.paneWorktreeSelector,
-        splitDirection: splitDirection(),
-        theme: 'auto',
-      })
+      const { server, opened } = await restartServerAndReconcile(state, workspace)
       if (opened.ok !== true) {
         const reason = String(opened.reason || 'unknown')
         await notify(state, '网文创作工作台', `已重启，但打开失败：${reason}`)
@@ -588,6 +806,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       `window: ${workspace.path}${workspace.isLinkedBotWindow ? '（关联 Bot 窗口）' : ''}`,
       `worksRoot: ${workspace.worksRoot}${workspace.worksRootValid ? '' : '（不可用）'}`,
       `server: ${server ? `${server.url} (pid ${server.pid})` : '未运行'}`,
+      lanStatusLine(server),
       `mcp: ${state.mcpHttp ? state.mcpHttp.url : `未启动${state.mcpError ? `（${state.mcpError}）` : ''}`}`,
       `bridge: ${state.bridge.url}`,
       `dispatchTarget: ${dispatchTarget()}`,

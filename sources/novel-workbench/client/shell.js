@@ -169,3 +169,75 @@ function WorkbenchStatus({ items }) {
     h('span', { className: 'truncate' }, list.join(' · ')),
   )
 }
+
+/**
+ * The top-bar LAN access chip: the local network link, its copy control, and the
+ * friendly "no address yet" state.
+ *
+ * It renders nothing while LAN access is off, so the bar stays exactly as it was and
+ * the chip never becomes background noise. When the server reports addresses it shows
+ * the first one with a copy button (the URL itself is selectable), and a small toggle
+ * reveals every address for a multi-NIC machine. When LAN access is on but no usable
+ * address was found it shows a lightweight "not ready" pill whose tooltip and click
+ * both explain the fix — and it never prints `0.0.0.0` or a down/virtual address,
+ * because the server has already filtered those out.
+ *
+ * @param {{lanEnabled?: boolean, lanUrls?: string[], onStatus?: Function}} props - chip inputs.
+ * @returns {object|null} the chip, or null when LAN access is off.
+ */
+function LanStatusChip({ lanEnabled = false, lanUrls = [], onStatus = null }) {
+  const urls = Array.isArray(lanUrls) ? lanUrls.filter((url) => typeof url === 'string' && url !== '') : []
+  const [expanded, setExpanded] = React.useState(false)
+  if (!lanEnabled) return null
+  const notify = (tone, label) => { if (typeof onStatus === 'function') onStatus({ tone, label }) }
+  const copyUrl = async (url) => {
+    const copied = await copyStandaloneText(url)
+    if (copied) notify('ok', '已复制局域网链接：' + url)
+    else notify('danger', '复制失败，请手动选择链接：' + url)
+  }
+  if (urls.length === 0) {
+    const tip = '未检测到可用局域网地址，请检查网络连接'
+    return h('button', {
+      type: 'button',
+      className: 'dn-lan-chip is-pending',
+      'data-dn-lan-chip': 'pending',
+      title: tip,
+      onClick: () => notify('warn', tip),
+    }, '局域网未就绪')
+  }
+  const primary = urls[0]
+  return h('div', { className: 'dn-lan-chip', 'data-dn-lan-chip': 'ready' },
+    h('span', { className: 'dn-lan-chip-label' }, '局域网'),
+    h('span', { className: 'dn-lan-chip-url', title: primary, 'data-dn-lan-url': primary }, primary),
+    h('button', {
+      type: 'button',
+      className: 'dn-lan-chip-btn',
+      'data-dn-lan-copy': primary,
+      title: '复制完整局域网链接',
+      'aria-label': '复制局域网链接 ' + primary,
+      onClick: () => copyUrl(primary),
+    }, '复制'),
+    urls.length > 1
+      ? h('button', {
+        type: 'button',
+        className: 'dn-lan-chip-btn',
+        'data-dn-lan-toggle': 'true',
+        'aria-expanded': expanded ? 'true' : 'false',
+        onClick: () => setExpanded((value) => !value),
+      }, expanded ? '收起' : '更多(' + urls.length + ')')
+      : null,
+    expanded
+      ? h('div', { className: 'dn-lan-chip-list', 'data-dn-lan-list': 'true' },
+        urls.map((url) => h('div', { className: 'dn-lan-chip-row', key: url },
+          h('span', { className: 'dn-lan-chip-url', title: url }, url),
+          h('button', {
+            type: 'button',
+            className: 'dn-lan-chip-btn',
+            'aria-label': '复制局域网链接 ' + url,
+            onClick: () => copyUrl(url),
+          }, '复制'),
+        )),
+      )
+      : null,
+  )
+}

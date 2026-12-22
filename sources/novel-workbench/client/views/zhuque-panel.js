@@ -185,6 +185,9 @@ function zhuqueJumpToSpan(root, span) {
  */
 function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySignature, result, quota, onResult, onError }) {
   const [busy, setBusy] = React.useState(null)
+  // Zhuque detection POSTs to the local-only `/api/novel/zhuque` route; a LAN view
+  // must not spend the allowance or hit a 403, so its controls go dead and say why.
+  const localOnly = lanScopeActive()
   // The signature each result was computed from. Held here rather than in the view
   // because it is the panel's own notion of "current", and it must reset when the event
   // being edited changes — `eventPath` is in the dependency list for that reason.
@@ -235,7 +238,7 @@ function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySign
         },
         'AI 检测',
       )
-      if (!response.ok) throw new Error(value && value.error ? value.error : 'AI 检测失败')
+      if (!response.ok) throw new Error(readableErrorFromValue(value, 'AI 检测失败'))
       onResult(value)
       if (scope === 'full') setFullStamp(bodySignature)
       else setSelectionStamp(bodySignature)
@@ -247,8 +250,8 @@ function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySign
   }
 
   const ratio = (result && result.ratio) || null
-  const fullDisabled = busy !== null || fullStamp === bodySignature
-  const selectionDisabled = busy !== null || !hasSelection || selectionStamp === bodySignature
+  const fullDisabled = localOnly || busy !== null || fullStamp === bodySignature
+  const selectionDisabled = localOnly || busy !== null || !hasSelection || selectionStamp === bodySignature
 
   // The jump list is derived from the same spans the highlight pass draws, against the
   // same body, so a jump can never land somewhere no highlight is visible.
@@ -273,6 +276,7 @@ function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySign
   }
 
   return h('div', { className: 'dn-zhuque', 'data-dn-zhuque': 'true' },
+    localOnly ? h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作') : null,
     h('div', { className: 'dn-zhuque-head' },
       h('span', { className: 'dn-zhuque-title' }, 'AI 文本检测'),
       h('button', {

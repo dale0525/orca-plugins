@@ -1056,6 +1056,9 @@ function NovelView({ sessionId, project, filePath = (project && project.first_ch
   // on every keystroke would be a request per character.
   React.useEffect(() => {
     if (surface !== 'event' || !project || !project.path || !filePath) return undefined
+    // The stored verdict comes from the local-only `/api/novel/zhuque` route; a LAN
+    // view cannot read it, so skip the doomed request rather than log a 403.
+    if (lanScopeActive()) return undefined
     let live = true
     const read = async () => {
       try {

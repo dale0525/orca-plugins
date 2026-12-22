@@ -49,16 +49,22 @@ function shotStatusTone(status) {
  *
  * @param {string} status - ledger status.
  * @param {boolean} busy - a prepare is already in flight.
+ * @param {boolean} [localOnly] - a LAN view cannot register a shot at all.
  * @returns {{label: string, disabled: boolean, primary: boolean}} the footer control.
  */
-function shotActionFor(status, busy) {
+function shotActionFor(status, busy, localOnly = false) {
   if (busy) return { label: "登记中…", disabled: true, primary: false }
-  if (status === "failed") return { label: "重试任务", disabled: false, primary: true }
-  if (status === "running") return { label: "正在渲染…", disabled: true, primary: false }
-  return { label: "准备生成", disabled: false, primary: false }
+  const base = status === "failed"
+    ? { label: "重试任务", disabled: false, primary: true }
+    : (status === "running"
+      ? { label: "正在渲染…", disabled: true, primary: false }
+      : { label: "准备生成", disabled: false, primary: false })
+  // Registering a shot runs the ref2va POST, which the server refuses on a LAN
+  // origin; the footer goes dead just like the draft form instead of 403ing.
+  return localOnly ? { ...base, disabled: true } : base
 }
 
-function ShotCard({ job, selected, onSelect, onPrepare, busy }) {
+function ShotCard({ job, selected, onSelect, onPrepare, busy, localOnly = false }) {
   const status = job ? (job.status || job.production_status || "prepared") : "prepared"
   const badgeTone = shotStatusTone(status)
   const statusLabel = SHOT_STATUS_LABELS[status] || shotStatusLabel(job) || status
@@ -83,7 +89,7 @@ function ShotCard({ job, selected, onSelect, onPrepare, busy }) {
   const videoAttached = Boolean(videoPath && !videoPath.startsWith("待绑定/"))
   const videoState = videoAttached ? ("已绑定 · " + videoPath) : "未绑定 · 上传视频"
 
-  const action = shotActionFor(status, busy)
+  const action = shotActionFor(status, busy, localOnly)
 
   return h("article", {
     className: "dn-shot" + (selected ? " is-selected" : ""),
@@ -161,6 +167,9 @@ function ShotCard({ job, selected, onSelect, onPrepare, busy }) {
 
 function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventRev = 0 }) {
   const [currentEpisode, setCurrentEpisode] = React.useState("ep01")
+  // Bridge dispatch and the mode-B `/chat-command` route are local-only; a LAN view
+  // disables those controls and says why rather than failing on a 403.
+  const localOnly = lanScopeActive()
   const projectPath = (project && project.path) || ""
   const projectId = (project && project.project_id) || "unknown"
   const activeJobsPath = React.useCallback((episodeId = currentEpisode) => {
@@ -225,7 +234,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
   const fetchJobs = async (path) => {
     if (!path) return []
     const { response, value } = await requestJson(sessionId, jobsUrl(path), { headers: { accept: "application/json" } }, "任务账本读取")
-    if (!response.ok) throw new Error(value.error || "jobs request failed")
+    if (!response.ok) throw new Error(readableErrorFromValue(value, "jobs request failed"))
     return Array.isArray(value.jobs) ? value.jobs : []
   }
 
@@ -265,6 +274,9 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
   }, [refresh, onStatus, externalEventRev])
 
   const prepareShot = async (targetJob) => {
+    // Belt-and-suspenders with the disabled button: a bypassed control on a LAN
+    // view must not send the ref2va POST that the server 403s as `local_only`.
+    if (localOnly) return
     setBusy(true)
     setStatus("正在登记 prepared 镜头任务…")
     const activeShotId = (targetJob && targetJob.shot_id) || shotId
@@ -332,7 +344,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
           headers: { "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify(job),
         }, "任务登记")
-        if (!response.ok) throw new Error(value.error || "job prepare failed")
+        if (!response.ok) throw new Error(readableErrorFromValue(value, "job prepare failed"))
         setChatInstruction(chatInstructionForJob(value.job))
         setCurrentEpisode(targetEpisode)
         setStatus("已登记 prepared：等待绑定 Picture 1 / Audio 1 后交给 Chat 触发。")
@@ -429,29 +441,14 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
       setCopyStatus("请先登记一个 prepared 镜头任务。")
       return
     }
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(chatInstruction)
-        setCopyStatus("已复制；请粘贴到 Orca Chat 并确认后再进入 running。")
-        return
-      }
-      if (typeof document !== "undefined" && document.body && document.execCommand) {
-        const fallback = document.createElement("textarea")
-        fallback.value = chatInstruction
-        fallback.setAttribute("readonly", "")
-        fallback.style.position = "fixed"
-        fallback.style.opacity = "0"
-        document.body.appendChild(fallback)
-        fallback.select()
-        const copied = document.execCommand("copy")
-        document.body.removeChild(fallback)
-        setCopyStatus(copied ? "已复制；请粘贴到 Orca Chat 并确认后再进入 running。" : "无法自动复制，请在上方文本框中全选后复制。")
-        return
-      }
-      setCopyStatus("当前浏览器不允许自动复制，请在上方文本框中全选后复制。")
-    } catch (reason) {
-      setCopyStatus("复制失败，请在上方文本框中全选后复制。")
-    }
+    // Share the one clipboard helper with the top-bar chip and the continuity
+    // panel: `navigator.clipboard` rejects on a plain-HTTP LAN origin, and the
+    // `execCommand` fallback in `copyStandaloneText` is what keeps the copy working
+    // there instead of dropping into a silent failure.
+    const copied = await copyStandaloneText(chatInstruction)
+    setCopyStatus(copied
+      ? "已复制；请粘贴到 Orca Chat 并确认后再进入 running。"
+      : "无法自动复制，请在上方文本框中全选后复制。")
   }
 
   const playableJobs = jobs.filter((job) => typeof job.output_path === "string" && job.output_path.trim())
@@ -491,6 +488,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
     flush: true,
     ariaLabel: "镜头板与生产工作区",
   },
+    localOnly ? h(Note, { tone: "warn", icon: "alert" }, "仅支持在本机 Orca 中操作") : null,
     h("div", { className: "dn-shots", style: { padding: "var(--dn-gap-md)" } },
       h("div", { className: "dn-shots-main dn-scroll" },
         h("div", { className: "dn-filter" },
@@ -520,6 +518,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
                 onSelect: () => handleSelectShot(job),
                 onPrepare: (targetJob) => prepareShot(targetJob),
                 busy,
+                localOnly,
               })),
             ),
         h("section", { className: "dn-card", "aria-label": "H3 Ref2VA 镜头卡片草稿" },
@@ -604,7 +603,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
             h("button", {
               type: "button",
               className: "dn-btn dn-btn-primary",
-              disabled: busy,
+              disabled: busy || localOnly,
               onClick: () => prepareShot(),
             }, busy ? "登记中…" : "准备生成（登记草稿）"),
           ),
@@ -625,14 +624,17 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
                 h("button", {
                   type: "button",
                   className: "dn-btn dn-btn-primary",
+                  disabled: busy || (localOnly && typeof onLaunch === "function"),
                   onClick: () => {
                     if (typeof onLaunch === "function") {
                       Promise.resolve(onLaunch(chatInstruction))
                         .then((result) => setCopyStatus(result && result.ok
                           ? (result.bot ? "已发送到 " + result.bot + "（专题 Chat）" : "已发送到作品仓 Agent")
-                          : (result && result.copied
-                            ? "桥接不可用，已复制到剪贴板"
-                            : "桥接不可用，且自动复制失败，请手动复制指令")))
+                          : result && result.reason === "local_only"
+                            ? (result.message || LOCAL_ONLY_MESSAGE)
+                            : (result && result.copied
+                              ? "桥接不可用，已复制到剪贴板"
+                              : "桥接不可用，且自动复制失败，请手动复制指令")))
                         .catch((error) => setCopyStatus("发送失败：" + String(error && error.message ? error.message : error)))
                       return
                     }
@@ -657,14 +659,14 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
             h("button", {
               type: "button",
               className: "dn-btn",
-              disabled: busy,
+              disabled: busy || localOnly,
               onClick: prepareModeB,
             }, busy ? "解析中…" : "解析 Chat 指令"),
             modeBCommand
               ? h("button", {
                   type: "button",
                   className: "dn-btn dn-btn-primary",
-                  disabled: busy,
+                  disabled: busy || localOnly,
                   onClick: confirmModeB,
                 }, "确认并登记 " + modeBCommand.command.shot_ids.length + " 个镜头")
               : null,

@@ -28,6 +28,112 @@ const ACTIVE_PROJECT_URL = '/api/novel/active-project'
 const REQUEST_TIMEOUT_MS = 12000
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READ_ONLY_MESSAGE = '当前处于只读模式，不可修改文件'
+// The one wording every local-only surface shows, so the server's 403 message and
+// the front-end disabled state agree instead of each inventing its own.
+const LOCAL_ONLY_MESSAGE = '仅支持在本机 Orca 中操作'
+// Codes the local-only guard family emits as bare `error` values: the scope check
+// sends `local_only`, the host allowlist sends `forbidden host`, and the origin
+// check sends `forbidden origin`. None of these is something a writer can act on,
+// so they all collapse to the same readable instruction.
+const LOCAL_ONLY_ERROR_CODES = new Set(['local_only', 'forbidden host', 'forbidden_host', 'forbidden origin', 'forbidden_origin'])
+
+/**
+ * Decide whether the current browser is a LAN (non-loopback) view of the workbench.
+ *
+ * The context response's `scope` is authoritative when present. Before it arrives —
+ * or if the server predates the field — the decision falls back to the page's own
+ * hostname, loopback names read as local so the local first paint is never briefly
+ * disabled, and every other host fails closed to a LAN (local-only) view. The
+ * IPv4 test is a full dotted quad, not a bare `127.` prefix: `127.evil.com` is a
+ * real hostname that resolves off-box, so it must read as LAN and fail closed.
+ *
+ * @param {?string} scope - the server's `scope` ('local' | 'lan'), or null/missing.
+ * @param {?string} hostname - `location.hostname`, or null when unmeasurable.
+ * @returns {boolean} true when only-local actions must be disabled.
+ */
+function resolveLanScope(scope, hostname) {
+  if (scope === 'lan') return true
+  if (scope === 'local') return false
+  if (typeof hostname !== 'string' || hostname === '') return false
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host)) return false
+  return true
+}
+
+/**
+ * Whether the current workbench is being viewed from a LAN origin.
+ *
+ * The standalone shell sets `__NW_LAN_SCOPE` once it resolves the context; the
+ * Orca plugin never defines it, so its in-IDE view stays fully local. Reading the
+ * flag at render time is what lets every shared view disable its local-only entry
+ * without threading a prop through six components.
+ *
+ * @returns {boolean} true only when the standalone shell marked this a LAN view.
+ */
+function lanScopeActive() {
+  return typeof __NW_LAN_SCOPE !== 'undefined' && __NW_LAN_SCOPE === true
+}
+
+/**
+ * Turn a failed response body into the one line a writer should read.
+ *
+ * The local-only 403 carries a human `message`; a bare `error: 'local_only'` code is
+ * never shown raw. Any other failure keeps the Host's own `error` text, exactly as
+ * before, so unrelated messages are not swallowed.
+ *
+ * @param {?object} value - the parsed response body.
+ * @param {string} fallback - used when the body names nothing.
+ * @returns {string} a readable message.
+ */
+function readableErrorFromValue(value, fallback = '请求失败') {
+  if (value && typeof value === 'object') {
+    if (typeof value.message === 'string' && value.message !== '') return value.message
+    // A bare technical code from the local-only guard (the server sends `local_only`,
+    // and its host check sends `forbidden host`) must read as the one instruction,
+    // never as a token the writer cannot act on.
+    if (typeof value.error === 'string' && LOCAL_ONLY_ERROR_CODES.has(value.error)) return LOCAL_ONLY_MESSAGE
+    if (typeof value.error === 'string' && value.error !== '') return value.error
+  }
+  return fallback
+}
+
+/**
+ * Copy text to the clipboard, falling back to `execCommand` when the async API is
+ * missing or refuses — the case on plain-HTTP LAN origins where `navigator.clipboard`
+ * is unavailable or rejects. Returns whether the copy actually happened; callers own
+ * the visible feedback.
+ *
+ * @param {string} text - the text to copy.
+ * @returns {Promise<boolean>} true when a clipboard write succeeded.
+ */
+async function copyStandaloneText(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fall through to the legacy path: a rejected async copy on HTTP is exactly
+      // the case this fallback exists for.
+    }
+  }
+  try {
+    if (typeof document !== 'undefined' && document.body && document.execCommand) {
+      const fallback = document.createElement('textarea')
+      fallback.value = text
+      fallback.setAttribute('readonly', '')
+      fallback.style.position = 'fixed'
+      fallback.style.opacity = '0'
+      document.body.appendChild(fallback)
+      fallback.select()
+      const copied = document.execCommand('copy')
+      document.body.removeChild(fallback)
+      return Boolean(copied)
+    }
+  } catch {
+    return false
+  }
+  return false
+}
 
 // One Novel Workbench process serves every checkout, so a Host request cannot know which
 // workspace it is for unless the caller says which session it serves. The session id
@@ -96,16 +202,25 @@ async function postJson(sessionId, url, value, label = 'POST 请求') {
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify(value),
   }, label)
-  if (!response.ok) throw new Error(payload.error || 'request failed')
+  if (!response.ok) throw new Error(readableErrorFromValue(payload, 'request failed'))
   return payload
 }
 
+/**
+ * Read the workspace context: the writable root plus the access scope the server
+ * reports for this request.
+ *
+ * @param {string} sessionId - the conversation whose workspace to read.
+ * @returns {Promise<{root: string, workspaceId?: string, readOnly?: boolean,
+ *   scope?: string, lanEnabled?: boolean, lanUrls?: string[]}>} the full context
+ *   value — the standalone shell reads `scope`/`lanEnabled`/`lanUrls` from it too.
+ */
 async function fetchWorkspaceContext(sessionId) {
   const { response, value } = await requestJson(sessionId, CONTEXT_URL, { headers: { accept: 'application/json' } }, '工作区上下文读取')
   if (!response.ok || typeof value.root !== 'string' || value.root === '') {
-    throw new Error(value.error || 'workspace context unavailable')
+    throw new Error(readableErrorFromValue(value, 'workspace context unavailable'))
   }
-  return value.root
+  return value
 }
 
 /**
@@ -265,7 +380,7 @@ async function postContinuityCommand(sessionId, payload) {
     body: JSON.stringify(payload),
   }, 'AI 巡检指令')
   if (!response.ok) {
-    const error = new Error(value.error || 'continuity command rejected')
+    const error = new Error(readableErrorFromValue(value, 'continuity command rejected'))
     error.code = value.code || 'continuity_command_failed'
     throw error
   }

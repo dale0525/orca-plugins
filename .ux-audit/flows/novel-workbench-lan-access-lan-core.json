@@ -1,0 +1,182 @@
+{
+  "name": "novel-workbench-lan-access-lan-core",
+  "description": "Issue #10 局域网访问态核心闭环：加载、复制兜底、看稿、真实编辑保存并刷新持久化、复原正文、故事连续性仅本机入口禁用提示。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开局域网工作台",
+      "action": "goto",
+      "url": "{{lanUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏加载",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "云海仙宗"
+      },
+      "screenshot": "full",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "局域网下点击复制走兜底",
+      "action": "click",
+      "target": "button.dn-lan-chip-btn",
+      "screenshot": "none"
+    },
+    {
+      "name": "复制成功提示可见",
+      "action": "wait",
+      "ms": 300,
+      "expect": {
+        "visible": "已复制局域网链接"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "打开云海仙宗",
+      "action": "click",
+      "target": "打开 云海仙宗",
+      "expect": {
+        "visible": "作品总览"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "进入卷与章",
+      "action": "click",
+      "target": "打开卷与章",
+      "screenshot": "none"
+    },
+    {
+      "name": "切换章节列表",
+      "action": "click",
+      "target": "章节",
+      "screenshot": "none"
+    },
+    {
+      "name": "打开第二章",
+      "action": "click",
+      "target": "[data-dn-chapter-row=\"chapter_002\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "第二章正文加载",
+      "action": "wait",
+      "ms": 800,
+      "expect": {
+        "text": "山下坊市落的这场雪"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "编辑正文并追加标记",
+      "action": "fill",
+      "target": ".dn-prose-edit",
+      "value": "# 第二章 坊市风雪\n\n山下坊市落的这场雪，是陈砚舟记事以来最大的一场。\n\n他蜷在药铺外的屋檐下，把那半截玉简贴在胸口取暖——说是取暖，其实玉简比雪还冷。檐角的风铃被风撞得乱响，铺子里飘出当归和干姜的气味。\n\n“要饭的，别堵我家门口。”伙计拿扫帚来撵他。\n\n陈砚舟没动，只抬手指了指铺子柜上那排药屉：“第三格上的那味药，压了三年陈了，再放一个月就要结块。你把它挪到靠窗的屉里，能再存两年。”\n\n伙计一愣。掌柜的掀帘出来，眯眼打量他半晌：“你懂药？”\n\n风雪里，陈砚舟慢慢站起来，青衫下摆结着冰碴。他没答，只问：“收学徒么。”\n\n掌柜的笑了，那笑意却没到眼睛：“先把这个冬天熬过去，再说。”\n\n（LAN验收编辑保存标记 20261222）",
+      "screenshot": "none"
+    },
+    {
+      "name": "点击保存",
+      "action": "click",
+      "target": "保存",
+      "screenshot": "none"
+    },
+    {
+      "name": "保存成功且标记在页内",
+      "action": "wait",
+      "ms": 1800,
+      "expect": {
+        "text": "（LAN验收编辑保存标记 20261222）"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "整页刷新重新加载",
+      "action": "goto",
+      "url": "{{lanUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "刷新后仍在第二章且标记持久化",
+      "action": "wait",
+      "ms": 1000,
+      "expect": {
+        "text": "（LAN验收编辑保存标记 20261222）"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "复原第二章正文",
+      "action": "fill",
+      "target": ".dn-prose-edit",
+      "value": "# 第二章 坊市风雪\n\n山下坊市落的这场雪，是陈砚舟记事以来最大的一场。\n\n他蜷在药铺外的屋檐下，把那半截玉简贴在胸口取暖——说是取暖，其实玉简比雪还冷。檐角的风铃被风撞得乱响，铺子里飘出当归和干姜的气味。\n\n“要饭的，别堵我家门口。”伙计拿扫帚来撵他。\n\n陈砚舟没动，只抬手指了指铺子柜上那排药屉：“第三格上的那味药，压了三年陈了，再放一个月就要结块。你把它挪到靠窗的屉里，能再存两年。”\n\n伙计一愣。掌柜的掀帘出来，眯眼打量他半晌：“你懂药？”\n\n风雪里，陈砚舟慢慢站起来，青衫下摆结着冰碴。他没答，只问：“收学徒么。”\n\n掌柜的笑了，那笑意却没到眼睛：“先把这个冬天熬过去，再说。”",
+      "screenshot": "none"
+    },
+    {
+      "name": "保存复原后的正文",
+      "action": "click",
+      "target": "保存",
+      "screenshot": "none"
+    },
+    {
+      "name": "复原成功",
+      "action": "wait",
+      "ms": 1500,
+      "expect": {
+        "text": "山下坊市落的这场雪"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "返回卷与章",
+      "action": "click",
+      "target": "button[aria-label=\"返回卷与章\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "切换章节视图",
+      "action": "click",
+      "target": "章节",
+      "screenshot": "none"
+    },
+    {
+      "name": "展开故事连续性",
+      "action": "click",
+      "target": "展开",
+      "screenshot": "none"
+    },
+    {
+      "name": "连续性入口禁用并给出仅本机提示",
+      "action": "wait",
+      "ms": 500,
+      "expect": {
+        "visible": "仅支持在本机 Orca 中操作"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast"
+      ],
+      "screenshot": "full"
+    }
+  ]
+}

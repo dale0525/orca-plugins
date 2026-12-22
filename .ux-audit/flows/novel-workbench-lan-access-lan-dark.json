@@ -1,0 +1,88 @@
+{
+  "name": "novel-workbench-lan-access-lan-dark",
+  "description": "Issue #10 局域网访问态（暗）：作品总览与故事连续性禁用提示，探针检查明暗一致性。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开局域网工作台暗色",
+      "action": "goto",
+      "url": "{{lanUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏加载",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "云海仙宗"
+      },
+      "screenshot": "full",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "打开云海仙宗总览",
+      "action": "click",
+      "target": "打开 云海仙宗",
+      "screenshot": "none"
+    },
+    {
+      "name": "总览暗色加载",
+      "action": "wait",
+      "ms": 600,
+      "expect": {
+        "visible": "卷与章 · 当前创作坐标"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "进入卷与章",
+      "action": "click",
+      "target": "打开卷与章",
+      "screenshot": "none"
+    },
+    {
+      "name": "切换章节列表",
+      "action": "click",
+      "target": "章节",
+      "screenshot": "none"
+    },
+    {
+      "name": "展开故事连续性",
+      "action": "click",
+      "target": "展开",
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色下禁用提示与探针",
+      "action": "wait",
+      "ms": 500,
+      "expect": {
+        "visible": "仅支持在本机 Orca 中操作"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    }
+  ]
+}

@@ -68,7 +68,16 @@ try {
   process.stderr.write(`[novel-workbench-server] ${error.message}\n`)
   process.exit(2)
 }
-const host = typeof args.host === 'string' ? args.host : (process.env.NOVEL_WORKBENCH_HOST || '127.0.0.1')
+const host = typeof args.host === 'string'
+  ? args.host
+  : (process.env.NOVEL_WORKBENCH_HOST || undefined)
+// An explicit host wins; otherwise `createWorkbenchServer` picks loopback, or
+// 0.0.0.0 when `--lan-access` is set.
+const probeHost = host || '127.0.0.1'
+// Accept both `--lan-access` and `--lan-access=true` spellings.
+const isFlagOn = (value) => value === true || value === 'true' || value === '1'
+const lanAccess = isFlagOn(args['lan-access'])
+const autoIncrementPort = isFlagOn(args['port-auto-increment'])
 const workspaceId = typeof args['workspace-id'] === 'string' ? args['workspace-id'] : 'default'
 const bridgeToken = typeof args['bridge-token'] === 'string'
   ? args['bridge-token']
@@ -99,11 +108,15 @@ try {
     root,
     host,
     port,
+    lanAccess,
+    autoIncrementPort,
     workspaceId,
     readOnly: args['read-only'] === true,
     lan: args.lan === true,
     lanPort,
-    lanOrigin: typeof args['lan-origin'] === 'string' ? args['lan-origin'] : undefined,
+    lanOrigin: typeof args['lan-origin'] === 'string'
+      ? args['lan-origin']
+      : (process.env.NOVEL_WORKBENCH_LAN_ORIGIN || undefined),
     bridgeToken,
     bridgeUrl,
   })
@@ -112,7 +125,7 @@ try {
     // A second launch for the same checkout is not a failure: report the
     // healthy instance already serving it. A different root is a real
     // conflict, because one server is deliberately bound to one tree.
-    const existing = await probeExisting(port, host)
+    const existing = await probeExisting(port, probeHost)
     if (existing && existing.ok === true && typeof existing.root === 'string' && resolve(existing.root) === root) {
       process.stdout.write(`${JSON.stringify({
         event: 'ready',
@@ -121,6 +134,8 @@ try {
         pid: existing.pid,
         root: existing.root,
         workspaceId: existing.workspaceId,
+        lanEnabled: existing.lanEnabled === true,
+        lanUrls: Array.isArray(existing.lanUrls) ? existing.lanUrls : [],
         reused: true,
       })}\n`)
       process.exit(0)
@@ -144,6 +159,8 @@ process.stdout.write(`${JSON.stringify({
   root: running.root,
   workspaceId: running.workspaceId,
   lanUrl: running.lanUrl,
+  lanEnabled: running.lanEnabled === true,
+  lanUrls: Array.isArray(running.lanUrls) ? running.lanUrls : [],
 })}\n`)
 
 let shuttingDown = false

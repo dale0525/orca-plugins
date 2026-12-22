@@ -11,12 +11,12 @@ import { createReadStream, existsSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { networkInterfaces } from 'node:os'
+import { hostname as osHostname, networkInterfaces } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createNovelCore, CORE_ROUTE_PATHS } from '../../core/src/novel-http-core.mjs'
 import { startBackupWatch } from '../../core/src/story-backup-watch.mjs'
-import { createNovelReaderHandler, NOVEL_READER_PREFIX, NOVEL_SOURCE_PREFIX } from '../../core/src/novel-reader.mjs'
+import { createNovelReaderHandler, lanIPv4Addresses, NOVEL_READER_PREFIX, NOVEL_SOURCE_PREFIX } from '../../core/src/novel-reader.mjs'
 import { atomicWriteJson, createActiveWorkStore, removeFile, serverRecordPath } from './active-work-store.mjs'
 import { createSseHub, projectPathOf } from './sse-hub.mjs'
 import { createBridgeClient } from './bridge-client.mjs'
@@ -39,31 +39,140 @@ export function isLoopbackHost(host) {
   return LOOPBACK_HOSTS.has(String(host || ''))
 }
 
-/** The Host header values this instance accepts. */
-export function allowedHosts(port) {
-  const hosts = new Set([
-    `127.0.0.1:${port}`,
-    `localhost:${port}`,
-    `[::1]:${port}`,
-  ])
-  if (Number(port) === 80) {
-    hosts.add('127.0.0.1')
-    hosts.add('localhost')
-    hosts.add('[::1]')
+/**
+ * Whether a request's remote address is loopback.
+ *
+ * Trims, lower-cases and strips the IPv6 brackets and the `::ffff:` IPv4-mapped
+ * prefix, then accepts exactly `::1` and `127.0.0.0/8`. Anything else — empty,
+ * undefined, a LAN address, a garbage string — is `false` so the caller
+ * fails closed (a non-loopback source is treated as LAN, never trusted).
+ *
+ * @param {unknown} address - a socket remote address.
+ * @returns {boolean} true only for loopback.
+ */
+export function isLoopbackAddress(address) {
+  if (typeof address !== 'string') return false
+  let value = address.trim().toLowerCase()
+  if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1)
+  // Test the IPv6 loopback before stripping the `::ffff:` prefix: otherwise a
+  // malformed `::ffff:::1` would be shortened to `::1` and wrongly trusted.
+  if (value === '::1') return true
+  if (value.startsWith('::ffff:')) value = value.slice(7)
+  const parts = value.split('.')
+  if (parts.length === 4 && parts[0] === '127') {
+    // Reject leading zeros (`127.00.00.01`) and out-of-range octets; only the
+    // canonical `0` or a 1-3 digit value without a leading zero is allowed.
+    return parts.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
+  }
+  return false
+}
+
+/**
+ * The complete ordered LAN IPv4 list, live per call.
+ *
+ * @param {() => object} [getNetworkInterfaces] - injected for tests; defaults to `os.networkInterfaces`.
+ * @returns {string[]} filtered, sorted, deduplicated IPv4 address strings.
+ */
+export function lanAddresses(getNetworkInterfaces = networkInterfaces) {
+  return lanIPv4Addresses(getNetworkInterfaces)
+}
+
+/**
+ * The Host header values this instance accepts.
+ *
+ * Always the loopback set. With `lanAccess`, appends the live LAN addresses (and
+ * `os.hostname()` / `<hostname>.local`) on the bound port, plus any `extraHosts`.
+ * Recomputed per request so a mid-session network change is honoured without a
+ * restart.
+ *
+ * @param {number} port - the bound port.
+ * @param {object} [options] - allowlist options.
+ * @param {boolean} [options.lanAccess] - add LAN hosts.
+ * @param {string[]} [options.extraHosts] - extra `host[:port]` entries (case-insensitive).
+ * @param {() => object} [options.getNetworkInterfaces] - injected interface source.
+ * @returns {Set<string>} accepted lowercase Host header values.
+ */
+export function allowedHosts(port, options = {}) {
+  const lanAccess = options.lanAccess === true
+  const extraHosts = Array.isArray(options.extraHosts) ? options.extraHosts : []
+  const getNetworkInterfaces = typeof options.getNetworkInterfaces === 'function'
+    ? options.getNetworkInterfaces
+    : networkInterfaces
+  const hosts = new Set()
+  // At port 80 the browser drops the `:80` from the Host header, so every host
+  // is accepted both with and without the port. This mirrors the loopback set.
+  const addHost = (host) => {
+    hosts.add(`${host}:${port}`)
+    if (Number(port) === 80) hosts.add(host)
+  }
+  addHost('127.0.0.1')
+  addHost('localhost')
+  addHost('[::1]')
+  if (lanAccess) {
+    for (const address of lanAddresses(getNetworkInterfaces)) addHost(address)
+    const hostname = String(osHostname() || '').trim().toLowerCase()
+    if (hostname !== '') {
+      addHost(hostname)
+      addHost(`${hostname}.local`)
+    }
+    for (const extra of extraHosts) {
+      const value = String(extra || '').trim().toLowerCase()
+      if (value === '') continue
+      hosts.add(value)
+      // An explicit `--lan-origin http://host:80` produces `host:80`; at port 80
+      // the browser sends `host`, so accept that form too.
+      if (Number(port) === 80 && value.endsWith(':80')) hosts.add(value.slice(0, -3))
+    }
   }
   return hosts
 }
 
-/** Whether a request's Origin is the same loopback origin. */
-export function isAllowedOrigin(origin, port) {
+/**
+ * Whether a request's Origin is an accepted same-origin http origin.
+ *
+ * @param {string|undefined} origin - the Origin header.
+ * @param {number} port - the bound port.
+ * @param {object} [options] - same shape as `allowedHosts`.
+ * @returns {boolean} true only for a same-origin http origin on this port.
+ */
+export function isAllowedOrigin(origin, port, options = {}) {
   if (typeof origin !== 'string' || origin === '' || origin === 'null') return false
   try {
     const url = new URL(origin)
     if (url.protocol !== 'http:') return false
-    return allowedHosts(port).has(url.host)
+    return allowedHosts(port, options).has(url.host.toLowerCase())
   } catch {
     return false
   }
+}
+
+/**
+ * Routes that are only meaningful on the machine running Orca itself.
+ *
+ * A request from a non-loopback (`scope !== 'local'`) source hits one of these
+ * and is refused with `403 local_only`, so a phone on the LAN can read and edit
+ * prose but can never trigger AI dispatch, external quota (朱雀) or the local
+ * tool channels (MCP / Orca bridge). `POST /api/novel/scaffold` is deliberately
+ * absent: it only seeds a works template and carries the existing readOnly gate.
+ */
+export const LOCAL_ONLY_PATHS = Object.freeze([
+  '/api/novel/bridge/status',
+  '/api/novel/bridge/dispatch',
+  '/api/novel/bridge/register',
+  '/api/novel/zhuque',
+  '/api/novel/chat-command',
+  '/api/novel/continuity-command',
+])
+
+/** Paths where only the write methods are local-only; GET stays readable on LAN. */
+export const LOCAL_ONLY_WRITE_PATHS = Object.freeze([
+  '/api/novel/active-project',
+])
+
+/** Whether a method+path pair is one of the local-only routes. */
+export function isLocalOnlyRoute(method, pathname) {
+  if (LOCAL_ONLY_PATHS.includes(pathname)) return true
+  return (method === 'POST' || method === 'PUT') && LOCAL_ONLY_WRITE_PATHS.includes(pathname)
 }
 
 /** Constant-time comparison of two optional bridge secrets. */
@@ -148,15 +257,22 @@ function closeHttpServer(server, timeoutMs) {
   })
 }
 
-/** The first non-internal IPv4 address, used only for the LAN reader origin. */
+/** The first LAN IPv4 address, used only for the LAN reader origin. */
 function firstLanAddress() {
-  for (const entries of Object.values(networkInterfaces() ?? {})) {
-    for (const entry of entries ?? []) {
-      const isV4 = entry.family === 'IPv4' || entry.family === 4
-      if (isV4 && !entry.internal && entry.address) return entry.address
-    }
+  return lanAddresses()[0] ?? null
+}
+
+/** Parse an origin/URL string into a lowercase `host[:port]` allowlist entry. */
+function hostEntryFromOrigin(value) {
+  try {
+    const url = new URL(String(value))
+    // Only a plain http origin belongs on the Host allowlist; an https or
+    // other scheme is not what the browser will send over this plain server.
+    if (url.protocol !== 'http:') return null
+    return url.port ? `${url.hostname}:${url.port}`.toLowerCase() : url.hostname.toLowerCase()
+  } catch {
+    return null
   }
-  return null
 }
 
 /**
@@ -167,6 +283,10 @@ function firstLanAddress() {
  * @param {string} [options.host] - loopback bind address.
  * @param {number} [options.port] - 0 for an OS-assigned port.
  * @param {string} [options.workspaceId] - stable Orca workspace id.
+ * @param {boolean} [options.lanAccess] - open the full workbench to LAN peers.
+ * @param {boolean} [options.autoIncrementPort] - on EADDRINUSE, try the next port (up to 10, capped at 17899).
+ * @param {(req: object) => string} [options.resolveRemoteAddress] - remote-address seam (tests inject a fake peer).
+ * @param {() => object} [options.getNetworkInterfaces] - network-interface source seam (tests inject fake NICs).
  * @param {boolean} [options.lan] - start the read-only LAN reader.
  * @param {number} [options.lanPort] - LAN reader port.
  * @param {string} [options.lanOrigin] - explicit origin for the LAN source JSON.
@@ -178,20 +298,40 @@ function firstLanAddress() {
  */
 export async function createWorkbenchServer(options = {}) {
   const root = resolve(options.root || process.cwd())
-  const host = options.host || '127.0.0.1'
+  const lanAccess = options.lanAccess === true
+  const autoIncrementPort = options.autoIncrementPort === true
+  // LAN access opens the full workbench; without it the bind stays on loopback.
+  const host = options.host || (lanAccess ? '0.0.0.0' : '127.0.0.1')
   // A read-only instance opens a works repository without writing its ledger
   // cache, active-work file or server record. This is what an inspection pass
   // against someone else's checkout uses.
   const readOnly = options.readOnly === true
-  if (!isLoopbackHost(host)) throw new Error(`workbench server must bind to loopback, not ${host}`)
+  // Binding a non-loopback address is only allowed when LAN access was asked for;
+  // otherwise this stays a hard failure so the safety default cannot be widened
+  // by a stray `--host`.
+  if (!isLoopbackHost(host) && !lanAccess) throw new Error(`workbench server must bind to loopback, not ${host}`)
   // `listen` rejects the bracketed IPv6 literal while a URL needs it.
   const bindHost = host === '[::1]' ? '::1' : host
-  const urlHost = bindHost === '::1' ? '[::1]' : bindHost
+  // The reported url is always loopback so the local Orca split-pane (and every
+  // existing caller) stays on 127.0.0.1 even when bound to 0.0.0.0 or a LAN IP.
+  // A genuine IPv6 loopback bind keeps its bracketed form.
+  const urlHost = bindHost === '::1' ? '[::1]' : '127.0.0.1'
   const port = Number.isInteger(options.port) ? options.port : 0
   const workspaceId = typeof options.workspaceId === 'string' && options.workspaceId !== '' ? options.workspaceId : 'default'
   const version = options.version || '0.1.0'
   const distDir = options.distDir ? resolve(options.distDir) : DEFAULT_DIST_DIR
   const startedAt = Date.now()
+  const getNetworkInterfaces = typeof options.getNetworkInterfaces === 'function'
+    ? options.getNetworkInterfaces
+    : networkInterfaces
+  const resolveRemoteAddress = typeof options.resolveRemoteAddress === 'function'
+    ? options.resolveRemoteAddress
+    : (req) => (req?.socket ? req.socket.remoteAddress : undefined)
+  const extraHosts = []
+  if (typeof options.lanOrigin === 'string' && options.lanOrigin.trim() !== '') {
+    const entry = hostEntryFromOrigin(options.lanOrigin)
+    if (entry) extraHosts.push(entry)
+  }
 
   const sse = createSseHub()
   const activeWork = createActiveWorkStore({ root })
@@ -237,7 +377,17 @@ export async function createWorkbenchServer(options = {}) {
         return workspaceId
       }
     },
-    onActiveProjectChange: async (_scopeId, record) => {
+    // `context` reports the same access metadata as `/api/health` so the front
+    // end can disable local-only entries without a second round trip.
+    getRequestMeta: (req) => ({
+      scope: requestScope(req),
+      lanEnabled: lanAccess,
+      lanUrls: currentLanUrls(),
+    }),
+    onActiveProjectChange: async (_scopeId, record, scope) => {
+      // Defence in depth: the LAN write path is already refused before the
+      // handler, but a non-local request must never move the local Orca state.
+      if (scope !== 'local') return
       if (!readOnly) await activeWork.write(record)
       await bridge.notifyActiveProject(record, _scopeId)
     },
@@ -254,6 +404,16 @@ export async function createWorkbenchServer(options = {}) {
   }
 
   let actualPort = port
+  function requestScope(req) {
+    return isLoopbackAddress(resolveRemoteAddress(req)) ? 'local' : 'lan'
+  }
+  function currentLanUrls() {
+    if (!lanAccess) return []
+    return lanAddresses(getNetworkInterfaces).map((address) => `http://${address}:${actualPort}`)
+  }
+  function hostOptions() {
+    return { lanAccess, extraHosts, getNetworkInterfaces }
+  }
   const routeTable = new Map(Object.entries(CORE_ROUTE_PATHS).map(([name, path]) => [path, core.handlers[name]]))
   const scaffoldHandler = core.handlers.scaffold
   routeTable.set(CORE_ROUTE_PATHS.scaffold, async (req, res) => {
@@ -275,13 +435,19 @@ export async function createWorkbenchServer(options = {}) {
     try {
       const pathname = new URL(req.url || '/', 'http://novel.internal').pathname
       const requestHost = req.headers.host
-      if (!allowedHosts(actualPort).has(String(requestHost || '').toLowerCase())) {
+      if (!allowedHosts(actualPort, hostOptions()).has(String(requestHost || '').toLowerCase())) {
         return sendJson(res, 403, { error: 'forbidden host' })
       }
       if (WRITE_METHODS.has(req.method) && req.headers.origin !== undefined) {
-        if (!isAllowedOrigin(req.headers.origin, actualPort)) {
+        if (!isAllowedOrigin(req.headers.origin, actualPort, hostOptions())) {
           return sendJson(res, 403, { error: 'forbidden origin' })
         }
+      }
+      // A non-loopback peer may read and edit prose, but the AI dispatch, external
+      // quota and local tool channels stay on the machine running Orca.
+      const scope = requestScope(req)
+      if (scope !== 'local' && isLocalOnlyRoute(req.method, pathname)) {
+        return sendJson(res, 403, { error: 'local_only', message: '该功能仅支持在本机 Orca 中操作' })
       }
       if (readOnly && WRITE_METHODS.has(req.method)) {
         return sendJson(res, 403, { error: '工作台处于只读模式，禁止写入操作', code: 'read_only' })
@@ -293,21 +459,28 @@ export async function createWorkbenchServer(options = {}) {
           res.end()
           return
         }
-        return sendJson(res, 200, {
+        const health = {
           ok: true,
-          pid: process.pid,
-          root,
           workspaceId,
           port: actualPort,
           host: urlHost,
           url: `http://${urlHost}:${actualPort}`,
           lanUrl: lanUrl(),
+          scope,
+          lanEnabled: lanAccess,
+          lanUrls: currentLanUrls(),
           uptimeMs: Date.now() - startedAt,
           sseClients: sse.count(),
           bridgeConnected: bridge.status().connected,
           readOnly: Boolean(readOnly),
           version,
-        })
+        }
+        // A LAN peer never sees the filesystem path or process id.
+        if (scope !== 'lan') {
+          health.pid = process.pid
+          health.root = root
+        }
+        return sendJson(res, 200, health)
       }
 
       if (pathname === '/api/novel/events') {
@@ -388,8 +561,29 @@ export async function createWorkbenchServer(options = {}) {
   let url = ''
   let record = null
   try {
-    await listen(server, port, bindHost)
-    actualPort = server.address().port
+    // Bind with optional port auto-increment: a fixed default port (e.g. 17890)
+    // that is already taken walks forward to the next candidate (at most ten,
+    // capped at 17899) so a LAN bookmark still lands on this instance.
+    if (autoIncrementPort && port > 0) {
+      let candidate = port
+      for (;;) {
+        try {
+          await listen(server, candidate, bindHost)
+          actualPort = server.address().port
+          break
+        } catch (error) {
+          if (error?.code !== 'EADDRINUSE') throw error
+          // At most ten candidates from the requested port, and never past 17899
+          // when the walk started at or below it (the fixed default-port case).
+          if (candidate - port >= 9) throw error
+          if (port <= 17899 && candidate >= 17899) throw error
+          candidate += 1
+        }
+      }
+    } else {
+      await listen(server, port, bindHost)
+      actualPort = server.address().port
+    }
 
     if (options.lan) {
       const lanHandler = createNovelReaderHandler({
@@ -423,6 +617,7 @@ export async function createWorkbenchServer(options = {}) {
     }
 
     url = `http://${urlHost}:${actualPort}`
+    const lanUrls = currentLanUrls()
     record = {
       pid: process.pid,
       root,
@@ -430,6 +625,8 @@ export async function createWorkbenchServer(options = {}) {
       port: actualPort,
       url,
       lanUrl: lanUrl(),
+      lanEnabled: lanAccess,
+      lanUrls,
       workspaceId,
       version,
       started_at: new Date(startedAt).toISOString(),
@@ -470,6 +667,8 @@ export async function createWorkbenchServer(options = {}) {
     port: actualPort,
     url,
     lanUrl: lanUrl(),
+    lanEnabled: lanAccess,
+    lanUrls: currentLanUrls(),
     workspaceId,
     core,
     sse,

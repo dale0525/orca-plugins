@@ -97,30 +97,6 @@ function standaloneViewportWidth() {
   return window.innerWidth || document.documentElement.clientWidth || 0
 }
 
-async function copyStandaloneText(text) {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-    if (typeof document !== 'undefined' && document.body && document.execCommand) {
-      const fallback = document.createElement('textarea')
-      fallback.value = text
-      fallback.setAttribute('readonly', '')
-      fallback.style.position = 'fixed'
-      fallback.style.opacity = '0'
-      document.body.appendChild(fallback)
-      fallback.select()
-      const copied = document.execCommand('copy')
-      document.body.removeChild(fallback)
-      return Boolean(copied)
-    }
-  } catch {
-    return false
-  }
-  return false
-}
-
 // The active project and the bridge's configured dispatch target are read by the
 // module-level dispatcher, which the component keeps in sync. Keeping it out of
 // the component avoids threading two more props through every view.
@@ -176,6 +152,12 @@ async function dispatchViaBridge(request) {
         chatId: value.chatId,
       }
     }
+    // A LAN view reaches here only if a disabled control was bypassed; surface the
+    // server's own local-only message instead of the clipboard fallback so the
+    // writer reads a reason, not a silent "bridge unavailable".
+    if (value && value.error === 'local_only') {
+      return { ok: false, reason: 'local_only', message: readableErrorFromValue(value, LOCAL_ONLY_MESSAGE) }
+    }
   } catch {
     // The clipboard path below is the documented fallback.
   }
@@ -197,6 +179,12 @@ function StandaloneWorkbench() {
   // whether this server accepts writes, so the first selection never races into a
   // 403 on a read-only launch.
   const [contextReady, setContextReady] = React.useState(false)
+  // The access scope the server reports for this request, and the LAN-link state the
+  // top bar chip renders. `contextScope` stays null until the context arrives so the
+  // first paint can fall back to the hostname (see `isLanScope` below).
+  const [contextScope, setContextScope] = React.useState(null)
+  const [lanEnabled, setLanEnabled] = React.useState(false)
+  const [lanUrls, setLanUrls] = React.useState([])
   const [viewportWidth, setViewportWidth] = React.useState(standaloneViewportWidth)
   const [dark, setDark] = React.useState(() => (STANDALONE_URL_THEME ? STANDALONE_URL_THEME === 'dark' : standaloneIsDark()))
   const [bridgeState, setBridgeState] = React.useState({ connected: false, agents: [] })
@@ -207,6 +195,18 @@ function StandaloneWorkbench() {
   const [pendingCanonTarget, setPendingCanonTarget] = React.useState(null)
   const activeFileRef = React.useRef(null)
   const reloadTimerRef = React.useRef(null)
+
+  // LAN scope: the server's `scope` wins once it arrives; until then (or on an older
+  // server) the hostname decides, so the local first paint is never disabled and a
+  // LAN first paint is never briefly live. Computed before the effects below so the
+  // active-project report and the bridge poll can react to it, and published to
+  // `__NW_LAN_SCOPE` so every shared view disables its local-only entry without
+  // threading a prop through six components.
+  const locationHostname = typeof window !== 'undefined' && window.location && typeof window.location.hostname === 'string'
+    ? window.location.hostname
+    : ''
+  const isLanScope = resolveLanScope(contextScope, locationHostname)
+  globalThis.__NW_LAN_SCOPE = isLanScope
 
   React.useEffect(() => {
     const dispose = installWorkbenchStyles()
@@ -223,8 +223,7 @@ function StandaloneWorkbench() {
   // learn whether this instance is read-only before any write control is offered.
   React.useEffect(() => {
     let cancelled = false
-    fetch('/api/novel/context', { headers: { accept: 'application/json' } })
-      .then((response) => (response.ok ? response.json() : null))
+    fetchWorkspaceContext('')
       .then((value) => {
         if (cancelled) return
         const next = value && typeof value.workspaceId === 'string' && value.workspaceId !== ''
@@ -233,6 +232,11 @@ function StandaloneWorkbench() {
         const readOnlyMode = Boolean(value && value.readOnly === true)
         setReadOnly(readOnlyMode)
         globalThis.__NW_READ_ONLY = readOnlyMode
+        setContextScope(value && (value.scope === 'local' || value.scope === 'lan') ? value.scope : null)
+        setLanEnabled(Boolean(value && value.lanEnabled === true))
+        setLanUrls(Array.isArray(value && value.lanUrls)
+          ? value.lanUrls.filter((url) => typeof url === 'string' && url !== '')
+          : [])
         setContextReady(true)
         if (STANDALONE_URL_WORKSPACE_ID) return
         if (next !== workspaceId) {
@@ -307,6 +311,12 @@ function StandaloneWorkbench() {
   }, [])
 
   React.useEffect(() => {
+    // `/api/novel/bridge/status` is local-only; a LAN view cannot read it, so skip
+    // the poll rather than log a 403 every 15s and stay honestly "独立模式". The
+    // dependency is `isLanScope` (not `[]`) so a scope that resolves from the
+    // hostname fallback (local) into the server's `lan` on the context response
+    // stops the poll already running instead of leaving it to 403 forever.
+    if (isLanScope) return undefined
     let cancelled = false
     const load = async () => {
       try {
@@ -320,7 +330,7 @@ function StandaloneWorkbench() {
     load()
     const timer = setInterval(load, 15000)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [])
+  }, [isLanScope])
 
   // A dropped SSE connection can miss changes while the tab is hidden. Coming
   // back to the page re-reads the catalogue even if the stream has not noticed.
@@ -485,7 +495,11 @@ function StandaloneWorkbench() {
   }, [projects, layout.selectedProjectId, updateLayout])
 
   React.useEffect(() => {
-    if (!contextReady || readOnly) return
+    // The active-project report is a write to the Host; the server rejects it from a
+    // LAN origin (403 `local_only`) so switching a work on a tablet never hijacks
+    // the local Orca status bar or its agent context. Skip it on a LAN view rather
+    // than fire a request that can only 403. Local behaviour is unchanged.
+    if (!contextReady || readOnly || isLanScope) return
     if (!selectedProject || selectedStage === 'library') {
       publishActiveProject(workspaceId, null).catch(() => {})
       return
@@ -495,7 +509,7 @@ function StandaloneWorkbench() {
       stage: selectedStage,
       file: currentDocPath || null,
     }).catch(() => {})
-  }, [contextReady, readOnly, selectedProject, selectedStage, currentDocPath, workspaceId])
+  }, [contextReady, readOnly, isLanScope, selectedProject, selectedStage, currentDocPath, workspaceId])
 
   React.useEffect(() => {
     updateStandaloneDispatchContext({
@@ -758,6 +772,7 @@ function StandaloneWorkbench() {
     onOpenOverview: openOverview,
     onOpenStage: () => { if (selectedStage === 'volumes') selectStage('volumes') },
     extraActions: h(React.Fragment, null,
+      h(LanStatusChip, { lanEnabled, lanUrls, onStatus: handleStatus }),
       readOnly
         ? h('span', {
           className: 'px-2 py-1 rounded border border-warn/30 bg-warn/10 text-warn text-[11px] font-medium',

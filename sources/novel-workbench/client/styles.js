@@ -420,6 +420,68 @@ button.dn-crumb:hover { background: var(--dn-hover); color: var(--dn-ink); }
 }
 .dn-btn:hover:not(.is-disabled) { background: var(--dn-hover); }
 .dn-btn.is-disabled, .dn-btn:disabled { opacity: .5; cursor: not-allowed; }
+/* ── LAN access chip (top bar) ────────────────────────────────────────────────
+   A compact link chip beside the read-only badge. Neutral by default; the "not
+   ready" state borrows the warn tone so it is noticed without shouting. */
+.dn-lan-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  max-width: 280px;
+  padding: 0 8px;
+  border: 1px solid var(--dn-line);
+  border-radius: var(--dn-radius-sm);
+  background: var(--dn-surface-2);
+  color: var(--dn-ink-2);
+  font-size: 11px;
+}
+.dn-lan-chip.is-pending {
+  cursor: pointer;
+  color: var(--dn-warn);
+  border-color: color-mix(in srgb, var(--dn-warn) 35%, transparent);
+  background: color-mix(in srgb, var(--dn-warn) 10%, transparent);
+}
+.dn-lan-chip-label { flex: none; color: var(--dn-ink-3); }
+.dn-lan-chip-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
+  color: var(--dn-ink);
+  font-family: var(--dn-mono);
+}
+.dn-lan-chip-btn {
+  flex: none;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--dn-radius-xs);
+  background: transparent;
+  color: var(--dn-accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+.dn-lan-chip-btn:hover { background: var(--dn-hover); }
+.dn-lan-chip-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 220px;
+  padding: 6px;
+  border: 1px solid var(--dn-line-strong);
+  border-radius: var(--dn-radius-sm);
+  background: var(--dn-surface-2);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+}
+.dn-lan-chip-row { display: flex; align-items: center; gap: 6px; }
+.dn-lan-chip-row .dn-lan-chip-url { flex: 1 1 auto; }
 /* Frame 06 draws the collection add row as a dashed outline — the same affordance
    the canvas already uses for a not-yet-filled slot, so it reads as "add here"
    rather than as one more solid button among the card controls. */

@@ -95,6 +95,9 @@ function splitListInput(val) {
  */
 function InceptionWizard(props) {
   const { sessionId, onCancel, onCreated, onSubmit, onLaunch, onLaunched, onLaunchOutcome, workspaceKey = 'default' } = props || {}
+  // Launching compiles the prompt and hands it to the conversation through the
+  // bridge, which is local-only; a LAN view disables the entry and explains why.
+  const localOnly = lanScopeActive()
   const draftStorageKey = INCEPTION_DRAFT_KEY_PREFIX + workspaceKey
 
   // Start mode: 'A' 灵感立项（对话）, 'B' 题材模板, 'C' 专家向导.
@@ -302,9 +305,11 @@ function InceptionWizard(props) {
         // Degraded / failed: the wizard stays mounted with the text still in the
         // box, and the same wording goes to the status bar so the outcome is
         // recorded even if the author closes the wizard.
-        const message = outcome.copied
-          ? '未能自动发送到对话，指令已复制——请在对话中粘贴'
-          : '发送失败：' + (outcome.reason || '未知原因') + '；指令已复制，请手动粘贴'
+        const message = outcome.reason === 'local_only'
+          ? (outcome.message || LOCAL_ONLY_MESSAGE)
+          : outcome.copied
+            ? '未能自动发送到对话，指令已复制——请在对话中粘贴'
+            : '发送失败：' + (outcome.reason || '未知原因') + '；指令已复制，请手动粘贴'
         setLaunchNotice({ tone: 'danger', text: message })
         if (typeof onLaunchOutcome === 'function') onLaunchOutcome(message)
       })
@@ -900,12 +905,17 @@ function InceptionWizard(props) {
             h(Note, { tone: launchNotice.tone === 'danger' ? 'danger' : 'ok', icon: launchNotice.tone === 'danger' ? 'alert' : 'info' }, launchNotice.text),
           )
           : null,
+        localOnly
+          ? h('div', { style: { marginTop: 'var(--dn-gap-xs)' } },
+            h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作'),
+          )
+          : null,
         h('div', { className: 'dn-row', style: { marginTop: 'var(--dn-gap-sm)', gap: 'var(--dn-gap-sm)', flexWrap: 'wrap' } },
           h('button', {
             type: 'button',
             className: 'dn-btn dn-btn-primary',
             onClick: launchModeA,
-            disabled: busy || !inspirationText.trim(),
+            disabled: busy || !inspirationText.trim() || localOnly,
             'aria-label': '在对话中开始立项',
           }, busy ? '正在把立项指令发送到对话…' : '🚀 在对话中开始立项'),
           // Do not claim "no network request": compiling is a local pure function,
@@ -1724,11 +1734,16 @@ function InceptionWizard(props) {
               h(Note, { tone: launchNotice.tone === 'danger' ? 'danger' : 'ok', icon: launchNotice.tone === 'danger' ? 'alert' : 'info' }, launchNotice.text),
             )
             : null,
+          localOnly
+            ? h('div', { style: { marginBottom: 'var(--dn-gap-xs)' } },
+              h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作'),
+            )
+            : null,
           h('button', {
             type: 'button',
             className: 'dn-btn dn-btn-primary',
             onClick: launchDeepen,
-            disabled: busy,
+            disabled: busy || localOnly,
             'aria-label': '在对话中交给 Agent 深化',
           }, busy ? '正在把立项指令发送到对话…' : '🚀 在对话中交给 Agent 深化'),
         ),

@@ -1,0 +1,169 @@
+{
+  "name": "novel-workbench-lan-access-local-light",
+  "description": "Issue #10 本机回环态（明）：顶栏局域网链接 chip + 复制反馈；云海仙宗看稿、设定入口、AI 巡检与镜头板入口未被误禁用。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开本机工作台",
+      "action": "goto",
+      "url": "{{localUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏加载",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "云海仙宗"
+      },
+      "screenshot": "full",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "顶栏局域网链接 chip 可见",
+      "action": "assert",
+      "expect": {
+        "visible": "局域网"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点击复制局域网链接",
+      "action": "click",
+      "target": "button.dn-lan-chip-btn",
+      "screenshot": "none"
+    },
+    {
+      "name": "复制成功提示可见",
+      "action": "wait",
+      "ms": 300,
+      "expect": {
+        "visible": "已复制局域网链接"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "打开云海仙宗",
+      "action": "click",
+      "target": "打开 云海仙宗",
+      "expect": {
+        "visible": "作品总览"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "进入卷与章",
+      "action": "click",
+      "target": "打开卷与章",
+      "screenshot": "none"
+    },
+    {
+      "name": "切换章节列表",
+      "action": "click",
+      "target": "章节",
+      "expect": {
+        "visible": "第一章 逐出山门"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开第一章看稿",
+      "action": "click",
+      "target": "[data-dn-chapter-row=\"chapter_001\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "编辑器加载第一章",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "text": "三千丈的崖顶"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "返回卷与章",
+      "action": "click",
+      "target": "button[aria-label=\"返回卷与章\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "回到章节视图",
+      "action": "click",
+      "target": "章节",
+      "screenshot": "none"
+    },
+    {
+      "name": "展开故事连续性",
+      "action": "click",
+      "target": "展开",
+      "screenshot": "none"
+    },
+    {
+      "name": "本机 AI 巡检入口可用",
+      "action": "wait",
+      "ms": 500,
+      "expect": {
+        "visible": "生成巡检指令"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "回到作品总览",
+      "action": "click",
+      "target": "button[data-dn-crumb=\"project\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "打开镜头板与生产",
+      "action": "click",
+      "target": "镜头板分镜生产",
+      "screenshot": "none"
+    },
+    {
+      "name": "本机镜头板入口可用",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "解析 Chat 指令"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "准备生成主按钮保持可用",
+      "action": "hover",
+      "target": "button.dn-btn-primary:has-text(\"准备生成（登记草稿）\"):not(:disabled)",
+      "screenshot": "full"
+    }
+  ]
+}

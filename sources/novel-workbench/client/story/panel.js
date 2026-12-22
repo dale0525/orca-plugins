@@ -616,6 +616,9 @@ function StoryRoutingPanel({
   onConfirm,
 }) {
   const [copied, setCopied] = React.useState('')
+  // Continuity preview and dispatch both hit the local-only `/continuity-command`
+  // route; from a LAN view they are dead and say why instead of failing silently.
+  const localOnly = lanScopeActive()
   const overrides = (settings && settings.overrides) || {}
   const current = { ...(overrides[tier] || {}) }
   const instruction = preview && preview.instruction ? preview.instruction : ''
@@ -629,16 +632,8 @@ function StoryRoutingPanel({
 
   const copyInstruction = async () => {
     if (!instruction) return
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(instruction)
-        setCopied('已复制；请粘贴到 Orca Chat 执行。')
-        return
-      }
-    } catch {
-      // Fall through to the manual-copy message.
-    }
-    setCopied('无法自动复制，请手动选择文本。')
+    const copiedNow = await copyStandaloneText(instruction)
+    setCopied(copiedNow ? '已复制；请粘贴到 Orca Chat 执行。' : '无法自动复制，请手动选择文本。')
   }
 
   const tierDefaults = {
@@ -653,6 +648,7 @@ function StoryRoutingPanel({
   }
 
   return h(Pane, { title: 'AI 巡检', subtitle: '留空继承当前会话路由，也可按需覆写模型与思考强度', narrow: true },
+    localOnly ? h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作') : null,
     h('div', { className: 'dn-routing-tiers' },
       h('button', {
         type: 'button',
@@ -692,7 +688,7 @@ function StoryRoutingPanel({
       h('button', {
         type: 'button',
         className: 'dn-btn dn-btn-primary',
-        disabled: disabled || running,
+        disabled: disabled || running || localOnly,
         onClick: () => onRun({ tier, ...effective }),
       }, running ? '校验中…' : '生成巡检指令'),
       lastResult && lastResult.actual
@@ -714,7 +710,7 @@ function StoryRoutingPanel({
         }),
         h('div', { className: 'dn-action-row' },
           h('button', { type: 'button', className: 'dn-btn', onClick: copyInstruction }, '复制到 Orca Chat'),
-          h('button', { type: 'button', className: 'dn-btn dn-btn-primary', onClick: onConfirm, disabled: running }, '确认并派发'),
+          h('button', { type: 'button', className: 'dn-btn dn-btn-primary', onClick: onConfirm, disabled: running || localOnly }, '确认并派发'),
           copied ? h('div', { className: 'dn-meta', 'aria-live': 'polite' }, copied) : null,
         ),
       )

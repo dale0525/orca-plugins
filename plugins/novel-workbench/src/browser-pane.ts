@@ -21,6 +21,19 @@ export type CliResult = {
   code: number | null
 }
 
+export type CloseStaleOptions = {
+  worktreeSelector?: string
+  orcaCli?: string
+  run?: (args: string[]) => Promise<CliResult>
+}
+
+export type CloseStaleResult = {
+  ok: boolean
+  closed: string[]
+  reason?: string
+  stderr?: string
+}
+
 function runCli(cli: string, args: string[], timeout: number): Promise<CliResult> {
   return new Promise((resolve) => {
     execFile(cli, args, { maxBuffer: 16 * 1024 * 1024, env: process.env, timeout }, (error, stdout, stderr) => {
@@ -157,4 +170,54 @@ export async function openWorkbench(options: BrowserPaneOptions): Promise<Record
     reason: 'tab_create_failed',
     stderr: `${created.stderr}\n${retried.stderr}`.trim(),
   }
+}
+
+/**
+ * Close browser tabs left pointing at an old workbench origin after a restart moved the port.
+ *
+ * Only tabs whose URL has the old origin and this workspace's `workspace_id` query are closed,
+ * so a tab opened by hand, another workspace's tab, or a tab on the new origin is left alone.
+ * Failures are reported, never thrown: closing stale tabs must not block the restart flow.
+ *
+ * @param oldOrigin - the origin the previous server listened on, e.g. `http://127.0.0.1:4173`.
+ * @param workspaceId - the workspace the tabs belong to.
+ * @param options - optional worktree selector and CLI stubs, used by tests.
+ * @returns which page ids were closed, and whether the tab list could be read.
+ */
+export async function closeStaleWorkbenchTabs(
+  oldOrigin: string,
+  workspaceId: string,
+  options: CloseStaleOptions = {},
+): Promise<CloseStaleResult> {
+  const cli = options.orcaCli || process.env.ORCA_CLI_COMMAND || 'orca'
+  const run = options.run ?? ((args: string[]) => runCli(cli, args, 15000))
+  const listArgs = ['tab', 'list']
+  if (options.worktreeSelector) listArgs.push('--worktree', options.worktreeSelector)
+  listArgs.push('--json')
+  const listed = await run(listArgs)
+  const listPayload = parseJson(listed.stdout)
+  if (!listed.ok || listPayload?.ok !== true) {
+    return { ok: false, closed: [], reason: 'tab_list_failed', stderr: listed.stderr.trim() }
+  }
+  const tabs = Array.isArray(listPayload?.result?.tabs) ? listPayload.result.tabs : []
+  const stale = tabs.filter((tab: Record<string, any>) => {
+    if (!tab || typeof tab.url !== 'string' || typeof tab.browserPageId !== 'string') return false
+    if (!sameOrigin(tab.url, oldOrigin)) return false
+    try {
+      return new URL(tab.url).searchParams.get('workspace_id') === workspaceId
+    } catch {
+      return false
+    }
+  })
+  const closed: string[] = []
+  for (const tab of stale) {
+    const closeArgs = ['tab', 'close', '--page', tab.browserPageId]
+    if (options.worktreeSelector) closeArgs.push('--worktree', options.worktreeSelector)
+    closeArgs.push('--json')
+    const result = await run(closeArgs)
+    if (!result.ok) continue
+    const closePayload = parseJson(result.stdout)
+    if (!closePayload || closePayload.ok !== false) closed.push(tab.browserPageId)
+  }
+  return { ok: true, closed }
 }

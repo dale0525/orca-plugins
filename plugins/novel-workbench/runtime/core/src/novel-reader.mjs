@@ -78,6 +78,70 @@ export const NOVEL_SOURCE_PREFIX = '/novel-source'
 const DEFAULT_LAN_PORT = 10000
 
 /**
+ * Interface names that never carry a reachable LAN link (loopback, tunnels,
+ * virtual bridges, Apple peer-to-peer links, container/VM adapters). The same
+ * list gates the main workbench Host/Origin allowlist and the LAN reader origin
+ * so both surfaces agree on what counts as a real LAN address.
+ */
+const LAN_EXCLUDED_INTERFACE_PREFIXES = [
+  'lo', 'utun', 'bridge', 'awdl', 'llw', 'anpi', 'vnic', 'gif', 'stf',
+  'ap', 'ppp', 'ipsec', 'tun', 'tap', 'wg', 'docker', 'br-', 'veth',
+  'vmnet', 'vboxnet', 'zt',
+]
+
+function isLanInterfaceNameExcluded(name) {
+  const lower = String(name || '').toLowerCase()
+  return LAN_EXCLUDED_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix))
+}
+
+function isLinkLocalIPv4(address) {
+  return address.startsWith('169.254.')
+}
+
+/**
+ * The complete ordered list of IPv4 addresses a device on the same LAN reaches.
+ *
+ * Shared by the main workbench server (Host/Origin allowlist, `lanUrls`) and the
+ * read-only LAN reader origin. Loopback/virtual/tunnel interfaces and APIPA
+ * (`169.254.0.0/16`) are dropped; `en*` interfaces sort ahead of the rest (each
+ * group by interface name) so the first entry is the one most likely to work.
+ * Called per request, never cached, so switching Wi-Fi takes effect immediately.
+ *
+ * @param {() => Record<string, Array<{family: string|number, address: string, internal: boolean}>>} [getNetworkInterfaces]
+ *   injected for tests; defaults to `os.networkInterfaces`.
+ * @returns {string[]} deduplicated IPv4 addresses, `en*` first, each group by name.
+ */
+export function lanIPv4Addresses(getNetworkInterfaces = networkInterfaces) {
+  const collected = []
+  for (const [name, entries] of Object.entries(getNetworkInterfaces() ?? {})) {
+    if (isLanInterfaceNameExcluded(name)) continue
+    for (const entry of entries ?? []) {
+      const isV4 = entry?.family === 'IPv4' || entry?.family === 4
+      if (!isV4 || entry.internal) continue
+      const address = typeof entry.address === 'string' ? entry.address.trim() : ''
+      if (address === '' || isLinkLocalIPv4(address)) continue
+      collected.push({ name: String(name).toLowerCase(), address })
+    }
+  }
+  collected.sort((left, right) => {
+    const leftEn = left.name.startsWith('en')
+    const rightEn = right.name.startsWith('en')
+    if (leftEn !== rightEn) return leftEn ? -1 : 1
+    if (left.name < right.name) return -1
+    if (left.name > right.name) return 1
+    return 0
+  })
+  const seen = new Set()
+  const result = []
+  for (const item of collected) {
+    if (seen.has(item.address)) continue
+    seen.add(item.address)
+    result.push(item.address)
+  }
+  return result
+}
+
+/**
  * Resolve the origin a LAN client can reach this Host on.
  *
  * The `Host` header cannot answer this (see `renderSourceJson`), so the address
@@ -95,15 +159,8 @@ export function createSourceOriginResolver(interfaces = networkInterfaces, env =
   return () => {
     const configured = (env.NOVEL_WORKBENCH_READER_ORIGIN ?? '').trim().replace(/\/+$/, '')
     if (configured !== '') return configured
-    for (const entries of Object.values(interfaces() ?? {})) {
-      for (const entry of entries ?? []) {
-        const isV4 = entry.family === 'IPv4' || entry.family === 4
-        if (isV4 && !entry.internal && entry.address !== '') {
-          return `http://${entry.address}:${DEFAULT_LAN_PORT}`
-        }
-      }
-    }
-    return ''
+    const address = lanIPv4Addresses(interfaces)[0]
+    return address ? `http://${address}:${DEFAULT_LAN_PORT}` : ''
   }
 }
 

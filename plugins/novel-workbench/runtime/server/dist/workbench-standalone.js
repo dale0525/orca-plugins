@@ -2123,6 +2123,112 @@ const ACTIVE_PROJECT_URL = '/api/novel/active-project'
 const REQUEST_TIMEOUT_MS = 12000
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READ_ONLY_MESSAGE = '当前处于只读模式，不可修改文件'
+// The one wording every local-only surface shows, so the server's 403 message and
+// the front-end disabled state agree instead of each inventing its own.
+const LOCAL_ONLY_MESSAGE = '仅支持在本机 Orca 中操作'
+// Codes the local-only guard family emits as bare `error` values: the scope check
+// sends `local_only`, the host allowlist sends `forbidden host`, and the origin
+// check sends `forbidden origin`. None of these is something a writer can act on,
+// so they all collapse to the same readable instruction.
+const LOCAL_ONLY_ERROR_CODES = new Set(['local_only', 'forbidden host', 'forbidden_host', 'forbidden origin', 'forbidden_origin'])
+
+/**
+ * Decide whether the current browser is a LAN (non-loopback) view of the workbench.
+ *
+ * The context response's `scope` is authoritative when present. Before it arrives —
+ * or if the server predates the field — the decision falls back to the page's own
+ * hostname, loopback names read as local so the local first paint is never briefly
+ * disabled, and every other host fails closed to a LAN (local-only) view. The
+ * IPv4 test is a full dotted quad, not a bare `127.` prefix: `127.evil.com` is a
+ * real hostname that resolves off-box, so it must read as LAN and fail closed.
+ *
+ * @param {?string} scope - the server's `scope` ('local' | 'lan'), or null/missing.
+ * @param {?string} hostname - `location.hostname`, or null when unmeasurable.
+ * @returns {boolean} true when only-local actions must be disabled.
+ */
+function resolveLanScope(scope, hostname) {
+  if (scope === 'lan') return true
+  if (scope === 'local') return false
+  if (typeof hostname !== 'string' || hostname === '') return false
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host)) return false
+  return true
+}
+
+/**
+ * Whether the current workbench is being viewed from a LAN origin.
+ *
+ * The standalone shell sets `__NW_LAN_SCOPE` once it resolves the context; the
+ * Orca plugin never defines it, so its in-IDE view stays fully local. Reading the
+ * flag at render time is what lets every shared view disable its local-only entry
+ * without threading a prop through six components.
+ *
+ * @returns {boolean} true only when the standalone shell marked this a LAN view.
+ */
+function lanScopeActive() {
+  return typeof __NW_LAN_SCOPE !== 'undefined' && __NW_LAN_SCOPE === true
+}
+
+/**
+ * Turn a failed response body into the one line a writer should read.
+ *
+ * The local-only 403 carries a human `message`; a bare `error: 'local_only'` code is
+ * never shown raw. Any other failure keeps the Host's own `error` text, exactly as
+ * before, so unrelated messages are not swallowed.
+ *
+ * @param {?object} value - the parsed response body.
+ * @param {string} fallback - used when the body names nothing.
+ * @returns {string} a readable message.
+ */
+function readableErrorFromValue(value, fallback = '请求失败') {
+  if (value && typeof value === 'object') {
+    if (typeof value.message === 'string' && value.message !== '') return value.message
+    // A bare technical code from the local-only guard (the server sends `local_only`,
+    // and its host check sends `forbidden host`) must read as the one instruction,
+    // never as a token the writer cannot act on.
+    if (typeof value.error === 'string' && LOCAL_ONLY_ERROR_CODES.has(value.error)) return LOCAL_ONLY_MESSAGE
+    if (typeof value.error === 'string' && value.error !== '') return value.error
+  }
+  return fallback
+}
+
+/**
+ * Copy text to the clipboard, falling back to `execCommand` when the async API is
+ * missing or refuses — the case on plain-HTTP LAN origins where `navigator.clipboard`
+ * is unavailable or rejects. Returns whether the copy actually happened; callers own
+ * the visible feedback.
+ *
+ * @param {string} text - the text to copy.
+ * @returns {Promise<boolean>} true when a clipboard write succeeded.
+ */
+async function copyStandaloneText(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fall through to the legacy path: a rejected async copy on HTTP is exactly
+      // the case this fallback exists for.
+    }
+  }
+  try {
+    if (typeof document !== 'undefined' && document.body && document.execCommand) {
+      const fallback = document.createElement('textarea')
+      fallback.value = text
+      fallback.setAttribute('readonly', '')
+      fallback.style.position = 'fixed'
+      fallback.style.opacity = '0'
+      document.body.appendChild(fallback)
+      fallback.select()
+      const copied = document.execCommand('copy')
+      document.body.removeChild(fallback)
+      return Boolean(copied)
+    }
+  } catch {
+    return false
+  }
+  return false
+}
 
 // One Novel Workbench process serves every checkout, so a Host request cannot know which
 // workspace it is for unless the caller says which session it serves. The session id
@@ -2191,16 +2297,25 @@ async function postJson(sessionId, url, value, label = 'POST 请求') {
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify(value),
   }, label)
-  if (!response.ok) throw new Error(payload.error || 'request failed')
+  if (!response.ok) throw new Error(readableErrorFromValue(payload, 'request failed'))
   return payload
 }
 
+/**
+ * Read the workspace context: the writable root plus the access scope the server
+ * reports for this request.
+ *
+ * @param {string} sessionId - the conversation whose workspace to read.
+ * @returns {Promise<{root: string, workspaceId?: string, readOnly?: boolean,
+ *   scope?: string, lanEnabled?: boolean, lanUrls?: string[]}>} the full context
+ *   value — the standalone shell reads `scope`/`lanEnabled`/`lanUrls` from it too.
+ */
 async function fetchWorkspaceContext(sessionId) {
   const { response, value } = await requestJson(sessionId, CONTEXT_URL, { headers: { accept: 'application/json' } }, '工作区上下文读取')
   if (!response.ok || typeof value.root !== 'string' || value.root === '') {
-    throw new Error(value.error || 'workspace context unavailable')
+    throw new Error(readableErrorFromValue(value, 'workspace context unavailable'))
   }
-  return value.root
+  return value
 }
 
 /**
@@ -2360,7 +2475,7 @@ async function postContinuityCommand(sessionId, payload) {
     body: JSON.stringify(payload),
   }, 'AI 巡检指令')
   if (!response.ok) {
-    const error = new Error(value.error || 'continuity command rejected')
+    const error = new Error(readableErrorFromValue(value, 'continuity command rejected'))
     error.code = value.code || 'continuity_command_failed'
     throw error
   }
@@ -9137,6 +9252,9 @@ function StoryRoutingPanel({
   onConfirm,
 }) {
   const [copied, setCopied] = React.useState('')
+  // Continuity preview and dispatch both hit the local-only `/continuity-command`
+  // route; from a LAN view they are dead and say why instead of failing silently.
+  const localOnly = lanScopeActive()
   const overrides = (settings && settings.overrides) || {}
   const current = { ...(overrides[tier] || {}) }
   const instruction = preview && preview.instruction ? preview.instruction : ''
@@ -9150,16 +9268,8 @@ function StoryRoutingPanel({
 
   const copyInstruction = async () => {
     if (!instruction) return
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(instruction)
-        setCopied('已复制；请粘贴到 Orca Chat 执行。')
-        return
-      }
-    } catch {
-      // Fall through to the manual-copy message.
-    }
-    setCopied('无法自动复制，请手动选择文本。')
+    const copiedNow = await copyStandaloneText(instruction)
+    setCopied(copiedNow ? '已复制；请粘贴到 Orca Chat 执行。' : '无法自动复制，请手动选择文本。')
   }
 
   const tierDefaults = {
@@ -9174,6 +9284,7 @@ function StoryRoutingPanel({
   }
 
   return h(Pane, { title: 'AI 巡检', subtitle: '留空继承当前会话路由，也可按需覆写模型与思考强度', narrow: true },
+    localOnly ? h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作') : null,
     h('div', { className: 'dn-routing-tiers' },
       h('button', {
         type: 'button',
@@ -9213,7 +9324,7 @@ function StoryRoutingPanel({
       h('button', {
         type: 'button',
         className: 'dn-btn dn-btn-primary',
-        disabled: disabled || running,
+        disabled: disabled || running || localOnly,
         onClick: () => onRun({ tier, ...effective }),
       }, running ? '校验中…' : '生成巡检指令'),
       lastResult && lastResult.actual
@@ -9235,7 +9346,7 @@ function StoryRoutingPanel({
         }),
         h('div', { className: 'dn-action-row' },
           h('button', { type: 'button', className: 'dn-btn', onClick: copyInstruction }, '复制到 Orca Chat'),
-          h('button', { type: 'button', className: 'dn-btn dn-btn-primary', onClick: onConfirm, disabled: running }, '确认并派发'),
+          h('button', { type: 'button', className: 'dn-btn dn-btn-primary', onClick: onConfirm, disabled: running || localOnly }, '确认并派发'),
           copied ? h('div', { className: 'dn-meta', 'aria-live': 'polite' }, copied) : null,
         ),
       )
@@ -9667,6 +9778,68 @@ button.dn-crumb:hover { background: var(--dn-hover); color: var(--dn-ink); }
 }
 .dn-btn:hover:not(.is-disabled) { background: var(--dn-hover); }
 .dn-btn.is-disabled, .dn-btn:disabled { opacity: .5; cursor: not-allowed; }
+/* ── LAN access chip (top bar) ────────────────────────────────────────────────
+   A compact link chip beside the read-only badge. Neutral by default; the "not
+   ready" state borrows the warn tone so it is noticed without shouting. */
+.dn-lan-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  max-width: 280px;
+  padding: 0 8px;
+  border: 1px solid var(--dn-line);
+  border-radius: var(--dn-radius-sm);
+  background: var(--dn-surface-2);
+  color: var(--dn-ink-2);
+  font-size: 11px;
+}
+.dn-lan-chip.is-pending {
+  cursor: pointer;
+  color: var(--dn-warn);
+  border-color: color-mix(in srgb, var(--dn-warn) 35%, transparent);
+  background: color-mix(in srgb, var(--dn-warn) 10%, transparent);
+}
+.dn-lan-chip-label { flex: none; color: var(--dn-ink-3); }
+.dn-lan-chip-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
+  color: var(--dn-ink);
+  font-family: var(--dn-mono);
+}
+.dn-lan-chip-btn {
+  flex: none;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--dn-radius-xs);
+  background: transparent;
+  color: var(--dn-accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+.dn-lan-chip-btn:hover { background: var(--dn-hover); }
+.dn-lan-chip-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 220px;
+  padding: 6px;
+  border: 1px solid var(--dn-line-strong);
+  border-radius: var(--dn-radius-sm);
+  background: var(--dn-surface-2);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+}
+.dn-lan-chip-row { display: flex; align-items: center; gap: 6px; }
+.dn-lan-chip-row .dn-lan-chip-url { flex: 1 1 auto; }
 /* Frame 06 draws the collection add row as a dashed outline — the same affordance
    the canvas already uses for a not-yet-filled slot, so it reads as "add here"
    rather than as one more solid button among the card controls. */
@@ -13619,6 +13792,78 @@ function WorkbenchStatus({ items }) {
   return h('footer', { className: 'h-7 flex-none flex items-center gap-2 px-6 border-t border-line bg-raised font-mono-sm text-mono-sm text-ink-2' },
     h('span', { className: 'w-1.5 h-1.5 rounded-full bg-ok flex-none', 'aria-hidden': 'true' }),
     h('span', { className: 'truncate' }, list.join(' · ')),
+  )
+}
+
+/**
+ * The top-bar LAN access chip: the local network link, its copy control, and the
+ * friendly "no address yet" state.
+ *
+ * It renders nothing while LAN access is off, so the bar stays exactly as it was and
+ * the chip never becomes background noise. When the server reports addresses it shows
+ * the first one with a copy button (the URL itself is selectable), and a small toggle
+ * reveals every address for a multi-NIC machine. When LAN access is on but no usable
+ * address was found it shows a lightweight "not ready" pill whose tooltip and click
+ * both explain the fix — and it never prints `0.0.0.0` or a down/virtual address,
+ * because the server has already filtered those out.
+ *
+ * @param {{lanEnabled?: boolean, lanUrls?: string[], onStatus?: Function}} props - chip inputs.
+ * @returns {object|null} the chip, or null when LAN access is off.
+ */
+function LanStatusChip({ lanEnabled = false, lanUrls = [], onStatus = null }) {
+  const urls = Array.isArray(lanUrls) ? lanUrls.filter((url) => typeof url === 'string' && url !== '') : []
+  const [expanded, setExpanded] = React.useState(false)
+  if (!lanEnabled) return null
+  const notify = (tone, label) => { if (typeof onStatus === 'function') onStatus({ tone, label }) }
+  const copyUrl = async (url) => {
+    const copied = await copyStandaloneText(url)
+    if (copied) notify('ok', '已复制局域网链接：' + url)
+    else notify('danger', '复制失败，请手动选择链接：' + url)
+  }
+  if (urls.length === 0) {
+    const tip = '未检测到可用局域网地址，请检查网络连接'
+    return h('button', {
+      type: 'button',
+      className: 'dn-lan-chip is-pending',
+      'data-dn-lan-chip': 'pending',
+      title: tip,
+      onClick: () => notify('warn', tip),
+    }, '局域网未就绪')
+  }
+  const primary = urls[0]
+  return h('div', { className: 'dn-lan-chip', 'data-dn-lan-chip': 'ready' },
+    h('span', { className: 'dn-lan-chip-label' }, '局域网'),
+    h('span', { className: 'dn-lan-chip-url', title: primary, 'data-dn-lan-url': primary }, primary),
+    h('button', {
+      type: 'button',
+      className: 'dn-lan-chip-btn',
+      'data-dn-lan-copy': primary,
+      title: '复制完整局域网链接',
+      'aria-label': '复制局域网链接 ' + primary,
+      onClick: () => copyUrl(primary),
+    }, '复制'),
+    urls.length > 1
+      ? h('button', {
+        type: 'button',
+        className: 'dn-lan-chip-btn',
+        'data-dn-lan-toggle': 'true',
+        'aria-expanded': expanded ? 'true' : 'false',
+        onClick: () => setExpanded((value) => !value),
+      }, expanded ? '收起' : '更多(' + urls.length + ')')
+      : null,
+    expanded
+      ? h('div', { className: 'dn-lan-chip-list', 'data-dn-lan-list': 'true' },
+        urls.map((url) => h('div', { className: 'dn-lan-chip-row', key: url },
+          h('span', { className: 'dn-lan-chip-url', title: url }, url),
+          h('button', {
+            type: 'button',
+            className: 'dn-lan-chip-btn',
+            'aria-label': '复制局域网链接 ' + url,
+            onClick: () => copyUrl(url),
+          }, '复制'),
+        )),
+      )
+      : null,
   )
 }
 
@@ -20104,6 +20349,9 @@ function splitListInput(val) {
  */
 function InceptionWizard(props) {
   const { sessionId, onCancel, onCreated, onSubmit, onLaunch, onLaunched, onLaunchOutcome, workspaceKey = 'default' } = props || {}
+  // Launching compiles the prompt and hands it to the conversation through the
+  // bridge, which is local-only; a LAN view disables the entry and explains why.
+  const localOnly = lanScopeActive()
   const draftStorageKey = INCEPTION_DRAFT_KEY_PREFIX + workspaceKey
 
   // Start mode: 'A' 灵感立项（对话）, 'B' 题材模板, 'C' 专家向导.
@@ -20311,9 +20559,11 @@ function InceptionWizard(props) {
         // Degraded / failed: the wizard stays mounted with the text still in the
         // box, and the same wording goes to the status bar so the outcome is
         // recorded even if the author closes the wizard.
-        const message = outcome.copied
-          ? '未能自动发送到对话，指令已复制——请在对话中粘贴'
-          : '发送失败：' + (outcome.reason || '未知原因') + '；指令已复制，请手动粘贴'
+        const message = outcome.reason === 'local_only'
+          ? (outcome.message || LOCAL_ONLY_MESSAGE)
+          : outcome.copied
+            ? '未能自动发送到对话，指令已复制——请在对话中粘贴'
+            : '发送失败：' + (outcome.reason || '未知原因') + '；指令已复制，请手动粘贴'
         setLaunchNotice({ tone: 'danger', text: message })
         if (typeof onLaunchOutcome === 'function') onLaunchOutcome(message)
       })
@@ -20909,12 +21159,17 @@ function InceptionWizard(props) {
             h(Note, { tone: launchNotice.tone === 'danger' ? 'danger' : 'ok', icon: launchNotice.tone === 'danger' ? 'alert' : 'info' }, launchNotice.text),
           )
           : null,
+        localOnly
+          ? h('div', { style: { marginTop: 'var(--dn-gap-xs)' } },
+            h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作'),
+          )
+          : null,
         h('div', { className: 'dn-row', style: { marginTop: 'var(--dn-gap-sm)', gap: 'var(--dn-gap-sm)', flexWrap: 'wrap' } },
           h('button', {
             type: 'button',
             className: 'dn-btn dn-btn-primary',
             onClick: launchModeA,
-            disabled: busy || !inspirationText.trim(),
+            disabled: busy || !inspirationText.trim() || localOnly,
             'aria-label': '在对话中开始立项',
           }, busy ? '正在把立项指令发送到对话…' : '🚀 在对话中开始立项'),
           // Do not claim "no network request": compiling is a local pure function,
@@ -21733,11 +21988,16 @@ function InceptionWizard(props) {
               h(Note, { tone: launchNotice.tone === 'danger' ? 'danger' : 'ok', icon: launchNotice.tone === 'danger' ? 'alert' : 'info' }, launchNotice.text),
             )
             : null,
+          localOnly
+            ? h('div', { style: { marginBottom: 'var(--dn-gap-xs)' } },
+              h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作'),
+            )
+            : null,
           h('button', {
             type: 'button',
             className: 'dn-btn dn-btn-primary',
             onClick: launchDeepen,
-            disabled: busy,
+            disabled: busy || localOnly,
             'aria-label': '在对话中交给 Agent 深化',
           }, busy ? '正在把立项指令发送到对话…' : '🚀 在对话中交给 Agent 深化'),
         ),
@@ -23694,6 +23954,9 @@ function NovelView({ sessionId, project, filePath = (project && project.first_ch
   // on every keystroke would be a request per character.
   React.useEffect(() => {
     if (surface !== 'event' || !project || !project.path || !filePath) return undefined
+    // The stored verdict comes from the local-only `/api/novel/zhuque` route; a LAN
+    // view cannot read it, so skip the doomed request rather than log a 403.
+    if (lanScopeActive()) return undefined
     let live = true
     const read = async () => {
       try {
@@ -24224,6 +24487,9 @@ function zhuqueJumpToSpan(root, span) {
  */
 function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySignature, result, quota, onResult, onError }) {
   const [busy, setBusy] = React.useState(null)
+  // Zhuque detection POSTs to the local-only `/api/novel/zhuque` route; a LAN view
+  // must not spend the allowance or hit a 403, so its controls go dead and say why.
+  const localOnly = lanScopeActive()
   // The signature each result was computed from. Held here rather than in the view
   // because it is the panel's own notion of "current", and it must reset when the event
   // being edited changes — `eventPath` is in the dependency list for that reason.
@@ -24274,7 +24540,7 @@ function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySign
         },
         'AI 检测',
       )
-      if (!response.ok) throw new Error(value && value.error ? value.error : 'AI 检测失败')
+      if (!response.ok) throw new Error(readableErrorFromValue(value, 'AI 检测失败'))
       onResult(value)
       if (scope === 'full') setFullStamp(bodySignature)
       else setSelectionStamp(bodySignature)
@@ -24286,8 +24552,8 @@ function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySign
   }
 
   const ratio = (result && result.ratio) || null
-  const fullDisabled = busy !== null || fullStamp === bodySignature
-  const selectionDisabled = busy !== null || !hasSelection || selectionStamp === bodySignature
+  const fullDisabled = localOnly || busy !== null || fullStamp === bodySignature
+  const selectionDisabled = localOnly || busy !== null || !hasSelection || selectionStamp === bodySignature
 
   // The jump list is derived from the same spans the highlight pass draws, against the
   // same body, so a jump can never land somewhere no highlight is visible.
@@ -24312,6 +24578,7 @@ function ZhuquePanel({ sessionId, projectPath, eventPath, proseRootRef, bodySign
   }
 
   return h('div', { className: 'dn-zhuque', 'data-dn-zhuque': 'true' },
+    localOnly ? h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作') : null,
     h('div', { className: 'dn-zhuque-head' },
       h('span', { className: 'dn-zhuque-title' }, 'AI 文本检测'),
       h('button', {
@@ -25365,16 +25632,22 @@ function shotStatusTone(status) {
  *
  * @param {string} status - ledger status.
  * @param {boolean} busy - a prepare is already in flight.
+ * @param {boolean} [localOnly] - a LAN view cannot register a shot at all.
  * @returns {{label: string, disabled: boolean, primary: boolean}} the footer control.
  */
-function shotActionFor(status, busy) {
+function shotActionFor(status, busy, localOnly = false) {
   if (busy) return { label: "登记中…", disabled: true, primary: false }
-  if (status === "failed") return { label: "重试任务", disabled: false, primary: true }
-  if (status === "running") return { label: "正在渲染…", disabled: true, primary: false }
-  return { label: "准备生成", disabled: false, primary: false }
+  const base = status === "failed"
+    ? { label: "重试任务", disabled: false, primary: true }
+    : (status === "running"
+      ? { label: "正在渲染…", disabled: true, primary: false }
+      : { label: "准备生成", disabled: false, primary: false })
+  // Registering a shot runs the ref2va POST, which the server refuses on a LAN
+  // origin; the footer goes dead just like the draft form instead of 403ing.
+  return localOnly ? { ...base, disabled: true } : base
 }
 
-function ShotCard({ job, selected, onSelect, onPrepare, busy }) {
+function ShotCard({ job, selected, onSelect, onPrepare, busy, localOnly = false }) {
   const status = job ? (job.status || job.production_status || "prepared") : "prepared"
   const badgeTone = shotStatusTone(status)
   const statusLabel = SHOT_STATUS_LABELS[status] || shotStatusLabel(job) || status
@@ -25399,7 +25672,7 @@ function ShotCard({ job, selected, onSelect, onPrepare, busy }) {
   const videoAttached = Boolean(videoPath && !videoPath.startsWith("待绑定/"))
   const videoState = videoAttached ? ("已绑定 · " + videoPath) : "未绑定 · 上传视频"
 
-  const action = shotActionFor(status, busy)
+  const action = shotActionFor(status, busy, localOnly)
 
   return h("article", {
     className: "dn-shot" + (selected ? " is-selected" : ""),
@@ -25477,6 +25750,9 @@ function ShotCard({ job, selected, onSelect, onPrepare, busy }) {
 
 function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventRev = 0 }) {
   const [currentEpisode, setCurrentEpisode] = React.useState("ep01")
+  // Bridge dispatch and the mode-B `/chat-command` route are local-only; a LAN view
+  // disables those controls and says why rather than failing on a 403.
+  const localOnly = lanScopeActive()
   const projectPath = (project && project.path) || ""
   const projectId = (project && project.project_id) || "unknown"
   const activeJobsPath = React.useCallback((episodeId = currentEpisode) => {
@@ -25541,7 +25817,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
   const fetchJobs = async (path) => {
     if (!path) return []
     const { response, value } = await requestJson(sessionId, jobsUrl(path), { headers: { accept: "application/json" } }, "任务账本读取")
-    if (!response.ok) throw new Error(value.error || "jobs request failed")
+    if (!response.ok) throw new Error(readableErrorFromValue(value, "jobs request failed"))
     return Array.isArray(value.jobs) ? value.jobs : []
   }
 
@@ -25581,6 +25857,9 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
   }, [refresh, onStatus, externalEventRev])
 
   const prepareShot = async (targetJob) => {
+    // Belt-and-suspenders with the disabled button: a bypassed control on a LAN
+    // view must not send the ref2va POST that the server 403s as `local_only`.
+    if (localOnly) return
     setBusy(true)
     setStatus("正在登记 prepared 镜头任务…")
     const activeShotId = (targetJob && targetJob.shot_id) || shotId
@@ -25648,7 +25927,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
           headers: { "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify(job),
         }, "任务登记")
-        if (!response.ok) throw new Error(value.error || "job prepare failed")
+        if (!response.ok) throw new Error(readableErrorFromValue(value, "job prepare failed"))
         setChatInstruction(chatInstructionForJob(value.job))
         setCurrentEpisode(targetEpisode)
         setStatus("已登记 prepared：等待绑定 Picture 1 / Audio 1 后交给 Chat 触发。")
@@ -25745,29 +26024,14 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
       setCopyStatus("请先登记一个 prepared 镜头任务。")
       return
     }
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(chatInstruction)
-        setCopyStatus("已复制；请粘贴到 Orca Chat 并确认后再进入 running。")
-        return
-      }
-      if (typeof document !== "undefined" && document.body && document.execCommand) {
-        const fallback = document.createElement("textarea")
-        fallback.value = chatInstruction
-        fallback.setAttribute("readonly", "")
-        fallback.style.position = "fixed"
-        fallback.style.opacity = "0"
-        document.body.appendChild(fallback)
-        fallback.select()
-        const copied = document.execCommand("copy")
-        document.body.removeChild(fallback)
-        setCopyStatus(copied ? "已复制；请粘贴到 Orca Chat 并确认后再进入 running。" : "无法自动复制，请在上方文本框中全选后复制。")
-        return
-      }
-      setCopyStatus("当前浏览器不允许自动复制，请在上方文本框中全选后复制。")
-    } catch (reason) {
-      setCopyStatus("复制失败，请在上方文本框中全选后复制。")
-    }
+    // Share the one clipboard helper with the top-bar chip and the continuity
+    // panel: `navigator.clipboard` rejects on a plain-HTTP LAN origin, and the
+    // `execCommand` fallback in `copyStandaloneText` is what keeps the copy working
+    // there instead of dropping into a silent failure.
+    const copied = await copyStandaloneText(chatInstruction)
+    setCopyStatus(copied
+      ? "已复制；请粘贴到 Orca Chat 并确认后再进入 running。"
+      : "无法自动复制，请在上方文本框中全选后复制。")
   }
 
   const playableJobs = jobs.filter((job) => typeof job.output_path === "string" && job.output_path.trim())
@@ -25807,6 +26071,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
     flush: true,
     ariaLabel: "镜头板与生产工作区",
   },
+    localOnly ? h(Note, { tone: "warn", icon: "alert" }, "仅支持在本机 Orca 中操作") : null,
     h("div", { className: "dn-shots", style: { padding: "var(--dn-gap-md)" } },
       h("div", { className: "dn-shots-main dn-scroll" },
         h("div", { className: "dn-filter" },
@@ -25836,6 +26101,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
                 onSelect: () => handleSelectShot(job),
                 onPrepare: (targetJob) => prepareShot(targetJob),
                 busy,
+                localOnly,
               })),
             ),
         h("section", { className: "dn-card", "aria-label": "H3 Ref2VA 镜头卡片草稿" },
@@ -25920,7 +26186,7 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
             h("button", {
               type: "button",
               className: "dn-btn dn-btn-primary",
-              disabled: busy,
+              disabled: busy || localOnly,
               onClick: () => prepareShot(),
             }, busy ? "登记中…" : "准备生成（登记草稿）"),
           ),
@@ -25941,14 +26207,17 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
                 h("button", {
                   type: "button",
                   className: "dn-btn dn-btn-primary",
+                  disabled: busy || (localOnly && typeof onLaunch === "function"),
                   onClick: () => {
                     if (typeof onLaunch === "function") {
                       Promise.resolve(onLaunch(chatInstruction))
                         .then((result) => setCopyStatus(result && result.ok
                           ? (result.bot ? "已发送到 " + result.bot + "（专题 Chat）" : "已发送到作品仓 Agent")
-                          : (result && result.copied
-                            ? "桥接不可用，已复制到剪贴板"
-                            : "桥接不可用，且自动复制失败，请手动复制指令")))
+                          : result && result.reason === "local_only"
+                            ? (result.message || LOCAL_ONLY_MESSAGE)
+                            : (result && result.copied
+                              ? "桥接不可用，已复制到剪贴板"
+                              : "桥接不可用，且自动复制失败，请手动复制指令")))
                         .catch((error) => setCopyStatus("发送失败：" + String(error && error.message ? error.message : error)))
                       return
                     }
@@ -25973,14 +26242,14 @@ function ProductionView({ sessionId, project, onStatus, onLaunch, externalEventR
             h("button", {
               type: "button",
               className: "dn-btn",
-              disabled: busy,
+              disabled: busy || localOnly,
               onClick: prepareModeB,
             }, busy ? "解析中…" : "解析 Chat 指令"),
             modeBCommand
               ? h("button", {
                   type: "button",
                   className: "dn-btn dn-btn-primary",
-                  disabled: busy,
+                  disabled: busy || localOnly,
                   onClick: confirmModeB,
                 }, "确认并登记 " + modeBCommand.command.shot_ids.length + " 个镜头")
               : null,
@@ -32729,9 +32998,11 @@ function VolumesView(props) {
                     ? '已发送到 ' + launched.bot + '（专题 Chat）；巡检由 subagent 按路由配置运行。'
                     : '已派发到作品仓 Agent；巡检由 subagent 按路由配置运行。')
                   : typeof onLaunch === 'function'
-                    ? (launched && launched.copied
-                      ? 'Orca 桥接不可用，指令已复制到剪贴板；请粘贴到 Orca Chat 执行。'
-                      : 'Orca 桥接不可用，且自动复制失败，请手动复制指令后执行。')
+                    ? (launched && launched.reason === 'local_only'
+                      ? (launched.message || '仅支持在本机 Orca 中操作')
+                      : launched && launched.copied
+                        ? 'Orca 桥接不可用，指令已复制到剪贴板；请粘贴到 Orca Chat 执行。'
+                        : 'Orca 桥接不可用，且自动复制失败，请手动复制指令后执行。')
                     : '已派发。请在 Orca Chat 中执行该指令；巡检由 subagent 按路由配置运行。',
                 routingNote: value.routing_note || story.routingNote,
                 lastRoutedWith: value.command ? value.command.routing : story.lastRoutedWith,
@@ -33535,30 +33806,6 @@ function standaloneViewportWidth() {
   return window.innerWidth || document.documentElement.clientWidth || 0
 }
 
-async function copyStandaloneText(text) {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-    if (typeof document !== 'undefined' && document.body && document.execCommand) {
-      const fallback = document.createElement('textarea')
-      fallback.value = text
-      fallback.setAttribute('readonly', '')
-      fallback.style.position = 'fixed'
-      fallback.style.opacity = '0'
-      document.body.appendChild(fallback)
-      fallback.select()
-      const copied = document.execCommand('copy')
-      document.body.removeChild(fallback)
-      return Boolean(copied)
-    }
-  } catch {
-    return false
-  }
-  return false
-}
-
 // The active project and the bridge's configured dispatch target are read by the
 // module-level dispatcher, which the component keeps in sync. Keeping it out of
 // the component avoids threading two more props through every view.
@@ -33614,6 +33861,12 @@ async function dispatchViaBridge(request) {
         chatId: value.chatId,
       }
     }
+    // A LAN view reaches here only if a disabled control was bypassed; surface the
+    // server's own local-only message instead of the clipboard fallback so the
+    // writer reads a reason, not a silent "bridge unavailable".
+    if (value && value.error === 'local_only') {
+      return { ok: false, reason: 'local_only', message: readableErrorFromValue(value, LOCAL_ONLY_MESSAGE) }
+    }
   } catch {
     // The clipboard path below is the documented fallback.
   }
@@ -33635,6 +33888,12 @@ function StandaloneWorkbench() {
   // whether this server accepts writes, so the first selection never races into a
   // 403 on a read-only launch.
   const [contextReady, setContextReady] = React.useState(false)
+  // The access scope the server reports for this request, and the LAN-link state the
+  // top bar chip renders. `contextScope` stays null until the context arrives so the
+  // first paint can fall back to the hostname (see `isLanScope` below).
+  const [contextScope, setContextScope] = React.useState(null)
+  const [lanEnabled, setLanEnabled] = React.useState(false)
+  const [lanUrls, setLanUrls] = React.useState([])
   const [viewportWidth, setViewportWidth] = React.useState(standaloneViewportWidth)
   const [dark, setDark] = React.useState(() => (STANDALONE_URL_THEME ? STANDALONE_URL_THEME === 'dark' : standaloneIsDark()))
   const [bridgeState, setBridgeState] = React.useState({ connected: false, agents: [] })
@@ -33645,6 +33904,18 @@ function StandaloneWorkbench() {
   const [pendingCanonTarget, setPendingCanonTarget] = React.useState(null)
   const activeFileRef = React.useRef(null)
   const reloadTimerRef = React.useRef(null)
+
+  // LAN scope: the server's `scope` wins once it arrives; until then (or on an older
+  // server) the hostname decides, so the local first paint is never disabled and a
+  // LAN first paint is never briefly live. Computed before the effects below so the
+  // active-project report and the bridge poll can react to it, and published to
+  // `__NW_LAN_SCOPE` so every shared view disables its local-only entry without
+  // threading a prop through six components.
+  const locationHostname = typeof window !== 'undefined' && window.location && typeof window.location.hostname === 'string'
+    ? window.location.hostname
+    : ''
+  const isLanScope = resolveLanScope(contextScope, locationHostname)
+  globalThis.__NW_LAN_SCOPE = isLanScope
 
   React.useEffect(() => {
     const dispose = installWorkbenchStyles()
@@ -33661,8 +33932,7 @@ function StandaloneWorkbench() {
   // learn whether this instance is read-only before any write control is offered.
   React.useEffect(() => {
     let cancelled = false
-    fetch('/api/novel/context', { headers: { accept: 'application/json' } })
-      .then((response) => (response.ok ? response.json() : null))
+    fetchWorkspaceContext('')
       .then((value) => {
         if (cancelled) return
         const next = value && typeof value.workspaceId === 'string' && value.workspaceId !== ''
@@ -33671,6 +33941,11 @@ function StandaloneWorkbench() {
         const readOnlyMode = Boolean(value && value.readOnly === true)
         setReadOnly(readOnlyMode)
         globalThis.__NW_READ_ONLY = readOnlyMode
+        setContextScope(value && (value.scope === 'local' || value.scope === 'lan') ? value.scope : null)
+        setLanEnabled(Boolean(value && value.lanEnabled === true))
+        setLanUrls(Array.isArray(value && value.lanUrls)
+          ? value.lanUrls.filter((url) => typeof url === 'string' && url !== '')
+          : [])
         setContextReady(true)
         if (STANDALONE_URL_WORKSPACE_ID) return
         if (next !== workspaceId) {
@@ -33745,6 +34020,12 @@ function StandaloneWorkbench() {
   }, [])
 
   React.useEffect(() => {
+    // `/api/novel/bridge/status` is local-only; a LAN view cannot read it, so skip
+    // the poll rather than log a 403 every 15s and stay honestly "独立模式". The
+    // dependency is `isLanScope` (not `[]`) so a scope that resolves from the
+    // hostname fallback (local) into the server's `lan` on the context response
+    // stops the poll already running instead of leaving it to 403 forever.
+    if (isLanScope) return undefined
     let cancelled = false
     const load = async () => {
       try {
@@ -33758,7 +34039,7 @@ function StandaloneWorkbench() {
     load()
     const timer = setInterval(load, 15000)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [])
+  }, [isLanScope])
 
   // A dropped SSE connection can miss changes while the tab is hidden. Coming
   // back to the page re-reads the catalogue even if the stream has not noticed.
@@ -33923,7 +34204,11 @@ function StandaloneWorkbench() {
   }, [projects, layout.selectedProjectId, updateLayout])
 
   React.useEffect(() => {
-    if (!contextReady || readOnly) return
+    // The active-project report is a write to the Host; the server rejects it from a
+    // LAN origin (403 `local_only`) so switching a work on a tablet never hijacks
+    // the local Orca status bar or its agent context. Skip it on a LAN view rather
+    // than fire a request that can only 403. Local behaviour is unchanged.
+    if (!contextReady || readOnly || isLanScope) return
     if (!selectedProject || selectedStage === 'library') {
       publishActiveProject(workspaceId, null).catch(() => {})
       return
@@ -33933,7 +34218,7 @@ function StandaloneWorkbench() {
       stage: selectedStage,
       file: currentDocPath || null,
     }).catch(() => {})
-  }, [contextReady, readOnly, selectedProject, selectedStage, currentDocPath, workspaceId])
+  }, [contextReady, readOnly, isLanScope, selectedProject, selectedStage, currentDocPath, workspaceId])
 
   React.useEffect(() => {
     updateStandaloneDispatchContext({
@@ -34196,6 +34481,7 @@ function StandaloneWorkbench() {
     onOpenOverview: openOverview,
     onOpenStage: () => { if (selectedStage === 'volumes') selectStage('volumes') },
     extraActions: h(React.Fragment, null,
+      h(LanStatusChip, { lanEnabled, lanUrls, onStatus: handleStatus }),
       readOnly
         ? h('span', {
           className: 'px-2 py-1 rounded border border-warn/30 bg-warn/10 text-warn text-[11px] font-medium',

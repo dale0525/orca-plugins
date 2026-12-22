@@ -1,0 +1,69 @@
+{
+  "name": "novel-workbench-lan-access-local-dark",
+  "description": "Issue #10 本机回环态（暗）：顶栏 chip、复制反馈、作品总览与探针。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开本机工作台暗色",
+      "action": "goto",
+      "url": "{{localUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏加载",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "云海仙宗"
+      },
+      "screenshot": "full",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "点击复制局域网链接",
+      "action": "click",
+      "target": "button.dn-lan-chip-btn",
+      "screenshot": "none"
+    },
+    {
+      "name": "复制成功提示可见",
+      "action": "wait",
+      "ms": 300,
+      "expect": {
+        "visible": "已复制局域网链接"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "打开云海仙宗总览",
+      "action": "click",
+      "target": "打开 云海仙宗",
+      "screenshot": "none"
+    },
+    {
+      "name": "总览暗色渲染",
+      "action": "wait",
+      "ms": 500,
+      "expect": {
+        "visible": "卷与章 · 当前创作坐标"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    }
+  ]
+}

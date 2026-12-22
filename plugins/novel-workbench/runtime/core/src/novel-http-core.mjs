@@ -150,6 +150,7 @@ export async function listRecentEdits(projectRoot, limit = 4) {
  * @param {(scopeId: string, record: object|null) => void|Promise<void>} [options.onActiveProjectChange] - selection callback.
  * @param {(event: {root: string, paths: string[], versions: Record<string,string|null>, clientId: string|null}) => void} [options.onFileMutated] - self-write callback.
  * @param {(req: object) => string|null} [options.scopeIdFromRequest] - selection scope resolver.
+ * @param {(req: object) => {scope?: string, lanEnabled?: boolean, lanUrls?: string[]}} [options.getRequestMeta] - per-request access metadata reported by /context (scope, LAN status).
  * @param {string} [options.workspaceId] - stable workspace id reported by /context.
  * @param {() => Promise<{enabled: boolean, allowedModels: Array<object>}|string>} [options.resolveModelAllowlist] - optional allowlist resolver.
  * @param {object} [options.routeDeps] - injectable route dependencies.
@@ -181,6 +182,17 @@ export function createNovelCore(options = {}) {
   function clientIdOf(req) {
     const raw = req && req.headers ? req.headers['x-dn-client-id'] : null
     return typeof raw === 'string' && raw !== '' ? raw : null
+  }
+
+  // The request's access scope reported by the host (`local` when it did not
+  // inject the seam, so the plugin host is unchanged). `/context` and the
+  // local-only write routes below share it.
+  function requestMetaOf(req) {
+    return typeof options.getRequestMeta === 'function' ? (options.getRequestMeta(req) || {}) : {}
+  }
+
+  function requestScopeOf(req) {
+    return requestMetaOf(req).scope === 'lan' ? 'lan' : 'local'
   }
 
   function notifyMutation(root, entries, clientId) {
@@ -1085,7 +1097,8 @@ async function handleProductionResult(req, res) {
   }
 }
 
-async function handleJobs(req, res) {
+async function handleJobs(req, res, requestScope = 'local') {
+  const scope = requestScope === 'lan' ? 'lan' : 'local'
   try {
     const url = new URL(req.url || '/', 'http://novel.internal')
     const rawPath = url.searchParams.get('path')
@@ -1099,6 +1112,13 @@ async function handleJobs(req, res) {
     }
     if (req.method === 'POST') {
       const input = await readJsonBody(req)
+      // A shot spec with `ref2va` walks the optional Python adapter
+      // (`runPythonJson` / `h3_adapter.py`). That child-process surface stays on
+      // the machine running Orca; plain ledger writes still work on the LAN.
+      if (scope !== 'local' && input && typeof input === 'object'
+        && input.ref2va && typeof input.ref2va === 'object') {
+        return sendJson(res, 403, { error: 'local_only', message: '该功能仅支持在本机 Orca 中操作' })
+      }
       assertShotIdentityMatch(input.shot_id || input.shotId, input.ref2va?.shot_id || input.ref2va?.shotId, { requireBoth: Boolean(input.ref2va) })
       assertShotEpisodeMatch(requested.normalized, input.shot_id || input.shotId || input.ref2va?.shot_id || input.ref2va?.shotId)
       let reusable = null
@@ -1494,10 +1514,14 @@ async function handleMedia(req, res) {
   // Read-only activation context for the Client workbench: the same workspace root the
   // data routes resolve against, so the Client never hardcodes a path to decide whether
   // the current session belongs to this workspace.
-  const contextHandler = async (_req, res) => {
+  const contextHandler = async (req, res) => {
+    const meta = requestMetaOf(req)
     sendJson(res, 200, {
       root: workspaceRoot(),
       readOnly: options.readOnly === true,
+      scope: meta.scope === 'lan' ? 'lan' : 'local',
+      lanEnabled: meta.lanEnabled === true,
+      lanUrls: Array.isArray(meta.lanUrls) ? meta.lanUrls : [],
       ...(typeof options.workspaceId === 'string' && options.workspaceId !== '' ? { workspaceId: options.workspaceId } : {}),
     })
   }
@@ -1513,6 +1537,12 @@ async function handleMedia(req, res) {
     if (sessionId === null || sessionId === undefined || sessionId === '') return sendJson(res, 400, { error: 'missing session_id' })
     if (req.method === 'GET') return sendJson(res, 200, { active_project: activeProjects.get(sessionId) ?? null })
     if (req.method !== 'POST' && req.method !== 'PUT') return sendJson(res, 405, { error: 'method not allowed' })
+    // Moving the browsing selection is a local action: a LAN peer may read it
+    // (GET above) but must not change the local Orca state or prompt context.
+    const scope = requestScopeOf(req)
+    if (scope !== 'local') {
+      return sendJson(res, 403, { error: 'local_only', message: '该功能仅支持在本机 Orca 中操作' })
+    }
     let body
     try {
       body = await readJsonBody(req)
@@ -1523,7 +1553,7 @@ async function handleMedia(req, res) {
     if (projectId === null || projectId === undefined || projectId === '') {
       activeProjects.delete(sessionId)
       try {
-        await options.onActiveProjectChange?.(sessionId, null)
+        await options.onActiveProjectChange?.(sessionId, null, scope)
       } catch {
         // See above.
       }
@@ -1547,7 +1577,7 @@ async function handleMedia(req, res) {
     if (typeof body.file === 'string' && body.file !== '') record.file = body.file
     activeProjects.set(sessionId, record)
     try {
-      await options.onActiveProjectChange?.(sessionId, record)
+      await options.onActiveProjectChange?.(sessionId, record, scope)
     } catch {
       // Selection reporting is a convenience; the response is still authoritative.
     }
@@ -2077,7 +2107,7 @@ async function handleStorySaveRoute(req, res) {
     chapters: handleChapters,
     media: handleMedia,
     file: handleFile,
-    jobs: handleJobs,
+    jobs: (req, res) => handleJobs(req, res, requestScopeOf(req)),
     chatCommand: handleChatCommand,
     productionResult: handleProductionResult,
     voiceBindings: handleVoiceBindings,

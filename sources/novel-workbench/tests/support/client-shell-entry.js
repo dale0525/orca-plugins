@@ -241,7 +241,11 @@ function ensureWorkspaceRoot(sessionId, cwd) {
   let pending = workspaceRootPromises.get(key)
   if (!pending) {
     pending = fetchWorkspaceContext(sessionId)
-      .then((root) => {
+      .then((context) => {
+        // `fetchWorkspaceContext` returns the whole context value; the root is the
+        // one field this cache holds. Accept a bare string too so a caller that
+        // still hands one keeps working.
+        const root = typeof context === 'string' ? context : context && context.root
         cachedWorkspaceRoots.set(key, root)
         workspaceRootPromises.delete(key)
         return root

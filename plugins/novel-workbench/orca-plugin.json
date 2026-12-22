@@ -4,7 +4,7 @@
   "id": "novel-workbench",
   "publisher": "dale0525",
   "name": "网文创作工作台",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/novel-workbench",
   "description": "Novel Workbench 网文创作工作台桥接：托管本地工作台服务、在 Orca 内置浏览器分屏打开、桥接 Agent 派发并提供作品 MCP 工具。",
@@ -104,6 +104,13 @@
         "key": "enableLanReader",
         "title": "启用手机局域网阅读器（只读）",
         "description": "额外启动只读 HTTP 监听暴露 /novels 与 /novel-source 给 BookReader 手机端。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "enableLanAccess",
+        "title": "允许局域网访问",
+        "description": "默认关闭。开启后同一局域网内的手机、平板或另一台电脑可用局域网链接看稿与编辑；AI 写作派单、朱雀检测、MCP 与 Orca 桥接仍仅限本机。切换后自动重启工作台服务生效。",
         "type": "boolean",
         "default": false
       },

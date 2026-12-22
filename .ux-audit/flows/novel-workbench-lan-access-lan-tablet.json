@@ -1,0 +1,54 @@
+{
+  "name": "novel-workbench-lan-access-tablet",
+  "description": "Issue #10 平板视口抽检：局域网作品库与作品总览无布局阻塞。",
+  "targetType": "web",
+  "viewport": "tablet",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "平板打开局域网作品库",
+      "action": "goto",
+      "url": "{{lanUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏加载",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "云海仙宗"
+      },
+      "screenshot": "full",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "平板打开作品总览",
+      "action": "click",
+      "target": "打开 云海仙宗",
+      "screenshot": "none"
+    },
+    {
+      "name": "平板总览探针",
+      "action": "wait",
+      "ms": 600,
+      "expect": {
+        "visible": "卷与章 · 当前创作坐标"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    }
+  ]
+}

@@ -1,0 +1,165 @@
+{
+  "name": "novel-workbench-lan-access-lan-guards",
+  "description": "Issue #10 局域网仅本机入口优雅降级：故事连续性 AI 巡检、镜头板与生产、新建向导模式 A 与交给 Agent 深化均禁用并显示仅支持本机 Orca 提示。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开局域网工作台",
+      "action": "goto",
+      "url": "{{lanUrl}}/",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏加载",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "云海仙宗"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开云海仙宗",
+      "action": "click",
+      "target": "打开 云海仙宗",
+      "screenshot": "none"
+    },
+    {
+      "name": "进入镜头板与生产",
+      "action": "click",
+      "target": "镜头板分镜生产",
+      "screenshot": "none"
+    },
+    {
+      "name": "镜头板仅本机提示可见",
+      "action": "wait",
+      "ms": 800,
+      "expect": {
+        "visible": "仅支持在本机 Orca 中操作"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "模式 B 解析 Chat 指令按钮在页内",
+      "action": "assert",
+      "expect": {
+        "visible": "解析 Chat 指令"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "准备生成主按钮呈禁用态",
+      "action": "hover",
+      "target": "button.dn-btn-primary:has-text(\"准备生成（登记草稿）\"):disabled",
+      "screenshot": "full"
+    },
+    {
+      "name": "回到作品库",
+      "action": "click",
+      "target": "button[data-dn-crumb=\"library\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "打开新建作品向导",
+      "action": "click",
+      "target": "+ 新建作品",
+      "screenshot": "none"
+    },
+    {
+      "name": "填写立项灵感",
+      "action": "wait",
+      "ms": 400,
+      "expect": {
+        "visible": "在对话中开始立项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "输入一句话灵感",
+      "action": "fill",
+      "target": "textarea.dn-input",
+      "value": "一个关于云海仙宗的新故事，主角是陈砚舟",
+      "screenshot": "none"
+    },
+    {
+      "name": "模式 A 在对话中开始立项禁用并提示",
+      "action": "wait",
+      "ms": 300,
+      "expect": {
+        "visible": "仅支持在本机 Orca 中操作"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "切换到模式 B 模板",
+      "action": "click",
+      "target": "起手模式 B：题材模板",
+      "screenshot": "none"
+    },
+    {
+      "name": "应用剑修模板",
+      "action": "click",
+      "target": "应用模板 剑修求道 / 极于情极于剑",
+      "screenshot": "none"
+    },
+    {
+      "name": "跳到分卷与首章",
+      "action": "click",
+      "target": "4. 分卷与首章",
+      "screenshot": "none"
+    },
+    {
+      "name": "跳到预览与落盘",
+      "action": "click",
+      "target": "5. 预览与落盘",
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到交给 Agent 深化",
+      "action": "scroll",
+      "target": "[role=dialog]",
+      "direction": "down",
+      "amount": 1200,
+      "screenshot": "none"
+    },
+    {
+      "name": "交给 Agent 深化禁用并提示",
+      "action": "wait",
+      "ms": 400,
+      "expect": {
+        "visible": "交给 Agent 深化"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "关闭新建向导",
+      "action": "click",
+      "target": "button.dn-modal-close",
+      "screenshot": "none"
+    }
+  ]
+}

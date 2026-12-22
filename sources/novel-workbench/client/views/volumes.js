@@ -923,9 +923,11 @@ function VolumesView(props) {
                     ? '已发送到 ' + launched.bot + '（专题 Chat）；巡检由 subagent 按路由配置运行。'
                     : '已派发到作品仓 Agent；巡检由 subagent 按路由配置运行。')
                   : typeof onLaunch === 'function'
-                    ? (launched && launched.copied
-                      ? 'Orca 桥接不可用，指令已复制到剪贴板；请粘贴到 Orca Chat 执行。'
-                      : 'Orca 桥接不可用，且自动复制失败，请手动复制指令后执行。')
+                    ? (launched && launched.reason === 'local_only'
+                      ? (launched.message || '仅支持在本机 Orca 中操作')
+                      : launched && launched.copied
+                        ? 'Orca 桥接不可用，指令已复制到剪贴板；请粘贴到 Orca Chat 执行。'
+                        : 'Orca 桥接不可用，且自动复制失败，请手动复制指令后执行。')
                     : '已派发。请在 Orca Chat 中执行该指令；巡检由 subagent 按路由配置运行。',
                 routingNote: value.routing_note || story.routingNote,
                 lastRoutedWith: value.command ? value.command.routing : story.lastRoutedWith,
