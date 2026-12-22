@@ -31,7 +31,7 @@ import { createUxAuditTools, type SessionState, type UxAuditTools } from './mcp/
 
 const STATUS_BAR_ID = 'ux-audit-status'
 const DEACTIVATE_BUDGET_MS = 1_500
-const FALLBACK_VERSION = '0.2.1'
+const FALLBACK_VERSION = '0.2.2'
 
 /** The status bar reflects one of three states; a run in progress is the middle one. */
 export type Phase = 'idle' | 'active' | 'error'

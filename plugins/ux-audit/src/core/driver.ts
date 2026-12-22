@@ -97,7 +97,7 @@ export const PROBE_NAMES = [
 export type ProbeName = (typeof PROBE_NAMES)[number]
 
 /** The actions `ux_act` and flow steps can perform. */
-export const ACTION_NAMES = ['click', 'fill', 'select', 'press', 'scroll', 'hover', 'hotkey', 'swipe'] as const
+export const ACTION_NAMES = ['click', 'fill', 'select', 'press', 'scroll', 'hover', 'hotkey', 'swipe', 'read'] as const
 
 /** One accepted action name. */
 export type ActionName = (typeof ACTION_NAMES)[number]
@@ -237,12 +237,55 @@ export type ActionRequest = {
   readonly refresh?: boolean
 }
 
+/** Whitelisted read-only attributes and form state of one element. */
+export type ReadAttributes = {
+  readonly title: string | null
+  readonly role: string | null
+  readonly class: string | null
+  readonly href: string | null
+  readonly placeholder: string | null
+  readonly disabled: boolean | null
+  readonly checked: boolean | null
+  /** Current value; `[REDACTED]` for a password input, never the plaintext. */
+  readonly value: string | null
+  readonly aria: Record<string, string>
+  readonly data: Record<string, string>
+}
+
+/** Scroll and geometry metrics of one element (or the document scroll root). */
+export type ReadMetrics = {
+  readonly scrollTop: number
+  readonly scrollLeft: number
+  readonly scrollHeight: number
+  readonly scrollWidth: number
+  readonly clientHeight: number
+  readonly clientWidth: number
+  /** `Math.max(0, scrollHeight - clientHeight - scrollTop)` — how much is left to scroll down. */
+  readonly distanceToBottom: number
+}
+
+/** Structured read-only state without the address label. */
+export type ReadSnapshot = {
+  /** Full text, each field capped at the read limit; `truncated` when either was cut. */
+  readonly text: { readonly textContent: string; readonly innerText: string; readonly truncated: boolean }
+  readonly attributes: ReadAttributes
+  readonly metrics: ReadMetrics
+  readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly visible: boolean
+  readonly inViewport: boolean
+}
+
+/** What a `read` action returns: the state plus what was addressed (`document` for the root). */
+export type ReadState = { readonly target: string } & ReadSnapshot
+
 /** What one action resolved to and what changed. */
 export type ActionResult = {
   readonly target: string
   readonly changed: boolean
   /** Side observations, e.g. `keyboardOcclusion` after a mobile `fill`. */
   readonly observation?: Record<string, JsonValue>
+  /** Set only by the `read` action: the structured read-only state. */
+  readonly read?: ReadState
 }
 
 /** One screenshot request a driver understands. */

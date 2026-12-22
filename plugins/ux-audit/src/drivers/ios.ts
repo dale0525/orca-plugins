@@ -209,6 +209,12 @@ export class IosDriver implements AuditDriver {
   }
 
   async act(request: ActionRequest, elements: readonly ElementRef[], _call: DriverCallContext): Promise<ActionResult> {
+    if (request.action === 'read') {
+      throw new Error('ux_audit: iOS 驱动不支持结构化只读状态（read）；read 仅 Web/CDP 目标可用。')
+    }
+    if (request.action === 'scroll') {
+      throw new Error('ux_audit: iOS 驱动不支持滚轮滚动（含坐标 x/y）；请使用 swipe 或改用 Web/CDP 目标。')
+    }
     if (!this.hasIdb) throw new Error('ux_audit: iOS 交互需要安装 idb；当前仅有只读截屏与日志能力。')
     const udid = this.requireUdid()
     if (request.action === 'click' || request.action === 'fill') {

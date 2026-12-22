@@ -25,6 +25,7 @@ import type {
   Expectation,
   Finding,
   ProbeName,
+  ReadState,
 } from './driver.ts'
 import { PROBE_NAMES } from './driver.ts'
 
@@ -436,6 +437,7 @@ export const FLOW_ACTIONS = [
   'hover',
   'hotkey',
   'swipe',
+  'read',
   'rotate',
   'wait',
   'assert',
@@ -620,4 +622,6 @@ export type StepOutcome = {
   readonly inconclusive: { probe: string; reason: string; count: number }[]
   readonly shotPaths: string[]
   readonly reason?: string
+  /** Set when the step was a `read` action: the structured read-only state. */
+  readonly read?: ReadState
 }

@@ -137,11 +137,14 @@ test('consoleFindings drops blob:/data: aborts but keeps real failures', () => {
     { kind: 'requestfailed', text: 'net::ERR_ABORTED', url: 'blob:https://example.test/1' },
     { kind: 'requestfailed', text: 'net::ERR_ABORTED', url: 'data:application/octet-stream,AA' },
     { kind: 'requestfailed', text: 'net::ERR_FAILED', url: 'https://example.test/broken.js' },
-    { kind: 'console', text: 'Failed to load resource: 404', url: 'https://example.test/api' },
+    { kind: 'error', text: 'Failed to load resource: 404', url: 'https://example.test/api' },
   ]
   const findings = consoleFindings(events)
   assert.equal(findings.length, 2, 'the two real failures remain')
-  assert.ok(findings.every((finding) => !finding.detail.url.startsWith('blob:') && !finding.detail.url.startsWith('data:')))
+  assert.ok(findings.every((finding) => {
+    const url = String(finding.detail.url)
+    return !url.startsWith('blob:') && !url.startsWith('data:')
+  }))
 })
 
 test('focus: the walk stops as soon as a visited element recurs', () => {

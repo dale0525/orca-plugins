@@ -634,6 +634,12 @@ export class AndroidDriver implements AuditDriver {
   }
 
   async act(request: ActionRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<ActionResult> {
+    if (request.action === 'read') {
+      throw new Error('ux_audit: Android 原生驱动不支持结构化只读状态（read）；请在 Web/CDP 目标使用 read，或改用元素表与截屏。')
+    }
+    if (request.action === 'scroll' && (request.x !== undefined || request.y !== undefined)) {
+      throw new Error('ux_audit: Android 不支持按坐标派发滚轮（scroll + x/y）；请改用 scroll + direction/amount，或用 swipe 指定起点坐标。')
+    }
     if (request.action === 'press') {
       // A flow step names the key as `key`; `value` stays accepted so a 0.1.0 flow keeps working.
       const keyName = request.key ?? request.value ?? ''

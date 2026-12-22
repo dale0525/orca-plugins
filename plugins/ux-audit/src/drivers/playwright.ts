@@ -71,6 +71,7 @@ import type {
   OpenTarget,
   ProbeName,
   ProbeOptions,
+  ReadSnapshot,
   ProbeReport,
   StressOutcome,
   StressRequest,
@@ -79,6 +80,15 @@ import type {
   ViewportRequest,
 } from '../core/driver.ts'
 import { MAX_ELEMENTS_PER_TABLE } from '../core/driver.ts'
+import {
+  elementWheelPointScript,
+  MAX_READ_TEXT_CHARS,
+  offsetsChanged,
+  readStateScript,
+  scrollOffsetsAtPointScript,
+  settleFrameScript,
+  STABLE_FRAME_TIMEOUT_MS,
+} from '../core/dom-scripts.ts'
 import {
   attachConsoleListeners,
   consoleFindings,
@@ -103,6 +113,9 @@ const activeNamedProfiles = new Set<string>()
 
 /** Replay misses kept per run; enough to name what is missing without flooding a tool result. */
 const MAX_REPLAY_MISSES = 50
+
+/** Bounded wait for a wheel to move any scroll offset before the action reports `changed`; never an error on expiry. */
+const WHEEL_SETTLE_TIMEOUT_MS = 500
 
 /**
  * Largest request body the replay normaliser will decode.
@@ -386,7 +399,7 @@ export class PlaywrightDriver implements AuditDriver {
       clipScreenshot: true,
       viewportResize: true,
       probes: this.activeProbes(),
-      actions: ['click', 'fill', 'select', 'press', 'scroll', 'hover', 'hotkey', 'swipe'],
+      actions: ['click', 'fill', 'select', 'press', 'scroll', 'hover', 'hotkey', 'swipe', 'read'],
       stressModes: ['rapid-click', 'long-input', 'empty-submit'],
       networkCounting: true,
     }
@@ -783,12 +796,14 @@ export class PlaywrightDriver implements AuditDriver {
 
   async act(request: ActionRequest, elements: readonly ElementRef[], _call: DriverCallContext): Promise<ActionResult> {
     const page = this.requirePage()
+    if (request.action === 'read') return await this.readAction(page, request, elements)
     if (request.action === 'hotkey') {
       if (request.keys === undefined || request.keys.length === 0) {
         throw new Error('ux_audit: hotkey needs a keys array, e.g. ["Control","a"].')
       }
       const keys = normalizeHotkeyKeys(request.keys)
       await page.keyboard.press(keys.join('+'))
+      await this.waitStableFrame(page)
       await this.refreshDescriptor()
       return { target: `hotkey:${keys.join('+')}`, changed: true }
     }
@@ -802,12 +817,14 @@ export class PlaywrightDriver implements AuditDriver {
       await page.mouse.down()
       await page.mouse.move(to.x, to.y, { steps: 10 })
       await page.mouse.up()
+      await this.waitStableFrame(page)
       await this.refreshDescriptor()
       return { target: `swipe:${request.direction ?? 'up'}`, changed: true }
     }
     const action = request.action
     if (action === 'select') {
       const selected = await performAction(page, 'select', targetOf(request.target), request.value, elements, request.optionIndex)
+      await this.waitStableFrame(page)
       await this.refreshDescriptor()
       return { target: selected.target, changed: selected.changed }
     }
@@ -828,6 +845,7 @@ export class PlaywrightDriver implements AuditDriver {
       const point = this.pointToViewport(request.x, request.y)
       if (action === 'click') await page.mouse.click(point.x, point.y)
       else await page.mouse.move(point.x, point.y)
+      await this.waitStableFrame(page)
       await this.refreshDescriptor()
       const changed = action === 'click' ? (await page.content()) !== before : false
       return { target: `${action}:(${request.x},${request.y})`, changed }
@@ -836,22 +854,71 @@ export class PlaywrightDriver implements AuditDriver {
     // against 0.1.0 keeps working.
     const actionValue = action === 'press' ? (request.key ?? request.value) : request.value
     const result = await performAction(page, action, targetOf(request.target), actionValue, elements)
+    await this.waitStableFrame(page)
     await this.refreshDescriptor()
     return { target: result.target, changed: result.changed }
   }
 
   /**
-   * Scroll the page, or one container, and report whether anything actually moved.
+   * Wait one bounded double-rAF frame after a web/CDP interaction.
    *
-   * A `scroll` step with a target but no direction keeps the 0.1.0 behaviour (bring the element
-   * into view). With a direction or an amount it scrolls that container; without a target it
-   * scrolls the document through the wheel, which is the only way to scroll the window of a page
-   * that scrolls a nested element.
+   * The element table is read right after `act`; for a sync or single-frame DOM update the paint
+   * has not happened yet without this, so the table showed the previous tick. The timeout keeps a
+   * throttled/background tab from stalling the call.
+   *
+   * @param page - the live page.
+   */
+  private async waitStableFrame(page: PwPage): Promise<void> {
+    await page.evaluate(settleFrameScript, STABLE_FRAME_TIMEOUT_MS)
+  }
+
+  /**
+   * Structured read-only state for one element, or the document scroll root when target is omitted.
+   *
+   * Uses the same target resolution as every other action and a fixed page-side script: no
+   * caller-supplied code is ever evaluated, so the action stays deterministic and read-only.
+   *
+   * @param page - the live page.
+   * @param request - the read request (optional target).
+   * @param elements - the run's last element table.
+   * @returns the read state with `changed: false`.
+   */
+  private async readAction(
+    page: PwPage,
+    request: ActionRequest,
+    elements: readonly ElementRef[],
+  ): Promise<ActionResult> {
+    const options = { textLimit: MAX_READ_TEXT_CHARS, documentRoot: request.target === undefined }
+    let target: string
+    let snapshot: ReadSnapshot
+    if (request.target === undefined) {
+      target = 'document'
+      snapshot = await page.locator(':root').first().evaluate(readStateScript, options)
+    } else {
+      const rawTarget = targetOf(request.target)
+      if (rawTarget === undefined) throw new Error('ux_audit: read target could not be read.')
+      const resolved = await resolveTarget(page, rawTarget, elements)
+      target = resolved.label
+      snapshot = await resolved.locator.evaluate(readStateScript, options)
+    }
+    await this.refreshDescriptor()
+    return { target, changed: false, read: { target, ...snapshot } }
+  }
+
+  /**
+   * Scroll the page or a container through a real mouse wheel and report whether any scroll
+   * offset moved.
+   *
+   * `x`/`y` (screenshot pixels, mapped to viewport CSS pixels) wheel at that point. A `target` is
+   * first scrolled into view and then receives the wheel at its visible hit centre — which covers
+   * both a scrollable container and a non-scrolling overlay/button whose `onWheel` handler
+   * forwards the gesture. A target whose own `scrollTop` does not change is never an error, and a
+   * `target` with no direction/amount keeps its 0.1.0 bring-into-view behaviour.
    *
    * @param page - the live page.
    * @param request - the scroll request.
    * @param elements - the run's last element table.
-   * @returns what was addressed and whether the offset changed.
+   * @returns what was addressed and whether any scroll offset changed.
    */
   private async scrollAction(
     page: PwPage,
@@ -861,15 +928,23 @@ export class PlaywrightDriver implements AuditDriver {
     const direction = request.direction ?? 'down'
     const delta = scrollDelta(direction, request.amount ?? 400)
     if (request.target === undefined) {
-      const before = await this.scrollOffset(page)
-      const size = page.viewportSize() ?? this.viewport
-      await page.mouse.move(Math.round(size.width / 2), Math.round(size.height / 2))
-      await page.mouse.wheel(delta.x, delta.y)
-      // The wheel is delivered to the compositor, so the offset and the `scroll` event follow a
-      // few frames later; reading it straight away always reported `changed: false`.
-      const after = await this.settleScroll(page, before)
+      if ((request.x === undefined) !== (request.y === undefined)) {
+        throw new Error('ux_audit: scroll needs both "x" and "y" together, or neither.')
+      }
+      let point: { x: number; y: number }
+      let label: string
+      if (request.x !== undefined && request.y !== undefined) {
+        point = this.pointToViewport(request.x, request.y)
+        label = `wheel:(${request.x},${request.y})`
+      } else {
+        const size = page.viewportSize() ?? this.viewport
+        point = { x: Math.round(size.width / 2), y: Math.round(size.height / 2) }
+        label = `scroll:${direction}`
+      }
+      const changed = await this.wheelAt(page, point, delta)
+      await this.waitStableFrame(page)
       await this.refreshDescriptor()
-      return { target: `scroll:${direction}`, changed: after.x !== before.x || after.y !== before.y }
+      return { target: label, changed }
     }
     const target = targetOf(request.target)
     if (target === undefined) throw new Error('ux_audit: scroll target could not be read.')
@@ -879,11 +954,77 @@ export class PlaywrightDriver implements AuditDriver {
       await this.refreshDescriptor()
       return { target: label, changed: false }
     }
-    const before = await locator.evaluate((element) => ({ x: element.scrollLeft, y: element.scrollTop }))
-    await locator.evaluate((element, step: { x: number; y: number }) => element.scrollBy(step.x, step.y), delta)
-    const after = await locator.evaluate((element) => ({ x: element.scrollLeft, y: element.scrollTop }))
+    const point = await locator.evaluate(elementWheelPointScript)
+    if (point === null) {
+      throw new Error(`ux_audit: "${label}" has no visible area in the viewport to dispatch a wheel at.`)
+    }
+    const changed = await this.wheelAt(page, point, delta)
+    await this.waitStableFrame(page)
     await this.refreshDescriptor()
-    return { target: label, changed: after.x !== before.x || after.y !== before.y }
+    return { target: label, changed }
+  }
+
+  /** Move the pointer to a viewport point, dispatch the wheel, and report whether anything scrolled. */
+  private async wheelAt(
+    page: PwPage,
+    point: { x: number; y: number },
+    delta: { x: number; y: number },
+  ): Promise<boolean> {
+    const before = await page.evaluate(scrollOffsetsAtPointScript, point)
+    await this.dispatchWheel(page, point, delta)
+    const after = await this.settleWheel(page, point, before)
+    return offsetsChanged(before, after)
+  }
+
+  /**
+   * Dispatch one real wheel event at a viewport point.
+   *
+   * CDP targets go through `Input.dispatchMouseEvent` (`mouseWheel`) on the persistent session;
+   * a web run uses Playwright's `mouse.wheel`, which drives the same compositor input path.
+   */
+  private async dispatchWheel(
+    page: PwPage,
+    point: { x: number; y: number },
+    delta: { x: number; y: number },
+  ): Promise<void> {
+    await page.mouse.move(point.x, point.y)
+    if (this.kind === 'cdp' && this.emulation !== undefined) {
+      await this.emulation.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel',
+        x: point.x,
+        y: point.y,
+        deltaX: delta.x,
+        deltaY: delta.y,
+      })
+      return
+    }
+    await page.mouse.wheel(delta.x, delta.y)
+  }
+
+  /**
+   * Wait, bounded, for the wheel to move any offset at the point.
+   *
+   * A non-scrolling overlay never moves an offset; the loop then returns the last snapshot after
+   * the bound (so `changed` stays false) without turning that into an error.
+   */
+  private async settleWheel(
+    page: PwPage,
+    point: { x: number; y: number },
+    before: readonly number[],
+    timeoutMs = WHEEL_SETTLE_TIMEOUT_MS,
+  ): Promise<number[]> {
+    const deadline = Date.now() + timeoutMs
+    let current: number[] = [...before]
+    while (Date.now() < deadline) {
+      current = await page.evaluate(scrollOffsetsAtPointScript, point)
+      if (offsetsChanged(before, current)) {
+        // One more tick, so the `scroll` handler has run before the next step asserts on it.
+        await page.waitForTimeout(50)
+        return await page.evaluate(scrollOffsetsAtPointScript, point)
+      }
+      await page.waitForTimeout(50)
+    }
+    return current
   }
 
   async stress(
@@ -1126,38 +1267,6 @@ export class PlaywrightDriver implements AuditDriver {
     await session.send('Emulation.setTouchEmulationEnabled', touch
       ? { enabled: true, maxTouchPoints: 5 }
       : { enabled: false })
-  }
-
-  /** The window's current scroll offset. */
-  private scrollOffset(page: PwPage): Promise<{ x: number; y: number }> {
-    return page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))
-  }
-
-  /**
-   * Wait, bounded, for a wheel to move the window.
-   *
-   * @param page - the live page.
-   * @param before - the offset read before the wheel.
-   * @param timeoutMs - how long to keep looking.
-   * @returns the offset once it moved, or the last reading when it never did.
-   */
-  private async settleScroll(
-    page: PwPage,
-    before: { x: number; y: number },
-    timeoutMs = 500,
-  ): Promise<{ x: number; y: number }> {
-    const deadline = Date.now() + timeoutMs
-    let current = before
-    while (Date.now() < deadline) {
-      current = await this.scrollOffset(page)
-      if (current.x !== before.x || current.y !== before.y) {
-        // One more tick, so the `scroll` handler has run before the next step asserts on it.
-        await page.waitForTimeout(50)
-        return current
-      }
-      await page.waitForTimeout(50)
-    }
-    return current
   }
 
   private requirePage(): PwPage {

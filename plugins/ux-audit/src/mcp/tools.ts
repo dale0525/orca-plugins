@@ -28,6 +28,7 @@ import { basename, extname, join, resolve } from 'node:path'
 import type { UxAuditConfig } from '../core/config.ts'
 import type {
   ActionName,
+  ActionResult,
   AuditDriver,
   CaptureResult,
   ColorScheme,
@@ -79,7 +80,7 @@ export const INSTRUCTIONS = [
   'Every ux_open creates a new isolated run with its own temporary browser profile; name the run with runId as soon as more than one is open, since a call that omits runId while several runs are live is an error.',
   'Pass profileName to reuse one persistent profile across runs (e.g. to keep a login); omit it to get a throwaway profile that is deleted when the run closes.',
   'Address elements by their index in that table, by visible text, or by screenshot pixel coordinates via x/y.',
-  'ux_act refreshes the element table; indices from an older table may be stale.',
+  'ux_act refreshes the element table; indices from an older table may be stale. Use action "read" for structured read-only state (full text, attributes, scroll metrics) instead of evaluating JS.',
   'Probes the driver cannot decide come back under "inconclusive", never as a silent pass.',
   'ux_run_flow replays inline steps or a flowPath file; pass vars to fill {{placeholders}} in either form. ux_run_suite runs a directory of flow files as an isolated regression suite.',
   'networkMode "record" saves a sanitized HAR (cookies, tokens and credentials are stripped); networkMode "replay" serves the run from that HAR with no network at all, and any unrecorded request is reported in replayMisses as a failure.',
@@ -498,27 +499,34 @@ export const MCP_TOOLS: readonly McpTool[] = [
   {
     name: 'ux_act',
     description:
-      'Perform one action on the target — click, fill, select an option, press a key, scroll, hover, hotkey, or swipe — '
+      'Perform one action on the target — click, fill, select an option, press a key, scroll, hover, hotkey, swipe, or read — '
       + 'then return the updated element table and a screenshot. Address the element by its index in the last element '
       + 'table, by visible text, or by screenshot pixel coordinates via x/y (click/hover, any platform). `scroll` without '
-      + 'a target scrolls the page; with a target and a direction/amount it scrolls that container.',
+      + 'a target wheels the page at its centre; with x/y it wheels at that converted point; with a target it scrolls the '
+      + 'element into view and wheels at its visible centre, so scrollable containers and non-scrolling onWheel overlays '
+      + 'both receive a real wheel (a non-scrolling target is not an error). `read` returns structured read-only state for '
+      + 'the target (or the document scroll root when omitted): full textContent/innerText capped with `truncated`, '
+      + 'whitelisted attributes/state (password values redacted), scroll metrics incl. `distanceToBottom`, `rect`, '
+      + '`visible` and `inViewport`; no JS expression evaluation. `settleMs` (0..10000) waits after the action before the '
+      + 'element table is re-read; web/CDP also waits a bounded double-rAF frame so one-tick updates show up by default.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         runId: { type: 'string', description: 'Run to act on; defaults to the only active run.' },
         action: { type: 'string', enum: [...ACTION_NAMES], description: 'The action to perform.' },
-        target: { type: 'string', description: 'Element index from the last table, or visible text / CSS selector. Not used by press/hotkey/swipe-by-coordinates/page scroll.' },
+        target: { type: 'string', description: 'Element index from the last table, or visible text / CSS selector. Not used by press/hotkey/swipe-by-coordinates/page scroll. Omitted by read to read the document root.' },
         value: { type: 'string', description: 'Text for fill, option value or label for select, key name for press (e.g. Tab, Enter).' },
         key: { type: 'string', description: 'Key name for press, e.g. "Enter"; takes precedence over value.' },
-        x: { type: 'integer', description: 'Screenshot pixel X (fallback addressing for click/swipe start).' },
-        y: { type: 'integer', description: 'Screenshot pixel Y (fallback addressing for click/swipe start).' },
+        x: { type: 'integer', description: 'Screenshot pixel X (fallback addressing for click/swipe start, or the wheel point for scroll).' },
+        y: { type: 'integer', description: 'Screenshot pixel Y (fallback addressing for click/swipe start, or the wheel point for scroll).' },
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Direction for scroll (default down) / swipe (default up).' },
         amount: { type: 'integer', description: 'Pixels for scroll (default 400), or distance for swipe (default 300).' },
         keys: { type: 'array', items: { type: 'string' }, description: 'Key combo for hotkey, e.g. ["cmd","w"].' },
         durationMs: { type: 'integer', description: 'Swipe duration in milliseconds.' },
         optionIndex: { type: 'integer', minimum: 0, description: 'select 动作按位置选择选项时的下标（从 0 开始）。' },
         refresh: { type: 'boolean', description: '动作后强制刷新元素树。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '动作后等待的毫秒数（0..10000），在重新读取元素表之前生效；默认 0。' },
       },
       required: ['action'],
     },
@@ -1032,6 +1040,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const keys = stringArrayValue(args.keys, '"keys"')
     const optionIndex = nonNegativeIntegerArg(args, 'optionIndex')
     const refresh = booleanArg(args, 'refresh')
+    const settleMs = settleMsArg(args)
     const { result, run, saved } = await session.exclusive(runId, async (active) => {
       const outcome = await active.driver.act({
         action: action as ActionName,
@@ -1047,6 +1056,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(optionIndex === undefined ? {} : { optionIndex }),
         ...(refresh === true ? { refresh: true } : {}),
       }, active.elements, call)
+      // Settle after the action and before the element-table sample, so a one-tick DOM/scroll
+      // update is in the returned snapshot instead of one beat behind.
+      await settleDelay(settleMs)
       const snapshot = await active.driver.readElements(call, { refresh: refresh === true })
       active.elements = snapshot.elements
       active.tree = snapshot
@@ -1063,6 +1075,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       elements: run.elements,
       elementsTruncated: run.tree.truncated,
       ...(result.observation === undefined ? {} : { observation: result.observation }),
+      ...(result.read === undefined ? {} : { read: result.read }),
       ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
       ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
       ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
@@ -1112,8 +1125,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     call: DriverCallContext,
     findings: Finding[],
     inconclusive: InconclusiveItem[],
-  ): Promise<void> {
+  ): Promise<ActionResult | undefined> {
     const driver = run.driver
+    let acted: ActionResult | undefined
     if (step.action === 'goto') {
       if (step.url === undefined) throw new Error('goto needs a url')
       if (driver.goto === undefined) throw new Error(`${driver.kind} does not support goto`)
@@ -1136,7 +1150,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         throw new Error('assert needs an expect block or a probe list')
       }
     } else {
-      await driver.act({
+      acted = await driver.act({
         action: step.action as ActionName,
         ...(step.target === undefined ? {} : { target: String(step.target) }),
         ...(step.value === undefined ? {} : { value: step.value }),
@@ -1160,6 +1174,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       findings.push(...report.findings)
       inconclusive.push(...report.inconclusive)
     }
+    return acted
   }
 
   /** Run every step of one flow against one run. */
@@ -1206,10 +1221,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const stepInconclusive: InconclusiveItem[] = []
       const stepShotPaths: string[] = []
       let reason: string | undefined
+      let stepResult: ActionResult | undefined
       const refreshTree = step.refreshTree ?? true
 
       try {
-        await runFlowStep(active, step, call, stepFindings, stepInconclusive)
+        stepResult = await runFlowStep(active, step, call, stepFindings, stepInconclusive)
       } catch (error) {
         reason = error instanceof Error ? error.message : String(error)
       }
@@ -1240,6 +1256,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         inconclusive: stepInconclusive,
         shotPaths: stepShotPaths,
         ...(reason === undefined ? {} : { reason }),
+        ...(stepResult?.read === undefined ? {} : { read: stepResult.read }),
       })
       findings.push(...stepFindings)
       inconclusive.push(...stepInconclusive)
