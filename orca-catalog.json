@@ -2329,6 +2329,42 @@
       ],
       "releases": [
         {
+          "version": "0.2.2",
+          "commit": "fa1d67ef4343f4638eb08b56d5fa72c6e8862eec",
+          "contentHash": "b037a3047257ff4a0366a9d8cd0bc1f04ff26c51fdd31db68fea5c00ff19320e",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "UX 审计工具 (UX Audit)",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "UX 审计：查看 MCP 服务与会话状态"
+            },
+            {
+              "kind": "commands",
+              "name": "UX 审计：关闭全部审计会话并释放浏览器"
+            },
+            {
+              "kind": "commands",
+              "name": "UX 审计：重启本地 MCP HTTP 服务"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "UX 审计"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "ux-audit",
+              "detail": "http://127.0.0.1:41741/mcp"
+            }
+          ],
+          "capabilities": [
+            "settings:own",
+            "notifications:show"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.2.1",
           "commit": "bc02919de970b8a0b29e635696c448d69a5bc116",
           "contentHash": "321f4227520f83211e006f6caf51b619de9d340f88a6edeac6e098b852f3103e",
