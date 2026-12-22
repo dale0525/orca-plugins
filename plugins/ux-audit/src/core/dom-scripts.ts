@@ -74,9 +74,11 @@ export function readStateScript(element: Element, options: ReadScriptOptions): R
   const truncated = textContentFull.length > limit || innerTextFull.length > limit
 
   const attributeOf = (name: string): string | null => root.getAttribute(name)
+  // `Element.getAttributeNames` is universal in the browsers this drives; the fallback walks the
+  // real `NamedNodeMap` entries (never `Object.keys`, whose numeric indices are not names).
   const rawNames = typeof root.getAttributeNames === 'function'
     ? root.getAttributeNames()
-    : Object.keys((root as unknown as { attributes?: Record<string, string> }).attributes ?? {})
+    : Array.from(root.attributes).map((attribute) => attribute.name)
   const aria: Record<string, string> = {}
   const data: Record<string, string> = {}
   for (const name of [...rawNames].sort()) {
@@ -144,38 +146,74 @@ export function elementWheelPointScript(element: Element): { x: number; y: numbe
   return { x: (left + right) / 2, y: (top + bottom) / 2 }
 }
 
+/** One addressed element and its scroll offsets in a wheel snapshot. */
+export type ScrollOffsetEntry = {
+  /** Stable-ish identity of the element within this chain (tag + id/first class, then an ordinal). */
+  readonly key: string
+  readonly left: number
+  readonly top: number
+}
+
 /**
  * Scroll offsets of the hit element, its ancestors and the window at one viewport point.
  *
  * Captured before and after a wheel so `changed` reflects whatever actually scrolled (an inner
- * container, the window, or nothing at all for a non-scrolling overlay).
+ * container, the window, or nothing at all for a non-scrolling overlay). Each entry carries an
+ * identity key so a re-rendered chain of a different length is compared element to element
+ * instead of by position.
  *
  * @param point - viewport CSS pixel point.
- * @returns the flat offset list.
+ * @returns the offset entries.
  */
-export function scrollOffsetsAtPointScript(point: { x: number; y: number }): number[] {
-  const offsets: number[] = []
+export function scrollOffsetsAtPointScript(point: { x: number; y: number }): ScrollOffsetEntry[] {
+  const identityOf = (element: Element): string => {
+    const tag = (element.tagName ?? '').toLowerCase()
+    const id = element.getAttribute('id')
+    if (id !== null && id !== '') return `${tag}#${id}`
+    const cls = element.getAttribute('class')
+    const first = cls === null ? '' : (cls.trim().split(/\s+/u)[0] ?? '')
+    return first === '' ? tag : `${tag}.${first}`
+  }
+  const entries: ScrollOffsetEntry[] = []
+  const ordinals = new Map<string, number>()
   let current: Element | null = document.elementFromPoint(point.x, point.y)
   while (current !== null) {
     const node = current as HTMLElement
-    offsets.push(Number.isFinite(node.scrollLeft) ? node.scrollLeft : 0)
-    offsets.push(Number.isFinite(node.scrollTop) ? node.scrollTop : 0)
+    const base = identityOf(current)
+    const ordinal = ordinals.get(base) ?? 0
+    ordinals.set(base, ordinal + 1)
+    entries.push({
+      key: ordinal === 0 ? base : `${base}~${ordinal}`,
+      left: Number.isFinite(node.scrollLeft) ? node.scrollLeft : 0,
+      top: Number.isFinite(node.scrollTop) ? node.scrollTop : 0,
+    })
     current = current.parentElement
   }
-  offsets.push(window.scrollX, window.scrollY)
-  return offsets
+  entries.push({ key: 'window', left: window.scrollX, top: window.scrollY })
+  return entries
 }
 
 /**
  * Whether two scroll-offset snapshots differ.
  *
+ * Entries are matched by identity, not by position: a re-render that adds or drops a wrapper can
+ * change the chain length without any scroll moving, and that must not report `changed: true`.
+ *
  * @param before - snapshot before the wheel.
  * @param after - snapshot after the wheel.
- * @returns true when any offset moved (or the chain shape changed).
+ * @returns true only when a matched element/window offset actually moved.
  */
-export function offsetsChanged(before: readonly number[], after: readonly number[]): boolean {
-  if (before.length !== after.length) return true
-  return before.some((value, index) => value !== after[index])
+export function offsetsChanged(
+  before: readonly ScrollOffsetEntry[],
+  after: readonly ScrollOffsetEntry[],
+): boolean {
+  const previous = new Map<string, ScrollOffsetEntry>()
+  for (const entry of before) previous.set(entry.key, entry)
+  for (const entry of after) {
+    const match = previous.get(entry.key)
+    if (match !== undefined && (match.left !== entry.left || match.top !== entry.top)) return true
+  }
+  return false
 }
 
 /**

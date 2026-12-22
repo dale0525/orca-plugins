@@ -559,7 +559,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
       + 'or a `flowPath` JSON file; without a runId a flow file gets its own isolated run that is closed at the end. '
       + '`vars` fills {{placeholders}} in either form. Every step screenshot is written to disk; only the last few are '
       + 'inlined. Stops at the first failure unless stopOnFailure is false. Steps support goto, viewport, colorScheme, '
-      + 'click/fill/select/press/scroll/hover/hotkey/swipe, rotate, wait and assert.',
+      + 'click/fill/select/press/scroll/hover/hotkey/swipe/read, rotate, wait and assert; a read step carries its '
+      + 'structured state on that step\'s `read` field.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

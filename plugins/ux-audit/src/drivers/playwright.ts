@@ -86,6 +86,7 @@ import {
   offsetsChanged,
   readStateScript,
   scrollOffsetsAtPointScript,
+  type ScrollOffsetEntry,
   settleFrameScript,
   STABLE_FRAME_TIMEOUT_MS,
 } from '../core/dom-scripts.ts'
@@ -116,6 +117,15 @@ const MAX_REPLAY_MISSES = 50
 
 /** Bounded wait for a wheel to move any scroll offset before the action reports `changed`; never an error on expiry. */
 const WHEEL_SETTLE_TIMEOUT_MS = 500
+
+/**
+ * Hard wall-clock cap for the post-action frame wait, enforced in Node.
+ *
+ * The page-side timer cannot be trusted as the bound: a hidden/background tab throttles page
+ * timers (roughly 1s, or far more under intensive throttling). Node timers are not throttled, so
+ * this is what guarantees the action cannot be dragged out by the page.
+ */
+export const STABLE_FRAME_NODE_TIMEOUT_MS = 120
 
 /**
  * Largest request body the replay normaliser will decode.
@@ -869,7 +879,22 @@ export class PlaywrightDriver implements AuditDriver {
    * @param page - the live page.
    */
   private async waitStableFrame(page: PwPage): Promise<void> {
-    await page.evaluate(settleFrameScript, STABLE_FRAME_TIMEOUT_MS)
+    // The page-side wait is a hint; the real bound is the Node timer below. A destroyed or closed
+    // page (navigation during the action) must not fail the action itself: the table read after it
+    // is best-effort too, and `act` already did its work.
+    const inPage = page.evaluate(settleFrameScript, STABLE_FRAME_TIMEOUT_MS).then(
+      () => undefined,
+      () => undefined,
+    )
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const nodeBound = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, STABLE_FRAME_NODE_TIMEOUT_MS)
+    })
+    try {
+      await Promise.race([inPage, nodeBound])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 
   /**
@@ -1010,11 +1035,11 @@ export class PlaywrightDriver implements AuditDriver {
   private async settleWheel(
     page: PwPage,
     point: { x: number; y: number },
-    before: readonly number[],
+    before: readonly ScrollOffsetEntry[],
     timeoutMs = WHEEL_SETTLE_TIMEOUT_MS,
-  ): Promise<number[]> {
+  ): Promise<ScrollOffsetEntry[]> {
     const deadline = Date.now() + timeoutMs
-    let current: number[] = [...before]
+    let current: ScrollOffsetEntry[] = [...before]
     while (Date.now() < deadline) {
       current = await page.evaluate(scrollOffsetsAtPointScript, point)
       if (offsetsChanged(before, current)) {

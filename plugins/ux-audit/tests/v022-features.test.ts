@@ -26,15 +26,17 @@ import { ACTION_NAMES } from '../src/core/driver.ts'
 import {
   elementWheelPointScript,
   MAX_READ_TEXT_CHARS,
+  offsetsChanged,
   readStateScript,
   scrollOffsetsAtPointScript,
   settleFrameScript,
+  type ScrollOffsetEntry,
 } from '../src/core/dom-scripts.ts'
 import { validateFlowSteps } from '../src/core/flow.ts'
 import type { PwLocator, PwPage } from '../src/core/playwright-loader.ts'
 import { AndroidDriver } from '../src/drivers/android.ts'
 import { IosDriver } from '../src/drivers/ios.ts'
-import { PlaywrightDriver } from '../src/drivers/playwright.ts'
+import { PlaywrightDriver, STABLE_FRAME_NODE_TIMEOUT_MS } from '../src/drivers/playwright.ts'
 import { createUxAuditTools, MCP_TOOLS } from '../src/mcp/tools.ts'
 
 const CALL: DriverCallContext = { signal: new AbortController().signal }
@@ -170,9 +172,17 @@ type ScrollPageRecorder = {
   wheels: { x: number; y: number }[]
   scrollIntoViews: number
   evaluates: string[]
-  offsets: number[]
+  offsets: ScrollOffsetEntry[]
   settled: boolean
   onWheel?: (x: number, y: number) => void
+}
+
+/** A wheel snapshot: a scrollable container and the window, matched by identity. */
+function wheelSnapshot(top: number, windowLeft = 0, windowTop = 0): ScrollOffsetEntry[] {
+  return [
+    { key: 'div.list', left: 0, top },
+    { key: 'window', left: windowLeft, top: windowTop },
+  ]
 }
 
 function scrollPage(recorder: ScrollPageRecorder, options: {
@@ -270,16 +280,16 @@ function scrollPage(recorder: ScrollPageRecorder, options: {
   return page
 }
 
-function newScrollRecorder(offsets: number[] = [0, 0]): ScrollPageRecorder {
+function newScrollRecorder(offsets: ScrollOffsetEntry[] = wheelSnapshot(0)): ScrollPageRecorder {
   return { moves: [], wheels: [], scrollIntoViews: 0, evaluates: [], offsets, settled: false }
 }
 
 test('scroll with x/y moves the mouse to the mapped viewport point and wheels there', async () => {
   const subject = playwrightDriver()
-  const recorder = newScrollRecorder([0, 0])
+  const recorder = newScrollRecorder()
   // Simulate a scrollable container under the point: its offset changes after the wheel.
   recorder.onWheel = () => {
-    recorder.offsets = [0, 120]
+    recorder.offsets = wheelSnapshot(120)
   }
   inject(subject, {
     page: scrollPage(recorder),
@@ -298,9 +308,9 @@ test('scroll with x/y moves the mouse to the mapped viewport point and wheels th
 
 test('scroll with a target wheels at the visible hit centre and covers a scrolling container', async () => {
   const subject = playwrightDriver()
-  const recorder = newScrollRecorder([0, 0])
+  const recorder = newScrollRecorder()
   recorder.onWheel = () => {
-    recorder.offsets = [0, 200]
+    recorder.offsets = wheelSnapshot(200)
   }
   const elements: readonly ElementRef[] = [
     { index: 0, role: 'list', name: '列表', selector: '#list', ref: '[data-ux-idx="1"]', rect: { x: 0, y: 0, width: 200, height: 400 } },
@@ -320,7 +330,7 @@ test('scroll with a target wheels at the visible hit centre and covers a scrolli
 
 test('a non-scrolling target still receives the wheel (onWheel forwarding) without an error', async () => {
   const subject = playwrightDriver()
-  const recorder = newScrollRecorder([0, 0])
+  const recorder = newScrollRecorder()
   const forwarded: { x: number; y: number }[] = []
   recorder.onWheel = (x, y) => {
     forwarded.push({ x, y })
@@ -341,7 +351,7 @@ test('a non-scrolling target still receives the wheel (onWheel forwarding) witho
 
 test('scroll with a target that has no visible area explains the miss', async () => {
   const subject = playwrightDriver()
-  const recorder = newScrollRecorder([0, 0])
+  const recorder = newScrollRecorder()
   const elements: readonly ElementRef[] = [
     { index: 0, role: 'button', name: '隐藏', selector: '#hidden', ref: '[data-ux-idx="1"]', rect: { x: 0, y: 0, width: 10, height: 10 } },
   ]
@@ -366,15 +376,74 @@ test('elementWheelPointScript clips to the viewport and returns null with no vis
   })
 })
 
-test('scrollOffsetsAtPointScript snapshots the hit element, its ancestors and the window', () => {
-  const parent = { scrollLeft: 5, scrollTop: 7, parentElement: null } as unknown as Element
-  const hit = { scrollLeft: 1, scrollTop: 2, parentElement: parent } as unknown as Element
+function fakeScrollNode(tag: string, id: string, left: number, top: number, parent: Element | null): Element {
+  return {
+    tagName: tag,
+    getAttribute(name: string) {
+      return name === 'id' ? id : null
+    },
+    scrollLeft: left,
+    scrollTop: top,
+    parentElement: parent,
+  } as unknown as Element
+}
+
+test('scrollOffsetsAtPointScript snapshots the hit element, its ancestors and the window by identity', () => {
+  const parent = fakeScrollNode('MAIN', 'parent', 5, 7, null)
+  const hit = fakeScrollNode('DIV', 'hit', 1, 2, parent)
   withDomGlobals({
     document: { elementFromPoint: () => hit },
     window: { innerWidth: 800, innerHeight: 600, scrollX: 3, scrollY: 4 },
   }, () => {
-    assert.deepEqual(scrollOffsetsAtPointScript({ x: 10, y: 20 }), [1, 2, 5, 7, 3, 4])
+    assert.deepEqual(scrollOffsetsAtPointScript({ x: 10, y: 20 }), [
+      { key: 'div#hit', left: 1, top: 2 },
+      { key: 'main#parent', left: 5, top: 7 },
+      { key: 'window', left: 3, top: 4 },
+    ])
   })
+})
+
+test('offsetsChanged compares by identity so a longer chain with unchanged offsets is not changed', () => {
+  const before = wheelSnapshot(0)
+  // A re-render inserted an extra wrapper at the hit position: the chain is longer, nothing scrolled.
+  const after: ScrollOffsetEntry[] = [
+    { key: 'span.wrapper', left: 0, top: 0 },
+    { key: 'div.list', left: 0, top: 0 },
+    { key: 'window', left: 0, top: 0 },
+  ]
+  assert.equal(offsetsChanged(before, after), false)
+  assert.equal(offsetsChanged(before, [...after, { key: 'section.extra', left: 0, top: 0 }]), false)
+})
+
+test('offsetsChanged still reports a real movement of a matched element or the window', () => {
+  const before = wheelSnapshot(0)
+  assert.equal(offsetsChanged(before, wheelSnapshot(120)), true, 'the container scrolled')
+  assert.equal(offsetsChanged(before, wheelSnapshot(0, 0, 40)), true, 'the window scrolled')
+  const longer: ScrollOffsetEntry[] = [
+    { key: 'div.list', left: 0, top: 0 },
+    { key: 'section.extra', left: 0, top: 0 },
+    { key: 'window', left: 0, top: 99 },
+  ]
+  assert.equal(offsetsChanged(before, longer), true, 'a real window move is caught despite the longer chain')
+})
+
+test('scroll without x/y and without a target still wheels the page at its centre', async () => {
+  const subject = playwrightDriver()
+  const recorder = newScrollRecorder()
+  recorder.onWheel = () => {
+    recorder.offsets = wheelSnapshot(0, 0, 400)
+  }
+  inject(subject, {
+    page: scrollPage(recorder),
+    viewport: { width: 1440, height: 900 },
+    shotWidth: 1440,
+    shotHeight: 900,
+  })
+  const result = await subject.act({ action: 'scroll', direction: 'down' }, [], CALL)
+  assert.deepEqual(recorder.moves, [{ x: 720, y: 450 }], 'the default wheel lands at the viewport centre')
+  assert.deepEqual(recorder.wheels, [{ x: 0, y: 400 }])
+  assert.equal(result.target, 'scroll:down')
+  assert.equal(result.changed, true)
 })
 
 test('scroll with only one of x/y is a clear error', async () => {
@@ -393,7 +462,7 @@ test('scroll with only one of x/y is a clear error', async () => {
 
 test('CDP scroll dispatches Input.dispatchMouseEvent mouseWheel instead of page.mouse.wheel', async () => {
   const subject = playwrightDriver('cdp')
-  const recorder = newScrollRecorder([0, 0])
+  const recorder = newScrollRecorder()
   const sent: { method: string; params: Record<string, unknown> | undefined }[] = []
   const page = scrollPage(recorder)
   // Fail loudly if the CDP path falls back to Playwright's own wheel.
@@ -408,7 +477,7 @@ test('CDP scroll dispatches Input.dispatchMouseEvent mouseWheel instead of page.
     emulation: {
       async send(method: string, params?: Record<string, unknown>) {
         sent.push({ method, params })
-        recorder.offsets = [0, 90]
+        recorder.offsets = wheelSnapshot(0, 0, 90)
         return {}
       },
       async detach() {},
@@ -654,6 +723,131 @@ test('read redacts a password input value and never echoes the plaintext', async
   assert.ok(!JSON.stringify(result).includes('hunter2-secret'), 'the plaintext password must not appear')
 })
 
+test('read matches type="PASSWORD" case-insensitively and leaves a non-password input value intact', async () => {
+  const uppercase = fakeElement({
+    tagName: 'INPUT',
+    attributes: { type: 'PASSWORD' },
+    value: 'upper-secret',
+  })
+  const upperResult = await readDriver(uppercase, fakeElement(), fakeElement())
+    .act({ action: 'read', target: '#pw' }, [], CALL)
+  assert.equal(upperResult.read?.attributes.value, '[REDACTED]')
+  assert.ok(!JSON.stringify(upperResult).includes('upper-secret'))
+
+  const plain = fakeElement({
+    tagName: 'INPUT',
+    attributes: { type: 'text' },
+    value: 'visible-value',
+  })
+  const plainResult = await readDriver(plain, fakeElement(), fakeElement())
+    .act({ action: 'read', target: '#name' }, [], CALL)
+  assert.equal(plainResult.read?.attributes.value, 'visible-value', 'only password inputs are redacted')
+})
+
+test('read returns exactly the whitelist and never leaks style/id/onclick/src attributes', async () => {
+  const element = fakeElement({
+    tagName: 'A',
+    attributes: {
+      id: 'secret-id',
+      style: 'color:red',
+      onclick: 'steal()',
+      src: '/private-script.js',
+      title: '标题',
+      role: 'link',
+      class: 'card',
+      href: '/detail',
+      placeholder: '提示',
+      'aria-label': '标签',
+      'data-id': '7',
+    },
+  })
+  const result = await readDriver(element, fakeElement(), fakeElement())
+    .act({ action: 'read', target: '#panel' }, [], CALL)
+  const attributes = result.read?.attributes as Record<string, unknown>
+  assert.deepEqual(Object.keys(attributes), [
+    'title',
+    'role',
+    'class',
+    'href',
+    'placeholder',
+    'disabled',
+    'checked',
+    'value',
+    'aria',
+    'data',
+  ])
+  const serialised = JSON.stringify(result)
+  for (const leaked of ['secret-id', 'color:red', 'steal()', '/private-script.js']) {
+    assert.ok(!serialised.includes(leaked), `non-whitelisted attribute ${leaked} must not be returned`)
+  }
+  assert.deepEqual(attributes.aria, { 'aria-label': '标签' })
+  assert.deepEqual(attributes.data, { 'data-id': '7' })
+})
+
+test('the attribute-name fallback walks NamedNodeMap-like entries instead of object keys', () => {
+  const attributes = [
+    { name: 'aria-label', value: '标签' },
+    { name: 'data-id', value: '7' },
+    { name: 'style', value: 'color:red' },
+  ]
+  const element = {
+    tagName: 'DIV',
+    attributes,
+    getAttribute(name: string) {
+      return attributes.find((attribute) => attribute.name === name)?.value ?? null
+    },
+    getBoundingClientRect: () => ({ x: 0, y: 0, width: 10, height: 10, left: 0, top: 0, right: 10, bottom: 10 }),
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollHeight: 10,
+    scrollWidth: 10,
+    clientHeight: 10,
+    clientWidth: 10,
+    textContent: 'x',
+    innerText: 'x',
+  }
+  withDomGlobals({
+    document: { scrollingElement: fakeElement(), body: fakeElement() },
+    window: { innerWidth: 800, innerHeight: 600 },
+  }, () => {
+    const snapshot = readStateScript(element as unknown as Element, {
+      textLimit: MAX_READ_TEXT_CHARS,
+      documentRoot: false,
+    })
+    assert.deepEqual(snapshot.attributes.aria, { 'aria-label': '标签' })
+    assert.deepEqual(snapshot.attributes.data, { 'data-id': '7' })
+  })
+})
+
+test('distanceToBottom clamps at zero when scrolled past the bottom', () => {
+  const element = fakeElement({ scrollTop: 900, scrollHeight: 1000, clientHeight: 300 })
+  withDomGlobals({
+    document: { scrollingElement: fakeElement(), body: fakeElement() },
+    window: { innerWidth: 800, innerHeight: 600 },
+  }, () => {
+    const snapshot = readStateScript(element as Element, { textLimit: MAX_READ_TEXT_CHARS, documentRoot: false })
+    assert.equal(snapshot.metrics.distanceToBottom, 0)
+  })
+})
+
+test('read reports visible:false for a display:none or zero-area element', () => {
+  withDomGlobals({
+    document: { scrollingElement: fakeElement(), body: fakeElement() },
+    window: { innerWidth: 800, innerHeight: 600 },
+    getComputedStyle: () => ({ display: 'none', visibility: 'visible', opacity: '1' }),
+  }, () => {
+    const hidden = readStateScript(fakeElement() as Element, { textLimit: MAX_READ_TEXT_CHARS, documentRoot: false })
+    assert.equal(hidden.visible, false)
+    assert.equal(hidden.inViewport, false)
+    const zero = readStateScript(
+      fakeElement({ rect: { x: 10, y: 20, width: 0, height: 0 } }) as Element,
+      { textLimit: MAX_READ_TEXT_CHARS, documentRoot: false },
+    )
+    assert.equal(zero.visible, false)
+    assert.equal(zero.inViewport, false)
+  })
+})
+
 test('read reports visibility and inViewport separately, and reads the document root when target is omitted', async () => {
   const hidden = fakeElement({ rect: { x: 900, y: 700, width: 100, height: 50 } })
   const subject = readDriver(hidden, fakeElement(), fakeElement())
@@ -743,6 +937,12 @@ test('the read action script is deterministic and never evaluates caller-supplie
   assert.deepEqual(properties.expression, undefined, 'no expression/script argument is advertised')
   assert.deepEqual(properties.script, undefined)
   assert.equal(typeof readStateScript, 'function')
+})
+
+test('ux_run_flow advertises read among its step actions', () => {
+  const flowTool = MCP_TOOLS.find((tool) => tool.name === 'ux_run_flow')
+  assert.match(String(flowTool?.description), /swipe\/read/u)
+  assert.match(String(flowTool?.description), /read step carries/u)
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -842,6 +1042,22 @@ test('ux_act advertises settleMs within 0..10000 and rejects out-of-range values
     }
     const accepted = await toolkit.callTool('ux_act', { action: 'click', target: '0', settleMs: 0 })
     assert.equal(accepted.isError, undefined)
+    // The upper bound itself is valid. Shorten the wait so the test does not really sleep 10s,
+    // while still proving the accepted value reaches the settle delay unchanged.
+    const realSetTimeout = globalThis.setTimeout
+    const requested: number[] = []
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number) => {
+      requested.push(Number(ms))
+      callback()
+      return 0
+    }) as unknown as typeof setTimeout
+    try {
+      const upper = await toolkit.callTool('ux_act', { action: 'read', target: '0', settleMs: 10000 })
+      assert.equal(upper.isError, undefined, (upper.content[0] as { text: string } | undefined)?.text)
+    } finally {
+      globalThis.setTimeout = realSetTimeout
+    }
+    assert.ok(requested.includes(10000), 'settleMs 10000 is admitted and passed to the wait')
     await toolkit.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
@@ -975,6 +1191,121 @@ test('settleFrameScript falls back to its timeout when animation frames never fi
     target.requestAnimationFrame = previous.raf
     target.cancelAnimationFrame = previous.cancel
   }
+})
+
+test('settleFrameScript resolves immediately when requestAnimationFrame is missing or throws', async () => {
+  const target = globalThis as unknown as {
+    requestAnimationFrame?: (cb: () => void) => number
+    cancelAnimationFrame?: (id: number) => void
+  }
+  const previous = { raf: target.requestAnimationFrame, cancel: target.cancelAnimationFrame }
+  try {
+    delete target.requestAnimationFrame
+    const missingStarted = Date.now()
+    await settleFrameScript(100)
+    assert.ok(Date.now() - missingStarted < 50, 'a missing rAF resolves at once, not at the timeout')
+
+    target.requestAnimationFrame = () => {
+      throw new Error('blocked by policy')
+    }
+    const throwingStarted = Date.now()
+    await settleFrameScript(100)
+    assert.ok(Date.now() - throwingStarted < 50, 'a throwing rAF resolves at once instead of rejecting')
+  } finally {
+    target.requestAnimationFrame = previous.raf
+    target.cancelAnimationFrame = previous.cancel
+  }
+})
+
+/** A page whose post-action frame wait can hang or throw, to test the Node-side bound. */
+function frameWaitPage(onStableFrame: () => Promise<unknown> | unknown): { page: PwPage; events: string[] } {
+  const events: string[] = []
+  const locator = {
+    async count() {
+      return 1
+    },
+    first() {
+      return locator
+    },
+    async evaluate(fn: (el: Element, arg: unknown) => unknown, arg?: unknown) {
+      return withDomGlobals({
+        document: { scrollingElement: fakeElement(), body: fakeElement() },
+        window: { innerWidth: 800, innerHeight: 600 },
+      }, () => fn(fakeElement() as Element, arg))
+    },
+  } as unknown as PwLocator
+  const page = {
+    async evaluate(fn: (...args: unknown[]) => unknown) {
+      if (fn.name === 'settleFrameScript') {
+        events.push('settleFrameScript')
+        return await onStableFrame()
+      }
+      return { width: 800, height: 600, overflowX: 0 }
+    },
+    async content() {
+      return ''
+    },
+    async title() {
+      return 'Fixture'
+    },
+    url() {
+      return 'http://127.0.0.1/fixture'
+    },
+    async goto() {},
+    async setViewportSize() {},
+    viewportSize() {
+      return { width: 800, height: 600 }
+    },
+    locator() {
+      return locator
+    },
+    getByRole() {
+      return locator
+    },
+    getByText() {
+      return locator
+    },
+    async emulateMedia() {},
+    keyboard: { async press() {} },
+    mouse: {
+      async move() {},
+      async down() {},
+      async up() {},
+      async click() {
+        events.push('mouse.click')
+      },
+      async wheel() {},
+    },
+    on() {},
+    off() {},
+    async waitForTimeout() {},
+    context() {
+      return {}
+    },
+  } as unknown as PwPage
+  return { page, events }
+}
+
+test('the stable-frame wait keeps its Node-side bound when the page timer is throttled', async () => {
+  const { page, events } = frameWaitPage(() => new Promise<void>(() => undefined))
+  const subject = playwrightDriver()
+  inject(subject, { page, viewport: { width: 800, height: 600 }, shotWidth: 800, shotHeight: 600 })
+  const started = Date.now()
+  await subject.act({ action: 'click', x: 100, y: 200 }, [], CALL)
+  const elapsed = Date.now() - started
+  assert.equal(events.includes('settleFrameScript'), true, 'the page-side wait was attempted')
+  assert.ok(elapsed >= STABLE_FRAME_NODE_TIMEOUT_MS - 20, `the Node bound was honoured (${elapsed}ms)`)
+  assert.ok(elapsed < 1000, `a throttled page cannot drag the action out (${elapsed}ms)`)
+})
+
+test('a destroyed page during the stable frame does not fail the action', async () => {
+  const { page } = frameWaitPage(() => {
+    throw new Error('Execution context was destroyed, most likely because of a navigation')
+  })
+  const subject = playwrightDriver()
+  inject(subject, { page, viewport: { width: 800, height: 600 }, shotWidth: 800, shotHeight: 600 })
+  const result = await subject.act({ action: 'click', x: 100, y: 200 }, [], CALL)
+  assert.equal(result.target, 'click:(100,200)', 'the action still resolves')
 })
 
 test('a web interaction waits the stable frame, while read does not', async () => {
