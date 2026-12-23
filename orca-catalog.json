@@ -405,6 +405,69 @@
       ],
       "releases": [
         {
+          "version": "0.2.3",
+          "commit": "4add3bdddc10654fc6f1e4356509c5be33a70ec7",
+          "contentHash": "42a50b45cde0660a5217742dd1115b66d9c92b81048b0b89a34bce957a2a2ff6",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.276",
+          "name": "网文创作工作台",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "打开 网文创作工作台"
+            },
+            {
+              "kind": "commands",
+              "name": "重启 Novel Workbench 本地工作台服务"
+            },
+            {
+              "kind": "commands",
+              "name": "查看 网文创作工作台状态"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+N",
+              "detail": "novelWorkbench.open"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Novel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "novel-workbench",
+              "detail": "http://127.0.0.1:41740/mcp"
+            }
+          ],
+          "capabilities": [
+            "workspace:read",
+            "agent:read",
+            "agent:launch",
+            "terminal:send",
+            "notifications:show",
+            "secrets:own",
+            "settings:own",
+            "storage:own"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.2.2",
           "commit": "c11313ab7e7e61f541b2e3a1de52d0aaf4c79b48",
           "contentHash": "ef18c0f7b1077720ef8ce42a0440b30d0b0046c143925812354cf66e617c3d67",
