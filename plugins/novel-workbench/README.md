@@ -21,6 +21,9 @@ directory, so the plugin ships its own runtime and prebuilt browser bundle.
 Explicit settings are checked first, then `NOVEL_WORKS_ROOT` / `NOVEL_CORPUS_DIR`,
 then the Orca workspace scan.
 
+The hosted server needs a Node.js runtime; if the Orca host cannot find `node`, set
+`NOVEL_WORKBENCH_NODE` to a Node binary path to point it there explicitly.
+
 ## Commands
 
 - `novelWorkbench.open` (`Mod+Alt+N`) — open the workbench in a split pane.

@@ -2,7 +2,7 @@ import { spawn as nodeSpawn } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { unlink } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve, sep } from 'node:path'
+import { delimiter, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export type WorkbenchSettings = {
@@ -55,6 +55,8 @@ type ManagerDeps = {
   sleep?: (ms: number) => Promise<void>
   realpath?: (path: string) => string
   isProcessAlive?: (pid: number) => boolean
+  /** Host executable to inspect when resolving Node; defaults to `process.execPath`. A test seam. */
+  execPath?: string
 }
 
 export type ServerManagerOptions = {
@@ -97,6 +99,83 @@ function errorWithCode(message: string, code: string, extra?: Record<string, unk
   error.code = code
   if (extra) Object.assign(error, extra)
   return error
+}
+
+/** Common macOS install locations a GUI-launched app may miss on PATH. */
+const MACOS_NODE_FALLBACKS = ['/opt/homebrew/bin/node', '/usr/local/bin/node']
+
+export type NodeExecutableOptions = {
+  /** Host executable to inspect; defaults to `process.execPath`. */
+  execPath?: string
+  /** Environment to read `NOVEL_WORKBENCH_NODE` and `PATH` from; defaults to `process.env`. */
+  env?: Record<string, string | undefined>
+  /** Target platform; defaults to `process.platform`. */
+  platform?: NodeJS.Platform
+  /** File existence probe; defaults to `existsSync`. Injectable for tests. */
+  exists?: (path: string) => boolean
+}
+
+function isNodeExecutable(path: string): boolean {
+  // Match either separator so a Windows path is recognized even when the host running
+  // the resolution is not Windows (tests, or a forward-slash path on win32).
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  const base = path.slice(slash + 1).toLowerCase()
+  return base === 'node' || base === 'node.exe'
+}
+
+/**
+ * The Node.js executable the workbench child process should run under.
+ *
+ * Under `trusted-worker` the plugin host runs in Orca's Bun AOT runtime, so
+ * `process.execPath` is `orca-runtime`, not Node — spawning it as the command
+ * makes it reject the server entry as an unknown subcommand. Resolve the real
+ * Node instead: an explicit `NOVEL_WORKBENCH_NODE` wins, our own Node runtime is
+ * used as-is, and otherwise PATH (plus the usual macOS install dirs) is searched.
+ */
+export function resolveNodeExecutable(options: NodeExecutableOptions = {}): string {
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const exists = options.exists ?? existsSync
+
+  const override = typeof env.NOVEL_WORKBENCH_NODE === 'string' ? env.NOVEL_WORKBENCH_NODE.trim() : ''
+  if (override !== '') return override
+
+  const execPath = options.execPath ?? process.execPath
+  if (isNodeExecutable(execPath)) return execPath
+
+  const pathValue = typeof env.PATH === 'string'
+    ? env.PATH
+    : (typeof env.Path === 'string' ? env.Path : '')
+  const pathDelimiter = platform === 'win32' ? ';' : delimiter
+  const names = platform === 'win32' ? windowsNodeNames(env) : ['node']
+  const candidates: string[] = []
+  for (const dir of pathValue.split(pathDelimiter)) {
+    if (dir === '') continue
+    for (const name of names) candidates.push(join(dir, name))
+  }
+  if (platform === 'darwin') candidates.push(...MACOS_NODE_FALLBACKS)
+
+  for (const candidate of candidates) {
+    if (exists(candidate)) return candidate
+  }
+
+  throw errorWithCode(
+    'cannot find a Node.js executable to run the workbench server: install Node.js, or set NOVEL_WORKBENCH_NODE to the path of a node binary',
+    'server_node_missing',
+    { execPath },
+  )
+}
+
+function windowsNodeNames(env: Record<string, string | undefined>): string[] {
+  const names = ['node.exe', 'node']
+  const pathExt = typeof env.PATHEXT === 'string' && env.PATHEXT !== '' ? env.PATHEXT : '.EXE;.CMD;.BAT'
+  for (const ext of pathExt.split(';')) {
+    const suffix = ext.trim().toLowerCase()
+    if (suffix === '') continue
+    const name = `node${suffix}`
+    if (!names.includes(name)) names.push(name)
+  }
+  return names
 }
 
 function recordPath(root: string): string {
@@ -479,7 +558,8 @@ export function createServerManager(options: ServerManagerOptions) {
     // Recorded next to the pid so a worker that reloaded can tell whether the process still
     // running on that port is holding the key we would spawn with today.
     const keyFingerprint = getKeyFingerprint()
-    const child = spawnImpl(process.execPath, args, {
+    const nodeExecutable = resolveNodeExecutable({ execPath: deps.execPath, env: process.env })
+    const child = spawnImpl(nodeExecutable, args, {
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env,
