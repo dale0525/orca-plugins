@@ -142,7 +142,7 @@ const CHIP_FRAGMENTS = ['constants.js', 'runtime.js', 'ui.js', 'shell.js']
 const PANEL_FRAGMENTS = CLIENT_FRAGMENT_NAMES
 
 test('LAN chip renders nothing while LAN access is off', async () => {
-  const { tree } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', { lanEnabled: false, lanUrls: ['http://192.168.1.9:17890'] })
+  const { tree } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', { lanEnabled: false, lanUrls: ['http://192.168.1.9:10001'] })
   assert.equal(tree, null, 'lanEnabled=false must add zero visual noise')
 })
 
@@ -167,10 +167,10 @@ test('LAN chip shows the first URL and copies it when the clipboard succeeds', a
   await withGlobals({
     navigator: { clipboard: { writeText: async (value) => { written.push(value) } } },
   }, async () => {
-    const primary = 'http://192.168.1.9:17890'
+    const primary = 'http://192.168.1.9:10001'
     const { tree } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', {
       lanEnabled: true,
-      lanUrls: [primary, 'http://10.0.0.5:17890'],
+      lanUrls: [primary, 'http://10.0.0.5:10001'],
       onStatus: (value) => statuses.push(value),
     })
     const chip = collect(tree, (node) => node.props && node.props['data-dn-lan-chip'] === 'ready')[0]
@@ -197,7 +197,7 @@ test('LAN chip falls back to execCommand when clipboard rejects', async () => {
     navigator: { clipboard: { writeText: async () => { throw new Error('insecure context') } } },
     document: fakeDocument,
   }, async () => {
-    const primary = 'http://192.168.1.9:17890'
+    const primary = 'http://192.168.1.9:10001'
     const { tree } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', {
       lanEnabled: true,
       lanUrls: [primary],
@@ -215,7 +215,7 @@ test('LAN chip expands to list and copy every address on a multi-NIC machine', a
   await withGlobals({
     navigator: { clipboard: { writeText: async (value) => { written.push(value) } } },
   }, async () => {
-    const urls = ['http://192.168.1.9:17890', 'http://10.0.0.5:17890']
+    const urls = ['http://192.168.1.9:10001', 'http://10.0.0.5:10001']
     const { tree, mini, element } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', {
       lanEnabled: true,
       lanUrls: urls,
@@ -331,7 +331,7 @@ test('production 准备生成（登记草稿） is disabled on a LAN view and ne
   await withGlobals({
     __NW_LAN_SCOPE: true,
     fetch,
-    window: { location: { origin: 'http://192.168.1.9:17890' } },
+    window: { location: { origin: 'http://192.168.1.9:10001' } },
   }, async () => {
     const { tree } = await mountComponent(PANEL_FRAGMENTS, 'ProductionView', productionProps())
     assert.ok(textOf(tree).includes(LOCAL_ONLY), 'local-only note is shown')
@@ -452,7 +452,7 @@ async function renderStandalone({ context, hostname = '127.0.0.1', clipboard = n
   const fakeWindow = {
     React: mini.react,
     ReactDOM,
-    location: { search: '', hostname, origin: 'http://' + hostname + ':17890' },
+    location: { search: '', hostname, origin: 'http://' + hostname + ':10001' },
     innerWidth: 1440,
     addEventListener() {}, removeEventListener() {},
   }
@@ -515,7 +515,7 @@ async function renderStandalone({ context, hostname = '127.0.0.1', clipboard = n
 }
 
 test('standalone entry: explicit lan scope sets the LAN flag and renders the link chip', async () => {
-  const url = 'http://192.168.1.9:17890'
+  const url = 'http://192.168.1.9:10001'
   const { tree, lanScope } = await renderStandalone({
     hostname: '192.168.1.9',
     context: { root: '/w', workspaceId: 'default', scope: 'lan', lanEnabled: true, lanUrls: [url] },
@@ -572,7 +572,7 @@ test('LAN chip reports failure when both clipboard paths fail', async () => {
     navigator: { clipboard: { writeText: async () => { throw new Error('insecure') } } },
     document: fakeDocument,
   }, async () => {
-    const primary = 'http://192.168.1.9:17890'
+    const primary = 'http://192.168.1.9:10001'
     const { tree } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', {
       lanEnabled: true,
       lanUrls: [primary],
@@ -597,7 +597,7 @@ test('LAN chip reports failure when both clipboard paths fail', async () => {
 test('standalone entry: a LAN view skips both the active-project write and the bridge poll', async () => {
   const { lanScope, fetchCalls, activeIntervalsAtSettle } = await renderStandalone({
     hostname: '192.168.1.9',
-    context: { root: '/w', workspaceId: 'default', scope: 'lan', lanEnabled: true, lanUrls: ['http://192.168.1.9:17890'] },
+    context: { root: '/w', workspaceId: 'default', scope: 'lan', lanEnabled: true, lanUrls: ['http://192.168.1.9:10001'] },
   })
   assert.equal(lanScope, true)
   assert.ok(!fetchCalls.includes('/api/novel/active-project'), 'a LAN view never reports the active project (server 403s it)')

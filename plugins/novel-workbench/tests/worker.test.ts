@@ -184,7 +184,7 @@ test('a non Novel Workbench workspace hides the status bar', async () => {
     const updates = host.callsOf('statusBar.update') as any[]
     assert.ok(updates.some((params) => params?.visible === false))
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -201,7 +201,7 @@ test('a non local host hides the status bar even for a Novel Workbench tree', as
     assert.ok(updates.some((params) => params?.visible === false))
     assert.equal(updates.some((params) => params?.visible === true), false)
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -219,7 +219,7 @@ test('a Novel Workbench workspace shows the Novel status item', async () => {
     assert.ok(visible)
     assert.equal(visible.text, 'Novel')
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -250,7 +250,7 @@ test('switching to a non Novel Workbench workspace hides the status bar again', 
     const updates = host.callsOf('statusBar.update') as any[]
     assert.equal(updates.at(-1)?.visible, false)
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
     rmSync(other, { recursive: true, force: true })
   }
@@ -299,7 +299,7 @@ test('the bridge rejects a wrong token and active-project updates the status bar
     const updates = host.callsOf('statusBar.update') as any[]
     assert.equal(updates.at(-1)?.text, 'Novel · 示例作品')
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -354,7 +354,7 @@ test('an active project from a Bot window sharing worksRoot updates the works wi
     const updates = host.callsOf('statusBar.update') as any[]
     assert.equal(updates.at(-1)?.text, 'Novel · 示例作品')
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
     rmSync(botHome, { recursive: true, force: true })
   }
@@ -404,7 +404,7 @@ test('the bridge enforces Host, method, JSON and body limits', async () => {
     assert.equal(dispatched.status, 200)
     assert.equal(JSON.parse(dispatched.body).fallback, 'clipboard')
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -733,7 +733,7 @@ test('a pasted Zhuque key moves into the plugin secrets and the plaintext settin
     assert.equal(data.settings.zhuqueApiKey, '', 'the plaintext does not stay in the settings')
     assert.deepEqual(host.callsOf('notifications.show'), [], 'a protected keyring needs no warning')
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -752,7 +752,7 @@ test('without a keyring the pasted Zhuque key stays in the setting and the write
     const notices = host.callsOf('notifications.show') as any[]
     assert.ok(notices.some((notice) => String(notice?.body).includes('朱雀密钥未保存')))
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -819,7 +819,7 @@ test('an unreadable Zhuque secret still adopts the surviving servers, and restar
     assert.equal(existsSync(join(deadRoot, '.novel-workbench', 'workbench-server.json')), false)
     assert.deepEqual(Object.keys(servers), [rootKey], 'and no server was spawned on a guessed key')
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
     rmSync(deadRoot, { recursive: true, force: true })
   }
@@ -868,6 +868,54 @@ async function waitForNotification(
     (bodies) => bodies.some(done),
     timeoutMs,
   ).then((bodies) => bodies.find(done) ?? '')
+}
+
+async function stopRecordedServer(root: string): Promise<void> {
+  const candidates = [join(root, '.novel-workbench', 'workbench-server.json')]
+  try {
+    const real = realpathSync(root)
+    if (real !== root) candidates.push(join(real, '.novel-workbench', 'workbench-server.json'))
+  } catch {
+    // The root may already be gone; the direct path is still checked.
+  }
+  for (const recordPath of candidates) {
+    if (!existsSync(recordPath)) continue
+    let pid = NaN
+    try {
+      pid = Number(JSON.parse(readFileSync(recordPath, 'utf8')).pid)
+    } catch {
+      continue
+    }
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      continue
+    }
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0)
+      } catch {
+        break
+      }
+      await sleepMs(50)
+    }
+    try {
+      process.kill(pid, 0)
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+async function cleanupWorker(
+  worker: { deactivate: () => Promise<void> },
+  ...roots: string[]
+): Promise<void> {
+  await worker.deactivate()
+  for (const root of roots) await stopRecordedServer(root)
 }
 
 function writeFakeOrcaCli(dir: string): string {
@@ -944,7 +992,7 @@ function freePort(): Promise<number> {
   return new Promise((resolvePromise, reject) => {
     const server = createServer()
     server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, '0.0.0.0', () => {
       const address = server.address()
       if (address === null || typeof address === 'string') {
         server.close(() => reject(new Error('no TCP address')))
@@ -975,26 +1023,43 @@ async function spawnArgsFor(root: string, settings: Record<string, any>): Promis
   }
 }
 
-test('enableLanAccess chooses the LAN default port, the user port or a worktree random port', async () => {
+test('enableLanAccess chooses lanAccessPort (default 10001), falls back safely, and keeps worktrees random', async () => {
   const mainRoot = makeCheckout('dsh-lan-args-main-', true)
   const worktreeRoot = makeCheckout('dsh-lan-args-wt-', false)
   try {
     const mainDefault = await spawnArgsFor(mainRoot, { defaultPort: 0, enableLanAccess: true })
-    assert.equal(mainDefault[mainDefault.indexOf('--port') + 1], '17890')
+    assert.equal(mainDefault[mainDefault.indexOf('--port') + 1], '10001')
     assert.ok(mainDefault.includes('--lan-access'))
     assert.ok(mainDefault.includes('--port-auto-increment'))
 
-    const mainFixed = await spawnArgsFor(mainRoot, { defaultPort: 4567, enableLanAccess: true })
-    assert.equal(mainFixed[mainFixed.indexOf('--port') + 1], '4567')
-    assert.ok(mainFixed.includes('--lan-access'))
-    assert.equal(mainFixed.includes('--port-auto-increment'), false)
+    const mainCustom = await spawnArgsFor(mainRoot, {
+      defaultPort: 4567,
+      enableLanAccess: true,
+      lanAccessPort: 12345,
+    })
+    assert.equal(mainCustom[mainCustom.indexOf('--port') + 1], '12345', 'lanAccessPort wins while LAN access is on')
+    assert.ok(mainCustom.includes('--lan-access'))
+    assert.ok(mainCustom.includes('--port-auto-increment'))
+
+    for (const invalid of [0, -1, 80, 70000, 'not-a-port']) {
+      const fallback = await spawnArgsFor(mainRoot, { defaultPort: 0, enableLanAccess: true, lanAccessPort: invalid })
+      assert.equal(
+        fallback[fallback.indexOf('--port') + 1],
+        '10001',
+        `invalid lanAccessPort ${String(invalid)} falls back to 10001`,
+      )
+    }
 
     const worktreeDefault = await spawnArgsFor(worktreeRoot, { defaultPort: 0, enableLanAccess: true })
     assert.equal(worktreeDefault[worktreeDefault.indexOf('--port') + 1], '0')
     assert.ok(worktreeDefault.includes('--lan-access'))
     assert.equal(worktreeDefault.includes('--port-auto-increment'), false)
 
-    const worktreeFixed = await spawnArgsFor(worktreeRoot, { defaultPort: 4567, enableLanAccess: true })
+    const worktreeFixed = await spawnArgsFor(worktreeRoot, {
+      defaultPort: 4567,
+      enableLanAccess: true,
+      lanAccessPort: 12345,
+    })
     assert.equal(worktreeFixed[worktreeFixed.indexOf('--port') + 1], '0')
     assert.ok(worktreeFixed.includes('--lan-access'))
     assert.equal(worktreeFixed.includes('--port-auto-increment'), false)
@@ -1005,9 +1070,35 @@ test('enableLanAccess chooses the LAN default port, the user port or a worktree 
     assert.equal(offFalse.includes('--lan-access'), false)
     assert.equal(offFalse.includes('--port-auto-increment'), false)
     assert.equal(offFalse[offFalse.indexOf('--port') + 1], '0')
+
+    const offFixed = await spawnArgsFor(mainRoot, {
+      defaultPort: 4567,
+      enableLanAccess: false,
+      lanAccessPort: 12345,
+    })
+    assert.equal(offFixed[offFixed.indexOf('--port') + 1], '4567', 'LAN off keeps the defaultPort logic')
+    assert.equal(offFixed.includes('--port-auto-increment'), false)
   } finally {
     rmSync(mainRoot, { recursive: true, force: true })
     rmSync(worktreeRoot, { recursive: true, force: true })
+  }
+})
+
+test('enableLanAccess and enableLanReader use 10001 and 10000 by default without colliding', async () => {
+  const mainRoot = makeCheckout('dsh-lan-reader-args-main-', true)
+  try {
+    const args = await spawnArgsFor(mainRoot, {
+      defaultPort: 0,
+      enableLanAccess: true,
+      enableLanReader: true,
+    })
+    assert.equal(args[args.indexOf('--port') + 1], '10001')
+    assert.deepEqual(args.slice(args.indexOf('--lan-port'), args.indexOf('--lan-port') + 2), ['--lan-port', '10000'])
+    assert.ok(args.includes('--lan'))
+    assert.ok(args.includes('--lan-access'))
+    assert.ok(args.includes('--port-auto-increment'))
+  } finally {
+    rmSync(mainRoot, { recursive: true, force: true })
   }
 })
 
@@ -1029,11 +1120,11 @@ test('the server state records the LAN fields the ready line reports', async () 
     setTimeout(() => {
       child.stdout.write(`${JSON.stringify({
         event: 'ready',
-        url: 'http://127.0.0.1:17890',
-        port: 17890,
+        url: 'http://127.0.0.1:10001',
+        port: 10001,
         pid: child.pid,
         lanEnabled: true,
-        lanUrls: ['http://192.168.1.9:17890'],
+        lanUrls: ['http://192.168.1.9:10001'],
       })}\n`)
     }, 0)
     return child
@@ -1049,7 +1140,7 @@ test('the server state records the LAN fields the ready line reports', async () 
   try {
     const state = await manager.ensureServer({ workspaceId: 'ws-state', path: root })
     assert.equal(state.lanEnabled, true)
-    assert.deepEqual(state.lanUrls, ['http://192.168.1.9:17890'])
+    assert.deepEqual(state.lanUrls, ['http://192.168.1.9:10001'])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -1057,20 +1148,28 @@ test('the server state records the LAN fields the ready line reports', async () 
 
 test('the LAN notification and status lines cover all three states', () => {
   assert.equal(
-    workerModule.lanAccessNotification(true, ['http://192.168.1.5:17890', 'http://10.0.0.2:17890']),
-    '已开启局域网访问：http://192.168.1.5:17890, http://10.0.0.2:17890',
+    workerModule.lanAccessNotification(true, ['http://192.168.1.5:10001', 'http://10.0.0.2:10001']),
+    '已开启局域网访问：http://192.168.1.5:10001, http://10.0.0.2:10001',
   )
   assert.equal(
     workerModule.lanAccessNotification(true, []),
     '已开启局域网访问，但未检测到可用局域网地址，请检查网络连接',
   )
   assert.equal(workerModule.lanAccessNotification(false, []), '已关闭局域网访问，已恢复仅本机访问')
+  assert.equal(
+    workerModule.lanPortChangeNotification(['http://192.168.1.5:10001']),
+    '局域网访问端口已更新：http://192.168.1.5:10001',
+  )
+  assert.equal(
+    workerModule.lanPortChangeNotification([]),
+    '局域网访问端口已更新，但未检测到可用局域网地址，请检查网络连接',
+  )
 
   assert.equal(workerModule.lanStatusLine(null), 'lan: 未开启')
   assert.equal(workerModule.lanStatusLine({ lanEnabled: false, lanUrls: [] }), 'lan: 未开启')
   assert.equal(
-    workerModule.lanStatusLine({ lanEnabled: true, lanUrls: ['http://192.168.1.5:17890'] }),
-    'lan: http://192.168.1.5:17890',
+    workerModule.lanStatusLine({ lanEnabled: true, lanUrls: ['http://192.168.1.5:10001'] }),
+    'lan: http://192.168.1.5:10001',
   )
   assert.equal(
     workerModule.lanStatusLine({ lanEnabled: true, lanUrls: [] }),
@@ -1085,9 +1184,9 @@ test('selectLanUrls prefers the main checkout and falls back to the active works
     assert.deepEqual(
       workerModule.selectLanUrls([
         { workspaceId: 'ws-wt', rootKey: worktreeRoot, port: 41001, lanUrls: ['http://10.0.0.9:41001'] },
-        { workspaceId: 'ws-main', rootKey: mainRoot, port: 17890, lanUrls: ['http://10.0.0.9:17890'] },
+        { workspaceId: 'ws-main', rootKey: mainRoot, port: 10001, lanUrls: ['http://10.0.0.9:10001'] },
       ], 'ws-wt'),
-      ['http://10.0.0.9:17890'],
+      ['http://10.0.0.9:10001'],
       'the main checkout wins over a worktree random port',
     )
     assert.deepEqual(
@@ -1173,7 +1272,7 @@ test('showStatus reads the live LAN fields from /api/health in all three states'
     const empty = await worker.command('novelWorkbench.showStatus') as string
     assert.match(empty, /^lan: 未检测到可用局域网地址，请检查网络连接$/m)
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     await new Promise<void>((resolve) => server.close(() => resolve()))
     rmSync(root, { recursive: true, force: true })
   }
@@ -1215,7 +1314,7 @@ test('switching enableLanAccess on restarts the running server, opens a tab and 
       const disabled = await waitForStatus(worker, (status) => statusPid(status) !== null && statusPid(status) !== statusPid(after))
       assert.match(disabled, /^lan: 未开启$/m)
     } finally {
-      await worker.deactivate()
+      await cleanupWorker(worker, root)
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -1227,7 +1326,7 @@ test('switching enableLanAccess keeps the same origin and reuses the tab when th
   const fixedPort = await freePort()
   await withFakeOrcaCli(async (logPath) => {
     const host = mockHost({
-      settings: { autoStartServer: true, defaultPort: fixedPort },
+      settings: { autoStartServer: true, defaultPort: fixedPort, lanAccessPort: fixedPort },
       results: workspaceResults(root),
     })
     const worker = await mountWorker(workerModule, { host, ...workerOptions })
@@ -1249,7 +1348,7 @@ test('switching enableLanAccess keeps the same origin and reuses the tab when th
       assert.ok(calls.some((args) => args[1] === 'switch' && args.includes('page-old')))
       assert.equal(calls.some((args) => args[1] === 'close'), false)
     } finally {
-      await worker.deactivate()
+      await cleanupWorker(worker, root)
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -1271,7 +1370,7 @@ test('switching enableLanAccess with no running server does not fail and reports
     assert.match(status, /^server: 未运行$/m)
     assert.match(status, /^lan: 未开启$/m)
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -1294,7 +1393,262 @@ test('other settings changes do not restart the running server', async () => {
     assert.equal(statusPid(after), oldPid, 'unrelated settings must not restart the server')
     assert.equal((host.callsOf('notifications.show') as any[]).length, noticesBefore)
   } finally {
-    await worker.deactivate()
+    await cleanupWorker(worker, root)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('changing lanAccessPort while LAN access is on restarts the server, closes the stale tab and notifies the new URL', async () => {
+  const root = makeWorksRoot('novel-worker-lan-port-change-')
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const firstPort = await freePort()
+  let secondPort = await freePort()
+  while (secondPort === firstPort) secondPort = await freePort()
+  await withFakeOrcaCli(async (logPath) => {
+    const host = mockHost({
+      settings: { autoStartServer: true, enableLanAccess: true, lanAccessPort: firstPort },
+      results: workspaceResults(root),
+    })
+    const worker = await mountWorker(workerModule, { host, ...workerOptions })
+    try {
+      const before = await waitForStatus(worker, (status) => statusPid(status) !== null)
+      const oldUrl = statusUrl(before)
+      const oldPid = statusPid(before)
+      assert.equal(oldUrl, `http://127.0.0.1:${firstPort}`)
+      assert.ok(oldPid)
+      process.env.FAKE_ORCA_OLD_ORIGIN = new URL(oldUrl).origin
+
+      await (host as any).worker.call('settings.set', { key: 'lanAccessPort', value: secondPort })
+      const body = await waitForNotification(host, (text) => text.startsWith('局域网访问端口已更新'))
+      assert.ok(
+        body.includes(`:${secondPort}`) || body.includes('未检测到可用局域网地址'),
+        body,
+      )
+      const after = await waitForStatus(worker, (status) => statusPid(status) !== null && statusPid(status) !== oldPid)
+      assert.equal(statusUrl(after), `http://127.0.0.1:${secondPort}`)
+      assert.match(after, new RegExp(`^lan: .*:${secondPort}`, 'm'))
+
+      const calls = readTabCalls(logPath)
+      assert.ok(calls.some((args) => args[1] === 'create'), 'a new tab is created for the new port')
+      const closes = calls.filter((args) => args[1] === 'close')
+      assert.ok(closes.some((args) => args.includes('page-old')), 'the stale old-port tab is closed')
+      assert.equal(closes.some((args) => args.includes('page-other')), false)
+      assert.equal(closes.some((args) => args.includes('page-other-origin')), false)
+    } finally {
+      await cleanupWorker(worker, root)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('changing lanAccessPort while LAN access is off saves the setting without restarting', async () => {
+  const root = makeWorksRoot('novel-worker-lan-port-off-')
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const fixedPort = await freePort()
+  const host = mockHost({
+    settings: {
+      autoStartServer: true,
+      enableLanAccess: false,
+      defaultPort: fixedPort,
+      lanAccessPort: 10001,
+    },
+    results: workspaceResults(root),
+  })
+  const worker = await mountWorker(workerModule, { host, ...workerOptions })
+  try {
+    const before = await waitForStatus(worker, (status) => statusPid(status) !== null)
+    const oldPid = statusPid(before)
+    assert.equal(statusUrl(before), `http://127.0.0.1:${fixedPort}`, 'LAN off keeps using defaultPort')
+    const noticesBefore = (host.callsOf('notifications.show') as any[]).length
+    await (host as any).worker.call('settings.set', { key: 'lanAccessPort', value: 12345 })
+    await sleepMs(400)
+    const after = await worker.command('novelWorkbench.showStatus') as string
+    assert.equal(statusPid(after), oldPid, 'LAN off must not restart on a port change')
+    assert.equal((host.callsOf('notifications.show') as any[]).length, noticesBefore)
+    assert.equal((host.data().settings as Record<string, unknown>).lanAccessPort, 12345, 'the setting is still saved')
+  } finally {
+    await cleanupWorker(worker, root)
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('changing lanAccessPort only restarts the main checkout and leaves worktrees untouched', async () => {
+  const mainRoot = makeWorksRoot('novel-worker-lan-port-main-')
+  const worktreeRoot = makeWorksRoot('novel-worker-lan-port-wt-')
+  mkdirSync(join(mainRoot, '.git'), { recursive: true })
+  writeFileSync(join(worktreeRoot, '.git'), 'gitdir: /elsewhere\n')
+  const firstPort = await freePort()
+  let secondPort = await freePort()
+  while (secondPort === firstPort) secondPort = await freePort()
+  await withFakeOrcaCli(async (logPath) => {
+    const host = mockHost({
+      settings: { autoStartServer: true, enableLanAccess: true, lanAccessPort: firstPort },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-main',
+          branch: 'main',
+          displayName: 'main',
+          terminals: [],
+        },
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-main', path: mainRoot, hostId: 'local', kind: 'worktree', branch: 'main', name: 'main' },
+            { id: 'ws-wt', path: worktreeRoot, hostId: 'local', kind: 'worktree', branch: 'wt', name: 'wt' },
+          ],
+          truncated: false,
+        },
+      },
+    })
+    const worker = await mountWorker(workerModule, { host, ...workerOptions })
+    try {
+      await waitForStatus(worker, (status) => statusPid(status) !== null)
+      await worker.emit('workspace.changed', {
+        context: { workspaceId: 'ws-wt', branch: 'wt', displayName: 'wt', terminals: [] },
+      })
+      const mainKey = realpathSync(mainRoot)
+      const wtKey = realpathSync(worktreeRoot)
+      const servers = await waitFor(
+        async () => host.data().storage.servers as Record<string, any>,
+        (all) => Boolean(all?.[mainKey]?.pid && all?.[wtKey]?.pid),
+      )
+      const mainPidBefore = servers[mainKey].pid
+      const wtPidBefore = servers[wtKey].pid
+      const wtPortBefore = servers[wtKey].port
+      await (host as any).worker.call('settings.set', { key: 'lanAccessPort', value: secondPort })
+      await waitForNotification(host, (text) => text.startsWith('局域网访问端口已更新'))
+      const updated = await waitFor(
+        async () => host.data().storage.servers as Record<string, any>,
+        (all) => all?.[mainKey]?.pid !== mainPidBefore,
+      )
+      assert.equal(updated[mainKey].port, secondPort)
+      assert.equal(updated[wtKey].pid, wtPidBefore, 'the worktree server must not be restarted')
+      assert.equal(updated[wtKey].port, wtPortBefore, 'the worktree keeps its random port')
+      const calls = readTabCalls(logPath)
+      assert.equal(
+        calls.some((args) => args.includes(`path:${worktreeRoot}`)),
+        false,
+        'no tab action may touch the worktree window',
+      )
+    } finally {
+      await cleanupWorker(worker, mainRoot, worktreeRoot)
+      rmSync(mainRoot, { recursive: true, force: true })
+      rmSync(worktreeRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+test('rapid lanAccessPort changes are coalesced into one final restart without error notices', async () => {
+  const root = makeWorksRoot('novel-worker-lan-port-rapid-')
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const firstPort = await freePort()
+  let secondPort = await freePort()
+  while (secondPort === firstPort) secondPort = await freePort()
+  let thirdPort = await freePort()
+  while (thirdPort === firstPort || thirdPort === secondPort) thirdPort = await freePort()
+  await withFakeOrcaCli(async () => {
+    const host = mockHost({
+      settings: { autoStartServer: true, enableLanAccess: true, lanAccessPort: firstPort },
+      results: workspaceResults(root),
+    })
+    const worker = await mountWorker(workerModule, { host, ...workerOptions })
+    try {
+      const before = await waitForStatus(worker, (status) => statusPid(status) !== null)
+      const oldPid = statusPid(before)
+      assert.equal(statusUrl(before), `http://127.0.0.1:${firstPort}`)
+
+      await Promise.all([
+        (host as any).worker.call('settings.set', { key: 'lanAccessPort', value: secondPort }),
+        (host as any).worker.call('settings.set', { key: 'lanAccessPort', value: thirdPort }),
+      ])
+
+      const body = await waitForNotification(host, (text) => text.startsWith('局域网访问端口已更新'))
+      assert.ok(body.includes(`:${thirdPort}`) || body.includes('未检测到可用局域网地址'), body)
+      const after = await waitForStatus(worker, (status) => statusPid(status) !== null && statusPid(status) !== oldPid)
+      assert.equal(statusUrl(after), `http://127.0.0.1:${thirdPort}`)
+      await sleepMs(200)
+
+      const bodies = (host.callsOf('notifications.show') as any[]).map((call) => String(call?.body ?? ''))
+      assert.equal(
+        bodies.filter((text) => text.startsWith('局域网访问端口已更新')).length,
+        1,
+        `expected one port-change notification: ${bodies.join(' | ')}`,
+      )
+      assert.equal(
+        bodies.some((text) => text.includes('重启失败')),
+        false,
+        `no restart errors: ${bodies.join(' | ')}`,
+      )
+    } finally {
+      await cleanupWorker(worker, root)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('enabling LAN access and setting lanAccessPort together restarts once on the new port', async () => {
+  const root = makeWorksRoot('novel-worker-lan-both-')
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const targetPort = await freePort()
+  await withFakeOrcaCli(async () => {
+    const host = mockHost({
+      settings: { autoStartServer: true, enableLanAccess: false },
+      results: workspaceResults(root),
+    })
+    const worker = await mountWorker(workerModule, { host, ...workerOptions })
+    try {
+      const before = await waitForStatus(worker, (status) => statusPid(status) !== null)
+      const oldPid = statusPid(before)
+      assert.ok(oldPid)
+
+      await Promise.all([
+        (host as any).worker.call('settings.set', { key: 'enableLanAccess', value: true }),
+        (host as any).worker.call('settings.set', { key: 'lanAccessPort', value: targetPort }),
+      ])
+
+      const body = await waitForNotification(host, (text) => text.startsWith('已开启局域网访问'))
+      assert.ok(body.includes(`:${targetPort}`) || body.includes('未检测到可用局域网地址'), body)
+      const after = await waitForStatus(worker, (status) => statusPid(status) !== null && statusPid(status) !== oldPid)
+      assert.equal(statusUrl(after), `http://127.0.0.1:${targetPort}`)
+      assert.match(after, /^lan: (?!未开启).+$/m)
+      await sleepMs(200)
+
+      const bodies = (host.callsOf('notifications.show') as any[]).map((call) => String(call?.body ?? ''))
+      assert.equal(
+        bodies.filter((text) => text.startsWith('已开启局域网访问')).length,
+        1,
+        `expected one enable notification: ${bodies.join(' | ')}`,
+      )
+      assert.equal(
+        bodies.some((text) => text.startsWith('局域网访问端口已更新')),
+        false,
+        `the combined change must not emit a second port-change notification: ${bodies.join(' | ')}`,
+      )
+      assert.equal(
+        bodies.some((text) => text.includes('重启失败')),
+        false,
+        `no restart errors: ${bodies.join(' | ')}`,
+      )
+    } finally {
+      await cleanupWorker(worker, root)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('invalid lanAccessPort falls back to 10001 when LAN access is on', async () => {
+  const root = makeWorksRoot('novel-worker-lan-invalid-')
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const host = mockHost({
+    settings: { autoStartServer: true, enableLanAccess: true, lanAccessPort: 70000 },
+    results: workspaceResults(root),
+  })
+  const worker = await mountWorker(workerModule, { host, ...workerOptions })
+  try {
+    const status = await waitForStatus(worker, (text) => statusPid(text) !== null)
+    const port = Number(new URL(statusUrl(status) as string).port)
+    assert.ok(port >= 10001 && port <= 10010, `fallback should start at 10001, got ${port}`)
+  } finally {
+    await cleanupWorker(worker, root)
     rmSync(root, { recursive: true, force: true })
   }
 })
@@ -1342,7 +1696,7 @@ test('rapid enableLanAccess toggles are coalesced into one final restart without
         `no restart errors: ${bodies.join(' | ')}`,
       )
     } finally {
-      await worker.deactivate()
+      await cleanupWorker(worker, root)
       rmSync(root, { recursive: true, force: true })
     }
   })

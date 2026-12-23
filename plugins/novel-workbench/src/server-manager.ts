@@ -10,6 +10,7 @@ export type WorkbenchSettings = {
   defaultPort?: number
   enableLanReader?: boolean
   enableLanAccess?: boolean
+  lanAccessPort?: number
   lanReaderPort?: number
   /** The effective Zhuque detector key — the plugin's stored secret, else the ambient
    *  variable; empty means the detector is off. */
@@ -86,8 +87,25 @@ type StoredServer = {
 const READY_TIMEOUT_MS = 5000
 const HEALTH_TIMEOUT_MS = 800
 const STOP_TIMEOUT_MS = 3000
-/** The fixed default port a main checkout binds when LAN access is on and defaultPort is 0. */
-const LAN_ACCESS_DEFAULT_PORT = 17890
+/** The fixed default port a main checkout binds when LAN access is on. */
+export const LAN_ACCESS_DEFAULT_PORT = 10001
+const LAN_ACCESS_PORT_MIN = 1024
+const LAN_ACCESS_PORT_MAX = 65535
+
+/**
+ * Normalize the configured LAN access port, falling back to 10001 for any
+ * non-integer or out-of-range value.
+ *
+ * @param value - the configured `lanAccessPort` value.
+ * @returns a valid port number.
+ */
+export function normalizeLanAccessPort(value: unknown): number {
+  const port = Number(value)
+  if (!Number.isInteger(port) || port < LAN_ACCESS_PORT_MIN || port > LAN_ACCESS_PORT_MAX) {
+    return LAN_ACCESS_DEFAULT_PORT
+  }
+  return port
+}
 const FALLBACK_SERVER_ENTRY = fileURLToPath(new URL('../runtime/server/bin/novel-workbench-server.mjs', import.meta.url))
 
 function sleepDefault(ms: number): Promise<void> {
@@ -512,10 +530,14 @@ export function createServerManager(options: ServerManagerOptions) {
     return null
   }
 
-  function choosePort(rootKey: string, settings: WorkbenchSettings): number {
+  function choosePort(rootKey: string, settings: WorkbenchSettings): { port: number; autoIncrement: boolean } {
+    if (!isMainCheckout(rootKey)) return { port: 0, autoIncrement: false }
+    if (settings.enableLanAccess === true) {
+      return { port: normalizeLanAccessPort(settings.lanAccessPort), autoIncrement: true }
+    }
     const configured = Number(settings.defaultPort)
-    if (Number.isInteger(configured) && configured > 0 && isMainCheckout(rootKey)) return configured
-    return 0
+    if (Number.isInteger(configured) && configured > 0) return { port: configured, autoIncrement: false }
+    return { port: 0, autoIncrement: false }
   }
 
   async function spawnServer(rootKey: string, workspace: ServerWorkspace): Promise<ServerState> {
@@ -525,15 +547,9 @@ export function createServerManager(options: ServerManagerOptions) {
     if (resolution.fallback) {
       log(`workbench server for ${rootKey} uses the plugin's built entry ${entry}`)
     }
-    const configuredPort = Number(settings.defaultPort)
     const mainCheckout = isMainCheckout(rootKey)
     const lanAccess = settings.enableLanAccess === true
-    let port = choosePort(rootKey, settings)
-    let autoIncrementPort = false
-    if (lanAccess && mainCheckout && !(Number.isInteger(configuredPort) && configuredPort > 0)) {
-      port = LAN_ACCESS_DEFAULT_PORT
-      autoIncrementPort = true
-    }
+    const { port, autoIncrement: autoIncrementPort } = choosePort(rootKey, settings)
     const token = bridgeToken
     const args = [
       entry,

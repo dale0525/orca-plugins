@@ -204,21 +204,21 @@ test('lanAddresses drops virtual/APIPA interfaces, sorts en* first, dedupes, ret
 
 test('allowedHosts and isAllowedOrigin widen the allowlist only with lanAccess', () => {
   const ifaces = lanInterfaces(['192.168.1.50'])
-  const port = 17890
+  const port = 10001
   const local = allowedHosts(port, { getNetworkInterfaces: ifaces })
-  assert.ok(local.has('127.0.0.1:17890'))
-  assert.ok(local.has('localhost:17890'))
-  assert.ok(local.has('[::1]:17890'))
-  assert.equal(local.has('192.168.1.50:17890'), false)
+  assert.ok(local.has('127.0.0.1:10001'))
+  assert.ok(local.has('localhost:10001'))
+  assert.ok(local.has('[::1]:10001'))
+  assert.equal(local.has('192.168.1.50:10001'), false)
 
-  const lan = allowedHosts(port, { lanAccess: true, getNetworkInterfaces: ifaces, extraHosts: ['MyBox.Lan:17890'] })
-  assert.ok(lan.has('192.168.1.50:17890'))
-  assert.ok(lan.has('mybox.lan:17890'), 'extraHosts are matched case-insensitively')
+  const lan = allowedHosts(port, { lanAccess: true, getNetworkInterfaces: ifaces, extraHosts: ['MyBox.Lan:10001'] })
+  assert.ok(lan.has('192.168.1.50:10001'))
+  assert.ok(lan.has('mybox.lan:10001'), 'extraHosts are matched case-insensitively')
 
-  assert.equal(isAllowedOrigin('http://127.0.0.1:17890', port, {}), true)
-  assert.equal(isAllowedOrigin('http://192.168.1.50:17890', port, { getNetworkInterfaces: ifaces }), false)
-  assert.equal(isAllowedOrigin('http://192.168.1.50:17890', port, { lanAccess: true, getNetworkInterfaces: ifaces }), true)
-  assert.equal(isAllowedOrigin('https://192.168.1.50:17890', port, { lanAccess: true, getNetworkInterfaces: ifaces }), false)
+  assert.equal(isAllowedOrigin('http://127.0.0.1:10001', port, {}), true)
+  assert.equal(isAllowedOrigin('http://192.168.1.50:10001', port, { getNetworkInterfaces: ifaces }), false)
+  assert.equal(isAllowedOrigin('http://192.168.1.50:10001', port, { lanAccess: true, getNetworkInterfaces: ifaces }), true)
+  assert.equal(isAllowedOrigin('https://192.168.1.50:10001', port, { lanAccess: true, getNetworkInterfaces: ifaces }), false)
   assert.equal(isAllowedOrigin('null', port, { lanAccess: true }), false)
 
   // Port 80: the browser drops `:80`, so loopback, LAN IP, hostname and an
@@ -238,7 +238,7 @@ test('allowedHosts and isAllowedOrigin widen the allowlist only with lanAccess',
 
   // hostEntryFromOrigin only accepts a plain http origin: an https extra host
   // never enters the allowlist.
-  assert.equal(isAllowedOrigin('https://secure.lan:17890', 17890, { lanAccess: true, extraHosts: ['secure.lan:17890'] }), false)
+  assert.equal(isAllowedOrigin('https://secure.lan:10001', 10001, { lanAccess: true, extraHosts: ['secure.lan:10001'] }), false)
 })
 
 test('LOCAL_ONLY_PATHS names the bridge/zhuque/command routes; active-project is write-only', () => {
@@ -627,21 +627,149 @@ test('a LAN jobs POST is allowed for plain ledger writes but refuses ref2va; loo
   })
 })
 
-test('autoIncrementPort starting at the 17899 cap fails instead of overrunning', async () => {
+test('autoIncrementPort stops at the port ceiling instead of overrunning', async (t) => {
   await withTempRoot(async (root) => {
     writeWork(root)
     const blocker = createServer()
     const bound = await new Promise((resolvePromise) => {
       blocker.once('error', () => resolvePromise(false))
-      blocker.listen(17899, '127.0.0.1', () => resolvePromise(true))
+      blocker.listen(65535, '127.0.0.1', () => resolvePromise(true))
     })
+    if (!bound) {
+      t.skip('port 65535 is busy in this environment')
+      return
+    }
     try {
       await assert.rejects(
-        createWorkbenchServer({ root, port: 17899, autoIncrementPort: true, distDir: join(root, 'dist') }),
+        createWorkbenchServer({ root, port: 65535, autoIncrementPort: true, distDir: join(root, 'dist') }),
         (error) => error?.code === 'EADDRINUSE',
       )
     } finally {
-      if (bound) await new Promise((resolvePromise) => blocker.close(resolvePromise))
+      await new Promise((resolvePromise) => blocker.close(resolvePromise))
+    }
+  })
+})
+
+async function canBind(port, host) {
+  const probe = createServer()
+  const ok = await new Promise((resolvePromise) => {
+    probe.once('error', () => resolvePromise(false))
+    probe.listen(port, host, () => resolvePromise(true))
+  })
+  if (ok) await new Promise((resolvePromise) => probe.close(resolvePromise))
+  return ok
+}
+
+async function findFreePortBlock(start, count) {
+  for (let port = start; port <= start + 200; port += 1) {
+    let free = true
+    for (let offset = 0; offset < count; offset += 1) {
+      if (!await canBind(port + offset, '0.0.0.0')) {
+        free = false
+        break
+      }
+    }
+    if (free) return port
+  }
+  return null
+}
+
+async function findFreePortPair(start) {
+  return findFreePortBlock(start, 2)
+}
+
+test('autoIncrementPort walks from occupied 10001 to 10002', async (t) => {
+  await withTempRoot(async (root) => {
+    writeWork(root)
+    const pair = await findFreePortPair(10001)
+    if (pair !== 10001) {
+      t.skip('ports 10001/10002 are busy in this environment')
+      return
+    }
+    const blocker = createServer()
+    await new Promise((resolvePromise, reject) => {
+      blocker.once('error', reject)
+      blocker.listen(10001, '0.0.0.0', resolvePromise)
+    })
+    let running = null
+    try {
+      running = await createWorkbenchServer({
+        root,
+        port: 10001,
+        autoIncrementPort: true,
+        lanAccess: true,
+        getNetworkInterfaces: lanInterfaces(['192.168.1.50']),
+        distDir: join(root, 'dist'),
+      })
+      assert.equal(running.port, 10002, 'the occupied 10001 port is skipped')
+      assert.equal(running.url, 'http://127.0.0.1:10002')
+      const health = JSON.parse((await httpCall(running.port, '/api/health', { headers: { host: `127.0.0.1:${running.port}` } })).body)
+      assert.equal(health.port, 10002)
+      assert.deepEqual(health.lanUrls, ['http://192.168.1.50:10002'])
+    } finally {
+      if (running) await running.close()
+      await new Promise((resolvePromise) => blocker.close(resolvePromise))
+    }
+  })
+})
+
+test('autoIncrementPort skips the LAN reader port when both listeners share one', async (t) => {
+  await withTempRoot(async (root) => {
+    writeWork(root)
+    const base = await findFreePortPair(10002)
+    if (base === null) {
+      t.skip('no free adjacent ports for the reader conflict test')
+      return
+    }
+    const running = await createWorkbenchServer({
+      root,
+      port: base,
+      lanPort: base,
+      lan: true,
+      lanAccess: true,
+      autoIncrementPort: true,
+      distDir: join(root, 'dist'),
+    })
+    try {
+      assert.equal(running.port, base + 1, 'the main server skips the port the LAN reader owns')
+      const health = JSON.parse((await httpCall(running.port, '/api/health', { headers: { host: `127.0.0.1:${running.port}` } })).body)
+      assert.equal(health.port, base + 1)
+    } finally {
+      await running.close()
+    }
+  })
+})
+
+test('autoIncrementPort skips a LAN reader port encountered during the walk', async (t) => {
+  await withTempRoot(async (root) => {
+    writeWork(root)
+    const base = await findFreePortBlock(10100, 3)
+    if (base === null) {
+      t.skip('no free three-port block for the reader walk test')
+      return
+    }
+    const blocker = createServer()
+    await new Promise((resolvePromise, reject) => {
+      blocker.once('error', reject)
+      blocker.listen(base, '0.0.0.0', resolvePromise)
+    })
+    let running = null
+    try {
+      running = await createWorkbenchServer({
+        root,
+        port: base,
+        lanPort: base + 1,
+        lan: true,
+        lanAccess: true,
+        autoIncrementPort: true,
+        distDir: join(root, 'dist'),
+      })
+      assert.equal(running.port, base + 2, 'occupied start and reader port are both skipped')
+      const health = JSON.parse((await httpCall(running.port, '/api/health', { headers: { host: `127.0.0.1:${running.port}` } })).body)
+      assert.equal(health.port, base + 2)
+    } finally {
+      if (running) await running.close()
+      await new Promise((resolvePromise) => blocker.close(resolvePromise))
     }
   })
 })

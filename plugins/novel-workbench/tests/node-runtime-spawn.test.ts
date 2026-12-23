@@ -95,7 +95,7 @@ function freePort(): Promise<number> {
   return new Promise((resolvePromise, reject) => {
     const server = createServer()
     server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, '0.0.0.0', () => {
       const address = server.address()
       if (address === null || typeof address === 'string') {
         server.close(() => reject(new Error('no TCP address')))
@@ -220,7 +220,7 @@ test('a real server starts, restarts twice and serves health under a spaced path
     const lan = createServerManager({
       bridgeUrl: bridge.url,
       bridgeToken,
-      getSettings: async () => ({ defaultPort: lanPort, enableLanReader: false, enableLanAccess: true }),
+      getSettings: async () => ({ defaultPort: 0, lanAccessPort: lanPort, enableLanReader: false, enableLanAccess: true }),
       storage: memoryStorage(),
       log: () => {},
     })
@@ -228,6 +228,7 @@ test('a real server starts, restarts twice and serves health under a spaced path
     try {
       lanServer = await lan.ensureServer({ workspaceId: 'ws-lan', path: root })
       assert.equal(lanServer.lanEnabled, true)
+      assert.equal(lanServer.port, lanPort)
       assert.equal(Array.isArray(lanServer.lanUrls), true)
       const health = await json(`${lanServer.url}/api/health`)
       assert.equal(health.root, realpathSync(root))

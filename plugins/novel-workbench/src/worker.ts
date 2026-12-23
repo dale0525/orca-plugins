@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { startBridgeServer, type BridgeServer } from './bridge-server.ts'
-import { createServerManager, type ServerState, type WorkbenchSettings } from './server-manager.ts'
+import { createServerManager, normalizeLanAccessPort, type ServerState, type WorkbenchSettings } from './server-manager.ts'
 import { closeStaleWorkbenchTabs, openWorkbench } from './browser-pane.ts'
 import { createAgentDispatcher, createCliRunner, type DispatchRequest } from './agent-dispatch.ts'
 import { createPromptHook } from './prompt-hook.ts'
@@ -47,6 +47,8 @@ let runtime: Runtime | null = null
 let settingsCache: Record<string, any> = {}
 /** The `enableLanAccess` value the running servers were last reconciled to. */
 let lastAppliedLanAccess = false
+/** The `lanAccessPort` value the running servers were last reconciled to. */
+let lastAppliedLanAccessPort = 10001
 /** Serializes settings-change handling so overlapping events never restart concurrently. */
 let settingsChangeChain: Promise<void> = Promise.resolve()
 /** A short timer that folds rapid successive settings changes into one pass. */
@@ -79,6 +81,7 @@ function workbenchSettings(): WorkbenchSettings {
     defaultPort: Number(settingsCache.defaultPort) || 0,
     enableLanReader: settingsCache.enableLanReader === true,
     enableLanAccess: settingsCache.enableLanAccess === true,
+    lanAccessPort: normalizeLanAccessPort(settingsCache.lanAccessPort),
     lanReaderPort: Number(settingsCache.lanReaderPort) || 10000,
     zhuqueApiKey: effectiveZhuqueApiKey,
   }
@@ -101,6 +104,20 @@ export function lanAccessNotification(enabled: boolean, lanUrls: string[]): stri
 }
 
 /**
+ * The notification text for a LAN access port change.
+ *
+ * @param lanUrls - the LAN URLs the restarted server reported, if any.
+ * @returns the message shown to the writer.
+ */
+export function lanPortChangeNotification(lanUrls: string[]): string {
+  const urls = Array.isArray(lanUrls)
+    ? lanUrls.filter((url) => typeof url === 'string' && url !== '')
+    : []
+  if (urls.length > 0) return `局域网访问端口已更新：${urls.join(', ')}`
+  return '局域网访问端口已更新，但未检测到可用局域网地址，请检查网络连接'
+}
+
+/**
  * The `lan:` line `novelWorkbench.showStatus` prints, covering all three states.
  *
  * @param server - the workspace's server state, or null when it is not running.
@@ -113,7 +130,7 @@ export function lanStatusLine(server: { lanEnabled: boolean; lanUrls: string[] }
 }
 
 /**
- * Whether a root is the main checkout (a real `.git` directory), the one that owns port 17890.
+ * Whether a root is the main checkout (a real `.git` directory), the one that owns the fixed LAN access port.
  *
  * @param root - the workspace root.
  * @returns true when `.git` is a directory.
@@ -127,7 +144,7 @@ function isMainCheckoutRoot(root: string): boolean {
 }
 
 /**
- * Pick the LAN URLs a notification should show: the main checkout (or port 17890) first, then the
+ * Pick the LAN URLs a notification should show: the main checkout first, then the
  * active workspace, then any restarted server that reported addresses. A worktree's random port
  * must not win over the main checkout's bookmark-friendly one.
  *
@@ -142,7 +159,6 @@ export function selectLanUrls(
   const withUrls = servers.filter((server) => Array.isArray(server.lanUrls) && server.lanUrls.length > 0)
   if (withUrls.length === 0) return null
   const preferred = withUrls.find((server) => isMainCheckoutRoot(server.rootKey))
-    ?? withUrls.find((server) => server.port === 17890)
     ?? withUrls.find((server) => server.workspaceId === activeWorkspaceId)
     ?? withUrls[0]
   return preferred.lanUrls
@@ -313,7 +329,11 @@ async function restartServerAndReconcile(
  * @param state - the runtime.
  * @param enabled - whether LAN access is now on.
  */
-async function handleLanAccessChange(state: Runtime, enabled: boolean): Promise<void> {
+async function handleLanAccessChange(
+  state: Runtime,
+  enabled: boolean,
+  reason: 'enable' | 'port' = 'enable',
+): Promise<void> {
   const running = [...state.servers.states.values()]
   const activeId = state.activeWorkspace?.workspaceId ?? null
   const handledRoots = new Set<string>()
@@ -322,6 +342,9 @@ async function handleLanAccessChange(state: Runtime, enabled: boolean): Promise<
   for (const server of running) {
     if (handledRoots.has(server.rootKey)) continue
     handledRoots.add(server.rootKey)
+    // A port change only affects the main checkout's fixed LAN port; worktrees always keep
+    // their random isolated port, so restarting them would only churn ports and close tabs.
+    if (reason === 'port' && !isMainCheckoutRoot(server.rootKey)) continue
     const workspace = state.workspaces.get(server.workspaceId) ?? minimalWorkspaceForServer(server)
     // Only the workspace the writer is looking at may steal focus; a server running in a
     // background window is restarted and its stale tab closed, never brought forward.
@@ -331,7 +354,7 @@ async function handleLanAccessChange(state: Runtime, enabled: boolean): Promise<
       restarted.push(result.server)
     } catch (error) {
       failed = true
-      log(`restart after enableLanAccess changed failed for ${server.rootKey}: ${String(error)}`)
+      log(`restart after LAN settings changed failed for ${server.rootKey}: ${String(error)}`)
       await notify(state, '网文创作工作台', `重启失败：${String(error)}`)
     }
   }
@@ -340,13 +363,14 @@ async function handleLanAccessChange(state: Runtime, enabled: boolean): Promise<
     active && active.isWorkbenchWindow && active.worksRootValid
     && !running.some((server) => server.workspaceId === active.workspaceId)
     && workbenchSettings().autoStartServer
+    && (reason !== 'port' || isMainCheckoutRoot(active.worksRoot))
   ) {
     try {
       const ensured = await state.servers.ensureServer({ workspaceId: active.workspaceId, path: active.worksRoot })
       restarted.push(ensured)
     } catch (error) {
       failed = true
-      log(`auto-start after enableLanAccess changed failed for ${active.worksRoot}: ${String(error)}`)
+      log(`auto-start after LAN settings changed failed for ${active.worksRoot}: ${String(error)}`)
       await notify(state, '网文创作工作台', `重启失败：${String(error)}`)
     }
   }
@@ -355,7 +379,10 @@ async function handleLanAccessChange(state: Runtime, enabled: boolean): Promise<
     await notify(state, '网文创作工作台', '设置已保存，工作台服务启动后生效')
     return
   }
-  await notify(state, '网文创作工作台', lanAccessNotification(enabled, selectLanUrls(restarted, activeId) ?? []))
+  const lanUrls = selectLanUrls(restarted, activeId) ?? []
+  await notify(state, '网文创作工作台', reason === 'port'
+    ? lanPortChangeNotification(lanUrls)
+    : lanAccessNotification(enabled, lanUrls))
 }
 
 async function listAgents(state: Runtime, workspaceId: string): Promise<Record<string, unknown>[]> {
@@ -540,6 +567,7 @@ function promptHookHandler(state: Runtime) {
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await loadSettings(orca)
   lastAppliedLanAccess = settingsCache.enableLanAccess === true
+  lastAppliedLanAccessPort = normalizeLanAccessPort(settingsCache.lanAccessPort)
   settingsChangeChain = Promise.resolve()
   settingsChangePending = false
   settingsChangeTimer = null
@@ -663,12 +691,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // settings the server spawns with, and a changed one restarts the servers already up.
     await zhuqueKey.migrate()
     const nextLanAccess = settingsCache.enableLanAccess === true
+    const nextLanAccessPort = normalizeLanAccessPort(settingsCache.lanAccessPort)
     // Compare against the value the running servers were last reconciled to, not the value
     // whichever event happened to see: a rapid on/off burst that lands back on the last target
     // changes nothing and restarts nothing.
-    if (nextLanAccess !== lastAppliedLanAccess) {
-      lastAppliedLanAccess = nextLanAccess
+    const lanAccessChanged = nextLanAccess !== lastAppliedLanAccess
+    const lanPortChanged = nextLanAccessPort !== lastAppliedLanAccessPort
+    lastAppliedLanAccess = nextLanAccess
+    lastAppliedLanAccessPort = nextLanAccessPort
+    if (lanAccessChanged) {
       await handleLanAccessChange(state, nextLanAccess)
+    } else if (nextLanAccess && lanPortChanged) {
+      await handleLanAccessChange(state, true, 'port')
     }
     await refreshWorkspace(state)
   }

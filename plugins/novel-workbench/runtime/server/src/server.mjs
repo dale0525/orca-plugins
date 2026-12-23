@@ -283,7 +283,7 @@ function hostEntryFromOrigin(value) {
  * @param {number} [options.port] - 0 for an OS-assigned port.
  * @param {string} [options.workspaceId] - stable Orca workspace id.
  * @param {boolean} [options.lanAccess] - open the full workbench to LAN peers.
- * @param {boolean} [options.autoIncrementPort] - on EADDRINUSE, try the next port (up to 10, capped at 17899).
+ * @param {boolean} [options.autoIncrementPort] - on EADDRINUSE, try the next port (up to 10 candidates).
  * @param {(req: object) => string} [options.resolveRemoteAddress] - remote-address seam (tests inject a fake peer).
  * @param {() => object} [options.getNetworkInterfaces] - network-interface source seam (tests inject fake NICs).
  * @param {boolean} [options.lan] - start the read-only LAN reader.
@@ -316,6 +316,7 @@ export async function createWorkbenchServer(options = {}) {
   // A genuine IPv6 loopback bind keeps its bracketed form.
   const urlHost = bindHost === '::1' ? '[::1]' : '127.0.0.1'
   const port = Number.isInteger(options.port) ? options.port : 0
+  const lanPort = Number.isInteger(options.lanPort) ? options.lanPort : 10000
   const workspaceId = typeof options.workspaceId === 'string' && options.workspaceId !== '' ? options.workspaceId : 'default'
   const version = options.version || '0.1.0'
   const distDir = options.distDir ? resolve(options.distDir) : DEFAULT_DIST_DIR
@@ -560,25 +561,28 @@ export async function createWorkbenchServer(options = {}) {
   let url = ''
   let record = null
   try {
-    // Bind with optional port auto-increment: a fixed default port (e.g. 17890)
-    // that is already taken walks forward to the next candidate (at most ten,
-    // capped at 17899) so a LAN bookmark still lands on this instance.
+    // Bind with optional port auto-increment: a fixed LAN access port (default
+    // 10001) that is already taken walks forward to the next candidate (at most
+    // ten ports from the requested one) so a LAN bookmark still lands on this
+    // instance. The LAN reader port is skipped when both listeners are on.
     if (autoIncrementPort && port > 0) {
-      let candidate = port
-      for (;;) {
+      let bound = false
+      let lastError = null
+      for (let offset = 0; offset < 10; offset += 1) {
+        const candidate = port + offset
+        if (candidate > 65535) break
+        if (options.lan === true && candidate === lanPort) continue
         try {
           await listen(server, candidate, bindHost)
           actualPort = server.address().port
+          bound = true
           break
         } catch (error) {
           if (error?.code !== 'EADDRINUSE') throw error
-          // At most ten candidates from the requested port, and never past 17899
-          // when the walk started at or below it (the fixed default-port case).
-          if (candidate - port >= 9) throw error
-          if (port <= 17899 && candidate >= 17899) throw error
-          candidate += 1
+          lastError = error
         }
       }
+      if (!bound) throw lastError ?? Object.assign(new Error(`no available port from ${port}`), { code: 'EADDRINUSE' })
     } else {
       await listen(server, port, bindHost)
       actualPort = server.address().port
@@ -606,7 +610,7 @@ export async function createWorkbenchServer(options = {}) {
         }
       })
       try {
-        await listen(lanServer, Number.isInteger(options.lanPort) ? options.lanPort : 10000, options.lanHost || '0.0.0.0')
+        await listen(lanServer, lanPort, options.lanHost || '0.0.0.0')
       } catch (error) {
         // The CLI must not mistake a LAN port conflict for the main port.
         error.lanPort = true

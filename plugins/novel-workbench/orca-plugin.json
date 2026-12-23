@@ -4,7 +4,7 @@
   "id": "novel-workbench",
   "publisher": "dale0525",
   "name": "网文创作工作台",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/novel-workbench",
   "description": "Novel Workbench 网文创作工作台桥接：托管本地工作台服务、在 Orca 内置浏览器分屏打开、桥接 Agent 派发并提供作品 MCP 工具。",
@@ -77,7 +77,7 @@
       {
         "key": "defaultPort",
         "title": "主检出固定端口（0 为自动分配）",
-        "description": "设为 0 由系统分配空闲端口；设为固定值（如 4173）便于收藏或外部访问，其余 worktree 仍自动分配避免冲突。",
+        "description": "设为 0 由系统分配空闲端口；设为固定值（如 4173）便于收藏或外部访问，其余 worktree 仍自动分配避免冲突。开启「允许局域网访问」时以 lanAccessPort 为准。",
         "type": "integer",
         "default": 0,
         "minimum": 0,
@@ -113,6 +113,15 @@
         "description": "默认关闭。开启后同一局域网内的手机、平板或另一台电脑可用局域网链接看稿与编辑；AI 写作派单、朱雀检测、MCP 与 Orca 桥接仍仅限本机。切换后自动重启工作台服务生效。",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "lanAccessPort",
+        "title": "局域网访问端口",
+        "description": "默认 10001。开启「允许局域网访问」后主工作台默认绑定该固定端口（纯文本阅读器默认端口为 10000，两者互不冲突）；若端口被占用会自动顺延至下一个可用端口；开启时修改后自动重启工作台服务生效，关闭时仅保存配置。",
+        "type": "integer",
+        "default": 10001,
+        "minimum": 1024,
+        "maximum": 65535
       },
       {
         "key": "lanReaderPort",
