@@ -2,7 +2,7 @@
  * The standalone local workbench server.
  *
  * One instance is bound to exactly one checkout/worktree. It mounts the same
- * eighteen core handlers the Orca plugin mounts, adds health/SSE/bridge endpoints, serves the
+ * seventeen core handlers the Orca plugin mounts, adds health/SSE/bridge endpoints, serves the
  * standalone browser shell, and keeps every write behind a loopback Host/Origin
  * check. The LAN reader is a second, read-only server; it never sees the API.
  */
@@ -161,7 +161,6 @@ export const LOCAL_ONLY_PATHS = Object.freeze([
   '/api/novel/bridge/register',
   '/api/novel/zhuque',
   '/api/novel/chat-command',
-  '/api/novel/continuity-command',
 ])
 
 /** Paths where only the write methods are local-only; GET stays readable on LAN. */

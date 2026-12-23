@@ -1,7 +1,7 @@
 import { createReadStream, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readdir, readFile, realpath, stat, mkdtemp, rm, writeFile, appendFile, mkdir } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { FileVersionStore } from './workspace-version.mjs'
@@ -13,7 +13,6 @@ import { ingestProductionResult, ProductionResultError } from './production-resu
 import { buildStoryIndex } from './story-index.mjs'
 import { lintStory, lintUnavailableChecks } from './story-lint.mjs'
 import { anchorIdsFromIndex, lintProseAnchors } from './prose-anchors.mjs'
-import { parseContinuityCommand, parseModelAllowlist, validateRouting, ContinuityCommandError } from './continuity-command.mjs'
 import { runScaffold } from './story-scaffold-payload.mjs'
 import {
   CHAPTER_ALLOCATION_HISTORY,
@@ -152,7 +151,6 @@ export async function listRecentEdits(projectRoot, limit = 4) {
  * @param {(req: object) => string|null} [options.scopeIdFromRequest] - selection scope resolver.
  * @param {(req: object) => {scope?: string, lanEnabled?: boolean, lanUrls?: string[]}} [options.getRequestMeta] - per-request access metadata reported by /context (scope, LAN status).
  * @param {string} [options.workspaceId] - stable workspace id reported by /context.
- * @param {() => Promise<{enabled: boolean, allowedModels: Array<object>}|string>} [options.resolveModelAllowlist] - optional allowlist resolver.
  * @param {object} [options.routeDeps] - injectable route dependencies.
  * @returns {object} handlers and cache accessors.
  */
@@ -1256,26 +1254,6 @@ async function storyIndexFor(projectPath) {
 }
 
 /**
- * The model allowlist the workspace's own settings declare.
- *
- * A shell may supply its own resolver (the standalone server does not read
- * `$NOVEL_WORKBENCH_HOME`); otherwise the host settings file is the source of truth.
- *
- * @param {Function} [resolver] - optional `() => Promise<object|string>`.
- * @returns {Promise<object>} the parsed allowlist.
- */
-async function modelAllowlist(resolver) {
-  if (typeof resolver === 'function') {
-    const resolved = await resolver()
-    if (typeof resolved === 'string') return parseModelAllowlist(resolved)
-    if (resolved && typeof resolved === 'object') return resolved
-  }
-  const settingsPath = join(process.env.NOVEL_WORKBENCH_HOME || join(homedir(), '.novel-workbench'), 'settings.yaml')
-  const text = await readFile(settingsPath, 'utf8').catch(() => '')
-  return parseModelAllowlist(text)
-}
-
-/**
  * `GET /api/novel/story-index?project_path=works/<work>`
  *
  * One read-only V2 continuity projection of the work's story state: the Canon
@@ -1387,68 +1365,6 @@ async function handleStoryLint(req, res) {
       error: code === 'invalid_project_path' ? 'project_path must look like works/<作品目录>' : 'story lint unavailable',
       code,
     })
-  }
-}
-
-/**
- * `POST /api/novel/continuity-command`
- *
- * The same two-phase contract the production Chat command uses: this endpoint
- * validates, resolves the routing against the workspace's real model allowlist,
- * and returns a bounded dispatch payload. The Agent remains the only executor —
- * the Host never calls a model itself.
- */
-async function handleContinuityCommand(req, res) {
-  if (req.method !== 'POST') {
-    res.writeHead(405, { allow: 'POST' })
-    res.end()
-    return
-  }
-  try {
-    const input = await readJsonBody(req)
-    const command = parseContinuityCommand(input)
-    const allowlist = await modelAllowlist(options.resolveModelAllowlist)
-    const routing = validateRouting(command.routing, allowlist)
-    if (!routing.ok) return sendJson(res, 422, { error: routing.error, code: routing.code })
-    const resolved = { ...command, routing: routing.routing }
-    // carry the book contract the author wrote in the inception wizard.
-    // It is advisory context for the Agent — no validator enforces it, and a
-    // conflict with the existing prose is reported, never silently rewritten.
-    // A missing or unreadable book.yaml yields the empty block, because the
-    // command contract must not fail merely because a work has no canon yet.
-    let book = {}
-    try {
-      const requested = storyProjectPath(command.project_path)
-      await assertWorkspaceRealPath(requested.absolute)
-      const loaded = await loadWork({ absoluteProject: requested.absolute, projectPath: requested.normalized })
-      book = loaded.snapshot.book ?? {}
-    } catch {
-      book = {}
-    }
-    const bookContract = {
-      strategic_spine: book.strategic_spine ?? null,
-      reader_promises: Array.isArray(book.reader_promises) ? [...book.reader_promises] : [],
-      selling_points: Array.isArray(book.selling_points) ? [...book.selling_points] : [],
-      writing_constraints: {
-        taboo: Array.isArray(book.writing_constraints?.taboo) ? [...book.writing_constraints.taboo] : [],
-      },
-    }
-    const dispatch = {
-      action: command.action,
-      scope: command.scope,
-      project_path: command.project_path,
-      chapters: command.chapters,
-      entity_ids: command.entity_ids,
-      thread_ids: command.thread_ids,
-      routing: routing.routing,
-      book_contract: bookContract,
-      confirmation_required: true,
-    }
-    if (!input.confirm) return sendJson(res, 200, { command: resolved, dispatch, routing_note: routing.note, degraded: routing.degraded })
-    return sendJson(res, 200, { status: 'dispatched', command: resolved, dispatch, routing_note: routing.note, degraded: routing.degraded })
-  } catch (error) {
-    if (error instanceof ContinuityCommandError) return sendJson(res, 422, { error: error.message, code: error.code })
-    return sendJson(res, 400, { error: 'invalid continuity command', code: 'invalid_continuity_command' })
   }
 }
 
@@ -2114,7 +2030,6 @@ async function handleStorySaveRoute(req, res) {
     storyIndex: handleStoryIndex,
     storyLint: handleStoryLint,
     unitProse: handleUnitProse,
-    continuityCommand: handleContinuityCommand,
     storySave: handleStorySaveRoute,
     review: reviewHandler,
     zhuque: zhuqueHandler,
@@ -2150,7 +2065,7 @@ async function handleStorySaveRoute(req, res) {
   }
 }
 
-/** The 18 route paths, in the order the Orca adapter mounts them. */
+/** The 17 route paths, in the order the Orca adapter mounts them. */
 export const CORE_ROUTE_PATHS = {
   catalog: '/api/novel/catalog',
   context: '/api/novel/context',
@@ -2165,7 +2080,6 @@ export const CORE_ROUTE_PATHS = {
   storyIndex: '/api/novel/story-index',
   storyLint: '/api/novel/story-lint',
   unitProse: '/api/novel/unit-prose',
-  continuityCommand: '/api/novel/continuity-command',
   storySave: '/api/novel/story-save',
   review: '/api/novel/review',
   zhuque: '/api/novel/zhuque',

@@ -41,22 +41,12 @@ function createStoryState(projectId) {
     loading: false,
     error: '',
     lint: null,
+    lintKey: '',
     lintLoading: false,
     lintError: '',
     soloThreadId: null,
     entityId: null,
     entityQuery: '',
-    tier: 't1',
-    preview: null,
-    dispatch: null,
-    running: false,
-    routingError: '',
-    routingNote: '',
-    // The model and effort the last dispatched review actually ran with. Shown on
-    // the result card, because a review whose provenance is invisible cannot be
-    // judged.
-    lastRoutedWith: null,
-    confirmStatus: '',
   }
 }
 
@@ -200,7 +190,7 @@ function createVolumesState(projectId) {
  * @returns {object} React element.
  */
 function VolumesView(props) {
-  const { sessionId, project, onStatus, onCatalogChanged, onSelectStage, onOpenChapter, onOpenOutline, onOpenEvent, onOpenUnit, activeFilePath, view, onSelectView, onLaunch } = props || {}
+  const { sessionId, project, onStatus, onCatalogChanged, onSelectStage, onOpenChapter, onOpenOutline, onOpenEvent, onOpenUnit, activeFilePath, view, onSelectView } = props || {}
   const projectId = project ? project.project_id : null
   const projectPath = project ? project.path : null
   // A read-only server refuses writes; disabling the controls keeps the writer
@@ -245,21 +235,36 @@ function VolumesView(props) {
   // a Host-side analysis over every chapter, and running it for a page the writer
   // only scrolled past would make opening a work expensive.
   const lintWanted = story.settings.toggles.lint
+  const lintThreshold = story.settings.dormantThreshold
+  // The selection this report belongs to. A threshold change or a switch to another
+  // work/session asks a different lint question, so the old answer must not be
+  // reused, and the old request must not land on the new selection.
+  const lintKey = projectPath
+    ? String(sessionId || '') + '\u0000' + projectPath + '\u0000' + String(lintThreshold)
+    : ''
   React.useEffect(() => {
-    if (!projectPath || !lintWanted || story.lint || story.lintLoading) return undefined
+    if (!lintKey || !lintWanted) return undefined
+    if (story.lintKey === lintKey) {
+      // Returning to an already loaded selection reuses its cached report, but any
+      // loading/error left by the selection we just left belongs to that request.
+      if (story.lintLoading || story.lintError) {
+        setStory((previous) => ({ ...previous, lintLoading: false, lintError: '' }))
+      }
+      return undefined
+    }
     let cancelled = false
     setStory((previous) => ({ ...previous, lintLoading: true, lintError: '' }))
-    fetchStoryLint(sessionId, projectPath, story.settings.dormantThreshold)
+    fetchStoryLint(sessionId, projectPath, lintThreshold)
       .then((value) => {
         if (cancelled) return
-        setStory((previous) => ({ ...previous, lint: value, lintLoading: false }))
+        setStory((previous) => ({ ...previous, lint: value, lintKey, lintLoading: false }))
       })
       .catch((reason) => {
         if (cancelled) return
         setStory((previous) => ({ ...previous, lintLoading: false, lintError: String((reason && reason.message) || reason) }))
       })
     return () => { cancelled = true }
-  }, [sessionId, projectPath, lintWanted, story.settings.dormantThreshold, story.lint, story.lintLoading])
+  }, [lintKey, lintWanted, story.lintKey, sessionId, projectPath, lintThreshold])
 
   const patchStory = React.useCallback((patch) => {
     setStory((previous) => ({ ...previous, ...(typeof patch === 'function' ? patch(previous) : patch) }))
@@ -874,69 +879,6 @@ function VolumesView(props) {
             onSoloThread: (threadId) => patchStory({ soloThreadId: threadId }),
           })
           : null,
-        h(StoryRoutingPanel, {
-          settings: story.settings,
-          onSettingsChange: updateSettings,
-          tier: story.tier,
-          onTierChange: (value) => patchStory({ tier: value }),
-          preview: story.preview,
-          running: story.running,
-          error: story.routingError,
-          degradedNote: story.routingNote,
-          lastResult: story.lastRoutedWith ? { actual: story.lastRoutedWith } : null,
-          disabled: !story.index,
-          onRun: async () => {
-            try {
-              const value = await postContinuityCommand(sessionId, {
-                command: { action: 'preview', tier: story.tier, dormant_threshold: story.settings.dormantThreshold },
-                project_path: projectPath,
-              })
-              patchStory({ preview: value.preview || value, routingNote: value.routing_note || '', routingError: '' })
-            } catch (error) {
-              patchStory({ routingError: String((error && error.message) || error) })
-            }
-          },
-          onConfirm: async () => {
-            try {
-              patchStory({ running: true })
-              const value = await postContinuityCommand(sessionId, {
-                command: { action: 'dispatch', tier: story.tier, dormant_threshold: story.settings.dormantThreshold },
-                project_path: projectPath,
-                confirm: true,
-              })
-              // Without a bridge `onLaunch` is absent and the existing paste-ready
-              // instruction remains the only path. The standalone shell supplies it,
-              // so 「确认并派发」 really dispatches instead of asking for a manual copy.
-              const launched = typeof onLaunch === 'function'
-                ? await onLaunch({
-                  mode: 'orchestrated',
-                  kind: 'continuity-patrol',
-                  prompt: continuityInstructionFor(value.command, value.dispatch),
-                  payload: { command: value.command, dispatch: value.dispatch },
-                  routing: value.command ? value.command.routing : undefined,
-                })
-                : null
-              patchStory({
-                running: false,
-                confirmStatus: launched && launched.ok
-                  ? (launched.bot
-                    ? '已发送到 ' + launched.bot + '（专题 Chat）；巡检由 subagent 按路由配置运行。'
-                    : '已派发到作品仓 Agent；巡检由 subagent 按路由配置运行。')
-                  : typeof onLaunch === 'function'
-                    ? (launched && launched.reason === 'local_only'
-                      ? (launched.message || '仅支持在本机 Orca 中操作')
-                      : launched && launched.copied
-                        ? 'Orca 桥接不可用，指令已复制到剪贴板；请粘贴到 Orca Chat 执行。'
-                        : 'Orca 桥接不可用，且自动复制失败，请手动复制指令后执行。')
-                    : '已派发。请在 Orca Chat 中执行该指令；巡检由 subagent 按路由配置运行。',
-                routingNote: value.routing_note || story.routingNote,
-                lastRoutedWith: value.command ? value.command.routing : story.lastRoutedWith,
-              })
-            } catch (error) {
-              patchStory({ running: false, routingError: String((error && error.message) || error) })
-            }
-          },
-        }),
       )
       : null,
   ),

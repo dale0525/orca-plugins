@@ -20,7 +20,6 @@ export const VOICE_BINDINGS_PATH = CORE_ROUTE_PATHS.voiceBindings
 export const STORY_INDEX_PATH = CORE_ROUTE_PATHS.storyIndex
 export const STORY_LINT_PATH = CORE_ROUTE_PATHS.storyLint
 export const UNIT_PROSE_PATH = CORE_ROUTE_PATHS.unitProse
-export const CONTINUITY_COMMAND_PATH = CORE_ROUTE_PATHS.continuityCommand
 export const STORY_SAVE_PATH = CORE_ROUTE_PATHS.storySave
 export const STORY_REVIEW_PATH = CORE_ROUTE_PATHS.review
 export const ZHUQUE_PATH = CORE_ROUTE_PATHS.zhuque

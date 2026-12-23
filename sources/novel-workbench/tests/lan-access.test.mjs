@@ -247,7 +247,6 @@ test('LOCAL_ONLY_PATHS names the bridge/zhuque/command routes; active-project is
   assert.ok(LOCAL_ONLY_PATHS.includes('/api/novel/bridge/status'))
   assert.ok(LOCAL_ONLY_PATHS.includes('/api/novel/zhuque'))
   assert.ok(LOCAL_ONLY_PATHS.includes('/api/novel/chat-command'))
-  assert.ok(LOCAL_ONLY_PATHS.includes('/api/novel/continuity-command'))
   assert.equal(LOCAL_ONLY_PATHS.includes('/api/novel/scaffold'), false)
   assert.ok(LOCAL_ONLY_WRITE_PATHS.includes('/api/novel/active-project'), 'active-project writes are local-only')
   assert.equal(LOCAL_ONLY_WRITE_PATHS.includes('/api/novel/scaffold'), false)
@@ -279,7 +278,6 @@ test('a LAN peer is 403 local_only on every high-risk route while read/edit stay
         ['HEAD', '/api/novel/zhuque', undefined],
         ['POST', '/api/novel/zhuque', {}],
         ['POST', '/api/novel/chat-command', { command: 'x' }],
-        ['POST', '/api/novel/continuity-command', {}],
       ]
       for (const [method, path, body] of highRisk) {
         const response = await httpCall(port, path, {

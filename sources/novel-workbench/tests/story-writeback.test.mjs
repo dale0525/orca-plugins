@@ -128,7 +128,7 @@ describe('permanent retirement of legacy write-back paths', () => {
       'the core must NOT expose /api/novel/story-write',
     )
     assert.ok(registered.includes('/api/novel/story-save'), 'V2 story-save route must remain registered')
-    assert.equal(registered.length, 18, 'Host must register exactly 18 routes')
+    assert.equal(registered.length, 17, 'Host must register exactly 17 routes')
   })
 
   it('client/runtime.js does NOT contain STORY_WRITE_URL or postStoryWrite', () => {

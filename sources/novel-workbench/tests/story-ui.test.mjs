@@ -177,17 +177,6 @@ function storyRespond(index = storyIndex()) {
   return async ({ method, path, init }) => {
     if (path.startsWith('/api/novel/story-index')) return { value: { index } }
     if (path.startsWith('/api/novel/story-lint')) return { value: LINT_REPORT }
-    if (path.startsWith('/api/novel/continuity-command')) {
-      const body = init && init.body ? JSON.parse(init.body) : {}
-      return {
-        value: {
-          command: { ...body, routing: { tier: body.tier || 't1', provider: body.provider || null, model: body.model || null, reasoning_effort: body.reasoning_effort || 'medium' } },
-          dispatch: { action: 'continuity_review', scope: body.scope || 'chapter', routing: { tier: body.tier || 't1', provider: body.provider || null, model: body.model || null, reasoning_effort: body.reasoning_effort || 'medium' } },
-          routing_note: '',
-          degraded: false,
-        },
-      }
-    }
     return null
   }
 }
@@ -242,6 +231,22 @@ test('story UI: the canvas renders the story dock and its three switches', async
     assert.equal(byAttr(mini, dock[0], 'data-dn-story-switch', id).length, 1, `the dock offers the ${id} switch`)
   }
   assert.equal(byAttr(mini, dock[0], 'data-dn-story-switch', 'tracks').length, 0, 'the track switch moved out with the band')
+})
+
+test('story UI: the 故事连续性 panel no longer renders the AI 巡检 block, and three tabs remain', async () => {
+  const { tree, mini, element } = await renderCanvas()
+  byAttr(mini, tree, 'data-dn-volumes-panels-toggle', 'true')[0].props.onClick()
+  const opened = await mini.render(element)
+  const dock = byAttr(mini, opened, 'data-dn-volumes-panels-body', 'true')[0]
+  const shown = textOf(mini, dock)
+  // The three surviving tabs keep their Chinese titles.
+  for (const title of ['伏笔雷达', '巡检', '影响波纹']) {
+    assert.equal(shown.includes(title), true, `the ${title} tab remains`)
+  }
+  // Scope A removed the AI 巡检 config block; none of its wording may render.
+  for (const gone of ['AI 巡检', '生成巡检指令', 'T1', 'T2']) {
+    assert.equal(shown.includes(gone), false, `the AI 巡检 block must not render "${gone}"`)
+  }
 })
 
 test('story UI: the radar shows resolved versus total, and lists an open overdue thread', async () => {
@@ -480,10 +485,10 @@ test('story UI: the relations canvas opens its own stage and offers both views',
 // ── The story dock's own wording ─────────────────────────────────────────────
 //
 // The dock is the surface where the writer meets the contract's identifiers most
-// often: every lint finding carries a code, every neighbour carries an enum, and the
-// routing form carries the Host's effect-strength values. Each of those reads in
-// Chinese here; the identifier stays on screen where it is the thing being named
-// (a diagnostic, a payload), which is what keeps a report quotable.
+// often: every lint finding carries a code and every neighbour carries an enum.
+// Each of those reads in Chinese here; the identifier stays on screen where it is
+// the thing being named (a diagnostic, a payload), which is what keeps a report
+// quotable.
 
 /** Open the story dock and switch on one panel. */
 async function openDockPanel(panelId) {
@@ -518,32 +523,6 @@ test('story UI: an unavailable check is named in Chinese, not by its code', asyn
   assert.match(textOf(mini, unavailable), /世界规则检查/, 'the disabled check is named in Chinese')
 })
 
-test('story UI: the effect-strength picker offers Chinese labels and submits the Host values', async () => {
-  const { tree, mini } = await openDockPanel('radar')
-  const select = find(mini, tree, (node) => node.type === 'select' && propsOf(node)['aria-label'] === '思考强度')[0]
-  assert.ok(select, 'the routing form offers a 思考强度 control')
-  const choices = find(mini, select, (node) => node.type === 'option')
-  assert.deepEqual(choices.map((option) => textOf(mini, option)), ['最低', '低', '中', '高'],
-    'the writer picks from Chinese words')
-  // The values are the Host's closed set (src/continuity-command.mjs:16), so a
-  // translated value would be rejected at the wire rather than merely mislabelled.
-  assert.deepEqual(choices.map((option) => propsOf(option).value), ['minimal', 'low', 'medium', 'high'],
-    'the submitted value is still the Host vocabulary')
-})
-
-test('story UI: routing inputs default to empty to inherit current session route without hardcoded model names', async () => {
-  const { tree, mini } = await openDockPanel('radar')
-  const inputs = find(mini, tree, (node) => node.type === 'input')
-  const providerInput = inputs.find((node) => propsOf(node)['aria-label'] === 'provider')
-  const modelInput = inputs.find((node) => propsOf(node)['aria-label'] === 'model')
-  assert.ok(providerInput, 'provider input renders')
-  assert.ok(modelInput, 'model input renders')
-  assert.equal(propsOf(providerInput).value, '', 'provider defaults to empty (inherit session route)')
-  assert.equal(propsOf(modelInput).value, '', 'model defaults to empty (inherit session route)')
-  assert.doesNotMatch(String(propsOf(providerInput).placeholder || ''), /magpie/i)
-  assert.doesNotMatch(String(propsOf(modelInput).placeholder || ''), /gemini/i)
-})
-
 test('story UI: an entity type and a relation type both read in Chinese', async () => {
   const { tree, mini, element } = await openDockPanel('ripple')
   byAttr(mini, tree, 'data-dn-ripple-entity', 'node_a')[0].props.onClick()
@@ -560,3 +539,256 @@ test('story UI: an entity type and a relation type both read in Chinese', async 
 
 
 
+
+test('story UI: 巡检 leaves its loading state after a delayed response instead of cancelling itself', async () => {
+  let resolveLint
+  const lintRequests = []
+  const respond = async ({ path }) => {
+    if (path.startsWith('/api/novel/story-index')) return { value: { index: storyIndex() } }
+    if (path.startsWith('/api/novel/story-lint')) {
+      lintRequests.push(path)
+      return new Promise((resolve) => { resolveLint = () => resolve({ value: LINT_REPORT }) })
+    }
+    return null
+  }
+  const { tree, mini, element } = await renderCanvas('volumes', respond)
+  byAttr(mini, tree, 'data-dn-volumes-panels-toggle', 'true')[0].props.onClick()
+  let rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+  // The panel has re-rendered into its loading state while the request is still
+  // pending. That render must not run the effect cleanup and cancel the request.
+  rendered = await mini.render(element)
+  assert.match(textOf(mini, rendered), /正在运行确定性巡检…/)
+  assert.equal(lintRequests.length, 1, 'turning on 巡检 issues exactly one request')
+  assert.equal(typeof resolveLint, 'function', 'the lint request reached the Host')
+
+  resolveLint()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  const shown = textOf(mini, rendered)
+  assert.doesNotMatch(shown, /正在运行确定性巡检…/)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'dangling_source_file').length, 1,
+    'the deterministic finding is drawn')
+  assert.match(shown, /第 1 章声明的来源文件不存在/)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-unavailable', 'true').length, 1,
+    'the disabled check is still reported so it is not mistaken for a pass')
+  assert.equal(lintRequests.length, 1, 'settling the panel does not issue a duplicate request')
+})
+
+test('story UI: changing the dormant threshold replaces an in-flight lint without a stale overwrite', async () => {
+  const pendingLint = []
+  const respond = async ({ path, search }) => {
+    if (path.startsWith('/api/novel/story-index')) return { value: { index: storyIndex() } }
+    if (path.startsWith('/api/novel/story-lint')) {
+      const threshold = new URLSearchParams(search).get('dormant_threshold')
+      return new Promise((resolve) => { pendingLint.push({ threshold, resolve }) })
+    }
+    return null
+  }
+  const reportFor = (code) => ({
+    findings: [{
+      code,
+      severity: 'medium',
+      chapters: [1],
+      entityIds: [],
+      message: '针对 ' + code + ' 的发现',
+      evidence: [{ chapter: 1, field: 'source_files', value: 'chapters/chapter_001/plan.json' }],
+    }],
+    unavailable: [],
+  })
+  const { tree, mini, element } = await renderCanvas('volumes', respond)
+  byAttr(mini, tree, 'data-dn-volumes-panels-toggle', 'true')[0].props.onClick()
+  let rendered = await mini.render(element)
+  // The threshold input lives in the radar panel.
+  byAttr(mini, rendered, 'data-dn-story-switch', 'radar')[0].props.onClick()
+  rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+  assert.equal(pendingLint.length, 1, 'turning on 巡检 starts the first request')
+  assert.equal(pendingLint[0].threshold, '100')
+  assert.match(textOf(mini, rendered), /正在运行确定性巡检…/)
+
+  const thresholdInput = find(mini, rendered, (node) => node.type === 'input'
+    && propsOf(node).id === 'dn-radar-threshold')[0]
+  assert.ok(thresholdInput, 'the radar panel exposes the threshold input')
+  thresholdInput.props.onChange({ target: { value: '5' } })
+  rendered = await mini.render(element)
+  assert.equal(pendingLint.length, 2,
+    'changing the threshold issues a new lint request while the old one is still in flight')
+  assert.equal(pendingLint[1].threshold, '5')
+  assert.match(textOf(mini, rendered), /正在运行确定性巡检…/)
+
+  pendingLint[1].resolve({ value: reportFor('threshold_new_finding') })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'threshold_new_finding').length, 1,
+    'the new selection report is drawn')
+  assert.doesNotMatch(textOf(mini, rendered), /正在运行确定性巡检…/)
+
+  pendingLint[0].resolve({ value: reportFor('threshold_old_finding') })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  const shown = textOf(mini, rendered)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'threshold_new_finding').length, 1)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'threshold_old_finding').length, 0,
+    'the stale answer must not overwrite the new selection')
+  assert.match(shown, /threshold_new_finding/)
+  assert.doesNotMatch(shown, /threshold_old_finding/)
+})
+
+test('story UI: returning to a loaded threshold clears a pending lint and reuses the cached report', async () => {
+  const pendingLint = []
+  const respond = async ({ path, search }) => {
+    if (path.startsWith('/api/novel/story-index')) return { value: { index: storyIndex() } }
+    if (path.startsWith('/api/novel/story-lint')) {
+      const threshold = new URLSearchParams(search).get('dormant_threshold')
+      return new Promise((resolve) => { pendingLint.push({ threshold, resolve }) })
+    }
+    return null
+  }
+  const reportFor = (code) => ({
+    findings: [{
+      code,
+      severity: 'medium',
+      chapters: [1],
+      entityIds: [],
+      message: '针对 ' + code + ' 的发现',
+      evidence: [{ chapter: 1, field: 'source_files', value: 'chapters/chapter_001/plan.json' }],
+    }],
+    unavailable: [],
+  })
+  const { tree, mini, element } = await renderCanvas('volumes', respond)
+  byAttr(mini, tree, 'data-dn-volumes-panels-toggle', 'true')[0].props.onClick()
+  let rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'radar')[0].props.onClick()
+  rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+  assert.equal(pendingLint.length, 1)
+  assert.equal(pendingLint[0].threshold, '100')
+
+  pendingLint[0].resolve({ value: reportFor('cached_100_finding') })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'cached_100_finding').length, 1)
+
+  let thresholdInput = find(mini, rendered, (node) => node.type === 'input'
+    && propsOf(node).id === 'dn-radar-threshold')[0]
+  assert.ok(thresholdInput, 'the radar panel exposes the threshold input')
+  thresholdInput.props.onChange({ target: { value: '5' } })
+  rendered = await mini.render(element)
+  assert.equal(pendingLint.length, 2, 'changing the threshold starts a second request')
+  assert.equal(pendingLint[1].threshold, '5')
+  assert.match(textOf(mini, rendered), /正在运行确定性巡检…/)
+
+  // Go back to the loaded threshold before the second request answers.
+  thresholdInput = find(mini, rendered, (node) => node.type === 'input'
+    && propsOf(node).id === 'dn-radar-threshold')[0]
+  thresholdInput.props.onChange({ target: { value: '100' } })
+  rendered = await mini.render(element)
+  const shown = textOf(mini, rendered)
+  assert.doesNotMatch(shown, /正在运行确定性巡检…/)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'cached_100_finding').length, 1,
+    'the cached report for the loaded threshold is shown')
+  assert.equal(pendingLint.length, 2,
+    'returning to an already loaded threshold does not issue a duplicate request')
+
+  // The superseded threshold 5 answer arriving later must not overwrite the cache.
+  pendingLint[1].resolve({ value: reportFor('stale_5_finding') })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'cached_100_finding').length, 1)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'stale_5_finding').length, 0)
+})
+
+test('story UI: a failed lint can be retried by closing and reopening the 巡检 tab', async () => {
+  let lintRequests = 0
+  const respond = async ({ path }) => {
+    if (path.startsWith('/api/novel/story-index')) return { value: { index: storyIndex() } }
+    if (path.startsWith('/api/novel/story-lint')) {
+      lintRequests += 1
+      if (lintRequests === 1) return { status: 500, value: { error: '巡检模拟失败' } }
+      return { value: LINT_REPORT }
+    }
+    return null
+  }
+  const { tree, mini, element } = await renderCanvas('volumes', respond)
+  byAttr(mini, tree, 'data-dn-volumes-panels-toggle', 'true')[0].props.onClick()
+  let rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+  assert.equal(lintRequests, 1)
+  assert.match(textOf(mini, rendered), /巡检模拟失败/)
+  assert.doesNotMatch(textOf(mini, rendered), /正在运行确定性巡检…/)
+
+  // Turn the lint layer off, then on again: the failure must not be cached as done.
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+  assert.doesNotMatch(textOf(mini, rendered), /巡检模拟失败/)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+  assert.equal(lintRequests, 2, 'reopening the tab retries the failed request')
+  const shown = textOf(mini, rendered)
+  assert.doesNotMatch(shown, /巡检模拟失败/)
+  assert.doesNotMatch(shown, /正在运行确定性巡检…/)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'dangling_source_file').length, 1)
+})
+
+test('story UI: returning to a cached threshold after a failed request clears the old error', async () => {
+  const pendingLint = []
+  const respond = async ({ path, search }) => {
+    if (path.startsWith('/api/novel/story-index')) return { value: { index: storyIndex() } }
+    if (path.startsWith('/api/novel/story-lint')) {
+      const threshold = new URLSearchParams(search).get('dormant_threshold')
+      return new Promise((resolve) => { pendingLint.push({ threshold, resolve }) })
+    }
+    return null
+  }
+  const reportFor = (code) => ({
+    findings: [{
+      code,
+      severity: 'medium',
+      chapters: [1],
+      entityIds: [],
+      message: '针对 ' + code + ' 的发现',
+      evidence: [],
+    }],
+    unavailable: [],
+  })
+  const { tree, mini, element } = await renderCanvas('volumes', respond)
+  byAttr(mini, tree, 'data-dn-volumes-panels-toggle', 'true')[0].props.onClick()
+  let rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'radar')[0].props.onClick()
+  rendered = await mini.render(element)
+  byAttr(mini, rendered, 'data-dn-story-switch', 'lint')[0].props.onClick()
+  rendered = await mini.render(element)
+
+  pendingLint[0].resolve({ value: reportFor('cached_100_finding') })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'cached_100_finding').length, 1)
+
+  let thresholdInput = find(mini, rendered, (node) => node.type === 'input'
+    && propsOf(node).id === 'dn-radar-threshold')[0]
+  thresholdInput.props.onChange({ target: { value: '5' } })
+  rendered = await mini.render(element)
+  assert.equal(pendingLint.length, 2)
+
+  pendingLint[1].resolve({ status: 500, value: { error: '阈值 5 巡检失败' } })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  rendered = await mini.render(element)
+  assert.match(textOf(mini, rendered), /阈值 5 巡检失败/)
+  assert.doesNotMatch(textOf(mini, rendered), /正在运行确定性巡检…/)
+
+  thresholdInput = find(mini, rendered, (node) => node.type === 'input'
+    && propsOf(node).id === 'dn-radar-threshold')[0]
+  thresholdInput.props.onChange({ target: { value: '100' } })
+  rendered = await mini.render(element)
+  const shown = textOf(mini, rendered)
+  assert.doesNotMatch(shown, /阈值 5 巡检失败/, 'the old selection error is cleared')
+  assert.doesNotMatch(shown, /正在运行确定性巡检…/)
+  assert.equal(byAttr(mini, rendered, 'data-dn-lint-finding', 'cached_100_finding').length, 1,
+    'the cached report for the loaded threshold is shown again')
+  assert.equal(pendingLint.length, 2, 'returning to the cached threshold issues no duplicate request')
+})

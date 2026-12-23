@@ -1,6 +1,6 @@
 {
   "name": "novel-workbench-lan-access-lan-core",
-  "description": "Issue #10 局域网访问态核心闭环：加载、复制兜底、看稿、真实编辑保存并刷新持久化、复原正文、故事连续性仅本机入口禁用提示。",
+  "description": "Issue #10 局域网访问态核心闭环：加载、复制兜底、看稿、真实编辑保存并刷新持久化、复原正文；故事连续性三 Tab 均加载并显示且无 AI 巡检/路由输入；镜头板入口在局域网下仍禁用并提示仅本机。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "light",
@@ -17,7 +17,7 @@
       "action": "wait",
       "ms": 700,
       "expect": {
-        "visible": "云海仙宗"
+        "visible": "云隐纪事"
       },
       "screenshot": "full",
       "probe": [
@@ -44,9 +44,9 @@
       "screenshot": "viewport"
     },
     {
-      "name": "打开云海仙宗",
+      "name": "打开云隐纪事",
       "action": "click",
-      "target": "打开 云海仙宗",
+      "target": "打开 云隐纪事",
       "expect": {
         "visible": "作品总览"
       },
@@ -75,7 +75,7 @@
       "action": "wait",
       "ms": 800,
       "expect": {
-        "text": "山下坊市落的这场雪"
+        "text": "夜幕降临，月华如水"
       },
       "probe": [
         "overflow",
@@ -90,7 +90,7 @@
       "name": "编辑正文并追加标记",
       "action": "fill",
       "target": ".dn-prose-edit",
-      "value": "# 第二章 坊市风雪\n\n山下坊市落的这场雪，是陈砚舟记事以来最大的一场。\n\n他蜷在药铺外的屋檐下，把那半截玉简贴在胸口取暖——说是取暖，其实玉简比雪还冷。檐角的风铃被风撞得乱响，铺子里飘出当归和干姜的气味。\n\n“要饭的，别堵我家门口。”伙计拿扫帚来撵他。\n\n陈砚舟没动，只抬手指了指铺子柜上那排药屉：“第三格上的那味药，压了三年陈了，再放一个月就要结块。你把它挪到靠窗的屉里，能再存两年。”\n\n伙计一愣。掌柜的掀帘出来，眯眼打量他半晌：“你懂药？”\n\n风雪里，陈砚舟慢慢站起来，青衫下摆结着冰碴。他没答，只问：“收学徒么。”\n\n掌柜的笑了，那笑意却没到眼睛：“先把这个冬天熬过去，再说。”\n\n（LAN验收编辑保存标记 20261222）",
+      "value": "# Chapter 2: 后山秘辛\n\n夜幕降临，月华如水洒在后山幽深的绝壁之上。\n\n示例乙持剑步入禁地边缘，耳畔传来微弱的破空风声。一道清冷胜雪的倩影自松梢翩然落于巨石之上，正是内门天骄示例甲。\n\n\"你便是示例乙？\"示例甲美眸微敛，目光落在他腰间的古玉之上，\"此物从何而来？\"\n\n（LAN验收编辑保存标记 20261222）",
       "screenshot": "none"
     },
     {
@@ -127,7 +127,7 @@
       "name": "复原第二章正文",
       "action": "fill",
       "target": ".dn-prose-edit",
-      "value": "# 第二章 坊市风雪\n\n山下坊市落的这场雪，是陈砚舟记事以来最大的一场。\n\n他蜷在药铺外的屋檐下，把那半截玉简贴在胸口取暖——说是取暖，其实玉简比雪还冷。檐角的风铃被风撞得乱响，铺子里飘出当归和干姜的气味。\n\n“要饭的，别堵我家门口。”伙计拿扫帚来撵他。\n\n陈砚舟没动，只抬手指了指铺子柜上那排药屉：“第三格上的那味药，压了三年陈了，再放一个月就要结块。你把它挪到靠窗的屉里，能再存两年。”\n\n伙计一愣。掌柜的掀帘出来，眯眼打量他半晌：“你懂药？”\n\n风雪里，陈砚舟慢慢站起来，青衫下摆结着冰碴。他没答，只问：“收学徒么。”\n\n掌柜的笑了，那笑意却没到眼睛：“先把这个冬天熬过去，再说。”",
+      "value": "# Chapter 2: 后山秘辛\n\n夜幕降临，月华如水洒在后山幽深的绝壁之上。\n\n示例乙持剑步入禁地边缘，耳畔传来微弱的破空风声。一道清冷胜雪的倩影自松梢翩然落于巨石之上，正是内门天骄示例甲。\n\n\"你便是示例乙？\"示例甲美眸微敛，目光落在他腰间的古玉之上，\"此物从何而来？\"",
       "screenshot": "none"
     },
     {
@@ -141,7 +141,7 @@
       "action": "wait",
       "ms": 1500,
       "expect": {
-        "text": "山下坊市落的这场雪"
+        "text": "夜幕降临，月华如水"
       },
       "screenshot": "none"
     },
@@ -160,13 +160,88 @@
     {
       "name": "展开故事连续性",
       "action": "click",
-      "target": "展开",
+      "target": "[data-dn-volumes-panels-toggle=\"true\"]",
       "screenshot": "none"
     },
     {
-      "name": "连续性入口禁用并给出仅本机提示",
+      "name": "局域网点击伏笔雷达 Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"radar\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网伏笔雷达 Tab 内容显示",
       "action": "wait",
-      "ms": 500,
+      "ms": 700,
+      "expect": {
+        "visible": "沉寂阈值"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "局域网点击巡检(storyLint) Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"lint\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网巡检(storyLint) Tab 内容显示",
+      "action": "wait",
+      "ms": 1500,
+      "expect": {
+        "visible": "条发现"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "局域网点击影响波纹 Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"ripple\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网影响波纹 Tab 内容显示",
+      "action": "wait",
+      "ms": 600,
+      "expect": {
+        "visible": "设定影响波纹"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "局域网故事连续性面板完整文本读取",
+      "action": "read",
+      "target": "[data-dn-volumes-panels-body=\"true\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网负向校验：无 AI 巡检/路由输入（DOM 负向选择器命中）",
+      "action": "read",
+      "target": "[data-dn-volumes-panels-body=\"true\"]:not(:has-text(\"AI 巡检\")):not(:has-text(\"T1 · 快速局部巡检\")):not(:has-text(\"T2 · 深度全书终审\")):not(:has-text(\"生成巡检指令\")):not(:has-text(\"确认并派发\")):not(:has-text(\"思考强度\")):not(:has-text(\"留空继承当前会话路由\")):not(:has(input[aria-label=\"provider\"])):not(:has(input[aria-label=\"model\"])):not(:has(select[aria-label=\"思考强度\"]))",
+      "screenshot": "full"
+    },
+    {
+      "name": "回到作品总览",
+      "action": "click",
+      "target": "button[data-dn-crumb=\"project\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "打开镜头板与生产",
+      "action": "click",
+      "target": "镜头板分镜生产",
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网下镜头板入口仍禁用并给出仅本机提示",
+      "action": "wait",
+      "ms": 700,
       "expect": {
         "visible": "仅支持在本机 Orca 中操作"
       },

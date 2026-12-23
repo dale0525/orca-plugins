@@ -2240,20 +2240,6 @@ textarea.dn-input-list { min-height: 6em; resize: vertical; }
 .dn-ripple-thread:hover { background: var(--dn-hover); }
 .dn-ripple-thread-text { font-size: 12px; line-height: 1.5; }
 
-.dn-routing-tiers { display: flex; gap: var(--dn-gap-xs); }
-.dn-field-grid { display: flex; flex-wrap: wrap; gap: var(--dn-gap-sm); }
-.dn-routing-preview { display: flex; flex-direction: column; gap: var(--dn-gap-sm); }
-.dn-routing-payload {
-  max-height: 200px;
-  margin: 0;
-  padding: var(--dn-gap-sm);
-  overflow: auto;
-  border: 1px solid var(--dn-line-soft);
-  border-radius: var(--dn-radius-sm);
-  background: var(--dn-surface-2);
-  font-family: var(--dn-mono);
-  font-size: 11px;
-}
 .dn-link {
   padding: 0;
   border: none;

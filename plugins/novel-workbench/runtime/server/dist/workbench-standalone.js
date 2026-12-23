@@ -2108,7 +2108,6 @@ const VOICE_BINDINGS_URL = '/api/novel/voice-bindings'
 const STORY_INDEX_URL = '/api/novel/story-index'
 const STORY_LINT_URL = '/api/novel/story-lint'
 const UNIT_PROSE_URL = '/api/novel/unit-prose'
-const CONTINUITY_COMMAND_URL = '/api/novel/continuity-command'
 // Story Data V2 creation surface.
 const SCAFFOLD_URL = '/api/novel/scaffold'
 const CHAPTERS_URL = '/api/novel/chapters'
@@ -2458,31 +2457,6 @@ async function fetchUnitProse(sessionId, projectPath, unitId) {
 }
 
 /**
- * Ask the Host to validate and preview (or dispatch) one AI continuity review.
- *
- * The Host validates the routing against the workspace's real model allowlist and
- * hands back a bounded dispatch payload; the Agent, not the Host, runs the model.
- * A rejection throws with the Host's own code so the panel can explain it instead
- * of quietly running on a different model.
- *
- * @param {object} payload - command fields plus `confirm`.
- * @returns {Promise} `{ command, dispatch, routing_note, degraded }` or a dispatch status.
- */
-async function postContinuityCommand(sessionId, payload) {
-  const { response, value } = await requestJson(sessionId, CONTINUITY_COMMAND_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify(payload),
-  }, 'AI 巡检指令')
-  if (!response.ok) {
-    const error = new Error(readableErrorFromValue(value, 'continuity command rejected'))
-    error.code = value.code || 'continuity_command_failed'
-    throw error
-  }
-  return value
-}
-
-/**
  * Preview or apply a Story Data V2 save.
  * Omitting confirm_token only previews; providing confirm_token applies.
  * @param {object} payload - `{project_path, files, confirm_token?}`.
@@ -2561,48 +2535,6 @@ async function postReviewDecisions(sessionId, payload) {
   return value
 }
 
-/**
- * The instruction handed to Chat for one continuity review.
- *
- * Chat stays the only executor: this text carries the already-validated
- * routing so the Agent delegates to a subagent with the exact provider, model and
- * reasoning effort the writer chose — rather than re-deciding them.
- *
- * @param {object} command - the Host-validated continuity command.
- * @param {object} [dispatch] - the bounded dispatch payload the Host returned.
- * @returns {string} a paste-ready instruction.
- */
-function continuityInstructionFor(command, dispatch) {
-  const routing = (command && command.routing) || (dispatch && dispatch.routing) || {}
-  const hasExplicitRoute = Boolean(routing.provider && routing.model)
-  return JSON.stringify({
-    command: 'continuity_review',
-    project_path: command ? command.project_path : null,
-    scope: command ? command.scope : null,
-    chapters: command ? command.chapters : [],
-    entity_ids: command ? command.entity_ids : [],
-    thread_ids: command ? command.thread_ids : [],
-    routing: {
-      tier: routing.tier || null,
-      provider: routing.provider || null,
-      model: routing.model || null,
-      reasoning_effort: routing.reasoning_effort || null,
-    },
-    delegation: {
-      transport: 'subagent',
-      pass_through: hasExplicitRoute ? ['provider', 'model', 'reasoning_effort'] : ['reasoning_effort'],
-      note: hasExplicitRoute
-        ? '请以 subagent 方式委派，并原样传入 routing 中的 provider / model / reasoning_effort。'
-        : '请以 subagent 方式委派，省略 provider 与 model 以继承当前会话路由。',
-    },
-    output_contract: {
-      shape: '{ findings: [{ code, severity, chapters, entityIds, threadId?, rule?, message, evidence }] }',
-      evidence_required: true,
-      read_only: true,
-    },
-  }, null, 2)
-}
-
 const STORY_SETTINGS_KEY_PREFIX = 'NOVEL_WORKBENCH_CONTINUITY_V1::'
 
 /** The continuity panels' persisted settings key for one work. */
@@ -2619,12 +2551,10 @@ function readStorySettings(projectId) {
   const fallback = {
     dormantThreshold: 100,
     overdueEnabled: true,
-    tier: 't1',
     // Every story layer starts hidden: the canvas stays clean until the writer
     // asks for one, which is the same principle the canvas layout follows. Plan D5
     // keeps the change marker in this set rather than showing it by default.
     toggles: { changes: false, radar: false, lint: false, ripple: false },
-    overrides: { t1: {}, t2: {} },
   }
   try {
     if (typeof localStorage === 'undefined') return fallback
@@ -2636,7 +2566,6 @@ function readStorySettings(projectId) {
       ...fallback,
       ...parsed,
       toggles: { ...fallback.toggles, ...(parsed.toggles || {}) },
-      overrides: { ...fallback.overrides, ...(parsed.overrides || {}) },
     }
   } catch {
     return fallback
@@ -8729,16 +8658,6 @@ const STORY_LINT_UNAVAILABLE_LABELS = {
 }
 
 /**
- * Effect strengths a review can be routed with, and the word each one is chosen by.
- *
- * The values are the Host's own closed set (src/continuity-command.mjs:16
- * `REASONING_EFFORTS`) and are what the dispatch sends; only the label the writer
- * picks from is Chinese.
- */
-const STORY_EFFORT_OPTIONS = ['minimal', 'low', 'medium', 'high']
-const STORY_EFFORT_LABELS = { minimal: '最低', low: '低', medium: '中', high: '高' }
-
-/**
  * Present one story entity compactly.
  * @param {object|null} entity - index entity record.
  * @returns {string} display name.
@@ -9221,137 +9140,6 @@ function StoryRipplePanel({ index, selectedEntityId, ripple, query, onQuery, onS
           }, '跳转'),
           )),
       ),
-  )
-}
-
-/**
- * The AI 巡检配置 panel: two tiers, each with a model and a reasoning effort.
- *
- * The Host validates the routing against the workspace's real
- * `subagent-model-selection` allowlist before anything is dispatched, and this
- * panel shows the model and effort a review actually ran with — a review whose
- * provenance is invisible cannot be judged.
- *
- * @param {{settings: object, onSettingsChange: Function, tier: string, onTierChange: Function,
- *   preview: object|null, running: boolean, error: string, degradedNote: string,
- *   lastResult: object|null, disabled: boolean, onRun: Function, onConfirm: Function}} props - panel inputs.
- * @returns {object} React element.
- */
-function StoryRoutingPanel({
-  settings,
-  onSettingsChange,
-  tier,
-  onTierChange,
-  preview,
-  running,
-  error,
-  degradedNote,
-  lastResult,
-  disabled,
-  onRun,
-  onConfirm,
-}) {
-  const [copied, setCopied] = React.useState('')
-  // Continuity preview and dispatch both hit the local-only `/continuity-command`
-  // route; from a LAN view they are dead and say why instead of failing silently.
-  const localOnly = lanScopeActive()
-  const overrides = (settings && settings.overrides) || {}
-  const current = { ...(overrides[tier] || {}) }
-  const instruction = preview && preview.instruction ? preview.instruction : ''
-
-  const updateOverride = (patch) => {
-    onSettingsChange({
-      ...settings,
-      overrides: { ...overrides, [tier]: { ...current, ...patch } },
-    })
-  }
-
-  const copyInstruction = async () => {
-    if (!instruction) return
-    const copiedNow = await copyStandaloneText(instruction)
-    setCopied(copiedNow ? '已复制；请粘贴到 Orca Chat 执行。' : '无法自动复制，请手动选择文本。')
-  }
-
-  const tierDefaults = {
-    t1: { provider: '', model: '', reasoning_effort: 'medium' },
-    t2: { provider: '', model: '', reasoning_effort: 'high' },
-  }
-  const fallback = tierDefaults[tier] || tierDefaults.t1
-  const effective = {
-    provider: current.provider ?? fallback.provider,
-    model: current.model ?? fallback.model,
-    reasoning_effort: current.reasoning_effort || fallback.reasoning_effort,
-  }
-
-  return h(Pane, { title: 'AI 巡检', subtitle: '留空继承当前会话路由，也可按需覆写模型与思考强度', narrow: true },
-    localOnly ? h(Note, { tone: 'warn', icon: 'alert' }, '仅支持在本机 Orca 中操作') : null,
-    h('div', { className: 'dn-routing-tiers' },
-      h('button', {
-        type: 'button',
-        className: 'dn-hud-filter' + (tier === 't1' ? ' is-active' : ''),
-        onClick: () => onTierChange('t1'),
-      }, 'T1 · 快速局部巡检'),
-      h('button', {
-        type: 'button',
-        className: 'dn-hud-filter' + (tier === 't2' ? ' is-active' : ''),
-        onClick: () => onTierChange('t2'),
-      }, 'T2 · 深度全书终审'),
-    ),
-    h('div', { className: 'dn-meta' }, tier === 't1' ? '范围：本章 + 前后各 2 章 + 命中实体。目标秒级。' : '范围：全书结构化事件 / 账本聚合 + 故事圣经全文 + 全部伏笔轨。目标十秒级。'),
-    h('div', { className: 'dn-field-grid' },
-      h(TextField, {
-        label: 'provider',
-        value: effective.provider,
-        onChange: (value) => updateOverride({ provider: value }),
-        placeholder: '留空继承当前会话路由',
-        grow: true,
-      }),
-      h(TextField, {
-        label: 'model',
-        value: effective.model,
-        onChange: (value) => updateOverride({ model: value }),
-        placeholder: '留空继承当前会话路由',
-        grow: true,
-      }),
-      h(SelectField, {
-        label: '思考强度',
-        value: effective.reasoning_effort,
-        onChange: (value) => updateOverride({ reasoning_effort: value }),
-        options: STORY_EFFORT_OPTIONS.map((value) => ({ value, label: STORY_EFFORT_LABELS[value] || value })),
-      }),
-    ),
-    h('div', { className: 'dn-action-row' },
-      h('button', {
-        type: 'button',
-        className: 'dn-btn dn-btn-primary',
-        disabled: disabled || running || localOnly,
-        onClick: () => onRun({ tier, ...effective }),
-      }, running ? '校验中…' : '生成巡检指令'),
-      lastResult && lastResult.actual
-        ? h(Badge, { tone: 'ok' }, '实际使用：' + (lastResult.actual.provider && lastResult.actual.model ? (lastResult.actual.provider + '/' + lastResult.actual.model) : '继承当前会话路由') + ' · ' + lastResult.actual.reasoning_effort)
-        : null,
-    ),
-    degradedNote ? h(Note, { tone: 'warn', icon: 'alert' }, '已降级：', h('div', null, degradedNote)) : null,
-    error ? h(Note, { tone: 'danger', icon: 'alert' }, error) : null,
-    preview
-      ? h('div', { className: 'dn-routing-preview', 'data-dn-routing-preview': 'true' },
-        h('div', { className: 'dn-section-label' }, '指令预览（确认前不会执行）'),
-        h('pre', { className: 'dn-routing-payload' }, JSON.stringify(preview.dispatch || {}, null, 2)),
-        h('textarea', {
-          className: 'dn-field',
-          style: { minHeight: '120px', resize: 'vertical' },
-          readOnly: true,
-          value: instruction,
-          'aria-label': 'Orca Chat 巡检指令',
-        }),
-        h('div', { className: 'dn-action-row' },
-          h('button', { type: 'button', className: 'dn-btn', onClick: copyInstruction }, '复制到 Orca Chat'),
-          h('button', { type: 'button', className: 'dn-btn dn-btn-primary', onClick: onConfirm, disabled: running || localOnly }, '确认并派发'),
-          copied ? h('div', { className: 'dn-meta', 'aria-live': 'polite' }, copied) : null,
-        ),
-      )
-      : null,
-    h('div', { className: 'dn-meta' }, '留空则由 subagent 继承当前会话路由；若显式指定 provider 与 model，白名单外的模型会被拒绝而不是静默回退。'),
   )
 }
 
@@ -11598,20 +11386,6 @@ textarea.dn-input-list { min-height: 6em; resize: vertical; }
 .dn-ripple-thread:hover { background: var(--dn-hover); }
 .dn-ripple-thread-text { font-size: 12px; line-height: 1.5; }
 
-.dn-routing-tiers { display: flex; gap: var(--dn-gap-xs); }
-.dn-field-grid { display: flex; flex-wrap: wrap; gap: var(--dn-gap-sm); }
-.dn-routing-preview { display: flex; flex-direction: column; gap: var(--dn-gap-sm); }
-.dn-routing-payload {
-  max-height: 200px;
-  margin: 0;
-  padding: var(--dn-gap-sm);
-  overflow: auto;
-  border: 1px solid var(--dn-line-soft);
-  border-radius: var(--dn-radius-sm);
-  background: var(--dn-surface-2);
-  font-family: var(--dn-mono);
-  font-size: 11px;
-}
 .dn-link {
   padding: 0;
   border: none;
@@ -32116,22 +31890,12 @@ function createStoryState(projectId) {
     loading: false,
     error: '',
     lint: null,
+    lintKey: '',
     lintLoading: false,
     lintError: '',
     soloThreadId: null,
     entityId: null,
     entityQuery: '',
-    tier: 't1',
-    preview: null,
-    dispatch: null,
-    running: false,
-    routingError: '',
-    routingNote: '',
-    // The model and effort the last dispatched review actually ran with. Shown on
-    // the result card, because a review whose provenance is invisible cannot be
-    // judged.
-    lastRoutedWith: null,
-    confirmStatus: '',
   }
 }
 
@@ -32275,7 +32039,7 @@ function createVolumesState(projectId) {
  * @returns {object} React element.
  */
 function VolumesView(props) {
-  const { sessionId, project, onStatus, onCatalogChanged, onSelectStage, onOpenChapter, onOpenOutline, onOpenEvent, onOpenUnit, activeFilePath, view, onSelectView, onLaunch } = props || {}
+  const { sessionId, project, onStatus, onCatalogChanged, onSelectStage, onOpenChapter, onOpenOutline, onOpenEvent, onOpenUnit, activeFilePath, view, onSelectView } = props || {}
   const projectId = project ? project.project_id : null
   const projectPath = project ? project.path : null
   // A read-only server refuses writes; disabling the controls keeps the writer
@@ -32320,21 +32084,36 @@ function VolumesView(props) {
   // a Host-side analysis over every chapter, and running it for a page the writer
   // only scrolled past would make opening a work expensive.
   const lintWanted = story.settings.toggles.lint
+  const lintThreshold = story.settings.dormantThreshold
+  // The selection this report belongs to. A threshold change or a switch to another
+  // work/session asks a different lint question, so the old answer must not be
+  // reused, and the old request must not land on the new selection.
+  const lintKey = projectPath
+    ? String(sessionId || '') + '\u0000' + projectPath + '\u0000' + String(lintThreshold)
+    : ''
   React.useEffect(() => {
-    if (!projectPath || !lintWanted || story.lint || story.lintLoading) return undefined
+    if (!lintKey || !lintWanted) return undefined
+    if (story.lintKey === lintKey) {
+      // Returning to an already loaded selection reuses its cached report, but any
+      // loading/error left by the selection we just left belongs to that request.
+      if (story.lintLoading || story.lintError) {
+        setStory((previous) => ({ ...previous, lintLoading: false, lintError: '' }))
+      }
+      return undefined
+    }
     let cancelled = false
     setStory((previous) => ({ ...previous, lintLoading: true, lintError: '' }))
-    fetchStoryLint(sessionId, projectPath, story.settings.dormantThreshold)
+    fetchStoryLint(sessionId, projectPath, lintThreshold)
       .then((value) => {
         if (cancelled) return
-        setStory((previous) => ({ ...previous, lint: value, lintLoading: false }))
+        setStory((previous) => ({ ...previous, lint: value, lintKey, lintLoading: false }))
       })
       .catch((reason) => {
         if (cancelled) return
         setStory((previous) => ({ ...previous, lintLoading: false, lintError: String((reason && reason.message) || reason) }))
       })
     return () => { cancelled = true }
-  }, [sessionId, projectPath, lintWanted, story.settings.dormantThreshold, story.lint, story.lintLoading])
+  }, [lintKey, lintWanted, story.lintKey, sessionId, projectPath, lintThreshold])
 
   const patchStory = React.useCallback((patch) => {
     setStory((previous) => ({ ...previous, ...(typeof patch === 'function' ? patch(previous) : patch) }))
@@ -32949,69 +32728,6 @@ function VolumesView(props) {
             onSoloThread: (threadId) => patchStory({ soloThreadId: threadId }),
           })
           : null,
-        h(StoryRoutingPanel, {
-          settings: story.settings,
-          onSettingsChange: updateSettings,
-          tier: story.tier,
-          onTierChange: (value) => patchStory({ tier: value }),
-          preview: story.preview,
-          running: story.running,
-          error: story.routingError,
-          degradedNote: story.routingNote,
-          lastResult: story.lastRoutedWith ? { actual: story.lastRoutedWith } : null,
-          disabled: !story.index,
-          onRun: async () => {
-            try {
-              const value = await postContinuityCommand(sessionId, {
-                command: { action: 'preview', tier: story.tier, dormant_threshold: story.settings.dormantThreshold },
-                project_path: projectPath,
-              })
-              patchStory({ preview: value.preview || value, routingNote: value.routing_note || '', routingError: '' })
-            } catch (error) {
-              patchStory({ routingError: String((error && error.message) || error) })
-            }
-          },
-          onConfirm: async () => {
-            try {
-              patchStory({ running: true })
-              const value = await postContinuityCommand(sessionId, {
-                command: { action: 'dispatch', tier: story.tier, dormant_threshold: story.settings.dormantThreshold },
-                project_path: projectPath,
-                confirm: true,
-              })
-              // Without a bridge `onLaunch` is absent and the existing paste-ready
-              // instruction remains the only path. The standalone shell supplies it,
-              // so 「确认并派发」 really dispatches instead of asking for a manual copy.
-              const launched = typeof onLaunch === 'function'
-                ? await onLaunch({
-                  mode: 'orchestrated',
-                  kind: 'continuity-patrol',
-                  prompt: continuityInstructionFor(value.command, value.dispatch),
-                  payload: { command: value.command, dispatch: value.dispatch },
-                  routing: value.command ? value.command.routing : undefined,
-                })
-                : null
-              patchStory({
-                running: false,
-                confirmStatus: launched && launched.ok
-                  ? (launched.bot
-                    ? '已发送到 ' + launched.bot + '（专题 Chat）；巡检由 subagent 按路由配置运行。'
-                    : '已派发到作品仓 Agent；巡检由 subagent 按路由配置运行。')
-                  : typeof onLaunch === 'function'
-                    ? (launched && launched.reason === 'local_only'
-                      ? (launched.message || '仅支持在本机 Orca 中操作')
-                      : launched && launched.copied
-                        ? 'Orca 桥接不可用，指令已复制到剪贴板；请粘贴到 Orca Chat 执行。'
-                        : 'Orca 桥接不可用，且自动复制失败，请手动复制指令后执行。')
-                    : '已派发。请在 Orca Chat 中执行该指令；巡检由 subagent 按路由配置运行。',
-                routingNote: value.routing_note || story.routingNote,
-                lastRoutedWith: value.command ? value.command.routing : story.lastRoutedWith,
-              })
-            } catch (error) {
-              patchStory({ running: false, routingError: String((error && error.message) || error) })
-            }
-          },
-        }),
       )
       : null,
   ),
@@ -34332,7 +34048,6 @@ function StandaloneWorkbench() {
         onOpenOutline: openVolumesOutline,
         onOpenEvent: openVolumesEvent,
         onOpenUnit: openVolumesUnit,
-        onLaunch: dispatchViaBridge,
       })
     }
     if (selectedStage === 'canon') {

@@ -1,6 +1,6 @@
 {
   "name": "novel-workbench-lan-access-local-dark",
-  "description": "Issue #10 本机回环态（暗）：顶栏 chip、复制反馈、作品总览与探针。",
+  "description": "Issue #10 本机回环态（暗）：顶栏 chip、复制反馈、作品总览、故事连续性三 Tab 加载探针。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "dark",
@@ -17,7 +17,7 @@
       "action": "wait",
       "ms": 700,
       "expect": {
-        "visible": "云海仙宗"
+        "visible": "云隐纪事"
       },
       "screenshot": "full",
       "probe": [
@@ -44,9 +44,9 @@
       "screenshot": "viewport"
     },
     {
-      "name": "打开云海仙宗总览",
+      "name": "打开云隐纪事总览",
       "action": "click",
-      "target": "打开 云海仙宗",
+      "target": "打开 云隐纪事",
       "screenshot": "none"
     },
     {
@@ -63,6 +63,88 @@
         "contrast",
         "console"
       ],
+      "screenshot": "full"
+    },
+    {
+      "name": "进入卷与章",
+      "action": "click",
+      "target": "打开卷与章",
+      "screenshot": "none"
+    },
+    {
+      "name": "切换章节列表",
+      "action": "click",
+      "target": "章节",
+      "screenshot": "none"
+    },
+    {
+      "name": "展开故事连续性",
+      "action": "click",
+      "target": "[data-dn-volumes-panels-toggle=\"true\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色本机点击伏笔雷达 Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"radar\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色本机伏笔雷达 Tab 内容显示",
+      "action": "wait",
+      "ms": 700,
+      "expect": {
+        "visible": "沉寂阈值"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "暗色本机点击巡检(storyLint) Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"lint\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色本机巡检(storyLint) Tab 内容显示",
+      "action": "wait",
+      "ms": 1500,
+      "expect": {
+        "visible": "条发现"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "暗色本机点击影响波纹 Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"ripple\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色本机影响波纹 Tab 内容显示",
+      "action": "wait",
+      "ms": 600,
+      "expect": {
+        "visible": "设定影响波纹"
+      },
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "full"
+    },
+    {
+      "name": "暗色本机故事连续性面板完整文本读取",
+      "action": "read",
+      "target": "[data-dn-volumes-panels-body=\"true\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色本机负向校验：无 AI 巡检/路由输入（DOM 负向选择器命中）",
+      "action": "read",
+      "target": "[data-dn-volumes-panels-body=\"true\"]:not(:has-text(\"AI 巡检\")):not(:has-text(\"T1 · 快速局部巡检\")):not(:has-text(\"T2 · 深度全书终审\")):not(:has-text(\"生成巡检指令\")):not(:has-text(\"确认并派发\")):not(:has-text(\"思考强度\")):not(:has-text(\"留空继承当前会话路由\")):not(:has(input[aria-label=\"provider\"])):not(:has(input[aria-label=\"model\"])):not(:has(select[aria-label=\"思考强度\"]))",
       "screenshot": "full"
     }
   ]

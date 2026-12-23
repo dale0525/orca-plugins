@@ -15,7 +15,6 @@ import * as coreModule from '../../../plugins/novel-workbench/runtime/core/src/n
 import {
   CATALOG_PATH,
   CHAPTERS_PATH,
-  CONTINUITY_COMMAND_PATH,
   FILE_PATH,
   STORY_INDEX_PATH,
   STORY_LINT_PATH,
@@ -252,131 +251,19 @@ test('story host routes: chapter writes are addressed by project_path, not proje
   }
 })
 
-test('story host routes: continuity command validates the routing against the real allowlist', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'novel-story-routing-'))
-  const previousRoot = process.env.NOVEL_WORKBENCH_ROOT
-  const previousHome = process.env.NOVEL_WORKBENCH_HOME
-  try {
-    process.env.NOVEL_WORKBENCH_ROOT = root
-    process.env.NOVEL_WORKBENCH_HOME = join(root, 'novel-workbench-home')
-    mkdirSync(join(process.env.NOVEL_WORKBENCH_HOME), { recursive: true })
-    // The same shape ~/.novel-workbench/settings.yaml carries in this deployment.
-    writeFileSync(join(process.env.NOVEL_WORKBENCH_HOME, 'settings.yaml'), [
-      'subagent-model-selection:',
-      '  enabled: true',
-      '  allowedModels:',
-      '    - { provider: provider-a, model: model-allowed }',
-      '    - { provider: provider-b, model: model-other }',
-      '',
-    ].join('\n'))
-    writeFixtureWork(root, '01_作品')
-
-    const routes = mountCoreRoutes()
-    const base = {
-      action: 'continuity_review',
-      project_path: 'works/01_作品',
-      scope: 'chapter',
-      chapters: [1],
-      entity_ids: [],
-      thread_ids: [],
-    }
-
-    // ── An off-allowlist model is refused, with the reason, and never runs anyway.
-    const rejected = responseCapture()
-    await routes.get(CONTINUITY_COMMAND_PATH)(
-      requestJson('POST', CONTINUITY_COMMAND_PATH, { ...base, tier: 't1', provider: 'provider-b', model: 'model-blocked' }),
-      rejected,
-    )
-    assert.equal(rejected.statusCode, 422)
-    const rejection = JSON.parse(rejected.body)
-    assert.equal(rejection.code, 'model_not_allowed')
-    assert.match(rejection.error, /provider-b/)
-    assert.match(rejection.error, /model-blocked/)
-
-    // ── An allowlisted T2 + high round-trips exactly as chosen.
-    const accepted = responseCapture()
-    await routes.get(CONTINUITY_COMMAND_PATH)(
-      requestJson('POST', CONTINUITY_COMMAND_PATH, { ...base, tier: 't2', provider: 'provider-a', model: 'model-allowed', reasoning_effort: 'high' }),
-      accepted,
-    )
-    assert.equal(accepted.statusCode, 200)
-    const preview = JSON.parse(accepted.body)
-    assert.deepEqual(preview.command.routing, {
-      provider: 'provider-a',
-      model: 'model-allowed',
-      reasoning_effort: 'high',
-      tier: 't2',
-    })
-    assert.equal(preview.degraded, false)
-    assert.equal(preview.dispatch.routing.model, 'model-allowed')
-
-    // ── Preview does not dispatch; only an explicit confirm does, and bare tier inherits session route.
-    assert.equal(preview.status, undefined)
-    const confirmed = responseCapture()
-    await routes.get(CONTINUITY_COMMAND_PATH)(
-      requestJson('POST', CONTINUITY_COMMAND_PATH, { ...base, tier: 't1', confirm: true }),
-      confirmed,
-    )
-    assert.equal(confirmed.statusCode, 200)
-    const confirmedBody = JSON.parse(confirmed.body)
-    assert.equal(confirmedBody.status, 'dispatched')
-    assert.equal(confirmedBody.degraded, false)
-    assert.deepEqual(confirmedBody.command.routing, {
-      tier: 't1',
-      provider: null,
-      model: null,
-      reasoning_effort: 'medium',
-    })
-  } finally {
-    if (previousRoot === undefined) delete process.env.NOVEL_WORKBENCH_ROOT
-    else process.env.NOVEL_WORKBENCH_ROOT = previousRoot
-    if (previousHome === undefined) delete process.env.NOVEL_WORKBENCH_HOME
-    else process.env.NOVEL_WORKBENCH_HOME = previousHome
-    rmSync(root, { recursive: true, force: true })
-  }
+test('story host routes: the retired continuity-command route is not mounted', () => {
+  // Scope A removed the AI 巡检 feature end to end: the path is gone from the
+  // table, so a client POST to it can only fall through to the server's 404.
+  assert.equal(coreModule.CORE_ROUTE_PATHS.continuityCommand, undefined, 'no continuityCommand route key')
+  assert.equal(
+    Object.values(coreModule.CORE_ROUTE_PATHS).includes('/api/novel/continuity-command'),
+    false,
+    'the route table must not list /api/novel/continuity-command',
+  )
+  const routes = mountCoreRoutes()
+  assert.equal(routes.has('/api/novel/continuity-command'), false, 'the path is not mounted')
 })
 
-test('story host routes: an explicit model with disabled allowlist degrades out loud to inherited route', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'novel-story-degrade-'))
-  const previousRoot = process.env.NOVEL_WORKBENCH_ROOT
-  const previousHome = process.env.NOVEL_WORKBENCH_HOME
-  try {
-    process.env.NOVEL_WORKBENCH_ROOT = root
-    process.env.NOVEL_WORKBENCH_HOME = join(root, 'novel-workbench-home')
-    mkdirSync(join(process.env.NOVEL_WORKBENCH_HOME), { recursive: true })
-    writeFileSync(join(process.env.NOVEL_WORKBENCH_HOME, 'settings.yaml'), 'subagent-model-selection:\n  enabled: false\n  allowedModels: []\n')
-    writeFixtureWork(root, '01_作品')
-
-    const routes = mountCoreRoutes()
-    const response = responseCapture()
-    await routes.get(CONTINUITY_COMMAND_PATH)(
-      requestJson('POST', CONTINUITY_COMMAND_PATH, {
-        action: 'continuity_review',
-        project_path: 'works/01_作品',
-        scope: 'book',
-        chapters: [],
-        entity_ids: [],
-        thread_ids: [],
-        tier: 't2',
-        provider: 'provider-a',
-        model: 'model-allowed',
-      }),
-      response,
-    )
-    assert.equal(response.statusCode, 200)
-    const body = JSON.parse(response.body)
-    assert.equal(body.degraded, true)
-    assert.equal(body.command.routing.provider, null)
-    assert.equal(body.command.routing.model, null)
-    assert.ok(body.routing_note && body.routing_note.length > 0, 'a degraded run must say so')
-  } finally {
-    if (previousRoot === undefined) delete process.env.NOVEL_WORKBENCH_ROOT
-    else process.env.NOVEL_WORKBENCH_ROOT = previousRoot
-    if (previousHome === undefined) delete process.env.NOVEL_WORKBENCH_HOME
-    else process.env.NOVEL_WORKBENCH_HOME = previousHome
-    rmSync(root, { recursive: true, force: true })
-  }
-})
 
 test('story host routes: legacy STORY_WRITE_PATH is retired and rejected', async () => {
   const root = mkdtempSync(join(tmpdir(), 'novel-story-write-retired-'))

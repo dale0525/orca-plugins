@@ -247,7 +247,7 @@ function withTempRoot(run) {
   return Promise.resolve(run(root)).finally(() => rmSync(root, { recursive: true, force: true }))
 }
 
-test('health, all 18 routes, host/origin guards, bridge fallback and instance cleanup', async () => {
+test('health, all 17 routes, host/origin guards, bridge fallback and instance cleanup', async () => {
   await withTempRoot(async (root) => {
     writeWork(root)
     const running = await createWorkbenchServer({
@@ -276,7 +276,7 @@ test('health, all 18 routes, host/origin guards, bridge fallback and instance cl
       assert.equal(typeof healthJson.uptimeMs, 'number')
       assert.equal(typeof healthJson.version, 'string')
 
-      assert.equal(running.routePaths.length, 18)
+      assert.equal(running.routePaths.length, 17)
       assert.deepEqual([...running.routePaths].sort(), Object.values(CORE_ROUTE_PATHS).sort())
 
       const catalog = await httpCall(port, '/api/novel/catalog', { headers: { host: `127.0.0.1:${port}` } })
@@ -292,6 +292,16 @@ test('health, all 18 routes, host/origin guards, bridge fallback and instance cl
           assert.notEqual(JSON.parse(response.body).error, 'not found', `${path} must be mounted`)
         }
       }
+
+      // The retired AI 巡检 route is gone: a POST falls through to the API 404,
+      // never to a handler. Scope A removed continuity-command entirely.
+      const retired = await httpCall(port, '/api/novel/continuity-command', {
+        method: 'POST',
+        headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      assert.equal(retired.status, 404, 'the retired continuity-command path must 404')
+      assert.equal(JSON.parse(retired.body).error, 'not found')
 
       const foreignHost = await httpCall(port, '/api/health', { headers: { host: 'evil.example' } })
       assert.equal(foreignHost.status, 403)

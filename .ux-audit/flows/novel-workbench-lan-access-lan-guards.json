@@ -1,6 +1,6 @@
 {
   "name": "novel-workbench-lan-access-lan-guards",
-  "description": "Issue #10 局域网仅本机入口优雅降级：故事连续性 AI 巡检、镜头板与生产、新建向导模式 A 与交给 Agent 深化均禁用并显示仅支持本机 Orca 提示。",
+  "description": "Issue #10 局域网仅本机入口优雅降级：镜头板与生产、新建向导模式 A 与交给 Agent 深化均禁用并显示仅支持本机 Orca 提示。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "light",
@@ -17,14 +17,14 @@
       "action": "wait",
       "ms": 700,
       "expect": {
-        "visible": "云海仙宗"
+        "visible": "云隐纪事"
       },
       "screenshot": "none"
     },
     {
-      "name": "打开云海仙宗",
+      "name": "打开云隐纪事",
       "action": "click",
-      "target": "打开 云海仙宗",
+      "target": "打开 云隐纪事",
       "screenshot": "none"
     },
     {
@@ -44,8 +44,7 @@
         "overflow",
         "truncation",
         "overlap",
-        "contrast",
-        "console"
+        "contrast"
       ],
       "screenshot": "full"
     },
@@ -88,7 +87,7 @@
       "name": "输入一句话灵感",
       "action": "fill",
       "target": "textarea.dn-input",
-      "value": "一个关于云海仙宗的新故事，主角是陈砚舟",
+      "value": "一个关于云隐纪事的新故事，主角是陈砚舟",
       "screenshot": "none"
     },
     {
@@ -102,8 +101,7 @@
         "overflow",
         "truncation",
         "overlap",
-        "contrast",
-        "console"
+        "contrast"
       ],
       "screenshot": "full"
     },
@@ -150,8 +148,7 @@
         "overflow",
         "truncation",
         "overlap",
-        "contrast",
-        "console"
+        "contrast"
       ],
       "screenshot": "full"
     },

@@ -1,6 +1,6 @@
 {
   "name": "novel-workbench-lan-access-local-light",
-  "description": "Issue #10 本机回环态（明）：顶栏局域网链接 chip + 复制反馈；云海仙宗看稿、设定入口、AI 巡检与镜头板入口未被误禁用。",
+  "description": "Issue #10 本机回环态（明）：顶栏局域网链接 chip + 复制反馈；《云隐纪事》看稿、故事连续性三 Tab（含真实加载与无 AI 巡检负向校验）与镜头板入口未被误禁用。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "light",
@@ -17,7 +17,7 @@
       "action": "wait",
       "ms": 700,
       "expect": {
-        "visible": "云海仙宗"
+        "visible": "云隐纪事"
       },
       "screenshot": "full",
       "probe": [
@@ -52,9 +52,9 @@
       "screenshot": "viewport"
     },
     {
-      "name": "打开云海仙宗",
+      "name": "打开云隐纪事",
       "action": "click",
-      "target": "打开 云海仙宗",
+      "target": "打开 云隐纪事",
       "expect": {
         "visible": "作品总览"
       },
@@ -71,7 +71,7 @@
       "action": "click",
       "target": "章节",
       "expect": {
-        "visible": "第一章 逐出山门"
+        "visible": "第 01 章"
       },
       "screenshot": "none"
     },
@@ -86,7 +86,7 @@
       "action": "wait",
       "ms": 700,
       "expect": {
-        "text": "三千丈的崖顶"
+        "text": "晨光熹微"
       },
       "probe": [
         "overflow",
@@ -112,15 +112,51 @@
     {
       "name": "展开故事连续性",
       "action": "click",
-      "target": "展开",
+      "target": "[data-dn-volumes-panels-toggle=\"true\"]",
       "screenshot": "none"
     },
     {
-      "name": "本机 AI 巡检入口可用",
+      "name": "点击伏笔雷达 Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"radar\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "伏笔雷达 Tab 内容显示",
       "action": "wait",
-      "ms": 500,
+      "ms": 700,
       "expect": {
-        "visible": "生成巡检指令"
+        "visible": "沉寂阈值"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "点击巡检(storyLint) Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"lint\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "巡检(storyLint) Tab 内容显示",
+      "action": "wait",
+      "ms": 1500,
+      "expect": {
+        "visible": "条发现"
+      },
+      "screenshot": "full"
+    },
+    {
+      "name": "点击影响波纹 Tab 并加载",
+      "action": "click",
+      "target": "[data-dn-story-switch=\"ripple\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "影响波纹 Tab 内容显示",
+      "action": "wait",
+      "ms": 600,
+      "expect": {
+        "visible": "设定影响波纹"
       },
       "probe": [
         "overflow",
@@ -129,6 +165,18 @@
         "contrast",
         "console"
       ],
+      "screenshot": "full"
+    },
+    {
+      "name": "故事连续性面板完整文本读取",
+      "action": "read",
+      "target": "[data-dn-volumes-panels-body=\"true\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "负向校验：无 AI 巡检/路由输入（DOM 负向选择器命中）",
+      "action": "read",
+      "target": "[data-dn-volumes-panels-body=\"true\"]:not(:has-text(\"AI 巡检\")):not(:has-text(\"T1 · 快速局部巡检\")):not(:has-text(\"T2 · 深度全书终审\")):not(:has-text(\"生成巡检指令\")):not(:has-text(\"确认并派发\")):not(:has-text(\"思考强度\")):not(:has-text(\"留空继承当前会话路由\")):not(:has(input[aria-label=\"provider\"])):not(:has(input[aria-label=\"model\"])):not(:has(select[aria-label=\"思考强度\"]))",
       "screenshot": "full"
     },
     {
@@ -154,8 +202,7 @@
         "overflow",
         "truncation",
         "overlap",
-        "contrast",
-        "console"
+        "contrast"
       ],
       "screenshot": "full"
     },

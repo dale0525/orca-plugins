@@ -623,7 +623,6 @@ function StandaloneWorkbench() {
         onOpenOutline: openVolumesOutline,
         onOpenEvent: openVolumesEvent,
         onOpenUnit: openVolumesUnit,
-        onLaunch: dispatchViaBridge,
       })
     }
     if (selectedStage === 'canon') {

@@ -13,7 +13,6 @@ const VOICE_BINDINGS_URL = '/api/novel/voice-bindings'
 const STORY_INDEX_URL = '/api/novel/story-index'
 const STORY_LINT_URL = '/api/novel/story-lint'
 const UNIT_PROSE_URL = '/api/novel/unit-prose'
-const CONTINUITY_COMMAND_URL = '/api/novel/continuity-command'
 // Story Data V2 creation surface.
 const SCAFFOLD_URL = '/api/novel/scaffold'
 const CHAPTERS_URL = '/api/novel/chapters'
@@ -363,31 +362,6 @@ async function fetchUnitProse(sessionId, projectPath, unitId) {
 }
 
 /**
- * Ask the Host to validate and preview (or dispatch) one AI continuity review.
- *
- * The Host validates the routing against the workspace's real model allowlist and
- * hands back a bounded dispatch payload; the Agent, not the Host, runs the model.
- * A rejection throws with the Host's own code so the panel can explain it instead
- * of quietly running on a different model.
- *
- * @param {object} payload - command fields plus `confirm`.
- * @returns {Promise} `{ command, dispatch, routing_note, degraded }` or a dispatch status.
- */
-async function postContinuityCommand(sessionId, payload) {
-  const { response, value } = await requestJson(sessionId, CONTINUITY_COMMAND_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify(payload),
-  }, 'AI 巡检指令')
-  if (!response.ok) {
-    const error = new Error(readableErrorFromValue(value, 'continuity command rejected'))
-    error.code = value.code || 'continuity_command_failed'
-    throw error
-  }
-  return value
-}
-
-/**
  * Preview or apply a Story Data V2 save.
  * Omitting confirm_token only previews; providing confirm_token applies.
  * @param {object} payload - `{project_path, files, confirm_token?}`.
@@ -466,48 +440,6 @@ async function postReviewDecisions(sessionId, payload) {
   return value
 }
 
-/**
- * The instruction handed to Chat for one continuity review.
- *
- * Chat stays the only executor: this text carries the already-validated
- * routing so the Agent delegates to a subagent with the exact provider, model and
- * reasoning effort the writer chose — rather than re-deciding them.
- *
- * @param {object} command - the Host-validated continuity command.
- * @param {object} [dispatch] - the bounded dispatch payload the Host returned.
- * @returns {string} a paste-ready instruction.
- */
-function continuityInstructionFor(command, dispatch) {
-  const routing = (command && command.routing) || (dispatch && dispatch.routing) || {}
-  const hasExplicitRoute = Boolean(routing.provider && routing.model)
-  return JSON.stringify({
-    command: 'continuity_review',
-    project_path: command ? command.project_path : null,
-    scope: command ? command.scope : null,
-    chapters: command ? command.chapters : [],
-    entity_ids: command ? command.entity_ids : [],
-    thread_ids: command ? command.thread_ids : [],
-    routing: {
-      tier: routing.tier || null,
-      provider: routing.provider || null,
-      model: routing.model || null,
-      reasoning_effort: routing.reasoning_effort || null,
-    },
-    delegation: {
-      transport: 'subagent',
-      pass_through: hasExplicitRoute ? ['provider', 'model', 'reasoning_effort'] : ['reasoning_effort'],
-      note: hasExplicitRoute
-        ? '请以 subagent 方式委派，并原样传入 routing 中的 provider / model / reasoning_effort。'
-        : '请以 subagent 方式委派，省略 provider 与 model 以继承当前会话路由。',
-    },
-    output_contract: {
-      shape: '{ findings: [{ code, severity, chapters, entityIds, threadId?, rule?, message, evidence }] }',
-      evidence_required: true,
-      read_only: true,
-    },
-  }, null, 2)
-}
-
 const STORY_SETTINGS_KEY_PREFIX = 'NOVEL_WORKBENCH_CONTINUITY_V1::'
 
 /** The continuity panels' persisted settings key for one work. */
@@ -524,12 +456,10 @@ function readStorySettings(projectId) {
   const fallback = {
     dormantThreshold: 100,
     overdueEnabled: true,
-    tier: 't1',
     // Every story layer starts hidden: the canvas stays clean until the writer
     // asks for one, which is the same principle the canvas layout follows. Plan D5
     // keeps the change marker in this set rather than showing it by default.
     toggles: { changes: false, radar: false, lint: false, ripple: false },
-    overrides: { t1: {}, t2: {} },
   }
   try {
     if (typeof localStorage === 'undefined') return fallback
@@ -541,7 +471,6 @@ function readStorySettings(projectId) {
       ...fallback,
       ...parsed,
       toggles: { ...fallback.toggles, ...(parsed.toggles || {}) },
-      overrides: { ...fallback.overrides, ...(parsed.overrides || {}) },
     }
   } catch {
     return fallback

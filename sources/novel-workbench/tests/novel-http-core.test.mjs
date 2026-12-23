@@ -345,30 +345,6 @@ test('invalidateCaches really drops the work index and rebuilds it from disk', a
   })
 })
 
-test('createNovelCore accepts an injected model allowlist resolver', async () => {
-  await withTempRoot(async (root) => {
-    writeWork(root, '根甲')
-    const core = createNovelCore({
-      resolveWorkspaceRoot: () => root,
-      resolveModelAllowlist: async () => ({
-        enabled: true,
-        allowedModels: [{ provider: 'local', model: 'm1' }],
-      }),
-    })
-
-    const response = await call(core.handlers.continuityCommand, 'POST', '/api/novel/continuity-command', {
-      action: 'continuity_review',
-      project_path: 'works/demo',
-      scope: 'book',
-      routing: { tier: 't1', provider: 'local', model: 'm1' },
-    })
-    assert.equal(response.status, 200)
-    assert.equal(response.json.command.routing.provider, 'local')
-    assert.equal(response.json.command.routing.model, 'm1')
-    assert.equal(response.json.degraded, false, 'the injected allowlist must be the one consulted')
-  })
-})
-
 test('active-project carries optional stage/file fields and clears them with null', async () => {
   await withTempRoot(async (root) => {
     writeWork(root, '根甲')

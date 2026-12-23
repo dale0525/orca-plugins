@@ -17,7 +17,7 @@
       "action": "wait",
       "ms": 700,
       "expect": {
-        "visible": "云海仙宗"
+        "visible": "云隐纪事"
       },
       "screenshot": "full",
       "probe": [
@@ -31,7 +31,7 @@
     {
       "name": "平板打开作品总览",
       "action": "click",
-      "target": "打开 云海仙宗",
+      "target": "打开 云隐纪事",
       "screenshot": "none"
     },
     {

@@ -33,7 +33,7 @@ async function mountComponent(fragments, exportName, props = {}) {
 // Load pure helpers out of runtime.js without a React tree.
 async function loadRuntimeHelpers() {
   const source = await readFile(resolve(CLIENT_DIR, 'runtime.js'), 'utf8')
-  const factory = new Function(source + '\nreturn { resolveLanScope, lanScopeActive, readableErrorFromValue, copyStandaloneText, postContinuityCommand }\n')
+  const factory = new Function(source + '\nreturn { resolveLanScope, lanScopeActive, readableErrorFromValue, copyStandaloneText }\n')
   return factory()
 }
 
@@ -134,33 +134,12 @@ test('readableErrorFromValue surfaces the local_only message, never the raw code
   assert.equal(readableErrorFromValue(null, '兜底文案'), '兜底文案')
 })
 
-test('postContinuityCommand turns a local_only 403 into a readable message', async () => {
-  const { postContinuityCommand } = await loadRuntimeHelpers()
-  const fetchStub = async () => ({
-    ok: false,
-    status: 403,
-    text: async () => JSON.stringify({ error: 'local_only', message: '该功能仅支持在本机 Orca 中操作' }),
-  })
-  await withGlobals({
-    fetch: fetchStub,
-    window: { location: { origin: 'http://127.0.0.1:10000' } },
-    AbortController: globalThis.AbortController,
-  }, async () => {
-    await assert.rejects(
-      () => postContinuityCommand('s1', { command: { action: 'preview' } }),
-      (error) => {
-        assert.equal(error.message, '该功能仅支持在本机 Orca 中操作')
-        return true
-      },
-    )
-  })
-})
-
 // ---------------------------------------------------------------------------
 // The top-bar LAN chip.
 // ---------------------------------------------------------------------------
 
 const CHIP_FRAGMENTS = ['constants.js', 'runtime.js', 'ui.js', 'shell.js']
+const PANEL_FRAGMENTS = CLIENT_FRAGMENT_NAMES
 
 test('LAN chip renders nothing while LAN access is off', async () => {
   const { tree } = await mountComponent(CHIP_FRAGMENTS, 'LanStatusChip', { lanEnabled: false, lanUrls: ['http://192.168.1.9:17890'] })
@@ -251,68 +230,6 @@ test('LAN chip expands to list and copy every address on a multi-NIC machine', a
     for (const url of urls) assert.ok(textOf(list).includes(url), `lists ${url}`)
     const copies = collect(expanded, (node) => node.type === 'button' && textOf(node) === '复制')
     assert.ok(copies.length >= urls.length, 'each address row has a copy button')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// The continuity panel (story/panel.js) — preview and dispatch are local-only.
-// ---------------------------------------------------------------------------
-
-const PANEL_FRAGMENTS = CLIENT_FRAGMENT_NAMES
-
-function routingProps(overrides = {}) {
-  return {
-    settings: { toggles: {}, overrides: {}, dormantThreshold: 5 },
-    onSettingsChange: () => {},
-    tier: 't1',
-    onTierChange: () => {},
-    preview: { dispatch: {}, instruction: '巡检指令正文' },
-    running: false,
-    error: '',
-    degradedNote: '',
-    lastResult: null,
-    disabled: false,
-    onRun: () => {},
-    onConfirm: () => {},
-    ...overrides,
-  }
-}
-
-test('continuity panel disables preview and dispatch on a LAN view, with a reason', async () => {
-  await withGlobals({ __NW_LAN_SCOPE: true }, async () => {
-    const { tree } = await mountComponent(PANEL_FRAGMENTS, 'StoryRoutingPanel', routingProps())
-    assert.ok(textOf(tree).includes(LOCAL_ONLY), 'the local-only reason is shown')
-    const generate = buttonsByText(tree, '生成巡检指令')[0]
-    const confirm = buttonsByText(tree, '确认并派发')[0]
-    assert.ok(generate && generate.props.disabled === true, 'preview is disabled')
-    assert.ok(confirm && confirm.props.disabled === true, 'dispatch is disabled')
-  })
-})
-
-test('continuity panel stays fully usable on a local view', async () => {
-  await withGlobals({ __NW_LAN_SCOPE: false }, async () => {
-    const { tree } = await mountComponent(PANEL_FRAGMENTS, 'StoryRoutingPanel', routingProps())
-    assert.ok(!textOf(tree).includes(LOCAL_ONLY), 'no local-only note locally')
-    const generate = buttonsByText(tree, '生成巡检指令')[0]
-    const confirm = buttonsByText(tree, '确认并派发')[0]
-    assert.ok(generate && !generate.props.disabled, 'preview is enabled')
-    assert.ok(confirm && !confirm.props.disabled, 'dispatch is enabled')
-  })
-})
-
-test('copyInstruction uses execCommand when the clipboard is unavailable and reports success', async () => {
-  const fakeDocument = {
-    body: { appendChild() {}, removeChild() {} },
-    createElement: () => ({ setAttribute() {}, style: {}, select() {}, value: '' }),
-    execCommand: () => true,
-  }
-  await withGlobals({ __NW_LAN_SCOPE: false, navigator: undefined, document: fakeDocument }, async () => {
-    const { tree, mini, element } = await mountComponent(PANEL_FRAGMENTS, 'StoryRoutingPanel', routingProps())
-    const copy = buttonsByText(tree, '复制到 Orca Chat')[0]
-    assert.ok(copy, 'the copy button exists')
-    await copy.props.onClick()
-    const settled = await mini.render(element)
-    assert.ok(textOf(settled).includes('已复制；请粘贴到 Orca Chat 执行。'), 'a successful fallback copy is reported')
   })
 })
 
@@ -844,60 +761,3 @@ for (const mode of [
     })
   })
 }
-
-// ---------------------------------------------------------------------------
-// Volumes continuity panel: the dispatch button swallows a local_only result into
-// the panel's status rather than claiming the instruction was copied.
-// ---------------------------------------------------------------------------
-
-function volumesFetch() {
-  return async (url, options) => {
-    const path = new URL(String(url), 'http://127.0.0.1').pathname
-    const parsed = options && options.body ? JSON.parse(options.body) : {}
-    let body = {}
-    if (path.includes('story-index')) body = { index: { chapters: [], entities: [] } }
-    else if (path.includes('continuity-command')) {
-      const action = parsed.command && parsed.command.action
-      body = action === 'preview'
-        ? { preview: { instruction: '巡检指令正文', dispatch: {} }, routing_note: '' }
-        : { command: { routing: {} }, dispatch: {}, routing_note: '' }
-    }
-    return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) }
-  }
-}
-
-test('volumes continuity dispatch consumes a local_only result and stays honest', async () => {
-  const launches = []
-  await withGlobals({
-    __NW_LAN_SCOPE: false,
-    fetch: volumesFetch(),
-    window: { location: { origin: 'http://127.0.0.1:10000' } },
-  }, async () => {
-    const { tree, mini, element } = await mountComponent(PANEL_FRAGMENTS, 'VolumesView', {
-      sessionId: 's1',
-      project: { path: 'works/demo', project_id: 'p1', title: '演示', chapters: [], volumes: [] },
-      view: 'chapters',
-      onStatus: () => {},
-      onLaunch: async (request) => { launches.push(request); return { ok: false, reason: 'local_only', message: '该功能仅支持在本机 Orca 中操作' } },
-    })
-    // Expand the continuity panels so the routing panel mounts.
-    const toggle = collect(tree, (node) => node.props && node.props['data-dn-volumes-panels-toggle'] === 'true')[0]
-    assert.ok(toggle, 'the continuity panel toggle exists')
-    toggle.props.onClick()
-    let mounted = await mini.render(element)
-    // Generate the preview so the confirm button renders.
-    const generate = buttonsByText(mounted, '生成巡检指令')[0]
-    assert.ok(generate, 'the preview button exists')
-    await generate.props.onClick()
-    await mini.render(element)
-    mounted = await mini.render(element)
-    const confirm = buttonsByText(mounted, '确认并派发')[0]
-    assert.ok(confirm, 'the confirm button renders once a preview exists')
-    await confirm.props.onClick()
-    await mini.render(element)
-    const settled = await mini.render(element)
-    assert.equal(launches.length, 1, 'the dispatch went through onLaunch')
-    assert.equal(launches[0].kind, 'continuity-patrol', 'the correct dispatch kind is sent')
-    assert.ok(!textOf(settled).includes('指令已复制'), 'a local_only refusal is never reported as a copy')
-  })
-})
