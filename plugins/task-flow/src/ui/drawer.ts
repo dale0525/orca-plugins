@@ -1,9 +1,11 @@
 // The one settings drawer both surfaces open from their gear button: orchestrator/closeout bot,
 // the prompt-protocol hook, the poll interval and the archive fold window. It reads the current
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
-import type { SettingsView, Snapshot, WatchdogView } from '../protocol.ts'
+import type { ListIssuesResult, SettingsView, Snapshot, WatchdogView } from '../protocol.ts'
 import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
+import { parseRepoListSetting } from '../github-issues.ts'
+import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
 
 export type DrawerHost = {
   snapshot(): Snapshot | null
@@ -28,6 +30,8 @@ type FormValues = Pick<
   | 'showHomeChat'
   | 'showBoardProjectInSidebar'
   | 'closeOrchestratorOnReclaim'
+  | 'githubIssueExtraRepos'
+  | 'githubIssueExcludedRepos'
   | 'refreshSeconds'
   | 'autoCollapseArchivedHours'
   | 'watchdogEnabled'
@@ -39,8 +43,10 @@ type FormValues = Pick<
 
 const FOCUSABLE = 'button:not(:disabled), select, input, [tabindex]:not([tabindex="-1"])'
 
+export type SettingsTab = 'board' | 'cli'
+
 export type SettingsDrawer = {
-  open(): void
+  open(tab?: SettingsTab): void
   close(): void
   isOpen(): boolean
   /** Re-render the bot lists after a fresh snapshot, without touching what the person typed. */
@@ -53,6 +59,12 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   let error: string | null = null
   let lastFocused: HTMLElement | null = null
   let lastBotSignature: string | null = null
+  let activeTab: SettingsTab = 'board'
+  let draft: FormValues | null = null
+  let cliPanel: AgentCliPanel | null = null
+  let discoveredRepos: string[] = []
+  let repoDiscoveryError: string | null = null
+  let repoDiscoveryState: 'idle' | 'loading' | 'loaded' | 'error' = 'idle'
 
   const botOptions = (selected: string): string => botOptionsHtml(host.snapshot()?.bots ?? [], selected, '（未配置）')
 
@@ -66,6 +78,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       showHomeChat: settings?.showHomeChat ?? false,
       showBoardProjectInSidebar: settings?.showBoardProjectInSidebar ?? false,
       closeOrchestratorOnReclaim: settings?.closeOrchestratorOnReclaim ?? true,
+      githubIssueExtraRepos: settings?.githubIssueExtraRepos ?? '',
+      githubIssueExcludedRepos: settings?.githubIssueExcludedRepos ?? '',
       refreshSeconds: settings?.refreshSeconds ?? 15,
       autoCollapseArchivedHours: settings?.autoCollapseArchivedHours ?? 24,
       watchdogEnabled: settings?.watchdogEnabled ?? true,
@@ -76,21 +90,78 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     }
   }
 
+  const renderGithubRepoList = (excludedRaw?: string): void => {
+    const slot = root.querySelector<HTMLElement>('[data-role="github-repos"]')
+    if (!slot) return
+    if (repoDiscoveryState === 'loading' || repoDiscoveryState === 'idle') {
+      slot.innerHTML = `<span class="tf-field__hint">正在发现已注册的 GitHub 仓库…</span>`
+      return
+    }
+    if (repoDiscoveryState === 'error') {
+      slot.innerHTML = `<span class="tf-field__hint tf-danger">${escapeHtml(repoDiscoveryError ?? '发现仓库失败')}</span>`
+      return
+    }
+    if (discoveredRepos.length === 0) {
+      slot.innerHTML = `<span class="tf-field__hint">未发现 GitHub 仓库，可在下方手动追加 owner/repo。</span>`
+      return
+    }
+    const excluded = new Set(parseRepoListSetting(excludedRaw ?? '').map((repo) => repo.toLowerCase()))
+    slot.innerHTML = discoveredRepos
+      .map(
+        (repo) => `<label class="tf-github-repo"><input type="checkbox" data-github-repo="${escapeHtml(repo)}"${excluded.has(repo.toLowerCase()) ? '' : ' checked'} /><span>${escapeHtml(repo)}</span></label>`,
+      )
+      .join('')
+  }
+
+  const loadDiscoveredRepos = async (): Promise<void> => {
+    if (repoDiscoveryState === 'loading') return
+    repoDiscoveryState = 'loading'
+    renderGithubRepoList()
+    if (typeof orca === 'undefined' || typeof orca.plugin?.request !== 'function') {
+      repoDiscoveryState = 'loaded'
+      renderGithubRepoList()
+      return
+    }
+    try {
+      const answer = (await orca.plugin.request('taskflow.listIssues', {
+        discoveryOnly: true,
+      })) as ListIssuesResult
+      discoveredRepos = Array.isArray(answer.discovered)
+        ? answer.discovered
+        : Array.isArray(answer.repos)
+          ? answer.repos
+          : []
+      repoDiscoveryError = null
+      repoDiscoveryState = 'loaded'
+    } catch (failure) {
+      repoDiscoveryError = `发现 GitHub 仓库失败：${failure instanceof Error ? failure.message : String(failure)}`
+      repoDiscoveryState = 'error'
+    }
+    if (!open || activeTab !== 'board') return
+    renderGithubRepoList((draft ?? values()).githubIssueExcludedRepos)
+  }
+
   const render = (): void => {
-    const current = values()
+    const current = draft ?? values()
+    cliPanel?.dispose()
+    cliPanel = null
     root.innerHTML = `
       <div class="tf-drawer-backdrop" data-role="drawer-backdrop">
         <section class="tf-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-drawer-title" tabindex="-1">
-          <header class="tf-drawer__head">
-            <div class="tf-truncate">
-              <h2 class="tf-headline-sm tf-drawer__title" id="tf-drawer-title">Task Flow 配置</h2>
-              <p class="tf-label-sm tf-muted tf-drawer__sub">编排与收尾 Bot、状态协议与刷新策略</p>
+          <header class="tf-drawer__head tf-settings-head">
+            <div class="tf-settings-head__row">
+              <h2 class="tf-headline-sm tf-drawer__title" id="tf-drawer-title">Task Flow 设置</h2>
+              <button class="tf-icon-btn" type="button" data-role="drawer-close" aria-label="关闭设置" title="关闭">
+                ${icon('close', 16)}
+              </button>
             </div>
-            <button class="tf-icon-btn" type="button" data-role="drawer-close" aria-label="关闭配置" title="关闭">
-              ${icon('close', 16)}
-            </button>
+            <div class="tf-settings-tabs" role="tablist" aria-label="Task Flow 设置分组">
+              <button class="tf-settings-tab${activeTab === 'board' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'board' ? 'true' : 'false'}" data-role="tab-board">看板设置</button>
+              <button class="tf-settings-tab${activeTab === 'cli' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'cli' ? 'true' : 'false'}" data-role="tab-cli">Agent CLI 工具</button>
+            </div>
           </header>
           <div class="tf-drawer__body tf-scroll">
+            <div class="tf-settings-pane${activeTab === 'board' ? '' : ' tf-hidden'}" data-role="pane-board">
             ${error ? `<div class="tf-drawer__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>` : ''}
             <section class="tf-field-group">
               <div class="tf-field">
@@ -154,6 +225,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   <span class="tf-sr-only">收尾完成后自动关闭编排会话</span>
                 </span>
               </label>
+            </section>
+            <section class="tf-field-group" data-role="github-settings">
+              <div class="tf-field">
+                <span class="tf-field__label">GitHub Issues 仓库</span>
+                <div class="tf-github-repos" data-role="github-repos"></div>
+                <p class="tf-field__hint">从 orca repo list 自动发现 GitHub 仓库（非 GitHub 仓库自动忽略）；勾选要拉取开放 Issue 的仓库。</p>
+              </div>
+              <div class="tf-field">
+                <label class="tf-field__label" for="tf-github-extra-repos">手动追加 owner/repo（逗号或换行分隔）</label>
+                <input class="tf-input" id="tf-github-extra-repos" type="text" autocomplete="off" spellcheck="false" data-field="githubIssueExtraRepos" placeholder="owner/repo" value="${escapeHtml(current.githubIssueExtraRepos)}" />
+                <p class="tf-field__hint">与自动发现的仓库合并去重，用于 GitHub Issues 抽屉。</p>
+              </div>
             </section>
             <section class="tf-field-group">
               <label class="tf-field tf-field--inline tf-field--switch">
@@ -234,18 +317,33 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                 <button class="tf-secondary-btn" type="button" data-role="watchdog-now">立即巡检</button>
               </div>
             </section>
+            </div>
+            <div class="tf-settings-pane${activeTab === 'cli' ? '' : ' tf-hidden'}" data-role="pane-cli">
+              <div class="tf-cli-panel-root" data-role="cli-panel"></div>
+            </div>
           </div>
-          <footer class="tf-drawer__foot">
+          ${
+            activeTab === 'board'
+              ? `<footer class="tf-drawer__foot">
             <button class="tf-ghost-btn" type="button" data-role="drawer-cancel">取消</button>
             <button class="tf-primary-btn" type="button" data-role="drawer-save"${saving ? ' disabled' : ''}>
               ${saving ? '保存中…' : '保存配置'}
             </button>
-          </footer>
+          </footer>`
+              : ''
+          }
         </section>
       </div>
     `
     root.classList.remove('tf-hidden')
     lastBotSignature = botListSignature(host.snapshot()?.bots)
+    if (activeTab === 'board') {
+      renderGithubRepoList(current.githubIssueExcludedRepos)
+      void loadDiscoveredRepos()
+    } else {
+      const panelRoot = root.querySelector<HTMLElement>('[data-role="cli-panel"]')
+      if (panelRoot) cliPanel = mountAgentCliPanel(panelRoot)
+    }
   }
 
   const close = (): void => {
@@ -253,11 +351,35 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     saving = false
     error = null
     lastBotSignature = null
+    activeTab = 'board'
+    draft = null
+    cliPanel?.dispose()
+    cliPanel = null
+    discoveredRepos = []
+    repoDiscoveryError = null
+    repoDiscoveryState = 'idle'
     root.classList.add('tf-hidden')
     root.innerHTML = ''
     host.onLockChange?.()
     lastFocused?.focus()
     lastFocused = null
+  }
+
+  const readExcludedRepos = (): string => {
+    const baseline = parseRepoListSetting((draft ?? values()).githubIssueExcludedRepos)
+    const excluded = new Map<string, string>()
+    for (const repo of baseline) excluded.set(repo.toLowerCase(), repo)
+    const boxes = root.querySelectorAll<HTMLInputElement>('[data-github-repo]')
+    if (boxes && typeof boxes.length === 'number') {
+      for (const box of boxes) {
+        const repo = box?.dataset?.githubRepo ?? ''
+        if (!repo) continue
+        const key = repo.toLowerCase()
+        if (box.checked) excluded.delete(key)
+        else excluded.set(key, repo)
+      }
+    }
+    return [...excluded.values()].join(', ')
   }
 
   const readForm = (): FormValues => {
@@ -270,6 +392,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const showHome = pick<HTMLInputElement>('showHomeChat')
     const showBoardProject = pick<HTMLInputElement>('showBoardProjectInSidebar')
     const closeOnReclaim = pick<HTMLInputElement>('closeOrchestratorOnReclaim')
+    const githubExtra = pick<HTMLInputElement>('githubIssueExtraRepos')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
     const hours = pick<HTMLInputElement>('autoCollapseArchivedHours')
     const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
@@ -285,6 +408,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       showHomeChat: showHome?.checked ?? false,
       showBoardProjectInSidebar: showBoardProject?.checked ?? false,
       closeOrchestratorOnReclaim: closeOnReclaim?.checked ?? true,
+      githubIssueExtraRepos: githubExtra?.value.trim() ?? '',
+      githubIssueExcludedRepos: readExcludedRepos(),
       refreshSeconds: Number(refresh?.value ?? 15),
       autoCollapseArchivedHours: Number(hours?.value ?? 24),
       watchdogEnabled: watchdogOn?.checked ?? true,
@@ -338,6 +463,14 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     else if (role === 'drawer-backdrop' && event.target === target) close()
     else if (role === 'drawer-save') void save()
     else if (role === 'watchdog-now') void rescan()
+    else if (role === 'tab-board' || role === 'tab-cli') {
+      const next: SettingsTab = role === 'tab-cli' ? 'cli' : 'board'
+      if (next === activeTab) return
+      if (activeTab === 'board') draft = readForm()
+      activeTab = next
+      render()
+      root.querySelector<HTMLElement>(`[data-role="tab-${next}"]`)?.focus()
+    }
   })
 
   // The listener lives on `document`, so a click on any blank area of the drawer (which moves focus
@@ -373,11 +506,23 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   })
 
   return {
-    open() {
-      if (open) return
+    open(tab?: SettingsTab) {
+      if (open) {
+        if (tab && tab !== activeTab) {
+          if (activeTab === 'board') draft = readForm()
+          activeTab = tab
+          render()
+        }
+        return
+      }
       open = true
       saving = false
       error = null
+      activeTab = tab ?? 'board'
+      draft = null
+      discoveredRepos = []
+      repoDiscoveryError = null
+      repoDiscoveryState = 'idle'
       lastFocused = document.activeElement as HTMLElement | null
       host.onLockChange?.()
       render()

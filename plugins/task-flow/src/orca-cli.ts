@@ -17,6 +17,7 @@ import type {
   RawBot,
   RawChat,
   RawInboxMessage,
+  RawInstalledAgent,
   RawItem,
   RawRepo,
   RawTerminalTopology,
@@ -34,7 +35,7 @@ import type {
   WorkerReleaseResult,
 } from './protocol.ts'
 
-export type ExecFileResult = { stdout: string; stderr: string; code: number }
+export type ExecFileResult = { stdout: string; stderr: string; code: number; timedOut?: boolean }
 export type ExecFileFn = (
   file: string,
   args: string[],
@@ -255,7 +256,10 @@ export function createExecFile(
           // A spawn failure (`ENOENT` for a missing binary) writes nothing to stderr: the error's
           // own message is the only evidence, and losing it would turn「找不到 orca」into「退出码 1」.
           const detail = (stderr ?? '').trim().length > 0 ? (stderr ?? '') : error ? String((error as Error).message ?? '') : ''
-          resolve({ stdout: stdout ?? '', stderr: detail, code })
+          // A killed child is the only evidence execFile gives for its own timeout; keep the flag so
+          // callers (GitHub Issues) can classify a timeout apart from a generic exit-1 failure.
+          const timedOut = Boolean(error && (error as { killed?: boolean }).killed)
+          resolve({ stdout: stdout ?? '', stderr: detail, code, ...(timedOut ? { timedOut: true } : {}) })
         },
       )
     })
@@ -387,6 +391,8 @@ export type OrcaCli = {
   orchestrationWorkerList(): Promise<RawWorker[]>
   orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
   agentList(): Promise<RawAgent[]>
+  /** `orca agent installed --json`: the Agent CLIs Orca recognises on this host (null on failure). */
+  agentInstalled?(): Promise<RawInstalledAgent[] | null>
   /** The middle-bar terminal topology, read-only and fail-open: `null` on a failed probe (distinct
    *  from a genuinely empty map), so a caller never mistakes a transient error for "nothing active". */
   terminalListVisualLayouts(): Promise<RawTerminalTopology | null>
@@ -1072,6 +1078,18 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async agentList() {
       return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')
+    },
+    async agentInstalled() {
+      const value = await runJson(['agent', 'installed', '--json'], 'orca agent installed')
+      if (value === null) return null
+      const rows = rowsOf<RawInstalledAgent>(value, 'agents')
+      if (rows === null) return null
+      return rows
+        .map((row) => ({
+          id: stringOf((row as Record<string, unknown>).id) ?? '',
+          name: stringOf((row as Record<string, unknown>).name) ?? null,
+        }))
+        .filter((row) => row.id.length > 0)
     },
     async terminalListVisualLayouts() {
       // Fail-open: a host without the topology command (or a transient error) returns `null` — which a

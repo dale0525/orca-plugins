@@ -53,6 +53,26 @@ function landingPage() {
     ['视图 C · 收尾保护确认弹窗（亮色）', '/src/editor/index.html?theme=light&open=modal&width=1280'],
     ['视图 D · 创建待办弹窗（暗色）', '/src/editor/index.html?theme=dark&open=todo&width=1440'],
     ['视图 D · 创建待办弹窗（亮色）', '/src/editor/index.html?theme=light&open=todo&width=1280'],
+    ['视图 E · GitHub Issues 抽屉（暗色）', '/src/editor/index.html?theme=dark&open=issues&width=1440'],
+    ['视图 E · GitHub Issues 抽屉（亮色）', '/src/editor/index.html?theme=light&open=issues&width=1280'],
+    ['视图 E · 外部提出 Issue（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-external&open=issues&width=1440'],
+    ['视图 E · 已关联处理中（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-linked&open=issues&width=1440'],
+    ['视图 E · 空态（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-empty&open=issues&width=1440'],
+    ['视图 E · 无仓库空态（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-no-repos&open=issues&width=1440'],
+    ['视图 E · gh 未安装（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-gh-missing&open=issues&width=1440'],
+    ['视图 E · gh 未登录（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-gh-auth&open=issues&width=1440'],
+    ['视图 E · 限流（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-rate-limit&open=issues&width=1440'],
+    ['视图 E · 网络超时（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-timeout&open=issues&width=1440'],
+    ['视图 E · 无编排 Bot（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-no-orchestrator&open=issues&width=1440'],
+    ['视图 F · 设置抽屉 Agent CLI 工具（暗色）', '/src/editor/index.html?theme=dark&open=cli&width=1440'],
+    ['视图 F · 设置抽屉 Agent CLI 工具（亮色）', '/src/editor/index.html?theme=light&open=cli&width=1280'],
+    ['视图 F · CLI 已装（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-installed&open=cli&width=1440'],
+    ['视图 F · CLI 缺失（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-missing&open=cli&width=1440'],
+    ['视图 F · CLI 确认命令（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-confirm&open=cli&width=1440'],
+    ['视图 F · CLI 执行中日志（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-running&open=cli&width=1440'],
+    ['视图 F · CLI 失败重试（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-failed&open=cli&width=1440'],
+    ['视图 F · CLI 取消（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-cancelled&open=cli&width=1440'],
+    ['视图 F · CLI 无包管理器（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-no-manager&open=cli&width=1440'],
   ]
   const items = rows
     .map(([label, href]) => `<li><a href="${href}" target="_blank" rel="noreferrer">${label}</a><code>${href}</code></li>`)
@@ -82,7 +102,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-looking|old-cli|wave1a 切换边界态。</p>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=issues 会打开 GitHub Issues 抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-looking|old-cli|wave1a|issues-*|cli-* 切换边界态。</p>
   </body>
 </html>`
 }

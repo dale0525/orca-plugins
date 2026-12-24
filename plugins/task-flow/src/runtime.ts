@@ -48,12 +48,33 @@ import {
   snapshotSignature,
 } from './protocol.ts'
 import {
+  createExecFile,
   createOrcaCli,
   pathPresenceOf,
   type ActiveTerminalIdentity,
+  type ExecFileFn,
   type HandoffResult,
   type OrcaCli,
 } from './orca-cli.ts'
+import {
+  activeIssueLink,
+  buildIssueDispatch,
+  clampIssueLimit,
+  createGhClient,
+  decorateIssueRow,
+  discoverGithubRepos,
+  enabledGithubRepos,
+  isValidRepo,
+  issueKeyOf,
+  parseRepoListSetting,
+  sanitizeIssueLinks,
+  trimIssueLinks,
+  upsertIssueLink,
+} from './github-issues.ts'
+import {
+  createAgentCliManager,
+  type SpawnProcessFn,
+} from './agent-clis.ts'
 import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
 import { decidePromptHook, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
@@ -73,6 +94,7 @@ import {
   type WatchdogState,
 } from './watchdog.ts'
 import type {
+  AgentCliProgress,
   AvatarInfo,
   BoardCard,
   CleanupCloseIssue,
@@ -88,6 +110,7 @@ import type {
   GitProbe,
   LaneId,
   LocalTodo,
+  IssueLink,
   ProjectOption,
   RawBot,
   RawChat,
@@ -95,6 +118,7 @@ import type {
   RawAgent,
   RawWorker,
   RawInboxMessage,
+  RawInstalledAgent,
   BindingRow,
   RawWorkerShow,
   RawWork,
@@ -169,6 +193,8 @@ export const DEFAULT_SETTINGS: SettingsView = {
   showBoardProjectInSidebar: false,
   closeOrchestratorOnReclaim: true,
   orcaCli: '',
+  githubIssueExtraRepos: '',
+  githubIssueExcludedRepos: '',
   watchdogEnabled: true,
   watchdogIntervalMinutes: 5,
   watchdogAutoDispatch: true,
@@ -184,6 +210,8 @@ type StoredState = {
   bindings: StoredBinding[]
   /** Structured decisions relayed between downstream chats and the orchestrator. */
   decisions: StoredDecision[]
+  /** GitHub Issue → orchestrator chat links (dedup + main-card badge source of truth). */
+  issueLinks: IssueLink[]
   /** Set once the first-install board open has succeeded, so a restart never steals focus again. */
   onboardingOpened?: boolean
 }
@@ -209,6 +237,20 @@ export type RuntimeDeps = {
   pathPresence?: (path: string) => 'present' | 'absent' | 'unknown'
   /** The loopback MCP port; omitted/null disables the endpoint (unit tests default to off). */
   mcpPort?: number | null
+  /** Injected `gh` runner for GitHub Issues (never hits the network in unit tests). */
+  ghExecFile?: ExecFileFn
+  /** Injected runner for Agent CLI detection (version/manager probes). */
+  agentCliExecFile?: ExecFileFn
+  /** Injected streaming runner for Agent CLI install/update (cancel tests). */
+  agentCliSpawn?: SpawnProcessFn
+  /** Injected `orca agent installed --json` reader for Agent CLI recognition. */
+  listOrcaInstalled?: () => Promise<RawInstalledAgent[] | null>
+  /** The shell environment handed to `gh` / package-manager probes (defaults to process.env). */
+  shellEnv?: Record<string, string | undefined>
+  /** Override platform for the Agent CLI toolchain ordering (unit tests). */
+  platform?: NodeJS.Platform
+  /** Override home for common-path probing (unit tests). */
+  home?: string
 }
 
 /**
@@ -278,6 +320,8 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
         ? raw.closeOrchestratorOnReclaim
         : DEFAULT_SETTINGS.closeOrchestratorOnReclaim,
     orcaCli: text(raw.orcaCli, DEFAULT_SETTINGS.orcaCli),
+    githubIssueExtraRepos: text(raw.githubIssueExtraRepos, DEFAULT_SETTINGS.githubIssueExtraRepos),
+    githubIssueExcludedRepos: text(raw.githubIssueExcludedRepos, DEFAULT_SETTINGS.githubIssueExcludedRepos),
     watchdogEnabled:
       typeof raw.watchdogEnabled === 'boolean' ? raw.watchdogEnabled : DEFAULT_SETTINGS.watchdogEnabled,
     watchdogIntervalMinutes: Math.round(
@@ -1319,9 +1363,32 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const workerDetailAt = new Map<string, number>()
   const workerDetailState = new Map<string, string>()
   const warnings: string[] = []
+  const shellEnv = deps.shellEnv ?? process.env
+  /** GitHub Issues on-demand client: its own `gh` seam, never touched by the 15s poll. */
+  const ghClient = createGhClient({
+    execFile: deps.ghExecFile ?? createExecFile(deps.platform, shellEnv),
+    env: shellEnv,
+    now: () => now(),
+  })
+  /** Agent CLI manager: on-demand probes + whitelist installs, never touched by the 15s poll. */
+  const agentCliManager = createAgentCliManager({
+    execFile: deps.agentCliExecFile ?? createExecFile(deps.platform, shellEnv),
+    spawn: deps.agentCliSpawn,
+    listOrcaInstalled:
+      deps.listOrcaInstalled ??
+      (() => Promise.resolve(getCli().agentInstalled ? getCli().agentInstalled!() : null)),
+    env: shellEnv,
+    platform: deps.platform,
+    home: deps.home,
+    now: () => now(),
+  })
+  /** GitHub repos discovered from `orca repo list` (cached like the project picker). */
+  let githubRepoCache: { at: number; repos: string[] } | null = null
+  /** Issue keys whose dispatch RPC is in flight, so a double click cannot open two chats. */
+  const dispatchingIssues = new Set<string>()
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
-  let stored: StoredState = { cards: {}, watchdog: {}, todos: [], bindings: [], decisions: [] }
+  let stored: StoredState = { cards: {}, watchdog: {}, todos: [], bindings: [], decisions: [], issueLinks: [] }
   /** The watchdog JSON last actually written to / loaded from storage, so quiet cycles skip writes. */
   let lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
   const avatarCache: AvatarCache = new Map()
@@ -2214,6 +2281,26 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
+  /**
+   * The GitHub repos registered in Orca, discovered from `orca repo list --json`'s
+   * `gitRemoteIdentity.canonicalKey`. Cached like the project picker (5 minutes) and only ever called
+   * on demand (Issues drawer / settings), never by the 15s poll.
+   */
+  const loadGithubRepos = async (fresh = false): Promise<string[]> => {
+    const cached = githubRepoCache
+    if (!fresh && cached && now() - cached.at < PROJECT_LIST_TTL_MS) return cached.repos
+    try {
+      const repos = await getCli().repoList()
+      if (repos === null) return cached?.repos ?? []
+      const discovered = discoverGithubRepos(repos)
+      githubRepoCache = { at: now(), repos: discovered }
+      return discovered
+    } catch (error) {
+      orca.log(`task-flow: 发现 GitHub 仓库失败（保留上次缓存）：${String(error)}`)
+      return cached?.repos ?? []
+    }
+  }
+
   const probePathsFor = (graph: GraphResult, worktrees: RawWorktree[]): string[] => {
     const paths: string[] = []
     const seen = new Set<string>()
@@ -2388,6 +2475,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastWatchdogAlerts = applyWatchdogState(found, stored.watchdog, now())
   }
 
+  /** Attaches the minimal `issueLink` badge to cards dispatched from a GitHub Issue (200KiB safe). */
+  const cardsWithIssueLinks = (cards: BoardCard[]): BoardCard[] => {
+    if (stored.issueLinks.length === 0) return cards
+    const byChat = new Map<string, IssueLink>()
+    for (const link of stored.issueLinks) {
+      const key = normalizeSessionId(link.orchestratorChatId) ?? link.orchestratorChatId.trim().toLowerCase()
+      if (key) byChat.set(key, link)
+    }
+    if (byChat.size === 0) return cards
+    return cards.map((card) => {
+      const key = normalizeSessionId(card.orchestratorChatId) ?? card.orchestratorChatId.trim().toLowerCase()
+      const link = byChat.get(key)
+      return link ? { ...card, issueLink: { issueKey: link.issueKey, url: link.url } } : card
+    })
+  }
+
   const snapshotOf = (graph: GraphResult, input: GraphInput): Snapshot => {
     const tree = graph.focus.chatId
       ? (graph.trees.find((candidate) => candidate.root.chatId === graph.focus.chatId) ?? null)
@@ -2406,7 +2509,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ? { ...graph.focus, highlightedNodeId: manualHighlightNodeId }
         : graph.focus,
       tree,
-      cards: graph.cards,
+      cards: cardsWithIssueLinks(graph.cards),
       sessions: graph.sessions,
       bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
@@ -3387,6 +3490,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const todos = (raw as { todos?: unknown }).todos
       const bindings = (raw as { bindings?: unknown }).bindings
       const decisions = (raw as { decisions?: unknown }).decisions
+      const issueLinks = (raw as { issueLinks?: unknown }).issueLinks
       const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
       stored = {
         cards:
@@ -3400,6 +3504,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         todos: sanitizeTodos(todos),
         bindings: trimBindings(sanitizeBindings(bindings)),
         decisions: trimDecisions(sanitizeDecisions(decisions), now()),
+        issueLinks: trimIssueLinks(sanitizeIssueLinks(issueLinks)),
         ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
       }
     }
@@ -5454,6 +5559,208 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }))
 
+  // --- GitHub Issues (view E): strictly on-demand RPCs, never part of the 15s poll -----------
+
+  handle('taskflow.listIssues', (async (input: {
+    repo?: string
+    limit?: number
+    refresh?: boolean
+    discoveryOnly?: boolean
+  } | undefined) => {
+    const discovered = await loadGithubRepos(input?.refresh === true)
+    const enabled = enabledGithubRepos({
+      discovered,
+      extra: parseRepoListSetting(settings.githubIssueExtraRepos),
+      excluded: parseRepoListSetting(settings.githubIssueExcludedRepos),
+    })
+    const fetchedAt = now()
+    if (input?.discoveryOnly === true) {
+      return { ok: true, repos: enabled, discovered, issues: [], fetchedAt }
+    }
+    if (enabled.length === 0) {
+      return { ok: true, repos: [], discovered, issues: [], fetchedAt }
+    }
+    const requested = (input?.repo ?? '').trim()
+    const targets = requested
+      ? enabled.filter((repo) => repo.toLowerCase() === requested.toLowerCase())
+      : enabled
+    if (targets.length === 0) {
+      return { ok: true, repos: enabled, discovered, issues: [], fetchedAt }
+    }
+    const limit = clampIssueLimit(input?.limit)
+    const result = await ghClient.listIssuesForRepos(targets, {
+      limit,
+      refresh: input?.refresh === true,
+    })
+    const issues = result.rows
+      .map((row) =>
+        decorateIssueRow(row, {
+          viewerLogin: result.viewerLogin,
+          links: stored.issueLinks,
+          isChatClosed: chatIsClosed,
+        }),
+      )
+      .sort((left, right) => {
+        const leftAt = Date.parse(left.updatedAt) || 0
+        const rightAt = Date.parse(right.updatedAt) || 0
+        if (rightAt !== leftAt) return rightAt - leftAt
+        return right.number - left.number
+      })
+    const allFailed = result.errors.length > 0 && result.errors.length === targets.length
+    return {
+      ok: !allFailed,
+      repos: enabled,
+      discovered,
+      issues,
+      ...(result.errors.length > 0
+        ? { error: result.errors[0]!.error, errors: result.errors }
+        : {}),
+      fetchedAt,
+      fromCache: result.fromCache,
+    }
+  }))
+
+  handle('taskflow.dispatchIssue', (async (input: { repo: string; number: number; targetBot?: string }) => {
+    const repo = (input?.repo ?? '').trim()
+    const number = Number(input?.number)
+    if (!isValidRepo(repo) || !Number.isInteger(number) || number <= 0) {
+      return { ok: false as const, message: '无效的 GitHub Issue 参数' }
+    }
+    const bot = settings.orchestratorBot.trim()
+    if (bot.length === 0) {
+      return { ok: false as const, message: '请先在设置中配置编排 Bot，再派单 Issue' }
+    }
+    const issueKey = issueKeyOf(repo, number)
+    const existing = activeIssueLink(stored.issueLinks, issueKey, chatIsClosed)
+    if (existing) {
+      return {
+        ok: true as const,
+        alreadyLinked: true,
+        message: '该 Issue 已有处理中的编排会话',
+        issueKey: existing.issueKey,
+        newChatId: existing.orchestratorChatId,
+        link: existing,
+      }
+    }
+    const inFlightKey = issueKey.toLowerCase()
+    if (dispatchingIssues.has(inFlightKey)) {
+      return { ok: false as const, message: '该 Issue 正在派单中，请稍候' }
+    }
+    dispatchingIssues.add(inFlightKey)
+    try {
+      const detail = await ghClient.issueView(repo, number)
+      if (!detail.ok) return { ok: false as const, message: detail.error.message }
+      const viewer = await ghClient.viewerLogin()
+      const author = detail.issue.author
+      const authorRelation =
+        viewer && author
+          ? author.toLowerCase() === viewer.toLowerCase()
+            ? ('owner' as const)
+            : ('external' as const)
+          : ('unknown' as const)
+      const targetBot = (input?.targetBot ?? '').trim().slice(0, 64)
+      const delegation = buildIssueDispatch({
+        repo,
+        number,
+        title: detail.issue.title,
+        url: detail.issue.url,
+        labels: detail.issue.labels,
+        author,
+        authorRelation,
+        body: detail.issue.body,
+        ...(targetBot ? { targetBot } : {}),
+      })
+      const sent = await getCli().sendHandoff({
+        bot,
+        chat: 'new',
+        subject: delegation.subject,
+        body: delegation.body,
+        type: 'handoff',
+      })
+      if (!sent.ok) {
+        return { ok: false as const, message: `创建编排会话失败：${sent.message}` }
+      }
+      const newChatId = await resolveNewChatId(getCli(), sent)
+      if (!newChatId) {
+        void refresh(false, { bypassGap: true })
+        return {
+          ok: true as const,
+          message: '已创建编排会话（未能确认新会话 id）',
+          issueKey,
+          newChatId: null,
+        }
+      }
+      const link: IssueLink = {
+        issueKey,
+        url: detail.issue.url,
+        orchestratorChatId: newChatId,
+        bot,
+        createdAt: now(),
+      }
+      stored = { ...stored, issueLinks: trimIssueLinks(upsertIssueLink(stored.issueLinks, link)) }
+      await persist()
+      selectedChatId = newChatId
+      manualHighlightNodeId = null
+      await refresh(false, { bypassGap: true })
+      return {
+        ok: true as const,
+        message: '已创建编排会话',
+        issueKey: link.issueKey,
+        newChatId,
+        link,
+      }
+    } catch (error) {
+      return {
+        ok: false as const,
+        message: `派单失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    } finally {
+      dispatchingIssues.delete(inFlightKey)
+    }
+  }))
+
+  // --- Agent CLI manager (view F): strictly on-demand, never part of the 15s poll --------------
+
+  handle('taskflow.listAgentClis', (async () => {
+    try {
+      const result = await agentCliManager.list()
+      return {
+        ok: true,
+        items: result.items,
+        managers: result.managers,
+        checkedAt: result.checkedAt,
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        items: [],
+        managers: [],
+        checkedAt: now(),
+        message: `检测 Agent CLI 失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+  }))
+
+  handle('taskflow.runAgentCliAction', (async (input: { cliId: string; action?: 'install' | 'update' }) => {
+    // Only the two whitelisted fields are read: no caller-supplied command, arguments or manager.
+    const cliId = (input?.cliId ?? '').trim()
+    const action = input?.action === 'update' ? ('update' as const) : ('install' as const)
+    return agentCliManager.run({
+      cliId,
+      action,
+      onProgress: (progress: AgentCliProgress) => {
+        orca.panels.post('taskflow.agentCliProgress', progress)
+      },
+    })
+  }))
+
+  handle('taskflow.cancelAgentCliAction', (async (input: { runId?: string; cliId?: string }) => {
+    return agentCliManager.cancel({
+      ...(input?.runId ? { runId: input.runId } : {}),
+      ...(input?.cliId ? { cliId: input.cliId } : {}),
+    })
+  }))
+
   handle('taskflow.archiveCard', (async (input: { cardId: string; archived: boolean }) => {
     const state = cardState(input.cardId)
     if (input.archived) await setCardState(input.cardId, { ...state, archivedAt: now() })
@@ -5921,6 +6228,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       gitProbeAt.clear()
       botFaceCache.clear()
       avatarDataCache.clear()
+      githubRepoCache = null
+      dispatchingIssues.clear()
+      ghClient.clearCache()
+      agentCliManager.dispose()
     },
   }
 }

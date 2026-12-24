@@ -4,6 +4,7 @@
 ;(function () {
   const params = new URLSearchParams(location.search)
   const open = params.get('open')
+  const scenario = params.get('scenario') ?? 'default'
   if (!open) return
 
   function waitFor(find, timeoutMs, done) {
@@ -18,6 +19,76 @@
   }
 
   window.addEventListener('load', function () {
+    if (open === 'issues') {
+      waitFor(
+        function () {
+          return document.getElementById('github-issues')
+        },
+        3000,
+        function (button) {
+          button.click()
+        },
+      )
+      return
+    }
+    if (open === 'cli') {
+      waitFor(
+        function () {
+          return document.getElementById('open-settings')
+        },
+        3000,
+        function (button) {
+          button.click()
+        },
+      )
+      waitFor(
+        function () {
+          return document.querySelector('[data-role="tab-cli"]')
+        },
+        4000,
+        function (tab) {
+          tab.click()
+          if (scenario === 'cli-confirm') {
+            waitFor(
+              function () {
+                return document.querySelector('[data-role="cli-action"][data-cli-id="opencode"]')
+              },
+              5000,
+              function (action) {
+                action.click()
+              },
+            )
+          }
+          if (scenario === 'cli-running' || scenario === 'cli-failed' || scenario === 'cli-cancelled') {
+            waitFor(
+              function () {
+                return document.querySelector('[data-role="cli-action"][data-cli-id="opencode"]')
+              },
+              5000,
+              function (action) {
+                action.click()
+                waitFor(
+                  function () {
+                    return document.querySelector('[data-role="cli-confirm-run"][data-cli-id="opencode"]')
+                  },
+                  5000,
+                  function (confirm) {
+                    confirm.click()
+                    if (scenario === 'cli-cancelled') {
+                      setTimeout(function () {
+                        var cancel = document.querySelector('[data-role="cli-cancel"]')
+                        if (cancel) cancel.click()
+                      }, 350)
+                    }
+                  },
+                )
+              },
+            )
+          }
+        },
+      )
+      return
+    }
     if (open === 'drawer') {
       waitFor(
         function () {

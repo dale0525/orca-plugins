@@ -1,0 +1,98 @@
+{
+  "name": "task-flow-cli-manager",
+  "description": "task-flow 0.7.0 设置抽屉「Agent CLI 工具」Tab（暗色 1440×900）：双 Tab 切换可见；Agent CLI 列表展示 Orca 托管/外部工具链来源、版本与安装/检查更新按钮；点击安装展开两步确认并明示白名单命令（npm install -g opencode-ai@latest）与「确认执行」；失败态保留退出码、日志尾部、复制命令与重试；日志行不换行且横向滚动；无溢出/无 console 报错。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开设置抽屉并切到 Agent CLI 工具",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&open=cli&scenario=cli-confirm&width=1440",
+      "expect": {
+        "visible": "Agent CLI 工具"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待列表与确认命令展开",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "双 Tab 与来源徽标可见",
+      "action": "assert",
+      "expect": {
+        "visible": "看板设置"
+      }
+    },
+    {
+      "name": "外部工具链来源徽标可见",
+      "action": "assert",
+      "expect": {
+        "visible": "外部工具链"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "两步确认明示白名单命令",
+      "action": "assert",
+      "expect": {
+        "visible": "npm install -g opencode-ai@latest"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "确认执行按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "确认执行"
+      }
+    },
+    {
+      "name": "CLI 面板无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "打开失败态场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&open=cli&scenario=cli-failed&width=1440",
+      "expect": {
+        "visible": "Agent CLI 工具"
+      }
+    },
+    {
+      "name": "等待失败日志渲染",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "失败态保留退出码与日志尾部",
+      "action": "assert",
+      "expect": {
+        "visible": "安装失败（退出码 1）"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "失败态提供复制命令与重试",
+      "action": "assert",
+      "expect": {
+        "visible": "复制命令"
+      }
+    },
+    {
+      "name": "失败态无溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}

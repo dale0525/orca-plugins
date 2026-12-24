@@ -319,7 +319,12 @@ export type BoardCard = {
   embeddedNodes: FlowCardNode[]
   /** Present when this「待分配」card is a local todo rather than an orchestrator session. */
   todo?: LocalTodo
+  /** The minimal GitHub Issue badge a card dispatched from an Issue carries (issueKey + URL only). */
+  issueLink?: IssueLinkBadge
 }
+
+/** The only GitHub Issue fields that ride inside the 15s snapshot (kept tiny for the 200KiB cap). */
+export type IssueLinkBadge = { issueKey: string; url: string }
 
 export type DownstreamSession = {
   chatId: string
@@ -469,6 +474,150 @@ export type StoredCardState = {
   }
 }
 
+/* --- GitHub Issues (view E) ------------------------------------------------------------- */
+
+export type GhErrorKind =
+  | 'not_installed'
+  | 'not_logged_in'
+  | 'rate_limited'
+  | 'timeout'
+  | 'network'
+  | 'unknown'
+
+export type GhError = {
+  kind: GhErrorKind
+  /** One Chinese sentence a person can act on. */
+  message: string
+  retryable: boolean
+  detail?: string
+}
+
+/** Whether the Issue author is the currently logged-in `gh` user or an external reporter. */
+export type AuthorRelation = 'owner' | 'external' | 'unknown'
+
+export type GhIssueRow = {
+  repo: string
+  number: number
+  title: string
+  author: string
+  labels: string[]
+  updatedAt: string
+  url: string
+  issueKey: string
+  authorRelation: AuthorRelation
+  /** Present while the linked orchestrator chat is still open (dedup: 处理中 · 前往对话). */
+  linked?: { chatId: string; bot: string }
+}
+
+/** One persisted Issue → orchestrator chat link (the dedup + badge source of truth). */
+export type IssueLink = {
+  issueKey: string
+  url: string
+  orchestratorChatId: string
+  bot: string
+  createdAt: number
+}
+
+export type ListIssuesInput = {
+  repo?: string
+  limit?: number
+  refresh?: boolean
+  /** Only discover the enabled repo list (no `gh` call) — used by the settings drawer. */
+  discoveryOnly?: boolean
+}
+
+export type ListIssuesResult = {
+  ok: boolean
+  repos: string[]
+  /** The discovered (pre-filter) GitHub repos, so settings can offer checkboxes. */
+  discovered?: string[]
+  issues: GhIssueRow[]
+  error?: GhError
+  errors?: { repo: string; error: GhError }[]
+  fetchedAt: number
+  fromCache?: boolean
+}
+
+export type DispatchIssueInput = { repo: string; number: number; targetBot?: string }
+
+export type DispatchIssueResult = {
+  ok: boolean
+  message: string
+  issueKey?: string
+  newChatId?: string | null
+  link?: IssueLink
+  alreadyLinked?: boolean
+}
+
+/* --- Agent CLI manager (view F) --------------------------------------------------------- */
+
+export type PackageManagerId = 'npm' | 'pnpm' | 'yarn' | 'brew' | 'mise' | 'winget'
+
+export type AgentCliSource = 'orca' | 'external'
+
+/** One server-generated, immutable whitelist command the front end may only display & confirm. */
+export type AgentCliCommand = {
+  manager: PackageManagerId
+  file: string
+  args: string[]
+  display: string
+}
+
+export type AgentCliItemView = {
+  id: string
+  name: string
+  command: string
+  source: AgentCliSource
+  installed: boolean
+  version: string | null
+  orcaRecognized: boolean
+  action: 'install' | 'update'
+  manager: PackageManagerId | null
+  commandPlan: AgentCliCommand | null
+  manualCommand: string
+}
+
+export type AgentCliManagerView = {
+  id: PackageManagerId
+  available: boolean
+  version?: string | null
+}
+
+export type ListAgentClisResult = {
+  ok: boolean
+  items: AgentCliItemView[]
+  managers: AgentCliManagerView[]
+  checkedAt: number
+  message?: string
+}
+
+export type AgentCliRunResult = {
+  ok: boolean
+  cliId: string
+  runId: string
+  action: 'install' | 'update'
+  cancelled?: boolean
+  exitCode: number | null
+  command: AgentCliCommand | null
+  tail: string[]
+  installed: boolean
+  version: string | null
+  orcaRecognized: boolean
+  message: string
+  needsOrcaRestart?: boolean
+}
+
+export type AgentCliProgress = {
+  cliId: string
+  runId: string
+  phase: 'start' | 'output' | 'done' | 'error' | 'cancelled'
+  stream?: 'stdout' | 'stderr'
+  line?: string
+  tail: string[]
+  exitCode?: number | null
+  message?: string
+}
+
 export type FocusMode = 'selected' | 'workspace' | 'bot_recent' | 'orchestrator_recent' | 'active' | 'none'
 
 export type FocusResult = {
@@ -494,6 +643,10 @@ export type SettingsView = {
   showBoardProjectInSidebar: boolean
   closeOrchestratorOnReclaim: boolean
   orcaCli: string
+  /** Comma/newline separated `owner/repo` entries manually added to the GitHub Issues drawer. */
+  githubIssueExtraRepos: string
+  /** Comma/newline separated `owner/repo` entries excluded from the GitHub Issues drawer. */
+  githubIssueExcludedRepos: string
   watchdogEnabled: boolean
   watchdogIntervalMinutes: number
   watchdogAutoDispatch: boolean
@@ -720,6 +873,19 @@ export type RawRepo = {
   kind?: string | null
   path?: string | null
   hiddenAt?: number | null
+  /** `orca repo list --json` remote identity; `canonicalKey` is `github.com/owner/repo`. */
+  gitRemoteIdentity?: {
+    canonicalKey?: string | null
+    remoteName?: string | null
+    remoteUrl?: string | null
+  } | null
+}
+
+/** One row of `orca agent installed --json` (an Agent CLI Orca already recognises). */
+export type RawInstalledAgent = {
+  id: string
+  name?: string | null
+  default?: boolean
 }
 
 export type RawChat = {
@@ -1140,6 +1306,26 @@ declare module 'orca' {
       input: { id: string }
       output: { ok: boolean; message: string; newChatId?: string | null }
     }
+    'taskflow.listIssues': {
+      input: ListIssuesInput | undefined
+      output: ListIssuesResult
+    }
+    'taskflow.dispatchIssue': {
+      input: DispatchIssueInput
+      output: DispatchIssueResult
+    }
+    'taskflow.listAgentClis': {
+      input: { refresh?: boolean } | undefined
+      output: ListAgentClisResult
+    }
+    'taskflow.runAgentCliAction': {
+      input: { cliId: string; action?: 'install' | 'update' }
+      output: AgentCliRunResult
+    }
+    'taskflow.cancelAgentCliAction': {
+      input: { runId?: string; cliId?: string }
+      output: { ok: boolean; message: string; runId?: string }
+    }
   }
 
   interface PluginPanelEvents {
@@ -1149,6 +1335,7 @@ declare module 'orca' {
       cleanupState: CleanupState
       message: string
     }
+    'taskflow.agentCliProgress': AgentCliProgress
   }
 }
 

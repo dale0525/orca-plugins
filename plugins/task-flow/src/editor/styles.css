@@ -2031,3 +2031,60 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   background: var(--tf-hover);
   color: var(--tf-text);
 }
+
+/* ---------------------------------------------------------------- GitHub Issues entry (view E) */
+
+.tf-boardbar__issues {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-boardbar__issues:hover {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+.tf-boardbar__issues.is-active {
+  border-color: var(--tf-accent-line);
+  background: var(--tf-accent-soft);
+  color: var(--tf-accent);
+}
+
+/* Main-card Issue light badge: clickable, ≥24px hit area, never stretches the lane. */
+.tf-orch-issue {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 0 7px;
+  border: 1px solid var(--tf-accent-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-accent-soft);
+  color: var(--tf-accent);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  transition: background-color 0.15s ease;
+}
+
+.tf-orch-issue:hover {
+  background: color-mix(in srgb, var(--tf-accent) 22%, transparent);
+}

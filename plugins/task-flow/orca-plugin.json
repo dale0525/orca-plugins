@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "全宽 5 列 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话主卡 + 紧凑内嵌下游的 1:N 展示，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
@@ -150,6 +150,24 @@
         "default": "",
         "maxLength": 1024,
         "placeholder": "留空自动探测"
+      },
+      {
+        "key": "githubIssueExtraRepos",
+        "title": "手动追加的 GitHub 仓库",
+        "description": "可选。逗号或换行分隔的 owner/repo；与从 orca repo list 自动发现的 GitHub 仓库合并去重，用于 GitHub Issues 抽屉。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "owner/repo, owner/another-repo"
+      },
+      {
+        "key": "githubIssueExcludedRepos",
+        "title": "排除的 GitHub 仓库",
+        "description": "可选。逗号或换行分隔的 owner/repo；这些仓库不会在 GitHub Issues 抽屉里拉取开放 Issue（可在看板设置的仓库列表里勾选/取消）。",
+        "type": "string",
+        "default": "",
+        "maxLength": 1024,
+        "placeholder": "owner/repo"
       },
       {
         "key": "watchdogEnabled",

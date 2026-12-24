@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+
+<html class="light" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Task Flow - Agent CLI 工具设置</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-variant": "#e3e2e2",
+            "inverse-on-surface": "#f2f0f0",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "tertiary-fixed-dim": "#cac6c4",
+            "on-tertiary-container": "#868382",
+            "inverse-surface": "#303031",
+            "primary": "#000000",
+            "secondary": "#006e2d",
+            "secondary-fixed-dim": "#62df7d",
+            "tertiary-container": "#1c1b1a",
+            "on-primary-fixed": "#1c1b1b",
+            "on-surface": "#1b1c1c",
+            "error": "#ba1a1a",
+            "on-secondary-container": "#007230",
+            "surface-bright": "#fbf9f9",
+            "secondary-container": "#7cf994",
+            "on-tertiary": "#ffffff",
+            "surface-container-high": "#e9e8e7",
+            "on-tertiary-fixed": "#1c1b1a",
+            "outline": "#747878",
+            "tertiary": "#000000",
+            "background": "#fbf9f9",
+            "outline-variant": "#c4c7c7",
+            "on-surface-variant": "#444748",
+            "primary-fixed": "#e5e2e1",
+            "surface-dim": "#dbdad9",
+            "surface-tint": "#5f5e5e",
+            "surface-container-low": "#f5f3f3",
+            "on-primary-container": "#858383",
+            "primary-container": "#1c1b1b",
+            "on-primary": "#ffffff",
+            "tertiary-fixed": "#e6e2df",
+            "on-primary-fixed-variant": "#474746",
+            "on-background": "#1b1c1c",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-error": "#ffffff",
+            "on-secondary": "#ffffff",
+            "surface": "#fbf9f9",
+            "surface-container-highest": "#e3e2e2",
+            "error-container": "#ffdad6",
+            "surface-container": "#efeded",
+            "on-tertiary-fixed-variant": "#484645",
+            "inverse-primary": "#c8c6c5",
+            "on-error-container": "#93000a",
+            "secondary-fixed": "#7ffc97",
+            "on-secondary-fixed-variant": "#005320"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "body-md": ["Geist", "Inter", "sans-serif"],
+            "mono-md": ["JetBrains Mono", "monospace"],
+            "headline-md": ["Geist", "Inter", "sans-serif"],
+            "body-sm": ["Geist", "Inter", "sans-serif"],
+            "body-lg": ["Geist", "Inter", "sans-serif"],
+            "headline-sm": ["Geist", "Inter", "sans-serif"],
+            "headline-lg": ["Geist", "Inter", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "label-md": ["Geist", "Inter", "sans-serif"],
+            "label-sm": ["Geist", "Inter", "sans-serif"]
+          },
+          "fontSize": {
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased h-screen w-screen overflow-hidden flex flex-col" style="font-family: 'Inter', sans-serif;">
+<!-- TopNavBar -->
+<header class="bg-surface-container-low border-b border-outline-variant flex justify-between items-center w-full px-4 shrink-0 z-10" style="height: 44px;"><div class="flex items-center gap-3"><span class="font-headline-md text-on-surface tracking-tight font-bold" style="font-size: 15px;">Task Flow</span><span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-outline-variant bg-surface-container-lowest text-on-surface-variant font-label-sm" style="font-size: 11px;"><span class="w-2 h-2 rounded-full" style="background-color: #16a34a;"></span><span>编排助手</span></span></div><div class="hidden md:flex items-center gap-2 flex-1 max-w-md mx-4"><div class="relative flex-1"><span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-on-surface-variant" style="font-size: 15px;">search</span><input class="w-full h-7 pl-8 pr-3 rounded border border-outline-variant bg-surface-container-lowest text-on-surface text-body-sm focus:outline-none" placeholder="搜索任务、分支或会话…" style="font-size: 12px;" type="text"/></div><button class="h-7 px-2.5 rounded border border-outline-variant bg-surface-container-lowest text-on-surface hover:bg-surface-container font-label-sm flex items-center gap-1 shrink-0" style="font-size: 12px;" type="button"><span>全部项目</span><span class="material-symbols-outlined" style="font-size: 15px;">expand_more</span></button></div><div class="flex items-center gap-1.5"><button class="h-7 px-2.5 rounded border border-outline-variant bg-surface-container-lowest text-on-surface-variant hover:text-on-surface hover:bg-surface-container font-label-sm flex items-center gap-1 transition-colors duration-150" style="font-size: 12px;" type="button"><span class="material-symbols-outlined" style="font-size: 15px;">radar</span><span>巡检</span></button><button class="h-7 px-2.5 rounded border border-outline-variant bg-surface-container-lowest text-on-surface-variant hover:text-on-surface hover:bg-surface-container font-label-sm flex items-center gap-1 transition-colors duration-150" style="font-size: 12px;" type="button"><span class="material-symbols-outlined" style="font-size: 15px;">bug_report</span><span>GitHub Issues</span></button><div class="h-4 w-px bg-outline-variant mx-1"></div><button class="h-7 w-7 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" title="刷新" type="button"><span class="material-symbols-outlined" style="font-size: 16px;">refresh</span></button><button class="h-7 w-7 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" title="折叠泳道" type="button"><span class="material-symbols-outlined" style="font-size: 16px;">unfold_less</span></button><button class="h-7 w-7 rounded flex items-center justify-center border transition-colors duration-150" style="background-color: #eff6ff; border-color: #93c5fd; color: #1d4ed8;" title="设置" type="button"><span class="material-symbols-outlined" style="font-size: 16px; font-variation-settings: 'FILL' 1;">settings</span></button></div></header>
+<!-- Main Workspace Area -->
+<div class="relative flex-1 flex overflow-hidden">
+<!-- Underlying 5-Column Kanban Board -->
+<main class="flex-1 grid grid-cols-5 gap-gutter p-margin overflow-hidden bg-surface">
+<!-- Column 1: 待办 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg flex flex-col overflow-hidden">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container-low">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-outline" style="background-color: #64748b;"></span>
+<h2 class="font-label-md text-label-md text-on-surface">待办</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">3</span>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-142</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">CLI</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">补充 OpenCode 工具链自动探测逻辑</p>
+</article>
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-145</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">Core</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">优化本地任务队列并发锁超时处理</p>
+</article>
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-148</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">UI</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">统一设置抽屉分段切换器键盘焦点态</p>
+</article>
+</div>
+</section>
+<!-- Column 2: 推进中 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg flex flex-col overflow-hidden">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container-low">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary" style="background-color: #d97706;"></span>
+<h2 class="font-label-md text-label-md text-on-surface">推进中</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">2</span>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-139</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-secondary-container/40 text-secondary">运行中</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">重构 Agent CLI 版本校验与缓存策略</p>
+</article>
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-141</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">Sync</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">同步 GitHub Issues 状态映射规则</p>
+</article>
+</div>
+</section>
+<!-- Column 3: 待确认 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg flex flex-col overflow-hidden">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container-low">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-on-surface-variant" style="background-color: #16a34a;"></span>
+<h2 class="font-label-md text-label-md text-on-surface">待确认</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">2</span>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-134</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">Review</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">确认非提权包管理器调用安全边界</p>
+</article>
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-136</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">Docs</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">更新 Orca 托管工具链说明文档</p>
+</article>
+</div>
+</section>
+<!-- Column 4: 等待阻塞 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg flex flex-col overflow-hidden">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container-low">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-error" style="background-color: #ea580c;"></span>
+<h2 class="font-label-md text-label-md text-on-surface">等待阻塞</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">1</span>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">TF-128</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-error-container text-on-error-container">阻塞</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface">等待 Codex CLI 全局安装权限修复</p>
+</article>
+</div>
+</section>
+<!-- Column 5: 已完成 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg flex flex-col overflow-hidden">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container-low">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary" style="background-color: #16a34a;"></span>
+<h2 class="font-label-md text-label-md text-on-surface">已完成</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">2</span>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2" style="background-color: #f1f5f9;">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant" style="color: #475569;">TF-121</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">Done</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface" style="color: #334155;">接入 Claude Code v1.2.0 巡检适配器</p>
+</article>
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-md space-y-2" style="background-color: #f1f5f9;">
+<div class="flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant" style="color: #475569;">TF-124</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant">Done</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface" style="color: #334155;">完成 Pi v1.8.0 外部工具链识别</p>
+</article>
+</div>
+</section>
+</main>
+<!-- Soft Translucent Backdrop -->
+<div class="absolute inset-0 bg-on-surface/20 z-20 pointer-events-auto"></div>
+<!-- Foreground Right Full-Height Settings Drawer (440px) -->
+<aside class="relative z-30 w-[440px] max-w-full h-full bg-surface-container-lowest border-l border-outline-variant flex flex-col shrink-0">
+<!-- 1. Drawer Header -->
+<div class="bg-surface-container-low border-b border-outline-variant px-5 pt-4 pb-3 shrink-0">
+<div class="flex items-center justify-between mb-3">
+<h1 class="font-headline-sm text-headline-sm text-on-surface">Task Flow 设置</h1>
+<button aria-label="关闭设置" class="h-7 w-7 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined">close</span>
+</button>
+</div>
+<!-- Segmented Switch Tabs -->
+<div class="grid grid-cols-2 p-1 bg-surface-container rounded-lg border border-outline-variant gap-1">
+<button class="h-7 rounded text-on-surface-variant hover:text-on-surface font-label-md text-label-md flex items-center justify-center transition-colors duration-150" type="button">
+            看板设置
+          </button>
+<button class="h-7 rounded bg-surface-container-lowest text-on-surface font-label-md text-label-md border border-outline-variant flex items-center justify-center font-semibold transition-colors duration-150" style="background-color: #eff6ff; border-color: #93c5fd; color: #1d4ed8;" type="button">
+            Agent CLI 工具
+          </button>
+</div>
+</div>
+<!-- Drawer Body -->
+<div class="flex-1 overflow-y-auto p-5 space-y-4 bg-surface-container-lowest">
+<!-- 2. Top Info Bar -->
+<div class="border border-outline-variant rounded-lg p-3 bg-surface-container-low flex items-start justify-between gap-3"><p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">检测本机已装与缺失的 Agent CLI；仅调用已有包管理器，不提权，安装前明示命令</p><button class="h-7 px-2.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container font-label-sm text-label-sm flex items-center gap-1 shrink-0 transition-colors duration-150" type="button"><span class="material-symbols-outlined" style="font-size: 15px;">refresh</span><span>重新检测</span></button></div>
+<!-- 3. Agent CLI List Area -->
+<div class="border border-outline-variant rounded-lg divide-y divide-outline-variant bg-surface-container-lowest overflow-hidden">
+<!-- Installed Row 1: Claude Code -->
+<div class="p-3.5 flex items-center justify-between gap-3 hover:bg-surface-container-low/50 transition-colors duration-150">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<div class="min-w-0">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-label-md text-label-md text-on-surface font-semibold">Claude Code</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">v1.2.0</span>
+</div>
+<div class="mt-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container-low border border-outline-variant px-1.5 py-0.5 rounded">Orca 托管</span>
+</div>
+</div>
+</div>
+<button class="h-7 px-2.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm shrink-0 transition-colors duration-150" type="button">
+              检查更新
+            </button>
+</div>
+<!-- Installed Row 2: Pi -->
+<div class="p-3.5 flex items-center justify-between gap-3 hover:bg-surface-container-low/50 transition-colors duration-150">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<div class="min-w-0">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-label-md text-label-md text-on-surface font-semibold">Pi</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">v1.8.0</span>
+</div>
+<div class="mt-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container-low border border-outline-variant px-1.5 py-0.5 rounded">外部工具链</span>
+</div>
+</div>
+</div>
+<button class="h-7 px-2.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm shrink-0 transition-colors duration-150" type="button">
+              检查更新
+            </button>
+</div>
+<!-- Missing + Inline Expanded Command Confirmation State: OpenCode -->
+<div class="p-3.5 space-y-3 bg-surface-container-low/40"><div class="flex items-center justify-between gap-3"><div class="flex items-center gap-2.5"><span class="w-2 h-2 rounded-full bg-outline shrink-0"></span><span class="font-label-md text-label-md text-on-surface font-semibold">OpenCode</span><span class="font-label-sm text-label-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">未安装</span></div><span class="font-label-sm text-label-sm font-medium shrink-0" style="color: #1d4ed8;">待确认安装</span></div><div class="border border-outline-variant rounded-lg p-3 bg-surface-container-lowest space-y-2.5"><div class="flex items-center justify-between"><span class="font-label-sm text-label-sm text-on-surface-variant">将使用当前用户的包管理器执行以下命令（不提权）：</span></div><div class="bg-primary-container text-inverse-on-surface font-mono-sm text-mono-sm px-3 py-2 rounded border border-outline-variant overflow-x-auto"><code>npm install -g opencode-ai</code></div><div class="flex items-center justify-end gap-2 pt-0.5"><button class="h-7 px-3 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm transition-colors duration-150" type="button">取消</button><button class="h-7 px-3 rounded font-label-sm text-label-sm font-medium transition-colors duration-150" style="background-color: #2563eb; color: #ffffff;" type="button">确认执行</button></div></div></div>
+<!-- Execution Failed Retry State: Codex CLI -->
+<div class="p-3.5 space-y-2.5"><div class="flex items-center justify-between gap-3"><div class="flex items-center gap-2.5 flex-wrap"><span class="w-2 h-2 rounded-full bg-error shrink-0"></span><span class="font-label-md text-label-md text-on-surface font-semibold">Codex CLI</span><span class="font-label-sm text-label-sm text-error font-medium">安装失败（退出码 1）</span></div></div><div class="bg-primary-container text-inverse-on-surface font-mono-sm text-mono-sm px-3 py-2 rounded border border-outline-variant space-y-0.5 overflow-x-auto" style="white-space: pre;"><div class="text-error-container">npm ERR! code EACCES</div><div class="text-inverse-on-surface">npm ERR! syscall mkdir /usr/local/lib/node_modules</div><div class="text-primary-fixed-dim">建议检查 npm 全局前缀权限或手动执行命令</div></div><div class="flex items-center justify-end gap-2 pt-0.5"><button class="h-7 px-2.5 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm flex items-center gap-1 transition-colors duration-150" type="button"><span class="material-symbols-outlined" style="font-size: 14px;">content_copy</span><span>复制命令</span></button><button class="h-7 px-3 rounded bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm flex items-center gap-1 transition-colors duration-150" type="button"><span class="material-symbols-outlined" style="font-size: 14px;">refresh</span><span>重试</span></button></div></div>
+</div>
+</div>
+</aside>
+</div>
+</body></html>

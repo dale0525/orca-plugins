@@ -727,12 +727,230 @@
     watchdogAutoDelegate: true,
     watchdogStaleHours: 4,
     closeOrchestratorOnReclaim: true,
+    githubIssueExtraRepos: '',
+    githubIssueExcludedRepos: '',
   }
   // The first-run scenario starts genuinely unconfigured, so the card's 2B「不预选」is the real state.
   if (scenario === 'no-orchestrator') {
     settings.orchestratorBot = ''
     settings.closeoutBot = ''
   }
+  if (scenario === 'issues-no-orchestrator') {
+    settings.orchestratorBot = ''
+  }
+
+  /* ---- 0.7.0 view E (GitHub Issues) + view F (Agent CLI manager) preview fixtures ---- */
+  const githubDiscoveredRepos = ['acme/webapp', 'acme/cli-core']
+  const mockIssueLinks = []
+  function issue(entry) {
+    return {
+      repo: 'acme/webapp',
+      number: 100,
+      title: '示例 Issue',
+      author: 'maintainer',
+      labels: [],
+      updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
+      url: `https://github.com/${entry.repo || 'acme/webapp'}/issues/${entry.number || 100}`,
+      issueKey: `${entry.repo || 'acme/webapp'}#${entry.number || 100}`,
+      authorRelation: 'owner',
+      ...entry,
+    }
+  }
+  const defaultIssues = [
+    issue({
+      repo: 'acme/webapp',
+      number: 142,
+      title: '支持多仓库 Issue 列表按标签过滤并自动去重关联会话',
+      author: 'maintainer',
+      labels: ['ready-for-agent', 'enhancement'],
+      updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
+    }),
+    issue({
+      repo: 'acme/cli-core',
+      number: 139,
+      title: 'Windows 终端下执行增量构建时路径分隔符解析异常',
+      author: 'contributor',
+      labels: ['bug'],
+      updatedAt: new Date(NOW - 2 * HOUR).toISOString(),
+      authorRelation: 'external',
+    }),
+    issue({
+      repo: 'acme/webapp',
+      number: 136,
+      title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
+      author: 'maintainer',
+      labels: ['spec'],
+      updatedAt: new Date(NOW - 26 * HOUR).toISOString(),
+    }),
+    issue({
+      repo: 'acme/webapp',
+      number: 131,
+      title: '补充 CLI 鉴权失败时的错误码映射文档',
+      author: 'maintainer',
+      labels: ['ready-for-agent'],
+      updatedAt: new Date(NOW - 3 * HOUR).toISOString(),
+    }),
+  ]
+  const mockIssueState = {
+    issues: defaultIssues.map((row) => ({ ...row })),
+    error: null,
+    repos: [...githubDiscoveredRepos],
+    discovered: [...githubDiscoveredRepos],
+  }
+  if (scenario === 'issues-empty') {
+    mockIssueState.issues = []
+  }
+  if (scenario === 'issues-no-repos') {
+    mockIssueState.issues = []
+    mockIssueState.repos = []
+    mockIssueState.discovered = []
+  }
+  if (scenario === 'issues-gh-missing') {
+    mockIssueState.issues = []
+    mockIssueState.error = {
+      kind: 'not_installed',
+      message: '未安装 GitHub CLI（gh）。请先安装 gh（macOS 可用 brew install gh，Windows 可用 winget install GitHub.cli），完成后重试',
+      retryable: true,
+    }
+  }
+  if (scenario === 'issues-gh-auth') {
+    mockIssueState.issues = []
+    mockIssueState.error = {
+      kind: 'not_logged_in',
+      message: 'GitHub CLI（gh）未登录，请先执行 gh auth login 后重试',
+      retryable: true,
+    }
+  }
+  if (scenario === 'issues-rate-limit') {
+    mockIssueState.issues = []
+    mockIssueState.error = {
+      kind: 'rate_limited',
+      message: 'GitHub API 触发限流，请稍后重试',
+      retryable: true,
+    }
+  }
+  if (scenario === 'issues-timeout') {
+    mockIssueState.issues = []
+    mockIssueState.error = {
+      kind: 'timeout',
+      message: '访问 GitHub 超时，请检查网络后重试',
+      retryable: true,
+    }
+  }
+  // The linked fixture (#136) mirrors the design's「处理中 · 前往对话」card.
+  if (scenario === 'issues-linked' || scenario === 'issues-external' || scenario === 'issues' || scenario === 'default' || scenario === 'issues-no-orchestrator') {
+    const linked = mockIssueState.issues.find((row) => row.number === 136)
+    if (linked) linked.linked = { chatId: 'chat-issue-136', bot: '编排 Bot' }
+  }
+
+  const cliManagers = [
+    { id: 'npm', available: true, version: '11.19.1' },
+    { id: 'pnpm', available: true, version: '12.4.1' },
+    { id: 'yarn', available: false },
+    { id: 'brew', available: true, version: '4.6.0' },
+    { id: 'mise', available: false },
+    { id: 'winget', available: false },
+  ]
+  function cliItem(entry) {
+    return {
+      id: 'opencode',
+      name: 'OpenCode',
+      command: 'opencode',
+      source: 'orca',
+      installed: false,
+      version: null,
+      orcaRecognized: false,
+      action: 'install',
+      manager: 'npm',
+      commandPlan: {
+        manager: 'npm',
+        file: 'npm',
+        args: ['install', '-g', 'opencode-ai@latest'],
+        display: 'npm install -g opencode-ai@latest',
+      },
+      manualCommand: 'npm install -g opencode-ai',
+      ...entry,
+    }
+  }
+  let mockCliItems = [
+    cliItem({
+      id: 'claude',
+      name: 'Claude Code',
+      command: 'claude',
+      source: 'orca',
+      installed: true,
+      version: '1.2.0',
+      orcaRecognized: true,
+      action: 'update',
+      commandPlan: {
+        manager: 'npm',
+        file: 'npm',
+        args: ['install', '-g', '@anthropic-ai/claude-code@latest'],
+        display: 'npm install -g @anthropic-ai/claude-code@latest',
+      },
+      manualCommand: 'npm install -g @anthropic-ai/claude-code@latest',
+    }),
+    cliItem({
+      id: 'pi',
+      name: 'Pi',
+      command: 'pi',
+      source: 'external',
+      installed: true,
+      version: '1.8.0',
+      orcaRecognized: true,
+      action: 'update',
+      commandPlan: {
+        manager: 'npm',
+        file: 'npm',
+        args: ['install', '-g', '@earendil-works/pi-coding-agent@latest'],
+        display: 'npm install -g @earendil-works/pi-coding-agent@latest',
+      },
+      manualCommand: 'npm install -g @earendil-works/pi-coding-agent@latest',
+    }),
+    cliItem({}),
+    cliItem({
+      id: 'codex',
+      name: 'Codex CLI',
+      command: 'codex',
+      source: 'orca',
+      installed: false,
+      version: null,
+      orcaRecognized: false,
+      action: 'install',
+      commandPlan: {
+        manager: 'npm',
+        file: 'npm',
+        args: ['install', '-g', '@openai/codex@latest'],
+        display: 'npm install -g @openai/codex@latest',
+      },
+      manualCommand: 'npm install -g @openai/codex@latest',
+    }),
+  ]
+  if (scenario === 'cli-missing') {
+    mockCliItems = mockCliItems.map((item) => ({
+      ...item,
+      installed: false,
+      version: null,
+      orcaRecognized: false,
+      action: 'install',
+    }))
+  }
+  if (scenario === 'cli-installed') {
+    mockCliItems = mockCliItems.map((item) => ({
+      ...item,
+      installed: true,
+      version: item.version || '1.0.0',
+      orcaRecognized: true,
+      action: 'update',
+    }))
+  }
+  let mockCliManagers = cliManagers
+  if (scenario === 'cli-no-manager') {
+    mockCliManagers = cliManagers.map((manager) => ({ ...manager, available: false }))
+    mockCliItems = mockCliItems.map((item) => ({ ...item, manager: null, commandPlan: null }))
+  }
+  const mockCliRuns = new Map()
+  let mockCliSeq = 0
 
   /* Three tiers of representative findings: a red-line unverifiable worker (critical), a broken
      downstream-chat cleanup and a reclaimable worker (warning), plus the two low-noise drawer-only
@@ -884,6 +1102,25 @@
         ],
         embeddedNodes: [],
         updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+  }
+  if (scenario.startsWith('issues')) {
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-issue-136',
+        orchestratorChatId: 'chat-issue-136',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-1'),
+        title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        activityText: '编排 Bot 已接手 GitHub Issue acme/webapp#136，正在路由给专业 Bot',
+        projects: ['acme/webapp'],
+        branches: ['perf/virtual-scroll'],
+        issueLink: { issueKey: 'acme/webapp#136', url: 'https://github.com/acme/webapp/issues/136' },
+        waitingSince: NOW - 3 * MINUTE,
+        updatedAt: NOW - 3 * MINUTE,
       }),
     )
   }
@@ -1268,6 +1505,235 @@
         snapshot.cards = buildCards()
         snapshot.sessions = buildSessions()
         return { ok: true, message: '已创建编排会话', newChatId: newCard.orchestratorChatId }
+      }
+      case 'taskflow.listIssues': {
+        const repos = mockIssueState.repos
+        const discovered = mockIssueState.discovered
+        if (input && input.discoveryOnly === true) {
+          return { ok: true, repos, discovered, issues: [], fetchedAt: Date.now() }
+        }
+        if (repos.length === 0) {
+          return { ok: true, repos: [], discovered, issues: [], fetchedAt: Date.now() }
+        }
+        if (mockIssueState.error) {
+          return {
+            ok: false,
+            repos,
+            discovered,
+            issues: [],
+            error: mockIssueState.error,
+            errors: repos.map((repo) => ({ repo, error: mockIssueState.error })),
+            fetchedAt: Date.now(),
+          }
+        }
+        const wantedRepo = input && input.repo ? String(input.repo).toLowerCase() : ''
+        const issues = mockIssueState.issues
+          .filter((row) => !wantedRepo || row.repo.toLowerCase() === wantedRepo)
+          .map((row) => ({ ...row }))
+        return { ok: true, repos, discovered, issues, fetchedAt: Date.now(), fromCache: false }
+      }
+      case 'taskflow.dispatchIssue': {
+        if (!settings.orchestratorBot) {
+          return { ok: false, message: '请先在设置中配置编排 Bot，再派单 Issue' }
+        }
+        const repo = String(input?.repo ?? '')
+        const number = Number(input?.number ?? 0)
+        const issueKey = `${repo}#${number}`
+        const row = mockIssueState.issues.find((entry) => entry.issueKey.toLowerCase() === issueKey.toLowerCase())
+        if (!row) return { ok: false, message: '找不到该 Issue' }
+        if (row.linked) {
+          return {
+            ok: true,
+            alreadyLinked: true,
+            message: '该 Issue 已有处理中的编排会话',
+            issueKey: row.issueKey,
+            newChatId: row.linked.chatId,
+          }
+        }
+        const newChatId = `chat-issue-${number}`
+        const link = {
+          issueKey: row.issueKey,
+          url: row.url,
+          orchestratorChatId: newChatId,
+          bot: settings.orchestratorBot,
+          createdAt: Date.now(),
+        }
+        row.linked = { chatId: newChatId, bot: settings.orchestratorBot }
+        mockIssueLinks.push(link)
+        const exists = sessionCards.some((entry) => entry.cardId === newChatId)
+        if (!exists) {
+          sessionCards.unshift(
+            card({
+              cardId: newChatId,
+              orchestratorChatId: newChatId,
+              orchestratorBotId: 'bot-orchestrator',
+              avatar: A.initials('OR', 'tone-2'),
+              title: row.title,
+              lane: 'in_progress',
+              subStatus: '进行中',
+              activityText: `编排 Bot 已接手 GitHub Issue ${row.issueKey}，正在路由给专业 Bot`,
+              projects: [row.repo],
+              branches: [],
+              issueLink: { issueKey: row.issueKey, url: row.url },
+              waitingSince: Date.now(),
+              updatedAt: Date.now(),
+            }),
+          )
+        }
+        snapshot.cards = buildCards()
+        snapshot.sessions = buildSessions()
+        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+        return {
+          ok: true,
+          message: '已创建编排会话',
+          issueKey: row.issueKey,
+          newChatId,
+          link,
+        }
+      }
+      case 'taskflow.listAgentClis': {
+        return {
+          ok: true,
+          items: mockCliItems.map((item) => ({ ...item })),
+          managers: mockCliManagers.map((manager) => ({ ...manager })),
+          checkedAt: Date.now(),
+        }
+      }
+      case 'taskflow.runAgentCliAction': {
+        const cliId = String(input?.cliId ?? '')
+        const item = mockCliItems.find((entry) => entry.id === cliId)
+        if (!item) return { ok: false, message: '未知的 Agent CLI，无法生成安装命令' }
+        const action = input?.action === 'update' ? 'update' : 'install'
+        const command = item.commandPlan
+        if (!command) {
+          return {
+            ok: false,
+            cliId,
+            runId: `mock-${cliId}`,
+            action,
+            exitCode: null,
+            command: null,
+            tail: [],
+            installed: item.installed,
+            version: item.version,
+            orcaRecognized: item.orcaRecognized,
+            message: `未检测到可用的包管理器，请手动执行：${item.manualCommand}`,
+          }
+        }
+        mockCliSeq += 1
+        const runId = `mock-${cliId}-${mockCliSeq}`
+        const emitProgress = (phase, extra = {}) =>
+          emitPlugin('taskflow.agentCliProgress', {
+            cliId,
+            runId,
+            phase,
+            tail: [],
+            ...extra,
+          })
+        const commandDisplay = command.display
+        emitProgress('start', { message: `开始执行：${commandDisplay}` })
+        const failScenario = scenario === 'cli-failed'
+        const runningScenario = scenario === 'cli-running'
+        const lines = failScenario
+          ? ['npm ERR! code EACCES', 'npm ERR! syscall mkdir /usr/local/lib/node_modules', '建议检查 npm 全局前缀权限或手动执行命令']
+          : ['added 1 package in 2s', `${item.name} ${action === 'update' ? '已更新' : '已安装'}`]
+        return new Promise((resolve) => {
+          let step = 0
+          const pushLine = () => {
+            if (step >= lines.length) return
+            emitProgress('output', { stream: failScenario ? 'stderr' : 'stdout', line: lines[step], tail: lines.slice(0, step + 1) })
+            step += 1
+          }
+          const timer = setInterval(() => {
+            pushLine()
+            if (step >= lines.length) clearInterval(timer)
+          }, 180)
+          if (runningScenario) {
+            mockCliRuns.set(runId, {
+              cancelled: false,
+              resolve: (result) => resolve(result),
+            })
+            emitProgress('output', { stream: 'stdout', line: 'npm http fetch GET 200 https://registry.npmjs.org/opencode-ai', tail: ['npm http fetch GET 200 https://registry.npmjs.org/opencode-ai'] })
+            return
+          }
+          setTimeout(() => {
+            clearInterval(timer)
+            if (failScenario) {
+              emitProgress('error', { exitCode: 1, tail: lines, message: '安装失败（退出码 1）' })
+              resolve({
+                ok: false,
+                cliId,
+                runId,
+                action,
+                exitCode: 1,
+                command,
+                tail: lines,
+                installed: item.installed,
+                version: item.version,
+                orcaRecognized: item.orcaRecognized,
+                message: '安装失败（退出码 1）',
+              })
+              return
+            }
+            item.installed = true
+            item.version = item.version || '1.0.0'
+            item.orcaRecognized = true
+            item.action = 'update'
+            const message = `${action === 'update' ? '更新' : '安装'}完成：${item.name} ${item.version}`
+            emitProgress('done', { exitCode: 0, tail: lines, message })
+            resolve({
+              ok: true,
+              cliId,
+              runId,
+              action,
+              exitCode: 0,
+              command,
+              tail: lines,
+              installed: true,
+              version: item.version,
+              orcaRecognized: true,
+              message,
+            })
+          }, 700)
+        })
+      }
+      case 'taskflow.cancelAgentCliAction': {
+        const runId = String(input?.runId ?? '')
+        let targetRunId = runId
+        if (!targetRunId) {
+          const first = [...mockCliRuns.keys()][0]
+          if (first) targetRunId = first
+        }
+        const entry = mockCliRuns.get(targetRunId)
+        if (!entry) return { ok: false, message: '当前没有正在执行的安装任务' }
+        entry.cancelled = true
+        const cliId = String(input?.cliId ?? '')
+        const item = mockCliItems.find((candidate) => candidate.id === cliId)
+        emitPlugin('taskflow.agentCliProgress', {
+          cliId,
+          runId: targetRunId,
+          phase: 'cancelled',
+          tail: ['已取消执行'],
+          message: '已取消执行',
+        })
+        mockCliRuns.delete(targetRunId)
+        if (typeof entry.resolve === 'function') {
+          entry.resolve({
+            ok: false,
+            cliId,
+            runId: targetRunId,
+            action: item?.action ?? 'install',
+            cancelled: true,
+            exitCode: null,
+            command: item?.commandPlan ?? null,
+            tail: ['已取消执行'],
+            installed: item?.installed ?? false,
+            version: item?.version ?? null,
+            orcaRecognized: item?.orcaRecognized ?? false,
+            message: '已取消执行',
+          })
+        }
+        return { ok: true, message: '已取消执行', runId: targetRunId }
       }
       case 'taskflow.clearStaleBinding': {
         snapshot.tree.driftAlerts = snapshot.tree.driftAlerts.filter(

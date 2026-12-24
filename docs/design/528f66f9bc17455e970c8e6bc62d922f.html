@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Task Flow - 设置 / Agent CLI 工具</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-surface": "#e1e2e9",
+            "on-error-container": "#ffdad6",
+            "surface-container-high": "#272a30",
+            "inverse-surface": "#e1e2e9",
+            "on-tertiary-container": "#340080",
+            "primary-fixed-dim": "#adc6ff",
+            "outline-variant": "#424754",
+            "outline": "#8c909f",
+            "on-primary-container": "#00285d",
+            "on-secondary-container": "#004119",
+            "on-secondary-fixed": "#002109",
+            "secondary-fixed-dim": "#4ae176",
+            "on-secondary": "#003915",
+            "on-primary": "#002e6a",
+            "surface-container-low": "#191c21",
+            "on-tertiary-fixed-variant": "#5516be",
+            "secondary-container": "#00b954",
+            "surface-bright": "#36393f",
+            "error": "#ffb4ab",
+            "error-container": "#93000a",
+            "on-tertiary-fixed": "#23005c",
+            "tertiary-fixed-dim": "#d0bcff",
+            "tertiary-fixed": "#e9ddff",
+            "on-surface-variant": "#c2c6d6",
+            "secondary": "#4ae176",
+            "on-primary-fixed-variant": "#004395",
+            "tertiary": "#d0bcff",
+            "surface-container": "#1d2025",
+            "on-tertiary": "#3c0091",
+            "primary": "#adc6ff",
+            "surface-tint": "#adc6ff",
+            "surface": "#111319",
+            "primary-fixed": "#d8e2ff",
+            "inverse-on-surface": "#2e3036",
+            "tertiary-container": "#a078ff",
+            "on-error": "#690005",
+            "surface-dim": "#111319",
+            "on-secondary-fixed-variant": "#005321",
+            "secondary-fixed": "#6bff8f",
+            "primary-container": "#4d8eff",
+            "on-background": "#e1e2e9",
+            "surface-variant": "#32353b",
+            "surface-container-highest": "#32353b",
+            "surface-container-lowest": "#0b0e13",
+            "inverse-primary": "#005ac2",
+            "background": "#111319",
+            "on-primary-fixed": "#001a42"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "title-sm": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+    }
+    /* Custom subtle scrollbar for IDE density */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #111319;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #272a30;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #424754;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body-md text-body-md antialiased h-screen w-screen overflow-hidden flex flex-col select-none">
+<!-- TopNavBar -->
+<header class="bg-surface-container-low border-b border-outline-variant flex justify-between items-center w-full px-6 shrink-0 z-10 h-11"><div class="flex items-center gap-2.5 shrink-0"><span class="font-headline-md text-headline-md text-on-surface tracking-tight">Task Flow</span><span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-secondary/10 border border-secondary/30 font-label-sm text-label-sm text-secondary"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>编排助手</span></div><div class="flex items-center gap-2 flex-1 justify-center max-w-[440px] mx-4"><div class="relative flex-1 flex items-center"><span class="material-symbols-outlined absolute left-2.5 text-outline text-[16px]">search</span><input class="bg-surface-container-lowest border border-outline-variant rounded-lg h-7 pl-8 pr-3 font-body-sm text-body-sm text-on-surface placeholder-outline focus:outline-none focus:border-primary-container w-full transition-colors duration-150" placeholder="搜索任务、分支或会话…" type="text"/></div><select class="bg-surface-container-lowest border border-outline-variant rounded-lg h-7 px-2.5 font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container shrink-0"><option>全部项目</option></select></div><div class="flex items-center gap-2 shrink-0"><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-transparent text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">巡检</button><button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-transparent text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">GitHub Issues</button><div class="h-4 w-px bg-outline-variant mx-0.5"></div><button class="h-7 w-7 flex items-center justify-center rounded-lg border border-outline-variant text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="刷新" type="button"><span class="material-symbols-outlined">refresh</span></button><button class="h-7 w-7 flex items-center justify-center rounded-lg border border-outline-variant text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="折叠泳道" type="button"><span class="material-symbols-outlined">unfold_less</span></button><button class="h-7 w-7 flex items-center justify-center rounded-lg border border-primary-container bg-primary/15 text-primary transition-colors duration-150" title="设置" type="button"><span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">settings</span></button></div></header>
+<!-- Main Workspace Area (5-Column Kanban + Settings Drawer Overlay) -->
+<div class="relative flex-1 flex overflow-hidden">
+<!-- Background 5-Column Kanban Board -->
+<main class="flex-1 p-margin overflow-x-auto overflow-y-hidden flex gap-gutter bg-surface">
+<!-- Column 1: 待处理 -->
+<section class="min-w-[260px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-space-md py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-[#94a3b8]"></span><h2 class="font-title-md text-title-md text-on-surface">待办</h2><span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">4</span></div>
+<button class="h-7 w-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md space-y-2 hover:bg-surface-container-high transition-colors duration-150">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<p class="font-title-sm text-title-sm text-on-surface">重构 auth-middleware 令牌刷新逻辑</p>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant flex flex-wrap gap-1.5">
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">feat/auth-v2</span>
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">claude-3.7</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline pt-1">
+<span>#412</span>
+<span>12m 前</span>
+</div>
+</div>
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md space-y-2">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<p class="font-title-sm text-title-sm text-on-surface">补充 WebSocket 心跳断线重连单测</p>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant flex flex-wrap gap-1.5">
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">test/ws-retry</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline pt-1">
+<span>#415</span>
+<span>28m 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 2: 进行中 -->
+<section class="min-w-[260px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-space-md py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-[#fbbf24]"></span><h2 class="font-title-md text-title-md text-on-surface">推进中</h2><span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">2</span></div>
+<button class="h-7 w-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md space-y-2">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container mt-1.5 shrink-0"></span>
+<p class="font-title-sm text-title-sm text-on-surface">实现 Agent CLI 自动探测与版本校验</p>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant flex flex-wrap gap-1.5">
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">feat/cli-probe</span>
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">Claude Code</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline pt-1">
+<span>#408</span>
+<span>运行中</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 3: 代码审查 -->
+<section class="min-w-[260px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-space-md py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-[#4ade80]"></span><h2 class="font-title-md text-title-md text-on-surface">待确认</h2><span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">2</span></div>
+<button class="h-7 w-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md space-y-2">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-tertiary mt-1.5 shrink-0"></span>
+<p class="font-title-sm text-title-sm text-on-surface">优化泳道虚拟列表滚动帧率</p>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant flex flex-wrap gap-1.5">
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">perf/kanban-scroll</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline pt-1">
+<span>#401</span>
+<span>1h 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 4: 测试中 -->
+<section class="min-w-[260px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-space-md py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-[#fb923c]"></span><h2 class="font-title-md text-title-md text-on-surface">等待阻塞</h2><span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">1</span></div>
+<button class="h-7 w-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md space-y-2">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary mt-1.5 shrink-0"></span>
+<p class="font-title-sm text-title-sm text-on-surface">验证 GitHub Issues 双向状态同步</p>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant flex flex-wrap gap-1.5">
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-outline-variant">fix/gh-sync</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline pt-1">
+<span>#398</span>
+<span>2h 前</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Column 5: 已完成 -->
+<section class="min-w-[260px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-space-md py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-[#4ade80]"></span><h2 class="font-title-md text-title-md text-on-surface">已完成</h2><span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">12</span></div>
+<button class="h-7 w-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<div class="bg-[#12151c] border border-[#2d3542] rounded-xl p-space-md space-y-2"><div class="flex items-start gap-2"><span class="w-2 h-2 rounded-full bg-[#4ade80] mt-1.5 shrink-0"></span><p class="font-title-sm text-title-sm text-[#c2c6d6]">统一 1px 工业风暗色主题变量</p></div><div class="font-mono-sm text-mono-sm text-[#94a3b8] flex flex-wrap gap-1.5"><span class="bg-surface-container-lowest px-1.5 py-0.5 rounded-lg border border-[#2d3542]">chore/theme-tokens</span></div><div class="flex items-center justify-between font-label-sm text-label-sm text-[#94a3b8] pt-1"><span>#395</span><span>昨天</span></div></div>
+</div>
+</section>
+</main>
+<!-- Soft Dark Backdrop Overlay -->
+<div class="absolute inset-0 bg-surface-container-lowest/75 z-20 pointer-events-auto"></div>
+<!-- Foreground Right Full-Height Settings Drawer (~440px) -->
+<aside class="relative z-30 w-full max-w-[440px] h-full bg-surface-container border-l border-outline-variant flex flex-col shrink-0">
+<!-- Drawer Header -->
+<div class="bg-surface-container-low border-b border-outline-variant shrink-0">
+<div class="px-space-lg h-12 flex items-center justify-between">
+<h1 class="font-headline-sm text-headline-sm text-on-surface">Task Flow 设置</h1>
+<button class="h-7 w-7 flex items-center justify-center rounded-lg border border-transparent text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface hover:border-outline-variant transition-colors duration-150" title="关闭设置" type="button">
+<span class="material-symbols-outlined">close</span>
+</button>
+</div>
+<!-- Segmented Tab Switcher -->
+<div class="px-space-lg pb-space-md">
+<div class="grid grid-cols-2 bg-surface-container-lowest p-1 rounded-lg border border-outline-variant">
+<button class="h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150 flex items-center justify-center" type="button">
+              看板设置
+            </button>
+<button class="h-7 rounded-lg font-label-md text-label-md bg-surface-container-high text-on-surface border border-outline-variant transition-colors duration-150 flex items-center justify-center" type="button">
+              Agent CLI 工具
+            </button>
+</div>
+</div>
+</div>
+<!-- Drawer Body (Scrollable) -->
+<div class="flex-1 overflow-y-auto p-space-lg space-y-space-md">
+<!-- Top Info Bar -->
+<div class="bg-surface-container-low border border-outline-variant rounded-xl p-space-md flex items-start justify-between gap-space-md">
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+            检测本机已装与缺失的 Agent CLI；仅调用已有包管理器，不提权，安装前明示命令
+          </p>
+<button class="h-7 px-2.5 shrink-0 rounded-lg border border-outline-variant bg-surface-container text-on-surface font-label-md text-label-md hover:bg-surface-container-high transition-colors duration-150 flex items-center gap-1.5" id="btn-recheck" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+<span>重新检测</span>
+</button>
+</div>
+<!-- Agent CLI List Area (1px Grouped Cards) -->
+<div class="bg-surface-container-low border border-outline-variant rounded-xl divide-y divide-outline-variant overflow-hidden">
+<!-- Row 1: Installed (Claude Code) -->
+<div class="p-space-md flex items-center justify-between gap-space-sm hover:bg-surface-container transition-colors duration-150">
+<div class="min-w-0 flex-1 space-y-1">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">Claude Code</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-lowest border border-outline-variant px-1.5 py-0.5 rounded-lg">v1.2.0</span>
+</div>
+<div class="pl-4 flex items-center gap-2">
+<span class="inline-flex items-center h-5 px-1.5 rounded-lg font-label-sm text-label-sm bg-secondary/10 text-secondary border border-secondary/30">
+                  Orca 托管
+                </span>
+</div>
+</div>
+<button class="h-7 px-2.5 shrink-0 rounded-lg border border-outline-variant bg-transparent text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+              检查更新
+            </button>
+</div>
+<!-- Row 2: Installed (Pi) -->
+<div class="p-space-md flex items-center justify-between gap-space-sm hover:bg-surface-container transition-colors duration-150">
+<div class="min-w-0 flex-1 space-y-1">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">Pi</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-lowest border border-outline-variant px-1.5 py-0.5 rounded-lg">v1.8.0</span>
+</div>
+<div class="pl-4 flex items-center gap-2">
+<span class="inline-flex items-center h-5 px-1.5 rounded-lg font-label-sm text-label-sm bg-surface-container-high text-on-surface-variant border border-outline-variant">
+                  外部工具链
+                </span>
+</div>
+</div>
+<button class="h-7 px-2.5 shrink-0 rounded-lg border border-outline-variant bg-transparent text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+              检查更新
+            </button>
+</div>
+<!-- Row 3: Missing + Inline Expanded Command Confirmation (OpenCode) -->
+<div class="p-space-md space-y-space-md bg-surface-container">
+<div class="flex items-center justify-between gap-space-sm">
+<div class="min-w-0 flex-1 space-y-1">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-outline shrink-0"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">OpenCode</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant">未安装</span>
+</div>
+</div>
+<span class="font-label-sm text-label-sm text-primary">待确认安装</span>
+</div>
+<!-- Inline Expanded Confirmation Box -->
+<div class="bg-surface-container-low border border-outline-variant rounded-lg p-space-md space-y-space-sm" id="opencode-confirm-box">
+<div class="font-label-sm text-label-sm text-on-surface-variant">将使用当前用户的包管理器执行以下命令（不提权）：</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg px-2.5 py-2 font-mono-md text-mono-md text-on-surface overflow-x-auto">
+<code>npm install -g opencode-ai</code>
+</div>
+<div class="flex items-center justify-end gap-2 pt-1">
+<button class="h-7 px-3 rounded-lg border border-outline-variant bg-transparent text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+                  取消
+                </button>
+<button class="h-7 px-3 rounded-lg bg-primary text-on-primary-fixed font-label-md text-label-md font-semibold hover:bg-primary-fixed-dim transition-colors duration-150" type="button">
+                  确认执行
+                </button>
+</div>
+</div>
+</div>
+<!-- Row 4: Execution Failed Retry State (Codex CLI) -->
+<div class="p-space-md space-y-space-sm">
+<div class="flex items-center justify-between gap-space-sm">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-error shrink-0"></span>
+<span class="font-title-sm text-title-sm text-on-surface truncate">Codex CLI</span>
+<span class="font-label-sm text-label-sm text-error">安装失败（退出码 1）</span>
+</div>
+</div>
+</div>
+<!-- Compact Dark Monospace Output Tail Box -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-2.5 font-mono-sm text-mono-sm text-on-surface-variant space-y-1 overflow-x-auto whitespace-pre">
+<div class="text-error">npm ERR! code EACCES</div>
+<div>npm ERR! syscall mkdir /usr/local/lib/node_modules</div>
+<div class="text-on-surface-variant">建议检查 npm 全局前缀权限或手动执行命令</div>
+</div>
+<!-- Action Row -->
+<div class="flex items-center justify-end gap-2 pt-0.5">
+<button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-transparent text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center gap-1.5" id="btn-copy-cmd" type="button">
+<span class="material-symbols-outlined text-[15px]">content_copy</span>
+<span>复制命令</span>
+</button>
+<button class="h-7 px-3 rounded-lg border border-outline-variant bg-surface-container-high text-on-surface font-label-md text-label-md hover:bg-surface-bright transition-colors duration-150 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+<span>重试</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    // Subtle micro-interaction for "复制命令"
+    document.getElementById('btn-copy-cmd')?.addEventListener('click', function () {
+      const label = this.querySelector('span:last-child');
+      const original = label.textContent;
+      label.textContent = '已复制';
+      setTimeout(() => {
+        label.textContent = original;
+      }, 1500);
+    });
+  </script>
+</body></html>

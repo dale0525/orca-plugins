@@ -13,7 +13,7 @@
 .tf-drawer {
   display: flex;
   flex-direction: column;
-  width: 340px;
+  width: 440px;
   max-width: 100%;
   height: 100%;
   min-height: 0;
@@ -545,6 +545,726 @@ html.dark .tf-watchdog-pill--info:hover {
 .tf-wd-card__btn--muted {
   color: var(--tf-text-muted);
   font-weight: 400;
+}
+
+/* ---------------------------------------------------------------- settings tabs (view F) */
+
+.tf-settings-head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.tf-settings-head__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tf-settings-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+}
+
+.tf-settings-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-settings-tab:hover {
+  color: var(--tf-text);
+}
+
+.tf-settings-tab.is-active {
+  background: var(--tf-accent-button);
+  border-color: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+}
+
+.tf-settings-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.tf-github-repos {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tf-github-repo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--tf-text);
+  cursor: pointer;
+}
+
+/* ---------------------------------------------------------------- agent CLI manager (view F) */
+
+.tf-cli-panel-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tf-cli-info {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-lane);
+}
+
+.tf-cli-info__text {
+  margin: 0;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tf-cli-recheck {
+  flex: 0 0 auto;
+  gap: 4px;
+  height: 28px;
+}
+
+.tf-cli-notice {
+  padding: 6px 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-cli-banner {
+  padding: 6px 8px;
+  border: 1px solid var(--tf-warning-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-cli-group {
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-lane);
+  overflow: hidden;
+}
+
+.tf-cli-row {
+  padding: 10px 12px;
+}
+
+.tf-cli-row + .tf-cli-row {
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-cli-row.is-open {
+  background: var(--tf-surface);
+}
+
+.tf-cli-row__main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tf-cli-row__text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tf-cli-row__title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-cli-row__name {
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+}
+
+.tf-cli-version {
+  padding: 1px 5px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.tf-cli-version--missing {
+  border-color: transparent;
+  background: transparent;
+  font-family: var(--tf-font-sans);
+}
+
+.tf-cli-row__meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 14px;
+}
+
+.tf-cli-source {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tf-cli-source--orca {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+  color: var(--tf-success);
+}
+
+.tf-cli-source--external {
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+}
+
+.tf-cli-action {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.tf-cli-action:hover:not(:disabled) {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+.tf-cli-manual {
+  margin-top: 6px;
+  padding-left: 14px;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.tf-cli-manual code,
+.tf-cli-command code,
+.tf-cli-command-inline {
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-cli-expand {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+}
+
+.tf-cli-expand--error {
+  border-color: var(--tf-danger-line);
+}
+
+.tf-cli-expand__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-cli-failure-title {
+  color: var(--tf-danger);
+  font-weight: 500;
+}
+
+.tf-cli-expand__label {
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-cli-command {
+  padding: 8px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.tf-cli-expand__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.tf-cli-copy,
+.tf-cli-retry {
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+}
+
+/* The log box is one non-wrapping line per row with horizontal scroll. */
+.tf-cli-log {
+  max-height: 160px;
+  overflow-x: auto;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.tf-cli-log__line {
+  white-space: nowrap;
+  min-width: max-content;
+}
+
+/* ---------------------------------------------------------------- GitHub Issues drawer (view E) */
+
+.tf-issues-drawer {
+  width: 440px;
+}
+
+.tf-issues-head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 12px 16px;
+}
+
+.tf-issues-head__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tf-issues-head__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-issues-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tf-issues-count {
+  padding: 1px 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-issues-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+  flex: 0 0 auto;
+}
+
+.tf-issues-filters__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tf-issues-repo-wrap {
+  flex: 0 0 auto;
+  max-width: 170px;
+}
+
+.tf-issues-repo {
+  height: 28px;
+  font-size: 12px;
+}
+
+.tf-issues-search {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tf-issues-search__icon {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  color: var(--tf-text-muted);
+  pointer-events: none;
+}
+
+.tf-issues-search__input {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px 0 28px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-issues-search__input::placeholder {
+  color: var(--tf-text-muted);
+}
+
+.tf-issues-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tf-issue-tag {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-canvas);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-issue-tag:hover {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+.tf-issue-tag.is-active {
+  border-color: var(--tf-accent-button);
+  background: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+  font-family: var(--tf-font-sans);
+}
+
+.tf-issues-body {
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+.tf-issues-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-issues-banner--error {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+.tf-issues-banner--warning {
+  border-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+}
+
+.tf-issues-banner--info {
+  color: var(--tf-text-muted);
+}
+
+.tf-issues-banner__text {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-issues-banner__retry {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid currentColor;
+  border-radius: var(--tf-r-sm);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tf-issues-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tf-issues-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-lane);
+  text-align: center;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-issues-state__title {
+  color: var(--tf-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.tf-issues-state__hint {
+  color: var(--tf-text-muted);
+}
+
+.tf-issue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-lane);
+  transition: background-color 0.15s ease;
+}
+
+.tf-issue-card:hover {
+  background: var(--tf-surface-raised);
+}
+
+.tf-issue-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tf-issue-card__ident {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tf-issue-number {
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-issue-repo {
+  padding: 1px 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-issue-external {
+  padding: 1px 6px;
+  border: 1px solid var(--tf-warning-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-warning-soft);
+  color: var(--tf-working);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.tf-issue-card__title {
+  margin: 0;
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.tf-issue-card__labels {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tf-issue-label {
+  padding: 1px 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-issue-label--accent {
+  border-color: var(--tf-accent-line);
+  background: var(--tf-accent-soft);
+  color: var(--tf-accent);
+}
+
+.tf-issue-label--danger {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+.tf-issue-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-issue-meta {
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.tf-issue-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.tf-issue-bot-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 150px;
+}
+
+.tf-issue-bot {
+  height: 28px;
+  font-size: 11px;
+}
+
+.tf-issue-dispatch {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.tf-issue-linked {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--tf-working-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-working-soft);
+  color: var(--tf-working);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.tf-issue-linked:hover {
+  filter: brightness(1.06);
 }
 
 /* The drawer footer's collapsed restore bar: only rendered while permanent ignores exist. */

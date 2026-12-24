@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Task Flow — GitHub Issues</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-container": "#004119",
+            "surface-container-low": "#191c21",
+            "secondary": "#4ae176",
+            "on-tertiary-fixed": "#23005c",
+            "surface-container": "#1d2025",
+            "on-tertiary-fixed-variant": "#5516be",
+            "outline-variant": "#424754",
+            "surface": "#111319",
+            "primary": "#adc6ff",
+            "surface-dim": "#111319",
+            "on-secondary-fixed": "#002109",
+            "secondary-container": "#00b954",
+            "tertiary-container": "#a078ff",
+            "on-secondary": "#003915",
+            "surface-bright": "#36393f",
+            "outline": "#8c909f",
+            "on-tertiary-container": "#340080",
+            "secondary-fixed-dim": "#4ae176",
+            "background": "#111319",
+            "surface-container-highest": "#32353b",
+            "surface-tint": "#adc6ff",
+            "surface-variant": "#32353b",
+            "on-secondary-fixed-variant": "#005321",
+            "on-primary": "#002e6a",
+            "inverse-surface": "#e1e2e9",
+            "primary-container": "#4d8eff",
+            "tertiary-fixed": "#e9ddff",
+            "secondary-fixed": "#6bff8f",
+            "on-primary-fixed": "#001a42",
+            "error": "#ffb4ab",
+            "on-tertiary": "#3c0091",
+            "inverse-primary": "#005ac2",
+            "inverse-on-surface": "#2e3036",
+            "on-primary-container": "#00285d",
+            "on-surface": "#e1e2e9",
+            "surface-container-high": "#272a30",
+            "error-container": "#93000a",
+            "tertiary-fixed-dim": "#d0bcff",
+            "tertiary": "#d0bcff",
+            "on-error-container": "#ffdad6",
+            "on-primary-fixed-variant": "#004395",
+            "on-surface-variant": "#c2c6d6",
+            "primary-fixed": "#d8e2ff",
+            "on-background": "#e1e2e9",
+            "primary-fixed-dim": "#adc6ff",
+            "surface-container-lowest": "#0b0e13",
+            "on-error": "#690005"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "title-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "title-md": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      user-select: none;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #272a30;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #424754;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-sm text-body-sm antialiased h-screen w-screen overflow-hidden flex flex-col">
+<!-- TopNavBar -->
+<header class="bg-surface-container-low dark:bg-surface-container-low border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-4 py-2 shrink-0 z-10">
+<!-- Left: Brand & Status -->
+<div class="flex items-center gap-3">
+<span class="text-headline-sm font-headline-sm text-on-surface dark:text-on-surface tracking-tight">Task Flow</span>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 text-secondary font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+        编排助手
+      </span>
+</div>
+<!-- Center: Search & Project Filter -->
+<div class="flex items-center gap-2 flex-1 max-w-md mx-4">
+<div class="relative flex-1">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-on-surface-variant">search</span>
+<input class="w-full h-7 pl-8 pr-3 bg-surface-container-lowest border border-outline-variant rounded-lg text-body-sm font-body-sm text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary transition-colors duration-150" placeholder="搜索任务、分支或会话…" type="text"/>
+</div>
+<button class="h-7 px-2.5 inline-flex items-center gap-1.5 bg-surface-container-lowest border border-outline-variant rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 shrink-0" type="button">
+<span>全部项目</span>
+<span class="material-symbols-outlined">expand_more</span>
+</button>
+</div>
+<!-- Right: Actions -->
+<div class="flex items-center gap-1.5">
+<button class="h-7 px-2.5 inline-flex items-center gap-1.5 border border-outline-variant rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined">radar</span>
+<span>巡检</span>
+</button>
+<!-- Active GitHub Issues Entry -->
+<button class="h-7 px-2.5 inline-flex items-center gap-1.5 bg-primary/15 border border-primary/50 rounded-lg text-label-md font-label-md text-primary transition-colors duration-150" type="button">
+<svg aria-hidden="true" class="w-3.5 h-3.5 fill-current shrink-0" viewbox="0 0 16 16">
+<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path>
+</svg>
+<span>GitHub Issues</span>
+</button>
+<div class="w-px h-4 bg-outline-variant mx-0.5"></div>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="刷新" type="button">
+<span class="material-symbols-outlined">refresh</span>
+</button>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="折叠 24h" type="button">
+<span class="material-symbols-outlined">unfold_less</span>
+</button>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="设置" type="button">
+<span class="material-symbols-outlined">settings</span>
+</button>
+</div>
+</header>
+<!-- Main Workspace -->
+<div class="relative flex-1 flex overflow-hidden">
+<!-- Background: 5-Column Kanban Swimlanes -->
+<main class="flex-1 grid grid-cols-5 gap-gutter p-margin select-none overflow-x-auto">
+<!-- Column 1: 待办 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden min-w-[168px]">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-title-md text-title-md text-on-surface">待办</h2>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">4</span>
+</div>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">补充 CLI 鉴权失败时的错误码映射文档</h3>
+</div>
+<div class="mt-2 font-mono-sm text-mono-sm text-on-surface-variant">acme/cli-core · docs/auth-errors</div>
+<div class="mt-2 font-label-sm text-label-sm text-on-surface-variant/70 whitespace-nowrap shrink-0">1 小时前</div>
+</article>
+<article class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">移除旧版 WebSocket 心跳兼容层</h3>
+</div>
+<div class="mt-2 font-mono-sm text-mono-sm text-on-surface-variant">acme/webapp · chore/ws-cleanup</div>
+<div class="mt-2 font-label-sm text-label-sm text-on-surface-variant/70 whitespace-nowrap shrink-0">3 小时前</div>
+</article>
+</div>
+</section>
+<!-- Column 2: 推进中 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden min-w-[168px]">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-title-md text-title-md text-on-surface">推进中</h2>
+<span class="font-mono-sm text-mono-sm text-[#fbbf24] bg-amber-400/15 px-1.5 py-0.5 rounded-lg">3</span>
+</div>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<!-- Main Card with #142 Issue Light Badge -->
+<article class="bg-surface-container border border-outline-variant rounded-xl p-space-md hover:bg-surface-container-high transition-colors duration-150">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-[#fbbf24] mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">支持多仓库 Issue 列表按标签过滤并自动去重关联会话</h3>
+</div>
+<div class="mt-2 flex items-center flex-wrap gap-1.5 font-mono-sm text-mono-sm text-on-surface-variant">
+<span>feat/multi-repo-issues</span>
+<button class="inline-flex items-center gap-1 h-6 min-h-[24px] px-2 max-w-full truncate rounded-lg bg-primary/10 border border-primary/30 text-primary hover:bg-primary/20 transition-colors duration-150" type="button"><span>acme/webapp#142</span></button>
+</div>
+<div class="mt-2 flex items-center justify-between font-label-sm text-label-sm text-on-surface-variant/80">
+<span>编排助手 · Claude 3.7</span>
+<span class="whitespace-nowrap shrink-0">刚刚</span>
+</div>
+</article>
+<article class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-[#fbbf24] mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率</h3>
+</div>
+<div class="mt-2 font-mono-sm text-mono-sm text-on-surface-variant">acme/webapp · perf/virtual-scroll</div>
+<div class="mt-2 font-label-sm text-label-sm text-on-surface-variant/80 whitespace-nowrap shrink-0">14 分钟前</div>
+</article>
+</div>
+</section>
+<!-- Column 3: 待确认 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden min-w-[168px]">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-title-md text-title-md text-on-surface">待确认</h2>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">2</span>
+</div>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-[#4ade80] mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">重构任务卡片状态徽标以对齐 1px 工业风规范</h3>
+</div>
+<div class="mt-2 font-mono-sm text-mono-sm text-on-surface-variant">acme/webapp · ui/card-badges</div>
+<div class="mt-2 font-label-sm text-label-sm text-on-surface-variant/70 whitespace-nowrap shrink-0">42 分钟前</div>
+</article>
+</div>
+</section>
+<!-- Column 4: 等待阻塞 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden min-w-[168px]">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-title-md text-title-md text-on-surface">等待阻塞</h2>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">1</span>
+</div>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-start gap-2">
+<span class="w-2 h-2 rounded-full bg-[#fb923c] mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">等待上游 SDK 发布 v2.4 鉴权修复补丁</h3>
+</div>
+<div class="mt-2 font-mono-sm text-mono-sm text-on-surface-variant">acme/cli-core · fix/sdk-auth</div>
+<div class="mt-2 font-label-sm text-label-sm text-on-surface-variant/70 whitespace-nowrap shrink-0">2 小时前</div>
+</article>
+</div>
+</section>
+<!-- Column 5: 已完成 -->
+<section class="bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden min-w-[168px]">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-title-md text-title-md text-on-surface">已完成</h2>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high px-1.5 py-0.5 rounded-lg">6</span>
+</div>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">
+<span class="material-symbols-outlined">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-[#12151c] border border-[#2d3542] rounded-xl p-space-md"><div class="flex items-start gap-2"><span class="w-2 h-2 rounded-full bg-[#4ade80] mt-1.5 shrink-0"></span><h3 class="font-title-sm text-title-sm text-[#c2c6d6]">初始化暗色主题 Tailwind Token 映射</h3></div><div class="mt-2 font-mono-sm text-mono-sm text-[#94a3b8]">acme/webapp · chore/tokens</div><div class="mt-2 font-label-sm text-label-sm text-[#94a3b8] whitespace-nowrap shrink-0">昨天</div></article>
+</div>
+</section>
+</main>
+<!-- Soft Dark Scrim over Left Kanban Area -->
+<div class="absolute inset-0 bg-surface-container-lowest/55 pointer-events-none z-10"></div>
+<!-- Foreground Right Full-Height Slide-Out Drawer (440px) -->
+<aside class="relative z-20 w-[440px] shrink-0 h-full bg-surface-container border-l border-outline-variant flex flex-col">
+<!-- Drawer Header -->
+<div class="px-4 py-3 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">GitHub Issues</h2>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-high border border-outline-variant px-1.5 py-0.5 rounded-lg">12</span>
+</div>
+<div class="flex items-center gap-1">
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="刷新 Issues" type="button">
+<span class="material-symbols-outlined">refresh</span>
+</button>
+<button class="h-7 w-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" title="关闭抽屉" type="button">
+<span class="material-symbols-outlined">close</span>
+</button>
+</div>
+</div>
+<!-- Filter Toolbar -->
+<div class="px-4 py-3 border-b border-outline-variant space-y-2.5 shrink-0 bg-surface-container-low/50">
+<!-- Row 1: Repo Dropdown & Keyword Search -->
+<div class="flex items-center gap-2">
+<button class="h-7 px-2.5 inline-flex items-center justify-between gap-1.5 bg-surface-container-lowest border border-outline-variant rounded-lg text-label-md font-label-md text-on-surface hover:bg-surface-container-high transition-colors duration-150 shrink-0" type="button">
+<span>全部仓库</span>
+<span class="material-symbols-outlined text-on-surface-variant">expand_more</span>
+</button>
+<div class="relative flex-1">
+<span class="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-on-surface-variant">search</span>
+<input class="w-full h-7 pl-8 pr-2.5 bg-surface-container-lowest border border-outline-variant rounded-lg text-body-sm font-body-sm text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary transition-colors duration-150" placeholder="搜索 Issue 标题或编号…" type="text"/>
+</div>
+</div>
+<!-- Row 2: Tag Pill Filters -->
+<div class="flex items-center gap-1.5 flex-wrap">
+<button class="h-7 px-2.5 rounded-lg bg-primary/15 border border-primary/40 text-primary font-label-sm text-label-sm transition-colors duration-150" type="button">全部</button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-mono-sm text-mono-sm transition-colors duration-150" type="button">ready-for-agent</button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-mono-sm text-mono-sm transition-colors duration-150" type="button">bug</button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-mono-sm text-mono-sm transition-colors duration-150" type="button">spec</button>
+</div>
+</div>
+<!-- Top Compact Diagnostic Banner -->
+<div class="mx-4 mt-3 px-3 py-2 rounded-lg bg-error-container/30 border border-error/40 flex items-center justify-between gap-2 shrink-0">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-error shrink-0">error</span>
+<p class="font-body-sm text-body-sm text-error leading-snug">GitHub CLI（gh）未登录，请先执行 <span class="font-mono-sm text-mono-sm">gh auth login</span> 后重试</p>
+</div>
+<button class="h-7 px-2.5 rounded-lg border border-error/40 bg-error/10 text-error font-label-sm text-label-sm hover:bg-error/20 transition-colors duration-150 shrink-0 whitespace-nowrap" type="button">
+          重试
+        </button>
+</div>
+<!-- Issue List Cards Area -->
+<div class="flex-1 overflow-y-auto p-4 space-y-3">
+<!-- Card 1: Dispatchable Issue (Repo Author) -->
+<article class="bg-surface-container-low border border-outline-variant rounded-xl p-3 space-y-2.5 hover:bg-surface-container-high/50 transition-colors duration-150">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface-variant">#142</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">acme/webapp</span>
+</div>
+</div>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">支持多仓库 Issue 列表按标签过滤并自动去重关联会话</h3>
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="px-1.5 py-0.5 rounded-lg bg-primary/10 border border-primary/30 font-mono-sm text-mono-sm text-primary">ready-for-agent</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">enhancement</span>
+</div>
+<div class="pt-1 border-t border-outline-variant/60 flex items-center justify-between gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant">@maintainer · 18 分钟前</span>
+<div class="flex items-center gap-1.5">
+<button class="h-7 px-2.5 rounded-lg bg-primary text-on-primary-fixed font-label-sm text-label-sm hover:opacity-90 transition-opacity duration-150" type="button">
+                交给编排助手处理
+              </button>
+<button class="h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-label-sm text-label-sm transition-colors duration-150" type="button">
+<span>指定首轮 Bot</span>
+<span class="material-symbols-outlined">expand_more</span>
+</button>
+</div>
+</div>
+</article>
+<!-- Card 2: External User Issue -->
+<article class="bg-surface-container-low border border-outline-variant rounded-xl p-3 space-y-2.5 hover:bg-surface-container-high/50 transition-colors duration-150">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-mono-md text-mono-md text-on-surface-variant">#139</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">acme/cli-core</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-amber-400/15 border border-amber-400/35 font-label-sm text-label-sm text-[#fbbf24]">外部提出</span>
+</div>
+</div>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">Windows 终端下执行增量构建时路径分隔符解析异常</h3>
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="px-1.5 py-0.5 rounded-lg bg-error/10 border border-error/30 font-mono-sm text-mono-sm text-error">bug</span>
+</div>
+<div class="pt-1 border-t border-outline-variant/60 flex items-center justify-between gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant">@contributor · 2 小时前</span>
+<div class="flex items-center gap-1.5">
+<button class="h-7 px-2.5 rounded-lg bg-primary text-on-primary-fixed font-label-sm text-label-sm hover:opacity-90 transition-opacity duration-150" type="button">
+                交给编排助手处理
+              </button>
+<button class="h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-label-sm text-label-sm transition-colors duration-150" type="button">
+<span>指定首轮 Bot</span>
+<span class="material-symbols-outlined">expand_more</span>
+</button>
+</div>
+</div>
+</article>
+<!-- Card 3: Linked / In Progress Issue (Deduplication State) -->
+<article class="bg-surface-container-low border border-outline-variant rounded-xl p-3 space-y-2.5 hover:bg-surface-container-high/50 transition-colors duration-150">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface-variant">#136</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">acme/webapp</span>
+</div>
+</div>
+<h3 class="font-title-sm text-title-sm text-on-surface leading-snug">优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率</h3>
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">spec</span>
+</div>
+<div class="pt-1 border-t border-outline-variant/60 flex items-center justify-between gap-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant">@maintainer · 昨天</span>
+<button class="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/15 text-[#fbbf24] font-label-sm text-label-sm hover:bg-amber-400/25 transition-colors duration-150" type="button"><span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24]"></span><span>处理中 · 前往对话</span></button>
+</div>
+</article>
+</div>
+</aside>
+</div>
+</body></html>

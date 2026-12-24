@@ -29,6 +29,8 @@
 
   /* semantic state colours (light) — aligned to Orca's native three-colour dots. */
   --tf-working: #92400e; /* 进行中/working → 黄；在 12% 浅橙底上 5.9:1，抵消 0.5.0 的 4.25:1 */
+  /* The status dot keeps a brighter amber than the text token while staying contrast-safe. */
+  --tf-working-dot: #b45309;
   --tf-success: #166534; /* 完成/done → 绿 */
   --tf-warning: #92400e;
   --tf-blocked: #c2410c; /* 阻塞/waiting → 深橙 */
@@ -81,6 +83,7 @@ html.dark {
   /* Dark: #001a42 on #70a8ff = 7.12:1, up from the host primary's 3.52:1. */
   --tf-accent-button: #70a8ff;
   --tf-working: #fbbf24;
+  --tf-working-dot: #fbbf24;
   --tf-success: #4ade80;
   --tf-warning: #fbbf24;
   --tf-blocked: #fb923c;
@@ -381,7 +384,7 @@ button:disabled {
 }
 
 .tf-dot--working {
-  background: var(--tf-working);
+  background: var(--tf-working-dot);
 }
 
 .tf-dot--blocked {
@@ -676,6 +679,10 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   color: var(--tf-working);
   border-color: var(--tf-working-line);
   background: var(--tf-working-soft);
+}
+
+.tf-flow-status--working .tf-flow-status__dot {
+  background: var(--tf-working-dot);
 }
 
 .tf-flow-status--blocked {

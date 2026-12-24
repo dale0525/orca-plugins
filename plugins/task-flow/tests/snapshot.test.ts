@@ -204,6 +204,23 @@ test('a large resident snapshot slims well under 200 KiB on the wire', () => {
   assert.ok(firstCard.workers.length <= 2, `expected a trimmed worker list, got ${firstCard.workers.length}`)
 })
 
+test('a big snapshot where every card carries an issueLink badge still stays under 200 KiB', () => {
+  const snapshot = wireSnapshot(bigInput())
+  const withBadges: Snapshot = {
+    ...snapshot,
+    cards: snapshot.cards.map((card, index) => ({
+      ...card,
+      issueLink: {
+        issueKey: `acme/webapp#${100 + index}`,
+        url: `https://github.com/acme/webapp/issues/${100 + index}`,
+      },
+    })),
+  }
+  assert.equal(withBadges.cards.every((card) => card.issueLink !== undefined), true)
+  const bytes = Buffer.byteLength(JSON.stringify(withBadges), 'utf8')
+  assert.ok(bytes < 200 * 1024, `snapshot with issueLink badges (${bytes} bytes) stays under 200 KiB`)
+})
+
 test('large needs-you questions/images are stripped from the wire snapshot and watchdog view', () => {
   const input = bigInput()
   const marker = 'HUGE_QUESTION_PAYLOAD_MARKER'

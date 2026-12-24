@@ -1,0 +1,80 @@
+{
+  "name": "task-flow-issues-drawer-light",
+  "description": "task-flow 0.7.0 GitHub Issues 抽屉（亮色 1280×800）：看板顶栏入口打开抽屉，展示仓库筛选、标签过滤、Issue 卡片（含「处理中 · 前往对话」关联态）；卡片底部左侧「指定首轮 Bot」选择器与右侧主按钮「交给 编排 Bot 处理」；点击派单后出现底部 Toast「已创建编排会话」与「立即前往对话」；无溢出/无 console 报错。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 GitHub Issues 抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?open=issues&width=1280&theme=light",
+      "expect": {
+        "visible": "GitHub Issues"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待 Issue 列表渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "Issue 卡片与仓库筛选可见",
+      "action": "assert",
+      "expect": {
+        "visible": "支持多仓库 Issue 列表按标签过滤并自动去重关联会话"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "卡片底部主按钮显示编排 Bot 名称",
+      "action": "assert",
+      "expect": {
+        "visible": "交给 编排 Bot 处理"
+      }
+    },
+    {
+      "name": "已关联 Issue 显示处理中状态",
+      "action": "assert",
+      "expect": {
+        "visible": "处理中 · 前往对话"
+      }
+    },
+    {
+      "name": "抽屉无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "点击派单按钮",
+      "action": "click",
+      "target": "[data-role=\"dispatch-issue\"][data-issue-key=\"acme/webapp#142\"]"
+    },
+    {
+      "name": "等待派单响应",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "底部 Toast 出现立即前往对话",
+      "action": "assert",
+      "expect": {
+        "visible": "立即前往对话"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "派单后无溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}
