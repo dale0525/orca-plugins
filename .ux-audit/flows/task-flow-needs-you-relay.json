@@ -35,6 +35,13 @@
       }
     },
     {
+      "name": "下游误设告警说明 relay 与降级纠偏行为",
+      "action": "assert",
+      "expect": {
+        "visible": "周期 1 会通知编排 Bot 并向下游发送降级纠偏"
+      }
+    },
+    {
       "name": "初态无横向溢出与 console 报错",
       "action": "assert",
       "probe": [
@@ -71,10 +78,10 @@
       "ms": 500
     },
     {
-      "name": "顶部 notice 出现降级纠偏反馈",
+      "name": "顶部 notice 出现自动处置并隐藏反馈",
       "action": "assert",
       "expect": {
-        "visible": "已通知编排 Bot 并向下游发送降级纠偏"
+        "visible": "已自动处置并隐藏：下游误设待你确认：Downstream Bot"
       },
       "screenshot": "viewport"
     },

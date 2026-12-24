@@ -540,18 +540,31 @@ export function isUnsupportedCloseChatsAnswer(input: {
   stdout: string
   stderr: string
 }): boolean {
+  if (input.code === 0) return false
   const envelope = closeEnvelope(input.stdout)
   const errorCode = typeof envelope?.error?.code === 'string' ? envelope.error.code : ''
   const errorMessage = typeof envelope?.error?.message === 'string' ? envelope.error.message : ''
-  const text = `${errorMessage}\n${input.stderr}`.toLowerCase()
+  const text = `${errorMessage}\n${input.stderr}`.trim().toLowerCase()
   if (text.length === 0) return false
   if (errorCode !== '' && errorCode !== 'invalid_argument' && errorCode !== 'unknown_command') {
     return false
   }
-  if (/unknown command[^\n]*(bot\s+chats|bot\s+chats\s+close)/i.test(text)) return true
-  if (/unknown (?:sub)?command[^\n]*close/i.test(text)) return true
-  if (/unknown flag[^\n]*(--bot|--json|close)/i.test(text) && /bot\s+chats/i.test(text)) return true
-  if (/is not a (?:known )?command|no such command|unrecognized (?:command|subcommand)/i.test(text)) return true
+  // Only an answer that names the missing `bot chats close` command (or its flags) counts: an
+  // unrelated invalid_argument (e.g. a bad chat id) must never flip the CLI into degraded mode.
+  if (/unknown (?:sub)?command[^\n]*\bbot\s+chats\s+close\b/.test(text)) return true
+  if (
+    /unknown flag[^\n]*--(?:bot|json)\b/.test(text) &&
+    /\bbot\s+chats(?:\s+close)?\b/.test(text)
+  ) {
+    return true
+  }
+  if (
+    /\bbot\s+chats\s+close\b[^\n]*(?:is not a (?:known )?command|no such command|unrecognized (?:command|subcommand)|not found)/.test(
+      text,
+    )
+  ) {
+    return true
+  }
   return false
 }
 
@@ -562,14 +575,15 @@ export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
   const chatId = stringOf(record.chatId) ?? stringOf(record.chat_id) ?? stringOf(record.id)
   if (!chatId) return null
   const rawStatus = stringOf(record.status)?.toLowerCase() ?? ''
-  const status: CloseChatOutcome['status'] =
-    rawStatus === 'closed' || rawStatus === 'already-closed' ? rawStatus : 'refused'
+  // Only the three documented statuses are valid; a missing / unknown status is unparsable, never
+  // silently treated as a refusal (the caller reports a missing row explicitly instead).
+  if (rawStatus !== 'closed' && rawStatus !== 'already-closed' && rawStatus !== 'refused') return null
   const title = stringOf(record.title)
   const reason = stringOf(record.reason)
   return {
     chatId,
     title: title ?? null,
-    status,
+    status: rawStatus,
     ...(reason ? { reason } : {}),
   }
 }

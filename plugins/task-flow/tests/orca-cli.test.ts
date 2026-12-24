@@ -16,6 +16,7 @@ import {
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
+  isUnsupportedCloseChatsAnswer,
   parseCloseChatOutcome,
   parsePorcelain,
   planSpawn,
@@ -1807,7 +1808,7 @@ test('closeChats handles exit 0 with ok:false as a failure, not success', async 
   assert.match(result.error ?? '', /close failed/)
 })
 
-test('parseCloseChatOutcome normalises unknown statuses to refused', () => {
+test('parseCloseChatOutcome accepts only closed/already-closed/refused and rejects missing/unknown status', () => {
   assert.deepEqual(parseCloseChatOutcome({ chatId: 'c1', status: 'closed' }), {
     chatId: 'c1',
     title: null,
@@ -1818,6 +1819,43 @@ test('parseCloseChatOutcome normalises unknown statuses to refused', () => {
     title: 'T',
     status: 'already-closed',
   })
-  assert.equal(parseCloseChatOutcome({ chatId: 'c3', status: 'weird' })?.status, 'refused')
+  assert.deepEqual(parseCloseChatOutcome({ chatId: 'c3', status: 'refused', reason: 'no' }), {
+    chatId: 'c3',
+    title: null,
+    status: 'refused',
+    reason: 'no',
+  })
+  assert.equal(parseCloseChatOutcome({ chatId: 'c4', status: 'weird' }), null)
+  assert.equal(parseCloseChatOutcome({ chatId: 'c5' }), null, 'missing status is not treated as refused')
   assert.equal(parseCloseChatOutcome({ status: 'closed' }), null)
+})
+
+test('isUnsupportedCloseChatsAnswer only matches an answer about missing bot chats close', () => {
+  const answer = (code: number, message: string) => ({
+    code,
+    stdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument', message } }),
+    stderr: '',
+  })
+  assert.equal(
+    isUnsupportedCloseChatsAnswer(answer(1, 'Unknown command: bot chats close')),
+    true,
+  )
+  assert.equal(
+    isUnsupportedCloseChatsAnswer(answer(1, 'Unknown command: bot chats bogus')),
+    false,
+    'a different unknown chats subcommand must not flip closeChats into degraded mode',
+  )
+  assert.equal(
+    isUnsupportedCloseChatsAnswer(answer(1, 'Unknown command: worktree ps')),
+    false,
+  )
+  assert.equal(
+    isUnsupportedCloseChatsAnswer(answer(1, 'chat-a was not found')),
+    false,
+  )
+  assert.equal(
+    isUnsupportedCloseChatsAnswer(answer(0, 'Unknown command: bot chats close')),
+    false,
+    'a successful exit is never an unsupported answer',
+  )
 })

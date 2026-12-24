@@ -917,7 +917,7 @@
         detail:
           '下游会话 chat-needsyou 存在 needs-you Item「是否需要切换灰度方案」，应改回 planned 并把问题回传编排 Bot。',
         humanHint:
-          '下游把等你拍板的问题留在了自己会话里；插件会把问题转达编排 Bot 并向下游发送降级纠偏，连续 2 个巡检周期未收敛才升级提醒。',
+          '下游把等你拍板的问题留在了自己会话里；周期 1 会通知编排 Bot 并向下游发送降级纠偏，周期 2 仍存在才升级提醒。',
         remediationMode: 'auto_orchestrator_downgrade',
         targetChatId: 'chat-needsyou',
         routingChatId: 'chat-needsyou',
@@ -1258,7 +1258,7 @@
           title: entry.title,
           lane: 'in_progress',
           subStatus: '进行中',
-          activityText: '编排 Bot正在创建首轮编排，稍后转入推进中',
+          activityText: '编排 Bot 正在创建首轮编排，稍后转入推进中',
           projects: entry.project && entry.project.name ? [entry.project.name] : [],
           branches: [],
           waitingSince: Date.now(),
@@ -1377,7 +1377,7 @@
             title: alert.title,
             lane: 'in_progress',
             subStatus: '进行中',
-            activityText: `编排 Bot已接手巡检异常，正在路由给专业 Bot：${alert.title}`,
+            activityText: `编排 Bot 已接手巡检异常，正在路由给专业 Bot：${alert.title}`,
             projects: [],
             branches: [],
             waitingSince: Date.now(),

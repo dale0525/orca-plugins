@@ -824,8 +824,15 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     for (const chatId of pendingChatIds) {
       const fact = input.chatFacts?.[chatId]
       if (input.chatsClosed[chatId] === true || fact?.closed === true) continue
-      const closeResult = input.closeResults?.[chatId]
-      if (input.closeSupported !== false && closeResult) {
+      if (input.closeSupported !== false) {
+        // With `bot chats close` available, only its real outcome may settle a pending chat. A
+        // missing result (not attempted yet, unknown owner Bot, or a CLI row omitted) is never
+        // silently treated as「已回收」via the old Condition B path.
+        const closeResult = input.closeResults?.[chatId]
+        if (!closeResult) {
+          stillOpen.push(chatId)
+          continue
+        }
         if (closeResult.status === 'closed' || closeResult.status === 'already-closed') continue
         const classified = classifyCloseRefusal(closeResult.reason)
         issues.push({
@@ -838,7 +845,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         stillOpen.push(chatId)
         continue
       }
-      // An older Orca without `bot chats close` keeps the pre-0.6 Condition A/B flow unchanged.
+      // Only an older Orca without `bot chats close` keeps the pre-0.6 Condition A/B flow unchanged.
       if (isChatReclaimed(chatId, input)) continue
       stillOpen.push(chatId)
     }

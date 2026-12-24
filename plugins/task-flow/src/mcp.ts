@@ -8,6 +8,9 @@ import type { DecisionOption, RawItemQuestion } from './protocol.ts'
 export const TASK_FLOW_MCP_PORT = 41743
 /** Largest request body accepted; a tool call carries no payload worth more than this. */
 export const MAX_MCP_BODY_BYTES = 256 * 1024
+/** Header/body timeouts so a stuck client can never hold the loopback listener open forever. */
+export const MCP_HEADERS_TIMEOUT_MS = 10_000
+export const MCP_REQUEST_TIMEOUT_MS = 30_000
 const SERVER_VERSION = '0.6.0'
 
 export const MCP_TOOL_NAMES = [
@@ -148,10 +151,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** Single-line fields reject every control char; multi-line prose allows \n / \r / \t only. */
+const SINGLE_LINE_CONTROL = /[\u0000-\u001f\u007f-\u009f]/
+const MULTILINE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/
+
 function textField(
   record: Record<string, unknown>,
   key: string,
-  options: { required?: boolean; max: number; allowControl?: boolean },
+  options: { required?: boolean; max: number; multiline?: boolean },
 ): ValidationResult<string | undefined> {
   const raw = record[key]
   if (raw === undefined || raw === null) {
@@ -162,8 +169,8 @@ function textField(
   const value = raw.trim()
   if (options.required && value.length === 0) return { ok: false, error: `${key} 不能为空` }
   if (value.length > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
-  if (value.includes('\0')) return { ok: false, error: `${key} 含非法控制字符` }
-  if (!options.allowControl && /[\r\n]/.test(value)) return { ok: false, error: `${key} 含非法控制字符` }
+  const control = options.multiline ? MULTILINE_CONTROL : SINGLE_LINE_CONTROL
+  if (control.test(value)) return { ok: false, error: `${key} 含非法控制字符` }
   return { ok: true, value }
 }
 
@@ -192,7 +199,7 @@ export function validateDispatchInput(raw: unknown): ValidationResult<DispatchIn
   if (!targetBot.ok) return targetBot
   const roleTopic = textField(raw, 'roleTopic', { required: true, max: 200 })
   if (!roleTopic.ok) return roleTopic
-  const body = textField(raw, 'body', { required: true, max: 8000, allowControl: true })
+  const body = textField(raw, 'body', { required: true, max: 8000, multiline: true })
   if (!body.ok) return body
   const chatId = textField(raw, 'chatId', { max: 128 })
   if (!chatId.ok) return chatId
@@ -233,7 +240,7 @@ export function validateRequestDecisionInput(raw: unknown): ValidationResult<Req
   if (!chatId.ok) return chatId
   const ask = textField(raw, 'ask', { required: true, max: 140 })
   if (!ask.ok) return ask
-  const context = textField(raw, 'context', { max: 1000 })
+  const context = textField(raw, 'context', { max: 1000, multiline: true })
   if (!context.ok) return context
   const sourceBot = textField(raw, 'sourceBot', { max: 128 })
   if (!sourceBot.ok) return sourceBot
@@ -284,7 +291,7 @@ export function validateAnswerDecisionInput(raw: unknown): ValidationResult<Answ
   if (unknown) return { ok: false, error: unknown }
   const decisionId = textField(raw, 'decisionId', { required: true, max: 128 })
   if (!decisionId.ok) return decisionId
-  const answer = textField(raw, 'answer', { required: true, max: 1000 })
+  const answer = textField(raw, 'answer', { required: true, max: 1000, multiline: true })
   if (!answer.ok) return answer
   return {
     ok: true,
@@ -322,10 +329,13 @@ export function parseQuestionForDecision(
   fallbackTitle: string,
 ): { ask: string; options: DecisionOption[]; recommended?: string; multi?: boolean; context?: string } {
   const first = Array.isArray(question?.decisions) ? question.decisions[0] : undefined
-  const ask = (first?.question ?? question?.gist ?? question?.text ?? fallbackTitle ?? '').trim().slice(0, 140)
+  const ask = (first?.question ?? first?.prompt ?? question?.gist ?? question?.text ?? fallbackTitle ?? '')
+    .trim()
+    .slice(0, 140)
   const options: DecisionOption[] = []
   let recommended: string | undefined
-  for (const reply of first?.replies ?? []) {
+  const replies = first?.replies ?? first?.options ?? []
+  for (const reply of replies) {
     const label = (reply?.label ?? '').trim().slice(0, 80)
     if (!label) continue
     if (options.some((option) => option.label === label)) continue
@@ -491,24 +501,39 @@ function readBody(request: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
-    let tooLarge = false
-    request.on('data', (chunk: Buffer) => {
+    let settled = false
+    const cleanup = (): void => {
+      request.removeListener('data', onData)
+      request.removeListener('end', onEnd)
+      request.removeListener('error', onError)
+    }
+    const fail = (error: unknown): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    const onData = (chunk: Buffer): void => {
+      if (settled) return
       total += chunk.length
       if (total > MAX_MCP_BODY_BYTES) {
-        tooLarge = true
         chunks.length = 0
+        request.pause()
+        fail(Object.assign(new Error('request body too large'), { code: 'too_large' }))
         return
       }
-      if (!tooLarge) chunks.push(chunk)
-    })
-    request.on('end', () => {
-      if (tooLarge) {
-        reject(Object.assign(new Error('request body too large'), { code: 'too_large' }))
-        return
-      }
+      chunks.push(chunk)
+    }
+    const onEnd = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
       resolve(Buffer.concat(chunks))
-    })
-    request.on('error', reject)
+    }
+    const onError = (error: unknown): void => fail(error)
+    request.on('data', onData)
+    request.on('end', onEnd)
+    request.on('error', onError)
   })
 }
 
@@ -526,6 +551,8 @@ export async function startTaskFlowMcpHttpServer(
       else response.end()
     })
   })
+  server.headersTimeout = MCP_HEADERS_TIMEOUT_MS
+  server.requestTimeout = MCP_REQUEST_TIMEOUT_MS
   const port = await new Promise<number>((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException): void => {
       server.removeListener('listening', onListening)
@@ -570,11 +597,20 @@ export async function startTaskFlowMcpHttpServer(
       response.end()
       return
     }
+    const contentType = typeof request.headers['content-type'] === 'string'
+      ? request.headers['content-type'].split(';')[0]!.trim().toLowerCase()
+      : ''
+    if (contentType !== 'application/json') {
+      respondJson(response, 415, { error: 'unsupported_media_type' })
+      return
+    }
     let body: Buffer
     try {
       body = await readBody(request)
     } catch (error) {
       if ((error as { code?: string })?.code === 'too_large') {
+        // Stop reading at once and close the socket once the 413 response has flushed.
+        response.once('finish', () => request.destroy())
         respondJson(response, 413, { error: 'request_too_large' })
         return
       }

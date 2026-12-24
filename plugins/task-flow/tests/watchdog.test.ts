@@ -11,6 +11,7 @@ import {
   watchdogSignature,
   watchdogStateSignature,
   watchdogView,
+  WATCHDOG_COOLDOWN_MS,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_IGNORE_MS,
   WATCHDOG_MARKER,
@@ -4281,7 +4282,7 @@ test('auto_close_chat never targets the orchestrator root, Home, bound chats, bu
   }
 })
 
-test('a looking refusal on auto_close_chat degrades to a drawer hint with no breaker or escalation', () => {
+test('a looking refusal on auto_close_chat is a non-locking info hint and retries after cooldown', () => {
   const alert: WatchdogAlert = {
     id: 'orphan_chat_or_item:orphan_downstream_chat:chat-orphan',
     kind: 'orphan_chat_or_item',
@@ -4302,23 +4303,67 @@ test('a looking refusal on auto_close_chat degrades to a drawer hint with no bre
       signature: watchdogSignature(alert),
       kind: 'orphan_chat_or_item',
       attempts: 0,
-      retainedReason: 'looking',
-      retainedSignature: watchdogStateSignature(alert),
+      lastDispatchedAt: NOW,
+      softHint: 'looking',
     },
   }
-  const plan = planWatchdogActions({
-    now: NOW,
+  const cooling = planWatchdogActions({
+    now: NOW + MINUTE,
     alerts: [alert],
     state,
     autoDispatch: true,
     countCycle: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-root' },
   })
-  assert.equal(plan.actions.length, 0, 'no retry, no notify, no escalation')
-  assert.equal(plan.alerts[0]?.status, 'open')
-  assert.match(plan.alerts[0]?.lastActionMessage ?? '', /标签页正被查看/)
-  const applied = applyWatchdogState(plan.alerts, state, NOW)
+  assert.equal(cooling.actions.length, 0, 'backs off during the cooldown')
+  assert.equal(cooling.alerts[0]?.severity, 'info')
+  assert.equal(cooling.alerts[0]?.status, 'open')
+  assert.match(cooling.alerts[0]?.lastActionMessage ?? '', /标签页正被查看/)
+  assert.equal(cooling.alerts[0]?.attempts, 0, 'looking never increments attempts')
+  const applied = applyWatchdogState(cooling.alerts, state, NOW + MINUTE)
+  assert.equal(applied[0]?.severity, 'info')
   assert.match(applied[0]?.lastActionMessage ?? '', /标签页正被查看/)
+  const view = watchdogView(cooling.alerts, {
+    enabled: true,
+    lastScanAt: NOW + MINUTE,
+    state: cooling.state,
+  })
+  assert.equal(view.counts.warning, 0, 'looking hint never counts as a warning')
+  assert.equal(view.counts.critical, 0)
+  assert.equal(view.counts.info, 1)
+
+  const retried = planWatchdogActions({
+    now: NOW + WATCHDOG_COOLDOWN_MS + 1,
+    alerts: [alert],
+    state,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.ok(
+    retried.actions.some((action) => action.kind === 'auto_close_chat'),
+    'after the cooldown the auto-close is retried, not permanently locked',
+  )
+
+  // A legacy `retainedReason: 'looking'` marker from an older version is cleared and retried too.
+  const legacy: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: 'orphan_chat_or_item',
+      attempts: 0,
+      retainedReason: 'looking',
+      retainedSignature: watchdogStateSignature(alert),
+    },
+  }
+  const legacyPlan = planWatchdogActions({
+    now: NOW + MINUTE,
+    alerts: [alert],
+    state: legacy,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.ok(legacyPlan.actions.some((action) => action.kind === 'auto_close_chat'))
 })
 
 test('downstream needs-you relays for the first cycle and only escalates after 2 cycles', () => {
@@ -4359,12 +4404,83 @@ test('downstream needs-you relays for the first cycle and only escalates after 2
   assert.ok(second.actions.some((action) => action.kind === 'notify'), 'after 2 cycles the owner is notified')
   assert.equal(second.alerts[0]?.status, 'escalated')
   const manual = planWatchdogActions({
-    now: NOW + MINUTE,
+    now: NOW + WATCHDOG_COOLDOWN_MS + MINUTE,
     alerts,
     state: first.state,
     autoDispatch: true,
     countCycle: false,
     orchestrator: { botName: 'Orch', chatId: 'chat-root' },
   })
-  assert.ok(manual.actions.some((action) => action.kind === 'relay_needs_you'), 'manual retry acts immediately')
+  assert.ok(manual.actions.some((action) => action.kind === 'relay_needs_you'), 'manual retry acts after cooldown')
+})
+
+test('downstream needs-you relay respects cooldown, rejects an empty bot, and skips closed sessions', () => {
+  const target = input({
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }),
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['needs_you'],
+        itemTitles: ['要不要合并'],
+        itemsKnown: true,
+      }),
+    ],
+  })
+  const alert = bySubKind(scan(target), 'downstream_needs_you')[0]!
+  const baseState: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: alert.kind,
+      attempts: 1,
+      seenCycles: 1,
+      lastDispatchedAt: NOW,
+    },
+  }
+  const cooling = planWatchdogActions({
+    now: NOW + MINUTE,
+    alerts: [alert],
+    state: baseState,
+    autoDispatch: true,
+    countCycle: false,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(cooling.actions.some((action) => action.kind === 'relay_needs_you'), false)
+
+  const noBot = { ...alert, targetBotName: undefined, routingBotName: undefined }
+  const emptyBot = planWatchdogActions({
+    now: NOW,
+    alerts: [noBot],
+    state: {},
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(emptyBot.actions.some((action) => action.kind === 'relay_needs_you'), false)
+  assert.match(emptyBot.alerts[0]?.routingFallbackReason ?? '', /未能定位下游会话所属 Bot/)
+
+  const closedFallback = planWatchdogActions({
+    now: NOW,
+    alerts: [{ ...alert, escalateChatId: 'chat-closed', rootChatId: 'chat-root' }],
+    state: {},
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+    isChatClosed: (chatId) => chatId === 'chat-closed',
+  })
+  const relay = closedFallback.actions.find((action) => action.kind === 'relay_needs_you')
+  assert.equal(relay?.kind === 'relay_needs_you' ? relay.sessionId : '', 'chat-root')
+
+  const allClosed = planWatchdogActions({
+    now: NOW,
+    alerts: [{ ...alert, escalateChatId: 'chat-closed', rootChatId: 'chat-root' }],
+    state: {},
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+    isChatClosed: () => true,
+  })
+  assert.equal(allClosed.actions.some((action) => action.kind === 'relay_needs_you'), false)
+  assert.match(allClosed.alerts[0]?.routingFallbackReason ?? '', /未能定位未关闭的编排会话/)
 })

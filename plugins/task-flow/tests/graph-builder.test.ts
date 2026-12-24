@@ -2320,3 +2320,53 @@ test('workerTerminalSessionId reads effects, then a structured incarnation, then
   assert.equal(workerTerminalSessionId(undefined), null)
   assert.equal(workerTerminalSessionId({ dispatch: { assigneePaneKey: 'structured-agent-session-' } }), null)
 })
+
+/* ------------------------------------------------------------------ 0.6.0 review fixes: binding status */
+
+test('a released binding is ignored by drift, relation edges and active-bound stats', () => {
+  const released = detectDrift({
+    chatId: 'chat-root',
+    depth: 0,
+    closed: false,
+    items: [],
+    inboundUnread: [],
+    bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-gone', status: 'released' }],
+    isChatClosed: (chatId) => chatId === 'chat-gone',
+  })
+  assert.equal(
+    released.some((alert) => alert.kind === 'target_chat_closed_but_bound'),
+    false,
+    'a normally released binding never reports target_chat_closed_but_bound',
+  )
+
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      itemsByBot: { 'bot-orch': [], 'bot-pm': [], 'bot-exp': [] },
+      worktrees: [],
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'released' }],
+    }),
+  )
+  const rootTree = graph.trees.find((tree) => tree.root.chatId === 'chat-root')
+  assert.ok(rootTree)
+  assert.equal(
+    rootTree.nodes.some((node) => node.chatId === 'chat-pm'),
+    false,
+    'a released binding does not keep a relation edge to the downstream chat',
+  )
+})
+
+test('an active structured binding counts as working and keeps a background session card', () => {
+  const graph = buildGraph(
+    chainInput({
+      worktrees: [PM_WT, EXP_WT, botHomeWt('Orch', 'bot-home', '/repo/bots/orch', [])],
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'active' }],
+    }),
+  )
+  const card = graph.cards.find((entry) => entry.orchestratorChatId === 'chat-root')
+  assert.ok(card, 'a session known only via an active binding keeps its card when backgrounded')
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')
+  assert.equal(pm?.status, 'working', 'active means bound-not-yet-delivered, so the branch is working')
+  assert.equal(pm?.isDelivered, false)
+})

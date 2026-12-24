@@ -7,9 +7,9 @@
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "打开暗色巡检抽屉（wave1a 场景）",
+      "name": "打开亮色巡检抽屉（wave1a 场景）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=wave1a&open=watchdog&width=1440",
+      "url": "{{baseUrl}}/src/editor/index.html?scenario=wave1a&open=watchdog&width=1280&theme=light",
       "expect": {
         "visible": "健康巡检"
       },
@@ -32,6 +32,13 @@
       "action": "assert",
       "expect": {
         "visible": "下游误设待你确认：Downstream Bot"
+      }
+    },
+    {
+      "name": "下游误设告警说明 relay 与降级纠偏行为",
+      "action": "assert",
+      "expect": {
+        "visible": "周期 1 会通知编排 Bot 并向下游发送降级纠偏"
       }
     },
     {
@@ -71,10 +78,10 @@
       "ms": 500
     },
     {
-      "name": "顶部 notice 出现降级纠偏反馈",
+      "name": "顶部 notice 出现自动处置并隐藏反馈",
       "action": "assert",
       "expect": {
-        "visible": "已通知编排 Bot 并向下游发送降级纠偏"
+        "visible": "已自动处置并隐藏：下游误设待你确认：Downstream Bot"
       },
       "screenshot": "viewport"
     },

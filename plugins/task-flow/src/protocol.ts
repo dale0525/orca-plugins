@@ -407,6 +407,8 @@ export type StoredBinding = {
   status: 'active' | 'released'
   roleTopic?: string
   currentAction?: string
+  /** Idempotency key of the dispatch that created this binding (duplicate dispatch returns it). */
+  dispatchKey?: string
   updatedAt: number
 }
 
@@ -456,6 +458,10 @@ export type StoredCardState = {
     closeoutTier?: CloseoutTier
     /** Set once the finish-line「[task-flow:unbind]」handoff went out, so it is never re-sent. */
     unboundSent?: boolean
+    /** When the unbind handoff went out, so the root chat is never closed in the same millisecond. */
+    unboundAt?: number
+    /** Set once the orchestrator root chat was closed (or already closed) after reclaim. */
+    orchestratorRootClosed?: boolean
     /** Why Orca refused to close a downstream chat, carried for the board's hint and retry button. */
     closeIssues?: CleanupCloseIssue[]
     /** A light note when the orchestrator root chat could not be closed after reclaim. */
@@ -749,7 +755,9 @@ export type RawItemQuestionReply = {
 
 export type RawItemQuestionDecision = {
   question?: string
+  prompt?: string
   replies?: RawItemQuestionReply[]
+  options?: RawItemQuestionReply[]
   multi?: boolean
 }
 

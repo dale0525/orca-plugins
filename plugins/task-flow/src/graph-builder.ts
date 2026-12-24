@@ -356,7 +356,13 @@ export function primaryItemOfNode(node: SessionNode): { number: number | null; s
 /** A binding status that means a real fault (only true faults block; ordinary waiting never does). */
 const BLOCKING_BINDING = new Set(['blocked', 'error', 'stalled', 'failed'])
 const CONFIRM_BINDING = new Set(['waiting_user', 'needs_confirm', 'needs_you'])
-const WORKING_BINDING = new Set(['working', 'waiting_bot', 'pending_new_bot'])
+/**
+ * Statuses that keep a bound downstream branch alive as「推进中」. `active` is the structured
+ * binding's「已绑定未交付」state: the branch exists and has not delivered yet, so it behaves like
+ * an in-flight working branch (never treated as delivered, never dropped as background history).
+ */
+const WORKING_BINDING = new Set(['working', 'waiting_bot', 'pending_new_bot', 'active'])
+const RELEASED_BINDING_STATUS = 'released'
 
 /** A bot session's flow status: closed, working, then real faults, confirmations and its items. */
 export type NodeStatusContext = {
@@ -563,6 +569,7 @@ export function detectDrift(input: DriftDetectInput): DriftAlert[] {
 
   for (const binding of input.bindings) {
     if (!binding.targetChatId) continue
+    if ((binding.status ?? '').trim().toLowerCase() === RELEASED_BINDING_STATUS) continue
     if (input.isChatClosed(binding.targetChatId)) {
       alerts.push({
         kind: 'target_chat_closed_but_bound',
@@ -1228,6 +1235,7 @@ export function buildGraph(input: GraphInput): GraphResult {
   }
 
   for (const binding of input.bindings ?? []) {
+    if ((binding.status ?? '').trim().toLowerCase() === RELEASED_BINDING_STATUS) continue
     const parent = normalizeSessionId(binding.sessionId)
     const child = normalizeSessionId(binding.targetChatId)
     if (parent && child) addEdge(parent, child)
@@ -1290,7 +1298,14 @@ export function buildGraph(input: GraphInput): GraphResult {
   // A background tab (a chat Orca reports but is no longer in the open set) must still reach the
   // board when the secretary has an active binding on it, or when a live Worker still runs anywhere
   // in its downstream subtree — otherwise an active task silently vanishes when its tab is hidden.
-  const ACTIVE_BINDING_STATUSES = new Set(['working', 'waiting_bot', 'waiting_user', 'blocked', 'pending_new_bot'])
+  const ACTIVE_BINDING_STATUSES = new Set([
+    'active',
+    'working',
+    'waiting_bot',
+    'waiting_user',
+    'blocked',
+    'pending_new_bot',
+  ])
   const activeBoundSessions = new Set<string>()
   for (const binding of input.bindings ?? []) {
     const session = normalizeSessionId(binding.sessionId)
@@ -1383,6 +1398,7 @@ export function buildGraph(input: GraphInput): GraphResult {
 
   const bindingsBySession = new Map<string, BindingRow[]>()
   for (const binding of input.bindings ?? []) {
+    if ((binding.status ?? '').trim().toLowerCase() === RELEASED_BINDING_STATUS) continue
     const session = normalizeSessionId(binding.sessionId)
     if (!session) continue
     const rows = bindingsBySession.get(session) ?? []
@@ -1397,6 +1413,7 @@ export function buildGraph(input: GraphInput): GraphResult {
   const bindingByTarget = new Map<string, BindingRow>()
   const bindingByTargetAny = new Map<string, BindingRow>()
   for (const binding of input.bindings ?? []) {
+    if ((binding.status ?? '').trim().toLowerCase() === RELEASED_BINDING_STATUS) continue
     const session = normalizeSessionId(binding.sessionId)
     const target = normalizeSessionId(binding.targetChatId)
     if (!target) continue
@@ -2214,7 +2231,14 @@ function slimSessionNode(node: SessionNode, keepOwn: boolean): SessionNode {
     home: node.home,
     depth: node.depth,
     lastActivityAt: node.lastActivityAt,
-    items: keepOwn ? node.items : [],
+    // The structured needs-you question can carry long prose/images; the wire snapshot never needs
+    // it (watchdog keeps its own copy in worker memory for the relay), so strip it from the tree.
+    items: keepOwn
+      ? node.items.map((item) => {
+          const { question: _question, ...rest } = item
+          return rest
+        })
+      : [],
     workers: keepOwn ? node.workers : [],
     worktrees: (keepOwn ? node.worktrees : []).map((worktree) => ({ ...worktree, changedFiles: [] })),
     driftAlerts: keepOwn ? node.driftAlerts : [],

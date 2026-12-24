@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildGraph, slimTreeForSnapshot, type GraphInput } from '../src/graph-builder.ts'
 import { DEFAULT_SETTINGS, hardTrimSnapshot, trimSnapshotForWire } from '../src/runtime.ts'
+import { watchdogView } from '../src/watchdog.ts'
 import type {
   BoardCard,
   ChangedFile,
@@ -201,6 +202,57 @@ test('a large resident snapshot slims well under 200 KiB on the wire', () => {
   // Only the live worker stays on a card; the closed history is trimmed away.
   const firstCard = snapshot.cards[0]!
   assert.ok(firstCard.workers.length <= 2, `expected a trimmed worker list, got ${firstCard.workers.length}`)
+})
+
+test('large needs-you questions/images are stripped from the wire snapshot and watchdog view', () => {
+  const input = bigInput()
+  const marker = 'HUGE_QUESTION_PAYLOAD_MARKER'
+  const question = {
+    eventId: 'evt-big',
+    text: `${marker} ${'请选择发布策略 '.repeat(2000)}`,
+    gist: `${marker} gist ${'摘要'.repeat(2000)}`,
+    decisions: [
+      {
+        question: `${marker} 是否切换灰度方案？`,
+        replies: [{ label: '切换', detail: 'x'.repeat(2000), recommended: true }, { label: '保持' }],
+      },
+    ],
+    images: Array.from({ length: 40 }, (_, index) => ({
+      name: `shot-${index}.png`,
+      dataUrl: `${marker}-IMAGE-${index}-${'A'.repeat(4000)}`,
+    })),
+  }
+  for (const botItems of Object.values(input.itemsByBot)) {
+    for (const item of botItems) item.question = question
+  }
+  const snapshot = wireSnapshot(input)
+  const bytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8')
+  assert.ok(bytes < 200 * 1024, `the wire snapshot with huge questions stays under 200 KiB (${bytes})`)
+  const json = JSON.stringify(snapshot)
+  assert.ok(!json.includes(marker), 'item.question is stripped before the snapshot hits the wire')
+  for (const node of snapshot.tree?.nodes ?? []) {
+    assert.ok(node.items.every((item) => !('question' in item)), 'slim nodes carry no question payload')
+  }
+
+  const alert = {
+    id: 'orphan_chat_or_item:downstream_needs_you:chat-child',
+    kind: 'orphan_chat_or_item' as const,
+    subKind: 'downstream_needs_you' as const,
+    severity: 'warning' as const,
+    title: '下游误设待你确认：Bot1',
+    detail: '应改回 planned',
+    remediationMode: 'auto_orchestrator_downgrade' as const,
+    targetChatId: 'chat-child',
+    detectedAt: NOW,
+    attempts: 0,
+    maxAttempts: 2,
+    status: 'open' as const,
+    needsYouQuestion: question,
+  }
+  const view = watchdogView([alert], { enabled: true, lastScanAt: NOW, state: {} })
+  const viewJson = JSON.stringify(view)
+  assert.ok(!viewJson.includes(marker), 'watchdogView strips needsYouQuestion for the frontend')
+  assert.ok(Buffer.byteLength(viewJson, 'utf8') < 50 * 1024)
 })
 
 test('slimTreeForSnapshot strips children and changedFiles but keeps flowNodes and driftAlerts', () => {

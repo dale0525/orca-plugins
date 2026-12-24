@@ -23,6 +23,11 @@ import {
   pathPresenceOf,
   resolveNewChatId,
   sanitizeBindings,
+  trimBindings,
+  trimDecisions,
+  MAX_STORED_BINDINGS,
+  MAX_STORED_DECISIONS,
+  STORED_DECISION_TTL_MS,
   sanitizeDecisions,
   sanitizeTodos,
   type RuntimeDeps,
@@ -7950,7 +7955,28 @@ test('0.6 cleanup calls closeChats on Condition-B chats and closes the non-Home 
     },
   ]
   const clock = { value: Date.now() }
-  const { worker } = await mount(target, { now: () => clock.value })
+  const key = await storageKeyOf()
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {},
+        todos: [],
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'active',
+            updatedAt: clock.value - 1000,
+          },
+        ],
+        decisions: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const { worker } = await mount(target, { now: () => clock.value, host })
   try {
     await settle(worker)
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
@@ -7965,9 +7991,24 @@ test('0.6 cleanup calls closeChats on Condition-B chats and closes the non-Home 
       target.closeChatsCalls.some((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm')),
       'downstream closeChats is attempted for a Condition-B chat',
     )
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      bindings?: { targetChatId: string; status: string }[]
+    }
+    assert.equal(
+      persisted.bindings?.find((binding) => binding.targetChatId === 'chat-pm')?.status,
+      'released',
+      'a successful closeChats releases the matching structured binding',
+    )
+    assert.equal(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-orch'),
+      false,
+      'the root is never closed in the same pass as the unbind handoff',
+    )
+    clock.value += 11_000
+    await worker.request('taskflow.getSnapshot', { refresh: true })
     assert.ok(
       target.closeChatsCalls.some((call) => call.botId === 'bot-orch' && call.chatIds.includes('chat-root')),
-      'closeOrchestratorOnReclaim defaults to true and closes the non-Home root',
+      'closeOrchestratorOnReclaim defaults to true and closes the non-Home root on the next round',
     )
   } finally {
     await worker.deactivate()
@@ -8031,6 +8072,8 @@ test('closeOrchestratorOnReclaim can be turned off and a root refusal never bloc
     refusedTarget.chatsByBot['bot-pm'] = [
       { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
     ]
+    await refused.worker.request('taskflow.getSnapshot', { refresh: true })
+    clock.value += 11_000
     await refused.worker.request('taskflow.getSnapshot', { refresh: true })
     const snapshot = await refused.worker.request('taskflow.getSnapshot', {})
     assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed', 'a refused root close never blocks card completion')
@@ -8109,6 +8152,12 @@ test('an older Orca without bot chats close degrades to the old reclaim and emit
   const { worker } = await mount(target, { now: () => clock.value })
   try {
     await settle(worker)
+    const before = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(
+      before.warnings.filter((warning) => warning.includes('不支持自动关闭会话')).length,
+      1,
+      'the degradation hint is already stable before any cleanup/watchdog trigger',
+    )
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
     target.chatsByBot['bot-pm'] = [
@@ -8117,9 +8166,17 @@ test('an older Orca without bot chats close degrades to the old reclaim and emit
     await worker.request('taskflow.getSnapshot', { refresh: true })
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
-    assert.ok(
-      snapshot.warnings.some((warning) => warning.includes('不支持自动关闭会话')),
-      'the degraded mode shows a gentle snapshot warning',
+    assert.equal(
+      snapshot.warnings.filter((warning) => warning.includes('不支持自动关闭会话')).length,
+      1,
+      'the degraded mode shows exactly one gentle snapshot warning',
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const again = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(
+      again.warnings.filter((warning) => warning.includes('不支持自动关闭会话')).length,
+      1,
+      'the hint stays deduped across repeated cycles',
     )
     assert.equal(target.closeChatsCalls.length, 0, 'the cached unsupported flag never spawns again')
   } finally {
@@ -8306,4 +8363,388 @@ test('mergeBindings keeps plugin storage primary and deduplicates legacy Markdow
     { sessionId: 'a', targetChatId: 'b', targetBot: 'T', status: 'active', updatedAt: 0 },
   ])
   assert.deepEqual(sanitizeDecisions([{ decisionId: 'd1' }, { decisionId: 'd2', sessionId: 's', targetChatId: 'c', targetBot: 'T', ask: 'Q', options: [{ label: 'A' }], status: 'resolved', answer: 'A' }]).length, 1)
+})
+
+
+/* ------------------------------------------------------------------ 0.6.0 review fixes */
+
+test('watchdog relay_needs_you notifies the orchestrator and corrects the downstream sub-session', async () => {
+  const target = state()
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      number: 7,
+      title: '下游误设待你确认',
+      status: 'needs_you',
+      chat: { id: 'chat-pm' },
+      question: {
+        eventId: 'evt-1',
+        text: '要不要合并',
+        decisions: [
+          {
+            question: '要不要合并',
+            replies: [
+              { label: '合并', detail: '直接合并', recommended: true },
+              { label: '先观察' },
+            ],
+          },
+        ],
+      },
+    },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const cycle = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(cycle.ok, true)
+    const downgrade = target.handoffs.find(
+      (handoff) => handoff.bot === 'PM' && handoff.body.includes('task-flow:downgrade'),
+    )
+    assert.ok(downgrade, 'the downstream Bot receives the downgrade correction')
+    assert.equal(downgrade.chat, 'chat-pm', 'the correction goes to the downstream sub-session')
+    assert.notEqual(downgrade.chat, 'chat-root', 'never mis-sent to the orchestrator Home/root chat')
+    assert.match(downgrade.body, /orca bot item set 7 --status planned/)
+    assert.equal(
+      (downgrade.body.match(/orca bot item set /g) ?? []).length,
+      1,
+      'the correction carries exactly one concrete command',
+    )
+    const notify = target.handoffs.find((handoff) => handoff.bot === 'Orch')
+    assert.ok(notify, 'the orchestrator Bot is notified of the needs-you decision')
+    assert.equal(notify.chat, 'chat-root')
+    assert.match(notify.body, /要不要合并/)
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      decisions?: { status: string; sessionId: string; targetChatId: string; targetBot: string }[]
+    }
+    assert.equal(persisted.decisions?.length, 1)
+    assert.equal(persisted.decisions?.[0]?.status, 'open')
+    assert.equal(persisted.decisions?.[0]?.sessionId, 'chat-root')
+    assert.equal(persisted.decisions?.[0]?.targetChatId, 'chat-pm')
+    assert.equal(persisted.decisions?.[0]?.targetBot, 'PM')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('watchdog auto_close_chat shows a gentle looking hint and closes on a later cycle', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.workers[0]!.startedAt = NOW - 30 * 60 * 60 * 1000
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '执行任务',
+      lastActivityAt: NOW - 30 * 60 * 60 * 1000,
+      home: false,
+      closed: false,
+    },
+  ]
+  target.closeChatOutcomes['chat-pm'] = { status: 'refused', reason: 'Someone is looking at it.' }
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(first.ok, true)
+    const hint = first.watchdog.alerts.find((alert) => alert.subKind === 'orphan_downstream_chat')
+    assert.ok(hint, 'the looking refusal stays visible as a gentle hint')
+    assert.equal(hint.severity, 'info')
+    assert.equal(hint.status, 'open')
+    assert.equal(hint.attempts, 0, 'looking never increments attempts')
+    assert.match(hint.lastActionMessage ?? '', /标签页正被查看/)
+    assert.equal(first.watchdog.counts.warning, 0)
+    assert.equal(first.watchdog.counts.total, 0)
+    const statusUpdates = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
+    assert.equal(statusUpdates.at(-1)?.tone, 'neutral', 'a looking hint never raises a top-bar warning')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      watchdog?: Record<string, { attempts?: number; softHint?: string; retainedReason?: string }>
+    }
+    const entry = Object.values(persisted.watchdog ?? {})[0]
+    assert.equal(entry?.attempts ?? 0, 0)
+    assert.equal(entry?.softHint, 'looking')
+    assert.equal(entry?.retainedReason, undefined, 'looking is not a permanent retained lock')
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm')),
+    )
+
+    delete target.closeChatOutcomes['chat-pm']
+    clock.value += 16 * 60_000
+    const second = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(second.ok, true)
+    assert.equal(
+      second.watchdog.alerts.some((alert) => alert.subKind === 'orphan_downstream_chat'),
+      false,
+      'once the tab is left the auto-close succeeds and the hint disappears',
+    )
+    assert.ok(
+      target.closeChatsCalls.filter((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm'))
+        .length >= 2,
+      'the auto-close retries after the cooldown',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('MCP target/session validation, concurrency idempotency and protected close guards', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-pm'].push({ id: 'chat-home', title: 'Home', home: true, closed: false })
+  target.handoffReceipt = { message: '', messageId: 'msg-1' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+
+    const badSession = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-unknown',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: '做调研',
+    })
+    assert.equal(badSession.result.ok, false)
+    assert.match(String(badSession.result.error), /sessionId/)
+
+    const missingBot = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'NoSuchBot',
+      roleTopic: '调研',
+      body: '做调研',
+    })
+    assert.equal(missingBot.result.ok, false)
+    assert.match(String(missingBot.result.error), /不存在/)
+
+    const selfDispatch = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'Orch',
+      roleTopic: '调研',
+      body: '做调研',
+    })
+    assert.equal(selfDispatch.result.ok, false)
+    assert.match(String(selfDispatch.result.error), /编排 Bot 自身/)
+
+    const homeDispatch = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: '做调研',
+      chatId: 'chat-home',
+    })
+    assert.equal(homeDispatch.result.ok, false)
+    assert.match(String(homeDispatch.result.error), /Home/)
+    assert.equal(target.handoffs.length, 0, 'rejected dispatches never send mail')
+
+    const unknownSource = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-unknown',
+      ask: '要不要合并',
+      options: [{ label: 'A' }],
+    })
+    assert.equal(unknownSource.result.ok, false)
+    assert.match(String(unknownSource.result.error), /无法解析来源 Bot/)
+    assert.equal(target.handoffs.length, 0)
+
+    const badRequestSession = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-unknown',
+      chatId: 'chat-pm',
+      ask: '要不要合并',
+      options: [{ label: 'A' }],
+    })
+    assert.equal(badRequestSession.result.ok, false)
+    assert.match(String(badRequestSession.result.error), /sessionId/)
+
+    const dispatchArgs = {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: '做调研',
+      chatId: 'chat-pm',
+      currentAction: '拆解问题',
+    }
+    const [first, second] = await Promise.all([
+      mcpCall(url, 'taskflow_dispatch', dispatchArgs),
+      mcpCall(url, 'taskflow_dispatch', dispatchArgs),
+    ])
+    assert.equal(first.result.ok, true)
+    assert.equal(second.result.ok, true)
+    assert.equal(target.handoffs.length, 1, 'concurrent duplicate dispatches send one handoff')
+    assert.ok(first.result.idempotent === true || second.result.idempotent === true)
+
+    const closeCallsBefore = target.closeChatsCalls.length
+    const protectedHome = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-home', bot: 'PM' })
+    assert.equal(protectedHome.result.ok, false)
+    assert.equal(protectedHome.result.reason, 'protected')
+    const protectedRoot = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-root', sessionId: 'chat-root' })
+    assert.equal(protectedRoot.result.ok, false)
+    assert.equal(protectedRoot.result.reason, 'protected')
+    const protectedOrch = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', bot: 'Orch' })
+    assert.equal(protectedOrch.result.ok, false)
+    assert.equal(protectedOrch.result.reason, 'protected')
+    assert.equal(target.closeChatsCalls.length, closeCallsBefore, 'protected chats are never sent to closeChats')
+
+    target.itemsFailBots = ['bot-pm']
+    const unknownItems = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
+    assert.equal(unknownItems.result.ok, false)
+    assert.equal(unknownItems.result.reason, 'items_unknown')
+    assert.equal(target.closeChatsCalls.length, closeCallsBefore, 'unknown items never fall through to closeChats')
+
+    target.itemsFailBots = []
+    const closed = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
+    assert.equal(closed.result.ok, true)
+    assert.equal(closed.result.status, 'closed')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      bindings?: { targetChatId: string; status: string }[]
+    }
+    assert.equal(persisted.bindings?.[0]?.status, 'released')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('retryCloseChats refuses an unknown owner Bot explicitly instead of reclaiming silently', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: ['chat-ghost'],
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        bindings: [],
+        decisions: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const retried = await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    assert.equal(retried.cleanupState, 'blocked')
+    assert.match(retried.message, /无法确定该会话所属的 Bot/)
+    assert.equal(target.closeChatsCalls.length, 0)
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { state?: string; closeIssues?: { message?: string }[] } }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'blocked')
+    assert.match(cleanup?.closeIssues?.[0]?.message ?? '', /无法确定该会话所属的 Bot/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('root auto-close waits for unknown Items to become known before closing', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'done',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    clock.value += 11_000
+    target.itemsFailBots = ['bot-orch']
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-orch'),
+      false,
+      'unknown Items are never read as zero: root close is skipped',
+    )
+    target.itemsFailBots = []
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-orch' && call.chatIds.includes('chat-root')),
+      'once Items are known the root closes on a later round',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('structured bindings and decisions are capped and expired resolved decisions are pruned', () => {
+  const now = NOW
+  const bindings = Array.from({ length: MAX_STORED_BINDINGS + 5 }, (_, index) => ({
+    sessionId: 'chat-root',
+    targetChatId: `chat-${index}`,
+    targetBot: 'PM',
+    status: 'active' as const,
+    updatedAt: index,
+  }))
+  const trimmedBindings = trimBindings(bindings)
+  assert.equal(trimmedBindings.length, MAX_STORED_BINDINGS)
+  assert.equal(trimmedBindings[0]?.updatedAt, MAX_STORED_BINDINGS + 4)
+  assert.equal(trimmedBindings.at(-1)?.updatedAt, 5)
+
+  const baseDecision = {
+    decisionId: 'd',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '要不要合并',
+    options: [{ label: 'A' }],
+    createdAt: now - STORED_DECISION_TTL_MS - 10_000,
+    updatedAt: now - STORED_DECISION_TTL_MS - 10_000,
+  }
+  const decisions = [
+    ...Array.from({ length: MAX_STORED_DECISIONS + 5 }, (_, index) => ({
+      ...baseDecision,
+      decisionId: `open-${index}`,
+      status: 'open' as const,
+      updatedAt: index,
+    })),
+    { ...baseDecision, decisionId: 'expired-resolved', status: 'resolved' as const, resolvedAt: now - STORED_DECISION_TTL_MS - 1 },
+    { ...baseDecision, decisionId: 'recent-resolved', status: 'resolved' as const, resolvedAt: now - 1000, updatedAt: now - 1000 },
+  ]
+  const trimmedDecisions = trimDecisions(decisions, now)
+  assert.equal(trimmedDecisions.length, MAX_STORED_DECISIONS)
+  assert.equal(trimmedDecisions.some((decision) => decision.decisionId === 'expired-resolved'), false)
+  assert.equal(trimmedDecisions.some((decision) => decision.decisionId === 'recent-resolved'), true)
+  assert.equal(trimmedDecisions[0]?.decisionId, 'recent-resolved')
 })

@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { request as httpRequest } from 'node:http'
 import { test } from 'node:test'
 import {
   buildDecisionHandoffBody,
   createMcpMessageHandler,
+  MAX_MCP_BODY_BYTES,
+  MCP_HEADERS_TIMEOUT_MS,
+  MCP_REQUEST_TIMEOUT_MS,
   MCP_TOOL_NAMES,
   parseQuestionForDecision,
   startTaskFlowMcpHttpServer,
@@ -72,6 +76,36 @@ test('dispatch validation rejects missing fields, unknown keys, oversized string
     }).ok,
     false,
   )
+  assert.equal(
+    validateDispatchInput({
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: '多行正文\n第二行\t缩进\r\n结束',
+    }).ok,
+    true,
+    'multi-line body allows newline/tab/CR',
+  )
+  assert.equal(
+    validateDispatchInput({
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调\n研',
+      body: '做调研',
+    }).ok,
+    false,
+    'single-line roleTopic rejects newlines',
+  )
+  assert.equal(
+    validateDispatchInput({
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: 'bad\u0007bell',
+    }).ok,
+    false,
+    'unprintable control chars are rejected even in multi-line fields',
+  )
 })
 
 test('request_decision validation enforces ask <= 140, option limits, unique labels and recommended', () => {
@@ -97,6 +131,13 @@ test('request_decision validation enforces ask <= 140, option limits, unique lab
   assert.equal(validateRequestDecisionInput({ ...base, multi: 'yes' }).ok, false)
   assert.equal(validateRequestDecisionInput({ ...base, context: 'x'.repeat(1001) }).ok, false)
   assert.equal(validateRequestDecisionInput({ ...base, unknown: 1 }).ok, false)
+  assert.equal(
+    validateRequestDecisionInput({ ...base, context: '第一行\n第二行\t补充' }).ok,
+    true,
+    'multi-line context allows newline/tab',
+  )
+  assert.equal(validateRequestDecisionInput({ ...base, context: 'bad\0context' }).ok, false)
+  assert.equal(validateRequestDecisionInput({ ...base, ask: '要不要\n合并' }).ok, false)
 })
 
 test('answer_decision and close_downstream validation reject bad shapes', () => {
@@ -104,6 +145,9 @@ test('answer_decision and close_downstream validation reject bad shapes', () => 
   assert.equal(validateAnswerDecisionInput({ decisionId: '', answer: '合并' }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1' }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '合并', extra: 1 }).ok, false)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '第一行\n第二行\t补充' }).ok, true)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'bad\0answer' }).ok, false)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'bad\u0007answer' }).ok, false)
   assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm' }).ok, true)
   assert.equal(validateCloseDownstreamInput({ chatId: '' }).ok, false)
   assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm', bogus: true }).ok, false)
@@ -258,6 +302,66 @@ test('the loopback HTTP host answers JSON-RPC, 202 for notifications and 405 for
     const get = await fetch(server.url, { method: 'GET' })
     assert.equal(get.status, 405)
     assert.equal(get.headers.get('allow'), 'POST')
+  } finally {
+    await server.close()
+  }
+})
+
+
+test('the loopback HTTP host enforces JSON content type, body cap and request timeouts', async () => {
+  assert.ok(MCP_HEADERS_TIMEOUT_MS > 0 && MCP_REQUEST_TIMEOUT_MS > 0)
+  const server = await startTaskFlowMcpHttpServer({
+    port: 0,
+    handleMessage: createMcpMessageHandler({ tools: fakeTools() }),
+  })
+  assert.ok(server)
+  if (!server) return
+  try {
+    const initBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    const wrongType = await fetch(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: initBody,
+    })
+    assert.equal(wrongType.status, 415)
+    const missingType = await fetch(server.url, { method: 'POST', body: initBody })
+    assert.equal(missingType.status, 415)
+    const withCharset = await fetch(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: initBody,
+    })
+    assert.equal(withCharset.status, 200)
+
+    // A client that declares/writes more than the cap gets 413 immediately without finishing the body.
+    const url = new URL(server.url)
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: url.hostname,
+          port: Number(url.port),
+          path: url.pathname,
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(MAX_MCP_BODY_BYTES + 1024),
+          },
+        },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+          req.destroy()
+        },
+      )
+      req.on('error', (error) => {
+        // The server may destroy the socket right after flushing 413; either way it must not hang.
+        if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') resolve(413)
+        else reject(error)
+      })
+      req.write(Buffer.alloc(MAX_MCP_BODY_BYTES + 10, 0x20))
+      // Deliberately never call req.end(): the server must answer before the body completes.
+    })
+    assert.equal(status, 413)
   } finally {
     await server.close()
   }

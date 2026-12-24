@@ -760,6 +760,7 @@ test('a non-closed chat with zero open items, no workers and no working agent is
     chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
     gitProbes: {},
     worktreePaths: [],
+    closeSupported: false,
     closeoutReplyObserved: false,
     now: NOW + 1000,
   })
@@ -775,6 +776,7 @@ test('a non-closed chat settled only by the 15s grace window is reclaimed (idle 
     chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW - 60_000 }) },
     gitProbes: {},
     worktreePaths: [],
+    closeSupported: false,
     closeoutReplyObserved: false,
     now: NOW + CLEANING_SETTLE_GRACE_MS,
   })
@@ -890,6 +892,7 @@ test('a prefixed pending chat id is normalised before the chatsClosed / chatFact
     chatsClosed: { 'chat-pm': true },
     gitProbes: {},
     worktreePaths: [],
+    closeSupported: false,
     closeoutReplyObserved: false,
     now: NOW + 1000,
   })
@@ -907,6 +910,7 @@ test('a prefixed pending chat id is normalised before the chatsClosed / chatFact
     chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
     gitProbes: {},
     worktreePaths: [],
+    closeSupported: false,
     closeoutReplyObserved: false,
     now: NOW + 1000,
   })
@@ -1494,4 +1498,20 @@ test('an older CLI without closeChats degrades to the pre-0.6 Condition B reclai
   })
   assert.equal(result.state, 'reclaimed')
   assert.deepEqual(result.actions, ['reclaim'])
+})
+
+test('with closeChats supported, a missing close result is never reclaimed through old Condition B', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'cleaning')
+  assert.deepEqual(result.pendingChatIds, ['chat-pm'])
+  assert.equal(result.actions.includes('reclaim'), false)
 })

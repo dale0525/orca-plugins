@@ -9,7 +9,7 @@
     {
       "name": "打开看板（cleanup-looking 场景）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=cleanup-looking&width=1440",
+      "url": "{{baseUrl}}/src/editor/index.html?scenario=cleanup-looking&width=1280&theme=light",
       "expect": {
         "visible": ".tf-column"
       },

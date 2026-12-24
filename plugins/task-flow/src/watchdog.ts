@@ -209,6 +209,11 @@ export type WatchdogAlertState = {
   retainedReason?: string
   /** The state signature that was retained: equal → stop auto-releasing until the state changes. */
   retainedSignature?: string
+  /**
+   * A light, non-locking drawer hint (`looking`): the tab is being viewed, so auto-close backs off
+   * for one cooldown and retries later; the alert is shown as `info` and never trips the breaker.
+   */
+  softHint?: 'looking'
 }
 
 export type WatchdogState = Record<string, WatchdogAlertState>
@@ -271,6 +276,8 @@ export type WatchdogPlanInput = {
   countCycle?: boolean
   /** The configured orchestrator bot, or null when none is set. */
   orchestrator: { botName: string; chatId: string | null } | null
+  /** Whether a candidate chat is known to be closed; a closed chat is never a valid send target. */
+  isChatClosed?: (chatId: string) => boolean
 }
 
 export type WatchdogPlan = {
@@ -1819,7 +1826,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         stateSignature: chatSignature('downstream_needs_you'),
         title: `下游误设待你确认：${session.botName ?? session.chatId}`,
         detail: `下游会话 ${session.chatId} 存在 needs-you Item「${noisy?.title ?? session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
-        humanHint: '下游把等你拍板的问题留在了自己会话里；插件会把问题转达编排 Bot 并向下游发送降级纠偏，连续 2 个巡检周期未收敛才升级提醒。',
+        humanHint: '下游把等你拍板的问题留在了自己会话里；周期 1 会通知编排 Bot 并向下游发送降级纠偏，周期 2 仍存在才升级提醒。',
         remediationMode: 'auto_orchestrator_downgrade',
         targetBotId: session.botId,
         rootChatId: session.rootChatId,
@@ -2270,7 +2277,12 @@ export function watchdogView(
   return {
     enabled: options.enabled,
     lastScanAt: options.lastScanAt,
-    alerts: visible,
+    // The frontend never needs the heavy structured question payload (long prose/images); the worker
+    // keeps it in its own alert memory for the relay while the wire view stays slim.
+    alerts: visible.map((alert) => {
+      const { needsYouQuestion: _question, ...rest } = alert
+      return rest
+    }),
     counts: { total: critical + warning, critical, warning, info },
     permanentlyIgnoredCount: alerts.filter(isPermanentlyIgnored).length,
   }
@@ -2405,11 +2417,13 @@ export function applyWatchdogState(
     if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
     // A retained terminal converged: surface why it is protected and that automatic release stopped,
     // across every 15s refresh, until the state signature changes or a person retries by hand.
+    if (entry.softHint === 'looking' && next.status === 'open') {
+      next.severity = 'info'
+      next.lastActionMessage = '标签页正被查看，切离后自动关闭'
+      next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
+    }
     if (entry.retainedReason !== undefined && entry.retainedSignature === stateSignature) {
-      if (entry.retainedReason === 'looking') {
-        next.lastActionMessage = '标签页正被查看，切离后自动关闭'
-        next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
-      } else if (entry.retainedReason.startsWith('refused:')) {
+      if (entry.retainedReason.startsWith('refused:')) {
         next.lastActionMessage = '该会话仍有未结清工作，已停止自动关闭，请人工处理'
         next.humanHint = '该会话仍有未结清工作，已停止自动关闭；可人工确认后再处理。'
       } else {
@@ -2634,18 +2648,21 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       delete entry.retainedReason
       delete entry.retainedSignature
     }
+    // Legacy `looking` retained markers are not locks: clear them so the next cooldown retries.
+    if (entry.retainedReason === 'looking') {
+      delete entry.retainedReason
+      delete entry.retainedSignature
+    }
     // A terminal Orca retained is a settled answer: never spawn `worker-release` again every 15 minutes
-    // for the same unchanged state. Only a state change or a manual retry clears this guard.
+    // for the same unchanged state. Only a state change or a manual retry clears this guard. `looking`
+    // is deliberately excluded: it backs off only for one cooldown and retries when the user leaves.
     if (
       (alert.remediationMode === 'auto_release_worker' || alert.remediationMode === 'auto_close_chat') &&
       entry.retainedReason !== undefined &&
       entry.retainedSignature === stateSignature
     ) {
       next.status = 'open'
-      if (entry.retainedReason === 'looking') {
-        next.lastActionMessage = '标签页正被查看，切离后自动关闭'
-        next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
-      } else if (entry.retainedReason.startsWith('refused:')) {
+      if (entry.retainedReason.startsWith('refused:')) {
         next.lastActionMessage = '该会话仍有未结清工作，已停止自动关闭，请人工处理'
         next.humanHint = '该会话仍有未结清工作，已停止自动关闭；可人工确认后再处理。'
       } else {
@@ -2658,14 +2675,19 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     }
 
     // Drawer-only / info findings never auto-nudge, auto-delegate, escalate, notify or trip the breaker.
-    if (alert.severity === 'info' || alert.remediationMode === 'drawer_only') {
+    // `auto_close_chat` is the one exception: its `looking` backoff renders as info, yet after the
+    // cooldown it must be retried (a viewed tab is not a permanent lock).
+    if (
+      alert.remediationMode === 'drawer_only' ||
+      (alert.severity === 'info' && alert.remediationMode !== 'auto_close_chat')
+    ) {
       next.status = 'open'
       alerts.push(next)
       continue
     }
 
-    // 0.6.0: downstream needs-you correction — first two real cycles relay the decision and send the
-    // single-command downgrade correction silently; only a finding still present after 2 cycles escalates.
+    // 0.6.0: downstream needs-you correction — cycle 1 (seenCycles=1) relays the decision and sends
+    // the single-command downgrade correction silently; cycle 2 (seenCycles=2) still present escalates.
     if (alert.subKind === 'downstream_needs_you') {
       const cycles = entry.seenCycles ?? 0
       if (input.countCycle === false || cycles < 2) {
@@ -2674,9 +2696,33 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
           alerts.push(next)
           continue
         }
-        const orchestratorName = orchestrator?.botName ?? alert.routingBotName ?? ''
-        if (!orchestrator || !orchestratorName) {
+        const orchestratorName = orchestrator?.botName ?? ''
+        const actionBot = (alert.routingBotName ?? alert.targetBotName ?? '').trim()
+        if (!orchestrator || !orchestratorName || !actionBot) {
           next.status = 'open'
+          next.routingFallbackReason = !orchestrator || !orchestratorName
+            ? '未配置编排 Bot，已暂停自动转达'
+            : '未能定位下游会话所属 Bot，已暂停自动纠偏'
+          alerts.push(next)
+          continue
+        }
+        const coolingNow =
+          entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
+        if (coolingNow) {
+          next.status = (entry.attempts ?? 0) > 0 ? 'auto_dispatched' : 'open'
+          next.lastActionAt = entry.lastDispatchedAt
+          alerts.push(next)
+          continue
+        }
+        const sessionCandidates = [
+          alert.escalateChatId,
+          alert.rootChatId,
+          orchestrator.chatId,
+        ].map((value) => realChatId(value)).filter((value): value is string => Boolean(value))
+        const sessionId = sessionCandidates.find((candidate) => input.isChatClosed?.(candidate) !== true)
+        if (!sessionId) {
+          next.status = 'open'
+          next.routingFallbackReason = '未能定位未关闭的编排会话，已暂停自动转达'
           alerts.push(next)
           continue
         }
@@ -2690,9 +2736,9 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
           kind: 'relay_needs_you',
           alertId: alert.id,
           orchestratorBot: orchestratorName,
-          sessionId: alert.rootChatId ?? alert.escalateChatId ?? orchestrator.chatId ?? '',
+          sessionId,
           botId: alert.targetBotId ?? null,
-          bot: alert.routingBotName ?? alert.targetBotName ?? '',
+          bot: actionBot,
           ...(alert.targetBotName ? { botName: alert.targetBotName } : {}),
           chatId: alert.targetChatId ?? '',
           ...(alert.needsYouItemNumber !== undefined ? { itemNumber: alert.needsYouItemNumber } : {}),
@@ -2728,12 +2774,20 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     // 0.6.0: silently auto-close a settled orphan downstream chat through `closeChats`.
     if (alert.remediationMode === 'auto_close_chat') {
       const priorAttempts = entry.attempts ?? 0
+      const targetBotName = (alert.targetBotName ?? '').trim()
+      const lookingHint = entry.softHint === 'looking'
+      if (lookingHint) {
+        next.severity = 'info'
+        next.status = 'open'
+        next.lastActionMessage = '标签页正被查看，切离后自动关闭'
+        next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
+      }
       if (!input.autoDispatch) {
         next.status = 'open'
         alerts.push(next)
         continue
       }
-      if (!alert.targetChatId || !alert.targetBotName) {
+      if (!alert.targetChatId || !targetBotName) {
         next.status = 'open'
         alerts.push(next)
         continue
@@ -2741,11 +2795,15 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       const coolingNow =
         entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
       if (coolingNow) {
-        next.status = priorAttempts > 0 ? 'auto_dispatched' : 'open'
+        next.status = lookingHint ? 'open' : priorAttempts > 0 ? 'auto_dispatched' : 'open'
         next.lastActionAt = entry.lastDispatchedAt
         alerts.push(next)
         continue
       }
+      // A real attempt supersedes the looking backoff; the runtime re-adds it only if the refusal is
+      // still `Someone is looking at it.`.
+      delete entry.softHint
+      next.severity = 'warning'
       entry.attempts = priorAttempts + 1
       entry.lastDispatchedAt = input.now
       next.attempts = entry.attempts
@@ -2756,7 +2814,7 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
         kind: 'auto_close_chat',
         alertId: alert.id,
         botId: alert.targetBotId ?? null,
-        bot: alert.targetBotName,
+        bot: targetBotName,
         chatId: alert.targetChatId,
       })
       alerts.push(next)
