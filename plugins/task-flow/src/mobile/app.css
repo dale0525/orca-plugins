@@ -1522,6 +1522,16 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
 
 .decision-submit {
   width: 100%;
+  min-height: 44px;
+}
+
+/* M2 needs-you: the confirm submit lives in the sticky bottom bar (#detail-footer), not the card. */
+.decision-footer {
+  display: block;
+}
+
+.decision-footer .decision-submit {
+  width: 100%;
 }
 
 .decision-banner {
@@ -3096,6 +3106,7 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  position: relative;
   width: 28px;
   height: 28px;
   padding: 0;
@@ -3103,6 +3114,17 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   border-radius: 6px;
   background: transparent;
   color: var(--tf-text-muted);
+}
+
+/* R2: keep the 28px glyph but extend the tap target to >=44x44 via a hit-area overlay. */
+.bot-row__expand::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 44px;
+  height: 44px;
+  transform: translate(-50%, -50%);
 }
 
 .bot-row__expand .tf-icon {

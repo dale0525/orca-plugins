@@ -369,7 +369,11 @@ function activeParticipants(participants) {
     (p) =>
       p &&
       !p.isDelivered &&
-      (p.status === 'working' || p.status === 'needs_you' || p.status === 'blocked' || p.status === 'failed'),
+      (p.status === 'working' ||
+        p.status === 'waiting' ||
+        p.status === 'needs_you' ||
+        p.status === 'blocked' ||
+        p.status === 'failed'),
   )
 }
 
@@ -440,6 +444,9 @@ function needsYouContextPath(chatId, opts) {
   const limit = Number(options.limit)
   params.set('limit', String(Number.isFinite(limit) && limit > 0 ? Math.min(100, Math.floor(limit)) : 10))
   if (options.decisionId) params.set('decisionId', String(options.decisionId))
+  if (options.itemNumber !== undefined && options.itemNumber !== null && options.itemNumber !== '') {
+    params.set('itemNumber', String(options.itemNumber))
+  }
   return `/api/chat/${encodeURIComponent(String(chatId || ''))}/needs-you-context?${params.toString()}`
 }
 
@@ -1010,17 +1017,6 @@ function renderBoardEmpty(lane, hasAnyCard) {
   </div>`
 }
 
-function participantSummary(card) {
-  const participants = Array.isArray(card.participants) ? card.participants : []
-  return (
-    participants.find((p) => p.isActiveFocus) ||
-    participants.find((p) => p.status === 'working' || p.status === 'needs_you' || p.status === 'blocked') ||
-    participants.find((p) => !p.isDelivered) ||
-    participants[0] ||
-    null
-  )
-}
-
 function cleanupStripHtml(card) {
   const lane = card.lane
   const cleanupState = card.cleanupState || 'idle'
@@ -1414,11 +1410,6 @@ function renderDecisionForm(form, card, dec) {
     statusHtml = `<div class="decision-banner is-error" role="alert">${icon('warning', 14)}<span>${esc(dec.errorMessage)}</span></div>`
   }
 
-  const showSubmit = !(isActive && (dec.waiting || dec.timedOut || dec.conflict))
-  const submitHtml = showSubmit
-    ? `<button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1" ${formAttrs(form)}${writeDisabled()}${anyBusy ? ' disabled' : ''}>${dec.submitting ? '发送中…' : '确认拍板并发送'}</button>`
-    : ''
-
   return `<section class="panel decision-panel decision-form" data-form-key="${esc(form.key)}" data-decision-item="${esc(formDecisionItem(form))}">
     <div class="decision-head">
       <span class="decision-label"><span class="dot dot--sm dot-confirm"></span><span>待你确认</span></span>
@@ -1430,7 +1421,6 @@ function renderDecisionForm(form, card, dec) {
     ${questionsHtml}
     <input class="decision-note" type="text" data-role="decision-note" data-form-key="${esc(form.key)}"${itemNumberAttr}${decisionIdAttr} placeholder="补充说明（可选）…" value="${esc(note)}" aria-label="补充说明"${locked ? ' disabled' : ''}>
     ${statusHtml}
-    ${submitHtml}
   </section>`
 }
 
@@ -1548,6 +1538,7 @@ function switchDecisionForm(step) {
   const next = (current + step + forms.length) % forms.length
   dec.activeKey = forms[next].key
   renderDecisionZone()
+  void loadNeedsContext()
 }
 
 function renderDecisionZone() {
@@ -1556,6 +1547,7 @@ function renderDecisionZone() {
   const card = findCard(state.openCardId)
   if (!card) return
   zone.innerHTML = decisionZoneHtml(card)
+  renderFooter()
 }
 
 function formatMessageText(text) {
@@ -1739,6 +1731,21 @@ function renderFooter() {
       footer.innerHTML = ''
       footer.dataset.signature = ''
       return
+    }
+    const detail = state.detail
+    const dec = detail && detail.decision
+    if (card.lane === 'needs_confirm' && dec) {
+      const forms = decisionForms(card, dec)
+      if (forms.length > 0) {
+        const activeForm = forms.find((form) => form.key === dec.activeKey) || forms[0]
+        const disabled = dec.submitting || dec.waiting || state.disconnected
+        footer.hidden = false
+        footer.dataset.signature = `decision:${card.cardId}:${activeForm.key}:${dec.submitting ? '1' : '0'}:${dec.waiting ? '1' : '0'}:${state.disconnected ? '1' : '0'}`
+        footer.innerHTML = `<div class="decision-footer">
+          <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1" ${formAttrs(activeForm)}${disabled ? ' disabled' : ''}>${dec.submitting ? '提交中…' : '确认提交'}</button>
+        </div>`
+        return
+      }
     }
     const signature = `detail:${card.cardId}:${chatId}`
     if (footer.dataset.signature === signature && footer.innerHTML) {
@@ -2745,11 +2752,8 @@ async function loadDetailData() {
   if (state.view !== 'detail' || !state.detail) return
   const card = findCard(state.detail.cardId)
   if (!card) return
-  await Promise.all([
-    loadMessages({ autoScroll: card.lane !== 'needs_confirm' }),
-    loadDecision(),
-    loadNeedsContext(),
-  ])
+  await Promise.all([loadMessages({ autoScroll: card.lane !== 'needs_confirm' }), loadDecision()])
+  await loadNeedsContext()
 }
 
 async function loadNeedsContext({ silent = false } = {}) {
@@ -2768,6 +2772,14 @@ async function loadNeedsContext({ silent = false } = {}) {
     renderNeedsContext()
     return
   }
+  const dec = detail.decision
+  const forms = dec ? decisionForms(card, dec) : []
+  const activeForm = forms.find((form) => form.key === dec.activeKey) || forms[0] || null
+  const contextQuery = { source: nc.source, limit: nc.limit }
+  if (activeForm) {
+    if (activeForm.decisionId) contextQuery.decisionId = activeForm.decisionId
+    if (activeForm.itemNumber !== null && activeForm.itemNumber !== undefined) contextQuery.itemNumber = activeForm.itemNumber
+  }
   const seq = ++nc.seq
   if (!silent) {
     nc.loading = true
@@ -2775,7 +2787,7 @@ async function loadNeedsContext({ silent = false } = {}) {
     renderNeedsContext()
   }
   try {
-    const data = await api(needsYouContextPath(detail.chatId, { source: nc.source, limit: nc.limit }), { timeout: 10000 })
+    const data = await api(needsYouContextPath(detail.chatId, contextQuery), { timeout: 10000 })
     if (state.view !== 'detail' || state.detail !== detail || seq !== nc.seq) return
     nc.data = data
     nc.loading = false
@@ -3902,7 +3914,11 @@ function handleClick(event) {
       const key = `${cardId}:${chatId}`
       if (state.expandedWorkers.has(key)) state.expandedWorkers.delete(key)
       else state.expandedWorkers.add(key)
+      const scroller = document.getElementById('board-scroll')
+      const scrollTop = scroller ? scroller.scrollTop : 0
       renderView()
+      const nextScroller = document.getElementById('board-scroll')
+      if (nextScroller) nextScroller.scrollTop = scrollTop
       return
     }
     case 'open-worker': {
@@ -4109,12 +4125,12 @@ function handleClick(event) {
       return
     }
     case 'toggle-tools': {
-      const detail = state.detail
-      if (!detail) return
+      const holder = state.view === 'chat' ? state.chat : state.detail
+      if (!holder || !holder.expandedTools) return
       const key = actionEl.dataset.toolKey
-      const expanded = detail.expandedTools.has(key)
-      if (expanded) detail.expandedTools.delete(key)
-      else detail.expandedTools.add(key)
+      const expanded = holder.expandedTools.has(key)
+      if (expanded) holder.expandedTools.delete(key)
+      else holder.expandedTools.add(key)
       const wrap = actionEl.parentElement
       const list = wrap ? wrap.querySelector('.tool-list') : null
       actionEl.setAttribute('aria-expanded', expanded ? 'false' : 'true')
@@ -4232,6 +4248,18 @@ function handleAvatarLoad(event) {
 }
 
 function handleKeydown(event) {
+  if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+    const target = event.target
+    if (
+      target instanceof HTMLElement &&
+      target.matches('[role="button"][data-action]') &&
+      !target.matches('input, textarea, button, select, a, [contenteditable="true"]')
+    ) {
+      event.preventDefault()
+      target.click()
+    }
+    return
+  }
   if (event.key !== 'Escape') return
   if (state.modal) {
     event.preventDefault()

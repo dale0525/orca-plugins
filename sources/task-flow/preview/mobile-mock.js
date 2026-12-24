@@ -608,6 +608,46 @@
     }
   }
 
+  // v0.9.0 mobile (#30) long-board variant: extra in_progress cards so the board scrolls at 390×844,
+  // used to verify that expanding a Worker keeps #board-scroll.scrollTop (review P1-2).
+  if (scenario === 'v090-m1-long') {
+    for (let i = 1; i <= 6; i += 1) {
+      sessionCards.push(
+        card({
+          cardId: `chat-long-${i}`,
+          orchestratorChatId: `chat-long-${i}`,
+          orchestratorBotId: 'bot-orchestrator',
+          avatar: initials('OR', 'tone-2'),
+          title: `长列表滚动校验任务 ${i}`,
+          lane: 'in_progress',
+          subStatus: '进行中',
+          activityText: '用于验证展开 Worker 时看板滚动位置保持',
+          projects: ['acme/webapp'],
+          participants: [
+            participant({
+              botId: 'bot-pm',
+              botName: 'Coordinator Bot',
+              chatId: `chat-long-${i}-pm`,
+              avatar: botAvatar('bot-pm', '项', 'tone-1'),
+              status: 'working',
+              activeWorkerCount: 1,
+              activeWorkers: [
+                workerSummary(`ctx-long-${i}`, `长列表 Worker ${i}`, 'working', i * MINUTE, 'Coordinator Bot', {
+                  kind: 'chat',
+                  chatId: `chat-long-${i}-pm`,
+                  botName: 'Coordinator Bot',
+                }),
+              ],
+            }),
+          ],
+          activeWorkerCount: 1,
+          waitingSince: NOW - 20 * MINUTE,
+          updatedAt: NOW - i * MINUTE,
+        }),
+      )
+    }
+  }
+
   if (scenario === 'cleanup-looking') {
     sessionCards.push(
       card({
@@ -837,7 +877,7 @@
       multi: false,
     }
     const capabilitiesQuestion = {
-      question: '首期需要同时启用哪些能力？（可多选）',
+      question: '首期需要同时启用哪些能力？',
       options: [
         { label: '离线壳缓存', detail: '静态壳资源缓存，/api 仍走网络', recommended: true },
         { label: '明暗主题手动切换', detail: '支持 system / light / dark', recommended: true },

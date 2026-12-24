@@ -57,14 +57,16 @@ test('activeParticipants hides delivered and finished faces; nothing delivered l
   const api = pureApi()
   const participants = [
     { botName: '进行中', status: 'working', isDelivered: false },
+    { botName: '普通等待', status: 'waiting', isDelivered: false },
     { botName: '待拍板', status: 'needs_you', isDelivered: false },
     { botName: '阻塞', status: 'blocked', isDelivered: false },
+    { botName: '计划中', status: 'planned', isDelivered: false },
     { botName: '已交付', status: 'done', isDelivered: true },
     { botName: '灰头像', status: 'idle', isDelivered: false },
   ]
   assert.deepEqual(
     api.activeParticipants(participants).map((p) => p.botName),
-    ['进行中', '待拍板', '阻塞'],
+    ['进行中', '普通等待', '待拍板', '阻塞'],
   )
 })
 
@@ -126,6 +128,7 @@ test('needs-you context path carries source/limit/decisionId and clamps the limi
   assert.equal(api.needsYouContextPath('chat-root'), '/api/chat/chat-root/needs-you-context?source=orchestrator&limit=10')
   assert.match(api.needsYouContextPath('c', { limit: 500 }), /limit=100$/)
   assert.equal(api.needsYouNextLimit(10), 30)
+  assert.equal(api.needsYouContextPath('chat-root', { source: 'downstream', limit: 20, decisionId: 'dec-1', itemNumber: 142 }), '/api/chat/chat-root/needs-you-context?source=downstream&limit=20&decisionId=dec-1&itemNumber=142')
   assert.equal(api.needsYouNextLimit(100), 100)
   assert.equal(api.needsYouNextLimit(0), 20)
 })
@@ -159,4 +162,42 @@ test('mobile app wires real-avatar loading, R2 touch targets and the three new e
   assert.match(css, /\.worker-view-btn[\s\S]*?min-height:\s*44px/)
   assert.match(css, /\.bot-row[\s\S]*?min-height:\s*44px/)
   assert.match(css, /\.detail-scroll\.has-decision[\s\S]*?safe-area-inset-bottom/)
+})
+
+test('needs-you context path carries the active decisionId/itemNumber and each fetch can bind to it', () => {
+  const api = pureApi()
+  assert.equal(
+    api.needsYouContextPath('chat-root', { source: 'orchestrator', limit: 10, itemNumber: 142 }),
+    '/api/chat/chat-root/needs-you-context?source=orchestrator&limit=10&itemNumber=142',
+  )
+  const js = read('app.js')
+  assert.match(js, /contextQuery\.decisionId = activeForm\.decisionId/, 'loadNeedsContext binds the active decisionId')
+  assert.match(js, /contextQuery\.itemNumber = activeForm\.itemNumber/, 'loadNeedsContext binds the active itemNumber')
+  assert.match(js, /dec\.activeKey = forms\[next\]\.key\s*\n\s*renderDecisionZone\(\)\s*\n\s*void loadNeedsContext\(\)/, 'switching decisions refetches the explanation')
+})
+
+test('M2 needs-you renders a sticky 44px 确认提交 footer bound to the active decision (no inline card submit)', () => {
+  const js = read('app.js')
+  const css = read('app.css')
+  assert.match(js, /class="decision-footer"/, 'the confirm submit wraps in a sticky footer container')
+  assert.match(js, /确认提交/, 'the sticky CTA reads 确认提交')
+  assert.doesNotMatch(js, /确认拍板并发送/, 'the old inline card submit is removed')
+  assert.match(js, /data-action="submit-decision"[\s\S]*?formAttrs\(activeForm\)/, 'the footer submit carries the active decision formAttrs')
+  assert.match(js, /zone\.innerHTML = decisionZoneHtml\(card\)\s*\n\s*renderFooter\(\)/, 'renderDecisionZone refreshes the footer')
+  assert.match(css, /\.decision-footer\s*\{[\s\S]*?display:\s*block/)
+  assert.match(css, /\.decision-submit[\s\S]*?min-height:\s*44px/)
+})
+
+test('M1 toggle-workers preserves the board scroll position and the expand glyph keeps a >=44px tap target', () => {
+  const js = read('app.js')
+  const css = read('app.css')
+  assert.match(js, /case 'toggle-workers':[\s\S]*?getElementById\('board-scroll'\)[\s\S]*?scrollTop/)
+  assert.match(js, /case 'toggle-workers':[\s\S]*?nextScroller\.scrollTop = scrollTop/)
+  assert.match(css, /\.bot-row__expand::after[\s\S]*?width:\s*44px[\s\S]*?height:\s*44px/)
+})
+
+test('board pseudo-buttons activate from the keyboard and chat tool rows expand', () => {
+  const js = read('app.js')
+  assert.match(js, /event\.key === 'Enter'[\s\S]*?role="button"[\s\S]*?target\.click\(\)/)
+  assert.match(js, /case 'toggle-tools':[\s\S]*?state\.view === 'chat' \? state\.chat : state\.detail/)
 })
