@@ -11,6 +11,7 @@ import {
   CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
   describeCliFailure,
+  describeCloseChatsFailure,
   escapeCmdArgument,
   escapeCmdCommand,
   hasCommandControlChars,
@@ -1834,10 +1835,14 @@ test('P2-5: terminalState falls back through resource and projection resource be
 })
 
 test('closeChats parses closed/already-closed/refused rows and never treats a refusal as closed', async () => {
+  // The real CLI contract: a batch with any refused chat exits 1 while still printing a parseable
+  // `{ ok: true, result: { chats: [...] } }`. That normal answer must keep every row.
   const { execFile, calls } = fakeExec((_file, args) => {
     if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'close') {
-      return ok(
-        JSON.stringify({
+      return {
+        code: 1,
+        stderr: 'chat-c: Someone is looking at it.\nCommand failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close',
+        stdout: JSON.stringify({
           ok: true,
           result: {
             bot: { id: 'bot-pm', name: 'PM' },
@@ -1848,13 +1853,13 @@ test('closeChats parses closed/already-closed/refused rows and never treats a re
             ],
           },
         }),
-      )
+      }
     }
     return fail('unexpected call')
   })
   const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
   const result = await cli.closeChats('bot-pm', ['chat-a', 'chat-b', 'chat-c', 'chat-a'])
-  assert.equal(result.ok, true)
+  assert.equal(result.ok, true, 'exit 1 with a parseable ok:true envelope is a normal answer, not a failure')
   assert.equal(result.supported, true)
   assert.deepEqual(
     result.chats.map((chat) => [chat.chatId, chat.status, chat.reason ?? null]),
@@ -1864,6 +1869,10 @@ test('closeChats parses closed/already-closed/refused rows and never treats a re
       ['chat-c', 'refused', 'Someone is looking at it.'],
     ],
   )
+  // No user-facing text may carry the raw stderr / command line.
+  const visible = [result.error ?? '', ...result.chats.map((chat) => chat.reason ?? '')].join('\n')
+  assert.doesNotMatch(visible, /Command failed/)
+  assert.doesNotMatch(visible, /\/Applications/)
   assert.deepEqual(calls[0]?.args, [
     'bot',
     'chats',
@@ -1875,6 +1884,21 @@ test('closeChats parses closed/already-closed/refused rows and never treats a re
     'bot-pm',
     '--json',
   ])
+})
+
+test('closeChats reports a real failure in plain Chinese, never leaking the path or raw command', async () => {
+  const { execFile } = fakeExec(() => ({
+    code: 1,
+    stdout: '',
+    stderr: 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close --bot x',
+  }))
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const result = await cli.closeChats('bot-pm', ['chat-a'])
+  assert.equal(result.ok, false)
+  assert.equal(result.supported, true)
+  assert.doesNotMatch(result.error ?? '', /Command failed/)
+  assert.doesNotMatch(result.error ?? '', /\/Applications/)
+  assert.match(result.error ?? '', /Orca 未返回可解析的关闭结果|Orca 拒绝关闭该会话/)
 })
 
 test('closeChats batches more than 100 chats and keeps every outcome', async () => {
@@ -2005,4 +2029,63 @@ test('createExecFile does not misclassify a maxBuffer overflow as a timeout', as
   )
   assert.notEqual(timedOut.code, 0)
   assert.equal(timedOut.timedOut, true, 'a real execFile timeout still carries the flag')
+})
+
+
+test('P0-3: closeChats routes raw stderr to onLog only, never onWarning (no path leak)', async () => {
+  const warnings: string[] = []
+  const logs: string[] = []
+  const { execFile } = fakeExec(() => ({
+    code: 1,
+    stdout: '',
+    stderr: 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close',
+  }))
+  const cli = createOrcaCli({
+    execFile,
+    orcaCli: '/opt/orca',
+    onWarning: (message) => warnings.push(message),
+    onLog: (message) => logs.push(message),
+  })
+  const result = await cli.closeChats('bot-pm', ['chat-a'])
+  assert.equal(result.ok, false)
+  assert.equal(warnings.length, 0, 'raw stderr never reaches onWarning / snapshot.warnings')
+  assert.ok(logs.some((line) => line.includes('/Applications')), 'raw stderr goes to onLog for diagnosis')
+  assert.doesNotMatch(result.error ?? '', /Applications|Command failed/)
+})
+
+test('P0-3/P1-5: describeCloseChatsFailure strips a leaked path and closeChats keeps an error envelope without ok:false', async () => {
+  assert.equal(
+    describeCloseChatsFailure(
+      { ok: false, error: { message: 'Command failed: /Applications/Orca.app/bin/orca' } },
+      { code: 1, stdout: '', stderr: '' },
+    ),
+    'Orca 拒绝关闭该会话',
+  )
+  assert.equal(
+    describeCloseChatsFailure(
+      { ok: false, error: { message: 'close failed' } },
+      { code: 1, stdout: '', stderr: '' },
+    ),
+    'Orca 拒绝关闭该会话：close failed',
+  )
+  const { execFile } = fakeExec(() => ({
+    code: 1,
+    stdout: JSON.stringify({ error: { message: 'close failed' } }),
+    stderr: '',
+  }))
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const result = await cli.closeChats('bot-pm', ['chat-a'])
+  assert.equal(result.ok, false, 'non-zero exit + error envelope is a failure even without ok:false')
+  assert.match(result.error ?? '', /close failed/)
+})
+
+test('P0-3: parseCloseChatOutcome drops a refusal reason that leaks a raw path or command line', () => {
+  assert.deepEqual(
+    parseCloseChatOutcome({
+      chatId: 'c9',
+      status: 'refused',
+      reason: 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca',
+    }),
+    { chatId: 'c9', title: null, status: 'refused' },
+  )
 })

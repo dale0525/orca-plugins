@@ -731,12 +731,10 @@ function renderHeader() {
     return
   }
   const watchdog = (state.snapshot && state.snapshot.watchdog) || null
-  const alerts = watchdog && Array.isArray(watchdog.alerts) ? watchdog.alerts : []
-  const wdCount = watchdog
-    ? (watchdog.counts && (watchdog.counts.total || 0)) > 0
-      ? watchdog.counts.total
-      : alerts.length
-    : 0
+  // Strong findings are strictly `critical + warning`: low-noise A-class `info` hints never render a red
+  // 「巡检 N」dot on mobile. Only a real strong count drives `dot-danger`; info uses a neutral pill.
+  const wdStrong = watchdog && watchdog.counts ? (watchdog.counts.total || 0) : 0
+  const wdInfo = watchdog && watchdog.counts ? (watchdog.counts.info || 0) : 0
   const themeName = state.theme === 'system' ? '跟随系统' : state.theme === 'light' ? '亮色' : '暗色'
   const themeIcon = state.theme === 'system' ? 'auto' : state.theme === 'light' ? 'sun' : 'moon'
   header.innerHTML = `
@@ -747,9 +745,11 @@ function renderHeader() {
     <div class="header-actions">
       <button class="icon-btn" type="button" data-action="open-issues" aria-label="GitHub Issues" title="GitHub Issues">${icon('github', 18)}</button>
       ${
-        wdCount > 0
-          ? `<button class="wd-pill" type="button" data-action="open-watchdog" aria-label="巡检告警 ${wdCount}" title="巡检告警"><span class="dot dot--sm dot-danger"></span><span>巡检 ${wdCount}</span></button>`
-          : ''
+        wdStrong > 0
+          ? `<button class="wd-pill" type="button" data-action="open-watchdog" aria-label="巡检告警 ${wdStrong}" title="巡检告警"><span class="dot dot--sm dot-danger"></span><span>巡检 ${wdStrong}</span></button>`
+          : wdInfo > 0
+            ? `<button class="wd-pill wd-pill--info" type="button" data-action="open-watchdog" aria-label="巡检提示 ${wdInfo}" title="巡检提示"><span>巡检 · ${wdInfo} 条提示</span></button>`
+            : ''
       }
       <button class="icon-btn" type="button" data-action="theme" aria-label="切换主题（当前${esc(themeName)}）" title="主题：${esc(themeName)}">${icon(themeIcon, 18)}</button>
       <button class="icon-btn" type="button" data-action="refresh" aria-label="刷新看板" title="刷新看板">${icon('refresh', 18, state.refreshing ? 'tf-spin' : '')}</button>

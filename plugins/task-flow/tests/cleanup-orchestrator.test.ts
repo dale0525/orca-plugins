@@ -849,7 +849,7 @@ test('unknown item count is never read as zero open items', () => {
   assert.equal(missing.state, 'cleaning', 'a chat with no facts at all can only reclaim via Condition A')
 })
 
-test('past the soft window it keeps cleaning with a hint, past the hard window it blocks with a reason', () => {
+test('past the soft window it keeps cleaning with a hint, and never blocks permanently at the old hard timeout', () => {
   const soft = advanceCleanup({
     state: cleaningState(NOW),
     chatsClosed: { 'chat-pm': false },
@@ -862,6 +862,8 @@ test('past the soft window it keeps cleaning with a hint, past the hard window i
   assert.equal(soft.state, 'cleaning')
   assert.match(soft.message, /前台标签页/)
 
+  // The old 180s hard stop used to flip the card to a permanent `blocked`. It is gone: the card keeps
+  // `cleaning` (with the hint) so the full-scan Orphan Reaper keeps converging the residual sessions.
   const hard = advanceCleanup({
     state: cleaningState(NOW),
     chatsClosed: { 'chat-pm': false },
@@ -871,11 +873,15 @@ test('past the soft window it keeps cleaning with a hint, past the hard window i
     closeoutReplyObserved: false,
     now: NOW + CLEANING_HARD_TIMEOUT_MS + 1,
   })
-  assert.equal(hard.state, 'blocked', 'past the hard timeout it must leave「收尾中」for a terminal state')
-  assert.deepEqual(hard.actions, ['blocked'])
-  assert.match(hard.message, /收尾超时/)
+  assert.equal(hard.state, 'cleaning', 'past the old hard window it stays in「收尾中」instead of a permanent blocked')
+  assert.deepEqual(hard.actions, ['none'])
+  assert.doesNotMatch(hard.message, /收尾超时/)
+  // Past the old hard window the card now names what is stuck (diagnostic) and drops to background review.
+  assert.match(hard.message, /收尾未完成/)
   assert.match(hard.message, /chat-pm/)
   assert.match(hard.message, /2 个未关闭 Item/)
+  assert.match(hard.message, /降频后台复查/)
+  assert.deepEqual(hard.pendingChatIds, ['chat-pm'])
 })
 
 test('a prefixed pending chat id is normalised before the chatsClosed / chatFacts lookup', () => {
@@ -918,8 +924,8 @@ test('a prefixed pending chat id is normalised before the chatsClosed / chatFact
   assert.deepEqual(settled.pendingChatIds, [])
 })
 
-test('the hard-timeout message names an unknown item status without claiming open items', () => {
-  const blocked = advanceCleanup({
+test('an unknown item status past the old hard window keeps cleaning without claiming open items', () => {
+  const stillCleaning = advanceCleanup({
     state: {
       state: 'cleaning',
       mode: 'auto_clean',
@@ -935,10 +941,9 @@ test('the hard-timeout message names an unknown item status without claiming ope
     closeoutReplyObserved: false,
     now: NOW + CLEANING_HARD_TIMEOUT_MS + 1,
   })
-  assert.equal(blocked.state, 'blocked')
-  assert.match(blocked.message, /收尾超时/)
-  assert.match(blocked.message, /Item 状态无法核实/)
-  assert.doesNotMatch(blocked.message, /仍有未关闭 Item 或运行中任务/)
+  assert.equal(stillCleaning.state, 'cleaning', 'no permanent blocked for an unverifiable chat')
+  assert.doesNotMatch(stillCleaning.message, /仍有未关闭 Item 或运行中任务/)
+  assert.doesNotMatch(stillCleaning.message, /收尾超时/)
 })
 
 test('a deleted sub-worktree stays excluded from cleanup even after its repo is attributed', () => {
@@ -1388,6 +1393,16 @@ test('classifyCloseRefusal maps the fixed English reasons to the three Chinese f
     assert.equal(manual.retryable, false)
     assert.match(manual.message, /需人工处理/)
   }
+})
+
+test('P0-3/P1-5: classifyCloseRefusal strips a leaked path and never double-wraps an already-Chinese fallback', () => {
+  const leaked = classifyCloseRefusal('Command failed: /Applications/Orca.app/bin/orca bot chats close')
+  assert.equal(leaked.kind, 'manual')
+  assert.doesNotMatch(leaked.message, /Applications|Command failed/)
+  assert.match(leaked.message, /Orca 拒绝关闭该会话/)
+  // An already-sanitised fallback is returned verbatim (no「需人工处理：Orca 拒绝关闭该会话」double prefix).
+  assert.equal(classifyCloseRefusal('Orca 拒绝关闭该会话').message, 'Orca 拒绝关闭该会话')
+  assert.equal(classifyCloseRefusal('需人工处理：某原因').message, '需人工处理：某原因')
 })
 
 test('closeCandidatesFor only returns Condition-B settled, still-open chats', () => {

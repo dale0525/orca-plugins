@@ -834,7 +834,7 @@ test('a red-line alert only ever gets a single escalation, even with auto dispat
   assert.deepEqual(second.actions, [])
 })
 
-test('a reclaimable worker is released directly, without mailing the orchestrator', () => {
+test('a reclaimable worker is left to Orca autoReleaseAt (log only), never force-released', () => {
   const alerts = alertsOf(
     input({
       workers: [
@@ -849,13 +849,13 @@ test('a reclaimable worker is released directly, without mailing the orchestrato
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
   })
+  // P0-2: no worker-release (cross-coordinator risk); just a log-only silent hand-off.
+  assert.equal(plan.actions.some((action) => action.kind === 'release_worker'), false)
   assert.deepEqual(
     plan.actions.map((action) => action.kind),
-    ['release_worker'],
+    ['log'],
   )
-  const release = plan.actions[0]!
-  if (release.kind !== 'release_worker') return
-  assert.equal(release.dispatchId, 'ctx_done')
+  assert.equal(plan.alerts[0]?.autoHandled, true)
   assert.equal(plan.alerts[0]?.status, 'auto_dispatched')
 })
 
@@ -1505,10 +1505,13 @@ test('a downstream reply left unread on the orchestrator is a relay alert routed
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
   })
-  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
-  if (handoff?.kind !== 'send_handoff') return assert.fail('expected a relay handoff')
-  assert.equal(handoff.bot, 'Orch', 'the secretary must补传, not the downstream bot')
-  assert.equal(handoff.chat, 'chat-root')
+  // A-class: the relay is a silent `relay_reply` status note, never a visible send_handoff / notify.
+  assert.equal(plan.actions.filter((action) => action.kind === 'send_handoff').length, 0)
+  assert.equal(plan.actions.filter((action) => action.kind === 'notify').length, 0)
+  const relay = plan.actions.find((action) => action.kind === 'relay_reply')
+  if (relay?.kind !== 'relay_reply') return assert.fail('expected a silent relay_reply')
+  assert.equal(relay.bot, 'Orch', 'the secretary must补传, not the downstream bot')
+  assert.equal(relay.chat, 'chat-root')
 })
 
 test('an un-relayed reply only fires past the 3 minute silence, and only for unread mail', () => {
@@ -1645,8 +1648,8 @@ test('a reply relay keeps the downstream source chat and names it in the relay s
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
   })
-  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
-  if (handoff?.kind !== 'send_handoff') return assert.fail('expected a relay handoff')
+  const handoff = plan.actions.find((action) => action.kind === 'relay_reply')
+  if (handoff?.kind !== 'relay_reply') return assert.fail('expected a silent relay_reply')
   assert.match(handoff.body, /下游会话 chat-pm 的回信/)
   assert.doesNotMatch(handoff.body, /下游会话 chat-root 的回信/, 'the relay step names the real source')
 })
@@ -2390,8 +2393,8 @@ test('a stale binding whose owner chat is closed is never routed into that close
   const alerts = bySubKind(scan(target), 'stale_binding')
   assert.equal(alerts.length, 1)
   assert.equal(alerts[0]?.routingChatId, undefined, 'a closed chat is never a routing target')
-  // Issue #8 3A: orchestration-layer autonomy never naked-mails the orchestrator home chat when its
-  // task rootChatId is missing; it stays in the drawer with a fallback reason instead.
+  // A-class: the stale binding is released straight from plugin storage, never mailed anywhere,
+  // even when the owner chat is closed and no orchestrator home is known.
   const plan = planWatchdogActions({
     now: NOW,
     alerts,
@@ -2399,9 +2402,13 @@ test('a stale binding whose owner chat is closed is never routed into that close
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: null },
   })
-  assert.deepEqual(plan.actions, [])
-  assert.equal(plan.alerts[0]?.status, 'open')
-  assert.ok((plan.alerts[0]?.routingFallbackReason ?? '').length > 0)
+  assert.equal(plan.actions.filter((action) => action.kind === 'send_handoff').length, 0)
+  assert.equal(plan.actions.filter((action) => action.kind === 'notify').length, 0)
+  const release = plan.actions.find((action) => action.kind === 'release_binding')
+  assert.ok(release && release.kind === 'release_binding')
+  if (release?.kind !== 'release_binding') return
+  assert.equal(release.targetChatId, 'chat-gone')
+  assert.equal(plan.alerts[0]?.status, 'auto_dispatched')
 })
 
 test('an in-progress item with a working agent of its own is not a ghost', () => {
@@ -3427,10 +3434,12 @@ test('3A: execution-layer alerts with no executor routing stay open and never ma
 })
 
 test('3A: orchestration-layer autonomy with no root chat never naked-mails the orchestrator home', () => {
+  // A B-class leftover cleanup (not the A-class autoClose) is execution-layer and needs a real
+  // executor Bot sub-session; with no routing chat it must stay open and never mail the home chat.
   const alert = viewAlert({
-    id: 'orphan_chat_or_item:stale_binding:chat-root:chat-gone',
-    subKind: 'stale_binding',
-    remediationMode: 'auto_orchestrator_unbind',
+    id: 'orphan_chat_or_item:orphan_downstream_chat:chat-pm',
+    subKind: 'orphan_downstream_chat',
+    remediationMode: 'auto_orchestrator_cleanup',
     routingChatId: undefined,
   })
   const plan = planWatchdogActions({
@@ -4079,7 +4088,10 @@ test('P1-4: a retained release state stops automatic retries and stays visible a
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: null },
   })
-  assert.equal(retry.actions.filter((action) => action.kind === 'release_worker').length, 1)
+  // Reclaimable workers are never force-released now: the state change clears the stale marker and
+  // only re-emits the silent log-only action.
+  assert.equal(retry.actions.filter((action) => action.kind === 'release_worker').length, 0)
+  assert.equal(retry.actions.filter((action) => action.kind === 'log').length, 1)
   assert.equal(retry.state[changedAlert.id]?.retainedReason, undefined)
   assert.equal(retry.state[changedAlert.id]?.retainedSignature, undefined)
 })
@@ -4330,7 +4342,10 @@ test('a looking refusal on auto_close_chat is a non-locking info hint and retrie
   })
   assert.equal(view.counts.warning, 0, 'looking hint never counts as a warning')
   assert.equal(view.counts.critical, 0)
-  assert.equal(view.counts.info, 1)
+  // P0-4: `looking` backoff keeps `autoHandled` true so it never enters the view (same-source zero-noise).
+  assert.equal(cooling.alerts[0]?.autoHandled, true)
+  assert.equal(view.counts.info, 0, 'looking backoff never enters the view')
+  assert.equal(view.alerts.length, 0)
 
   const retried = planWatchdogActions({
     now: NOW + WATCHDOG_COOLDOWN_MS + 1,
@@ -4366,7 +4381,7 @@ test('a looking refusal on auto_close_chat is a non-locking info hint and retrie
   assert.ok(legacyPlan.actions.some((action) => action.kind === 'auto_close_chat'))
 })
 
-test('downstream needs-you relays for the first cycle and only escalates after 2 cycles', () => {
+test('downstream needs-you relays silently every cycle and never notifies or escalates', () => {
   const target = input({
     sessions: [
       session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }),
@@ -4400,9 +4415,11 @@ test('downstream needs-you relays for the first cycle and only escalates after 2
     countCycle: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-root' },
   })
+  // A-class: no escalation, no owner notification, no second relay inside the cooldown.
   assert.equal(second.actions.some((action) => action.kind === 'relay_needs_you'), false)
-  assert.ok(second.actions.some((action) => action.kind === 'notify'), 'after 2 cycles the owner is notified')
-  assert.equal(second.alerts[0]?.status, 'escalated')
+  assert.equal(second.actions.some((action) => action.kind === 'notify'), false, 'A-class never notifies the owner')
+  assert.equal(second.actions.some((action) => action.kind === 'send_handoff'), false)
+  assert.equal(second.alerts[0]?.status, 'auto_dispatched')
   const manual = planWatchdogActions({
     now: NOW + WATCHDOG_COOLDOWN_MS + MINUTE,
     alerts,
@@ -4483,4 +4500,342 @@ test('downstream needs-you relay respects cooldown, rejects an empty bot, and sk
   })
   assert.equal(allClosed.actions.some((action) => action.kind === 'relay_needs_you'), false)
   assert.match(allClosed.alerts[0]?.routingFallbackReason ?? '', /未能定位未关闭的编排会话/)
+})
+
+/* ------------------------------------------------------------------ A-class zero-noise + full-scan Orphan Reaper */
+
+function reaperBase(patch: Partial<WatchdogScanInput> = {}): WatchdogScanInput {
+  return input({
+    sessions: [session({ chatId: 'chat-pm', botId: 'bot-pm', botName: 'PM' })],
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - HOUR },
+      { id: 'chat-orphan', title: '旧孤儿', lastActivityAt: NOW - 5 * HOUR },
+    ],
+    chatBotIds: { 'chat-root': 'bot-orch', 'chat-orphan': 'bot-pm' },
+    itemsByBot: { 'bot-pm': [] },
+    ...patch,
+  })
+}
+
+test('the full-scan Orphan Reaper silently closes a settled detached downstream chat', () => {
+  const alerts = bySubKind(scan(reaperBase()), 'orphan_downstream_chat')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.remediationMode, 'auto_close_chat')
+  assert.equal(alerts[0]?.targetChatId, 'chat-orphan')
+  assert.equal(alerts[0]?.targetBotId, 'bot-pm')
+  assert.equal(alerts[0]?.autoHandled, true, 'A-class is marked autoHandled at scan time')
+})
+
+test('each of the six safety guards keeps a detached chat out of the Reaper', () => {
+  const cases: { name: string; patch: Partial<WatchdogScanInput> }[] = [
+    {
+      name: 'home',
+      patch: { chats: [{ id: 'chat-root', lastActivityAt: NOW - HOUR }, { id: 'chat-orphan', home: true, lastActivityAt: NOW - 5 * HOUR }] },
+    },
+    { name: 'working', patch: { agents: [{ orcaSessionId: 'chat-orphan', state: 'working' }] } },
+    {
+      name: 'open-item',
+      patch: { itemsByBot: { 'bot-pm': [{ uid: 'i', title: '开', status: 'planned', chat: { id: 'chat-orphan' } }] } },
+    },
+    {
+      name: 'active-worker',
+      patch: {
+        workers: [{ dispatchId: 'ctx_x', state: 'working', liveness: 'live' }],
+        workerDetails: { ctx_x: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-orphan' }] } } },
+      },
+    },
+    {
+      name: 'unread-mail',
+      patch: {
+        inbox: [{ id: 'm', from_handle: 'orca_session_id:chat-orphan', to_handle: 'orca_session_id:chat-root', read: 0, created_at: new Date(NOW - 10 * MINUTE).toISOString() }],
+      },
+    },
+    {
+      name: 'active-binding',
+      patch: { bindings: [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-orphan' }] },
+    },
+  ]
+  for (const entry of cases) {
+    assert.deepEqual(bySubKind(scan(reaperBase(entry.patch)), 'orphan_downstream_chat'), [], entry.name)
+  }
+})
+
+test('the Reaper treats an unreadable item list and a recent chat as ineligible (fail-safe)', () => {
+  assert.deepEqual(bySubKind(scan(reaperBase({ itemsByBot: {} })), 'orphan_downstream_chat'), [])
+  const recent = reaperBase({
+    chats: [{ id: 'chat-root', lastActivityAt: NOW - HOUR }, { id: 'chat-orphan', lastActivityAt: NOW - HOUR }],
+  })
+  assert.deepEqual(bySubKind(scan(recent), 'orphan_downstream_chat'), [])
+})
+
+test('A-class findings are hidden from the view and counts; the six B-class warnings still show', () => {
+  const aAlerts = [
+    viewAlert({ id: 'a-reclaim', subKind: 'reclaimable_worker', remediationMode: 'auto_release_worker', autoHandled: true }),
+    viewAlert({ id: 'a-stale', subKind: 'stale_binding', remediationMode: 'auto_orchestrator_unbind', autoHandled: true }),
+    viewAlert({ id: 'a-needs', subKind: 'downstream_needs_you', remediationMode: 'auto_orchestrator_downgrade', autoHandled: true }),
+    viewAlert({ id: 'a-reply', subKind: 'reply_arrived_unrelayed', remediationMode: 'auto_orchestrator_relay', autoHandled: true }),
+    viewAlert({ id: 'a-close', subKind: 'orphan_downstream_chat', remediationMode: 'auto_close_chat', autoHandled: true }),
+  ]
+  const bAlerts = [
+    viewAlert({ id: 'b-unver', subKind: 'unverifiable_worker', remediationMode: 'escalate_only', severity: 'critical' }),
+    viewAlert({ id: 'b-stalled', subKind: 'stalled_worker', remediationMode: 'escalate_only', severity: 'critical' }),
+    viewAlert({ id: 'b-ghost', subKind: 'ghost_in_progress', remediationMode: 'escalate_only', severity: 'critical' }),
+    viewAlert({ id: 'b-worktree', subKind: 'orphan_worktree', remediationMode: 'drawer_only' }),
+    viewAlert({ id: 'b-quota', subKind: 'quota_resume_overdue', remediationMode: 'auto_orchestrator_resume' }),
+    viewAlert({ id: 'b-leftover', subKind: 'orphan_downstream_chat', remediationMode: 'auto_orchestrator_cleanup' }),
+  ]
+  const view = watchdogView([...aAlerts, ...bAlerts], { enabled: true, lastScanAt: NOW })
+  assert.equal(view.alerts.some((alert) => alert.id.startsWith('a-')), false, 'no A-class in the view')
+  assert.equal(view.alerts.filter((alert) => alert.id.startsWith('b-')).length, 6, 'all six B-class findings still show')
+  assert.equal(view.counts.total, 6, 'only the six B-class warnings count')
+})
+
+test('A-class planning never emits a desktop notify or a watchdog handoff', () => {
+  const alerts = [
+    viewAlert({ id: 'a-reclaim', subKind: 'reclaimable_worker', remediationMode: 'auto_release_worker', dispatchId: 'ctx_d', autoHandled: true }),
+    viewAlert({
+      id: 'a-close',
+      subKind: 'orphan_downstream_chat',
+      remediationMode: 'auto_close_chat',
+      targetChatId: 'chat-x',
+      targetBotName: 'PM',
+      targetBotId: 'bot-pm',
+      autoHandled: true,
+    }),
+  ]
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts,
+    state: {},
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(plan.actions.some((action) => action.kind === 'notify'), false)
+  assert.equal(plan.actions.some((action) => action.kind === 'send_handoff'), false)
+  assert.equal(plan.actions.some((action) => action.kind === 'release_worker'), false)
+  assert.ok(plan.actions.some((action) => action.kind === 'log'))
+  assert.ok(plan.actions.some((action) => action.kind === 'auto_close_chat'))
+})
+
+test('an A-class finding degrades to a low-noise info hint after three real failures', () => {
+  const alert = viewAlert({
+    id: 'a-close',
+    subKind: 'orphan_downstream_chat',
+    remediationMode: 'auto_close_chat',
+    targetChatId: 'chat-x',
+    targetBotName: 'PM',
+    targetBotId: 'bot-pm',
+    autoHandled: true,
+  })
+  const state: WatchdogState = {
+    [alert.id]: { signature: watchdogSignature(alert), kind: alert.kind, realFailures: 3 },
+  }
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts: [alert],
+    state,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(plan.actions.length, 0, 'no automatic action after the failure streak')
+  assert.equal(plan.alerts[0]?.severity, 'info')
+  const applied = applyWatchdogState([alert], state, NOW)
+  assert.equal(applied[0]?.autoHandled, false)
+  assert.equal(applied[0]?.severity, 'info')
+  const view = watchdogView(applied, { enabled: true, lastScanAt: NOW, state })
+  assert.equal(view.alerts.some((entry) => entry.id === alert.id), true, 'the downgraded info hint is visible')
+  assert.equal(view.counts.total, 0, 'info never adds to total')
+})
+
+/* ------------------------------------------------------------------ rework round 1 regressions (P0-1 / P1-1) */
+
+test('P0-1: the Reaper fails safe on unknown item bots and any global probe failure', () => {
+  // bot item list failed for bot-pm: itemsByBot[bot-pm] is [] but unknownItemBots records the failure.
+  const unknown = reaperBase({ itemsByBot: { 'bot-pm': [] }, unknownItemBots: ['bot-pm'] })
+  assert.deepEqual(bySubKind(scan(unknown), 'orphan_downstream_chat'), [], 'unknown items are never zero open items')
+  for (const probeFailures of [
+    { workerList: true },
+    { inbox: true },
+    { worktreePs: true },
+    { botList: true },
+  ]) {
+    assert.deepEqual(
+      bySubKind(scan(reaperBase({ probeFailures })), 'orphan_downstream_chat'),
+      [],
+      `probe failure ${JSON.stringify(probeFailures)} skips the whole Reaper round`,
+    )
+  }
+})
+
+test('P0-1: guard ④ covers unverifiable workers and guard ⑥ checks binding.sessionId too', () => {
+  const unverifiable = reaperBase({
+    workers: [{ dispatchId: 'ctx_u', state: 'succeeded', liveness: 'unverifiable' }],
+    workerDetails: { ctx_u: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-orphan' }] } } },
+  })
+  assert.deepEqual(bySubKind(scan(unverifiable), 'orphan_downstream_chat'), [], 'an unverifiable worker blocks its chat')
+
+  const sessionBound = reaperBase({
+    bindings: [{ sessionId: 'chat-orphan', status: 'active', targetChatId: 'chat-other' }],
+  })
+  assert.deepEqual(bySubKind(scan(sessionBound), 'orphan_downstream_chat'), [], 'an active binding by sessionId blocks the chat')
+})
+
+test('P1-1: 100 closed history chats never starve the Reaper and a detached downstream Bot is scanned', () => {
+  const closedHistory = Array.from({ length: 120 }, (_, index) => ({
+    id: `chat-closed-${index}`,
+    title: '旧会话',
+    closed: true,
+    lastActivityAt: NOW - 10 * HOUR,
+  }))
+  const target = reaperBase({
+    bots: [
+      { id: 'bot-orch', name: 'Orch' },
+      { id: 'bot-pm', name: 'PM' },
+      { id: 'bot-detached', name: 'Detached' },
+    ],
+    sessions: [],
+    chats: [...closedHistory, { id: 'chat-orphan', title: '真孤儿', lastActivityAt: NOW - 5 * HOUR }],
+    chatBotIds: { 'chat-orphan': 'bot-detached' },
+    itemsByBot: { 'bot-detached': [] },
+  })
+  const alerts = bySubKind(scan(target), 'orphan_downstream_chat')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.targetChatId, 'chat-orphan')
+  assert.equal(alerts[0]?.targetBotId, 'bot-detached')
+})
+
+/* ------------------------------------------------------------------ rework round 2 regressions (P1-R1) */
+
+test('P1-R1: PTY / handed-on / harmless residual Workers never block the Reaper; truncated detail stays conservative', () => {
+  const orphan = () => bySubKind(scan(reaperBase()), 'orphan_downstream_chat').length
+
+  // A pure PTY background Worker (resolved detail names no chat session) is not a Bot chat.
+  assert.equal(
+    bySubKind(
+      scan(
+        reaperBase({
+          workers: [{ dispatchId: 'ctx_pty', state: 'working', liveness: 'live', terminal: 'term_pty' }],
+          workerDetails: { ctx_pty: { dispatch: { processIncarnation: 'pty:123' }, worker: { effects: [] } } },
+        }),
+      ),
+      'orphan_downstream_chat',
+    ).length,
+    1,
+    'a PTY Worker does not paralyze other Bots',
+  )
+  // A handed-on unverifiable history row is settled, not an active guard.
+  assert.equal(
+    bySubKind(
+      scan(
+        reaperBase({
+          workers: [{ dispatchId: 'ctx_ho', state: 'succeeded', liveness: 'unverifiable' }],
+          workerDetails: { ctx_ho: { handedOnTo: 'ctx_next' } },
+        }),
+      ),
+      'orphan_downstream_chat',
+    ).length,
+    1,
+    'a handed-on unverifiable Worker is skipped',
+  )
+  // A historical unverifiable Worker whose original chat left the known list must not block others.
+  assert.equal(
+    bySubKind(
+      scan(
+        reaperBase({
+          workers: [{ dispatchId: 'ctx_gone', state: 'succeeded', liveness: 'unverifiable' }],
+          workerDetails: { ctx_gone: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-gone' }] } } },
+        }),
+      ),
+      'orphan_downstream_chat',
+    ).length,
+    1,
+    'an unverifiable Worker mapped only to an unknown chat is skipped',
+  )
+  // A harmless abandoned/retained residual (identity_unproven, no active worktree agent) is skipped.
+  assert.equal(
+    bySubKind(
+      scan(
+        reaperBase({
+          workers: [
+            {
+              dispatchId: 'ctx_ab',
+              state: 'abandoned',
+              liveness: 'unverifiable',
+              terminalState: 'retained',
+              retainedReason: 'identity_unproven',
+            },
+          ],
+          workerDetails: { ctx_ab: { worker: { effects: [] } } },
+        }),
+      ),
+      'orphan_downstream_chat',
+    ).length,
+    1,
+    'a harmless abandoned residual is skipped',
+  )
+  // Missing detail with a truncated `worker-show` budget is the one conservative whole-round skip.
+  assert.deepEqual(
+    bySubKind(
+      scan(
+        reaperBase({
+          workers: [{ dispatchId: 'ctx_live', state: 'working', liveness: 'live' }],
+          workerDetails: {},
+          workerDetailsTruncated: true,
+        }),
+      ),
+      'orphan_downstream_chat',
+    ),
+    [],
+  )
+  // Without truncation, the missing detail must not block other Bots either.
+  assert.equal(
+    bySubKind(
+      scan(
+        reaperBase({
+          workers: [{ dispatchId: 'ctx_live', state: 'working', liveness: 'live' }],
+          workerDetails: {},
+        }),
+      ),
+      'orphan_downstream_chat',
+    ).length,
+    1,
+  )
+  assert.equal(orphan(), 1)
+})
+
+test('P1-R1: a Bot-owned active Worker we cannot pin to a chat skips only that Bot', () => {
+  const target = reaperBase({
+    bots: [
+      { id: 'bot-orch', name: 'Orch' },
+      { id: 'bot-pm', name: 'PM' },
+      { id: 'bot-other', name: 'Other' },
+    ],
+    chats: [
+      { id: 'chat-root', lastActivityAt: NOW - HOUR },
+      { id: 'chat-orphan', lastActivityAt: NOW - 5 * HOUR },
+      { id: 'chat-other', lastActivityAt: NOW - 5 * HOUR },
+    ],
+    chatBotIds: { 'chat-root': 'bot-orch', 'chat-orphan': 'bot-pm', 'chat-other': 'bot-other' },
+    itemsByBot: { 'bot-pm': [], 'bot-other': [] },
+    workers: [{ dispatchId: 'ctx_owned', state: 'working', liveness: 'live' }],
+    workerDetails: {},
+    dispatchOwners: {
+      ctx_owned: {
+        dispatchId: 'ctx_owned',
+        botId: 'bot-pm',
+        botName: 'PM',
+        chatId: null,
+        chatOpen: false,
+        rootChatId: null,
+      },
+    },
+  })
+  const alerts = bySubKind(scan(target), 'orphan_downstream_chat')
+  assert.deepEqual(
+    alerts.map((alert) => alert.targetChatId),
+    ['chat-other'],
+    'only the owning Bot is skipped; other Bots still reap their orphans',
+  )
 })

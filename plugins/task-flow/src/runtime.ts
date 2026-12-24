@@ -23,6 +23,7 @@ import {
   advanceCleanup,
   classifyCloseRefusal,
   closeCandidatesFor,
+  CLEANING_HARD_TIMEOUT_MS,
   executeCleanup,
   inspectCleanup,
   type BotTarget,
@@ -78,6 +79,7 @@ import {
 import {
   createExecFile,
   createOrcaCli,
+  leaksInternalPathOrCommand,
   pathPresenceOf,
   type ActiveTerminalIdentity,
   type ExecFileFn,
@@ -110,6 +112,7 @@ import {
   applyWatchdogState,
   buildDelegationToOrchestrator,
   collectWatchdogInput,
+  isAutoHandledAlert,
   planWatchdogActions,
   pruneWatchdogState,
   scanWatchdog,
@@ -1342,6 +1345,13 @@ function mergeWatchdogState(
       delete next.softHint
       changed = true
     }
+    // A-class real-failure streak: only a watchdog cycle ever writes it (serialized), so the planned
+    // value wins over a concurrent refresh.
+    if ((entry.realFailures ?? 0) !== (before?.realFailures ?? 0)) {
+      if (entry.realFailures === undefined) delete next.realFailures
+      else next.realFailures = entry.realFailures
+      changed = true
+    }
     if (!changed) continue
     merged[id] = next
   }
@@ -1523,12 +1533,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** The last `worker-list` rows and their details, to attribute active Workers to a chat. */
   let lastWorkers: RawWorker[] = []
   let lastWorkerDetails: Record<string, RawWorkerShow> = {}
+  /** Whether last round's 12-row `worker-show` budget dropped details the Reaper needs to fail safe. */
+  let lastWorkerDetailsTruncated = false
   /** The last `agents.list` rows: a closeout chat with a `working` agent has not reported yet. */
   let lastAgents: RawAgent[] = []
   /** Bots whose most recent `bot item list` fetch failed: their chats' items are「未知」, never「零」. */
   let lastItemsUnknownBots = new Set<string>()
   /** The last `orchestration inbox` rows, so root auto-close waits for unread mail to clear. */
   let lastInbox: RawInboxMessage[] = []
+  /** The last merged binding rows (storage + legacy Markdown), so guards read live bindings. */
+  let lastBindings: BindingRow[] = []
   /** Cards whose retryCloseChats RPC is already in flight, so double clicks never race. */
   const retryingCloseCards = new Set<string>()
   /** Serialized storage writes, so a slow earlier persist never overwrites a newer state. */
@@ -1537,6 +1551,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let mcpWriteChain: Promise<void> = Promise.resolve()
   /** The last normalized state per agent/session, so a repeated heartbeat is not mistaken for activity. */
   const lastAgentState = new Map<string, string>()
+  /** Per-chat backoff for the reclaimed-card residual backfill, so a refusal never re-spams every 15s. */
+  const reclaimedBackfillCooldown = new Map<string, number>()
   let lastTrees = new Map<string, GraphResult['trees'][number]>()
   let timer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -1621,7 +1637,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (deps.cli) return deps.cli
     if (!cli || cliSelector !== settings.orcaCli) {
       cliSelector = settings.orcaCli
-      cli = createOrcaCli({ orcaCli: settings.orcaCli, env, onWarning: (message) => noteWarning(message) })
+      cli = createOrcaCli({
+        orcaCli: settings.orcaCli,
+        env,
+        onWarning: (message) => noteWarning(message),
+        onLog: (message) => orca.log(`task-flow: ${message}`),
+      })
     }
     return cli
   }
@@ -1981,17 +2002,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     for (const [cardId, cardState] of Object.entries(stored.cards)) {
       const cleanup = cardState.cleanup
       if (!cleanup || (cleanup.state !== 'closing_out' && cleanup.state !== 'cleaning')) continue
+      // Within the initial cleanup window force `--all` so a just-closed chat is seen; once a card has
+      // been stuck past the old hard window, drop back to normal polling (and let the Watchdog / Reaper
+      // cadence review it) instead of an `--all` fetch storm every 15s.
+      const forceAll =
+        cleanup.state === 'closing_out' || now() - cleanup.startedAt <= CLEANING_HARD_TIMEOUT_MS
       const tree = lastTrees.get(cardId)
       for (const node of tree?.nodes ?? []) {
         if (node.botId) {
           activeBotIds.add(node.botId)
-          cleanupBotIds.add(node.botId)
+          if (forceAll) cleanupBotIds.add(node.botId)
         }
         const chatId = normalizeSessionId(node.chatId)
         const owner = chatId ? botByChatId(chatId) : null
         if (owner) {
           activeBotIds.add(owner)
-          cleanupBotIds.add(owner)
+          if (forceAll) cleanupBotIds.add(owner)
         }
       }
       const relatedChats = [
@@ -2003,7 +2029,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const owner = id ? botByChatId(id) : null
         if (owner) {
           activeBotIds.add(owner)
-          cleanupBotIds.add(owner)
+          if (forceAll) cleanupBotIds.add(owner)
         }
       }
     }
@@ -2106,13 +2132,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // Running workers (for `observation.agentWait`) and quota-interrupted workers rank first; a
     // handed-on terminal needs no probe because `worker-list --full` already carries its projection.
     const quotaDispatchIds = quotaPriorityDispatchIds(inbox, workers)
-    const baseDispatches = orderDispatchesForDetails({
+    const detailOrder = orderDispatchesForDetails({
       itemsByBot,
       workers,
       cachedDispatchIds: effectiveCachedDispatchIds,
       retainedSessionChatIds,
       priorityDispatchIds: quotaDispatchIds,
-    }).slice(0, MAX_WORKER_DETAILS)
+    })
+    lastWorkerDetailsTruncated = detailOrder.length > MAX_WORKER_DETAILS
+    const baseDispatches = detailOrder.slice(0, MAX_WORKER_DETAILS)
     const detailDispatches = [...new Set(baseDispatches)]
     // Serve everything we can from cache first. A stale handoff entry is bypassed and re-probed; a
     // settled detail never changes, and a live one is reused for the 60s TTL unless its state moved on.
@@ -2532,6 +2560,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         itemsByBot: input.itemsByBot,
         workByBot: input.workByBot,
         worktreePsFailed: probeFailures.worktreePs === true,
+        probeFailures,
+        workerDetailsTruncated: lastWorkerDetailsTruncated,
       }),
       { now: now(), staleHours: settings.watchdogStaleHours },
     )
@@ -2646,6 +2676,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastWorkByBot = input.workByBot
     lastAgents = input.agents
     lastInbox = input.inbox
+    lastBindings = input.bindings
     lastItemsUnknownBots = itemsUnknownBots
     lastWorkers = input.workers
     lastWorkerDetails = input.workerDetails
@@ -2885,6 +2916,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** Attempts `bot chats close` for the given chats, grouped by owning Bot. */
   const closeChatsForIds = async (
     chatIds: readonly string[],
+    options?: { priority?: 'interactive' | 'background' },
   ): Promise<{ supported: boolean; results: Record<string, CloseChatOutcome>; error?: string }> => {
     const client = getCli()
     if (client.closeChatsSupported?.() === false) {
@@ -2910,7 +2942,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       byBot.set(botId, list)
     }
     for (const [botId, ids] of byBot) {
-      const result = await client.closeChats(botId, ids)
+      const result = await client.closeChats(botId, ids, options)
       if (!result.supported) return { supported: false, results }
       if (!result.ok) {
         for (const id of ids) {
@@ -3155,6 +3187,88 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 },
                 expectedCleanup: state.cleanup,
               })
+            }
+          }
+        }
+        // P1-2/P1-R3: a reclaimed card must not permanently skip its residual downstream, but this
+        // 15s `advanceCleanups` path must never steal an interactive CLI slot, hammer a refused chat,
+        // or bypass guards ⑤/⑥. Re-check `pendingChatIds` with Condition B (zero open Items, zero
+        // live Workers, no working Agent; unknown items never count as zero), skip unread / actively
+        // bound chats, close at `background` priority with a per-chat cooldown, persist the removal on
+        // success, and leave anything unsettled to the 4h `chatAlerts` / full-scan Reaper cadence.
+        const reclaimedTree = lastTrees.get(card.cardId)
+        const pending = state.cleanup.pendingChatIds ?? []
+        if (reclaimedTree && pending.length > 0 && getCli().closeChatsSupported?.() !== false) {
+          const at = now()
+          const unreadBackfill = new Set<string>()
+          for (const message of lastInbox) {
+            if ((message.read ?? 1) !== 0) continue
+            for (const handle of [message.to_handle, message.from_handle]) {
+              const id = normalizeSessionId(handle ?? '')
+              if (id) unreadBackfill.add(id)
+            }
+          }
+          const boundBackfill = new Set<string>()
+          for (const binding of lastBindings) {
+            if ((binding.status ?? '').trim().toLowerCase() === 'released') continue
+            for (const raw of [binding.targetChatId, binding.sessionId]) {
+              const id = normalizeSessionId(raw ?? '')
+              if (id) boundBackfill.add(id)
+            }
+          }
+          const residualFacts = chatCleanupFactsOf({
+            tree: reclaimedTree,
+            chatsByBot: lastChatsByBot,
+            itemsByBot: lastItemsByBot,
+            workers: lastWorkers,
+            workerDetails: lastWorkerDetails,
+            agents: lastAgents,
+            unknownItemBots: lastItemsUnknownBots,
+            extraChatIds: pending,
+          })
+          const residualCandidates = closeCandidatesFor({
+            pendingChatIds: pending,
+            chatsClosed: closedMap,
+            chatFacts: residualFacts,
+            startedAt: state.cleanup.startedAt,
+            now: at,
+          }).filter(
+            (chatId) =>
+              !unreadBackfill.has(chatId) &&
+              !boundBackfill.has(chatId) &&
+              (reclaimedBackfillCooldown.get(chatId) ?? 0) <= at,
+          )
+          if (residualCandidates.length > 0) {
+            const attempt = await closeChatsForIds(residualCandidates, { priority: 'background' })
+            if (!attempt.supported) {
+              noteCloseUnsupported()
+            } else {
+              const closedChatIds = Object.values(attempt.results)
+                .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed')
+                .map((outcome) => outcome.chatId)
+              for (const chatId of residualCandidates) {
+                if (closedChatIds.includes(chatId)) reclaimedBackfillCooldown.delete(chatId)
+                else reclaimedBackfillCooldown.set(chatId, at + WATCHDOG_COOLDOWN_MS)
+              }
+              if (closedChatIds.length > 0) {
+                if (markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
+                  bindingsChanged = true
+                }
+                const pendingEntry = pendingCards.get(card.cardId)
+                const latestCard = pendingEntry?.nextState ?? cardState(card.cardId)
+                if (latestCard.cleanup && sameCleanup(latestCard.cleanup, state.cleanup)) {
+                  const remaining = (latestCard.cleanup.pendingChatIds ?? []).filter(
+                    (raw) => !closedChatIds.includes(normalizeSessionId(raw) ?? raw),
+                  )
+                  pendingCards.set(card.cardId, {
+                    nextState: {
+                      ...latestCard,
+                      cleanup: { ...latestCard.cleanup, pendingChatIds: remaining, updatedAt: now() },
+                    },
+                    expectedCleanup: state.cleanup,
+                  })
+                }
+              }
             }
           }
         }
@@ -4501,7 +4615,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ok: false,
           refused: true,
           retryable: classified.retryable,
-          reason: outcome.reason ?? '',
+          // P0-3: never carry a raw path / CLI command line onward in the refusal reason.
+          reason:
+            outcome.reason && !leaksInternalPathOrCommand(outcome.reason) ? outcome.reason : '',
           message: classified.message,
         }
       })
@@ -4612,7 +4728,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!action.chatId || !action.bot) {
           return { delivered: false, message: '自动关闭会话缺少目标会话或 Bot，已跳过' }
         }
-        const result = await client.closeChats(action.botId ?? action.bot, [action.chatId])
+        // Background priority: the Orphan Reaper must never steal an interactive CLI slot from the board.
+        const result = await client.closeChats(action.botId ?? action.bot, [action.chatId], { priority: 'background' })
         if (!result.supported) {
           noteCloseUnsupported()
           return { delivered: false, message: '当前 Orca 版本不支持自动关闭会话，已保留该会话' }
@@ -4722,6 +4839,59 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!sentDown.ok) return { delivered: false, message: `发送降级纠偏失败：${sentDown.message}` }
         return { delivered: true, message: `已通知编排 Bot 并向下游 ${actionBot} 发送降级纠偏` }
       }
+      case 'release_binding': {
+        // A stale binding points at a chat the plugin owns a row for: releasing it is a local storage
+        // operation, so the finding is handled silently without mailing anyone. A legacy markdown row
+        // is masked by writing a `released` tombstone under the same (sessionId, targetChatId) key.
+        const targetId = normalizeSessionId(action.targetChatId) ?? action.targetChatId.trim().toLowerCase()
+        if (!targetId) {
+          return { delivered: false, message: '失效绑定缺少目标会话，已跳过' }
+        }
+        const matchesTarget = (chatId: string): boolean =>
+          (normalizeSessionId(chatId) ?? chatId.trim().toLowerCase()) === targetId
+        const exists = stored.bindings.some((binding) => matchesTarget(binding.targetChatId))
+        if (exists) {
+          const changed = markBindingsReleased({ chatIds: [action.targetChatId], mode: 'both' })
+          if (changed) await persist()
+        } else if (action.sessionId) {
+          const session = normalizeSessionId(action.sessionId) ?? action.sessionId.trim()
+          stored = {
+            ...stored,
+            bindings: trimBindings([
+              ...stored.bindings,
+              {
+                sessionId: session,
+                targetChatId: action.targetChatId,
+                targetBot: action.targetBot || 'unknown',
+                status: 'released',
+                updatedAt: now(),
+              },
+            ]),
+          }
+          await persist()
+        }
+        return { delivered: true, message: `已静默解除指向已关闭会话 ${action.targetChatId} 的失效绑定` }
+      }
+      case 'relay_reply': {
+        // A quiet `status` note to the orchestrator: it relays the reply to the owner, but no orchestration
+        // task / card is opened for it, so this stays zero-disturbance.
+        const sent = await client.sendHandoff({
+          bot: action.bot,
+          ...(action.chat ? { chat: action.chat } : {}),
+          subject: action.subject,
+          body: action.body,
+          type: 'status',
+        })
+        return sent.ok
+          ? { delivered: true, message: `已静默转达下游回信给编排 Bot ${action.bot}` }
+          : { delivered: false, message: sent.message }
+      }
+      case 'log': {
+        // A silently-handled finding with no CLI action (e.g. a reclaimable Worker left to Orca
+        // autoReleaseAt): one `orca.log` line, never a visible surface. `message: null` avoids a dupe log.
+        orca.log(`task-flow: ${action.message}（告警 ${action.alertId}）`)
+        return { delivered: true, message: null }
+      }
       default:
         return { delivered: true, message: null }
     }
@@ -4806,12 +4976,31 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       })
 
       const failures = new Map<string, { message: string; kind: WatchdogAction['kind'] }>()
+      /** A-class targets whose silent action genuinely landed this cycle: clears their failure streak. */
+      const deliveredAlerts = new Set<string>()
       /** Settled non-successes (a retained terminal): converged, never retried into a fake breaker. */
       const retainedAlerts = new Map<string, { message: string; reason: string }>()
       /** Light non-locking backoffs (a viewed tab): shown as an info hint and retried after cooldown. */
       const deferredAlerts = new Map<string, { message: string; reason: string }>()
+      // The Orphan Reaper may queue up to REAPER_MAX_PER_ROUND closes: cap a round at 60s wall-clock so a
+      // slow CLI never blocks the whole cycle; the remainder simply continues on the next round.
+      const reapDeadline = now() + 60_000
+      let reapBudgetLogged = false
       for (const action of plan.actions) {
         if (disposed) break
+        if (action.kind === 'auto_close_chat' && now() > reapDeadline) {
+          // The plan already booked `attempts`/`lastDispatchedAt` for this close before it ran; roll
+          // it back to the persisted baseline, otherwise an unexecuted close would be persisted as
+          // dispatched and locked behind the 15-minute cooldown instead of continuing next round.
+          const previous = state[action.alertId]
+          if (previous) plan.state[action.alertId] = previous
+          else delete plan.state[action.alertId]
+          if (!reapBudgetLogged) {
+            reapBudgetLogged = true
+            orca.log('task-flow: 本轮达 60s 预算，剩余自动关闭交由下轮续扫')
+          }
+          continue
+        }
         // The owner notification that pairs with a refused escalation would otherwise fire every
         // cycle without anything ever being delivered: skip it when its alert's mail did not leave.
         if (
@@ -4831,6 +5020,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (action.kind === 'auto_delegate') delegatingAlerts.add(action.alertId)
         try {
           const result = await runWatchdogAction(action)
+          if (result.delivered && !result.retained && !result.deferred) {
+            deliveredAlerts.add(action.alertId)
+            if (result.message) orca.log(`task-flow: ${result.message}（告警 ${action.alertId}）`)
+          }
           if (result.retained) {
             retainedAlerts.set(action.alertId, {
               message: result.message ?? 'Worker 终端被 Orca 保留，未释放',
@@ -4878,7 +5071,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             lastActionMessage: info.message,
           }
         }
-        noteWarning(info.message)
+        // A-class findings are zero-disturbance: their failures/retentions go to orca.log only, never noteWarning.
+        if (!prior || !isAutoHandledAlert(prior)) noteWarning(info.message)
         orca.log(`task-flow: ${info.message}（告警 ${alertId}）`)
       }
       // A viewed tab is not a permanent lock: roll back the attempt count, back off for one cooldown,
@@ -4956,8 +5150,34 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const warning = permanent
           ? `健康巡检自动处置目标不可达，已按退避重试：${error}`
           : `健康巡检自动处置未送达：${error}`
-        noteWarning(warning)
+        // A-class findings never surface a warning to the board: orca.log only.
+        if (!prior || !isAutoHandledAlert(prior)) noteWarning(warning)
         orca.log(`task-flow: ${warning}（告警 ${alertId}）`)
+      }
+      // Track the A-class real-failure streak: a delivered silent action clears it, a genuine
+      // non-delivery increments it (retained / looking / already deferrals never reach `failures`).
+      // At the threshold the next scan/apply degrades the finding to a low-noise `info` hint.
+      for (const alertId of deliveredAlerts) {
+        const current = plan.state[alertId] ?? state[alertId]
+        if (current) plan.state[alertId] = { ...current, realFailures: 0 }
+      }
+      for (const [alertId] of failures) {
+        const base = plan.state[alertId] ?? state[alertId]
+        const prior = alerts.find((alert) => alert.id === alertId)
+        const prevFailures = state[alertId]?.realFailures ?? 0
+        if (base) {
+          plan.state[alertId] = { ...base, realFailures: prevFailures + 1 }
+        } else if (prior && isAutoHandledAlert(prior)) {
+          // First-ever failure for an A-class target: the failure loop above deleted the planned entry
+          // and `state` has no entry yet, so without this it would drop the 1st failure and realFailures
+          // would never reach the N=3 degrade threshold. Build the minimal persisted entry here.
+          plan.state[alertId] = {
+            signature: watchdogSignature(prior),
+            attempts: 0,
+            kind: prior.kind,
+            realFailures: prevFailures + 1,
+          }
+        }
       }
       if (disposed) {
         return { ok: false, message: '插件已停止，巡检结果未落盘', watchdog: watchdogNowView() }

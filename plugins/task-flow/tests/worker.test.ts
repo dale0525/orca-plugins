@@ -86,11 +86,13 @@ type FakeState = {
   /** Per-dispatch `worker-release` answers; a missing dispatch defaults to `released`. */
   releaseResults: Record<string, WorkerReleaseResult>
   /** Every `bot chats close` call, so tests can assert the 0.6 cleanup chain reached it. */
-  closeChatsCalls: { botId: string; chatIds: string[] }[]
+  closeChatsCalls: { botId: string; chatIds: string[]; priority?: string }[]
   /** Per-chat `bot chats close` answers; a missing chat defaults to `closed`. */
   closeChatOutcomes: Record<string, { status: 'closed' | 'already-closed' | 'refused'; reason?: string }>
   /** False simulates an older Orca whose CLI has no `bot chats close`. */
   closeChatsSupported: boolean
+  /** Optional side-effect hook fired on every `bot chats close` (e.g. advance an injected clock). */
+  onCloseChats?: (botId: string, chatIds: string[]) => void
   closeChatsError: string | null
   handoffs: HandoffInput[]
   /** When set, every `sendHandoff` fails the way the CLI does without a sender terminal. */
@@ -363,8 +365,9 @@ function fakeCli(target: FakeState): OrcaCli {
     closeChatsSupported() {
       return target.closeChatsSupported
     },
-    async closeChats(botId, chatIds) {
-      target.closeChatsCalls.push({ botId, chatIds: [...chatIds] })
+    async closeChats(botId, chatIds, options) {
+      target.closeChatsCalls.push({ botId, chatIds: [...chatIds], priority: options?.priority })
+      target.onCloseChats?.(botId, [...chatIds])
       if (!target.closeChatsSupported) {
         return { ok: false, supported: false, chats: [], error: 'unknown command: bot chats close' }
       }
@@ -1568,7 +1571,7 @@ test('the snapshot carries a quiet health watchdog view when nothing is wrong', 
   }
 })
 
-test('a reclaimable worker is released by the watchdog without mailing anyone', async () => {
+test('a reclaimable worker is left to Orca autoReleaseAt and never force-released', async () => {
   const target = state()
   target.workers = [
     {
@@ -1586,18 +1589,22 @@ test('a reclaimable worker is released by the watchdog without mailing anyone', 
     await settle(worker)
     const result = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(result.ok, true)
-    assert.deepEqual(target.releases, ['ctx_pm'])
+    assert.deepEqual(target.releases, [], 'the plugin never spawns worker-release for a reclaimable Worker')
     assert.equal(target.handoffs.length, 0, 'a safe release needs no orchestrator round trip')
-    // The worker was auto-released, so it is handled: it must not clutter the drawer or the pill.
-    assert.equal(result.watchdog.alerts.length, 0, 'a released worker is hidden from the drawer')
+    // The worker is left to Orca autoReleaseAt: it must not clutter the drawer or the pill.
+    assert.equal(result.watchdog.alerts.length, 0, 'a reclaimable worker is hidden from the drawer')
     assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 })
+    assert.ok(
+      worker.logs.some((line) => line.includes('ctx_pm') && line.includes('autoReleaseAt')),
+      'the silent hand-off to Orca autoReleaseAt is logged',
+    )
     // The attempt is still persisted, so a still-broken finding can escalate after its cooldown.
     const persisted = Object.values(worker.host.data().storage)[0] as {
       watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
     }
     const history = Object.values(persisted.watchdog ?? {})[0]
-    assert.equal(history?.attempts, 1, 'the silent release is recorded in history')
-    assert.equal(typeof history?.lastDispatchedAt, 'number', 'the release starts the cooldown')
+    assert.equal(history?.attempts, 1, 'the silent log action is recorded in history')
+    assert.equal(typeof history?.lastDispatchedAt, 'number', 'the action starts the cooldown')
   } finally {
     await worker.deactivate()
   }
@@ -4589,7 +4596,7 @@ test('a Fast Poll keeps closed item history but never a stale open item', () => 
   assert.deepEqual(merged.map((item) => item.uid), ['i-open', 'i-done'], 'fresh open wins; closed history kept; a stale open row is dropped')
 })
 
-test('a stale_binding survives a Fast Poll even though `bot chats` hides closed sessions', async () => {
+test('a stale_binding on a closed chat is discovered by the full scan and released silently', async () => {
   const target = state()
   const home = target.worktrees.find((worktree) => worktree.botHome === true)
   assert.ok(home)
@@ -4602,22 +4609,30 @@ test('a stale_binding survives a Fast Poll even though `bot chats` hides closed 
     closed: true,
   })
   target.bindings = [{ sessionId: 'chat-root', status: 'active', targetChatId: 'chat-old', subject: '旧任务' }]
-  const { worker, runtime } = await mount(target)
+  const { worker } = await mount(target)
   try {
     await settle(worker)
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
-    let snapshot = await worker.request('taskflow.getSnapshot', {})
+    const cycle = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(cycle.ok, true)
+    // The full scan reads closed chats, even one `bot chats` would hide from a normal list.
     assert.ok(
-      snapshot.watchdog.alerts.some((alert) => alert.subKind === 'stale_binding'),
-      'the Full Scan finds the binding that still points at a closed chat',
+      Object.keys(storedWatchdog(worker)).some((id) => id.includes('stale_binding')),
+      'the full scan finds the binding that still points at a closed chat',
     )
-
-    await settlePolls(target)
-    await runtime()?.refresh()
-    snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.ok(
-      snapshot.watchdog.alerts.some((alert) => alert.subKind === 'stale_binding'),
-      'the Fast Poll keeps the closed chat, so the stale-binding history is not lost',
+    // A-class: the stale binding is handled silently and never shows in the drawer.
+    assert.equal(
+      cycle.watchdog.alerts.some((alert) => alert.subKind === 'stale_binding'),
+      false,
+      'the A-class stale binding never shows in the drawer',
+    )
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      bindings?: { targetChatId: string; status: string }[]
+    }
+    assert.equal(
+      persisted.bindings?.find((binding) => binding.targetChatId === 'chat-old')?.status,
+      'released',
+      'the autonomous handler released the binding straight from plugin storage',
     )
   } finally {
     await worker.deactivate()
@@ -6891,7 +6906,7 @@ test('the heartbeat returns the cached published signature without re-serializin
   }
 })
 
-test('the scheduled watchdog cycle reuses static caches but full-scans closed chats and still releases a reclaimable worker', async (t) => {
+test('the scheduled watchdog cycle reuses static caches but full-scans closed chats and still handles a reclaimable worker', async (t) => {
   const target = state()
   target.workers = [
     {
@@ -6939,13 +6954,14 @@ test('the scheduled watchdog cycle reuses static caches but full-scans closed ch
       return Object.keys(persisted?.watchdog ?? {}).some((id) => id.includes('stale_binding'))
     }
     const deadline = Date.now() + 3000
-    while (
-      (target.releases.length === 0 || !persistedHasStaleBinding()) &&
-      Date.now() < deadline
-    ) {
+    while (!persistedHasStaleBinding() && Date.now() < deadline) {
       await new Promise<void>((resolve) => realSetTimeout(resolve, 10))
     }
-    assert.deepEqual(target.releases, ['ctx_pm'], 'the scheduled scan still detects and releases the reclaimable worker')
+    assert.deepEqual(
+      target.releases,
+      [],
+      'a reclaimable worker is left to Orca autoReleaseAt, never force-released',
+    )
     assert.ok(persistedHasStaleBinding(), 'the scheduled full scan found the stale binding on a closed chat')
     assert.equal(target.botListCalls, botListBefore, 'the scheduled watchdog reuses the cached bot list')
     assert.equal(target.repoListCalls, repoListBefore, 'the scheduled watchdog reuses the cached project list')
@@ -7175,8 +7191,13 @@ test('a scheduled watchdog scan reuses static TTL caches, full-scans closed chat
     assert.equal(target.repoListCalls, repoListBefore, 'an unexpired project list cache is reused')
     assert.ok(target.probedPaths.includes('/repo/.worktrees/pm'), 'the expired Git probe is refreshed')
     assert.ok(
+      Object.keys(storedWatchdog(worker)).some((id) => id.includes('stale_binding')),
+      'the watchdog full scan reads closed chats and finds the stale binding (handled silently)',
+    )
+    assert.equal(
       result.watchdog.alerts.some((alert) => alert.subKind === 'stale_binding'),
-      'the watchdog full scan reads closed chats and finds the stale binding',
+      false,
+      'the A-class stale binding never shows in the drawer',
     )
   } finally {
     await worker.deactivate()
@@ -7418,7 +7439,7 @@ test('scenario 9: 20 handed_on workers read from worker-list --full raise no tru
   }
 })
 
-test('a retained worker-release answer is never booked as success and never fakes the 2-strike breaker', async () => {
+test('a reclaimable worker is never force-released: left to Orca autoReleaseAt and kept out of warnings', async () => {
   const target = state()
   target.itemsByBot = { 'bot-orch': [], 'bot-pm': [], 'bot-closeout': [] }
   target.workers = [
@@ -7442,76 +7463,85 @@ test('a retained worker-release answer is never booked as success and never fake
     await settle(worker)
     const first = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(first.ok, true)
-    assert.deepEqual(target.releases, ['ctx_pm'])
-    const alert = first.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm')
-    assert.ok(alert, 'a retained terminal stays visible instead of pretending to be handled')
-    assert.notEqual(alert?.status, 'auto_dispatched')
-    assert.notEqual(alert?.status, 'circuit_broken')
-    assert.match(alert?.lastActionMessage ?? '', /retained/)
-    assert.match(alert?.lastActionMessage ?? '', /identity_unproven/)
-    assert.match(alert?.humanHint ?? '', /已停止自动重复释放/)
-    const retainedEntry = storedWatchdog(worker)['worker_stalled_or_orphan:ctx_pm']
-    assert.equal(retainedEntry?.attempts ?? 0, 0)
-    assert.equal(retainedEntry?.escalatedAt, undefined)
-    assert.equal(retainedEntry?.retainedReason, 'identity_unproven')
-    assert.equal(typeof retainedEntry?.retainedSignature, 'string')
-
-    // A 15s refresh keeps the retained reason visible instead of wiping it.
-    const refreshed = await worker.request('taskflow.getSnapshot', { refresh: true })
-    const refreshedAlert = refreshed.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm')
-    assert.match(refreshedAlert?.lastActionMessage ?? '', /终端受平台保护处于保留态（identity_unproven）/)
-    assert.match(refreshedAlert?.humanHint ?? '', /已停止自动重复释放/)
-
-    // Inside the cooldown the same retained terminal is not hammered again.
-    const second = await worker.request('taskflow.runWatchdogNow', {})
-    assert.equal(target.releases.length, 1)
+    assert.deepEqual(target.releases, [], 'the plugin never spawns worker-release for a reclaimable Worker')
     assert.equal(
-      second.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'),
-      false,
+      first.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm'),
+      undefined,
+      'a reclaimable worker is hidden from the drawer',
     )
+    assert.ok(
+      worker.logs.some((line) => line.includes('ctx_pm') && line.includes('autoReleaseAt')),
+      'the silent hand-off to Orca autoReleaseAt is logged',
+    )
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: false })
+    assert.equal(
+      snapshot.warnings.some((line) => line.includes('ctx_pm')),
+      false,
+      'no warning is surfaced for a silently handled reclaimable Worker',
+    )
+    const refreshed = await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      refreshed.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm'),
+      undefined,
+      'the reclaimable worker stays hidden across a refresh',
+    )
+    // Cycles later it still never force-releases and never trips a breaker / notification.
+    clock.value += 16 * 60_000
+    const later = await worker.request('taskflow.runWatchdogNow', {})
+    assert.deepEqual(target.releases, [])
+    assert.equal(later.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'), false)
+    assert.equal(worker.host.callsOf('notifications.show').length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
 
-    // After the cooldown the unchanged retained state still converges: no repeated release spawns.
+test('an A-class finding degrades to info only after three real failures; looking never counts', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.workers[0]!.startedAt = NOW - 30 * 60 * 60 * 1000
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30 * 60 * 60 * 1000, home: false, closed: false },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const alertId = 'orphan_chat_or_item:orphan_downstream_chat:chat-pm'
+    // A `looking` refusal is a deferred backoff, never a failure: realFailures stays 0.
+    target.closeChatOutcomes['chat-pm'] = { status: 'refused', reason: 'Someone is looking at it.' }
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(storedWatchdog(worker)[alertId]?.realFailures ?? 0, 0, 'looking does not count as a failure')
+    // Now genuine failures: realFailures increments 1 -> 2 while staying hidden, then 3 degrades to info.
+    target.closeChatsError = 'boom'
+    for (const expected of [1, 2]) {
+      clock.value += 16 * 60_000
+      const cycle = await worker.request('taskflow.runWatchdogNow', {})
+      assert.equal(storedWatchdog(worker)[alertId]?.realFailures, expected)
+      assert.equal(cycle.watchdog.alerts.some((alert) => alert.id === alertId), false, `still hidden at realFailures=${expected}`)
+    }
     clock.value += 16 * 60_000
     const third = await worker.request('taskflow.runWatchdogNow', {})
-    assert.equal(target.releases.length, 1, 'the same retained state is never re-released every 15 minutes')
-    assert.equal(storedWatchdog(worker)['worker_stalled_or_orphan:ctx_pm']?.attempts ?? 0, 0)
-    assert.equal(
-      third.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'),
-      false,
-      'a retained terminal can never trip the breaker',
-    )
-    assert.match(
-      third.watchdog.alerts.find((entry) => entry.dispatchId === 'ctx_pm')?.lastActionMessage ?? '',
-      /已停止自动重复释放/,
-    )
-
-    // A manual retry clears the retained marker and tries once more.
-    const alertId = 'worker_stalled_or_orphan:ctx_pm'
-    const retried = await worker.request('taskflow.triggerWatchdogAction', { alertId })
-    assert.equal(target.releases.length, 2, 'a manual retry is an explicit instruction')
-    assert.equal(retried.ok, false, 'the release is still retained, so the retry reports the real reason')
-    assert.match(retried.message, /retained/)
-    assert.equal(storedWatchdog(worker)[alertId]?.retainedReason, 'identity_unproven')
-
-    // A real state-signature change allows automatic release again once the cooldown passes.
-    target.workers[0]!.retainedReason = 'user_kept'
-    await worker.request('taskflow.getSnapshot', { refresh: true })
-    clock.value += 16 * 60_000
-    const changed = await worker.request('taskflow.runWatchdogNow', {})
-    assert.equal(target.releases.length, 3)
-    assert.equal(
-      changed.watchdog.alerts.some((entry) => entry.status === 'circuit_broken'),
-      false,
-    )
-    assert.equal(worker.host.callsOf('notifications.show').length, 0)
-
-    // A manual retry whose release finally succeeds clears the retained markers from history.
-    target.releaseResults = { ctx_pm: { ok: true, state: 'released' } }
-    const released = await worker.request('taskflow.triggerWatchdogAction', { alertId })
-    assert.equal(released.ok, true)
-    assert.equal(target.releases.length, 4)
-    assert.equal(storedWatchdog(worker)[alertId]?.retainedReason, undefined)
-    assert.equal(storedWatchdog(worker)[alertId]?.retainedSignature, undefined)
+    assert.equal(storedWatchdog(worker)[alertId]?.realFailures, 3)
+    const hint = third.watchdog.alerts.find((alert) => alert.id === alertId)
+    assert.ok(hint, 'after 3 real failures it degrades to a visible info hint')
+    assert.equal(hint?.severity, 'info')
+    assert.equal(third.watchdog.counts.total, 0, 'info never counts toward total')
+    assert.equal(worker.host.callsOf('notifications.show').length, 0, 'A-class never notifies')
   } finally {
     await worker.deactivate()
   }
@@ -8472,13 +8502,15 @@ test('watchdog auto_close_chat shows a gentle looking hint and closes on a later
     const first = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(first.ok, true)
     const hint = first.watchdog.alerts.find((alert) => alert.subKind === 'orphan_downstream_chat')
-    assert.ok(hint, 'the looking refusal stays visible as a gentle hint')
-    assert.equal(hint.severity, 'info')
-    assert.equal(hint.status, 'open')
-    assert.equal(hint.attempts, 0, 'looking never increments attempts')
-    assert.match(hint.lastActionMessage ?? '', /标签页正被查看/)
+    // P0-4: the looking backoff keeps `autoHandled` true, so it never enters the drawer / pill / mobile.
+    assert.equal(hint, undefined, 'the looking backoff stays hidden (autoHandled)')
     assert.equal(first.watchdog.counts.warning, 0)
     assert.equal(first.watchdog.counts.total, 0)
+    assert.equal(
+      first.watchdog.alerts.some((alert) => alert.subKind === 'orphan_downstream_chat'),
+      false,
+      'looking backoff never enters the view',
+    )
     const statusUpdates = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
     assert.equal(statusUpdates.at(-1)?.tone, 'neutral', 'a looking hint never raises a top-bar warning')
     const persisted = Object.values(worker.host.data().storage)[0] as {
@@ -8759,6 +8791,7 @@ test('structured bindings and decisions are capped and expired resolved decision
   assert.equal(trimmedDecisions[0]?.decisionId, 'recent-resolved')
 })
 
+
 /* ------------------------------------------------------------------ delivered downstream snapshot */
 
 test('a delivered downstream under an active binding is shown 已交付·待收尾, never 正在 已转交', async () => {
@@ -8895,4 +8928,336 @@ test('a planned keepalive with a fresh reply is delivered end-to-end; a stale re
   assert.equal(stale.lane, 'in_progress', 'a stale reply never folds a just-rebound chat into delivered')
   assert.equal(stale.delivered, false)
   assert.doesNotMatch(stale.cardActivity, /已交付·待收尾/)
+})
+
+test('the full-scan Orphan Reaper closes a settled detached old chat through closeChats and logs it', async () => {
+  const target = state()
+  target.chatsByBot['bot-pm'].push({
+    id: 'chat-orphan',
+    title: '旧孤儿',
+    lastActivityAt: NOW - 5 * 60 * 60 * 1000,
+    home: false,
+    closed: false,
+  })
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const cycle = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(cycle.ok, true)
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.chatIds.includes('chat-orphan')),
+      'the reaper silently closed the detached orphan through bot chats close',
+    )
+    assert.equal(
+      cycle.watchdog.alerts.some(
+        (alert) => alert.subKind === 'orphan_downstream_chat' && alert.targetChatId === 'chat-orphan',
+      ),
+      false,
+      'an A-class reaper close never shows in the drawer',
+    )
+    assert.ok(
+      worker.logs.some((line) => line.includes('chat-orphan') && /自动关闭|静默/.test(line)),
+      'the silent close leaves a clear plugin log line',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('the Orphan Reaper never closes a detached chat that still has an open Item', async () => {
+  const target = state()
+  target.chatsByBot['bot-pm'].push({
+    id: 'chat-busy',
+    title: '忙孤儿',
+    lastActivityAt: NOW - 5 * 60 * 60 * 1000,
+    home: false,
+    closed: false,
+  })
+  target.itemsByBot['bot-pm'].push({
+    uid: 'item-busy',
+    title: '还要做',
+    status: 'in_progress',
+    chat: { id: 'chat-busy' },
+  })
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(
+      target.closeChatsCalls.some((call) => call.chatIds.includes('chat-busy')),
+      false,
+      'a chat with an open Item is never reaped',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P0-3: a closeChats stderr with /Applications never leaks into snapshot.warnings (goes to orca.log)', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.workers[0]!.startedAt = NOW - 30 * 60 * 60 * 1000
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30 * 60 * 60 * 1000, home: false, closed: false },
+  ]
+  target.closeChatsError =
+    'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close --bot bot-pm'
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    const snapshot = await worker.request('taskflow.getSnapshot', { refresh: false })
+    assert.equal(
+      snapshot.warnings.some((line) => line.includes('/Applications') || line.includes('Command failed')),
+      false,
+      'raw CLI path/command never leaks into snapshot.warnings',
+    )
+    assert.ok(
+      worker.logs.some((line) => line.includes('/Applications')),
+      'the raw stderr is still logged to orca.log for diagnosis',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P0-1: the Reaper fails safe when bot item list fails (unknown items are never zero)', async () => {
+  const target = state()
+  target.chatsByBot['bot-pm'].push({
+    id: 'chat-orphan',
+    title: '旧孤儿',
+    lastActivityAt: NOW - 5 * 60 * 60 * 1000,
+    home: false,
+    closed: false,
+  })
+  target.itemsFailBots = ['bot-pm']
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(
+      target.closeChatsCalls.some((call) => call.chatIds.includes('chat-orphan')),
+      false,
+      'a failed bot item list makes the Reaper skip that bot',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P1-R2: the Reaper 60s budget rolls back skipped closes and retries them next round (no 15min cooldown lock)', async () => {
+  const target = state()
+  target.itemsByBot = { 'bot-orch': [], 'bot-pm': [], 'bot-closeout': [] }
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-orphan-a', title: '旧孤儿A', lastActivityAt: NOW - 5 * 60 * 60 * 1000, home: false, closed: false },
+    { id: 'chat-orphan-b', title: '旧孤儿B', lastActivityAt: NOW - 6 * 60 * 60 * 1000, home: false, closed: false },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    // The first close burns the 60s round budget so the next queued close is skipped.
+    target.onCloseChats = () => {
+      clock.value += 61_000
+    }
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(first.ok, true)
+    const firstAttempted = new Set(target.closeChatsCalls.flatMap((call) => call.chatIds))
+    const orphanAttempts = ['chat-orphan-a', 'chat-orphan-b'].filter((chatId) => firstAttempted.has(chatId))
+    assert.equal(orphanAttempts.length, 1, 'the 60s budget allows exactly one close before skipping the rest')
+    const skipped = orphanAttempts[0] === 'chat-orphan-b' ? 'chat-orphan-a' : 'chat-orphan-b'
+    assert.ok(
+      worker.logs.some((line) => line.includes('60s 预算')),
+      'the budget skip is logged for diagnosis',
+    )
+    const skippedId = `orphan_chat_or_item:orphan_downstream_chat:${skipped}`
+    assert.equal((storedWatchdog(worker)[skippedId]?.attempts as number | undefined) ?? 0, 0, 'the skipped close is not booked as dispatched')
+    assert.equal(storedWatchdog(worker)[skippedId]?.lastDispatchedAt, undefined)
+    // Next round, still inside the 15-minute cooldown, the skipped close is retried.
+    target.onCloseChats = undefined
+    clock.value += 5 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.chatIds.includes(skipped)),
+      'the skipped close continues next round instead of being locked behind the cooldown',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P1-R3: a reclaimed card backfills its residual with background priority and removes it from pendingChatIds', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 10 * 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'reclaimed',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: ['chat-pm'],
+              unboundSent: true,
+              orchestratorRootClosed: true,
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  settleDownstreamWorker(target)
+  // Keep the orchestrator root a live root even with the downstream Worker settled.
+  target.worktrees.find((worktree) => worktree.botHome === true)!.agents = [{ orcaSessionId: 'chat-root' }]
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+  ]
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const attempt = target.closeChatsCalls.find((call) => call.chatIds.includes('chat-pm'))
+    assert.ok(attempt, 'the reclaimed card backfills its residual')
+    assert.equal(attempt?.priority, 'background', 'backfill never steals the interactive slot')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { pendingChatIds?: string[] } }>
+    }
+    assert.deepEqual(
+      persisted.cards?.['chat-root']?.cleanup?.pendingChatIds,
+      [],
+      'a closed residual is removed from pendingChatIds',
+    )
+    const callsAfter = target.closeChatsCalls.length
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(target.closeChatsCalls.length, callsAfter, 'a closed residual is not closed twice')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P1-R3: reclaimed backfill honors unread/active-binding guards and backs off after a refusal', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 10 * 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'reclaimed',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: ['chat-refused', 'chat-mail', 'chat-bound'],
+              unboundSent: true,
+              orchestratorRootClosed: true,
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-refused', title: 'A', status: 'done', chat: { id: 'chat-refused' } },
+    { uid: 'item-mail', title: 'B', status: 'done', chat: { id: 'chat-mail' } },
+    { uid: 'item-bound', title: 'C', status: 'done', chat: { id: 'chat-bound' } },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-refused', title: '被拒', lastActivityAt: NOW - 1000, home: false, closed: false },
+    { id: 'chat-mail', title: '未读', lastActivityAt: NOW - 1000, home: false, closed: false },
+    { id: 'chat-bound', title: '有绑定', lastActivityAt: NOW - 1000, home: false, closed: false },
+  ]
+  target.inbox = [
+    {
+      id: 'm-unread',
+      from_handle: 'orca_session_id:chat-mail',
+      to_handle: 'orca_session_id:chat-root',
+      read: 0,
+      created_at: new Date(NOW - 1000).toISOString(),
+    },
+  ]
+  target.bindings = [{ sessionId: 'chat-root', targetChatId: 'chat-bound', targetBot: 'PM', status: 'active' }]
+  target.closeChatOutcomes['chat-refused'] = { status: 'refused', reason: 'Someone is looking at it.' }
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const refusedCalls = () => target.closeChatsCalls.filter((call) => call.chatIds.includes('chat-refused'))
+    assert.equal(refusedCalls().length, 1, 'the refused residual is attempted once')
+    assert.equal(refusedCalls()[0]?.priority, 'background')
+    const allAttempted = new Set(target.closeChatsCalls.flatMap((call) => call.chatIds))
+    assert.equal(allAttempted.has('chat-mail'), false, 'unread mail blocks the backfill (guard ⑤)')
+    assert.equal(allAttempted.has('chat-bound'), false, 'an active binding blocks the backfill (guard ⑥)')
+    clock.value += 5 * 60_000
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(refusedCalls().length, 1, 'a refused residual is not hammered every 15s')
+    clock.value += 11 * 60_000
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(refusedCalls().length, 2, 'after the cooldown it can be retried once')
+    const persisted = Object.values(worker.host.data().storage)[0] as {
+      cards?: Record<string, { cleanup?: { pendingChatIds?: string[] } }>
+    }
+    assert.deepEqual(
+      [...(persisted.cards?.['chat-root']?.cleanup?.pendingChatIds ?? [])].sort(),
+      ['chat-bound', 'chat-mail', 'chat-refused'],
+      'unclosed residuals stay pending',
+    )
+  } finally {
+    await worker.deactivate()
+  }
 })

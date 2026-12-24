@@ -414,6 +414,27 @@ a {
   filter: brightness(1.08);
 }
 
+/* Low-noise info hints use a neutral surface, never the red danger pill (aligned with desktop). */
+.wd-pill--info {
+  border-color: var(--tf-border);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+}
+
+.wd-pill--info:hover:not(:disabled) {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+  filter: none;
+}
+
+html.dark .wd-pill--info {
+  color: #a3aebd;
+}
+
+html.dark .wd-pill--info:hover:not(:disabled) {
+  color: var(--tf-text);
+}
+
 /* detail header */
 .detail-back {
   display: inline-flex;
