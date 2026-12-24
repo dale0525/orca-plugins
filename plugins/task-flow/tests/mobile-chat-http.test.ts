@@ -26,6 +26,7 @@ type ChatState = {
   worktrees: RawWorktree[]
   workers: unknown[]
   workerDetails: Record<string, unknown>
+  bindings: unknown[]
   handoffs: HandoffInput[]
   agentReadEntries: unknown[]
   agentReadLimited: boolean
@@ -76,6 +77,7 @@ function state(): ChatState {
       },
       { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
     ],
+    bindings: [],
     workers: [
       {
         dispatchId: 'ctx_pm',
@@ -168,7 +170,7 @@ function fakeCli(target: ChatState): OrcaCli {
       return { path, isRepo: true, branch: 'feat/pm', hasUpstream: true, aheadCount: 0, isDirty: false, changedFiles: [] }
     },
     async readBindings() {
-      return []
+      return clone(target.bindings) as never
     },
     async stopWorker() {
       return true
@@ -1844,14 +1846,23 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
       )
       state.workerDetails.ctx_keep = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
       state.workerDetails.ctx_other = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-other' }] } }
-      state.workerDetails.ctx_orphan = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm-orphan' }] } }
-      state.chatsByBot['bot-pm']!.push({
-        id: 'chat-pm-orphan',
-        title: '已完成但仍在 board 的 chat',
-        lastActivityAt: NOW - 5000,
-        home: false,
-        closed: true,
-      })
+      state.chatsByBot['bot-pm']!.push(
+        {
+          id: 'chat-pm-orphan',
+          title: '已完成但仍在 board 的 chat',
+          lastActivityAt: NOW - 5000,
+          home: false,
+          closed: true,
+        },
+        {
+          id: 'chat-other',
+          title: '同一 bot 的其他 board chat',
+          lastActivityAt: NOW - 6000,
+          home: false,
+          closed: true,
+        },
+      )
+      state.bindings.push({ sessionId: 'chat-root', targetChatId: 'chat-pm-orphan', status: 'active' })
       state.itemsByBot['bot-pm']!.push({
         uid: 'item-keep',
         number: 9,
@@ -1884,6 +1895,9 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
     assert.equal(reads, 1)
     const ownerNotParticipant = await request(port, '/api/worker/ctx_orphan/transcript?limit=10')
     assert.equal(ownerNotParticipant.status, 200, 'owner chat 不在 participants 但仍属当前 board 时可读')
+    const orphanBody = ownerNotParticipant.json() as { ownerChatId?: string; ownerBotName?: string }
+    assert.equal(orphanBody.ownerChatId, 'chat-pm-orphan', '无 detail 时 ownerChatId 仍可解析')
+    assert.equal(orphanBody.ownerBotName, 'PM', '无 detail 时 ownerBotName 仍可解析')
     assert.equal(reads, 2)
     const otherBoard = await request(port, '/api/worker/ctx_other/transcript?limit=10')
     assert.equal(otherBoard.status, 404, '其他 board/worktree 的完成态 worker 必须 404')
@@ -2025,6 +2039,22 @@ test('#28 final question 锚点严格匹配 item，错 item 同文不命中，�
     })) as { explanation: { entries: unknown[]; fallbackContext?: string } }
     assert.deepEqual(empty.explanation.entries, [], '锚点前为空时不得回退到锚点之后')
     assert.match(empty.explanation.fallbackContext ?? '', /可读解释为空/)
+
+    target.agentReadEntries = [
+      { kind: 'message', role: 'assistant', text: 'AMBIGUOUS_BEFORE' },
+      { kind: 'question', text: '范围' },
+      { kind: 'message', role: 'assistant', text: 'AMBIGUOUS_MIDDLE' },
+      { kind: 'question', text: '范围' },
+      { kind: 'message', role: 'assistant', text: 'AMBIGUOUS_AFTER' },
+    ]
+    const ambiguous = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 51,
+      source: 'orchestrator',
+      limit: 10,
+    })) as { explanation: { entries: unknown[]; fallbackContext?: string } }
+    assert.deepEqual(ambiguous.explanation.entries, [], '文本-only 同名 question 歧义时不得越过锚点')
+    assert.match(ambiguous.explanation.fallbackContext ?? '', /同名提问存在歧义/)
   } finally {
     await worker.deactivate()
   }

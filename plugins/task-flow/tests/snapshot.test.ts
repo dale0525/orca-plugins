@@ -699,6 +699,7 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
   const base = snapshotOfCards([boardCard('active', 'in_progress', 1)])
   const snapshot: Snapshot = {
     ...base,
+    cliError: 'E'.repeat(500_000),
     settings: {
       ...base.settings,
       orchestratorBot: 'O'.repeat(120_000),
@@ -724,4 +725,5 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
   assert.equal(trimmed.settings.orchestratorBot, '')
   assert.equal(trimmed.settings.bindingFilePath, '')
   assert.deepEqual(trimmed.mobileWeb.addresses, [])
+  assert.equal(trimmed.cliError, null, '超大 cliError 也被清空')
 })

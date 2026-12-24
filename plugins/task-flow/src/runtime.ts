@@ -1697,6 +1697,52 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
       },
     }
   }
+  // Final post-strip assertion: cliError and any remaining settings text are still mutable and can
+  // be huge, so clear them too and fall back to a minimal skeleton if the byte cap is still missed.
+  if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    bounded = {
+      ...bounded,
+      cards: [],
+      tree: null,
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      cliError: null,
+      focus: {
+        mode: 'none',
+        chatId: null,
+        botId: null,
+        botName: null,
+        botChatOptions: [],
+        note: '',
+        highlightedNodeId: null,
+      },
+      watchdog: {
+        enabled: false,
+        lastScanAt: null,
+        alerts: [],
+        counts: { total: 0, critical: 0, warning: 0 },
+      },
+      settings: {
+        ...bounded.settings,
+        orchestratorBot: '',
+        closeoutBot: '',
+        bindingFilePath: '',
+        orcaCli: '',
+        githubIssueExtraRepos: '',
+        githubIssueExcludedRepos: '',
+      },
+      mobileWeb: {
+        enabled: false,
+        listening: false,
+        port: null,
+        configuredPort: bounded.mobileWeb.configuredPort,
+        addresses: [],
+      },
+    }
+  }
   return bounded
 }
 
@@ -6696,7 +6742,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // real CLI carries no timestamps, so without such a row we simply take the newest readable
     // assistant explanations. This is an implementation fallback, not a front-end error state.
     const normalizeQuestionText = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
-    const questionAnchorIndex = (entries: unknown[]): number | undefined => {
+    type QuestionAnchorLookup = { index?: number; ambiguous: boolean }
+    const questionAnchorIndex = (entries: unknown[]): QuestionAnchorLookup => {
       const wantedText = normalizeQuestionText(questionText)
       let textOnlyAnchor: number | undefined
       for (let index = 0; index < entries.length; index += 1) {
@@ -6714,8 +6761,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           if (!Number.isFinite(number) || Math.trunc(number) !== itemNumberParam) continue
         }
         if (decisionIdParam && explicitDecision.length > 0 && explicitDecision !== decisionIdParam) continue
-        if (itemNumberParam !== undefined && hasExplicitItem) return index
-        if (decisionIdParam && explicitDecision.length > 0) return index
+        if (itemNumberParam !== undefined && hasExplicitItem) return { index, ambiguous: false }
+        if (decisionIdParam && explicitDecision.length > 0) return { index, ambiguous: false }
         // Only rows without an explicit id may be matched by text, using normalized equality or a
         // clear one-way prefix; never a two-way `includes`. Two same-text rows are ambiguous, so
         // neither is used as an anchor rather than guessing/crossing cards.
@@ -6727,21 +6774,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           (value) => value === wantedText || (wantedText.length >= 2 && value.startsWith(wantedText)),
         )
         if (matches) {
-          if (textOnlyAnchor !== undefined) return undefined
+          if (textOnlyAnchor !== undefined) return { ambiguous: true }
           textOnlyAnchor = index
         }
       }
-      return textOnlyAnchor
+      return { index: textOnlyAnchor, ambiguous: false }
     }
-    type NormalizedExplanation = { entries: NeedsYouExplanationEntry[]; hasMore: boolean; anchorEmpty: boolean }
+    type NormalizedExplanation = {
+      entries: NeedsYouExplanationEntry[]
+      hasMore: boolean
+      anchorEmpty: boolean
+      anchorAmbiguous: boolean
+    }
     const normalizedExplanation = (rawEntries: unknown[]): NormalizedExplanation => {
-      const anchor = questionAnchorIndex(rawEntries)
+      const lookup = questionAnchorIndex(rawEntries)
+      if (lookup.ambiguous) {
+        // An ambiguous text-only question must not silently fall through to the newest messages,
+        // which may be after the question. Return an explicit empty state instead.
+        return { entries: [], hasMore: false, anchorEmpty: false, anchorAmbiguous: true }
+      }
       const anchored = needsYouExplanationEntries(rawEntries, limit, {
-        ...(anchor !== undefined ? { beforeIndex: anchor } : {}),
+        ...(lookup.index !== undefined ? { beforeIndex: lookup.index } : {}),
       })
       // If a matching question anchor exists but there are no assistant explanations before it,
       // return an empty explanation. Never fall back past the anchor into post-answer messages.
-      return { ...anchored, anchorEmpty: anchor !== undefined && anchored.entries.length === 0 }
+      return {
+        ...anchored,
+        anchorEmpty: lookup.index !== undefined && anchored.entries.length === 0,
+        anchorAmbiguous: false,
+      }
     }
     let fetchLimit = Math.min(100, Math.max(limit * 4, 40))
     let read = await client.agentRead(sourceChatId, fetchLimit)
@@ -6767,6 +6828,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (targetDecision?.context?.trim()) fallbackParts.push(targetDecision.context.trim())
     if (normalized.anchorEmpty) {
       fallbackParts.push('该提问之前的可读解释为空')
+    }
+    if (normalized.anchorAmbiguous) {
+      fallbackParts.push('同名提问存在歧义，无法确定解释范围')
     }
     if (read.limited === true && fetchLimit >= 100 && entries.length < limit) {
       fallbackParts.push('更早的对话已达读取上限，无法继续展开')
@@ -6848,18 +6912,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const isKnownBoardWorker = (snapshot: Snapshot | null, dispatchId: string): boolean => {
     if (!snapshot) return false
-    // Build the allowed set from what this board currently renders. Worker caches are un-trimmed
-    // (a just-finished worker leaves the 15s card quickly), but membership is only granted after
-    // intersecting those caches with a visible chat or worktree.
+    // The allowed set is only what this board currently renders. Worker caches stay un-trimmed (a
+    // just-finished worker leaves the 15s card quickly), but admit them only when cross-checked
+    // against a current board chat/worktree — never the whole `lastChatsByBot` of a visible bot.
     const visibleChats = new Map<string, string | null>()
-    const visibleBotIds = new Set<string>()
-    const normalizeBotId = (botId: string | null | undefined): string | null =>
+    const normalizeBotForChat = (botId: string | null | undefined): string | null =>
       typeof botId === 'string' && botId.trim().length > 0 ? botId.trim().toLowerCase() : null
     const addChat = (chatId: string | null | undefined, botId: string | null | undefined): void => {
       const normalized = normalizeSessionId(chatId)
-      const normalizedBot = normalizeBotId(botId)
-      if (normalizedBot) visibleBotIds.add(normalizedBot)
-      if (normalized) visibleChats.set(normalized, normalizedBot)
+      if (normalized) visibleChats.set(normalized, normalizeBotForChat(botId))
     }
     const visibleWorktrees = new Set<string>()
     for (const card of snapshot.cards) {
@@ -6869,7 +6930,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const node of card.embeddedNodes) {
         addChat(node.focusTarget?.chatId, node.focusTarget?.botId)
         if (node.worktreePath) visibleWorktrees.add(normalizePathForCompare(node.worktreePath))
-        if (node.branch) visibleWorktrees.add(node.branch)
       }
     }
     for (const node of snapshot.tree?.nodes ?? []) {
@@ -6878,14 +6938,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const worktree of node.worktrees) {
         if (worktree.chatId) addChat(worktree.chatId, node.botId)
         if (worktree.path) visibleWorktrees.add(normalizePathForCompare(worktree.path))
-        if (worktree.branch) visibleWorktrees.add(worktree.branch)
       }
     }
-    // A completed worker's owner chat may no longer be a participant but can still be one of the
-    // current board bot's chats. Only admit such chats for bot ids that the board already renders.
-    for (const [botId, chats] of Object.entries(lastChatsByBot)) {
-      if (!visibleBotIds.has(normalizeBotId(botId) ?? botId.toLowerCase())) continue
-      for (const chat of chats) addChat(chat.id, botId)
+    // A binding rooted on one of these visible chats is the explicit "current board root" relation
+    // that keeps a closed/orphan downstream chat readable after its participant row is gone.
+    for (const binding of lastBindings) {
+      const sessionId = normalizeSessionId(binding.sessionId)
+      const targetId = normalizeSessionId(binding.targetChatId)
+      if (sessionId && visibleChats.has(sessionId) && targetId) addChat(targetId, null)
+      else if (targetId && visibleChats.has(targetId) && sessionId) addChat(sessionId, null)
     }
     const rawWorker = lastWorkers.find((worker) => worker.dispatchId === dispatchId)
     const detail = lastWorkerDetails[dispatchId]
@@ -6899,7 +6960,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       rawWorker?.terminal ?? null,
     ].map((value) => normalizeSessionId(value)).filter((value): value is string => Boolean(value))
     if (ownerChatCandidates.some((chatId) => visibleChats.has(chatId))) return true
-    const ownerChatId = ownerChatCandidates[0] ?? null
     const workspace =
       rawWorker?.workspace ??
       workRow?.workspace ??
@@ -6912,13 +6972,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         .split('::')
         .map((part) => part.trim())
         .filter(Boolean)
-      if (
-        workspaceParts.some(
-          (part) => visibleWorktrees.has(normalizePathForCompare(part)) || visibleChats.has(normalizeSessionId(part) ?? ''),
-        )
-      ) {
+      // Worktree membership is by normalized path (or a chat id), never a generic branch name.
+      if (workspaceParts.some((part) => visibleWorktrees.has(normalizePathForCompare(part)))) {
         return true
       }
+      if (workspaceParts.some((part) => visibleChats.has(normalizeSessionId(part) ?? ''))) return true
     }
     // A worker still attached to a live card/tree node is visible even if caches lag.
     for (const card of snapshot.cards) {
@@ -6971,7 +7029,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const work = Object.values(lastWorkByBot)
         .flatMap((rows) => rows)
         .find((row) => row.dispatchId === id)
-      const ownerChatId = normalizeSessionId(workerTerminalSessionId(detail)) ?? undefined
+      // Same owner candidates as the board-visibility check: a completed worker without detail can
+      // still resolve its chat from the raw worker row's terminal instead of losing owner metadata.
+      const ownerChatCandidates = [
+        workerTerminalSessionId(detail),
+        rawWorker?.terminal ?? null,
+      ].map((value) => normalizeSessionId(value)).filter((value): value is string => Boolean(value))
+      const ownerChatId = ownerChatCandidates[0] ?? undefined
       const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
       let read: WorkerReadResult | null = null
       try {
