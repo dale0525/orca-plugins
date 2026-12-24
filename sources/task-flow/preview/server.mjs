@@ -24,6 +24,77 @@ const PREVIEW_VERSION = `preview-${Date.now()}`
 const MOBILE_ROOT_ASSETS = new Set(['/app.js', '/app.css', '/manifest.webmanifest', '/sw.js'])
 const MOBILE_ICONS = new Set(['/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png'])
 
+// Tiny valid 1x1 transparent PNG (68 bytes) for the avatar byte-endpoint skeleton.
+const AVATAR_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=',
+  'base64',
+)
+
+// --- v0.9.0 Wave 1 shared-contract skeletons (Refs #27) --------------------------------------
+// These three route families are matched by path shape only and answer with a minimal,
+// contract-valid sample, so `curl` and future front-end calls get 200s without a real backend.
+// The richer, scenario-specific data for the browser previews lives in `mock.js` (desktop RPC) and
+// `mobile-mock.js` (mobile `/api/*` interception); downstream tickets (#29 desktop / #30 mobile)
+// only extend those mock modules, so this router never needs to change.
+function matchApiRoute(pathname) {
+  let m = /^\/api\/avatar\/([^/]+)$/.exec(pathname)
+  if (m) return { kind: 'avatar', botId: m[1] }
+  m = /^\/api\/worker\/([^/]+)\/transcript$/.exec(pathname)
+  if (m) return { kind: 'workerTranscript', dispatchId: m[1] }
+  m = /^\/api\/chat\/([^/]+)\/needs-you-context$/.exec(pathname)
+  if (m) return { kind: 'needsYouContext', chatId: m[1] }
+  return null
+}
+
+/** A contract-valid `WorkerTranscriptResponse` sample for `GET /api/worker/:dispatchId/transcript`. */
+function sampleWorkerTranscript(dispatchId, url) {
+  const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 20))
+  return {
+    dispatchId,
+    title: '示例 Worker 进展',
+    ownerBotName: 'demo-bot',
+    ownerChatId: 'chat-x',
+    status: { state: 'working', active: true, elapsedMs: 42000, agent: 'codex', model: 'gpt-5' },
+    entries: [
+      { kind: 'message', role: 'assistant', text: '正在读取受影响模块并定位根因…', timestamp: '1970-01-01T00:00:00.000Z' },
+      { kind: 'tool', label: 'rg "activeWorkerCount" src', timestamp: '1970-01-01T00:00:00.000Z' },
+    ].slice(0, limit),
+    truncated: false,
+  }
+}
+
+/** A contract-valid `NeedsYouContextResponse` sample for `GET /api/chat/:chatId/needs-you-context`. */
+function sampleNeedsYouContext(chatId, url) {
+  const source = url.searchParams.get('source') === 'downstream' ? 'downstream' : 'orchestrator'
+  const decisionId = url.searchParams.get('decisionId') || undefined
+  return {
+    chatId,
+    decisionId,
+    question: {
+      text: '这个改动要覆盖哪些范围？',
+      gist: '示例：结构合法的 needs-you 上下文',
+      decisions: [
+        {
+          question: '选择执行范围',
+          options: [
+            { label: '仅 T0 契约', detail: '只落契约与预览骨架', recommended: true },
+            { label: '含后端实现', detail: '一起做 #28' },
+          ],
+          multi: false,
+        },
+      ],
+      imageCount: 0,
+    },
+    explanation: {
+      source,
+      sourceChatId: source === 'downstream' ? 'chat-x' : chatId,
+      sourceBotName: source === 'downstream' ? 'demo-bot' : undefined,
+      entries: [{ role: 'assistant', markdown: '这里是**示例**解释正文，真实内容由 #28 实时 agentRead 提供。' }],
+      hasMore: false,
+    },
+  }
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -105,6 +176,13 @@ function landingPage() {
     ['手机端 · 错误态（error）', '/mobile/?theme=dark&scenario=error'],
     ['手机端 · 断连重连（disconnected）', '/mobile/?theme=dark&scenario=disconnected'],
     ['手机端 · 多选拍板（decision-multi）', '/mobile/?theme=dark&scenario=decision-multi&open=decision'],
+    ['接口 · 头像字节端点（/api/avatar/:botId）', '/api/avatar/testbot?v=fp-testbot'],
+    ['接口 · Worker 只读进展（/api/worker/:dispatchId/transcript）', '/api/worker/dispatch-x/transcript?limit=10'],
+    ['接口 · needs-you 上下文（/api/chat/:chatId/needs-you-context）', '/api/chat/chat-x/needs-you-context?source=orchestrator&limit=10'],
+    ['视图 B · needs-you 上下文契约探针（?open=needs-you-context）', '/src/editor/index.html?theme=dark&open=needs-you-context&width=1440'],
+    ['视图 B · Worker 进展契约探针（?open=worker-transcript）', '/src/editor/index.html?theme=dark&open=worker-transcript&width=1440'],
+    ['手机端 · needs-you 上下文契约探针（?scenario=needs-you-context）', '/mobile/?theme=dark&scenario=needs-you-context'],
+    ['手机端 · Worker 进展契约探针（?scenario=worker-transcript）', '/mobile/?theme=dark&scenario=worker-transcript'],
   ]
   const items = rows
     .map(([label, href]) => `<li><a href="${href}" target="_blank" rel="noreferrer">${label}</a><code>${href}</code></li>`)
@@ -215,6 +293,25 @@ const server = createServer(async (request, response) => {
     const pathname = safePathname(url.pathname)
     if (pathname === '/favicon.ico') {
       response.writeHead(204).end()
+      return
+    }
+    const apiRoute = matchApiRoute(pathname)
+    if (apiRoute && (request.method ?? 'GET').toUpperCase() === 'GET') {
+      if (apiRoute.kind === 'avatar') {
+        response.writeHead(200, {
+          'content-type': 'image/png',
+          etag: `"fp-${encodeURIComponent(apiRoute.botId)}"`,
+          'cache-control': 'public, max-age=31536000, immutable',
+        })
+        response.end(AVATAR_PNG)
+        return
+      }
+      const body =
+        apiRoute.kind === 'workerTranscript'
+          ? sampleWorkerTranscript(apiRoute.dispatchId, url)
+          : sampleNeedsYouContext(apiRoute.chatId, url)
+      response.writeHead(200, { 'content-type': MIME['.json'], 'cache-control': 'no-store' })
+      response.end(JSON.stringify(body))
       return
     }
     if (pathname === '/' || pathname === '/index.html') {

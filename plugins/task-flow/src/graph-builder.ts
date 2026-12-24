@@ -547,6 +547,11 @@ export type NodeStatusContext = {
   binding?: BindingRow
   /** The agents Orca reports for this exact session, for independent-session workers. */
   agents?: RawAgent[]
+  /**
+   * 子树去重活跃 Worker 数（不含本节点自身，仅后代）。本票仅落下可选字段以保持既有构造点零改动；
+   * 实际递归推导由子票 A（#28）实现，本票不填任何逻辑。
+   */
+  descendantActiveWorkerCount?: number
   /** 快照时钟（epoch ms），用于交付态静默阈值判定。 */
   now?: number
   /** 该下游已回传 / 编排根已收到回复的客观证据（由调用处派生）。 */

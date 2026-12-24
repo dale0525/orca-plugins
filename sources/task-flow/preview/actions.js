@@ -18,7 +18,46 @@
     tick()
   }
 
+  /* Contract probe: exercise a new endpoint and dump its raw JSON in a fixed overlay, so the T0
+     endpoints are reviewable before the real drawer (#29) exists. Preview-only, never shipped. */
+  function probe(run) {
+    const panel = document.createElement('pre')
+    panel.setAttribute('data-preview-probe', '')
+    panel.style.cssText =
+      'position:fixed;right:16px;bottom:16px;max-width:44vw;max-height:46vh;overflow:auto;z-index:99999;' +
+      'margin:0;padding:12px 14px;border-radius:10px;background:#0b0e13ee;color:#e6edf3;' +
+      'font:11px/1.5 ui-monospace,monospace;border:1px solid #30363d;box-shadow:0 8px 30px #0009'
+    panel.textContent = '加载中…'
+    document.body.appendChild(panel)
+    Promise.resolve()
+      .then(run)
+      .then(function (value) {
+        panel.textContent = JSON.stringify(value, null, 2)
+      })
+      .catch(function (error) {
+        panel.textContent = '请求失败：' + (error && error.message ? error.message : String(error))
+      })
+  }
+
   window.addEventListener('load', function () {
+    if (open === 'needs-you-context') {
+      probe(function () {
+        return window.orca.plugin.request('taskflow.getNeedsYouContext', {
+          chatId: 'chat-root',
+          source: 'orchestrator',
+          limit: 10,
+        })
+      })
+      return
+    }
+    if (open === 'worker-transcript') {
+      probe(function () {
+        return fetch('/api/worker/dispatch-x/transcript?limit=10').then(function (response) {
+          return response.json()
+        })
+      })
+      return
+    }
     if (open === 'issues') {
       waitFor(
         function () {
