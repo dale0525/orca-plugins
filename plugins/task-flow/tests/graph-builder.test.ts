@@ -424,6 +424,27 @@ test('delivered evidence: all 10 boundaries decide 已交付 vs 推进中 correc
     'a stale all-done chat re-bound later is not delivered',
   )
 
+  // 11. planned 保活 + 存在旧回信，但 lastActivityAt < binding.updatedAt（刚重派单）→ 旧回信不得判已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')], lastActivityAt: NOW - 120_000 }), {
+      binding: activeBinding({ updatedAt: new Date(NOW - 60_000).toISOString() }),
+      now: NOW,
+      replyArrived: true,
+    }),
+    false,
+    'a stale reply on a re-bound chat is not fresh delivery evidence',
+  )
+  // 对照：同一旧回信，但节点活动已新于重派单 → 回信视为新鲜，可判已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')], lastActivityAt: NOW - 30_000 }), {
+      binding: activeBinding({ updatedAt: new Date(NOW - 60_000).toISOString() }),
+      now: NOW,
+      replyArrived: true,
+    }),
+    true,
+    'a reply backed by fresh activity after the rebind is delivered',
+  )
+
   // 额外的客观交付证据：根 Item 已完成 / 过静默阈值，都能让 planned 保活判为已交付。
   assert.equal(
     hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')] }), {
@@ -496,6 +517,96 @@ test('an active binding with all Items done renders 已交付·待收尾 on card
     assert.equal(participant.activityText, '已交付·待收尾', 'the member chip is overridden')
     assert.notEqual(participant.status, 'working', 'a delivered branch is never counted as working')
   }
+})
+
+test('a planned keepalive with a fresh reply makes the card 已交付·待收尾 (path 4b integration)', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          currentAction: '已转交产品经理处理',
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      ],
+      // 新鲜回信：时间晚于 binding.updatedAt；对应节点活动也已新于重派单。
+      inbox: [
+        {
+          id: 'm-fresh',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'reply',
+          subject: '已完成',
+          created_at: new Date(NOW - 40_000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'needs_confirm', 'a planned keepalive backed by a fresh reply holds for acceptance')
+  assert.equal(card.subStatus, '已交付·待收尾')
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, true)
+  assert.equal(pm.activityText, '已交付·待收尾')
+})
+
+test('a stale reply on a re-bound planned chat stays推进中 (stale-reply boundary)', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        // 刚重派单：下游活动还停在 binding.updatedAt 之前。
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 120_000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          currentAction: '已转交产品经理处理',
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      ],
+      // 旧回信：上一轮遗留，不得作为本轮已交付证据。
+      inbox: [
+        {
+          id: 'm-stale',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'reply',
+          subject: '上一轮已完成',
+          created_at: new Date(NOW - 300_000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'in_progress', 'a stale reply never folds a just-rebound chat into delivered')
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, false)
+  assert.doesNotMatch(card.activityText, /已交付·待收尾/)
 })
 
 test('the status bar counts only the configured orchestrator\u2019s own cards', () => {

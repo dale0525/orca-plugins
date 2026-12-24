@@ -74,8 +74,10 @@ export type GraphInput = {
 export const DELIVERED_SUB_STATUS = '已交付·待收尾'
 
 /**
- * 一个已结清下游静默这么久的客观交付证据之一。数值与 watchdog 的 `WATCHDOG_STALL_MS`
- * （15 分钟：live worker 无产出即视为 stalled）同源，复用既有「静默=停摆」口径而不再另造阈值。
+ * 一个已结清下游静默这么久的客观交付证据之一。值必须与 `watchdog.ts` 的 `WATCHDOG_STALL_MS`
+ * （15 分钟：live worker 无产出即视为 stalled）保持一致，复用既有「静默=停摆」口径。
+ * 未能直接 `import { WATCHDOG_STALL_MS } from './watchdog.ts'`：watchdog.ts 反向 import 了本模块
+ * （dispatchRefsOfLink / normalizeSessionId 等），直接 import 会形成循环依赖，故保留同值本地常量。
  */
 const DELIVERED_SILENCE_MS = 15 * 60_000
 
@@ -140,10 +142,16 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
     return true
   }
   // 8. 路径 4b（planned 保活 / planned 混终结）：必须存在客观交付证据之一才判已交付。
+  //    活动型证据（回信 / 静默）在 active 绑定刚重派单时必须新于 binding.updatedAt：
+  //    否则是上一轮残留的旧回信/旧静默，不得据此误判（场景 3/4 fail-safe）。rootItemDone 是
+  //    编排根自身的 Item 状态，不依赖本节点活动，保持独立证据。
   if (allPlannedOrTerminal) {
-    const replyArrived = ctx.replyArrived === true
+    const rebindActivityOk =
+      bindingStatus === 'active' ? satisfiesActiveRebindGuard(node, ctx.binding) : true
+    const replyArrived = ctx.replyArrived === true && rebindActivityOk
     const rootItemDone = ctx.rootItemDone === true
     const silenceOk =
+      rebindActivityOk &&
       ctx.now !== undefined &&
       node.lastActivityAt !== null &&
       Number.isFinite(node.lastActivityAt) &&
