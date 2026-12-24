@@ -1,6 +1,13 @@
 // Small, pure presentation helpers shared by the full-width board's surfaces. Every string here is
 // derived from the snapshot alone, so every card words the same state the same way.
-import type { FlowCardStatus, LaneId, ProjectOption, TodoProjectBinding, WorkerNode } from '../protocol.ts'
+import type {
+  FlowCardStatus,
+  LaneId,
+  ProjectOption,
+  TodoProjectBinding,
+  WorkerNode,
+  WorkerSummary,
+} from '../protocol.ts'
 
 export function escapeHtml(value: string): string {
   return value
@@ -115,7 +122,9 @@ export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
       return { label: '推进中', tone: 'working', breathe: true }
     case 'planned':
     case 'idle':
-      return { label: '本轮已交付', tone: 'planned', breathe: false }
+      // A planned/idle branch has not delivered anything this round; calling it「已交付」was the
+      // misleading 4A label.「待命」says the truth and keeps the delivered fold gone entirely.
+      return { label: '待命', tone: 'planned', breathe: false }
     case 'needs_you':
       return { label: '等你拍板', tone: 'confirm', breathe: false }
     case 'blocked':
@@ -126,15 +135,49 @@ export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
     case 'done':
       return { label: '已完成', tone: 'success', breathe: false }
     default:
-      return { label: '本轮已交付', tone: 'planned', breathe: false }
+      return { label: '待命', tone: 'planned', breathe: false }
   }
 }
 
 /** How many downstream faces the main card's secondary row lays flat before collapsing into「+N」. */
 export const PARTICIPANT_FACE_LIMIT = 3
 
-/** The only three fields the face ordering needs, so a full `CardParticipant` fits as-is. */
-type FaceCandidate = { status: FlowCardStatus; isActiveFocus?: boolean; isDelivered?: boolean }
+/** The statuses that count as a live, unresolved branch on a main card. */
+const ACTIVE_FLOW_STATUSES = new Set<FlowCardStatus>(['working', 'waiting', 'blocked', 'failed', 'needs_you'])
+
+/** True only for the three active states the clean main card keeps (推进中 / 异常阻塞 / 等你拍板). */
+export function isActiveFlowStatus(status: FlowCardStatus): boolean {
+  return ACTIVE_FLOW_STATUSES.has(status)
+}
+
+/**
+ * The participants a clean main card still shows: unresolved active branches only. A delivered
+ * branch (or a planned/idle one) is never rendered — no grey face, no「已交付」fold, no empty row.
+ */
+export function activeParticipants<T extends { status: FlowCardStatus; isDelivered?: boolean }>(
+  participants: readonly T[],
+): T[] {
+  return participants.filter((participant) => !participant.isDelivered && isActiveFlowStatus(participant.status))
+}
+
+/**
+ * The de-duplicated active-worker list for a bot subtree. The same dispatchId may reach the board
+ * through more than one branch level; it must count and render exactly once.
+ */
+export function dedupeActiveWorkers(workers: readonly WorkerSummary[] | null | undefined): WorkerSummary[] {
+  const seen = new Set<string>()
+  const result: WorkerSummary[] = []
+  for (const worker of workers ?? []) {
+    const dispatchId = worker?.dispatchId?.trim()
+    if (!dispatchId || seen.has(dispatchId)) continue
+    seen.add(dispatchId)
+    result.push(worker)
+  }
+  return result
+}
+
+/** The only fields the face ordering needs, so a full `CardParticipant` fits as-is. */
+type FaceCandidate = { status: FlowCardStatus; isActiveFocus?: boolean }
 
 /**
  * The 1:N face order for the main card's secondary row: the focused branch first, then the ones that
@@ -150,7 +193,7 @@ export function participantFaceSplit<T extends FaceCandidate>(
     if (participant.isActiveFocus) return 0
     if (participant.status === 'needs_you' || participant.status === 'blocked' || participant.status === 'failed') return 1
     if (participant.status === 'working' || participant.status === 'waiting') return 2
-    return participant.isDelivered ? 4 : 3
+    return 3
   }
   const ordered = participants
     .map((participant, index) => ({ participant, index, rank: tier(participant) }))

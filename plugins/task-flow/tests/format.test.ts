@@ -28,7 +28,7 @@ test('the lane chips follow the same tones', () => {
   assert.equal(laneChipClass('unassigned'), '')
 })
 
-test('flow status tones map working/waiting to yellow, blocked/failed to red, delivered to grey', () => {
+test('flow status tones map working/waiting to yellow, blocked/failed to red and planned/idle to 待命', () => {
   assert.equal(flowStatusMeta('working').tone, 'working')
   assert.equal(flowStatusMeta('working').breathe, true)
   assert.equal(flowStatusMeta('working').label, '推进中')
@@ -43,8 +43,8 @@ test('flow status tones map working/waiting to yellow, blocked/failed to red, de
   assert.equal(flowStatusMeta('done').label, '已完成')
   assert.equal(flowStatusMeta('closed').label, '已完成')
   assert.equal(flowStatusMeta('planned').tone, 'planned')
-  assert.equal(flowStatusMeta('planned').label, '本轮已交付')
-  assert.equal(flowStatusMeta('idle').label, '本轮已交付')
+  assert.equal(flowStatusMeta('planned').label, '待命')
+  assert.equal(flowStatusMeta('idle').label, '待命')
   // No English status word ever leaks through.
   for (const status of ['working', 'waiting', 'needs_you', 'blocked', 'failed', 'planned', 'idle', 'done', 'closed'] as const) {
     assert.doesNotMatch(flowStatusMeta(status).label, /[A-Za-z]/)

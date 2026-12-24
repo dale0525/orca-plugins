@@ -98,6 +98,19 @@
     }
   }
 
+  function workerSummary(patch) {
+    return {
+      dispatchId: 'ctx-summary',
+      title: '示例 Worker',
+      state: 'working',
+      elapsedMs: 3 * MINUTE,
+      agent: 'codex',
+      model: 'gpt-5-codex',
+      focusTarget: { kind: 'worker', chatId: 'chat-pm', terminalId: 'term-codex' },
+      ...patch,
+    }
+  }
+
   function worktree(patch) {
     return {
       path: '/workspace/acme-web',
@@ -665,6 +678,106 @@
       updatedAt: NOW - 30 * HOUR,
     }),
   ]
+
+  /* ---- v0.9.0 Wave 2 desktop scenarios (Refs #29) ------------------------- */
+  if (scenario === 'recursive-workers') {
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-recursive-workers',
+        orchestratorChatId: 'chat-recursive-workers',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-2'),
+        title: '桌面看板 Worker 直达与多层递归改造',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-rec-pm', closed: false }],
+        projects: ['acme-web'],
+        branches: ['feat/worker-jump'],
+        activityText: '项目经理已把卡片改造拆给三名 Worker；UI 组仍在并行改审阅页',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: '项目经理',
+            chatId: 'chat-rec-pm',
+            avatar: A.bot('bot-pm', '项', 'tone-1'),
+            status: 'working',
+            isActiveFocus: true,
+            activityText: '统筹卡片改造并派发 Worker',
+            activeWorkerCount: 3,
+            activeWorkers: [
+              workerSummary({ dispatchId: 'ctx-rec-front', title: '前端卡片组件改造与隐藏已交付折叠行', elapsedMs: 4 * MINUTE, ownerBotName: '项目经理', focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-front', botId: 'bot-pm' } }),
+              workerSummary({ dispatchId: 'ctx-rec-mobile', title: '移动端头像与列表适配', elapsedMs: 9 * MINUTE, ownerBotName: '前端工程师', focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-mobile', botId: 'bot-fe' } }),
+              workerSummary({ dispatchId: 'ctx-rec-md', title: 'Markdown 安全渲染单测', elapsedMs: 2 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-md', botId: 'bot-pm' } }),
+            ],
+          }),
+          participant({
+            botId: 'bot-qa',
+            botName: '测试工程师',
+            chatId: 'chat-rec-qa',
+            avatar: A.bot('bot-qa', '测', 'tone-6'),
+            status: 'working',
+            activityText: '回归验证 Worker 直达与展开',
+            activeWorkerCount: 1,
+            activeWorkers: [
+              workerSummary({ dispatchId: 'ctx-rec-qa', title: '回归验证直达按钮热区与 stopPropagation', elapsedMs: 6 * MINUTE, focusTarget: { kind: 'worker', chatId: 'chat-rec-qa', terminalId: 'term-qa', botId: 'bot-qa' } }),
+            ],
+          }),
+          participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-rec-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：快捷键与热区调研结论' }),
+        ],
+        activeWorkerCount: 4,
+        workers: [
+          worker('codex', 'gpt-5-codex', 'working', 4 * MINUTE, true, 'chat-rec-pm'),
+          worker('pi', 'deepseek-flash', 'working', 9 * MINUTE, true, 'chat-rec-pm'),
+          worker('claude', 'sonnet-4', 'waiting', 2 * MINUTE, true, 'chat-rec-pm'),
+        ],
+        waitingSince: NOW - 14 * MINUTE,
+        embeddedNodes: [],
+        updatedAt: NOW - 1 * MINUTE,
+      }),
+    )
+  }
+
+  const needsYouScenarios = ['needs-you-review', 'needs-you-conflict', 'needs-you-error']
+  if (needsYouScenarios.indexOf(scenario) >= 0) {
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-ny-review',
+        orchestratorChatId: 'chat-ny-review',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-1'),
+        title: '手机端头像与详情改版',
+        lane: 'needs_confirm',
+        subStatus: '等待你确认',
+        targetBots: [{ botId: 'bot-pm', botName: '产品经理', chatId: 'chat-ny-pm', closed: false }],
+        projects: ['taskflow-ide'],
+        branches: ['feat/mobile-avatar'],
+        activityText: '审阅方案已回传，等你拍板落地策略',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: '产品经理',
+            chatId: 'chat-ny-pm',
+            avatar: A.bot('bot-pm', '产', 'tone-1'),
+            status: 'needs_you',
+            isActiveFocus: true,
+            activityText: '等待确认手机端头像与审阅页的落地策略',
+            activeWorkerCount: 2,
+            activeWorkers: [
+              workerSummary({ dispatchId: 'ctx-ny-design', title: '整理改版方案对比表', elapsedMs: 12 * MINUTE, ownerBotName: '产品经理', focusTarget: { kind: 'worker', chatId: 'chat-ny-pm', terminalId: 'term-ny-design', botId: 'bot-pm' } }),
+              workerSummary({ dispatchId: 'ctx-ny-copy', title: '整理来源 Bot 原话摘要', elapsedMs: 8 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-ny-pm', terminalId: 'term-ny-copy', botId: 'bot-pm' } }),
+            ],
+          }),
+          participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-ny-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：竞品审阅抽屉调研' }),
+        ],
+        activeWorkerCount: 2,
+        workers: [worker('pi', 'deepseek-flash', 'working', 12 * MINUTE, true, 'chat-ny-pm')],
+        waitingSince: NOW - 2 * HOUR,
+        confirmSummary: '改版方案已交付，待 owner 确认落地策略',
+        embeddedNodes: [],
+        updatedAt: NOW - 3 * MINUTE,
+      }),
+    )
+  }
 
   const inspection = {
     cardId: 'chat-root',
@@ -1445,9 +1558,109 @@
     }
   }
 
+  // v0.9.0 Wave 2: a rich, long-Markdown needs-you payload for the wide review drawer. It carries
+  // two pending items, a downstream bot source, a comparison table and a code block so the preview
+  // exercises the real drawer rather than the T0 probe stub.
+  function richNeedsYouContext(input) {
+    const chatId = (input && input.chatId) || 'chat-ny-review'
+    const source = input && input.source === 'downstream' ? 'downstream' : 'orchestrator'
+    const items = [
+      { itemNumber: 405, itemVersion: 3, decisionId: 'dec-405', title: '手机端头像与详情改版', ask: '请选择手机端卡片与审阅页的落地策略？' },
+      { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: 'Worker 直达按钮热区', ask: '可多选需要保留的交互能力？' },
+    ]
+    const selected = items.find((item) => item.decisionId === (input && input.decisionId)) || items[0]
+    const orchestratorMarkdown = [
+      '## 改版方案对比与核心取舍',
+      '',
+      '- 统一桌面端与移动端头像映射逻辑，复用 `bot-avatars.ts` 中的角色语义色与默认兜底策略。',
+      '- 针对 `needs-you` 状态卡片，保留完整的 Worker 展开清单与 Markdown 表格渲染能力。',
+      '',
+      '| 维度 | 方案 A（推荐） | 方案 B |',
+      '| :--- | :--- | :--- |',
+      '| 双端一致性 | 桌面抽屉与手机审阅页同构 | 仅桌面端升级 |',
+      '| 信息密度 | 完整 Markdown + Worker 清单 | 手机端维持纯文本摘要 |',
+      '| 研发周期 | 1.5 人日 | 0.5 人日 |',
+      '',
+      '```ts',
+      "const drawer = mountNeedsYouDrawer(root, host)",
+      "await request('taskflow.answerNeedsYou', payload)",
+      '```',
+      '',
+      '> 审阅范围与回退保障：本次改动仅作用于前端展示层，已配置独立特性开关，出现渲染异常可秒级回退。',
+      '',
+      '### 关键风险',
+      '',
+      '1. 长标题必须单行省略，不能挤压右侧耗时与「直达 ↗」。',
+      '2. 表格与代码块须横向滚动，不得撑破 600px 抽屉。',
+    ].join('\n')
+    const downstreamMarkdown = [
+      '## 产品经理的原始说明（来源 Bot 原话）',
+      '',
+      '- 我倾向于方案 A：桌面与手机一次同构，避免后续移动端审阅技术方案时丢表格。',
+      '- 若工期吃紧，至少保留「直接引用原话」与「对比表格」两项。',
+      '',
+      '| 优先级 | 能力 | 说明 |',
+      '| :--- | :--- | :--- |',
+      '| P0 | Markdown 表格 | 技术方案审阅必需 |',
+      '| P1 | Worker 展开清单 | 方便核对进度 |',
+      '| P2 | 更早对话 | 按需加载即可 |',
+    ].join('\n')
+    const decisions = selected.decisionId === 'dec-406'
+      ? [
+          {
+            question: '可多选需要保留的交互能力',
+            options: [
+              { label: '原地展开 Worker 清单', detail: '保留状态点、耗时与直达按钮', recommended: true },
+              { label: '来源 Bot 原话切换', detail: '主对话 / 下游原话分段切换', recommended: true },
+              { label: '纯文本摘要', detail: '不渲染表格与代码块' },
+            ],
+            multi: true,
+          },
+        ]
+      : [
+          {
+            question: '选择落地策略',
+            options: [
+              { label: '方案 A：双端同构高密度升级', detail: '同步升级桌面抽屉与手机审阅页，统一 Markdown 阅读区与 Worker 展开清单。', recommended: true },
+              { label: '方案 B：仅升级桌面端抽屉', detail: '先落地桌面审阅体验，手机端延后至下个迭代。' },
+              { label: '方案 C：精简版仅展示纯文本摘要', detail: '不做 Markdown 表格渲染，保持极简轻量。' },
+            ],
+            multi: false,
+          },
+        ]
+    return {
+      chatId,
+      itemNumber: selected.itemNumber,
+      itemVersion: selected.itemVersion,
+      decisionId: selected.decisionId,
+      items,
+      question: {
+        text: selected.ask,
+        gist: '完整 Markdown 解释 + 来源 Bot 原话 + 多条待拍板',
+        decisions,
+        imageCount: 0,
+      },
+      explanation: {
+        source,
+        sourceChatId: source === 'downstream' ? 'chat-ny-pm' : chatId,
+        sourceBotName: source === 'downstream' ? '产品经理' : undefined,
+        entries: [
+          { role: 'assistant', markdown: source === 'downstream' ? downstreamMarkdown : orchestratorMarkdown, timestamp: new Date(NOW - 8 * MINUTE).toISOString() },
+        ],
+        hasMore: true,
+        fallbackContext: '方案 A 双端同构；若工期不足则降级为桌面端先行。',
+      },
+      downstreamChatId: 'chat-ny-pm',
+      downstreamBotName: '产品经理',
+    }
+  }
+
   // v0.9.0 T0: minimal, contract-valid needs-you context sample for the on-demand RPC probe. The
   // full payload is built by #28; here it just proves the desktop overlay renders a real response.
   function needsYouContextSample(input) {
+    if (scenario === 'needs-you-review' || scenario === 'needs-you-conflict' || scenario === 'needs-you-error') {
+      return richNeedsYouContext(input)
+    }
     const chatId = (input && input.chatId) || 'chat-root'
     const source = input && input.source === 'downstream' ? 'downstream' : 'orchestrator'
     return {
@@ -1489,8 +1702,12 @@
         return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
       case 'taskflow.getNeedsYouContext':
         // On-demand only; never part of the 15s snapshot.
+        if (scenario === 'needs-you-error') throw new Error('预览模拟的 agentRead 拉取失败')
         return needsYouContextSample(input)
       case 'taskflow.answerNeedsYou':
+        if (scenario === 'needs-you-conflict') {
+          return { ok: false, conflict: 'item_changed', error: '这张卡片的状态已更新，请刷新后重试' }
+        }
         return { ok: true }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
@@ -2027,10 +2244,14 @@
       request(name, input) {
         if (scenario === 'loading') return new Promise(function () {})
         if (scenario === 'error') return Promise.reject(new Error('orca bot list 没有返回任何 Bot（预览模拟）'))
-        return Promise.resolve(respond(name, input)).then(function (value) {
-          if (value === null) throw new Error('unknown_method: ' + name)
-          return value
-        })
+        return Promise.resolve()
+          .then(function () {
+            return respond(name, input)
+          })
+          .then(function (value) {
+            if (value === null) throw new Error('unknown_method: ' + name)
+            return value
+          })
       },
       on(event, handler) {
         const rows = pluginListeners.get(event) ?? []
@@ -2085,5 +2306,31 @@
     on() {
       return { dispose() {} }
     },
+  }
+
+  /* v0.9.0 Wave 2 deep links: `?open=needs-you` clicks the first「待你确认」card so the wide review
+     drawer is screenshot-stable; `?open=workers` expands the first in-progress bot's worker list. */
+  const openParam = params.get('open')
+  if (openParam === 'needs-you' || openParam === 'workers') {
+    window.addEventListener('load', function () {
+      const startedAt = Date.now()
+      const tick = function () {
+        if (openParam === 'needs-you') {
+          const card = document.querySelector('.tf-card[data-lane="needs_confirm"]')
+          if (card) {
+            card.click()
+            return
+          }
+        } else {
+          const toggle = document.querySelector('.tf-column[data-lane="in_progress"] [data-action="toggle-branch"]')
+          if (toggle) {
+            toggle.click()
+            return
+          }
+        }
+        if (Date.now() - startedAt < 6000) setTimeout(tick, 50)
+      }
+      tick()
+    })
   }
 })()

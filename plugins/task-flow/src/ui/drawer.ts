@@ -2,9 +2,11 @@
 // the prompt-protocol hook, the poll interval and the archive fold window. It reads the current
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
 import type {
+  AnswerNeedsYouResponse,
   ListIssuesResult,
   MobileWebAddress,
   MobileWebView,
+  NeedsYouContextResponse,
   SettingsView,
   Snapshot,
   WatchdogView,
@@ -14,6 +16,10 @@ import { icon } from './icons.ts'
 import { parseRepoListSetting } from '../github-issues.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
 import { renderQrSvg } from '../mobile-qr.ts'
+// The safe, dependency-free Markdown renderer is frozen and shared by both surfaces; the desktop
+// review drawer imports it read-only instead of growing a second, divergent renderer.
+// @ts-ignore -- frozen plain-JS module ships without a declaration file
+import { renderMarkdown } from '../mobile/markdown.js'
 
 export type DrawerHost = {
   snapshot(): Snapshot | null
@@ -1112,6 +1118,512 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
         if (!mobileApplying && snapshot.mobileWeb) mobileOverride = snapshot.mobileWeb
         if (!mobileApplying) renderMobileDynamic()
       }
+    },
+  }
+}
+
+/* ---------------------------------------------------------------- needs-you review drawer (v0.9.0) */
+
+/** One pending `needs-you` item the wide review drawer can page through. */
+export type NeedsYouItem = NonNullable<NeedsYouContextResponse['items']>[number]
+
+/** One answered sub-question, mirroring `AnswerNeedsYouRequest.answers`. */
+export type NeedsYouSelection = { questionIndex: number; optionIndexes: number[] }
+
+/**
+ * The pending items a drawer pages through. Older payloads may not carry `items[]`; synthesise a
+ * single item from the top-level question so the drawer always has a stable title and switch list.
+ */
+export function needsYouItems(context: NeedsYouContextResponse | null): NeedsYouItem[] {
+  if (!context) return []
+  const items = context.items ?? []
+  if (items.length > 0) return items
+  return [
+    {
+      itemNumber: context.itemNumber,
+      itemVersion: context.itemVersion,
+      decisionId: context.decisionId,
+      title: context.question.text,
+      ask: context.question.gist ?? context.question.text,
+    },
+  ]
+}
+
+/** Wrap the `‹ 1 / 2 ›` pager index; an empty list always resolves to 0. */
+export function cycleNeedsYouIndex(index: number, total: number, delta: number): number {
+  if (!Number.isInteger(total) || total <= 0) return 0
+  const current = Number.isInteger(index) ? index : 0
+  return ((current + delta) % total + total) % total
+}
+
+/** Single-choice replaces the selection; multi-choice toggles one option. */
+export function toggleNeedsYouOption(current: readonly number[], optionIndex: number, multi: boolean): number[] {
+  if (!multi) return [optionIndex]
+  const set = new Set(current)
+  if (set.has(optionIndex)) set.delete(optionIndex)
+  else set.add(optionIndex)
+  return [...set].sort((left, right) => left - right)
+}
+
+/** Every sub-question needs at least one chosen option before「确认提交」turns on. */
+export function needsYouCanSubmit(
+  decisions: readonly { question: string }[] | undefined,
+  selections: readonly NeedsYouSelection[],
+  submitting: boolean,
+): boolean {
+  if (submitting) return false
+  const list = decisions ?? []
+  if (list.length === 0) return false
+  return list.every((_, questionIndex) => (selections[questionIndex]?.optionIndexes.length ?? 0) > 0)
+}
+
+/** Assemble the RPC answers array. The optional free-text reply rides on the first answer. */
+export function buildNeedsYouAnswers(
+  decisions: readonly { question: string }[] | undefined,
+  selections: readonly NeedsYouSelection[],
+  note?: string,
+): NeedsYouSelection[] {
+  const text = (note ?? '').trim()
+  return (decisions ?? [])
+    .map((_, questionIndex) => ({
+      questionIndex,
+      optionIndexes: [...(selections[questionIndex]?.optionIndexes ?? [])],
+      ...(questionIndex === 0 && text.length > 0 ? { text } : {}),
+    }))
+    .filter((answer) => answer.optionIndexes.length > 0)
+}
+
+/** The exact Chinese notice for a CAS conflict / already-closed decision. */
+export function needsYouConflictText(conflict: 'item_changed' | 'decision_closed' | undefined): string {
+  if (conflict === 'decision_closed') return '这条待拍板已经处理过了，无需重复提交。'
+  if (conflict === 'item_changed') return '这张卡片的状态已更新，请刷新后重新拍板。'
+  return '提交没有成功，请刷新后重试。'
+}
+
+/** The primary button label while a submission is in flight (double-clicks are ignored). */
+export function needsYouSubmitLabel(submitting: boolean): string {
+  return submitting ? '提交中…' : '确认提交'
+}
+
+/** Whether the drawer shows the「主对话说明 / 来源 Bot 原话」segmented switch. */
+export function needsYouHasDownstreamSource(context: NeedsYouContextResponse | null): boolean {
+  if (!context) return false
+  return Boolean(context.downstreamChatId || context.downstreamBotName || context.explanation.sourceBotName)
+}
+
+/** The second tab's label, naming the downstream bot that asked when known. */
+export function needsYouDownstreamLabel(context: NeedsYouContextResponse | null): string {
+  const name = context?.downstreamBotName || context?.explanation.sourceBotName || ''
+  return name ? `来源 Bot 原话（${name}）` : '来源 Bot 原话'
+}
+
+export type NeedsYouDrawerHost = {
+  /** The bot that owns a chat, so「去原对话」opens the right `--bot`. */
+  botIdForChat?(chatId: string): string | undefined
+  onJump?(chatId: string, botId?: string): void
+  onLockChange?(): void
+  onToast?(message: string): void
+  /** A successful submission should refresh the board (the card advanced). */
+  onSubmitted?(): void
+}
+
+export type NeedsYouDrawerOpenInput = {
+  chatId: string
+  title?: string
+  summary?: string
+}
+
+export type NeedsYouDrawer = {
+  open(card: NeedsYouDrawerOpenInput): void
+  close(): void
+  isOpen(): boolean
+  refresh(): void
+}
+
+const NEEDS_YOU_INITIAL_LIMIT = 8
+const NEEDS_YOU_EXPAND_STEP = 8
+
+/**
+ * The wide (600px) right slide-out that reads a `needs-you` explanation and takes the decision on the
+ * same screen. It owns one on-demand `getNeedsYouContext` fetch per item/source/limit and submits via
+ * the CAS/idempotent `answerNeedsYou` RPC; a `409`-style conflict is shown with a refresh affordance
+ * instead of silently closing.
+ */
+export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost): NeedsYouDrawer {
+  let open = false
+  let chatId = ''
+  let fallbackTitle = ''
+  let fallbackSummary = ''
+  let context: NeedsYouContextResponse | null = null
+  let itemIndex = 0
+  let source: 'orchestrator' | 'downstream' | null = null
+  let limit = NEEDS_YOU_INITIAL_LIMIT
+  let selections: NeedsYouSelection[] = []
+  let note = ''
+  let loading = false
+  let submitting = false
+  let error: string | null = null
+  let conflict: 'item_changed' | 'decision_closed' | null = null
+  let lastFocused: HTMLElement | null = null
+  let fetchToken = 0
+  let clientRequestId = ''
+
+  const currentItem = (): NeedsYouItem | undefined => needsYouItems(context)[itemIndex]
+
+  function resetForItem(): void {
+    selections = []
+    note = ''
+    conflict = null
+  }
+
+  async function fetchContext(): Promise<void> {
+    const token = ++fetchToken
+    loading = true
+    error = null
+    render()
+    const item = currentItem()
+    const request: {
+      chatId: string
+      decisionId?: string
+      itemNumber?: number
+      source?: 'orchestrator' | 'downstream'
+      limit?: number
+    } = { chatId, limit }
+    if (item?.decisionId) request.decisionId = item.decisionId
+    if (item?.itemNumber != null) request.itemNumber = item.itemNumber
+    if (source) request.source = source
+    try {
+      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
+      if (token !== fetchToken) return
+      context = answer
+      if (!source) source = answer.explanation.source
+      loading = false
+      // A fresh context can advance the pending list under us; keep the index inside its bounds.
+      itemIndex = Math.min(itemIndex, Math.max(0, needsYouItems(context).length - 1))
+      // Match the design's default: preselect each question's recommended option the first time a
+      // payload arrives, so the person can confirm (or change) rather than start from nothing.
+      if (selections.length === 0) {
+        selections = (answer.question.decisions ?? []).map((decision, questionIndex) => {
+          const recommendedIndex = decision.options.findIndex((option) => option.recommended === true)
+          return { questionIndex, optionIndexes: recommendedIndex >= 0 ? [recommendedIndex] : [] }
+        })
+      }
+      render()
+    } catch (failure) {
+      if (token !== fetchToken) return
+      loading = false
+      context = null
+      error = `拉取解释失败：${failure instanceof Error ? failure.message : String(failure)}`
+      render()
+    }
+  }
+
+  function selectItem(nextIndex: number): void {
+    itemIndex = cycleNeedsYouIndex(nextIndex, needsYouItems(context).length, 0)
+    resetForItem()
+    void fetchContext()
+  }
+
+  function setSource(next: 'orchestrator' | 'downstream'): void {
+    if (source === next) return
+    source = next
+    void fetchContext()
+  }
+
+  function isSelected(questionIndex: number, optionIndex: number): boolean {
+    return selections[questionIndex]?.optionIndexes.includes(optionIndex) === true
+  }
+
+  function onOptionToggle(questionIndex: number, optionIndex: number, multi: boolean): void {
+    const current = selections[questionIndex]?.optionIndexes ?? []
+    const next: NeedsYouSelection[] = selections.map((entry) => ({ ...entry, optionIndexes: [...entry.optionIndexes] }))
+    while (next.length <= questionIndex) next.push({ questionIndex: next.length, optionIndexes: [] })
+    next[questionIndex] = { questionIndex, optionIndexes: toggleNeedsYouOption(current, optionIndex, multi) }
+    selections = next
+    render()
+  }
+
+  async function submit(): Promise<void> {
+    if (submitting || !context) return
+    const decisions = context.question.decisions
+    if (!needsYouCanSubmit(decisions, selections, submitting)) return
+    const item = currentItem()
+    submitting = true
+    conflict = null
+    error = null
+    if (!clientRequestId) {
+      const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Date.now())
+      clientRequestId = `needs-you-${random}`
+    }
+    render()
+    try {
+      const payload = {
+        chatId,
+        ...(item?.itemNumber != null ? { itemNumber: item.itemNumber } : {}),
+        ...(item?.itemVersion != null ? { itemVersion: item.itemVersion } : {}),
+        ...(item?.decisionId ? { decisionId: item.decisionId } : {}),
+        clientRequestId,
+        answers: buildNeedsYouAnswers(decisions, selections, note),
+      }
+      const answer: AnswerNeedsYouResponse = await orca.plugin.request('taskflow.answerNeedsYou', payload)
+      submitting = false
+      if (answer.ok) {
+        clientRequestId = ''
+        const successMessage = '已提交拍板'
+        close()
+        host.onToast?.(successMessage)
+        host.onSubmitted?.()
+        return
+      }
+      if (answer.conflict) conflict = answer.conflict
+      else error = answer.error ?? '提交失败，请重试'
+      render()
+    } catch (failure) {
+      submitting = false
+      error = `提交失败：${failure instanceof Error ? failure.message : String(failure)}`
+      render()
+    }
+  }
+
+  function render(): void {
+    if (!open) return
+    const items = needsYouItems(context)
+    const item = items[itemIndex]
+    const title = item?.title || fallbackTitle || context?.question.text || '待你确认'
+    const active = document.activeElement as HTMLElement | null
+    const focusedOption = active?.dataset?.nyOption ?? null
+    const hasDownstream = needsYouHasDownstreamSource(context)
+    const decisions = context?.question.decisions ?? []
+    const pager =
+      items.length > 1
+        ? `<div class="tf-ny-pager" role="group" aria-label="多条待拍板切换">
+            <button class="tf-ny-pager__btn" type="button" data-ny="prev" aria-label="上一条">‹</button>
+            <span class="tf-ny-pager__count">${itemIndex + 1} / ${items.length}</span>
+            <button class="tf-ny-pager__btn" type="button" data-ny="next" aria-label="下一条">›</button>
+          </div>`
+        : ''
+    const sourceTabs = hasDownstream
+      ? `<div class="tf-ny-source" role="tablist" aria-label="解释来源">
+          <button class="tf-ny-source__tab${source !== 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source !== 'downstream'}" data-ny="source" data-source="orchestrator">主对话说明</button>
+          <button class="tf-ny-source__tab${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream'}" data-ny="source" data-source="downstream">${escapeHtml(needsYouDownstreamLabel(context))}</button>
+        </div>`
+      : ''
+    let reading = ''
+    if (loading) {
+      reading = `<div class="tf-ny-loading"><span class="tf-dot tf-dot--accent tf-pulse"></span>正在加载选项前解释…</div>`
+    } else if (error) {
+      reading = `<div class="tf-ny-fallback" role="alert">
+          <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>
+          <p class="tf-ny-fallback__summary">${escapeHtml(fallbackSummary || '暂时无法读取完整解释，先展示决策摘要。')}</p>
+          <button class="tf-ny-retry" type="button" data-ny="retry">${icon('refresh', 13)}重试拉取</button>
+        </div>`
+    } else if (context) {
+      const entries = context.explanation.entries ?? []
+      const markdown = entries.length > 0
+        ? entries.map((entry) => renderMarkdown(entry.markdown)).join('')
+        : context.explanation.fallbackContext
+          ? renderMarkdown(context.explanation.fallbackContext)
+          : '<div class="tf-ny-empty">暂无解释内容</div>'
+      const fallback = error && context.explanation.fallbackContext
+        ? `<p class="tf-ny-fallback__summary">${escapeHtml(context.explanation.fallbackContext)}</p>`
+        : ''
+      const expand = context.explanation.hasMore
+        ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
+        : ''
+      reading = `${sourceTabs}<div class="tf-ny-md">${markdown}</div>${fallback}${expand}`
+    }
+    const conflictBanner = conflict
+      ? `<div class="tf-ny-conflict" role="alert">${icon('warning', 14)}<span>${escapeHtml(needsYouConflictText(conflict))}</span><button class="tf-ny-retry" type="button" data-ny="retry">刷新重试</button></div>`
+      : ''
+    const errorBanner = error && context
+      ? `<div class="tf-ny-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>`
+      : ''
+    const decisionsHtml = decisions.length > 0
+      ? decisions
+          .map((decision, questionIndex) => {
+            const options = decision.options
+              .map((option, optionIndex) => {
+                const selected = isSelected(questionIndex, optionIndex)
+                const inputType = decision.multi ? 'checkbox' : 'radio'
+                const recommended = option.recommended
+                  ? '<span class="tf-ny-option__badge">推荐</span>'
+                  : ''
+                return `<label class="tf-ny-option${selected ? ' is-selected' : ''}">
+                  <input class="tf-ny-option__input" type="${inputType}" name="tf-ny-q-${questionIndex}" data-ny-option="${questionIndex}:${optionIndex}" ${selected ? 'checked' : ''} />
+                  <span class="tf-ny-option__body">
+                    <span class="tf-ny-option__label">${escapeHtml(option.label)}${recommended}</span>
+                    ${option.detail ? `<span class="tf-ny-option__detail">${escapeHtml(option.detail)}</span>` : ''}
+                  </span>
+                </label>`
+              })
+              .join('')
+            return `<div class="tf-ny-decision">
+              <p class="tf-ny-decision__question">${escapeHtml(decision.question)}${decision.multi ? '<span class="tf-ny-decision__hint">可多选</span>' : ''}</p>
+              <div class="tf-ny-options" role="group" aria-label="${escapeHtml(decision.question)}">${options}</div>
+            </div>`
+          })
+          .join('')
+      : '<div class="tf-ny-empty">没有需要拍板的选项</div>'
+    const canSubmit = needsYouCanSubmit(decisions, selections, submitting)
+    const decisionArea =
+      loading
+        ? `<div class="tf-ny-decide tf-ny-decide--empty"><p class="tf-ny-empty">正在加载拍板选项…</p></div>`
+        : context && decisions.length > 0
+        ? `<div class="tf-ny-decide">
+            ${conflictBanner}
+            ${errorBanner}
+            <div class="tf-ny-decide__scroll">
+              <h3 class="tf-ny-question__title">${escapeHtml(context.question.text)}</h3>
+              ${context.question.gist ? `<p class="tf-ny-question__gist">${escapeHtml(context.question.gist)}</p>` : ''}
+              ${decisionsHtml}
+              <label class="tf-ny-note">
+                <span class="tf-ny-note__label">补充说明 / 自定义回复（可选）</span>
+                <textarea class="tf-ny-note__input" data-ny-note rows="2" placeholder="补充说明或自定义回复（可选）…">${escapeHtml(note)}</textarea>
+              </label>
+            </div>
+            <div class="tf-ny-foot">
+              <span class="tf-ny-foot__hint">提交后将唤醒相关 Bot 继续推进</span>
+              <button class="tf-ny-submit" type="button" data-ny="submit"${canSubmit ? '' : ' disabled'}>${escapeHtml(needsYouSubmitLabel(submitting))}</button>
+            </div>
+          </div>`
+        : `<div class="tf-ny-decide tf-ny-decide--empty">
+            ${conflictBanner}
+            ${errorBanner}
+            <p class="tf-ny-empty">暂时没有可提交的拍板选项。</p>
+          </div>`
+    root.innerHTML = `<div class="tf-ny-backdrop" data-ny="backdrop"></div>
+      <aside class="tf-ny-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-ny-title" tabindex="-1">
+        <header class="tf-ny-head">
+          <div class="tf-ny-head__main">
+            <h2 class="tf-ny-title tf-truncate" id="tf-ny-title" title="${escapeHtml(title)}">${escapeHtml(title)}</h2>
+            ${pager}
+          </div>
+          <div class="tf-ny-head__actions">
+            <button class="tf-ny-jump" type="button" data-ny="jump">去原对话 ↗</button>
+            <button class="tf-ny-close" type="button" data-ny="close" aria-label="关闭抽屉" title="关闭">${icon('close', 18)}</button>
+          </div>
+        </header>
+        <div class="tf-ny-read">${reading}</div>
+        ${decisionArea}
+      </aside>`
+    if (focusedOption) {
+      root.querySelector<HTMLElement>(`[data-ny-option="${focusedOption}"]`)?.focus()
+    }
+  }
+
+  function close(): void {
+    if (!open) return
+    open = false
+    fetchToken += 1
+    context = null
+    selections = []
+    note = ''
+    loading = false
+    submitting = false
+    error = null
+    conflict = null
+    source = null
+    itemIndex = 0
+    limit = NEEDS_YOU_INITIAL_LIMIT
+    clientRequestId = ''
+    root.classList.add('tf-hidden')
+    root.innerHTML = ''
+    host.onLockChange?.()
+    lastFocused?.focus()
+    lastFocused = null
+  }
+
+  root.addEventListener('click', (event) => {
+    const target = event.target as HTMLElement | null
+    const actionElement = target?.closest<HTMLElement>('[data-ny]')
+    const action = actionElement?.dataset.ny
+    if (!action) return
+    if (action === 'backdrop') {
+      if (target?.closest('[data-ny="backdrop"]') === target) close()
+      return
+    }
+    if (action === 'close') {
+      close()
+      return
+    }
+    if (action === 'jump') {
+      const botId = host.botIdForChat?.(chatId)
+      close()
+      host.onJump?.(chatId, botId)
+      return
+    }
+    if (action === 'prev') {
+      selectItem(cycleNeedsYouIndex(itemIndex, needsYouItems(context).length, -1))
+      return
+    }
+    if (action === 'next') {
+      selectItem(cycleNeedsYouIndex(itemIndex, needsYouItems(context).length, 1))
+      return
+    }
+    if (action === 'source') {
+      setSource(actionElement?.dataset.source === 'downstream' ? 'downstream' : 'orchestrator')
+      return
+    }
+    if (action === 'more') {
+      limit += NEEDS_YOU_EXPAND_STEP
+      void fetchContext()
+      return
+    }
+    if (action === 'retry') {
+      conflict = null
+      error = null
+      void fetchContext()
+      return
+    }
+    if (action === 'submit') {
+      void submit()
+    }
+  })
+
+  root.addEventListener('change', (event) => {
+    const target = event.target as HTMLElement | null
+    const key = target?.dataset?.nyOption
+    if (!key) return
+    const [questionIndex, optionIndex] = key.split(':').map((part) => Number(part))
+    const decision = context?.question.decisions[questionIndex]
+    if (!decision || !Number.isInteger(optionIndex)) return
+    onOptionToggle(questionIndex, optionIndex, decision.multi === true)
+  })
+
+  root.addEventListener('input', (event) => {
+    const target = event.target as HTMLElement | null
+    if (target?.dataset?.nyNote !== undefined) note = (target as HTMLTextAreaElement).value
+  })
+
+  return {
+    open(card) {
+      chatId = card.chatId
+      fallbackTitle = card.title ?? ''
+      fallbackSummary = card.summary ?? ''
+      itemIndex = 0
+      source = null
+      limit = NEEDS_YOU_INITIAL_LIMIT
+      context = null
+      selections = []
+      note = ''
+      loading = false
+      submitting = false
+      error = null
+      conflict = null
+      clientRequestId = ''
+      open = true
+      lastFocused = document.activeElement as HTMLElement | null
+      root.classList.remove('tf-hidden')
+      host.onLockChange?.()
+      render()
+      root.querySelector<HTMLElement>('.tf-ny-drawer')?.focus()
+      void fetchContext()
+    },
+    close,
+    isOpen: () => open,
+    refresh() {
+      // The drawer owns its own fetch lifecycle; a board poll never rewrites what the person typed.
+      if (!open) return
     },
   }
 }
