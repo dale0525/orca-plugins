@@ -182,6 +182,8 @@ export type WorkerFocusInput = {
   kind: 'worker' | 'chat'
   chatId?: string
   botId?: string
+  botName?: string
+  workspaceId?: string
   terminalId?: string
   /** The flow node id (`worker:<dispatchId>`) when known. */
   nodeId?: string
@@ -200,15 +202,36 @@ export type WorkerFocusPlan =
 export function workerFocusPlan(target: WorkerFocusInput): WorkerFocusPlan | null {
   if (target.terminalId || target.kind === 'worker') {
     const nodeId = target.nodeId || (target.dispatchId ? `worker:${target.dispatchId}` : '')
-    const focusTarget: FocusTarget = {
-      kind: 'worker',
-      ...(target.chatId ? { chatId: target.chatId } : {}),
-      ...(target.botId ? { botId: target.botId } : {}),
-      ...(target.terminalId ? { terminalId: target.terminalId } : {}),
+    // Without a node/terminal/chat there is nothing to focus: fall through to the chat fallback.
+    if (nodeId || target.terminalId || target.chatId) {
+      const focusTarget: FocusTarget = {
+        kind: 'worker',
+        ...(target.chatId ? { chatId: target.chatId } : {}),
+        ...(target.botId ? { botId: target.botId } : {}),
+        ...(target.botName ? { botName: target.botName } : {}),
+        ...(target.terminalId ? { terminalId: target.terminalId } : {}),
+        ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+      }
+      return { method: 'focusNode', nodeId, focusTarget }
     }
-    return { method: 'focusNode', nodeId, focusTarget }
   }
   if (target.chatId) return { method: 'openNode', chatId: target.chatId, ...(target.botId ? { botId: target.botId } : {}) }
+  return null
+}
+
+/**
+ * Where a Tab/Shift+Tab must land inside a modal/drawer. `activeIndex < 0` covers a focus that sits
+ * on the container shell itself or anywhere outside it: such a focus is pulled to first/last by
+ * direction. Returns null when the browser should perform its normal move (or there is nothing to
+ * focus). Pure so the focus-trap edge cases are unit-testable without a DOM.
+ */
+export function focusTrapTarget(activeIndex: number, count: number, shift: boolean): number | null {
+  if (!Number.isInteger(count) || count <= 0) return null
+  if (!Number.isInteger(activeIndex) || activeIndex < 0 || activeIndex >= count) {
+    return shift ? count - 1 : 0
+  }
+  if (shift && activeIndex === 0) return count - 1
+  if (!shift && activeIndex === count - 1) return 0
   return null
 }
 

@@ -2841,3 +2841,19 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
 .tf-columns--onboarding .tf-column[data-lane="unassigned"] {
   width: auto;
 }
+
+/* Non-blocking read error: keep the already-loaded explanation visible above this strip. */
+.tf-ny-read-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--tf-danger-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+  font-size: 12px;
+  line-height: 16px;
+}

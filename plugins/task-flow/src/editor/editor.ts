@@ -38,6 +38,7 @@ import {
   botOptionsHtml,
   dedupeActiveWorkers,
   flowStatusMeta,
+  focusTrapTarget,
   formatDuration,
   itemStatusLabel,
   laneDotClass,
@@ -272,6 +273,7 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
       (element) => element.dataset.chatId === chatId || element.dataset.cardId === chatId,
     )
     card?.focus()
+    return Boolean(card)
   },
 })
 
@@ -491,7 +493,14 @@ type BranchWorkerRow = {
   state: 'working' | 'waiting' | 'blocked'
   elapsedMs: number
   ownerBotName?: string
-  focusTarget: { kind: 'worker' | 'chat'; chatId?: string; terminalId?: string; botId?: string; botName?: string }
+  focusTarget: {
+    kind: 'worker' | 'chat'
+    chatId?: string
+    terminalId?: string
+    botId?: string
+    botName?: string
+    workspaceId?: string
+  }
 }
 
 /**
@@ -531,6 +540,7 @@ function branchWorkerRows(card: BoardCard, participant: CardParticipant): Branch
         terminalId: entry.focusTarget.terminalId,
         botId: entry.focusTarget.botId,
         botName: entry.focusTarget.botName,
+        workspaceId: entry.focusTarget.workspaceId,
       },
     }))
 }
@@ -546,7 +556,7 @@ function workerRowHtml(worker: BranchWorkerRow): string {
     <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(worker.title)}">${escapeHtml(worker.title)}</span>
     <span class="tf-branch__worker-time">${escapeHtml(formatDuration(worker.elapsedMs))}</span>
     ${owner}
-    <button class="tf-branch__worker-jump" type="button" data-action="open-worker" data-focus-kind="${escapeHtml(worker.focusTarget.kind)}" data-chat-id="${escapeHtml(worker.focusTarget.chatId ?? '')}" data-bot-id="${escapeHtml(worker.focusTarget.botId ?? '')}" data-terminal-id="${escapeHtml(worker.focusTarget.terminalId ?? '')}" data-node-id="${escapeHtml(worker.focusNodeId)}" data-dispatch-id="${escapeHtml(worker.dispatchId)}">直达 ↗</button>
+    <button class="tf-branch__worker-jump" type="button" data-action="open-worker" data-focus-kind="${escapeHtml(worker.focusTarget.kind ?? 'worker')}" data-chat-id="${escapeHtml(worker.focusTarget.chatId ?? '')}" data-bot-id="${escapeHtml(worker.focusTarget.botId ?? '')}" data-bot-name="${escapeHtml(worker.focusTarget.botName ?? '')}" data-workspace-id="${escapeHtml(worker.focusTarget.workspaceId ?? '')}" data-terminal-id="${escapeHtml(worker.focusTarget.terminalId ?? '')}" data-node-id="${escapeHtml(worker.focusNodeId)}" data-dispatch-id="${escapeHtml(worker.dispatchId)}">直达 ↗</button>
   </div>`
 }
 
@@ -1868,16 +1878,39 @@ function openWorkerFocus(target: {
   kind: 'worker' | 'chat'
   chatId?: string
   botId?: string
+  botName?: string
+  workspaceId?: string
   terminalId?: string
   nodeId?: string
   dispatchId?: string
 }): void {
   const plan = workerFocusPlan(target)
-  if (!plan) return
+  // Fall back to the owning chat when the terminal plan has no usable identity; never fail silently.
+  if (!plan) {
+    if (target.chatId) openChat(target.chatId, target.botId ?? null)
+    else {
+      error = '无法定位 Worker 终端或所属会话，请刷新后重试'
+      renderError()
+    }
+    return
+  }
   if (plan.method === 'focusNode') {
     void orca.plugin
       .request('taskflow.focusNode', { nodeId: plan.nodeId, focusTarget: plan.focusTarget })
+      .then((answer) => {
+        if (answer?.ok) return
+        // The runtime could not focus the terminal: fall back to the owning chat rather than no-op.
+        if (target.chatId) openChat(target.chatId, target.botId ?? null)
+        else {
+          error = `打开 Worker 失败：${answer?.message ?? '未知原因'}`
+          renderError()
+        }
+      })
       .catch((failure: unknown) => {
+        if (target.chatId) {
+          openChat(target.chatId, target.botId ?? null)
+          return
+        }
         error = `打开 Worker 失败：${failure instanceof Error ? failure.message : String(failure)}`
         renderError()
       })
@@ -2147,22 +2180,12 @@ function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
     (element) => element.offsetParent !== null,
   )
   if (focusable.length === 0) return
-  const first = focusable[0]!
-  const last = focusable[focusable.length - 1]!
   const active = document.activeElement as HTMLElement | null
-  // A focus that escaped the container (e.g. after a re-render dropped it to BODY) must be pulled
-  // back in, in the direction the person is tabbing, before the wrap-around checks below.
-  if (!active || !container.contains(active)) {
+  const activeIndex = active ? focusable.indexOf(active) : -1
+  const targetIndex = focusTrapTarget(activeIndex, focusable.length, event.shiftKey)
+  if (targetIndex !== null) {
     event.preventDefault()
-    ;(event.shiftKey ? last : first).focus()
-    return
-  }
-  if (event.shiftKey && active === first) {
-    event.preventDefault()
-    last.focus()
-  } else if (!event.shiftKey && active === last) {
-    event.preventDefault()
-    first.focus()
+    focusable[targetIndex]?.focus()
   }
 }
 
@@ -2238,6 +2261,8 @@ document.addEventListener('click', (event) => {
         terminalId: actionElement?.dataset.terminalId || undefined,
         nodeId: actionElement?.dataset.nodeId || undefined,
         dispatchId: actionElement?.dataset.dispatchId || undefined,
+        botName: actionElement?.dataset.botName || undefined,
+        workspaceId: actionElement?.dataset.workspaceId || undefined,
       })
       return
     }

@@ -1162,17 +1162,31 @@ export function mergeNeedsYouItemList(
 ): NeedsYouItem[] {
   if (!context) return [...previous]
   const fresh = context.items ?? []
+  // A multi-item payload is the authoritative pending list: drop items that are no longer pending
+  // (e.g. already answered) instead of keeping stale pager entries around.
+  if (fresh.length > 1) return [...fresh]
   if (fresh.length === 0) return previous.length > 0 ? [...previous] : needsYouItems(context)
+  // A single echoed item may be just "the current one": merge it by identity, never shrink the pager.
   if (previous.length === 0) return [...fresh]
-  const keyOf = (item: NeedsYouItem): string =>
-    item.decisionId ?? (item.itemNumber != null ? `#${item.itemNumber}` : item.title)
+  const item = fresh[0]!
+  const keyOf = (entry: NeedsYouItem): string =>
+    entry.decisionId ?? (entry.itemNumber != null ? `#${entry.itemNumber}` : entry.title)
+  const index = previous.findIndex((entry) => keyOf(entry) === keyOf(item))
+  if (index < 0) return [...previous, item]
   const merged = [...previous]
-  for (const item of fresh) {
-    const index = merged.findIndex((entry) => keyOf(entry) === keyOf(item))
-    if (index >= 0) merged[index] = { ...merged[index], ...item }
-    else merged.push(item)
-  }
+  merged[index] = { ...merged[index], ...item }
   return merged
+}
+
+/** Whether a fetched context really belongs to the pager item currently being shown. */
+export function contextMatchesItem(
+  context: NeedsYouContextResponse | null,
+  item: NeedsYouItem | undefined,
+): boolean {
+  if (!context || !item) return false
+  if (item.decisionId && context.decisionId && item.decisionId !== context.decisionId) return false
+  if (item.itemNumber != null && context.itemNumber != null && item.itemNumber !== context.itemNumber) return false
+  return true
 }
 
 /** Wrap the `‹ 1 / 2 ›` pager index; an empty list always resolves to 0. */
@@ -1251,8 +1265,8 @@ export type NeedsYouDrawerHost = {
   onToast?(message: string): void
   /** A successful submission should refresh the board (the card advanced). */
   onSubmitted?(): void
-  /** Called after close so the owner can re-find (and focus) the card that opened the drawer. */
-  onClosed?(chatId: string): void
+  /** Called after close so the owner can re-find (and focus) the card; false means it could not. */
+  onClosed?(chatId: string): boolean | void
 }
 
 export type NeedsYouDrawerOpenInput = {
@@ -1312,8 +1326,13 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     limit = NEEDS_YOU_INITIAL_LIMIT
   }
 
-  async function fetchContext(): Promise<void> {
+  async function fetchContext(options: {
+    sourceOverride?: 'orchestrator' | 'downstream'
+    restoreSourceOnFailure?: 'orchestrator' | 'downstream' | null
+  } = {}): Promise<void> {
     const token = ++fetchToken
+    const requestSource = options.sourceOverride ?? source
+    const sourceBefore = source
     loading = true
     fetchError = null
     render()
@@ -1327,14 +1346,14 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     } = { chatId, limit }
     if (item?.decisionId) request.decisionId = item.decisionId
     if (item?.itemNumber != null) request.itemNumber = item.itemNumber
-    if (source) request.source = source
+    if (requestSource) request.source = requestSource
     try {
       const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
       if (token !== fetchToken) return
       context = answer
       // Keep the first item list so a backend that only echoes the current item cannot shrink the pager.
       itemList = mergeNeedsYouItemList(itemList, answer)
-      if (!source) source = answer.explanation.source
+      if (!source || options.sourceOverride) source = answer.explanation.source
       loading = false
       fetchError = null
       // A fresh context can advance the pending list under us; keep the index inside its bounds.
@@ -1352,6 +1371,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       if (token !== fetchToken) return
       loading = false
       fetchError = `拉取解释失败：${failure instanceof Error ? failure.message : String(failure)}`
+      // A source switch that fails must not leave the new tab highlighted over the old explanation.
+      if (options.sourceOverride) source = options.restoreSourceOnFailure ?? sourceBefore
       // A failed refresh keeps the last good explanation on screen; only an initial failure falls
       // back to the card summary (handled in render).
       render()
@@ -1361,15 +1382,19 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   function selectItem(nextIndex: number): void {
     itemIndex = cycleNeedsYouIndex(nextIndex, itemList.length, 0)
     resetForItem()
+    // Never let the previous item's options/explanation drive this item while its own fetch is in
+    // flight or fails: clearing the context disables submit and shows the loading/fallback state.
+    context = null
+    fetchError = null
     void fetchContext()
   }
 
   function setSource(next: 'orchestrator' | 'downstream'): void {
     if (source === next) return
-    source = next
     submitError = null
     conflict = null
-    void fetchContext()
+    // Commit the new source only after a successful fetch; on failure stay on the old source.
+    void fetchContext({ sourceOverride: next, restoreSourceOnFailure: source })
   }
 
   function isSelected(questionIndex: number, optionIndex: number): boolean {
@@ -1386,10 +1411,16 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   }
 
   async function submit(): Promise<void> {
-    if (submitting || !context) return
+    if (submitting) return
+    const item = currentItem()
+    // Identity guard: never pair an old item's answers with the current pager item's CAS fields.
+    if (!context || !contextMatchesItem(context, item)) {
+      submitError = '当前条目已变化，请刷新后重试'
+      render()
+      return
+    }
     const decisions = context.question.decisions
     if (!needsYouCanSubmit(decisions, selections, submitting)) return
-    const item = currentItem()
     submitting = true
     conflict = null
     submitError = null
@@ -1434,12 +1465,12 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     // Card/task title first; a question is never allowed to become the drawer header.
     const title = fallbackTitle || item?.title || '待你确认'
     const active = document.activeElement as HTMLElement | null
-    const wasInside = active ? root.contains(active) : false
     const focusedOption = active?.dataset?.nyOption ?? null
     const focusedAction = active?.dataset?.ny ?? null
     const noteFocused = active?.dataset?.nyNote !== undefined
     const hasDownstream = needsYouHasDownstreamSource(context)
-    const decisions = context?.question.decisions ?? []
+    const consistent = contextMatchesItem(context, item)
+    const decisions = consistent && context ? context.question.decisions : []
     const pager =
       items.length > 1
         ? `<div class="tf-ny-pager" role="group" aria-label="多条待拍板切换">
@@ -1463,7 +1494,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
           <p class="tf-ny-fallback__summary">${escapeHtml(fallbackSummary || '暂时无法读取完整解释，先展示决策摘要。')}</p>
           <button class="tf-ny-retry" type="button" data-ny="retry">${icon('refresh', 13)}重试拉取</button>
         </div>`
-    } else if (context) {
+    } else if (context && consistent) {
       const entries = context.explanation.entries ?? []
       const markdown = entries.length > 0
         ? entries.map((entry) => renderMarkdown(entry.markdown)).join('')
@@ -1473,10 +1504,20 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       const fallback = fetchError && context.explanation.fallbackContext
         ? `<p class="tf-ny-fallback__summary">${escapeHtml(context.explanation.fallbackContext)}</p>`
         : ''
+      // A non-blocking error bar keeps the already-loaded explanation visible and offers a retry.
+      const readError = fetchError
+        ? `<div class="tf-ny-read-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(fetchError)}</span><button class="tf-ny-retry" type="button" data-ny="retry">重试</button></div>`
+        : ''
       const expand = context.explanation.hasMore
         ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
         : ''
-      reading = `${sourceTabs}<div class="tf-ny-md">${markdown}</div>${fallback}${expand}`
+      reading = `${sourceTabs}${readError}<div class="tf-ny-md">${markdown}</div>${fallback}${expand}`
+    } else if (context) {
+      // A context that belongs to another item must never be shown as this item's explanation.
+      reading = `<div class="tf-ny-fallback" role="alert">
+          <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>当前条目已变化，请刷新后重试</span></div>
+          <button class="tf-ny-retry" type="button" data-ny="retry">刷新重试</button>
+        </div>`
     }
     const conflictBanner = conflict
       ? `<div class="tf-ny-conflict" role="alert">${icon('warning', 14)}<span>${escapeHtml(needsYouConflictText(conflict))}</span><button class="tf-ny-retry" type="button" data-ny="retry">刷新重试</button></div>`
@@ -1593,8 +1634,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     // Refresh the board lock / flush a deferred repaint before focusing the card again: the card may
     // have been replaced by that repaint, so re-find it by chat id instead of using a detached node.
     host.onLockChange?.()
-    if (host.onClosed) host.onClosed(closingChatId)
-    else lastFocused?.focus()
+    const restored = host.onClosed ? host.onClosed(closingChatId) : false
+    if (!restored) lastFocused?.focus()
     lastFocused = null
   }
 

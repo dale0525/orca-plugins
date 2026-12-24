@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeParticipants, dedupeActiveWorkers, workerFocusPlan } from '../src/ui/format.ts'
+import { activeParticipants, dedupeActiveWorkers, focusTrapTarget, workerFocusPlan } from '../src/ui/format.ts'
 import {
   buildNeedsYouAnswers,
   cycleNeedsYouIndex,
@@ -10,6 +10,7 @@ import {
   needsYouHasDownstreamSource,
   needsYouItems,
   needsYouSubmitLabel,
+  contextMatchesItem,
   mergeNeedsYouItemList,
   mountNeedsYouDrawer,
   toggleNeedsYouOption,
@@ -116,6 +117,39 @@ test('a pager keeps its first item list when later payloads only echo the curren
   assert.equal(mergeNeedsYouItemList(seeded, context({ items: [] })).length, 2)
 })
 
+test('a full multi-item response replaces the list and drops already-answered items', () => {
+  const previous = [
+    { itemNumber: 1, itemVersion: 1, decisionId: 'd1', title: '已拍板', ask: '问一' },
+    { itemNumber: 2, itemVersion: 1, decisionId: 'd2', title: '保留', ask: '问二' },
+  ]
+  const merged = mergeNeedsYouItemList(previous, context({
+    items: [
+      { itemNumber: 2, itemVersion: 2, decisionId: 'd2', title: '保留（更新）', ask: '问二' },
+      { itemNumber: 3, itemVersion: 1, decisionId: 'd3', title: '新增', ask: '问三' },
+    ],
+  }))
+  assert.deepEqual(merged.map((entry) => entry.decisionId), ['d2', 'd3'], 'the authoritative list drops stale d1')
+  assert.equal(merged[0]?.title, '保留（更新）')
+})
+
+test('contextMatchesItem rejects a cached explanation from another item', () => {
+  const item = { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: '新条目', ask: '新问题' }
+  assert.equal(contextMatchesItem(context(), item), false)
+  assert.equal(contextMatchesItem(context({ itemNumber: 406, decisionId: 'dec-406' }), item), true)
+  assert.equal(contextMatchesItem(null, item), false)
+})
+
+test('focusTrapTarget pulls a focus on the container shell back in by direction', () => {
+  // activeIndex -1 == outside/container-shell itself; Shift+Tab must land on last, Tab on first.
+  assert.equal(focusTrapTarget(-1, 3, true), 2)
+  assert.equal(focusTrapTarget(-1, 3, false), 0)
+  assert.equal(focusTrapTarget(0, 3, true), 2)
+  assert.equal(focusTrapTarget(2, 3, false), 0)
+  assert.equal(focusTrapTarget(1, 3, true), null)
+  assert.equal(focusTrapTarget(1, 3, false), null)
+  assert.equal(focusTrapTarget(0, 0, false), null)
+})
+
 test('worker focus plan always targets the worker terminal, not the owning bot chat', () => {
   const plan = workerFocusPlan({
     kind: 'worker',
@@ -136,6 +170,14 @@ test('worker focus plan always targets the worker terminal, not the owning bot c
   const terminalWithChatKind = workerFocusPlan({ kind: 'chat', chatId: 'chat-pm', terminalId: 'term-x' })
   assert.equal(terminalWithChatKind?.method, 'focusNode')
   assert.equal(workerFocusPlan({ kind: 'chat' }), null)
+  const enriched = workerFocusPlan({
+    kind: 'worker', dispatchId: 'ctx-1', terminalId: 'term-1', botName: '项目经理', workspaceId: 'ws-1',
+  })
+  if (enriched?.method === 'focusNode') {
+    assert.equal(enriched.focusTarget.botName, '项目经理')
+    assert.equal(enriched.focusTarget.workspaceId, 'ws-1')
+  }
+  assert.equal(workerFocusPlan({ kind: 'worker' }), null, 'a worker target with no identity cannot fake a terminal')
 })
 
 test('the multi-item pager wraps in both directions and an empty list stays at 0', () => {
@@ -231,6 +273,8 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
       itemVersion: selected.itemVersion,
       decisionId: selected.decisionId,
       items,
+      downstreamChatId: 'chat-qa',
+      downstreamBotName: '产品经理',
       question: {
         text: selected.ask,
         gist: '摘要',
@@ -264,6 +308,7 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
 
   const handlers: Record<string, (event: unknown) => void> = {}
   let html = ''
+  const bodyFocus = { dataset: {} as Record<string, string>, focus() {} }
   const innerFocus = {
     dataset: {} as Record<string, string>,
     focus() {
@@ -277,6 +322,10 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     },
     set innerHTML(value: string) {
       html = value
+      // Mirror the browser: replacing innerHTML detaches the focused node, dropping focus to body.
+      if ((globalThis as { document: { activeElement: unknown } }).document.activeElement === innerFocus) {
+        ;(globalThis as { document: { activeElement: unknown } }).document.activeElement = bodyFocus
+      }
     },
     addEventListener(type: string, handler: (event: unknown) => void) {
       handlers[type] = handler
@@ -308,7 +357,7 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     const drawer = mountNeedsYouDrawer(root as unknown as HTMLElement, {
       onToast() {},
       onSubmitted() {},
-      onClosed() {},
+      onClosed: (chatId) => chatId === 'chat-ny-review',
     })
 
     drawer.open({ chatId: 'chat-ny-review', title: '手机端头像与详情改版', summary: '卡片摘要' })
@@ -360,6 +409,36 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     assert.match(html, /网络异常/, 'a submit failure appears in the lower decision area')
     assert.match(html, /解释正文/, 'a submit failure keeps the already-loaded explanation')
     assert.doesNotMatch(html, /拉取解释失败/, 'a submit failure is not mislabelled as a fetch failure')
+
+    // Switching to another item while its fetch fails must clear the old options/answers and never
+    // submit the old item's decision under the new item's CAS fields.
+    failFetch = true
+    const answersBeforeSwitchFail = calls.filter((call) => call.name === 'taskflow.answerNeedsYou').length
+    handlers.click!({ target: actionTarget('next') })
+    await tick()
+    assert.doesNotMatch(html, /data-ny-option=/, 'a failed switch renders no old-item options')
+    handlers.click!({ target: actionTarget('submit') })
+    await tick()
+    assert.equal(
+      calls.filter((call) => call.name === 'taskflow.answerNeedsYou').length,
+      answersBeforeSwitchFail,
+      'a failed switch cannot submit the previous item answers',
+    )
+    assert.match(html, /拉取解释失败/)
+    assert.match(html, /重试拉取/)
+
+    // A failed source switch keeps the previous source highlighted and its explanation on screen,
+    // with a non-blocking error strip + retry.
+    failFetch = false
+    handlers.click!({ target: actionTarget('retry') })
+    await tick()
+    failFetch = true
+    handlers.click!({ target: actionTarget('source', { source: 'downstream' }) })
+    await tick()
+    assert.match(html, /is-active[^>]*data-source="orchestrator"/, 'failed source switch keeps the old tab active')
+    assert.match(html, /解释正文/, 'failed source switch keeps the previous explanation')
+    assert.match(html, /tf-ny-read-error/, 'failed source switch shows a non-blocking error strip')
+    failFetch = false
 
     drawer.close()
     failFetch = true
