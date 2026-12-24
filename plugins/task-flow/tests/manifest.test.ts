@@ -21,8 +21,8 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
   }
 }
 
-test('the manifest is 0.8.1 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.8.1')
+test('the manifest is 0.8.2 and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, '0.8.2')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',
