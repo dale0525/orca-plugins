@@ -4,6 +4,7 @@
 import {
   LANES,
   CLOSED_ITEM_STATUSES,
+  isReturnHandoffMessage,
   type AvatarInfo,
   type BindingRow,
   type BoardCard,
@@ -93,6 +94,8 @@ export type DeliveredEvidence = {
   replyArrived?: boolean
   /** 编排根对应的 Item 已完成。 */
   rootItemDone?: boolean
+  /** 该会话是否已关闭（或不再存在）；由 buildGraph 闭包注入，供 0-Item 剔除判定。 */
+  isChatClosed?: (chatId: string) => boolean
 }
 
 const isTerminalItemStatus = (status: string): boolean =>
@@ -174,6 +177,67 @@ function satisfiesActiveRebindGuard(node: SessionNode, binding?: BindingRow): bo
   const activity = node.lastActivityAt
   if (activity === null || !Number.isFinite(activity)) return false
   return activity >= updated
+}
+
+/**
+ * 持久化交付证据是否有效：`binding.deliveredAt` 为有限 number，且若 `binding.updatedAt` 可解析为
+ * ms 则要求 `deliveredAt >= updatedAt`（重派单后旧证据失效）；`updatedAt` 缺失/不可解析视为无护栏
+ * 放行（与活动时间护栏同口径）。历史行不带 `deliveredAt` → 永远 false。
+ */
+function persistedDeliveryOk(binding?: BindingRow): boolean {
+  const deliveredAt = binding?.deliveredAt
+  if (typeof deliveredAt !== 'number' || !Number.isFinite(deliveredAt)) return false
+  const updatedRaw = binding?.updatedAt
+  if (updatedRaw) {
+    const updated = Date.parse(updatedRaw)
+    if (Number.isFinite(updated)) return deliveredAt >= updated
+  }
+  return true
+}
+
+/**
+ * 0-Item 轻量协助会话是否可安全剔除（不阻塞主卡收尾）。仅当同时满足三重条件才返回 true：
+ * 1) 0 Item 且无活跃 Worker、无 working agent、无未 superseded 的 blocked/failed Worker；
+ * 2) 有客观结束证据（会话已关 / 已回传 / 过静默阈值）；
+ * 3) 不在「新于派单 / binding.updatedAt」的在途，且绑定不处于 working/blocking/confirm 态。
+ * 任一证据不足或存在在途迹象即 false（场景 4：0-Item 刚派单仍阻塞）。
+ */
+export function isNonBlockingHelper(node: SessionNode, ctx: DeliveredEvidence): boolean {
+  // 与 hasDeliveredEvidence 同口径：Item 读取失败的未知态绝不判为可剔除。
+  if (node.itemsKnown !== true) return false
+  // 条件 1：0 Item 且无任何活跃 / 故障工作。
+  if (node.items.length !== 0) return false
+  if (node.workers.some((worker) => worker.active)) return false
+  const agents = ctx.agents ?? []
+  if (agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working')) return false
+  if (
+    node.workers.some(
+      (worker) => worker.superseded !== true && (worker.state === 'blocked' || worker.state === 'failed'),
+    )
+  ) {
+    return false
+  }
+  // 条件 2：客观结束证据之一。
+  const closed = ctx.isChatClosed?.(node.chatId) === true
+  const silenceOk =
+    ctx.now !== undefined &&
+    node.lastActivityAt !== null &&
+    Number.isFinite(node.lastActivityAt) &&
+    ctx.now - node.lastActivityAt >= DELIVERED_SILENCE_MS
+  if (!closed && ctx.replyArrived !== true && !silenceOk) return false
+  // 条件 3：非新于派单 / binding.updatedAt 的在途，且绑定非 working/blocking/confirm。
+  const bindingStatus = (ctx.binding?.status ?? '').trim().toLowerCase()
+  if (
+    bindingStatus === 'working' ||
+    bindingStatus === 'waiting_bot' ||
+    bindingStatus === 'pending_new_bot' ||
+    BLOCKING_BINDING.has(bindingStatus) ||
+    CONFIRM_BINDING.has(bindingStatus)
+  ) {
+    return false
+  }
+  if (bindingStatus === 'active' && !satisfiesActiveRebindGuard(node, ctx.binding)) return false
+  return true
 }
 
 /** The orchestrator bot's own sessions and terminals: mail from or to them is never downstream. */
@@ -484,6 +548,8 @@ export type NodeStatusContext = {
   replyArrived?: boolean
   /** 编排根对应的 Item 已完成（由调用处派生）。 */
   rootItemDone?: boolean
+  /** 该会话是否已关闭（或不再存在）；由 buildGraph 闭包注入。 */
+  isChatClosed?: (chatId: string) => boolean
 }
 
 export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext = {}): FlowCardStatus {
@@ -1295,6 +1361,23 @@ export function buildGraph(input: GraphInput): GraphResult {
     childrenOf.set(parent, set)
   }
 
+  // 方向化回传证据：一条 inbox 行对发送方计为「回传」当且仅当方向朝上（下游→祖先）。
+  // - `handoff` 必须 `to` 在 `ancestorsOf(from)` 中（派单/清理方向 to=子会话 → false，与主题无关）；
+  // - reply 类（reply/status/worker_done/result/merge_ready）也必须 `to` 是 `from` 的祖先，
+  //   下游→下游的 reply/status 不得被当作给本枝的回传；
+  // - `Re:` / `回复` 主题仅当 `to` 是 `from` 的严格祖先时计入；否则不计。
+  const isDirectionalReturnMessage = (message: RawInboxMessage): boolean => {
+    const from = normalizeSessionId(message.from_handle)
+    if (!from) return false
+    const type = (message.type ?? '').trim().toLowerCase()
+    const ancestors = ancestorsOf(from)
+    const to = normalizeSessionId(message.to_handle)
+    const toAncestor = Boolean(to && ancestors.has(to))
+    if (type === 'handoff') return isReturnHandoffMessage(message, ancestors)
+    if (REPLY_MAIL_TYPES.has(type)) return toAncestor
+    return Boolean(toAncestor && /^\s*(re|回复)\s*[:：]/i.test(message.subject ?? ''))
+  }
+
   // A dispatch belongs to the session it runs in: the child bot chat its worker terminal names. A
   // dispatch whose worker detail is unavailable stays with the chat that sent it.
   const dispatchIdsBySession = new Map<string, Set<string>>()
@@ -1374,9 +1457,18 @@ export function buildGraph(input: GraphInput): GraphResult {
 
   // Mail only fills the gaps the dispatch links and the binding table left. Reply-class mail
   // (`status` / `worker_done` / `reply`) travels bottom-up and would invert the chain, so it is
-  // dropped before the oldest-first pass that keeps the tree deterministic.
+  // dropped before the oldest-first pass that keeps the tree deterministic. A `handoff` is judged by
+  // direction instead: a return handoff (downstream → ancestor) is dropped so it can never build a
+  // reverse edge, while a dispatch/cleanup handoff (even with a `Re:` subject) is kept.
+  // NOTE: here `ancestorsOf` is built only from the stable binding/dispatch edges above, so it is
+  // a reliable direction signal; for a pure-inbox graph with no bindings the extreme newest-first
+  // ordering is still caught by `addEdge`'s cycle guard, not this filter.
   const inboxEdges = (input.inbox ?? [])
-    .filter((message) => !isReplyMail(message))
+    .filter((message) => {
+      const type = (message.type ?? '').trim().toLowerCase()
+      if (type === 'handoff') return !isDirectionalReturnMessage(message)
+      return !isReplyMail(message)
+    })
     .slice()
     .sort((left, right) => mailCreatedAt(left) - mailCreatedAt(right))
   for (const message of inboxEdges) {
@@ -1527,11 +1619,13 @@ export function buildGraph(input: GraphInput): GraphResult {
     inboxByRecipient.set(to, rows)
   }
 
-  // 已回传的客观证据：凡从某下游会话发出的 reply 类邮件，即视为该下游已回传。用已有 inbox 派生，
-  // 不新增 schema。reply_arrived_unrelayed 只覆盖未读，已读回传靠这里识别。
+  // 已回传的客观证据：凡从某下游会话发出的方向化回传邮件（下游→编排/祖先的 handoff、reply 类、
+  // 方向化 Re: 主题），即视为该下游已回传。用已有 inbox 派生，不新增 schema。
+  // reply_arrived_unrelayed 只覆盖未读，已读回传靠这里识别。绝不让「派单/清理方向」的 handoff
+  // （orchestrator→子会话，或下游→下游的派单）被误判为回传。
   const replySenderIds = new Set<string>()
   for (const message of input.inbox ?? []) {
-    if (!isReplyMail(message)) continue
+    if (!isDirectionalReturnMessage(message)) continue
     const from = normalizeSessionId(message.from_handle)
     if (from) replySenderIds.add(from)
   }
@@ -1613,8 +1707,9 @@ export function buildGraph(input: GraphInput): GraphResult {
   ): NodeStatusContext => ({
     ...context,
     now: input.now,
-    replyArrived: replySenderIds.has(node.chatId),
+    replyArrived: replySenderIds.has(node.chatId) || persistedDeliveryOk(context.binding),
     rootItemDone,
+    isChatClosed,
   })
 
   /** Whether a downstream branch already delivered its stage this round (no live work, nothing open). */
@@ -1989,6 +2084,9 @@ export function buildGraph(input: GraphInput): GraphResult {
     // focus, delivered flag and a one-line dynamic). Deduplicated by chat id, tree order kept.
     const participants: CardParticipant[] = []
     const seenParticipant = new Set<string>()
+    // 供 allDownstreamDone 收敛用：真实交付 + 0-Item 轻量协助可剔除标记。
+    // 公共 participants[].isDelivered 语义保持为「真实交付」不变。
+    const participantDelivery: { chatId: string; delivered: boolean; helperNonBlocking: boolean }[] = []
     const rootItemDone = rootItemDoneOf(node)
     for (const candidate of stats.descendants) {
       if (candidate.depth <= 0 || seenParticipant.has(candidate.chatId)) continue
@@ -1998,6 +2096,8 @@ export function buildGraph(input: GraphInput): GraphResult {
       const agents = agentsBySession.get(candidate.chatId)
       const statusContext = deliveryContextOf(candidate, { binding, agents }, rootItemDone)
       const delivered = isDeliveredNode(candidate, statusContext)
+      const helperNonBlocking = isNonBlockingHelper(candidate, statusContext)
+      participantDelivery.push({ chatId: candidate.chatId, delivered, helperNonBlocking })
       participants.push({
         botId: candidate.botId,
         botName: candidate.botName ?? candidate.botId ?? candidate.chatTitle,
@@ -2024,7 +2124,23 @@ export function buildGraph(input: GraphInput): GraphResult {
     )
     const hasActiveWork =
       activeDownstream || driftAlerts.some((alert) => alert.kind === 'reply_arrived_unrelayed')
-    const allDownstreamDone = participants.length > 0 && participants.every((entry) => entry.isDelivered)
+    // ⑤ 收敛到「直接 1:N 绑定枝」：只有当前根 bindingRows 里的 targetChatId 才计入收敛范围。
+    // 无结构化绑定的历史图（directBindingChatIds 为空）→ 回退为全量 participants，保持旧语义。
+    const directBindingChatIds = new Set<string>()
+    for (const binding of bindingRows) {
+      const target = normalizeSessionId(binding.targetChatId)
+      if (target) directBindingChatIds.add(target)
+    }
+    const deliveryScope =
+      directBindingChatIds.size > 0
+        ? participantDelivery.filter((entry) => directBindingChatIds.has(entry.chatId))
+        : participantDelivery
+    // ⑤ 直接绑定枝：允许「真实交付 or 0-Item 轻量协助可剔除」二者收养收敛。
+    // P2-4：无结构化绑定的 legacy 回退完全保持旧语义（只看真实 isDelivered，不含 helperNonBlocking）。
+    const allDownstreamDone =
+      directBindingChatIds.size > 0
+        ? deliveryScope.length > 0 && deliveryScope.every((entry) => entry.delivered || entry.helperNonBlocking)
+        : participants.length > 0 && participants.every((entry) => entry.isDelivered)
 
     const facts: LaneFacts = {
       archived: stored.archivedAt !== undefined,

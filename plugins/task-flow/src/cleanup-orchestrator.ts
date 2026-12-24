@@ -271,7 +271,8 @@ export function buildCleanupHandoffBody(session: DownstreamSession): string {
     '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
     '2. 不再启动任何新 Worker，不再新建 Item。',
     '3. 如需保留结论，直接在本会话输出最终结论（发件方 task-flow 看板无收件箱，请勿调用 `orca orchestration reply` 回复发起方）。',
-    '4. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
+    '4. 请勿自行再向其它会话外发清理 handoff：清理由 task-flow 看板统一发起，不要求、也不鼓励 Bot 转发无回执的清理消息。',
+    '5. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
   ].join('\n')
 }
 
@@ -386,6 +387,7 @@ export function buildCloseoutRequestBody(input: {
   lines.push('## 完成后的回报')
   lines.push('- 请直接在本会话输出最终结果消息：每个 worktree 的最终 HEAD、是否已推送、是否已合并、是否已清理。')
   lines.push('- 发件方是 `task-flow` 看板插件（没有收件箱）：请勿调用 `orca orchestration reply` 回复发起方，插件会自动观测本会话的完成状态。')
+  lines.push('- 清理由 task-flow 看板统一发起，不要求、也不鼓励你自行再向其它会话外发无回执的清理 handoff。')
   lines.push('- 如果无法让 worktree 变干净，明确说明原因并停下，等 owner 裁定。')
   return lines.join('\n')
 }

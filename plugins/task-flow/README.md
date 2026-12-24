@@ -4,7 +4,15 @@
 
 0.5.10 落地**收尾安全护栏与 UX 优化**：主 worktree 禁删硬护栏、幽灵 / 非 Git / 超 24 个 worktree 全量探测放行、0-worktree 与干净子 worktree 收尾选择、「完成收尾」loading 防重与「已完成」动态分页；并完成首轮评审加固——严格区分 `EACCES` 探测失败与已确认非 Git、主 worktree + 非 Git 混合场景仍强制降级档位 A、`> 24` worktree 的收尾复检不截断尾部、每按钮独立 spinner、滚动近底 O(1) 守卫与筛选变更重置分页。
 
-0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。
+0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
+
+## 0.8.3 · 看板交付态收敛、持久化交付证据与清理协议对齐
+
+- **交付态聚合收敛到直接 1:N 绑定枝**：`allDownstreamDone` 仅对直接绑定目标求值，孙辈 0-Item 协助子会话不再把主卡拖回「推进中」；`hasActiveWork`/`hasBlockingFault` 仍按全子树聚合（活跃 Worker/working Agent/blocked 仍保持推进中/异常阻塞）；无结构化绑定的历史图回退既有全后代聚合（保持旧语义，不含新剔除）。
+- **0-Item 轻量协助会话安全剔除**：`isNonBlockingHelper` 仅在「0 Item + `itemsKnown===true` + 无活跃 Worker/working Agent/blocked-failed Worker + 有客观结束证据(已关/已回传/静默≥15min) + 非新于派单(`binding.updatedAt` 护栏)且绑定非 working/blocking/confirm」时视为不阻塞；刚派单/未知 Item 仍 fail-safe 阻塞。
+- **持久化/方向化回传证据**：回传识别按方向严格化（`handoff`/reply 类/`Re:` 主题均要求 `to` 为该发送方的祖先/编排方向；派单/清理方向不计回传、不丢派单边）；插件 storage `bindings[]` 新增可选 `deliveredAt/deliveredMessageId/deliveredKind`（旧数据零迁移兼容），`observeDeliveryEvidence` 按本 binding 真实祖先链观测方向性回传并持久化，跨 60 条 inbox 窗口保持交付态；重新派单刷新 `updatedAt` 并使旧证据失效。
+- **清理协议对齐（保留 handoff 唤醒，未改 `--type status`）**：`prompt-hook` 识别 `[上游清理]`、`[小秘书清理]`、`[task-flow:cleanup]`、`[orchestrator:cleanup]` 清理标记（确定性 marker，不因正文「关闭本会话」误判）；`plugin:task-flow` 发来的清理保持「勿 reply」；Bot 会话发来的清理指引接收方**在本会话自己**执行 `orca orchestration reply --id <msg> --body '已回收'` 结算发送方 `open_bot_requests`（无 id 时给出 inbox 查询兜底）；`cleanup-orchestrator` 文案对齐「清理统一由 task-flow 看板发起、不鼓励 Bot 自行外发无回执清理 handoff」。
+- **兼容与边界**：零新增权限/依赖、无 DB schema 迁移；不改小秘书派单架构、不改 Orca 宿主；清理仍保留可唤醒 Bot 的 `handoff`。
 
 ## 0.8.1 · 手机网页版聊天安全 Markdown 渲染
 

@@ -55,6 +55,8 @@ import {
   TASK_FLOW_VERSION,
   UNBIND_MARKER,
   buildReturnCommandHint,
+  isReturnHandoffMessage,
+  normalizeChatHandle,
   normalizePathForCompare,
   snapshotSignature,
 } from './protocol.ts'
@@ -485,6 +487,13 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
     const roleTopic = typeof record.roleTopic === 'string' ? record.roleTopic.trim().slice(0, 200) : ''
     const currentAction = typeof record.currentAction === 'string' ? record.currentAction.trim().slice(0, 300) : ''
     const dispatchKey = typeof record.dispatchKey === 'string' ? record.dispatchKey.trim().slice(0, 512) : ''
+    // Delivery evidence is optional: an old storage row simply has none, and a malformed value is
+    // dropped exactly like any other invalid field (never invented, never crashes the read).
+    const deliveredAt =
+      typeof record.deliveredAt === 'number' && Number.isFinite(record.deliveredAt) ? record.deliveredAt : undefined
+    const deliveredMessageId =
+      typeof record.deliveredMessageId === 'string' ? record.deliveredMessageId.trim().slice(0, 128) : ''
+    const deliveredKind = typeof record.deliveredKind === 'string' ? record.deliveredKind.trim().slice(0, 32) : ''
     out.push({
       sessionId,
       targetChatId,
@@ -493,6 +502,9 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       ...(roleTopic ? { roleTopic } : {}),
       ...(currentAction ? { currentAction } : {}),
       ...(dispatchKey ? { dispatchKey } : {}),
+      ...(deliveredAt !== undefined ? { deliveredAt } : {}),
+      ...(deliveredMessageId ? { deliveredMessageId } : {}),
+      ...(deliveredKind ? { deliveredKind } : {}),
       updatedAt: typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
     })
   }
@@ -596,6 +608,9 @@ export function mergeBindings(stored: readonly StoredBinding[], legacy: readonly
       status: binding.status,
       ...(binding.roleTopic ? { roleTopic: binding.roleTopic } : {}),
       ...(binding.currentAction ? { currentAction: binding.currentAction } : {}),
+      ...(binding.deliveredAt !== undefined ? { deliveredAt: binding.deliveredAt } : {}),
+      ...(binding.deliveredMessageId ? { deliveredMessageId: binding.deliveredMessageId } : {}),
+      ...(binding.deliveredKind ? { deliveredKind: binding.deliveredKind } : {}),
       updatedAt: new Date(binding.updatedAt).toISOString(),
     })
   }
@@ -609,6 +624,103 @@ export function mergeBindings(stored: readonly StoredBinding[], legacy: readonly
     out.push(row)
   }
   return out
+}
+
+/** Inbox `type` values that unambiguously travel downstream→orchestrator (not a dispatch). */
+const RETURN_MAIL_TYPES = new Set(['reply', 'status', 'worker_done', 'worker-done', 'result', 'merge_ready'])
+/** A `Re:`/`回复:` subject also marks a return even when the sender left `type` empty. */
+const RETURN_SUBJECT_RE = /^\s*(?:re|回复)\s*[:：]/i
+
+/**
+ * Records persisted delivery evidence on active bindings from observed inbox messages. This is the
+ * durable side of「下游回传」: it answers「this downstream chat has already reported back」from storage,
+ * so a short-lived inbox (60-row window) scrolling the reply away can never flip the card back to
+ * `in_progress`. A dispatch/cleanup handoff (orchestrator→downstream) and any released binding are
+ * never evidence. Only a strictly newer message than what is already recorded changes a binding.
+ *
+ * Pure and exported for direct testing; returns a new array only when something changed.
+ */
+export function observeDeliveryEvidence(
+  bindings: readonly StoredBinding[],
+  inbox: readonly RawInboxMessage[],
+  nowMs: number = Date.now(),
+): { bindings: StoredBinding[]; changed: boolean } {
+  if (bindings.length === 0 || inbox.length === 0) return { bindings: bindings as StoredBinding[], changed: false }
+  // Index every dispatch edge (`targetChatId → sessionId`) once, so a binding's real ancestor chain can
+  // be walked upstream without rescanning the whole list. A downstream chat may only report into a
+  // binding whose own lineage (its sessionId or an ancestor of it) contains the message's `to`; a
+  // sibling / unrelated orchestrator D is never in A→B's lineage, so `B → D` is not recorded for A→B.
+  const parentsByTarget = new Map<string, string[]>()
+  for (const binding of bindings) {
+    const target = normalizeChatHandle(binding.targetChatId)
+    const parent = normalizeChatHandle(binding.sessionId)
+    if (!target || !parent) continue
+    const list = parentsByTarget.get(target)
+    if (list) list.push(parent)
+    else parentsByTarget.set(target, [parent])
+  }
+  const ancestorsCache = new Map<string, Set<string>>()
+  // `sessionId` plus every orchestrator that directly or indirectly dispatched into it (cycle-safe).
+  const ancestorsOfSession = (sessionId: string): Set<string> => {
+    const start = normalizeChatHandle(sessionId)
+    if (!start) return new Set<string>()
+    const cached = ancestorsCache.get(start)
+    if (cached) return cached
+    const found = new Set<string>()
+    const stack: string[] = [start]
+    while (stack.length > 0) {
+      const current = stack.pop() as string
+      if (found.has(current)) continue
+      found.add(current)
+      for (const parent of parentsByTarget.get(current) ?? []) {
+        if (!found.has(parent)) stack.push(parent)
+      }
+    }
+    ancestorsCache.set(start, found)
+    return found
+  }
+  let changed = false
+  const next = bindings.map((binding) => {
+    if (binding.status === 'released') return binding
+    const target = normalizeChatHandle(binding.targetChatId)
+    if (!target) return binding
+    const allowed = ancestorsOfSession(binding.sessionId)
+    if (allowed.size === 0) return binding
+    let best: { deliveredAt: number; deliveredMessageId: string; deliveredKind: string } | null = null
+    for (const message of inbox) {
+      if (!message.id) continue
+      if (normalizeChatHandle(message.from_handle ?? '') !== target) continue
+      const to = normalizeChatHandle(message.to_handle ?? '')
+      if (!to) continue
+      // Direction is scoped to THIS binding's own ancestor chain, not a global orchestrator set.
+      //  - a return handoff (downstream→upstream) must land inside the chain;
+      //  - a reply/status/result类 or a `Re:`/`回复:` subject must explicitly target a chain member.
+      const normalizedType = String(message.type ?? '').trim().toLowerCase()
+      const isHandoff = normalizedType === 'handoff'
+      const isReplySubject = RETURN_SUBJECT_RE.test(String(message.subject ?? ''))
+      let isReturn = false
+      if (isHandoff) isReturn = isReturnHandoffMessage(message, allowed)
+      else if (RETURN_MAIL_TYPES.has(normalizedType)) isReturn = allowed.has(to)
+      else if (isReplySubject) isReturn = allowed.has(to)
+      if (!isReturn) continue
+      const parsed = Date.parse(message.created_at ?? '')
+      const ts = Number.isFinite(parsed) ? parsed : nowMs
+      if (ts <= (binding.deliveredAt ?? 0)) continue
+      const deliveredKind = normalizedType || (isReplySubject ? 'reply' : '')
+      if (!best || ts > best.deliveredAt) {
+        best = { deliveredAt: ts, deliveredMessageId: message.id, deliveredKind }
+      }
+    }
+    if (!best) return binding
+    changed = true
+    return {
+      ...binding,
+      deliveredAt: best.deliveredAt,
+      deliveredMessageId: best.deliveredMessageId.slice(0, 128),
+      ...(best.deliveredKind ? { deliveredKind: best.deliveredKind.slice(0, 32) } : {}),
+    }
+  })
+  return { bindings: changed ? next : (bindings as StoredBinding[]), changed }
 }
 
 /**
@@ -1926,6 +2038,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
     const legacyBindings = bindingsPath ? await client.readBindings(bindingsPath) : []
+    // Fold any downstream→orchestrator reply observed in this inbox into persisted delivery evidence
+    // before the graph sees the bindings, so a reply that later scrolls out of the 60-row window still
+    // keeps the card out of `in_progress`. Only writes storage when a binding actually advanced.
+    const evidence = observeDeliveryEvidence(stored.bindings, inbox, now())
+    if (evidence.changed) {
+      stored = { ...stored, bindings: trimBindings(evidence.bindings) }
+      await persist()
+    }
     const bindings = mergeBindings(stored.bindings, legacyBindings)
 
     // A bot that shows up in a binding / inbox / bot home but in no cached `bot list` means the
@@ -4364,6 +4484,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         }
         const normalizedChatId = normalizeSessionId(chatId) ?? chatId
+        // A fresh dispatch row deliberately omits `deliveredAt`/`deliveredMessageId`/`deliveredKind`:
+        // it replaces any previous row for the same (sessionId, targetChatId) below, and `updatedAt: now()`
+        // makes an old delivery stale, so a re-dispatched downstream chat immediately reads `in_progress`.
         const binding: StoredBinding = {
           sessionId: input.sessionId,
           targetChatId: normalizedChatId,

@@ -416,6 +416,15 @@ export type StoredBinding = {
   currentAction?: string
   /** Idempotency key of the dispatch that created this binding (duplicate dispatch returns it). */
   dispatchKey?: string
+  /**
+   * Epoch ms when a directional delivery回传 from this downstream chat toward the orchestrator was
+   * observed and recorded — persisted delivery evidence that survives inbox scrolling.
+   */
+  deliveredAt?: number
+  /** The id of that delivery回传 message. */
+  deliveredMessageId?: string
+  /** Its normalised message type (e.g. `'reply'|'status'|'result'|'worker_done'|'merge_ready'|'handoff'`). */
+  deliveredKind?: string
   updatedAt: number
 }
 
@@ -1162,6 +1171,12 @@ export type BindingRow = {
   roleTopic?: string
   /** The branch's one-line latest status/pending summary, from the `current_action` column. */
   currentAction?: string
+  /** Persisted delivery evidence (epoch ms) carried down to the graph; absent on legacy rows. */
+  deliveredAt?: number
+  /** The id of the delivery回传 message, absent on legacy rows. */
+  deliveredMessageId?: string
+  /** Its normalised message type, absent on legacy rows. */
+  deliveredKind?: string
   /** The branch's last update stamp, from the `updated_at` column. */
   updatedAt?: string
 }
@@ -1429,6 +1444,8 @@ export const TASK_FLOW_VERSION = '0.8.0'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
+/** Every subject marker a cleanup dispatch may carry; prompt-hook recognises all of them. */
+export const CLEANUP_SUBJECT_MARKERS = ['[上游清理]', '[小秘书清理]', '[task-flow:cleanup]', '[orchestrator:cleanup]'] as const
 /** Marks the one-time finish-line handoff that asks the secretary to drop every binding row. */
 export const UNBIND_MARKER = '[task-flow:unbind]'
 /** Marks the single-command correction sent to a downstream bot that built a needs-you item itself. */
@@ -1454,6 +1471,30 @@ function bareChatId(handle: string): string {
     .replace(/^orca_session_id:/, '')
     .replace(/^session:/, '')
     .replace(/^chat:/, '')
+}
+
+/** Public alias of {@link bareChatId} for WP1/WP2 reuse; behaviour unchanged. */
+export const normalizeChatHandle = bareChatId
+
+/** The minimum shape a message must expose to be judged a directional return handoff. */
+type ReturnHandoffLike = {
+  type?: string | null
+  from_handle?: string | null
+  to_handle?: string | null
+  reply_to?: string | null
+}
+
+/**
+ * True only for a downstream-session → orchestrator direction `handoff`: normalised `type` is
+ * `handoff`, both `from` and `to` are non-empty distinct resolvable chat ids, and `to` (bare id) is
+ * in `orchestratorChatIds`. Dispatch/cleanup handoffs (orchestrator → downstream) return false.
+ */
+export function isReturnHandoffMessage(msg: ReturnHandoffLike, orchestratorChatIds: ReadonlySet<string>): boolean {
+  if (String(msg.type ?? '').trim().toLowerCase() !== 'handoff') return false
+  const from = bareChatId(msg.from_handle ?? '')
+  const to = bareChatId(msg.to_handle ?? '')
+  if (!from || !to || from === to) return false
+  return orchestratorChatIds.has(to)
 }
 
 /**

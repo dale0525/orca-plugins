@@ -252,6 +252,9 @@ test('the cleanup handoff carries the marker and the close-out instructions', ()
   assert.ok(body.includes('[task-flow:cleanup]'))
   assert.match(body, /orca bot item done/)
   assert.match(body, /结束本轮/)
+  assert.match(body, /请勿调用 `orca orchestration reply` 回复发起方/)
+  assert.match(body, /清理由 task-flow 看板统一发起/)
+  assert.doesNotMatch(body, /orca orchestration reply --id/)
 })
 
 test('auto_clean stops, releases and mails, then tracks what must close', async () => {
@@ -679,6 +682,7 @@ test('the closeout request asks for a chat reply, never an orca orchestration re
   )
   assert.match(body, /请勿调用 `orca orchestration reply` 回复发起方/)
   assert.match(body, /直接在本会话输出最终结果消息/)
+  assert.match(body, /清理由 task-flow 看板统一发起/)
   assert.match(body, /插件会自动观测/, 'the bot is told how the board notices it finished')
   // The「原任务主题」line carries the task's clean title, never the closeout request subject.
   assert.match(body, /原任务主题：检查 ux 审计师的工作方式/)

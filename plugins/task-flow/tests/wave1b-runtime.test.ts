@@ -3,11 +3,28 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
-import { mountWorker, type TestWorker } from 'orca/testing'
+import { mountWorker, mockHost, type MockHost, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { ExecFileFn, ExecFileResult, HandoffInput, OrcaCli } from '../src/orca-cli.ts'
-import { createWorkerRuntime, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
-import type { AgentCliRunResult, ListAgentClisResult, ListIssuesResult, RawRepo, Snapshot } from '../src/protocol.ts'
+import {
+  createWorkerRuntime,
+  mergeBindings,
+  observeDeliveryEvidence,
+  sanitizeBindings,
+  trimBindings,
+  type RuntimeDeps,
+  type WorkerRuntime,
+} from '../src/runtime.ts'
+import type {
+  AgentCliRunResult,
+  BindingRow,
+  ListAgentClisResult,
+  ListIssuesResult,
+  RawInboxMessage,
+  RawRepo,
+  Snapshot,
+  StoredBinding,
+} from '../src/protocol.ts'
 import type { SpawnProcess, SpawnProcessFn } from '../src/agent-clis.ts'
 
 const TEST_DATA_ROOT = mkdtempSync(join(tmpdir(), 'task-flow-wave1b-'))
@@ -25,6 +42,7 @@ type FakeState = {
   ghMode: 'ok' | 'auth' | 'rate' | 'timeout'
   ghCalls: { file: string; args: string[] }[]
   agentCalls: { file: string; args: string[] }[]
+  inbox: RawInboxMessage[]
   installedAgents: { id: string; name: string }[]
   spawns: FakeProcess[]
   spawnBehavior: 'success' | 'fail' | 'hang'
@@ -70,6 +88,7 @@ function state(): FakeState {
     ghMode: 'ok',
     ghCalls: [],
     agentCalls: [],
+    inbox: [],
     installedAgents: [{ id: 'pi', name: 'Pi' }],
     spawns: [],
     spawnBehavior: 'success',
@@ -100,7 +119,7 @@ function fakeCli(target: FakeState): OrcaCli {
       return []
     },
     async orchestrationInbox() {
-      return []
+      return clone(target.inbox)
     },
     async orchestrationWorkerList() {
       return []
@@ -301,7 +320,9 @@ async function settle(worker: TestWorker): Promise<void> {
 
 async function mount(
   target: FakeState,
+  options: { host?: MockHost; mcpPort?: number | null } = {},
 ): Promise<{ worker: TestWorker; runtime: () => WorkerRuntime | null }> {
+  const { host, mcpPort } = options
   let runtime: WorkerRuntime | null = null
   const module = {
     default: (orca: OrcaWorkerApi) => {
@@ -319,11 +340,12 @@ async function mount(
         shellEnv: { PATH: '/usr/bin', HOME: '/home/tester' },
         platform: 'darwin',
         home: '/home/tester',
+        ...(mcpPort !== undefined ? { mcpPort } : {}),
       } satisfies RuntimeDeps)
     },
     deactivate: () => runtime?.dispose(),
   }
-  const worker = await mountWorker(module)
+  const worker = host ? await mountWorker(module, { host }) : await mountWorker(module)
   return { worker, runtime: () => runtime }
 }
 
@@ -688,6 +710,318 @@ test('changing orcaCli clears the discovered GitHub repo cache', async () => {
     assert.ok(afterChange > firstCount, 'changing orcaCli invalidates the repo cache')
     await worker.request('taskflow.listIssues', { discoveryOnly: true })
     assert.equal(target.repoListCalls, afterChange)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- WP2 问题2：交付证据（deliveredAt / deliveredMessageId / deliveredKind） --------------------
+
+test('sanitizeBindings keeps valid delivery evidence and drops malformed or legacy shapes', () => {
+  const raw = [
+    {
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'Tester',
+      status: 'active',
+      updatedAt: 100,
+      deliveredAt: 1234,
+      deliveredMessageId: '  msg-1  ',
+      deliveredKind: ' handoff ',
+    },
+    // deliveredAt NaN / string, blank messageId, overlong kind → dropped or sliced
+    {
+      sessionId: 's2',
+      targetChatId: 'c2',
+      targetBot: 'B',
+      updatedAt: 200,
+      deliveredAt: Number.NaN,
+      deliveredMessageId: '   ',
+      deliveredKind: 'k'.repeat(40),
+    },
+    { sessionId: 's3', targetChatId: 'c3', targetBot: 'B', updatedAt: 300, deliveredAt: '999' },
+    // An overlong messageId is sliced to 128.
+    { sessionId: 's4', targetChatId: 'c4', targetBot: 'B', updatedAt: 400, deliveredMessageId: 'm'.repeat(200) },
+    // Legacy row: none of the new fields exists.
+    { sessionId: 's5', targetChatId: 'c5', targetBot: 'B', updatedAt: 500 },
+  ] as unknown[]
+  const out = sanitizeBindings(raw)
+  const [a, b, c, d, e] = out
+  assert.equal(a?.deliveredAt, 1234)
+  assert.equal(a?.deliveredMessageId, 'msg-1')
+  assert.equal(a?.deliveredKind, 'handoff')
+  assert.equal(b?.deliveredAt, undefined)
+  assert.equal(b?.deliveredMessageId, undefined)
+  assert.equal(b?.deliveredKind, 'k'.repeat(32))
+  assert.equal(c?.deliveredAt, undefined)
+  assert.equal(d?.deliveredMessageId, 'm'.repeat(128))
+  assert.equal('deliveredAt' in (e as StoredBinding), false)
+  // trimBindings spreads the object, so the new fields survive the newest-200 trim unchanged.
+  const trimmed = trimBindings([
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'Tester', status: 'active', updatedAt: 100, deliveredAt: 1234, deliveredMessageId: 'msg-1', deliveredKind: 'handoff' },
+  ])
+  assert.equal(trimmed[0]?.deliveredAt, 1234)
+  assert.equal(trimmed[0]?.deliveredKind, 'handoff')
+})
+
+test('mergeBindings carries delivery evidence onto the rendered binding row, legacy rows untouched', () => {
+  const stored: StoredBinding[] = [
+    {
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'Tester',
+      status: 'active',
+      deliveredAt: 5000,
+      deliveredMessageId: 'm-1',
+      deliveredKind: 'reply',
+      updatedAt: 6000,
+    },
+  ]
+  const legacy: BindingRow[] = [
+    { sessionId: 'legacy-root', targetChatId: 'legacy-pm', targetBot: 'B', status: 'active', updatedAt: '2020-01-01T00:00:00.000Z' },
+  ]
+  const rows = mergeBindings(stored, legacy)
+  const storedRow = rows.find((row) => row.targetChatId === 'chat-pm')!
+  assert.equal(storedRow.deliveredAt, 5000)
+  assert.equal(storedRow.deliveredMessageId, 'm-1')
+  assert.equal(storedRow.deliveredKind, 'reply')
+  const legacyRow = rows.find((row) => row.targetChatId === 'legacy-pm')!
+  assert.equal('deliveredAt' in legacyRow, false)
+  assert.equal('deliveredKind' in legacyRow, false)
+})
+
+test('observeDeliveryEvidence records downstream→orchestrator replies, ignores dispatch direction and released bindings', () => {
+  const at = '2026-01-02T03:04:05.000Z'
+  const ts = Date.parse(at)
+  const bindings: StoredBinding[] = [
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'Tester', status: 'active', updatedAt: 1 },
+    { sessionId: 'chat-root', targetChatId: 'chat-old', targetBot: 'Tester', status: 'released', updatedAt: 1 },
+  ]
+
+  // A return handoff with no `Re:` subject is still a return (downstream chat-pm → orchestrator chat-root).
+  const handoff = observeDeliveryEvidence(bindings, [
+    { id: 'm-handoff', from_handle: 'chat-pm', to_handle: 'chat-root', type: 'handoff', subject: '结果汇报', created_at: at },
+  ])
+  assert.equal(handoff.changed, true)
+  const pm = handoff.bindings.find((b) => b.targetChatId === 'chat-pm')!
+  assert.equal(pm.deliveredAt, ts)
+  assert.equal(pm.deliveredMessageId, 'm-handoff')
+  assert.equal(pm.deliveredKind, 'handoff')
+  assert.equal(handoff.bindings.find((b) => b.targetChatId === 'chat-old')!.deliveredAt, undefined)
+
+  // A dispatch-direction handoff (orchestrator → downstream) is not evidence.
+  const dispatch = observeDeliveryEvidence(bindings, [
+    { id: 'm-dispatch', from_handle: 'chat-root', to_handle: 'chat-pm', type: 'handoff', subject: '派单', created_at: at },
+  ])
+  assert.equal(dispatch.changed, false)
+
+  // A released binding never records evidence even on a genuine reply.
+  const released = observeDeliveryEvidence(bindings, [
+    { id: 'm-old', from_handle: 'chat-old', to_handle: 'chat-root', type: 'reply', subject: '完成', created_at: at },
+  ])
+  assert.equal(released.changed, false)
+
+  // A `Re:`/`回复:` subject with an empty type still counts (kind defaults to 'reply').
+  const re = observeDeliveryEvidence(bindings, [
+    { id: 'm-re', from_handle: 'chat-pm', to_handle: 'chat-root', type: '', subject: 'Re: 进度', created_at: at },
+  ])
+  assert.equal(re.bindings.find((b) => b.targetChatId === 'chat-pm')!.deliveredKind, 'reply')
+
+  // An older message never overwrites newer recorded evidence.
+  const newer: StoredBinding[] = [
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'Tester', status: 'active', updatedAt: 1, deliveredAt: ts, deliveredMessageId: 'newer', deliveredKind: 'reply' },
+  ]
+  const older = observeDeliveryEvidence(newer, [
+    { id: 'm-older', from_handle: 'chat-pm', to_handle: 'chat-root', type: 'reply', subject: '早', created_at: new Date(ts - 60_000).toISOString() },
+  ])
+  assert.equal(older.changed, false)
+  assert.equal(older.bindings[0]?.deliveredMessageId, 'newer')
+})
+
+test('observeDeliveryEvidence scopes direction to the binding real ancestor chain (nested / multi-orchestrator)', () => {
+  const at = '2026-01-02T03:04:05.000Z'
+  const ts = Date.parse(at)
+  // A→B is the binding under test; D→X is an unrelated orchestrator; P→A makes P a real ancestor of A.
+  const bindings: StoredBinding[] = [
+    { sessionId: 'A', targetChatId: 'B', targetBot: 'T1', status: 'active', updatedAt: 1 },
+    { sessionId: 'D', targetChatId: 'X', targetBot: 'T2', status: 'active', updatedAt: 1 },
+    { sessionId: 'P', targetChatId: 'A', targetBot: 'T3', status: 'active', updatedAt: 1 },
+  ]
+  const aToB = (result: { bindings: StoredBinding[] }): StoredBinding =>
+    result.bindings.find((b) => b.targetChatId === 'B')!
+
+  // B reports to D (an unrelated orchestrator, NOT in A's lineage) → must not become A→B's evidence.
+  for (const type of ['handoff', 'status'] as const) {
+    const viaHandoff = observeDeliveryEvidence(bindings, [
+      { id: `m-b-to-d-${type}`, from_handle: 'B', to_handle: 'D', type, subject: '给别的编排', created_at: at },
+    ])
+    assert.equal(viaHandoff.changed, false, `B→D (${type}) is not A→B evidence`)
+    assert.equal(aToB(viaHandoff).deliveredAt, undefined)
+  }
+  // A `Re:` subject to a non-ancestor is likewise ignored.
+  const reToD = observeDeliveryEvidence(bindings, [
+    { id: 'm-b-to-d-re', from_handle: 'B', to_handle: 'D', type: '', subject: 'Re: 别的线程', created_at: at },
+  ])
+  assert.equal(reToD.changed, false, 'a Re: to a non-ancestor is not A→B evidence')
+
+  // B reports to its own orchestrator A → recorded.
+  const toOwn = observeDeliveryEvidence(bindings, [
+    { id: 'm-b-to-a', from_handle: 'B', to_handle: 'A', type: 'status', subject: '进度', created_at: at },
+  ])
+  assert.equal(toOwn.changed, true)
+  assert.equal(aToB(toOwn).deliveredAt, ts)
+  assert.equal(aToB(toOwn).deliveredMessageId, 'm-b-to-a')
+  assert.equal(aToB(toOwn).deliveredKind, 'status')
+
+  // B reports to P (a real ancestor of A) → also recorded for A→B.
+  const toAncestor = observeDeliveryEvidence(bindings, [
+    { id: 'm-b-to-p', from_handle: 'B', to_handle: 'P', type: 'handoff', subject: '向上汇报', created_at: at },
+  ])
+  assert.equal(toAncestor.changed, true)
+  assert.equal(aToB(toAncestor).deliveredAt, ts)
+  assert.equal(aToB(toAncestor).deliveredKind, 'handoff')
+})
+
+/** The key the runtime persists under; it is intentionally not exported, so a live mount reveals it. */
+let cachedStorageKey: string | null = null
+async function storageKeyOf(): Promise<string> {
+  if (cachedStorageKey) return cachedStorageKey
+  const { worker } = await mount(state())
+  await settle(worker)
+  const key = Object.keys(worker.host.data().storage)[0]
+  await worker.deactivate()
+  if (!key) throw new Error('the runtime persisted nothing on its first run')
+  cachedStorageKey = key
+  return key
+}
+
+/** A host whose plugin storage already holds the given bindings (plus otherwise-empty state). */
+function seededHost(key: string, bindings: StoredBinding[]): MockHost {
+  return mockHost({
+    storage: {
+      [key]: { cards: {}, watchdog: {}, todos: [], bindings, decisions: [], issueLinks: [], onboardingOpened: true },
+    },
+  })
+}
+
+async function waitForMcpUrl(runtime: () => WorkerRuntime | null): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const url = runtime()?.mcpUrl
+    if (url) return url
+    await delay(20)
+  }
+  throw new Error('the MCP endpoint never started')
+}
+
+async function mcpCall(url: string, name: string, args: unknown): Promise<{
+  isError?: boolean
+  result: { ok: boolean; [key: string]: unknown }
+}> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  const payload = (await response.json()) as { result: { isError?: boolean; content: { text: string }[] } }
+  return {
+    ...(payload.result.isError ? { isError: true } : {}),
+    result: JSON.parse(payload.result.content[0]!.text) as { ok: boolean; [key: string]: unknown },
+  }
+}
+
+test('observing a downstream→orchestrator return persists delivery evidence across inbox scroll', async () => {
+  const key = await storageKeyOf()
+  const target = state()
+  const at = '2026-01-02T03:04:05.000Z'
+  const ts = Date.parse(at)
+  target.inbox = [{ id: 'm-handoff', from_handle: 'chat-pm', to_handle: 'chat-root', type: 'handoff', subject: '结果汇报', created_at: at }]
+  const host = seededHost(key, [
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'Tester', status: 'active', updatedAt: 10 },
+  ])
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    let stored = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    let binding = stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!
+    assert.equal(binding.deliveredAt, ts)
+    assert.equal(binding.deliveredMessageId, 'm-handoff')
+    assert.equal(binding.deliveredKind, 'handoff')
+
+    // Simulate the reply scrolling out of the 60-row inbox window: a fresh refresh must not lose it.
+    target.inbox = []
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    stored = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    binding = stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!
+    assert.equal(binding.deliveredAt, ts, 'delivery evidence is persisted, not re-derived from the live inbox')
+    assert.equal(binding.deliveredMessageId, 'm-handoff')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('dispatch-direction handoffs and released bindings never record delivery evidence', async () => {
+  const key = await storageKeyOf()
+  const target = state()
+  const at = '2026-01-02T03:04:05.000Z'
+  target.inbox = [
+    { id: 'm-dispatch', from_handle: 'chat-root', to_handle: 'chat-pm', type: 'handoff', subject: '派单', created_at: at },
+    { id: 'm-release', from_handle: 'chat-old', to_handle: 'chat-root', type: 'reply', subject: '完成', created_at: at },
+  ]
+  const host = seededHost(key, [
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'Tester', status: 'active', updatedAt: 10 },
+    { sessionId: 'chat-root', targetChatId: 'chat-old', targetBot: 'Tester', status: 'released', updatedAt: 10 },
+  ])
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    const stored = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    assert.equal(stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!.deliveredAt, undefined)
+    assert.equal(stored.bindings?.find((b) => b.targetChatId === 'chat-old')!.deliveredAt, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('re-dispatch refreshes updatedAt and clears stale delivery evidence', async () => {
+  const key = await storageKeyOf()
+  const target = state()
+  target.chatsByBot['bot-tester'] = [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW, home: false, closed: false }]
+  const host = seededHost(key, [
+    {
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'Tester',
+      status: 'active',
+      updatedAt: 1000,
+      deliveredAt: 2000,
+      deliveredMessageId: 'old-msg',
+      deliveredKind: 'reply',
+    },
+  ])
+  const { worker, runtime } = await mount(target, { host, mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const before = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    assert.equal(before.bindings?.find((b) => b.targetChatId === 'chat-pm')?.deliveredAt, 2000)
+
+    const dispatch = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'Tester',
+      roleTopic: '重派',
+      body: '重新派单',
+      chatId: 'chat-pm',
+      currentAction: '重做',
+    })
+    assert.equal(dispatch.result.ok, true)
+
+    const after = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    const binding = after.bindings?.find((b) => b.targetChatId === 'chat-pm')!
+    assert.equal(binding.deliveredAt, undefined, 'a re-dispatch clears the old delivery evidence')
+    assert.equal(binding.deliveredMessageId, undefined)
+    assert.equal(binding.deliveredKind, undefined)
+    assert.ok(binding.updatedAt > 1000, 'a re-dispatch refreshes updatedAt')
   } finally {
     await worker.deactivate()
   }

@@ -7,6 +7,7 @@ import {
   detectDrift,
   dispatchRefsOfLink,
   hasDeliveredEvidence,
+  isNonBlockingHelper,
   normalizeSessionId,
   normalizeWorkerState,
   resolveActiveFlow,
@@ -2727,4 +2728,589 @@ test('an active structured binding counts as working and keeps a background sess
   const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')
   assert.equal(pm?.status, 'working', 'active means bound-not-yet-delivered, so the branch is working')
   assert.equal(pm?.isDelivered, false)
+})
+
+/* --------------------------------------------------- Issue #25 ⑤ ⑥ 收敛 & 0-Item 剔除 & 方向性回传 */
+
+/** Root direct-bound to a delivered PM branch, with two 0-Item residual grand-children under PM. */
+function residualGrandchildInput(patch: Partial<GraphInput> = {}): GraphInput {
+  return chainInput({
+    bots: [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-pm', name: 'PM', agent: 'pi' },
+      { id: 'bot-g1', name: 'G1', agent: 'pi' },
+      { id: 'bot-g2', name: 'G2', agent: 'pi' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+      'bot-g1': [{ id: 'chat-g1', title: '孙任务1', lastActivityAt: NOW - 2000, home: false, closed: false }],
+      'bot-g2': [{ id: 'chat-g2', title: '孙任务2', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+      'bot-pm': [
+        {
+          uid: 'item-pm',
+          title: '已完成',
+          status: 'done',
+          chat: { id: 'chat-pm' },
+          links: [
+            { kind: 'dispatch', ref: 'ctx_g1' },
+            { kind: 'dispatch', ref: 'ctx_g2' },
+          ],
+        },
+      ],
+      'bot-g1': [],
+      'bot-g2': [],
+    },
+    workByBot: {},
+    worktrees: [],
+    workers: [],
+    workerDetails: {
+      ctx_g1: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-g1' }] } },
+      ctx_g2: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-g2' }] } },
+    },
+    agents: [],
+    inbox: [],
+    gitProbes: {},
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        currentAction: '已转交产品经理',
+        updatedAt: new Date(NOW - 60_000).toISOString(),
+      },
+    ],
+    ...patch,
+  })
+}
+
+/** Root direct-bound to a single 0-Item helper chat (no items, no work of its own). */
+function zeroItemChildInput(patch: Partial<GraphInput> = {}): GraphInput {
+  return chainInput({
+    bots: [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-h', name: 'H', agent: 'pi' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+      'bot-h': [{ id: 'chat-h', title: '协助任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+      'bot-h': [],
+    },
+    workByBot: {},
+    worktrees: [],
+    workers: [],
+    workerDetails: {},
+    agents: [],
+    inbox: [],
+    gitProbes: {},
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-h',
+        targetBot: 'H',
+        status: 'active',
+        updatedAt: new Date(NOW - 60_000).toISOString(),
+      },
+    ],
+    ...patch,
+  })
+}
+
+test('⑤ allDownstreamDone converges to the direct 1:N bound branch (34cd3048: 0-Item residual grand-children ignored)', () => {
+  const graph = buildGraph(residualGrandchildInput())
+  const card = graph.cards.find((entry) => entry.orchestratorChatId === 'chat-root')
+  assert.ok(card, 'the root still gets a card')
+  assert.equal(card.lane, 'needs_confirm', 'the only direct target delivered → hold for acceptance')
+  assert.equal(card.subStatus, '已交付·待收尾')
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, true, 'the direct bound target really delivered')
+  // The two residual 0-Item grand-children are outside the direct binding set: excluded from the
+  // convergence AND their own isDelivered stays真实 false.
+  for (const chatId of ['chat-g1', 'chat-g2']) {
+    const grand = card.participants.find((entry) => entry.chatId === chatId)
+    assert.equal(grand?.isDelivered, false, `${chatId} is not truly delivered`)
+  }
+})
+
+test('⑤ active work anywhere in the subtree keeps the card live even when direct targets delivered', () => {
+  // Grand-child active worker → hasActiveWork (full subtree) forces in_progress.
+  const activeWorkerGraph = buildGraph(
+    residualGrandchildInput({
+      workers: [
+        { dispatchId: 'ctx_g1', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 1000 },
+      ],
+    }),
+  )
+  assert.equal(
+    activeWorkerGraph.cards[0]?.lane,
+    'in_progress',
+    'a grand-child active worker keeps the whole card moving',
+  )
+
+  // Grand-child working agent → also in_progress.
+  const workingAgentGraph = buildGraph(
+    residualGrandchildInput({
+      agents: [{ orcaSessionId: 'chat-g1', state: 'working' }],
+    }),
+  )
+  assert.equal(
+    workingAgentGraph.cards[0]?.lane,
+    'in_progress',
+    'a grand-child working agent keeps the whole card moving',
+  )
+
+  // Grand-child blocked worker → real fault lifts the card to blocked (never delivered).
+  const blockedWorkerGraph = buildGraph(
+    residualGrandchildInput({
+      workers: [
+        { dispatchId: 'ctx_g1', state: 'blocked', liveness: 'live', agent: 'pi', startedAt: NOW - 1000 },
+      ],
+    }),
+  )
+  assert.equal(blockedWorkerGraph.cards[0]?.lane, 'blocked', 'a grand-child blocked worker is a real fault')
+})
+
+test('⑥ a just-dispatched 0-Item helper stays blocking; reply / silence safely excludes it', () => {
+  // A: just dispatched, fresh activity, no close/reply/silence evidence → not delivered, still moving.
+  const justDispatched = buildGraph(zeroItemChildInput())
+  const cardA = justDispatched.cards[0]!
+  assert.equal(cardA.lane, 'in_progress', 'a 0-Item helper with no结算证据 still blocks')
+  assert.equal(cardA.participants.find((entry) => entry.chatId === 'chat-h')?.isDelivered, false)
+
+  // B: a fresh reply (return evidence) arrives → helper is safely non-blocking, but isDelivered stays false.
+  const replied = buildGraph(
+    zeroItemChildInput({
+      inbox: [
+        {
+          id: 'm-reply',
+          from_handle: 'orca_session_id:chat-h',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'reply',
+          subject: '协助完成',
+          created_at: new Date(NOW - 40_000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  const cardB = replied.cards[0]!
+  assert.equal(cardB.lane, 'needs_confirm', 'a replied 0-Item helper no longer blocks the closeout')
+  assert.equal(cardB.subStatus, '已交付·待收尾')
+  assert.equal(
+    cardB.participants.find((entry) => entry.chatId === 'chat-h')?.isDelivered,
+    false,
+    'the helper is safely excluded but never claimed as truly delivered',
+  )
+
+  // C: 15min+ of silence past the rebind is objective结束证据 → safely excluded.
+  const silent = buildGraph(
+    zeroItemChildInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-h': [{ id: 'chat-h', title: '协助任务', lastActivityAt: NOW - 20 * 60_000, home: false, closed: false }],
+      },
+      // The binding was updated well before the silence began, so the quiet is fresh evidence, not在途.
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-h',
+          targetBot: 'H',
+          status: 'active',
+          updatedAt: new Date(NOW - 30 * 60_000).toISOString(),
+        },
+      ],
+    }),
+  )
+  assert.equal(silent.cards[0]?.lane, 'needs_confirm', 'quiet past the silence threshold safely excludes the helper')
+})
+
+test('④ persisted delivery evidence survives inbox scroll; a stale one after rebind does not', () => {
+  const plannedChildGraph = (deliveredAt: number, updatedAt: string) =>
+    buildGraph(
+      chainInput({
+        workers: [],
+        workerDetails: {},
+        chatsByBot: {
+          'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+          'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+        },
+        itemsByBot: {
+          'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+          'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+        },
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'active',
+            updatedAt,
+            deliveredAt,
+          },
+        ],
+      }),
+    )
+
+  // deliveredAt >= updatedAt and NO inbox return message → persisted evidence is enough.
+  const fresh = plannedChildGraph(NOW - 60_000, new Date(NOW - 120_000).toISOString())
+  const freshCard = fresh.cards[0]!
+  assert.equal(freshCard.lane, 'needs_confirm', 'persisted delivery evidence holds the card for acceptance')
+  assert.equal(freshCard.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered, true)
+
+  // deliveredAt < updatedAt (re-dispatched) → the old evidence is invalidated → not delivered.
+  const stale = plannedChildGraph(NOW - 120_000, new Date(NOW - 30_000).toISOString())
+  const staleCard = stale.cards[0]!
+  assert.equal(staleCard.lane, 'in_progress', 'stale persisted evidence after a rebind never claims delivered')
+  assert.equal(staleCard.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered, false)
+})
+
+test('⑤ directional handoff: downstream→orchestrator counts, dispatch/cleanup direction never does', () => {
+  // A: a dispatch handoff from the orchestrator carrying a `Re:` subject must keep its dispatch edge
+  // (mail is the only edge source here) and must never become a reverse/parent edge.
+  const dispatchRe = buildGraph(
+    chainInput({
+      bots: [
+        { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+        { id: 'bot-pm', name: 'PM', agent: 'pi' },
+      ],
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+      },
+      itemsByBot: { 'bot-orch': [], 'bot-pm': [] },
+      workByBot: {},
+      worktrees: [],
+      workers: [],
+      workerDetails: {},
+      agents: [],
+      bindings: [],
+      gitProbes: {},
+      inbox: [
+        {
+          id: 'm-dispatch-re',
+          from_handle: 'orca_session_id:chat-root',
+          to_handle: 'orca_session_id:chat-pm',
+          type: 'handoff',
+          subject: 'Re: 派发任务',
+          created_at: new Date(NOW - 1000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  assert.equal(dispatchRe.trees.length, 1)
+  assert.deepEqual(
+    dispatchRe.trees[0]!.nodes.map((node) => [node.chatId, node.depth]),
+    [
+      ['chat-root', 0],
+      ['chat-pm', 1],
+    ],
+    'the Re:-subject dispatch handoff still builds the forward edge (not dropped, not reversed)',
+  )
+
+  // B: a downstream→orchestrator return handoff WITHOUT a `Re:` subject counts as return evidence.
+  const returnHandoff = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          updatedAt: new Date(NOW - 120_000).toISOString(),
+        },
+      ],
+      inbox: [
+        {
+          id: 'm-return',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'handoff',
+          subject: '交回结果',
+          created_at: new Date(NOW - 40_000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  const returnCard = returnHandoff.cards[0]!
+  assert.equal(returnCard.lane, 'needs_confirm', 'a non-`Re:` return handoff counts as delivery evidence')
+  assert.equal(returnCard.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered, true)
+  // The return handoff (downstream → root) must not invert the tree.
+  assert.equal(returnHandoff.trees[0]!.root.chatId, 'chat-root')
+  assert.equal(
+    returnHandoff.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')?.depth,
+    1,
+    'the return handoff never becomes a reverse edge',
+  )
+
+  // C: a downstream→downstream DISPATCH handoff (even `Re:`) is NOT return evidence for its sender,
+  // and its forward edge is still built (never dropped, never reversed).
+  const dispatchDown = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+        'bot-exp': [{ uid: 'item-exp', title: '专家', status: 'planned', chat: { id: 'chat-exp' } }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          updatedAt: new Date(NOW - 120_000).toISOString(),
+        },
+      ],
+      inbox: [
+        {
+          id: 'm-pm-dispatch',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-exp',
+          type: 'handoff',
+          subject: 'Re: 派发专家',
+          created_at: new Date(NOW - 40_000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  const dispatchDownCard = dispatchDown.cards[0]!
+  assert.equal(
+    dispatchDownCard.lane,
+    'in_progress',
+    'a dispatch-direction handoff never counts as return evidence for its downstream sender',
+  )
+  assert.equal(dispatchDownCard.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered, false)
+  assert.equal(
+    dispatchDown.trees[0]!.nodes.find((node) => node.chatId === 'chat-exp')?.depth,
+    2,
+    'the downstream dispatch handoff still builds pm → exp (forward, not dropped)',
+  )
+})
+
+test('⑥ no structured binding (legacy graph) falls back to full-subtree convergence', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      itemsByBot: {
+        'bot-orch': [
+          {
+            uid: 'item-root',
+            title: '根',
+            status: 'planned',
+            chat: { id: 'chat-root' },
+            links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+          },
+        ],
+        'bot-pm': [
+          {
+            uid: 'item-pm',
+            title: '完成',
+            status: 'done',
+            chat: { id: 'chat-pm' },
+            links: [{ kind: 'dispatch', ref: 'ctx_exp' }],
+          },
+        ],
+        'bot-exp': [{ uid: 'item-exp', title: '完成', status: 'done', chat: { id: 'chat-exp' } }],
+      },
+      bindings: [],
+    }),
+  )
+  const card = graph.cards.find((entry) => entry.orchestratorChatId === 'chat-root')!
+  assert.equal(card.lane, 'needs_confirm', 'with no bindings every terminal descendant is the delivery scope')
+  assert.equal(card.subStatus, '已交付·待收尾')
+  for (const chatId of ['chat-pm', 'chat-exp']) {
+    assert.equal(card.participants.find((entry) => entry.chatId === chatId)?.isDelivered, true)
+  }
+})
+
+/* ------------------------------------------------- Review R1 返工：P1-1 / P2-2 / P2-4 */
+
+test('R1 P1-1: an itemsKnown=false 0-Item helper is never non-blocking, even with close/reply/silence evidence', () => {
+  // 直接单测：三重条件都具备，但 itemsKnown !== true → 一律 false（与 hasDeliveredEvidence 同口径）。
+  const unknown = downstreamNode({ items: [], itemsKnown: false, lastActivityAt: NOW - 20 * 60_000 })
+  assert.equal(
+    isNonBlockingHelper(unknown, { now: NOW, isChatClosed: () => false }),
+    false,
+    'unknown items with silence evidence is still unsafe to exclude',
+  )
+  assert.equal(
+    isNonBlockingHelper(unknown, { now: NOW, isChatClosed: () => true }),
+    false,
+    'unknown items with a closed chat is still unsafe to exclude',
+  )
+  assert.equal(
+    isNonBlockingHelper(unknown, { now: NOW, replyArrived: true }),
+    false,
+    'unknown items with a reply is still unsafe to exclude',
+  )
+  // 对照：同样的证据但 itemsKnown=true、0 Item、无 worker → 可剔除。
+  const known = downstreamNode({ items: [], itemsKnown: true, lastActivityAt: NOW - 20 * 60_000 })
+  assert.equal(
+    isNonBlockingHelper(known, { now: NOW, isChatClosed: () => false }),
+    true,
+    'the same silence evidence with known-empty items is safely non-blocking',
+  )
+
+  // 集成：直接绑定目标 itemsKnown=false 且静默 → 不得让 allDownstreamDone=true（仍推进中）。
+  const graph = buildGraph(
+    zeroItemChildInput({
+      itemsUnknownBots: ['bot-h'],
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-h': [{ id: 'chat-h', title: '协助任务', lastActivityAt: NOW - 20 * 60_000, home: false, closed: false }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-h',
+          targetBot: 'H',
+          status: 'active',
+          updatedAt: new Date(NOW - 30 * 60_000).toISOString(),
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'in_progress', 'an unknown-item target never folds the card into delivered')
+  assert.equal(card.participants.find((entry) => entry.chatId === 'chat-h')?.isDelivered, false)
+})
+
+test('R1 P2-2: reply-class mail only counts as return evidence when its target is an ancestor', () => {
+  const directionalGraph = (fromHandle: string, toHandle: string, type: string) =>
+    buildGraph(
+      chainInput({
+        workers: [],
+        chatsByBot: {
+          'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+          'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+          'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+        },
+        itemsByBot: {
+          'bot-orch': [
+            {
+              uid: 'item-root',
+              title: '根',
+              status: 'planned',
+              chat: { id: 'chat-root' },
+              links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+            },
+          ],
+          'bot-pm': [
+            {
+              uid: 'item-pm',
+              title: '保活',
+              status: 'planned',
+              chat: { id: 'chat-pm' },
+              links: [{ kind: 'dispatch', ref: 'ctx_exp' }],
+            },
+          ],
+          'bot-exp': [{ uid: 'item-exp', title: '专家', status: 'planned', chat: { id: 'chat-exp' } }],
+        },
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'active',
+            updatedAt: new Date(NOW - 120_000).toISOString(),
+          },
+        ],
+        inbox: [
+          {
+            id: 'm-dir',
+            from_handle: `orca_session_id:${fromHandle}`,
+            to_handle: `orca_session_id:${toHandle}`,
+            type,
+            subject: '进度',
+            created_at: new Date(NOW - 40_000).toISOString(),
+            read: 1,
+          },
+        ],
+      }),
+    )
+
+  // Negative: from=chat-pm to=chat-exp (exp is a descendant of pm, NOT an ancestor) → not B's return.
+  for (const type of ['status', 'reply', 'worker_done']) {
+    const graph = directionalGraph('chat-pm', 'chat-exp', type)
+    const pm = graph.cards[0]!.participants.find((entry) => entry.chatId === 'chat-pm')!
+    assert.equal(pm.isDelivered, false, `a pm→exp ${type} is not return evidence for pm`)
+    assert.equal(graph.cards[0]!.lane, 'in_progress', `a downstream→downstream ${type} keeps pm moving`)
+  }
+
+  // Positive: from=chat-pm to=chat-root (an ancestor) → counted, pm delivered.
+  const delivered = directionalGraph('chat-pm', 'chat-root', 'status')
+  assert.equal(
+    delivered.cards[0]!.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered,
+    true,
+    'a pm→root status is a real return',
+  )
+  assert.equal(delivered.cards[0]!.lane, 'needs_confirm')
+})
+
+test('R1 P2-4: legacy no-binding fallback uses only real isDelivered (never helperNonBlocking)', () => {
+  // No bindings: the 0-Item child is helperNonBlocking (fresh reply) but NOT truly delivered.
+  // The legacy fallback must use the old `participants.every(isDelivered)` semantics → not done.
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [
+          {
+            uid: 'item-root',
+            title: '根',
+            status: 'planned',
+            chat: { id: 'chat-root' },
+            links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+          },
+        ],
+        'bot-pm': [],
+      },
+      bindings: [],
+      inbox: [
+        {
+          id: 'm-legacy-reply',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'reply',
+          subject: '协助完成',
+          created_at: new Date(NOW - 40_000).toISOString(),
+          read: 1,
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, false, 'a 0-Item helper is never truly delivered')
+  assert.equal(card.lane, 'in_progress', 'legacy fallback ignores helperNonBlocking and stays old-semantics')
 })

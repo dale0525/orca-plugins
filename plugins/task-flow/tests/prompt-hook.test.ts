@@ -48,6 +48,11 @@ test('origin session ids are read from either spelling in the dispatch preamble'
 
 test('cleanup dispatches are recognised by their deterministic marker only', () => {
   assert.equal(isCleanupDispatch(`${CLEANUP_MARKER} 关闭会话`), true)
+  assert.equal(isCleanupDispatch('──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────\nSubject: [上游清理] 关闭会话\n正文'), true)
+  assert.equal(isCleanupDispatch('[小秘书清理] 关闭会话'), true)
+  assert.equal(isCleanupDispatch('[task-flow:cleanup] 关闭会话'), true)
+  assert.equal(isCleanupDispatch('[orchestrator:cleanup] 关闭会话'), true)
+  assert.equal(isCleanupDispatch('请关闭本会话'), false, 'prose without a marker is never cleanup')
   assert.equal(
     isCleanupDispatch('──── From: X (orca_session_id:chat-root) (handoff) ────\nSubject: [orchestrator:cleanup] 关闭会话\n正文'),
     true,
@@ -142,6 +147,60 @@ test('a cleanup dispatch gets the cleanup block instead', () => {
   assert.ok(decision.prompt.includes('立即结束本轮回复'))
   assert.match(decision.prompt, /orca orchestration send --to orca_session_id:chat-root/)
   assert.match(decision.prompt, /若来信方为 plugin:task-flow/)
+})
+
+test('a plugin:task-flow cleanup dispatch gets the plugin cleanup block, with no reply --id instruction', () => {
+  const pluginBlock = buildCleanupBlock(undefined, { senderIsPlugin: true })
+  assert.match(pluginBlock, /请勿用 orca orchestration reply/)
+  assert.match(pluginBlock, /terminal_not_found/)
+  assert.doesNotMatch(pluginBlock, /orca orchestration reply --id/)
+  assert.doesNotMatch(pluginBlock, /已回收/)
+
+  const prompt = [
+    '──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────',
+    'Subject: [task-flow:cleanup] 关闭会话',
+    '',
+    '请关闭本会话名下所有未关闭的 Item。',
+    "[Reply: orca orchestration reply --id msg-plugin-1 --from orca_session_id:chat-down --body '...']",
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'cleanup')
+  assert.ok(decision.prompt.includes(CLEANUP_PROTOCOL_MARKER))
+  assert.match(decision.prompt, /请勿用 orca orchestration reply/)
+})
+
+test('a bot-originated cleanup dispatch requires an in-session reply --id to settle open_bot_requests', () => {
+  const prompt = [
+    '──── From: ORCA_SESSION_ID:2222 (orca_session_id:chat-root) (handoff) ────',
+    'Subject: [上游清理] 关闭会话',
+    '',
+    '请关闭本会话名下所有未关闭的 Item。',
+    "[Reply: orca orchestration reply --id msg-cleanup-77 --from orca_session_id:chat-down --body '...']",
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'cleanup')
+  assert.match(decision.prompt, /orca orchestration reply --id msg-cleanup-77 --body '已回收'/)
+  assert.match(decision.prompt, /已回收/)
+  assert.match(decision.prompt, /必须由本会话发出/)
+})
+
+test('a bot cleanup dispatch without a message id falls back to the inbox lookup', () => {
+  const prompt = [
+    '──── From: ORCA_SESSION_ID:2222 (orca_session_id:chat-root) (handoff) ────',
+    'Subject: [小秘书清理] 关闭会话',
+    '',
+    '关闭本会话。',
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.match(decision.prompt, /orca orchestration inbox --limit 20 --json/)
+  assert.match(decision.prompt, /orca orchestration reply --id/)
+  assert.match(decision.prompt, /已回收/)
 })
 
 test('a From header naming several sessions targets the one in the chain', () => {

@@ -4,6 +4,7 @@
 import {
   CLEANUP_MARKER,
   CLEANUP_PROTOCOL_MARKER,
+  CLEANUP_SUBJECT_MARKERS,
   DOWNGRADE_MARKER,
   ORCHESTRATOR_STATE_MARKER,
   OWNER_ANSWER_MARKER,
@@ -106,17 +107,45 @@ export function isOrchestrationDispatchPrompt(prompt: string): boolean {
   return dispatchHeaderLine(prompt) !== null
 }
 
-/** The markers a cleanup dispatch carries: the sender's own marker, plus the legacy subject tag. */
-const CLEANUP_SUBJECT_MARKERS = [CLEANUP_MARKER, '[orchestrator:cleanup]']
-
 /**
  * A cleanup dispatch is recognised by a deterministic marker only — never by prose. A normal task
- * that happens to say「关闭本会话」in its body is still a normal task.
+ * that happens to say「关闭本会话」in its body is still a normal task. Besides the legacy
+ * `[task-flow:cleanup]` marker, any of the four subject markers (`[上游清理]`, `[小秘书清理]`,
+ * `[task-flow:cleanup]`, `[orchestrator:cleanup]`) on a line identifies one.
  */
 export function isCleanupDispatch(prompt: string): boolean {
   if (prompt.includes(CLEANUP_MARKER)) return true
   const subject = firstLineMatching(prompt, SUBJECT_HEADER)
-  return subject !== null && CLEANUP_SUBJECT_MARKERS.some((marker) => subject.includes(marker))
+  if (subject !== null && CLEANUP_SUBJECT_MARKERS.some((marker) => subject.includes(marker))) return true
+  // The board's cleanup handoff also opens its body with a bare marker line (no `Subject:` header).
+  return CLEANUP_SUBJECT_MARKERS.some((marker) =>
+    new RegExp(`(?:^|\\r?\\n)\\s*${escapeRegExp(marker)}`).test(prompt),
+  )
+}
+
+/**
+ * Whether a cleanup dispatch came from the task-flow board plugin (`plugin:task-flow`), which has no
+ * inbox, rather than from a real bot session (`orca_session_id:`). Only the `From:` header decides:
+ * a plugin sender carries no session handle, so it must never be told to `reply` (terminal_not_found).
+ */
+export function cleanupSenderIsPlugin(prompt: string): boolean {
+  const header = dispatchHeaderLine(prompt)
+  if (!header) return false
+  if (!/plugin:task-flow/i.test(header)) return false
+  return !/orca_session_id:/i.test(header)
+}
+
+/** The `[Reply: … --id <id> …]` hint line Orca attaches to mail, from which we read the exact id. */
+const REPLY_HINT_ID = /^\s*\[Reply:\s*\S+\s+orchestration\s+reply\s+--id\s+(\S+)(?:\s+--from\s+\S+)?\s+--body\b/m
+
+/**
+ * The message id of the cleanup handoff itself, so the recipient can reply with an exact `--id`.
+ * Prefers the `[Reply: … --id <id> …]` hint Orca appends; falls back to an explicit message-id field.
+ */
+export function cleanupSenderMessageId(prompt: string): string | undefined {
+  const hinted = REPLY_HINT_ID.exec(prompt)?.[1]
+  if (hinted) return hinted
+  return /(?:^|\n)\s*message[_-]?id\s*[:=]\s*([A-Za-z0-9._:-]+)/i.exec(prompt)?.[1]
 }
 
 export function buildProtocolBlock(orchestratorSessionId?: string): string {
@@ -131,15 +160,31 @@ export function buildProtocolBlock(orchestratorSessionId?: string): string {
   ].join('\n')
 }
 
-export function buildCleanupBlock(orchestratorSessionId?: string): string {
-  return [
-    CLEANUP_PROTOCOL_MARKER,
-    '本次派发是清理关闭指令，请按以下确定性顺序执行，然后结束本轮：',
+/** The exact in-session reply that settles the sender's open_bot_requests, with a fallback lookup. */
+function cleanupReplyCommand(messageId?: string): string {
+  if (messageId) return `\`orca orchestration reply --id ${messageId} --body '已回收'\``
+  return `\`orca orchestration reply --id <本条清理 handoff 的 message id> --body '已回收'\`（先在本会话运行 \`orca orchestration inbox --limit 20 --json\`，找到本条来自发送方的清理 handoff 的 message id，再用该 id 执行）`
+}
+
+export function buildCleanupBlock(
+  orchestratorSessionId?: string,
+  options: { senderIsPlugin?: boolean; messageId?: string } = {},
+): string {
+  const senderIsPlugin = options.senderIsPlugin ?? true
+  const steps = [
     '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
     '2. 不再启动任何新 Worker，不再新建 Item。',
     `3. 如需保留结论，回传统一用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
-    '4. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
-  ].join('\n')
+  ]
+  if (!senderIsPlugin) {
+    steps.push(
+      `4. 结算发件方：关闭本会话未结 Item 后、结束本轮前，必须在本会话自己执行 ${cleanupReplyCommand(options.messageId)}，以结算发件方挂起的 open_bot_requests；必须由本会话发出，不可由 Worker 或其他会话代发。`,
+    )
+  }
+  steps.push(
+    `${senderIsPlugin ? 4 : 5}. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。`,
+  )
+  return [CLEANUP_PROTOCOL_MARKER, '本次派发是清理关闭指令，请按以下确定性顺序执行，然后结束本轮：', ...steps].join('\n')
 }
 
 /** Appends the block once, keyed on its own marker line; a marked prompt is left untouched. */
@@ -226,6 +271,24 @@ export function decidePromptHook(
     return { action: 'pass', reason: `下游${messageType}回信` }
   }
 
+  // A cleanup dispatch carries a deterministic marker. A plugin:task-flow sender has no orca session
+  // id in its From header, so it cannot be validated against the chain — the marker plus the plugin
+  // identity is the authority, and it must be told *not* to reply (no inbox, terminal_not_found).
+  if (isCleanupDispatch(event.prompt) && cleanupSenderIsPlugin(event.prompt)) {
+    return {
+      action: 'inject',
+      kind: 'cleanup',
+      prompt: injectBlock(
+        event.prompt,
+        buildCleanupBlock(undefined, {
+          senderIsPlugin: true,
+          messageId: cleanupSenderMessageId(event.prompt),
+        }),
+      ),
+      reason: '清理关闭指令（插件发起）',
+    }
+  }
+
   const chain = new Set(
     [...context.orchestratorChatIds, ...(context.chainChatIds ?? [])]
       .map((id) => id.trim().toLowerCase())
@@ -242,10 +305,18 @@ export function decidePromptHook(
   const target = origins.find((id) => chain.has(id)) ?? origins[0]
 
   if (isCleanupDispatch(event.prompt)) {
+    // A bot-originated cleanup: the recipient must reply *in its own session* to settle the
+    // sender's open_bot_requests, so we pass the exact message id when the prompt carries one.
     return {
       action: 'inject',
       kind: 'cleanup',
-      prompt: injectBlock(event.prompt, buildCleanupBlock(target)),
+      prompt: injectBlock(
+        event.prompt,
+        buildCleanupBlock(target, {
+          senderIsPlugin: false,
+          messageId: cleanupSenderMessageId(event.prompt),
+        }),
+      ),
       reason: '清理关闭指令',
     }
   }
