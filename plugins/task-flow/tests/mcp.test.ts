@@ -13,6 +13,7 @@ import {
   validateAnswerDecisionInput,
   validateCloseDownstreamInput,
   validateDispatchInput,
+  validateReportInput,
   validateRequestDecisionInput,
   type TaskFlowMcpTools,
   type ToolResult,
@@ -25,6 +26,10 @@ function fakeTools(overrides: Partial<TaskFlowMcpTools> = {}): TaskFlowMcpTools 
     async dispatch(input) {
       calls.push({ tool: 'dispatch', input })
       return { ok: true, chatId: 'chat-target', messageId: 'msg-1' }
+    },
+    async report(input) {
+      calls.push({ tool: 'report', input })
+      return { ok: true, messageId: 'msg-report-1', binding: { targetChatId: input.chatId } }
     },
     async requestDecision(input) {
       calls.push({ tool: 'requestDecision', input })
@@ -151,6 +156,50 @@ test('answer_decision and close_downstream validation reject bad shapes', () => 
   assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm' }).ok, true)
   assert.equal(validateCloseDownstreamInput({ chatId: '' }).ok, false)
   assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm', bogus: true }).ok, false)
+})
+
+test('report validation enforces required fields, kind enum, length caps and control chars', () => {
+  assert.equal(validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: '完成了' }).ok, true)
+  const withDefault = validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: '完成了' })
+  assert.equal(withDefault.ok && withDefault.value.kind, 'final', 'kind defaults to final')
+  assert.equal(validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm' }).ok, false)
+  assert.equal(validateReportInput({ sessionId: '', chatId: 'chat-pm', body: 'x' }).ok, false)
+  assert.equal(validateReportInput({ sessionId: 'chat-root', chatId: '', body: 'x' }).ok, false)
+  assert.equal(validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: '' }).ok, false)
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x'.repeat(8001) }).ok,
+    false,
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', kind: 'done' }).ok,
+    false,
+    'kind must be one of progress/final/blocked',
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', kind: 'progress' }).ok,
+    true,
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', subject: 'x'.repeat(201) }).ok,
+    false,
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', sourceBot: 'x'.repeat(129) }).ok,
+    false,
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', extra: 1 }).ok,
+    false,
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: '第一行\n第二行\t补充' }).ok,
+    true,
+    'multi-line body allows newline/tab',
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'bad\0body' }).ok,
+    false,
+  )
 })
 
 test('parseQuestionForDecision reads the needs-you question card structure', () => {
@@ -291,6 +340,41 @@ test('a tool that throws is reported as an isError result, not a crash', async (
   })) as { result: { isError?: boolean; content: { text: string }[] } }
   assert.equal(answer.result.isError, true)
   assert.match(answer.result.content[0]!.text, /boom/)
+})
+
+test('taskflow_report is exposed and a valid call routes to the report handler', async () => {
+  const tools = fakeTools()
+  const handle = createMcpMessageHandler({ tools })
+  const list = (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as {
+    result: { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] }
+  }
+  const reportDef = list.result.tools.find((tool) => tool.name === 'taskflow_report')
+  assert.ok(reportDef, 'taskflow_report is listed')
+  assert.ok('kind' in reportDef!.inputSchema.properties, 'report schema exposes kind')
+
+  const answered = (await handle({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_report',
+      arguments: { sessionId: 'chat-root', chatId: 'chat-pm', body: '完成', kind: 'progress' },
+    },
+  })) as { result: { content: { text: string }[]; isError?: boolean } }
+  assert.equal(answered.result.isError, undefined)
+  assert.equal(JSON.parse(answered.result.content[0]!.text).ok, true)
+  assert.deepEqual(tools.calls, [
+    { tool: 'report', input: { sessionId: 'chat-root', chatId: 'chat-pm', body: '完成', kind: 'progress' } },
+  ])
+
+  const badKind = (await handle({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'taskflow_report', arguments: { sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', kind: 'nope' } },
+  })) as { result: { isError?: boolean } }
+  assert.equal(badKind.result.isError, true, 'invalid kind never reaches the handler')
+  assert.equal(tools.calls.length, 1)
 })
 
 test('the loopback HTTP host answers JSON-RPC, 202 for notifications and 405 for GET/DELETE', async () => {

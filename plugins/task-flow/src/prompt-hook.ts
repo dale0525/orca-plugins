@@ -10,6 +10,7 @@ import {
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
   PROTOCOL_MARKER,
+  REPORT_MARKER,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
   buildReturnCommand,
@@ -124,6 +125,23 @@ export function isCleanupDispatch(prompt: string): boolean {
 }
 
 /**
+ * Whether a prompt is a `taskflow_report` relay from the board plugin. Recognised deterministically — a
+ * normal task that merely mentions `[task-flow:report]` in its body is NOT a relay. The Subject line is
+ * the primary signal (every report carries `[task-flow:report]` there); a bare plugin:task-flow handoff
+ * whose body opens with the marker is the fallback. This mirrors {@link isCleanupDispatch}'s marker-only
+ * discipline so prose can never flip the classification.
+ */
+export function isReportRelayPrompt(prompt: string): boolean {
+  const subject = firstLineMatching(prompt, SUBJECT_HEADER)
+  if (subject !== null && subject.includes(REPORT_MARKER)) return true
+  const header = dispatchHeaderLine(prompt)
+  if (header && /plugin:task-flow/i.test(header) && !/orca_session_id:/i.test(header)) {
+    return new RegExp(`(?:^|\\r?\\n)\\s*${escapeRegExp(REPORT_MARKER)}`).test(prompt)
+  }
+  return false
+}
+
+/**
  * Whether a cleanup dispatch came from the task-flow board plugin (`plugin:task-flow`), which has no
  * inbox, rather than from a real bot session (`orca_session_id:`). Only the `From:` header decides:
  * a plugin sender carries no session handle, so it must never be told to `reply` (terminal_not_found).
@@ -153,8 +171,8 @@ export function buildProtocolBlock(orchestratorSessionId?: string): string {
     PROTOCOL_MARKER,
     '本会话受编排 Bot 管理，请遵守以下确定性状态流转协议（硬规则，第二道防线）：',
     '1. 禁止把本会话名下的 Item 设为 needs-you 去打扰 owner；需要 owner 决策时，调用 MCP 工具 `taskflow_request_decision`（ask ≤ 140 字符，附 options/context），由编排 Bot 在编排会话创建标准待确认卡片。',
-    `2. 交付完成时，回传统一用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
-    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态；派单使用 `taskflow_dispatch`，回传拍板结果使用 `taskflow_answer_decision`，确认结清后使用 `taskflow_close_downstream`。',
+    `2. 交付完成或阶段进展时，回传统一优先调用 MCP 工具 \`taskflow_report\`(sessionId, chatId, body, subject, kind)（kind 取 progress/final/blocked），由插件代发并原子更新看板；仅当工具不可用时降级用定向命令：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
+    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态；派单使用 `taskflow_dispatch`，回传进展/交付使用 `taskflow_report`，回传拍板结果使用 `taskflow_answer_decision`，确认结清后使用 `taskflow_close_downstream`。',
     '4. 不要启动派发范围之外的 Worker；需要并行时先向编排 Bot 申请。',
     `5. 若收到带 ${DOWNGRADE_MARKER} 的纠偏指令，立即把 needs-you Item 改回 planned，并改用 \`taskflow_request_decision\` 上报。`,
   ].join('\n')
@@ -174,7 +192,7 @@ export function buildCleanupBlock(
   const steps = [
     '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
     '2. 不再启动任何新 Worker，不再新建 Item。',
-    `3. 如需保留结论，回传统一用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
+    `3. 如需保留结论，回传统一优先调用 MCP 工具 taskflow_report(sessionId, chatId, body, subject, kind)；仅当工具不可用时降级用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
   ]
   if (!senderIsPlugin) {
     steps.push(
@@ -215,6 +233,9 @@ export function shouldAppendOrchestratorHint(prompt: string): boolean {
   if (prompt.includes(WATCHDOG_MARKER) || prompt.includes(WATCHDOG_ESCALATE_MARKER)) return false
   // The downgrade correction is a single-command instruction to the downstream bot, not a report.
   if (prompt.includes(DOWNGRADE_MARKER)) return false
+  // A plugin-relayed `taskflow_report` IS a downstream report: the orchestrator needs the three-state
+  // reminder to relay it accurately, even though it arrives as a `(handoff)` from plugin:task-flow.
+  if (isReportRelayPrompt(prompt)) return true
   if (!isOrchestrationDispatchPrompt(prompt)) return false
   const type = dispatchMessageType(prompt)
   return type === 'status' || type === 'reply'
@@ -264,6 +285,11 @@ export function decidePromptHook(
   }
   if (!isOrchestrationDispatchPrompt(event.prompt)) {
     return { action: 'pass', reason: '不是编排派发格式' }
+  }
+  // A plugin-relayed downstream report (`taskflow_report`) is a faithful relay, not a new dispatch:
+  // never append the downstream keep-alive protocol that would make the orchestrator police itself.
+  if (isReportRelayPrompt(event.prompt)) {
+    return { action: 'pass', reason: '下游回传转达，非新需求派单' }
   }
   // A downstream bot answering the orchestrator is the protocol working, not a dispatch to gate.
   const messageType = dispatchMessageType(event.prompt)

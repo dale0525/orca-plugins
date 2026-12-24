@@ -428,6 +428,53 @@ export type StoredBinding = {
   updatedAt: number
 }
 
+/** The three report intents a downstream bot may send back through `taskflow_report`. */
+export type ReportKind = 'progress' | 'final' | 'blocked'
+
+/** The first-line status semantics and the fallback subject each `taskflow_report` kind carries. */
+export const REPORT_KIND_LABEL: Record<ReportKind, string> = {
+  progress: '阶段进展·后台继续',
+  final: '最终交付',
+  blocked: '阻塞·需介入',
+}
+
+/**
+ * Applies one `taskflow_report` to a binding in a single atomic step (the caller persists once).
+ *
+ * - `final` records delivery evidence (`deliveredAt`) monotonically via `Math.max`, always overwrites
+ *   `deliveredMessageId` (clearing a stale id when the new message has none) and sets
+ *   `deliveredKind: 'report'`, refreshing `currentAction` / `updatedAt`.
+ * - `progress` / `blocked` refresh `currentAction` and never touch `deliveredAt`. Crucially they never
+ *   advance `updatedAt` past a recorded `deliveredAt`: a late progress/blocked notice must not make
+ *   `persistedDeliveryOk` (which requires `deliveredAt >= updatedAt`) consider an already-delivered
+ *   branch stale. A fresh re-dispatch clears `deliveredAt`, so the next cycle again tracks `nowMs`.
+ *
+ * Pure: same input → same output, no clock.
+ */
+export function applyReportToBinding(
+  binding: StoredBinding,
+  input: { kind: ReportKind; summary: string; messageId?: string; nowMs: number },
+): StoredBinding {
+  const summary = input.summary.trim().slice(0, 300)
+  if (input.kind !== 'final') {
+    const updatedAt =
+      binding.deliveredAt !== undefined ? Math.min(input.nowMs, binding.deliveredAt) : input.nowMs
+    return {
+      ...binding,
+      ...(summary.length > 0 ? { currentAction: summary } : {}),
+      updatedAt,
+    }
+  }
+  return {
+    ...binding,
+    ...(summary.length > 0 ? { currentAction: summary } : {}),
+    updatedAt: input.nowMs,
+    deliveredAt: Math.max(binding.deliveredAt ?? 0, input.nowMs),
+    deliveredMessageId: input.messageId ? input.messageId.slice(0, 128) : undefined,
+    deliveredKind: 'report',
+  }
+}
+
 /** One option of a structured decision. */
 export type DecisionOption = {
   label: string
@@ -1452,6 +1499,8 @@ export const UNBIND_MARKER = '[task-flow:unbind]'
 export const DOWNGRADE_MARKER = '[task-flow:downgrade]'
 /** Marks a structured handoff carrying a decision payload. */
 export const DECISION_MARKER = '[task-flow:decision]'
+/** Marks a structured downstream → orchestrator report relayed by `taskflow_report`. */
+export const REPORT_MARKER = '[task-flow:report]'
 /** Marks the structured self-healing instruction the watchdog mails the orchestrator bot. */
 export const WATCHDOG_MARKER = '[task-flow:watchdog]'
 /** Marks the single escalation the watchdog mails once an alert trips its breaker or is a red line. */
@@ -1509,13 +1558,16 @@ export function buildReturnCommand(sessionId: string): string {
 }
 
 /**
- * The block appended to a downstream handoff that *does* know the orchestrator session: the exact
- * return command plus the warning that `reply` to `plugin:task-flow` reports `terminal_not_found`.
+ * The block appended to a downstream handoff: it prefers the deterministic `taskflow_report` MCP tool,
+ * and falls back to the exact targeted `orca orchestration send` command only when the tool is
+ * unavailable. `reply` is never used here: the plugin sender has no inbox, so
+ * `orca orchestration reply` fails with `terminal_not_found`.
  */
 export function buildReturnCommandHint(sessionId: string): string {
+  const target = bareChatId(sessionId) || '<编排会话chatId>'
   return [
-    '（回传指引：本消息由 task-flow 看板以插件身份代用户发出，发件方无收件箱；请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。）',
-    '请把本任务结论用下面这条定向命令送回原编排会话：',
+    `（回传指引：优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?)，由插件以 plugin:task-flow 身份代你唤醒编排会话并原子更新看板；kind 取 progress / final / blocked，默认 final。）`,
+    '仅当 MCP 工具不可用时，降级用下面这条定向命令送回原编排会话（发件方无收件箱，请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found）：',
     buildReturnCommand(sessionId),
     '（多行正文请改用 --body-file <文件>。）',
   ].join('\n')

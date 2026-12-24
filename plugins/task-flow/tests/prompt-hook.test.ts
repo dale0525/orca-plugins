@@ -10,11 +10,12 @@ import {
   extractOriginSessionIds,
   injectBlock,
   isCleanupDispatch,
+  isReportRelayPrompt,
   shouldAppendOrchestratorHint,
   type PromptHookContext,
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER, PROTOCOL_MARKER, REPORT_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER, buildReturnCommandHint } from '../src/protocol.ts'
 
 const DISPATCH = [
   '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
@@ -90,6 +91,71 @@ test('the two protocol blocks are deterministic and marked', () => {
   assert.match(cleanupBlock, /terminal_not_found/)
   assert.match(cleanupBlock, /orca bot item done/)
   assert.match(cleanupBlock, /结束本轮/)
+})
+
+test('return guidance prefers taskflow_report and keeps the send --to command as the fallback', () => {
+  const protocolBlock = buildProtocolBlock('chat-root')
+  assert.match(protocolBlock, /taskflow_report/, 'the protocol names taskflow_report first')
+  assert.match(protocolBlock, /仅当工具不可用时/, 'the protocol states the fallback condition')
+  assert.match(protocolBlock, /orca orchestration send --to orca_session_id:chat-root/, 'the fallback send command is kept')
+
+  const cleanupBlock = buildCleanupBlock('chat-root')
+  assert.match(cleanupBlock, /taskflow_report/)
+  assert.match(cleanupBlock, /orca orchestration send --to orca_session_id:chat-root/)
+
+  const hint = buildReturnCommandHint('chat-root')
+  assert.match(hint, /taskflow_report\(sessionId='chat-root'/, 'the dispatch hint steers downstream to taskflow_report')
+  assert.match(hint, /仅当 MCP 工具不可用时/, 'the hint names the fallback condition')
+  assert.match(hint, /orca orchestration send --to orca_session_id:chat-root --type handoff/, 'the fallback send command is preserved')
+  assert.match(hint, /terminal_not_found/)
+})
+
+test('a plugin-relayed taskflow_report is treated as a downstream relay, not a new dispatch', () => {
+  const report = [
+    '──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────',
+    `Subject: ${REPORT_MARKER} 来自「PM」：最终交付`,
+    '',
+    '最终交付',
+    '来源 Bot：PM',
+    '',
+    '任务已完成。',
+  ].join('\n')
+  const decision = decidePromptHook(event(report), context())
+  assert.equal(decision.action, 'pass', 'the report never receives the downstream protocol block')
+  if (decision.action === 'pass') assert.match(decision.reason, /回传转达/)
+  assert.equal(shouldAppendOrchestratorHint(report), true, 'the orchestrator still records the relay with the three-state hint')
+})
+
+test('isReportRelayPrompt keys on the Subject marker, so prose mentioning the marker never misfires', () => {
+  const report = [
+    '──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────',
+    `Subject: ${REPORT_MARKER} 来自「PM」：阶段进展`,
+    '',
+    '阶段进展·后台继续',
+  ].join('\n')
+  assert.equal(isReportRelayPrompt(report), true)
+
+  // A normal in-chain dispatch whose BODY merely mentions the report marker is not a relay.
+  const proseMention = [
+    '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (handoff) ────',
+    'Subject: 开发任务',
+    '',
+    `请实现后端，交付时可用 ${REPORT_MARKER} 回传。`,
+  ].join('\n')
+  assert.equal(isReportRelayPrompt(proseMention), false, 'a body-only mention is not a report relay')
+  assert.equal(shouldAppendOrchestratorHint(proseMention), false, 'a body-only mention never gets the report hint')
+  const decision = decidePromptHook(event(proseMention), context())
+  assert.equal(decision.action, 'inject', 'a real in-chain dispatch still gets the protocol block')
+  if (decision.action === 'inject') assert.equal(decision.kind, 'protocol')
+
+  // A plugin:task-flow cleanup dispatch is not a report relay either.
+  const cleanup = [
+    '──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────',
+    'Subject: [task-flow:cleanup] 关闭会话',
+    '',
+    '请关闭本会话名下所有未关闭的 Item。',
+  ].join('\n')
+  assert.equal(isReportRelayPrompt(cleanup), false)
 })
 
 test('injection is idempotent and keeps the original prompt byte for byte', () => {

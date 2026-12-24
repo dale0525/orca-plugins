@@ -40,6 +40,7 @@ import {
   type CloseDownstreamInput,
   type DispatchInput,
   type McpHttpServer,
+  type ReportInput,
   type RequestDecisionInput,
   type TaskFlowMcpTools,
   type ToolResult,
@@ -58,7 +59,11 @@ import {
   isReturnHandoffMessage,
   normalizeChatHandle,
   normalizePathForCompare,
+  REPORT_KIND_LABEL,
+  REPORT_MARKER,
+  applyReportToBinding,
   snapshotSignature,
+  type ReportKind,
 } from './protocol.ts'
 import {
   DEFAULT_MOBILE_WEB_PORT,
@@ -1661,6 +1666,30 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let persistChain: Promise<void> = Promise.resolve()
   /** Serialized MCP write tools, so concurrent calls cannot duplicate handoffs or overwrite state. */
   let mcpWriteChain: Promise<void> = Promise.resolve()
+  /**
+   * In-process idempotency ledger for `taskflow_report`: a retried identical
+   * `(sessionId, chatId, kind, body)` maps to the message it already sent, so a retry never double-mails.
+   * FIFO-bounded; different content always mails again (never silently dropped by a time window).
+   */
+  const reportSent = new Map<string, string>()
+  const MAX_REPORT_LEDGER = 200
+  /**
+   * Per-(session, chat) re-dispatch generation, folded into the report dedup key. A `taskflow_dispatch`
+   * that creates/replaces a binding bumps it, so an identical body sent in a NEW round is a fresh report
+   * and is never swallowed by the previous round's ledger entry (no time-window heuristics).
+   */
+  const reportGeneration = new Map<string, number>()
+  const reportGenerationKey = (sessionKey: string, chatKey: string): string => `${sessionKey}\u0000${chatKey}`
+  const bumpReportGeneration = (sessionId: string, chatId: string): void => {
+    const key = reportGenerationKey(
+      normalizeSessionId(sessionId) ?? sessionId.toLowerCase(),
+      normalizeSessionId(chatId) ?? chatId.toLowerCase(),
+    )
+    reportGeneration.set(key, (reportGeneration.get(key) ?? 0) + 1)
+  }
+  /** Redacts the same leak class as `leaksInternalPathOrCommand`, falling back to a safe default. */
+  const redactLeakOrFallback = (text: string, fallback: string): string =>
+    text.trim().length > 0 && !leaksInternalPathOrCommand(text) ? text : fallback
   /** The last normalized state per agent/session, so a repeated heartbeat is not mistaken for activity. */
   const lastAgentState = new Map<string, string>()
   /** Per-chat backoff for the reclaimed-card residual backfill, so a refusal never re-spams every 15s. */
@@ -4505,7 +4534,101 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ])
         stored = { ...stored, bindings: nextBindings }
         await persist()
+        // A new dispatch round: bump the report generation so an identical later report is not deduped
+        // against a report from a previous round for this same (session, chat).
+        bumpReportGeneration(input.sessionId, normalizedChatId)
         return { ok: true, chatId: normalizedChatId, messageId, binding }
+      })
+    },
+
+    async report(input: ReportInput): Promise<ToolResult> {
+      return runMcpWrite(async () => {
+        const client = getCli()
+        if (!(await isValidOrchestratorSession(input.sessionId))) {
+          return { ok: false, error: 'sessionId 不属于有效的编排会话' }
+        }
+        const sessionKey = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
+        const chatKey = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
+        // chatId must hit an active binding owned by this sessionId (anti-forgery / cross-chat guard).
+        const binding = stored.bindings.find(
+          (candidate) =>
+            candidate.status === 'active' &&
+            (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) === sessionKey &&
+            (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) === chatKey,
+        )
+        if (!binding) {
+          return { ok: false, error: 'chatId 未命中该编排会话的活跃绑定，已拒绝回传' }
+        }
+        const kind: ReportKind = input.kind
+        // Round-isolated dedup: a re-dispatch bumps the (session, chat) generation, so an identical
+        // body in a NEW round is a fresh report and is never swallowed by the previous round's ledger.
+        const generation = reportGeneration.get(reportGenerationKey(sessionKey, chatKey)) ?? 0
+        const dedupKey = JSON.stringify([sessionKey, chatKey, generation, kind, input.body])
+        const prior = reportSent.get(dedupKey)
+        if (prior !== undefined) {
+          return { ok: true, messageId: prior || null, binding, idempotent: true }
+        }
+        // Redact the same leak class from every field that reaches the handoff or the board, not just body.
+        const sourceBot = redactLeakOrFallback(input.sourceBot?.trim() || binding.targetBot, '下游 Bot')
+        // Delivery target is strictly the binding's orchestrator session; the recipient bot is resolved
+        // from the session/bot data, never hardcoded.
+        const targetBotName = botNameForChat(binding.sessionId) ?? orchestratorBotIdentity()?.name
+        if (!targetBotName) return { ok: false, error: '无法解析编排 Bot，无法代发回传' }
+        const statusLabel = REPORT_KIND_LABEL[kind]
+        const subjectTail = redactLeakOrFallback(input.subject?.trim() || statusLabel, statusLabel)
+        const subject = `${REPORT_MARKER} 来自「${sourceBot}」：${subjectTail}`
+        // Same redaction class as the other tools: never surface a leaked local path / command line.
+        const safeBody = leaksInternalPathOrCommand(input.body)
+          ? '[正文包含本地路径或命令，已省略]'
+          : input.body
+        const body = [
+          statusLabel,
+          `来源 Bot：${sourceBot}`,
+          '',
+          safeBody,
+          '',
+          '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿对 plugin:task-flow 回复；勿重复派单。）',
+        ].join('\n')
+        const sent = await client.sendHandoff({
+          bot: targetBotName,
+          chat: binding.sessionId,
+          subject,
+          body,
+          type: 'handoff',
+        })
+        if (!sent.ok) return { ok: false, error: `代发回传失败：${sent.message}` }
+        const messageId = sent.messageId ?? null
+        const firstLine =
+          input.body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
+        const summary = redactLeakOrFallback(
+          input.subject?.trim() || firstLine || statusLabel,
+          statusLabel,
+        ).slice(0, 300)
+        const nextBinding = applyReportToBinding(binding, {
+          kind,
+          summary,
+          ...(messageId ? { messageId } : {}),
+          nowMs: now(),
+        })
+        const bindingKey = (value: StoredBinding): string =>
+          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const nextBindings = trimBindings(
+          stored.bindings.map((candidate) =>
+            bindingKey(candidate) === bindingKey(nextBinding) ? nextBinding : candidate,
+          ),
+        )
+        stored = { ...stored, bindings: nextBindings }
+        await persist()
+        // Remember only after a successful send + persist, so a failed send can always be retried.
+        reportSent.set(dedupKey, messageId ?? '')
+        while (reportSent.size > MAX_REPORT_LEDGER) {
+          const oldest = reportSent.keys().next().value
+          if (oldest === undefined) break
+          reportSent.delete(oldest)
+        }
+        const persistedBinding =
+          nextBindings.find((candidate) => bindingKey(candidate) === bindingKey(nextBinding)) ?? nextBinding
+        return { ok: true, messageId, binding: persistedBinding }
       })
     },
 

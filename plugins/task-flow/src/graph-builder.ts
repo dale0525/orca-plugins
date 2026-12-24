@@ -141,7 +141,10 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
   // 7. 路径 4a（主动关 Item）：所有 Item 均终结。若绑定仍是 active（刚结构化的旧对话被重派单的高危态），
   //    用 lastActivityAt >= binding.updatedAt 的活动时间护栏防历史旧 Item 误判；护栏无法验证时 fail-safe。
   if (allTerminal) {
-    if (bindingStatus === 'active' && !satisfiesActiveRebindGuard(node, ctx.binding)) return false
+    // A persisted report delivery is objective evidence (and re-dispatch clears it), so it never needs the
+    // activity guard that only protects activity-type evidence against a stale previous round.
+    const persistedDelivered = persistedDeliveryOk(ctx.binding)
+    if (bindingStatus === 'active' && !persistedDelivered && !satisfiesActiveRebindGuard(node, ctx.binding)) return false
     return true
   }
   // 8. 路径 4b（planned 保活 / planned 混终结）：必须存在客观交付证据之一才判已交付。
@@ -149,9 +152,11 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
   //    否则是上一轮残留的旧回信/旧静默，不得据此误判（场景 3/4 fail-safe）。rootItemDone 是
   //    编排根自身的 Item 状态，不依赖本节点活动，保持独立证据。
   if (allPlannedOrTerminal) {
+    const persistedDelivered = persistedDeliveryOk(ctx.binding)
     const rebindActivityOk =
       bindingStatus === 'active' ? satisfiesActiveRebindGuard(node, ctx.binding) : true
-    const replyArrived = ctx.replyArrived === true && rebindActivityOk
+    // A plugin-recorded report delivery is trusted directly; a plain activity-type reply still needs the guard.
+    const replyArrived = persistedDelivered || (ctx.replyArrived === true && rebindActivityOk)
     const rootItemDone = ctx.rootItemDone === true
     const silenceOk =
       rebindActivityOk &&

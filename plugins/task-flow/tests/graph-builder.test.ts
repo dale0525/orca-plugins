@@ -16,7 +16,8 @@ import {
   type GraphInput,
   type LaneFacts,
 } from '../src/graph-builder.ts'
-import type { BindingRow, GitProbe, ItemNode, SessionNode, WorkerNode } from '../src/protocol.ts'
+import type { BindingRow, GitProbe, ItemNode, SessionNode, StoredBinding, WorkerNode } from '../src/protocol.ts'
+import { applyReportToBinding } from '../src/protocol.ts'
 
 const NOW = 1_700_000_000_000
 
@@ -3313,4 +3314,153 @@ test('R1 P2-4: legacy no-binding fallback uses only real isDelivered (never help
   const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
   assert.equal(pm.isDelivered, false, 'a 0-Item helper is never truly delivered')
   assert.equal(card.lane, 'in_progress', 'legacy fallback ignores helperNonBlocking and stays old-semantics')
+})
+
+test('a taskflow_report final flips the card to 已交付·待收尾 and its plugin handoff adds no graph edge', () => {
+  // A real final report sets updatedAt = deliveredAt = the report time, while the downstream chat's own
+  // last activity is slightly older. The card must still read delivered (the report evidence is trusted
+  // directly, not gated by the activity guard that only protects stale activity-type evidence).
+  const reportBinding = {
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    status: 'active' as const,
+    updatedAt: new Date(NOW).toISOString(),
+    deliveredAt: NOW,
+    deliveredMessageId: 'msg-report-1',
+    deliveredKind: 'report',
+  }
+  const base = chainInput({
+    workers: [],
+    workerDetails: {},
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+      'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+    },
+    bindings: [reportBinding],
+    inbox: [],
+  })
+
+  // The persisted report evidence alone (no live inbox) already holds the card for acceptance.
+  const delivered = buildGraph(base)
+  const deliveredCard = delivered.cards[0]!
+  assert.equal(deliveredCard.subStatus, '已交付·待收尾')
+  assert.equal(
+    deliveredCard.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered,
+    true,
+    'a final taskflow_report marks the branch delivered',
+  )
+
+  // The report handoff itself comes from plugin:task-flow (no orca session id): it must never build a
+  // reverse parent edge or a second tree, and the card stays 已交付·待收尾.
+  const withReportMail = buildGraph({
+    ...base,
+    inbox: [
+      {
+        id: 'm-report',
+        from_handle: 'plugin:task-flow',
+        to_handle: 'orca_session_id:chat-root',
+        type: 'handoff',
+        subject: '[task-flow:report] 来自「PM」：最终交付',
+        created_at: new Date(NOW - 50_000).toISOString(),
+        read: 1,
+      },
+    ],
+  })
+  assert.equal(withReportMail.trees.length, 1, 'the report mail neither adds a tree nor orphans the root')
+  assert.deepEqual(
+    withReportMail.trees[0]!.nodes.map((node) => [node.chatId, node.depth]),
+    [
+      ['chat-root', 0],
+      ['chat-pm', 1],
+    ],
+    'the report mail adds no extra edge to the chain',
+  )
+  assert.equal(withReportMail.cards[0]!.subStatus, '已交付·待收尾')
+})
+
+test('a late progress/blocked after a final report never rolls the card back to 推进中 (P1-1)', () => {
+  const stored: StoredBinding = {
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    status: 'active',
+    currentAction: '初始动作',
+    updatedAt: NOW - 120_000,
+  }
+  const finalized = applyReportToBinding(stored, {
+    kind: 'final',
+    summary: '交付完成',
+    messageId: 'm-final',
+    nowMs: NOW - 50_000,
+  })
+  assert.equal(finalized.deliveredAt, NOW - 50_000)
+  assert.equal(finalized.deliveredKind, 'report')
+  assert.equal(finalized.deliveredMessageId, 'm-final')
+
+  // A late progress and a late blocked, both AFTER the final: `updatedAt` must never be pushed past
+  // `deliveredAt` (persistedDeliveryOk requires deliveredAt >= updatedAt), so the branch stays delivered.
+  const afterProgress = applyReportToBinding(finalized, { kind: 'progress', summary: '后台继续', nowMs: NOW })
+  assert.ok((afterProgress.updatedAt ?? 0) <= (afterProgress.deliveredAt ?? 0), 'progress does not push updatedAt past deliveredAt')
+  assert.equal(afterProgress.deliveredAt, NOW - 50_000)
+  const afterBlocked = applyReportToBinding(finalized, { kind: 'blocked', summary: '阻塞说明', nowMs: NOW })
+  assert.ok((afterBlocked.updatedAt ?? 0) <= (afterBlocked.deliveredAt ?? 0), 'blocked does not push updatedAt past deliveredAt')
+
+  const toRow = (binding: StoredBinding): BindingRow => ({
+    ...binding,
+    updatedAt: new Date(binding.updatedAt).toISOString(),
+  })
+  const graphOf = (binding: StoredBinding) =>
+    buildGraph(
+      chainInput({
+        workers: [],
+        workerDetails: {},
+        chatsByBot: {
+          'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+          'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2_000, home: false, closed: false }],
+        },
+        itemsByBot: {
+          'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+          'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+        },
+        bindings: [toRow(binding)],
+        inbox: [],
+      }),
+    )
+
+  for (const [label, binding] of [
+    ['progress', afterProgress],
+    ['blocked', afterBlocked],
+  ] as const) {
+    const card = graphOf(binding).cards[0]!
+    assert.equal(card.subStatus, '已交付·待收尾', `a late ${label} keeps the branch 已交付·待收尾`)
+    assert.equal(card.participants.find((entry) => entry.chatId === 'chat-pm')?.isDelivered, true)
+  }
+
+  // A fresh re-dispatch clears deliveredAt (updatedAt advances), so the same shape reads 推进中 again.
+  const redispatch: StoredBinding = { ...stored, updatedAt: NOW }
+  assert.equal(graphOf(redispatch).cards[0]!.subStatus, '推进中')
+})
+
+test('a final report with no message id clears a stale deliveredMessageId (P2-2)', () => {
+  const delivered: StoredBinding = {
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    status: 'active',
+    updatedAt: 1,
+    deliveredAt: 100,
+    deliveredMessageId: 'old-id',
+    deliveredKind: 'reply',
+  }
+  const cleared = applyReportToBinding(delivered, { kind: 'final', summary: '交付', nowMs: 200 })
+  assert.equal(cleared.deliveredMessageId, undefined, 'a final without a message id clears the stale one')
+  assert.equal(cleared.deliveredAt, 200)
+  assert.equal(cleared.deliveredKind, 'report')
+  const kept = applyReportToBinding(delivered, { kind: 'final', summary: '交付', messageId: 'new-id', nowMs: 200 })
+  assert.equal(kept.deliveredMessageId, 'new-id')
 })

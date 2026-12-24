@@ -1,8 +1,8 @@
-// The plugin's own loopback MCP endpoint: four deterministic orchestration tools plus the small
+// The plugin's own loopback MCP endpoint: five deterministic orchestration tools plus the small
 // Streamable-HTTP host Orca's MCP bridge expects. Every tool validates its input strictly, never
 // runs an arbitrary shell command, and never leaks credentials or local paths.
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import type { DecisionOption, RawItemQuestion } from './protocol.ts'
+import type { DecisionOption, RawItemQuestion, ReportKind } from './protocol.ts'
 
 /** The fixed loopback port advertised by `contributes.mcpServers[].url`. */
 export const TASK_FLOW_MCP_PORT = 41743
@@ -15,6 +15,7 @@ const SERVER_VERSION = '0.6.0'
 
 export const MCP_TOOL_NAMES = [
   'taskflow_dispatch',
+  'taskflow_report',
   'taskflow_request_decision',
   'taskflow_answer_decision',
   'taskflow_close_downstream',
@@ -28,6 +29,15 @@ export type DispatchInput = {
   chatId?: string
   subject?: string
   currentAction?: string
+}
+
+export type ReportInput = {
+  sessionId: string
+  chatId: string
+  body: string
+  subject?: string
+  kind: ReportKind
+  sourceBot?: string
 }
 
 export type RequestDecisionInput = {
@@ -56,6 +66,7 @@ export type ToolResult = { ok: boolean } & Record<string, unknown>
 
 export type TaskFlowMcpTools = {
   dispatch(input: DispatchInput): Promise<ToolResult>
+  report(input: ReportInput): Promise<ToolResult>
   requestDecision(input: RequestDecisionInput): Promise<ToolResult>
   answerDecision(input: AnswerDecisionInput): Promise<ToolResult>
   closeDownstream(input: CloseDownstreamInput): Promise<ToolResult>
@@ -67,7 +78,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_dispatch',
     description:
-      '向目标下游 Bot 派发结构化 handoff，并原子写入 Task Flow 的结构化绑定；目标会话已关闭或不存在时自动新建会话。正文尾部会自动附上指向原编排会话的确定性回传命令（orca orchestration send --to orca_session_id:<编排会话> --type handoff），请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
+      '向目标下游 Bot 派发结构化 handoff，并原子写入 Task Flow 的结构化绑定；目标会话已关闭或不存在时自动新建会话。下游回传统一优先调用 MCP 工具 taskflow_report（由插件代发并原子更新看板）；仅当工具不可用时降级为定向命令 orca orchestration send --to orca_session_id:<编排会话> --type handoff，请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -80,6 +91,28 @@ const TOOL_DEFINITIONS = [
         chatId: { type: 'string', maxLength: 128, description: '可选：目标会话 chatId；关闭或不存在时自动新建' },
         subject: { type: 'string', maxLength: 200, description: '可选：handoff 主题' },
         currentAction: { type: 'string', maxLength: 300, description: '可选：该分支当前动作摘要' },
+      },
+    },
+  },
+  {
+    name: 'taskflow_report',
+    description:
+      '下游 Bot 汇报阶段进展 / 阻塞说明 / 最终交付的确定性回传工具。插件先校验 chatId 命中该编排会话名下活跃绑定（防伪造/串会话），再以 plugin:task-flow 身份向 binding.sessionId 发出 handoff 唤醒编排会话忠实转达 owner，并原子更新看板：final 写交付证据、progress/blocked 仅更最新摘要。下游自身不产生 open_bot_requests，任务结束后可正常关闭。回传消息带 [task-flow:report] 标识，编排会话应直接转达 owner，勿对 plugin:task-flow 回复、勿重复派单。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'chatId', 'body'],
+      properties: {
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId（回传目标）' },
+        chatId: { type: 'string', minLength: 1, maxLength: 128, description: '当前下游会话 chatId（需命中该编排会话的活跃绑定）' },
+        body: { type: 'string', minLength: 1, maxLength: 8000, description: '回传正文' },
+        subject: { type: 'string', maxLength: 200, description: '可选：回传主题' },
+        kind: {
+          type: 'string',
+          enum: ['progress', 'final', 'blocked'],
+          description: "可选：回传类型，progress=阶段进展、final=最终交付（默认）、blocked=阻塞需介入",
+        },
+        sourceBot: { type: 'string', maxLength: 128, description: '可选：来源 Bot 名称，缺省从命中绑定补齐' },
       },
     },
   },
@@ -119,7 +152,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_answer_decision',
     description:
-      '按 decisionId 把 owner 拍板结果通过确定性 handoff 路由回原下游会话并标记 resolved；下游已关闭时自动新建会话并带上下文摘要。路由正文尾部会附上指向原编排会话的确定性回传命令（orca orchestration send --to orca_session_id:<编排会话>），请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
+      '按 decisionId 把 owner 拍板结果通过确定性 handoff 路由回原下游会话并标记 resolved；下游已关闭时自动新建会话并带上下文摘要。回传承接优先指引调用 MCP 工具 taskflow_report（kind=final/progress）；仅当工具不可用时降级为定向命令 orca orchestration send --to orca_session_id:<编排会话>，请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -217,6 +250,40 @@ export function validateDispatchInput(raw: unknown): ValidationResult<DispatchIn
       ...(chatId.value ? { chatId: chatId.value } : {}),
       ...(subject.value ? { subject: subject.value } : {}),
       ...(currentAction.value ? { currentAction: currentAction.value } : {}),
+    },
+  }
+}
+
+export function validateReportInput(raw: unknown): ValidationResult<ReportInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, ['sessionId', 'chatId', 'body', 'subject', 'kind', 'sourceBot'])
+  if (unknown) return { ok: false, error: unknown }
+  const sessionId = textField(raw, 'sessionId', { required: true, max: 128 })
+  if (!sessionId.ok) return sessionId
+  const chatId = textField(raw, 'chatId', { required: true, max: 128 })
+  if (!chatId.ok) return chatId
+  const body = textField(raw, 'body', { required: true, max: 8000, multiline: true })
+  if (!body.ok) return body
+  const subject = textField(raw, 'subject', { max: 200 })
+  if (!subject.ok) return subject
+  const sourceBot = textField(raw, 'sourceBot', { max: 128 })
+  if (!sourceBot.ok) return sourceBot
+  let kind: ReportKind = 'final'
+  if (raw.kind !== undefined && raw.kind !== null) {
+    if (raw.kind !== 'progress' && raw.kind !== 'final' && raw.kind !== 'blocked') {
+      return { ok: false, error: "kind 必须是 'progress' | 'final' | 'blocked'" }
+    }
+    kind = raw.kind
+  }
+  return {
+    ok: true,
+    value: {
+      sessionId: sessionId.value as string,
+      chatId: chatId.value as string,
+      body: body.value as string,
+      ...(subject.value ? { subject: subject.value } : {}),
+      kind,
+      ...(sourceBot.value ? { sourceBot: sourceBot.value } : {}),
     },
   }
 }
@@ -449,6 +516,9 @@ export function createMcpMessageHandler(input: {
           if (name === 'taskflow_dispatch') {
             const valid = validateDispatchInput(args)
             result = valid.ok ? await tools.dispatch(valid.value) : { ok: false, error: valid.error }
+          } else if (name === 'taskflow_report') {
+            const valid = validateReportInput(args)
+            result = valid.ok ? await tools.report(valid.value) : { ok: false, error: valid.error }
           } else if (name === 'taskflow_request_decision') {
             const valid = validateRequestDecisionInput(args)
             result = valid.ok ? await tools.requestDecision(valid.value) : { ok: false, error: valid.error }

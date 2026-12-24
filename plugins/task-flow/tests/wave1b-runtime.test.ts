@@ -1026,3 +1026,48 @@ test('re-dispatch refreshes updatedAt and clears stale delivery evidence', async
     await worker.deactivate()
   }
 })
+
+test('a taskflow_report deliveredAt is monotonic: the observer never rolls a later report back', () => {
+  const reportTs = Date.parse('2026-02-01T00:00:00.000Z')
+  const binding: StoredBinding[] = [
+    {
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'Tester',
+      status: 'active',
+      updatedAt: 1,
+      deliveredAt: reportTs,
+      deliveredMessageId: 'msg-report',
+      deliveredKind: 'report',
+    },
+  ]
+  // An older return message can never lower a report-written delivery timestamp.
+  const older = observeDeliveryEvidence(binding, [
+    {
+      id: 'm-old',
+      from_handle: 'chat-pm',
+      to_handle: 'chat-root',
+      type: 'handoff',
+      subject: '早先汇报',
+      created_at: new Date(reportTs - 60_000).toISOString(),
+    },
+  ])
+  assert.equal(older.changed, false)
+  assert.equal(older.bindings[0]!.deliveredAt, reportTs)
+  assert.equal(older.bindings[0]!.deliveredMessageId, 'msg-report')
+  assert.equal(older.bindings[0]!.deliveredKind, 'report')
+
+  // A strictly newer return advances it (still max-monotonic).
+  const newer = observeDeliveryEvidence(binding, [
+    {
+      id: 'm-new',
+      from_handle: 'chat-pm',
+      to_handle: 'chat-root',
+      type: 'handoff',
+      subject: '后续汇报',
+      created_at: new Date(reportTs + 60_000).toISOString(),
+    },
+  ])
+  assert.equal(newer.changed, true)
+  assert.equal(newer.bindings[0]!.deliveredAt, reportTs + 60_000)
+})
