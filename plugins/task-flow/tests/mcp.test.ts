@@ -202,6 +202,20 @@ test('decision handoff body carries the machine-readable payload and standard ca
   assert.match(body, /"decisionId": "dec-1"/)
 })
 
+test('dispatch/answer_decision tool descriptions point downstream at a targeted send --to, never reply', async () => {
+  const handle = createMcpMessageHandler({ tools: fakeTools() })
+  const list = (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as {
+    result: { tools: { name: string; description: string }[] }
+  }
+  const byName = new Map(list.result.tools.map((tool) => [tool.name, tool.description]))
+  for (const name of ['taskflow_dispatch', 'taskflow_answer_decision']) {
+    const description = byName.get(name) ?? ''
+    assert.match(description, /orca orchestration send --to orca_session_id:/, `${name} names the targeted return command`)
+    assert.match(description, /terminal_not_found/, `${name} warns that reply fails`)
+    assert.match(description, /请勿[^。]*orca orchestration reply/, `${name} tells downstream not to reply to the plugin`)
+  }
+})
+
 test('JSON-RPC handler answers initialize/tools/list and rejects invalid tool input', async () => {
   const tools = fakeTools()
   const handle = createMcpMessageHandler({ tools })

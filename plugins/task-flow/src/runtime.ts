@@ -53,6 +53,7 @@ import {
   OWNER_ANSWER_PROTOCOL_MARKER,
   TASK_FLOW_VERSION,
   UNBIND_MARKER,
+  buildReturnCommandHint,
   normalizePathForCompare,
   snapshotSignature,
 } from './protocol.ts'
@@ -4232,7 +4233,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           bot: targetBot,
           chat: resolvedChat,
           subject: input.subject ?? `[task-flow:dispatch] ${input.roleTopic}`,
-          body: input.body,
+          body: `${input.body}\n\n${buildReturnCommandHint(input.sessionId)}`,
           type: 'handoff',
         })
         if (!sent.ok) return { ok: false, error: sent.message }
@@ -4375,7 +4376,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${decision.context ?? '（无）'}`]
             : []),
           '',
-          NO_REPLY_HINT,
+          buildReturnCommandHint(decision.sessionId),
         ].join('\n')
         const sent = await client.sendHandoff({
           bot: botName,

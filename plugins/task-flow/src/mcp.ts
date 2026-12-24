@@ -67,7 +67,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_dispatch',
     description:
-      '向目标下游 Bot 派发结构化 handoff，并原子写入 Task Flow 的结构化绑定；目标会话已关闭或不存在时自动新建会话。',
+      '向目标下游 Bot 派发结构化 handoff，并原子写入 Task Flow 的结构化绑定；目标会话已关闭或不存在时自动新建会话。正文尾部会自动附上指向原编排会话的确定性回传命令（orca orchestration send --to orca_session_id:<编排会话> --type handoff），请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -119,7 +119,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_answer_decision',
     description:
-      '按 decisionId 把 owner 拍板结果通过确定性 handoff 路由回原下游会话并标记 resolved；下游已关闭时自动新建会话并带上下文摘要。',
+      '按 decisionId 把 owner 拍板结果通过确定性 handoff 路由回原下游会话并标记 resolved；下游已关闭时自动新建会话并带上下文摘要。路由正文尾部会附上指向原编排会话的确定性回传命令（orca orchestration send --to orca_session_id:<编排会话>），请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
