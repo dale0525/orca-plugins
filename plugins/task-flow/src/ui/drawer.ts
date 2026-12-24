@@ -1171,13 +1171,38 @@ export function mergeNeedsYouItemList(
   // decision, so replace the list instead of keeping an already-closed entry clickable.
   if (previous.length === 0) return [...fresh]
   const item = fresh[0]!
-  const keyOf = (entry: NeedsYouItem): string =>
-    entry.decisionId ?? (entry.itemNumber != null ? `#${entry.itemNumber}` : entry.title)
-  const index = previous.findIndex((entry) => keyOf(entry) === keyOf(item))
+  const index = previous.findIndex((entry) => needsYouItemsOverlap(entry, item))
   if (index < 0) return [...fresh]
   const merged = [...previous]
   merged[index] = { ...merged[index], ...item }
   return merged
+}
+
+/** Two pager items are the same when either identity field they both carry matches. */
+function needsYouItemsOverlap(left: NeedsYouItem, right: NeedsYouItem): boolean {
+  const decisionMatch = Boolean(left.decisionId && right.decisionId && left.decisionId === right.decisionId)
+  const numberMatch =
+    left.itemNumber != null && right.itemNumber != null && left.itemNumber === right.itemNumber
+  return decisionMatch || numberMatch
+}
+
+/** A stable identity string for one pager item (`decisionId|itemNumber`, title only when neither exists). */
+export function needsYouItemIdentity(item: NeedsYouItem | undefined): string {
+  if (!item) return ''
+  if (item.decisionId || item.itemNumber != null) {
+    return `${item.decisionId ?? ''}|${item.itemNumber != null ? String(item.itemNumber) : ''}`
+  }
+  return item.title
+}
+
+/** Whether a fetch moved to a different item or replaced the same index with another identity. */
+export function contextItemChanged(
+  previousItem: NeedsYouItem | undefined,
+  previousIndex: number,
+  nextItem: NeedsYouItem | undefined,
+  nextIndex: number,
+): boolean {
+  return previousIndex !== nextIndex || needsYouItemIdentity(previousItem) !== needsYouItemIdentity(nextItem)
 }
 
 /** Re-locate the pager index matching the freshly fetched context; fallback clamps to bounds. */
@@ -1199,11 +1224,18 @@ export function contextMatchesItem(
   if (!context || !item) return false
   const itemHasIdentity = Boolean(item.decisionId) || item.itemNumber != null
   if (!itemHasIdentity) return true
-  // When the pager item carries any identity, the context must positively match at least one of
-  // them; otherwise a payload that omits decisionId/itemNumber could display or submit another item.
-  const decisionMatches = Boolean(item.decisionId && context.decisionId === item.decisionId)
-  const numberMatches = item.itemNumber != null && context.itemNumber === item.itemNumber
-  return decisionMatches || numberMatches
+  // Every identity field present on BOTH sides must agree; at least one field must be comparable,
+  // otherwise a payload that omits decisionId/itemNumber could display or submit another item.
+  let compared = 0
+  if (item.decisionId && context.decisionId) {
+    if (item.decisionId !== context.decisionId) return false
+    compared += 1
+  }
+  if (item.itemNumber != null && context.itemNumber != null) {
+    if (item.itemNumber !== context.itemNumber) return false
+    compared += 1
+  }
+  return compared > 0
 }
 
 /** Wrap the `‹ 1 / 2 ›` pager index; an empty list always resolves to 0. */
@@ -1368,6 +1400,11 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
       if (token !== fetchToken) return
       context = answer
+      // Capture the old item identity before the list is replaced/merged: an authoritative single-item
+      // response may replace the SAME index with a different item, which must still reset all
+      // item-scoped state (answers, note, conflict, idempotency key).
+      const previousItem = itemList[itemIndex]
+      const previousIndex = itemIndex
       // Keep the first item list so a backend that only echoes the current item cannot shrink the pager.
       itemList = mergeNeedsYouItemList(itemList, answer)
       if (!source || options.sourceOverride) source = answer.explanation.source
@@ -1376,7 +1413,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       // An authoritative list may be reordered (a previously-first item was answered). Re-locate the
       // index by the fetched context identity instead of trusting the old numeric index.
       const nextIndex = resolveContextItemIndex(itemList, answer, itemIndex)
-      if (nextIndex !== itemIndex) {
+      const nextItem = itemList[nextIndex]
+      if (contextItemChanged(previousItem, previousIndex, nextItem, nextIndex)) {
         selections = []
         note = ''
         conflict = null

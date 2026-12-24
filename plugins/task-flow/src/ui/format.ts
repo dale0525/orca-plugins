@@ -242,6 +242,38 @@ export function focusTrapTarget(activeIndex: number, count: number, shift: boole
   return null
 }
 
+/**
+ * The element a Tab/Shift+Tab keydown must move focus to inside a dialog container, or null when the
+ * browser should perform its normal focus move. Links and contenteditable nodes are part of the
+ * focusable set, and a focus on the dialog shell/outside is pulled to last/first by direction.
+ */
+export function trapFocusTargetElement(
+  container: ParentNode & { contains(node: Node | null): boolean },
+  active: HTMLElement | null,
+  selector: string,
+  shift: boolean,
+): HTMLElement | null {
+  const focusable = [...container.querySelectorAll<HTMLElement>(selector)].filter(
+    (element) => element.offsetParent !== null,
+  )
+  if (focusable.length === 0) return null
+  const activeInside = active ? container.contains(active) : false
+  const activeIndex = active ? focusable.indexOf(active) : -1
+  const activeIsShell = Boolean(
+    active && (active === container || (activeInside && active.getAttribute('tabindex') === '-1')),
+  )
+  let targetIndex: number | null
+  if (activeIsShell || !activeInside) {
+    targetIndex = focusTrapTarget(-1, focusable.length, shift)
+  } else if (activeIndex >= 0) {
+    targetIndex = focusTrapTarget(activeIndex, focusable.length, shift)
+  } else {
+    // Focus is on an interactive node this trap does not enumerate: let the browser move naturally.
+    targetIndex = null
+  }
+  return targetIndex === null ? null : focusable[targetIndex] ?? null
+}
+
 /** The only fields the face ordering needs, so a full `CardParticipant` fits as-is. */
 type FaceCandidate = { status: FlowCardStatus; isActiveFocus?: boolean }
 

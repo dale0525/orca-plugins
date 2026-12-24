@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeParticipants, dedupeActiveWorkers, FOCUSABLE_SELECTOR, focusTrapTarget, workerFocusPlan } from '../src/ui/format.ts'
+import { activeParticipants, dedupeActiveWorkers, FOCUSABLE_SELECTOR, focusTrapTarget, trapFocusTargetElement, workerFocusPlan } from '../src/ui/format.ts'
 import {
   buildNeedsYouAnswers,
   cycleNeedsYouIndex,
@@ -144,6 +144,19 @@ test('a single authoritative item with a new identity replaces stale pager entri
   assert.deepEqual(merged.map((entry) => entry.decisionId), ['d3'], 'an unmatched single item is authoritative, not appended')
 })
 
+test('a single echoed item matches by either decisionId or itemNumber without dropping peers', () => {
+  const previous = [
+    { itemNumber: 1, itemVersion: 1, decisionId: 'd1', title: '第一条', ask: '问一' },
+    { itemNumber: 2, itemVersion: 1, decisionId: 'd2', title: '第二条', ask: '问二' },
+  ]
+  const merged = mergeNeedsYouItemList(previous, context({
+    items: [{ itemNumber: 2, itemVersion: 3, title: '第二条新标题', ask: '问二' }],
+  }))
+  assert.equal(merged.length, 2, 'itemNumber-only echo still matches d2 and keeps d1')
+  assert.equal(merged[1]?.title, '第二条新标题')
+  assert.equal(merged[1]?.decisionId, 'd2')
+})
+
 test('contextMatchesItem rejects a cached explanation from another item', () => {
   const item = { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: '新条目', ask: '新问题' }
   assert.equal(contextMatchesItem(context(), item), false)
@@ -155,6 +168,74 @@ test('contextMatchesItem rejects a cached explanation from another item', () => 
     'a context lacking identity cannot satisfy an item that has one',
   )
   assert.equal(contextMatchesItem(context({ itemNumber: 406 }), { itemNumber: 406, title: 'x', ask: 'x' }), true)
+  assert.equal(
+    contextMatchesItem(
+      context({ itemNumber: 406, decisionId: 'dec-OTHER' }),
+      { itemNumber: 406, decisionId: 'dec-406', title: 'x', ask: 'x' },
+    ),
+    false,
+    'when both sides carry both fields, a conflict in either field rejects the context',
+  )
+})
+
+test('trapFocusTargetElement walks links, options and submit inside the drawer without escaping', () => {
+  const makeEl = (tag: string, extra: Record<string, unknown> = {}): any => ({
+    tag,
+    dataset: {},
+    offsetParent: {},
+    href: null,
+    getAttribute(name: string) {
+      if (name === 'tabindex') return extra.tabindex ?? null
+      if (name === 'href') return this.href
+      return null
+    },
+    focus() {
+      active = this
+    },
+    ...extra,
+  })
+  let active: any = null
+  const prev = makeEl('button', { text: 'prev' })
+  const link = makeEl('a', { href: 'https://example.com/md', text: 'link', tabindex: 0 })
+  const option = makeEl('input', { text: 'option', tabindex: 0 })
+  const note = makeEl('textarea', { text: 'note', tabindex: 0 })
+  const submit = makeEl('button', { text: 'submit' })
+  const all = [prev, link, option, note, submit]
+  const container: any = {
+    tag: 'aside',
+    getAttribute: (name: string) => (name === 'tabindex' ? '-1' : null),
+    contains(node: any) {
+      return node === container || all.includes(node)
+    },
+    querySelectorAll(selector: string) {
+      // Minimal selector surface that mirrors the real focusable query enough to prove links enter
+      // the order: if a[href] were missing, the link would be filtered out and the sequence would fail.
+      return all.filter((element) => {
+        if (element.tag === 'button') return selector.includes('button')
+        if (element.tag === 'input') return selector.includes('input')
+        if (element.tag === 'textarea') return selector.includes('textarea')
+        if (element.tag === 'a') return Boolean(element.href) && selector.includes('a[href]')
+        return false
+      })
+    },
+  }
+  const pressTab = (shift: boolean): any => {
+    const target = trapFocusTargetElement(container, active, FOCUSABLE_SELECTOR, shift)
+    if (target) {
+      target.focus()
+      return target
+    }
+    const index = all.indexOf(active)
+    const next = shift ? (index - 1 + all.length) % all.length : (index + 1) % all.length
+    active = all[next]
+    return active
+  }
+  active = container
+  const forward = [pressTab(false), pressTab(false), pressTab(false), pressTab(false), pressTab(false)]
+  assert.deepEqual(forward.map((element) => element.text), ['prev', 'link', 'option', 'note', 'submit'])
+  active = container
+  const backward = [pressTab(true), pressTab(true), pressTab(true)]
+  assert.deepEqual(backward.map((element) => element.text), ['submit', 'note', 'option'])
 })
 
 test('resolveContextItemIndex follows the fetched identity through an authoritative reorder', () => {
@@ -298,7 +379,40 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     { ok: false, error: '网络异常，未提交' },
   ]
   let failFetch = false
+  let singleReplacement = false
   const ctxFor = (input: Record<string, unknown>): NeedsYouContextResponse => {
+    if (singleReplacement) {
+      return context({
+        chatId: String(input.chatId),
+        itemNumber: 999,
+        itemVersion: 1,
+        decisionId: 'dec-999',
+        items: [{ itemNumber: 999, itemVersion: 1, decisionId: 'dec-999', title: '全新条目', ask: '全新问题？' }],
+        downstreamChatId: 'chat-qa',
+        downstreamBotName: '产品经理',
+        question: {
+          text: '全新问题？',
+          gist: '新摘要',
+          decisions: [
+            {
+              question: '全新单选',
+              options: [
+                { label: '新选项 A', detail: '新 A', recommended: true },
+                { label: '新选项 B', detail: '新 B' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+        explanation: {
+          source: 'orchestrator',
+          sourceChatId: 'chat-ny-review',
+          entries: [{ role: 'assistant', markdown: '新解释正文' }],
+          hasMore: false,
+        },
+      })
+    }
     const selected = items.find((item) => item.decisionId === input.decisionId) || items[0]!
     const multi = selected.decisionId === 'dec-406'
     return context({
@@ -323,6 +437,12 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
           },
         ],
         imageCount: 0,
+      },
+      explanation: {
+        source: 'orchestrator',
+        sourceChatId: String(input.chatId),
+        entries: [{ role: 'assistant', markdown: '旧版解释正文' }],
+        hasMore: true,
       },
     })
   }
@@ -441,7 +561,7 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     handlers.click!({ target: actionTarget('submit') })
     await tick()
     assert.match(html, /网络异常/, 'a submit failure appears in the lower decision area')
-    assert.match(html, /解释正文/, 'a submit failure keeps the already-loaded explanation')
+    assert.match(html, /旧版解释正文/, 'a submit failure keeps the already-loaded explanation')
     assert.doesNotMatch(html, /拉取解释失败/, 'a submit failure is not mislabelled as a fetch failure')
 
     // Switching to another item while its fetch fails must clear the old options/answers and never
@@ -470,9 +590,42 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     handlers.click!({ target: actionTarget('source', { source: 'downstream' }) })
     await tick()
     assert.match(html, /is-active[^>]*data-source="orchestrator"/, 'failed source switch keeps the old tab active')
-    assert.match(html, /解释正文/, 'failed source switch keeps the previous explanation')
+    assert.match(html, /旧版解释正文/, 'failed source switch keeps the previous explanation')
     assert.match(html, /tf-ny-read-error/, 'failed source switch shows a non-blocking error strip')
     failFetch = false
+
+    // Same-index authoritative replacement: an authoritative single item replaces item 1 with a new
+    // identity while the index stays 0. Old note/conflict/idempotency key must all be reset.
+    handlers.click!({ target: actionTarget('prev') })
+    await tick()
+    handlers.input!({ target: { dataset: { nyNote: '' }, value: '旧备注' } })
+    answers.push({ ok: false, conflict: 'item_changed' })
+    handlers.click!({ target: actionTarget('submit') })
+    await tick()
+    const oldSubmit = calls.filter((call) => call.name === 'taskflow.answerNeedsYou').slice(-1)[0]?.input
+    assert.ok(String(oldSubmit?.clientRequestId ?? '').length > 0)
+    assert.match(html, /旧备注/)
+    assert.match(html, /这张卡片的状态已更新/)
+
+    singleReplacement = true
+    handlers.click!({ target: actionTarget('more') })
+    await tick()
+    assert.doesNotMatch(html, /tf-ny-pager/, 'a single authoritative item hides the pager')
+    assert.doesNotMatch(html, /旧备注/, 'same-index identity replacement clears the old note')
+    assert.doesNotMatch(html, /这张卡片的状态已更新/, 'same-index replacement clears the old conflict')
+    assert.doesNotMatch(html, /旧版解释正文/, 'same-index replacement swaps the old explanation')
+    assert.match(html, /新解释正文/)
+    assert.match(html, /新选项 A/)
+    assert.match(html, /data-ny-option="0:0" checked/, 'the new item preselects its recommended option')
+
+    answers.push({ ok: false, conflict: 'decision_closed' })
+    handlers.click!({ target: actionTarget('submit') })
+    await tick()
+    const newSubmit = calls.filter((call) => call.name === 'taskflow.answerNeedsYou').slice(-1)[0]?.input
+    assert.notEqual(newSubmit?.clientRequestId, oldSubmit?.clientRequestId, 'new item gets a fresh idempotency key')
+    assert.equal(newSubmit?.decisionId, 'dec-999')
+    assert.equal(newSubmit?.itemNumber, 999)
+    assert.deepEqual(newSubmit?.answers, [{ questionIndex: 0, optionIndexes: [0] }])
 
     drawer.close()
     failFetch = true

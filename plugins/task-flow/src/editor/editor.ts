@@ -39,7 +39,7 @@ import {
   botOptionsHtml,
   dedupeActiveWorkers,
   flowStatusMeta,
-  focusTrapTarget,
+  trapFocusTargetElement,
   formatDuration,
   itemStatusLabel,
   laneDotClass,
@@ -2182,29 +2182,11 @@ columns.addEventListener('drop', (event) => {
 /* ------------------------------------------------------------------ events */
 
 function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
-  const focusable = [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
-    (element) => element.offsetParent !== null,
-  )
-  if (focusable.length === 0) return
   const active = document.activeElement as HTMLElement | null
-  const activeInside = active ? container.contains(active) : false
-  const activeIndex = active ? focusable.indexOf(active) : -1
-  // The dialog shell itself has tabindex="-1" and is not in the focusable list; treat it like an
-  // outside focus so Shift+Tab/Tab land on last/first instead of escaping to the aria-hidden board.
-  const activeIsShell = Boolean(active && (active === container || (activeInside && active.getAttribute('tabindex') === '-1')))
-  let targetIndex: number | null
-  if (activeIsShell || !activeInside) {
-    targetIndex = focusTrapTarget(-1, focusable.length, event.shiftKey)
-  } else if (activeIndex >= 0) {
-    targetIndex = focusTrapTarget(activeIndex, focusable.length, event.shiftKey)
-  } else {
-    // Focus is on an interactive node this trap does not enumerate (e.g. a rendered Markdown
-    // element): let the browser move naturally instead of forcing it back to the first control.
-    targetIndex = null
-  }
-  if (targetIndex !== null) {
+  const target = trapFocusTargetElement(container, active, FOCUSABLE_SELECTOR, event.shiftKey)
+  if (target) {
     event.preventDefault()
-    focusable[targetIndex]?.focus()
+    target.focus()
   }
 }
 
