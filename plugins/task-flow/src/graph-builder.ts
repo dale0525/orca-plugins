@@ -70,19 +70,102 @@ export type GraphInput = {
   itemsUnknownBots?: string[]
 }
 
-/** 判定下游交付态所需的额外证据；本票仅占位，真实逻辑由子票 B 实现。 */
+/** 下游分支已交付时的统一文案：主卡 subStatus 与成员芯片活动摘要共用。 */
+export const DELIVERED_SUB_STATUS = '已交付·待收尾'
+
+/**
+ * 一个已结清下游静默这么久的客观交付证据之一。数值与 watchdog 的 `WATCHDOG_STALL_MS`
+ * （15 分钟：live worker 无产出即视为 stalled）同源，复用既有「静默=停摆」口径而不再另造阈值。
+ */
+const DELIVERED_SILENCE_MS = 15 * 60_000
+
+/** 判定下游交付态所需的额外证据；由 buildGraph 调用处按节点计算并传入（纯输入，无副作用）。 */
 export type DeliveredEvidence = {
   /** 当前探测该节点的 agents，与 `isDeliveredNode` 的 context 对齐。 */
   agents?: RawAgent[]
+  /** 该下游节点自身的 1:N 绑定行（含 status / updatedAt）。 */
+  binding?: BindingRow
+  /** 快照时钟（epoch ms），用于静默阈值判定。 */
+  now?: number
+  /** 该下游已回传 / 编排根已收到回复的客观证据。 */
+  replyArrived?: boolean
+  /** 编排根对应的 Item 已完成。 */
+  rootItemDone?: boolean
+}
+
+const isTerminalItemStatus = (status: string): boolean =>
+  CLOSED_ITEM_STATUSES.has((status ?? '').trim().toLowerCase())
+
+/**
+ * 下游分支本轮是否已交付（fail-safe 优先，绝不误判在途工作为已交付）。纯函数：同输入同输出。
+ * 判定顺序：非下游 / Item 未知 / 零 Item / 有活跃工作 / 绑定在途或阻塞或待确认 → 一律 false；
+ * 全部 Item 终结（主动关 Item）→ 在 active 绑定下用活动时间护栏防「旧对话刚重派单」误判；
+ * 全部 Item 为 planned∪终结（planned 保活）→ 仅当存在客观交付证据（回传 / 根完成 / 过静默阈值）才 true。
+ */
+export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence): boolean {
+  // 1. 只判下游。
+  if (node.depth <= 0) return false
+  // 2. Item 读取失败未知时绝不判已交付。
+  if (node.itemsKnown !== true) return false
+  // 3. 刚派单未建 Item / 纯聊天：防 every([])===true 误判。
+  if (node.items.length === 0) return false
+  // 4. 仍有活跃 Worker 或下游 agent 处于 working：在途，绝不判已交付。
+  const agents = ctx.agents ?? []
+  if (node.workers.some((worker) => worker.active)) return false
+  if (agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working')) return false
+  // 5. 绑定处于在途 / 阻塞 / 待确认态 → false。注意 `active` 不再一刀切拦截：结构化「已绑定未交付」
+  //    的默认态应允许被交付证据覆盖。
+  const bindingStatus = (ctx.binding?.status ?? '').trim().toLowerCase()
+  if (
+    bindingStatus === 'working' ||
+    bindingStatus === 'waiting_bot' ||
+    bindingStatus === 'pending_new_bot' ||
+    BLOCKING_BINDING.has(bindingStatus) ||
+    CONFIRM_BINDING.has(bindingStatus)
+  ) {
+    return false
+  }
+  // 6. 除 planned 外仍存在任意开放 / 未知态 Item（in_progress / waiting / needs_you / blocked 等）→ false。
+  if (node.items.some((item) => isOpenItem(item.status) && (item.status ?? '').trim().toLowerCase() !== 'planned')) {
+    return false
+  }
+  const allTerminal = node.items.every((item) => isTerminalItemStatus(item.status))
+  const allPlannedOrTerminal = node.items.every(
+    (item) => (item.status ?? '').trim().toLowerCase() === 'planned' || isTerminalItemStatus(item.status),
+  )
+  // 7. 路径 4a（主动关 Item）：所有 Item 均终结。若绑定仍是 active（刚结构化的旧对话被重派单的高危态），
+  //    用 lastActivityAt >= binding.updatedAt 的活动时间护栏防历史旧 Item 误判；护栏无法验证时 fail-safe。
+  if (allTerminal) {
+    if (bindingStatus === 'active' && !satisfiesActiveRebindGuard(node, ctx.binding)) return false
+    return true
+  }
+  // 8. 路径 4b（planned 保活 / planned 混终结）：必须存在客观交付证据之一才判已交付。
+  if (allPlannedOrTerminal) {
+    const replyArrived = ctx.replyArrived === true
+    const rootItemDone = ctx.rootItemDone === true
+    const silenceOk =
+      ctx.now !== undefined &&
+      node.lastActivityAt !== null &&
+      Number.isFinite(node.lastActivityAt) &&
+      ctx.now - node.lastActivityAt >= DELIVERED_SILENCE_MS
+    return replyArrived || rootItemDone || silenceOk
+  }
+  return false
 }
 
 /**
- * 下游分支本轮是否已交付。空桩：本票恒返回 `false`，不据此推断任何交付态；真实逻辑由子票 B 实现。
+ * active 绑定下的活动时间护栏：`lastActivityAt >= binding.updatedAt` 才允许判已交付。
+ * `binding.updatedAt` 缺失或无法解析时视为「无护栏」放行；但一旦存在有效 `updatedAt` 而
+ * `lastActivityAt` 不可读，则无法证明活动新于重派单，fail-safe 返回 false。
  */
-export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence): boolean {
-  void node
-  void ctx
-  return false
+function satisfiesActiveRebindGuard(node: SessionNode, binding?: BindingRow): boolean {
+  const updatedRaw = binding?.updatedAt
+  if (!updatedRaw) return true
+  const updated = Date.parse(updatedRaw)
+  if (!Number.isFinite(updated)) return true
+  const activity = node.lastActivityAt
+  if (activity === null || !Number.isFinite(activity)) return false
+  return activity >= updated
 }
 
 /** The orchestrator bot's own sessions and terminals: mail from or to them is never downstream. */
@@ -387,16 +470,30 @@ export type NodeStatusContext = {
   binding?: BindingRow
   /** The agents Orca reports for this exact session, for independent-session workers. */
   agents?: RawAgent[]
+  /** 快照时钟（epoch ms），用于交付态静默阈值判定。 */
+  now?: number
+  /** 该下游已回传 / 编排根已收到回复的客观证据（由调用处派生）。 */
+  replyArrived?: boolean
+  /** 编排根对应的 Item 已完成（由调用处派生）。 */
+  rootItemDone?: boolean
 }
 
 export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext = {}): FlowCardStatus {
   if (node.closed) return 'closed'
   const agents = context.agents ?? []
   const bindingStatus = (context.binding?.status ?? '').trim().toLowerCase()
+  // 交付证据优先：active 绑定且已交付时不再计作 working。
+  const delivered = hasDeliveredEvidence(node, {
+    agents: context.agents,
+    binding: context.binding,
+    now: context.now,
+    replyArrived: context.replyArrived,
+    rootItemDone: context.rootItemDone,
+  })
   const working =
     node.workers.some((worker) => worker.active) ||
     agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working') ||
-    WORKING_BINDING.has(bindingStatus)
+    (WORKING_BINDING.has(bindingStatus) && !delivered)
   if (working) return 'working'
   const statuses = node.items.map((item) => item.status)
   const blockedWorker = node.workers.some(
@@ -703,14 +800,22 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
   if (needsConfirm) return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
 
   // 推进中: a downstream branch is actively working, or a bound branch is in a working state.
-  const active =
-    facts.hasActiveWork === true || facts.bindingStatuses.some((status) => WORKING_BINDING.has(status))
+  // An `active` binding no longer forces「推进中」once every downstream branch has delivered: the
+  // delivery evidence overrides the structured「已绑定未交付」default. Any other working-binding
+  // status still means live work and keeps the card moving.
+  const allDone = facts.allDownstreamDone === true
+  const hasWorkingBinding = facts.bindingStatuses.some(
+    (status) => WORKING_BINDING.has(status) && status !== 'active',
+  )
+  const hasActiveBinding = facts.bindingStatuses.includes('active')
+  const active = facts.hasActiveWork === true || hasWorkingBinding || (hasActiveBinding && !allDone)
   if (active) return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
 
   // Every downstream branch already delivered this round: hold the card for the owner's finish-line
-  // acceptance. A session with no downstream is still「推进中」.
-  if (facts.allDownstreamDone === true) {
-    return { lane: 'needs_confirm', subStatus: LANE_SUB_STATUS.needs_confirm }
+  // acceptance, naming the delivered-but-awaiting-closeout state rather than a generic「待你确认」.
+  // A session with no downstream is still「推进中」.
+  if (allDone) {
+    return { lane: 'needs_confirm', subStatus: DELIVERED_SUB_STATUS }
   }
   return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
 }
@@ -1414,6 +1519,15 @@ export function buildGraph(input: GraphInput): GraphResult {
     inboxByRecipient.set(to, rows)
   }
 
+  // 已回传的客观证据：凡从某下游会话发出的 reply 类邮件，即视为该下游已回传。用已有 inbox 派生，
+  // 不新增 schema。reply_arrived_unrelayed 只覆盖未读，已读回传靠这里识别。
+  const replySenderIds = new Set<string>()
+  for (const message of input.inbox ?? []) {
+    if (!isReplyMail(message)) continue
+    const from = normalizeSessionId(message.from_handle)
+    if (from) replySenderIds.add(from)
+  }
+
   const bindingsBySession = new Map<string, BindingRow[]>()
   for (const binding of input.bindings ?? []) {
     if ((binding.status ?? '').trim().toLowerCase() === RELEASED_BINDING_STATUS) continue
@@ -1457,8 +1571,10 @@ export function buildGraph(input: GraphInput): GraphResult {
     return ranked[0] ?? null
   }
 
-  /** A downstream branch's one-line dynamic: current_action → active item → role_topic → clean title. */
-  const downstreamActivityText = (node: SessionNode, binding?: BindingRow): string => {
+  /** A downstream branch's one-line dynamic: current_action → active item → role_topic → clean title.
+   *  已交付的成员一律覆写为「已交付·待收尾」，不再拼接陈旧的「正在 <初始派单摘要>」。 */
+  const downstreamActivityText = (node: SessionNode, binding?: BindingRow, delivered = false): string => {
+    if (delivered) return DELIVERED_SUB_STATUS
     const action = binding?.currentAction?.trim()
     if (action) return action
     const item = activeItemOfNode(node)
@@ -1477,15 +1593,26 @@ export function buildGraph(input: GraphInput): GraphResult {
     return null
   }
 
+  /** 编排根自身的 Item 是否已全部终结（作为下游交付的客观证据之一）。 */
+  const rootItemDoneOf = (root: SessionNode): boolean =>
+    root.items.length > 0 && root.items.every((item) => isTerminalItemStatus(item.status))
+
+  /** 为某下游节点拼装交付态判定所需上下文（agents / 绑定 / 时钟 / 回传 / 根完成）。 */
+  const deliveryContextOf = (
+    node: SessionNode,
+    context: NodeStatusContext,
+    rootItemDone: boolean,
+  ): NodeStatusContext => ({
+    ...context,
+    now: input.now,
+    replyArrived: replySenderIds.has(node.chatId),
+    rootItemDone,
+  })
+
   /** Whether a downstream branch already delivered its stage this round (no live work, nothing open). */
   const isDeliveredNode = (node: SessionNode, context: NodeStatusContext = {}): boolean => {
     if (node.depth <= 0) return false
-    const agents = context.agents ?? []
-    const bindingStatus = (context.binding?.status ?? '').trim().toLowerCase()
-    if (node.workers.some((worker) => worker.active)) return false
-    if (agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working')) return false
-    if (WORKING_BINDING.has(bindingStatus)) return false
-    if (BLOCKING_BINDING.has(bindingStatus) || CONFIRM_BINDING.has(bindingStatus)) return false
+    // 保留既有 fail-safe：未被覆盖的 blocked / failed worker 绝不算已交付。
     if (
       node.workers.some(
         (worker) => worker.superseded !== true && (worker.state === 'blocked' || worker.state === 'failed'),
@@ -1493,9 +1620,13 @@ export function buildGraph(input: GraphInput): GraphResult {
     ) {
       return false
     }
-    // Any open item other than a planned keepalive means the stage is still moving, even when the
-    // binding table still says nothing (an independent-session worker leaves no binding row).
-    return node.items.every((item) => !isOpenItem(item.status) || item.status === 'planned')
+    return hasDeliveredEvidence(node, {
+      agents: context.agents,
+      binding: context.binding,
+      now: context.now,
+      replyArrived: context.replyArrived,
+      rootItemDone: context.rootItemDone,
+    })
   }
 
   const isChatClosed = (chatId: string): boolean => {
@@ -1695,6 +1826,7 @@ export function buildGraph(input: GraphInput): GraphResult {
   const buildFlowNodesForTree = (root: SessionNode): FlowCardNode[] => {
     const out: FlowCardNode[] = []
     const rootChatId = normalizeSessionId(root.chatId) ?? root.chatId
+    const rootItemDone = rootItemDoneOf(root)
     // A session still holds live work when it (or a descendant) is un-closed and carries a non-done
     // worker or an open item. A closed bot with no live subtree is history and is dropped entirely.
     const hasLiveSubtree = (node: SessionNode): boolean =>
@@ -1710,10 +1842,12 @@ export function buildGraph(input: GraphInput): GraphResult {
       const botHomeId = node.botName ? botHomeIdByName.get(node.botName) : undefined
       const binding = node.depth > 0 ? bindingFor(rootChatId, node.chatId) : undefined
       const agents = agentsBySession.get(node.chatId)
+      const statusContext = deliveryContextOf(node, { binding, agents }, rootItemDone)
+      const delivered = node.depth > 0 && isDeliveredNode(node, statusContext)
       const branchActivity =
         node.depth === 0
           ? (activeItemOfNode(node)?.title ?? cleanDisplayTitle(node.chatTitle))
-          : downstreamActivityText(node, binding)
+          : downstreamActivityText(node, binding, delivered)
       out.push({
         nodeId,
         kind: node.depth === 0 ? 'orchestrator' : 'bot',
@@ -1725,7 +1859,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         model: botModelOf(node),
         startedAt: node.lastActivityAt,
         lastActivityAt: node.lastActivityAt,
-        status: flowStatusOfNode(node, { binding, agents }),
+        status: flowStatusOfNode(node, statusContext),
         projectName: worktree?.repo ?? null,
         branch: worktree?.branch ?? null,
         worktreePath: worktree?.path ?? null,
@@ -1734,7 +1868,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         primaryItem: primaryItemOfNode(node),
         activityText: branchActivity,
         ...(node.depth > 0 ? { isActiveFocus: binding?.isActiveFocus === true } : {}),
-        ...(node.depth > 0 ? { isDelivered: isDeliveredNode(node, { binding, agents }) } : {}),
+        ...(node.depth > 0 ? { isDelivered: delivered } : {}),
         activeWorkerCount: node.workers.filter((worker) => worker.active).length,
         focusTarget: {
           kind: 'chat',
@@ -1847,21 +1981,24 @@ export function buildGraph(input: GraphInput): GraphResult {
     // focus, delivered flag and a one-line dynamic). Deduplicated by chat id, tree order kept.
     const participants: CardParticipant[] = []
     const seenParticipant = new Set<string>()
+    const rootItemDone = rootItemDoneOf(node)
     for (const candidate of stats.descendants) {
       if (candidate.depth <= 0 || seenParticipant.has(candidate.chatId)) continue
       seenParticipant.add(candidate.chatId)
       if (!candidate.botId && !candidate.botName) continue
       const binding = bindingFor(rootId, candidate.chatId)
       const agents = agentsBySession.get(candidate.chatId)
+      const statusContext = deliveryContextOf(candidate, { binding, agents }, rootItemDone)
+      const delivered = isDeliveredNode(candidate, statusContext)
       participants.push({
         botId: candidate.botId,
         botName: candidate.botName ?? candidate.botId ?? candidate.chatTitle,
         chatId: candidate.chatId,
         avatar: botAvatarFor(candidate.botId, candidate.botName),
-        status: flowStatusOfNode(candidate, { binding, agents }),
+        status: flowStatusOfNode(candidate, statusContext),
         isActiveFocus: binding?.isActiveFocus === true,
-        isDelivered: isDeliveredNode(candidate, { binding, agents }),
-        activityText: downstreamActivityText(candidate, binding),
+        isDelivered: delivered,
+        activityText: downstreamActivityText(candidate, binding, delivered),
         activeWorkerCount: candidate.workers.filter((worker) => worker.active).length,
       })
     }
@@ -1926,7 +2063,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         confirmBinding?.currentAction?.trim() ||
         confirmBinding?.note?.trim() ||
         (rootNeedsYou ? rootNeedsYou.title : '') ||
-        (allDownstreamDone ? '全部子任务已交付，待你验收收尾' : '') ||
+        (allDownstreamDone ? DELIVERED_SUB_STATUS : '') ||
         (rootChat?.lastSaid ? cleanReplyText(rootChat.lastSaid) : '') ||
         cleanDisplayTitle(node.chatTitle)
     } else if (lane === 'done') {

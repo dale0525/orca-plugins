@@ -8758,3 +8758,56 @@ test('structured bindings and decisions are capped and expired resolved decision
   assert.equal(trimmedDecisions.some((decision) => decision.decisionId === 'recent-resolved'), true)
   assert.equal(trimmedDecisions[0]?.decisionId, 'recent-resolved')
 })
+
+/* ------------------------------------------------------------------ delivered downstream snapshot */
+
+test('a delivered downstream under an active binding is shown 已交付·待收尾, never 正在 已转交', async () => {
+  // 模拟 b27fd1ff：下游把 Item 全部关掉并已交付，但 1:N 绑定仍停在 active，currentAction 还是旧派单摘要。
+  const target = state()
+  keepRootOpen(target)
+  target.itemsByBot['bot-orch'] = [
+    { uid: 'item-root', title: '根 Item', status: 'done', chat: { id: 'chat-root' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '已交付实现', status: 'done', chat: { id: 'chat-pm' } }]
+  target.workers = []
+  target.workerDetails = {}
+  const clock = { value: Date.now() }
+  const key = await storageKeyOf()
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {},
+        todos: [],
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'active',
+            currentAction: '已转交产品经理处理',
+            updatedAt: clock.value - 60_000,
+          },
+        ],
+        decisions: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const { worker } = await mount(target, { now: () => clock.value, host })
+  try {
+    await settle(worker)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.orchestratorChatId === 'chat-root')
+    assert.ok(card, 'the orchestrator card is present')
+    assert.equal(card!.lane, 'needs_confirm', 'a fully delivered card waits for closeout acceptance')
+    assert.equal(card!.subStatus, '已交付·待收尾')
+    const pm = card!.participants.find((participant) => participant.chatId === 'chat-pm')
+    assert.equal(pm?.isDelivered, true, 'the delivered branch is flagged')
+    assert.equal(pm?.activityText, '已交付·待收尾', 'the member chip is overridden')
+    assert.doesNotMatch(card!.activityText, /正在\s*已转交/, 'the stale dispatch summary never surfaces as 正在')
+    assert.doesNotMatch(pm?.activityText ?? '', /正在/, 'the delivered member no longer shows 正在')
+  } finally {
+    await worker.deactivate()
+  }
+})

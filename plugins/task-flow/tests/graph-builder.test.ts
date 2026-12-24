@@ -15,7 +15,7 @@ import {
   type GraphInput,
   type LaneFacts,
 } from '../src/graph-builder.ts'
-import type { GitProbe } from '../src/protocol.ts'
+import type { BindingRow, GitProbe, ItemNode, SessionNode, WorkerNode } from '../src/protocol.ts'
 
 const NOW = 1_700_000_000_000
 
@@ -252,7 +252,7 @@ test('a three-hop chain builds one tree with depth, workers and worktrees', () =
   assert.equal(graph.statusBar.blocked, 0)
 })
 
-test('hasDeliveredEvidence is an inert stub and itemsKnown reflects failed bot item reads', () => {
+test('itemsKnown reflects failed bot item reads and hasDeliveredEvidence fails safe where it must', () => {
   const graph = buildGraph(chainInput({ itemsUnknownBots: ['bot-pm'] }))
   const tree = graph.trees[0]!
   const pm = tree.nodes.find((node) => node.chatId === 'chat-pm')!
@@ -265,9 +265,237 @@ test('hasDeliveredEvidence is an inert stub and itemsKnown reflects failed bot i
   const clean = buildGraph(chainInput())
   assert.equal(clean.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')!.itemsKnown, true)
 
-  // 空桩：无论节点与上下文如何，hasDeliveredEvidence 恒返回 false。
-  assert.equal(hasDeliveredEvidence(pm, {}), false)
+  // 根节点（depth<=0）只判下游，永不判已交付。
   assert.equal(hasDeliveredEvidence(tree.root, { agents: [] }), false)
+  // Item 读取失败未知时 fail-safe，绝不判已交付。
+  assert.equal(hasDeliveredEvidence(pm, { now: NOW }), false)
+})
+
+/* ------------------------------------------------------------------ delivered evidence boundaries */
+
+/** One downstream session node for the pure delivery-state assertions. */
+function downstreamNode(patch: Partial<SessionNode> = {}): SessionNode {
+  return {
+    chatId: 'chat-pm',
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: '执行任务',
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW - 2000,
+    items: [],
+    itemsKnown: true,
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  }
+}
+
+function statusItem(status: string): ItemNode {
+  return {
+    itemId: `item-${status}`,
+    number: 1,
+    title: status,
+    status,
+    chatId: 'chat-pm',
+    workerCount: 0,
+    activeWorkerCount: 0,
+  }
+}
+
+const activeBinding = (patch: Partial<BindingRow> = {}): BindingRow => ({ status: 'active', ...patch })
+
+function activeWorker(): WorkerNode {
+  return { dispatchId: 'ctx_pm', agent: 'pi', state: 'working', active: true, elapsedMs: 5000 }
+}
+
+test('delivered evidence: all 10 boundaries decide 已交付 vs 推进中 correctly', () => {
+  // 1. 全 done（主动关 Item，active 绑定）→ 已交付（活动晚于重派单）。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('done')], lastActivityAt: NOW - 30_000 }), {
+      binding: activeBinding({ updatedAt: new Date(NOW - 60_000).toISOString() }),
+      now: NOW,
+    }),
+    true,
+    'all items terminal under an active binding is delivered',
+  )
+
+  // 2. planned 保活 + 已回传 → 已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')] }), {
+      binding: activeBinding(),
+      now: NOW,
+      replyArrived: true,
+    }),
+    true,
+    'a planned keepalive with a reply is delivered',
+  )
+
+  // 3. planned 保活但刚派单无证据（未回传、编排根未完成、未过静默阈值）→ 保持推进中。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')], lastActivityAt: NOW - 2000 }), {
+      binding: activeBinding(),
+      now: NOW,
+    }),
+    false,
+    'a planned keepalive without evidence stays推进中',
+  )
+
+  // 4. planned + in_progress → 推进中。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned'), statusItem('in_progress')] }), {
+      binding: activeBinding(),
+      now: NOW,
+      replyArrived: true,
+    }),
+    false,
+    'an in_progress item keeps the branch moving even with a reply',
+  )
+
+  // 5. planned + waiting / needs_you → 原态。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned'), statusItem('waiting')] }), {
+      binding: activeBinding(),
+      now: NOW,
+      replyArrived: true,
+    }),
+    false,
+    'a waiting item is not delivered',
+  )
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned'), statusItem('needs_you')] }), {
+      binding: activeBinding(),
+      now: NOW,
+      replyArrived: true,
+    }),
+    false,
+    'a needs_you item is not delivered',
+  )
+
+  // 6. 活跃 Worker → 不判已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('done')], workers: [activeWorker()] }), {
+      binding: activeBinding(),
+      now: NOW,
+      replyArrived: true,
+    }),
+    false,
+    'an active worker keeps the branch live',
+  )
+
+  // 7. itemsKnown=false → fail-safe 不判已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('done')], itemsKnown: false }), {
+      binding: activeBinding(),
+      now: NOW,
+    }),
+    false,
+    'unknown items never decide delivered',
+  )
+
+  // 8. 0 Item → fail-safe 不判已交付（防 every([])===true）。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [] }), { binding: activeBinding(), now: NOW }),
+    false,
+    'zero items is never delivered',
+  )
+
+  // 9. planned + done + 已回传 → 已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned'), statusItem('done')] }), {
+      binding: activeBinding(),
+      now: NOW,
+      replyArrived: true,
+    }),
+    true,
+    'planned keepalive mixed with a terminal item plus a reply is delivered',
+  )
+
+  // 10. 历史全 done 旧对话刚被重派单（lastActivityAt < binding.updatedAt）→ 推进中防误判。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('done')], lastActivityAt: NOW - 120_000 }), {
+      binding: activeBinding({ updatedAt: new Date(NOW - 60_000).toISOString() }),
+      now: NOW,
+    }),
+    false,
+    'a stale all-done chat re-bound later is not delivered',
+  )
+
+  // 额外的客观交付证据：根 Item 已完成 / 过静默阈值，都能让 planned 保活判为已交付。
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')] }), {
+      binding: activeBinding(),
+      now: NOW,
+      rootItemDone: true,
+    }),
+    true,
+    'a done root item is delivery evidence',
+  )
+  assert.equal(
+    hasDeliveredEvidence(downstreamNode({ items: [statusItem('planned')], lastActivityAt: NOW - 20 * 60_000 }), {
+      binding: activeBinding(),
+      now: NOW,
+    }),
+    true,
+    'a quiet past the silence threshold is delivery evidence',
+  )
+
+  // decideLane 对全部下游交付的卡片给出「已交付·待收尾」，而非笼统「待你确认」。
+  assert.equal(decideLane(facts({ allDownstreamDone: true })).lane, 'needs_confirm')
+  assert.equal(decideLane(facts({ allDownstreamDone: true })).subStatus, '已交付·待收尾')
+  // active 绑定在无交付证据时仍压回推进中。
+  assert.equal(decideLane(facts({ bindingStatuses: ['active'] })).lane, 'in_progress')
+  assert.equal(decideLane(facts({ bindingStatuses: ['active'], allDownstreamDone: true })).lane, 'needs_confirm')
+})
+
+test('an active binding with all Items done renders 已交付·待收尾 on card and member chip', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '已完成', status: 'done', chat: { id: 'chat-pm' } }],
+        'bot-exp': [{ uid: 'item-exp', title: '已完成', status: 'done', chat: { id: 'chat-exp' } }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          currentAction: '已转交产品经理处理',
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-exp',
+          targetBot: 'Expert',
+          status: 'active',
+          currentAction: '已转交专家处理',
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'needs_confirm', 'both delivered branches hold for acceptance')
+  assert.equal(card.subStatus, '已交付·待收尾')
+  assert.equal(card.activityText, '已交付·待收尾', 'the card summary no longer says 正在…')
+  assert.doesNotMatch(card.activityText, /正在/)
+  for (const participant of card.participants) {
+    assert.equal(participant.isDelivered, true, 'every delivered branch is flagged')
+    assert.equal(participant.activityText, '已交付·待收尾', 'the member chip is overridden')
+    assert.notEqual(participant.status, 'working', 'a delivered branch is never counted as working')
+  }
 })
 
 test('the status bar counts only the configured orchestrator\u2019s own cards', () => {
@@ -1417,7 +1645,7 @@ test('when every downstream branch already delivered, the card waits in needs_co
   )
   const card = graph.cards[0]!
   assert.equal(card.lane, 'needs_confirm')
-  assert.match(card.activityText, /全部子任务已交付/)
+  assert.match(card.activityText, /已交付·待收尾/)
   assert.ok(card.participants.every((entry) => entry.isDelivered), 'every delivered branch is flagged')
 })
 
