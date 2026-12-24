@@ -594,3 +594,64 @@ test('#28 rework hardTrimSnapshot 最终 byte 守卫：超大根节点也不会�
   assert.ok((trimmed.tree?.root.chatTitle.length ?? 0) <= 200, '超大根节点标题被截断')
   assert.equal(JSON.stringify(trimmed).includes('根标题'.repeat(70)), false, '超大根节点正文不再全量携带')
 })
+
+test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar 与 tree.driftAlerts 后仍守住 200KiB', () => {
+  const heavyCards: BoardCard[] = Array.from({ length: 60 }, (_, index) => ({
+    ...boardCard(`heavy-${index}`, 'active', 1),
+    title: `重卡 ${index} ` + '标题'.repeat(200),
+    todo: {
+      id: `todo-${index}`,
+      title: `待办 ${index}`,
+      description: 'D'.repeat(4000),
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    cleanupIssues: Array.from({ length: 10 }, (__, issue) => ({
+      chatId: `chat-${index}-${issue}`,
+      kind: 'blocked' as const,
+      reason: 'R'.repeat(1000),
+      message: 'M'.repeat(1000),
+      retryable: false,
+    })),
+    issueLink: { issueKey: `#${index}`, url: `https://example.com/${'x'.repeat(1000)}` },
+  }))
+  const base = snapshotOfCards(heavyCards)
+  const snapshot: Snapshot = {
+    ...base,
+    tree: {
+      root: {
+        chatId: 'chat-root',
+        botId: 'bot-orch',
+        botName: 'Orch',
+        chatTitle: '根',
+        closed: false,
+        home: false,
+        depth: 0,
+        lastActivityAt: NOW,
+        items: [],
+        workers: [],
+        worktrees: [],
+        driftAlerts: [],
+        children: [],
+      },
+      nodes: [],
+      flowNodes: [],
+      driftAlerts: Array.from({ length: 500 }, (_, index) => ({
+        kind: 'item_stale' as const,
+        chatId: null,
+        detail: `drift-${index} ` + 'A'.repeat(2000),
+      })),
+      generatedAt: NOW,
+    },
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+  for (const card of trimmed.cards) {
+    assert.equal(card.todo, undefined, '最终兜底清空 todo')
+    assert.equal(card.cleanupIssues, undefined, '最终兜底清空 cleanupIssues')
+    assert.equal(card.issueLink, undefined, '最终兜底清空 issueLink')
+    assert.deepEqual(card.avatar, { kind: 'initials', value: '', tone: '' }, '最终兜底清空头像引用')
+  }
+  assert.deepEqual(trimmed.tree?.driftAlerts, [], '最终兜底清空 tree.driftAlerts')
+})

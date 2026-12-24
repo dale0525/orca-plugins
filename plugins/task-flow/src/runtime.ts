@@ -1585,6 +1585,7 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
           ...base,
           nodes: [],
           flowNodes: [],
+          driftAlerts: [],
           root: {
             ...base.root,
             chatId: base.root.chatId.slice(0, 120),
@@ -1617,66 +1618,113 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
       embeddedNodes: [],
       confirmSummary: '',
       cleanupMessage: null,
+      cleanupIssues: undefined,
+      issueLink: undefined,
+      todo: undefined,
+      avatar: { kind: 'initials', value: '', tone: '' },
       driftAlerts: [],
     })),
   }
   if (Buffer.byteLength(JSON.stringify(minimal), 'utf8') <= SNAPSHOT_SAFE_BYTES) return minimal
-  return {
+  let compact: Snapshot = {
     ...minimal,
     cards: minimal.cards.slice(0, 100).map((card) => ({ ...card, title: card.title.slice(0, 40) })),
     sessions: [],
     todos: [],
     bots: [],
     warnings: [],
+    projects: [],
   }
+  // Loop rather than a single guess: a pathological snapshot can still exceed the cap after one
+  // pass, and the host contract is that this function never returns ≥200KiB.
+  while (Buffer.byteLength(JSON.stringify(compact), 'utf8') > SNAPSHOT_SAFE_BYTES && compact.cards.length > 0) {
+    compact = { ...compact, cards: compact.cards.slice(0, Math.floor(compact.cards.length / 2)) }
+  }
+  if (Buffer.byteLength(JSON.stringify(compact), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    compact = {
+      ...compact,
+      cards: [],
+      tree: compact.tree
+        ? {
+            ...compact.tree,
+            driftAlerts: [],
+            root: { ...compact.tree.root, chatTitle: '', botName: null },
+          }
+        : null,
+    }
+  }
+  return compact
 }
 
 /**
- * Remove bracketed protocol/system blocks that may contain nested `[]` and span multiple lines
- * (e.g. `[Payload: {"a":[1,2]}]`), using a quote-aware bracket matcher rather than a greedy regex.
+ * Remove bracketed protocol/system blocks that may contain nested `[]` and span multiple lines.
+ * Only JSON `Payload` gets double-quote/escape-aware matching (and falls back to plain bracket
+ * depth if its quote never closes); every other protocol block uses bracket depth alone so an
+ * apostrophe inside prose (`[Reply: it's fine]`) cannot swallow the rest of the explanation.
+ * A keyword must be followed by `:`, whitespace or the closing bracket, and a closing `]`
+ * immediately followed by `(` is a Markdown link, not a protocol block.
  */
 function stripProtocolBracketBlocks(text: string): string {
   let out = ''
   let index = 0
   while (index < text.length) {
     if (text[index] === '[') {
-      const opener = /^(?:Payload|Agent\s*mail|Reply|tool|task-flow)/i.exec(text.slice(index + 1))
+      const opener = /^(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i.exec(text.slice(index + 1))
       if (opener) {
-        let depth = 1
-        let cursor = index + 1
-        let quote: string | null = null
-        let escaped = false
-        while (cursor < text.length && depth > 0) {
-          const char = text[cursor]!
-          if (escaped) {
-            escaped = false
-            cursor += 1
-            continue
-          }
-          if (quote !== null) {
-            if (char === '\\') escaped = true
-            else if (char === quote) quote = null
-            cursor += 1
-            continue
-          }
-          if (char === '"' || char === "'") {
-            quote = char
-            cursor += 1
-            continue
-          }
-          if (char === '[') depth += 1
-          else if (char === ']') {
-            depth -= 1
-            if (depth === 0) {
-              cursor += 1
-              break
+        const keyword = opener[1]!.toLowerCase()
+        const quoteAware = keyword === 'payload'
+        const scan = (quotes: boolean): { cursor: number; closed: boolean } => {
+          let depth = 1
+          let cursor = index + 1
+          let quote: string | null = null
+          let escaped = false
+          while (cursor < text.length) {
+            const char = text[cursor]!
+            if (quotes) {
+              if (escaped) {
+                escaped = false
+                cursor += 1
+                continue
+              }
+              if (quote !== null) {
+                if (char === '\\') escaped = true
+                else if (char === quote) quote = null
+                cursor += 1
+                continue
+              }
+              if (char === '"') {
+                quote = char
+                cursor += 1
+                continue
+              }
             }
+            if (char === '[') depth += 1
+            else if (char === ']') {
+              depth -= 1
+              if (depth === 0) return { cursor: cursor + 1, closed: true }
+            }
+            cursor += 1
           }
-          cursor += 1
+          return { cursor, closed: false }
         }
-        const removed = text.slice(index, cursor)
+        let result = scan(quoteAware)
+        // A JSON payload whose quote never closes must not swallow everything to EOF: retry with
+        // plain bracket depth and cut only the bracketed block.
+        if (quoteAware && !result.closed) result = scan(false)
+        if (!result.closed) {
+          out += '['
+          index += 1
+          continue
+        }
+        if (text[result.cursor] === '(') {
+          // Markdown link like [tool docs](https://…) / [Reply](#answer), not an envelope.
+          out += '['
+          index += 1
+          continue
+        }
+        const removed = text.slice(index, result.cursor)
         if (removed.includes('\n')) out += '\n'
-        index = cursor
+        index = result.cursor
         continue
       }
     }
@@ -1684,6 +1732,36 @@ function stripProtocolBracketBlocks(text: string): string {
     index += 1
   }
   return out
+}
+
+/** Drop a protocol mail header group that starts the text without the usual `──── From:` separator. */
+function stripLeadingProtocolHeader(text: string): string {
+  const lines = text.split('\n')
+  let first = 0
+  while (first < lines.length && lines[first]!.trim() === '') first += 1
+  if (first >= lines.length) return text
+  const subjectLine = /^\s*(?:Subject|主题)\s*[:：]/iu
+  const headerField = /^\s*(?:From|To|Cc|Bcc|Reply-To|Date|Sender|发件人|收件人)\s*[:：]/iu
+  if (!subjectLine.test(lines[first]!)) return text
+  let cursor = first
+  let sawHeaderField = false
+  while (cursor < lines.length) {
+    const line = lines[cursor]!
+    if (line.trim() === '') break
+    if (subjectLine.test(line)) {
+      cursor += 1
+      continue
+    }
+    if (headerField.test(line)) {
+      sawHeaderField = true
+      cursor += 1
+      continue
+    }
+    return text
+  }
+  // A lone Markdown title (`Subject: …` then blank) is prose; require a real header group.
+  if (!sawHeaderField && cursor - first < 2) return text
+  return lines.slice(cursor).join('\n')
 }
 
 /**
@@ -1694,7 +1772,9 @@ function stripProtocolBracketBlocks(text: string): string {
  * Pure: same input, same output.
  */
 export function cleanExplanationMarkdown(raw: string): string {
-  const text = stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n'))
+  const text = stripLeadingProtocolHeader(
+    stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n')),
+  )
   const lines = text.split('\n')
   const kept: string[] = []
   let inMailHeader = false
@@ -1730,12 +1810,15 @@ export type NeedsYouExplanationEntry = { role: 'assistant' | 'user'; markdown: s
 export type NeedsYouExplanationOptions = {
   /** Drop messages stamped after the needs-you event, so later dialogue never pollutes the explanation. */
   beforeTimestamp?: number
+  /** Optional lower bound (the decision creation time) when an item event anchor is available. */
+  afterTimestamp?: number
 }
 
 /**
  * Turn `orca agent read` entries into the bounded, cleaned explanation list: only assistant text
- * messages survive (system/user/tool rows and empty/cleaned-away text are dropped), messages newer
- * than the needs-you anchor are excluded, the last `limit` are returned in chronological order, and
+ * messages survive (system/user/tool rows and empty/cleaned-away text are dropped), when a needs-you
+ * anchor is known only messages with a parseable timestamp at/before it are kept (missing timestamps
+ * are dropped explicitly, never silently retained), the last `limit` are kept in chronological order, and
  * `hasMore` reports whether earlier dialogue was cut off.
  */
 export function needsYouExplanationEntries(
@@ -1747,6 +1830,10 @@ export function needsYouExplanationEntries(
     typeof options.beforeTimestamp === 'number' && Number.isFinite(options.beforeTimestamp)
       ? options.beforeTimestamp
       : undefined
+  const afterTimestamp =
+    typeof options.afterTimestamp === 'number' && Number.isFinite(options.afterTimestamp)
+      ? options.afterTimestamp
+      : undefined
   const all: NeedsYouExplanationEntry[] = []
   for (const raw of Array.isArray(rawEntries) ? rawEntries : []) {
     if (!raw || typeof raw !== 'object') continue
@@ -1755,7 +1842,7 @@ export function needsYouExplanationEntries(
     if (kind.length > 0 && kind !== 'message' && kind !== 'text') continue
     const role = String(record.role ?? '').trim().toLowerCase()
     if (role !== 'assistant' && role !== '') continue
-    if (beforeTimestamp !== undefined) {
+    if (beforeTimestamp !== undefined || afterTimestamp !== undefined) {
       const stampRaw = record.timestamp
       const stamp =
         typeof stampRaw === 'number'
@@ -1763,7 +1850,9 @@ export function needsYouExplanationEntries(
           : typeof stampRaw === 'string'
             ? Date.parse(stampRaw)
             : NaN
-      if (Number.isFinite(stamp) && stamp > beforeTimestamp) continue
+      if (!Number.isFinite(stamp)) continue
+      if (beforeTimestamp !== undefined && stamp > beforeTimestamp) continue
+      if (afterTimestamp !== undefined && stamp < afterTimestamp) continue
     }
     let text = typeof record.text === 'string' ? record.text : ''
     if (text.trim().length === 0 && Array.isArray(record.blocks)) {
@@ -1784,6 +1873,22 @@ export function needsYouExplanationEntries(
   const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.trunc(limit)) : 6
   const entries = all.slice(-safeLimit)
   return { entries, hasMore: all.length > safeLimit }
+}
+
+/** Parse and validate an uploaded avatar data URL: it must be a real `image/*` base64 payload. */
+export function parseImageAvatarDataUrl(
+  dataUrl: string | null | undefined,
+): { contentType: string; payload: string; bytes: Uint8Array } | null {
+  const match = typeof dataUrl === 'string'
+    ? /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]*)$/s.exec(dataUrl)
+    : null
+  if (!match) return null
+  const contentType = match[1]!.trim().toLowerCase()
+  const payload = match[2]!.replace(/\s+/g, '')
+  if (!contentType.startsWith('image/')) return null
+  if (payload.length === 0 || payload.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return null
+  const bytes = Buffer.from(payload, 'base64')
+  return bytes.length > 0 ? { contentType, payload, bytes } : null
 }
 
 /** A `project.setHidden`-ready project id: trimmed, non-empty, and never the CLI's `repo:<uuid>` form. */
@@ -6418,7 +6523,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return lastSnapshot?.bots.find((bot) => bot.id === botId)?.name ?? undefined
   }
 
-  const MAX_NEEDS_YOU_CONTEXT_LIMIT = 50
+  // `orca agent read` itself caps a page at 100 entries; expose that same real readable ceiling
+  // instead of an artificial 50 so a 60-entry explanation can actually be expanded.
+  const MAX_NEEDS_YOU_CONTEXT_LIMIT = 100
 
   const contextLimitOf = (raw: unknown): number => {
     const value = Number(raw)
@@ -6495,33 +6602,50 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     } else {
       targetDecision = openDecisions[0]
     }
-    const targetItem =
-      itemNumberParam !== undefined
-        ? confirmItems.find((item) => Math.trunc(item.number ?? 0) === itemNumberParam)
-        : confirmItems[0]
-    if (itemNumberParam !== undefined && !targetItem) {
-      throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
+    let targetItem: RawItem | undefined
+    if (itemNumberParam !== undefined) {
+      targetItem = confirmItems.find((item) => Math.trunc(item.number ?? 0) === itemNumberParam)
+      if (!targetItem) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
+    } else if (decisionIdParam) {
+      // Strict match: never let an unrelated `confirmItems[0]` answer for a decisionId request.
+      const ask = targetDecision?.ask.trim() ?? ''
+      targetItem = ask
+        ? confirmItems.find((item) => {
+            const normalized = normalizeDecisionItem(item)
+            const itemTitle = normalized.title.trim()
+            const itemAsk = (normalized.question?.text ?? '').trim()
+            return (
+              itemTitle === ask ||
+              itemAsk === ask ||
+              (itemTitle.length > 0 && ask.includes(itemTitle)) ||
+              (itemAsk.length > 0 && ask.includes(itemAsk))
+            )
+          })
+        : undefined
+    } else {
+      targetItem = confirmItems[0]
     }
     const normalizedTarget = targetItem ? normalizeDecisionItem(targetItem) : null
-    const question =
-      normalizedTarget?.question ??
-      (targetDecision
-        ? {
-            text: targetDecision.ask,
-            decisions: [
-              {
-                question: targetDecision.ask,
-                options: targetDecision.options.map((option) => ({
-                  label: option.label,
-                  ...(option.detail ? { detail: option.detail } : {}),
-                  ...(targetDecision.recommended === option.label ? { recommended: true } : {}),
-                })),
-                ...(targetDecision.multi === true ? { multi: true } : {}),
-              },
-            ],
-            imageCount: 0,
-          }
-        : null)
+    const decisionQuestion = targetDecision
+      ? {
+          text: targetDecision.ask,
+          decisions: [
+            {
+              question: targetDecision.ask,
+              options: targetDecision.options.map((option) => ({
+                label: option.label,
+                ...(option.detail ? { detail: option.detail } : {}),
+                ...(targetDecision.recommended === option.label ? { recommended: true } : {}),
+              })),
+              ...(targetDecision.multi === true ? { multi: true } : {}),
+            },
+          ],
+          imageCount: 0,
+        }
+      : null
+    // A matched item's live question is the card being reviewed; a decisionId without a matching
+    // item must fall back to the decision itself, never to some unrelated first item.
+    const question = normalizedTarget?.question ?? decisionQuestion
     const questionText = question?.text ?? normalizedTarget?.title ?? targetItem?.title ?? targetDecision?.ask ?? ''
     const responseItems = confirmItems.map((item) => {
       const normalized = normalizeDecisionItem(item)
@@ -6552,21 +6676,44 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!findMobileChat(visibleSnapshot, sourceChatId)) {
       throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
     }
-    // Anchor: the needs-you event time. Later messages produced after the item/decision was raised
-    // must never be read as its explanation.
-    const decisionStamp = targetDecision?.createdAt
+    // Anchor: the needs-you item/event time, never the earlier decision creation time (the real order
+    // is downstream decision.createdAt → handoff → orchestrator assistant explanation → needs-you card).
+    const timestampOf = (value: unknown): number | undefined => {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+      if (typeof value === 'string' && value.trim().length > 0) {
+        const parsed = Date.parse(value)
+        if (Number.isFinite(parsed) && parsed > 0) return parsed
+      }
+      return undefined
+    }
+    const readTimeField = (source: unknown, keys: readonly string[]): number | undefined => {
+      if (!source || typeof source !== 'object') return undefined
+      const record = source as Record<string, unknown>
+      for (const key of keys) {
+        const stamp = timestampOf(record[key])
+        if (stamp !== undefined) return stamp
+      }
+      return undefined
+    }
     const linkSettledStamp = Math.max(
       0,
-      ...(targetItem?.links ?? []).map((link) =>
-        typeof link.settledAt === 'number' && Number.isFinite(link.settledAt) ? link.settledAt : 0,
-      ),
+      ...(targetItem?.links ?? []).map((link) => timestampOf(link.settledAt) ?? 0),
     )
-    const anchorCandidate =
-      typeof decisionStamp === 'number' && Number.isFinite(decisionStamp) && decisionStamp > 0
-        ? decisionStamp
-        : linkSettledStamp > 0
-          ? linkSettledStamp
-          : undefined
+    const itemEventStamp = targetItem
+      ? readTimeField(targetItem, [
+          'needsYouAt',
+          'needs_you_at',
+          'statusChangedAt',
+          'questionAt',
+          'createdAt',
+          'updatedAt',
+        ]) ??
+        readTimeField(targetItem.question, ['eventAt', 'createdAt', 'updatedAt', 'timestamp'])
+      : undefined
+    const anchorCandidate = itemEventStamp ?? (linkSettledStamp > 0 ? linkSettledStamp : undefined)
+    // No item/event timestamp (item-only legacy row without settledAt/createdAt): degrade to an
+    // unfiltered read rather than borrowing a wrong earlier decision time. Callers still get hasMore.
+    const anchorUnavailable = targetItem !== undefined && anchorCandidate === undefined
     const client = getCli()
     if (typeof client.agentRead !== 'function') {
       throw new MobileHttpError(502, 'agent_read_unavailable', '当前 Orca 版本不支持读取会话消息')
@@ -6576,8 +6723,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!read?.ok) {
       throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
     }
+    const afterCandidate =
+      itemEventStamp !== undefined &&
+      typeof targetDecision?.createdAt === 'number' &&
+      Number.isFinite(targetDecision.createdAt)
+        ? targetDecision.createdAt
+        : undefined
     let normalized = needsYouExplanationEntries(read.entries, limit, {
       beforeTimestamp: anchorCandidate,
+      afterTimestamp: afterCandidate,
     })
     // Tool/system rows can eat most of the fetched page; if we still lack explanation entries and
     // the CLI reports more history, widen the read once to the CLI maximum before giving up.
@@ -6589,11 +6743,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       normalized = needsYouExplanationEntries(read.entries, limit, {
         beforeTimestamp: anchorCandidate,
+        afterTimestamp: afterCandidate,
       })
     }
     const entries = normalized.entries
+    // `hasMore` is truthful only up to the CLI's real readable ceiling: below 100 there can be earlier
+    // dialogue; once the caller asks for the full ceiling, no accessible page remains.
     const hasMore = atLimitCap ? false : normalized.hasMore || read.limited === true
-    const fallbackContext = targetDecision?.context?.trim()
+    const fallbackParts: string[] = []
+    if (targetDecision?.context?.trim()) fallbackParts.push(targetDecision.context.trim())
+    if (anchorUnavailable && (!targetDecision || read.limited === true || entries.length === 0)) {
+      fallbackParts.push('该拍板项缺少时间信息，已按最近可读消息展示，可能包含拍板后的新消息')
+    }
+    if (read.limited === true && fetchLimit >= 100 && entries.length < limit) {
+      fallbackParts.push('更早的对话已达读取上限，无法继续展开')
+    }
+    const fallbackContext = fallbackParts.length > 0 ? fallbackParts.join('；') : undefined
     return {
       chatId: visibleChatId,
       ...(normalizedTarget && normalizedTarget.number > 0 ? { itemNumber: normalizedTarget.number } : {}),
@@ -6631,8 +6796,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const sanitizeTranscriptText = (raw: unknown): { text: string; truncated: boolean } => {
     const cleaned = cleanExplanationMarkdown(typeof raw === 'string' ? raw : String(raw ?? ''))
       .replace(/\[(?:task-flow|orchestration|worker)[^\]]*\]/giu, '')
+      .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/giu, '[私钥已脱敏]')
       .replace(
         /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
+        '[凭据已脱敏]',
+      )
+      .replace(
+        /\b[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*[_-](?:token|secret|passw[a-z]*|pwd|key)\s*[:=]\s*(?:Bearer\s+)?\S+/giu,
         '[凭据已脱敏]',
       )
       .replace(
@@ -6641,10 +6811,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       )
       .replace(/\bBearer\s+[A-Za-z0-9._~-]{8,}/giu, '[凭据已脱敏]')
       .replace(/^\s*[A-Z_][A-Z0-9_]{2,}=.*$/gm, '[环境变量已脱敏]')
-      .replace(/^\s*(?:\$|>|PS>)\s+.*$/gm, '[命令已脱敏]')
+      .replace(/^\s*(?:\$|PS>)\s+.*$/gm, '[命令已脱敏]')
       .replace(
-        /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp)\s+.*$/gm,
+        /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp|cat|echo|rm|ls|sqlite3|find|grep|rg|sed|awk|head|tail|chmod|chown|cp|mv|mkdir|touch|python|python3|go|cargo|make)\s+.*$/gm,
         '[命令已脱敏]',
+      )
+      .replace(/\bfile:\/\/\/[^\s"'`]+/giu, '[本地路径]')
+      .replace(
+        /\bhttps?:\/\/[^\s/"'`]+\/(?:Users|home|Volumes|private|var|tmp|root|mnt|[A-Za-z]:)\/[^\s"'`]*/giu,
+        '[本地路径]',
       )
       .replace(/(?<![:\w/])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+/g, '[本地路径]')
       .replace(/\b[A-Za-z]:\\[^\s"'`]+/g, '[本地路径]')
@@ -6658,6 +6833,48 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const isKnownBoardWorker = (snapshot: Snapshot | null, dispatchId: string): boolean => {
     if (!snapshot) return false
+    // Use the un-trimmed worker caches: a worker that just finished leaves the 15s snapshot card
+    // quickly (stripDoneCardHeavy), but its transcript must stay readable. Ownership is still
+    // constrained to this visible board via its chat or worktree.
+    const rawWorker = lastWorkers.find((worker) => worker.dispatchId === dispatchId)
+    const detail = lastWorkerDetails[dispatchId]
+    const workBotId = Object.entries(lastWorkByBot).find(([, rows]) =>
+      rows.some((row) => row.dispatchId === dispatchId),
+    )?.[0]
+    if (!rawWorker && !detail && !workBotId) return false
+    const ownerChatId = normalizeSessionId(workerTerminalSessionId(detail))
+    if (ownerChatId && findMobileChat(snapshot, ownerChatId)) return true
+    if (
+      ownerChatId &&
+      Object.values(lastChatsByBot).some((chats) => chats.some((chat) => chat.id === ownerChatId))
+    ) {
+      return true
+    }
+    if (workBotId && snapshot.bots.some((bot) => bot.id === workBotId)) return true
+    const workspace =
+      rawWorker?.workspace ??
+      detail?.worker?.worktreeId ??
+      detail?.terminalResource?.worktreeId ??
+      detail?.worker?.startOptions?.resolvedWorktreeId ??
+      null
+    if (workspace) {
+      const visibleWorktrees = snapshot.tree
+        ? snapshot.tree.nodes.flatMap((node) => node.worktrees)
+        : []
+      const workspaceParts = workspace.split('::').map((part) => part.trim()).filter(Boolean)
+      if (
+        visibleWorktrees.some((worktree) =>
+          workspaceParts.some(
+            (part) =>
+              worktree.path === part || worktree.chatId === part || worktree.branch === part,
+          ),
+        ) ||
+        workspaceParts.some((part) => lastWorktreePaths.has(normalizePathForCompare(part)))
+      ) {
+        return true
+      }
+    }
+    // Still on a live card/tree node (not yet stripped) is always visible.
     for (const card of snapshot.cards) {
       if (card.workers.some((worker) => worker.dispatchId === dispatchId)) return true
       if (
@@ -6668,10 +6885,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         return true
       }
     }
-    for (const tree of [snapshot.tree].filter(Boolean)) {
-      for (const node of tree?.nodes ?? []) {
-        if (node.workers.some((worker) => worker.dispatchId === dispatchId)) return true
-      }
+    for (const node of snapshot.tree?.nodes ?? []) {
+      if (node.workers.some((worker) => worker.dispatchId === dispatchId)) return true
     }
     return false
   }
@@ -6685,26 +6900,30 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!/^[A-Za-z0-9._-]{2,160}$/.test(id)) {
       throw new MobileHttpError(400, 'invalid_dispatch', 'Worker 标识无效')
     }
-    const stamp = now()
-    while (
-      transcriptRequestTimes.length > 0 &&
-      stamp - (transcriptRequestTimes[0] as number) > TRANSCRIPT_RATE_WINDOW_MS
-    ) {
-      transcriptRequestTimes.shift()
-    }
-    if (transcriptRequestTimes.length >= TRANSCRIPT_RATE_MAX) {
-      throw new MobileHttpError(429, 'transcript_rate_limited', '请求过于频繁，请稍后再试')
-    }
-    if (transcriptInFlight >= TRANSCRIPT_MAX_IN_FLIGHT) {
-      throw new MobileHttpError(429, 'transcript_busy', 'Worker 进展读取繁忙，请稍后再试')
-    }
-    transcriptRequestTimes.push(stamp)
-    transcriptInFlight += 1
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(100, Math.trunc(limit)) : 20
+    let counted = false
     try {
       const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
       if (!isKnownBoardWorker(snapshot, id)) {
         throw new MobileHttpError(404, 'worker_not_found', '找不到该 Worker 或当前看板无权查看')
       }
+      // Rate limiting happens only after the dispatch is known: an unknown id must not burn quota.
+      const stamp = now()
+      while (
+        transcriptRequestTimes.length > 0 &&
+        stamp - (transcriptRequestTimes[0] as number) > TRANSCRIPT_RATE_WINDOW_MS
+      ) {
+        transcriptRequestTimes.shift()
+      }
+      if (transcriptRequestTimes.length >= TRANSCRIPT_RATE_MAX) {
+        throw new MobileHttpError(429, 'transcript_rate_limited', '请求过于频繁，请稍后再试')
+      }
+      if (transcriptInFlight >= TRANSCRIPT_MAX_IN_FLIGHT) {
+        throw new MobileHttpError(429, 'transcript_busy', 'Worker 进展读取繁忙，请稍后再试')
+      }
+      transcriptRequestTimes.push(stamp)
+      transcriptInFlight += 1
+      counted = true
       const rawWorker = lastWorkers.find((worker) => worker.dispatchId === id)
       const detail = lastWorkerDetails[id]
       const work = Object.values(lastWorkByBot)
@@ -6714,7 +6933,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
       let read: WorkerReadResult | null = null
       try {
-        read = await workerReadFn({ dispatchId: id, limit })
+        read = await workerReadFn({ dispatchId: id, limit: safeLimit })
       } catch (error) {
         read = { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -6783,6 +7002,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
         })
       }
+      const limitedEntries = entries.slice(0, safeLimit)
+      if (entries.length > safeLimit) truncated = true
       const state = read.state ?? normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
       const rawTitle = read.title ?? work?.title?.trim() ?? ''
       const sanitizedTitle = rawTitle ? sanitizeTranscriptText(rawTitle) : null
@@ -6804,11 +7025,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(rawWorker?.agent ? { agent: rawWorker.agent } : {}),
           ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
         },
-        entries,
+        entries: limitedEntries,
         truncated,
       }
     } finally {
-      transcriptInFlight -= 1
+      if (counted) transcriptInFlight -= 1
     }
   }
 
@@ -6827,14 +7048,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const known = (lastSnapshot?.bots ?? []).some((bot) => bot.id === botId)
     if (!known) throw new MobileHttpError(404, 'bot_not_found', '找不到该 Bot')
     const cached = avatarDataCache.get(botId)
-    const match = cached?.dataUrl ? /^data:([^;,]+);base64,(.*)$/s.exec(cached.dataUrl) : null
-    if (!match) throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
+    const parsedAvatar = parseImageAvatarDataUrl(cached?.dataUrl)
+    if (!parsedAvatar) {
+      throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
+    }
+    const { contentType, bytes } = parsedAvatar
     const fingerprint = (cached?.fingerprint ?? '').trim() || avatarFingerprint(cached?.dataUrl ?? '')
     if (fingerprint.length === 0) {
       throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
     }
-    const contentType = match[1]!
-    const bytes = Buffer.from(match[2]!, 'base64')
     const etag = `"${fingerprint}"`
     const cacheControl = 'public, max-age=31536000, immutable'
     // `?v=<fp>` is only a cache-busting URL parameter; it must never by itself produce an empty 304.

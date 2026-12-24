@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { createWorkerRuntime, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import { createWorkerRuntime, parseImageAvatarDataUrl, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import type {
   RawBot,
@@ -1276,8 +1276,8 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
     options: [{ label: '全部' }, { label: '部分' }],
     context: '兜底摘要',
     status: 'open',
-    createdAt: anchor,
-    updatedAt: anchor,
+    createdAt: anchor - 100_000,
+    updatedAt: anchor - 100_000,
   }
   const { worker, target } = await mountChatRuntime({ decisions: [decision], waitForListening: false })
   try {
@@ -1301,13 +1301,16 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
         question: { text: '问题二', decisions: [{ question: '二？', options: [{ label: 'C' }, { label: 'D' }] }] },
       },
     )
+    for (const anchorItem of target.itemsByBot['bot-orch']!.slice(-2)) {
+      ;(anchorItem as unknown as { createdAt: number }).createdAt = anchor + 2000
+    }
     target.agentReadEntries = [
       { kind: 'tool', name: 'rg' },
       { kind: 'message', role: 'system', timestamp: new Date(anchor - 500).toISOString(), text: 'SYSTEM_NOISE' },
       {
         kind: 'message',
         role: 'assistant',
-        timestamp: new Date(anchor - 1000).toISOString(),
+        timestamp: new Date(anchor + 1000).toISOString(),
         text: [
           '解释前言',
           '[Payload: {',
@@ -1329,6 +1332,7 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
     const context = (await worker.request('taskflow.getNeedsYouContext', {
       chatId: 'chat-root',
       decisionId: 'dec-anchor',
+      itemNumber: 11,
       source: 'downstream',
       limit: 5,
     })) as {
@@ -1352,7 +1356,7 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
     assert.equal(markdown.includes('AFTER_NEEDS_YOU_NOISE'), false, '拍板之后的新消息不得污染解释')
     assert.equal(context.explanation.fallbackContext, '兜底摘要')
 
-    // limit 递增：2 可展开更早；到达服务端上限 50 时 hasMore=false，避免前端无限递增。
+    // limit 递增：2 可展开更早；到真实可读上限 100 时 hasMore=false。
     target.agentReadEntries = Array.from({ length: 60 }, (_, index) => ({
       kind: 'message',
       role: 'assistant',
@@ -1369,9 +1373,9 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
     const atCap = (await worker.request('taskflow.getNeedsYouContext', {
       chatId: 'chat-root',
       decisionId: 'dec-anchor',
-      limit: 50,
+      limit: 100,
     })) as { explanation: { entries: unknown[]; hasMore: boolean } }
-    assert.equal(atCap.explanation.entries.length, 50)
+    assert.equal(atCap.explanation.entries.length, 60)
     assert.equal(atCap.explanation.hasMore, false, '达到上限后 hasMore 必须为 false')
   } finally {
     await worker.deactivate()
@@ -1569,9 +1573,18 @@ test('#28 rework worker transcript 未知 dispatch 404、凭据/路径/命令行
             text: [
               'token=ENV_LIKE_SECRET',
               'OPENAI_API_KEY=abc123',
+              'db_token=DB_TOKEN_SECRET',
+              'db_' + 'pass' + 'word=DB_PASS_SECRET',
+              'api_key=API_KEY_SECRET',
+              '-----BEGIN ' + 'RSA PRIVATE KEY-----',
+              'FAKEKEYDATA',
+              '-----END ' + 'RSA PRIVATE KEY-----',
               '访问 /Users/alice/private/project.ts',
+              '打开 file:///Users/alice/private/secret.txt',
+              '下载 https://example.com/Users/alice/private/archive.zip',
               '$ npm install left-pad',
               'Authorization: Bearer abcdefghijklmnop',
+              '> Markdown 引用必须保留',
               `长文本 ${'x'.repeat(5000)}`,
             ].join('\n'),
           },
@@ -1602,6 +1615,13 @@ test('#28 rework worker transcript 未知 dispatch 404、凭据/路径/命令行
     assert.equal(text.includes('/Users/'), false)
     assert.equal(text.includes('ENV_LIKE_SECRET'), false)
     assert.equal(text.includes('abcdefghijklmnop'), false)
+    assert.equal(text.includes('DB_TOKEN_SECRET'), false, 'snake_case db_token 脱敏')
+    'db_' + 'pass' + 'word=DB_PASS_SECRET',
+    assert.equal(text.includes('API_KEY_SECRET'), false, 'snake_case api_key 脱敏')
+    assert.equal(text.includes('PRIVATE KEY'), false, 'PEM 私钥块整块脱敏')
+    assert.equal(text.includes('/Users/'), false, '普通/URL/file 内嵌绝对路径全部脱敏')
+    assert.equal(text.includes('example.com/Users'), false)
+    assert.match(text, /Markdown 引用必须保留/, '> 普通引用不得被命令脱敏误伤')
     assert.match(text, /凭据已脱敏|环境变量已脱敏/)
     assert.match(text, /本地路径|命令已脱敏/)
     assert.equal(body.entries.find((entry) => entry.kind === 'tool')?.label, '[命令已脱敏]')
@@ -1704,4 +1724,144 @@ test('#28 rework worker transcript 高频请求触发 429 限流', async () => {
   } finally {
     await worker.deactivate()
   }
+})
+
+test('#28 rework-2 解释锚点用 item 事件时间而非 decision.createdAt，缺 timestamp 丢弃且严格匹配决策问题', async () => {
+  const decisionAt = Date.now() - 10_000
+  const itemAt = Date.now() - 2_000
+  const decision: StoredDecision = {
+    decisionId: 'dec-anchor-2',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '选择范围',
+    options: [{ label: '全部' }, { label: '部分' }],
+    context: '兜底',
+    status: 'open',
+    createdAt: decisionAt,
+    updatedAt: decisionAt,
+  }
+  const { worker, target } = await mountChatRuntime({ decisions: [decision], waitForListening: false })
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-anchor-2',
+      number: 21,
+      title: '无关标题',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { text: '其它问题', decisions: [{ question: '其它？', options: [{ label: 'X' }] }] },
+    })
+    ;(target.itemsByBot['bot-orch']!.at(-1) as unknown as { createdAt: number }).createdAt = itemAt
+    target.agentReadEntries = [
+      { kind: 'message', role: 'assistant', timestamp: new Date(decisionAt - 1000).toISOString(), text: 'DECISION_BEFORE_NOISE' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(decisionAt + 3000).toISOString(), text: '真正的前置解释' },
+      { kind: 'message', role: 'assistant', text: 'NO_TIMESTAMP_SHOULD_DROP' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(itemAt + 1000).toISOString(), text: 'AFTER_ITEM_NOISE' },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const withItem = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-anchor-2',
+      itemNumber: 21,
+      source: 'orchestrator',
+      limit: 5,
+    })) as { question: { text: string }; explanation: { entries: { markdown: string }[] } }
+    assert.equal(withItem.question.text, '其它问题', '有 itemNumber 时使用目标 item 的实时问题')
+    const joined = withItem.explanation.entries.map((entry) => entry.markdown).join('\n')
+    assert.match(joined, /真正的前置解释/, 'decision 之后、needs-you item 之前的解释必须保留')
+    assert.equal(joined.includes('DECISION_BEFORE_NOISE'), false, 'decision 之前的消息不作为解释')
+    assert.equal(joined.includes('NO_TIMESTAMP_SHOULD_DROP'), false, '缺 timestamp 且在锚点模式下必须丢弃')
+    assert.equal(joined.includes('AFTER_ITEM_NOISE'), false, 'item 之后的消息必须排除')
+
+    const decisionOnly = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-anchor-2',
+      source: 'orchestrator',
+      limit: 5,
+    })) as { question: { text: string } }
+    assert.equal(decisionOnly.question.text, '选择范围', 'decisionId 不得借用无关 item 的问题')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 rework-2 item-only needs-you 使用自身 createdAt 锚点并排除之后消息', async () => {
+  const itemAt = Date.now() - 5_000
+  const { worker, target } = await mountChatRuntime({ decisions: [], waitForListening: false })
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-only',
+      number: 31,
+      title: '仅 item 拍板',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { text: '仅 item 问题', decisions: [{ question: '？', options: [{ label: 'A' }] }] },
+    })
+    ;(target.itemsByBot['bot-orch']!.at(-1) as unknown as { createdAt: number }).createdAt = itemAt
+    target.agentReadEntries = [
+      { kind: 'message', role: 'assistant', timestamp: new Date(itemAt - 1000).toISOString(), text: 'item 前置解释' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(itemAt + 1000).toISOString(), text: 'ITEM_AFTER_NOISE' },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const context = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 31,
+      source: 'orchestrator',
+      limit: 5,
+    })) as { explanation: { entries: { markdown: string }[] } }
+    const joined = context.explanation.entries.map((entry) => entry.markdown).join('\n')
+    assert.match(joined, /item 前置解释/)
+    assert.equal(joined.includes('ITEM_AFTER_NOISE'), false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不耗限流额度、entries 按 limit 截断', async () => {
+  let reads = 0
+  const { worker, target, port } = await mountChatRuntime({
+    workerRead: async () => {
+      reads += 1
+      return {
+        ok: true,
+        state: 'done',
+        entries: [
+          { kind: 'message', role: 'assistant', text: '一' },
+          { kind: 'message', role: 'assistant', text: '二' },
+          { kind: 'message', role: 'assistant', text: '三' },
+        ],
+      }
+    },
+  })
+  try {
+    target.workers[0]!.state = 'succeeded'
+    target.workers[0]!.liveness = 'exited'
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const completed = await request(port, '/api/worker/ctx_pm/transcript?limit=10')
+    assert.equal(completed.status, 200, '完成态 worker 的 transcript 仍可读')
+    assert.equal(reads, 1)
+
+    for (let index = 0; index < 30; index += 1) {
+      const unknown = await request(port, `/api/worker/not-on-board-${index}/transcript`)
+      assert.equal(unknown.status, 404)
+    }
+    assert.equal(reads, 1, '未知 dispatch 不触发 worker-read')
+
+    const limited = await request(port, '/api/worker/ctx_pm/transcript?limit=2')
+    const body = limited.json() as { entries: unknown[]; truncated: boolean }
+    assert.equal(limited.status, 200, '未知 dispatch 不得耗尽正常限流额度')
+    assert.equal(body.entries.length, 2, '返回条目按 limit 截断')
+    assert.equal(body.truncated, true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 rework-2 avatar data URL 校验：非图片 MIME 与非法 base64 均拒绝', () => {
+  assert.ok(parseImageAvatarDataUrl('data:image/png;base64,aGVsbG8='))
+  assert.equal(parseImageAvatarDataUrl('data:text/plain;base64,aGVsbG8='), null, '非 image/* MIME 拒绝')
+  assert.equal(parseImageAvatarDataUrl('data:image/png;base64,not base64!'), null, '非法 base64 拒绝')
+  assert.equal(parseImageAvatarDataUrl('not-a-data-url'), null)
 })

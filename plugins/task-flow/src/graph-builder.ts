@@ -1853,6 +1853,8 @@ export function buildGraph(input: GraphInput): GraphResult {
       worker.taskId ??
       worker.dispatchId
     const terminalId = worker.chatId ? `orca_session_id:${worker.chatId}` : worker.terminalId
+    const focusBotId = owner?.botId ?? ownerNode?.botId ?? undefined
+    const focusBotName = owner?.botName ?? ownerNode?.botName ?? undefined
     return {
       dispatchId: worker.dispatchId,
       title,
@@ -1860,13 +1862,13 @@ export function buildGraph(input: GraphInput): GraphResult {
       elapsedMs: worker.elapsedMs,
       agent: worker.agent,
       ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
-      ...(owner?.botName ?? ownerNode?.botName ? { ownerBotName: owner?.botName ?? ownerNode?.botName } : {}),
+      ...(focusBotName ? { ownerBotName: focusBotName } : {}),
       focusTarget: {
         kind: 'worker',
         ...(worker.chatId ? { chatId: worker.chatId } : {}),
         ...(terminalId ? { terminalId } : {}),
-        ...(owner?.botId ?? ownerNode?.botId ? { botId: owner?.botId ?? ownerNode?.botId } : {}),
-        ...(owner?.botName ?? ownerNode?.botName ? { botName: owner?.botName ?? ownerNode?.botName } : {}),
+        ...(focusBotId ? { botId: focusBotId } : {}),
+        ...(focusBotName ? { botName: focusBotName } : {}),
       },
     }
   }

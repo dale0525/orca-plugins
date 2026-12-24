@@ -3588,7 +3588,7 @@ test('#28 rework in_progress 映射位于 blocked/failed/needs_you/CONFIRM 之�
     'needs_you',
   )
   assert.equal(
-    flowStatusOfNode(downstreamNode({ items: [item('in_progress')] }), { binding: { status: 'waiting_user' } }),
+    flowStatusOfNode(downstreamNode({ items: [item('in_progress')] }), { binding: activeBinding({ status: 'waiting_user' }) }),
     'needs_you',
   )
   assert.equal(flowStatusOfNode(downstreamNode({ items: [item('in_progress')] })), 'working')

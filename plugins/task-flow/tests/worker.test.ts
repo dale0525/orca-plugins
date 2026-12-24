@@ -9702,3 +9702,25 @@ test('#28 rework needsYouExplanationEntries 只保留 assistant，并排除 need
   assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['二', '三'])
   assert.equal(bounded.hasMore, true)
 })
+
+test('#28 rework-2 cleanExplanationMarkdown 撇号不吞正文、未闭合引号回退括号、Markdown 链接不误删', () => {
+  const apostrophe = cleanExplanationMarkdown("[Reply: it's fine] 后续解释")
+  assert.match(apostrophe, /后续解释/)
+  const agentMail = cleanExplanationMarkdown("[Agent mail from Don't] 后面这段正文保留")
+  assert.match(agentMail, /后面这段正文保留/)
+  const unclosed = cleanExplanationMarkdown('[Payload: {"a":"未闭合 ] 后面正文')
+  assert.match(unclosed, /后面正文/)
+  assert.equal(unclosed.includes('[Payload'), false)
+  for (const link of ['[tool docs](https://example.com/x)', '[Reply](#answer)', '[task-flow guide](https://x)']) {
+    assert.equal(cleanExplanationMarkdown(link), link, `${link} 是 Markdown 链接，不应被当作协议块`)
+  }
+})
+
+test('#28 rework-2 cleanExplanationMarkdown 独立邮件头剥 Subject、普通 Subject 标题保留', () => {
+  const envelope = cleanExplanationMarkdown('Subject: 协议主题\nFrom: plugin:task-flow\nTo: chat-x\n\n正文解释')
+  assert.equal(envelope.includes('协议主题'), false)
+  assert.match(envelope, /正文解释/)
+  const prose = cleanExplanationMarkdown('Subject: 这是一篇普通 Markdown 标题\n\n正文 Subject: 保留这一行')
+  assert.match(prose, /这是一篇普通 Markdown 标题/)
+  assert.match(prose, /正文 Subject: 保留这一行/)
+})
