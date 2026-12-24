@@ -99,10 +99,6 @@ const TEMPLATE_comedy_delusion = {
       climax_range: '96-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 我只是借了把伞',
-    follow_goal: '让读者在主角第一次解释失败、被跪着喊先生的同一章里就笑出声，急着看他还能被脑补成什么样',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_comedy_delusion)

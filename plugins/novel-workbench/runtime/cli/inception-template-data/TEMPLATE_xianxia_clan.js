@@ -124,10 +124,6 @@ const TEMPLATE_xianxia_clan = {
       climax_range: '208-226',
     },
   ],
-  firstChapter: {
-    title: '序章 田契被收走的那天',
-    follow_goal: '让读者在田契被收走的同章就看见主角开始记账反制，急着看他怎么把祖产一块块买回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_xianxia_clan)

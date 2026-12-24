@@ -83,10 +83,6 @@ const TEMPLATE_urban_system = {
       climax_range: '54-62',
     },
   ],
-  firstChapter: {
-    title: '第一章 暴雨夜的三张工单',
-    follow_goal: '让读者在第一章就看见主角用一张工单把一件说不清的怪事修好，同时想弄明白系统为什么把申请人写成了他',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_system)

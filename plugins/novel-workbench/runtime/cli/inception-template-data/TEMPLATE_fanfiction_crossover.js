@@ -106,10 +106,6 @@ const TEMPLATE_fanfiction_crossover = {
       climax_range: '96-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 结局之后的第三年',
-    follow_goal: '让读者在第一章就看见主角知道谁会死、并且立刻动手改掉一个小节点，急着看世界线怎么还他一刀',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_fanfiction_crossover)

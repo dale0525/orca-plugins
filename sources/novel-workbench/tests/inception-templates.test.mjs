@@ -15,12 +15,12 @@ const FULL_KEYS = [
   'id', 'title', 'tagline', 'depth', 'genreMain', 'genreTags', 'targetScale', 'batch',
   'differentiator', 'selling_points', 'reader_promises', 'taboo', 'strategic_spine',
   'premise', 'audience', 'grandHook', 'protagonist', 'starterItem', 'starterArt',
-  'volumePlan', 'firstChapter',
+  'volumePlan',
 ]
 const CONTRACT_KEYS = [
   'id', 'title', 'tagline', 'depth', 'genreMain', 'genreTags', 'targetScale', 'batch',
   'differentiator', 'selling_points', 'reader_promises', 'taboo', 'strategic_spine',
-  'premise', 'audience', 'firstChapter',
+  'premise', 'audience',
 ]
 
 const SIX_SEGMENTS = ['[诱因]', '[主角]', '[当下欲望]', '[特有策略]', '[核心阻力]', '[失败代价]']
@@ -150,11 +150,9 @@ test('no two presets share both their strategy and their obstacle', () => {
   assert.equal(owners.size, 36)
 })
 
-test('every preset states how it differs and keeps its first chapter concrete', () => {
+test('every preset states how it differs', () => {
   for (const tpl of INCEPTION_TEMPLATES) {
     assert.ok(tpl.differentiator.trim().length >= 20, `${tpl.id} differentiator is not a usable selection hint`)
-    assert.ok(tpl.firstChapter.title.trim().length > 0, `${tpl.id} firstChapter needs a title`)
-    assert.ok(tpl.firstChapter.follow_goal.trim().length > 0, `${tpl.id} firstChapter needs a follow_goal`)
     assert.ok(tpl.tagline.trim().length > 0, `${tpl.id} needs a tagline`)
     assert.ok(tpl.strategic_spine.trim().length > 0, `${tpl.id} needs a strategic spine`)
     assert.ok(tpl.audience.trim().length > 0, `${tpl.id} needs an audience`)

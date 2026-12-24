@@ -126,10 +126,6 @@ const TEMPLATE_scifi_fleet = {
       climax_range: '224-244',
     },
   ],
-  firstChapter: {
-    title: '第一章 拆解名单上的第三舰队',
-    follow_goal: '让读者在第一章就看清主角靠一张表而不是一门炮活着，并急着看他怎么让整支被放弃的舰队拿到出港许可',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_scifi_fleet)

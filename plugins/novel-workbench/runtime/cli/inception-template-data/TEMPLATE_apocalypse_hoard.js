@@ -102,10 +102,6 @@ const TEMPLATE_apocalypse_hoard = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 高速上的最后一车疫苗',
-    follow_goal: '让读者在第一章就看清主角是算物资的人而不是打人的人，并急着看他怎么把一车疫苗变成一座能住三年的地下冷库',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_apocalypse_hoard)

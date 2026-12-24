@@ -99,10 +99,6 @@ const TEMPLATE_urban_entertainment = {
       climax_range: '104-118',
     },
   ],
-  firstChapter: {
-    title: '第一章 三号棚的最后一遍混音',
-    follow_goal: '让读者在第一章听见主角用一段没人要的伴奏救活一档要停播的深夜节目，并立刻想知道他为什么把署名让了出去',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_entertainment)

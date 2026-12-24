@@ -100,10 +100,6 @@ const TEMPLATE_western_occult = {
       climax_range: '100-114',
     },
   ],
-  firstChapter: {
-    title: '序章 名录上的第九个名字',
-    follow_goal: '让读者在除名当章就看见主角把除名当成一份可对账的契约来读，急着看他怎么把代价转回给审查庭',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_western_occult)

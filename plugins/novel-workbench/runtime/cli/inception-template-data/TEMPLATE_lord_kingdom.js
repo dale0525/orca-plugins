@@ -141,10 +141,6 @@ const TEMPLATE_lord_kingdom = {
       climax_range: '234-256',
     },
   ],
-  firstChapter: {
-    title: '第一章 只剩十七户的第七烽燧',
-    follow_goal: '让读者在第一章就认清这座镇子的全部家底（十七户、一块缺角印、一面裂了的烽燧），并看见裴越打算用缴获给自己立信',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_lord_kingdom)

@@ -32,7 +32,6 @@ export const RICH_FIELDS = [
   'starterArt',
   'grandHook',
   'volumePlan',
-  'firstChapter',
   'progression',
 ]
 
@@ -210,14 +209,6 @@ export function sanitizeVolumePlanPayload(volumePlan) {
   })
 }
 
-export function sanitizeFirstChapterPayload(fc) {
-  if (!fc || typeof fc !== 'object') return null
-  return {
-    title: typeof fc.title === 'string' ? fc.title : undefined,
-    follow_goal: typeof fc.follow_goal === 'string' ? fc.follow_goal : undefined,
-  }
-}
-
 /** Map a thrown error onto the shared failure shape, preserving its exact code. */
 function failure(error) {
   const code = error?.code ?? 'scaffold_failed'
@@ -284,7 +275,6 @@ export function runScaffold(input, options) {
     const starterItem = sanitizeItemPayload(payload.starterItem)
     const starterArt = sanitizeArtPayload(payload.starterArt)
     const grandHook = sanitizeGrandHookPayload(payload.grandHook)
-    const firstChapter = sanitizeFirstChapterPayload(payload.firstChapter)
     const progression = Array.isArray(payload.progression) ? payload.progression : null
 
     const report = scaffoldWork({
@@ -299,7 +289,6 @@ export function runScaffold(input, options) {
       starterArt,
       grandHook,
       volumePlan,
-      firstChapter,
       progression,
     })
     return { ok: true, report }

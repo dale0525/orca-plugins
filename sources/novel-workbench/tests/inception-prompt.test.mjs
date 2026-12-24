@@ -16,7 +16,6 @@ import { test } from 'node:test'
 import { loadInceptionCatalogue, REPO_ROOT } from './inception-harness.mjs'
 import {
   sanitizeBookPayload,
-  sanitizeFirstChapterPayload,
   sanitizeProtagonistPayload,
   sanitizeVolumePlanPayload,
 } from '../../../plugins/novel-workbench/runtime/core/src/story-scaffold-payload.mjs'
@@ -260,8 +259,6 @@ test('Phase 6: the deepen path renders the author’s fields and forbids overwri
     sellingPoints: '硬核修真',
     volumeMode: 'custom',
     volumes: [{ title: '第一卷 潜龙在渊', narrative_goal: '稳固外门地位', climax_range: '15-20' }],
-    firstChapterTitle: '序章 破庙雨夜',
-    firstChapterGoal: '建立生存危机',
   })
   const text = compileInceptionPrompt({ inspirationText: '把这本书深化一下', known })
 
@@ -278,8 +275,6 @@ test('Phase 6: the deepen path renders the author’s fields and forbids overwri
     '  - narrative_goal：稳固外门地位',
     '  - climax_payoff：',
     '    - target_chapter_range：15、20',
-    '- firstChapter：',
-    '  - title：序章 破庙雨夜',
   ]) {
     assert.ok(text.includes(needle), `deepen prompt is missing: ${needle}`)
   }
@@ -520,8 +515,6 @@ test('what readKnownFields shows the Agent survives the payload sanitizers intac
       climax_stakes: '赢则入内门，输则废修为',
       climax_range: '15-20',
     }],
-    firstChapterTitle: '序章 破庙雨夜',
-    firstChapterGoal: '建立生存危机',
   })
 
   // The protagonist's golden finger and profile must survive untouched.
@@ -544,5 +537,4 @@ test('what readKnownFields shows the Agent survives the payload sanitizers intac
 
   // The flat book fields and the remaining one-level blocks already matched.
   assert.equal(sanitizeBookPayload(known.book || { title: known.title, premise: known.premise }).premise, '[诱因] 宗门破产')
-  assert.equal(sanitizeFirstChapterPayload(known.firstChapter).follow_goal, '建立生存危机')
 })

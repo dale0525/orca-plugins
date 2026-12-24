@@ -120,10 +120,6 @@ const TEMPLATE_revenge_upgrade = {
       climax_range: '188-204',
     },
   ],
-  firstChapter: {
-    title: '序章 大殿上的白绫婚书',
-    follow_goal: '让读者在退婚受辱的同一章就看见主角开始动手，急着看他三年后怎么打回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_revenge_upgrade)

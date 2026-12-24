@@ -99,10 +99,6 @@ const TEMPLATE_true_daughter = {
       climax_range: '104-116',
     },
   ],
-  firstChapter: {
-    title: '第一章 认亲宴上的第七双筷子',
-    follow_goal: '让读者在主角被当成冒牌货赶下桌的同一章里看见她掏出存根反手记账，急着看她怎么把这家人一笔一笔算清',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_true_daughter)

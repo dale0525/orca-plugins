@@ -66,7 +66,6 @@ function minimalPayload(slug) {
       audience: '连载读者',
     },
     protagonist: { id: 'char_lu_chen', name: '陆沉', role: '阵道架构师', capabilities: ['阵道解析'] },
-    firstChapter: { title: '序章 破庙雨夜', follow_goal: '建立生存危机' },
   }
 }
 
@@ -260,7 +259,7 @@ test('every field the sanitizers accept is documented, so the contract cannot dr
   // sanitizer is fed a maximal input and every key it emits must be documented.
   const schema = JSON.parse(runCli(['--print-schema']).stdout)
 
-  const RICH_FIELDS = ['book', 'protagonist', 'starterItem', 'starterArt', 'grandHook', 'volumePlan', 'firstChapter', 'progression']
+  const RICH_FIELDS = ['book', 'protagonist', 'starterItem', 'starterArt', 'grandHook', 'volumePlan', 'progression']
   const topLevel = new Set([...Object.keys(schema.properties)])
   assert.deepEqual(
     [...topLevel].sort(),
@@ -309,9 +308,6 @@ test('every field the sanitizers accept is documented, so the contract cannot dr
   for (const key of ['rank', 'name', 'unlocked_options', 'breakthrough_cost']) {
     assert.ok(stageKeys.has(key), `progression.stages[].${key}`)
   }
-
-  const chapterKeys = documented(schema.properties.firstChapter)
-  for (const key of ['title', 'follow_goal']) assert.ok(chapterKeys.has(key), `firstChapter.${key}`)
 })
 
 test('the frozen example keeps the protagonist ability data intact', () => {

@@ -156,10 +156,6 @@ const TEMPLATE_xianxia_longevity = {
       climax_range: '396-424',
     },
   ],
-  firstChapter: {
-    title: '序章 药庐里的一碗试药',
-    follow_goal: '让读者在喝下试药的同章就看清主角开始记账自保，急着看他怎么把抽走的寿元一笔笔讨回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_xianxia_longevity)

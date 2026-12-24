@@ -99,10 +99,6 @@ const TEMPLATE_infinite_mystery = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 送错门的旧条例',
-    follow_goal: '让读者在第一章就看见「规则可以被逐字复核」，并跟着主角用一处措辞漏洞完成第一次保命',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_infinite_mystery)

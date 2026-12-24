@@ -74,12 +74,12 @@ const FULL_KEYS = [
   'id', 'title', 'tagline', 'depth', 'genreMain', 'genreTags', 'targetScale',
   'differentiator', 'selling_points', 'reader_promises', 'taboo', 'strategic_spine',
   'premise', 'audience', 'grandHook', 'protagonist', 'starterItem', 'starterArt',
-  'volumePlan', 'firstChapter',
+  'volumePlan',
 ]
 const CONTRACT_KEYS = [
   'id', 'title', 'tagline', 'depth', 'genreMain', 'genreTags', 'targetScale',
   'differentiator', 'selling_points', 'reader_promises', 'taboo', 'strategic_spine',
-  'premise', 'audience', 'firstChapter',
+  'premise', 'audience',
 ]
 
 /** Read templates out of a staging directory, one `TEMPLATE_*.js` per preset. */
@@ -240,10 +240,6 @@ export function verifyTemplates(templates, options = {}) {
       if (!tpl.grandHook || !isNonEmptyString(tpl.grandHook.title) || !isNonEmptyString(tpl.grandHook.description)) {
         errors.push(`${label}: grandHook needs title + description`)
       }
-    }
-
-    if (!tpl.firstChapter || !isNonEmptyString(tpl.firstChapter.title) || !isNonEmptyString(tpl.firstChapter.follow_goal)) {
-      errors.push(`${label}: firstChapter needs title + follow_goal`)
     }
   }
 

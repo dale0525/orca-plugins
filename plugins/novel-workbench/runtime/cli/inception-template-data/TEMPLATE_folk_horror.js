@@ -99,10 +99,6 @@ const TEMPLATE_folk_horror = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 最后一具替身纸人',
-    follow_goal: '让读者在第一章看完扎一具替身的全部工序，并在章末看见主角自己的名字出现在献祭名册上',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_folk_horror)

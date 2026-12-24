@@ -100,10 +100,6 @@ const TEMPLATE_cyber_cultivation = {
       climax_range: '96-108',
     },
   ],
-  firstChapter: {
-    title: '序章 查封令贴上工坊的门',
-    follow_goal: '让读者在工坊被查封的同章就看见主角顺手带走插槽和名单，急着看他怎么把产线搭起来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_cyber_cultivation)

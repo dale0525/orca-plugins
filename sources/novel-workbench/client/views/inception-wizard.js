@@ -43,7 +43,6 @@ const RESPONSIBILITY_HINTS = [
   { field: 'book.continuity_notes (连续性备注)', answers: '跨卷生效、会与后续章节冲突的硬口径（时间线锚点、人物活动范围、规则例外、篇幅与结构前提）', scope: '跨卷粒度', counter: '反例：写单卷剧情、人物小传、关系弧光、世界规则条文或读者承诺——它们各有其家' },
   { field: 'book.audience (目标受众)', answers: '写给谁看（读者画像）', scope: '全书粒度', counter: '反例：单纯重复题材分类词' },
   { field: 'volumes[i].narrative_goal (分卷目标)', answers: '本卷要完成什么（阶段里程碑）', scope: '单卷粒度', counter: '反例：直接写全书终极目标' },
-  { field: 'chapter.follow_goal (首章追读意图)', answers: '本章让读者产生什么追读冲动', scope: '单章粒度', counter: '反例：空泛写剧情概况' },
 ]
 
 // Common character pinyin transliteration table for safe id synthesis.
@@ -198,8 +197,6 @@ function InceptionWizard(props) {
       climax_range: '60-70',
     },
   ])
-  const [firstChapterTitle, setFirstChapterTitle] = React.useState('序章 穿越与危机')
-  const [firstChapterGoal, setFirstChapterGoal] = React.useState('让读者急迫想看主角如何用特有手段打破生死僵局')
 
   // UI status and drafts
   const [busy, setBusy] = React.useState(false)
@@ -283,7 +280,7 @@ function InceptionWizard(props) {
     starterItemCaps, starterItemConstraints, starterItemDesc,
     starterArtEnabled, starterArtName, starterArtTier, starterArtCost,
     starterArtCounter, starterArtDesc, volumes, volumeMode,
-    firstChapterTitle, firstChapterGoal, slug, slugTouched,
+    slug, slugTouched,
   })
 
   const runLaunch = (known) => {
@@ -395,8 +392,6 @@ function InceptionWizard(props) {
       if (draft.starterArtDesc !== undefined) setStarterArtDesc(draft.starterArtDesc)
       if (draft.volumes !== undefined) setVolumes(draft.volumes)
       if (draft.volumeMode !== undefined) setVolumeMode(draft.volumeMode)
-      if (draft.firstChapterTitle !== undefined) setFirstChapterTitle(draft.firstChapterTitle)
-      if (draft.firstChapterGoal !== undefined) setFirstChapterGoal(draft.firstChapterGoal)
       setDraftRestoredPrompt(false)
     } catch {}
   }
@@ -423,7 +418,6 @@ function InceptionWizard(props) {
         starterItemCaps, starterItemConstraints, starterItemDesc,
         starterArtEnabled, starterArtName, starterArtTier, starterArtCost,
         starterArtCounter, starterArtDesc, volumes, volumeMode,
-        firstChapterTitle, firstChapterGoal,
       }
       window.localStorage.setItem(draftStorageKey, JSON.stringify(draft))
     } catch {}
@@ -436,8 +430,7 @@ function InceptionWizard(props) {
     protagonistSpeechStyle, starterItemEnabled, starterItemName, starterItemTier,
     starterItemCategory, starterItemCaps, starterItemConstraints, starterItemDesc,
     starterArtEnabled, starterArtName, starterArtTier, starterArtCost,
-    starterArtCounter, starterArtDesc, volumes, volumeMode, firstChapterTitle,
-    firstChapterGoal,
+    starterArtCounter, starterArtDesc, volumes, volumeMode,
   ])
 
   // Apply a template into the form (dispatch table).
@@ -530,11 +523,6 @@ function InceptionWizard(props) {
           climax_range: vp.climax_range,
         })))
       }
-    }
-
-    if (tpl.firstChapter) {
-      setFirstChapterTitle(tpl.firstChapter.title)
-      setFirstChapterGoal(tpl.firstChapter.follow_goal)
     }
 
     // Advance to Step 1 smoothly
@@ -660,10 +648,6 @@ function InceptionWizard(props) {
           } : undefined,
         }
       }),
-      firstChapter: {
-        title: firstChapterTitle.trim() || '序章',
-        follow_goal: firstChapterGoal.trim(),
-      },
     }
 
     // Optional grand hook
@@ -815,9 +799,6 @@ function InceptionWizard(props) {
           payload.volumePlan.map((vp) => h('div', { key: vp.id, className: 'dn-meta', style: { marginTop: 2 } },
             '• ' + vp.title + (vp.climax_payoff ? ' （核心兑现：' + vp.climax_payoff.promise + '）' : ''),
           )),
-          h('div', { className: 'dn-meta', style: { marginTop: 4, color: 'var(--dn-ink-2)' } },
-            '首章：' + payload.firstChapter.title + (payload.firstChapter.follow_goal ? '（追读意图：' + payload.firstChapter.follow_goal + '）' : ''),
-          ),
         ),
       ),
     )
@@ -1019,7 +1000,7 @@ function InceptionWizard(props) {
         { num: 1, label: '1. 定位与体量' },
         { num: 2, label: '2. 前提与契约' },
         { num: 3, label: '3. 主角与配置 *' },
-        { num: 4, label: '4. 分卷与首章' },
+        { num: 4, label: '4. 分卷蓝图' },
         { num: 5, label: '5. 预览与落盘' },
       ].map((st) => h('button', {
         key: st.num,
@@ -1544,12 +1525,12 @@ function InceptionWizard(props) {
       )
       : null,
 
-    // STEP 4: 分卷蓝图与首章
+    // STEP 4: 分卷蓝图
     startMode !== 'A' && step === 4
       ? h('div', { className: 'dn-block' },
-        h('div', { className: 'dn-section-label' }, 'Step 4 · 分卷蓝图与首章设定'),
+        h('div', { className: 'dn-section-label' }, 'Step 4 · 分卷蓝图设定'),
         h('div', { className: 'dn-meta', style: { marginBottom: 'var(--dn-gap-md)' } },
-          '分卷是大纲承诺兑现的承重墙。第 1 卷自动置为 active 并持有首章，后续卷为 planned。',
+          '分卷是大纲承诺兑现的承重墙。第 1 卷自动置为 active，后续卷为 planned。',
         ),
 
         // Read-only echo of Strategic Spine
@@ -1686,31 +1667,6 @@ function InceptionWizard(props) {
             )),
           )
           : null,
-
-        // First Chapter Section
-        h('div', { className: 'dn-card', style: { padding: 'var(--dn-gap-md)', background: 'var(--dn-bg-subtle)' } },
-          h('div', { style: { fontWeight: 600, fontSize: 14, marginBottom: 'var(--dn-gap-xs)' } }, '📜 首章种子设定 (Seed Chapter)'),
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 'var(--dn-gap-sm)' } },
-            h('label', { className: 'dn-field-block' },
-              h('span', { className: 'dn-meta' }, '首章标题'),
-              h('input', {
-                type: 'text', className: 'dn-input', value: firstChapterTitle, disabled: busy,
-                placeholder: '序章',
-                'aria-label': '首章标题',
-                onChange: (e) => setFirstChapterTitle(e.target.value),
-              }),
-            ),
-            h('label', { className: 'dn-field-block' },
-              h('span', { className: 'dn-meta' }, '首章追读意图 (follow_goal)'),
-              h('input', {
-                type: 'text', className: 'dn-input', value: firstChapterGoal, disabled: busy,
-                placeholder: '本章让读者产生什么追读冲动？',
-                'aria-label': '首章追读意图',
-                onChange: (e) => setFirstChapterGoal(e.target.value),
-              }),
-            ),
-          ),
-        ),
       )
       : null,
 

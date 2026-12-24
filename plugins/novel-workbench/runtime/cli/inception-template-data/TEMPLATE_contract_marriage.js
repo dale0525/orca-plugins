@@ -99,10 +99,6 @@ const TEMPLATE_contract_marriage = {
       climax_range: '106-118',
     },
   ],
-  firstChapter: {
-    title: '第一章 一份附了三十七条附件的婚约',
-    follow_goal: '让读者在女主翻开婚约逐条改条款的同一章里笑出来，急着看她怎么把这场交易谈成自己的项目',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_contract_marriage)

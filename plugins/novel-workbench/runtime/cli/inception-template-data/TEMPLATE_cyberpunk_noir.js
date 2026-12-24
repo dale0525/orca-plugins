@@ -102,10 +102,6 @@ const TEMPLATE_cyberpunk_noir = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 资产损毁通知',
-    follow_goal: '让读者在第一章就明白这台义体随时会被远程收走，并急着看主角怎么靠一本破手册把三十天还款期拖成反击的起点',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_cyberpunk_noir)

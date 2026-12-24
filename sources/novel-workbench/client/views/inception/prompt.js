@@ -194,10 +194,6 @@ function readKnownFields(form) {
   const volumePlan = readVolumePlan(state)
   if (volumePlan.length) known.volumePlan = volumePlan
 
-  const chapterTitle = asText(state.firstChapterTitle)
-  const chapterGoal = asText(state.firstChapterGoal)
-  if (chapterTitle || chapterGoal) known.firstChapter = { title: chapterTitle, follow_goal: chapterGoal }
-
   return known
 }
 

@@ -99,10 +99,6 @@ const TEMPLATE_book_villainess = {
       climax_range: '100-112',
     },
   ],
-  firstChapter: {
-    title: '第一章 我在第五章就死了',
-    follow_goal: '让读者在主角睁眼确认穿书的同一章里看见她翻开笔记本开始算日子，急着看她怎么躲过第五章',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_book_villainess)

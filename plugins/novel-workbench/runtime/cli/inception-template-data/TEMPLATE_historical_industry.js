@@ -125,10 +125,6 @@ const TEMPLATE_historical_industry = {
       climax_range: '190-206',
     },
   ],
-  firstChapter: {
-    title: '第一章 铁课账上少的三千斤',
-    follow_goal: '让读者在第一章就看懂铁课与性命的兑换比例，并看见主角已经画好了第一张炉图',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_historical_industry)

@@ -99,10 +99,6 @@ const TEMPLATE_era_rich = {
       climax_range: '106-118',
     },
   ],
-  firstChapter: {
-    title: '第一章 一九七四年的第一场秋雨',
-    follow_goal: '让读者在主角睁眼确认重生的同一章里看见她开始盘算今冬的酱菜，急着看她怎么把上一世的亏一笔笔挣回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_era_rich)

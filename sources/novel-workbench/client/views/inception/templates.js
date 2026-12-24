@@ -129,10 +129,6 @@ const TEMPLATE_revenge_upgrade = {
       climax_range: '188-204',
     },
   ],
-  firstChapter: {
-    title: '序章 大殿上的白绫婚书',
-    follow_goal: '让读者在退婚受辱的同一章就看见主角开始动手，急着看他三年后怎么打回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_revenge_upgrade)
@@ -239,10 +235,6 @@ const TEMPLATE_cyber_cultivation = {
       climax_range: '96-108',
     },
   ],
-  firstChapter: {
-    title: '序章 查封令贴上工坊的门',
-    follow_goal: '让读者在工坊被查封的同章就看见主角顺手带走插槽和名单，急着看他怎么把产线搭起来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_cyber_cultivation)
@@ -405,10 +397,6 @@ const TEMPLATE_xianxia_longevity = {
       climax_range: '396-424',
     },
   ],
-  firstChapter: {
-    title: '序章 药庐里的一碗试药',
-    follow_goal: '让读者在喝下试药的同章就看清主角开始记账自保，急着看他怎么把抽走的寿元一笔笔讨回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_xianxia_longevity)
@@ -539,10 +527,6 @@ const TEMPLATE_xianxia_clan = {
       climax_range: '208-226',
     },
   ],
-  firstChapter: {
-    title: '序章 田契被收走的那天',
-    follow_goal: '让读者在田契被收走的同章就看见主角开始记账反制，急着看他怎么把祖产一块块买回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_xianxia_clan)
@@ -649,10 +633,6 @@ const TEMPLATE_western_occult = {
       climax_range: '100-114',
     },
   ],
-  firstChapter: {
-    title: '序章 名录上的第九个名字',
-    follow_goal: '让读者在除名当章就看见主角把除名当成一份可对账的契约来读，急着看他怎么把代价转回给审查庭',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_western_occult)
@@ -688,10 +668,6 @@ const TEMPLATE_xianxia_sword = {
   strategic_spine: '反用「情之所至，剑之所向」：把断情当作唯一的淬火工艺，主角每放下一个人就重铸一次剑，以失去换取锋利，并把每一段被斩断的情都留作剑上的刻痕。',
   premise: '[诱因] 剑冢试剑时被同门设计，亲手折断了自己佩剑的剑脊 → [主角] 一生只练一剑、以情养剑的剑修谢照雪 → [当下欲望] 在剑意反噬耗尽神魂之前重铸一柄不会被任何人折断的剑 → [特有策略] 每斩断一段至亲至近的情缘便重铸一次剑身，把放下当成唯一的淬火工艺 → [核心阻力] 以断情为教义、专门收编重铸失败者并夺其剑的斩情宗 → [失败代价] 剑身第七次重铸时若仍未斩断最后一情，他的神魂会被熔进剑里，从此再也拿不动它。',
   audience: '偏好极情与极道对撞、能接受主角一路做减法并付出真实损失的剑修题材读者',
-  firstChapter: {
-    title: '序章 剑冢里折断的第一柄剑',
-    follow_goal: '让读者在折剑当章就明白主角的剑要靠斩情才能重铸，急着看他第一次要放下的是谁',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_xianxia_sword)
@@ -727,10 +703,6 @@ const TEMPLATE_immortal_bureaucracy = {
   strategic_spine: '把下界账房的手艺搬进仙庭：将功德、香火与差事全部换算成可比较的绩效数字，顺着跨部门流程的缝隙取权限，用合规的文书工作把一整套把人当耗材的制度改成自己的台阶。',
   premise: '[诱因] 飞升当日被编入最末等的三十五级仙班，分派去看守一口早已不用的丹炉 → [主角] 带着下界账房手艺飞升、连仙职名目都没弄懂的顾行之 → [当下欲望] 在第一个考核期结束前把仙职从三十五级抬到能自选差事的位置 → [特有策略] 把仙庭的功德考核换算成可量化的绩效指标，再顺着跨部门流程的缝隙给自己批权限 → [核心阻力] 用飞升名额做赏罚、把持功德账本与升迁名录的考功司 → [失败代价] 考核连败后他被降为不入流的丹炉杂役，名录上再不记录任何升迁。',
   audience: '喜欢体制内博弈、流程攻防与职场幽默，同时要看修仙爽感的男频连载读者',
-  firstChapter: {
-    title: '序章 三十五级仙班的第一个早课',
-    follow_goal: '让读者在报到当章就看见主角开始拿条令抠字眼，急着看他怎么把第一份考核成绩做上去',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_immortal_bureaucracy)
@@ -820,10 +792,6 @@ const TEMPLATE_urban_system = {
       climax_range: '54-62',
     },
   ],
-  firstChapter: {
-    title: '第一章 暴雨夜的三张工单',
-    follow_goal: '让读者在第一章就看见主角用一张工单把一件说不清的怪事修好，同时想弄明白系统为什么把申请人写成了他',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_system)
@@ -929,10 +897,6 @@ const TEMPLATE_urban_tycoon = {
       climax_range: '110-124',
     },
   ],
-  firstChapter: {
-    title: '第一章 第七页上的两个数字',
-    follow_goal: '让读者在第一章看见主角从倒闭工厂的废纸堆里算出一笔被人做平的账，立刻相信他往后能靠算账吃掉整座城市的资本圈',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_tycoon)
@@ -1038,10 +1002,6 @@ const TEMPLATE_urban_entertainment = {
       climax_range: '104-118',
     },
   ],
-  firstChapter: {
-    title: '第一章 三号棚的最后一遍混音',
-    follow_goal: '让读者在第一章听见主角用一段没人要的伴奏救活一档要停播的深夜节目，并立刻想知道他为什么把署名让了出去',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_entertainment)
@@ -1075,10 +1035,6 @@ const TEMPLATE_urban_medical = {
   strategic_spine: '以被逐出师门的年轻中医叶怀安为主角，他不追求一次治愈，而是用师父留下的紫铜药箱和「续针十二法」把绝症拆成十年期的可管理状态，再拿公开病例数据去和垄断靶向药的药企谈价。',
   premise: '[诱因] 师父被停诊后，他带着一只紫铜药箱顶下老城区夜班急诊，第一个病人就是被三家医院劝返的晚期病例 → [主角] 出身中医世家、被逐出师门却仍守着师父药箱的叶怀安 → [当下欲望] 攒够钱让师父的诊所重新挂牌，并让「续针十二法」被正式承认 → [特有策略] 不承诺一次治愈，把绝症拆成十年期的可管理状态，用公开病例数据换药企降价 → [核心阻力] 垄断进口靶向药在华代理权、并与三甲特需门诊绑定的药业代理体系 → [失败代价] 一旦公开病例里出现一例死亡并被认定处置不当，他将被以非法行医起诉，药箱与药方一并没收，终身不能再执针。',
   audience: '喜欢都市神医、医术传承与人间温情，能接受疗效缓慢但只要结果可查的男频都市读者',
-  firstChapter: {
-    title: '第一章 急诊室里的第十七个夜班',
-    follow_goal: '让读者在第一章看见主角用一套说不清来历的针法把一名被判无救的病人从鬼门关拽回一半，并留下药企代表当场抬价的伏笔',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_medical)
@@ -1120,10 +1076,6 @@ const TEMPLATE_urban_hardtech = {
   strategic_spine: '以博士三年级生手上的固态电解质配方为起点，用公开失效数据反推工艺窗口，靠最小试产批量换车企验证机会，在专利封锁与对赌期限之间把中试线做成第一条能上车的产线。',
   premise: '[诱因] 课题组唯一的在研项目被导师带走，实验室只剩一台借来的电镜和半柜子废片 → [主角] 材料学博士三年级生陆铮 → [当下欲望] 用自己那版固态电解质配方在两年内跑通一条能量产的中试线 → [特有策略] 拿公开论文里的失效数据反推配方与烧结窗口，再用最小试产批量去换车企的装车验证机会 → [核心阻力] 三家同行已把电解质核心专利连同车企的独家验证通道一起锁死 → [失败代价] 中试线烧完全部融资仍不达标，就要按对赌条款把配方以违约价抵给专利方。',
   audience: '喜欢看具体技术细节、融资条款与实验室管理，对「凭灵感顿悟」不耐烦的都市创业文读者',
-  firstChapter: {
-    title: '第一章 被搬空的实验室',
-    follow_goal: '让读者在第一章就看清楚主角手上是什么配方、缺多少钱，并且想看他拿什么换到第一次装车验证机会',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_hardtech)
@@ -1232,10 +1184,6 @@ const TEMPLATE_apocalypse_hoard = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 高速上的最后一车疫苗',
-    follow_goal: '让读者在第一章就看清主角是算物资的人而不是打人的人，并急着看他怎么把一车疫苗变成一座能住三年的地下冷库',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_apocalypse_hoard)
@@ -1368,10 +1316,6 @@ const TEMPLATE_scifi_fleet = {
       climax_range: '224-244',
     },
   ],
-  firstChapter: {
-    title: '第一章 拆解名单上的第三舰队',
-    follow_goal: '让读者在第一章就看清主角靠一张表而不是一门炮活着，并急着看他怎么让整支被放弃的舰队拿到出港许可',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_scifi_fleet)
@@ -1480,10 +1424,6 @@ const TEMPLATE_cyberpunk_noir = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 资产损毁通知',
-    follow_goal: '让读者在第一章就明白这台义体随时会被远程收走，并急着看主角怎么靠一本破手册把三十天还款期拖成反击的起点',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_cyberpunk_noir)
@@ -1521,10 +1461,6 @@ const TEMPLATE_global_datatization = {
   strategic_spine: '以档案员对词条、引用与注释的敏感度为唯一优势，抢在仲裁会之前为尚未被命名的现象写下定义并取得署名权，再用注释里的从属关系把十二位定义者的神格彼此拆开。',
   premise: '[诱因] 一次全球范围的量子观测事故把现实重置成可编辑的数据层，所有人身上浮出属性面板 → [主角] 事故当夜在大学档案室给旧报纸做数字化的临时工祝晓 → [当下欲望] 在定义固化之前把自己从无属性杂项里捞出来，拿到一个能长期存活的身份 → [特有策略] 用档案员对词条、引用与注释的敏感，抢先给尚未被命名的现象写下定义并锁定署名权 → [核心阻力] 由最早成名的十二位定义者组成的词条仲裁会，他们靠删改他人词条固化自己的神格 → [失败代价] 名字被从词条里划掉后当场失去形体，连记忆都会被重新归档成别人的注脚。',
   audience: '喜欢设定流、规则博弈与概念战，能接受慢热铺垫与文本推演的连载读者',
-  firstChapter: {
-    title: '第一章 杂项：无属性（编号 0）',
-    follow_goal: '让读者在第一章就看出这个世界的强弱取决于谁先写下定义，并急着看一个连属性都没有的档案员怎么抢到第一条署名',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_global_datatization)
@@ -1562,10 +1498,6 @@ const TEMPLATE_time_simulation = {
   strategic_spine: '以值班调度员的日志习惯与业余天文观测功底为武器，把每一次十一分钟的回卷编号、记录、交叉验证成第三方可复现的实验，再顺着装置自己留下的迭代痕迹倒推出它的触发条件。',
   premise: '[诱因] 深空观测站被卷进一次持续十一分钟的时间回卷，站内九人只有主角保留记忆 → [主角] 观测站值班调度员兼业余天文爱好者邱岑 → [当下欲望] 在回卷周期归零之前找出触发源，并让全站九人活着出站 → [特有策略] 用值班日志与观测数据的交叉比对给每次循环编号，把记忆变成第三方可验证的可复现实验 → [核心阻力] 回卷源本身是一台由站内同事留下、正在自我迭代的推演装置，它会按主角写下的记录修正下一次循环 → [失败代价] 记录被判为噪声删除后他被留在第零次循环里，成为装置下一次推演的训练样本。',
   audience: '喜欢时间机制、硬科幻推理与压迫感强的高概念设定，愿意跟着主角一起做题的连载读者',
-  firstChapter: {
-    title: '第一章 第十一分钟的记录缺口',
-    follow_goal: '让读者在第一章就意识到主角的记忆不是免死金牌而是随时会被删除的文档，并急着看他怎么抢在装置迭代之前写下第一条能被别人验证的记录',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_time_simulation)
@@ -1671,10 +1603,6 @@ const TEMPLATE_infinite_mystery = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 送错门的旧条例',
-    follow_goal: '让读者在第一章就看见「规则可以被逐字复核」，并跟着主角用一处措辞漏洞完成第一次保命',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_infinite_mystery)
@@ -1780,10 +1708,6 @@ const TEMPLATE_folk_horror = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 最后一具替身纸人',
-    follow_goal: '让读者在第一章看完扎一具替身的全部工序，并在章末看见主角自己的名字出现在献祭名册上',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_folk_horror)
@@ -1889,10 +1813,6 @@ const TEMPLATE_crime_profiling = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 三具尸体的同一个细节',
-    follow_goal: '让读者在第一章看见侧写是怎么从行为证据里长出来的，并在章末意识到凶手的知识来源就在警队内部',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_crime_profiling)
@@ -1928,10 +1848,6 @@ const TEMPLATE_death_game = {
   strategic_spine: '把每一轮由观众投票生成的赛制当成一份可预测的赛程：用往届票型估算票权分布，在规则公布之前与选手签下投票权对赌，把赛制改到对自己与盟友有利的一侧；靠改规则而不是打硬仗活到最后一轮。',
   premise: '[诱因] 被当作陪跑补位投入第九届生死竞技，开赛前才发现每一轮赛制都由观众实时投票生成 → [主角] 退役的赛事规则解说员江隼 → [当下欲望] 撑到最后一轮，并把弟弟从往届的常驻嘉宾名单里带出来 → [特有策略] 用解说员对票型的判断在规则公布前和选手签投票权对赌，把下一轮赛制改成对自己有利的赛程 → [核心阻力] 控制票池、靠制造冷门吃差价的赛事庄家 → [失败代价] 输掉决赛后连人带名字被卖给下一届，当开场的示范靶。',
   audience: '喜欢竞技博弈与群像智斗、享受盘外招和规则交易、不接受纯武力碾压的无限流读者',
-  firstChapter: {
-    title: '第一章 第九届的陪跑位',
-    follow_goal: '让读者在开赛章就看懂赛制可以被人投票改掉，并跟着主角完成第一次拿票型做的局',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_death_game)
@@ -1967,10 +1883,6 @@ const TEMPLATE_office_rules = {
   strategic_spine: '把怪谈的判定卡在流程节点上：只要在时限内走完审批、抄送到位并留下凭证，非办公时段就不能对他启动清算。守则是成文且可被逐条引用的，例如「一、十八点整前必须完成当日审批流；二、十八点后不得单独留在工位，如需加班须有第二人在场并抄送人事；三、收到主题为《关于你的评估》的邮件时，不得回复、不得转发，只可标记为已读」。三条规则互相咬合，全书始终盯着这一版守则比上一版新增了哪一条。',
   premise: '[诱因] 入职第三天，工位上多出一本封面印着他工号的《员工守则》修订版 → [主角] 试用期行政助理程小满 → [当下欲望] 在转正评估之前弄清公司到底在清算什么，并且活到发薪日 → [特有策略] 把怪谈的判定卡在流程节点上，用打卡、审批与邮件抄送把每一次清算拖成制度上的不合规 → [核心阻力] 有权随时签发新规、并把已完成合规动作追溯认定为违规的行政人事部 → [失败代价] 试用期评估判为不合格，工牌作废并于当日被归档进人事档案。',
   audience: '喜欢规则怪谈与职场黑色幽默、享受逐条抠守则字眼、要求篇幅短而密的读者',
-  firstChapter: {
-    title: '第一章 印着工号的员工守则',
-    follow_goal: '让读者在第一章拿到守则原文并看懂「合规就能保命」，同时看见主角第一次靠流程节点拖过十八点',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_office_rules)
@@ -2102,10 +2014,6 @@ const TEMPLATE_fourth_calamity = {
       climax_range: '163-181',
     },
   ],
-  firstChapter: {
-    title: '第一章 新手村上空的更新公告',
-    follow_goal: '让读者在第一章就明白玩家不会死而原住民会死，并看见主角已经动手改了第一条规则',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_fourth_calamity)
@@ -2253,10 +2161,6 @@ const TEMPLATE_lord_kingdom = {
       climax_range: '234-256',
     },
   ],
-  firstChapter: {
-    title: '第一章 只剩十七户的第七烽燧',
-    follow_goal: '让读者在第一章就认清这座镇子的全部家底（十七户、一块缺角印、一面裂了的烽燧），并看见裴越打算用缴获给自己立信',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_lord_kingdom)
@@ -2388,10 +2292,6 @@ const TEMPLATE_historical_industry = {
       climax_range: '190-206',
     },
   ],
-  firstChapter: {
-    title: '第一章 铁课账上少的三千斤',
-    follow_goal: '让读者在第一章就看懂铁课与性命的兑换比例，并看见主角已经画好了第一张炉图',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_historical_industry)
@@ -2428,10 +2328,6 @@ const TEMPLATE_historical_intrigue = {
   strategic_spine: '以改一处漕运账、动一颗边镇粮的小切口，连续撬动六个派系的利益交换表，靠替每一方算清「不站我这边会亏多少」，把自己从一个没有资格上朝的人推成必须被推上御座的人。',
   premise: '[诱因] 一份本该送进内库的漕运亏空奏疏被错送到他手上，而疏尾按着六位大臣的手印 → [主角] 太仓署下掌九品仓曹的小吏贺兰铉 → [当下欲望] 用这份奏疏换一个能活得久一点的位置 → [特有策略] 谁也不弹劾，只把六方各自的亏空与把柄编成一张互相牵制的交换表，每次都让对手自己选保谁、卖谁 → [核心阻力] 同时握着批红权与六方把柄的内廷司礼监掌印和他遍布二十四衙门的干儿子网络 → [失败代价] 交换表一旦被证伪，他会以构陷大臣论罪、三族发配岭南，而六派会心照不宣地把这张表烧掉，当作从来没有过。',
   audience: '喜爱权谋朝堂、派系博弈，喜欢看主角靠信息、程序与利益交换而非武力上位的连载读者',
-  firstChapter: {
-    title: '第一章 错送的奏疏',
-    follow_goal: '让读者在同一章里数清奏疏上的六枚手印各属于哪一方势力，并意识到这东西既能要命也能卖钱',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_historical_intrigue)
@@ -2468,10 +2364,6 @@ const TEMPLATE_esports_arena = {
   strategic_spine: '以逐局视野与资源的可量化复盘为武器，把一个没有话语权的辅助位选手做成赛区无法否认的公共数据，从而在合同的四十七天里逼出一个全球赛席位。',
   premise: '[诱因] 在赛区预选赛的决胜局里被队友当成替罪羊踢出首发，合同只剩四十七天 → [主角] 专打辅助视野位、被解说称作数据上看不见的选手陈砚冰 → [当下欲望] 在合同到期之前拿到一个能进全球赛的正式席位 → [特有策略] 把每一局拆成可量化的视野与资源交换图，用让队友打得更舒服的公开数据反过来逼俱乐部承认他不可替代 → [核心阻力] 靠买卖选手合同与转会抽成赚钱、因此宁愿让他烂在替补席上的经纪公司，以及默许这种操作的赛区注册规则 → [失败代价] 合同到期仍未拿到席位即被注销赛区注册资格，终身不能打官方赛事，连自己的复盘录像都会被一并下架。',
   audience: '喜爱电竞竞技、战队经营与战术复盘，喜欢看选手靠数据和话语权翻身的连载读者',
-  firstChapter: {
-    title: '第一章 替补席上的第四十七天',
-    follow_goal: '让读者在第一章就看清合同倒计时的压力与主角手里那份没人肯看的复盘表，急着看他怎么在四十七天里翻盘',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_esports_arena)
@@ -2577,10 +2469,6 @@ const TEMPLATE_true_daughter = {
       climax_range: '104-116',
     },
   ],
-  firstChapter: {
-    title: '第一章 认亲宴上的第七双筷子',
-    follow_goal: '让读者在主角被当成冒牌货赶下桌的同一章里看见她掏出存根反手记账，急着看她怎么把这家人一笔一笔算清',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_true_daughter)
@@ -2686,10 +2574,6 @@ const TEMPLATE_ancient_divorce = {
       climax_range: '102-114',
     },
   ],
-  firstChapter: {
-    title: '第一章 休书上的第七个错字',
-    follow_goal: '让读者在主角被抬出正门的同一章里看见她掏出银针验自己的伤，急着看她怎么把这张休书作废',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_ancient_divorce)
@@ -2795,10 +2679,6 @@ const TEMPLATE_book_villainess = {
       climax_range: '100-112',
     },
   ],
-  firstChapter: {
-    title: '第一章 我在第五章就死了',
-    follow_goal: '让读者在主角睁眼确认穿书的同一章里看见她翻开笔记本开始算日子，急着看她怎么躲过第五章',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_book_villainess)
@@ -2904,10 +2784,6 @@ const TEMPLATE_era_rich = {
       climax_range: '106-118',
     },
   ],
-  firstChapter: {
-    title: '第一章 一九七四年的第一场秋雨',
-    follow_goal: '让读者在主角睁眼确认重生的同一章里看见她开始盘算今冬的酱菜，急着看她怎么把上一世的亏一笔笔挣回来',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_era_rich)
@@ -3013,10 +2889,6 @@ const TEMPLATE_contract_marriage = {
       climax_range: '106-118',
     },
   ],
-  firstChapter: {
-    title: '第一章 一份附了三十七条附件的婚约',
-    follow_goal: '让读者在女主翻开婚约逐条改条款的同一章里笑出来，急着看她怎么把这场交易谈成自己的项目',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_contract_marriage)
@@ -3122,10 +2994,6 @@ const TEMPLATE_comedy_delusion = {
       climax_range: '96-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 我只是借了把伞',
-    follow_goal: '让读者在主角第一次解释失败、被跪着喊先生的同一章里就笑出声，急着看他还能被脑补成什么样',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_comedy_delusion)
@@ -3238,10 +3106,6 @@ const TEMPLATE_fanfiction_crossover = {
       climax_range: '96-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 结局之后的第三年',
-    follow_goal: '让读者在第一章就看见主角知道谁会死、并且立刻动手改掉一个小节点，急着看世界线怎么还他一刀',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_fanfiction_crossover)
@@ -3321,10 +3185,6 @@ const TEMPLATE_zhihu_short = {
       climax_range: '1-8',
     },
   ],
-  firstChapter: {
-    title: '第一节 深夜两点，我被拉进一个群',
-    follow_goal: '让读者在第一段就跟着第一人称站错队，并且忍不住想翻到最后看自己错在哪',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_zhihu_short)
@@ -3366,10 +3226,6 @@ const TEMPLATE_healing_daily = {
   strategic_spine: '以接手外婆亏本小旅店的外来者身份，把客人的怪癖逐条变成经营改造，用一年时间把这家店做成小镇自己人也舍不得它关门的地方。',
   premise: '[诱因] 外婆去世后留下一家只剩三位客人的海边小旅店和一笔一年期贷款 → [主角] 在大城市连砸三个项目的前产品经理林晚 → [当下欲望] 用一年时间把这家亏本旅店做成小镇人自己愿意来的地方 → [特有策略] 把每位客人的怪癖写成一条产品需求，靠改菜单、改房型一个月攒一批回头客 → [核心阻力] 小镇早已成型的熟人规矩：外来人做任何改动都得先过人情这一关 → [失败代价] 一年内还不上贷款就必须卖掉旅店，外婆的名字也会被从门牌上摘下来。',
   audience: '想在通勤或睡前读一段低冲突、有人情味的慢生活，不需要爽点刺激的读者',
-  firstChapter: {
-    title: '第一章 只剩三位客人的旅店',
-    follow_goal: '让读者在第一章就喜欢上这家旅店和那三位老客人，并且想知道推开门的下一位新客人是谁',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_healing_daily)

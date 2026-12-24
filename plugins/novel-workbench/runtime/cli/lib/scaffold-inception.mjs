@@ -92,7 +92,7 @@ export function printSchema() {
       '2': 'invalid payload',
       '3': 'project already exists (code: project_exists)',
     },
-    required: ['slug', 'title', 'book', 'protagonist', 'firstChapter'],
+    required: ['slug', 'title', 'book', 'protagonist'],
     properties: {
       slug: { type: 'string', required: true, description: '单个目录名，不能含路径分隔符；项目落在 works/<slug>/' },
       title: { type: 'string', required: true, description: '作品名（书名）' },
@@ -172,14 +172,6 @@ export function printSchema() {
               },
             },
           },
-        },
-      },
-      firstChapter: {
-        type: 'object',
-        description: '首章种子设定',
-        properties: {
-          title: { type: 'string', description: '首章标题，缺省「序章」' },
-          follow_goal: { type: 'string', description: '本章让读者产生什么追读冲动' },
         },
       },
       starterItem: {
@@ -300,7 +292,6 @@ export function printSchema() {
           ],
         },
       ],
-      firstChapter: { title: '序章 破庙雨夜', follow_goal: '用暴雨中的杀机建立强烈的生存危机' },
     },
   }
 }

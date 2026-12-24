@@ -99,10 +99,6 @@ const TEMPLATE_ancient_divorce = {
       climax_range: '102-114',
     },
   ],
-  firstChapter: {
-    title: '第一章 休书上的第七个错字',
-    follow_goal: '让读者在主角被抬出正门的同一章里看见她掏出银针验自己的伤，急着看她怎么把这张休书作废',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_ancient_divorce)

@@ -73,10 +73,6 @@ const TEMPLATE_zhihu_short = {
       climax_range: '1-8',
     },
   ],
-  firstChapter: {
-    title: '第一节 深夜两点，我被拉进一个群',
-    follow_goal: '让读者在第一段就跟着第一人称站错队，并且忍不住想翻到最后看自己错在哪',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_zhihu_short)

@@ -99,10 +99,6 @@ const TEMPLATE_crime_profiling = {
       climax_range: '98-108',
     },
   ],
-  firstChapter: {
-    title: '第一章 三具尸体的同一个细节',
-    follow_goal: '让读者在第一章看见侧写是怎么从行为证据里长出来的，并在章末意识到凶手的知识来源就在警队内部',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_crime_profiling)

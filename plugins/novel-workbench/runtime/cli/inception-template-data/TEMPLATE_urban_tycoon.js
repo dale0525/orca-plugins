@@ -99,10 +99,6 @@ const TEMPLATE_urban_tycoon = {
       climax_range: '110-124',
     },
   ],
-  firstChapter: {
-    title: '第一章 第七页上的两个数字',
-    follow_goal: '让读者在第一章看见主角从倒闭工厂的废纸堆里算出一笔被人做平的账，立刻相信他往后能靠算账吃掉整座城市的资本圈',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_urban_tycoon)

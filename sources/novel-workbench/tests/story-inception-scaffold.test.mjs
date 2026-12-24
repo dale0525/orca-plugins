@@ -116,10 +116,6 @@ test('rich scaffold produces full assets and passes all static validations with 
           ending_hook: '天机阁发布追杀令',
         },
       ],
-      firstChapter: {
-        title: '开局破庙',
-        follow_goal: '通过暴雨中的杀机建立强烈的生存危机感',
-      },
       progression: [
         {
           track_name: '练气十二重与筑基三关',

@@ -125,10 +125,6 @@ const TEMPLATE_fourth_calamity = {
       climax_range: '163-181',
     },
   ],
-  firstChapter: {
-    title: '第一章 新手村上空的更新公告',
-    follow_goal: '让读者在第一章就明白玩家不会死而原住民会死，并看见主角已经动手改了第一条规则',
-  },
 }
 
 INCEPTION_TEMPLATES.push(TEMPLATE_fourth_calamity)
