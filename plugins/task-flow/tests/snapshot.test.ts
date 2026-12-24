@@ -444,3 +444,51 @@ test('the snapshot mobileWeb field is tiny even with live LAN/Tailscale addresse
   assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') < 200 * 1024)
   assert.equal('question' in (snapshot.tree?.nodes[0]?.items[0] ?? {}), false)
 })
+
+test('#28 activeWorkers 明细参与两阶段裁剪，wire 快照稳定 < 200KiB', () => {
+  const card = boardCard('active', 'in_progress', 4)
+  const hugeWorkers = Array.from({ length: 600 }, (_, index) => ({
+    dispatchId: `ctx-${index}`,
+    title: `Worker ${index} ` + '标题'.repeat(400),
+    state: 'working' as const,
+    elapsedMs: index,
+    agent: 'pi',
+    ownerBotName: 'PM',
+    focusTarget: { kind: 'worker' as const, chatId: `chat-${index}` },
+  }))
+  card.activeWorkerCount = hugeWorkers.length
+  card.embeddedNodes = card.embeddedNodes.map((node) => ({
+    ...node,
+    activeWorkerCount: hugeWorkers.length,
+    subtreeActiveWorkerCount: hugeWorkers.length,
+    activeWorkers: hugeWorkers,
+  }))
+  card.participants = [
+    {
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      avatar: { kind: 'initials', value: 'P', tone: 'tone-1' },
+      status: 'working',
+      isActiveFocus: false,
+      isDelivered: false,
+      activityText: '推进中',
+      activeWorkerCount: hugeWorkers.length,
+      subtreeActiveWorkerCount: hugeWorkers.length,
+      activeWorkers: hugeWorkers,
+    },
+  ]
+  const snapshot = snapshotOfCards([card])
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024,
+    'the raw activeWorkers detail alone breaches the cap',
+  )
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024,
+    'hard trim strips the heavy detail back under 200 KiB',
+  )
+  const active = trimmed.cards[0]!
+  assert.equal(active.participants[0]?.activeWorkers, undefined, 'participant activeWorkers detail is dropped')
+  assert.ok(active.activeWorkerCount > 0, 'only the detail is dropped; the count survives')
+})

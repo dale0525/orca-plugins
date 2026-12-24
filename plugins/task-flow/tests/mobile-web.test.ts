@@ -8,6 +8,7 @@ import { after, test } from 'node:test'
 import { mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
+  MobileHttpError,
   planMobileListenPort,
   startMobileWebServer,
   type MobileWebDeps,
@@ -1068,5 +1069,125 @@ test('runtime reports no-address enablement and falls back when the configured p
   } finally {
     await fallback.worker.deactivate()
     await releaseOccupied()
+  }
+})
+
+// --- #28: 原始头像字节端点、Worker 只读 transcript、needs-you-context 路由 -------------------
+
+test('#28 头像字节端点返回 image/* + ETag + immutable，支持 304，非法 botId 明确拒绝', async () => {
+  const calls: { name: string; input: unknown }[] = []
+  const png = Buffer.from([65, 66, 67, 68])
+  const handlers: MobileWebHandlers = {
+    ...apiHandlers(calls),
+    getAvatarBytes: (input) => {
+      calls.push({ name: 'getAvatarBytes', input })
+      if (input.botId === 'bad..id') throw new MobileHttpError(400, 'invalid_bot_id', 'Bot 标识无效')
+      const etag = '"fp-1"'
+      return {
+        status: input.ifNoneMatch === etag ? 304 : 200,
+        contentType: 'image/png',
+        etag,
+        cacheControl: 'public, max-age=31536000, immutable',
+        ...(input.ifNoneMatch === etag ? {} : { body: png }),
+      }
+    },
+  }
+  const { server, port } = await startTestServer({ handlers })
+  try {
+    const first = await request(port, '/api/avatar/bot-1?v=fp-1')
+    assert.equal(first.status, 200)
+    assert.equal(first.headers['content-type'], 'image/png')
+    assert.equal(first.headers.etag, '"fp-1"')
+    assert.equal(first.headers['cache-control'], 'public, max-age=31536000, immutable')
+    assert.equal(first.text, 'ABCD')
+
+    const cached = await request(port, '/api/avatar/bot-1?v=fp-1', { headers: { 'if-none-match': '"fp-1"' } })
+    assert.equal(cached.status, 304)
+    assert.equal(cached.text, '')
+    assert.equal(cached.headers.etag, '"fp-1"')
+
+    const bad = await request(port, '/api/avatar/bad..id')
+    assert.equal(bad.status, 400)
+    assert.equal((bad.json() as { error: string }).error, 'invalid_bot_id')
+  } finally {
+    await server.close()
+  }
+})
+
+test('#28 Worker transcript 对局域网/Tailscale 手机只读开放，拒绝跨站，limit 封顶 100', async () => {
+  const calls: { name: string; input: unknown }[] = []
+  const handlers: MobileWebHandlers = {
+    ...apiHandlers(calls),
+    getWorkerTranscript: (input) => {
+      calls.push({ name: 'getWorkerTranscript', input })
+      return {
+        dispatchId: input.dispatchId,
+        ownerBotName: 'PM',
+        ownerChatId: 'chat-pm',
+        status: { state: 'working', active: true },
+        entries: [],
+        truncated: false,
+      }
+    },
+  }
+  const { server, port } = await startTestServer({
+    handlers,
+    resolveRemoteAddress: () => '192.168.1.50',
+  })
+  try {
+    const ok = await request(port, '/api/worker/ctx-1/transcript?limit=999', {
+      headers: { host: `192.168.1.20:${port}` },
+    })
+    assert.equal(ok.status, 200, 'a non-loopback LAN phone is allowed to read the transcript')
+    assert.deepEqual(calls.at(-1), { name: 'getWorkerTranscript', input: { dispatchId: 'ctx-1', limit: 100 } })
+
+    const crossSite = await request(port, '/api/worker/ctx-1/transcript?limit=5', {
+      headers: { host: `192.168.1.20:${port}`, 'sec-fetch-site': 'cross-site' },
+    })
+    assert.equal(crossSite.status, 403)
+    assert.equal((crossSite.json() as { error: string }).error, 'forbidden_cross_site')
+  } finally {
+    await server.close()
+  }
+})
+
+test('#28 Worker transcript 读取失败时返回清晰中文错误而不崩溃', async () => {
+  const handlers: MobileWebHandlers = {
+    ...apiHandlers([]),
+    getWorkerTranscript: () => {
+      throw new MobileHttpError(502, 'worker_read_failed', '读取 Worker 进展失败：找不到该 Worker')
+    },
+  }
+  const { server, port } = await startTestServer({ handlers })
+  try {
+    const response = await request(port, '/api/worker/missing/transcript')
+    assert.equal(response.status, 502)
+    const body = response.json() as { error: string; message: string }
+    assert.equal(body.error, 'worker_read_failed')
+    assert.match(body.message, /读取 Worker 进展失败/)
+  } finally {
+    await server.close()
+  }
+})
+
+test('#28 needs-you-context 路由复用注入服务并传递 source / limit', async () => {
+  const calls: { name: string; input: unknown }[] = []
+  const handlers: MobileWebHandlers = {
+    ...apiHandlers(calls),
+    getNeedsYouContext: (input) => {
+      calls.push({ name: 'getNeedsYouContext', input })
+      return { chatId: input.chatId, question: { text: '', decisions: [], imageCount: 0 }, explanation: { source: 'downstream', sourceChatId: input.chatId, entries: [], hasMore: false } }
+    },
+  }
+  const { server, port } = await startTestServer({ handlers })
+  try {
+    const response = await request(port, '/api/chat/chat-1/needs-you-context?source=downstream&limit=3&decisionId=dec-1')
+    assert.equal(response.status, 200)
+    assert.deepEqual(calls.at(-1), {
+      name: 'getNeedsYouContext',
+      input: { chatId: 'chat-1', source: 'downstream', decisionId: 'dec-1', limit: 3 },
+    })
+  } finally {
+    await server.close()
   }
 })

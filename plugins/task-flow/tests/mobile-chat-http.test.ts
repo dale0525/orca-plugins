@@ -362,6 +362,7 @@ async function mountChatRuntime(options: {
   decisions?: StoredDecision[]
   settings?: Record<string, unknown>
   waitForListening?: boolean
+  workerRead?: RuntimeDeps['workerRead']
 } = {}): Promise<{
   worker: TestWorker
   runtime: () => WorkerRuntime | null
@@ -408,6 +409,7 @@ async function mountChatRuntime(options: {
         } as never,
         mobileHostname: 'test-mac',
         mobileLogger: () => undefined,
+        ...(options.workerRead ? { workerRead: options.workerRead } : {}),
       } satisfies RuntimeDeps)
     },
     deactivate: () => {
@@ -1012,6 +1014,195 @@ test('saveSettings awaits mobile reconcile and retries binding after a full port
     assert.equal((health.json() as { port: number }).port, occupied.start)
   } finally {
     if (!released) await occupied.release()
+    await worker.deactivate()
+  }
+})
+
+// --- #28: needs-you 上下文服务、双端 CAS 拍板与 Worker transcript ----------------------------
+
+test('#28 getNeedsYouContext 清洗协议噪声、按 source 切换来源、limit 控制 hasMore', async () => {
+  const base: StoredDecision = {
+    decisionId: 'dec-context',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '选择发布范围',
+    options: [{ label: '全部' }, { label: '部分' }],
+    context: '兜底摘要：只上线后端',
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  const { worker, target } = await mountChatRuntime({ decisions: [base], waitForListening: false })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentReadEntries = [
+      { kind: 'tool', name: 'rg' },
+      {
+        kind: 'message',
+        role: 'assistant',
+        text: '──── From: plugin:task-flow ────\nSubject: 任务\n[Payload: {"a":1}]\n这是**干净正文**。',
+      },
+      { kind: 'message', role: 'assistant', text: '[Agent mail from x] 第二段解释 [Reply: abc]' },
+      { kind: 'message', role: 'assistant', text: '更早的一段说明' },
+    ]
+    const orchestrator = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-context',
+      source: 'orchestrator',
+      limit: 4,
+    })) as {
+      question: { text: string; decisions: unknown[] }
+      explanation: { source: string; sourceChatId: string; entries: { markdown: string }[]; hasMore: boolean; fallbackContext?: string }
+    }
+    assert.equal(orchestrator.question.text, '选择发布范围')
+    assert.equal(orchestrator.explanation.source, 'orchestrator')
+    assert.equal(orchestrator.explanation.sourceChatId, 'chat-root')
+    assert.equal(orchestrator.explanation.hasMore, false, 'limit=4 覆盖全部 3 条有效解释')
+    assert.equal(orchestrator.explanation.entries.length, 3)
+    const joined = orchestrator.explanation.entries.map((entry) => entry.markdown).join('\n')
+    assert.match(joined, /干净正文/)
+    assert.equal(joined.includes('From:'), false)
+    assert.equal(joined.includes('Subject:'), false)
+    assert.equal(joined.includes('[Payload'), false)
+    assert.equal(joined.includes('[Agent mail'), false)
+    assert.equal(joined.includes('[Reply'), false)
+    assert.equal(orchestrator.explanation.fallbackContext, '兜底摘要：只上线后端')
+
+    const limited = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-context',
+      source: 'orchestrator',
+      limit: 2,
+    })) as { explanation: { entries: unknown[]; hasMore: boolean } }
+    assert.equal(limited.explanation.entries.length, 2)
+    assert.equal(limited.explanation.hasMore, true, '增大 limit 可展开更早对话')
+
+    const downstream = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-context',
+      source: 'downstream',
+      limit: 2,
+    })) as { explanation: { source: string; sourceChatId: string } }
+    assert.equal(downstream.explanation.source, 'downstream')
+    assert.equal(downstream.explanation.sourceChatId, 'chat-pm', '下游来源读取来源 Bot 原话')
+    assert.equal(target.agentReadCalls.at(-2)?.chatId, 'chat-root')
+    assert.equal(target.agentReadCalls.at(-1)?.chatId, 'chat-pm')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 answerNeedsYou 双端共用 CAS：版本冲突 item_changed、已拍板 decision_closed、clientRequestId 幂等', async () => {
+  const { worker, target } = await mountChatRuntime({
+    waitForListening: false,
+    decisions: [
+      {
+        decisionId: 'dec-resolved',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: '已处理的决策',
+        options: [{ label: 'A' }],
+        status: 'resolved',
+        answer: 'A',
+        createdAt: NOW,
+        updatedAt: NOW,
+        resolvedAt: NOW,
+      },
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-needs',
+      number: 7,
+      title: '确认发布',
+      status: 'needs_you',
+      version: 3,
+      chat: { id: 'chat-root' },
+      question: { text: '确认？', decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }] },
+    })
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const stale = (await worker.request('taskflow.answerNeedsYou', {
+      chatId: 'chat-root',
+      itemNumber: 7,
+      itemVersion: 2,
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })) as { ok: boolean; conflict?: string }
+    assert.equal(stale.ok, false)
+    assert.equal(stale.conflict, 'item_changed')
+    assert.equal(target.agentSends.length, 0)
+
+    target.itemsByBot['bot-orch']!.find((item) => item.number === 7)!.status = 'in_progress'
+    const closed = (await worker.request('taskflow.answerNeedsYou', {
+      chatId: 'chat-root',
+      itemNumber: 7,
+      itemVersion: 3,
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })) as { ok: boolean; conflict?: string }
+    assert.equal(closed.ok, false)
+    assert.equal(closed.conflict, 'decision_closed')
+    assert.equal(target.agentSends.length, 0)
+
+    const resolved = (await worker.request('taskflow.answerNeedsYou', {
+      chatId: 'chat-root',
+      decisionId: 'dec-resolved',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })) as { ok: boolean; conflict?: string }
+    assert.equal(resolved.ok, false)
+    assert.equal(resolved.conflict, 'decision_closed')
+
+    target.itemsByBot['bot-orch']!.find((item) => item.number === 7)!.status = 'needs_you'
+    const okPayload = {
+      chatId: 'chat-root',
+      itemNumber: 7,
+      itemVersion: 3,
+      clientRequestId: 'cid-7',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    }
+    const first = (await worker.request('taskflow.answerNeedsYou', okPayload)) as { ok: boolean }
+    assert.equal(first.ok, true)
+    assert.equal(target.agentSends.length, 1)
+    const retried = (await worker.request('taskflow.answerNeedsYou', okPayload)) as { ok: boolean }
+    assert.equal(retried.ok, true)
+    assert.equal(target.agentSends.length, 1, '同一 clientRequestId 的重试是幂等 no-op')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 Worker transcript 端点脱敏截断并附所属 Bot 与 ownerChatId', async () => {
+  const { worker, port } = await mountChatRuntime({
+    workerRead: async () => ({
+      ok: true,
+      title: '示例进展',
+      truncated: false,
+      state: 'working',
+      entries: [
+        { kind: 'message', role: 'assistant', text: '[task-flow:owner-answer] 正在读取模块' },
+        { kind: 'tool', label: 'rg activeWorkerCount' },
+      ],
+    }),
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const response = await request(port, '/api/worker/ctx_pm/transcript?limit=10')
+    assert.equal(response.status, 200)
+    const body = response.json() as {
+      dispatchId: string
+      ownerBotName?: string
+      ownerChatId?: string
+      status: { active: boolean }
+      entries: { kind: string; text?: string; label?: string }[]
+    }
+    assert.equal(body.dispatchId, 'ctx_pm')
+    assert.equal(body.ownerChatId, 'chat-pm')
+    assert.equal(body.ownerBotName, 'PM')
+    assert.equal(body.status.active, true)
+    assert.equal(JSON.stringify(body.entries).includes('[task-flow'), false, '协议标记已脱敏')
+    assert.ok(body.entries.some((entry) => entry.kind === 'tool'))
+  } finally {
     await worker.deactivate()
   }
 })

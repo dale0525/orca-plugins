@@ -3464,3 +3464,107 @@ test('a final report with no message id clears a stale deliveredMessageId (P2-2)
   const kept = applyReportToBinding(delivered, { kind: 'final', summary: '交付', messageId: 'new-id', nowMs: 200 })
   assert.equal(kept.deliveredMessageId, 'new-id')
 })
+
+// --- #28: recursive「推进中」、子树 Worker 聚合与 buildWorkerNode 修复 -------------------------
+
+test('#28 多层递归：只有最深后代有活跃 Worker 时，PM 与编排主卡都保持推进中且子树计数去重', () => {
+  const graph = buildGraph(
+    chainInput({
+      // 只保留最深层 Expert 的 Worker；PM 自身没有任何 Worker。
+      workers: [
+        {
+          dispatchId: 'ctx_exp',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'wt-exp::/repo/.worktrees/exp',
+          startedAt: NOW - 4000,
+          terminal: 'term-exp',
+        },
+      ],
+    }),
+  )
+  const tree = graph.trees[0]!
+  const rootNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-root')!
+  const pmNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')!
+  assert.equal(pmNode.status, 'working', 'PM 虽无自有 Worker，但子树有活跃 Worker → 推进中')
+  assert.equal(pmNode.activeWorkerCount, 1, 'PM 子树计数包含下层 Worker')
+  assert.equal(pmNode.subtreeActiveWorkerCount, 1)
+  assert.equal(rootNode.activeWorkerCount, 1, '编排主卡也统计全子树 Worker')
+
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'in_progress', '全子树仍有活跃 Worker，卡片推进中')
+  assert.equal(card.activeWorkerCount, 1, '卡片计数按 dispatchId 去重')
+  const expWorkerSummary = card.participants
+    .find((participant) => participant.chatId === 'chat-exp')!
+    .activeWorkers?.find((worker) => worker.dispatchId === 'ctx_exp')
+  assert.equal(expWorkerSummary?.ownerBotName, 'Expert', '下级 Bot 派出的 Worker 标注 ownerBotName')
+  assert.equal(expWorkerSummary?.focusTarget.kind, 'worker')
+})
+
+test('#28 子树计数按 dispatchId 去重：同一 Worker 重复出现在 worker-list 也只算一次', () => {
+  const base = chainInput()
+  const duplicate = base.workers[1]!
+  const graph = buildGraph({ ...base, workers: [...base.workers, duplicate] })
+  assert.equal(graph.cards[0]!.activeWorkerCount, 2, 'PM 与 Expert 各一个，重复项被去重')
+})
+
+test('#28 buildWorkerNode 的 agent 兜底不再误填状态字符串，优先取 launch.effective.agent', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [
+        {
+          dispatchId: 'ctx_exp',
+          state: 'working',
+          liveness: 'live',
+          // 故意不给 raw.agent：旧实现会误把 detail.worker.state 当成 agent。
+          workspace: 'wt-exp::/repo/.worktrees/exp',
+          startedAt: NOW - 4000,
+          terminal: 'term-exp',
+        },
+      ],
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_exp: {
+          worker: { state: 'working', effects: [{ kind: 'terminal', sessionId: 'chat-exp' }] },
+          launch: { effective: { agent: 'codex', model: 'gpt-5' } },
+        },
+      },
+    }),
+  )
+  const workerNode = graph.trees[0]!.flowNodes.find((node) => node.nodeId === 'worker:ctx_exp')!
+  assert.equal(workerNode.agent, 'codex', 'agent 取真实 CLI，而不是状态字符串')
+  assert.notEqual(workerNode.agent, 'working')
+})
+
+test('#28 planned/idle 且 isDelivered=false 时不再显示为「本轮已交付」', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {},
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+      },
+      itemsByBot: {
+        'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+        'bot-pm': [{ uid: 'item-pm', title: '保活', status: 'planned', chat: { id: 'chat-pm' } }],
+      },
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, false, '没有客观交付证据 → 未交付')
+  assert.notEqual(pm.status, 'planned', '未交付的 planned 不得退回「本轮已交付」标签')
+  assert.notEqual(pm.status, 'idle')
+  assert.equal(pm.status, 'working', '未交付的保活分支仍是推进中')
+})
