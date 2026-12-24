@@ -15,6 +15,8 @@
   --tf-border: var(--orca-border);
   --tf-text: var(--orca-foreground);
   --tf-text-muted: var(--orca-muted-foreground);
+  /* Secondary metadata text: stronger than muted so 11px chips clear 4.5:1 on surface-raised. */
+  --tf-text-secondary: #4b5563;
   --tf-accent: #2563eb;
   --tf-accent-text: #ffffff;
   /* The「当前激活」frame and the DAG's resting connectors: #3b82f6 matches the design, and
@@ -77,6 +79,7 @@
 
 html.dark {
   color-scheme: dark;
+  --tf-text-secondary: #a8b3c2;
   --tf-accent: #4d8eff;
   --tf-accent-text: #001a42;
   --tf-focus-text: #93c5fd;

@@ -765,7 +765,7 @@ html.dark .tf-watchdog-pill--info:hover {
 
 .tf-cli-source--external {
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  color: var(--tf-text-secondary);
 }
 
 .tf-cli-action {
@@ -924,7 +924,7 @@ html.dark .tf-watchdog-pill--info:hover {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-sm);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  color: var(--tf-text-secondary);
   font-family: var(--tf-font-mono);
   font-size: 11px;
   line-height: 14px;
@@ -1148,7 +1148,7 @@ html.dark .tf-watchdog-pill--info:hover {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-sm);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  color: var(--tf-text-secondary);
   font-family: var(--tf-font-mono);
   font-size: 11px;
   line-height: 14px;
@@ -1186,7 +1186,7 @@ html.dark .tf-watchdog-pill--info:hover {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-sm);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  color: var(--tf-text-secondary);
   font-family: var(--tf-font-mono);
   font-size: 11px;
   line-height: 14px;
@@ -1195,7 +1195,7 @@ html.dark .tf-watchdog-pill--info:hover {
 .tf-issue-label--accent {
   border-color: var(--tf-accent-line);
   background: var(--tf-accent-soft);
-  color: var(--tf-accent);
+  color: var(--tf-focus-text);
 }
 
 .tf-issue-label--danger {
