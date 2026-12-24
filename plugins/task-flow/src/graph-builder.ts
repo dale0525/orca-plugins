@@ -66,6 +66,23 @@ export type GraphInput = {
   botAvatars?: Record<string, AvatarInfo>
   /** The middle bar's active terminal, so the panel can follow it (two-way linking). */
   activeTerminal?: ActiveTerminalIdentity | null
+  /** Bot id 列表：其 Item 列表读取失败，下游交付态判定须对其 fail-safe。 */
+  itemsUnknownBots?: string[]
+}
+
+/** 判定下游交付态所需的额外证据；本票仅占位，真实逻辑由子票 B 实现。 */
+export type DeliveredEvidence = {
+  /** 当前探测该节点的 agents，与 `isDeliveredNode` 的 context 对齐。 */
+  agents?: RawAgent[]
+}
+
+/**
+ * 下游分支本轮是否已交付。空桩：本票恒返回 `false`，不据此推断任何交付态；真实逻辑由子票 B 实现。
+ */
+export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence): boolean {
+  void node
+  void ctx
+  return false
 }
 
 /** The orchestrator bot's own sessions and terminals: mail from or to them is never downstream. */
@@ -859,6 +876,7 @@ export function resolveFocus(input: FocusInput): FocusResult {
 
 export function buildGraph(input: GraphInput): GraphResult {
   const bots = input.bots ?? []
+  const itemsUnknownBots = input.itemsUnknownBots ?? []
   const botById = new Map(bots.map((bot) => [bot.id, bot]))
   const chatIndex = new Map<string, ChatRef>()
   for (const bot of bots) {
@@ -1609,6 +1627,8 @@ export function buildGraph(input: GraphInput): GraphResult {
       driftAlerts: [],
       children: children.map((child) => child.node),
     }
+    // 仅供下游交付态判定：该节点所属 Bot 的 Item 列表是否读取成功（null botId 时为 false）。
+    node.itemsKnown = Boolean(node.botId) && !itemsUnknownBots.includes(node.botId as string)
 
     const descendantNodes = children.flatMap((child) => [child.node, ...child.stats.descendants])
     const stats: NodeStats = {

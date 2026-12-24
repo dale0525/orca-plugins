@@ -2220,6 +2220,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       botAvatars,
       activeTerminal,
+      // 将既有 Item 读取失败集合以 `string[]` 形式注入图输入；原 `itemsUnknownBots`（Set）仍对外返回供 watchdog 使用。
+      itemsUnknownBots: Array.from(itemsUnknownBots),
     }
 
     // The focused workspace's path only comes from `worktree ps`; match it by the id Orca gave us.
@@ -4339,6 +4341,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       })
     },
 
+    // --- 子票 A: answerDecision ---
     async answerDecision(input: AnswerDecisionInput): Promise<ToolResult> {
       return runMcpWrite(async () => {
         const decision = stored.decisions.find((candidate) => candidate.decisionId === input.decisionId)
@@ -4409,6 +4412,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       })
     },
 
+    // --- 子票 C: closeDownstream ---
     async closeDownstream(input: CloseDownstreamInput): Promise<ToolResult> {
       return runMcpWrite(async () => {
         const client = getCli()

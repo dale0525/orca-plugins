@@ -144,6 +144,8 @@ export type SessionNode = {
   depth: number
   lastActivityAt: number | null
   items: ItemNode[]
+  /** Item 列表是否读取成功；读取失败时下游交付态判定须 fail-safe，绝不误判已交付。 */
+  itemsKnown?: boolean
   workers: WorkerNode[]
   worktrees: WorktreeNode[]
   driftAlerts: DriftAlert[]
@@ -781,6 +783,8 @@ export type WatchdogAlert = {
   status: WatchdogAlertStatus
   lastActionAt?: number
   lastActionMessage?: string
+  /** 该告警是否已由自动处置处理完毕。 */
+  autoHandled?: boolean
 }
 
 /** What the panel and the board read for the health watchdog. */
