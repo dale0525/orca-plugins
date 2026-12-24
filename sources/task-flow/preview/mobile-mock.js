@@ -61,15 +61,31 @@
       chatId: chatId || null,
     }
   }
+  function workerSummary(dispatchId, title, state, elapsedMs, ownerBotName, focusTarget) {
+    return {
+      dispatchId,
+      title,
+      state,
+      elapsedMs,
+      agent: 'codex',
+      model: 'gpt-5-codex',
+      ownerBotName,
+      focusTarget: focusTarget || { kind: 'chat', chatId: 'chat-pm', botName: ownerBotName },
+    }
+  }
 
   // v0.9.0 T0: minimal, contract-valid samples for the three new mobile endpoint families. Downstream
   // #30 extends these; they only need to prove the contract shape in the preview.
-  const AVATAR_PNG_BYTES = Uint8Array.from(
-    atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='),
-    (c) => c.charCodeAt(0),
-  )
+  // R2 avatars: fixed, visually distinct 64x64 PNGs so an <img> is provably loaded (not initials).
+  const AVATAR_PNGS = [
+    'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAADcklEQVR42u2a2VLbMBSGeZEkdrw8DgFSSEIhJBDCM3bf97103/cdusF0pjepbE9bpHO0WJbktBPPucbfB5wj6bemdn/8/KdraiLw3wlUZ44lNXu8OnuiOnuyOkfqVHXudK15htSYClQaR5KaOSqmrzXP1prnavvOp3WhfIFK41ClcViPvjZ/kZQ3f8lbuFyCQGX6oCl6b+FKUq2rjgQSdAv0Xuua17pOyq6AbXqvfcNv37QloEg/Ej5Ser+96Xc2zQtI6Uc5HwG937nld24bE6hMHxDTjwo8PHp/kdQdf/GuEQEu/cjQw6Ov779XVIBHP7LwQPq07usLaNPzZo7cAdDXlx7Ulx7qCGjQq09MoQNLn9ajfAJ56fXmPe+nQfr68uP68pOcAmr02qvVn67FHQB9oC7gkj7rWo4DRR90nwbdZ2oCahPTFH3WtZgASx90n8sFSqHPuhZxoOmDFVIvpALytdYGfda1zIsgfbDyUiog3ylYoif/9PBdDH3QEwqo7NLs0WddCwQo+rD3Kuy9FgrI9phW6UnXIn8Emj7sveELgP29Y/qsa4EARR/2+QLS04kDetK1rABNH/bf4gIqZysH9KRr4Xv30of9d+Hqe44Afa4thT7rWiBA0XMEwKkcE3BBT7qWFaDpw9UPqACbKQABR/Ska4EARR+tfUQF2EQEBgpu6EnXAgGKPlr7hAmAPEcvESlOT2YOK0DT8wTYNIpNEFzRk5mDCfyljwZbqACbpYEkxxE9mTlAgKKPBtuIANxjIlGUE3oyc5hXM/QCAWqngOVQJdCnAhR9NPiMbyXgTgEIWKcnE1OdHgiAtTZvElicnkxMRGAPfbT+RSxArVbIf5Fb+kSApo/WvwoEkLVWPccsTk/GpZQ+FggkDmC1wkJMR/SpgIgeEVBJAi3RY79+lj4efpMJYKuVegprkP63AEUfD7/Lgy3FHHMc6DkC2GqVK4UtTp8KsPTxcEc13C2YwjqjFwoop7C8HFNj5gjo442dfB841FNYcRKouFrp0Us+MamnsCDJUd2lFaSXf+RTTGGNPBr0Sp9Z1XPMAujbevSKAvmSwPzoXPp4Y9fYVQPpvM+PviWmN3/ZQy8RkZ5OitDnvm6jvVrBU7kRep0LT2NFr3/lzAZ9CZf+TNGXf+1Sj35ML76K6SdXjycC41a/ALr8TJ4TLMrGAAAAAElFTkSuQmCC',
+  ]
   function avatarPng(botId) {
-    return new Response(AVATAR_PNG_BYTES, {
+    if (botId === 'bot-ghost') return new Response('avatar missing', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+    let hash = 0
+    for (const ch of String(botId)) hash = (hash * 31 + ch.charCodeAt(0)) % 997
+    const bytes = Uint8Array.from(atob(AVATAR_PNGS[hash % AVATAR_PNGS.length]), (c) => c.charCodeAt(0))
+    return new Response(bytes, {
       status: 200,
       headers: {
         'Content-Type': 'image/png',
@@ -80,33 +96,97 @@
   }
   function workerTranscriptSample(dispatchId, url) {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 20))
-    return {
+    const title = dispatchId === 'ctx-worker-1' ? '前端卡片组件改造' : '示例 Worker 进展'
+    const base = {
       dispatchId,
-      title: '示例 Worker 进展',
-      ownerBotName: 'demo-bot',
-      ownerChatId: 'chat-root',
-      status: { state: 'working', active: true, elapsedMs: 42000, agent: 'codex', model: 'gpt-5' },
-      entries: [
-        { kind: 'message', role: 'assistant', text: '正在读取受影响模块并定位根因…' },
-        { kind: 'tool', label: 'rg "activeWorkerCount" src' },
-      ].slice(0, limit),
-      truncated: false,
+      title,
+      ownerBotName: 'Coordinator Bot',
+      ownerChatId: 'chat-pm',
+      status: { state: 'working', active: true, elapsedMs: 4 * MINUTE + 38000, agent: 'codex', model: 'gpt-5-codex' },
     }
+    if (scenario === 'v090-worker-truncated') {
+      const many = Array.from({ length: 45 }, (_, index) =>
+        index % 3 === 2
+          ? { kind: 'tool', label: `[test] case ${index + 1} passed`, timestamp: `14:${String(10 + (index % 50)).padStart(2, '0')}:00` }
+          : {
+              kind: 'message',
+              role: index % 4 === 0 ? 'user' : 'assistant',
+              text: `第 ${index + 1} 条进展：继续推进卡片与 Worker 清单渲染。`,
+              timestamp: `14:${String(10 + (index % 50)).padStart(2, '0')}:00`,
+            },
+      )
+      return { ...base, entries: many.slice(0, limit), truncated: many.length > limit }
+    }
+    const entries = [
+      {
+        kind: 'message',
+        role: 'assistant',
+        text: '## 前端卡片组件改造\n\n已移除底部「已交付」行，开始渲染逐条 Bot 会话与真实头像。',
+        timestamp: '14:18:04',
+      },
+      { kind: 'tool', label: 'rg "delivered-toggle" src/mobile', timestamp: '14:18:30' },
+      {
+        kind: 'message',
+        role: 'assistant',
+        text: '正在实现活跃 Bot 展开态与 Worker 逐条清单：\n\n1. 头像经 `/api/avatar/:botId` 独立加载\n2. 状态徽章与推进中呼吸动效\n3. Worker「查看 ↗」按钮热区 44px',
+        timestamp: '14:21:39',
+      },
+      { kind: 'tool', label: 'npm test -- mobile-v090', timestamp: '14:22:10' },
+      { kind: 'message', role: 'user', text: '注意 390px 不能横向溢出。', timestamp: '14:23:02' },
+      {
+        kind: 'message',
+        role: 'assistant',
+        text: '已加入 `min-width: 0` 与横向滚动容器，390px 无溢出；表格与代码块可横向滚动。',
+        timestamp: '14:23:40',
+      },
+    ]
+    return { ...base, entries: entries.slice(0, limit), truncated: entries.length > limit }
   }
   function needsYouContextSample(chatId, url) {
     const source = url.searchParams.get('source') === 'downstream' ? 'downstream' : 'orchestrator'
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 10))
+    const rich = scenario === 'v090-needs-you'
+    const richMain = [
+      '## 核心改版方案说明',
+      '',
+      '移动端审阅页需在首屏清晰呈现 **needs-you** 状态上下文，避免反复跳转对话流。',
+      '',
+      '- 所有拍板选项与确认动作均需满足单手拇指热区规范',
+      '- 390px 窄屏零横向溢出',
+      '- 表格与代码块横向可滚不撑破视口',
+      '',
+      '| 评估维度 | 双端同构方案 |',
+      '| :--- | :--- |',
+      '| 信息密度 | 保留完整上下文与对比表 |',
+      '| 交互热区 | ≥ 44px 拇指友好 |',
+      '',
+      '> 注：确认后将直接进入开发排期。',
+      '',
+      '```ts',
+      'const strategy = await confirm({ multi: false })',
+      '```',
+    ].join('\n')
+    const richDownstream = [
+      '## 产品经理原始需求摘要',
+      '',
+      '“手机端审阅页不能只给一个干巴巴的确认按钮，必须把 **needs-you** 前面的关键结论和对比表带出来，方便通勤时直接拍板。”',
+      '',
+      '补充要求：来源 Bot 原话与主对话说明要能分段切换，历史可展开。',
+    ].join('\n')
     return {
       chatId,
       decisionId: url.searchParams.get('decisionId') || undefined,
+      itemNumber: 142,
+      itemVersion: 3,
       question: {
-        text: '这个改动要覆盖哪些范围？',
-        gist: '示例：结构合法的 needs-you 上下文',
+        text: '移动端看板默认采用哪种接入方式？',
+        gist: '确认首期 PWA 的默认接入策略，决定前端鉴权与心跳实现。',
         decisions: [
           {
             question: '选择执行范围',
             options: [
-              { label: '仅 T0 契约', detail: '只落契约与预览骨架', recommended: true },
-              { label: '含后端实现', detail: '一起做 #28' },
+              { label: '局域网直连 + 一次性配对码', detail: '零配置启动，扫码或输码即连', recommended: true },
+              { label: '反向代理 Token 鉴权', detail: '适合挂在自有域名 HTTPS 后长期访问' },
             ],
             multi: false,
           },
@@ -115,11 +195,23 @@
       },
       explanation: {
         source,
-        sourceChatId: source === 'downstream' ? 'chat-x' : chatId,
-        sourceBotName: source === 'downstream' ? 'demo-bot' : undefined,
-        entries: [{ role: 'assistant', markdown: '这里是**示例**解释正文，真实内容由 #28 实时 agentRead 提供。' }],
-        hasMore: false,
+        sourceChatId: source === 'downstream' ? 'chat-pm' : chatId,
+        sourceBotName: rich ? (source === 'downstream' ? 'Coordinator Bot' : 'Coordinator Bot') : source === 'downstream' ? 'demo-bot' : undefined,
+        entries: rich
+          ? source === 'downstream'
+            ? [
+                { role: 'assistant', markdown: richDownstream, timestamp: '10:22' },
+                { role: 'user', markdown: '请把对比表也带出来，方便我直接拍板。', timestamp: '10:24' },
+              ]
+            : [
+                { role: 'assistant', markdown: richMain, timestamp: '10:14' },
+                { role: 'assistant', markdown: '### 更多背景\n\n首期只做双端同构升级，暂不引入新依赖。', timestamp: '10:18' },
+              ]
+          : [{ role: 'assistant', markdown: '这里是**示例**解释正文，真实内容由 #28 实时 agentRead 提供。' }],
+        hasMore: rich ? limit < 30 : false,
       },
+      downstreamChatId: rich ? 'chat-pm' : undefined,
+      downstreamBotName: rich ? 'Coordinator Bot' : undefined,
     }
   }
   function todo(id, title, description, minutesAgo, targetBot, project) {
@@ -457,6 +549,65 @@
     )
   }
 
+  // v0.9.0 mobile (#30) R2 board: real bot avatars, per-branch active workers and one 404 avatar.
+  const isV090 = scenario.startsWith('v090-')
+  if (isV090) {
+    const rootCard = sessionCards.find((entry) => entry.cardId === 'chat-root')
+    if (rootCard) {
+      rootCard.avatar = botAvatar('bot-orchestrator', '编', 'tone-0')
+      rootCard.activeWorkerCount = 3
+      rootCard.participants = [
+        participant({
+          botId: 'bot-pm',
+          botName: 'Coordinator Bot',
+          chatId: 'chat-pm',
+          avatar: botAvatar('bot-pm', '项', 'tone-1'),
+          status: 'working',
+          isActiveFocus: true,
+          activityText: '拆解认证模块接口契约与单测清单',
+          activeWorkerCount: 2,
+          activeWorkers: [
+            workerSummary('ctx-worker-1', '前端卡片组件改造', 'working', 4 * MINUTE, 'Coordinator Bot', {
+              kind: 'chat',
+              chatId: 'chat-pm',
+              botName: 'Coordinator Bot',
+            }),
+            workerSummary('ctx-worker-2', '移动端头像与列表适配', 'waiting', 9 * MINUTE, '前端工程师', {
+              kind: 'chat',
+              chatId: 'chat-pm',
+              botName: 'Coordinator Bot',
+            }),
+          ],
+        }),
+        participant({
+          botId: 'bot-api',
+          botName: '接口工程师',
+          chatId: 'chat-api',
+          avatar: botAvatar('bot-api', '接', 'tone-5'),
+          status: 'working',
+          activityText: '实现断点续传状态同步',
+          activeWorkerCount: 1,
+          activeWorkers: [
+            workerSummary('ctx-worker-3', '断点续传状态同步', 'working', 12 * MINUTE, '接口工程师', {
+              kind: 'chat',
+              chatId: 'chat-api',
+              botName: '接口工程师',
+            }),
+          ],
+        }),
+        participant({
+          botId: 'bot-ghost',
+          botName: '灰头像 Bot',
+          chatId: 'chat-ghost',
+          avatar: botAvatar('bot-ghost', '灰', 'tone-4'),
+          status: 'blocked',
+          activityText: '头像加载失败时降级为 initials 字母头像',
+          activeWorkerCount: 0,
+        }),
+      ]
+    }
+  }
+
   if (scenario === 'cleanup-looking') {
     sessionCards.push(
       card({
@@ -605,6 +756,40 @@
     },
     { kind: 'question', text: '是否需要在首轮完成后自动跑一次回归测试？', pending: false },
   ])
+  seedChat('chat-pm', [
+    { kind: 'message', role: 'user', text: '拆解认证模块接口契约，并安排下游实现。' },
+    { kind: 'tools', count: 2, tools: [{ name: 'repo.search', state: 'done' }, { name: 'bot.dispatch', state: 'done' }] },
+    {
+      kind: 'message',
+      role: 'assistant',
+      text: [
+        '## 接口契约拆解完成',
+        '',
+        '已划分三个下游分支：',
+        '',
+        '- 前端卡片组件改造（进行中）',
+        '- 移动端头像与列表适配（等待中）',
+        '- 断点续传状态同步（进行中）',
+        '',
+        '| 分支 | 状态 | 负责 Bot |',
+        '| :--- | :--- | :--- |',
+        '| 前端卡片 | 进行中 | 前端工程师 |',
+        '| 断点续传 | 进行中 | 接口工程师 |',
+        '',
+        '```ts',
+        'const workers = branches.map((b) => b.activeWorkers.length)',
+        '```',
+      ].join('\n'),
+    },
+  ])
+  seedChat('chat-api', [
+    { kind: 'message', role: 'user', text: '继续把断点续传状态同步做完。' },
+    { kind: 'message', role: 'assistant', text: '正在实现 `If-Match` 版本号校验与分片续传，已完成一半。' },
+  ])
+  seedChat('chat-ghost', [
+    { kind: 'message', role: 'user', text: '验证头像加载失败时的降级表现。' },
+    { kind: 'message', role: 'assistant', text: '这是头像 404 的 Bot，卡片应降级为 initials 字母头像且不闪烁。' },
+  ])
   seedChat('chat-cli', [
     { kind: 'message', role: 'user', text: '请重构 CLI 状态同步接口，支持断点续传。' },
     { kind: 'tools', count: 2, tools: [{ name: 'repo.read', state: 'done' }, { name: 'test.run', state: 'running' }] },
@@ -672,7 +857,7 @@
         imageCount: 0,
       },
     }
-    if (scenario === 'decision-multi') {
+    if (scenario === 'decision-multi' || scenario === 'v090-needs-you') {
       decisionItems.set('chat-mobile-pwa', [
         baseItem,
         {
@@ -1076,13 +1261,26 @@
   /* ---- request handlers ---------------------------------------------------- */
 
   function chatMeta(chatId) {
-    const entry = sessionCards.find((candidate) => candidate.orchestratorChatId === chatId) || null
-    return {
-      card: entry,
-      chatTitle: entry ? entry.title : chatId,
-      botName: entry && entry.participants && entry.participants[0] ? entry.participants[0].botName : '编排 Bot',
-      state: entry ? entry.lane : null,
+    for (const candidate of sessionCards) {
+      if (candidate.orchestratorChatId === chatId) {
+        return {
+          card: candidate,
+          chatTitle: candidate.title,
+          botName: candidate.participants && candidate.participants[0] ? candidate.participants[0].botName : '编排 Bot',
+          state: candidate.lane,
+        }
+      }
+      const participant = (candidate.participants || []).find((row) => row.chatId === chatId)
+      if (participant) {
+        return {
+          card: candidate,
+          chatTitle: `${participant.botName || '下游 Bot'} · ${participant.activityText || candidate.title}`,
+          botName: participant.botName || '下游 Bot',
+          state: candidate.lane,
+        }
+      }
     }
+    return { card: null, chatTitle: chatId, botName: '编排 Bot', state: null }
   }
 
   function getMessages(chatId, url) {
@@ -1686,6 +1884,9 @@
       return avatarPng(segments[2] || 'unknown')
     }
     if (segments[1] === 'worker' && segments[2] && segments[3] === 'transcript' && method === 'GET') {
+      if (scenario === 'v090-worker-error') {
+        return json({ error: 'transcript_unavailable', message: '读取 Worker 进展失败（预览模拟错误）' }, 500)
+      }
       return json(workerTranscriptSample(segments[2], url))
     }
     if (segments[1] === 'chat' && segments[2]) {

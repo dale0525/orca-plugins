@@ -75,6 +75,8 @@ const ICON_PATHS = {
   moon: '<path d="M20.2 14.2A8.4 8.4 0 0 1 9.8 3.8a8.4 8.4 0 1 0 10.4 10.4z"/>',
   auto: '<rect x="3" y="4.5" width="18" height="12.5" rx="2"/><path d="M8 20.5h8"/><path d="M12 17v3.5"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-4.5L5 20"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V7.6a4 4 0 0 1 8 0v2.9"/>',
+  'arrow-up-right': '<path d="M7 17 17 7"/><path d="M8.5 7H17v8.5"/>',
 }
 const FILLED_ICONS = new Set(['warning'])
 
@@ -190,6 +192,9 @@ const state = {
   view: 'board',
   openCardId: null,
   detailPushed: false,
+  expandedWorkers: new Set(),
+  chat: null,
+  worker: null,
   theme: 'system',
   finishingCards: new Set(),
   retryingCards: new Set(),
@@ -337,7 +342,184 @@ function toneFor(seed) {
   return `tone-${hash % 8}`
 }
 
+/* ------------------------------------------------------------------ pure helpers (unit-test seam) */
+function botAvatarRef(avatar) {
+  if (!avatar || typeof avatar !== 'object' || avatar.kind !== 'botAvatar' || !avatar.botId) return null
+  return {
+    botId: String(avatar.botId),
+    fingerprint: avatar.fingerprint ? String(avatar.fingerprint) : '',
+    initials: avatar.fallbackInitials ? String(avatar.fallbackInitials) : '?',
+    tone: avatar.fallbackTone ? String(avatar.fallbackTone) : '',
+  }
+}
+
+function botAvatarUrl(ref) {
+  if (!ref || !ref.botId) return ''
+  const base = `/api/avatar/${encodeURIComponent(ref.botId)}`
+  return ref.fingerprint ? `${base}?v=${encodeURIComponent(ref.fingerprint)}` : base
+}
+
+function avatarIsNegative(botId, cache) {
+  return Boolean(botId) && cache instanceof Set && cache.has(String(botId))
+}
+
+function activeParticipants(participants) {
+  const list = Array.isArray(participants) ? participants : []
+  return list.filter(
+    (p) =>
+      p &&
+      !p.isDelivered &&
+      (p.status === 'working' || p.status === 'needs_you' || p.status === 'blocked' || p.status === 'failed'),
+  )
+}
+
+function flattenActiveWorkers(participants) {
+  const out = []
+  for (const p of Array.isArray(participants) ? participants : []) {
+    if (!p || p.isDelivered) continue
+    for (const w of Array.isArray(p.activeWorkers) ? p.activeWorkers : []) {
+      if (!w || !w.dispatchId) continue
+      out.push({ ...w, ownerBotName: w.ownerBotName || p.botName || '', botId: p.botId || null, botChatId: p.chatId || '' })
+    }
+  }
+  return out
+}
+
+function formatDurationMs(ms) {
+  const total = Math.max(0, Number(ms) || 0)
+  const sec = Math.floor(total / 1000)
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}m`
+  const h = Math.floor(min / 60)
+  const rem = min % 60
+  return rem > 0 ? `${h}h ${rem}m` : `${h}h`
+}
+
+function sessionSwitcherModel(card, current) {
+  const c = card || {}
+  const items = []
+  if (c.orchestratorChatId) {
+    items.push({
+      kind: 'orchestrator',
+      chatId: String(c.orchestratorChatId),
+      botId: c.orchestratorBotId || null,
+      botName: '编排主对话',
+      label: '编排主对话',
+      avatar: c.avatar || null,
+    })
+  }
+  for (const p of activeParticipants(c.participants)) {
+    if (!p.chatId) continue
+    items.push({
+      kind: 'bot',
+      chatId: String(p.chatId),
+      botId: p.botId || null,
+      botName: p.botName || '下游 Bot',
+      label: p.botName || '下游 Bot',
+      avatar: p.avatar || null,
+    })
+  }
+  if (current && current.kind === 'worker' && current.dispatchId) {
+    items.push({
+      kind: 'worker',
+      dispatchId: String(current.dispatchId),
+      chatId: current.ownerChatId ? String(current.ownerChatId) : '',
+      botName: current.ownerBotName || '',
+      label: current.title || 'Worker 进展',
+      avatar: null,
+    })
+  }
+  return items
+}
+
+function needsYouContextPath(chatId, opts) {
+  const options = opts || {}
+  const params = new URLSearchParams()
+  params.set('source', options.source === 'downstream' ? 'downstream' : 'orchestrator')
+  const limit = Number(options.limit)
+  params.set('limit', String(Number.isFinite(limit) && limit > 0 ? Math.min(100, Math.floor(limit)) : 10))
+  if (options.decisionId) params.set('decisionId', String(options.decisionId))
+  return `/api/chat/${encodeURIComponent(String(chatId || ''))}/needs-you-context?${params.toString()}`
+}
+
+function needsYouNextLimit(current) {
+  const value = Number(current)
+  if (!Number.isFinite(value) || value <= 0) return 20
+  return Math.min(100, Math.floor(value) + 20)
+}
+
+function workerTranscriptPath(dispatchId, limit) {
+  const value = Number(limit)
+  const safe = Number.isFinite(value) && value > 0 ? Math.min(100, Math.floor(value)) : 20
+  return `/api/worker/${encodeURIComponent(String(dispatchId || ''))}/transcript?limit=${safe}`
+}
+
+function transcriptViewState(worker) {
+  const w = worker || {}
+  if (w.loading && !w.data) return 'loading'
+  if (w.error && !w.data) return 'error'
+  const entries = w.data && Array.isArray(w.data.entries) ? w.data.entries : []
+  if (entries.length === 0) return 'empty'
+  return 'ready'
+}
+/* ------------------------------------------------------------------ end pure helpers */
+
+const avatarNegativeCache = new Set()
+const avatarDataCache = new Map()
+
+function avatarCacheKey(ref) {
+  return ref ? `${ref.botId}|${ref.fingerprint}` : ''
+}
+
+function hydrateAvatarImages(root = document) {
+  const images = root.querySelectorAll('img.tf-avatar__img[data-avatar-src]')
+  for (const img of images) {
+    if (img instanceof HTMLImageElement) void loadAvatarImage(img)
+  }
+}
+
+async function loadAvatarImage(img) {
+  const src = img.dataset.avatarSrc || ''
+  if (!src) return
+  img.removeAttribute('data-avatar-src')
+  const wrapper = img.closest('.tf-avatar')
+  const botId = wrapper && wrapper.dataset ? wrapper.dataset.avatarBot || '' : ''
+  const key = botId
+  const cached = avatarDataCache.get(src)
+  if (cached) {
+    img.src = cached
+    return
+  }
+  try {
+    const response = await fetch(src, { cache: 'force-cache' })
+    if (!response.ok) throw new Error(`avatar ${response.status}`)
+    const blob = await response.blob()
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(reader.error || new Error('avatar read failed'))
+      reader.readAsDataURL(blob)
+    })
+    if (!dataUrl) throw new Error('avatar empty')
+    avatarDataCache.set(src, dataUrl)
+    if (img.isConnected) img.src = dataUrl
+  } catch {
+    if (key) avatarNegativeCache.add(key)
+    if (img.isConnected) img.remove()
+  }
+}
+
 function avatarHtml(avatar, fallbackName, sizeClass = '') {
+  const size = sizeClass ? ` ${sizeClass}` : ''
+  const ref = botAvatarRef(avatar)
+  if (ref) {
+    const tone = ref.tone || toneFor(fallbackName)
+    if (!avatarIsNegative(ref.botId, avatarNegativeCache)) {
+      return `<span class="tf-avatar tf-avatar--${esc(tone)} tf-avatar--image${size}" title="${esc(fallbackName || ref.initials)}" data-avatar-bot="${esc(ref.botId)}"><span class="tf-avatar__fallback" aria-hidden="true">${esc(ref.initials || '?')}</span><img class="tf-avatar__img" alt="" data-avatar-src="${esc(botAvatarUrl(ref))}"></span>`
+    }
+    return `<span class="tf-avatar tf-avatar--${esc(tone)}${size}" title="${esc(fallbackName || ref.initials)}">${esc(ref.initials || '?')}</span>`
+  }
   let text = '?'
   let tone = toneFor(fallbackName)
   if (avatar && typeof avatar === 'object') {
@@ -346,9 +528,6 @@ function avatarHtml(avatar, fallbackName, sizeClass = '') {
       if (avatar.tone) tone = avatar.tone
     } else if (avatar.kind === 'emoji' && avatar.value) {
       text = avatar.value
-    } else if (avatar.kind === 'botAvatar') {
-      text = avatar.fallbackInitials || '?'
-      if (avatar.fallbackTone) tone = avatar.fallbackTone
     } else if (avatar.kind === 'agent' && avatar.agent) {
       text = String(avatar.agent).slice(0, 1).toUpperCase()
     } else if (avatar.kind === 'mascot') {
@@ -357,7 +536,7 @@ function avatarHtml(avatar, fallbackName, sizeClass = '') {
   } else if (fallbackName) {
     text = String(fallbackName).slice(0, 1)
   }
-  return `<span class="tf-avatar tf-avatar--${esc(tone)}${sizeClass ? ` ${sizeClass}` : ''}" title="${esc(fallbackName || text)}">${esc(text)}</span>`
+  return `<span class="tf-avatar tf-avatar--${esc(tone)}${size}" title="${esc(fallbackName || text)}">${esc(text)}</span>`
 }
 
 function writeDisabled() {
@@ -708,6 +887,33 @@ function renderDisconnectBar() {
 function renderHeader() {
   const header = document.getElementById('app-header')
   if (!header) return
+  header.classList.toggle('app-header--compact', state.view === 'worker')
+  if (state.view === 'chat') {
+    const chat = state.chat
+    const title = chat ? chat.botName || chat.title || '对话' : '对话'
+    header.innerHTML = `
+      <button class="detail-back" type="button" data-action="chat-back" aria-label="返回">${icon('arrow-left', 18)}<span>返回</span></button>
+      <div class="detail-head-main">
+        <h1 class="detail-title" title="${esc(title)}">${esc(title)}</h1>
+        ${chat && chat.closed ? '<span class="status-chip">已关闭</span>' : ''}
+      </div>
+      <button class="icon-btn" type="button" data-action="chat-refresh" aria-label="刷新对话" title="刷新对话">${icon('refresh', 18)}</button>
+    `
+    return
+  }
+  if (state.view === 'worker') {
+    const worker = state.worker
+    const title = worker ? worker.title || worker.ownerBotName || 'Worker 进展' : 'Worker 进展'
+    const loading = Boolean(worker && (worker.loading || worker.refreshing))
+    header.innerHTML = `
+      <button class="detail-back" type="button" data-action="worker-back" aria-label="返回">${icon('arrow-left', 18)}<span>返回</span></button>
+      <div class="detail-head-main"><h1 class="detail-title" title="${esc(title)}">${esc(title)}</h1></div>
+      <button class="worker-refresh" type="button" data-action="worker-refresh" aria-label="刷新进展" title="刷新进展"${loading ? ' disabled' : ''}>
+        ${icon('refresh', 16, loading ? 'tf-spin' : '')}<span>${loading ? '同步中' : '刷新'}</span>
+      </button>
+    `
+    return
+  }
   if (state.view === 'detail') {
     const card = findCard(state.openCardId)
     if (!card) {
@@ -863,12 +1069,70 @@ function renderTodoCard(card) {
   </article>`
 }
 
+const CARD_STATUS_META = {
+  working: { label: '推进中', tone: 'working', dot: 'dot-working', pulse: true },
+  needs_you: { label: '等你拍板', tone: 'confirm', dot: 'dot-confirm' },
+  blocked: { label: '异常阻塞', tone: 'blocked', dot: 'dot-blocked' },
+  failed: { label: '异常阻塞', tone: 'blocked', dot: 'dot-blocked' },
+}
+
+const WORKER_STATE_META = {
+  working: { label: '进行中', dot: 'dot-working', pulse: true },
+  waiting: { label: '等待中', dot: 'dot-idle' },
+  blocked: { label: '阻塞', dot: 'dot-blocked' },
+  failed: { label: '失败', dot: 'dot-danger' },
+  done: { label: '已完成', dot: 'dot-success' },
+}
+
+function cardStatusBadge(status) {
+  const meta = CARD_STATUS_META[status] || { label: FLOW_STATUS_LABEL[status] || status || '状态未知', tone: 'idle', dot: 'dot-idle' }
+  return `<span class="status-badge status-badge--${esc(meta.tone)}"><span class="dot dot--sm ${meta.dot}${meta.pulse ? ' tf-pulse' : ''}"></span><span>${esc(meta.label)}</span></span>`
+}
+
+function workerRowsHtml(workers, card, participant) {
+  const list = Array.isArray(workers) ? workers : []
+  if (list.length === 0) return `<div class="worker-list__empty">暂无活跃 Worker 明细</div>`
+  return list
+    .map((worker) => {
+      const state = WORKER_STATE_META[worker.state] || WORKER_STATE_META.working
+      const owner = worker.ownerBotName && worker.ownerBotName !== participant.botName ? worker.ownerBotName : ''
+      return `<div class="worker-row">
+        <span class="dot dot--sm ${state.dot}${state.pulse ? ' tf-pulse' : ''}"></span>
+        <span class="worker-row__title" title="${esc(worker.title || worker.dispatchId)}">${esc(worker.title || worker.agent || worker.dispatchId)}</span>
+        <span class="worker-row__duration">${esc(formatDurationMs(worker.elapsedMs))}</span>
+        ${owner ? `<span class="worker-row__owner">${esc(owner)}</span>` : ''}
+        <button class="worker-view-btn" type="button" data-action="open-worker" data-dispatch-id="${esc(worker.dispatchId)}" data-card-id="${esc(card.cardId)}" data-owner-chat-id="${esc(worker.focusTarget && worker.focusTarget.chatId ? worker.focusTarget.chatId : participant.chatId || '')}" data-owner-bot-name="${esc(worker.ownerBotName || participant.botName || '')}" aria-label="查看 ${esc(worker.title || worker.dispatchId)} 的只读进展"><span>查看</span><span>↗</span></button>
+      </div>`
+    })
+    .join('')
+}
+
+function botBranchHtml(card, participant) {
+  const key = `${card.cardId}:${participant.chatId}`
+  const expanded = state.expandedWorkers.has(key)
+  const workers = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
+  const count = Number(participant.activeWorkerCount || workers.length || 0)
+  return `<div class="bot-branch">
+    <div class="bot-row" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(participant.chatId || '')}" data-bot-id="${esc(participant.botId || '')}" data-bot-name="${esc(participant.botName || '下游 Bot')}" role="button" tabindex="0">
+      <div class="bot-row__main">
+        ${avatarHtml(participant.avatar, participant.botName, 'tf-avatar--sm')}
+        <span class="bot-row__name">${esc(participant.botName || '下游 Bot')}</span>
+        ${cardStatusBadge(participant.status)}
+      </div>
+      <div class="bot-row__side">
+        ${count > 0 ? `<span class="worker-pill">${count} 个 Worker</span>` : ''}
+        <button class="bot-row__expand${expanded ? ' is-open' : ''}" type="button" data-action="toggle-workers" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(participant.chatId || '')}" aria-expanded="${expanded ? 'true' : 'false'}" aria-label="展开 ${esc(participant.botName || '下游 Bot')} 的 Worker 清单">${icon('chevron-down', 14)}</button>
+      </div>
+    </div>
+    ${expanded ? `<div class="worker-list">${workerRowsHtml(workers, card, participant)}</div>` : ''}
+  </div>`
+}
+
 function renderBoardCard(card) {
   if (card.todo) return renderTodoCard(card)
   const participants = Array.isArray(card.participants) ? card.participants : []
   const lane = card.lane
-  const active = participantSummary(card)
-  const delivered = participants.filter((p) => p.isDelivered)
+  const activeBranches = activeParticipants(participants)
   const project = (card.projects || [])[0]
   const projectMore = (card.projects || []).length > 1 ? ` +${card.projects.length - 1}` : ''
   const time = waitLabel(card)
@@ -876,38 +1140,16 @@ function renderBoardCard(card) {
   const archiving = state.archivingCards.has(card.cardId)
 
   let summaryHtml = ''
-  if (lane === 'needs_confirm') {
-    const text = card.confirmSummary || (active && active.activityText) || card.activityText || '等待你确认'
-    summaryHtml = `<div class="confirm-summary">待确认：${esc(text)}</div>`
-  } else if (lane !== 'done') {
-    if (active && active.status !== 'done') {
-      const tone =
-        active.status === 'blocked' || lane === 'blocked'
-          ? 'blocked'
-          : active.status === 'needs_you'
-            ? 'confirm'
-            : 'working'
-      const workerText = active.activeWorkerCount > 0 ? ` · ${active.activeWorkerCount} 个 Worker 运行中` : ''
-      const text = `${active.botName || '下游 Bot'} · ${FLOW_STATUS_LABEL[active.status] || active.status}${workerText}`
-      summaryHtml = `<div class="downstream-row downstream-row--${tone}" title="${esc(active.activityText || text)}">${avatarHtml(active.avatar, active.botName)}<p class="downstream-row__text">${esc(text)}</p></div>`
-    } else if (card.activityText) {
-      const tone = lane === 'blocked' ? 'blocked' : lane === 'needs_confirm' ? 'confirm' : 'working'
-      summaryHtml = `<div class="downstream-row downstream-row--${tone}"><p class="downstream-row__text">${esc(card.activityText)}</p></div>`
-    }
+  if (activeBranches.length === 0) {
+    const text = lane === 'needs_confirm' ? card.confirmSummary || card.activityText : card.activityText
+    if (text) summaryHtml = `<div class="card-activity" title="${esc(text)}">${esc(text)}</div>`
   }
-
-  const deliveredHtml =
-    delivered.length > 0
-      ? `<button class="delivered-toggle" type="button" data-action="toggle-delivered" aria-expanded="false">${icon('chevron-right', 12)}<span>已交付 ${delivered.length} 项（${esc(delivered.map((p) => p.botName || '下游 Bot').slice(0, 2).join('、'))}${delivered.length > 2 ? ' 等' : ''}）</span></button>
-         <div class="delivered-detail" hidden>${delivered
-           .map((p) => `<div>• ${esc(p.botName || '下游 Bot')}：${esc(p.activityText || '已交付')}</div>`)
-           .join('')}</div>`
-      : ''
+  const branchesHtml = activeBranches.map((participant) => botBranchHtml(card, participant)).join('')
 
   let actionsHtml = ''
   if (lane === 'needs_confirm') {
     actionsHtml = `<div class="card__actions">
-      <button class="btn primary card-action" type="button" data-action="go-decision" data-card-id="${esc(card.cardId)}">去拍板</button>
+      <button class="btn primary card-action" type="button" data-action="go-decision" data-card-id="${esc(card.cardId)}">去审阅</button>
       <button class="btn secondary card-action" type="button" data-action="finish-card" data-card-id="${esc(card.cardId)}" data-write="1"${writeDisabled()}${finishing ? ' disabled' : ''}>${finishing ? '预检中…' : '✓ 完成收尾'}</button>
     </div>`
   } else if (lane === 'done') {
@@ -929,16 +1171,8 @@ function renderBoardCard(card) {
       ${issueChipHtml(card.issueLink)}
       ${time ? `<span class="card__time${lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(time)}</span>` : ''}
     </div>
-    ${
-      participants.length > 0
-        ? `<div class="participants-row"><span class="participants-label">协作</span>${participants
-            .slice(0, 3)
-            .map((p) => avatarHtml(p.avatar, p.botName))
-            .join('')}${participants.length > 3 ? `<span class="avatar-more">+${participants.length - 3}</span>` : ''}</div>`
-        : ''
-    }
+    ${branchesHtml}
     ${summaryHtml}
-    ${deliveredHtml}
     ${cleanupStripHtml(card)}
     ${actionsHtml}
   </article>`
@@ -1016,7 +1250,17 @@ function createDetailState(card) {
       lastPayload: null,
       pollTimer: null,
     },
-    autoScrollPending: true,
+    needsContext: {
+      collapsed: false,
+      source: 'orchestrator',
+      limit: 10,
+      loading: false,
+      loaded: false,
+      error: null,
+      data: null,
+      seq: 0,
+    },
+    autoScrollPending: card.lane !== 'needs_confirm',
   }
 }
 
@@ -1190,6 +1434,75 @@ function renderDecisionForm(form, card, dec) {
   </section>`
 }
 
+function needsContextEntriesHtml(data) {
+  const exp = data && data.explanation
+  if (!exp) return `<div class="empty-inline">暂无选项前说明</div>`
+  const entries = Array.isArray(exp.entries) ? exp.entries : []
+  if (entries.length === 0) {
+    if (exp.fallbackContext) return `<div class="md-body needs-context__md">${renderMarkdown(exp.fallbackContext)}</div>`
+    return `<div class="empty-inline">暂无选项前说明</div>`
+  }
+  return entries
+    .map((entry) => {
+      const role = entry && entry.role === 'user' ? 'user' : 'assistant'
+      const timestamp = entry && entry.timestamp ? `<span class="needs-context__time">${esc(entry.timestamp)}</span>` : ''
+      return `<div class="needs-context__entry is-${role}">${timestamp}<div class="md-body needs-context__md">${renderMarkdown((entry && entry.markdown) || '')}</div></div>`
+    })
+    .join('')
+}
+
+function needsContextHtml(card) {
+  const nc = state.detail && state.detail.needsContext
+  if (!nc) return ''
+  const relevant =
+    card.lane === 'needs_confirm' ||
+    Boolean(card.confirmSummary) ||
+    (card.participants || []).some((participant) => participant && participant.status === 'needs_you') ||
+    nc.loading ||
+    nc.loaded
+  if (!relevant) return ''
+  const data = nc.data
+  const exp = data && data.explanation
+  const needsYouParticipant = (card.participants || []).find((participant) => participant && participant.status === 'needs_you')
+  const sourceBotName = (exp && exp.sourceBotName) || (data && data.downstreamBotName) || (needsYouParticipant && needsYouParticipant.botName) || ''
+  const source = nc.source === 'downstream' ? 'downstream' : 'orchestrator'
+  const tabs = sourceBotName
+    ? `<div class="segmented" role="tablist" aria-label="解释来源切换">
+        <button class="segmented__btn${source === 'orchestrator' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'orchestrator' ? 'true' : 'false'}" data-action="needs-source" data-source="orchestrator">主对话说明</button>
+        <button class="segmented__btn${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream' ? 'true' : 'false'}" data-action="needs-source" data-source="downstream">来源 Bot 原话（${esc(sourceBotName)}）</button>
+      </div>`
+    : ''
+  let bodyHtml = ''
+  if (nc.loading && !nc.loaded) {
+    bodyHtml = `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取选项前说明…</div>`
+  } else if (nc.error) {
+    bodyHtml = `<div class="state-inline is-error">${icon('warning', 14)} 读取选项前说明失败：${esc(nc.error)}</div><button class="btn secondary" type="button" data-action="needs-retry">重试</button>`
+  } else if (!data) {
+    bodyHtml = `<div class="state-inline">暂无选项前说明</div>`
+  } else {
+    const more = exp && exp.hasMore ? `<button class="needs-context__more" type="button" data-action="needs-earlier">展开更早对话 ▾</button>` : ''
+    bodyHtml = `${needsContextEntriesHtml(data)}${more}`
+  }
+  return `<section class="panel needs-context">
+    <button class="panel__head needs-context__head" type="button" data-action="toggle-needs-context" aria-expanded="${nc.collapsed ? 'false' : 'true'}">
+      <span>选项前 Bot 说明</span>
+      <span class="needs-context__toggle">${nc.collapsed ? '展开 ▾' : '收起 ▴'}</span>
+    </button>
+    <div class="needs-context__body"${nc.collapsed ? ' hidden' : ''}>${tabs}${bodyHtml}</div>
+  </section>`
+}
+
+function renderNeedsContext() {
+  const zone = document.getElementById('needs-context-zone')
+  if (!zone) return
+  const card = findCard(state.openCardId)
+  if (!card) {
+    zone.innerHTML = ''
+    return
+  }
+  zone.innerHTML = needsContextHtml(card)
+}
+
 function decisionZoneHtml(card) {
   const dec = state.detail && state.detail.decision
   if (!dec) return ''
@@ -1210,7 +1523,31 @@ function decisionZoneHtml(card) {
     }
     return ''
   }
-  return confirmedBanner + forms.map((form) => renderDecisionForm(form, card, dec)).join('')
+  const activeIndex = Math.max(0, forms.findIndex((form) => form.key === dec.activeKey))
+  const activeForm = forms[activeIndex] || forms[0]
+  dec.activeKey = activeForm.key
+  const switcher =
+    forms.length > 1
+      ? `<div class="decision-switcher" role="group" aria-label="待拍板项切换">
+          <button class="decision-switcher__btn" type="button" data-action="decision-prev" aria-label="上一条待拍板">‹</button>
+          <span class="decision-switcher__count">${activeIndex + 1} / ${forms.length}</span>
+          <button class="decision-switcher__btn" type="button" data-action="decision-next" aria-label="下一条待拍板">›</button>
+        </div>`
+      : ''
+  return confirmedBanner + switcher + renderDecisionForm(activeForm, card, dec)
+}
+
+function switchDecisionForm(step) {
+  if (!state.detail || !state.detail.decision) return
+  const card = findCard(state.openCardId)
+  if (!card) return
+  const dec = state.detail.decision
+  const forms = decisionForms(card, dec)
+  if (forms.length < 2) return
+  const current = Math.max(0, forms.findIndex((form) => form.key === dec.activeKey))
+  const next = (current + step + forms.length) % forms.length
+  dec.activeKey = forms[next].key
+  renderDecisionZone()
 }
 
 function renderDecisionZone() {
@@ -1225,15 +1562,16 @@ function formatMessageText(text) {
   return renderMarkdown(text)
 }
 
-function chatListHtml() {
-  const detail = state.detail
-  if (!detail) return ''
-  const messages = detail.messages
+function messageEntriesHtml(messages, options = {}) {
+  if (!messages) return `<div class="state-inline">正在等待对话数据…</div>`
+  const keyPrefix = options.keyPrefix || 'chat'
+  const expandedTools = options.expandedTools || new Set()
+  const retryAction = options.retryAction || 'refresh-messages'
   if (messages.loading && !messages.loaded) {
     return `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在加载最近对话…</div>`
   }
   if (messages.error) {
-    return `<div class="state-inline is-error">${icon('warning', 14)} 加载对话失败：${esc(messages.error)}</div><button class="btn secondary" type="button" data-action="refresh-messages">重试</button>`
+    return `<div class="state-inline is-error">${icon('warning', 14)} 加载对话失败：${esc(messages.error)}</div><button class="btn secondary" type="button" data-action="${esc(retryAction)}">重试</button>`
   }
   const data = messages.data
   if (!data) return `<div class="state-inline">正在等待对话数据…</div>`
@@ -1253,8 +1591,8 @@ function chatListHtml() {
         return `<div class="chat-row is-${role}"><div class="chat-bubble is-${role}">${formatMessageText(entry.text || '')}</div></div>`
       }
       if (entry.kind === 'tools') {
-        const key = `${detail.cardId}:tools:${index}`
-        const expanded = detail.expandedTools.has(key)
+        const key = `${keyPrefix}:tools:${index}`
+        const expanded = expandedTools.has(key)
         const tools = Array.isArray(entry.tools) ? entry.tools : []
         const allDone = tools.length === 0 || tools.every((tool) => ['done', 'completed', 'success', 'succeeded'].includes(String(tool.state || '').toLowerCase()))
         const label = `✓ 已调用 ${entry.count ?? tools.length} 项工具 · ${allDone ? '全部完成' : '部分进行中'}`
@@ -1272,6 +1610,12 @@ function chatListHtml() {
     })
     .join('')
   return `${limitedHtml}${closedBanner}${rows}`
+}
+
+function chatListHtml() {
+  const detail = state.detail
+  if (!detail) return ''
+  return messageEntriesHtml(detail.messages, { keyPrefix: detail.cardId, expandedTools: detail.expandedTools, retryAction: 'refresh-messages' })
 }
 
 function renderChatSection() {
@@ -1329,13 +1673,14 @@ function renderDetailMain({ preserveScroll = true } = {}) {
                       ? 'dot-success'
                       : 'dot-idle'
             const statusText = `${FLOW_STATUS_LABEL[status] || status}${p.activeWorkerCount > 0 ? ` · ${p.activeWorkerCount} Worker` : ''}`
-            return `<div class="downstream-item" title="${esc(p.activityText || '')}">
+            return `<div class="downstream-item" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(p.chatId || '')}" data-bot-id="${esc(p.botId || '')}" data-bot-name="${esc(p.botName || '下游 Bot')}" role="button" tabindex="0" title="${esc(p.activityText || '')}">
               <div class="downstream-item__main">
                 <span class="dot dot--sm ${dotClass}"></span>
-                ${avatarHtml(p.avatar, p.botName)}
+                ${avatarHtml(p.avatar, p.botName, 'tf-avatar--sm')}
                 <span class="downstream-item__name">${esc(p.botName || '下游 Bot')}</span>
               </div>
               <span class="downstream-item__status ${tone}">${esc(statusText)}</span>
+              <span class="downstream-item__go">${icon('chevron-right', 14)}</span>
             </div>`
           })
           .join('')
@@ -1348,7 +1693,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     <span class="card__time${card.lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(waitLabel(card))}</span>
   </div>`
 
-  const html = `<div class="detail-scroll tf-scroll" id="detail-scroll">
+  const html = `<div class="detail-scroll tf-scroll${card.lane === 'needs_confirm' ? ' has-decision' : ''}" id="detail-scroll">
     <p class="detail-title-text">${esc(card.title)}</p>
     ${metaHtml}
     ${cleanupStripHtml(card)}
@@ -1359,6 +1704,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
       </button>
       <div class="downstream-list" id="downstream-list"${detail.downstreamOpen ? '' : ' hidden'}>${downstreamRows}</div>
     </section>
+    <div id="needs-context-zone">${needsContextHtml(card)}</div>
     <div id="decision-zone">${decisionZoneHtml(card)}</div>
     <section class="chat-section" id="chat-section">
       <div class="chat-head"><h3>最近对话</h3></div>
@@ -1385,32 +1731,63 @@ function renderDetailMain({ preserveScroll = true } = {}) {
 function renderFooter() {
   const footer = document.getElementById('detail-footer')
   if (!footer) return
-  if (state.view !== 'detail') {
-    footer.hidden = true
-    footer.innerHTML = ''
-    footer.dataset.signature = ''
-    return
-  }
-  const card = findCard(state.openCardId)
-  const chatId = state.detail ? state.detail.chatId : card ? card.orchestratorChatId : ''
-  if (!card || !chatId) {
-    footer.hidden = true
-    footer.innerHTML = ''
-    footer.dataset.signature = ''
-    return
-  }
-  const signature = `${card.cardId}:${chatId}`
-  if (footer.dataset.signature === signature && footer.innerHTML) {
+  if (state.view === 'detail') {
+    const card = findCard(state.openCardId)
+    const chatId = state.detail ? state.detail.chatId : card ? card.orchestratorChatId : ''
+    if (!card || !chatId) {
+      footer.hidden = true
+      footer.innerHTML = ''
+      footer.dataset.signature = ''
+      return
+    }
+    const signature = `detail:${card.cardId}:${chatId}`
+    if (footer.dataset.signature === signature && footer.innerHTML) {
+      updateFooterState()
+      return
+    }
+    footer.hidden = false
+    footer.dataset.signature = signature
+    footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
+      <input class="followup-input" id="followup-input" type="text" placeholder="给编排助手发追问或指令…" value="${esc(state.detail.followupText || '')}" aria-label="给编排助手发追问或指令">
+      <button class="followup-send" type="submit" data-write="1">发送</button>
+    </form>`
     updateFooterState()
     return
   }
-  footer.hidden = false
-  footer.dataset.signature = signature
-  footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
-    <input class="followup-input" id="followup-input" type="text" placeholder="给编排助手发追问或指令…" value="${esc(state.detail.followupText || '')}" aria-label="给编排助手发追问或指令">
-    <button class="followup-send" type="submit" data-write="1">发送</button>
-  </form>`
-  updateFooterState()
+  if (state.view === 'chat' && state.chat && state.chat.chatId) {
+    const chat = state.chat
+    const signature = `chat:${chat.chatId}`
+    if (footer.dataset.signature === signature && footer.querySelector('#followup-form')) {
+      updateFooterState()
+      return
+    }
+    footer.hidden = false
+    footer.dataset.signature = signature
+    footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
+      <input class="followup-input" id="followup-input" type="text" placeholder="给 ${esc(chat.botName || '下游 Bot')} 发追问…" value="${esc(chat.followupText || '')}" aria-label="给 ${esc(chat.botName || '下游 Bot')} 发追问">
+      <button class="followup-send" type="submit" data-write="1">发送</button>
+    </form>`
+    updateFooterState()
+    return
+  }
+  if (state.view === 'worker' && state.worker) {
+    const worker = state.worker
+    const signature = `worker:${worker.dispatchId}:${worker.ownerChatId}:${worker.ownerBotName}`
+    if (footer.dataset.signature !== signature || !footer.querySelector('.worker-jump')) {
+      footer.hidden = false
+      footer.dataset.signature = signature
+      const owner = worker.ownerBotName ? `（${worker.ownerBotName}）` : ''
+      footer.innerHTML = `<div class="worker-footer">
+        <button class="worker-jump" type="button" data-action="worker-jump"${worker.ownerChatId ? '' : ' disabled'}>
+          <span>前往所属 Bot 对话${esc(owner)}</span><span aria-hidden="true">↗</span>
+        </button>
+      </div>`
+    }
+    return
+  }
+  footer.hidden = true
+  footer.innerHTML = ''
+  footer.dataset.signature = ''
 }
 
 function updateFooterState() {
@@ -1418,16 +1795,145 @@ function updateFooterState() {
   if (!form) return
   const input = document.getElementById('followup-input')
   const button = form.querySelector('.followup-send')
-  const closed = Boolean(state.detail && state.detail.messages.data && state.detail.messages.data.closed)
-  const disabled = state.disconnected || closed || Boolean(state.detail && state.detail.sending)
+  const holder = state.view === 'chat' ? state.chat : state.view === 'detail' ? state.detail : null
+  if (!holder) return
+  const closed = Boolean(holder.messages && holder.messages.data && holder.messages.data.closed)
+  const disabled = state.disconnected || closed || Boolean(holder.sending)
+  const name = state.view === 'chat' ? (state.chat.botName || '下游 Bot') : '编排助手'
   if (input) {
     input.disabled = disabled
-    input.placeholder = closed ? '该会话已关闭，仅支持查看历史' : '给编排助手发追问或指令…'
+    input.placeholder = closed
+      ? '该会话已关闭，仅支持查看历史'
+      : state.view === 'chat'
+        ? `给 ${name} 发追问…`
+        : `给 ${name} 发追问或指令…`
   }
   if (button) {
     button.disabled = disabled
-    button.textContent = state.detail && state.detail.sending ? '发送中…' : '发送'
+    button.textContent = holder.sending ? '发送中…' : '发送'
   }
+}
+
+/* ------------------------------------------------------------------ rendering: bot chat & worker */
+
+function sessionSwitcherHtml(card, current) {
+  if (!card) return ''
+  const model = sessionSwitcherModel(card, current && current.kind === 'worker' ? current : null)
+  if (model.length === 0) return ''
+  const pills = model
+    .map((item) => {
+      const active = Boolean(
+        current && item.kind === current.kind && (item.kind === 'worker' ? item.dispatchId === current.dispatchId : item.chatId === current.chatId),
+      )
+      if (item.kind === 'worker') {
+        return `<button class="session-pill${active ? ' is-active' : ''}" type="button" data-action="open-worker" data-card-id="${esc(card.cardId)}" data-dispatch-id="${esc(item.dispatchId)}" data-owner-chat-id="${esc(item.chatId)}" data-owner-bot-name="${esc(item.botName)}" data-title="${esc(item.label)}"><span class="dot dot--sm dot-working tf-pulse"></span><span>${esc(item.label)}</span></button>`
+      }
+      return `<button class="session-pill${active ? ' is-active' : ''}" type="button" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(item.chatId)}" data-bot-id="${esc(item.botId || '')}" data-bot-name="${esc(item.botName)}">${item.kind === 'bot' && item.avatar ? avatarHtml(item.avatar, item.botName, 'tf-avatar--xs') : ''}<span>${esc(item.label)}</span></button>`
+    })
+    .join('')
+  return `<nav class="session-switcher" aria-label="会话切换">${pills}</nav>`
+}
+
+function renderChatView() {
+  const root = document.getElementById('view-root')
+  if (!root) return
+  const chat = state.chat
+  if (!chat) {
+    root.innerHTML = `<div class="state-panel"><span class="state-panel__icon">${icon('warning', 20)}</span><h2 class="state-panel__title">对话不存在</h2><button class="btn primary" type="button" data-action="back">返回看板</button></div>`
+    return
+  }
+  const card = findCard(chat.cardId)
+  const switcher = sessionSwitcherHtml(card, { kind: 'bot', chatId: chat.chatId })
+  root.innerHTML = `<div class="chat-page tf-scroll" id="chat-scroll">
+    ${switcher}
+    <div class="chat-page__head">
+      <span class="chat-page__bot">${esc(chat.botName || '下游 Bot')}</span>
+      ${chat.title ? `<span class="chat-page__title" title="${esc(chat.title)}">${esc(chat.title)}</span>` : ''}
+    </div>
+    <div class="chat-list" id="chat-list">${messageEntriesHtml(chat.messages, { keyPrefix: chat.chatId, expandedTools: chat.expandedTools, retryAction: 'chat-refresh' })}</div>
+  </div>`
+  const scroller = document.getElementById('chat-scroll')
+  hydrateAvatarImages(root)
+  if (scroller && chat.autoScrollPending) scroller.scrollTop = scroller.scrollHeight
+  chat.autoScrollPending = false
+  updateFooterState()
+}
+
+function renderChatMessages() {
+  const list = document.getElementById('chat-list')
+  if (!list || !state.chat) return
+  list.innerHTML = messageEntriesHtml(state.chat.messages, { keyPrefix: state.chat.chatId, expandedTools: state.chat.expandedTools, retryAction: 'chat-refresh' })
+  updateFooterState()
+}
+
+function workerStatusText(worker) {
+  const data = worker && worker.data
+  if (!data || !data.status) return ''
+  const status = data.status
+  const stateLabel = WORKER_STATE_META[status.state] ? WORKER_STATE_META[status.state].label : status.state || ''
+  const elapsed = status.elapsedMs !== undefined && status.elapsedMs !== null ? `已运行 ${formatDurationMs(status.elapsedMs)}` : ''
+  const bits = [stateLabel, elapsed].filter(Boolean)
+  return bits.join(' · ')
+}
+
+function workerEntriesHtml(worker) {
+  const data = worker && worker.data
+  const entries = data && Array.isArray(data.entries) ? data.entries : []
+  if (entries.length === 0) return `<div class="worker-empty">暂无进展输出</div>`
+  return entries
+    .map((entry) => {
+      if (!entry || !entry.kind) return ''
+      if (entry.kind === 'tool') {
+        const stamp = entry.timestamp ? `<span class="worker-entry__time">${esc(entry.timestamp)}</span>` : ''
+        return `<div class="worker-entry worker-entry--tool">${stamp}<code class="worker-entry__code">${esc(entry.label || entry.text || '工具调用')}</code></div>`
+      }
+      const role = entry.role === 'user' ? 'user' : entry.role === 'system' ? 'system' : 'assistant'
+      const stamp = entry.timestamp ? `<span class="worker-entry__time">${esc(entry.timestamp)}</span>` : ''
+      return `<div class="worker-entry worker-entry--${role}">${stamp}<div class="md-body worker-entry__md">${renderMarkdown(entry.text || '')}</div></div>`
+    })
+    .join('')
+}
+
+function renderWorkerView() {
+  const root = document.getElementById('view-root')
+  if (!root) return
+  const worker = state.worker
+  if (!worker) {
+    root.innerHTML = `<div class="state-panel"><span class="state-panel__icon">${icon('warning', 20)}</span><h2 class="state-panel__title">Worker 进展不存在</h2><button class="btn primary" type="button" data-action="back">返回看板</button></div>`
+    return
+  }
+  const card = findCard(worker.cardId)
+  const switcher = sessionSwitcherHtml(card, {
+    kind: 'worker',
+    dispatchId: worker.dispatchId,
+    ownerChatId: worker.ownerChatId,
+    ownerBotName: worker.ownerBotName,
+    title: worker.title,
+  })
+  const viewState = transcriptViewState(worker)
+  let bodyHtml = ''
+  if (viewState === 'loading') {
+    bodyHtml = `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取 Worker 进展…</div>`
+  } else if (viewState === 'error') {
+    bodyHtml = `<div class="state-panel worker-error"><span class="state-panel__icon">${icon('warning', 20)}</span><h2 class="state-panel__title">读取 Worker 进展失败</h2><p class="state-panel__hint">${esc(worker.error || '无法读取该 Worker 的只读进展')}</p><button class="btn primary" type="button" data-action="worker-retry">重试</button></div>`
+  } else if (viewState === 'empty') {
+    bodyHtml = `<div class="worker-empty">暂无进展输出</div>`
+  } else {
+    const truncated = worker.data && worker.data.truncated
+    const more =
+      truncated && Number(worker.limit) < 100
+        ? `<button class="worker-more" type="button" data-action="worker-more">仅显示最近 ${Array.isArray(worker.data.entries) ? worker.data.entries.length : 0} 条，加载更多</button>`
+        : truncated
+          ? `<div class="worker-truncated">已达展开上限，仅显示最近部分进展</div>`
+          : ''
+    bodyHtml = `<div class="worker-timeline">${workerEntriesHtml(worker)}</div>${more}`
+  }
+  root.innerHTML = `<div class="worker-page tf-scroll" id="worker-scroll">
+    ${switcher}
+    <div class="worker-banner">${icon('lock', 14)}<span>Worker 实时进展（只读）</span><span class="worker-banner__meta">${esc(workerStatusText(worker) || '等待同步')}</span></div>
+    ${bodyHtml}
+  </div>`
+  hydrateAvatarImages(root)
 }
 
 /* ------------------------------------------------------------------ rendering: drawers */
@@ -2031,7 +2537,10 @@ function cleanupModalHtml(modal) {
 
 function renderView() {
   if (state.view === 'detail') renderDetailMain({ preserveScroll: true })
+  else if (state.view === 'chat') renderChatView()
+  else if (state.view === 'worker') renderWorkerView()
   else renderBoard()
+  hydrateAvatarImages()
 }
 
 function renderApp() {
@@ -2046,8 +2555,19 @@ function renderApp() {
 function updateUrl({ push = false } = {}) {
   const url = new URL(location.href)
   url.searchParams.delete('open')
+  for (const key of ['card', 'chat', 'dispatch', 'worker-owner-chat', 'worker-owner-bot', 'worker-title']) {
+    url.searchParams.delete(key)
+  }
   if (state.view === 'detail' && state.openCardId) url.searchParams.set('card', state.openCardId)
-  else url.searchParams.delete('card')
+  else if (state.view === 'chat' && state.chat) {
+    url.searchParams.set('card', state.chat.cardId)
+    if (state.chat.chatId) url.searchParams.set('chat', state.chat.chatId)
+  } else if (state.view === 'worker' && state.worker) {
+    url.searchParams.set('card', state.worker.cardId)
+    url.searchParams.set('dispatch', state.worker.dispatchId)
+    if (state.worker.ownerChatId) url.searchParams.set('worker-owner-chat', state.worker.ownerChatId)
+    if (state.worker.ownerBotName) url.searchParams.set('worker-owner-bot', state.worker.ownerBotName)
+  }
   if (state.lane) url.searchParams.set('lane', state.lane)
   const next = url.pathname + url.search
   const current = location.pathname + location.search
@@ -2063,6 +2583,8 @@ function showBoard({ updateUrl: update = true } = {}) {
   state.openCardId = null
   state.detailPushed = false
   state.detail = null
+  state.chat = null
+  state.worker = null
   renderApp()
   if (update) updateUrl({ push: false })
 }
@@ -2077,6 +2599,8 @@ function showDetail(cardId, { push = false, initial = false } = {}) {
   state.view = 'detail'
   state.openCardId = cardId
   state.detail = createDetailState(card)
+  state.chat = null
+  state.worker = null
   state.detailPushed = !initial
   renderApp()
   if (push) updateUrl({ push: true })
@@ -2101,9 +2625,91 @@ async function openIssueChat(chatId) {
   showToast('处理中的编排会话尚未出现在看板，请稍后刷新查看')
 }
 
+function showBotChat(cardId, chatId, botName, botId, { push = false, from = null } = {}) {
+  const card = findCard(cardId)
+  if (!card) {
+    showToast('找不到该任务')
+    return
+  }
+  if (!chatId) {
+    showToast('该 Bot 暂无可用会话')
+    return
+  }
+  const fromView = from || (state.view === 'detail' ? 'detail' : 'board')
+  stopDecisionPoll()
+  state.view = 'chat'
+  state.openCardId = cardId
+  state.worker = null
+  state.chat = {
+    cardId,
+    chatId: String(chatId),
+    botId: botId || null,
+    botName: botName || '下游 Bot',
+    title: '',
+    from: fromView,
+    followupText: '',
+    sending: false,
+    messages: { loading: false, loaded: false, error: null, data: null },
+    messagesSeq: 0,
+    expandedTools: new Set(),
+    autoScrollPending: true,
+  }
+  renderApp()
+  if (push) updateUrl({ push: true })
+  else updateUrl({ push: false })
+  void loadChatMessages({ autoScroll: true })
+}
+
+function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', title = '', push = false } = {}) {
+  const card = findCard(cardId)
+  if (!card) {
+    showToast('找不到所属任务')
+    return
+  }
+  if (!dispatchId) {
+    showToast('找不到该 Worker')
+    return
+  }
+  state.view = 'worker'
+  state.openCardId = cardId
+  state.chat = null
+  state.worker = {
+    dispatchId: String(dispatchId),
+    cardId,
+    ownerChatId: ownerChatId || '',
+    ownerBotName: ownerBotName || '',
+    title: title || '',
+    limit: 20,
+    loading: true,
+    refreshing: false,
+    loaded: false,
+    error: null,
+    data: null,
+    seq: 0,
+  }
+  renderApp()
+  if (push) updateUrl({ push: true })
+  else updateUrl({ push: false })
+  void loadWorkerTranscript()
+}
+
 function goBack() {
   stopDecisionPoll()
-  if (state.view !== 'detail') return
+  if (state.view === 'chat' && state.chat && state.chat.from === 'detail') {
+    showDetail(state.chat.cardId, { push: false, initial: true })
+    return
+  }
+  if (state.view === 'worker') {
+    const card = state.worker ? findCard(state.worker.cardId) : null
+    if (card) {
+      showDetail(card.cardId, { push: false, initial: true })
+      return
+    }
+  }
+  if (state.view !== 'detail') {
+    showBoard({ updateUrl: true })
+    return
+  }
   if (state.detailPushed) {
     history.back()
     return
@@ -2116,7 +2722,17 @@ window.addEventListener('popstate', () => {
   const lane = params.get('lane')
   if (LANES.includes(lane)) state.lane = lane
   const cardId = params.get('card')
-  if (cardId && findCard(cardId)) {
+  const chatId = params.get('chat')
+  const dispatchId = params.get('dispatch')
+  if (cardId && chatId) {
+    showBotChat(cardId, chatId, '', '', { from: 'board' })
+  } else if (cardId && dispatchId) {
+    showWorker(dispatchId, {
+      cardId,
+      ownerChatId: params.get('worker-owner-chat') || '',
+      ownerBotName: params.get('worker-owner-bot') || '',
+    })
+  } else if (cardId && findCard(cardId)) {
     showDetail(cardId, { push: false, initial: true })
   } else {
     showBoard({ updateUrl: false })
@@ -2129,7 +2745,168 @@ async function loadDetailData() {
   if (state.view !== 'detail' || !state.detail) return
   const card = findCard(state.detail.cardId)
   if (!card) return
-  await Promise.all([loadMessages({ autoScroll: true }), loadDecision()])
+  await Promise.all([
+    loadMessages({ autoScroll: card.lane !== 'needs_confirm' }),
+    loadDecision(),
+    loadNeedsContext(),
+  ])
+}
+
+async function loadNeedsContext({ silent = false } = {}) {
+  if (state.view !== 'detail' || !state.detail) return
+  const detail = state.detail
+  const card = findCard(detail.cardId)
+  if (!card) return
+  const nc = detail.needsContext
+  const relevant =
+    card.lane === 'needs_confirm' ||
+    Boolean(card.confirmSummary) ||
+    (card.participants || []).some((participant) => participant && participant.status === 'needs_you') ||
+    nc.loaded
+  if (!relevant || !detail.chatId) {
+    nc.loaded = true
+    renderNeedsContext()
+    return
+  }
+  const seq = ++nc.seq
+  if (!silent) {
+    nc.loading = true
+    nc.error = null
+    renderNeedsContext()
+  }
+  try {
+    const data = await api(needsYouContextPath(detail.chatId, { source: nc.source, limit: nc.limit }), { timeout: 10000 })
+    if (state.view !== 'detail' || state.detail !== detail || seq !== nc.seq) return
+    nc.data = data
+    nc.loading = false
+    nc.loaded = true
+    nc.error = null
+    renderNeedsContext()
+  } catch (error) {
+    if (state.view !== 'detail' || state.detail !== detail || seq !== nc.seq) return
+    nc.loading = false
+    nc.loaded = true
+    nc.error = error.message
+    renderNeedsContext()
+    if (error.status === 0) noteFailure()
+  }
+}
+
+async function loadChatMessages({ autoScroll = false } = {}) {
+  if (state.view !== 'chat' || !state.chat) return
+  const chat = state.chat
+  const seq = ++chat.messagesSeq
+  chat.messages.loading = true
+  chat.messages.error = null
+  renderChatMessages()
+  try {
+    const data = await api(`/api/chat/${encodeURIComponent(chat.chatId)}/messages?limit=50`, { timeout: 10000 })
+    if (state.view !== 'chat' || state.chat !== chat || seq !== chat.messagesSeq) return
+    chat.messages = { loading: false, loaded: true, error: null, data }
+    if (data && data.botName && chat.botName === '下游 Bot') chat.botName = data.botName
+    if (data && data.chatTitle) chat.title = data.chatTitle
+    renderChatMessages()
+    renderHeader()
+    if (autoScroll) {
+      chat.autoScrollPending = true
+      const scroller = document.getElementById('chat-scroll')
+      if (scroller) scroller.scrollTop = scroller.scrollHeight
+      chat.autoScrollPending = false
+    }
+  } catch (error) {
+    if (state.view !== 'chat' || state.chat !== chat || seq !== chat.messagesSeq) return
+    chat.messages = { loading: false, loaded: true, error: error.message, data: null }
+    renderChatMessages()
+    if (error.status === 0) noteFailure()
+  }
+}
+
+async function sendChatFollowup() {
+  if (state.disconnected) {
+    showToast('与电脑 Orca 连接中断，正在重连…')
+    return
+  }
+  const chat = state.chat
+  if (!chat || chat.sending) return
+  const text = (chat.followupText || '').trim()
+  if (!text) {
+    showToast('请输入追问内容')
+    return
+  }
+  if (chat.messages.data && chat.messages.data.closed) {
+    showToast('该会话已关闭，仅支持查看历史')
+    return
+  }
+  chat.sending = true
+  updateFooterState()
+  const clientRequestId = `mobile-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    await api(`/api/chat/${encodeURIComponent(chat.chatId)}/send`, {
+      method: 'POST',
+      body: { text, clientRequestId },
+      timeout: 20000,
+    })
+    noteSuccess()
+    chat.sending = false
+    chat.followupText = ''
+    const input = document.getElementById('followup-input')
+    if (input) input.value = ''
+    updateFooterState()
+    showToast('已发送追问')
+    await loadChatMessages({ autoScroll: true })
+    setTimeout(() => {
+      if (state.view === 'chat' && state.chat === chat) void loadChatMessages({ autoScroll: true })
+    }, 1200)
+  } catch (error) {
+    chat.sending = false
+    updateFooterState()
+    if (error.status === 0) noteFailure()
+    if (error.status === 409 && error.code === 'chat_closed') {
+      if (chat.messages.data) chat.messages.data.closed = true
+      updateFooterState()
+      renderChatMessages()
+      showToast('该会话已关闭，仅支持查看历史')
+    } else if (error.status === 409 && error.code === 'send_in_flight') {
+      showToast('上一条消息仍在发送中，请稍候')
+    } else {
+      showToast(`发送失败：${error.message}`)
+    }
+  }
+}
+
+async function loadWorkerTranscript({ more = false } = {}) {
+  if (state.view !== 'worker' || !state.worker) return
+  const worker = state.worker
+  if (more) worker.limit = Math.min(100, Number(worker.limit || 20) + 20)
+  const seq = ++worker.seq
+  if (worker.data) worker.refreshing = true
+  else worker.loading = true
+  worker.error = null
+  renderWorkerView()
+  renderHeader()
+  try {
+    const data = await api(workerTranscriptPath(worker.dispatchId, worker.limit), { timeout: 10000 })
+    if (state.view !== 'worker' || state.worker !== worker || seq !== worker.seq) return
+    worker.data = data
+    worker.loading = false
+    worker.refreshing = false
+    worker.loaded = true
+    worker.error = null
+    if (data && data.title && (!worker.title || worker.title === 'Worker 进展')) worker.title = data.title
+    if (data && data.ownerBotName && !worker.ownerBotName) worker.ownerBotName = data.ownerBotName
+    if (data && data.ownerChatId && !worker.ownerChatId) worker.ownerChatId = data.ownerChatId
+    renderWorkerView()
+    renderHeader()
+    renderFooter()
+  } catch (error) {
+    if (state.view !== 'worker' || state.worker !== worker || seq !== worker.seq) return
+    worker.loading = false
+    worker.refreshing = false
+    worker.error = error.message
+    renderWorkerView()
+    renderHeader()
+    if (error.status === 0) noteFailure()
+  }
 }
 
 async function loadMessages({ autoScroll = false } = {}) {
@@ -3110,16 +3887,90 @@ function handleClick(event) {
       if (card && !card.todo) showDetail(cardId, { push: true })
       return
     }
-    case 'toggle-delivered': {
-      const card = actionEl.closest('.card')
-      if (!card) return
-      const detail = card.querySelector('.delivered-detail')
-      if (!detail) return
-      const expanded = actionEl.getAttribute('aria-expanded') === 'true'
-      actionEl.setAttribute('aria-expanded', expanded ? 'false' : 'true')
-      detail.hidden = expanded
+    case 'open-bot-chat': {
+      const cardId = actionEl.dataset.cardId
+      const chatId = actionEl.dataset.chatId
+      const botName = actionEl.dataset.botName || ''
+      const botId = actionEl.dataset.botId || null
+      if (cardId && chatId) showBotChat(cardId, chatId, botName, botId, { push: true })
       return
     }
+    case 'toggle-workers': {
+      const cardId = actionEl.dataset.cardId
+      const chatId = actionEl.dataset.chatId
+      if (!cardId || !chatId) return
+      const key = `${cardId}:${chatId}`
+      if (state.expandedWorkers.has(key)) state.expandedWorkers.delete(key)
+      else state.expandedWorkers.add(key)
+      renderView()
+      return
+    }
+    case 'open-worker': {
+      const dispatchId = actionEl.dataset.dispatchId
+      const cardId = actionEl.dataset.cardId
+      if (dispatchId && cardId) {
+        showWorker(dispatchId, {
+          cardId,
+          ownerChatId: actionEl.dataset.ownerChatId || '',
+          ownerBotName: actionEl.dataset.ownerBotName || '',
+          title: actionEl.dataset.title || '',
+          push: true,
+        })
+      }
+      return
+    }
+    case 'chat-back':
+      goBack()
+      return
+    case 'chat-refresh':
+      void loadChatMessages({ autoScroll: true })
+      return
+    case 'worker-back':
+      goBack()
+      return
+    case 'worker-refresh':
+      void loadWorkerTranscript()
+      return
+    case 'worker-retry':
+      void loadWorkerTranscript()
+      return
+    case 'worker-more':
+      void loadWorkerTranscript({ more: true })
+      return
+    case 'worker-jump': {
+      const worker = state.worker
+      if (worker && worker.ownerChatId && worker.cardId) {
+        showBotChat(worker.cardId, worker.ownerChatId, worker.ownerBotName || '所属 Bot', null, { push: true, from: 'detail' })
+      }
+      return
+    }
+    case 'toggle-needs-context': {
+      if (!state.detail) return
+      state.detail.needsContext.collapsed = !state.detail.needsContext.collapsed
+      renderNeedsContext()
+      return
+    }
+    case 'needs-source': {
+      if (!state.detail) return
+      const source = actionEl.dataset.source === 'downstream' ? 'downstream' : 'orchestrator'
+      const nc = state.detail.needsContext
+      if (nc.source === source) return
+      nc.source = source
+      nc.limit = 10
+      nc.loaded = false
+      void loadNeedsContext()
+      return
+    }
+    case 'needs-earlier': {
+      if (!state.detail) return
+      const nc = state.detail.needsContext
+      nc.limit = needsYouNextLimit(nc.limit)
+      void loadNeedsContext()
+      return
+    }
+    case 'needs-retry':
+      void loadNeedsContext()
+      return
     case 'toggle-downstream': {
       if (!state.detail) return
       state.detail.downstreamOpen = !state.detail.downstreamOpen
@@ -3243,6 +4094,12 @@ function handleClick(event) {
     case 'refresh-decision':
       void refreshDecision()
       return
+    case 'decision-prev':
+      switchDecisionForm(-1)
+      return
+    case 'decision-next':
+      switchDecisionForm(1)
+      return
     case 'refresh-messages':
       void loadMessages({ autoScroll: true })
       return
@@ -3336,7 +4193,8 @@ function handleInput(event) {
     return
   }
   if (target.id === 'followup-input' && target instanceof HTMLInputElement) {
-    if (state.detail) state.detail.followupText = target.value
+    if (state.view === 'chat' && state.chat) state.chat.followupText = target.value
+    else if (state.detail) state.detail.followupText = target.value
     return
   }
   if (target.dataset.modalField && state.modal && state.modal.type === 'todo') {
@@ -3352,8 +4210,25 @@ function handleSubmit(event) {
   if (!(form instanceof HTMLFormElement)) return
   if (form.id === 'followup-form') {
     event.preventDefault()
-    void sendFollowup()
+    if (state.view === 'chat') void sendChatFollowup()
+    else void sendFollowup()
   }
+}
+
+function handleAvatarError(event) {
+  const target = event.target
+  if (!(target instanceof HTMLImageElement)) return
+  if (!target.classList.contains('tf-avatar__img')) return
+  const wrapper = target.closest('.tf-avatar')
+  const botId = wrapper && wrapper.dataset ? wrapper.dataset.avatarBot : ''
+  if (botId) avatarNegativeCache.add(String(botId))
+  if (target.parentElement) target.remove()
+}
+
+function handleAvatarLoad(event) {
+  const target = event.target
+  if (!(target instanceof HTMLImageElement)) return
+  if (target.classList.contains('tf-avatar__img')) target.parentElement?.classList.add('is-loaded')
 }
 
 function handleKeydown(event) {
@@ -3422,6 +4297,39 @@ function handleInitialOpen() {
       renderApp()
       updateUrl({ push: false })
     }
+  } else if (open === 'bot-chat') {
+    const card = (cardParam && findCard(cardParam)) || pickCardForOpen('in_progress')
+    if (!card) {
+      renderApp()
+      return
+    }
+    const wanted = params.get('chat') || ''
+    const participants = activeParticipants(card.participants)
+    const target = participants.find((participant) => participant.chatId === wanted) || participants[0] || null
+    const chatId = wanted || (target && target.chatId) || card.orchestratorChatId
+    const botName = target ? target.botName : '编排主对话'
+    const botId = target ? target.botId : card.orchestratorBotId
+    showBotChat(card.cardId, chatId, botName, botId, { from: 'board' })
+  } else if (open === 'worker') {
+    const card = (cardParam && findCard(cardParam)) || pickCardForOpen('in_progress')
+    if (!card) {
+      renderApp()
+      return
+    }
+    const dispatchId = params.get('dispatch') || ''
+    if (!dispatchId) {
+      renderApp()
+      return
+    }
+    const participants = activeParticipants(card.participants)
+    const target = participants.find((participant) => (participant.activeWorkers || []).some((worker) => worker.dispatchId === dispatchId)) || participants[0] || null
+    const workerEntry = target ? (target.activeWorkers || []).find((worker) => worker.dispatchId === dispatchId) : null
+    showWorker(dispatchId, {
+      cardId: card.cardId,
+      ownerChatId: params.get('worker-owner-chat') || (workerEntry && workerEntry.focusTarget && workerEntry.focusTarget.chatId) || (target && target.chatId) || '',
+      ownerBotName: params.get('worker-owner-bot') || (workerEntry && workerEntry.ownerBotName) || (target && target.botName) || '',
+      title: params.get('worker-title') || (workerEntry && workerEntry.title) || '',
+    })
   } else if (open === 'cleanup') {
     const cards = cardsOfSnapshot()
     const lookingCard = cards.find(
@@ -3501,6 +4409,8 @@ function setupListeners() {
   document.addEventListener('input', handleInput)
   document.addEventListener('submit', handleSubmit)
   document.addEventListener('keydown', handleKeydown)
+  document.addEventListener('error', handleAvatarError, true)
+  document.addEventListener('load', handleAvatarLoad, true)
   document.addEventListener('visibilitychange', () => {
     void onVisibilityChange()
   })
