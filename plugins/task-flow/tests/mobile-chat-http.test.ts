@@ -1835,6 +1835,13 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
           agent: 'pi',
           workspace: 'wt-orphan::/repo/.worktrees/orphan',
         },
+        {
+          dispatchId: 'ctx_intruder',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'pi',
+          workspace: 'wt-intruder::/repo/.worktrees/intruder',
+        },
       )
       state.workerDetails.ctx_keep = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
       state.chatsByBot['bot-pm']!.push(
@@ -1845,8 +1852,20 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
           home: false,
           closed: true,
         },
+        {
+          id: 'chat-intruder',
+          title: '其他 board 且无 detail 的 chat',
+          lastActivityAt: NOW - 8000,
+          home: false,
+          closed: true,
+        },
       )
-      state.bindings.push({ sessionId: 'chat-root', targetChatId: 'chat-pm-orphan', status: 'active' })
+      state.bindings.push({
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm-orphan',
+        targetAddress: 'wt-orphan::/repo/.worktrees/orphan',
+        status: 'active',
+      })
       state.itemsByBot['bot-pm']!.push({
         uid: 'item-keep',
         number: 9,
@@ -1883,7 +1902,9 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
     assert.equal(orphanBody.ownerChatId, 'chat-pm-orphan', '无 detail 时 ownerChatId 仍可解析')
     assert.equal(orphanBody.ownerBotName, 'PM', '无 detail 时 ownerBotName 仍可解析')
     assert.equal(reads, 2)
-    assert.equal(reads, 2, '负向请求不触发 worker-read')
+    const intruder = await request(port, '/api/worker/ctx_intruder/transcript?limit=10')
+    assert.equal(intruder.status, 404, 'active binding 存在时，无 detail 的其他 board worker 必须 fail closed')
+    assert.equal(reads, 2, 'fail-closed 请求不触发 worker-read')
 
     for (let index = 0; index < 30; index += 1) {
       const unknown = await request(port, `/api/worker/not-on-board-${index}/transcript`)
@@ -2143,6 +2164,59 @@ test('#28 final-2 同 bot 其他 board/worktree 与 released binding 的完成�
     const staleBinding = await request(port, '/api/worker/ctx_stale/transcript?limit=10')
     assert.equal(staleBinding.status, 404, 'released/旧 binding 不得放行')
     assert.equal(reads, 0, '负向请求不触发 worker-read')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 final-3 目标 item/decision 未解析时显式 ID 行被拒绝并明确走 latest 降级', async () => {
+  const { worker, target } = await mountChatRuntime({
+    waitForListening: false,
+    decisions: [
+      {
+        decisionId: 'dec-unmatched',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: '别的范围',
+        options: [{ label: 'A' }],
+        status: 'open',
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-unmatched-question',
+      number: 61,
+      title: '目标问题',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { text: '目标问题', decisions: [{ question: '目标问题？', options: [{ label: 'A' }] }] },
+    })
+    target.agentReadEntries = [
+      { kind: 'message', role: 'assistant', text: 'BEFORE_TARGET' },
+      { kind: 'question', itemNumber: 51, text: '别的范围' },
+      { kind: 'question', decisionId: 'dec-other', text: '目标问题' },
+      { kind: 'message', role: 'assistant', text: 'LATEST_FALLBACK' },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const byDecision = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-unmatched',
+      source: 'orchestrator',
+      limit: 1,
+    })) as { explanation: { entries: { markdown: string }[] } }
+    assert.deepEqual(byDecision.explanation.entries.map((entry) => entry.markdown), ['LATEST_FALLBACK'])
+    const byItem = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 61,
+      source: 'orchestrator',
+      limit: 1,
+    })) as { explanation: { entries: { markdown: string }[] } }
+    assert.deepEqual(byItem.explanation.entries.map((entry) => entry.markdown), ['LATEST_FALLBACK'])
   } finally {
     await worker.deactivate()
   }

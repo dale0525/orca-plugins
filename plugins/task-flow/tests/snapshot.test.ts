@@ -727,4 +727,9 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
   assert.equal(trimmed.settings.bindingFilePath, '')
   assert.deepEqual(trimmed.mobileWeb.addresses, [])
   assert.equal(trimmed.cliError, null, '超大 cliError 也被清空')
+  assert.equal(
+    (trimmed.settings as unknown as Record<string, unknown>).extraMutable,
+    undefined,
+    '第三次清理后的固定骨架丢弃额外可变字段',
+  )
 })

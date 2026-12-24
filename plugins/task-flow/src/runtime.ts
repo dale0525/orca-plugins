@@ -6969,6 +6969,60 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { text: cleaned, truncated: false }
   }
 
+  /**
+   * Owner chats for a worker without `workerDetail`: only bindings/worktrees that can be tied to
+   * this dispatch's own workspace/work-row are trusted. Never fall back to every active binding.
+   */
+  const workerOwnerChatsWithoutDetail = (
+    snapshot: Snapshot,
+    dispatchId: string,
+    rawWorker: RawWorker | undefined,
+    workRow: RawWork | undefined,
+  ): string[] => {
+    const refs = new Set<string>()
+    const addRef = (value: string | null | undefined): void => {
+      if (typeof value === 'string' && value.trim().length >= 3) refs.add(value.trim().toLowerCase())
+    }
+    addRef(dispatchId)
+    addRef(rawWorker?.taskId)
+    addRef(workRow?.id)
+    addRef(rawWorker?.workspace)
+    addRef(workRow?.workspace)
+    const workspaceParts = [rawWorker?.workspace, workRow?.workspace]
+      .filter((value): value is string => typeof value === 'string' && value.length > 0)
+      .flatMap((value) => value.split('::').map((part) => part.trim()))
+      .filter((part) => part.length >= 3)
+    for (const part of workspaceParts) addRef(part)
+    const chats: string[] = []
+    for (const binding of lastBindings) {
+      const status = String(binding.status ?? '').trim().toLowerCase()
+      if (status === 'released' || status === 'closed' || status === 'archived') continue
+      const haystack = [
+        binding.targetChatId,
+        binding.targetAddress,
+        binding.note,
+        binding.subject,
+        binding.currentAction,
+        binding.roleTopic,
+      ]
+        .filter((value): value is string => typeof value === 'string' && value.length > 0)
+        .join(' ')
+        .toLowerCase()
+      if (![...refs].some((ref) => haystack.includes(ref))) continue
+      const chatId = normalizeSessionId(binding.targetChatId)
+      if (chatId) chats.push(chatId)
+    }
+    for (const node of snapshot.tree?.nodes ?? []) {
+      for (const worktree of node.worktrees) {
+        const path = normalizePathForCompare(worktree.path)
+        if (!path || !workspaceParts.some((part) => normalizePathForCompare(part) === path)) continue
+        const chatId = normalizeSessionId(worktree.chatId)
+        if (chatId) chats.push(chatId)
+      }
+    }
+    return [...new Set(chats)]
+  }
+
   const isKnownBoardWorker = (snapshot: Snapshot | null, dispatchId: string): boolean => {
     if (!snapshot) return false
     // The allowed set is only what this board currently renders. Worker caches stay un-trimmed (a
@@ -7035,16 +7089,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     )
     const workRow = workEntry?.[1].find((row) => row.dispatchId === dispatchId)
     if (!rawWorker && !detail && !workRow) return false
-    const activeBindingChats = lastBindings
-      .filter((binding) => {
-        const status = String(binding.status ?? '').trim().toLowerCase()
-        return status !== 'released' && status !== 'closed' && status !== 'archived'
-      })
-      .map((binding) => normalizeSessionId(binding.targetChatId))
-      .filter((value): value is string => Boolean(value))
     const detailOwnerChat = normalizeSessionId(workerTerminalSessionId(detail))
     const ownerChatCandidates = (
-      detailOwnerChat ? [detailOwnerChat] : activeBindingChats
+      detailOwnerChat
+        ? [detailOwnerChat]
+        : workerOwnerChatsWithoutDetail(snapshot, dispatchId, rawWorker, workRow)
     ).filter((value): value is string => Boolean(value))
     if (ownerChatCandidates.some((chatId) => visibleChats.has(chatId))) return true
     const workspace =
@@ -7116,19 +7165,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const work = Object.values(lastWorkByBot)
         .flatMap((rows) => rows)
         .find((row) => row.dispatchId === id)
-      // Same owner candidates as the board-visibility check. A raw worker terminal is a
-      // `structworker_…` handle, not a chat id, so a detail-less completed worker resolves its owner
-      // chat from a live binding's targetChatId (the only real chat source available without detail).
-      const activeBindingChats = lastBindings
-        .filter((binding) => {
-          const status = String(binding.status ?? '').trim().toLowerCase()
-          return status !== 'released' && status !== 'closed' && status !== 'archived'
-        })
-        .map((binding) => normalizeSessionId(binding.targetChatId))
-        .filter((value): value is string => Boolean(value))
+      // Same owner candidates as the board-visibility check: a raw worker terminal is a
+      // `structworker_…` handle, not a chat id, so a detail-less completed worker must be tied to a
+      // binding/worktree via its own dispatch/workspace/work-row; otherwise there is no owner.
+      const snapshotForOwner = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+      const workRowForOwner = work
       const detailOwnerChat = normalizeSessionId(workerTerminalSessionId(detail))
       const ownerChatCandidates = (
-        detailOwnerChat ? [detailOwnerChat] : activeBindingChats
+        detailOwnerChat
+          ? [detailOwnerChat]
+          : snapshotForOwner
+            ? workerOwnerChatsWithoutDetail(snapshotForOwner, id, rawWorker, workRowForOwner)
+            : []
       ).filter((value): value is string => Boolean(value))
       const ownerChatId = ownerChatCandidates[0] ?? undefined
       const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
