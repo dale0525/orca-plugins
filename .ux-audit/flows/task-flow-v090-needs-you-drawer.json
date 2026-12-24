@@ -1,0 +1,294 @@
+{
+  "name": "task-flow-v090-needs-you-drawer",
+  "description": "v0.9.0 桌面 600px needs-you 审阅抽屉（暗色 1440×900）：needs-you-review 渲染完整 Markdown 解释（标题/表格/代码块）、主对话与来源 Bot 原话分段切换、多条待拍板「1 / 2」分页切换后可多选；Esc 关闭回到看板；并覆盖 needs-you-conflict 提交冲突文案与 needs-you-error 解释读取失败降级重试。抽屉对比度/溢出/截断/重叠探针 0 P1。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 600px needs-you 审阅抽屉（needs-you-review, open=needs-you, 1440）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-review&open=needs-you&width=1440",
+      "expect": {
+        "visible": ".tf-ny-drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待抽屉与上下文渲染",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "抽屉标题可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-title"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "抽屉标题为第一个待拍板标题",
+      "action": "assert",
+      "expect": {
+        "text": "手机端头像与详情改版"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 阅读区渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-md"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 标题「改版方案对比与核心取舍」",
+      "action": "assert",
+      "expect": {
+        "text": "改版方案对比与核心取舍"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 表格单元格渲染",
+      "action": "assert",
+      "expect": {
+        "text": "双端一致性"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 代码块渲染",
+      "action": "assert",
+      "expect": {
+        "text": "const drawer = mountNeedsYouDrawer(root, host)"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "多条待拍板分页器计数 1 / 2",
+      "action": "assert",
+      "expect": {
+        "text": "1 / 2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话说明来源 Tab 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-source__tab[data-source=\"orchestrator\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "来源 Bot 原话 Tab 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-source__tab[data-source=\"downstream\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切到来源 Bot 原话",
+      "action": "click",
+      "target": ".tf-ny-source__tab[data-source=\"downstream\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待来源切换",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "来源原话 Markdown 渲染",
+      "action": "assert",
+      "expect": {
+        "text": "产品经理的原始说明（来源 Bot 原话）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切回主对话说明",
+      "action": "click",
+      "target": ".tf-ny-source__tab[data-source=\"orchestrator\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待切回主对话",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话 Markdown 恢复",
+      "action": "assert",
+      "expect": {
+        "text": "改版方案对比与核心取舍"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开更早对话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-more__btn"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "分页切到下一条待拍板",
+      "action": "click",
+      "target": ".tf-ny-pager__btn[data-ny=\"next\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待第二条待拍板加载",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "分页计数切到 2 / 2",
+      "action": "assert",
+      "expect": {
+        "text": "2 / 2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二条待拍板多选题标题显示",
+      "action": "assert",
+      "expect": {
+        "text": "可多选需要保留的交互能力"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二条待拍板选项可见",
+      "action": "assert",
+      "expect": {
+        "text": "保留状态点、耗时与直达按钮"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "多选提示「可多选」可见",
+      "action": "assert",
+      "expect": {
+        "text": "可多选"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "抽屉对比度/溢出/截断/重叠探针",
+      "action": "assert",
+      "probe": [
+        "contrast",
+        "overflow",
+        "truncation",
+        "overlap"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "按 Esc 关闭抽屉",
+      "action": "press",
+      "key": "Escape",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待抽屉关闭",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "Esc 关闭后回到看板",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开冲突态（needs-you-conflict）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-conflict&open=needs-you&width=1440",
+      "expect": {
+        "visible": ".tf-ny-drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待冲突态抽屉",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "提交拍板触发版本冲突",
+      "action": "click",
+      "target": ".tf-ny-submit",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待冲突返回",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "冲突文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "这张卡片的状态已更新，请刷新后重新拍板。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "冲突刷新入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-conflict"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开解释读取失败态（needs-you-error）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-error&open=needs-you&width=1440",
+      "expect": {
+        "visible": ".tf-ny-drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待错误态抽屉",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "解释读取失败进入降级态文案",
+      "action": "assert",
+      "expect": {
+        "text": "预览模拟的 agentRead 拉取失败"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "失败态重试按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-retry"
+      },
+      "screenshot": "none"
+    }
+  ]
+}

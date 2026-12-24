@@ -1,0 +1,201 @@
+{
+  "name": "task-flow-mobile-v090-needs-you",
+  "description": "v0.9.0 手机 M2（暗色 390×844）needs-you 选项前完整 Markdown 与多条拍板：?scenario=v090-needs-you&open=decision 渲染选项前 Bot 说明（Markdown 表格/代码块不溢出、窄屏零横向溢出）、主对话/来源 Bot 原话分段切换、展开更早对话、「1 / 2」分页切换与吸底「确认提交」。无横向溢出/无 console。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 M2 needs-you 选项前完整 Markdown（v090-needs-you, open=decision）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?scenario=v090-needs-you&open=decision",
+      "expect": {
+        "visible": ".needs-context"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待详情与选项前说明渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 标题「核心改版方案说明」",
+      "action": "assert",
+      "expect": {
+        "text": "核心改版方案说明"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 表格表头渲染",
+      "action": "assert",
+      "expect": {
+        "text": "评估维度"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 表格单元格渲染",
+      "action": "assert",
+      "expect": {
+        "text": "双端同构方案"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 代码块渲染",
+      "action": "assert",
+      "expect": {
+        "text": "const strategy = await confirm"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话说明来源 Tab 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".segmented__btn[data-action=\"needs-source\"][data-source=\"orchestrator\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "来源 Bot 原话 Tab 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".segmented__btn[data-action=\"needs-source\"][data-source=\"downstream\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切到来源 Bot 原话",
+      "action": "click",
+      "target": ".segmented__btn[data-source=\"downstream\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待来源原话渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "来源原话 Markdown 标题渲染",
+      "action": "assert",
+      "expect": {
+        "text": "产品经理原始需求摘要"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切回主对话说明",
+      "action": "click",
+      "target": ".segmented__btn[data-source=\"orchestrator\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待主对话渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话 Markdown 恢复",
+      "action": "assert",
+      "expect": {
+        "text": "核心改版方案说明"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开更早对话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".needs-context__more"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "多条待拍板分页计数 1 / 2",
+      "action": "assert",
+      "expect": {
+        "text": "1 / 2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一条待拍板问题标题",
+      "action": "assert",
+      "expect": {
+        "text": "移动端看板默认采用哪种接入方式？"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "第一条推荐选项可见",
+      "action": "assert",
+      "expect": {
+        "text": "局域网直连 + 一次性配对码"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "分页切到下一条待拍板",
+      "action": "click",
+      "target": "[data-action=\"decision-next\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待第二条待拍板加载",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "分页计数切到 2 / 2",
+      "action": "assert",
+      "expect": {
+        "text": "2 / 2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二条待拍板问题标题",
+      "action": "assert",
+      "expect": {
+        "text": "首期需要同时启用哪些能力？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底确认提交按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-footer .decision-submit"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "吸底确认提交文案「确认提交」",
+      "action": "assert",
+      "expect": {
+        "text": "确认提交"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Markdown 表格/代码不溢出、无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

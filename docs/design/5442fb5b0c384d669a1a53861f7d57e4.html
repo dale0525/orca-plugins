@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, viewport-fit=cover" name="viewport"/>
+<title>Orca Task Flow v0.9.0 - 审阅拍板</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary-fixed-dim": "#cac6c4",
+            "primary-fixed-dim": "#c8c6c5",
+            "tertiary-container": "#1c1b1a",
+            "on-tertiary-fixed-variant": "#484645",
+            "surface": "#fbf9f9",
+            "inverse-on-surface": "#f2f0f0",
+            "outline-variant": "#c4c7c7",
+            "background": "#fbf9f9",
+            "on-tertiary-fixed": "#1c1b1a",
+            "primary-container": "#1c1b1b",
+            "error": "#ba1a1a",
+            "on-surface-variant": "#444748",
+            "surface-container-low": "#f5f3f3",
+            "on-primary-fixed-variant": "#474746",
+            "on-tertiary": "#ffffff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-background": "#1b1c1c",
+            "on-tertiary-container": "#868382",
+            "inverse-surface": "#303031",
+            "secondary": "#006e2d",
+            "on-secondary-fixed": "#002109",
+            "secondary-container": "#7cf994",
+            "secondary-fixed": "#7ffc97",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-bright": "#fbf9f9",
+            "tertiary": "#000000",
+            "primary": "#000000",
+            "outline": "#747878",
+            "primary-fixed": "#e5e2e1",
+            "tertiary-fixed": "#e6e2df",
+            "on-primary-fixed": "#1c1b1b",
+            "on-primary-container": "#858383",
+            "surface-container-highest": "#e3e2e2",
+            "surface-tint": "#5f5e5e",
+            "surface-container": "#efeded",
+            "on-surface": "#1b1c1c",
+            "on-error": "#ffffff",
+            "on-primary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "on-secondary": "#ffffff",
+            "error-container": "#ffdad6",
+            "surface-variant": "#e3e2e2",
+            "on-error-container": "#93000a",
+            "surface-dim": "#dbdad9",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-high": "#e9e8e7",
+            "inverse-primary": "#c8c6c5"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "gutter": "1rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "body-lg": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Geist"],
+            "headline-md": ["Geist"],
+            "label-sm": ["Geist"],
+            "headline-sm": ["Geist"],
+            "body-md": ["Geist"],
+            "label-md": ["Geist"],
+            "body-sm": ["Geist"]
+          },
+          "fontSize": {
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 20px;
+      line-height: 1;
+    }
+    body {
+      background-color: #fbf9f9;
+      -webkit-tap-highlight-color: transparent;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-x-hidden">
+<div class="w-full max-w-[390px] mx-auto min-h-screen bg-surface-container-lowest border-x border-outline-variant flex flex-col relative">
+<!-- 1. 顶部固定导航栏 -->
+<header class="sticky top-0 z-30 flex justify-between items-center w-full h-[52px] px-3 bg-surface-container-low border-b border-outline-variant">
+<div class="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
+<button aria-label="返回" class="min-w-[44px] min-h-[44px] -ml-2 flex items-center justify-center rounded text-on-surface hover:bg-surface-container-high active:scale-95 transition-colors duration-150" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<h1 class="font-headline-sm text-headline-sm text-on-surface truncate">手机端头像与详情改版</h1>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="min-h-[36px] px-2.5 rounded-full bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant flex items-center hover:bg-surface-container-high active:scale-95 transition-colors" id="item-switcher" type="button">
+          1 / 2
+        </button>
+<button class="min-h-[36px] px-2.5 rounded bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface flex items-center gap-0.5 hover:bg-surface-container-high active:scale-95 transition-colors" type="button">
+<span>去对话</span>
+<span class="text-on-surface-variant">↗</span>
+</button>
+</div>
+</header>
+<!-- 主体内容区 -->
+<main class="flex-1 px-3 py-3 space-y-3 pb-24">
+<!-- 2. 上半可滚动/可折叠「选项前 Bot 完整 Markdown 说明」区块 -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<!-- 卡片头部与折叠按钮 -->
+<div class="flex items-center justify-between px-3 py-2 border-b border-outline-variant bg-surface-container-low">
+<span class="font-label-sm text-label-sm text-on-surface-variant">选项前 Bot 说明</span>
+<button class="min-h-[36px] px-2 -mr-1 rounded font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-high active:scale-95 transition-colors flex items-center gap-1" id="toggle-markdown-btn" type="button">
+<span id="toggle-markdown-text">收起 ▴</span>
+</button>
+</div>
+<div class="p-3 space-y-3" id="markdown-collapsible-body">
+<!-- 来源切换分段条 -->
+<div class="grid grid-cols-2 p-0.5 bg-surface-container-low border border-outline-variant rounded" role="tablist">
+<button aria-selected="true" class="tab-btn min-h-[36px] px-2 rounded-sm bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface transition-colors" data-tab="main" role="tab" type="button">
+              主对话说明
+            </button>
+<button aria-selected="false" class="tab-btn min-h-[36px] px-2 rounded-sm font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors" data-tab="bot" role="tab" type="button">
+              来源原话（产品经理）
+            </button>
+</div>
+<!-- Markdown 正文：主对话说明 -->
+<div class="space-y-2.5 text-on-surface" id="tab-content-main">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">核心改版方案说明</h2>
+<ul class="space-y-1.5 font-body-md text-body-md text-on-surface list-disc pl-4">
+<li>
+                移动端审阅页需在首屏清晰呈现 <code class="px-1 py-0.5 rounded bg-surface-container-low border border-outline-variant font-mono-sm text-mono-sm text-on-surface">needs-you</code> 状态上下文，避免反复跳转对话流。
+              </li>
+<li>
+                所有拍板选项与 <code class="px-1 py-0.5 rounded bg-surface-container-low border border-outline-variant font-mono-sm text-mono-sm text-on-surface">needs-you</code> 确认动作均需满足单手拇指热区规范，确保零横向溢出。
+              </li>
+</ul>
+<!-- 紧凑 2 列对比表 -->
+<div class="w-full overflow-x-auto border border-outline-variant rounded">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-surface-container-low border-b border-outline-variant">
+<th class="px-2.5 py-1.5 font-label-sm text-label-sm text-on-surface-variant whitespace-nowrap">评估维度</th>
+<th class="px-2.5 py-1.5 font-label-sm text-label-sm text-on-surface-variant whitespace-nowrap">双端同构方案</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant font-body-sm text-body-sm">
+<tr class="bg-surface-container-lowest">
+<td class="px-2.5 py-1.5 text-on-surface-variant whitespace-nowrap">信息密度</td>
+<td class="px-2.5 py-1.5 text-on-surface">保留完整上下文与对比表</td>
+</tr>
+<tr class="bg-surface-container-lowest">
+<td class="px-2.5 py-1.5 text-on-surface-variant whitespace-nowrap">交互热区</td>
+<td class="px-2.5 py-1.5 text-on-surface font-mono-sm text-mono-sm">≥ 44px 拇指友好</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- 轻量引用块 -->
+<blockquote class="pl-2.5 py-1 border-l-2 border-outline font-body-sm text-body-sm text-on-surface-variant bg-surface-container-low rounded-r">
+              注：本方案已同步桌面端工作台 1px 工程规范，确认后将直接进入开发排期。
+            </blockquote>
+</div>
+<!-- Markdown 正文：来源原话 -->
+<div class="hidden space-y-2 text-on-surface" id="tab-content-bot">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">产品经理原始需求摘要</h2>
+<p class="font-body-md text-body-md text-on-surface-variant">
+              “手机端审阅页不能只给一个干巴巴的确认按钮，必须把 <code class="px-1 py-0.5 rounded bg-surface-container-low border border-outline-variant font-mono-sm text-mono-sm text-on-surface">needs-you</code> 前面的关键结论和对比表带出来，方便在通勤时直接拍板。”
+            </p>
+</div>
+<!-- 区块底部折叠链接 -->
+<div class="pt-1 border-t border-outline-variant">
+<button class="w-full min-h-[36px] flex items-center justify-between px-1 font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface transition-colors" id="toggle-earlier-btn" type="button">
+<span id="toggle-earlier-text">展开更早对话（3 条）▾</span>
+</button>
+<div class="hidden mt-2 space-y-1.5 pl-2.5 border-l border-outline-variant font-body-sm text-body-sm text-on-surface-variant" id="earlier-messages">
+<p>10:14 · 已完成桌面端抽屉样式走查。</p>
+<p>10:18 · 补充移动端 390px 视口边界测试用例。</p>
+<p>10:22 · 触发人工审阅节点，等待最终方案拍板。</p>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. 下半拍板操作区 -->
+<section class="space-y-2.5">
+<h2 class="font-headline-sm text-headline-sm text-on-surface px-0.5">
+          请选择手机端卡片与审阅页的落地策略？
+        </h2>
+<!-- 大热区选项卡片列表 -->
+<div aria-label="落地策略选项" class="space-y-2" role="radiogroup">
+<!-- 选项 1（默认选中） -->
+<label class="option-card block p-3 rounded-lg border-2 border-primary bg-surface-container-low cursor-pointer transition-colors min-h-[44px]" style="border-color: #2563eb; background-color: rgba(37, 99, 235, 0.06);">
+<div class="flex items-start gap-2.5">
+<input checked="" class="mt-0.5 w-4 h-4 text-primary border-outline-variant focus:ring-0 focus:ring-offset-0" name="strategy" style="color: #2563eb; accent-color: #2563eb;" type="radio" value="A"/>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="flex items-center justify-between gap-2">
+<span class="font-label-md text-label-md text-on-surface">方案 A：双端同构高密度升级</span>
+<span class="shrink-0 px-2 py-0.5 rounded-full bg-primary text-on-primary font-label-sm text-label-sm" style="background-color: #2563eb; color: #ffffff;">推荐</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                  完整复用桌面端 1px 工程规范与 Markdown 渲染能力，兼顾手机端单手触控热区。
+                </p>
+</div>
+</div>
+</label>
+<!-- 选项 2 -->
+<label class="option-card block p-3 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low cursor-pointer transition-colors min-h-[44px]">
+<div class="flex items-start gap-2.5">
+<input class="mt-0.5 w-4 h-4 text-primary border-outline-variant focus:ring-0 focus:ring-offset-0" name="strategy" type="radio" value="B"/>
+<div class="flex-1 min-w-0 space-y-1">
+<span class="block font-label-md text-label-md text-on-surface">方案 B：仅升级桌面端抽屉</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                  手机端保持现有基础视图，优先保障桌面端工作台交付节奏。
+                </p>
+</div>
+</div>
+</label>
+<!-- 选项 3 -->
+<label class="option-card block p-3 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low cursor-pointer transition-colors min-h-[44px]">
+<div class="flex items-start gap-2.5">
+<input class="mt-0.5 w-4 h-4 text-primary border-outline-variant focus:ring-0 focus:ring-offset-0" name="strategy" type="radio" value="C"/>
+<div class="flex-1 min-w-0 space-y-1">
+<span class="block font-label-md text-label-md text-on-surface">方案 C：精简版仅纯文本摘要</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                  移除表格与引用块，仅保留核心问题与单行选项以压缩首屏高度。
+                </p>
+</div>
+</div>
+</label>
+</div>
+<!-- 紧凑文本输入框 -->
+<div class="pt-1">
+<input class="w-full min-h-[44px] px-3 py-2 rounded bg-surface-container-lowest border border-outline-variant font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:ring-0 outline-none transition-colors" placeholder="补充说明或自定义回复（可选）…" type="text"/>
+</div>
+</section>
+</main>
+<!-- 4. 底部吸底固定确认栏 -->
+<footer class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-30 bg-surface-container-low border-t border-outline-variant px-3 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
+<button class="w-full min-h-[44px] rounded bg-primary text-on-primary font-label-md text-label-md flex items-center justify-center hover:bg-primary-container active:scale-[0.99] transition-all" id="submit-btn" style="background-color: #2563eb; color: #ffffff;" type="button">
+        确认提交
+      </button>
+</footer>
+</div>
+<script>
+    (function () {
+      // 折叠/展开 Markdown 说明区
+      const toggleMdBtn = document.getElementById('toggle-markdown-btn');
+      const toggleMdText = document.getElementById('toggle-markdown-text');
+      const mdBody = document.getElementById('markdown-collapsible-body');
+      let mdExpanded = true;
+
+      toggleMdBtn.addEventListener('click', () => {
+        mdExpanded = !mdExpanded;
+        mdBody.classList.toggle('hidden', !mdExpanded);
+        toggleMdText.textContent = mdExpanded ? '收起 ▴' : '展开 ▾';
+      });
+
+      // 来源切换分段条
+      const tabBtns = document.querySelectorAll('.tab-btn');
+      const mainContent = document.getElementById('tab-content-main');
+      const botContent = document.getElementById('tab-content-bot');
+
+      tabBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.getAttribute('data-tab');
+          tabBtns.forEach((b) => {
+            const isSelected = b.getAttribute('data-tab') === target;
+            b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+            if (isSelected) {
+              b.classList.add('bg-surface-container-lowest', 'border', 'border-outline-variant', 'text-on-surface');
+              b.classList.remove('text-on-surface-variant');
+            } else {
+              b.classList.remove('bg-surface-container-lowest', 'border', 'border-outline-variant', 'text-on-surface');
+              b.classList.add('text-on-surface-variant');
+            }
+          });
+          mainContent.classList.toggle('hidden', target !== 'main');
+          botContent.classList.toggle('hidden', target !== 'bot');
+        });
+      });
+
+      // 展开更早对话
+      const toggleEarlierBtn = document.getElementById('toggle-earlier-btn');
+      const toggleEarlierText = document.getElementById('toggle-earlier-text');
+      const earlierMessages = document.getElementById('earlier-messages');
+      let earlierExpanded = false;
+
+      toggleEarlierBtn.addEventListener('click', () => {
+        earlierExpanded = !earlierExpanded;
+        earlierMessages.classList.toggle('hidden', !earlierExpanded);
+        toggleEarlierText.textContent = earlierExpanded ? '收起更早对话 ▴' : '展开更早对话（3 条）▾';
+      });
+
+      // 选项卡片选中态切换
+      const optionCards = document.querySelectorAll('.option-card');
+      const radios = document.querySelectorAll('input[name="strategy"]');
+
+      radios.forEach((radio) => {
+        radio.addEventListener('change', () => {
+          optionCards.forEach((card) => {
+            const input = card.querySelector('input[type="radio"]');
+            if (input.checked) {
+              card.classList.remove('border', 'border-outline-variant', 'bg-surface-container-lowest');
+              card.classList.add('border-2', 'border-primary', 'bg-surface-container-low');
+            } else {
+              card.classList.remove('border-2', 'border-primary', 'bg-surface-container-low');
+              card.classList.add('border', 'border-outline-variant', 'bg-surface-container-lowest');
+            }
+          });
+        });
+      });
+
+      // 提交按钮反馈
+      const submitBtn = document.getElementById('submit-btn');
+      submitBtn.addEventListener('click', () => {
+        submitBtn.textContent = '已提交，正在返回…';
+        submitBtn.disabled = true;
+        setTimeout(() => {
+          submitBtn.textContent = '确认提交';
+          submitBtn.disabled = false;
+        }, 1200);
+      });
+    })();
+  </script>
+</body></html>

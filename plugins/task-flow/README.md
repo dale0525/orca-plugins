@@ -6,6 +6,13 @@
 
 0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.9.0 · 活跃 Worker 直达、宽幅 needs-you 审阅与双端真实头像
+
+- **桌面看板（视图 B）**：主卡隐藏「已交付」折叠行，活跃分支按「子树去重活跃 Worker 数」（`dispatchId` 全仓统一口径）展示，展开即见逐条 Worker 清单与「直达 ↗」（`focusTarget.kind` 为 `chat`/`worker`，直开 Worker 终端或所属 Bot 会话），多层递归推进中的分支也能一屏直达。
+- **宽幅 needs-you 审阅抽屉（桌面）**：约 600px 右侧抽屉按需拉取 `taskflow.getNeedsYouContext`（来源 `orchestrator`/`downstream`、`limit` 逐次扩页），渲染完整 Markdown（表格/引用/代码块）、多条待拍板 `1/N` 切换与来源切换；拍板走 `taskflow.answerNeedsYou` 的 CAS/幂等，冲突给出刷新而非静默关闭。
+- **手机网页版（PWA 390px）**：下游 Bot / Worker 显示真实圆形头像（经 `GET /api/avatar/:botId?v=` 字节端点按 `botId+fingerprint` 缓存，不在快照内联 base64）、点击直达所属会话；新增 Worker 只读进展页（`GET /api/worker/:dispatchId/transcript`，`limit≤100`），needs-you 审阅页补强完整解释与来源 Bot 原话切换。
+- **后端服务与状态机**：新增 `GET /api/chat/:chatId/needs-you-context`（清洗 Markdown、来源切换、`hasMore`）、Worker transcript 只读与头像字节服务（ETag/304/`immutable`），节点级递归「推进中」与子树活跃 Worker 去重聚合，`taskflow.answerNeedsYou` 双端共享同一 CAS 提交服务（桌面另带 `clientRequestId` 幂等，CAS 与状态双端均可挡重复）；15 秒快照仍守 200KiB 上限。
+
 ## 0.8.3 · 看板交付态收敛、持久化交付证据与清理协议对齐
 
 - **交付态聚合收敛到直接 1:N 绑定枝**：`allDownstreamDone` 仅对直接绑定目标求值，孙辈 0-Item 协助子会话不再把主卡拖回「推进中」；`hasActiveWork`/`hasBlockingFault` 仍按全子树聚合（活跃 Worker/working Agent/blocked 仍保持推进中/异常阻塞）；无结构化绑定的历史图回退既有全后代聚合（保持旧语义，不含新剔除）。

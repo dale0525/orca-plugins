@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Orca Task Flow v0.9.0 - Worker 只读进展</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-highest": "#32353b",
+            "on-surface": "#e1e2e9",
+            "surface-bright": "#36393f",
+            "on-secondary-container": "#004119",
+            "surface-variant": "#32353b",
+            "tertiary-fixed-dim": "#d0bcff",
+            "on-tertiary": "#3c0091",
+            "on-primary-fixed": "#001a42",
+            "primary-fixed": "#d8e2ff",
+            "secondary": "#4ae176",
+            "background": "#111319",
+            "on-primary-container": "#00285d",
+            "inverse-surface": "#e1e2e9",
+            "outline-variant": "#424754",
+            "outline": "#8c909f",
+            "inverse-on-surface": "#2e3036",
+            "on-error": "#690005",
+            "on-secondary-fixed": "#002109",
+            "primary-container": "#4d8eff",
+            "surface": "#111319",
+            "error": "#ffb4ab",
+            "primary-fixed-dim": "#adc6ff",
+            "on-primary-fixed-variant": "#004395",
+            "surface-dim": "#111319",
+            "on-tertiary-fixed": "#23005c",
+            "on-error-container": "#ffdad6",
+            "on-background": "#e1e2e9",
+            "tertiary": "#d0bcff",
+            "secondary-fixed-dim": "#4ae176",
+            "on-secondary": "#003915",
+            "surface-container": "#1d2025",
+            "on-secondary-fixed-variant": "#005321",
+            "on-tertiary-container": "#340080",
+            "tertiary-fixed": "#e9ddff",
+            "on-tertiary-fixed-variant": "#5516be",
+            "secondary-container": "#00b954",
+            "primary": "#adc6ff",
+            "on-surface-variant": "#c2c6d6",
+            "on-primary": "#002e6a",
+            "surface-container-low": "#191c21",
+            "surface-container-lowest": "#0b0e13",
+            "surface-tint": "#adc6ff",
+            "surface-container-high": "#272a30",
+            "error-container": "#93000a",
+            "inverse-primary": "#005ac2",
+            "secondary-fixed": "#6bff8f",
+            "tertiary-container": "#a078ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "title-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.88); }
+    }
+    .animate-pulse-dot {
+      animation: pulse-dot 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-primary/20 selection:text-primary">
+<!-- 390px PWA Mobile Shell -->
+<div class="max-w-[390px] mx-auto min-h-screen bg-background border-x border-outline-variant/40 flex flex-col relative">
+<!-- 1. 顶部固定导航栏 -->
+<header class="sticky top-0 z-30 bg-surface-container-low border-b border-outline-variant h-12 px-margin flex items-center justify-between">
+<div class="flex items-center gap-space-sm min-w-0">
+<button aria-label="返回" class="w-7 h-7 -ml-1 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[20px]">chevron_left</span>
+</button>
+<h1 class="font-headline-sm text-headline-sm text-on-surface truncate">前端卡片组件改造</h1>
+</div>
+<button class="h-7 px-2.5 flex items-center gap-1 rounded-lg border border-outline-variant bg-surface-container text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 shrink-0" id="refreshBtn" type="button">
+<span class="material-symbols-outlined text-[15px]" id="refreshIcon">refresh</span>
+<span class="font-label-sm text-label-sm">刷新</span>
+</button>
+</header>
+<!-- 2. 顶部轻量会话切换胶囊条 -->
+<nav aria-label="关联会话切换" class="bg-surface-container-low border-b border-outline-variant px-margin py-space-sm overflow-x-auto no-scrollbar">
+<div class="flex items-center gap-space-sm w-max">
+<!-- 未选胶囊 1 -->
+<button class="h-7 px-2.5 rounded-full border border-outline-variant bg-surface-container text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center gap-1.5 shrink-0" type="button">
+<span class="font-label-sm text-label-sm">编排主对话</span>
+</button>
+<!-- 未选胶囊 2 -->
+<button class="h-7 pl-1.5 pr-2.5 rounded-full border border-outline-variant bg-surface-container text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors duration-150 flex items-center gap-1.5 shrink-0" type="button">
+<img alt="项目经理" class="w-5 h-5 rounded-full object-cover shrink-0" src="https://lh3.googleusercontent.com/aida-public/AB6AXuCuiUNepY84iyNy4mPmBL6LHcvSfji6LKL_SU8EdJ7TlAnfTVmy4FuFpDPtIwALCkPLskDwKTV0zxsCXAbNo5wfv5oQZmJnjatMyzC2vgQvHogfstqDhW8ANyj2qI3GzsUFdYMrkpbPflo7VB4FPL2I5oUvycNC_MDtNzyNGuNfSfV0kUay0j531I7rD83S6gSUiYJmqSSNzJInLqar2_OzZCBBUEGt0Iaf1uyDfW2h8813GHieulaZAr24BAI5V8I"/>
+<span class="font-label-sm text-label-sm">项目经理</span>
+</button>
+<!-- 当前选中胶囊 -->
+<button aria-current="page" class="h-7 px-2.5 rounded-full border border-primary bg-primary/15 text-primary flex items-center gap-1.5 shrink-0" type="button">
+<span class="w-2 h-2 rounded-full animate-pulse-dot shrink-0" style="background-color: #fbbf24;"></span>
+<span class="font-label-sm text-label-sm">前端卡片组件改造（Worker）</span>
+</button>
+</div>
+</nav>
+<!-- 3. 只读状态标识横幅 -->
+<div class="bg-surface-container-low border-b border-outline-variant px-margin py-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[14px] text-on-surface-variant shrink-0">visibility</span>
+<span class="font-label-sm text-label-sm text-on-surface-variant truncate">Worker 实时进展（只读）</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-outline shrink-0">已运行 4m · 刚刚同步</span>
+</div>
+<!-- 4. 中部实时进展时间线 / 输出流 -->
+<main class="flex-1 px-margin py-space-lg pb-28 overflow-y-auto">
+<div class="relative pl-4 space-y-space-lg">
+<!-- 垂直时间线导轨 -->
+<div class="absolute left-[5px] top-2 bottom-2 w-px bg-outline-variant"></div>
+<!-- 进展节点 1：已完成 -->
+<article class="relative">
+<span class="absolute -left-4 top-1.5 w-2.5 h-2.5 rounded-full bg-secondary ring-4 ring-background"></span>
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-center justify-between gap-2 mb-1.5">
+<span class="font-label-sm text-label-sm text-secondary">已完成</span>
+<time class="font-mono-sm text-mono-sm text-outline">14:18:04</time>
+</div>
+<p class="font-body-md text-body-md text-on-surface leading-relaxed">
+              已完成卡片结构梳理，移除底部已交付行
+              <code class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant text-primary ml-1">src/editor/styles.css</code>
+</p>
+</div>
+</article>
+<!-- 进展节点 2：进行中 -->
+<article class="relative">
+<span class="absolute -left-4 top-1.5 w-2.5 h-2.5 rounded-full animate-pulse-dot ring-4 ring-background" style="background-color: #fbbf24;"></span>
+<div class="bg-surface-container border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-center justify-between gap-2 mb-1.5">
+<span class="font-label-sm text-label-sm" style="color: #fbbf24;">推进中</span>
+<time class="font-mono-sm text-mono-sm text-outline">14:21:39</time>
+</div>
+<p class="font-body-md text-body-md text-on-surface leading-relaxed mb-space-sm">
+              正在实现活跃 Bot 展开态与 Worker 逐条清单
+            </p>
+<!-- 等宽字体终端摘要块 -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-sm font-mono-sm text-mono-sm space-y-1 overflow-x-auto">
+<div class="text-on-surface-variant whitespace-nowrap">
+<span class="text-secondary">[build]</span> 编译卡片组件与展开态视图 (142ms)
+              </div>
+<div class="text-on-surface-variant whitespace-nowrap">
+<span class="text-secondary">[lint]</span> 校验 1px 描边与暗色主题对比度通过
+              </div>
+<div class="text-primary whitespace-nowrap">
+                &gt; 运行 Worker 清单渲染单元测试 (8/10)...
+              </div>
+</div>
+</div>
+</article>
+<!-- 进展节点 3：待执行 -->
+<article class="relative">
+<span class="absolute -left-4 top-1.5 w-2.5 h-2.5 rounded-full bg-outline ring-4 ring-background"></span>
+<div class="bg-surface-container/60 border border-outline-variant rounded-xl p-space-md">
+<div class="flex items-center justify-between gap-2 mb-1">
+<span class="font-label-sm text-label-sm text-outline">待执行</span>
+<span class="font-label-sm text-label-sm px-1.5 py-0.5 rounded bg-surface-container-high text-on-surface-variant border border-outline-variant">队列中</span>
+</div>
+<p class="font-body-md text-body-md text-on-surface-variant leading-relaxed">
+              运行桌面与手机端回归测试并生成摘要
+            </p>
+</div>
+</article>
+</div>
+</main>
+<!-- 5. 底部吸底固定快捷栏 -->
+<footer class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-30 bg-surface-container-low border-t border-outline-variant px-margin pt-2.5 pb-3">
+<div class="flex items-center justify-between mb-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant">只读视图 · 需干预请前往所属 Bot</span>
+<span class="font-mono-sm text-mono-sm text-outline">Orca v0.9.0</span>
+</div>
+<button class="w-full h-11 px-3 rounded-xl bg-primary text-on-primary-fixed hover:bg-primary-fixed active:scale-[0.99] transition-all duration-150 flex items-center justify-center gap-2 font-title-sm text-title-sm" type="button">
+<img alt="项目经理" class="w-5 h-5 rounded-full object-cover shrink-0" src="https://lh3.googleusercontent.com/aida-public/AB6AXuCuiUNepY84iyNy4mPmBL6LHcvSfji6LKL_SU8EdJ7TlAnfTVmy4FuFpDPtIwALCkPLskDwKTV0zxsCXAbNo5wfv5oQZmJnjatMyzC2vgQvHogfstqDhW8ANyj2qI3GzsUFdYMrkpbPflo7VB4FPL2I5oUvycNC_MDtNzyNGuNfSfV0kUay0j531I7rD83S6gSUiYJmqSSNzJInLqar2_OzZCBBUEGt0Iaf1uyDfW2h8813GHieulaZAr24BAI5V8I"/>
+<span>前往所属 Bot 对话（项目经理）↗</span>
+</button>
+</footer>
+</div>
+<script>
+    const refreshBtn = document.getElementById('refreshBtn');
+    const refreshIcon = document.getElementById('refreshIcon');
+    if (refreshBtn && refreshIcon) {
+      refreshBtn.addEventListener('click', () => {
+        refreshIcon.classList.add('animate-spin');
+        setTimeout(() => {
+          refreshIcon.classList.remove('animate-spin');
+        }, 600);
+      });
+    }
+  </script>
+</body></html>
