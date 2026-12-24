@@ -694,3 +694,34 @@ test('#28 rework-3 hardTrimSnapshot 大 watchdog.alerts/focus 也强制回落到
   assert.deepEqual(trimmed.focus.botChatOptions, [])
   assert.equal(trimmed.focus.note, '')
 })
+
+test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200KiB', () => {
+  const base = snapshotOfCards([boardCard('active', 'in_progress', 1)])
+  const snapshot: Snapshot = {
+    ...base,
+    settings: {
+      ...base.settings,
+      orchestratorBot: 'O'.repeat(120_000),
+      closeoutBot: 'C'.repeat(120_000),
+      bindingFilePath: 'B'.repeat(120_000),
+      orcaCli: 'X'.repeat(120_000),
+      githubIssueExtraRepos: 'E'.repeat(120_000),
+      githubIssueExcludedRepos: 'F'.repeat(120_000),
+    },
+    mobileWeb: {
+      ...base.mobileWeb,
+      addresses: Array.from({ length: 1000 }, (_, index) => ({
+        url: `ws://192.168.1.20:${41744 + index}/` + 'A'.repeat(200),
+        kind: 'lan' as const,
+        label: `地址 ${index}`,
+      })),
+      error: 'W'.repeat(50_000),
+    },
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') < 200 * 1024)
+  assert.equal(trimmed.settings.orchestratorBot, '')
+  assert.equal(trimmed.settings.bindingFilePath, '')
+  assert.deepEqual(trimmed.mobileWeb.addresses, [])
+})

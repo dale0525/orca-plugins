@@ -1664,7 +1664,40 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
         : null,
     }
   }
-  return compact
+  // Last resort: settings/mobileWeb carry mutable strings and addresses that are not card payload,
+  // but can still be huge. Re-check bytes after clearing cards/tree and strip them too.
+  let bounded = compact
+  if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    bounded = {
+      ...bounded,
+      cards: [],
+      tree: null,
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      focus: { ...bounded.focus, botChatOptions: [], note: '' },
+      watchdog: { ...bounded.watchdog, alerts: [], lastScanAt: null },
+      settings: {
+        ...bounded.settings,
+        orchestratorBot: '',
+        closeoutBot: '',
+        bindingFilePath: '',
+        orcaCli: '',
+        githubIssueExtraRepos: '',
+        githubIssueExcludedRepos: '',
+      },
+      mobileWeb: {
+        enabled: false,
+        listening: false,
+        port: null,
+        configuredPort: bounded.mobileWeb.configuredPort,
+        addresses: [],
+      },
+    }
+  }
+  return bounded
 }
 
 /**
@@ -6564,14 +6597,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return sessionId === wanted || targetId === wanted
     })
     const openDecisions = scopedDecisions.filter((decision) => decision.status === 'open')
+    const normalizeAsk = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
+    const itemAsksOf = (item: RawItem | undefined): string[] => {
+      if (!item) return []
+      const normalized = normalizeDecisionItem(item)
+      return [
+        normalized.title,
+        normalized.question?.text ?? '',
+        ...(normalized.question?.decisions ?? []).map((decision) => decision.question),
+      ]
+        .map((value) => normalizeAsk(value))
+        .filter((value) => value.length > 0)
+    }
+    const decisionMatchesItem = (decision: StoredDecision, item: RawItem | undefined): boolean => {
+      if (!item) return false
+      const ask = normalizeAsk(decision.ask)
+      return ask.length > 0 && itemAsksOf(item).some((value) => value === ask)
+    }
     let targetDecision: StoredDecision | undefined
     if (decisionIdParam) {
       targetDecision = scopedDecisions.find((decision) => decision.decisionId === decisionIdParam)
       if (!targetDecision) {
         throw new MobileHttpError(404, 'decision_not_found', '找不到该待确认记录')
       }
-    } else {
-      targetDecision = openDecisions[0]
     }
     let targetItem: RawItem | undefined
     if (itemNumberParam !== undefined) {
@@ -6579,22 +6627,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!targetItem) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
     } else if (decisionIdParam) {
       // Strict match: never let an unrelated `confirmItems[0]` answer for a decisionId request.
-      const ask = targetDecision?.ask.trim() ?? ''
-      targetItem = ask
-        ? confirmItems.find((item) => {
-            const normalized = normalizeDecisionItem(item)
-            const itemTitle = normalized.title.trim()
-            const itemAsk = (normalized.question?.text ?? '').trim()
-            return (
-              itemTitle === ask ||
-              itemAsk === ask ||
-              (itemTitle.length > 0 && ask.includes(itemTitle)) ||
-              (itemAsk.length > 0 && ask.includes(itemAsk))
-            )
-          })
-        : undefined
+      targetItem = confirmItems.find((item) => decisionMatchesItem(targetDecision!, item))
     } else {
       targetItem = confirmItems[0]
+    }
+    // An item-only request may use an open decision only when that decision's ask is exactly the
+    // target item's question/ask. Never borrow `openDecisions[0]` from the same chat.
+    if (!decisionIdParam && targetItem) {
+      targetDecision = openDecisions.find((decision) => decisionMatchesItem(decision, targetItem))
     }
     const normalizedTarget = targetItem ? normalizeDecisionItem(targetItem) : null
     const decisionQuestion = targetDecision
@@ -6620,7 +6660,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const questionText = question?.text ?? normalizedTarget?.title ?? targetItem?.title ?? targetDecision?.ask ?? ''
     const responseItems = confirmItems.map((item) => {
       const normalized = normalizeDecisionItem(item)
-      const decisionId = openDecisions.find((decision) => decision.ask === normalized.title)?.decisionId
+      const decisionId = openDecisions.find((decision) => decisionMatchesItem(decision, item))?.decisionId
       return {
         itemNumber: normalized.number,
         itemVersion: normalized.version,
@@ -6655,36 +6695,53 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // assistant explanations immediately before it are the ones that led to this needs-you card. The
     // real CLI carries no timestamps, so without such a row we simply take the newest readable
     // assistant explanations. This is an implementation fallback, not a front-end error state.
+    const normalizeQuestionText = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
     const questionAnchorIndex = (entries: unknown[]): number | undefined => {
-      const wantedText = questionText.trim()
-      const index = entries.findIndex((raw) => {
-        if (!raw || typeof raw !== 'object') return false
+      const wantedText = normalizeQuestionText(questionText)
+      let textOnlyAnchor: number | undefined
+      for (let index = 0; index < entries.length; index += 1) {
+        const raw = entries[index]
+        if (!raw || typeof raw !== 'object') continue
         const record = raw as Record<string, unknown>
-        if (String(record.kind ?? '').trim().toLowerCase() !== 'question') return false
-        if (itemNumberParam !== undefined) {
-          const number = Number(record.itemNumber ?? record.number)
-          if (Number.isFinite(number) && Math.trunc(number) === itemNumberParam) return true
+        if (String(record.kind ?? '').trim().toLowerCase() !== 'question') continue
+        const explicitItem = record.itemNumber ?? record.number
+        const hasExplicitItem = explicitItem !== undefined && explicitItem !== null
+        const explicitDecision = String(record.decisionId ?? '').trim()
+        // Reject any row that explicitly belongs to a different item/decision before considering
+        // text: one card's question must never anchor another card's explanation.
+        if (itemNumberParam !== undefined && hasExplicitItem) {
+          const number = Number(explicitItem)
+          if (!Number.isFinite(number) || Math.trunc(number) !== itemNumberParam) continue
         }
-        if (decisionIdParam && String(record.decisionId ?? '').trim() === decisionIdParam) return true
-        if (wantedText.length === 0) return false
+        if (decisionIdParam && explicitDecision.length > 0 && explicitDecision !== decisionIdParam) continue
+        if (itemNumberParam !== undefined && hasExplicitItem) return index
+        if (decisionIdParam && explicitDecision.length > 0) return index
+        // Only rows without an explicit id may be matched by text, using normalized equality or a
+        // clear one-way prefix; never a two-way `includes`. Two same-text rows are ambiguous, so
+        // neither is used as an anchor rather than guessing/crossing cards.
+        if (wantedText.length === 0) continue
         const candidates = [record.text, record.name, record.question, record.prompt]
           .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-          .map((value) => value.trim())
-        return candidates.some((value) => value.includes(wantedText) || wantedText.includes(value))
-      })
-      return index >= 0 ? index : undefined
+          .map((value) => normalizeQuestionText(value))
+        const matches = candidates.some(
+          (value) => value === wantedText || (wantedText.length >= 2 && value.startsWith(wantedText)),
+        )
+        if (matches) {
+          if (textOnlyAnchor !== undefined) return undefined
+          textOnlyAnchor = index
+        }
+      }
+      return textOnlyAnchor
     }
-    const normalizedExplanation = (rawEntries: unknown[]): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } => {
+    type NormalizedExplanation = { entries: NeedsYouExplanationEntry[]; hasMore: boolean; anchorEmpty: boolean }
+    const normalizedExplanation = (rawEntries: unknown[]): NormalizedExplanation => {
       const anchor = questionAnchorIndex(rawEntries)
       const anchored = needsYouExplanationEntries(rawEntries, limit, {
         ...(anchor !== undefined ? { beforeIndex: anchor } : {}),
       })
-      // A question row with nothing before it is not a useful anchor; fall back to the latest readable
-      // assistant explanations rather than returning an empty card.
-      if (anchored.entries.length === 0 && anchor !== undefined) {
-        return needsYouExplanationEntries(rawEntries, limit)
-      }
-      return anchored
+      // If a matching question anchor exists but there are no assistant explanations before it,
+      // return an empty explanation. Never fall back past the anchor into post-answer messages.
+      return { ...anchored, anchorEmpty: anchor !== undefined && anchored.entries.length === 0 }
     }
     let fetchLimit = Math.min(100, Math.max(limit * 4, 40))
     let read = await client.agentRead(sourceChatId, fetchLimit)
@@ -6708,6 +6765,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const hasMore = atLimitCap ? false : normalized.hasMore || read.limited === true
     const fallbackParts: string[] = []
     if (targetDecision?.context?.trim()) fallbackParts.push(targetDecision.context.trim())
+    if (normalized.anchorEmpty) {
+      fallbackParts.push('该提问之前的可读解释为空')
+    }
     if (read.limited === true && fetchLimit >= 100 && entries.length < limit) {
       fallbackParts.push('更早的对话已达读取上限，无法继续展开')
     }
@@ -6792,9 +6852,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // (a just-finished worker leaves the 15s card quickly), but membership is only granted after
     // intersecting those caches with a visible chat or worktree.
     const visibleChats = new Map<string, string | null>()
+    const visibleBotIds = new Set<string>()
+    const normalizeBotId = (botId: string | null | undefined): string | null =>
+      typeof botId === 'string' && botId.trim().length > 0 ? botId.trim().toLowerCase() : null
     const addChat = (chatId: string | null | undefined, botId: string | null | undefined): void => {
       const normalized = normalizeSessionId(chatId)
-      if (normalized) visibleChats.set(normalized, botId ? normalizeSessionId(botId) ?? botId : null)
+      const normalizedBot = normalizeBotId(botId)
+      if (normalizedBot) visibleBotIds.add(normalizedBot)
+      if (normalized) visibleChats.set(normalized, normalizedBot)
     }
     const visibleWorktrees = new Set<string>()
     for (const card of snapshot.cards) {
@@ -6816,6 +6881,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (worktree.branch) visibleWorktrees.add(worktree.branch)
       }
     }
+    // A completed worker's owner chat may no longer be a participant but can still be one of the
+    // current board bot's chats. Only admit such chats for bot ids that the board already renders.
+    for (const [botId, chats] of Object.entries(lastChatsByBot)) {
+      if (!visibleBotIds.has(normalizeBotId(botId) ?? botId.toLowerCase())) continue
+      for (const chat of chats) addChat(chat.id, botId)
+    }
     const rawWorker = lastWorkers.find((worker) => worker.dispatchId === dispatchId)
     const detail = lastWorkerDetails[dispatchId]
     const workEntry = Object.entries(lastWorkByBot).find(([, rows]) =>
@@ -6823,8 +6894,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     )
     const workRow = workEntry?.[1].find((row) => row.dispatchId === dispatchId)
     if (!rawWorker && !detail && !workRow) return false
-    const ownerChatId = normalizeSessionId(workerTerminalSessionId(detail))
-    if (ownerChatId && visibleChats.has(ownerChatId)) return true
+    const ownerChatCandidates = [
+      workerTerminalSessionId(detail),
+      rawWorker?.terminal ?? null,
+    ].map((value) => normalizeSessionId(value)).filter((value): value is string => Boolean(value))
+    if (ownerChatCandidates.some((chatId) => visibleChats.has(chatId))) return true
+    const ownerChatId = ownerChatCandidates[0] ?? null
     const workspace =
       rawWorker?.workspace ??
       workRow?.workspace ??

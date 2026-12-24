@@ -1833,9 +1833,25 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
           agent: 'pi',
           workspace: 'wt-other::/repo/.worktrees/other',
         },
+        {
+          dispatchId: 'ctx_orphan',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'pi',
+          terminal: 'chat-pm-orphan',
+          workspace: 'wt-orphan::/repo/.worktrees/orphan',
+        },
       )
       state.workerDetails.ctx_keep = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
       state.workerDetails.ctx_other = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-other' }] } }
+      state.workerDetails.ctx_orphan = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm-orphan' }] } }
+      state.chatsByBot['bot-pm']!.push({
+        id: 'chat-pm-orphan',
+        title: '已完成但仍在 board 的 chat',
+        lastActivityAt: NOW - 5000,
+        home: false,
+        closed: true,
+      })
       state.itemsByBot['bot-pm']!.push({
         uid: 'item-keep',
         number: 9,
@@ -1866,15 +1882,18 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
     const completed = await request(port, '/api/worker/ctx_pm/transcript?limit=10')
     assert.equal(completed.status, 200, '同 board 可见 worktree 的完成态 worker 仍可读')
     assert.equal(reads, 1)
+    const ownerNotParticipant = await request(port, '/api/worker/ctx_orphan/transcript?limit=10')
+    assert.equal(ownerNotParticipant.status, 200, 'owner chat 不在 participants 但仍属当前 board 时可读')
+    assert.equal(reads, 2)
     const otherBoard = await request(port, '/api/worker/ctx_other/transcript?limit=10')
     assert.equal(otherBoard.status, 404, '其他 board/worktree 的完成态 worker 必须 404')
-    assert.equal(reads, 1, '负向请求不触发 worker-read')
+    assert.equal(reads, 2, '负向请求不触发 worker-read')
 
     for (let index = 0; index < 30; index += 1) {
       const unknown = await request(port, `/api/worker/not-on-board-${index}/transcript`)
       assert.equal(unknown.status, 404)
     }
-    assert.equal(reads, 1, '未知 dispatch 不触发 worker-read')
+    assert.equal(reads, 2, '未知 dispatch 不触发 worker-read')
 
     const limited = await request(port, '/api/worker/ctx_pm/transcript?limit=2')
     const body = limited.json() as { entries: unknown[]; truncated: boolean }
@@ -1902,6 +1921,110 @@ test('#28 rework-3 端点级头像校验：非图片 data URL 请求 /api/avatar
     const response = await request(port, '/api/avatar/bot-orch')
     assert.equal(response.status, 404)
     assert.equal((response.json() as { error: string }).error, 'avatar_not_found')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 final item-only 不借用同 chat 无关 open decision 的 decisionId/context/question', async () => {
+  const { worker, target } = await mountChatRuntime({
+    waitForListening: false,
+    decisions: [
+      {
+        decisionId: 'dec-unrelated',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: '无关范围',
+        options: [{ label: 'A' }],
+        context: '不应出现的无关摘要',
+        status: 'open',
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-target-only',
+      number: 41,
+      title: '目标项',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { text: '目标问题', decisions: [{ question: '目标问题？', options: [{ label: 'Y' }] }] },
+    })
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '目标解释' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const response = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 41,
+      source: 'orchestrator',
+    })) as {
+      decisionId?: string
+      question: { text: string }
+      explanation: { entries: { markdown: string }[]; fallbackContext?: string }
+    }
+    assert.equal(response.decisionId, undefined, 'item-only 不带无关 decisionId')
+    assert.equal(response.explanation.fallbackContext, undefined, 'item-only 不带无关 context')
+    assert.equal(response.question.text, '目标问题', '使用目标 item 自己的 question')
+    assert.deepEqual(response.explanation.entries.map((entry) => entry.markdown), ['目标解释'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 final question 锚点严格匹配 item，错 item 同文不命中，锚点前为空不回退到之后消息', async () => {
+  const { worker, target } = await mountChatRuntime({ decisions: [], waitForListening: false })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      {
+        uid: 'item-anchor-strict',
+        number: 51,
+        title: '目标范围',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: { text: '范围', decisions: [{ question: '范围？', options: [{ label: 'A' }] }] },
+      },
+      {
+        uid: 'item-anchor-empty',
+        number: 61,
+        title: '空锚',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: { text: '空锚问题', decisions: [{ question: '空锚？', options: [{ label: 'B' }] }] },
+      },
+    )
+    target.agentReadEntries = [
+      { kind: 'message', role: 'assistant', text: '目标之前的解释' },
+      { kind: 'question', itemNumber: 99, text: '范围' },
+      { kind: 'question', itemNumber: 51, text: '范围' },
+      { kind: 'message', role: 'assistant', text: 'ANCHOR_AFTER_MUST_NOT_APPEAR' },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const strict = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 51,
+      source: 'orchestrator',
+      limit: 10,
+    })) as { explanation: { entries: { markdown: string }[] } }
+    assert.deepEqual(strict.explanation.entries.map((entry) => entry.markdown), ['目标之前的解释'], '错 item 的 question 行不得锚定或串文本')
+    assert.equal(strict.explanation.entries.some((entry) => entry.markdown.includes('ANCHOR_AFTER')), false)
+
+    target.agentReadEntries = [
+      { kind: 'question', itemNumber: 61, text: '空锚问题' },
+      { kind: 'message', role: 'assistant', text: 'EMPTY_ANCHOR_AFTER' },
+    ]
+    const empty = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 61,
+      source: 'orchestrator',
+      limit: 10,
+    })) as { explanation: { entries: unknown[]; fallbackContext?: string } }
+    assert.deepEqual(empty.explanation.entries, [], '锚点前为空时不得回退到锚点之后')
+    assert.match(empty.explanation.fallbackContext ?? '', /可读解释为空/)
   } finally {
     await worker.deactivate()
   }
