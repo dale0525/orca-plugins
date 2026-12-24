@@ -404,7 +404,7 @@ export type OrcaCli = {
    * returns each chat's outcome. An older CLI that does not know the subcommand degrades gracefully:
    * the result carries `supported: false` and every later call returns it without spawning.
    */
-  closeChats(botId: string, chatIds: string[]): Promise<CloseChatsResult>
+  closeChats(botId: string, chatIds: string[], options?: { priority?: CliPriority }): Promise<CloseChatsResult>
   /** Whether the CLI has answered `bot chats close` successfully (or not yet been probed). */
   closeChatsSupported?(): boolean
   botItems(botId: string, options?: { all?: boolean }): Promise<RawItem[]>
@@ -471,7 +471,16 @@ export type OrcaCliOptions = {
   /** Injected so a test can prove the platform probe on any machine. */
   platform?: NodeJS.Platform
   exists?: (path: string) => boolean
+  /**
+   * Person-facing warnings (sanitised, safe to surface to the board). Must NEVER carry raw stderr, a
+   * binary path or `Command failed`.
+   */
   onWarning?: (message: string) => void
+  /**
+   * Diagnostic log channel for raw CLI stderr / failure detail. Wired to `orca.log` at runtime and
+   * never surfaced to the board, so a leaked `/Applications/...` path stays out of `snapshot.warnings`.
+   */
+  onLog?: (message: string) => void
 }
 
 /** The `{ ok, result }` envelope every `orca --json` command prints, unwrapped. */
@@ -601,6 +610,31 @@ export function isUnsupportedCloseChatsAnswer(input: {
   return false
 }
 
+/** True when a string leaks an absolute path or a raw command line — never shown to a person. */
+export function leaksInternalPathOrCommand(text: string): boolean {
+  if (/Command failed|command failed/i.test(text)) return true
+  if (/\/Applications\b/i.test(text)) return true
+  // Any absolute POSIX path (two or more slashes) or a Windows drive path.
+  if (/(?:^|[\s"'`(])\/[^\s"'`)]*\/[^\s"'`)]*/.test(text)) return true
+  if (/[A-Za-z]:\\/.test(text)) return true
+  return false
+}
+
+/**
+ * The Chinese, person-facing reason for a real `bot chats close` failure. Never returns `stderr` or a
+ * bare command line: a leaked `/Applications/...` path or `Command failed` string is replaced by a
+ * plain Chinese fallback. `stderr` is logged by the caller with `warn()` and never surfaced here.
+ */
+export function describeCloseChatsFailure(
+  envelope: { ok?: unknown; error?: { message?: unknown } } | null,
+  result: { code: number; stdout: string; stderr: string },
+): string {
+  const raw = typeof envelope?.error?.message === 'string' ? envelope.error.message.trim() : ''
+  if (envelope === null && result.code !== 0) return 'Orca 未返回可解析的关闭结果'
+  if (raw.length > 0 && !leaksInternalPathOrCommand(raw)) return `Orca 拒绝关闭该会话：${raw}`
+  return 'Orca 拒绝关闭该会话'
+}
+
 /** Normalises one `chats[]` row from `orca bot chats close --json`. */
 export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
   const record = recordOf(value)
@@ -612,7 +646,10 @@ export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
   // silently treated as a refusal (the caller reports a missing row explicitly instead).
   if (rawStatus !== 'closed' && rawStatus !== 'already-closed' && rawStatus !== 'refused') return null
   const title = stringOf(record.title)
-  const reason = stringOf(record.reason)
+  // A refusal reason is shown to a person: strip a leaked raw path / command line at the source so no
+  // downstream layer (classifyCloseRefusal / closeDownstream / MCP) can surface it.
+  const rawReason = stringOf(record.reason)
+  const reason = rawReason && !leaksInternalPathOrCommand(rawReason) ? rawReason : undefined
   return {
     chatId,
     title: title ?? null,
@@ -893,6 +930,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   })
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const warn = options.onWarning ?? (() => {})
+  /** Raw CLI diagnostics: `orca.log` only, never the board. */
+  const log = options.onLog ?? (() => {})
   /** Bound every child process; an interactive click jumps ahead of background polling. */
   const limiter = new ConcurrencyLimiter(options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT_CLI)
   /** The last `bot list` failure, cleared by the next success (see `OrcaCli.lastError`). */
@@ -989,41 +1028,50 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     closeChatsSupported() {
       return closeChatsSupported
     },
-    async closeChats(botId, chatIds) {
+    async closeChats(botId, chatIds, closeOptions) {
       const ids = [...new Set(chatIds.map((id) => id.trim()).filter((id) => id.length > 0))]
       if (!closeChatsSupported) {
         return { ok: false, supported: false, chats: [], error: 'unsupported' }
       }
       if (ids.length === 0) return { ok: true, supported: true, chats: [] }
+      const priority = closeOptions?.priority ?? 'interactive'
       const chats: CloseChatOutcome[] = []
       for (let offset = 0; offset < ids.length; offset += CLOSE_CHATS_BATCH_SIZE) {
         const batch = ids.slice(offset, offset + CLOSE_CHATS_BATCH_SIZE)
         const result = await run(
           ['bot', 'chats', 'close', ...batch, '--bot', botId, '--json'],
           timeoutMs,
-          'interactive',
+          priority,
         )
         const envelope = closeEnvelope(result.stdout)
-        const okValue = envelope?.ok
-        if (result.code !== 0 || okValue === false) {
-          if (isUnsupportedCloseChatsAnswer(result)) {
-            closeChatsSupported = false
-            const message =
-              (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
-              result.stderr.trim().slice(0, 300) ||
-              `退出码 ${result.code}`
-            return { ok: false, supported: false, chats: [], error: message }
-          }
-          const message =
-            (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
-            result.stderr.trim().slice(0, 300) ||
-            `退出码 ${result.code}`
-          return { ok: false, supported: true, chats, error: message }
+        // Unsupported: still keyed on a failed answer that names the missing subcommand, and still
+        // caches degraded mode so no later call spawns again.
+        if (isUnsupportedCloseChatsAnswer(result)) {
+          closeChatsSupported = false
+          if (result.stderr.trim()) log(`orca bot chats close 不支持：${result.stderr.trim().slice(0, 300)}`)
+          return { ok: false, supported: false, chats: [], error: 'unsupported' }
+        }
+        // A real failure is an explicit `ok:false`, or a non-zero exit whose envelope still carries an
+        // `error` (even when it omits `ok:false`), or an unparsable envelope on a non-zero exit.
+        // `bot chats close` exits 1 whenever ANY chat in the batch was refused, yet still prints a
+        // parseable `{ ok: true, result: { chats: [...] } }` carrying every closed / already-closed /
+        // refused row. That normal answer must never discard the whole batch.
+        const explicitFailure =
+          envelope?.ok === false ||
+          (result.code !== 0 && envelope?.ok !== true && Boolean(envelope?.error))
+        const unparsableFailure = envelope === null && result.code !== 0
+        if (explicitFailure || unparsableFailure) {
+          // stderr is diagnostics only, never user-facing text: log it to orca.log, never onWarning.
+          if (result.stderr.trim()) log(`orca bot chats close 失败：${result.stderr.trim().slice(0, 300)}`)
+          return { ok: false, supported: true, chats, error: describeCloseChatsFailure(envelope, result) }
         }
         const payload = recordOf(envelope?.result) ?? recordOf(envelope)
         const rows = payload?.chats
         if (!Array.isArray(rows)) {
-          return { ok: false, supported: true, chats, error: 'orca bot chats close 没有返回可解析的 chats 数组' }
+          if (result.stderr.trim()) {
+            log(`orca bot chats close 没有返回可解析的 chats 数组：${result.stderr.trim().slice(0, 300)}`)
+          }
+          return { ok: false, supported: true, chats, error: 'Orca 未返回可解析的关闭结果' }
         }
         for (const row of rows) {
           const outcome = parseCloseChatOutcome(row)

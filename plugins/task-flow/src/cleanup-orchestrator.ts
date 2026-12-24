@@ -21,7 +21,7 @@ import {
   type WorkerNode,
 } from './protocol.ts'
 import { cleanDisplayTitle, normalizeSessionId } from './graph-builder.ts'
-import type { HandoffInput, HandoffResult } from './orca-cli.ts'
+import { leaksInternalPathOrCommand, type HandoffInput, type HandoffResult } from './orca-cli.ts'
 
 /** Waiting for downstream chats to be reclaimed. Past this we hint at a foreground tab and keep polling. */
 export const CLEANING_TIMEOUT_MS = 45_000
@@ -33,8 +33,9 @@ export const CLEANING_TIMEOUT_MS = 45_000
  */
 export const CLEANING_SETTLE_GRACE_MS = 15_000
 /**
- * The hard stop for a downstream chat that never settles (still holding an open Item, a stuck Worker or a
- * runaway Agent). Past this we go `blocked` with a named reason instead of spinning in「收尾中」forever.
+ * Past this a downstream chat that never settles is no longer flipped to a permanent `blocked`; the card
+ * stays `cleaning` with a named diagnostic and the board drops to a lower-frequency re-poll (and the
+ * full-scan Orphan Reaper keeps converging residues), so it never spins an `--all` fetch every 15s.
  */
 export const CLEANING_HARD_TIMEOUT_MS = 180_000
 /** Waiting for the closeout bot's precise commit/PR. A real closeout needs minutes, not seconds. */
@@ -604,6 +605,14 @@ export type CloseRefusalClassification = {
  */
 export function classifyCloseRefusal(reason: string | null | undefined): CloseRefusalClassification {
   const text = (reason ?? '').trim()
+  // A reason that is already a sanitised Chinese fallback (or an already-prefixed line) must never be
+  // wrapped a second time — that produced「需人工处理：Orca 拒绝关闭该会话」double prefixes.
+  if (text === 'Orca 拒绝关闭该会话' || text === 'Orca 未返回可解析的关闭结果') {
+    return { kind: 'manual', message: text, retryable: false }
+  }
+  if (text.startsWith('需人工处理：')) {
+    return { kind: 'manual', message: text, retryable: false }
+  }
   if (/someone is looking at it/i.test(text)) {
     return { kind: 'looking', message: '标签页正被查看，切离后自动完成', retryable: true }
   }
@@ -642,7 +651,10 @@ export function classifyCloseRefusal(reason: string | null | undefined): CloseRe
   }
   return {
     kind: 'manual',
-    message: `需人工处理：${text.length > 0 ? text : 'Orca 拒绝关闭该会话'}`,
+    // Never echo a leaked raw path / command line: fall back to a plain Chinese line when it smells of one.
+    message: `需人工处理：${
+      text.length > 0 && !leaksInternalPathOrCommand(text) ? text : 'Orca 拒绝关闭该会话'
+    }`,
     retryable: false,
   }
 }
@@ -778,7 +790,7 @@ function isChatReclaimed(chatId: string, input: AdvanceInput): boolean {
   return conditionBSatisfied(facts, input.state.startedAt, input.now)
 }
 
-/** A named reason per still-open chat, so a hard timeout says exactly what is stuck. */
+/** A named reason per still-open chat, so a stuck card can say exactly what is holding it. */
 function describeStillOpen(
   chatIds: string[],
   facts: Record<string, ChatCleanupFacts> | undefined,
@@ -792,7 +804,6 @@ function describeStillOpen(
       else if (fact.openItemsCount > 0) bits.push(`${fact.openItemsCount} 个未关闭 Item`)
       if (fact.activeWorkerCount > 0) bits.push(`${fact.activeWorkerCount} 个运行中 Worker`)
       if (fact.hasWorkingAgent) bits.push('Agent 仍在工作')
-      // Everything looks settled yet time already ran out: keep polling was cut short, say so plainly.
       if (bits.length === 0) bits.push('尚未确认收尾完成')
       return `${chatId}（${bits.join('，')}）`
     })
@@ -868,24 +879,29 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         issues,
       }
     }
-    // A chat that never settles (an open Item, a stuck Worker, a runaway Agent, or an item list we could
-    // not verify) must not spin in「收尾中」forever: past the hard timeout the card goes `blocked` with a
-    // precise per-chat reason instead of a blanket「仍有未关闭 Item」claim.
-    if (input.now - input.state.startedAt > CLEANING_HARD_TIMEOUT_MS) {
-      const reasonText = issues.length > 0 ? issues.map((issue) => `${issue.chatId}（${issue.message}）`).join('；') : describeStillOpen(stillOpen, input.chatFacts)
-      return {
-        state: 'blocked',
-        actions: ['blocked'],
-        message: `收尾超时：${reasonText}，已停止自动收尾，请人工介入或拖拽重置`,
-        pendingChatIds: stillOpen,
-        issues,
-      }
-    }
+    // A chat that never settles is no longer abandoned to a permanent `blocked` after the old 180s
+    // hard timeout: the card keeps `cleaning` (retried each poll, with the looking backoff below) and
+    // the full-scan Orphan Reaper keeps converging the residual downstream sessions in the background.
     if (issues.some((issue) => issue.kind === 'looking')) {
       return {
         state: 'cleaning',
         actions: ['none'],
         message: '标签页正被查看，切离后自动完成',
+        pendingChatIds: stillOpen,
+        issues,
+      }
+    }
+    // Past the old hard window the card stays in「收尾中」 (never a permanent blocked), but now names
+    // exactly what is stuck so the降频 background review is diagnosable instead of a silent spin.
+    if (input.now - input.state.startedAt > CLEANING_HARD_TIMEOUT_MS) {
+      const detail =
+        issues.length > 0
+          ? issues.map((issue) => `${issue.chatId}（${issue.message}）`).join('；')
+          : describeStillOpen(stillOpen, input.chatFacts)
+      return {
+        state: 'cleaning',
+        actions: ['none'],
+        message: `收尾未完成：${detail}；已降频后台复查，可在看板手动处理或拖拽重置`,
         pendingChatIds: stillOpen,
         issues,
       }

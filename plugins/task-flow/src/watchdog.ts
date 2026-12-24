@@ -92,6 +92,33 @@ export const WATCHDOG_IGNORE_MS = 24 * 3_600_000
 /** An orphan worktree is never younger than a day, whatever the stale setting says. */
 const WORKTREE_MIN_STALE_HOURS = 24
 const HOUR_MS = 3_600_000
+/** The full-scan Orphan Reaper's own silent-hours threshold (independent of `staleHours`). */
+export const ORPHAN_CLOSE_STALE_HOURS = 4
+/** How many chats the full-scan Orphan Reaper inspects in a single round; the rest continue next round. */
+export const REAPER_MAX_PER_ROUND = 100
+/** The 5 finding kinds the watchdog handles autonomously and silently — never a visible alarm. */
+const AUTO_HANDLED_SUBKINDS = new Set<WatchdogSubKind>([
+  'reclaimable_worker',
+  'stale_binding',
+  'downstream_needs_you',
+  'reply_arrived_unrelayed',
+])
+/**
+ * A real failure streak after which an auto-handled finding degrades to a low-noise `info` drawer
+ * hint instead of retrying silently forever. `retained` / `looking` / `already` never count.
+ */
+export const AUTO_HANDLED_MAX_REAL_FAILURES = 3
+/**
+ * Whether a finding belongs to the A-class the watchdog may handle on its own and keep out of every
+ * visible surface (pill / counts / drawer / mobile). `orphan_downstream_chat` is split: its autoClose
+ * variant is A-class, its leftover variant (open Item still pending) stays a visible B-class warning.
+ */
+export function isAutoHandledAlert(
+  alert: Pick<WatchdogAlert, 'subKind' | 'remediationMode'>,
+): boolean {
+  if (AUTO_HANDLED_SUBKINDS.has(alert.subKind)) return true
+  return alert.subKind === 'orphan_downstream_chat' && alert.remediationMode === 'auto_close_chat'
+}
 const EXECUTION_LAYER_MODES = new Set<WatchdogRemediationMode>([
   'auto_orchestrator_resume',
   'auto_orchestrator_cleanup',
@@ -148,6 +175,24 @@ export type WatchdogScanInput = {
   workByBot?: Record<string, RawWork[]>
   /** `worktree ps` failed this round: worktree evidence is unknown, never「no active agent」. */
   worktreePsFailed?: boolean
+  /**
+   * Bots whose `bot item list` failed this round: their Items are unknown, never「zero open Items」.
+   * The Reaper skips every session of such a bot.
+   */
+  unknownItemBots?: string[]
+  /** Which read-only probes failed this round; any global failure skips the Reaper wholesale. */
+  probeFailures?: WatchdogProbeFailures
+  /**
+   * The 12-row `worker-show` probe budget truncated this round's details, so an active Worker may be
+   * missing the detail that names its chat. Only then does an unattributable active Worker fall back
+   * to a conservative whole-round skip (a resolved detail that names no chat is just a pure PTY).
+   */
+  workerDetailsTruncated?: boolean
+  /**
+   * Chat id → owning Bot id, so the full-scan Orphan Reaper can read a detached chat's Items and
+   * decide `itemsKnown` without the relation tree. Absent in hand-built test inputs (no reaping).
+   */
+  chatBotIds?: Record<string, string>
 }
 
 /** `dispatchOwners` may be handed over as a plain record or a Map. */
@@ -159,6 +204,11 @@ export type WatchdogScanOptions = {
   now: number
   /** The silent-hours threshold for a downstream session that only keeps a planned item alive. */
   staleHours: number
+  /**
+   * The independent silent-hours threshold for the full-scan Orphan Reaper: a settled downstream chat
+   * that nobody actively owns is closed after this quiet window, whatever `staleHours` says.
+   */
+  orphanCloseStaleHours?: number
 }
 
 export type WatchdogCollectSource = {
@@ -180,6 +230,10 @@ export type WatchdogCollectSource = {
   itemsByBot?: Record<string, RawItem[]>
   workByBot?: Record<string, RawWork[]>
   worktreePsFailed?: boolean
+  /** Which read-only probes failed this round, so the Reaper can fail-safe to「skip」. */
+  probeFailures?: WatchdogProbeFailures
+  /** The `worker-show` detail budget was truncated this round (see `WatchdogScanInput`). */
+  workerDetailsTruncated?: boolean
 }
 
 export type WatchdogAlertState = {
@@ -214,12 +268,21 @@ export type WatchdogAlertState = {
    * for one cooldown and retries later; the alert is shown as `info` and never trips the breaker.
    */
   softHint?: 'looking'
+  /**
+   * Genuine failures (the autonomous action did not land) in a row for this target. `retained` /
+   * `looking` / `already` answers never count. At {@link AUTO_HANDLED_MAX_REAL_FAILURES} the finding
+   * degrades to a low-noise `info` drawer hint instead of retrying silently forever.
+   */
+  realFailures?: number
 }
 
 export type WatchdogState = Record<string, WatchdogAlertState>
 
 export type WatchdogAction =
   | { kind: 'release_worker'; alertId: string; dispatchId: string }
+  /** Log-only: a silently-handled finding that needs no CLI action (e.g. a reclaimable Worker left to
+   *  Orca autoReleaseAt). Writes one `orca.log` line and touches no visible surface. */
+  | { kind: 'log'; alertId: string; message: string }
   | {
       kind: 'send_handoff'
       alertId: string
@@ -260,6 +323,17 @@ export type WatchdogAction =
       itemNumber?: number | null
       itemTitle: string
       question?: RawItemQuestion | null
+    }
+  /** Silently release a binding that still points at a closed chat (plugin-owned storage, no mail). */
+  | { kind: 'release_binding'; alertId: string; targetChatId: string; sessionId: string; targetBot: string }
+  /** Silently relay an arrived-but-unrelayed downstream reply to the orchestrator as a quiet note. */
+  | {
+      kind: 'relay_reply'
+      alertId: string
+      bot: string
+      chat?: string
+      subject: string
+      body: string
     }
 
 export type WatchdogPlanInput = {
@@ -587,10 +661,15 @@ function chatIndex(input: WatchdogScanInput): Map<string, RawChat> {
 
 /** The alert shape: stable across scans while the finding itself stays the same. */
 export function watchdogSignature(alert: WatchdogAlert): string {
+  // A-class findings degrade their display severity to `info` (looking backoff / 3-failure hint).
+  // That transient downgrade is not an identity change: keep the stable `warning` identity so the
+  // state (attempts / realFailures / ignore markers) survives the downgrade and re-matches next scan.
+  const identitySeverity =
+    isAutoHandledAlert(alert) && alert.severity === 'info' ? 'warning' : alert.severity
   return [
     alert.kind,
     alert.subKind,
-    alert.severity,
+    identitySeverity,
     alert.targetChatId ?? '',
     alert.dispatchId ?? '',
     alert.worktreePath ?? '',
@@ -788,10 +867,13 @@ function deriveDispatchOwners(
 export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogScanInput {
   const chats: RawChat[] = []
   const seenChats = new Set<string>()
-  for (const rows of Object.values(source.chatsByBot)) {
+  const chatBotIds: Record<string, string> = {}
+  for (const [botId, rows] of Object.entries(source.chatsByBot)) {
     for (const chat of rows) {
       const id = normalizeSessionId(chat.id)
-      if (!id || seenChats.has(id)) continue
+      if (!id) continue
+      if (!(id in chatBotIds)) chatBotIds[id] = botId
+      if (seenChats.has(id)) continue
       seenChats.add(id)
       chats.push(chat)
     }
@@ -893,6 +975,12 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     ...(source.itemsByBot ? { itemsByBot: source.itemsByBot } : {}),
     ...(source.workByBot ? { workByBot: source.workByBot } : {}),
     ...(source.worktreePsFailed === true ? { worktreePsFailed: true } : {}),
+    ...(source.unknownItemBots && source.unknownItemBots.size > 0
+      ? { unknownItemBots: [...source.unknownItemBots] }
+      : {}),
+    ...(source.probeFailures ? { probeFailures: source.probeFailures } : {}),
+    ...(source.workerDetailsTruncated === true ? { workerDetailsTruncated: true } : {}),
+    ...(Object.keys(chatBotIds).length > 0 ? { chatBotIds } : {}),
   }
 }
 
@@ -1734,6 +1822,18 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
   const staleMs = Math.max(1, options.staleHours) * 3_600_000
+  // Settled downstream chats use the independent Orphan-Reaper threshold (default 4h), not the 24h
+  // keepalive window, so reclaimed-card residues converge on the same schedule as detached orphans.
+  const orphanStaleMs = Math.max(1, options.orphanCloseStaleHours ?? ORPHAN_CLOSE_STALE_HOURS) * HOUR_MS
+  // Guard ⑤: a chat with unread mail still has someone waiting on it — never auto-close it.
+  const unreadChats = new Set<string>()
+  for (const message of input.inbox) {
+    if ((message.read ?? 1) !== 0) continue
+    for (const handle of [message.to_handle, message.from_handle]) {
+      const id = normalizeSessionId(handle)
+      if (id) unreadChats.add(id)
+    }
+  }
   // Without an orchestrator bot there is no orchestration chain to police: a plain downstream
   // session is not「非编排下游」and nobody could act on a needs-you or ghost finding.
   const orchestrator = resolveBot(input.bots, input.orchestratorBot)
@@ -1768,7 +1868,11 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       detail: `绑定表里 ${sessionId ?? '（未知会话）'} 仍指向已关闭会话 ${target}${binding.subject ? `（${binding.subject}）` : ''}，需要解绑。`,
       humanHint: '绑定表里还挂着一个已经关闭的会话；可一键交给编排 Bot 解绑，不会重开或删除任何会话。',
       remediationMode: 'auto_orchestrator_unbind',
-      ...(sessionId ? { targetChatId: sessionId } : {}),
+      // The binding row to release points at the closed chat, so the auto-handler releases it by that
+      // id even when the legacy row has no sessionId. `sourceChatId` carries the sessionId (when known)
+      // so a tombstone row can be written for a legacy markdown row.
+      targetChatId: target,
+      ...(sessionId ? { sourceChatId: sessionId } : {}),
       ...(routingChatId ? { routingChatId } : {}),
       ...(owner?.botName ? { targetBotName: owner.botName } : {}),
       detectedAt: options.now,
@@ -1908,9 +2012,10 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       !hasOpenItem &&
       session.activeWorkerCount === 0 &&
       session.hasWorkingAgent !== true &&
+      !unreadChats.has(session.chatId) &&
       upstreamGone &&
       session.lastActivityAt !== null &&
-      options.now - session.lastActivityAt > staleMs
+      options.now - session.lastActivityAt > orphanStaleMs
     if (autoCloseOrphan) {
       alerts.push({
         ...base,
@@ -1919,7 +2024,7 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         severity: 'warning',
         stateSignature: chatSignature('orphan_downstream_chat'),
         title: `残留下游会话：${session.botName ?? session.chatId}`,
-        detail: `下游会话 ${session.chatId} 已结清并静默超过 ${Math.round(staleMs / 3_600_000)} 小时，上游任务已${session.rootClosed ? '关闭' : '回收'}且无活跃绑定，将自动关闭。`,
+        detail: `下游会话 ${session.chatId} 已结清并静默超过 ${Math.round(orphanStaleMs / 3_600_000)} 小时，上游任务已${session.rootClosed ? '关闭' : '回收'}且无活跃绑定，将自动关闭。`,
         humanHint: '该下游会话已结清且无活跃绑定，插件会静默调用 closeChats 关闭；若标签页正被查看会降级为温和提示，不会升级或熔断。',
         remediationMode: 'auto_close_chat',
         targetBotId: session.botId,
@@ -2147,6 +2252,157 @@ function replyUnrelayedAlerts(input: WatchdogScanInput, options: WatchdogScanOpt
   return alerts
 }
 
+/**
+ * Full-scan Orphan Reaper (problem 3): every chat in `input.chats`, not only the ones a relation tree
+ * still knows, is a candidate. Six fail-safe guards decide whether it may be closed silently — any
+ * hit, or any unreadable state, skips it. `bot chats close`'s own server-side protection is the final
+ * backstop. Guards: ① Home ② working ③ open Item ④ live Worker ⑤ unread mail ⑥ active binding.
+ */
+function orphanReaperAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
+  const alerts: WatchdogAlert[] = []
+  const orchestrator = resolveBot(input.bots, input.orchestratorBot)
+  // Without a configured orchestration there is no downstream chain to reap: never touch a Bot chat.
+  if (!orchestrator || input.chats.length === 0) return alerts
+  // Fail-safe: any global read failure means「状态未知」— skip the whole round rather than risk a wrong
+  // close. `botList` failure also means the Bot set itself may be stale/incomplete.
+  const pf = input.probeFailures
+  if (pf && (pf.botList === true || pf.workerList === true || pf.inbox === true || pf.worktreePs === true)) {
+    return alerts
+  }
+  if (input.worktreePsFailed === true) return alerts
+  const unknownItemBots = new Set(input.unknownItemBots ?? [])
+  const staleMs = Math.max(1, options.orphanCloseStaleHours ?? ORPHAN_CLOSE_STALE_HOURS) * HOUR_MS
+  const treeChatIds = new Set(input.sessions.map((row) => row.chatId))
+  const knownChatIds = new Set<string>()
+  for (const chat of input.chats) {
+    const id = normalizeSessionId(chat.id)
+    if (id) knownChatIds.add(id)
+  }
+  // Guard ②: a chat running a `working` agent is busy right now.
+  const workingChats = new Set<string>()
+  for (const agent of input.agents) {
+    const id = normalizeSessionId(agent.orcaSessionId)
+    if (id && (agent.state ?? '').trim().toLowerCase() === 'working') workingChats.add(id)
+  }
+  // Guard ④: live AND unverifiable workers, attributed through workerSessionOf → dispatchOwners → terminal.
+  // Only a genuinely active Worker that belongs to a known chat blocks that chat. Handed-on history
+  // and harmless abandoned/retained residuals are settled, never a live guard. A Worker we can still
+  // tie to a Bot but not to one chat skips just that Bot; a resolved detail with no chat is a pure
+  // PTY terminal (never a Bot chat) and must not paralyze other Bots' cleanup. Only a live Worker
+  // whose detail was dropped by the `worker-show` budget stays conservatively unverified.
+  const activeWorkerChats = new Set<string>()
+  const activeWorkerBots = new Set<string>()
+  for (const worker of input.workers) {
+    const detail = input.workerDetails[worker.dispatchId]
+    const state = workerStateOf(worker)
+    const liveness = (worker.liveness ?? 'live').trim().toLowerCase()
+    const active = LIVE_WORKER_STATES.has(state) || liveness === 'unverifiable' || state === 'unverifiable'
+    if (!active) continue
+    if (handedOnWorker(worker, detail)) continue
+    if (isHarmlessAbandonedResidual(input, worker, detail)) continue
+    const owner = resolveOwnerForDispatch(input, worker.dispatchId)
+    const candidates = [
+      normalizeSessionId(workerSessionOf(input, worker) ?? ''),
+      normalizeSessionId(owner?.chatId ?? ''),
+      normalizeSessionId(worker.terminal ?? ''),
+    ].filter((id): id is string => Boolean(id))
+    const chatId = candidates.find((id) => knownChatIds.has(id))
+    if (chatId) {
+      activeWorkerChats.add(chatId)
+      continue
+    }
+    if (owner?.botId) {
+      activeWorkerBots.add(owner.botId)
+      continue
+    }
+    if (detail !== undefined) continue
+    if (input.workerDetailsTruncated === true) return alerts
+  }
+  // Guard ⑤: a chat with unread mail still has someone waiting on it.
+  const unreadChats = new Set<string>()
+  for (const message of input.inbox) {
+    if ((message.read ?? 1) !== 0) continue
+    for (const handle of [message.to_handle, message.from_handle]) {
+      const id = normalizeSessionId(handle)
+      if (id) unreadChats.add(id)
+    }
+  }
+  // Guard ⑥: a chat an active binding points at (by target chat OR owner session) is owned by an orchestration.
+  const activeBindingChats = new Set<string>()
+  for (const binding of input.bindings) {
+    if (INACTIVE_BINDING_STATUSES.has((binding.status ?? '').trim().toLowerCase())) continue
+    for (const raw of [binding.targetChatId, binding.sessionId]) {
+      const id = normalizeSessionId(raw ?? '')
+      if (id) activeBindingChats.add(id)
+    }
+  }
+  // Downstream bots = every non-orchestrator Bot. Historical orphans commonly live on a Bot that no
+  // longer keeps any session in an active tree (the 200+ orphans / 77 reclaimed-card residues), so a
+  // tree-only allowlist would miss them entirely.
+  const downstreamBotIds = new Set<string>()
+  for (const bot of input.bots) {
+    if (bot.id && bot.id !== orchestrator.id) downstreamBotIds.add(bot.id)
+  }
+  const botNameOf = (botId: string): string | null =>
+    textOf(input.bots.find((bot) => bot.id === botId)?.name) || null
+  // Prioritise the oldest silent chats so a >100 backlog is drained oldest-first over several rounds.
+  const ordered = [...input.chats].sort(
+    (a, b) => (stampOf(a.lastActivityAt) ?? Number.POSITIVE_INFINITY) - (stampOf(b.lastActivityAt) ?? Number.POSITIVE_INFINITY),
+  )
+  for (const chat of ordered) {
+    if (alerts.length >= REAPER_MAX_PER_ROUND) break
+    const chatId = normalizeSessionId(chat.id)
+    if (!chatId) continue
+    // A tree session is handled by `chatAlerts` (which also honours reclaimed roots); skip to avoid dupes.
+    if (treeChatIds.has(chatId)) continue
+    // Non-candidates first (so a batch of already-closed/history rows can never starve real orphans).
+    if (chat.home === true) continue
+    if (chat.closed === true) continue
+    if (workingChats.has(chatId)) continue
+    const botId = input.chatBotIds?.[chatId]
+    if (!botId) continue
+    if (botId === orchestrator.id) continue
+    if (!downstreamBotIds.has(botId)) continue
+    // Guard ③ + fail-safe: a failed Bot item list means「unknown」, never「zero open Items」.
+    if (unknownItemBots.has(botId)) continue
+    // Guard ④: this Bot owns an active/unverifiable Worker we could not pin to a single chat.
+    if (activeWorkerBots.has(botId)) continue
+    if (input.itemsByBot === undefined || input.itemsByBot[botId] === undefined) continue
+    const openItems = (input.itemsByBot[botId] ?? []).filter(
+      (item) =>
+        normalizeSessionId(item.chat?.id) === chatId &&
+        !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()),
+    )
+    if (openItems.length > 0) continue
+    if (activeWorkerChats.has(chatId)) continue
+    if (unreadChats.has(chatId)) continue
+    if (activeBindingChats.has(chatId)) continue
+    const lastActivityAt = stampOf(chat.lastActivityAt)
+    // Fail-safe: an unknown last-activity time is never「long silent」.
+    if (lastActivityAt === null) continue
+    if (options.now - lastActivityAt < staleMs) continue
+    const botName = botNameOf(botId)
+    alerts.push({
+      id: `orphan_chat_or_item:orphan_downstream_chat:${chatId}`,
+      kind: 'orphan_chat_or_item',
+      subKind: 'orphan_downstream_chat',
+      severity: 'warning',
+      stateSignature: ['orphan_downstream_chat', chatId, '0', '', '0', ''].join('|'),
+      title: `残留下游会话：${botName ?? chatId}`,
+      detail: `全量巡检发现已结清的下游会话 ${chatId} 静默超过 ${Math.round(staleMs / HOUR_MS)} 小时且无活跃绑定，将静默关闭。`,
+      remediationMode: 'auto_close_chat',
+      targetChatId: chatId,
+      targetBotId: botId,
+      ...(botName ? { targetBotName: botName } : {}),
+      detectedAt: options.now,
+      attempts: 0,
+      maxAttempts: WATCHDOG_MAX_ATTEMPTS,
+      status: 'open',
+    })
+  }
+  return alerts
+}
+
 /* ------------------------------------------------------------------ the scan */
 
 const SEVERITY_RANK: Record<WatchdogAlert['severity'], number> = { critical: 0, warning: 1, info: 2 }
@@ -2171,12 +2427,18 @@ export function scanWatchdog(input: WatchdogScanInput, options: WatchdogScanOpti
     ...chatAlerts(input, options),
     ...worktreeAlerts(input, options),
     ...replyUnrelayedAlerts(input, options),
+    ...orphanReaperAlerts(input, options),
   ]
   const unique = new Map<string, WatchdogAlert>()
   for (const alert of found) {
     if (!unique.has(alert.id)) unique.set(alert.id, alert)
   }
   const alerts = [...unique.values()]
+  // A-class: mark the 5 silently-autonomous finding kinds so every visible surface (desktop pill /
+  // status bar / drawer and the mobile /api/watchdog) can filter them out at one point.
+  for (const alert of alerts) {
+    if (isAutoHandledAlert(alert)) alert.autoHandled = true
+  }
   // Persist the execution-layer fallback text at scan time: `applyWatchdogState` re-applies fresh scan
   // alerts every 15s, so a planner-only fallback would be wiped before the user sees it.
   const orchestratorName = resolveBot(input.bots, input.orchestratorBot)?.name ?? input.orchestratorBot
@@ -2268,6 +2530,9 @@ export function watchdogView(
       (alert) =>
         alert.status !== 'auto_dispatched' &&
         alert.status !== 'delegated' &&
+        // A-class findings are handled silently: never a pill / count / drawer red dot. Only a genuine
+        // 3-failure downgrade clears `autoHandled` (and sets `severity: 'info'`) so it shows in the drawer.
+        alert.autoHandled !== true &&
         !isPermanentlyIgnored(alert),
     )
     .sort(compareWatchdogAlerts)
@@ -2429,6 +2694,20 @@ export function applyWatchdogState(
       } else {
         next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
         next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      }
+    }
+    // A-class: keep the finding out of every visible surface while it is being handled silently. A
+    // genuine failure streak (or the `looking` info hint above) degrades it to a low-noise `info`
+    // drawer hint — never a desktop notification, red dot or pill count.
+    if (isAutoHandledAlert(alert)) {
+      const realFailures = entry.realFailures ?? 0
+      if (realFailures >= AUTO_HANDLED_MAX_REAL_FAILURES) {
+        next.autoHandled = false
+        next.severity = 'info'
+        next.status = 'open'
+        next.lastActionMessage = '自动处理连续失败，已降级为信息提示，请人工关注'
+      } else {
+        next.autoHandled = true
       }
     }
     return next
@@ -2686,16 +2965,82 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       continue
     }
 
-    // 0.6.0: downstream needs-you correction — cycle 1 (seenCycles=1) relays the decision and sends
-    // the single-command downgrade correction silently; cycle 2 (seenCycles=2) still present escalates.
-    if (alert.subKind === 'downstream_needs_you') {
-      const cycles = entry.seenCycles ?? 0
-      if (input.countCycle === false || cycles < 2) {
-        if (!input.autoDispatch) {
+    // A-class: silently autonomous. It never notifies, never mails an escalation/handoff and never
+    // trips the breaker; it performs its own safe action and stays hidden. Only a real failure streak
+    // of AUTO_HANDLED_MAX_REAL_FAILURES degrades it to a low-noise `info` drawer hint.
+    if (isAutoHandledAlert(alert)) {
+      const realFailures = entry.realFailures ?? 0
+      if (realFailures >= AUTO_HANDLED_MAX_REAL_FAILURES) {
+        next.severity = 'info'
+        next.status = 'open'
+        next.autoHandled = false
+        next.lastActionMessage = '自动处理连续失败，已降级为信息提示，请人工关注'
+        alerts.push(next)
+        continue
+      }
+      next.autoHandled = true
+      if (!input.autoDispatch) {
+        next.status = 'open'
+        alerts.push(next)
+        continue
+      }
+      const lookingHint = entry.softHint === 'looking'
+      const cooling =
+        entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
+      if (cooling) {
+        next.status = lookingHint ? 'open' : (entry.attempts ?? 0) > 0 ? 'auto_dispatched' : 'open'
+        if (lookingHint) {
+          next.severity = 'info'
+          next.lastActionMessage = '标签页正被查看，切离后自动关闭'
+          next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
+        }
+        if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
+        alerts.push(next)
+        continue
+      }
+      const dispatch = (action: WatchdogAction): void => {
+        delete entry.softHint
+        entry.attempts = (entry.attempts ?? 0) + 1
+        entry.lastDispatchedAt = input.now
+        next.attempts = entry.attempts
+        next.status = 'auto_dispatched'
+        next.lastActionAt = input.now
+        actions.push(action)
+      }
+      if (alert.subKind === 'reclaimable_worker') {
+        // Reuse Orca's native `autoReleaseAt`: never spawn a (possibly cross-coordinator) worker-release,
+        // never build a visible alert. A settled reclaimable Worker is silently dropped with one log line.
+        if (!alert.dispatchId) {
           next.status = 'open'
           alerts.push(next)
           continue
         }
+        dispatch({
+          kind: 'log',
+          alertId: alert.id,
+          message: `可安全释放的残留 Worker ${alert.dispatchId} 交由 Orca autoReleaseAt 自释放`,
+        })
+        alerts.push(next)
+        continue
+      }
+      if (alert.remediationMode === 'auto_close_chat') {
+        const targetBotName = (alert.targetBotName ?? '').trim()
+        if (!alert.targetChatId || !targetBotName) {
+          next.status = 'open'
+          alerts.push(next)
+          continue
+        }
+        dispatch({
+          kind: 'auto_close_chat',
+          alertId: alert.id,
+          botId: alert.targetBotId ?? null,
+          bot: targetBotName,
+          chatId: alert.targetChatId,
+        })
+        alerts.push(next)
+        continue
+      }
+      if (alert.subKind === 'downstream_needs_you') {
         const orchestratorName = orchestrator?.botName ?? ''
         const actionBot = (alert.routingBotName ?? alert.targetBotName ?? '').trim()
         if (!orchestrator || !orchestratorName || !actionBot) {
@@ -2706,19 +3051,9 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
           alerts.push(next)
           continue
         }
-        const coolingNow =
-          entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
-        if (coolingNow) {
-          next.status = (entry.attempts ?? 0) > 0 ? 'auto_dispatched' : 'open'
-          next.lastActionAt = entry.lastDispatchedAt
-          alerts.push(next)
-          continue
-        }
-        const sessionCandidates = [
-          alert.escalateChatId,
-          alert.rootChatId,
-          orchestrator.chatId,
-        ].map((value) => realChatId(value)).filter((value): value is string => Boolean(value))
+        const sessionCandidates = [alert.escalateChatId, alert.rootChatId, orchestrator.chatId]
+          .map((value) => realChatId(value))
+          .filter((value): value is string => Boolean(value))
         const sessionId = sessionCandidates.find((candidate) => input.isChatClosed?.(candidate) !== true)
         if (!sessionId) {
           next.status = 'open'
@@ -2726,13 +3061,7 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
           alerts.push(next)
           continue
         }
-        entry.attempts = (entry.attempts ?? 0) + 1
-        entry.lastDispatchedAt = input.now
-        next.attempts = entry.attempts
-        next.status = 'auto_dispatched'
-        next.lastActionAt = input.now
-        next.lastActionMessage = '已通知编排 Bot 并向下游发送降级纠偏'
-        actions.push({
+        dispatch({
           kind: 'relay_needs_you',
           alertId: alert.id,
           orchestratorBot: orchestratorName,
@@ -2748,75 +3077,45 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
         alerts.push(next)
         continue
       }
-      next.status = 'escalated'
-      if (entry.escalatedAt === undefined) {
-        entry.escalatedAt = input.now
-        if (orchestrator) {
-          actions.push(escalationHandoff(next, orchestrator))
-          next.lastActionMessage = '连续 2 个巡检周期未收敛，已升级给编排 Bot 与 owner'
-        } else {
-          next.lastActionMessage = '连续 2 个巡检周期未收敛，已提醒 owner（未配置编排 Bot）'
+      if (alert.subKind === 'stale_binding') {
+        const closedChatId = realChatId(alert.targetChatId)
+        if (!closedChatId) {
+          next.status = 'open'
+          alerts.push(next)
+          continue
         }
-        actions.push({
-          kind: 'notify',
+        dispatch({ kind: 'release_binding', alertId: alert.id, targetChatId: closedChatId, sessionId: alert.sourceChatId ?? '', targetBot: alert.targetBotName ?? alert.routingBotName ?? '' })
+        alerts.push(next)
+        continue
+      }
+      if (alert.subKind === 'reply_arrived_unrelayed') {
+        if (!orchestrator || !orchestrator.botName) {
+          next.status = 'open'
+          alerts.push(next)
+          continue
+        }
+        // 3A boundary: never fall back to the orchestrator Home chat — only a real, non-Home, unclosed
+        // downstream routing chat may receive the relay.
+        const chat = realChatId(alert.routingChatId)
+        const notHome = chat !== undefined && (orchestrator.chatId === null || chat !== orchestrator.chatId)
+        if (!chat || !notHome) {
+          next.status = 'open'
+          next.routingFallbackReason = '未能定位非 Home 的未关闭下游会话，已暂停自动转达'
+          alerts.push(next)
+          continue
+        }
+        dispatch({
+          kind: 'relay_reply',
           alertId: alert.id,
-          title: `Task Flow 健康巡检：${alert.title}`,
-          body: alert.detail,
+          bot: orchestrator.botName,
+          chat,
+          subject: `回信待转达：${alert.title}`,
+          body: `${alert.detail}\n\n补传步骤：把下游会话 ${alert.sourceChatId ?? alert.targetChatId ?? ''} 的回信补传给 owner，转达后静默结束本轮。\n\n${NO_REPLY_HINT}`,
         })
-        next.lastActionAt = input.now
-      } else if (entry.lastDispatchedAt !== undefined) {
-        next.lastActionAt = entry.lastDispatchedAt
-      }
-      alerts.push(next)
-      continue
-    }
-
-    // 0.6.0: silently auto-close a settled orphan downstream chat through `closeChats`.
-    if (alert.remediationMode === 'auto_close_chat') {
-      const priorAttempts = entry.attempts ?? 0
-      const targetBotName = (alert.targetBotName ?? '').trim()
-      const lookingHint = entry.softHint === 'looking'
-      if (lookingHint) {
-        next.severity = 'info'
-        next.status = 'open'
-        next.lastActionMessage = '标签页正被查看，切离后自动关闭'
-        next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
-      }
-      if (!input.autoDispatch) {
-        next.status = 'open'
         alerts.push(next)
         continue
       }
-      if (!alert.targetChatId || !targetBotName) {
-        next.status = 'open'
-        alerts.push(next)
-        continue
-      }
-      const coolingNow =
-        entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
-      if (coolingNow) {
-        next.status = lookingHint ? 'open' : priorAttempts > 0 ? 'auto_dispatched' : 'open'
-        next.lastActionAt = entry.lastDispatchedAt
-        alerts.push(next)
-        continue
-      }
-      // A real attempt supersedes the looking backoff; the runtime re-adds it only if the refusal is
-      // still `Someone is looking at it.`.
-      delete entry.softHint
-      next.severity = 'warning'
-      entry.attempts = priorAttempts + 1
-      entry.lastDispatchedAt = input.now
-      next.attempts = entry.attempts
-      next.status = 'auto_dispatched'
-      next.lastActionAt = input.now
-      next.lastActionMessage = `已自动关闭孤儿下游会话 ${alert.targetChatId}（第 ${entry.attempts}/${alert.maxAttempts} 次）`
-      actions.push({
-        kind: 'auto_close_chat',
-        alertId: alert.id,
-        botId: alert.targetBotId ?? null,
-        bot: targetBotName,
-        chatId: alert.targetChatId,
-      })
+      next.status = 'open'
       alerts.push(next)
       continue
     }
@@ -2953,23 +3252,6 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     if (cooling) {
       next.status = attempts > 0 ? 'auto_dispatched' : 'open'
       next.lastActionAt = entry.lastDispatchedAt
-      alerts.push(next)
-      continue
-    }
-
-    if (alert.remediationMode === 'auto_release_worker') {
-      if (!alert.dispatchId) {
-        next.status = 'open'
-        alerts.push(next)
-        continue
-      }
-      entry.attempts = attempts + 1
-      entry.lastDispatchedAt = input.now
-      next.attempts = entry.attempts
-      next.status = 'auto_dispatched'
-      next.lastActionAt = input.now
-      next.lastActionMessage = `已自动释放 Worker ${alert.dispatchId}（第 ${entry.attempts}/${alert.maxAttempts} 次）`
-      actions.push({ kind: 'release_worker', alertId: alert.id, dispatchId: alert.dispatchId })
       alerts.push(next)
       continue
     }
