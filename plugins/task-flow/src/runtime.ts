@@ -134,6 +134,8 @@ import {
 } from './watchdog.ts'
 import type {
   AgentCliProgress,
+  AnswerNeedsYouRequest,
+  AnswerNeedsYouResponse,
   AvatarInfo,
   BoardCard,
   CleanupCloseIssue,
@@ -151,6 +153,8 @@ import type {
   LocalTodo,
   IssueLink,
   MobileDecisionItem,
+  NeedsYouContextRequest,
+  NeedsYouContextResponse,
   MobileDecisionQuestion,
   MobileWebView,
   ProjectOption,
@@ -173,6 +177,7 @@ import type {
   WatchdogAlert,
   WatchdogProbeFailures,
   WatchdogView,
+  WorkerTranscriptResponse,
 } from './protocol.ts'
 
 const STATUS_BAR_ID = 'task-flow-status'
@@ -260,6 +265,18 @@ type StoredState = {
   onboardingOpened?: boolean
 }
 
+/** One bounded `orca orchestration worker-read` answer, parsed but not yet normalized for the wire. */
+export type WorkerReadResult = {
+  ok: boolean
+  error?: string
+  title?: string
+  entries?: unknown[]
+  truncated?: boolean
+  cursor?: string | null
+  nextCursor?: string | null
+  state?: string | null
+}
+
 export type RuntimeDeps = {
   cli?: OrcaCli
   now?: () => number
@@ -305,6 +322,12 @@ export type RuntimeDeps = {
   mobileResolveRemoteAddress?: (request: IncomingMessage) => string | undefined
   /** Injected logger for mobile web request/listener logs. */
   mobileLogger?: (message: string) => void
+  /** Test seam for a bot's raw avatar data URL; production leaves this unset and reads bot homes. */
+  avatarDataUrl?: (botId: string) => string | null | undefined
+  /** Injected `orca orchestration worker-read` reader for the read-only mobile transcript endpoint. */
+  workerRead?: (input: { dispatchId: string; limit: number }) => Promise<WorkerReadResult | null>
+  /** Injected runner for the default `worker-read` probe (never hits the real CLI in unit tests). */
+  workerReadExecFile?: ExecFileFn
 }
 
 /**
@@ -1488,10 +1511,30 @@ function trimCardWorkers(card: BoardCard): BoardCard {
 
 /** Slim a snapshot for the wire: the deep `tree.nodes` history and old workers never ship. */
 export function trimSnapshotForWire(snapshot: Snapshot): Snapshot {
-  return {
+  const trimmed: Snapshot = {
     ...snapshot,
     tree: snapshot.tree ? slimTreeForSnapshot(snapshot.tree) : null,
     cards: snapshot.cards.map(trimCardWorkers),
+  }
+  // The wire guard is part of the trim contract: if the slimmed snapshot (including any
+  // activeWorkers[] detail) still breaches the cap, apply the done-first hard trim at once.
+  if (Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= SNAPSHOT_SAFE_BYTES) return trimmed
+  return hardTrimSnapshot(trimmed)
+}
+
+/** Drop the per-card live worker detail (the `activeWorkers[]` lists) while keeping the counts, so a
+ *  bloated snapshot can shrink without losing「推进中」/数量 semantics. */
+function stripActiveWorkerDetail(card: BoardCard): BoardCard {
+  return {
+    ...card,
+    participants: card.participants.map((participant) => {
+      const { activeWorkers: _participantWorkers, ...rest } = participant
+      return rest
+    }),
+    embeddedNodes: card.embeddedNodes.map((node) => {
+      const { activeWorkers: _nodeWorkers, ...rest } = node
+      return rest
+    }),
   }
 }
 
@@ -1499,7 +1542,8 @@ export function trimSnapshotForWire(snapshot: Snapshot): Snapshot {
  *  never squeeze active cards' detail out before it is even tried. */
 function stripDoneCardHeavy(card: BoardCard): BoardCard {
   if (card.lane !== 'done') return card
-  return { ...card, workers: [], embeddedNodes: [] }
+  const slimmed = stripActiveWorkerDetail(card)
+  return { ...slimmed, workers: [], embeddedNodes: [] }
 }
 
 /** A last-resort trim when even the slim snapshot is over the safe cap (never fatal). Progressive:
@@ -1515,11 +1559,427 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   if (Buffer.byteLength(JSON.stringify(withoutProjects), 'utf8') <= SNAPSHOT_SAFE_BYTES) {
     return withoutProjects
   }
-  return {
+  const cleared: Snapshot = {
     ...withoutProjects,
-    tree: snapshot.tree ? { ...slimTreeForSnapshot(snapshot.tree), nodes: [] } : null,
-    cards: snapshot.cards.map((card) => ({ ...card, workers: [], embeddedNodes: [] })),
+    tree: snapshot.tree
+      ? {
+          ...slimTreeForSnapshot(snapshot.tree),
+          nodes: [],
+          flowNodes: snapshot.tree.flowNodes.map((node) => {
+            const { activeWorkers: _nodeWorkers, ...rest } = node
+            return rest
+          }),
+        }
+      : null,
+    cards: snapshot.cards.map((card) => ({
+      ...stripActiveWorkerDetail(card),
+      workers: [],
+      embeddedNodes: [],
+    })),
   }
+  if (Buffer.byteLength(JSON.stringify(cleared), 'utf8') <= SNAPSHOT_SAFE_BYTES) return cleared
+  // Final byte guard: even a huge root node / flowNodes list must not breach the host cap. Empty
+  // the tree payload and keep each card to a minimal, bounded shape.
+  const minimalTree = snapshot.tree
+    ? (() => {
+        const base = slimTreeForSnapshot(snapshot.tree)
+        return {
+          ...base,
+          nodes: [],
+          flowNodes: [],
+          driftAlerts: [],
+          root: {
+            ...base.root,
+            chatId: base.root.chatId.slice(0, 120),
+            chatTitle: base.root.chatTitle.slice(0, 200),
+            botName: base.root.botName ? base.root.botName.slice(0, 120) : base.root.botName,
+            items: [],
+            workers: [],
+            worktrees: [],
+            driftAlerts: [],
+            children: [],
+          },
+        }
+      })()
+    : null
+  const minimal: Snapshot = {
+    ...cleared,
+    tree: minimalTree,
+    cards: cleared.cards.map((card) => ({
+      ...stripActiveWorkerDetail(card),
+      cardId: card.cardId.slice(0, 120),
+      orchestratorChatId: card.orchestratorChatId.slice(0, 120),
+      title: card.title.slice(0, 200),
+      subStatus: '',
+      activityText: '',
+      targetBots: [],
+      participants: [],
+      projects: [],
+      branches: [],
+      workers: [],
+      embeddedNodes: [],
+      confirmSummary: '',
+      cleanupMessage: null,
+      cleanupIssues: undefined,
+      issueLink: undefined,
+      todo: undefined,
+      avatar: { kind: 'initials', value: '', tone: '' },
+      driftAlerts: [],
+    })),
+  }
+  if (Buffer.byteLength(JSON.stringify(minimal), 'utf8') <= SNAPSHOT_SAFE_BYTES) return minimal
+  let compact: Snapshot = {
+    ...minimal,
+    cards: minimal.cards.slice(0, 100).map((card) => ({ ...card, title: card.title.slice(0, 40) })),
+    focus: { ...minimal.focus, botChatOptions: [], note: '' },
+    watchdog: { ...minimal.watchdog, alerts: [] },
+    sessions: [],
+    todos: [],
+    bots: [],
+    warnings: [],
+    projects: [],
+  }
+  // Loop rather than a single guess: a pathological snapshot can still exceed the cap after one
+  // pass, and the host contract is that this function never returns ≥200KiB.
+  while (Buffer.byteLength(JSON.stringify(compact), 'utf8') > SNAPSHOT_SAFE_BYTES && compact.cards.length > 0) {
+    compact = { ...compact, cards: compact.cards.slice(0, Math.floor(compact.cards.length / 2)) }
+  }
+  if (Buffer.byteLength(JSON.stringify(compact), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    compact = {
+      ...compact,
+      cards: [],
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      focus: { ...compact.focus, botChatOptions: [], note: '' },
+      watchdog: { ...compact.watchdog, alerts: [] },
+      tree: compact.tree
+        ? {
+            ...compact.tree,
+            driftAlerts: [],
+            root: { ...compact.tree.root, chatTitle: '', botName: null },
+          }
+        : null,
+    }
+  }
+  // Last resort: settings/mobileWeb carry mutable strings and addresses that are not card payload,
+  // but can still be huge. Re-check bytes after clearing cards/tree and strip them too.
+  let bounded = compact
+  if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    bounded = {
+      ...bounded,
+      cards: [],
+      tree: null,
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      focus: { ...bounded.focus, botChatOptions: [], note: '' },
+      watchdog: { ...bounded.watchdog, alerts: [], lastScanAt: null },
+      settings: {
+        ...bounded.settings,
+        orchestratorBot: '',
+        closeoutBot: '',
+        bindingFilePath: '',
+        orcaCli: '',
+        githubIssueExtraRepos: '',
+        githubIssueExcludedRepos: '',
+      },
+      mobileWeb: {
+        enabled: false,
+        listening: false,
+        port: null,
+        configuredPort: bounded.mobileWeb.configuredPort,
+        addresses: [],
+      },
+    }
+  }
+  // Final post-strip assertion: cliError and any remaining settings text are still mutable and can
+  // be huge, so clear them too and fall back to a minimal skeleton if the byte cap is still missed.
+  if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    bounded = {
+      ...bounded,
+      cards: [],
+      tree: null,
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      cliError: null,
+      focus: {
+        mode: 'none',
+        chatId: null,
+        botId: null,
+        botName: null,
+        botChatOptions: [],
+        note: '',
+        highlightedNodeId: null,
+      },
+      watchdog: {
+        enabled: false,
+        lastScanAt: null,
+        alerts: [],
+        counts: { total: 0, critical: 0, warning: 0 },
+      },
+      settings: {
+        ...bounded.settings,
+        orchestratorBot: '',
+        closeoutBot: '',
+        bindingFilePath: '',
+        orcaCli: '',
+        githubIssueExtraRepos: '',
+        githubIssueExcludedRepos: '',
+      },
+      mobileWeb: {
+        enabled: false,
+        listening: false,
+        port: null,
+        configuredPort: bounded.mobileWeb.configuredPort,
+        addresses: [],
+      },
+    }
+  }
+  // Second cleanup can itself be followed by another mutable field sneaking over the cap; keep
+  // stripping to a minimal skeleton until the hard byte contract holds.
+  if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    bounded = {
+      ...bounded,
+      cards: [],
+      tree: null,
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      cliError: null,
+      focus: {
+        mode: 'none',
+        chatId: null,
+        botId: null,
+        botName: null,
+        botChatOptions: [],
+        note: '',
+        highlightedNodeId: null,
+      },
+      watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+      settings: {
+        orchestratorBot: '',
+        closeoutBot: '',
+        bindingFilePath: '',
+        refreshSeconds: bounded.settings.refreshSeconds,
+        autoCollapseArchivedHours: bounded.settings.autoCollapseArchivedHours,
+        enablePromptProtocolHook: false,
+        showHomeChat: false,
+        showBoardProjectInSidebar: false,
+        closeOrchestratorOnReclaim: false,
+        orcaCli: '',
+        githubIssueExtraRepos: '',
+        githubIssueExcludedRepos: '',
+        watchdogEnabled: false,
+        watchdogIntervalMinutes: bounded.settings.watchdogIntervalMinutes,
+        watchdogAutoDispatch: false,
+        watchdogAutoDelegate: false,
+        watchdogStaleHours: bounded.settings.watchdogStaleHours,
+        enableMobileWeb: false,
+        mobileWebPort: bounded.settings.mobileWebPort,
+      },
+      mobileWeb: { enabled: false, listening: false, port: null, configuredPort: bounded.mobileWeb.configuredPort, addresses: [] },
+    }
+  }
+  return bounded
+}
+
+/**
+ * Remove bracketed protocol/system blocks that may contain nested `[]` and span multiple lines.
+ * Only JSON `Payload` gets double-quote/escape-aware matching (and falls back to plain bracket
+ * depth if its quote never closes); every other protocol block uses bracket depth alone so an
+ * apostrophe inside prose (`[Reply: it's fine]`) cannot swallow the rest of the explanation.
+ * A keyword must be followed by `:`, whitespace or the closing bracket, and a closing `]`
+ * immediately followed by `(` is a Markdown link, not a protocol block.
+ */
+function stripProtocolBracketBlocks(text: string): string {
+  let out = ''
+  let index = 0
+  while (index < text.length) {
+    if (text[index] === '[') {
+      const opener = /^(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i.exec(text.slice(index + 1))
+      if (opener) {
+        const keyword = opener[1]!.toLowerCase()
+        const quoteAware = keyword === 'payload'
+        const scan = (quotes: boolean): { cursor: number; closed: boolean } => {
+          let depth = 1
+          let cursor = index + 1
+          let quote: string | null = null
+          let escaped = false
+          while (cursor < text.length) {
+            const char = text[cursor]!
+            if (quotes) {
+              if (escaped) {
+                escaped = false
+                cursor += 1
+                continue
+              }
+              if (quote !== null) {
+                if (char === '\\') escaped = true
+                else if (char === quote) quote = null
+                cursor += 1
+                continue
+              }
+              if (char === '"') {
+                quote = char
+                cursor += 1
+                continue
+              }
+            }
+            if (char === '[') depth += 1
+            else if (char === ']') {
+              depth -= 1
+              if (depth === 0) return { cursor: cursor + 1, closed: true }
+            }
+            cursor += 1
+          }
+          return { cursor, closed: false }
+        }
+        let result = scan(quoteAware)
+        // A JSON payload whose quote never closes must not swallow everything to EOF: retry with
+        // plain bracket depth and cut only the bracketed block.
+        if (quoteAware && !result.closed) result = scan(false)
+        if (!result.closed) {
+          out += '['
+          index += 1
+          continue
+        }
+        if (text[result.cursor] === '(' || text[result.cursor] === '[') {
+          // Inline Markdown link [tool docs](…) or reference link [tool docs][ref], not an envelope.
+          out += '['
+          index += 1
+          continue
+        }
+        const removed = text.slice(index, result.cursor)
+        if (removed.includes('\n')) out += '\n'
+        index = result.cursor
+        continue
+      }
+    }
+    out += text[index]
+    index += 1
+  }
+  return out
+}
+
+/**
+ * Strip deterministic protocol/system envelopes from one assistant explanation, leaving clean
+ * Markdown: the `──── From: … ────` mail header block (including its `Subject:`/field lines) and
+ * bracket protocol blocks (`[Payload:…]`, `[Agent mail…]`, `[tool …]`, `[Reply:…]`), including
+ * nested JSON/multiline ones. Normal prose lines beginning with `Subject:`/`From:` are preserved.
+ * Pure: same input, same output.
+ */
+export function cleanExplanationMarkdown(raw: string): string {
+  const text = stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n'))
+  const lines = text.split('\n')
+  const kept: string[] = []
+  let inMailHeader = false
+  const headerSeparator = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
+  const subjectLine = /^\s*(?:Subject|主题)\s*[:：]/iu
+  const headerField = /^\s*(?:From|To|Cc|Bcc|Reply-To|Date|Sender|发件人|收件人)\s*[:：]/iu
+  for (const original of lines) {
+    if (headerSeparator.test(original)) {
+      inMailHeader = true
+      continue
+    }
+    if (inMailHeader) {
+      if (original.trim() === '') {
+        inMailHeader = false
+        continue
+      }
+      if (headerField.test(original) || subjectLine.test(original)) continue
+      if (/^\s*\[[^\]]*\]\s*$/u.test(original)) continue
+      inMailHeader = false
+    }
+    kept.push(original.replace(/[ \t]+$/u, ''))
+  }
+  const cleaned = kept
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return cleaned
+}
+
+/** One cleaned assistant explanation entry. */
+export type NeedsYouExplanationEntry = { role: 'assistant' | 'user'; markdown: string; timestamp?: string }
+
+export type NeedsYouExplanationOptions = {
+  /** Optional positional anchor: only assistant explanations before this raw-entry index are used. */
+  beforeIndex?: number
+}
+
+/**
+ * Turn `orca agent read` entries into the bounded, cleaned explanation list: only assistant text
+ * messages survive (system/user/tool/question rows and empty/cleaned-away text are dropped). The
+ * real CLI carries no timestamps at all, so there is deliberately no time filtering. By default the
+ * last `limit` assistant explanations in original order are kept; when a positional question
+ * anchor is supplied, only explanations before it are considered. `hasMore` reports whether earlier
+ * assistant explanations were cut off and can still be expanded.
+ */
+export function needsYouExplanationEntries(
+  rawEntries: unknown[],
+  limit: number,
+  options: NeedsYouExplanationOptions = {},
+): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } {
+  const beforeIndex =
+    typeof options.beforeIndex === 'number' && Number.isFinite(options.beforeIndex)
+      ? Math.max(0, Math.trunc(options.beforeIndex))
+      : undefined
+  const all: NeedsYouExplanationEntry[] = []
+  const rawList = Array.isArray(rawEntries) ? rawEntries : []
+  for (let index = 0; index < rawList.length; index += 1) {
+    if (beforeIndex !== undefined && index >= beforeIndex) break
+    const raw = rawList[index]
+    if (!raw || typeof raw !== 'object') continue
+    const record = raw as Record<string, unknown>
+    const kind = String(record.kind ?? '').trim().toLowerCase()
+    if (kind.length > 0 && kind !== 'message' && kind !== 'text') continue
+    const role = String(record.role ?? '').trim().toLowerCase()
+    if (role !== 'assistant' && role !== '') continue
+    let text = typeof record.text === 'string' ? record.text : ''
+    if (text.trim().length === 0 && Array.isArray(record.blocks)) {
+      text = (record.blocks as unknown[])
+        .map((block) => {
+          if (!block || typeof block !== 'object') return ''
+          const b = block as Record<string, unknown>
+          return String(b.type ?? '').toLowerCase() === 'text' && typeof b.text === 'string' ? b.text : ''
+        })
+        .filter((part) => part.length > 0)
+        .join('\n')
+    }
+    const markdown = cleanExplanationMarkdown(text)
+    if (markdown.length === 0) continue
+    const timestamp = typeof record.timestamp === 'string' ? record.timestamp : undefined
+    all.push({ role: 'assistant', markdown, ...(timestamp ? { timestamp } : {}) })
+  }
+  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.trunc(limit)) : 6
+  const entries = all.slice(-safeLimit)
+  return { entries, hasMore: all.length > safeLimit }
+}
+
+/** Parse and validate an uploaded avatar data URL: it must be a real `image/*` base64 payload. */
+export function parseImageAvatarDataUrl(
+  dataUrl: string | null | undefined,
+): { contentType: string; payload: string; bytes: Uint8Array } | null {
+  const match = typeof dataUrl === 'string'
+    ? /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]*)$/s.exec(dataUrl)
+    : null
+  if (!match) return null
+  const contentType = match[1]!.trim().toLowerCase()
+  const payload = match[2]!.replace(/\s+/g, '')
+  if (!contentType.startsWith('image/')) return null
+  if (payload.length === 0 || payload.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return null
+  const bytes = Buffer.from(payload, 'base64')
+  return bytes.length > 0 ? { contentType, payload, bytes } : null
 }
 
 /** A `project.setHidden`-ready project id: trimmed, non-empty, and never the CLI's `repo:<uuid>` form. */
@@ -1563,6 +2023,65 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     home: deps.home,
     now: () => now(),
   })
+  /** The default read-only `orca orchestration worker-read` runner (injectable in unit tests). */
+  const workerReadFn: (input: { dispatchId: string; limit: number }) => Promise<WorkerReadResult | null> =
+    deps.workerRead ??
+    (async (input) => {
+      const exec = deps.workerReadExecFile ?? createExecFile(deps.platform, shellEnv)
+      const binary = getCli().binaryPath?.() ?? 'orca'
+      const result = await exec(
+        binary,
+        ['orchestration', 'worker-read', '--dispatch', input.dispatchId, '--limit', String(input.limit), '--json'],
+        { timeoutMs: 15_000 },
+      )
+      const text = (result.stdout ?? '').trim()
+      let envelope: Record<string, unknown> | null = null
+      try {
+        const parsed = JSON.parse(text)
+        envelope = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+      } catch {
+        envelope = null
+      }
+      if (!envelope) {
+        return { ok: false, error: (result.stderr ?? '').trim().slice(0, 300) || 'orca orchestration worker-read 无 JSON 输出' }
+      }
+      if (envelope.ok === false) {
+        const error = envelope.error
+        const message =
+          error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+            ? ((error as { message: string }).message as string)
+            : 'orca orchestration worker-read 读取失败'
+        return { ok: false, error: message }
+      }
+      const payload =
+        envelope.result && typeof envelope.result === 'object'
+          ? (envelope.result as Record<string, unknown>)
+          : envelope
+      const rawEntries = Array.isArray(payload.entries)
+        ? payload.entries
+        : Array.isArray(payload.rows)
+          ? payload.rows
+          : Array.isArray(payload.lines)
+            ? payload.lines
+            : []
+      const cursor = typeof payload.cursor === 'string' && payload.cursor.length > 0 ? payload.cursor : null
+      const nextCursor =
+        typeof payload.nextCursor === 'string' && payload.nextCursor.length > 0
+          ? payload.nextCursor
+          : typeof payload.next_cursor === 'string' && payload.next_cursor.length > 0
+            ? payload.next_cursor
+            : null
+      return {
+        ok: true,
+        entries: rawEntries,
+        truncated: payload.truncated === true || nextCursor !== null,
+        cursor,
+        nextCursor,
+        title: typeof payload.title === 'string' ? payload.title : undefined,
+        state: typeof payload.state === 'string' ? payload.state : null,
+      }
+    })
+
   /** GitHub repos discovered from `orca repo list` (cached like the project picker). */
   let githubRepoCache: { at: number; repos: string[] } | null = null
   /** Issue keys whose dispatch RPC is in flight, so a double click cannot open two chats. */
@@ -1957,7 +2476,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           })
           // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
           // lightweight reference (a few dozen bytes) the front end can resolve on demand.
-          const dataUrl = resolved.kind === 'dataUrl' ? resolved.value : null
+          const injectedDataUrl = deps.avatarDataUrl?.(bot.id)
+          const dataUrl =
+            injectedDataUrl !== undefined
+              ? injectedDataUrl
+              : resolved.kind === 'dataUrl'
+                ? resolved.value
+                : null
           const fingerprint = dataUrl ? avatarFingerprint(dataUrl) : null
           const initials = initialsAvatar(bot.name)
           const info: AvatarInfo =
@@ -5773,204 +6298,1041 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { chatId: info.chatId, items, storedDecisions }
   }
 
+  type SharedAnswerInput = {
+    chatId: string
+    itemNumber: number | null
+    itemVersion: number
+    decisionId?: string
+    clientRequestId?: string
+    answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  }
+
+  type SharedAnswerOutcome = {
+    ok: boolean
+    conflict?: 'item_changed' | 'decision_closed'
+    code?: string
+    status?: number
+    error?: string
+    requestId?: string | null
+    itemNumber?: number | null
+    decisionId?: string
+    sentAt?: number
+  }
+
+  /** Strict shared request parser used by both the desktop RPC and the mobile HTTP route. */
+  const parseSharedAnswerInput = (
+    chatIdRaw: unknown,
+    record: Record<string, unknown>,
+  ): { ok: true; value: SharedAnswerInput } | { ok: false; error: string } => {
+    const chatId = typeof chatIdRaw === 'string' ? chatIdRaw.trim() : ''
+    if (chatId.length === 0) return { ok: false, error: '缺少会话 id' }
+    const rawItemNumber = record.itemNumber
+    let itemNumber: number | null = null
+    if (rawItemNumber !== undefined && rawItemNumber !== null && rawItemNumber !== '') {
+      if (typeof rawItemNumber !== 'number' || !Number.isInteger(rawItemNumber) || rawItemNumber < 0) {
+        return { ok: false, error: '拍板项编号无效' }
+      }
+      if (rawItemNumber > 0) itemNumber = rawItemNumber
+    }
+    let decisionId: string | undefined
+    if (record.decisionId !== undefined && record.decisionId !== null && record.decisionId !== '') {
+      if (typeof record.decisionId !== 'string') return { ok: false, error: '待确认记录编号无效' }
+      const trimmed = record.decisionId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '待确认记录编号无效' }
+      decisionId = trimmed
+    }
+    let clientRequestId: string | undefined
+    if (record.clientRequestId !== undefined && record.clientRequestId !== null && record.clientRequestId !== '') {
+      if (typeof record.clientRequestId !== 'string') return { ok: false, error: '请求标识无效' }
+      const trimmed = record.clientRequestId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '请求标识无效' }
+      clientRequestId = trimmed
+    }
+    let itemVersion = 0
+    if (itemNumber !== null) {
+      if (
+        typeof record.itemVersion !== 'number' ||
+        !Number.isInteger(record.itemVersion) ||
+        record.itemVersion < 0
+      ) {
+        return { ok: false, error: '拍板项版本无效' }
+      }
+      itemVersion = record.itemVersion
+    } else if (!decisionId) {
+      return { ok: false, error: '缺少 decisionId' }
+    }
+    if (!Array.isArray(record.answers) || record.answers.length === 0) {
+      return { ok: false, error: '请选择拍板选项' }
+    }
+    const answers: SharedAnswerInput['answers'] = []
+    for (const rawEntry of record.answers) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        return { ok: false, error: '拍板选项参数无效' }
+      }
+      const entry = rawEntry as Record<string, unknown>
+      if (typeof entry.questionIndex !== 'number' || !Number.isInteger(entry.questionIndex) || entry.questionIndex < 0) {
+        return { ok: false, error: '问题编号无效' }
+      }
+      if (entry.optionIndexes !== undefined && !Array.isArray(entry.optionIndexes)) {
+        return { ok: false, error: '选项编号无效' }
+      }
+      const optionIndexes: number[] = []
+      for (const rawIndex of Array.isArray(entry.optionIndexes) ? entry.optionIndexes : []) {
+        if (typeof rawIndex !== 'number' || !Number.isInteger(rawIndex) || rawIndex < 0) {
+          return { ok: false, error: '选项编号无效' }
+        }
+        if (optionIndexes.includes(rawIndex)) return { ok: false, error: '选项编号重复' }
+        optionIndexes.push(rawIndex)
+      }
+      let text: string | undefined
+      if (entry.text !== undefined && entry.text !== null) {
+        if (typeof entry.text !== 'string') return { ok: false, error: '补充说明必须是文本' }
+        const trimmed = entry.text.trim()
+        if (trimmed.length > 2000) return { ok: false, error: '补充说明过长（最多 2000 字）' }
+        if (trimmed.length > 0) text = trimmed
+      }
+      if (optionIndexes.length === 0 && text === undefined) {
+        return { ok: false, error: '每个问题至少选择一个选项或填写补充说明' }
+      }
+      answers.push({ questionIndex: entry.questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
+    }
+    return {
+      ok: true,
+      value: {
+        chatId,
+        itemNumber,
+        itemVersion,
+        ...(decisionId ? { decisionId } : {}),
+        ...(clientRequestId ? { clientRequestId } : {}),
+        answers,
+      },
+    }
+  }
+
+  const validateSharedAnswers = (decisions: MobileDecisionQuestion[], answers: SharedAnswerInput['answers']): string | null => {
+    for (const answer of answers) {
+      if (decisions.length === 0) {
+        if (answer.questionIndex !== 0) return '问题编号超出范围'
+        if (answer.optionIndexes.length > 0) return '该问题没有可选项'
+        continue
+      }
+      const question = decisions[answer.questionIndex]
+      if (!question) return '问题编号超出范围'
+      if (answer.optionIndexes.length > 0) {
+        if (!question.multi && answer.optionIndexes.length > 1) return '该问题为单选，不能选择多个选项'
+        for (const optionIndex of answer.optionIndexes) {
+          if (!question.options[optionIndex]) return '选项编号超出范围'
+        }
+      }
+    }
+    return null
+  }
+
+  /** Idempotency ledger / in-flight join table / per-chat lock shared by both ends. */
+  const answerNeedsYouCache = new Map<string, { at: number; outcome: SharedAnswerOutcome }>()
+  const answerNeedsYouInFlight = new Map<string, Promise<SharedAnswerOutcome>>()
+
+  const submitNeedsYouAnswer = async (input: SharedAnswerInput): Promise<SharedAnswerOutcome> => {
+    const wantedChat = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
+    const idempotencyKey = input.clientRequestId
+      ? `${wantedChat}:${input.clientRequestId}:${input.itemNumber ?? ''}:${input.itemVersion}:${
+          input.decisionId ?? ''
+        }:${JSON.stringify(input.answers)}`
+      : ''
+    const at = now()
+    if (idempotencyKey) {
+      for (const [key, entry] of answerNeedsYouCache) {
+        if (at - entry.at > MOBILE_SEND_DEDUPE_MS) answerNeedsYouCache.delete(key)
+      }
+      const cached = answerNeedsYouCache.get(idempotencyKey)
+      if (cached && at - cached.at <= MOBILE_SEND_DEDUPE_MS) return cached.outcome
+      const pending = answerNeedsYouInFlight.get(idempotencyKey)
+      if (pending) return pending
+    }
+    const run = async (): Promise<SharedAnswerOutcome> => {
+      const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+      const info = findMobileChat(snapshot, input.chatId)
+      if (!info) {
+        const notFoundCode = input.itemNumber !== null ? 'item_not_found' : 'chat_not_found'
+        return { ok: false, status: 404, code: notFoundCode, error: '找不到该会话' }
+      }
+      if (info.closed) {
+        return { ok: false, status: 409, code: 'chat_closed', error: '该会话已关闭，仅支持查看历史' }
+      }
+      const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
+      if (mobileSendLocks.has(normalizedChat)) {
+        return { ok: false, status: 409, code: 'send_in_flight', error: '该会话正在发送消息，请稍候' }
+      }
+      mobileSendLocks.add(normalizedChat)
+      try {
+        const client = getCli()
+        if (typeof client.agentSend !== 'function') {
+          return { ok: false, status: 502, code: 'send_unavailable', error: '当前 Orca 版本不支持发送会话消息' }
+        }
+        if (input.itemNumber !== null) {
+          if (typeof client.botItems !== 'function') {
+            return { ok: false, status: 502, code: 'items_unavailable', error: '当前 Orca 版本不支持读取拍板项' }
+          }
+          const botId = mobileBotIdForChat(info)
+          if (!botId) return { ok: false, status: 404, code: 'item_not_found', error: '找不到该拍板项' }
+          const rawItems = await client.botItems(botId, { all: true })
+          if (client.botItemsFailedBots?.().has(botId)) {
+            return { ok: false, status: 502, code: 'items_failed', error: '读取待拍板项失败，请稍后重试' }
+          }
+          const item = rawItems.find(
+            (candidate) =>
+              (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat &&
+              Math.trunc(candidate.number ?? 0) === input.itemNumber,
+          )
+          if (!item) return { ok: false, status: 404, code: 'item_not_found', error: '找不到该拍板项' }
+          if (!isNeedsYouStatus(item.status)) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'decision_closed',
+              conflict: 'decision_closed',
+              error: '该拍板项已关闭或已被拍板',
+            }
+          }
+          const normalizedItem = normalizeDecisionItem(item)
+          if (normalizedItem.version !== input.itemVersion) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'item_changed',
+              conflict: 'item_changed',
+              error: '该拍板项版本已变化，请刷新后重试',
+            }
+          }
+          const decisions = normalizedItem.question?.decisions ?? []
+          const invalid = validateSharedAnswers(decisions, input.answers)
+          if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
+          const message = buildOwnerAnswerMessage({
+            chatId: info.chatId,
+            itemNumber: input.itemNumber,
+            itemVersion: input.itemVersion,
+            itemTitle: normalizedItem.title,
+            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+            questions: decisions,
+            answers: input.answers,
+          })
+          const sent = await client.agentSend(info.chatId, message)
+          if (!sent.ok) {
+            return {
+              ok: false,
+              status: 502,
+              code: 'send_failed',
+              error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
+            }
+          }
+          return {
+            ok: true,
+            requestId: sent.requestId ?? null,
+            itemNumber: input.itemNumber,
+            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+            sentAt: now(),
+          }
+        }
+        const decisionId = input.decisionId as string
+        const found = stored.decisions.find(
+          (candidate) =>
+            candidate.decisionId === decisionId &&
+            ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
+              (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
+        )
+        if (!found) return { ok: false, status: 404, code: 'decision_not_found', error: '找不到该待确认记录' }
+        if (found.status !== 'open') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'decision_closed',
+            conflict: 'decision_closed',
+            error: '该待确认记录已处理',
+          }
+        }
+        const storedQuestion: MobileDecisionQuestion = {
+          question: found.ask,
+          options: found.options.map((option) => ({
+            label: option.label,
+            ...(option.detail ? { detail: option.detail } : {}),
+          })),
+          ...(found.multi === true ? { multi: true } : {}),
+        }
+        const invalid = validateSharedAnswers([storedQuestion], input.answers)
+        if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
+        const message = buildOwnerAnswerMessage({
+          chatId: info.chatId,
+          decisionId,
+          questions: [storedQuestion],
+          answers: input.answers,
+        })
+        const sent = await client.agentSend(info.chatId, message)
+        if (!sent.ok) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'send_failed',
+            error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
+          }
+        }
+        return { ok: true, requestId: sent.requestId ?? null, itemNumber: null, decisionId, sentAt: now() }
+      } finally {
+        mobileSendLocks.delete(normalizedChat)
+      }
+    }
+    if (!idempotencyKey) return run()
+    const promise = run()
+    answerNeedsYouInFlight.set(idempotencyKey, promise)
+    try {
+      const outcome = await promise
+      if (outcome.ok) answerNeedsYouCache.set(idempotencyKey, { at: now(), outcome })
+      return outcome
+    } finally {
+      answerNeedsYouInFlight.delete(idempotencyKey)
+    }
+  }
+
   const mobileAnswerChatDecision = async (input: {
     chatId: string
     body: unknown
   }): Promise<unknown> => {
-    const record = objectRecord(input.body)
-    const rawItemNumber = record.itemNumber
-    let itemNumber: number | null = null
-    if (rawItemNumber !== undefined && rawItemNumber !== null && rawItemNumber !== '') {
-      const parsedItemNumber = Number(rawItemNumber)
-      if (!Number.isInteger(parsedItemNumber) || parsedItemNumber < 0) {
-        throw new MobileHttpError(400, 'invalid_answers', '拍板项编号无效')
-      }
-      if (parsedItemNumber > 0) itemNumber = parsedItemNumber
+    const parsed = parseSharedAnswerInput(input.chatId, objectRecord(input.body))
+    if (!parsed.ok) throw new MobileHttpError(400, 'invalid_answers', parsed.error)
+    const outcome = await submitNeedsYouAnswer(parsed.value)
+    if (!outcome.ok) {
+      throw new MobileHttpError(
+        outcome.status ?? 400,
+        outcome.code ?? outcome.conflict ?? 'invalid_answers',
+        outcome.error ?? '拍板提交失败，请稍后重试',
+      )
     }
-    const decisionId =
-      typeof record.decisionId === 'string' && record.decisionId.trim().length > 0
-        ? record.decisionId.trim().slice(0, 128)
-        : undefined
-    let itemVersion = 0
-    if (itemNumber !== null) {
-      const parsedVersion = Number(record.itemVersion)
-      if (!Number.isInteger(parsedVersion) || parsedVersion < 0) {
-        throw new MobileHttpError(400, 'invalid_answers', '拍板项版本无效')
-      }
-      itemVersion = parsedVersion
-    } else if (!decisionId) {
-      throw new MobileHttpError(400, 'invalid_answers', '缺少 decisionId')
+    return {
+      ok: true,
+      requestId: outcome.requestId ?? null,
+      itemNumber: outcome.itemNumber ?? null,
+      ...(outcome.decisionId ? { decisionId: outcome.decisionId } : {}),
+      sentAt: outcome.sentAt ?? now(),
     }
-    if (!Array.isArray(record.answers) || record.answers.length === 0) {
-      throw new MobileHttpError(400, 'invalid_answers', '请选择拍板选项')
+  }
+
+  const botNameForId = (botId: string | null | undefined): string | undefined => {
+    if (!botId) return undefined
+    return lastSnapshot?.bots.find((bot) => bot.id === botId)?.name ?? undefined
+  }
+
+  // `orca agent read` itself caps a page at 100 entries; expose that same real readable ceiling
+  // instead of an artificial 50 so a 60-entry explanation can actually be expanded.
+  const MAX_NEEDS_YOU_CONTEXT_LIMIT = 100
+
+  const contextLimitOf = (raw: unknown): number => {
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value <= 0) return 6
+    return Math.min(MAX_NEEDS_YOU_CONTEXT_LIMIT, Math.max(1, Math.trunc(value)))
+  }
+
+  /**
+   * The shared needs-you context service: aggregates the live question card with the on-demand,
+   * cleaned Markdown explanation. The same service backs both the desktop RPC and the mobile HTTP
+   * route, so the two ends can never drift. Runs the same board-visibility guard as every other
+   * mobile chat route before reading anything.
+   */
+  const getNeedsYouContextService = async (
+    params: NeedsYouContextRequest,
+  ): Promise<NeedsYouContextResponse> => {
+    const rawChatId = (params as { chatId?: unknown })?.chatId
+    if (typeof rawChatId !== 'string' || rawChatId.trim().length === 0) {
+      throw new MobileHttpError(400, 'invalid_chat', '会话 id 无效')
     }
-    const answers: { questionIndex: number; optionIndexes: number[]; text?: string }[] = []
-    for (const rawEntry of record.answers) {
-      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        throw new MobileHttpError(400, 'invalid_answers', '拍板选项参数无效')
-      }
-      const entry = rawEntry as Record<string, unknown>
-      const questionIndex = Number(entry.questionIndex)
-      if (!Number.isInteger(questionIndex) || questionIndex < 0) {
-        throw new MobileHttpError(400, 'invalid_answers', '问题编号无效')
-      }
-      if (entry.optionIndexes !== undefined && !Array.isArray(entry.optionIndexes)) {
-        throw new MobileHttpError(400, 'invalid_answers', '选项编号无效')
-      }
-      const optionIndexes: number[] = []
-      for (const rawIndex of Array.isArray(entry.optionIndexes) ? entry.optionIndexes : []) {
-        const optionIndex = Number(rawIndex)
-        if (!Number.isInteger(optionIndex) || optionIndex < 0) {
-          throw new MobileHttpError(400, 'invalid_answers', '选项编号无效')
-        }
-        if (optionIndexes.includes(optionIndex)) {
-          throw new MobileHttpError(400, 'invalid_answers', '选项编号重复')
-        }
-        optionIndexes.push(optionIndex)
-      }
-      let text: string | undefined
-      if (entry.text !== undefined && entry.text !== null) {
-        if (typeof entry.text !== 'string') {
-          throw new MobileHttpError(400, 'invalid_answers', '补充说明必须是文本')
-        }
-        const trimmed = entry.text.trim()
-        if (trimmed.length > 2000) {
-          throw new MobileHttpError(400, 'invalid_answers', '补充说明过长（最多 2000 字）')
-        }
-        if (trimmed.length > 0) text = trimmed
-      }
-      if (optionIndexes.length === 0 && text === undefined) {
-        throw new MobileHttpError(400, 'invalid_answers', '每个问题至少选择一个选项或填写补充说明')
-      }
-      answers.push({ questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
+    const chatId = rawChatId.trim()
+    const rawSource = (params as { source?: unknown }).source
+    if (
+      rawSource !== undefined &&
+      rawSource !== null &&
+      rawSource !== '' &&
+      rawSource !== 'orchestrator' &&
+      rawSource !== 'downstream'
+    ) {
+      throw new MobileHttpError(400, 'invalid_source', '上下文来源无效')
     }
-    const { info } = await requireMobileChat(
-      input.chatId,
-      itemNumber !== null ? 'item_not_found' : 'chat_not_found',
+    const rawDecisionId = (params as { decisionId?: unknown }).decisionId
+    let decisionIdParam: string | undefined
+    if (rawDecisionId !== undefined && rawDecisionId !== null && rawDecisionId !== '') {
+      if (typeof rawDecisionId !== 'string') throw new MobileHttpError(400, 'invalid_decision', '待确认记录编号无效')
+      const trimmed = rawDecisionId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) {
+        throw new MobileHttpError(400, 'invalid_decision', '待确认记录编号无效')
+      }
+      decisionIdParam = trimmed
+    }
+    const rawItemNumber = (params as { itemNumber?: unknown }).itemNumber
+    let itemNumberParam: number | undefined
+    if (rawItemNumber !== undefined && rawItemNumber !== null) {
+      if (typeof rawItemNumber !== 'number' || !Number.isInteger(rawItemNumber) || rawItemNumber <= 0) {
+        throw new MobileHttpError(400, 'invalid_item', '拍板项编号无效')
+      }
+      itemNumberParam = rawItemNumber
+    }
+    const { snapshot: visibleSnapshot, info } = await requireMobileChat(chatId)
+    const visibleChatId = info.chatId
+    const wanted = normalizeSessionId(visibleChatId) ?? visibleChatId.toLowerCase()
+    const requestedLimitRaw = Number((params as { limit?: unknown }).limit)
+    const atLimitCap = Number.isFinite(requestedLimitRaw) && requestedLimitRaw >= MAX_NEEDS_YOU_CONTEXT_LIMIT
+    const limit = contextLimitOf((params as { limit?: unknown }).limit)
+    const botId = botIdForChat(visibleChatId)
+    const items = botId ? (lastItemsByBot[botId] ?? []) : []
+    const chatItems = items.filter((item) => (normalizeSessionId(item.chat?.id) ?? '') === wanted)
+    const confirmItems = chatItems.filter(
+      (item) => isNeedsYouStatus(item.status) || Boolean(item.question),
     )
-    if (info.closed) {
-      throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
+    const scopedDecisions = stored.decisions.filter((decision) => {
+      const sessionId = normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()
+      const targetId = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
+      return sessionId === wanted || targetId === wanted
+    })
+    const openDecisions = scopedDecisions.filter((decision) => decision.status === 'open')
+    const normalizeAsk = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
+    const itemAsksOf = (item: RawItem | undefined): string[] => {
+      if (!item) return []
+      const normalized = normalizeDecisionItem(item)
+      return [
+        normalized.title,
+        normalized.question?.text ?? '',
+        ...(normalized.question?.decisions ?? []).map((decision) => decision.question),
+      ]
+        .map((value) => normalizeAsk(value))
+        .filter((value) => value.length > 0)
     }
-    const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
-    if (mobileSendLocks.has(normalizedChat)) {
-      throw new MobileHttpError(409, 'send_in_flight', '该会话正在发送消息，请稍候')
+    const decisionMatchesItem = (decision: StoredDecision, item: RawItem | undefined): boolean => {
+      if (!item) return false
+      const ask = normalizeAsk(decision.ask)
+      return ask.length > 0 && itemAsksOf(item).some((value) => value === ask)
     }
-    mobileSendLocks.add(normalizedChat)
-    try {
-      const validateAnswers = (decisions: MobileDecisionQuestion[]): void => {
-        for (const answer of answers) {
-          if (decisions.length === 0) {
-            if (answer.questionIndex !== 0) {
-              throw new MobileHttpError(400, 'invalid_answers', '问题编号超出范围')
-            }
-            if (answer.optionIndexes.length > 0) {
-              throw new MobileHttpError(400, 'invalid_answers', '该问题没有可选项')
-            }
+    let targetDecision: StoredDecision | undefined
+    if (decisionIdParam) {
+      targetDecision = scopedDecisions.find((decision) => decision.decisionId === decisionIdParam)
+      if (!targetDecision) {
+        throw new MobileHttpError(404, 'decision_not_found', '找不到该待确认记录')
+      }
+    }
+    let targetItem: RawItem | undefined
+    if (itemNumberParam !== undefined) {
+      targetItem = confirmItems.find((item) => Math.trunc(item.number ?? 0) === itemNumberParam)
+      if (!targetItem) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
+    } else if (decisionIdParam) {
+      // Strict match: never let an unrelated `confirmItems[0]` answer for a decisionId request.
+      targetItem = confirmItems.find((item) => decisionMatchesItem(targetDecision!, item))
+    } else {
+      targetItem = confirmItems[0]
+    }
+    // An item-only request may use an open decision only when that decision's ask is exactly the
+    // target item's question/ask. Never borrow `openDecisions[0]` from the same chat.
+    if (!decisionIdParam && targetItem) {
+      targetDecision = openDecisions.find((decision) => decisionMatchesItem(decision, targetItem))
+    }
+    const normalizedTarget = targetItem ? normalizeDecisionItem(targetItem) : null
+    const decisionQuestion = targetDecision
+      ? {
+          text: targetDecision.ask,
+          decisions: [
+            {
+              question: targetDecision.ask,
+              options: targetDecision.options.map((option) => ({
+                label: option.label,
+                ...(option.detail ? { detail: option.detail } : {}),
+                ...(targetDecision.recommended === option.label ? { recommended: true } : {}),
+              })),
+              ...(targetDecision.multi === true ? { multi: true } : {}),
+            },
+          ],
+          imageCount: 0,
+        }
+      : null
+    // A matched item's live question is the card being reviewed; a decisionId without a matching
+    // item must fall back to the decision itself, never to some unrelated first item.
+    const question = normalizedTarget?.question ?? decisionQuestion
+    const questionText = question?.text ?? normalizedTarget?.title ?? targetItem?.title ?? targetDecision?.ask ?? ''
+    const responseItems = confirmItems.map((item) => {
+      const normalized = normalizeDecisionItem(item)
+      const decisionId = openDecisions.find((decision) => decisionMatchesItem(decision, item))?.decisionId
+      return {
+        itemNumber: normalized.number,
+        itemVersion: normalized.version,
+        ...(decisionId ? { decisionId } : {}),
+        title: normalized.title,
+        ask: normalized.question?.text ?? normalized.title,
+      }
+    })
+    const binding = lastBindings.find(
+      (row) => (normalizeSessionId(row.targetChatId) ?? '') === wanted,
+    )
+    const rootChatId = binding ? (normalizeSessionId(binding.sessionId) ?? visibleChatId) : visibleChatId
+    const itemChatId = targetItem?.chat?.id ? normalizeSessionId(targetItem.chat.id) : null
+    const downstreamChatId =
+      binding
+        ? wanted
+        : itemChatId && itemChatId !== wanted
+          ? itemChatId
+          : targetDecision
+            ? normalizeSessionId(targetDecision.targetChatId)
+            : null
+    const source = rawSource === 'downstream' ? 'downstream' : 'orchestrator'
+    const sourceChatId = (source === 'downstream' ? downstreamChatId : rootChatId) ?? rootChatId
+    if (!findMobileChat(visibleSnapshot, sourceChatId)) {
+      throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
+    }
+    const client = getCli()
+    if (typeof client.agentRead !== 'function') {
+      throw new MobileHttpError(502, 'agent_read_unavailable', '当前 Orca 版本不支持读取会话消息')
+    }
+    // A `kind: "question"` row, when agent read happens to contain one, is a positional anchor: the
+    // assistant explanations immediately before it are the ones that led to this needs-you card. The
+    // real CLI carries no timestamps, so without such a row we simply take the newest readable
+    // assistant explanations. This is an implementation fallback, not a front-end error state.
+    const normalizeQuestionText = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
+    const targetItemNumber =
+      targetItem && typeof targetItem.number === 'number' && Number.isFinite(targetItem.number)
+        ? Math.trunc(targetItem.number)
+        : undefined
+    const targetDecisionId = targetDecision?.decisionId
+    type QuestionAnchorLookup = { index?: number; ambiguous: boolean }
+    const questionAnchorIndex = (entries: unknown[]): QuestionAnchorLookup => {
+      const wantedText = normalizeQuestionText(questionText)
+      let textOnlyAnchor: number | undefined
+      for (let index = 0; index < entries.length; index += 1) {
+        const raw = entries[index]
+        if (!raw || typeof raw !== 'object') continue
+        const record = raw as Record<string, unknown>
+        if (String(record.kind ?? '').trim().toLowerCase() !== 'question') continue
+        const explicitItem = record.itemNumber ?? record.number
+        const hasExplicitItem = explicitItem !== undefined && explicitItem !== null
+        const explicitDecision = String(record.decisionId ?? '').trim()
+        // Validate explicit ids against the resolved target item/decision, not just the request
+        // params. Any row naming a different item/decision is rejected before text matching.
+        if (hasExplicitItem) {
+          const number = Number(explicitItem)
+          if (
+            targetItemNumber === undefined ||
+            !Number.isFinite(number) ||
+            Math.trunc(number) !== targetItemNumber
+          ) {
             continue
           }
-          const question: MobileDecisionQuestion | undefined = decisions[answer.questionIndex]
-          if (!question) throw new MobileHttpError(400, 'invalid_answers', '问题编号超出范围')
-          if (answer.optionIndexes.length > 0) {
-            if (!question.multi && answer.optionIndexes.length > 1) {
-              throw new MobileHttpError(400, 'invalid_answers', '该问题为单选，不能选择多个选项')
-            }
-            for (const optionIndex of answer.optionIndexes) {
-              if (!question.options[optionIndex]) {
-                throw new MobileHttpError(400, 'invalid_answers', '选项编号超出范围')
-              }
-            }
-          }
+        }
+        if (explicitDecision.length > 0) {
+          if (targetDecisionId === undefined || explicitDecision !== targetDecisionId) continue
+        }
+        if (hasExplicitItem || explicitDecision.length > 0) return { index, ambiguous: false }
+        // Only rows without an explicit id may be matched by text, using normalized equality or a
+        // clear one-way prefix; never a two-way `includes`. Two same-text rows are ambiguous, so
+        // neither is used as an anchor rather than guessing/crossing cards.
+        if (wantedText.length === 0) continue
+        const candidates = [record.text, record.name, record.question, record.prompt]
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+          .map((value) => normalizeQuestionText(value))
+        const matches = candidates.some(
+          (value) => value === wantedText || (wantedText.length >= 2 && value.startsWith(wantedText)),
+        )
+        if (matches) {
+          if (textOnlyAnchor !== undefined) return { ambiguous: true }
+          textOnlyAnchor = index
         }
       }
-      const client = getCli()
-      if (itemNumber !== null) {
-        if (typeof client.botItems !== 'function') {
-          throw new MobileHttpError(502, 'items_unavailable', '当前 Orca 版本不支持读取拍板项')
-        }
-        const botId = mobileBotIdForChat(info)
-        if (!botId) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
-        const rawItems = await client.botItems(botId, { all: true })
-        if (client.botItemsFailedBots?.().has(botId)) {
-          throw new MobileHttpError(502, 'items_failed', '读取待拍板项失败，请稍后重试')
-        }
-        const item = rawItems.find((candidate) => {
-          const itemChat = normalizeSessionId(candidate.chat?.id)
-          if (itemChat !== normalizedChat) return false
-          const number = typeof candidate.number === 'number' ? Math.trunc(candidate.number) : 0
-          return number === itemNumber
-        })
-        if (!item) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
-        if (!isNeedsYouStatus(item.status)) {
-          throw new MobileHttpError(409, 'item_changed', '该拍板项状态已变化，请刷新后重试')
-        }
-        const normalizedItem = normalizeDecisionItem(item)
-        if (normalizedItem.version !== itemVersion) {
-          throw new MobileHttpError(409, 'item_changed', '该拍板项版本已变化，请刷新后重试')
-        }
-        const decisions = normalizedItem.question?.decisions ?? []
-        validateAnswers(decisions)
-        if (typeof client.agentSend !== 'function') {
-          throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
-        }
-        const message = buildOwnerAnswerMessage({
-          chatId: info.chatId,
-          itemNumber,
-          itemVersion,
-          itemTitle: normalizedItem.title,
-          ...(decisionId ? { decisionId } : {}),
-          questions: decisions,
-          answers,
-        })
-        const sent = await client.agentSend(info.chatId, message)
-        if (!sent.ok) {
-          throw new MobileHttpError(502, 'send_failed', `发送拍板答复失败：${sent.error ?? '未知错误'}`)
-        }
-        return {
-          ok: true,
-          requestId: sent.requestId ?? null,
-          itemNumber,
-          ...(decisionId ? { decisionId } : {}),
-          sentAt: now(),
-        }
+      return { index: textOnlyAnchor, ambiguous: false }
+    }
+    type NormalizedExplanation = {
+      entries: NeedsYouExplanationEntry[]
+      hasMore: boolean
+      anchorEmpty: boolean
+      anchorAmbiguous: boolean
+    }
+    const normalizedExplanation = (rawEntries: unknown[]): NormalizedExplanation => {
+      const lookup = questionAnchorIndex(rawEntries)
+      if (lookup.ambiguous) {
+        // An ambiguous text-only question must not silently fall through to the newest messages,
+        // which may be after the question. Return an explicit empty state instead.
+        return { entries: [], hasMore: false, anchorEmpty: false, anchorAmbiguous: true }
       }
-      const decision = stored.decisions.find((candidate) => {
-        if (candidate.status !== 'open' || candidate.decisionId !== decisionId) return false
-        const sessionId = normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()
-        const targetId = normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()
-        return sessionId === normalizedChat || targetId === normalizedChat
+      const anchored = needsYouExplanationEntries(rawEntries, limit, {
+        ...(lookup.index !== undefined ? { beforeIndex: lookup.index } : {}),
       })
-      if (!decision) throw new MobileHttpError(404, 'decision_not_found', '找不到该待确认记录')
-      const storedQuestion: MobileDecisionQuestion = {
-        question: decision.ask,
-        options: decision.options.map((option) => ({
-          label: option.label,
-          ...(option.detail ? { detail: option.detail } : {}),
-        })),
-        ...(decision.multi === true ? { multi: true } : {}),
-      }
-      validateAnswers([storedQuestion])
-      if (typeof client.agentSend !== 'function') {
-        throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
-      }
-      const message = buildOwnerAnswerMessage({
-        chatId: info.chatId,
-        decisionId: decision.decisionId,
-        questions: [storedQuestion],
-        answers,
-      })
-      const sent = await client.agentSend(info.chatId, message)
-      if (!sent.ok) {
-        throw new MobileHttpError(502, 'send_failed', `发送拍板答复失败：${sent.error ?? '未知错误'}`)
-      }
+      // If a matching question anchor exists but there are no assistant explanations before it,
+      // return an empty explanation. Never fall back past the anchor into post-answer messages.
       return {
-        ok: true,
-        requestId: sent.requestId ?? null,
-        itemNumber: null,
-        decisionId: decision.decisionId,
-        sentAt: now(),
+        ...anchored,
+        anchorEmpty: lookup.index !== undefined && anchored.entries.length === 0,
+        anchorAmbiguous: false,
+      }
+    }
+    let fetchLimit = Math.min(100, Math.max(limit * 4, 40))
+    let read = await client.agentRead(sourceChatId, fetchLimit)
+    if (!read?.ok) {
+      throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
+    }
+    let normalized = normalizedExplanation(read.entries)
+    // Tool/system rows can eat most of the fetched page; if we still lack explanation entries and
+    // the CLI reports more history, widen the read once to the CLI maximum before giving up.
+    if (normalized.entries.length < limit && read.limited === true && fetchLimit < 100) {
+      fetchLimit = 100
+      read = await client.agentRead(sourceChatId, fetchLimit)
+      if (!read?.ok) {
+        throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
+      }
+      normalized = normalizedExplanation(read.entries)
+    }
+    const entries = normalized.entries
+    // `hasMore` is truthful only up to the CLI's real readable ceiling: below 100 there can be earlier
+    // dialogue; once the caller asks for the full ceiling, no accessible page remains.
+    const hasMore = atLimitCap ? false : normalized.hasMore || read.limited === true
+    const fallbackParts: string[] = []
+    if (targetDecision?.context?.trim()) fallbackParts.push(targetDecision.context.trim())
+    if (normalized.anchorEmpty) {
+      fallbackParts.push('该提问之前的可读解释为空')
+    }
+    if (normalized.anchorAmbiguous) {
+      fallbackParts.push('同名提问存在歧义，无法确定解释范围')
+    }
+    if (read.limited === true && fetchLimit >= 100 && entries.length < limit) {
+      fallbackParts.push('更早的对话已达读取上限，无法继续展开')
+    }
+    const fallbackContext = fallbackParts.length > 0 ? fallbackParts.join('；') : undefined
+    return {
+      chatId: visibleChatId,
+      ...(normalizedTarget && normalizedTarget.number > 0 ? { itemNumber: normalizedTarget.number } : {}),
+      ...(normalizedTarget && normalizedTarget.version > 0 ? { itemVersion: normalizedTarget.version } : {}),
+      ...(decisionIdParam || targetDecision ? { decisionId: decisionIdParam ?? targetDecision?.decisionId } : {}),
+      ...(responseItems.length > 0 ? { items: responseItems } : {}),
+      question: {
+        text: questionText,
+        ...(question && 'gist' in question && typeof question.gist === 'string' && question.gist.length > 0
+          ? { gist: question.gist }
+          : {}),
+        decisions: question?.decisions ?? [],
+        imageCount: question?.imageCount ?? 0,
+      },
+      explanation: {
+        source,
+        sourceChatId,
+        ...(botNameForId(botIdForChat(sourceChatId)) ? { sourceBotName: botNameForId(botIdForChat(sourceChatId)) } : {}),
+        entries,
+        hasMore,
+        ...(fallbackContext ? { fallbackContext } : {}),
+      },
+      ...(downstreamChatId ? { downstreamChatId } : {}),
+      ...(botNameForId(botIdForChat(downstreamChatId ?? '')) ? { downstreamBotName: botNameForId(botIdForChat(downstreamChatId ?? '')) } : {}),
+    }
+  }
+
+  const MAX_TRANSCRIPT_ENTRY_CHARS = 4000
+  const MAX_TRANSCRIPT_TOTAL_CHARS = 24000
+  const MAX_TRANSCRIPT_TITLE_CHARS = 200
+  const TRANSCRIPT_RATE_WINDOW_MS = 10_000
+  const TRANSCRIPT_RATE_MAX = 20
+  const TRANSCRIPT_MAX_IN_FLIGHT = 2
+  const transcriptRequestTimes: number[] = []
+  let transcriptInFlight = 0
+
+  const sanitizeTranscriptText = (raw: unknown): { text: string; truncated: boolean } => {
+    const cleaned = cleanExplanationMarkdown(typeof raw === 'string' ? raw : String(raw ?? ''))
+      .replace(/\[(?:task-flow|orchestration|worker)[^\]]*\]/giu, '')
+      .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/giu, '[私钥已脱敏]')
+      .replace(
+        /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
+        '[凭据已脱敏]',
+      )
+      .replace(
+        /\b[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*[_-](?:token|secret|passw[a-z]*|pwd|key)\s*[:=]\s*(?:Bearer\s+)?\S+/giu,
+        '[凭据已脱敏]',
+      )
+      .replace(
+        /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|passw[a-z]*|authorization)\s*[:=]\s*(?:Bearer\s+)?\S+/giu,
+        '[凭据已脱敏]',
+      )
+      .replace(/\bBearer\s+[A-Za-z0-9._~-]{8,}/giu, '[凭据已脱敏]')
+      .replace(/^\s*[A-Z_][A-Z0-9_]{2,}=.*$/gm, '[环境变量已脱敏]')
+      .replace(/^\s*(?:\$|PS>)\s+.*$/gm, '[命令已脱敏]')
+      .replace(
+        /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp|cat|echo|rm|ls|sqlite3|find|grep|rg|sed|awk|head|tail|chmod|chown|cp|mv|mkdir|touch|python|python3|go|cargo|make)\s+.*$/gm,
+        '[命令已脱敏]',
+      )
+      .replace(/\bfile:\/\/\/[^\s"'`]+/giu, '[本地路径]')
+      .replace(
+        /\bhttps?:\/\/[^\s/"'`]+\/(?:Users|home|Volumes|private|var|tmp|root|mnt|[A-Za-z]:)\/[^\s"'`]*/giu,
+        '[本地路径]',
+      )
+      .replace(/(?<![:\w/])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+/g, '[本地路径]')
+      .replace(/\b[A-Za-z]:\\[^\s"'`]+/g, '[本地路径]')
+      .replace(/\\\\[^\s"'`]+/g, '[本地路径]')
+      .trim()
+    if (cleaned.length > MAX_TRANSCRIPT_ENTRY_CHARS) {
+      return { text: cleaned.slice(0, MAX_TRANSCRIPT_ENTRY_CHARS), truncated: true }
+    }
+    return { text: cleaned, truncated: false }
+  }
+
+  /**
+   * Owner chats for a worker without `workerDetail`: only bindings/worktrees that can be tied to
+   * this dispatch's own workspace/work-row are trusted. Never fall back to every active binding.
+   */
+  const workerOwnerChatsWithoutDetail = (
+    snapshot: Snapshot,
+    dispatchId: string,
+    rawWorker: RawWorker | undefined,
+    workRow: RawWork | undefined,
+  ): string[] => {
+    const refs = new Set<string>()
+    const addRef = (value: string | null | undefined): void => {
+      if (typeof value === 'string' && value.trim().length >= 3) refs.add(value.trim().toLowerCase())
+    }
+    addRef(dispatchId)
+    addRef(rawWorker?.taskId)
+    addRef(workRow?.id)
+    addRef(rawWorker?.workspace)
+    addRef(workRow?.workspace)
+    const workspaceParts = [rawWorker?.workspace, workRow?.workspace]
+      .filter((value): value is string => typeof value === 'string' && value.length > 0)
+      .flatMap((value) => value.split('::').map((part) => part.trim()))
+      .filter((part) => part.length >= 3)
+    for (const part of workspaceParts) addRef(part)
+    const chats: string[] = []
+    for (const binding of lastBindings) {
+      const status = String(binding.status ?? '').trim().toLowerCase()
+      if (status === 'released' || status === 'closed' || status === 'archived') continue
+      const haystack = [
+        binding.targetChatId,
+        binding.targetAddress,
+        binding.note,
+        binding.subject,
+        binding.currentAction,
+        binding.roleTopic,
+      ]
+        .filter((value): value is string => typeof value === 'string' && value.length > 0)
+        .join(' ')
+        .toLowerCase()
+      if (![...refs].some((ref) => haystack.includes(ref))) continue
+      const chatId = normalizeSessionId(binding.targetChatId)
+      if (chatId) chats.push(chatId)
+    }
+    for (const node of snapshot.tree?.nodes ?? []) {
+      for (const worktree of node.worktrees) {
+        const path = normalizePathForCompare(worktree.path)
+        if (!path || !workspaceParts.some((part) => normalizePathForCompare(part) === path)) continue
+        const chatId = normalizeSessionId(worktree.chatId)
+        if (chatId) chats.push(chatId)
+      }
+    }
+    return [...new Set(chats)]
+  }
+
+  const isKnownBoardWorker = (snapshot: Snapshot | null, dispatchId: string): boolean => {
+    if (!snapshot) return false
+    // The allowed set is only what this board currently renders. Worker caches stay un-trimmed (a
+    // just-finished worker leaves the 15s card quickly), but admit them only when cross-checked
+    // against a current board chat/worktree — never the whole `lastChatsByBot` of a visible bot.
+    const visibleChats = new Map<string, string | null>()
+    const normalizeBotForChat = (botId: string | null | undefined): string | null =>
+      typeof botId === 'string' && botId.trim().length > 0 ? botId.trim().toLowerCase() : null
+    const addChat = (chatId: string | null | undefined, botId: string | null | undefined): void => {
+      const normalized = normalizeSessionId(chatId)
+      if (normalized) visibleChats.set(normalized, normalizeBotForChat(botId))
+    }
+    const visibleWorktrees = new Set<string>()
+    const boardRootChats = new Set<string>()
+    const visibleWorktreeChats = new Set<string>()
+    for (const card of snapshot.cards) {
+      const rootChat = normalizeSessionId(card.orchestratorChatId)
+      if (rootChat) boardRootChats.add(rootChat)
+      addChat(card.orchestratorChatId, card.orchestratorBotId)
+      for (const participant of card.participants) addChat(participant.chatId, participant.botId)
+      for (const worker of card.workers) addChat(worker.chatId, null)
+      for (const node of card.embeddedNodes) {
+        addChat(node.focusTarget?.chatId, node.focusTarget?.botId)
+        if (node.worktreePath) visibleWorktrees.add(normalizePathForCompare(node.worktreePath))
+      }
+    }
+    for (const node of snapshot.tree?.nodes ?? []) {
+      if (node.depth === 0) {
+        const rootChat = normalizeSessionId(node.chatId)
+        if (rootChat) boardRootChats.add(rootChat)
+      }
+      addChat(node.chatId, node.botId)
+      for (const worker of node.workers) addChat(worker.chatId, node.botId)
+      for (const worktree of node.worktrees) {
+        if (worktree.chatId) {
+          addChat(worktree.chatId, node.botId)
+          const worktreeChat = normalizeSessionId(worktree.chatId)
+          if (worktreeChat) visibleWorktreeChats.add(worktreeChat)
+        }
+        if (worktree.path) visibleWorktrees.add(normalizePathForCompare(worktree.path))
+      }
+    }
+    // Only a live binding whose session is a current board root (or whose target is a visible
+    // worktree chat) may bridge a closed/orphan chat into the whitelist. Released/closed/stale or
+    // cross-board bindings must never widen it.
+    for (const binding of lastBindings) {
+      const status = String(binding.status ?? '').trim().toLowerCase()
+      if (status === 'released' || status === 'closed' || status === 'archived') continue
+      const sessionId = normalizeSessionId(binding.sessionId)
+      const targetId = normalizeSessionId(binding.targetChatId)
+      const rootedOnBoard = Boolean(sessionId && boardRootChats.has(sessionId))
+      const rootedOnWorktree = Boolean(
+        (sessionId && visibleWorktreeChats.has(sessionId)) ||
+          (targetId && visibleWorktreeChats.has(targetId)),
+      )
+      if (!rootedOnBoard && !rootedOnWorktree) continue
+      if (sessionId && rootedOnBoard && targetId) addChat(targetId, null)
+      else if (targetId && rootedOnWorktree && sessionId) addChat(sessionId, null)
+    }
+    const rawWorker = lastWorkers.find((worker) => worker.dispatchId === dispatchId)
+    const detail = lastWorkerDetails[dispatchId]
+    const workEntry = Object.entries(lastWorkByBot).find(([, rows]) =>
+      rows.some((row) => row.dispatchId === dispatchId),
+    )
+    const workRow = workEntry?.[1].find((row) => row.dispatchId === dispatchId)
+    if (!rawWorker && !detail && !workRow) return false
+    const detailOwnerChat = normalizeSessionId(workerTerminalSessionId(detail))
+    const ownerChatCandidates = (
+      detailOwnerChat
+        ? [detailOwnerChat]
+        : workerOwnerChatsWithoutDetail(snapshot, dispatchId, rawWorker, workRow)
+    ).filter((value): value is string => Boolean(value))
+    if (ownerChatCandidates.some((chatId) => visibleChats.has(chatId))) return true
+    const workspace =
+      rawWorker?.workspace ??
+      workRow?.workspace ??
+      detail?.worker?.worktreeId ??
+      detail?.terminalResource?.worktreeId ??
+      detail?.worker?.startOptions?.resolvedWorktreeId ??
+      null
+    if (workspace) {
+      const workspaceParts = workspace
+        .split('::')
+        .map((part) => part.trim())
+        .filter(Boolean)
+      // Worktree membership is by normalized path (or a chat id), never a generic branch name.
+      if (workspaceParts.some((part) => visibleWorktrees.has(normalizePathForCompare(part)))) {
+        return true
+      }
+      if (workspaceParts.some((part) => visibleChats.has(normalizeSessionId(part) ?? ''))) return true
+    }
+    // A worker still attached to a live card/tree node is visible even if caches lag.
+    for (const card of snapshot.cards) {
+      if (card.workers.some((worker) => worker.dispatchId === dispatchId)) return true
+      if (card.embeddedNodes.some((node) => node.kind === 'worker' && node.nodeId === `worker:${dispatchId}`)) {
+        return true
+      }
+    }
+    for (const node of snapshot.tree?.nodes ?? []) {
+      if (node.workers.some((worker) => worker.dispatchId === dispatchId)) return true
+    }
+    return false
+  }
+
+  /** The read-only mobile worker transcript service, backed by `orca orchestration worker-read`. */
+  const workerTranscriptFor = async (
+    dispatchId: string,
+    limit: number,
+  ): Promise<WorkerTranscriptResponse> => {
+    const id = (dispatchId ?? '').trim()
+    if (!/^[A-Za-z0-9._-]{2,160}$/.test(id)) {
+      throw new MobileHttpError(400, 'invalid_dispatch', 'Worker 标识无效')
+    }
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(100, Math.trunc(limit)) : 20
+    let counted = false
+    try {
+      const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+      if (!isKnownBoardWorker(snapshot, id)) {
+        throw new MobileHttpError(404, 'worker_not_found', '找不到该 Worker 或当前看板无权查看')
+      }
+      // Rate limiting happens only after the dispatch is known: an unknown id must not burn quota.
+      const stamp = now()
+      while (
+        transcriptRequestTimes.length > 0 &&
+        stamp - (transcriptRequestTimes[0] as number) > TRANSCRIPT_RATE_WINDOW_MS
+      ) {
+        transcriptRequestTimes.shift()
+      }
+      if (transcriptRequestTimes.length >= TRANSCRIPT_RATE_MAX) {
+        throw new MobileHttpError(429, 'transcript_rate_limited', '请求过于频繁，请稍后再试')
+      }
+      if (transcriptInFlight >= TRANSCRIPT_MAX_IN_FLIGHT) {
+        throw new MobileHttpError(429, 'transcript_busy', 'Worker 进展读取繁忙，请稍后再试')
+      }
+      transcriptRequestTimes.push(stamp)
+      transcriptInFlight += 1
+      counted = true
+      const rawWorker = lastWorkers.find((worker) => worker.dispatchId === id)
+      const detail = lastWorkerDetails[id]
+      const work = Object.values(lastWorkByBot)
+        .flatMap((rows) => rows)
+        .find((row) => row.dispatchId === id)
+      // Same owner candidates as the board-visibility check: a raw worker terminal is a
+      // `structworker_…` handle, not a chat id, so a detail-less completed worker must be tied to a
+      // binding/worktree via its own dispatch/workspace/work-row; otherwise there is no owner.
+      const snapshotForOwner = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+      const workRowForOwner = work
+      const detailOwnerChat = normalizeSessionId(workerTerminalSessionId(detail))
+      const ownerChatCandidates = (
+        detailOwnerChat
+          ? [detailOwnerChat]
+          : snapshotForOwner
+            ? workerOwnerChatsWithoutDetail(snapshotForOwner, id, rawWorker, workRowForOwner)
+            : []
+      ).filter((value): value is string => Boolean(value))
+      const ownerChatId = ownerChatCandidates[0] ?? undefined
+      const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
+      let read: WorkerReadResult | null = null
+      try {
+        read = await workerReadFn({ dispatchId: id, limit: safeLimit })
+      } catch (error) {
+        read = { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      if (!read || read.ok !== true) {
+        throw new MobileHttpError(
+          502,
+          'worker_read_failed',
+          `读取 Worker 进展失败：${read?.error?.trim() || '未知错误，请稍后重试'}`,
+        )
+      }
+      const rawEntries = Array.isArray(read.entries) ? read.entries : []
+      const entries: WorkerTranscriptResponse['entries'] = []
+      let totalChars = 0
+      let truncated = read.truncated === true || Boolean(read.nextCursor)
+      for (const raw of rawEntries) {
+        if (typeof raw === 'string') {
+          const sanitized = sanitizeTranscriptText(raw)
+          if (sanitized.truncated) truncated = true
+          const text = sanitized.text
+          if (text.length === 0) continue
+          if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+            truncated = true
+            break
+          }
+          totalChars += text.length
+          entries.push({ kind: 'message', role: 'assistant', text })
+          continue
+        }
+        if (!raw || typeof raw !== 'object') continue
+        const record = raw as Record<string, unknown>
+        const kindRaw = String(record.kind ?? record.type ?? '').trim().toLowerCase()
+        const kind: 'message' | 'tool' =
+          kindRaw === 'tool' || kindRaw === 'tool-call' || kindRaw === 'tool_call' ? 'tool' : 'message'
+        if (kind === 'tool') {
+          const sanitized = sanitizeTranscriptText(
+            record.label ?? record.command ?? record.text ?? record.name ?? '工具',
+          )
+          if (sanitized.truncated) truncated = true
+          const label = sanitized.text
+          if (label.length === 0) continue
+          if (totalChars + label.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+            truncated = true
+            break
+          }
+          totalChars += label.length
+          entries.push({ kind, label, ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}) })
+          continue
+        }
+        const rawText =
+          record.text ?? record.content ?? record.message ?? record.line ?? record.output ?? ''
+        const sanitized = sanitizeTranscriptText(rawText)
+        if (sanitized.truncated) truncated = true
+        const text = sanitized.text
+        if (text.length === 0) continue
+        if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+          truncated = true
+          break
+        }
+        totalChars += text.length
+        const roleRaw = String(record.role ?? record.author ?? '').trim().toLowerCase()
+        const role = roleRaw === 'user' || roleRaw === 'system' ? roleRaw : 'assistant'
+        entries.push({
+          kind,
+          role,
+          text,
+          ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
+        })
+      }
+      const limitedEntries = entries.slice(0, safeLimit)
+      if (entries.length > safeLimit) truncated = true
+      const state = read.state ?? normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
+      const rawTitle = read.title ?? work?.title?.trim() ?? ''
+      const sanitizedTitle = rawTitle ? sanitizeTranscriptText(rawTitle) : null
+      let title = sanitizedTitle?.text ?? ''
+      if (title.length > MAX_TRANSCRIPT_TITLE_CHARS) {
+        title = title.slice(0, MAX_TRANSCRIPT_TITLE_CHARS)
+        truncated = true
+      }
+      if (sanitizedTitle?.truncated) truncated = true
+      return {
+        dispatchId: id,
+        ...(title.length > 0 ? { title } : {}),
+        ...(ownerBotId && botNameForId(ownerBotId) ? { ownerBotName: botNameForId(ownerBotId) } : {}),
+        ...(ownerChatId ? { ownerChatId } : {}),
+        status: {
+          state,
+          active: state === 'working' || state === 'waiting',
+          ...(rawWorker?.startedAt ? { elapsedMs: Math.max(0, now() - rawWorker.startedAt) } : {}),
+          ...(rawWorker?.agent ? { agent: rawWorker.agent } : {}),
+          ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
+        },
+        entries: limitedEntries,
+        truncated,
       }
     } finally {
-      mobileSendLocks.delete(normalizedChat)
+      if (counted) transcriptInFlight -= 1
+    }
+  }
+
+  /** Raw bot-avatar bytes for the mobile `GET /api/avatar/:botId` endpoint (validated, no traversal). */
+  const avatarBytesFor = (botIdRaw: string, ifNoneMatch: string | null, _fingerprintQuery?: string | null): {
+    status: number
+    contentType?: string
+    etag?: string
+    cacheControl?: string
+    body?: Uint8Array
+  } => {
+    const botId = (botIdRaw ?? '').trim()
+    if (botId.length === 0 || botId.includes('..') || /[\\/\0]/.test(botId) || !/^[A-Za-z0-9._-]{1,128}$/.test(botId)) {
+      throw new MobileHttpError(400, 'invalid_bot_id', 'Bot 标识无效')
+    }
+    const known = (lastSnapshot?.bots ?? []).some((bot) => bot.id === botId)
+    if (!known) throw new MobileHttpError(404, 'bot_not_found', '找不到该 Bot')
+    const cached = avatarDataCache.get(botId)
+    const parsedAvatar = parseImageAvatarDataUrl(cached?.dataUrl)
+    if (!parsedAvatar) {
+      throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
+    }
+    const { contentType, bytes } = parsedAvatar
+    const fingerprint = (cached?.fingerprint ?? '').trim() || avatarFingerprint(cached?.dataUrl ?? '')
+    if (fingerprint.length === 0) {
+      throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
+    }
+    const etag = `"${fingerprint}"`
+    const cacheControl = 'public, max-age=31536000, immutable'
+    // `?v=<fp>` is only a cache-busting URL parameter; it must never by itself produce an empty 304.
+    // Only a real If-None-Match condition (exact/weak ETag list or `*`) may answer 304.
+    const ifNoneMatchTokens = (ifNoneMatch ?? '')
+      .split(',')
+      .map((part) => part.trim().replace(/^W\//i, '').replace(/^"|"$/g, ''))
+      .filter((part) => part.length > 0)
+    if (
+      ifNoneMatchTokens.includes('*') ||
+      ifNoneMatchTokens.includes(fingerprint)
+    ) {
+      return { status: 304, etag, cacheControl }
+    }
+    return { status: 200, contentType, etag, cacheControl, body: bytes }
+  }
+
+  /** The desktop needs-you submission, backed by the exact same shared CAS/idempotency service. */
+  const answerNeedsYouDesktop = async (input: AnswerNeedsYouRequest): Promise<AnswerNeedsYouResponse> => {
+    const parsed = parseSharedAnswerInput(input?.chatId, (input ?? {}) as unknown as Record<string, unknown>)
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    const outcome = await submitNeedsYouAnswer(parsed.value)
+    if (outcome.ok) return { ok: true }
+    return {
+      ok: false,
+      ...(outcome.conflict ? { conflict: outcome.conflict } : {}),
+      error: outcome.error ?? '拍板提交失败，请稍后重试',
     }
   }
 
@@ -5978,6 +7340,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     getSnapshot: (input) => invoke('taskflow.getSnapshot', input),
     heartbeat: () => invoke('taskflow.heartbeat', undefined),
     getAvatar: (input) => invoke('taskflow.getAvatar', input),
+    getAvatarBytes: (input) => avatarBytesFor(input.botId, input.ifNoneMatch, input.fingerprint),
+    getWorkerTranscript: (input) => workerTranscriptFor(input.dispatchId, input.limit),
+    getNeedsYouContext: (input) => getNeedsYouContextService(input),
     getChatMessages: (input) => mobileGetChatMessages(input),
     sendChatMessage: (input) => mobileSendChatMessage(input),
     getChatDecision: (input) => mobileGetChatDecision(input),
@@ -6173,6 +7538,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const cached = botId ? avatarDataCache.get(botId) : undefined
     return { dataUrl: cached?.dataUrl ?? null, fingerprint: cached?.fingerprint ?? null }
   }))
+
+  // On-demand needs-you context: never part of the 15s snapshot; the card pulls it when opened.
+  handle('taskflow.getNeedsYouContext', (async (input: NeedsYouContextRequest) =>
+    getNeedsYouContextService(input)))
+  // needs-you 拍板 submit, sharing the mobile CAS/idempotency semantics.
+  handle('taskflow.answerNeedsYou', (async (input: AnswerNeedsYouRequest) => answerNeedsYouDesktop(input)))
 
   handle('taskflow.selectChat', (async (input: { chatId: string | null }) => {
     lastBoardRequestAt = now()

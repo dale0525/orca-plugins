@@ -43,10 +43,28 @@ export class MobileHttpError extends Error {
   }
 }
 
+/** The raw (non-JSON) response an avatar byte endpoint returns. */
+export type MobileRawResponse = {
+  status: number
+  contentType?: string
+  etag?: string
+  cacheControl?: string
+  body?: Uint8Array
+}
+
 export type MobileWebHandlers = {
   getSnapshot?(input: { selectedChatId?: string; refresh?: boolean }): unknown
   heartbeat?(): unknown
   getAvatar?(input: { botId: string }): unknown
+  getAvatarBytes?(input: { botId: string; ifNoneMatch: string | null; fingerprint?: string | null }): MobileRawResponse
+  getWorkerTranscript?(input: { dispatchId: string; limit: number }): unknown
+  getNeedsYouContext?(input: {
+    chatId: string
+    source?: 'orchestrator' | 'downstream'
+    limit?: number
+    decisionId?: string
+    itemNumber?: number
+  }): unknown
   getChatMessages?(input: { chatId: string; limit: number }): unknown
   sendChatMessage?(input: { chatId: string; text: unknown; clientRequestId?: unknown }): unknown
   getChatDecision?(input: { chatId: string }): unknown
@@ -281,6 +299,8 @@ function requireHandler<K extends keyof MobileWebHandlers>(
 type RouteDescriptor = {
   label: string
   write: boolean
+  /** When true, `run` returns a {@link MobileRawResponse} of bytes instead of a JSON value. */
+  raw?: boolean
   run(body: unknown): unknown | Promise<unknown>
 }
 
@@ -318,6 +338,7 @@ function isLoopbackHostname(hostname: string): boolean {
 function buildRoute(
   method: string,
   pathname: string,
+  request: IncomingMessage,
   segments: string[],
   searchParams: URLSearchParams,
   handlers: MobileWebHandlers,
@@ -438,13 +459,44 @@ function buildRoute(
     }
   }
 
-  // `/api/avatar/:botId`
+  // `/api/avatar/:botId?v=<fingerprint>` — raw `image/*` bytes, ETag + immutable cache, 304 support.
   if (segments.length === 3 && segments[0] === 'api' && segments[1] === 'avatar' && get === 'GET') {
     const botId = segments[2]!
     return {
       label: 'GET /api/avatar/:botId',
       write: false,
-      run: () => requireHandler(handlers, 'getAvatar')({ botId }),
+      raw: true,
+      run: () => {
+        const rawHeader = request.headers['if-none-match']
+        const ifNoneMatch = typeof rawHeader === 'string' ? rawHeader : null
+        if (typeof handlers.getAvatarBytes === 'function') {
+          return handlers.getAvatarBytes({
+            botId,
+            ifNoneMatch,
+            fingerprint: searchParams.get('v'),
+          })
+        }
+        return requireHandler(handlers, 'getAvatar')({ botId })
+      },
+    }
+  }
+
+  // `/api/worker/:dispatchId/transcript?limit=N` — read-only, LAN/Tailscale-safe worker progress.
+  if (
+    segments.length === 4 &&
+    segments[0] === 'api' &&
+    segments[1] === 'worker' &&
+    segments[3] === 'transcript' &&
+    get === 'GET'
+  ) {
+    return {
+      label: 'GET /api/worker/:dispatchId/transcript',
+      write: false,
+      run: () =>
+        requireHandler(handlers, 'getWorkerTranscript')({
+          dispatchId: segments[2]!,
+          limit: parseLimit(queryLimitRaw, 20),
+        }),
     }
   }
 
@@ -485,6 +537,50 @@ function buildRoute(
         label: 'POST /api/chat/:chatId/decision',
         write: true,
         run: (body) => requireHandler(handlers, 'answerChatDecision')({ chatId, body }),
+      }
+    }
+    if (action === 'needs-you-context' && get === 'GET') {
+      const sourceRaw = searchParams.get('source')
+      const decisionIdRaw = searchParams.get('decisionId')
+      const itemNumberRaw = searchParams.get('itemNumber')
+      return {
+        label: 'GET /api/chat/:chatId/needs-you-context',
+        write: false,
+        run: () => {
+          if (
+            sourceRaw !== null &&
+            sourceRaw !== '' &&
+            sourceRaw !== 'orchestrator' &&
+            sourceRaw !== 'downstream'
+          ) {
+            throw new MobileHttpError(400, 'invalid_source', '上下文来源无效')
+          }
+          const source =
+            sourceRaw === 'downstream'
+              ? ('downstream' as const)
+              : sourceRaw === 'orchestrator'
+                ? ('orchestrator' as const)
+                : undefined
+          let decisionId: string | undefined
+          if (decisionIdRaw !== null && decisionIdRaw.trim() !== '') {
+            decisionId = decisionIdRaw.trim()
+          }
+          let itemNumber: number | undefined
+          if (itemNumberRaw !== null && itemNumberRaw.trim() !== '') {
+            const parsed = Number(itemNumberRaw)
+            if (!Number.isInteger(parsed) || parsed <= 0) {
+              throw new MobileHttpError(400, 'invalid_item', '拍板项编号无效')
+            }
+            itemNumber = parsed
+          }
+          return requireHandler(handlers, 'getNeedsYouContext')({
+            chatId,
+            ...(source ? { source } : {}),
+            ...(decisionId !== undefined ? { decisionId } : {}),
+            ...(itemNumber !== undefined ? { itemNumber } : {}),
+            limit: parseLimit(queryLimitRaw, 6),
+          })
+        },
       }
     }
   }
@@ -769,6 +865,7 @@ export function createMobileWebHandler(
       const route = buildRoute(
         method,
         pathname,
+        request,
         segments,
         parsedUrl.searchParams,
         deps.handlers,
@@ -796,6 +893,25 @@ export function createMobileWebHandler(
         body = await readJsonBody(request)
       }
       const result = await route.run(body)
+      if (route.raw && result && typeof result === 'object' && typeof (result as MobileRawResponse).status === 'number') {
+        const raw = result as MobileRawResponse
+        response.statusCode = raw.status
+        if (raw.contentType) response.setHeader('Content-Type', raw.contentType)
+        if (raw.etag) response.setHeader('ETag', raw.etag)
+        if (raw.cacheControl) response.setHeader('Cache-Control', raw.cacheControl)
+        applySecurityHeaders(response)
+        if (raw.status === 304 || !raw.body) {
+          response.end()
+          finishLog(raw.status)
+          return
+        }
+        const buffer = Buffer.from(raw.body)
+        response.setHeader('Content-Length', buffer.length)
+        if (method === 'HEAD') response.end()
+        else response.end(buffer)
+        finishLog(raw.status)
+        return
+      }
       sendJson(request, response, 200, result === undefined ? {} : result)
       finishLog(200)
     } catch (error) {

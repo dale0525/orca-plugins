@@ -9,6 +9,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
   buildUnbindBody,
+  cleanExplanationMarkdown,
   chatCleanupFactsOf,
   closeoutReplySeen,
   createWorkerRuntime,
@@ -17,6 +18,7 @@ import {
   freshestProbes,
   mergeBindings,
   mergeChatsWithClosedHistory,
+  needsYouExplanationEntries,
   isPermanentDeliveryFailure,
   mergeItemsWithClosedHistory,
   orderDispatchesForDetails,
@@ -9635,4 +9637,81 @@ test('a failed send writes no binding, records no idempotency, and can be retrie
   } finally {
     await worker.deactivate()
   }
+})
+
+// --- #28 rework: 解释上下文确定性清洗与角色/时间锚点 ---------------------------------------
+
+test('#28 rework cleanExplanationMarkdown 整块剥离嵌套/多行 Payload，保留正常 Subject/From Markdown', () => {
+  const raw = [
+    '──── From: plugin:task-flow ────',
+    'Subject: 协议邮件主题（应删除）',
+    'To: chat-x',
+    '',
+    '开头正文',
+    '[Payload: {',
+    '  "a": [1, 2, {"deep": "x]y"}],',
+    '  "nested": ["z", [3, 4]]',
+    '}]',
+    'Subject: 这是正文里的 Markdown 标题行',
+    'From: 这是正文里的发件人说明',
+    '[Agent mail from bot: x] 夹杂噪声',
+    '[Reply: 123] 普通一句话',
+    '[tool rg]',
+    '结尾正文',
+  ].join('\n')
+  const cleaned = cleanExplanationMarkdown(raw)
+  assert.equal(cleaned.includes('协议邮件主题'), false)
+  assert.equal(cleaned.includes('To: chat-x'), false)
+  assert.equal(cleaned.includes('[Payload'), false)
+  assert.equal(cleaned.includes('}]'), false, '嵌套 JSON 块不残留尾部括号')
+  assert.equal(cleaned.includes('[Agent mail'), false)
+  assert.equal(cleaned.includes('[Reply'), false)
+  assert.equal(cleaned.includes('[tool'), false)
+  assert.match(cleaned, /Subject: 这是正文里的 Markdown 标题行/, '正文 Subject: 行保留')
+  assert.match(cleaned, /From: 这是正文里的发件人说明/, '正文 From: 行保留')
+  assert.match(cleaned, /开头正文/)
+  assert.match(cleaned, /普通一句话/)
+  assert.match(cleaned, /结尾正文/)
+})
+
+test('#28 rework-2 needsYouExplanationEntries 不靠时间戳：默认取最新 assistant，question 位置锚点优先', () => {
+  const raw = [
+    { kind: 'message', role: 'assistant', text: '更早解释' },
+    { kind: 'message', role: 'assistant', text: '紧邻解释' },
+    { kind: 'system', role: 'system', text: 'SYSTEM_NOISE' },
+    { kind: 'message', role: 'user', text: 'USER_NOISE' },
+    { kind: 'question', text: '问题一' },
+    { kind: 'message', role: 'assistant', text: '锚点之后的解释' },
+    { kind: 'tool', name: 'rg' },
+  ]
+  const defaults = needsYouExplanationEntries(raw, 10)
+  assert.deepEqual(defaults.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释', '锚点之后的解释'])
+  assert.equal(defaults.hasMore, false)
+  const anchored = needsYouExplanationEntries(raw, 10, { beforeIndex: 4 })
+  assert.deepEqual(anchored.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释'])
+  const bounded = needsYouExplanationEntries(raw, 2)
+  assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['紧邻解释', '锚点之后的解释'])
+  assert.equal(bounded.hasMore, true)
+})
+
+test('#28 rework-2 cleanExplanationMarkdown 撇号不吞正文、未闭合引号回退括号、Markdown 链接不误删', () => {
+  const apostrophe = cleanExplanationMarkdown("[Reply: it's fine] 后续解释")
+  assert.match(apostrophe, /后续解释/)
+  const agentMail = cleanExplanationMarkdown("[Agent mail from Don't] 后面这段正文保留")
+  assert.match(agentMail, /后面这段正文保留/)
+  const unclosed = cleanExplanationMarkdown('[Payload: {"a":"未闭合 ] 后面正文')
+  assert.match(unclosed, /后面正文/)
+  assert.equal(unclosed.includes('[Payload'), false)
+  for (const link of ['[tool docs](https://example.com/x)', '[Reply](#answer)', '[task-flow guide](https://x)', '[tool docs][ref]']) {
+    assert.equal(cleanExplanationMarkdown(link), link, `${link} 是 Markdown 链接，不应被当作协议块`)
+  }
+})
+
+test('#28 rework-2 cleanExplanationMarkdown 只在明确邮件头分隔线内剥 Subject，普通两行标题与引用链接保留', () => {
+  const prose = cleanExplanationMarkdown('Subject: 这是一篇普通 Markdown 标题\nFrom: 作者\n\n正文')
+  assert.match(prose, /这是一篇普通 Markdown 标题/, '普通 Subject 标题保留')
+  assert.match(prose, /From: 作者/, '普通 From 标题保留')
+  const envelope = cleanExplanationMarkdown('──── From: plugin:task-flow ────\nSubject: 协议主题\nTo: chat-x\n\n正文解释')
+  assert.equal(envelope.includes('协议主题'), false, '明确分隔线后的协议 Subject 仍剥离')
+  assert.match(envelope, /正文解释/)
 })

@@ -444,3 +444,292 @@ test('the snapshot mobileWeb field is tiny even with live LAN/Tailscale addresse
   assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') < 200 * 1024)
   assert.equal('question' in (snapshot.tree?.nodes[0]?.items[0] ?? {}), false)
 })
+
+test('#28 activeWorkers 明细参与两阶段裁剪，wire 快照稳定 < 200KiB', () => {
+  const card = boardCard('active', 'in_progress', 4)
+  const hugeWorkers = Array.from({ length: 600 }, (_, index) => ({
+    dispatchId: `ctx-${index}`,
+    title: `Worker ${index} ` + '标题'.repeat(400),
+    state: 'working' as const,
+    elapsedMs: index,
+    agent: 'pi',
+    ownerBotName: 'PM',
+    focusTarget: { kind: 'worker' as const, chatId: `chat-${index}` },
+  }))
+  card.activeWorkerCount = hugeWorkers.length
+  card.embeddedNodes = card.embeddedNodes.map((node) => ({
+    ...node,
+    activeWorkerCount: hugeWorkers.length,
+    subtreeActiveWorkerCount: hugeWorkers.length,
+    activeWorkers: hugeWorkers,
+  }))
+  card.participants = [
+    {
+      botId: 'bot-pm',
+      botName: 'PM',
+      chatId: 'chat-pm',
+      avatar: { kind: 'initials', value: 'P', tone: 'tone-1' },
+      status: 'working',
+      isActiveFocus: false,
+      isDelivered: false,
+      activityText: '推进中',
+      activeWorkerCount: hugeWorkers.length,
+      subtreeActiveWorkerCount: hugeWorkers.length,
+      activeWorkers: hugeWorkers,
+    },
+  ]
+  const snapshot = snapshotOfCards([card])
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024,
+    'the raw activeWorkers detail alone breaches the cap',
+  )
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024,
+    'hard trim strips the heavy detail back under 200 KiB',
+  )
+  const active = trimmed.cards[0]!
+  assert.equal(active.participants[0]?.activeWorkers, undefined, 'participant activeWorkers detail is dropped')
+  assert.ok(active.activeWorkerCount > 0, 'only the detail is dropped; the count survives')
+})
+
+test('#28 rework trimSnapshotForWire 真实路径：未超限保留 tree.flowNodes.activeWorkers，超限时裁剪并守住 200KiB', () => {
+  const smallNode = {
+    ...flowNodes(1)[0]!,
+    activeWorkerCount: 1,
+    subtreeActiveWorkerCount: 1,
+    activeWorkers: [
+      {
+        dispatchId: 'ctx-1',
+        title: '小 Worker',
+        state: 'working' as const,
+        elapsedMs: 1,
+        agent: 'pi',
+        ownerBotName: 'PM',
+        focusTarget: { kind: 'worker' as const, chatId: 'chat-pm' },
+      },
+    ],
+  }
+  const smallTree = {
+    root: {
+      chatId: 'chat-root',
+      botId: 'bot-orch',
+      botName: 'Orch',
+      chatTitle: '根',
+      closed: false,
+      home: false,
+      depth: 0,
+      lastActivityAt: NOW,
+      items: [],
+      workers: [],
+      worktrees: [],
+      driftAlerts: [],
+      children: [],
+    },
+    nodes: [],
+    flowNodes: [smallNode],
+    driftAlerts: [],
+    generatedAt: NOW,
+  }
+  const small = trimSnapshotForWire({ ...snapshotOfCards([boardCard('active', 'in_progress', 0)]), tree: smallTree })
+  assert.equal(small.tree?.flowNodes[0]?.activeWorkers?.length, 1, '预算内保留 activeWorkers 明细')
+
+  const hugeWorkers = Array.from({ length: 500 }, (_, index) => ({
+    dispatchId: `ctx-${index}`,
+    title: `Worker ${index} ` + '标题'.repeat(400),
+    state: 'working' as const,
+    elapsedMs: index,
+    agent: 'pi',
+    ownerBotName: 'PM',
+    focusTarget: { kind: 'worker' as const, chatId: `chat-${index}` },
+  }))
+  const hugeTree = {
+    ...smallTree,
+    flowNodes: Array.from({ length: 4 }, (_, index) => ({
+      ...smallNode,
+      nodeId: `node-${index}`,
+      title: '巨大标题'.repeat(400),
+      activeWorkers: hugeWorkers,
+      activeWorkerCount: hugeWorkers.length,
+    })),
+  }
+  const big = trimSnapshotForWire({ ...snapshotOfCards([boardCard('active', 'in_progress', 0)]), tree: hugeTree })
+  assert.ok(Buffer.byteLength(JSON.stringify(big), 'utf8') < 200 * 1024)
+  for (const node of big.tree?.flowNodes ?? []) {
+    assert.equal(node.activeWorkers, undefined, '超限后 tree.flowNodes.activeWorkers 被裁剪')
+  }
+})
+
+test('#28 rework hardTrimSnapshot 最终 byte 守卫：超大根节点也不会击穿 200KiB', () => {
+  const marker = 'HUGE_ROOT_MARKER'
+  const root = {
+    chatId: 'chat-root',
+    botId: 'bot-orch',
+    botName: 'Orch',
+    chatTitle: `${marker} ` + '根标题'.repeat(60000),
+    closed: false,
+    home: false,
+    depth: 0,
+    lastActivityAt: NOW,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+  }
+  const tree = {
+    root,
+    nodes: [root],
+    flowNodes: flowNodes(2).map((node) => ({ ...node, title: `${marker} ` + node.title.repeat(20) })),
+    driftAlerts: [],
+    generatedAt: NOW,
+  }
+  const snapshot: Snapshot = {
+    ...snapshotOfCards([boardCard('active', 'in_progress', 2)]),
+    tree,
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+  assert.ok((trimmed.tree?.root.chatTitle.length ?? 0) <= 200, '超大根节点标题被截断')
+  assert.equal(JSON.stringify(trimmed).includes('根标题'.repeat(70)), false, '超大根节点正文不再全量携带')
+})
+
+test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar 与 tree.driftAlerts 后仍守住 200KiB', () => {
+  const heavyCards: BoardCard[] = Array.from({ length: 60 }, (_, index) => ({
+    ...boardCard(`heavy-${index}`, 'in_progress', 1),
+    title: `重卡 ${index} ` + '标题'.repeat(200),
+    todo: {
+      id: `todo-${index}`,
+      title: `待办 ${index}`,
+      description: 'D'.repeat(4000),
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+    cleanupIssues: Array.from({ length: 10 }, (__, issue) => ({
+      chatId: `chat-${index}-${issue}`,
+      kind: 'blocked' as const,
+      reason: 'R'.repeat(1000),
+      message: 'M'.repeat(1000),
+      retryable: false,
+    })),
+    issueLink: { issueKey: `#${index}`, url: `https://example.com/${'x'.repeat(1000)}` },
+  }))
+  const base = snapshotOfCards(heavyCards)
+  const snapshot: Snapshot = {
+    ...base,
+    tree: {
+      root: {
+        chatId: 'chat-root',
+        botId: 'bot-orch',
+        botName: 'Orch',
+        chatTitle: '根',
+        closed: false,
+        home: false,
+        depth: 0,
+        lastActivityAt: NOW,
+        items: [],
+        workers: [],
+        worktrees: [],
+        driftAlerts: [],
+        children: [],
+      },
+      nodes: [],
+      flowNodes: [],
+      driftAlerts: Array.from({ length: 500 }, (_, index) => ({
+        kind: 'item_in_progress_without_worker' as const,
+        chatId: null,
+        detail: `drift-${index} ` + 'A'.repeat(2000),
+      })),
+      generatedAt: NOW,
+    },
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+  for (const card of trimmed.cards) {
+    assert.equal(card.todo, undefined, '最终兜底清空 todo')
+    assert.equal(card.cleanupIssues, undefined, '最终兜底清空 cleanupIssues')
+    assert.equal(card.issueLink, undefined, '最终兜底清空 issueLink')
+    assert.deepEqual(card.avatar, { kind: 'initials', value: '', tone: '' }, '最终兜底清空头像引用')
+  }
+  assert.deepEqual(trimmed.tree?.driftAlerts, [], '最终兜底清空 tree.driftAlerts')
+})
+
+test('#28 rework-3 hardTrimSnapshot 大 watchdog.alerts/focus 也强制回落到 200KiB 内', () => {
+  const base = snapshotOfCards([boardCard('active', 'in_progress', 1)])
+  const snapshot: Snapshot = {
+    ...base,
+    focus: {
+      ...base.focus,
+      note: 'F'.repeat(20_000),
+      botChatOptions: Array.from({ length: 400 }, (_, index) => ({
+        botId: `bot-${index}`,
+        botName: `Bot ${index} ` + 'N'.repeat(200),
+        chatId: `chat-${index}`,
+        closed: false,
+      })),
+    },
+    watchdog: {
+      ...base.watchdog,
+      alerts: Array.from({ length: 500 }, (_, index) => ({
+        id: `alert-${index}`,
+        kind: 'worker_stalled_or_orphan' as const,
+        subKind: 'stalled_worker' as const,
+        severity: 'warning' as const,
+        title: `告警 ${index}`,
+        detail: 'D'.repeat(2000),
+        remediationMode: 'escalate_only' as const,
+        detectedAt: NOW,
+        attempts: 0,
+        maxAttempts: 3,
+        status: 'open' as const,
+      })),
+    },
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') < 200 * 1024)
+  assert.deepEqual(trimmed.watchdog.alerts, [])
+  assert.deepEqual(trimmed.focus.botChatOptions, [])
+  assert.equal(trimmed.focus.note, '')
+})
+
+test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200KiB', () => {
+  const base = snapshotOfCards([boardCard('active', 'in_progress', 1)])
+  const snapshot: Snapshot = {
+    ...base,
+    cliError: 'E'.repeat(500_000),
+    settings: {
+      ...base.settings,
+      orchestratorBot: 'O'.repeat(120_000),
+      closeoutBot: 'C'.repeat(120_000),
+      bindingFilePath: 'B'.repeat(120_000),
+      orcaCli: 'X'.repeat(120_000),
+      githubIssueExtraRepos: 'E'.repeat(120_000),
+      githubIssueExcludedRepos: 'F'.repeat(120_000),
+    },
+    mobileWeb: {
+      ...base.mobileWeb,
+      addresses: Array.from({ length: 1000 }, (_, index) => ({
+        url: `ws://192.168.1.20:${41744 + index}/` + 'A'.repeat(200),
+        kind: 'lan' as const,
+        label: `地址 ${index}`,
+      })),
+      error: 'W'.repeat(50_000),
+    },
+  }
+  ;(snapshot.settings as unknown as Record<string, unknown>).extraMutable = 'Z'.repeat(500_000)
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') < 200 * 1024)
+  assert.equal(trimmed.settings.orchestratorBot, '')
+  assert.equal(trimmed.settings.bindingFilePath, '')
+  assert.deepEqual(trimmed.mobileWeb.addresses, [])
+  assert.equal(trimmed.cliError, null, '超大 cliError 也被清空')
+  assert.equal(
+    (trimmed.settings as unknown as Record<string, unknown>).extraMutable,
+    undefined,
+    '第三次清理后的固定骨架丢弃额外可变字段',
+  )
+})
