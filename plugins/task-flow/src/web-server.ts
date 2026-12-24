@@ -63,6 +63,7 @@ export type MobileWebHandlers = {
     source?: 'orchestrator' | 'downstream'
     limit?: number
     decisionId?: string
+    itemNumber?: number
   }): unknown
   getChatMessages?(input: { chatId: string; limit: number }): unknown
   sendChatMessage?(input: { chatId: string; text: unknown; clientRequestId?: unknown }): unknown
@@ -540,18 +541,46 @@ function buildRoute(
     }
     if (action === 'needs-you-context' && get === 'GET') {
       const sourceRaw = searchParams.get('source')
-      const source = sourceRaw === 'downstream' ? ('downstream' as const) : sourceRaw === 'orchestrator' ? ('orchestrator' as const) : undefined
-      const decisionId = searchParams.get('decisionId') ?? undefined
+      const decisionIdRaw = searchParams.get('decisionId')
+      const itemNumberRaw = searchParams.get('itemNumber')
       return {
         label: 'GET /api/chat/:chatId/needs-you-context',
         write: false,
-        run: () =>
-          requireHandler(handlers, 'getNeedsYouContext')({
+        run: () => {
+          if (
+            sourceRaw !== null &&
+            sourceRaw !== '' &&
+            sourceRaw !== 'orchestrator' &&
+            sourceRaw !== 'downstream'
+          ) {
+            throw new MobileHttpError(400, 'invalid_source', '上下文来源无效')
+          }
+          const source =
+            sourceRaw === 'downstream'
+              ? ('downstream' as const)
+              : sourceRaw === 'orchestrator'
+                ? ('orchestrator' as const)
+                : undefined
+          let decisionId: string | undefined
+          if (decisionIdRaw !== null && decisionIdRaw.trim() !== '') {
+            decisionId = decisionIdRaw.trim()
+          }
+          let itemNumber: number | undefined
+          if (itemNumberRaw !== null && itemNumberRaw.trim() !== '') {
+            const parsed = Number(itemNumberRaw)
+            if (!Number.isInteger(parsed) || parsed <= 0) {
+              throw new MobileHttpError(400, 'invalid_item', '拍板项编号无效')
+            }
+            itemNumber = parsed
+          }
+          return requireHandler(handlers, 'getNeedsYouContext')({
             chatId,
             ...(source ? { source } : {}),
             ...(decisionId !== undefined ? { decisionId } : {}),
+            ...(itemNumber !== undefined ? { itemNumber } : {}),
             limit: parseLimit(queryLimitRaw, 6),
-          }),
+          })
+        },
       }
     }
   }

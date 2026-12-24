@@ -113,6 +113,43 @@ function isLiveWorker(worker: WorkerNode): boolean {
   return worker.active === true || worker.state === 'working' || worker.state === 'waiting'
 }
 
+/** One live worker with the owning session identity, for subtree aggregation/dedupe. */
+export type SubtreeActiveWorker = {
+  worker: WorkerNode
+  ownerChatId: string
+  ownerBotId: string | null
+  ownerBotName: string | null
+}
+
+/**
+ * Collect every live (working/waiting) worker in a session subtree, deduped globally by
+ * `dispatchId` (the first occurrence in tree order wins). Pure: no maps are pre-deduped by the caller,
+ * so a fixture with the same dispatch hanging off two nodes proves the real cross-node dedupe.
+ */
+export function collectSubtreeActiveWorkers(
+  root: SessionNode,
+  includeSelf = true,
+): SubtreeActiveWorker[] {
+  const seen = new Set<string>()
+  const out: SubtreeActiveWorker[] = []
+  const visit = (node: SessionNode): void => {
+    for (const worker of node.workers) {
+      if (!isLiveWorker(worker) || seen.has(worker.dispatchId)) continue
+      seen.add(worker.dispatchId)
+      out.push({
+        worker,
+        ownerChatId: node.chatId,
+        ownerBotId: node.botId,
+        ownerBotName: node.botName,
+      })
+    }
+    for (const child of node.children) visit(child)
+  }
+  if (includeSelf) visit(root)
+  else for (const child of root.children) visit(child)
+  return out
+}
+
 /**
  * 下游分支本轮是否已交付（fail-safe 优先，绝不误判在途工作为已交付）。纯函数：同输入同输出。
  * 判定顺序：非下游 / Item 未知 / 零 Item / 有活跃工作 / 绑定在途或阻塞或待确认 → 一律 false；
@@ -595,7 +632,6 @@ export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext =
     (WORKING_BINDING.has(bindingStatus) && !delivered)
   if (working) return 'working'
   const statuses = node.items.map((item) => item.status)
-  if (statuses.includes('in_progress')) return 'working'
   const blockedWorker = node.workers.some(
     (worker) => worker.superseded !== true && worker.state === 'blocked',
   )
@@ -605,11 +641,12 @@ export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext =
   )
   if (failedWorker) return 'failed'
   if (statuses.includes('needs_you') || CONFIRM_BINDING.has(bindingStatus)) return 'needs_you'
+  if (statuses.includes('in_progress')) return 'working'
   if (statuses.includes('waiting')) return 'waiting'
-  // planned/idle 只在已交付时才是「本轮已交付」；未交付的保活/空态仍是推进中，
-  // 否则前端会把在途任务误标成「本轮已交付」。
-  if (statuses.includes('planned')) return delivered ? 'planned' : 'working'
-  return delivered ? 'idle' : 'working'
+  // planned/idle 只在已交付时才是「本轮已交付」；未交付的下游保活/空态仍是推进中，
+  // 否则前端会把在途任务误标成「本轮已交付」。根节点无活跃时保持原有 planned/idle。
+  if (statuses.includes('planned')) return delivered || node.depth <= 0 ? 'planned' : 'working'
+  return delivered || node.depth <= 0 ? 'idle' : 'working'
 }
 
 function flowStatusOfWorkState(state: WorkerState): FlowCardStatus {
@@ -1771,8 +1808,12 @@ export function buildGraph(input: GraphInput): GraphResult {
     const raw = workerByDispatch.get(dispatchId)
     const detail = input.workerDetails[dispatchId]
     const work = workByDispatch.get(dispatchId)
-    const state = normalizeWorkerState(raw?.state ?? detail?.dispatch?.status)
+    const rawState = normalizeWorkerState(raw?.state ?? detail?.dispatch?.status)
     const live = (raw?.liveness ?? 'live') === 'live'
+    // A stale `working`/`waiting` row whose liveness already exited is history, never live work that
+    // permanently blocks an ancestor subtree from settling back to delivered.
+    const state: WorkerState =
+      (rawState === 'working' || rawState === 'waiting') && !live ? 'done' : rawState
     const startedAt =
       raw?.startedAt ??
       work?.startedAt ??
@@ -1798,7 +1839,11 @@ export function buildGraph(input: GraphInput): GraphResult {
   }
 
   /** The active worker summary for one worker, naming its owning Bot and where a click should jump. */
-  const workerSummaryOf = (worker: WorkerNode, ownerChatId: string): WorkerSummary => {
+  const workerSummaryOf = (
+    worker: WorkerNode,
+    ownerChatId: string,
+    ownerNode?: { botId?: string | null; botName?: string | null },
+  ): WorkerSummary => {
     const owner = chatIndex.get(normalizeSessionId(ownerChatId) ?? ownerChatId)
     const work = workByDispatch.get(worker.dispatchId)
     const detail = input.workerDetails[worker.dispatchId]
@@ -1815,33 +1860,25 @@ export function buildGraph(input: GraphInput): GraphResult {
       elapsedMs: worker.elapsedMs,
       agent: worker.agent,
       ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
-      ...(owner?.botName ? { ownerBotName: owner.botName } : {}),
+      ...(owner?.botName ?? ownerNode?.botName ? { ownerBotName: owner?.botName ?? ownerNode?.botName } : {}),
       focusTarget: {
         kind: 'worker',
         ...(worker.chatId ? { chatId: worker.chatId } : {}),
         ...(terminalId ? { terminalId } : {}),
-        ...(owner?.botId ? { botId: owner.botId } : {}),
-        ...(owner?.botName ? { botName: owner.botName } : {}),
+        ...(owner?.botId ?? ownerNode?.botId ? { botId: owner?.botId ?? ownerNode?.botId } : {}),
+        ...(owner?.botName ?? ownerNode?.botName ? { botName: owner?.botName ?? ownerNode?.botName } : {}),
       },
     }
   }
 
   /** Every live (working/waiting) worker in a node's own subtree, deduped by `dispatchId`, in tree order. */
-  const subtreeActiveSummaries = (node: SessionNode, includeSelf: boolean): WorkerSummary[] => {
-    const seen = new Set<string>()
-    const out: WorkerSummary[] = []
-    const visit = (current: SessionNode): void => {
-      for (const worker of current.workers) {
-        if (!isLiveWorker(worker) || seen.has(worker.dispatchId)) continue
-        seen.add(worker.dispatchId)
-        out.push(workerSummaryOf(worker, current.chatId))
-      }
-      for (const child of current.children) visit(child)
-    }
-    if (includeSelf) visit(node)
-    else for (const child of node.children) visit(child)
-    return out
-  }
+  const subtreeActiveSummaries = (node: SessionNode, includeSelf: boolean): WorkerSummary[] =>
+    collectSubtreeActiveWorkers(node, includeSelf).map((entry) =>
+      workerSummaryOf(entry.worker, entry.ownerChatId, {
+        botId: entry.ownerBotId,
+        botName: entry.ownerBotName,
+      }),
+    )
 
   const buildWorktreeNodes = (chatId: string, workers: WorkerNode[]): WorktreeNode[] => {
     const byPath = new Map<string, { worktree: RawWorktree | null; dispatchId: string | null }>()

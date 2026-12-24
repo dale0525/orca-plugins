@@ -492,3 +492,105 @@ test('#28 activeWorkers 明细参与两阶段裁剪，wire 快照稳定 < 200KiB
   assert.equal(active.participants[0]?.activeWorkers, undefined, 'participant activeWorkers detail is dropped')
   assert.ok(active.activeWorkerCount > 0, 'only the detail is dropped; the count survives')
 })
+
+test('#28 rework trimSnapshotForWire 真实路径：未超限保留 tree.flowNodes.activeWorkers，超限时裁剪并守住 200KiB', () => {
+  const smallNode = {
+    ...flowNodes(1)[0]!,
+    activeWorkerCount: 1,
+    subtreeActiveWorkerCount: 1,
+    activeWorkers: [
+      {
+        dispatchId: 'ctx-1',
+        title: '小 Worker',
+        state: 'working' as const,
+        elapsedMs: 1,
+        agent: 'pi',
+        ownerBotName: 'PM',
+        focusTarget: { kind: 'worker' as const, chatId: 'chat-pm' },
+      },
+    ],
+  }
+  const smallTree = {
+    root: {
+      chatId: 'chat-root',
+      botId: 'bot-orch',
+      botName: 'Orch',
+      chatTitle: '根',
+      closed: false,
+      home: false,
+      depth: 0,
+      lastActivityAt: NOW,
+      items: [],
+      workers: [],
+      worktrees: [],
+      driftAlerts: [],
+      children: [],
+    },
+    nodes: [],
+    flowNodes: [smallNode],
+    driftAlerts: [],
+    generatedAt: NOW,
+  }
+  const small = trimSnapshotForWire({ ...snapshotOfCards([boardCard('active', 'in_progress', 0)]), tree: smallTree })
+  assert.equal(small.tree?.flowNodes[0]?.activeWorkers?.length, 1, '预算内保留 activeWorkers 明细')
+
+  const hugeWorkers = Array.from({ length: 500 }, (_, index) => ({
+    dispatchId: `ctx-${index}`,
+    title: `Worker ${index} ` + '标题'.repeat(400),
+    state: 'working' as const,
+    elapsedMs: index,
+    agent: 'pi',
+    ownerBotName: 'PM',
+    focusTarget: { kind: 'worker' as const, chatId: `chat-${index}` },
+  }))
+  const hugeTree = {
+    ...smallTree,
+    flowNodes: Array.from({ length: 4 }, (_, index) => ({
+      ...smallNode,
+      nodeId: `node-${index}`,
+      title: '巨大标题'.repeat(400),
+      activeWorkers: hugeWorkers,
+      activeWorkerCount: hugeWorkers.length,
+    })),
+  }
+  const big = trimSnapshotForWire({ ...snapshotOfCards([boardCard('active', 'in_progress', 0)]), tree: hugeTree })
+  assert.ok(Buffer.byteLength(JSON.stringify(big), 'utf8') < 200 * 1024)
+  for (const node of big.tree?.flowNodes ?? []) {
+    assert.equal(node.activeWorkers, undefined, '超限后 tree.flowNodes.activeWorkers 被裁剪')
+  }
+})
+
+test('#28 rework hardTrimSnapshot 最终 byte 守卫：超大根节点也不会击穿 200KiB', () => {
+  const marker = 'HUGE_ROOT_MARKER'
+  const root = {
+    chatId: 'chat-root',
+    botId: 'bot-orch',
+    botName: 'Orch',
+    chatTitle: `${marker} ` + '根标题'.repeat(60000),
+    closed: false,
+    home: false,
+    depth: 0,
+    lastActivityAt: NOW,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+  }
+  const tree = {
+    root,
+    nodes: [root],
+    flowNodes: flowNodes(2).map((node) => ({ ...node, title: `${marker} ` + node.title.repeat(20) })),
+    driftAlerts: [],
+    generatedAt: NOW,
+  }
+  const snapshot: Snapshot = {
+    ...snapshotOfCards([boardCard('active', 'in_progress', 2)]),
+    tree,
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+  assert.ok((trimmed.tree?.root.chatTitle.length ?? 0) <= 200, '超大根节点标题被截断')
+  assert.equal(JSON.stringify(trimmed).includes('根标题'.repeat(70)), false, '超大根节点正文不再全量携带')
+})

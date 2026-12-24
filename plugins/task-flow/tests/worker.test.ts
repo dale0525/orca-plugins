@@ -9,6 +9,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
   buildUnbindBody,
+  cleanExplanationMarkdown,
   chatCleanupFactsOf,
   closeoutReplySeen,
   createWorkerRuntime,
@@ -17,6 +18,7 @@ import {
   freshestProbes,
   mergeBindings,
   mergeChatsWithClosedHistory,
+  needsYouExplanationEntries,
   isPermanentDeliveryFailure,
   mergeItemsWithClosedHistory,
   orderDispatchesForDetails,
@@ -9635,4 +9637,68 @@ test('a failed send writes no binding, records no idempotency, and can be retrie
   } finally {
     await worker.deactivate()
   }
+})
+
+// --- #28 rework: 解释上下文确定性清洗与角色/时间锚点 ---------------------------------------
+
+test('#28 rework cleanExplanationMarkdown 整块剥离嵌套/多行 Payload，保留正常 Subject/From Markdown', () => {
+  const raw = [
+    '──── From: plugin:task-flow ────',
+    'Subject: 协议邮件主题（应删除）',
+    'To: chat-x',
+    '',
+    '开头正文',
+    '[Payload: {',
+    '  "a": [1, 2, {"deep": "x]y"}],',
+    '  "nested": ["z", [3, 4]]',
+    '}]',
+    'Subject: 这是正文里的 Markdown 标题行',
+    'From: 这是正文里的发件人说明',
+    '[Agent mail from bot: x] 夹杂噪声',
+    '[Reply: 123] 普通一句话',
+    '[tool rg]',
+    '结尾正文',
+  ].join('\n')
+  const cleaned = cleanExplanationMarkdown(raw)
+  assert.equal(cleaned.includes('协议邮件主题'), false)
+  assert.equal(cleaned.includes('To: chat-x'), false)
+  assert.equal(cleaned.includes('[Payload'), false)
+  assert.equal(cleaned.includes('}]'), false, '嵌套 JSON 块不残留尾部括号')
+  assert.equal(cleaned.includes('[Agent mail'), false)
+  assert.equal(cleaned.includes('[Reply'), false)
+  assert.equal(cleaned.includes('[tool'), false)
+  assert.match(cleaned, /Subject: 这是正文里的 Markdown 标题行/, '正文 Subject: 行保留')
+  assert.match(cleaned, /From: 这是正文里的发件人说明/, '正文 From: 行保留')
+  assert.match(cleaned, /开头正文/)
+  assert.match(cleaned, /普通一句话/)
+  assert.match(cleaned, /结尾正文/)
+})
+
+test('#28 rework needsYouExplanationEntries 只保留 assistant，并排除 needs-you 之后的消息', () => {
+  const anchor = 1_700_000_000_000
+  const { entries, hasMore } = needsYouExplanationEntries(
+    [
+      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 5000).toISOString(), text: '更早解释' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 1000).toISOString(), text: '紧邻解释' },
+      { kind: 'message', role: 'system', timestamp: new Date(anchor - 500).toISOString(), text: 'SYSTEM_NOISE' },
+      { kind: 'message', role: 'user', timestamp: new Date(anchor - 400).toISOString(), text: 'USER_NOISE' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(anchor + 1000).toISOString(), text: '拍板后的新消息' },
+      { kind: 'tool', name: 'rg' },
+    ],
+    10,
+    { beforeTimestamp: anchor },
+  )
+  assert.deepEqual(entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释'])
+  assert.equal(hasMore, false)
+  const bounded = needsYouExplanationEntries(
+    [
+      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 3000).toISOString(), text: '一' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 2000).toISOString(), text: '二' },
+      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 1000).toISOString(), text: '三' },
+    ],
+    2,
+    { beforeTimestamp: anchor },
+  )
+  assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['二', '三'])
+  assert.equal(bounded.hasMore, true)
 })

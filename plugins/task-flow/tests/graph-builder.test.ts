@@ -4,8 +4,10 @@ import {
   buildGraph,
   cleanDisplayTitle,
   decideLane,
+  collectSubtreeActiveWorkers,
   detectDrift,
   dispatchRefsOfLink,
+  flowStatusOfNode,
   hasDeliveredEvidence,
   isNonBlockingHelper,
   normalizeSessionId,
@@ -3567,4 +3569,126 @@ test('#28 planned/idle 且 isDelivered=false 时不再显示为「本轮已交�
   assert.notEqual(pm.status, 'planned', '未交付的 planned 不得退回「本轮已交付」标签')
   assert.notEqual(pm.status, 'idle')
   assert.equal(pm.status, 'working', '未交付的保活分支仍是推进中')
+})
+
+// --- #28 rework: 优先级 / root 状态 / stale waiting / 跨节点去重 -------------------------
+
+test('#28 rework in_progress 映射位于 blocked/failed/needs_you/CONFIRM 之后', () => {
+  const item = (status: string): ItemNode => statusItem(status)
+  assert.equal(
+    flowStatusOfNode(downstreamNode({ items: [item('in_progress'), item('blocked')] })).valueOf(),
+    'blocked',
+  )
+  assert.equal(
+    flowStatusOfNode(downstreamNode({ items: [item('in_progress')], workers: [{ dispatchId: 'w', agent: 'pi', state: 'failed', active: false, elapsedMs: 1 }] })),
+    'failed',
+  )
+  assert.equal(
+    flowStatusOfNode(downstreamNode({ items: [item('in_progress'), item('needs_you')] })),
+    'needs_you',
+  )
+  assert.equal(
+    flowStatusOfNode(downstreamNode({ items: [item('in_progress')] }), { binding: { status: 'waiting_user' } }),
+    'needs_you',
+  )
+  assert.equal(flowStatusOfNode(downstreamNode({ items: [item('in_progress')] })), 'working')
+})
+
+test('#28 rework root depth<=0 无活跃时保持 planned/idle，不被误标为推进中', () => {
+  assert.equal(flowStatusOfNode(downstreamNode({ depth: 0, items: [] })), 'idle')
+  assert.equal(flowStatusOfNode(downstreamNode({ depth: 0, items: [statusItem('planned')] })), 'planned')
+  assert.equal(flowStatusOfNode(downstreamNode({ depth: 0, items: [statusItem('in_progress')] })), 'working')
+})
+
+test('#28 rework stale waiting liveness=exited 不阻塞子树回落为已交付', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      {
+        dispatchId: 'ctx_exp',
+        state: 'waiting',
+        liveness: 'exited',
+        agent: 'pi',
+        workspace: 'wt-exp::/repo/.worktrees/exp',
+        startedAt: NOW - 4000,
+        terminal: 'term-exp',
+      },
+    ],
+    itemsByBot: {
+      'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
+      'bot-pm': [{ uid: 'item-pm', title: '已完成', status: 'done', chat: { id: 'chat-pm' }, links: [{ kind: 'dispatch', ref: 'ctx_exp' }] }],
+      'bot-exp': [{ uid: 'item-exp', title: '已完成', status: 'done', chat: { id: 'chat-exp' } }],
+    },
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        updatedAt: new Date(NOW - 60_000).toISOString(),
+      },
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-exp',
+        targetBot: 'Expert',
+        status: 'active',
+        updatedAt: new Date(NOW - 60_000).toISOString(),
+      },
+    ],
+  })
+  const card = graph.cards[0]!
+  assert.equal(card.activeWorkerCount, 0, '退出的 stale waiting 不计为活跃 Worker')
+  const exp = card.participants.find((entry) => entry.chatId === 'chat-exp')!
+  assert.equal(exp.status !== 'working', true, 'stale waiting 不保持推进中')
+  assert.equal(exp.isDelivered, true, '满足交付证据后回落已交付')
+  assert.equal(card.lane, 'needs_confirm')
+})
+
+test('#28 rework 跨节点同 dispatchId 在 collectSubtreeActiveWorkers 中真实去重', () => {
+  const shared = activeWorker()
+  const childA = downstreamNode({ chatId: 'chat-a', workers: [shared] })
+  const childB = downstreamNode({ chatId: 'chat-b', workers: [shared] })
+  const root = downstreamNode({ chatId: 'chat-root', depth: 0, children: [childA, childB] })
+  const collected = collectSubtreeActiveWorkers(root)
+  assert.equal(collected.length, 1, '同一 dispatchId 跨两个节点只收集一次')
+  assert.equal(collected[0]?.worker.dispatchId, 'ctx_pm')
+  assert.equal(collectSubtreeActiveWorkers(root, false).length, 1)
+})
+
+test('#28 rework binding-only 下级分支的 Worker 仍标注 ownerBotName 与 focusTarget', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      {
+        dispatchId: 'ctx_pm',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        workspace: 'wt-pm::/repo/.worktrees/pm',
+        startedAt: NOW - 5000,
+        terminal: 'term-pm',
+      },
+    ],
+    itemsByBot: {
+      // 根 Item 不挂任何 dispatch link：root→pm 只由 binding 建立（binding-only 下级 chat）。
+      'bot-orch': [{ uid: 'item-root', title: '根 Item', status: 'in_progress', chat: { id: 'chat-root' } }],
+      'bot-pm': [{ uid: 'item-pm', title: '执行 Item', status: 'in_progress', chat: { id: 'chat-pm' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] }],
+      'bot-exp': [],
+    },
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        updatedAt: new Date(NOW - 60_000).toISOString(),
+      },
+    ],
+  })
+  const pm = graph.cards[0]!.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.activeWorkers?.[0]?.ownerBotName, 'PM')
+  assert.equal(pm.activeWorkers?.[0]?.focusTarget.botId, 'bot-pm')
+  assert.equal(pm.activeWorkers?.[0]?.focusTarget.botName, 'PM')
 })

@@ -272,6 +272,8 @@ export type WorkerReadResult = {
   title?: string
   entries?: unknown[]
   truncated?: boolean
+  cursor?: string | null
+  nextCursor?: string | null
   state?: string | null
 }
 
@@ -1555,7 +1557,7 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   if (Buffer.byteLength(JSON.stringify(withoutProjects), 'utf8') <= SNAPSHOT_SAFE_BYTES) {
     return withoutProjects
   }
-  return {
+  const cleared: Snapshot = {
     ...withoutProjects,
     tree: snapshot.tree
       ? {
@@ -1573,43 +1575,149 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
       embeddedNodes: [],
     })),
   }
+  if (Buffer.byteLength(JSON.stringify(cleared), 'utf8') <= SNAPSHOT_SAFE_BYTES) return cleared
+  // Final byte guard: even a huge root node / flowNodes list must not breach the host cap. Empty
+  // the tree payload and keep each card to a minimal, bounded shape.
+  const minimalTree = snapshot.tree
+    ? (() => {
+        const base = slimTreeForSnapshot(snapshot.tree)
+        return {
+          ...base,
+          nodes: [],
+          flowNodes: [],
+          root: {
+            ...base.root,
+            chatId: base.root.chatId.slice(0, 120),
+            chatTitle: base.root.chatTitle.slice(0, 200),
+            botName: base.root.botName ? base.root.botName.slice(0, 120) : base.root.botName,
+            items: [],
+            workers: [],
+            worktrees: [],
+            driftAlerts: [],
+            children: [],
+          },
+        }
+      })()
+    : null
+  const minimal: Snapshot = {
+    ...cleared,
+    tree: minimalTree,
+    cards: cleared.cards.map((card) => ({
+      ...stripActiveWorkerDetail(card),
+      cardId: card.cardId.slice(0, 120),
+      orchestratorChatId: card.orchestratorChatId.slice(0, 120),
+      title: card.title.slice(0, 200),
+      subStatus: '',
+      activityText: '',
+      targetBots: [],
+      participants: [],
+      projects: [],
+      branches: [],
+      workers: [],
+      embeddedNodes: [],
+      confirmSummary: '',
+      cleanupMessage: null,
+      driftAlerts: [],
+    })),
+  }
+  if (Buffer.byteLength(JSON.stringify(minimal), 'utf8') <= SNAPSHOT_SAFE_BYTES) return minimal
+  return {
+    ...minimal,
+    cards: minimal.cards.slice(0, 100).map((card) => ({ ...card, title: card.title.slice(0, 40) })),
+    sessions: [],
+    todos: [],
+    bots: [],
+    warnings: [],
+  }
 }
 
 /**
- * Strip every deterministic protocol/system envelope from one assistant explanation, leaving only
- * clean Markdown: the `──── From: … ────` mail header, `Subject:` lines, and `[Payload:…]` /
- * `[Agent mail…]` / `[tool …]` / `[Reply:…]` bracket blocks. Pure: same input, same output.
+ * Remove bracketed protocol/system blocks that may contain nested `[]` and span multiple lines
+ * (e.g. `[Payload: {"a":[1,2]}]`), using a quote-aware bracket matcher rather than a greedy regex.
+ */
+function stripProtocolBracketBlocks(text: string): string {
+  let out = ''
+  let index = 0
+  while (index < text.length) {
+    if (text[index] === '[') {
+      const opener = /^(?:Payload|Agent\s*mail|Reply|tool|task-flow)/i.exec(text.slice(index + 1))
+      if (opener) {
+        let depth = 1
+        let cursor = index + 1
+        let quote: string | null = null
+        let escaped = false
+        while (cursor < text.length && depth > 0) {
+          const char = text[cursor]!
+          if (escaped) {
+            escaped = false
+            cursor += 1
+            continue
+          }
+          if (quote !== null) {
+            if (char === '\\') escaped = true
+            else if (char === quote) quote = null
+            cursor += 1
+            continue
+          }
+          if (char === '"' || char === "'") {
+            quote = char
+            cursor += 1
+            continue
+          }
+          if (char === '[') depth += 1
+          else if (char === ']') {
+            depth -= 1
+            if (depth === 0) {
+              cursor += 1
+              break
+            }
+          }
+          cursor += 1
+        }
+        const removed = text.slice(index, cursor)
+        if (removed.includes('\n')) out += '\n'
+        index = cursor
+        continue
+      }
+    }
+    out += text[index]
+    index += 1
+  }
+  return out
+}
+
+/**
+ * Strip deterministic protocol/system envelopes from one assistant explanation, leaving clean
+ * Markdown: the `──── From: … ────` mail header block (including its `Subject:`/field lines) and
+ * bracket protocol blocks (`[Payload:…]`, `[Agent mail…]`, `[tool …]`, `[Reply:…]`), including
+ * nested JSON/multiline ones. Normal prose lines beginning with `Subject:`/`From:` are preserved.
+ * Pure: same input, same output.
  */
 export function cleanExplanationMarkdown(raw: string): string {
-  const text = String(raw ?? '').replace(/\r\n?/g, '\n')
+  const text = stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n'))
   const lines = text.split('\n')
   const kept: string[] = []
   let inMailHeader = false
-  const headerLine = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
+  const headerSeparator = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
   const subjectLine = /^\s*(?:Subject|主题)\s*[:：]/iu
   const headerField = /^\s*(?:From|To|Cc|Bcc|Reply-To|Date|Sender|发件人|收件人)\s*[:：]/iu
-  const bracketNoise = /\[(?:Payload|Agent\s*mail|Reply|tool|task-flow)[^\]]*\]/giu
   for (const original of lines) {
-    let line = original
-    if (headerLine.test(line) || /^\s*From\s*[:：]\s*\S/u.test(line)) {
+    if (headerSeparator.test(original)) {
       inMailHeader = true
       continue
     }
     if (inMailHeader) {
-      if (headerField.test(line) || subjectLine.test(line) || /^\s*\[[^\]]*\]\s*$/u.test(line)) continue
-      if (line.trim() === '') {
+      if (original.trim() === '') {
         inMailHeader = false
         continue
       }
+      if (headerField.test(original) || subjectLine.test(original)) continue
+      if (/^\s*\[[^\]]*\]\s*$/u.test(original)) continue
       inMailHeader = false
     }
-    if (subjectLine.test(line)) continue
-    if (/^\s*\[(?:tool|Reply|Agent\s*mail|task-flow)[^\]]*\]\s*$/iu.test(line)) continue
-    line = line.replace(bracketNoise, '').replace(/[ \t]+$/u, '')
-    kept.push(line)
+    kept.push(original.replace(/[ \t]+$/u, ''))
   }
   const cleaned = kept
-    .filter((line) => !/^\s*\[(?:tool|Reply|Agent\s*mail|task-flow)[^\]]*\]\s*$/iu.test(line))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -1619,23 +1727,44 @@ export function cleanExplanationMarkdown(raw: string): string {
 /** One cleaned assistant explanation entry. */
 export type NeedsYouExplanationEntry = { role: 'assistant' | 'user'; markdown: string; timestamp?: string }
 
+export type NeedsYouExplanationOptions = {
+  /** Drop messages stamped after the needs-you event, so later dialogue never pollutes the explanation. */
+  beforeTimestamp?: number
+}
+
 /**
- * Turn `orca agent read` entries into the bounded, cleaned explanation list: only assistant/user text
- * messages survive (tool/system rows and empty/cleaned-away text are dropped), the last `limit` are
- * returned in chronological order, and `hasMore` reports whether earlier dialogue was cut off.
+ * Turn `orca agent read` entries into the bounded, cleaned explanation list: only assistant text
+ * messages survive (system/user/tool rows and empty/cleaned-away text are dropped), messages newer
+ * than the needs-you anchor are excluded, the last `limit` are returned in chronological order, and
+ * `hasMore` reports whether earlier dialogue was cut off.
  */
 export function needsYouExplanationEntries(
   rawEntries: unknown[],
   limit: number,
+  options: NeedsYouExplanationOptions = {},
 ): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } {
+  const beforeTimestamp =
+    typeof options.beforeTimestamp === 'number' && Number.isFinite(options.beforeTimestamp)
+      ? options.beforeTimestamp
+      : undefined
   const all: NeedsYouExplanationEntry[] = []
   for (const raw of Array.isArray(rawEntries) ? rawEntries : []) {
     if (!raw || typeof raw !== 'object') continue
     const record = raw as Record<string, unknown>
     const kind = String(record.kind ?? '').trim().toLowerCase()
     if (kind.length > 0 && kind !== 'message' && kind !== 'text') continue
-    const roleRaw = String(record.role ?? '').trim().toLowerCase()
-    const role: 'assistant' | 'user' = roleRaw === 'user' ? 'user' : 'assistant'
+    const role = String(record.role ?? '').trim().toLowerCase()
+    if (role !== 'assistant' && role !== '') continue
+    if (beforeTimestamp !== undefined) {
+      const stampRaw = record.timestamp
+      const stamp =
+        typeof stampRaw === 'number'
+          ? stampRaw
+          : typeof stampRaw === 'string'
+            ? Date.parse(stampRaw)
+            : NaN
+      if (Number.isFinite(stamp) && stamp > beforeTimestamp) continue
+    }
     let text = typeof record.text === 'string' ? record.text : ''
     if (text.trim().length === 0 && Array.isArray(record.blocks)) {
       text = (record.blocks as unknown[])
@@ -1650,7 +1779,7 @@ export function needsYouExplanationEntries(
     const markdown = cleanExplanationMarkdown(text)
     if (markdown.length === 0) continue
     const timestamp = typeof record.timestamp === 'string' ? record.timestamp : undefined
-    all.push({ role, markdown, ...(timestamp ? { timestamp } : {}) })
+    all.push({ role: 'assistant', markdown, ...(timestamp ? { timestamp } : {}) })
   }
   const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.trunc(limit)) : 6
   const entries = all.slice(-safeLimit)
@@ -1706,7 +1835,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const binary = getCli().binaryPath?.() ?? 'orca'
       const result = await exec(
         binary,
-        ['orchestration', 'worker-read', '--dispatch', input.dispatchId, '--limit', String(input.limit), '--full', '--json'],
+        ['orchestration', 'worker-read', '--dispatch', input.dispatchId, '--limit', String(input.limit), '--json'],
         { timeoutMs: 15_000 },
       )
       const text = (result.stdout ?? '').trim()
@@ -1739,10 +1868,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           : Array.isArray(payload.lines)
             ? payload.lines
             : []
+      const cursor = typeof payload.cursor === 'string' && payload.cursor.length > 0 ? payload.cursor : null
+      const nextCursor =
+        typeof payload.nextCursor === 'string' && payload.nextCursor.length > 0
+          ? payload.nextCursor
+          : typeof payload.next_cursor === 'string' && payload.next_cursor.length > 0
+            ? payload.next_cursor
+            : null
       return {
         ok: true,
         entries: rawEntries,
-        truncated: payload.truncated === true,
+        truncated: payload.truncated === true || nextCursor !== null,
+        cursor,
+        nextCursor,
         title: typeof payload.title === 'string' ? payload.title : undefined,
         state: typeof payload.state === 'string' ? payload.state : null,
       }
@@ -5958,204 +6096,320 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { chatId: info.chatId, items, storedDecisions }
   }
 
+  type SharedAnswerInput = {
+    chatId: string
+    itemNumber: number | null
+    itemVersion: number
+    decisionId?: string
+    clientRequestId?: string
+    answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  }
+
+  type SharedAnswerOutcome = {
+    ok: boolean
+    conflict?: 'item_changed' | 'decision_closed'
+    code?: string
+    status?: number
+    error?: string
+    requestId?: string | null
+    itemNumber?: number | null
+    decisionId?: string
+    sentAt?: number
+  }
+
+  /** Strict shared request parser used by both the desktop RPC and the mobile HTTP route. */
+  const parseSharedAnswerInput = (
+    chatIdRaw: unknown,
+    record: Record<string, unknown>,
+  ): { ok: true; value: SharedAnswerInput } | { ok: false; error: string } => {
+    const chatId = typeof chatIdRaw === 'string' ? chatIdRaw.trim() : ''
+    if (chatId.length === 0) return { ok: false, error: '缺少会话 id' }
+    const rawItemNumber = record.itemNumber
+    let itemNumber: number | null = null
+    if (rawItemNumber !== undefined && rawItemNumber !== null && rawItemNumber !== '') {
+      if (typeof rawItemNumber !== 'number' || !Number.isInteger(rawItemNumber) || rawItemNumber < 0) {
+        return { ok: false, error: '拍板项编号无效' }
+      }
+      if (rawItemNumber > 0) itemNumber = rawItemNumber
+    }
+    let decisionId: string | undefined
+    if (record.decisionId !== undefined && record.decisionId !== null && record.decisionId !== '') {
+      if (typeof record.decisionId !== 'string') return { ok: false, error: '待确认记录编号无效' }
+      const trimmed = record.decisionId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '待确认记录编号无效' }
+      decisionId = trimmed
+    }
+    let clientRequestId: string | undefined
+    if (record.clientRequestId !== undefined && record.clientRequestId !== null && record.clientRequestId !== '') {
+      if (typeof record.clientRequestId !== 'string') return { ok: false, error: '请求标识无效' }
+      const trimmed = record.clientRequestId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '请求标识无效' }
+      clientRequestId = trimmed
+    }
+    let itemVersion = 0
+    if (itemNumber !== null) {
+      if (
+        typeof record.itemVersion !== 'number' ||
+        !Number.isInteger(record.itemVersion) ||
+        record.itemVersion < 0
+      ) {
+        return { ok: false, error: '拍板项版本无效' }
+      }
+      itemVersion = record.itemVersion
+    } else if (!decisionId) {
+      return { ok: false, error: '缺少 decisionId' }
+    }
+    if (!Array.isArray(record.answers) || record.answers.length === 0) {
+      return { ok: false, error: '请选择拍板选项' }
+    }
+    const answers: SharedAnswerInput['answers'] = []
+    for (const rawEntry of record.answers) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        return { ok: false, error: '拍板选项参数无效' }
+      }
+      const entry = rawEntry as Record<string, unknown>
+      if (typeof entry.questionIndex !== 'number' || !Number.isInteger(entry.questionIndex) || entry.questionIndex < 0) {
+        return { ok: false, error: '问题编号无效' }
+      }
+      if (entry.optionIndexes !== undefined && !Array.isArray(entry.optionIndexes)) {
+        return { ok: false, error: '选项编号无效' }
+      }
+      const optionIndexes: number[] = []
+      for (const rawIndex of Array.isArray(entry.optionIndexes) ? entry.optionIndexes : []) {
+        if (typeof rawIndex !== 'number' || !Number.isInteger(rawIndex) || rawIndex < 0) {
+          return { ok: false, error: '选项编号无效' }
+        }
+        if (optionIndexes.includes(rawIndex)) return { ok: false, error: '选项编号重复' }
+        optionIndexes.push(rawIndex)
+      }
+      let text: string | undefined
+      if (entry.text !== undefined && entry.text !== null) {
+        if (typeof entry.text !== 'string') return { ok: false, error: '补充说明必须是文本' }
+        const trimmed = entry.text.trim()
+        if (trimmed.length > 2000) return { ok: false, error: '补充说明过长（最多 2000 字）' }
+        if (trimmed.length > 0) text = trimmed
+      }
+      if (optionIndexes.length === 0 && text === undefined) {
+        return { ok: false, error: '每个问题至少选择一个选项或填写补充说明' }
+      }
+      answers.push({ questionIndex: entry.questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
+    }
+    return {
+      ok: true,
+      value: {
+        chatId,
+        itemNumber,
+        itemVersion,
+        ...(decisionId ? { decisionId } : {}),
+        ...(clientRequestId ? { clientRequestId } : {}),
+        answers,
+      },
+    }
+  }
+
+  const validateSharedAnswers = (decisions: MobileDecisionQuestion[], answers: SharedAnswerInput['answers']): string | null => {
+    for (const answer of answers) {
+      if (decisions.length === 0) {
+        if (answer.questionIndex !== 0) return '问题编号超出范围'
+        if (answer.optionIndexes.length > 0) return '该问题没有可选项'
+        continue
+      }
+      const question = decisions[answer.questionIndex]
+      if (!question) return '问题编号超出范围'
+      if (answer.optionIndexes.length > 0) {
+        if (!question.multi && answer.optionIndexes.length > 1) return '该问题为单选，不能选择多个选项'
+        for (const optionIndex of answer.optionIndexes) {
+          if (!question.options[optionIndex]) return '选项编号超出范围'
+        }
+      }
+    }
+    return null
+  }
+
+  /** Idempotency ledger / in-flight join table / per-chat lock shared by both ends. */
+  const answerNeedsYouCache = new Map<string, { at: number; outcome: SharedAnswerOutcome }>()
+  const answerNeedsYouInFlight = new Map<string, Promise<SharedAnswerOutcome>>()
+
+  const submitNeedsYouAnswer = async (input: SharedAnswerInput): Promise<SharedAnswerOutcome> => {
+    const wantedChat = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
+    const idempotencyKey = input.clientRequestId
+      ? `${wantedChat}:${input.clientRequestId}:${input.itemNumber ?? ''}:${input.itemVersion}:${
+          input.decisionId ?? ''
+        }:${JSON.stringify(input.answers)}`
+      : ''
+    const at = now()
+    if (idempotencyKey) {
+      for (const [key, entry] of answerNeedsYouCache) {
+        if (at - entry.at > MOBILE_SEND_DEDUPE_MS) answerNeedsYouCache.delete(key)
+      }
+      const cached = answerNeedsYouCache.get(idempotencyKey)
+      if (cached && at - cached.at <= MOBILE_SEND_DEDUPE_MS) return cached.outcome
+      const pending = answerNeedsYouInFlight.get(idempotencyKey)
+      if (pending) return pending
+    }
+    const run = async (): Promise<SharedAnswerOutcome> => {
+      const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+      const info = findMobileChat(snapshot, input.chatId)
+      if (!info) {
+        const notFoundCode = input.itemNumber !== null ? 'item_not_found' : 'chat_not_found'
+        return { ok: false, status: 404, code: notFoundCode, error: '找不到该会话' }
+      }
+      if (info.closed) {
+        return { ok: false, status: 409, code: 'chat_closed', error: '该会话已关闭，仅支持查看历史' }
+      }
+      const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
+      if (mobileSendLocks.has(normalizedChat)) {
+        return { ok: false, status: 409, code: 'send_in_flight', error: '该会话正在发送消息，请稍候' }
+      }
+      mobileSendLocks.add(normalizedChat)
+      try {
+        const client = getCli()
+        if (typeof client.agentSend !== 'function') {
+          return { ok: false, status: 502, code: 'send_unavailable', error: '当前 Orca 版本不支持发送会话消息' }
+        }
+        if (input.itemNumber !== null) {
+          if (typeof client.botItems !== 'function') {
+            return { ok: false, status: 502, code: 'items_unavailable', error: '当前 Orca 版本不支持读取拍板项' }
+          }
+          const botId = mobileBotIdForChat(info)
+          if (!botId) return { ok: false, status: 404, code: 'item_not_found', error: '找不到该拍板项' }
+          const rawItems = await client.botItems(botId, { all: true })
+          if (client.botItemsFailedBots?.().has(botId)) {
+            return { ok: false, status: 502, code: 'items_failed', error: '读取待拍板项失败，请稍后重试' }
+          }
+          const item = rawItems.find(
+            (candidate) =>
+              (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat &&
+              Math.trunc(candidate.number ?? 0) === input.itemNumber,
+          )
+          if (!item) return { ok: false, status: 404, code: 'item_not_found', error: '找不到该拍板项' }
+          if (!isNeedsYouStatus(item.status)) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'decision_closed',
+              conflict: 'decision_closed',
+              error: '该拍板项已关闭或已被拍板',
+            }
+          }
+          const normalizedItem = normalizeDecisionItem(item)
+          if (normalizedItem.version !== input.itemVersion) {
+            return {
+              ok: false,
+              status: 409,
+              code: 'item_changed',
+              conflict: 'item_changed',
+              error: '该拍板项版本已变化，请刷新后重试',
+            }
+          }
+          const decisions = normalizedItem.question?.decisions ?? []
+          const invalid = validateSharedAnswers(decisions, input.answers)
+          if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
+          const message = buildOwnerAnswerMessage({
+            chatId: info.chatId,
+            itemNumber: input.itemNumber,
+            itemVersion: input.itemVersion,
+            itemTitle: normalizedItem.title,
+            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+            questions: decisions,
+            answers: input.answers,
+          })
+          const sent = await client.agentSend(info.chatId, message)
+          if (!sent.ok) {
+            return {
+              ok: false,
+              status: 502,
+              code: 'send_failed',
+              error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
+            }
+          }
+          return {
+            ok: true,
+            requestId: sent.requestId ?? null,
+            itemNumber: input.itemNumber,
+            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+            sentAt: now(),
+          }
+        }
+        const decisionId = input.decisionId as string
+        const found = stored.decisions.find(
+          (candidate) =>
+            candidate.decisionId === decisionId &&
+            ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
+              (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
+        )
+        if (!found) return { ok: false, status: 404, code: 'decision_not_found', error: '找不到该待确认记录' }
+        if (found.status !== 'open') {
+          return {
+            ok: false,
+            status: 409,
+            code: 'decision_closed',
+            conflict: 'decision_closed',
+            error: '该待确认记录已处理',
+          }
+        }
+        const storedQuestion: MobileDecisionQuestion = {
+          question: found.ask,
+          options: found.options.map((option) => ({
+            label: option.label,
+            ...(option.detail ? { detail: option.detail } : {}),
+          })),
+          ...(found.multi === true ? { multi: true } : {}),
+        }
+        const invalid = validateSharedAnswers([storedQuestion], input.answers)
+        if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
+        const message = buildOwnerAnswerMessage({
+          chatId: info.chatId,
+          decisionId,
+          questions: [storedQuestion],
+          answers: input.answers,
+        })
+        const sent = await client.agentSend(info.chatId, message)
+        if (!sent.ok) {
+          return {
+            ok: false,
+            status: 502,
+            code: 'send_failed',
+            error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
+          }
+        }
+        return { ok: true, requestId: sent.requestId ?? null, itemNumber: null, decisionId, sentAt: now() }
+      } finally {
+        mobileSendLocks.delete(normalizedChat)
+      }
+    }
+    if (!idempotencyKey) return run()
+    const promise = run()
+    answerNeedsYouInFlight.set(idempotencyKey, promise)
+    try {
+      const outcome = await promise
+      if (outcome.ok) answerNeedsYouCache.set(idempotencyKey, { at: now(), outcome })
+      return outcome
+    } finally {
+      answerNeedsYouInFlight.delete(idempotencyKey)
+    }
+  }
+
   const mobileAnswerChatDecision = async (input: {
     chatId: string
     body: unknown
   }): Promise<unknown> => {
-    const record = objectRecord(input.body)
-    const rawItemNumber = record.itemNumber
-    let itemNumber: number | null = null
-    if (rawItemNumber !== undefined && rawItemNumber !== null && rawItemNumber !== '') {
-      const parsedItemNumber = Number(rawItemNumber)
-      if (!Number.isInteger(parsedItemNumber) || parsedItemNumber < 0) {
-        throw new MobileHttpError(400, 'invalid_answers', '拍板项编号无效')
-      }
-      if (parsedItemNumber > 0) itemNumber = parsedItemNumber
+    const parsed = parseSharedAnswerInput(input.chatId, objectRecord(input.body))
+    if (!parsed.ok) throw new MobileHttpError(400, 'invalid_answers', parsed.error)
+    const outcome = await submitNeedsYouAnswer(parsed.value)
+    if (!outcome.ok) {
+      throw new MobileHttpError(
+        outcome.status ?? 400,
+        outcome.code ?? outcome.conflict ?? 'invalid_answers',
+        outcome.error ?? '拍板提交失败，请稍后重试',
+      )
     }
-    const decisionId =
-      typeof record.decisionId === 'string' && record.decisionId.trim().length > 0
-        ? record.decisionId.trim().slice(0, 128)
-        : undefined
-    let itemVersion = 0
-    if (itemNumber !== null) {
-      const parsedVersion = Number(record.itemVersion)
-      if (!Number.isInteger(parsedVersion) || parsedVersion < 0) {
-        throw new MobileHttpError(400, 'invalid_answers', '拍板项版本无效')
-      }
-      itemVersion = parsedVersion
-    } else if (!decisionId) {
-      throw new MobileHttpError(400, 'invalid_answers', '缺少 decisionId')
-    }
-    if (!Array.isArray(record.answers) || record.answers.length === 0) {
-      throw new MobileHttpError(400, 'invalid_answers', '请选择拍板选项')
-    }
-    const answers: { questionIndex: number; optionIndexes: number[]; text?: string }[] = []
-    for (const rawEntry of record.answers) {
-      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        throw new MobileHttpError(400, 'invalid_answers', '拍板选项参数无效')
-      }
-      const entry = rawEntry as Record<string, unknown>
-      const questionIndex = Number(entry.questionIndex)
-      if (!Number.isInteger(questionIndex) || questionIndex < 0) {
-        throw new MobileHttpError(400, 'invalid_answers', '问题编号无效')
-      }
-      if (entry.optionIndexes !== undefined && !Array.isArray(entry.optionIndexes)) {
-        throw new MobileHttpError(400, 'invalid_answers', '选项编号无效')
-      }
-      const optionIndexes: number[] = []
-      for (const rawIndex of Array.isArray(entry.optionIndexes) ? entry.optionIndexes : []) {
-        const optionIndex = Number(rawIndex)
-        if (!Number.isInteger(optionIndex) || optionIndex < 0) {
-          throw new MobileHttpError(400, 'invalid_answers', '选项编号无效')
-        }
-        if (optionIndexes.includes(optionIndex)) {
-          throw new MobileHttpError(400, 'invalid_answers', '选项编号重复')
-        }
-        optionIndexes.push(optionIndex)
-      }
-      let text: string | undefined
-      if (entry.text !== undefined && entry.text !== null) {
-        if (typeof entry.text !== 'string') {
-          throw new MobileHttpError(400, 'invalid_answers', '补充说明必须是文本')
-        }
-        const trimmed = entry.text.trim()
-        if (trimmed.length > 2000) {
-          throw new MobileHttpError(400, 'invalid_answers', '补充说明过长（最多 2000 字）')
-        }
-        if (trimmed.length > 0) text = trimmed
-      }
-      if (optionIndexes.length === 0 && text === undefined) {
-        throw new MobileHttpError(400, 'invalid_answers', '每个问题至少选择一个选项或填写补充说明')
-      }
-      answers.push({ questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
-    }
-    const { info } = await requireMobileChat(
-      input.chatId,
-      itemNumber !== null ? 'item_not_found' : 'chat_not_found',
-    )
-    if (info.closed) {
-      throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
-    }
-    const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
-    if (mobileSendLocks.has(normalizedChat)) {
-      throw new MobileHttpError(409, 'send_in_flight', '该会话正在发送消息，请稍候')
-    }
-    mobileSendLocks.add(normalizedChat)
-    try {
-      const validateAnswers = (decisions: MobileDecisionQuestion[]): void => {
-        for (const answer of answers) {
-          if (decisions.length === 0) {
-            if (answer.questionIndex !== 0) {
-              throw new MobileHttpError(400, 'invalid_answers', '问题编号超出范围')
-            }
-            if (answer.optionIndexes.length > 0) {
-              throw new MobileHttpError(400, 'invalid_answers', '该问题没有可选项')
-            }
-            continue
-          }
-          const question: MobileDecisionQuestion | undefined = decisions[answer.questionIndex]
-          if (!question) throw new MobileHttpError(400, 'invalid_answers', '问题编号超出范围')
-          if (answer.optionIndexes.length > 0) {
-            if (!question.multi && answer.optionIndexes.length > 1) {
-              throw new MobileHttpError(400, 'invalid_answers', '该问题为单选，不能选择多个选项')
-            }
-            for (const optionIndex of answer.optionIndexes) {
-              if (!question.options[optionIndex]) {
-                throw new MobileHttpError(400, 'invalid_answers', '选项编号超出范围')
-              }
-            }
-          }
-        }
-      }
-      const client = getCli()
-      if (itemNumber !== null) {
-        if (typeof client.botItems !== 'function') {
-          throw new MobileHttpError(502, 'items_unavailable', '当前 Orca 版本不支持读取拍板项')
-        }
-        const botId = mobileBotIdForChat(info)
-        if (!botId) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
-        const rawItems = await client.botItems(botId, { all: true })
-        if (client.botItemsFailedBots?.().has(botId)) {
-          throw new MobileHttpError(502, 'items_failed', '读取待拍板项失败，请稍后重试')
-        }
-        const item = rawItems.find((candidate) => {
-          const itemChat = normalizeSessionId(candidate.chat?.id)
-          if (itemChat !== normalizedChat) return false
-          const number = typeof candidate.number === 'number' ? Math.trunc(candidate.number) : 0
-          return number === itemNumber
-        })
-        if (!item) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
-        if (!isNeedsYouStatus(item.status)) {
-          throw new MobileHttpError(409, 'item_changed', '该拍板项状态已变化，请刷新后重试')
-        }
-        const normalizedItem = normalizeDecisionItem(item)
-        if (normalizedItem.version !== itemVersion) {
-          throw new MobileHttpError(409, 'item_changed', '该拍板项版本已变化，请刷新后重试')
-        }
-        const decisions = normalizedItem.question?.decisions ?? []
-        validateAnswers(decisions)
-        if (typeof client.agentSend !== 'function') {
-          throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
-        }
-        const message = buildOwnerAnswerMessage({
-          chatId: info.chatId,
-          itemNumber,
-          itemVersion,
-          itemTitle: normalizedItem.title,
-          ...(decisionId ? { decisionId } : {}),
-          questions: decisions,
-          answers,
-        })
-        const sent = await client.agentSend(info.chatId, message)
-        if (!sent.ok) {
-          throw new MobileHttpError(502, 'send_failed', `发送拍板答复失败：${sent.error ?? '未知错误'}`)
-        }
-        return {
-          ok: true,
-          requestId: sent.requestId ?? null,
-          itemNumber,
-          ...(decisionId ? { decisionId } : {}),
-          sentAt: now(),
-        }
-      }
-      const decision = stored.decisions.find((candidate) => {
-        if (candidate.status !== 'open' || candidate.decisionId !== decisionId) return false
-        const sessionId = normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()
-        const targetId = normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()
-        return sessionId === normalizedChat || targetId === normalizedChat
-      })
-      if (!decision) throw new MobileHttpError(404, 'decision_not_found', '找不到该待确认记录')
-      const storedQuestion: MobileDecisionQuestion = {
-        question: decision.ask,
-        options: decision.options.map((option) => ({
-          label: option.label,
-          ...(option.detail ? { detail: option.detail } : {}),
-        })),
-        ...(decision.multi === true ? { multi: true } : {}),
-      }
-      validateAnswers([storedQuestion])
-      if (typeof client.agentSend !== 'function') {
-        throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
-      }
-      const message = buildOwnerAnswerMessage({
-        chatId: info.chatId,
-        decisionId: decision.decisionId,
-        questions: [storedQuestion],
-        answers,
-      })
-      const sent = await client.agentSend(info.chatId, message)
-      if (!sent.ok) {
-        throw new MobileHttpError(502, 'send_failed', `发送拍板答复失败：${sent.error ?? '未知错误'}`)
-      }
-      return {
-        ok: true,
-        requestId: sent.requestId ?? null,
-        itemNumber: null,
-        decisionId: decision.decisionId,
-        sentAt: now(),
-      }
-    } finally {
-      mobileSendLocks.delete(normalizedChat)
+    return {
+      ok: true,
+      requestId: outcome.requestId ?? null,
+      itemNumber: outcome.itemNumber ?? null,
+      ...(outcome.decisionId ? { decisionId: outcome.decisionId } : {}),
+      sentAt: outcome.sentAt ?? now(),
     }
   }
 
@@ -6164,42 +6418,90 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return lastSnapshot?.bots.find((bot) => bot.id === botId)?.name ?? undefined
   }
 
+  const MAX_NEEDS_YOU_CONTEXT_LIMIT = 50
+
   const contextLimitOf = (raw: unknown): number => {
     const value = Number(raw)
     if (!Number.isFinite(value) || value <= 0) return 6
-    return Math.min(50, Math.max(1, Math.trunc(value)))
+    return Math.min(MAX_NEEDS_YOU_CONTEXT_LIMIT, Math.max(1, Math.trunc(value)))
   }
 
   /**
    * The shared needs-you context service: aggregates the live question card with the on-demand,
    * cleaned Markdown explanation. The same service backs both the desktop RPC and the mobile HTTP
-   * route, so the two ends can never drift.
+   * route, so the two ends can never drift. Runs the same board-visibility guard as every other
+   * mobile chat route before reading anything.
    */
   const getNeedsYouContextService = async (
     params: NeedsYouContextRequest,
   ): Promise<NeedsYouContextResponse> => {
-    const chatId = (params.chatId ?? '').trim()
-    const wanted = normalizeSessionId(chatId) ?? chatId.toLowerCase()
-    const limit = contextLimitOf(params.limit)
-    const botId = botIdForChat(chatId)
+    const rawChatId = (params as { chatId?: unknown })?.chatId
+    if (typeof rawChatId !== 'string' || rawChatId.trim().length === 0) {
+      throw new MobileHttpError(400, 'invalid_chat', '会话 id 无效')
+    }
+    const chatId = rawChatId.trim()
+    const rawSource = (params as { source?: unknown }).source
+    if (
+      rawSource !== undefined &&
+      rawSource !== null &&
+      rawSource !== '' &&
+      rawSource !== 'orchestrator' &&
+      rawSource !== 'downstream'
+    ) {
+      throw new MobileHttpError(400, 'invalid_source', '上下文来源无效')
+    }
+    const rawDecisionId = (params as { decisionId?: unknown }).decisionId
+    let decisionIdParam: string | undefined
+    if (rawDecisionId !== undefined && rawDecisionId !== null && rawDecisionId !== '') {
+      if (typeof rawDecisionId !== 'string') throw new MobileHttpError(400, 'invalid_decision', '待确认记录编号无效')
+      const trimmed = rawDecisionId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) {
+        throw new MobileHttpError(400, 'invalid_decision', '待确认记录编号无效')
+      }
+      decisionIdParam = trimmed
+    }
+    const rawItemNumber = (params as { itemNumber?: unknown }).itemNumber
+    let itemNumberParam: number | undefined
+    if (rawItemNumber !== undefined && rawItemNumber !== null) {
+      if (typeof rawItemNumber !== 'number' || !Number.isInteger(rawItemNumber) || rawItemNumber <= 0) {
+        throw new MobileHttpError(400, 'invalid_item', '拍板项编号无效')
+      }
+      itemNumberParam = rawItemNumber
+    }
+    const { snapshot: visibleSnapshot, info } = await requireMobileChat(chatId)
+    const visibleChatId = info.chatId
+    const wanted = normalizeSessionId(visibleChatId) ?? visibleChatId.toLowerCase()
+    const requestedLimitRaw = Number((params as { limit?: unknown }).limit)
+    const atLimitCap = Number.isFinite(requestedLimitRaw) && requestedLimitRaw >= MAX_NEEDS_YOU_CONTEXT_LIMIT
+    const limit = contextLimitOf((params as { limit?: unknown }).limit)
+    const botId = botIdForChat(visibleChatId)
     const items = botId ? (lastItemsByBot[botId] ?? []) : []
     const chatItems = items.filter((item) => (normalizeSessionId(item.chat?.id) ?? '') === wanted)
     const confirmItems = chatItems.filter(
       (item) => isNeedsYouStatus(item.status) || Boolean(item.question),
     )
-    const storedDecisions = stored.decisions.filter((decision) => {
-      if (decision.status !== 'open') return false
+    const scopedDecisions = stored.decisions.filter((decision) => {
       const sessionId = normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()
       const targetId = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
       return sessionId === wanted || targetId === wanted
     })
-    const targetDecision =
-      storedDecisions.find((decision) => params.decisionId && decision.decisionId === params.decisionId) ??
-      (params.decisionId ? undefined : storedDecisions[0])
+    const openDecisions = scopedDecisions.filter((decision) => decision.status === 'open')
+    let targetDecision: StoredDecision | undefined
+    if (decisionIdParam) {
+      targetDecision = scopedDecisions.find((decision) => decision.decisionId === decisionIdParam)
+      if (!targetDecision) {
+        throw new MobileHttpError(404, 'decision_not_found', '找不到该待确认记录')
+      }
+    } else {
+      targetDecision = openDecisions[0]
+    }
     const targetItem =
-      confirmItems.find(
-        (item) => params.itemNumber !== undefined && Math.trunc(item.number ?? 0) === Math.trunc(params.itemNumber),
-      ) ?? confirmItems[0]
+      itemNumberParam !== undefined
+        ? confirmItems.find((item) => Math.trunc(item.number ?? 0) === itemNumberParam)
+        : confirmItems[0]
+    if (itemNumberParam !== undefined && !targetItem) {
+      throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
+    }
     const normalizedTarget = targetItem ? normalizeDecisionItem(targetItem) : null
     const question =
       normalizedTarget?.question ??
@@ -6223,7 +6525,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const questionText = question?.text ?? normalizedTarget?.title ?? targetItem?.title ?? targetDecision?.ask ?? ''
     const responseItems = confirmItems.map((item) => {
       const normalized = normalizeDecisionItem(item)
-      const decisionId = storedDecisions.find((decision) => decision.ask === normalized.title)?.decisionId
+      const decisionId = openDecisions.find((decision) => decision.ask === normalized.title)?.decisionId
       return {
         itemNumber: normalized.number,
         itemVersion: normalized.version,
@@ -6235,7 +6537,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const binding = lastBindings.find(
       (row) => (normalizeSessionId(row.targetChatId) ?? '') === wanted,
     )
-    const rootChatId = binding ? (normalizeSessionId(binding.sessionId) ?? chatId) : chatId
+    const rootChatId = binding ? (normalizeSessionId(binding.sessionId) ?? visibleChatId) : visibleChatId
     const itemChatId = targetItem?.chat?.id ? normalizeSessionId(targetItem.chat.id) : null
     const downstreamChatId =
       binding
@@ -6245,27 +6547,58 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           : targetDecision
             ? normalizeSessionId(targetDecision.targetChatId)
             : null
-    const source = params.source === 'downstream' ? 'downstream' : 'orchestrator'
+    const source = rawSource === 'downstream' ? 'downstream' : 'orchestrator'
     const sourceChatId = (source === 'downstream' ? downstreamChatId : rootChatId) ?? rootChatId
-    let entries: NeedsYouExplanationEntry[] = []
-    let hasMore = false
-    const client = getCli()
-    if (typeof client.agentRead === 'function') {
-      const read = await client
-        .agentRead(sourceChatId, Math.min(100, Math.max(limit * 2, 20)))
-        .catch(() => null)
-      if (read?.ok) {
-        const normalized = needsYouExplanationEntries(read.entries, limit)
-        entries = normalized.entries
-        hasMore = normalized.hasMore || read.limited === true
-      }
+    if (!findMobileChat(visibleSnapshot, sourceChatId)) {
+      throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
     }
+    // Anchor: the needs-you event time. Later messages produced after the item/decision was raised
+    // must never be read as its explanation.
+    const decisionStamp = targetDecision?.createdAt
+    const linkSettledStamp = Math.max(
+      0,
+      ...(targetItem?.links ?? []).map((link) =>
+        typeof link.settledAt === 'number' && Number.isFinite(link.settledAt) ? link.settledAt : 0,
+      ),
+    )
+    const anchorCandidate =
+      typeof decisionStamp === 'number' && Number.isFinite(decisionStamp) && decisionStamp > 0
+        ? decisionStamp
+        : linkSettledStamp > 0
+          ? linkSettledStamp
+          : undefined
+    const client = getCli()
+    if (typeof client.agentRead !== 'function') {
+      throw new MobileHttpError(502, 'agent_read_unavailable', '当前 Orca 版本不支持读取会话消息')
+    }
+    let fetchLimit = Math.min(100, Math.max(limit * 4, 40))
+    let read = await client.agentRead(sourceChatId, fetchLimit)
+    if (!read?.ok) {
+      throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
+    }
+    let normalized = needsYouExplanationEntries(read.entries, limit, {
+      beforeTimestamp: anchorCandidate,
+    })
+    // Tool/system rows can eat most of the fetched page; if we still lack explanation entries and
+    // the CLI reports more history, widen the read once to the CLI maximum before giving up.
+    if (normalized.entries.length < limit && read.limited === true && fetchLimit < 100) {
+      fetchLimit = 100
+      read = await client.agentRead(sourceChatId, fetchLimit)
+      if (!read?.ok) {
+        throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
+      }
+      normalized = needsYouExplanationEntries(read.entries, limit, {
+        beforeTimestamp: anchorCandidate,
+      })
+    }
+    const entries = normalized.entries
+    const hasMore = atLimitCap ? false : normalized.hasMore || read.limited === true
     const fallbackContext = targetDecision?.context?.trim()
     return {
-      chatId,
+      chatId: visibleChatId,
       ...(normalizedTarget && normalizedTarget.number > 0 ? { itemNumber: normalizedTarget.number } : {}),
       ...(normalizedTarget && normalizedTarget.version > 0 ? { itemVersion: normalizedTarget.version } : {}),
-      ...(params.decisionId || targetDecision ? { decisionId: params.decisionId ?? targetDecision?.decisionId } : {}),
+      ...(decisionIdParam || targetDecision ? { decisionId: decisionIdParam ?? targetDecision?.decisionId } : {}),
       ...(responseItems.length > 0 ? { items: responseItems } : {}),
       question: {
         text: questionText,
@@ -6288,12 +6621,60 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const MAX_TRANSCRIPT_ENTRY_CHARS = 4000
   const MAX_TRANSCRIPT_TOTAL_CHARS = 24000
+  const MAX_TRANSCRIPT_TITLE_CHARS = 200
+  const TRANSCRIPT_RATE_WINDOW_MS = 10_000
+  const TRANSCRIPT_RATE_MAX = 20
+  const TRANSCRIPT_MAX_IN_FLIGHT = 2
+  const transcriptRequestTimes: number[] = []
+  let transcriptInFlight = 0
 
-  const redactTranscriptText = (raw: unknown): string =>
-    cleanExplanationMarkdown(typeof raw === 'string' ? raw : String(raw ?? ''))
+  const sanitizeTranscriptText = (raw: unknown): { text: string; truncated: boolean } => {
+    const cleaned = cleanExplanationMarkdown(typeof raw === 'string' ? raw : String(raw ?? ''))
       .replace(/\[(?:task-flow|orchestration|worker)[^\]]*\]/giu, '')
+      .replace(
+        /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
+        '[凭据已脱敏]',
+      )
+      .replace(
+        /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|passw[a-z]*|authorization)\s*[:=]\s*(?:Bearer\s+)?\S+/giu,
+        '[凭据已脱敏]',
+      )
+      .replace(/\bBearer\s+[A-Za-z0-9._~-]{8,}/giu, '[凭据已脱敏]')
+      .replace(/^\s*[A-Z_][A-Z0-9_]{2,}=.*$/gm, '[环境变量已脱敏]')
+      .replace(/^\s*(?:\$|>|PS>)\s+.*$/gm, '[命令已脱敏]')
+      .replace(
+        /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp)\s+.*$/gm,
+        '[命令已脱敏]',
+      )
+      .replace(/(?<![:\w/])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+/g, '[本地路径]')
+      .replace(/\b[A-Za-z]:\\[^\s"'`]+/g, '[本地路径]')
+      .replace(/\\\\[^\s"'`]+/g, '[本地路径]')
       .trim()
-      .slice(0, MAX_TRANSCRIPT_ENTRY_CHARS)
+    if (cleaned.length > MAX_TRANSCRIPT_ENTRY_CHARS) {
+      return { text: cleaned.slice(0, MAX_TRANSCRIPT_ENTRY_CHARS), truncated: true }
+    }
+    return { text: cleaned, truncated: false }
+  }
+
+  const isKnownBoardWorker = (snapshot: Snapshot | null, dispatchId: string): boolean => {
+    if (!snapshot) return false
+    for (const card of snapshot.cards) {
+      if (card.workers.some((worker) => worker.dispatchId === dispatchId)) return true
+      if (
+        card.embeddedNodes.some(
+          (node) => node.kind === 'worker' && node.nodeId === `worker:${dispatchId}`,
+        )
+      ) {
+        return true
+      }
+    }
+    for (const tree of [snapshot.tree].filter(Boolean)) {
+      for (const node of tree?.nodes ?? []) {
+        if (node.workers.some((worker) => worker.dispatchId === dispatchId)) return true
+      }
+    }
+    return false
+  }
 
   /** The read-only mobile worker transcript service, backed by `orca orchestration worker-read`. */
   const workerTranscriptFor = async (
@@ -6304,80 +6685,135 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!/^[A-Za-z0-9._-]{2,160}$/.test(id)) {
       throw new MobileHttpError(400, 'invalid_dispatch', 'Worker 标识无效')
     }
-    const rawWorker = lastWorkers.find((worker) => worker.dispatchId === id)
-    const detail = lastWorkerDetails[id]
-    const work = Object.values(lastWorkByBot).flatMap((rows) => rows).find((row) => row.dispatchId === id)
-    const ownerChatId = normalizeSessionId(workerTerminalSessionId(detail)) ?? undefined
-    const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
-    let read: WorkerReadResult | null = null
+    const stamp = now()
+    while (
+      transcriptRequestTimes.length > 0 &&
+      stamp - (transcriptRequestTimes[0] as number) > TRANSCRIPT_RATE_WINDOW_MS
+    ) {
+      transcriptRequestTimes.shift()
+    }
+    if (transcriptRequestTimes.length >= TRANSCRIPT_RATE_MAX) {
+      throw new MobileHttpError(429, 'transcript_rate_limited', '请求过于频繁，请稍后再试')
+    }
+    if (transcriptInFlight >= TRANSCRIPT_MAX_IN_FLIGHT) {
+      throw new MobileHttpError(429, 'transcript_busy', 'Worker 进展读取繁忙，请稍后再试')
+    }
+    transcriptRequestTimes.push(stamp)
+    transcriptInFlight += 1
     try {
-      read = await workerReadFn({ dispatchId: id, limit })
-    } catch (error) {
-      read = { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
-    if (!read || read.ok !== true) {
-      throw new MobileHttpError(
-        502,
-        'worker_read_failed',
-        `读取 Worker 进展失败：${read?.error?.trim() || '未知错误，请稍后重试'}`,
-      )
-    }
-    const rawEntries = Array.isArray(read.entries) ? read.entries : []
-    const entries: WorkerTranscriptResponse['entries'] = []
-    let totalChars = 0
-    let truncated = read.truncated === true
-    for (const raw of rawEntries) {
-      if (!raw || typeof raw !== 'object') continue
-      const record = raw as Record<string, unknown>
-      const kindRaw = String(record.kind ?? '').trim().toLowerCase()
-      const kind: 'message' | 'tool' = kindRaw === 'tool' ? 'tool' : 'message'
-      if (kind === 'tool') {
-        const label = redactTranscriptText(record.label ?? record.text ?? record.name ?? '工具')
-        if (label.length === 0) continue
-        if (totalChars + label.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+      const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+      if (!isKnownBoardWorker(snapshot, id)) {
+        throw new MobileHttpError(404, 'worker_not_found', '找不到该 Worker 或当前看板无权查看')
+      }
+      const rawWorker = lastWorkers.find((worker) => worker.dispatchId === id)
+      const detail = lastWorkerDetails[id]
+      const work = Object.values(lastWorkByBot)
+        .flatMap((rows) => rows)
+        .find((row) => row.dispatchId === id)
+      const ownerChatId = normalizeSessionId(workerTerminalSessionId(detail)) ?? undefined
+      const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
+      let read: WorkerReadResult | null = null
+      try {
+        read = await workerReadFn({ dispatchId: id, limit })
+      } catch (error) {
+        read = { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      if (!read || read.ok !== true) {
+        throw new MobileHttpError(
+          502,
+          'worker_read_failed',
+          `读取 Worker 进展失败：${read?.error?.trim() || '未知错误，请稍后重试'}`,
+        )
+      }
+      const rawEntries = Array.isArray(read.entries) ? read.entries : []
+      const entries: WorkerTranscriptResponse['entries'] = []
+      let totalChars = 0
+      let truncated = read.truncated === true || Boolean(read.nextCursor)
+      for (const raw of rawEntries) {
+        if (typeof raw === 'string') {
+          const sanitized = sanitizeTranscriptText(raw)
+          if (sanitized.truncated) truncated = true
+          const text = sanitized.text
+          if (text.length === 0) continue
+          if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+            truncated = true
+            break
+          }
+          totalChars += text.length
+          entries.push({ kind: 'message', role: 'assistant', text })
+          continue
+        }
+        if (!raw || typeof raw !== 'object') continue
+        const record = raw as Record<string, unknown>
+        const kindRaw = String(record.kind ?? record.type ?? '').trim().toLowerCase()
+        const kind: 'message' | 'tool' =
+          kindRaw === 'tool' || kindRaw === 'tool-call' || kindRaw === 'tool_call' ? 'tool' : 'message'
+        if (kind === 'tool') {
+          const sanitized = sanitizeTranscriptText(
+            record.label ?? record.command ?? record.text ?? record.name ?? '工具',
+          )
+          if (sanitized.truncated) truncated = true
+          const label = sanitized.text
+          if (label.length === 0) continue
+          if (totalChars + label.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+            truncated = true
+            break
+          }
+          totalChars += label.length
+          entries.push({ kind, label, ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}) })
+          continue
+        }
+        const rawText =
+          record.text ?? record.content ?? record.message ?? record.line ?? record.output ?? ''
+        const sanitized = sanitizeTranscriptText(rawText)
+        if (sanitized.truncated) truncated = true
+        const text = sanitized.text
+        if (text.length === 0) continue
+        if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
           truncated = true
           break
         }
-        totalChars += label.length
-        entries.push({ kind, label, ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}) })
-        continue
+        totalChars += text.length
+        const roleRaw = String(record.role ?? record.author ?? '').trim().toLowerCase()
+        const role = roleRaw === 'user' || roleRaw === 'system' ? roleRaw : 'assistant'
+        entries.push({
+          kind,
+          role,
+          text,
+          ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
+        })
       }
-      const text = redactTranscriptText(record.text ?? '')
-      if (text.length === 0) continue
-      if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+      const state = read.state ?? normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
+      const rawTitle = read.title ?? work?.title?.trim() ?? ''
+      const sanitizedTitle = rawTitle ? sanitizeTranscriptText(rawTitle) : null
+      let title = sanitizedTitle?.text ?? ''
+      if (title.length > MAX_TRANSCRIPT_TITLE_CHARS) {
+        title = title.slice(0, MAX_TRANSCRIPT_TITLE_CHARS)
         truncated = true
-        break
       }
-      totalChars += text.length
-      const roleRaw = String(record.role ?? '').trim().toLowerCase()
-      const role = roleRaw === 'user' || roleRaw === 'system' ? roleRaw : 'assistant'
-      entries.push({
-        kind,
-        role,
-        text,
-        ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
-      })
-    }
-    const state = read.state ?? normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
-    return {
-      dispatchId: id,
-      ...(read.title ?? (work?.title?.trim() || undefined) ? { title: read.title ?? work?.title?.trim() } : {}),
-      ...(ownerBotId && botNameForId(ownerBotId) ? { ownerBotName: botNameForId(ownerBotId) } : {}),
-      ...(ownerChatId ? { ownerChatId } : {}),
-      status: {
-        state,
-        active: state === 'working' || state === 'waiting',
-        ...(rawWorker?.startedAt ? { elapsedMs: Math.max(0, now() - rawWorker.startedAt) } : {}),
-        ...(rawWorker?.agent ? { agent: rawWorker.agent } : {}),
-        ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
-      },
-      entries,
-      truncated,
+      if (sanitizedTitle?.truncated) truncated = true
+      return {
+        dispatchId: id,
+        ...(title.length > 0 ? { title } : {}),
+        ...(ownerBotId && botNameForId(ownerBotId) ? { ownerBotName: botNameForId(ownerBotId) } : {}),
+        ...(ownerChatId ? { ownerChatId } : {}),
+        status: {
+          state,
+          active: state === 'working' || state === 'waiting',
+          ...(rawWorker?.startedAt ? { elapsedMs: Math.max(0, now() - rawWorker.startedAt) } : {}),
+          ...(rawWorker?.agent ? { agent: rawWorker.agent } : {}),
+          ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
+        },
+        entries,
+        truncated,
+      }
+    } finally {
+      transcriptInFlight -= 1
     }
   }
 
   /** Raw bot-avatar bytes for the mobile `GET /api/avatar/:botId` endpoint (validated, no traversal). */
-  const avatarBytesFor = (botIdRaw: string, ifNoneMatch: string | null, fingerprintQuery?: string | null): {
+  const avatarBytesFor = (botIdRaw: string, ifNoneMatch: string | null, _fingerprintQuery?: string | null): {
     status: number
     contentType?: string
     etag?: string
@@ -6393,146 +6829,39 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const cached = avatarDataCache.get(botId)
     const match = cached?.dataUrl ? /^data:([^;,]+);base64,(.*)$/s.exec(cached.dataUrl) : null
     if (!match) throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
+    const fingerprint = (cached?.fingerprint ?? '').trim() || avatarFingerprint(cached?.dataUrl ?? '')
+    if (fingerprint.length === 0) {
+      throw new MobileHttpError(404, 'avatar_not_found', '该 Bot 没有可用的原始头像')
+    }
     const contentType = match[1]!
     const bytes = Buffer.from(match[2]!, 'base64')
-    const etag = `"${cached?.fingerprint ?? ''}"`
+    const etag = `"${fingerprint}"`
     const cacheControl = 'public, max-age=31536000, immutable'
-    const requested = (fingerprintQuery ?? '').trim().replace(/^"|"$/g, '')
+    // `?v=<fp>` is only a cache-busting URL parameter; it must never by itself produce an empty 304.
+    // Only a real If-None-Match condition (exact/weak ETag list or `*`) may answer 304.
+    const ifNoneMatchTokens = (ifNoneMatch ?? '')
+      .split(',')
+      .map((part) => part.trim().replace(/^W\//i, '').replace(/^"|"$/g, ''))
+      .filter((part) => part.length > 0)
     if (
-      (ifNoneMatch && ifNoneMatch.split(',').map((part) => part.trim().replace(/^"|"$/g, '')).includes(cached?.fingerprint ?? '')) ||
-      (requested.length > 0 && requested === (cached?.fingerprint ?? ''))
+      ifNoneMatchTokens.includes('*') ||
+      ifNoneMatchTokens.includes(fingerprint)
     ) {
       return { status: 304, etag, cacheControl }
     }
     return { status: 200, contentType, etag, cacheControl, body: bytes }
   }
 
-  /** Idempotency ledger for the desktop `taskflow.answerNeedsYou` caller (same CAS as mobile). */
-  const answerNeedsYouCache = new Map<string, { at: number; response: AnswerNeedsYouResponse }>()
-
-  /**
-   * The desktop needs-you submission: the exact same compare-and-set semantics as the mobile route
-   * (`itemNumber` + `itemVersion` / `decisionId`), with `clientRequestId` as the idempotency key so a
-   * retried submit is a no-op and a stale one is rejected with `item_changed` / `decision_closed`.
-   */
+  /** The desktop needs-you submission, backed by the exact same shared CAS/idempotency service. */
   const answerNeedsYouDesktop = async (input: AnswerNeedsYouRequest): Promise<AnswerNeedsYouResponse> => {
-    const chatId = (input?.chatId ?? '').trim()
-    if (chatId.length === 0) return { ok: false, error: '缺少会话 id' }
-    const answers = Array.isArray(input.answers) ? input.answers : []
-    if (answers.length === 0) return { ok: false, error: '请选择拍板选项' }
-    const clientRequestId = typeof input.clientRequestId === 'string' ? input.clientRequestId.trim().slice(0, 128) : ''
-    const wanted = normalizeSessionId(chatId) ?? chatId.toLowerCase()
-    const cacheKey = clientRequestId.length > 0 ? `${wanted}:${clientRequestId}` : ''
-    if (cacheKey) {
-      for (const [key, entry] of answerNeedsYouCache) {
-        if (now() - entry.at > MOBILE_SEND_DEDUPE_MS) answerNeedsYouCache.delete(key)
-      }
-      const cached = answerNeedsYouCache.get(cacheKey)
-      if (cached && now() - cached.at <= MOBILE_SEND_DEDUPE_MS) return cached.response
-    }
-    const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
-    const info = findMobileChat(snapshot, chatId)
-    if (!info) return { ok: false, error: '找不到该会话' }
-    if (info.closed) return { ok: false, error: '该会话已关闭，仅支持查看历史' }
-    const validateAnswers = (decisions: MobileDecisionQuestion[]): string | null => {
-      for (const answer of answers) {
-        if (!answer || typeof answer !== 'object') return '拍板选项参数无效'
-        if (decisions.length === 0) {
-          if (answer.questionIndex !== 0 || (answer.optionIndexes?.length ?? 0) > 0) return '问题编号超出范围'
-          continue
-        }
-        const question = decisions[answer.questionIndex]
-        if (!question) return '问题编号超出范围'
-        const indexes = Array.isArray(answer.optionIndexes) ? answer.optionIndexes : []
-        if (indexes.length > 1 && !question.multi) return '该问题为单选，不能选择多个选项'
-        for (const optionIndex of indexes) {
-          if (!question.options[optionIndex]) return '选项编号超出范围'
-        }
-        if (indexes.length === 0 && !(typeof answer.text === 'string' && answer.text.trim().length > 0)) {
-          return '每个问题至少选择一个选项或填写补充说明'
-        }
-      }
-      return null
-    }
-    if (mobileSendLocks.has(wanted)) {
-      return { ok: false, error: '该会话正在处理拍板，请稍候' }
-    }
-    mobileSendLocks.add(wanted)
-    try {
-      const client = getCli()
-      if (typeof client.agentSend !== 'function') return { ok: false, error: '当前 Orca 版本不支持发送会话消息' }
-      if (input.itemNumber !== undefined && input.itemNumber !== null && Number(input.itemNumber) > 0) {
-        const itemNumber = Math.trunc(Number(input.itemNumber))
-        const itemVersion = Number.isFinite(Number(input.itemVersion)) ? Math.trunc(Number(input.itemVersion)) : 0
-        if (typeof client.botItems !== 'function') return { ok: false, error: '当前 Orca 版本不支持读取拍板项' }
-        const botId = mobileBotIdForChat(info)
-        if (!botId) return { ok: false, error: '找不到该拍板项' }
-        const rawItems = await client.botItems(botId, { all: true })
-        if (client.botItemsFailedBots?.().has(botId)) return { ok: false, error: '读取待拍板项失败，请稍后重试' }
-        const item = rawItems.find(
-          (candidate) =>
-            (normalizeSessionId(candidate.chat?.id) ?? '') === wanted &&
-            Math.trunc(candidate.number ?? 0) === itemNumber,
-        )
-        if (!item) return { ok: false, error: '找不到该拍板项' }
-        if (!isNeedsYouStatus(item.status)) {
-          return { ok: false, conflict: 'decision_closed', error: '该拍板项已关闭或已被拍板' }
-        }
-        const normalized = normalizeDecisionItem(item)
-        if (normalized.version !== itemVersion) {
-          return { ok: false, conflict: 'item_changed', error: '该拍板项版本已变化，请刷新后重试' }
-        }
-        const decisions = normalized.question?.decisions ?? []
-        const invalid = validateAnswers(decisions)
-        if (invalid) return { ok: false, error: invalid }
-        const message = buildOwnerAnswerMessage({
-          chatId: info.chatId,
-          itemNumber,
-          itemVersion,
-          itemTitle: normalized.title,
-          ...(input.decisionId ? { decisionId: input.decisionId } : {}),
-          questions: decisions,
-          answers,
-        })
-        const sent = await client.agentSend(info.chatId, message)
-        if (!sent.ok) return { ok: false, error: `发送拍板答复失败：${sent.error ?? '未知错误'}` }
-        const response: AnswerNeedsYouResponse = { ok: true }
-        if (cacheKey) answerNeedsYouCache.set(cacheKey, { at: now(), response })
-        return response
-      }
-      const decisionId = (input.decisionId ?? '').trim()
-      if (!decisionId) return { ok: false, error: '缺少 decisionId' }
-      const found = stored.decisions.find(
-        (decision) =>
-          decision.decisionId === decisionId &&
-          ((normalizeSessionId(decision.sessionId) ?? '') === wanted ||
-            (normalizeSessionId(decision.targetChatId) ?? '') === wanted),
-      )
-      if (!found) return { ok: false, error: '找不到该待确认记录' }
-      if (found.status !== 'open') return { ok: false, conflict: 'decision_closed', error: '该待确认记录已处理' }
-      const storedQuestion: MobileDecisionQuestion = {
-        question: found.ask,
-        options: found.options.map((option) => ({
-          label: option.label,
-          ...(option.detail ? { detail: option.detail } : {}),
-        })),
-        ...(found.multi === true ? { multi: true } : {}),
-      }
-      const invalid = validateAnswers([storedQuestion])
-      if (invalid) return { ok: false, error: invalid }
-      const message = buildOwnerAnswerMessage({
-        chatId: info.chatId,
-        decisionId,
-        questions: [storedQuestion],
-        answers,
-      })
-      const sent = await client.agentSend(info.chatId, message)
-      if (!sent.ok) return { ok: false, error: `发送拍板答复失败：${sent.error ?? '未知错误'}` }
-      const response: AnswerNeedsYouResponse = { ok: true }
-      if (cacheKey) answerNeedsYouCache.set(cacheKey, { at: now(), response })
-      return response
-    } finally {
-      mobileSendLocks.delete(wanted)
+    const parsed = parseSharedAnswerInput(input?.chatId, (input ?? {}) as unknown as Record<string, unknown>)
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    const outcome = await submitNeedsYouAnswer(parsed.value)
+    if (outcome.ok) return { ok: true }
+    return {
+      ok: false,
+      ...(outcome.conflict ? { conflict: outcome.conflict } : {}),
+      error: outcome.error ?? '拍板提交失败，请稍后重试',
     }
   }
 
