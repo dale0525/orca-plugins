@@ -9674,32 +9674,23 @@ test('#28 rework cleanExplanationMarkdown 整块剥离嵌套/多行 Payload，�
   assert.match(cleaned, /结尾正文/)
 })
 
-test('#28 rework needsYouExplanationEntries 只保留 assistant，并排除 needs-you 之后的消息', () => {
-  const anchor = 1_700_000_000_000
-  const { entries, hasMore } = needsYouExplanationEntries(
-    [
-      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 5000).toISOString(), text: '更早解释' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 1000).toISOString(), text: '紧邻解释' },
-      { kind: 'message', role: 'system', timestamp: new Date(anchor - 500).toISOString(), text: 'SYSTEM_NOISE' },
-      { kind: 'message', role: 'user', timestamp: new Date(anchor - 400).toISOString(), text: 'USER_NOISE' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(anchor + 1000).toISOString(), text: '拍板后的新消息' },
-      { kind: 'tool', name: 'rg' },
-    ],
-    10,
-    { beforeTimestamp: anchor },
-  )
-  assert.deepEqual(entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释'])
-  assert.equal(hasMore, false)
-  const bounded = needsYouExplanationEntries(
-    [
-      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 3000).toISOString(), text: '一' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 2000).toISOString(), text: '二' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(anchor - 1000).toISOString(), text: '三' },
-    ],
-    2,
-    { beforeTimestamp: anchor },
-  )
-  assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['二', '三'])
+test('#28 rework-2 needsYouExplanationEntries 不靠时间戳：默认取最新 assistant，question 位置锚点优先', () => {
+  const raw = [
+    { kind: 'message', role: 'assistant', text: '更早解释' },
+    { kind: 'message', role: 'assistant', text: '紧邻解释' },
+    { kind: 'system', role: 'system', text: 'SYSTEM_NOISE' },
+    { kind: 'message', role: 'user', text: 'USER_NOISE' },
+    { kind: 'question', text: '问题一' },
+    { kind: 'message', role: 'assistant', text: '锚点之后的解释' },
+    { kind: 'tool', name: 'rg' },
+  ]
+  const defaults = needsYouExplanationEntries(raw, 10)
+  assert.deepEqual(defaults.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释', '锚点之后的解释'])
+  assert.equal(defaults.hasMore, false)
+  const anchored = needsYouExplanationEntries(raw, 10, { beforeIndex: 4 })
+  assert.deepEqual(anchored.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释'])
+  const bounded = needsYouExplanationEntries(raw, 2)
+  assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['紧邻解释', '锚点之后的解释'])
   assert.equal(bounded.hasMore, true)
 })
 
@@ -9711,16 +9702,16 @@ test('#28 rework-2 cleanExplanationMarkdown 撇号不吞正文、未闭合引号
   const unclosed = cleanExplanationMarkdown('[Payload: {"a":"未闭合 ] 后面正文')
   assert.match(unclosed, /后面正文/)
   assert.equal(unclosed.includes('[Payload'), false)
-  for (const link of ['[tool docs](https://example.com/x)', '[Reply](#answer)', '[task-flow guide](https://x)']) {
+  for (const link of ['[tool docs](https://example.com/x)', '[Reply](#answer)', '[task-flow guide](https://x)', '[tool docs][ref]']) {
     assert.equal(cleanExplanationMarkdown(link), link, `${link} 是 Markdown 链接，不应被当作协议块`)
   }
 })
 
-test('#28 rework-2 cleanExplanationMarkdown 独立邮件头剥 Subject、普通 Subject 标题保留', () => {
-  const envelope = cleanExplanationMarkdown('Subject: 协议主题\nFrom: plugin:task-flow\nTo: chat-x\n\n正文解释')
-  assert.equal(envelope.includes('协议主题'), false)
+test('#28 rework-2 cleanExplanationMarkdown 只在明确邮件头分隔线内剥 Subject，普通两行标题与引用链接保留', () => {
+  const prose = cleanExplanationMarkdown('Subject: 这是一篇普通 Markdown 标题\nFrom: 作者\n\n正文')
+  assert.match(prose, /这是一篇普通 Markdown 标题/, '普通 Subject 标题保留')
+  assert.match(prose, /From: 作者/, '普通 From 标题保留')
+  const envelope = cleanExplanationMarkdown('──── From: plugin:task-flow ────\nSubject: 协议主题\nTo: chat-x\n\n正文解释')
+  assert.equal(envelope.includes('协议主题'), false, '明确分隔线后的协议 Subject 仍剥离')
   assert.match(envelope, /正文解释/)
-  const prose = cleanExplanationMarkdown('Subject: 这是一篇普通 Markdown 标题\n\n正文 Subject: 保留这一行')
-  assert.match(prose, /这是一篇普通 Markdown 标题/)
-  assert.match(prose, /正文 Subject: 保留这一行/)
 })

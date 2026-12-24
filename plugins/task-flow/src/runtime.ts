@@ -322,6 +322,8 @@ export type RuntimeDeps = {
   mobileResolveRemoteAddress?: (request: IncomingMessage) => string | undefined
   /** Injected logger for mobile web request/listener logs. */
   mobileLogger?: (message: string) => void
+  /** Test seam for a bot's raw avatar data URL; production leaves this unset and reads bot homes. */
+  avatarDataUrl?: (botId: string) => string | null | undefined
   /** Injected `orca orchestration worker-read` reader for the read-only mobile transcript endpoint. */
   workerRead?: (input: { dispatchId: string; limit: number }) => Promise<WorkerReadResult | null>
   /** Injected runner for the default `worker-read` probe (never hits the real CLI in unit tests). */
@@ -1629,6 +1631,8 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   let compact: Snapshot = {
     ...minimal,
     cards: minimal.cards.slice(0, 100).map((card) => ({ ...card, title: card.title.slice(0, 40) })),
+    focus: { ...minimal.focus, botChatOptions: [], note: '' },
+    watchdog: { ...minimal.watchdog, alerts: [] },
     sessions: [],
     todos: [],
     bots: [],
@@ -1644,6 +1648,13 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
     compact = {
       ...compact,
       cards: [],
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      focus: { ...compact.focus, botChatOptions: [], note: '' },
+      watchdog: { ...compact.watchdog, alerts: [] },
       tree: compact.tree
         ? {
             ...compact.tree,
@@ -1716,8 +1727,8 @@ function stripProtocolBracketBlocks(text: string): string {
           index += 1
           continue
         }
-        if (text[result.cursor] === '(') {
-          // Markdown link like [tool docs](https://…) / [Reply](#answer), not an envelope.
+        if (text[result.cursor] === '(' || text[result.cursor] === '[') {
+          // Inline Markdown link [tool docs](…) or reference link [tool docs][ref], not an envelope.
           out += '['
           index += 1
           continue
@@ -1734,36 +1745,6 @@ function stripProtocolBracketBlocks(text: string): string {
   return out
 }
 
-/** Drop a protocol mail header group that starts the text without the usual `──── From:` separator. */
-function stripLeadingProtocolHeader(text: string): string {
-  const lines = text.split('\n')
-  let first = 0
-  while (first < lines.length && lines[first]!.trim() === '') first += 1
-  if (first >= lines.length) return text
-  const subjectLine = /^\s*(?:Subject|主题)\s*[:：]/iu
-  const headerField = /^\s*(?:From|To|Cc|Bcc|Reply-To|Date|Sender|发件人|收件人)\s*[:：]/iu
-  if (!subjectLine.test(lines[first]!)) return text
-  let cursor = first
-  let sawHeaderField = false
-  while (cursor < lines.length) {
-    const line = lines[cursor]!
-    if (line.trim() === '') break
-    if (subjectLine.test(line)) {
-      cursor += 1
-      continue
-    }
-    if (headerField.test(line)) {
-      sawHeaderField = true
-      cursor += 1
-      continue
-    }
-    return text
-  }
-  // A lone Markdown title (`Subject: …` then blank) is prose; require a real header group.
-  if (!sawHeaderField && cursor - first < 2) return text
-  return lines.slice(cursor).join('\n')
-}
-
 /**
  * Strip deterministic protocol/system envelopes from one assistant explanation, leaving clean
  * Markdown: the `──── From: … ────` mail header block (including its `Subject:`/field lines) and
@@ -1772,9 +1753,7 @@ function stripLeadingProtocolHeader(text: string): string {
  * Pure: same input, same output.
  */
 export function cleanExplanationMarkdown(raw: string): string {
-  const text = stripLeadingProtocolHeader(
-    stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n')),
-  )
+  const text = stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n'))
   const lines = text.split('\n')
   const kept: string[] = []
   let inMailHeader = false
@@ -1808,52 +1787,38 @@ export function cleanExplanationMarkdown(raw: string): string {
 export type NeedsYouExplanationEntry = { role: 'assistant' | 'user'; markdown: string; timestamp?: string }
 
 export type NeedsYouExplanationOptions = {
-  /** Drop messages stamped after the needs-you event, so later dialogue never pollutes the explanation. */
-  beforeTimestamp?: number
-  /** Optional lower bound (the decision creation time) when an item event anchor is available. */
-  afterTimestamp?: number
+  /** Optional positional anchor: only assistant explanations before this raw-entry index are used. */
+  beforeIndex?: number
 }
 
 /**
  * Turn `orca agent read` entries into the bounded, cleaned explanation list: only assistant text
- * messages survive (system/user/tool rows and empty/cleaned-away text are dropped), when a needs-you
- * anchor is known only messages with a parseable timestamp at/before it are kept (missing timestamps
- * are dropped explicitly, never silently retained), the last `limit` are kept in chronological order, and
- * `hasMore` reports whether earlier dialogue was cut off.
+ * messages survive (system/user/tool/question rows and empty/cleaned-away text are dropped). The
+ * real CLI carries no timestamps at all, so there is deliberately no time filtering. By default the
+ * last `limit` assistant explanations in original order are kept; when a positional question
+ * anchor is supplied, only explanations before it are considered. `hasMore` reports whether earlier
+ * assistant explanations were cut off and can still be expanded.
  */
 export function needsYouExplanationEntries(
   rawEntries: unknown[],
   limit: number,
   options: NeedsYouExplanationOptions = {},
 ): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } {
-  const beforeTimestamp =
-    typeof options.beforeTimestamp === 'number' && Number.isFinite(options.beforeTimestamp)
-      ? options.beforeTimestamp
-      : undefined
-  const afterTimestamp =
-    typeof options.afterTimestamp === 'number' && Number.isFinite(options.afterTimestamp)
-      ? options.afterTimestamp
+  const beforeIndex =
+    typeof options.beforeIndex === 'number' && Number.isFinite(options.beforeIndex)
+      ? Math.max(0, Math.trunc(options.beforeIndex))
       : undefined
   const all: NeedsYouExplanationEntry[] = []
-  for (const raw of Array.isArray(rawEntries) ? rawEntries : []) {
+  const rawList = Array.isArray(rawEntries) ? rawEntries : []
+  for (let index = 0; index < rawList.length; index += 1) {
+    if (beforeIndex !== undefined && index >= beforeIndex) break
+    const raw = rawList[index]
     if (!raw || typeof raw !== 'object') continue
     const record = raw as Record<string, unknown>
     const kind = String(record.kind ?? '').trim().toLowerCase()
     if (kind.length > 0 && kind !== 'message' && kind !== 'text') continue
     const role = String(record.role ?? '').trim().toLowerCase()
     if (role !== 'assistant' && role !== '') continue
-    if (beforeTimestamp !== undefined || afterTimestamp !== undefined) {
-      const stampRaw = record.timestamp
-      const stamp =
-        typeof stampRaw === 'number'
-          ? stampRaw
-          : typeof stampRaw === 'string'
-            ? Date.parse(stampRaw)
-            : NaN
-      if (!Number.isFinite(stamp)) continue
-      if (beforeTimestamp !== undefined && stamp > beforeTimestamp) continue
-      if (afterTimestamp !== undefined && stamp < afterTimestamp) continue
-    }
     let text = typeof record.text === 'string' ? record.text : ''
     if (text.trim().length === 0 && Array.isArray(record.blocks)) {
       text = (record.blocks as unknown[])
@@ -2385,7 +2350,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           })
           // Never inline the bytes in the snapshot: keep them in worker memory and carry only a
           // lightweight reference (a few dozen bytes) the front end can resolve on demand.
-          const dataUrl = resolved.kind === 'dataUrl' ? resolved.value : null
+          const injectedDataUrl = deps.avatarDataUrl?.(bot.id)
+          const dataUrl =
+            injectedDataUrl !== undefined
+              ? injectedDataUrl
+              : resolved.kind === 'dataUrl'
+                ? resolved.value
+                : null
           const fingerprint = dataUrl ? avatarFingerprint(dataUrl) : null
           const initials = initialsAvatar(bot.name)
           const info: AvatarInfo =
@@ -6676,63 +6647,51 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!findMobileChat(visibleSnapshot, sourceChatId)) {
       throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
     }
-    // Anchor: the needs-you item/event time, never the earlier decision creation time (the real order
-    // is downstream decision.createdAt → handoff → orchestrator assistant explanation → needs-you card).
-    const timestampOf = (value: unknown): number | undefined => {
-      if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
-      if (typeof value === 'string' && value.trim().length > 0) {
-        const parsed = Date.parse(value)
-        if (Number.isFinite(parsed) && parsed > 0) return parsed
-      }
-      return undefined
-    }
-    const readTimeField = (source: unknown, keys: readonly string[]): number | undefined => {
-      if (!source || typeof source !== 'object') return undefined
-      const record = source as Record<string, unknown>
-      for (const key of keys) {
-        const stamp = timestampOf(record[key])
-        if (stamp !== undefined) return stamp
-      }
-      return undefined
-    }
-    const linkSettledStamp = Math.max(
-      0,
-      ...(targetItem?.links ?? []).map((link) => timestampOf(link.settledAt) ?? 0),
-    )
-    const itemEventStamp = targetItem
-      ? readTimeField(targetItem, [
-          'needsYouAt',
-          'needs_you_at',
-          'statusChangedAt',
-          'questionAt',
-          'createdAt',
-          'updatedAt',
-        ]) ??
-        readTimeField(targetItem.question, ['eventAt', 'createdAt', 'updatedAt', 'timestamp'])
-      : undefined
-    const anchorCandidate = itemEventStamp ?? (linkSettledStamp > 0 ? linkSettledStamp : undefined)
-    // No item/event timestamp (item-only legacy row without settledAt/createdAt): degrade to an
-    // unfiltered read rather than borrowing a wrong earlier decision time. Callers still get hasMore.
-    const anchorUnavailable = targetItem !== undefined && anchorCandidate === undefined
     const client = getCli()
     if (typeof client.agentRead !== 'function') {
       throw new MobileHttpError(502, 'agent_read_unavailable', '当前 Orca 版本不支持读取会话消息')
+    }
+    // A `kind: "question"` row, when agent read happens to contain one, is a positional anchor: the
+    // assistant explanations immediately before it are the ones that led to this needs-you card. The
+    // real CLI carries no timestamps, so without such a row we simply take the newest readable
+    // assistant explanations. This is an implementation fallback, not a front-end error state.
+    const questionAnchorIndex = (entries: unknown[]): number | undefined => {
+      const wantedText = questionText.trim()
+      const index = entries.findIndex((raw) => {
+        if (!raw || typeof raw !== 'object') return false
+        const record = raw as Record<string, unknown>
+        if (String(record.kind ?? '').trim().toLowerCase() !== 'question') return false
+        if (itemNumberParam !== undefined) {
+          const number = Number(record.itemNumber ?? record.number)
+          if (Number.isFinite(number) && Math.trunc(number) === itemNumberParam) return true
+        }
+        if (decisionIdParam && String(record.decisionId ?? '').trim() === decisionIdParam) return true
+        if (wantedText.length === 0) return false
+        const candidates = [record.text, record.name, record.question, record.prompt]
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+          .map((value) => value.trim())
+        return candidates.some((value) => value.includes(wantedText) || wantedText.includes(value))
+      })
+      return index >= 0 ? index : undefined
+    }
+    const normalizedExplanation = (rawEntries: unknown[]): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } => {
+      const anchor = questionAnchorIndex(rawEntries)
+      const anchored = needsYouExplanationEntries(rawEntries, limit, {
+        ...(anchor !== undefined ? { beforeIndex: anchor } : {}),
+      })
+      // A question row with nothing before it is not a useful anchor; fall back to the latest readable
+      // assistant explanations rather than returning an empty card.
+      if (anchored.entries.length === 0 && anchor !== undefined) {
+        return needsYouExplanationEntries(rawEntries, limit)
+      }
+      return anchored
     }
     let fetchLimit = Math.min(100, Math.max(limit * 4, 40))
     let read = await client.agentRead(sourceChatId, fetchLimit)
     if (!read?.ok) {
       throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
     }
-    const afterCandidate =
-      itemEventStamp !== undefined &&
-      typeof targetDecision?.createdAt === 'number' &&
-      Number.isFinite(targetDecision.createdAt)
-        ? targetDecision.createdAt
-        : undefined
-    let normalized = needsYouExplanationEntries(read.entries, limit, {
-      beforeTimestamp: anchorCandidate,
-      afterTimestamp: afterCandidate,
-    })
+    let normalized = normalizedExplanation(read.entries)
     // Tool/system rows can eat most of the fetched page; if we still lack explanation entries and
     // the CLI reports more history, widen the read once to the CLI maximum before giving up.
     if (normalized.entries.length < limit && read.limited === true && fetchLimit < 100) {
@@ -6741,10 +6700,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!read?.ok) {
         throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
       }
-      normalized = needsYouExplanationEntries(read.entries, limit, {
-        beforeTimestamp: anchorCandidate,
-        afterTimestamp: afterCandidate,
-      })
+      normalized = normalizedExplanation(read.entries)
     }
     const entries = normalized.entries
     // `hasMore` is truthful only up to the CLI's real readable ceiling: below 100 there can be earlier
@@ -6752,9 +6708,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const hasMore = atLimitCap ? false : normalized.hasMore || read.limited === true
     const fallbackParts: string[] = []
     if (targetDecision?.context?.trim()) fallbackParts.push(targetDecision.context.trim())
-    if (anchorUnavailable && (!targetDecision || read.limited === true || entries.length === 0)) {
-      fallbackParts.push('该拍板项缺少时间信息，已按最近可读消息展示，可能包含拍板后的新消息')
-    }
     if (read.limited === true && fetchLimit >= 100 && entries.length < limit) {
       fallbackParts.push('更早的对话已达读取上限，无法继续展开')
     }
@@ -6767,7 +6720,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       ...(responseItems.length > 0 ? { items: responseItems } : {}),
       question: {
         text: questionText,
-        ...(question?.gist ? { gist: question.gist } : {}),
+        ...(question && 'gist' in question && typeof question.gist === 'string' && question.gist.length > 0
+          ? { gist: question.gist }
+          : {}),
         decisions: question?.decisions ?? [],
         imageCount: question?.imageCount ?? 0,
       },
@@ -6833,55 +6788,67 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const isKnownBoardWorker = (snapshot: Snapshot | null, dispatchId: string): boolean => {
     if (!snapshot) return false
-    // Use the un-trimmed worker caches: a worker that just finished leaves the 15s snapshot card
-    // quickly (stripDoneCardHeavy), but its transcript must stay readable. Ownership is still
-    // constrained to this visible board via its chat or worktree.
+    // Build the allowed set from what this board currently renders. Worker caches are un-trimmed
+    // (a just-finished worker leaves the 15s card quickly), but membership is only granted after
+    // intersecting those caches with a visible chat or worktree.
+    const visibleChats = new Map<string, string | null>()
+    const addChat = (chatId: string | null | undefined, botId: string | null | undefined): void => {
+      const normalized = normalizeSessionId(chatId)
+      if (normalized) visibleChats.set(normalized, botId ? normalizeSessionId(botId) ?? botId : null)
+    }
+    const visibleWorktrees = new Set<string>()
+    for (const card of snapshot.cards) {
+      addChat(card.orchestratorChatId, card.orchestratorBotId)
+      for (const participant of card.participants) addChat(participant.chatId, participant.botId)
+      for (const worker of card.workers) addChat(worker.chatId, null)
+      for (const node of card.embeddedNodes) {
+        addChat(node.focusTarget?.chatId, node.focusTarget?.botId)
+        if (node.worktreePath) visibleWorktrees.add(normalizePathForCompare(node.worktreePath))
+        if (node.branch) visibleWorktrees.add(node.branch)
+      }
+    }
+    for (const node of snapshot.tree?.nodes ?? []) {
+      addChat(node.chatId, node.botId)
+      for (const worker of node.workers) addChat(worker.chatId, node.botId)
+      for (const worktree of node.worktrees) {
+        if (worktree.chatId) addChat(worktree.chatId, node.botId)
+        if (worktree.path) visibleWorktrees.add(normalizePathForCompare(worktree.path))
+        if (worktree.branch) visibleWorktrees.add(worktree.branch)
+      }
+    }
     const rawWorker = lastWorkers.find((worker) => worker.dispatchId === dispatchId)
     const detail = lastWorkerDetails[dispatchId]
-    const workBotId = Object.entries(lastWorkByBot).find(([, rows]) =>
+    const workEntry = Object.entries(lastWorkByBot).find(([, rows]) =>
       rows.some((row) => row.dispatchId === dispatchId),
-    )?.[0]
-    if (!rawWorker && !detail && !workBotId) return false
+    )
+    const workRow = workEntry?.[1].find((row) => row.dispatchId === dispatchId)
+    if (!rawWorker && !detail && !workRow) return false
     const ownerChatId = normalizeSessionId(workerTerminalSessionId(detail))
-    if (ownerChatId && findMobileChat(snapshot, ownerChatId)) return true
-    if (
-      ownerChatId &&
-      Object.values(lastChatsByBot).some((chats) => chats.some((chat) => chat.id === ownerChatId))
-    ) {
-      return true
-    }
-    if (workBotId && snapshot.bots.some((bot) => bot.id === workBotId)) return true
+    if (ownerChatId && visibleChats.has(ownerChatId)) return true
     const workspace =
       rawWorker?.workspace ??
+      workRow?.workspace ??
       detail?.worker?.worktreeId ??
       detail?.terminalResource?.worktreeId ??
       detail?.worker?.startOptions?.resolvedWorktreeId ??
       null
     if (workspace) {
-      const visibleWorktrees = snapshot.tree
-        ? snapshot.tree.nodes.flatMap((node) => node.worktrees)
-        : []
-      const workspaceParts = workspace.split('::').map((part) => part.trim()).filter(Boolean)
+      const workspaceParts = workspace
+        .split('::')
+        .map((part) => part.trim())
+        .filter(Boolean)
       if (
-        visibleWorktrees.some((worktree) =>
-          workspaceParts.some(
-            (part) =>
-              worktree.path === part || worktree.chatId === part || worktree.branch === part,
-          ),
-        ) ||
-        workspaceParts.some((part) => lastWorktreePaths.has(normalizePathForCompare(part)))
+        workspaceParts.some(
+          (part) => visibleWorktrees.has(normalizePathForCompare(part)) || visibleChats.has(normalizeSessionId(part) ?? ''),
+        )
       ) {
         return true
       }
     }
-    // Still on a live card/tree node (not yet stripped) is always visible.
+    // A worker still attached to a live card/tree node is visible even if caches lag.
     for (const card of snapshot.cards) {
       if (card.workers.some((worker) => worker.dispatchId === dispatchId)) return true
-      if (
-        card.embeddedNodes.some(
-          (node) => node.kind === 'worker' && node.nodeId === `worker:${dispatchId}`,
-        )
-      ) {
+      if (card.embeddedNodes.some((node) => node.kind === 'worker' && node.nodeId === `worker:${dispatchId}`)) {
         return true
       }
     }

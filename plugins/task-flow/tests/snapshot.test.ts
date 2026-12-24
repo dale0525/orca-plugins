@@ -597,7 +597,7 @@ test('#28 rework hardTrimSnapshot 最终 byte 守卫：超大根节点也不会�
 
 test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar 与 tree.driftAlerts 后仍守住 200KiB', () => {
   const heavyCards: BoardCard[] = Array.from({ length: 60 }, (_, index) => ({
-    ...boardCard(`heavy-${index}`, 'active', 1),
+    ...boardCard(`heavy-${index}`, 'in_progress', 1),
     title: `重卡 ${index} ` + '标题'.repeat(200),
     todo: {
       id: `todo-${index}`,
@@ -637,7 +637,7 @@ test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar �
       nodes: [],
       flowNodes: [],
       driftAlerts: Array.from({ length: 500 }, (_, index) => ({
-        kind: 'item_stale' as const,
+        kind: 'item_in_progress_without_worker' as const,
         chatId: null,
         detail: `drift-${index} ` + 'A'.repeat(2000),
       })),
@@ -654,4 +654,43 @@ test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar �
     assert.deepEqual(card.avatar, { kind: 'initials', value: '', tone: '' }, '最终兜底清空头像引用')
   }
   assert.deepEqual(trimmed.tree?.driftAlerts, [], '最终兜底清空 tree.driftAlerts')
+})
+
+test('#28 rework-3 hardTrimSnapshot 大 watchdog.alerts/focus 也强制回落到 200KiB 内', () => {
+  const base = snapshotOfCards([boardCard('active', 'in_progress', 1)])
+  const snapshot: Snapshot = {
+    ...base,
+    focus: {
+      ...base.focus,
+      note: 'F'.repeat(20_000),
+      botChatOptions: Array.from({ length: 400 }, (_, index) => ({
+        botId: `bot-${index}`,
+        botName: `Bot ${index} ` + 'N'.repeat(200),
+        chatId: `chat-${index}`,
+        closed: false,
+      })),
+    },
+    watchdog: {
+      ...base.watchdog,
+      alerts: Array.from({ length: 500 }, (_, index) => ({
+        id: `alert-${index}`,
+        kind: 'worker_stalled_or_orphan' as const,
+        subKind: 'stalled_worker' as const,
+        severity: 'warning' as const,
+        title: `告警 ${index}`,
+        detail: 'D'.repeat(2000),
+        remediationMode: 'escalate_only' as const,
+        detectedAt: NOW,
+        attempts: 0,
+        maxAttempts: 3,
+        status: 'open' as const,
+      })),
+    },
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
+  const trimmed = hardTrimSnapshot(snapshot)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') < 200 * 1024)
+  assert.deepEqual(trimmed.watchdog.alerts, [])
+  assert.deepEqual(trimmed.focus.botChatOptions, [])
+  assert.equal(trimmed.focus.note, '')
 })

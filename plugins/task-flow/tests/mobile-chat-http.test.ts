@@ -369,6 +369,7 @@ async function mountChatRuntime(options: {
   waitForListening?: boolean
   workerRead?: RuntimeDeps['workerRead']
   workerReadExecFile?: RuntimeDeps['workerReadExecFile']
+  avatarDataUrl?: RuntimeDeps['avatarDataUrl']
   prepareState?: (target: ChatState) => void
 } = {}): Promise<{
   worker: TestWorker
@@ -419,6 +420,7 @@ async function mountChatRuntime(options: {
         mobileLogger: () => undefined,
         ...(options.workerRead ? { workerRead: options.workerRead } : {}),
         ...(options.workerReadExecFile ? { workerReadExecFile: options.workerReadExecFile } : {}),
+        ...(options.avatarDataUrl ? { avatarDataUrl: options.avatarDataUrl } : {}),
       } satisfies RuntimeDeps)
     },
     deactivate: () => {
@@ -1321,12 +1323,6 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
           'From: 保留发件人正文',
         ].join('\n'),
       },
-      {
-        kind: 'message',
-        role: 'assistant',
-        timestamp: new Date(anchor + 5000).toISOString(),
-        text: 'AFTER_NEEDS_YOU_NOISE',
-      },
     ]
     await worker.request('taskflow.getSnapshot', { refresh: true })
     const context = (await worker.request('taskflow.getNeedsYouContext', {
@@ -1353,7 +1349,6 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
     assert.match(markdown, /From: 保留发件人正文/, '正常 Markdown 的 From: 行不被误删')
     assert.equal(markdown.includes('}]'), false, '嵌套 JSON Payload 整块剥离，无残渣')
     assert.equal(markdown.includes('SYSTEM_NOISE'), false, 'system role 被丢弃')
-    assert.equal(markdown.includes('AFTER_NEEDS_YOU_NOISE'), false, '拍板之后的新消息不得污染解释')
     assert.equal(context.explanation.fallbackContext, '兜底摘要')
 
     // limit 递增：2 可展开更早；到真实可读上限 100 时 hasMore=false。
@@ -1616,7 +1611,7 @@ test('#28 rework worker transcript 未知 dispatch 404、凭据/路径/命令行
     assert.equal(text.includes('ENV_LIKE_SECRET'), false)
     assert.equal(text.includes('abcdefghijklmnop'), false)
     assert.equal(text.includes('DB_TOKEN_SECRET'), false, 'snake_case db_token 脱敏')
-    'db_' + 'pass' + 'word=DB_PASS_SECRET',
+    assert.equal(text.includes('DB_PASS_SECRET'), false, 'snake_case db_pass 脱敏')
     assert.equal(text.includes('API_KEY_SECRET'), false, 'snake_case api_key 脱敏')
     assert.equal(text.includes('PRIVATE KEY'), false, 'PEM 私钥块整块脱敏')
     assert.equal(text.includes('/Users/'), false, '普通/URL/file 内嵌绝对路径全部脱敏')
@@ -1726,11 +1721,9 @@ test('#28 rework worker transcript 高频请求触发 429 限流', async () => {
   }
 })
 
-test('#28 rework-2 解释锚点用 item 事件时间而非 decision.createdAt，缺 timestamp 丢弃且严格匹配决策问题', async () => {
-  const decisionAt = Date.now() - 10_000
-  const itemAt = Date.now() - 2_000
+test('#28 rework-3 无时间戳解释：orchestrator/downstream 都返回最新 assistant，question 位置锚点优先，hasMore 如实', async () => {
   const decision: StoredDecision = {
-    decisionId: 'dec-anchor-2',
+    decisionId: 'dec-no-time',
     sessionId: 'chat-root',
     targetChatId: 'chat-pm',
     targetBot: 'PM',
@@ -1738,13 +1731,13 @@ test('#28 rework-2 解释锚点用 item 事件时间而非 decision.createdAt，
     options: [{ label: '全部' }, { label: '部分' }],
     context: '兜底',
     status: 'open',
-    createdAt: decisionAt,
-    updatedAt: decisionAt,
+    createdAt: 1,
+    updatedAt: 2,
   }
   const { worker, target } = await mountChatRuntime({ decisions: [decision], waitForListening: false })
   try {
     target.itemsByBot['bot-orch']!.push({
-      uid: 'item-anchor-2',
+      uid: 'item-no-time',
       number: 21,
       title: '无关标题',
       status: 'needs_you',
@@ -1752,68 +1745,69 @@ test('#28 rework-2 解释锚点用 item 事件时间而非 decision.createdAt，
       chat: { id: 'chat-root' },
       question: { text: '其它问题', decisions: [{ question: '其它？', options: [{ label: 'X' }] }] },
     })
-    ;(target.itemsByBot['bot-orch']!.at(-1) as unknown as { createdAt: number }).createdAt = itemAt
     target.agentReadEntries = [
-      { kind: 'message', role: 'assistant', timestamp: new Date(decisionAt - 1000).toISOString(), text: 'DECISION_BEFORE_NOISE' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(decisionAt + 3000).toISOString(), text: '真正的前置解释' },
-      { kind: 'message', role: 'assistant', text: 'NO_TIMESTAMP_SHOULD_DROP' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(itemAt + 1000).toISOString(), text: 'AFTER_ITEM_NOISE' },
+      { kind: 'message', role: 'assistant', text: 'ORCH_OLD' },
+      { kind: 'message', role: 'assistant', text: 'ORCH_LATEST' },
+      { kind: 'question', text: '选择范围' },
+      { kind: 'message', role: 'assistant', text: 'AFTER_QUESTION' },
     ]
     await worker.request('taskflow.getSnapshot', { refresh: true })
-    const withItem = (await worker.request('taskflow.getNeedsYouContext', {
+    const orchestrator = (await worker.request('taskflow.getNeedsYouContext', {
       chatId: 'chat-root',
-      decisionId: 'dec-anchor-2',
+      decisionId: 'dec-no-time',
+      source: 'orchestrator',
+      limit: 1,
+    })) as { question: { text: string }; explanation: { entries: { markdown: string }[]; hasMore: boolean } }
+    assert.equal(orchestrator.question.text, '选择范围', 'decisionId 不得借用无关 item 问题')
+    assert.deepEqual(orchestrator.explanation.entries.map((entry) => entry.markdown), ['ORCH_LATEST'], 'question 锚点优先取之前的最近解释')
+    assert.equal(orchestrator.explanation.hasMore, true, '锚点前仍有更早解释可展开')
+
+    const downstream = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-no-time',
+      source: 'downstream',
+      limit: 10,
+    })) as { explanation: { sourceChatId: string; entries: { markdown: string }[]; hasMore: boolean } }
+    assert.equal(downstream.explanation.sourceChatId, 'chat-pm')
+    assert.deepEqual(downstream.explanation.entries.map((entry) => entry.markdown), ['ORCH_OLD', 'ORCH_LATEST'])
+    assert.equal(downstream.explanation.hasMore, false)
+
+    const itemOnly = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
       itemNumber: 21,
       source: 'orchestrator',
-      limit: 5,
+      limit: 10,
     })) as { question: { text: string }; explanation: { entries: { markdown: string }[] } }
-    assert.equal(withItem.question.text, '其它问题', '有 itemNumber 时使用目标 item 的实时问题')
-    const joined = withItem.explanation.entries.map((entry) => entry.markdown).join('\n')
-    assert.match(joined, /真正的前置解释/, 'decision 之后、needs-you item 之前的解释必须保留')
-    assert.equal(joined.includes('DECISION_BEFORE_NOISE'), false, 'decision 之前的消息不作为解释')
-    assert.equal(joined.includes('NO_TIMESTAMP_SHOULD_DROP'), false, '缺 timestamp 且在锚点模式下必须丢弃')
-    assert.equal(joined.includes('AFTER_ITEM_NOISE'), false, 'item 之后的消息必须排除')
-
-    const decisionOnly = (await worker.request('taskflow.getNeedsYouContext', {
-      chatId: 'chat-root',
-      decisionId: 'dec-anchor-2',
-      source: 'orchestrator',
-      limit: 5,
-    })) as { question: { text: string } }
-    assert.equal(decisionOnly.question.text, '选择范围', 'decisionId 不得借用无关 item 的问题')
+    assert.equal(itemOnly.question.text, '其它问题')
+    assert.ok(itemOnly.explanation.entries.length > 0, 'item-only 且无时间戳仍返回最新解释')
   } finally {
     await worker.deactivate()
   }
 })
 
-test('#28 rework-2 item-only needs-you 使用自身 createdAt 锚点并排除之后消息', async () => {
-  const itemAt = Date.now() - 5_000
+test('#28 rework-3 无时间戳时 limit 可展开更早解释，100 上限后 hasMore=false', async () => {
   const { worker, target } = await mountChatRuntime({ decisions: [], waitForListening: false })
   try {
-    target.itemsByBot['bot-orch']!.push({
-      uid: 'item-only',
-      number: 31,
-      title: '仅 item 拍板',
-      status: 'needs_you',
-      version: 1,
-      chat: { id: 'chat-root' },
-      question: { text: '仅 item 问题', decisions: [{ question: '？', options: [{ label: 'A' }] }] },
-    })
-    ;(target.itemsByBot['bot-orch']!.at(-1) as unknown as { createdAt: number }).createdAt = itemAt
-    target.agentReadEntries = [
-      { kind: 'message', role: 'assistant', timestamp: new Date(itemAt - 1000).toISOString(), text: 'item 前置解释' },
-      { kind: 'message', role: 'assistant', timestamp: new Date(itemAt + 1000).toISOString(), text: 'ITEM_AFTER_NOISE' },
-    ]
+    target.agentReadEntries = Array.from({ length: 60 }, (_, index) => ({
+      kind: 'message',
+      role: 'assistant',
+      text: `历史解释 ${index}`,
+    }))
     await worker.request('taskflow.getSnapshot', { refresh: true })
-    const context = (await worker.request('taskflow.getNeedsYouContext', {
+    const small = (await worker.request('taskflow.getNeedsYouContext', {
       chatId: 'chat-root',
-      itemNumber: 31,
       source: 'orchestrator',
-      limit: 5,
-    })) as { explanation: { entries: { markdown: string }[] } }
-    const joined = context.explanation.entries.map((entry) => entry.markdown).join('\n')
-    assert.match(joined, /item 前置解释/)
-    assert.equal(joined.includes('ITEM_AFTER_NOISE'), false)
+      limit: 2,
+    })) as { explanation: { entries: { markdown: string }[]; hasMore: boolean } }
+    assert.deepEqual(small.explanation.entries.map((entry) => entry.markdown), ['历史解释 58', '历史解释 59'])
+    assert.equal(small.explanation.hasMore, true)
+    const atCap = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      source: 'orchestrator',
+      limit: 100,
+    })) as { explanation: { entries: unknown[]; hasMore: boolean } }
+    assert.equal(atCap.explanation.entries.length, 60)
+    assert.equal(atCap.explanation.hasMore, false)
   } finally {
     await worker.deactivate()
   }
@@ -1822,6 +1816,35 @@ test('#28 rework-2 item-only needs-you 使用自身 createdAt 锚点并排除之
 test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不耗限流额度、entries 按 limit 截断', async () => {
   let reads = 0
   const { worker, target, port } = await mountChatRuntime({
+    prepareState(state) {
+      state.workers.push(
+        {
+          dispatchId: 'ctx_keep',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'wt-pm::/repo/.worktrees/pm',
+          terminal: 'term-keep',
+        },
+        {
+          dispatchId: 'ctx_other',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'pi',
+          workspace: 'wt-other::/repo/.worktrees/other',
+        },
+      )
+      state.workerDetails.ctx_keep = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
+      state.workerDetails.ctx_other = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-other' }] } }
+      state.itemsByBot['bot-pm']!.push({
+        uid: 'item-keep',
+        number: 9,
+        title: '保持可见',
+        status: 'in_progress',
+        chat: { id: 'chat-pm' },
+        links: [{ kind: 'dispatch', ref: 'ctx_keep' }],
+      })
+    },
     workerRead: async () => {
       reads += 1
       return {
@@ -1836,12 +1859,16 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
     },
   })
   try {
-    target.workers[0]!.state = 'succeeded'
-    target.workers[0]!.liveness = 'exited'
+    const completedWorker = target.workers[0] as { state: string; liveness: string }
+    completedWorker.state = 'succeeded'
+    completedWorker.liveness = 'exited'
     await worker.request('taskflow.getSnapshot', { refresh: true })
     const completed = await request(port, '/api/worker/ctx_pm/transcript?limit=10')
-    assert.equal(completed.status, 200, '完成态 worker 的 transcript 仍可读')
+    assert.equal(completed.status, 200, '同 board 可见 worktree 的完成态 worker 仍可读')
     assert.equal(reads, 1)
+    const otherBoard = await request(port, '/api/worker/ctx_other/transcript?limit=10')
+    assert.equal(otherBoard.status, 404, '其他 board/worktree 的完成态 worker 必须 404')
+    assert.equal(reads, 1, '负向请求不触发 worker-read')
 
     for (let index = 0; index < 30; index += 1) {
       const unknown = await request(port, `/api/worker/not-on-board-${index}/transcript`)
@@ -1864,4 +1891,18 @@ test('#28 rework-2 avatar data URL 校验：非图片 MIME 与非法 base64 均�
   assert.equal(parseImageAvatarDataUrl('data:text/plain;base64,aGVsbG8='), null, '非 image/* MIME 拒绝')
   assert.equal(parseImageAvatarDataUrl('data:image/png;base64,not base64!'), null, '非法 base64 拒绝')
   assert.equal(parseImageAvatarDataUrl('not-a-data-url'), null)
+})
+
+test('#28 rework-3 端点级头像校验：非图片 data URL 请求 /api/avatar/:botId 返回 404', async () => {
+  const { worker, port } = await mountChatRuntime({
+    avatarDataUrl: (botId) => (botId === 'bot-orch' ? 'data:text/plain;base64,aGVsbG8=' : null),
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const response = await request(port, '/api/avatar/bot-orch')
+    assert.equal(response.status, 404)
+    assert.equal((response.json() as { error: string }).error, 'avatar_not_found')
+  } finally {
+    await worker.deactivate()
+  }
 })
