@@ -1,0 +1,189 @@
+{
+  "name": "task-flow-mobile-markdown-render-light",
+  "description": "手机网页版任务详情对话的 Markdown 渲染（亮色 390×844，并下探 360×800）：助手回复渲染标题、有序列表、行内代码、围栏代码块、引用、GFM 表格与安全链接，原始 <script> 字符如实显示为文本；工具折叠胶囊保留；明暗对比度与证据链；两种窄屏下页面整体零横向溢出，仅代码块/表格内部横向滚动。运行于 preview（/mobile/）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开含 Markdown 助手回复的详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&lane=in_progress&open=detail",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".detail-scroll"
+      }
+    },
+    {
+      "name": "等待详情与对话加载",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "详情标题正确",
+      "action": "assert",
+      "expect": {
+        "text": "实现 OAuth2 登录与会话刷新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "工具折叠胶囊仍保留",
+      "action": "assert",
+      "expect": {
+        "visible": ".tool-pill"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "助手 Markdown 标题渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble .md-h2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "标题文本可见",
+      "action": "assert",
+      "expect": {
+        "text": "断点续传实现方案"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "有序列表渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble .md-oll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "行内代码渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble .md-code-inline"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "行内代码内容正确",
+      "action": "assert",
+      "expect": {
+        "text": "If-Match"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "围栏代码块渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble .md-codeblock"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "引用块渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble .md-quote"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "GFM 表格渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble .md-table"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "表格包裹横向滚动容器",
+      "action": "assert",
+      "expect": {
+        "visible": ".md-table-wrap"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "安全链接渲染为可点击 a",
+      "action": "assert",
+      "expect": {
+        "visible": ".chat-bubble a.md-link"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "安全链接文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "断点续传规范"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "裸 https 链接文本可见",
+      "action": "assert",
+      "expect": {
+        "text": "https://example.com/docs/retry"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "原始 script 字符如实显示为文本",
+      "action": "assert",
+      "expect": {
+        "text": "<script>alert(1)</script>"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "读取安全链接属性（href/target/rel）",
+      "action": "read",
+      "target": ".chat-bubble a.md-link[href*=specs]",
+      "screenshot": "none"
+    },
+    {
+      "name": "390×844 Markdown 渲染整屏截图",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "contrast"
+      ],
+      "screenshot": "viewport"
+    },
+    {
+      "name": "下探至 360×800",
+      "action": "viewport",
+      "viewport": {
+        "width": 360,
+        "height": 800
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待窄屏重排",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "360×800 无横向溢出/无报错/对比度达标",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "contrast"
+      ],
+      "screenshot": "viewport"
+    }
+  ]
+}

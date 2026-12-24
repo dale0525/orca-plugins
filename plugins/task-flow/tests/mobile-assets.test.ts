@@ -73,6 +73,7 @@ test('service worker uses the versioned cache, precaches the shell and keeps /ap
   const sw = read('sw.js')
   assert.match(sw, /taskflow-shell-__TASK_FLOW_VERSION__/)
   assert.match(sw, /'\/app\.js'/)
+  assert.match(sw, /'\/mobile\/markdown\.js'/, 'the markdown renderer is precached with the shell')
   assert.match(sw, /'\/app\.css'/)
   assert.match(sw, /'\/manifest\.webmanifest'/)
   assert.match(sw, /'\/icons\/icon-192\.png'/)

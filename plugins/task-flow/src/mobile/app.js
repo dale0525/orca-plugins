@@ -1,5 +1,6 @@
 // Task Flow mobile PWA. Pure ES module, no dependencies, talks only to same-origin /api/*.
 // One component set serves light/dark; all colours come from app.css tokens.
+import { renderMarkdown } from '/mobile/markdown.js'
 
 const LANES = ['unassigned', 'in_progress', 'needs_confirm', 'blocked', 'done']
 const LANE_TITLES = {
@@ -1221,7 +1222,7 @@ function renderDecisionZone() {
 }
 
 function formatMessageText(text) {
-  return esc(text).replace(/\[(?:image|图片)\]/g, '<span class="img-placeholder">[图片]</span>')
+  return renderMarkdown(text)
 }
 
 function chatListHtml() {

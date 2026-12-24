@@ -4,7 +4,14 @@
 
 0.5.10 落地**收尾安全护栏与 UX 优化**：主 worktree 禁删硬护栏、幽灵 / 非 Git / 超 24 个 worktree 全量探测放行、0-worktree 与干净子 worktree 收尾选择、「完成收尾」loading 防重与「已完成」动态分页；并完成首轮评审加固——严格区分 `EACCES` 探测失败与已确认非 Git、主 worktree + 非 Git 混合场景仍强制降级档位 A、`> 24` worktree 的收尾复检不截断尾部、每按钮独立 spinner、滚动近底 O(1) 守卫与筛选变更重置分页。
 
-0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。
+0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。
+
+## 0.8.1 · 手机网页版聊天安全 Markdown 渲染
+
+- **安全 Markdown 渲染器**：新增 `markdown.js` 纯 JS 无依赖渲染器，替换聊天气泡的纯文本转义；输出经单一 `escapeHtml` 收口，链接先过 `http`/`https`/`mailto` 协议白名单再属性转义，其余降级为惰性文本，整体 XSS fail-closed；可渲染标题、粗/斜/删除线、行内与围栏代码、嵌套列表与任务项、引用、GFM 表格、分割线、`[text](url)` 与裸链接。
+- **气泡布局与主题**：代码块/表格在气泡内部横向滚动、气泡 `min-width:0` 防止撑破单列泳道；补齐明暗两套 Markdown token。
+- **PWA/SW 与静态服务**：`sw.js` 壳缓存与 `web-server.ts` 静态表登记 `/mobile/markdown.js`，离线可用。
+- **Preview 与验收**：新增明暗两条 `.ux-audit` 移动剧本 `task-flow-mobile-markdown-render*.json`。
 
 ## 0.8.0 · 手机网页版看板（PWA）
 

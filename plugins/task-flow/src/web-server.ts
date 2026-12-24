@@ -130,6 +130,7 @@ export function planMobileListenPort(
 const STATIC_FILES: Record<string, string> = {
   '/': 'index.html',
   '/app.js': 'app.js',
+  '/mobile/markdown.js': 'markdown.js',
   '/app.css': 'app.css',
   '/manifest.webmanifest': 'manifest.webmanifest',
   '/sw.js': 'sw.js',

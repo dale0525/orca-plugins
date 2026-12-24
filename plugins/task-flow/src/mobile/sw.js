@@ -4,6 +4,7 @@ const CACHE_NAME = 'taskflow-shell-__TASK_FLOW_VERSION__'
 const SHELL = [
   '/',
   '/app.js',
+  '/mobile/markdown.js',
   '/app.css',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
