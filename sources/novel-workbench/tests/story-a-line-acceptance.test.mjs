@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -28,7 +28,7 @@ import {
 } from '../../../plugins/novel-workbench/runtime/core/src/story-summary.mjs'
 import { validateRecord } from '../../../plugins/novel-workbench/runtime/core/src/story-validate.mjs'
 import { PATHS } from '../../../plugins/novel-workbench/runtime/core/src/story-schema.mjs'
-import { parseDocumentFrontmatter, parseYaml, splitFrontmatter } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
+import { parseYaml } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
 
 const SCAFFOLD = '/api/novel/scaffold'
 const CHAPTERS = '/api/novel/chapters'
@@ -102,6 +102,20 @@ async function assertScaffoldValidates(root, projectPath) {
   return loaded
 }
 
+/** Create one chapter through the real chapter route (preview + apply). */
+async function createChapter(call, projectPath, title = '序章') {
+  const query = `?project_path=${encodeURIComponent(projectPath)}`
+  const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title })
+  assert.equal(preview.status, 200, JSON.stringify(preview.json))
+  const applied = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, {
+    title,
+    confirm_token: preview.json.confirm_token,
+  })
+  assert.equal(applied.status, 200, JSON.stringify(applied.json))
+  assert.equal(applied.json.status, 'written')
+  return applied.json.chapter
+}
+
 test('a scaffolded work passes every static check, in both volume modes', async () => {
   await withWorkspace(async ({ root, call }) => {
     // Flat is the default and must be a legal terminal state.
@@ -110,20 +124,25 @@ test('a scaffolded work passes every static check, in both volume modes', async 
     assert.equal(flat.json.firstChapter.volumeId, null)
     const flatLoaded = await assertScaffoldValidates(root, 'works/flat-work')
     assert.equal(flatLoaded.snapshot.blueprint.volumes.length, 0)
-    assert.equal(flatLoaded.snapshot.chapters[0].volume_id, null)
+    assert.deepEqual(flatLoaded.snapshot.chapters, [], 'the scaffold writes no seed chapter')
+    assert.deepEqual(readdirSync(join(root, 'works/flat-work/01_novel/chapters')), [], 'chapters stays an empty directory')
 
-    // Multi-volume must also be clean, with the seed chapter homed in volume 1.
+    // Multi-volume must also be clean, with no seed chapter pre-assigned to a volume.
     const multi = await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'multi-work', volumes: 3 })
     assert.equal(multi.status, 201)
     const multiLoaded = await assertScaffoldValidates(root, 'works/multi-work')
     assert.equal(multiLoaded.snapshot.blueprint.volumes.length, 3)
-    assert.equal(multiLoaded.snapshot.chapters[0].volume_id, 'vol_part_1')
+    assert.deepEqual(multiLoaded.snapshot.chapters, [], 'volumes alone do not fabricate a chapter')
   })
 })
 
-test('a scaffolded chapter is in a legal summary state, and never an error', async () => {
+test('a chapter created after scaffolding starts in a legal summary state', async () => {
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'summary-work' })
+    const empty = await assertScaffoldValidates(root, 'works/summary-work')
+    assert.equal(empty.snapshot.chapters.length, 0, 'scaffolding alone creates no chapter')
+
+    await createChapter(call, 'works/summary-work', '序章')
     const loaded = await assertScaffoldValidates(root, 'works/summary-work')
     const seed = loaded.snapshot.chapters[0]
 
@@ -149,6 +168,7 @@ test('a summary can be driven empty -> generated -> reviewed, and only a human m
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'lifecycle' })
     const projectPath = 'works/lifecycle'
+    await createChapter(call, projectPath, '序章')
     const chapterRel = '01_novel/chapters/chapter_001_序章.md'
     const workspaceRel = `${projectPath}/${chapterRel}`
 
@@ -233,6 +253,7 @@ test('create, reorder, move, delete leave ids stable and ordinals contiguous', a
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'arrange', volumes: 2 })
     const projectPath = 'works/arrange'
     const query = `?project_path=${encodeURIComponent(projectPath)}`
+    await createChapter(call, projectPath, '序章')
 
     for (const title of ['第二章', '第三章']) {
       const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title })
@@ -346,7 +367,7 @@ test('a hot request opens no file, and an external edit is picked up', async () 
   })
 })
 
-test('every generated file is valid YAML and every chapter file keeps its body', async () => {
+test('every generated file is valid YAML and 01_novel/chapters stays empty', async () => {
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'wellformed', volumes: 2 })
     const projectPath = 'works/wellformed'
@@ -369,13 +390,11 @@ test('every generated file is valid YAML and every chapter file keeps its body',
       )
     }
 
-    // The seed chapter keeps its prose body and its frontmatter split.
-    const seed = parseDocumentFrontmatter(
-      readFileSync(join(root, projectPath, '01_novel/chapters/chapter_001_序章.md'), 'utf8'),
+    // No seed chapter file is written; only the empty skeleton directory remains.
+    assert.deepEqual(
+      readdirSync(join(root, projectPath, '01_novel/chapters')),
+      [],
+      'the scaffold must not generate a seed chapter file',
     )
-    assert.equal(seed.ok, true)
-    assert.equal(seed.frontmatter.summary_status, 'empty')
-    assert.match(seed.body, /# 序章/)
-    assert.equal(splitFrontmatter(readFileSync(join(root, projectPath, '01_novel/chapters/chapter_001_序章.md'), 'utf8')).hasFrontmatter, true)
   })
 })

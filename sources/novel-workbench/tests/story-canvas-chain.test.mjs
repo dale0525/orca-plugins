@@ -249,7 +249,6 @@ async function withWorkspace(run) {
 async function buildWork(root) {
   const projectPath = 'works/chain'
   scaffoldWork({ workspaceRoot: root, slug: 'chain', title: '链路验证作品', volumes: 2 })
-  rmSync(join(root, projectPath, PATHS.chaptersDir, 'chapter_001_序章.md'), { force: true })
 
   await authorChapter(root, projectPath, {
     title: '高楼新令',
@@ -438,6 +437,15 @@ test('the settings counts are derived from the real assets', async () => {
 test('a lone chapter produces no edges and no volume when the work is Flat', async () => {
   await withWorkspace(async ({ root, catalog }) => {
     scaffoldWork({ workspaceRoot: root, slug: 'flat', title: '扁平链路' })
+    await authorChapter(root, 'works/flat', {
+      title: '序章',
+      ordinal: 1,
+      volumeId: null,
+      body: '示例甲在交接日拒绝继续背锅，带着证据离开。',
+      summary: '示例甲在交接日拒绝继续背锅并保留证据。',
+      status: 'empty',
+      events: {},
+    })
     const data = await catalog()
     const record = data.projects.find((entry) => entry.path === 'works/flat')
     assert.ok(record)

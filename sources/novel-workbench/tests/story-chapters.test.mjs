@@ -87,6 +87,11 @@ test('a created chapter is valid V2 with summary_status empty and ordinal = max 
   assert.equal(plan.write.frontmatterData.volume_id, 'vol_part_1')
   assert.equal(plan.write.frontmatterData.summary_status, 'empty')
   assert.equal(plan.write.frontmatterData.summary, '')
+  assert.deepEqual(Object.keys(plan.write.frontmatterData.story_events).sort(), [
+    'character_state_changes', 'context', 'continuity_updates', 'domain_state',
+    'entities_active', 'foreshadowing', 'locations_active', 'open_threads',
+    'plot_notes', 'relationship_changes', 'resources_changed', 'state_changes',
+  ].sort(), 'the new-chapter template keeps every story_events key with its empty type')
   assert.equal(plan.write.isNew, true)
   assert.equal(plan.write.path, '01_novel/chapters/chapter_003_高楼新令.md')
 

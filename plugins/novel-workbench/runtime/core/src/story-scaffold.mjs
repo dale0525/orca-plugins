@@ -5,9 +5,10 @@
  * attaches a hard automation contract to it:
  *
  *   1. every generated YAML passes its own V2 static validation;
- *   2. the seed chapter's frontmatter is complete, with
- *      `summary_status: empty` — the R12 state that breaks the create/Schema
- *      deadlock;
+ *   2. no seed chapter is written: `01_novel/chapters/` is created only as an
+ *      empty skeleton directory. New chapters are created through the chapter
+ *      route, whose template carries `summary_status: empty` — the R12 state
+ *      that breaks the create/Schema deadlock;
  *   3. the default volume mode is Flat: `volumes: []` and `volume_id: null`.
  *      A `--volumes <n>` preset is opt-in; the scaffold never guesses a length;
  *   4. it is idempotent: existing files are never overwritten, only missing
@@ -27,7 +28,7 @@ import { dirname, join, resolve, sep } from 'node:path'
 
 import { PATHS, SCHEMA_IDS, SPECS } from './story-schema.mjs'
 import { validateRecord, validateId } from './story-validate.mjs'
-import { parseYaml, parseDocumentFrontmatter } from './story-yaml.mjs'
+import { parseYaml } from './story-yaml.mjs'
 
 /** Directory skeleton that is created even when it holds no file yet. */
 const SCAFFOLD_DIRECTORIES = [
@@ -348,44 +349,6 @@ function foreshadowingYaml(record) {
   return `${lines.join('\n')}\n`
 }
 
-/**
- * The seed chapter, in the standard V2 template.
- * Every `story_events` key is present with its correct empty type, so the file
- * validates without the author touching it.
- */
-function seedChapter({ id, ordinal, volumeId, title, followGoal = '' }) {
-  const volumeValue = volumeId === null ? 'null' : volumeId
-  return `---
-schema: ${SCHEMA_IDS.chapter}
-id: ${id}
-ordinal: ${ordinal}
-volume_id: ${volumeValue}
-title: ${yamlQuote(title)}
-word_count: 0
-summary: ""
-summary_status: empty
-follow_goal: ${yamlQuote(followGoal)}
-
-story_events:
-  entities_active: []
-  locations_active: []
-  state_changes: []
-  character_state_changes: {}
-  relationship_changes: []
-  domain_state: {}
-  resources_changed: []
-  open_threads: []
-  continuity_updates: []
-  foreshadowing: []
-  plot_notes: []
-  context: ""
----
-
-# ${title}
-
-`
-}
-
 function screenplayPlanMarkdown({ title }) {
   return `# ${title} · 剧本改编总规划
 
@@ -431,9 +394,9 @@ function historyReadmeMarkdown() {
 
 /**
  * Build the volume preset for `--volumes <n>`.
- * Volume 1 is `active` (it owns the seed chapter); later volumes are `planned`
+ * Volume 1 is `active` as the starting volume; later volumes are `planned`
  * because an outline-only volume may hold no chapters — the
- * "纲先于文" case — while an `active` volume must not be empty.
+ * "纲先于文" case.
  * @param {number} count - requested volume count.
  * @returns {Array<object>} volume records.
  */
@@ -552,10 +515,8 @@ export function scaffoldWork(options) {
       : []
 
   const firstChapterTitle = firstChapter?.title || '序章'
-  const firstChapterFollowGoal = firstChapter?.follow_goal || ''
   const firstChapterId = chapterIdForOrdinal(1)
   const firstChapterVolumeId = volumes.length > 0 ? volumes[0].id : null
-  const firstChapterFileName = chapterFileName(firstChapterId, firstChapterTitle)
 
   // Generate file contents
   const projectContent = projectYaml({ projectId, aspectRatio, videoOrientation, defaultEngine })
@@ -567,13 +528,6 @@ export function scaffoldWork(options) {
   const screenplayPlanContent = screenplayPlanMarkdown({ title: bookTitle })
   const productionReadmeContent = productionReadmeMarkdown()
   const historyReadmeContent = historyReadmeMarkdown()
-  const seedChapterContent = seedChapter({
-    id: firstChapterId,
-    ordinal: 1,
-    volumeId: firstChapterVolumeId,
-    title: firstChapterTitle,
-    followGoal: firstChapterFollowGoal,
-  })
 
   let protagonistRecord = null
   let protagonistContent = null
@@ -654,7 +608,6 @@ export function scaffoldWork(options) {
     { spec: 'world', content: worldContent },
     { spec: 'relations', content: relationsContent },
     { spec: 'blueprint', content: blueprintContent },
-    { spec: 'chapter', content: seedChapterContent, isChapter: true },
   ]
   if (protagonistRecord) pendingValidations.push({ spec: 'character', content: protagonistContent, id: protagonistId })
   if (itemRecord) pendingValidations.push({ spec: 'item', content: itemContent, id: itemId })
@@ -663,22 +616,12 @@ export function scaffoldWork(options) {
 
   const validationErrors = []
   for (const item of pendingValidations) {
-    let data
-    if (item.isChapter) {
-      const parsed = parseDocumentFrontmatter(item.content)
-      if (!parsed.ok) {
-        validationErrors.push({ code: 'yaml_parse_error', severity: 'error', message: 'seed chapter frontmatter parse error' })
-        continue
-      }
-      data = parsed.frontmatter
-    } else {
-      const parsed = parseYaml(item.content)
-      if (!parsed.ok) {
-        validationErrors.push({ code: 'yaml_parse_error', severity: 'error', message: `${item.spec} parse error` })
-        continue
-      }
-      data = parsed.value
+    const parsed = parseYaml(item.content)
+    if (!parsed.ok) {
+      validationErrors.push({ code: 'yaml_parse_error', severity: 'error', message: `${item.spec} parse error` })
+      continue
     }
+    const data = parsed.value
     const issues = validateRecord(item.spec, data)
     for (const issue of issues) {
       if (issue.severity === 'error') validationErrors.push(issue)
@@ -726,15 +669,6 @@ export function scaffoldWork(options) {
     created.push(`${projectPath}/${relativePath}`)
   }
 
-  // The seed chapter's allocation must be recorded, or its id is not
-  // protected. Without this, deleting the seed chapter externally and creating a
-  // new one re-issues `chapter_001`, because both the live set and the audit log
-  // would be empty — the scaffold would hand out the one id it can no longer see.
-  writeIfAbsent(
-    `${PATHS.historyDir}/chapter-allocations.jsonl`,
-    `${JSON.stringify({ id: firstChapterId, event: 'created', ordinal: 1, recorded_at: new Date().toISOString() })}\n`,
-  )
-
   writeIfAbsent(PATHS.project, projectContent)
   writeIfAbsent(PATHS.book, bookContent)
   writeIfAbsent(PATHS.world, worldContent)
@@ -744,7 +678,6 @@ export function scaffoldWork(options) {
   writeIfAbsent(PATHS.screenplayPlan, screenplayPlanContent)
   writeIfAbsent(PATHS.productionReadme, productionReadmeContent)
   writeIfAbsent(`${PATHS.historyDir}/README.md`, historyReadmeContent)
-  writeIfAbsent(`${PATHS.chaptersDir}/${firstChapterFileName}`, seedChapterContent)
 
   if (protagonistRecord) {
     writeIfAbsent(`canon/entities/${protagonistId}.yaml`, protagonistContent)
@@ -771,7 +704,7 @@ export function scaffoldWork(options) {
       ordinal: 1,
       title: firstChapterTitle,
       volumeId: firstChapterVolumeId,
-      path: `${projectPath}/${PATHS.chaptersDir}/${firstChapterFileName}`,
+      path: `${projectPath}/${PATHS.chaptersDir}/${chapterFileName(firstChapterId, firstChapterTitle)}`,
     },
   }
 }

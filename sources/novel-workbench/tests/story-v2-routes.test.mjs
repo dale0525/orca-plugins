@@ -8,7 +8,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -84,6 +84,20 @@ const SCAFFOLD = '/api/novel/scaffold'
 const STORY_LINT = '/api/novel/story-lint'
 const CHAPTERS = '/api/novel/chapters'
 
+/** Create a chapter through the real route (preview + apply). */
+async function addChapter(call, projectPath, title) {
+  const query = `?project_path=${encodeURIComponent(projectPath)}`
+  const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title })
+  assert.equal(preview.status, 200, JSON.stringify(preview.json))
+  const applied = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, {
+    title,
+    confirm_token: preview.json.confirm_token,
+  })
+  assert.equal(applied.status, 200, JSON.stringify(applied.json))
+  assert.equal(applied.json.status, 'written')
+  return applied
+}
+
 test('POST /scaffold creates a compliant Flat work through the real transport', async () => {
   await withWorkspace(async ({ root, call }) => {
     const created = await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'demo', title: '示例作品' })
@@ -99,15 +113,16 @@ test('POST /scaffold creates a compliant Flat work through the real transport', 
       'works/demo/canon/relations.yaml',
       'works/demo/01_novel/outlines/blueprint.yaml',
       'works/demo/03_production/voices/bindings.yaml',
-      'works/demo/01_novel/chapters/chapter_001_序章.md',
     ]) {
       assert.equal(existsSync(join(root, relative)), true, `${relative} must exist`)
     }
 
-    // The seed chapter is created with the R12 `empty` summary state.
-    const chapter = readFileSync(join(root, 'works/demo/01_novel/chapters/chapter_001_序章.md'), 'utf8')
-    assert.match(chapter, /summary_status: empty/)
-    assert.match(chapter, /volume_id: null/)
+    // The chapters skeleton stays an empty directory; no seed chapter is written.
+    assert.deepEqual(
+      readdirSync(join(root, 'works/demo/01_novel/chapters')),
+      [],
+      'scaffold must not generate an empty seed chapter',
+    )
   })
 })
 
@@ -145,6 +160,7 @@ test('the chapter cycle: create, list, reorder, move, delete — all two-phase',
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'cycle', volumes: 2 })
     const project = 'works/cycle'
     const query = `?project_path=${encodeURIComponent(project)}`
+    await addChapter(call, project, '序章')
 
     // ── create ────────────────────────────────────────────────────────────────
     const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '高楼新令' })
@@ -239,6 +255,7 @@ test('a deleted chapter id is never reissued', async () => {
   await withWorkspace(async ({ call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'reuse' })
     const query = `?project_path=${encodeURIComponent('works/reuse')}`
+    await addChapter(call, 'works/reuse', '序章')
 
     const first = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章' })
     await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章', confirm_token: first.json.confirm_token })
@@ -261,6 +278,7 @@ test('a delete of a chapter referenced by a scene requires explicit confirmation
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'refs' })
     const query = `?project_path=${encodeURIComponent('works/refs')}`
+    await addChapter(call, 'works/refs', '序章')
 
     // Author a scene that references chapter_001.
     const scenesDir = join(root, 'works/refs/02_screenplay/episodes/ep_001/scenes')
@@ -306,6 +324,7 @@ test('compact repairs an ordinal gap left by an external delete', async () => {
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'gap' })
     const query = `?project_path=${encodeURIComponent('works/gap')}`
+    await addChapter(call, 'works/gap', '序章')
     for (const title of ['第二章', '第三章']) {
       const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title })
       await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title, confirm_token: preview.json.confirm_token })
@@ -336,6 +355,7 @@ test('reorder rejects an incomplete id list instead of guessing', async () => {
   await withWorkspace(async ({ call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'bad' })
     const query = `?project_path=${encodeURIComponent('works/bad')}`
+    await addChapter(call, 'works/bad', '序章')
     const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章' })
     await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章', confirm_token: preview.json.confirm_token })
 
@@ -358,6 +378,7 @@ test('the reorder write preserves the prose body byte for byte', async () => {
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'prose' })
     const query = `?project_path=${encodeURIComponent('works/prose')}`
+    await addChapter(call, 'works/prose', '序章')
     const second = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章' })
     await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章', confirm_token: second.json.confirm_token })
 
@@ -388,6 +409,7 @@ test('sorting truth: the catalogue orders by ordinal even when file names disagr
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'order' })
     const query = `?project_path=${encodeURIComponent('works/order')}`
+    await addChapter(call, 'works/order', '序章')
 
     // Create two more chapters, then deliberately give every file a name whose
     // sort order contradicts its ordinal. If anything in the catalogue still
@@ -450,7 +472,7 @@ test('a failed create does not write an allocation record', async () => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'audit' })
     const query = `?project_path=${encodeURIComponent('works/audit')}`
     const logPath = join(root, 'works/audit/.novel-workbench/history/chapter-allocations.jsonl')
-    const before = readFileSync(logPath, 'utf8')
+    assert.equal(existsSync(logPath), false, 'the scaffold itself consumes no chapter id')
 
     // Occupy the target path with a *file*, so `createIfAbsent` reports
     // `already_exists` and the batch returns a failure. A directory would make the
@@ -471,8 +493,8 @@ test('a failed create does not write an allocation record', async () => {
     rmSync(blockedPath, { force: true })
 
     assert.equal(
-      readFileSync(logPath, 'utf8'),
-      before,
+      existsSync(logPath),
+      false,
       'a failed create must not append an allocation record, which would both falsify the log and burn an id',
     )
   })
@@ -482,6 +504,7 @@ test('a successful delete records the deletion', async () => {
   await withWorkspace(async ({ root, call }) => {
     await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'audit-ok' })
     const query = `?project_path=${encodeURIComponent('works/audit-ok')}`
+    await addChapter(call, 'works/audit-ok', '序章')
     const preview = await call(CHAPTERS, 'DELETE', `${CHAPTERS}${query}&chapter_id=chapter_001`)
     assert.equal(preview.json.confirmation_required ?? preview.json.confirmation_required, true)
     const applied = await call(
@@ -515,14 +538,14 @@ test('after a chapter is created, the ledger projection equals a full rebuild', 
     // Warm the incremental path, then add a chapter through the real route.
     const indexer = createWorkIndexer({ persistLedger: false })
     const before = await indexer.get({ absoluteProject: absolute, projectPath })
-    assert.equal(before.index.ledger.statistics.chapter_count, 1)
+    assert.equal(before.index.ledger.statistics.chapter_count, 0)
 
-    const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章' })
-    await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第二章', confirm_token: preview.json.confirm_token })
+    const preview = await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第一章' })
+    await call(CHAPTERS, 'POST', `${CHAPTERS}${query}`, { title: '第一章', confirm_token: preview.json.confirm_token })
 
     const incremental = await indexer.get({ absoluteProject: absolute, projectPath })
     assert.equal(incremental.reused, false, 'the write invalidated the cache')
-    assert.equal(incremental.index.ledger.statistics.chapter_count, 2)
+    assert.equal(incremental.index.ledger.statistics.chapter_count, 1)
 
     // A cold full rebuild of the same tree must agree with the incremental
     // result. `ledgerFromLoaded` is the production rebuild path, so this compares
@@ -575,7 +598,7 @@ test('a schema or builder version mismatch forces a safe rebuild', async () => {
     // damaged/stale cache rebuilds and is repaired in place.
     writeFileSync(join(absolute, '.novel-workbench/cache/story-ledger.v2.json'), JSON.stringify({ schema_version: 1 }), 'utf8')
     const recovered = await createWorkIndexer({ persistLedger: true }).get({ absoluteProject: absolute, projectPath })
-    assert.equal(recovered.index.ledger.statistics.chapter_count, 1)
+    assert.equal(recovered.index.ledger.statistics.chapter_count, 0)
   })
 })
 

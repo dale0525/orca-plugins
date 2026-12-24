@@ -14,7 +14,7 @@ import { test } from 'node:test'
 
 import { PATHS, SCHEMA_IDS } from '../../../plugins/novel-workbench/runtime/core/src/story-schema.mjs'
 import { validateRecord, validateId } from '../../../plugins/novel-workbench/runtime/core/src/story-validate.mjs'
-import { parseYaml, parseDocumentFrontmatter } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
+import { parseYaml } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
 import { buildLedger } from '../../../plugins/novel-workbench/runtime/core/src/story-ledger.mjs'
 import { scaffoldWork } from '../../../plugins/novel-workbench/runtime/core/src/story-scaffold.mjs'
 
@@ -148,7 +148,6 @@ test('rich scaffold produces full assets and passes all static validations with 
       'canon/entities/item_sky_mirror.yaml',
       'canon/entities/art_nine_turn.yaml',
       'canon/foreshadowing/fs_grand_mirror_origin.yaml',
-      '01_novel/chapters/chapter_001_开局破庙.md',
     ]
     for (const file of expectedFiles) {
       assert.equal(existsSync(join(root, projectPath, file)), true, `${file} must exist`)
@@ -200,12 +199,11 @@ test('rich scaffold produces full assets and passes all static validations with 
     assert.equal(foreshadowing.category, 'mystery')
     assert.equal(foreshadowing.declared_not_planted, true)
 
-    const chapterContent = readFileSync(join(root, `${projectPath}/01_novel/chapters/chapter_001_开局破庙.md`), 'utf8')
-    const chapterParsed = parseDocumentFrontmatter(chapterContent)
-    assert.equal(chapterParsed.ok, true)
-    assert.deepEqual(validateRecord('chapter', chapterParsed.frontmatter).filter((i) => i.severity === 'error'), [])
-    assert.equal(chapterParsed.frontmatter.title, '开局破庙')
-    assert.equal(chapterParsed.frontmatter.follow_goal, '通过暴雨中的杀机建立强烈的生存危机感')
+    assert.deepEqual(
+      readdirSync(join(root, projectPath, '01_novel', 'chapters')),
+      [],
+      'the scaffold leaves 01_novel/chapters empty instead of writing a seed chapter',
+    )
 
     // 3. Ledger verification: grand hook declared_not_planted produces no unplanted_undeclared
     const ledger = buildLedger({
@@ -216,7 +214,7 @@ test('rich scaffold produces full assets and passes all static validations with 
       relations: { relations: [] },
       foreshadowing: [foreshadowing],
       blueprint,
-      chapters: [{ id: 'chapter_001', ordinal: 1, volume_id: 'vol_part_1', title: '开局破庙', word_count: 0, summary: '', summary_status: 'empty', story_events: {} }],
+      chapters: [],
     })
     assert.deepEqual(ledger.diagnostics.unplanted_undeclared, [])
     assert.equal(ledger.statistics.item_count, 1)

@@ -7,14 +7,14 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 import { PATHS, SCHEMA_IDS } from '../../../plugins/novel-workbench/runtime/core/src/story-schema.mjs'
-import { validateRecord, validateId } from '../../../plugins/novel-workbench/runtime/core/src/story-validate.mjs'
-import { parseYaml, parseDocumentFrontmatter } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
+import { validateRecord } from '../../../plugins/novel-workbench/runtime/core/src/story-validate.mjs'
+import { parseYaml } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
 import { allocateChapterId } from '../../../plugins/novel-workbench/runtime/core/src/story-chapters.mjs'
 import {
   chapterFileName,
@@ -101,60 +101,17 @@ test('scaffold defaults to Flat mode: volumes [] and volume_id null', () => {
   })
 })
 
-test('the seed chapter has complete frontmatter with summary_status: empty', () => {
+test('the scaffold writes no seed chapter and leaves 01_novel/chapters empty', () => {
   withTempWorkspace((root) => {
     scaffoldWork({ workspaceRoot: root, slug: 'seed-work' })
-    const chapterRelative = 'works/seed-work/01_novel/chapters/chapter_001_序章.md'
-    const content = readFileSync(join(root, chapterRelative), 'utf8')
-
-    const split = parseDocumentFrontmatter(content)
-    assert.equal(split.ok, true, JSON.stringify(split.errors))
-    assert.equal(split.hasFrontmatter, true)
-
-    const frontmatter = split.frontmatter
-    assert.equal(frontmatter.schema, SCHEMA_IDS.chapter)
-    assert.equal(frontmatter.id, 'chapter_001')
-    assert.equal(frontmatter.ordinal, 1)
-    assert.equal(frontmatter.volume_id, null)
-    assert.equal(frontmatter.summary, '')
-    assert.equal(frontmatter.summary_status, 'empty')
-    assert.equal(frontmatter.word_count, 0)
-    // Body is real prose-free placeholder content, not an empty file.
-    assert.match(split.body, /# 序章/)
-
-    const issues = validateRecord('chapter', frontmatter)
-    assert.deepEqual(issues.filter((i) => i.severity === 'error'), [])
-
-    const idIssues = validateId('chapter', frontmatter)
-    assert.deepEqual(idIssues, [])
-  })
-})
-
-test('every story_events key is present with its correct empty type', () => {
-  withTempWorkspace((root) => {
-    scaffoldWork({ workspaceRoot: root, slug: 'events-work' })
-    const split = parseDocumentFrontmatter(
-      readFileSync(join(root, 'works/events-work/01_novel/chapters/chapter_001_序章.md'), 'utf8'),
+    const chaptersDir = join(root, 'works/seed-work/01_novel/chapters')
+    assert.equal(existsSync(chaptersDir), true, 'the chapters skeleton directory is kept')
+    assert.deepEqual(readdirSync(chaptersDir), [], 'no empty seed chapter file is generated')
+    assert.equal(
+      existsSync(join(chaptersDir, 'chapter_001_序章.md')),
+      false,
+      'the retired seed chapter must not be written',
     )
-    const events = split.frontmatter.story_events
-    assert.deepEqual(Object.keys(events).sort(), [
-      'character_state_changes', 'context', 'continuity_updates', 'domain_state',
-      'entities_active', 'foreshadowing', 'locations_active', 'open_threads',
-      'plot_notes', 'relationship_changes', 'resources_changed', 'state_changes',
-    ].sort())
-
-    assert.deepEqual(events.entities_active, [])
-    assert.deepEqual(events.locations_active, [])
-    assert.deepEqual(events.state_changes, [])
-    assert.deepEqual(events.character_state_changes, {})
-    assert.deepEqual(events.relationship_changes, [])
-    assert.deepEqual(events.domain_state, {})
-    assert.deepEqual(events.resources_changed, [])
-    assert.deepEqual(events.open_threads, [])
-    assert.deepEqual(events.continuity_updates, [])
-    assert.deepEqual(events.foreshadowing, [])
-    assert.deepEqual(events.plot_notes, [])
-    assert.equal(events.context, '')
   })
 })
 
@@ -224,14 +181,11 @@ test('--volumes preset creates the requested volumes, active first then planned'
     assert.equal(blueprint.volumes.length, 3)
     assert.deepEqual(blueprint.volumes.map((v) => v.id), ['vol_part_1', 'vol_part_2', 'vol_part_3'])
     assert.deepEqual(blueprint.volumes.map((v) => v.order), [1, 2, 3])
-    // only the volume that owns the seed chapter is `active`.
+    // the first volume is `active`; later outline-only volumes are `planned`.
     assert.deepEqual(blueprint.volumes.map((v) => v.status), ['active', 'planned', 'planned'])
     assert.deepEqual(validateRecord('blueprint', blueprint).filter((i) => i.severity === 'error'), [])
 
-    const split = parseDocumentFrontmatter(
-      readFileSync(join(root, 'works/multi-work/01_novel/chapters/chapter_001_序章.md'), 'utf8'),
-    )
-    assert.equal(split.frontmatter.volume_id, 'vol_part_1')
+    assert.deepEqual(readdirSync(join(root, 'works/multi-work/01_novel/chapters')), [], 'no seed chapter is generated')
   })
 })
 
@@ -245,22 +199,15 @@ test('chapter file naming uses the immutable id prefix and never doubles it', ()
   assert.equal(sanitizeTitleForFileName('   '), 'untitled')
 })
 
-test('the scaffold records the seed chapter allocation', () => {
+test('the scaffold does not consume chapter_001 or create an allocation log', () => {
   withTempWorkspace((root) => {
     scaffoldWork({ workspaceRoot: root, slug: 'alloc-work' })
-    const logPath = join(root, 'works/alloc-work', '.novel-workbench/history/chapter-allocations.jsonl')
-    assert.equal(existsSync(logPath), true, 'the allocation log is created, not only its README')
+    const logPath = join(root, 'works/alloc-work/.novel-workbench/history/chapter-allocations.jsonl')
+    assert.equal(existsSync(logPath), false, 'no allocation is recorded for a chapter that was not written')
 
-    const records = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
-    assert.equal(records.length, 1)
-    assert.equal(records[0].id, 'chapter_001')
-    assert.equal(records[0].event, 'created')
-
-    // The point of the record: an externally deleted seed chapter must not have its
-    // id re-issued. Without this the live set and the log are both empty and the
-    // scaffold hands out the one id it can no longer see.
-    const next = allocateChapterId({ aliveIds: [], allocationHistory: records })
-    assert.equal(next.id, 'chapter_002', 'the deleted seed id is not reused')
+    // The first chapter actually created later still receives chapter_001.
+    const next = allocateChapterId({ aliveIds: [], allocationHistory: [] })
+    assert.equal(next.id, 'chapter_001', 'no seed id was consumed')
   })
 })
 

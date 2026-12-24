@@ -13,6 +13,8 @@ import { test } from 'node:test'
 
 import { FileVersionStore } from '../../../plugins/novel-workbench/runtime/core/src/workspace-version.mjs'
 import { scaffoldWork } from '../../../plugins/novel-workbench/runtime/core/src/story-scaffold.mjs'
+import { buildChapterFrontmatter } from '../../../plugins/novel-workbench/runtime/core/src/story-chapters.mjs'
+import { composeChapterFile } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
 import { SCHEMA_IDS } from '../../../plugins/novel-workbench/runtime/core/src/story-schema.mjs'
 import { handleStorySave, STORY_SAVE_PATH } from '../../../plugins/novel-workbench/runtime/core/src/story-save-route.mjs'
 
@@ -20,6 +22,13 @@ async function withWorkspace(run) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-save-route-'))
   try {
     scaffoldWork({ workspaceRoot: root, slug: 'w' })
+    const composed = composeChapterFile({
+      frontmatterData: buildChapterFrontmatter({ id: 'chapter_001', ordinal: 1, volumeId: null, title: '序章' }),
+      body: '\n# 序章\n\n',
+      hasExistingFile: false,
+    })
+    assert.equal(composed.ok, true, JSON.stringify(composed.errors))
+    writeFileSync(join(root, 'works/w/01_novel/chapters/chapter_001_序章.md'), composed.content, 'utf8')
     const resolveProjectPath = (value) => {
       if (value !== 'works/w') {
         const error = new Error('project_path must look like works/<作品目录>')

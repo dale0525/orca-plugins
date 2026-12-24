@@ -17,26 +17,40 @@ import { applyBatch, previewBatch } from '../../../plugins/novel-workbench/runti
 import { createWorkIndexer, loadWork } from '../../../plugins/novel-workbench/runtime/core/src/story-index-v2.mjs'
 import { prepareChapterSave, prepareSaveBatch, prepareYamlSave, SAVE_KIND } from '../../../plugins/novel-workbench/runtime/core/src/story-save.mjs'
 import { scaffoldWork } from '../../../plugins/novel-workbench/runtime/core/src/story-scaffold.mjs'
+import { buildChapterFrontmatter } from '../../../plugins/novel-workbench/runtime/core/src/story-chapters.mjs'
+import { composeChapterFile } from '../../../plugins/novel-workbench/runtime/core/src/story-yaml.mjs'
 import { SCHEMA_IDS } from '../../../plugins/novel-workbench/runtime/core/src/story-schema.mjs'
 import { FileVersionStore } from '../../../plugins/novel-workbench/runtime/core/src/workspace-version.mjs'
 
 async function withWorkspace(run) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-save-rt-'))
   try {
+    scaffoldWork({ workspaceRoot: root, slug: 'w' })
+    writeChapterFixture(root, 'works/w', 'chapter_001', '序章')
     return await run(root)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 }
 
-/** Read the chapter the scaffold created, in the shape a save request uses. */
+/** Write a chapter fixture through the production frontmatter template. */
+function writeChapterFixture(root, projectPath, id, title) {
+  const composed = composeChapterFile({
+    frontmatterData: buildChapterFrontmatter({ id, ordinal: 1, volumeId: null, title }),
+    body: `\n# ${title}\n\n`,
+    hasExistingFile: false,
+  })
+  assert.equal(composed.ok, true, JSON.stringify(composed.errors))
+  writeFileSync(join(root, projectPath, '01_novel/chapters', `${id}_${title}.md`), composed.content, 'utf8')
+}
+
+/** Read the chapter fixture, in the shape a save request uses. */
 function readChapter(root, relative) {
   return readFileSync(join(root, relative), 'utf8')
 }
 
 test('a chapter save writes through the batch path and reads back identically', async () => {
   await withWorkspace(async (root) => {
-    scaffoldWork({ workspaceRoot: root, slug: 'w' })
     const projectPath = 'works/w'
     const chapterRel = '01_novel/chapters/chapter_001_序章.md'
     const workspaceRel = `${projectPath}/${chapterRel}`
@@ -111,7 +125,6 @@ test('a chapter save writes through the batch path and reads back identically', 
 
 test('a canon save writes through the batch path and the index picks it up', async () => {
   await withWorkspace(async (root) => {
-    scaffoldWork({ workspaceRoot: root, slug: 'w' })
     const projectPath = 'works/w'
     const store = new FileVersionStore(root)
 
@@ -186,7 +199,6 @@ test('a canon save writes through the batch path and the index picks it up', asy
 
 test('a mixed batch applies atomically and an invalid entry blocks only itself', async () => {
   await withWorkspace(async (root) => {
-    scaffoldWork({ workspaceRoot: root, slug: 'w' })
     const projectPath = 'works/w'
     const store = new FileVersionStore(root)
     const chapterRel = '01_novel/chapters/chapter_001_序章.md'
@@ -228,7 +240,6 @@ test('a mixed batch applies atomically and an invalid entry blocks only itself',
 
 test('an external edit between prepare and apply surfaces as a conflict, not a silent overwrite', async () => {
   await withWorkspace(async (root) => {
-    scaffoldWork({ workspaceRoot: root, slug: 'w' })
     const projectPath = 'works/w'
     const store = new FileVersionStore(root)
     const chapterRel = '01_novel/chapters/chapter_001_序章.md'
@@ -260,7 +271,6 @@ test('an external edit between prepare and apply surfaces as a conflict, not a s
 
 test('a save invalidates the cache and an incremental projection matches a cold rebuild', async () => {
   await withWorkspace(async (root) => {
-    scaffoldWork({ workspaceRoot: root, slug: 'w' })
     const projectPath = 'works/w'
     const absolute = join(root, projectPath)
     const store = new FileVersionStore(root)
