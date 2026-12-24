@@ -141,7 +141,6 @@ test('a successful run creates the canonical project files and exits 0', () => {
       assert.ok(existsSync(join(root, 'works', 'cli-work', relative)), `${relative} must exist`)
     }
     assert.ok(existsSync(join(root, 'works', 'cli-work', 'canon', 'entities')), 'entities dir must exist')
-    assert.ok(report.firstChapter && report.firstChapter.path, 'the report must name the seed chapter')
   })
 })
 

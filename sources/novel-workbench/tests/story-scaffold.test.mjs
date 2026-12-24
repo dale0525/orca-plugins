@@ -92,9 +92,6 @@ test('scaffold defaults to Flat mode: volumes [] and volume_id null', () => {
   withTempWorkspace((root) => {
     const report = scaffoldWork({ workspaceRoot: root, slug: 'flat-work' })
     assert.deepEqual(report.volumes, [])
-    assert.equal(report.firstChapter.volumeId, null)
-    assert.equal(report.firstChapter.id, 'chapter_001')
-    assert.equal(report.firstChapter.ordinal, 1)
 
     const blueprint = readYamlFile(root, 'works/flat-work/' + PATHS.blueprint)
     assert.deepEqual(blueprint.volumes, [])
@@ -175,7 +172,6 @@ test('--volumes preset creates the requested volumes, active first then planned'
   withTempWorkspace((root) => {
     const report = scaffoldWork({ workspaceRoot: root, slug: 'multi-work', volumes: 3 })
     assert.equal(report.volumes.length, 3)
-    assert.equal(report.firstChapter.volumeId, 'vol_part_1')
 
     const blueprint = readYamlFile(root, 'works/multi-work/' + PATHS.blueprint)
     assert.equal(blueprint.volumes.length, 3)

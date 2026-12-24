@@ -427,7 +427,7 @@ function buildVolumePreset(count) {
  * @param {string} [options.videoOrientation] - `landscape` | `portrait`.
  * @param {string} [options.defaultEngine] - defaults to `minimax-h3-ref2va`.
  * @param {object} [options.fs] - injectable fs surface for tests.
- * @returns {{projectPath: string, created: string[], skipped: string[], directories: string[], volumes: Array<object>, firstChapter: {id: string, path: string, ordinal: number, title: string}}} report.
+ * @returns {{projectPath: string, created: string[], skipped: string[], directories: string[], volumes: Array<object>}} report.
  */
 export function scaffoldWork(options) {
   const {
@@ -447,7 +447,6 @@ export function scaffoldWork(options) {
     starterArt = null,
     grandHook = null,
     volumePlan = null,
-    firstChapter = null,
     progression = null,
   } = options
 
@@ -513,10 +512,6 @@ export function scaffoldWork(options) {
     : volumeCount > 0
       ? buildVolumePreset(volumeCount)
       : []
-
-  const firstChapterTitle = firstChapter?.title || '序章'
-  const firstChapterId = chapterIdForOrdinal(1)
-  const firstChapterVolumeId = volumes.length > 0 ? volumes[0].id : null
 
   // Generate file contents
   const projectContent = projectYaml({ projectId, aspectRatio, videoOrientation, defaultEngine })
@@ -699,12 +694,5 @@ export function scaffoldWork(options) {
     skipped,
     directories,
     volumes,
-    firstChapter: {
-      id: firstChapterId,
-      ordinal: 1,
-      title: firstChapterTitle,
-      volumeId: firstChapterVolumeId,
-      path: `${projectPath}/${PATHS.chaptersDir}/${chapterFileName(firstChapterId, firstChapterTitle)}`,
-    },
   }
 }

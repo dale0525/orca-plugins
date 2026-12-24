@@ -121,7 +121,6 @@ test('a scaffolded work passes every static check, in both volume modes', async 
     // Flat is the default and must be a legal terminal state.
     const flat = await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'flat-work', title: '扁平作品' })
     assert.equal(flat.status, 201)
-    assert.equal(flat.json.firstChapter.volumeId, null)
     const flatLoaded = await assertScaffoldValidates(root, 'works/flat-work')
     assert.equal(flatLoaded.snapshot.blueprint.volumes.length, 0)
     assert.deepEqual(flatLoaded.snapshot.chapters, [], 'the scaffold writes no seed chapter')

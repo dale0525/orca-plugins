@@ -103,8 +103,6 @@ test('POST /scaffold creates a compliant Flat work through the real transport', 
     const created = await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'demo', title: '示例作品' })
     assert.equal(created.status, 201)
     assert.equal(created.json.projectPath, 'works/demo')
-    assert.equal(created.json.firstChapter.id, 'chapter_001')
-    assert.equal(created.json.firstChapter.volumeId, null, 'the default is Flat mode')
 
     for (const relative of [
       'works/demo/project.yaml',
@@ -131,7 +129,6 @@ test('POST /scaffold accepts a volume preset and refuses escaping slugs', async 
     const preset = await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: 'multi', volumes: 2 })
     assert.equal(preset.status, 201)
     assert.equal(preset.json.volumes.length, 2)
-    assert.equal(preset.json.firstChapter.volumeId, 'vol_part_1')
 
     const escape = await call(SCAFFOLD, 'POST', SCAFFOLD, { slug: '../escape' })
     assert.equal(escape.status, 422)
