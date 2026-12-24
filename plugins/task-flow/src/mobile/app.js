@@ -1319,6 +1319,15 @@ function decisionForms(card, dec) {
   return forms
 }
 
+// Single source of truth for whether a card has a submittable decision form, regardless of lane.
+// `decisionZoneHtml` renders option forms for any lane that has forms, so the sticky submit bar must
+// follow exactly the same condition (a blocked card can still carry a needs_you item).
+function hasDecisionForms(card) {
+  const dec = state.detail && state.detail.decision
+  if (!card || !dec) return false
+  return decisionForms(card, dec).length > 0
+}
+
 function selectionKey(formKey, questionIndex) {
   return `${formKey}:${questionIndex}`
 }
@@ -1685,7 +1694,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     <span class="card__time${card.lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(waitLabel(card))}</span>
   </div>`
 
-  const html = `<div class="detail-scroll tf-scroll${card.lane === 'needs_confirm' ? ' has-decision' : ''}" id="detail-scroll">
+  const html = `<div class="detail-scroll tf-scroll${hasDecisionForms(card) ? ' has-decision' : ''}" id="detail-scroll">
     <p class="detail-title-text">${esc(card.title)}</p>
     ${metaHtml}
     ${cleanupStripHtml(card)}
@@ -1725,27 +1734,32 @@ function renderFooter() {
   if (!footer) return
   if (state.view === 'detail') {
     const card = findCard(state.openCardId)
-    const chatId = state.detail ? state.detail.chatId : card ? card.orchestratorChatId : ''
+    const detail = state.detail
+    const dec = detail && detail.decision
+    const decisionScroller = document.getElementById('detail-scroll')
+    if (hasDecisionForms(card)) {
+      const forms = decisionForms(card, dec)
+      const activeForm = forms.find((form) => form.key === dec.activeKey) || forms[0]
+      const disabled = dec.submitting || dec.waiting || dec.conflict || state.disconnected
+      const signature = `decision:${card.cardId}:${activeForm.key}:${dec.submitting ? '1' : '0'}:${dec.waiting ? '1' : '0'}:${dec.conflict ? '1' : '0'}:${state.disconnected ? '1' : '0'}`
+      if (decisionScroller) decisionScroller.classList.add('has-decision')
+      footer.hidden = false
+      if (footer.dataset.signature === signature && footer.querySelector('.decision-submit')) {
+        return
+      }
+      footer.dataset.signature = signature
+      footer.innerHTML = `<div class="decision-footer">
+        <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1" ${formAttrs(activeForm)}${disabled ? ' disabled' : ''}>${dec.submitting ? '提交中…' : '确认提交'}</button>
+      </div>`
+      return
+    }
+    if (decisionScroller) decisionScroller.classList.remove('has-decision')
+    const chatId = detail ? detail.chatId : card ? card.orchestratorChatId : ''
     if (!card || !chatId) {
       footer.hidden = true
       footer.innerHTML = ''
       footer.dataset.signature = ''
       return
-    }
-    const detail = state.detail
-    const dec = detail && detail.decision
-    if (card.lane === 'needs_confirm' && dec) {
-      const forms = decisionForms(card, dec)
-      if (forms.length > 0) {
-        const activeForm = forms.find((form) => form.key === dec.activeKey) || forms[0]
-        const disabled = dec.submitting || dec.waiting || state.disconnected
-        footer.hidden = false
-        footer.dataset.signature = `decision:${card.cardId}:${activeForm.key}:${dec.submitting ? '1' : '0'}:${dec.waiting ? '1' : '0'}:${state.disconnected ? '1' : '0'}`
-        footer.innerHTML = `<div class="decision-footer">
-          <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1" ${formAttrs(activeForm)}${disabled ? ' disabled' : ''}>${dec.submitting ? '提交中…' : '确认提交'}</button>
-        </div>`
-        return
-      }
     }
     const signature = `detail:${card.cardId}:${chatId}`
     if (footer.dataset.signature === signature && footer.innerHTML) {

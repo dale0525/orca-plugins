@@ -201,3 +201,17 @@ test('board pseudo-buttons activate from the keyboard and chat tool rows expand'
   assert.match(js, /event\.key === 'Enter'[\s\S]*?role="button"[\s\S]*?target\.click\(\)/)
   assert.match(js, /case 'toggle-tools':[\s\S]*?state\.view === 'chat' \? state\.chat : state\.detail/)
 })
+
+test('P1-A: the sticky 确认提交 bar follows decision forms on any lane (blocked included), and conflict disables it', () => {
+  const js = read('app.js')
+  assert.match(js, /function hasDecisionForms\(card\)/, 'a single decision-forms predicate exists')
+  assert.doesNotMatch(js, /card\.lane === 'needs_confirm' && dec\)/, 'the lane-gated decision footer condition is gone')
+  // has-decision padding follows the same predicate as the footer
+  assert.match(js, /detail-scroll tf-scroll\$\{hasDecisionForms\(card\) \? ' has-decision' : ''\}/)
+  // disabled also covers conflict; signature carries conflict so the early-return can kick in
+  assert.match(js, /const disabled = dec\.submitting \|\| dec\.waiting \|\| dec\.conflict \|\| state\.disconnected/)
+  assert.match(js, /decision:\$\{card\.cardId\}:\$\{activeForm\.key\}[\s\S]*?dec\.conflict \? '1' : '0'/)
+  assert.match(js, /footer\.dataset\.signature === signature && footer\.querySelector\('\.decision-submit'\)/)
+  // the decision branch runs before the missing-chatId guard, so a blocked card without chatId keeps its submit bar
+  assert.match(js, /if \(hasDecisionForms\(card\)\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
+})

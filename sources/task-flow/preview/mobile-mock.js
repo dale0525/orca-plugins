@@ -648,6 +648,17 @@
     }
   }
 
+  // v0.9.0 mobile (#30) blocked-lane variant: an "异常阻塞" card that still carries a needs_you
+  // decision item (decideLane priority blocked > needs_confirm). Verifies the sticky 确认提交 bar
+  // keys off decision forms rather than the card lane (review P1-A).
+  if (scenario === 'v090-blocked-decision') {
+    const blockedDecisionCard = sessionCards.find((entry) => entry.orchestratorChatId === 'chat-mobile-pwa')
+    if (blockedDecisionCard) {
+      blockedDecisionCard.lane = 'blocked'
+      blockedDecisionCard.subStatus = '异常阻塞 · 待你拍板'
+    }
+  }
+
   if (scenario === 'cleanup-looking') {
     sessionCards.push(
       card({
@@ -897,7 +908,7 @@
         imageCount: 0,
       },
     }
-    if (scenario === 'decision-multi' || scenario === 'v090-needs-you') {
+    if (scenario === 'decision-multi' || scenario === 'v090-needs-you' || scenario === 'v090-blocked-decision') {
       decisionItems.set('chat-mobile-pwa', [
         baseItem,
         {
