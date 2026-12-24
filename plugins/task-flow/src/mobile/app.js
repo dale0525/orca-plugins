@@ -1468,7 +1468,7 @@ function needsContextHtml(card) {
   const tabs = sourceBotName
     ? `<div class="segmented" role="tablist" aria-label="解释来源切换">
         <button class="segmented__btn${source === 'orchestrator' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'orchestrator' ? 'true' : 'false'}" data-action="needs-source" data-source="orchestrator">主对话说明</button>
-        <button class="segmented__btn${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream' ? 'true' : 'false'}" data-action="needs-source" data-source="downstream">来源 Bot 原话（${esc(sourceBotName)}）</button>
+        <button class="segmented__btn${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream' ? 'true' : 'false'}" data-action="needs-source" data-source="downstream" title="来源 Bot 原话（${esc(sourceBotName)}）">来源 Bot 原话（${esc(sourceBotName)}）</button>
       </div>`
     : ''
   let bodyHtml = ''

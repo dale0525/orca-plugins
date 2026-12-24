@@ -215,3 +215,49 @@ test('P1-A: the sticky 确认提交 bar follows decision forms on any lane (bloc
   // the decision branch runs before the missing-chatId guard, so a blocked card without chatId keeps its submit bar
   assert.match(js, /if \(hasDecisionForms\(card\)\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
 })
+
+test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the flagged 10-12px elements', () => {
+  const css = read('app.css')
+  const js = read('app.js')
+  const hexToRgb = (h: string): [number, number, number] => {
+    const s = h.replace('#', '')
+    return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)]
+  }
+  const lin = (v: number): number => {
+    const x = v / 255
+    return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
+  }
+  const lum = ([r, g, b]: [number, number, number]): number => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+  const contrast = (fg: string, bg: string): number => {
+    const a = lum(hexToRgb(fg))
+    const b = lum(hexToRgb(bg))
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+  }
+  // Effective backgrounds are the computed composited colours (surface-raised / blocked-soft over card / accent-soft).
+  const cases: [string, string, string][] = [
+    ['light --tf-blocked-text', '#9a3412', '#f8e8e2'],
+    ['dark --tf-blocked-text', '#fb923c', '#332b2a'],
+    ['light --tf-text-secondary (capsule)', '#4b5563', '#ededee'],
+    ['dark --tf-text-secondary (capsule)', '#a8b3c2', '#282e37'],
+    ['light --tf-focus-text (active pill)', '#1d4ed8', '#e5ecfd'],
+    ['light --tf-focus-text (worker-more)', '#1d4ed8', '#ededee'],
+    ['dark --tf-focus-text (active pill)', '#93c5fd', '#243045'],
+    ['dark --tf-focus-text (worker-more)', '#93c5fd', '#282e37'],
+  ]
+  for (const [name, fg, bg] of cases) {
+    assert.ok(contrast(fg, bg) >= 4.5, `${name} contrast ${contrast(fg, bg).toFixed(2)} must be >= 4.5`)
+  }
+  assert.match(css, /--tf-blocked-text:\s*#9a3412/i)
+  assert.match(css, /--tf-blocked-text:\s*#fb923c/i)
+  // flagged 10-12px elements use the higher-contrast tokens (not text-muted / raw accent / raw blocked)
+  assert.match(css, /\.status-badge--blocked\s*\{[^}]*color:\s*var\(--tf-blocked-text\)/)
+  assert.match(css, /\.status-chip\.is-blocked\s*\{[^}]*color:\s*var\(--tf-blocked-text\)/)
+  assert.match(css, /\.worker-pill\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(css, /\.worker-row__owner\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(css, /\.session-pill\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(css, /\.session-pill\.is-active\s*\{[^}]*color:\s*var\(--tf-focus-text\)/)
+  assert.match(css, /\.worker-more\s*\{[^}]*color:\s*var\(--tf-focus-text\)/)
+  assert.match(css, /\.needs-context__more\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  // P2: the source-Bot segmented tab exposes the full bot name via title for narrow-screen truncation
+  assert.match(js, /data-source="downstream" title="来源 Bot 原话（\$\{esc\(sourceBotName\)\}）"/)
+})
