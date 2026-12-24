@@ -45,6 +45,7 @@ import {
   projectOptionsHtml,
   resolveTodoProject,
   todoClock,
+  workerFocusPlan,
   workerLabel,
   workerLine,
 } from '../ui/format.ts'
@@ -265,6 +266,13 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
   onLockChange: handleOverlayLockChange,
   onToast: (message) => showToast(message),
   onSubmitted: () => void load(true),
+  onClosed: (chatId) => {
+    // Re-find the card after any deferred repaint: the node that opened the drawer may be replaced.
+    const card = [...columns.querySelectorAll<HTMLElement>('.tf-card')].find(
+      (element) => element.dataset.chatId === chatId || element.dataset.cardId === chatId,
+    )
+    card?.focus()
+  },
 })
 
 /** The「巡检 N」pill is absent until the scan actually finds something. */
@@ -478,6 +486,7 @@ function participantAvatars(card: BoardCard): string {
 /** One worker row on a branch: its state dot, task title, elapsed time, owner tag and「直达 ↗」. */
 type BranchWorkerRow = {
   dispatchId: string
+  focusNodeId: string
   title: string
   state: 'working' | 'waiting' | 'blocked'
   elapsedMs: number
@@ -495,6 +504,7 @@ function branchWorkerRows(card: BoardCard, participant: CardParticipant): Branch
   if (summaries.length > 0) {
     return summaries.map((worker) => ({
       dispatchId: worker.dispatchId,
+      focusNodeId: `worker:${worker.dispatchId}`,
       title: worker.title,
       state: worker.state === 'waiting' ? 'waiting' : 'working',
       elapsedMs: worker.elapsedMs,
@@ -511,6 +521,7 @@ function branchWorkerRows(card: BoardCard, participant: CardParticipant): Branch
     )
     .map((entry) => ({
       dispatchId: entry.nodeId,
+      focusNodeId: entry.nodeId,
       title: entry.title,
       state: entry.status === 'blocked' ? ('blocked' as const) : entry.status === 'waiting' ? ('waiting' as const) : ('working' as const),
       elapsedMs: entry.startedAt && entry.startedAt > 0 ? Date.now() - entry.startedAt : 0,
@@ -535,7 +546,7 @@ function workerRowHtml(worker: BranchWorkerRow): string {
     <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(worker.title)}">${escapeHtml(worker.title)}</span>
     <span class="tf-branch__worker-time">${escapeHtml(formatDuration(worker.elapsedMs))}</span>
     ${owner}
-    <button class="tf-branch__worker-jump" type="button" data-action="open-worker" data-focus-kind="${escapeHtml(worker.focusTarget.kind)}" data-chat-id="${escapeHtml(worker.focusTarget.chatId ?? '')}" data-bot-id="${escapeHtml(worker.focusTarget.botId ?? '')}" data-terminal-id="${escapeHtml(worker.focusTarget.terminalId ?? '')}">直达 ↗</button>
+    <button class="tf-branch__worker-jump" type="button" data-action="open-worker" data-focus-kind="${escapeHtml(worker.focusTarget.kind)}" data-chat-id="${escapeHtml(worker.focusTarget.chatId ?? '')}" data-bot-id="${escapeHtml(worker.focusTarget.botId ?? '')}" data-terminal-id="${escapeHtml(worker.focusTarget.terminalId ?? '')}" data-node-id="${escapeHtml(worker.focusNodeId)}" data-dispatch-id="${escapeHtml(worker.dispatchId)}">直达 ↗</button>
   </div>`
 }
 
@@ -1848,27 +1859,31 @@ function selectChatLocally(chatId: string): void {
   else if (columnsMode === 'board') renderBoardColumns()
 }
 
-/** Open a worker (or its owning chat) from a branch row without ever triggering the card jump. */
-function openWorkerFocus(target: { kind: 'worker' | 'chat'; chatId?: string; botId?: string; terminalId?: string }): void {
-  if (target.chatId) {
-    // The worker's focus target names the owning chat; openNode's cascade resolves the exact terminal.
-    void openChat(target.chatId, target.botId ?? null)
-    return
-  }
-  if (target.terminalId) {
-    // A terminal-only worker has no chat to open: focus the flow node by its focus target.
-    const focusTarget: FocusTarget = {
-      kind: target.kind === 'chat' ? 'chat' : 'worker',
-      ...(target.terminalId ? { terminalId: target.terminalId } : {}),
-      ...(target.botId ? { botId: target.botId } : {}),
-    }
+/**
+ * Open a worker (or its owning chat) from a branch row without ever triggering the card jump.
+ * A worker focus target always names a terminal: `kind === 'worker'` or a `terminalId` focuses the
+ * worker node/terminal (`taskflow.focusNode`), and only a pure chat target opens the owning chat.
+ */
+function openWorkerFocus(target: {
+  kind: 'worker' | 'chat'
+  chatId?: string
+  botId?: string
+  terminalId?: string
+  nodeId?: string
+  dispatchId?: string
+}): void {
+  const plan = workerFocusPlan(target)
+  if (!plan) return
+  if (plan.method === 'focusNode') {
     void orca.plugin
-      .request('taskflow.focusNode', { nodeId: '', focusTarget })
+      .request('taskflow.focusNode', { nodeId: plan.nodeId, focusTarget: plan.focusTarget })
       .catch((failure: unknown) => {
         error = `打开 Worker 失败：${failure instanceof Error ? failure.message : String(failure)}`
         renderError()
       })
+    return
   }
+  void openChat(plan.chatId, plan.botId ?? null)
 }
 
 /** Card-body activation: the「待你确认」lane opens the wide review drawer; every other lane jumps. */
@@ -2135,7 +2150,14 @@ function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
   const first = focusable[0]!
   const last = focusable[focusable.length - 1]!
   const active = document.activeElement as HTMLElement | null
-  if (event.shiftKey && (active === first || !container.contains(active))) {
+  // A focus that escaped the container (e.g. after a re-render dropped it to BODY) must be pulled
+  // back in, in the direction the person is tabbing, before the wrap-around checks below.
+  if (!active || !container.contains(active)) {
+    event.preventDefault()
+    ;(event.shiftKey ? last : first).focus()
+    return
+  }
+  if (event.shiftKey && active === first) {
     event.preventDefault()
     last.focus()
   } else if (!event.shiftKey && active === last) {
@@ -2214,6 +2236,8 @@ document.addEventListener('click', (event) => {
         chatId: actionElement?.dataset.chatId || undefined,
         botId: actionElement?.dataset.botId || undefined,
         terminalId: actionElement?.dataset.terminalId || undefined,
+        nodeId: actionElement?.dataset.nodeId || undefined,
+        dispatchId: actionElement?.dataset.dispatchId || undefined,
       })
       return
     }

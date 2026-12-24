@@ -705,9 +705,9 @@
             activityText: '统筹卡片改造并派发 Worker',
             activeWorkerCount: 3,
             activeWorkers: [
-              workerSummary({ dispatchId: 'ctx-rec-front', title: '前端卡片组件改造与隐藏已交付折叠行', elapsedMs: 4 * MINUTE, ownerBotName: '项目经理', focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-front', botId: 'bot-pm' } }),
-              workerSummary({ dispatchId: 'ctx-rec-mobile', title: '移动端头像与列表适配', elapsedMs: 9 * MINUTE, ownerBotName: '前端工程师', focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-mobile', botId: 'bot-fe' } }),
-              workerSummary({ dispatchId: 'ctx-rec-md', title: 'Markdown 安全渲染单测', elapsedMs: 2 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-md', botId: 'bot-pm' } }),
+              workerSummary({ dispatchId: 'ctx-rec-front', title: '前端卡片组件改造与隐藏已交付折叠行', elapsedMs: 4 * MINUTE, ownerBotName: '项目经理', focusTarget: { kind: 'worker', chatId: 'chat-rec-front', terminalId: 'term-front', botId: 'bot-pm' } }),
+              workerSummary({ dispatchId: 'ctx-rec-mobile', title: '移动端头像与列表适配', elapsedMs: 9 * MINUTE, ownerBotName: '前端工程师', focusTarget: { kind: 'worker', chatId: 'chat-rec-mobile', terminalId: 'term-mobile', botId: 'bot-fe' } }),
+              workerSummary({ dispatchId: 'ctx-rec-md', title: 'Markdown 安全渲染单测', elapsedMs: 2 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-rec-md', terminalId: 'term-md', botId: 'bot-pm' } }),
             ],
           }),
           participant({
@@ -763,8 +763,8 @@
             activityText: '等待确认手机端头像与审阅页的落地策略',
             activeWorkerCount: 2,
             activeWorkers: [
-              workerSummary({ dispatchId: 'ctx-ny-design', title: '整理改版方案对比表', elapsedMs: 12 * MINUTE, ownerBotName: '产品经理', focusTarget: { kind: 'worker', chatId: 'chat-ny-pm', terminalId: 'term-ny-design', botId: 'bot-pm' } }),
-              workerSummary({ dispatchId: 'ctx-ny-copy', title: '整理来源 Bot 原话摘要', elapsedMs: 8 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-ny-pm', terminalId: 'term-ny-copy', botId: 'bot-pm' } }),
+              workerSummary({ dispatchId: 'ctx-ny-design', title: '整理改版方案对比表', elapsedMs: 12 * MINUTE, ownerBotName: '产品经理', focusTarget: { kind: 'worker', chatId: 'chat-ny-design', terminalId: 'term-ny-design', botId: 'bot-pm' } }),
+              workerSummary({ dispatchId: 'ctx-ny-copy', title: '整理来源 Bot 原话摘要', elapsedMs: 8 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-ny-copy', terminalId: 'term-ny-copy', botId: 'bot-pm' } }),
             ],
           }),
           participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-ny-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：竞品审阅抽屉调研' }),
@@ -1563,11 +1563,16 @@
   // exercises the real drawer rather than the T0 probe stub.
   function richNeedsYouContext(input) {
     const chatId = (input && input.chatId) || 'chat-ny-review'
+    const isWorktreeGc = chatId === 'chat-worktree-gc'
     const source = input && input.source === 'downstream' ? 'downstream' : 'orchestrator'
-    const items = [
-      { itemNumber: 405, itemVersion: 3, decisionId: 'dec-405', title: '手机端头像与详情改版', ask: '请选择手机端卡片与审阅页的落地策略？' },
-      { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: 'Worker 直达按钮热区', ask: '可多选需要保留的交互能力？' },
-    ]
+    const items = isWorktreeGc
+      ? [
+          { itemNumber: 410, itemVersion: 2, decisionId: 'dec-gc-410', title: '重构多工作树并发清理策略', ask: '清理方案如何落地？' },
+        ]
+      : [
+          { itemNumber: 405, itemVersion: 3, decisionId: 'dec-405', title: '手机端头像与详情改版', ask: '请选择手机端卡片与审阅页的落地策略？' },
+          { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: 'Worker 直达按钮热区', ask: '可多选需要保留的交互能力？' },
+        ]
     const selected = items.find((item) => item.decisionId === (input && input.decisionId)) || items[0]
     const orchestratorMarkdown = [
       '## 改版方案对比与核心取舍',
@@ -1593,6 +1598,17 @@
       '1. 长标题必须单行省略，不能挤压右侧耗时与「直达 ↗」。',
       '2. 表格与代码块须横向滚动，不得撑破 600px 抽屉。',
     ].join('\n')
+    const worktreeMarkdown = [
+      '## 多工作树并发清理方案',
+      '',
+      '- 先按 worktree 锁粒度串行收尾，再并发回收已合并分支。',
+      '- 保留一个可回退开关，异常时退回旧版逐树清理。',
+      '',
+      '| 维度 | 方案 A | 方案 B |',
+      '| :--- | :--- | :--- |',
+      '| 安全性 | 预检通过后并发回收 | 保守串行 |',
+      '| 工期 | 1 人日 | 2 人日 |',
+    ].join('\n')
     const downstreamMarkdown = [
       '## 产品经理的原始说明（来源 Bot 原话）',
       '',
@@ -1605,7 +1621,18 @@
       '| P1 | Worker 展开清单 | 方便核对进度 |',
       '| P2 | 更早对话 | 按需加载即可 |',
     ].join('\n')
-    const decisions = selected.decisionId === 'dec-406'
+    const decisions = isWorktreeGc
+      ? [
+          {
+            question: '选择多工作树清理策略',
+            options: [
+              { label: '方案 A：预检后并发回收', detail: '先锁定工作树，预检通过后再并发清理。', recommended: true },
+              { label: '方案 B：保守串行清理', detail: '逐棵工作树清理，最慢但最稳。' },
+            ],
+            multi: false,
+          },
+        ]
+      : selected.decisionId === 'dec-406'
       ? [
           {
             question: '可多选需要保留的交互能力',
@@ -1642,16 +1669,26 @@
       },
       explanation: {
         source,
-        sourceChatId: source === 'downstream' ? 'chat-ny-pm' : chatId,
-        sourceBotName: source === 'downstream' ? '产品经理' : undefined,
+        sourceChatId: source === 'downstream' ? (isWorktreeGc ? 'chat-wt-pm' : 'chat-ny-pm') : chatId,
+        sourceBotName: source === 'downstream' ? (isWorktreeGc ? '项目经理' : '产品经理') : undefined,
         entries: [
-          { role: 'assistant', markdown: source === 'downstream' ? downstreamMarkdown : orchestratorMarkdown, timestamp: new Date(NOW - 8 * MINUTE).toISOString() },
+          {
+            role: 'assistant',
+            markdown: source === 'downstream'
+              ? downstreamMarkdown
+              : isWorktreeGc
+                ? worktreeMarkdown
+                : orchestratorMarkdown,
+            timestamp: new Date(NOW - 8 * MINUTE).toISOString(),
+          },
         ],
         hasMore: true,
-        fallbackContext: '方案 A 双端同构；若工期不足则降级为桌面端先行。',
+        fallbackContext: isWorktreeGc
+          ? '采用预检后并发回收；工期不足则改为保守串行。'
+          : '方案 A 双端同构；若工期不足则降级为桌面端先行。',
       },
-      downstreamChatId: 'chat-ny-pm',
-      downstreamBotName: '产品经理',
+      downstreamChatId: isWorktreeGc ? 'chat-wt-pm' : 'chat-ny-pm',
+      downstreamBotName: isWorktreeGc ? '项目经理' : '产品经理',
     }
   }
 

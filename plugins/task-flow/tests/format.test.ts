@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  activeParticipants,
   botOptionsHtml,
   flowStatusMeta,
   laneChipClass,
@@ -51,20 +52,23 @@ test('flow status tones map working/waiting to yellow, blocked/failed to red and
   }
 })
 
-// A five-bot card must keep its secondary row inside the card: three faces stay flat, the rest fold
-// into a「+N」chip, and the branches that need a person are the ones still visible.
-test('the participant faces cap at three and keep the active/blocked/needs-you branches visible', () => {
-  const participants = [
+// A five-bot card must keep its secondary row inside the card: the delivered branch is filtered out
+// before the face split, three active faces stay flat and the rest fold into a「+N」chip.
+test('the main card filters delivered faces before capping at three active branches', () => {
+  const all = [
     { botName: '调研专家', status: 'done', isDelivered: true },
     { botName: '项目经理', status: 'working' },
     { botName: '运维专家', status: 'blocked' },
     { botName: '测试工程师', status: 'needs_you' },
     { botName: '接口工程师', status: 'working', isActiveFocus: true },
   ] as const
+  const participants = activeParticipants(all)
+  assert.deepEqual(participants.map((entry) => entry.botName), ['项目经理', '运维专家', '测试工程师', '接口工程师'])
   const { shown, hidden } = participantFaceSplit(participants)
   assert.deepEqual(shown.map((entry) => entry.botName), ['接口工程师', '运维专家', '测试工程师'])
-  assert.deepEqual(hidden.map((entry) => entry.botName), ['项目经理', '调研专家'])
-  assert.equal(shown.length + hidden.length, participants.length, 'no participant is ever dropped')
+  assert.deepEqual(hidden.map((entry) => entry.botName), ['项目经理'])
+  assert.equal(shown.length + hidden.length, participants.length, 'no active participant is ever dropped')
+  assert.doesNotMatch(participants.map((entry) => entry.botName).join(','), /调研专家/)
 })
 
 test('three or fewer participants never need the overflow chip', () => {

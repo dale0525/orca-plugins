@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeParticipants, dedupeActiveWorkers } from '../src/ui/format.ts'
+import { activeParticipants, dedupeActiveWorkers, workerFocusPlan } from '../src/ui/format.ts'
 import {
   buildNeedsYouAnswers,
   cycleNeedsYouIndex,
@@ -10,6 +10,8 @@ import {
   needsYouHasDownstreamSource,
   needsYouItems,
   needsYouSubmitLabel,
+  mergeNeedsYouItemList,
+  mountNeedsYouDrawer,
   toggleNeedsYouOption,
 } from '../src/ui/drawer.ts'
 import type { NeedsYouContextResponse, WorkerSummary } from '../src/protocol.ts'
@@ -94,8 +96,46 @@ test('needs-you items fall back to a single item when the payload has no items l
   assert.equal(fromItems[1]?.title, '第二条')
   const synthetic = needsYouItems(context())
   assert.equal(synthetic.length, 1)
-  assert.equal(synthetic[0]?.title, '请选择落地策略？')
+  assert.equal(synthetic[0]?.title, '', 'the question text must never become the drawer title')
   assert.deepEqual(needsYouItems(null), [])
+})
+
+test('a pager keeps its first item list when later payloads only echo the current item', () => {
+  const full = [
+    { itemNumber: 1, itemVersion: 1, decisionId: 'd1', title: '第一条', ask: '问一' },
+    { itemNumber: 2, itemVersion: 1, decisionId: 'd2', title: '第二条', ask: '问二' },
+  ]
+  const seeded = mergeNeedsYouItemList([], context({ items: full }))
+  assert.equal(seeded.length, 2)
+  const onlyCurrent = mergeNeedsYouItemList(seeded, context({
+    items: [{ itemNumber: 2, itemVersion: 3, decisionId: 'd2', title: '第二条（更新）', ask: '问二' }],
+  }))
+  assert.equal(onlyCurrent.length, 2, 'a current-only response never collapses the pager')
+  assert.equal(onlyCurrent[1]?.title, '第二条（更新）')
+  assert.equal(onlyCurrent[0]?.title, '第一条')
+  assert.equal(mergeNeedsYouItemList(seeded, context({ items: [] })).length, 2)
+})
+
+test('worker focus plan always targets the worker terminal, not the owning bot chat', () => {
+  const plan = workerFocusPlan({
+    kind: 'worker',
+    chatId: 'chat-pm',
+    botId: 'bot-pm',
+    terminalId: 'term-front',
+    dispatchId: 'ctx-front',
+  })
+  assert.equal(plan?.method, 'focusNode')
+  if (plan?.method === 'focusNode') {
+    assert.equal(plan.nodeId, 'worker:ctx-front')
+    assert.equal(plan.focusTarget.kind, 'worker')
+    assert.equal(plan.focusTarget.terminalId, 'term-front')
+    assert.equal(plan.focusTarget.chatId, 'chat-pm')
+  }
+  const chatPlan = workerFocusPlan({ kind: 'chat', chatId: 'chat-pm', botId: 'bot-pm' })
+  assert.deepEqual(chatPlan, { method: 'openNode', chatId: 'chat-pm', botId: 'bot-pm' })
+  const terminalWithChatKind = workerFocusPlan({ kind: 'chat', chatId: 'chat-pm', terminalId: 'term-x' })
+  assert.equal(terminalWithChatKind?.method, 'focusNode')
+  assert.equal(workerFocusPlan({ kind: 'chat' }), null)
 })
 
 test('the multi-item pager wraps in both directions and an empty list stays at 0', () => {
@@ -163,4 +203,174 @@ test('CAS conflicts get explicit Chinese notices and the source tab only appears
   assert.equal(needsYouHasDownstreamSource(downstream), true)
   assert.equal(needsYouDownstreamLabel(downstream), '来源 Bot 原话（产品经理）')
   assert.equal(needsYouDownstreamLabel(context()), '来源 Bot 原话')
+})
+
+test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state and keeps the title', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  const outside = { dataset: {}, focus() {} }
+  ;(globalThis as { document?: unknown }).document = { activeElement: outside }
+
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  const items = [
+    { itemNumber: 405, itemVersion: 3, decisionId: 'dec-405', title: '手机端头像与详情改版', ask: '请选择落地策略？' },
+    { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: 'Worker 直达按钮热区', ask: '可多选需要保留的交互能力？' },
+  ]
+  const answers: unknown[] = [
+    { ok: false, conflict: 'item_changed' },
+    { ok: false, conflict: 'item_changed' },
+    { ok: false, error: '网络异常，未提交' },
+  ]
+  let failFetch = false
+  const ctxFor = (input: Record<string, unknown>): NeedsYouContextResponse => {
+    const selected = items.find((item) => item.decisionId === input.decisionId) || items[0]!
+    const multi = selected.decisionId === 'dec-406'
+    return context({
+      chatId: String(input.chatId),
+      itemNumber: selected.itemNumber,
+      itemVersion: selected.itemVersion,
+      decisionId: selected.decisionId,
+      items,
+      question: {
+        text: selected.ask,
+        gist: '摘要',
+        decisions: [
+          {
+            question: multi ? '可多选' : '单选',
+            options: [
+              { label: '选项 A', detail: 'A 说明', recommended: true },
+              { label: '选项 B', detail: 'B 说明' },
+            ],
+            multi,
+          },
+        ],
+        imageCount: 0,
+      },
+    })
+  }
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string, input: Record<string, unknown>) => {
+        calls.push({ name, input })
+        if (name === 'taskflow.getNeedsYouContext') {
+          if (failFetch) throw new Error('预览模拟的 agentRead 拉取失败')
+          return ctxFor(input)
+        }
+        if (name === 'taskflow.answerNeedsYou') return answers.shift() ?? { ok: true }
+        return { ok: true }
+      },
+    },
+  }
+
+  const handlers: Record<string, (event: unknown) => void> = {}
+  let html = ''
+  const innerFocus = {
+    dataset: {} as Record<string, string>,
+    focus() {
+      ;(globalThis as { document: { activeElement: unknown } }).document.activeElement = innerFocus
+    },
+  }
+  const root = {
+    classList: { add() {}, remove() {}, contains() { return false } },
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(value: string) {
+      html = value
+    },
+    addEventListener(type: string, handler: (event: unknown) => void) {
+      handlers[type] = handler
+    },
+    querySelector() {
+      return innerFocus
+    },
+    contains(node: unknown) {
+      return node === innerFocus
+    },
+  }
+  const actionTarget = (ny: string, extra: Record<string, string> = {}): unknown => {
+    const target = {
+      dataset: { ny, ...extra },
+      closest(selector: string) {
+        if (selector === '[data-ny]') return target
+        if (selector === '[data-ny="backdrop"]') return null
+        return null
+      },
+    }
+    return target
+  }
+  const tick = async (): Promise<void> => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  try {
+    const drawer = mountNeedsYouDrawer(root as unknown as HTMLElement, {
+      onToast() {},
+      onSubmitted() {},
+      onClosed() {},
+    })
+
+    drawer.open({ chatId: 'chat-ny-review', title: '手机端头像与详情改版', summary: '卡片摘要' })
+    await tick()
+    assert.equal((globalThis as { document: { activeElement: unknown } }).document.activeElement, innerFocus, 'open keeps focus inside the drawer')
+    assert.match(html, /tf-ny-title[^>]*>手机端头像与详情改版/, 'the card title is the drawer header, not the question')
+    assert.match(html, /1 \/ 2/, 'two pending items show the pager')
+    let contextCalls = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext')
+    assert.equal(contextCalls.length, 1)
+    assert.equal(contextCalls[0]?.input.limit, 8)
+    assert.equal(contextCalls[0]?.input.source, undefined)
+    assert.equal(contextCalls[0]?.input.decisionId, undefined, 'the initial fetch has no item list yet')
+
+    handlers.click!({ target: actionTarget('source', { source: 'downstream' }) })
+    await tick()
+    contextCalls = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext')
+    assert.equal(contextCalls[contextCalls.length - 1]?.input.source, 'downstream')
+
+    handlers.click!({ target: actionTarget('more') })
+    await tick()
+    contextCalls = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext')
+    assert.equal(contextCalls[contextCalls.length - 1]?.input.limit, 16)
+
+    handlers.click!({ target: actionTarget('next') })
+    await tick()
+    contextCalls = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext')
+    const switched = contextCalls[contextCalls.length - 1]
+    assert.equal(switched?.input.decisionId, 'dec-406')
+    assert.equal(switched?.input.source, undefined, 'switching items resets source')
+    assert.equal(switched?.input.limit, 8, 'switching items resets the read window')
+
+    handlers.click!({ target: actionTarget('submit') })
+    await tick()
+    let answerCalls = calls.filter((call) => call.name === 'taskflow.answerNeedsYou')
+    const firstClientId = String(answerCalls[answerCalls.length - 1]?.input.clientRequestId ?? '')
+    assert.ok(firstClientId.length > 0)
+    assert.match(html, /这张卡片的状态已更新/, '409 item_changed is shown in Chinese')
+
+    handlers.click!({ target: actionTarget('prev') })
+    await tick()
+    handlers.click!({ target: actionTarget('submit') })
+    await tick()
+    answerCalls = calls.filter((call) => call.name === 'taskflow.answerNeedsYou')
+    const secondClientId = String(answerCalls[answerCalls.length - 1]?.input.clientRequestId ?? '')
+    assert.notEqual(secondClientId, firstClientId, 'switching items resets the idempotency key')
+
+    handlers.click!({ target: actionTarget('submit') })
+    await tick()
+    assert.match(html, /网络异常/, 'a submit failure appears in the lower decision area')
+    assert.match(html, /解释正文/, 'a submit failure keeps the already-loaded explanation')
+    assert.doesNotMatch(html, /拉取解释失败/, 'a submit failure is not mislabelled as a fetch failure')
+
+    drawer.close()
+    failFetch = true
+    drawer.open({ chatId: 'chat-worktree-gc', title: '重构多工作树并发清理策略', summary: '摘要' })
+    await tick()
+    assert.match(html, /tf-ny-title[^>]*>重构多工作树并发清理策略/, 'fallback keeps the card title')
+    assert.match(html, /拉取解释失败/, 'a fetch failure degrades to the summary fallback')
+    assert.match(html, /重试拉取/, 'the fallback offers a retry')
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
 })

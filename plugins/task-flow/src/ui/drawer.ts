@@ -1143,10 +1143,36 @@ export function needsYouItems(context: NeedsYouContextResponse | null): NeedsYou
       itemNumber: context.itemNumber,
       itemVersion: context.itemVersion,
       decisionId: context.decisionId,
-      title: context.question.text,
-      ask: context.question.gist ?? context.question.text,
+      // The top-bar title must always be the card/task title supplied by the caller; the question
+      // belongs only to the lower decision area, so never promote it to the header here.
+      title: '',
+      ask: context.question.gist ?? '',
     },
   ]
+}
+
+/**
+ * Keep the pager's item list stable across fetches. A full `items[]` replaces it; a backend that only
+ * returns the current item is merged by `decisionId`/`itemNumber` instead of collapsing the pager to
+ * one entry. The first payload always seeds the list.
+ */
+export function mergeNeedsYouItemList(
+  previous: readonly NeedsYouItem[],
+  context: NeedsYouContextResponse | null,
+): NeedsYouItem[] {
+  if (!context) return [...previous]
+  const fresh = context.items ?? []
+  if (fresh.length === 0) return previous.length > 0 ? [...previous] : needsYouItems(context)
+  if (previous.length === 0) return [...fresh]
+  const keyOf = (item: NeedsYouItem): string =>
+    item.decisionId ?? (item.itemNumber != null ? `#${item.itemNumber}` : item.title)
+  const merged = [...previous]
+  for (const item of fresh) {
+    const index = merged.findIndex((entry) => keyOf(entry) === keyOf(item))
+    if (index >= 0) merged[index] = { ...merged[index], ...item }
+    else merged.push(item)
+  }
+  return merged
 }
 
 /** Wrap the `‹ 1 / 2 ›` pager index; an empty list always resolves to 0. */
@@ -1225,6 +1251,8 @@ export type NeedsYouDrawerHost = {
   onToast?(message: string): void
   /** A successful submission should refresh the board (the card advanced). */
   onSubmitted?(): void
+  /** Called after close so the owner can re-find (and focus) the card that opened the drawer. */
+  onClosed?(chatId: string): void
 }
 
 export type NeedsYouDrawerOpenInput = {
@@ -1255,6 +1283,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   let fallbackTitle = ''
   let fallbackSummary = ''
   let context: NeedsYouContextResponse | null = null
+  let itemList: NeedsYouItem[] = []
   let itemIndex = 0
   let source: 'orchestrator' | 'downstream' | null = null
   let limit = NEEDS_YOU_INITIAL_LIMIT
@@ -1262,24 +1291,31 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   let note = ''
   let loading = false
   let submitting = false
-  let error: string | null = null
+  let fetchError: string | null = null
+  let submitError: string | null = null
   let conflict: 'item_changed' | 'decision_closed' | null = null
   let lastFocused: HTMLElement | null = null
   let fetchToken = 0
   let clientRequestId = ''
+  let pendingFocus = false
 
-  const currentItem = (): NeedsYouItem | undefined => needsYouItems(context)[itemIndex]
+  const currentItem = (): NeedsYouItem | undefined => itemList[itemIndex]
 
+  /** Every item switch starts from a clean request identity and initial read window. */
   function resetForItem(): void {
     selections = []
     note = ''
     conflict = null
+    submitError = null
+    clientRequestId = ''
+    source = null
+    limit = NEEDS_YOU_INITIAL_LIMIT
   }
 
   async function fetchContext(): Promise<void> {
     const token = ++fetchToken
     loading = true
-    error = null
+    fetchError = null
     render()
     const item = currentItem()
     const request: {
@@ -1296,10 +1332,13 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
       if (token !== fetchToken) return
       context = answer
+      // Keep the first item list so a backend that only echoes the current item cannot shrink the pager.
+      itemList = mergeNeedsYouItemList(itemList, answer)
       if (!source) source = answer.explanation.source
       loading = false
+      fetchError = null
       // A fresh context can advance the pending list under us; keep the index inside its bounds.
-      itemIndex = Math.min(itemIndex, Math.max(0, needsYouItems(context).length - 1))
+      itemIndex = Math.min(itemIndex, Math.max(0, itemList.length - 1))
       // Match the design's default: preselect each question's recommended option the first time a
       // payload arrives, so the person can confirm (or change) rather than start from nothing.
       if (selections.length === 0) {
@@ -1312,14 +1351,15 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     } catch (failure) {
       if (token !== fetchToken) return
       loading = false
-      context = null
-      error = `拉取解释失败：${failure instanceof Error ? failure.message : String(failure)}`
+      fetchError = `拉取解释失败：${failure instanceof Error ? failure.message : String(failure)}`
+      // A failed refresh keeps the last good explanation on screen; only an initial failure falls
+      // back to the card summary (handled in render).
       render()
     }
   }
 
   function selectItem(nextIndex: number): void {
-    itemIndex = cycleNeedsYouIndex(nextIndex, needsYouItems(context).length, 0)
+    itemIndex = cycleNeedsYouIndex(nextIndex, itemList.length, 0)
     resetForItem()
     void fetchContext()
   }
@@ -1327,6 +1367,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   function setSource(next: 'orchestrator' | 'downstream'): void {
     if (source === next) return
     source = next
+    submitError = null
+    conflict = null
     void fetchContext()
   }
 
@@ -1350,7 +1392,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     const item = currentItem()
     submitting = true
     conflict = null
-    error = null
+    submitError = null
     if (!clientRequestId) {
       const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Date.now())
       clientRequestId = `needs-you-${random}`
@@ -1376,22 +1418,26 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         return
       }
       if (answer.conflict) conflict = answer.conflict
-      else error = answer.error ?? '提交失败，请重试'
+      else submitError = answer.error ?? '提交失败，请重试'
       render()
     } catch (failure) {
       submitting = false
-      error = `提交失败：${failure instanceof Error ? failure.message : String(failure)}`
+      submitError = `提交失败：${failure instanceof Error ? failure.message : String(failure)}`
       render()
     }
   }
 
   function render(): void {
     if (!open) return
-    const items = needsYouItems(context)
+    const items = itemList.length > 0 ? itemList : needsYouItems(context)
     const item = items[itemIndex]
-    const title = item?.title || fallbackTitle || context?.question.text || '待你确认'
+    // Card/task title first; a question is never allowed to become the drawer header.
+    const title = fallbackTitle || item?.title || '待你确认'
     const active = document.activeElement as HTMLElement | null
+    const wasInside = active ? root.contains(active) : false
     const focusedOption = active?.dataset?.nyOption ?? null
+    const focusedAction = active?.dataset?.ny ?? null
+    const noteFocused = active?.dataset?.nyNote !== undefined
     const hasDownstream = needsYouHasDownstreamSource(context)
     const decisions = context?.question.decisions ?? []
     const pager =
@@ -1411,9 +1457,9 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     let reading = ''
     if (loading) {
       reading = `<div class="tf-ny-loading"><span class="tf-dot tf-dot--accent tf-pulse"></span>正在加载选项前解释…</div>`
-    } else if (error) {
+    } else if (fetchError && !context) {
       reading = `<div class="tf-ny-fallback" role="alert">
-          <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>
+          <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>${escapeHtml(fetchError)}</span></div>
           <p class="tf-ny-fallback__summary">${escapeHtml(fallbackSummary || '暂时无法读取完整解释，先展示决策摘要。')}</p>
           <button class="tf-ny-retry" type="button" data-ny="retry">${icon('refresh', 13)}重试拉取</button>
         </div>`
@@ -1424,7 +1470,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         : context.explanation.fallbackContext
           ? renderMarkdown(context.explanation.fallbackContext)
           : '<div class="tf-ny-empty">暂无解释内容</div>'
-      const fallback = error && context.explanation.fallbackContext
+      const fallback = fetchError && context.explanation.fallbackContext
         ? `<p class="tf-ny-fallback__summary">${escapeHtml(context.explanation.fallbackContext)}</p>`
         : ''
       const expand = context.explanation.hasMore
@@ -1435,8 +1481,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     const conflictBanner = conflict
       ? `<div class="tf-ny-conflict" role="alert">${icon('warning', 14)}<span>${escapeHtml(needsYouConflictText(conflict))}</span><button class="tf-ny-retry" type="button" data-ny="retry">刷新重试</button></div>`
       : ''
-    const errorBanner = error && context
-      ? `<div class="tf-ny-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>`
+    const errorBanner = submitError
+      ? `<div class="tf-ny-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(submitError)}</span><button class="tf-ny-retry" type="button" data-ny="retry-submit">重试提交</button></div>`
       : ''
     const decisionsHtml = decisions.length > 0
       ? decisions
@@ -1491,6 +1537,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
             ${errorBanner}
             <p class="tf-ny-empty">暂时没有可提交的拍板选项。</p>
           </div>`
+    const focusWasPending = pendingFocus
+    pendingFocus = false
     root.innerHTML = `<div class="tf-ny-backdrop" data-ny="backdrop"></div>
       <aside class="tf-ny-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-ny-title" tabindex="-1">
         <header class="tf-ny-head">
@@ -1506,30 +1554,47 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         <div class="tf-ny-read">${reading}</div>
         ${decisionArea}
       </aside>`
+    // Restore focus AFTER the innerHTML swap: the loading re-render used to drop it to BODY. A
+    // focused option wins, then a focused action button, then the note box, then the drawer shell
+    // itself so Tab can never escape into the aria-hidden board.
     if (focusedOption) {
       root.querySelector<HTMLElement>(`[data-ny-option="${focusedOption}"]`)?.focus()
+    } else if (noteFocused) {
+      root.querySelector<HTMLElement>('[data-ny-note]')?.focus()
+    } else if (focusedAction) {
+      root.querySelector<HTMLElement>(`[data-ny="${focusedAction}"]`)?.focus()
+    }
+    if (!root.contains(document.activeElement as Node | null) || focusWasPending) {
+      root.querySelector<HTMLElement>('.tf-ny-drawer')?.focus()
     }
   }
 
   function close(): void {
     if (!open) return
+    const closingChatId = chatId
     open = false
     fetchToken += 1
     context = null
+    itemList = []
     selections = []
     note = ''
     loading = false
     submitting = false
-    error = null
+    fetchError = null
+    submitError = null
     conflict = null
     source = null
     itemIndex = 0
     limit = NEEDS_YOU_INITIAL_LIMIT
     clientRequestId = ''
+    pendingFocus = false
     root.classList.add('tf-hidden')
     root.innerHTML = ''
+    // Refresh the board lock / flush a deferred repaint before focusing the card again: the card may
+    // have been replaced by that repaint, so re-find it by chat id instead of using a detached node.
     host.onLockChange?.()
-    lastFocused?.focus()
+    if (host.onClosed) host.onClosed(closingChatId)
+    else lastFocused?.focus()
     lastFocused = null
   }
 
@@ -1553,11 +1618,11 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       return
     }
     if (action === 'prev') {
-      selectItem(cycleNeedsYouIndex(itemIndex, needsYouItems(context).length, -1))
+      selectItem(cycleNeedsYouIndex(itemIndex, itemList.length, -1))
       return
     }
     if (action === 'next') {
-      selectItem(cycleNeedsYouIndex(itemIndex, needsYouItems(context).length, 1))
+      selectItem(cycleNeedsYouIndex(itemIndex, itemList.length, 1))
       return
     }
     if (action === 'source') {
@@ -1571,8 +1636,14 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     }
     if (action === 'retry') {
       conflict = null
-      error = null
+      fetchError = null
+      submitError = null
       void fetchContext()
+      return
+    }
+    if (action === 'retry-submit') {
+      submitError = null
+      void submit()
       return
     }
     if (action === 'submit') {
@@ -1601,6 +1672,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       fallbackTitle = card.title ?? ''
       fallbackSummary = card.summary ?? ''
       itemIndex = 0
+      itemList = []
       source = null
       limit = NEEDS_YOU_INITIAL_LIMIT
       context = null
@@ -1608,15 +1680,16 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       note = ''
       loading = false
       submitting = false
-      error = null
+      fetchError = null
+      submitError = null
       conflict = null
       clientRequestId = ''
       open = true
+      pendingFocus = true
       lastFocused = document.activeElement as HTMLElement | null
       root.classList.remove('tf-hidden')
       host.onLockChange?.()
       render()
-      root.querySelector<HTMLElement>('.tf-ny-drawer')?.focus()
       void fetchContext()
     },
     close,

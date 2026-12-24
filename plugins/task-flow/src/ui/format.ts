@@ -2,6 +2,7 @@
 // derived from the snapshot alone, so every card words the same state the same way.
 import type {
   FlowCardStatus,
+  FocusTarget,
   LaneId,
   ProjectOption,
   TodoProjectBinding,
@@ -174,6 +175,41 @@ export function dedupeActiveWorkers(workers: readonly WorkerSummary[] | null | u
     result.push(worker)
   }
   return result
+}
+
+/** The focus fields a worker row carries, all directly from `WorkerSummary.focusTarget`. */
+export type WorkerFocusInput = {
+  kind: 'worker' | 'chat'
+  chatId?: string
+  botId?: string
+  terminalId?: string
+  /** The flow node id (`worker:<dispatchId>`) when known. */
+  nodeId?: string
+  dispatchId?: string
+}
+
+export type WorkerFocusPlan =
+  | { method: 'focusNode'; nodeId: string; focusTarget: FocusTarget }
+  | { method: 'openNode'; chatId: string; botId?: string }
+
+/**
+ * The exact jump a「直达 ↗」must make. A worker target is a terminal, never its owning bot chat: when
+ * `kind === 'worker'` (or a terminal id exists) the plan focuses the worker node/terminal; only a
+ * pure chat target falls back to `openNode(chatId)`. Returning null means there is nothing to open.
+ */
+export function workerFocusPlan(target: WorkerFocusInput): WorkerFocusPlan | null {
+  if (target.terminalId || target.kind === 'worker') {
+    const nodeId = target.nodeId || (target.dispatchId ? `worker:${target.dispatchId}` : '')
+    const focusTarget: FocusTarget = {
+      kind: 'worker',
+      ...(target.chatId ? { chatId: target.chatId } : {}),
+      ...(target.botId ? { botId: target.botId } : {}),
+      ...(target.terminalId ? { terminalId: target.terminalId } : {}),
+    }
+    return { method: 'focusNode', nodeId, focusTarget }
+  }
+  if (target.chatId) return { method: 'openNode', chatId: target.chatId, ...(target.botId ? { botId: target.botId } : {}) }
+  return null
 }
 
 /** The only fields the face ordering needs, so a full `CardParticipant` fits as-is. */
