@@ -8249,6 +8249,11 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     assert.ok(dispatch.result.messageId)
     assert.equal(target.handoffs.at(-1)?.bot, 'PM')
     assert.equal(target.handoffs.at(-1)?.chat, 'chat-pm')
+    assert.match(
+      target.handoffs.at(-1)?.body ?? '',
+      /orca orchestration send --to orca_session_id:chat-root --type handoff/,
+      'the dispatched body tells the downstream bot exactly how to return to the origin chat',
+    )
     let persisted = Object.values(worker.host.data().storage)[0] as {
       bindings?: { sessionId: string; targetChatId: string; targetBot: string; status: string; roleTopic?: string; currentAction?: string }[]
       decisions?: { decisionId: string; status: string; answer?: string; routedToChatId?: string }[]
@@ -8310,6 +8315,11 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     assert.equal(target.handoffs.at(-1)?.bot, 'PM')
     assert.equal(target.handoffs.at(-1)?.chat, 'chat-pm')
     assert.match(target.handoffs.at(-1)?.body ?? '', /先观察/)
+    assert.match(
+      target.handoffs.at(-1)?.body ?? '',
+      /orca orchestration send --to orca_session_id:chat-root --type handoff/,
+      'the answer routed to the downstream bot carries the same targeted return command',
+    )
     const handoffsAfterAnswer = target.handoffs.length
     const answerAgain = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '先观察' })
     assert.equal(answerAgain.result.alreadyResolved, true)

@@ -63,20 +63,28 @@ test('cleanup dispatches are recognised by their deterministic marker only', () 
 test('the two protocol blocks are deterministic and marked', () => {
   assert.equal(buildProtocolBlock(), buildProtocolBlock())
   assert.ok(buildProtocolBlock().startsWith(PROTOCOL_MARKER))
-  assert.match(buildProtocolBlock(), /orca orchestration reply/)
-  assert.match(buildProtocolBlock(), /planned/)
+  const protocolBlock = buildProtocolBlock('chat-root')
+  assert.match(protocolBlock, /orca orchestration send --to orca_session_id:chat-root/)
+  assert.match(protocolBlock, /若来信方为 plugin:task-flow/)
+  assert.match(protocolBlock, /terminal_not_found/)
+  assert.doesNotMatch(protocolBlock, /必须用 `orca orchestration reply`/, 'the block never tells a downstream bot to reply to the plugin')
+  assert.match(protocolBlock, /planned/)
   for (const tool of [
     'taskflow_request_decision',
     'taskflow_dispatch',
     'taskflow_answer_decision',
     'taskflow_close_downstream',
   ]) {
-    assert.ok(buildProtocolBlock().includes(tool), `protocol names ${tool}`)
+    assert.ok(protocolBlock.includes(tool), `protocol names ${tool}`)
   }
-  assert.ok(buildProtocolBlock().includes(DOWNGRADE_MARKER))
-  assert.ok(buildCleanupBlock().startsWith(CLEANUP_PROTOCOL_MARKER))
-  assert.match(buildCleanupBlock(), /orca bot item done/)
-  assert.match(buildCleanupBlock(), /结束本轮/)
+  assert.ok(protocolBlock.includes(DOWNGRADE_MARKER))
+  const cleanupBlock = buildCleanupBlock('chat-root')
+  assert.ok(cleanupBlock.startsWith(CLEANUP_PROTOCOL_MARKER))
+  assert.match(cleanupBlock, /orca orchestration send --to orca_session_id:chat-root/)
+  assert.match(cleanupBlock, /若来信方为 plugin:task-flow/)
+  assert.match(cleanupBlock, /terminal_not_found/)
+  assert.match(cleanupBlock, /orca bot item done/)
+  assert.match(cleanupBlock, /结束本轮/)
 })
 
 test('injection is idempotent and keeps the original prompt byte for byte', () => {
@@ -113,6 +121,9 @@ test('a chain dispatch gets the keep-alive protocol block', () => {
   assert.equal(decision.kind, 'protocol')
   assert.ok(decision.prompt.includes(PROTOCOL_MARKER))
   assert.ok(decision.prompt.includes('请实现 task-flow 后端。'))
+  assert.match(decision.prompt, /orca orchestration send --to orca_session_id:chat-root/)
+  assert.match(decision.prompt, /若来信方为 plugin:task-flow/)
+  assert.match(decision.prompt, /terminal_not_found/)
 })
 
 test('a chain dispatch from a known downstream session also gets the block', () => {
@@ -129,6 +140,18 @@ test('a cleanup dispatch gets the cleanup block instead', () => {
   assert.equal(decision.kind, 'cleanup')
   assert.ok(decision.prompt.includes(CLEANUP_MARKER))
   assert.ok(decision.prompt.includes('立即结束本轮回复'))
+  assert.match(decision.prompt, /orca orchestration send --to orca_session_id:chat-root/)
+  assert.match(decision.prompt, /若来信方为 plugin:task-flow/)
+})
+
+test('a From header naming several sessions targets the one in the chain', () => {
+  const prompt =
+    '──── From: ORCA_SESSION_ID:9999 (orca_session_id:chat-other) (orca_session_id:chat-root) (handoff) ────\n继续'
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.match(decision.prompt, /orca orchestration send --to orca_session_id:chat-root/)
+  assert.doesNotMatch(decision.prompt, /orca orchestration send --to orca_session_id:chat-other/)
 })
 
 test('an already-marked prompt passes through untouched', () => {

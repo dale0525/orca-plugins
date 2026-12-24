@@ -11,6 +11,7 @@ import {
   PROTOCOL_MARKER,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
+  buildReturnCommand,
 } from './protocol.ts'
 import { buildOwnerAnswerBlock } from './mobile-chat.ts'
 
@@ -118,25 +119,25 @@ export function isCleanupDispatch(prompt: string): boolean {
   return subject !== null && CLEANUP_SUBJECT_MARKERS.some((marker) => subject.includes(marker))
 }
 
-export function buildProtocolBlock(): string {
+export function buildProtocolBlock(orchestratorSessionId?: string): string {
   return [
     PROTOCOL_MARKER,
     '本会话受编排 Bot 管理，请遵守以下确定性状态流转协议（硬规则，第二道防线）：',
     '1. 禁止把本会话名下的 Item 设为 needs-you 去打扰 owner；需要 owner 决策时，调用 MCP 工具 `taskflow_request_decision`（ask ≤ 140 字符，附 options/context），由编排 Bot 在编排会话创建标准待确认卡片。',
-    '2. 交付完成时，必须用 `orca orchestration reply`（或 `orca orchestration send --type handoff`）把结论回传给编排 Bot，不要停在本地自说自话。',
+    `2. 交付完成时，回传统一用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
     '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态；派单使用 `taskflow_dispatch`，回传拍板结果使用 `taskflow_answer_decision`，确认结清后使用 `taskflow_close_downstream`。',
     '4. 不要启动派发范围之外的 Worker；需要并行时先向编排 Bot 申请。',
     `5. 若收到带 ${DOWNGRADE_MARKER} 的纠偏指令，立即把 needs-you Item 改回 planned，并改用 \`taskflow_request_decision\` 上报。`,
   ].join('\n')
 }
 
-export function buildCleanupBlock(): string {
+export function buildCleanupBlock(orchestratorSessionId?: string): string {
   return [
     CLEANUP_PROTOCOL_MARKER,
     '本次派发是清理关闭指令，请按以下确定性顺序执行，然后结束本轮：',
     '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
     '2. 不再启动任何新 Worker，不再新建 Item。',
-    '3. 如需保留结论，先用 `orca orchestration reply` 回传给编排 Bot。',
+    `3. 如需保留结论，回传统一用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
     '4. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
   ].join('\n')
 }
@@ -236,11 +237,15 @@ export function decidePromptHook(
   const fromChain = origins.some((id) => chain.has(id))
   if (!fromChain) return { action: 'pass', reason: '派发方不在编排链路内' }
 
+  // Prefer the origin that actually sits in the chain, so a From header naming several sessions
+  // never makes the return command point at the wrong chat.
+  const target = origins.find((id) => chain.has(id)) ?? origins[0]
+
   if (isCleanupDispatch(event.prompt)) {
     return {
       action: 'inject',
       kind: 'cleanup',
-      prompt: injectBlock(event.prompt, buildCleanupBlock()),
+      prompt: injectBlock(event.prompt, buildCleanupBlock(target)),
       reason: '清理关闭指令',
     }
   }
@@ -248,7 +253,7 @@ export function decidePromptHook(
   return {
     action: 'inject',
     kind: 'protocol',
-    prompt: injectBlock(event.prompt, buildProtocolBlock()),
+    prompt: injectBlock(event.prompt, buildProtocolBlock(target)),
     reason: '编排链路下游派发',
   }
 }

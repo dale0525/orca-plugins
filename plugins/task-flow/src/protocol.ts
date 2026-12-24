@@ -1444,10 +1444,47 @@ export const ORCHESTRATOR_STATE_MARKER = '[task-flow-orchestrator-state:v1]'
 /** Marks the block this plugin injected into a cleanup dispatch (the marker above is the sender's). */
 export const CLEANUP_PROTOCOL_MARKER = '[task-flow-protocol:v1:cleanup]'
 /**
- * Appended to every handoff the board sends as `plugin:task-flow`. Orca auto-attaches a
- * `[Reply: orca orchestration reply --id …]` hint to such mail, but a plugin sender has no terminal
- * and no inbox: a bot that follows the hint always fails and the error is shown to the owner. The
- * receiving bot should answer in its own chat instead, which is what the board actually observes.
+ * Strips any handle spelling (`orca_session_id:`, `session:`, `chat:`) down to the bare chat id, so
+ * the targeted return command names exactly one chat.
+ */
+function bareChatId(handle: string): string {
+  return String(handle ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^orca_session_id:/, '')
+    .replace(/^session:/, '')
+    .replace(/^chat:/, '')
+}
+
+/**
+ * The single canonical deterministic 定向回传 command a downstream bot runs to send its result back
+ * to the original orchestrator session. `reply` is never used here: the plugin sender has no inbox,
+ * so `orca orchestration reply` fails with `terminal_not_found`. `sessionId` is the orchestrator chat
+ * id in whatever handle spelling the plugin received; its prefix is stripped so the target is exact.
+ */
+export function buildReturnCommand(sessionId: string): string {
+  const target = bareChatId(sessionId) || '<编排会话chatId>'
+  return `orca orchestration send --to orca_session_id:${target} --type handoff --subject '<结论>' --body '<正文>'`
+}
+
+/**
+ * The block appended to a downstream handoff that *does* know the orchestrator session: the exact
+ * return command plus the warning that `reply` to `plugin:task-flow` reports `terminal_not_found`.
+ */
+export function buildReturnCommandHint(sessionId: string): string {
+  return [
+    '（回传指引：本消息由 task-flow 看板以插件身份代用户发出，发件方无收件箱；请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。）',
+    '请把本任务结论用下面这条定向命令送回原编排会话：',
+    buildReturnCommand(sessionId),
+    '（多行正文请改用 --body-file <文件>。）',
+  ].join('\n')
+}
+
+/**
+ * Appended to plugin mail whose orchestrator session is not known at send time (GitHub Issue
+ * handoffs, watchdog mail, a todo start that is itself creating the orchestrator chat). It never
+ * fabricates a session id and never tells the recipient to `reply` (that fails with
+ * `terminal_not_found`); callers that know the orchestrator session append {@link buildReturnCommandHint}.
  */
 export const NO_REPLY_HINT =
-  '（提示：本会话由 task-flow 看板代用户发起，发件方无收件箱，请勿调用 orca orchestration reply 回复发起方，直接在本会话面向用户输出回复即可。）'
+  '（提示：本消息由 task-flow 看板以插件身份代用户发出，发件方无收件箱；请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。）'

@@ -29,6 +29,7 @@ import {
   type ExecFileResult,
 } from '../src/orca-cli.ts'
 import type { WorkerReleaseResult } from '../src/protocol.ts'
+import { buildReturnCommandHint } from '../src/protocol.ts'
 
 type Call = { file: string; args: string[] }
 
@@ -166,6 +167,27 @@ test('a multi-line handoff body travels through a temporary --body-file that is 
     assert.ok(args.includes('bot:Bot Name'))
     assert.equal(args[args.indexOf('--type') + 1], 'handoff')
     assert.ok(args.includes('--json'))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a handoff carrying the targeted return command lands in the body file byte for byte', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-cli-return-'))
+  let bodySeen = ''
+  const { execFile } = fakeExec((_file, args) => {
+    const index = args.indexOf('--body-file')
+    bodySeen = readFileSync(args[index + 1] ?? '', 'utf8')
+    return ok(JSON.stringify({ ok: true, result: { chatId: 'chat-pm' } }))
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    const body = `做调研\n\n${buildReturnCommandHint('orca_session_id:CHAT-ROOT')}`
+    const result = await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: '调研', body, type: 'handoff' })
+    assert.equal(result.ok, true)
+    assert.equal(bodySeen, body, 'the send layer transmits the directive verbatim')
+    assert.match(bodySeen, /orca orchestration send --to orca_session_id:chat-root --type handoff/)
+    assert.match(bodySeen, /terminal_not_found/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
