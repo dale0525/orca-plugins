@@ -70,6 +70,7 @@ import {
   sanitizeIssueLinks,
   trimIssueLinks,
   upsertIssueLink,
+  validateDispatchTargetBot,
 } from './github-issues.ts'
 import {
   createAgentCliManager,
@@ -2742,6 +2743,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return false
   }
 
+  /** Whether a chat id appears in the latest authoritative chat reads. */
+  const chatKnownInLiveData = (wanted: string): boolean => {
+    for (const chats of Object.values(lastChatsByBot)) {
+      if (chats.some((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)) return true
+    }
+    return false
+  }
+
+  /**
+   * The「处理中」dedup predicate for Issue links. A missing historical chat, a reclaimed/archived
+   * card, or a link created under a previous orchestrator Bot must not lock an Issue forever.
+   */
+  const issueLinkChatClosed = (chatId: string): boolean => {
+    const wanted = normalizeSessionId(chatId) ?? chatId.toLowerCase()
+    const link = stored.issueLinks.find(
+      (entry) => (normalizeSessionId(entry.orchestratorChatId) ?? entry.orchestratorChatId.toLowerCase()) === wanted,
+    )
+    const currentOrch = resolveBot(lastSnapshot?.bots ?? [], settings.orchestratorBot)
+    if (currentOrch && link && link.bot && link.bot !== currentOrch.name && link.bot !== currentOrch.id) {
+      return true
+    }
+    const card = stored.cards[wanted] ?? stored.cards[chatId]
+    if (card?.cleanup?.state === 'reclaimed' || card?.archivedAt !== undefined) return true
+    if (chatIsClosed(chatId)) return true
+    if (chatKnownInLiveData(wanted)) return false
+    // A full scan has already read every Bot's chat history: a chat that is still absent is gone.
+    return hasScannedFull
+  }
+
   /** Whether a chat is known to be a Home chat in the latest chat read. */
   const chatIsHome = (chatId: string): boolean => {
     const wanted = normalizeSessionId(chatId) ?? chatId.toLowerCase()
@@ -3472,6 +3502,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       gitProbeCache.clear()
       gitProbeFreshAt.clear()
       gitProbeAt.clear()
+      githubRepoCache = null
     }
   }
 
@@ -5597,7 +5628,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         decorateIssueRow(row, {
           viewerLogin: result.viewerLogin,
           links: stored.issueLinks,
-          isChatClosed: chatIsClosed,
+          isChatClosed: issueLinkChatClosed,
         }),
       )
       .sort((left, right) => {
@@ -5630,8 +5661,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (bot.length === 0) {
       return { ok: false as const, message: '请先在设置中配置编排 Bot，再派单 Issue' }
     }
+    const bots = lastSnapshot?.bots?.length ? lastSnapshot.bots : await loadBots(false)
+    const targetCheck = validateDispatchTargetBot({ raw: input?.targetBot, bots, orchestrator: bot })
+    if (!targetCheck.ok) return { ok: false as const, message: targetCheck.message }
+    const targetBot = targetCheck.targetBot
     const issueKey = issueKeyOf(repo, number)
-    const existing = activeIssueLink(stored.issueLinks, issueKey, chatIsClosed)
+    const existing = activeIssueLink(stored.issueLinks, issueKey, issueLinkChatClosed)
     if (existing) {
       return {
         ok: true as const,
@@ -5658,7 +5693,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ? ('owner' as const)
             : ('external' as const)
           : ('unknown' as const)
-      const targetBot = (input?.targetBot ?? '').trim().slice(0, 64)
       const delegation = buildIssueDispatch({
         repo,
         number,
@@ -5729,6 +5763,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         items: result.items,
         managers: result.managers,
         checkedAt: result.checkedAt,
+        activeRun: result.activeRun ?? null,
       }
     } catch (error) {
       return {

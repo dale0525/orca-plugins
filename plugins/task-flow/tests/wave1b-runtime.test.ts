@@ -19,6 +19,7 @@ type FakeState = {
   bots: { id: string; name: string; agent?: string }[]
   chatsByBot: Record<string, { id: string; title: string; lastActivityAt: number; home: boolean; closed: boolean }[]>
   repos: RawRepo[]
+  repoListCalls: number
   handoffs: HandoffInput[]
   nextChat: number
   ghMode: 'ok' | 'auth' | 'rate' | 'timeout'
@@ -39,7 +40,10 @@ type FakeProcess = SpawnProcess & {
 
 function state(): FakeState {
   return {
-    bots: [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }],
+    bots: [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-tester', name: 'Tester', agent: 'pi' },
+    ],
     chatsByBot: {
       'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
     },
@@ -60,6 +64,7 @@ function state(): FakeState {
         gitRemoteIdentity: { canonicalKey: 'gitlab.com/acme/other' },
       },
     ],
+    repoListCalls: 0,
     handoffs: [],
     nextChat: 1,
     ghMode: 'ok',
@@ -79,6 +84,7 @@ function fakeCli(target: FakeState): OrcaCli {
       return clone(target.bots)
     },
     async repoList() {
+      target.repoListCalls += 1
       return clone(target.repos)
     },
     async botChats(botId) {
@@ -560,3 +566,129 @@ test('Agent CLI RPCs list, run with streaming progress, cancel, and reject unkno
 // Keep a direct reference to ExecFileResult in this file's type graph for clarity.
 const _resultShape: ExecFileResult = { stdout: '', stderr: '', code: 0 }
 void _resultShape
+
+test('dispatchIssue validates targetBot before touching GitHub', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    for (const [raw, pattern] of [
+      ['Tester\nrm -rf', /非法字符/],
+      ['Tester\u0000', /非法字符/],
+      ['Ghost', /未找到指定的首轮 Bot/],
+      ['Orch', /编排 Bot 自身/],
+      ['bot-orch', /编排 Bot 自身/],
+    ] as const) {
+      const answer = await worker.request('taskflow.dispatchIssue', {
+        repo: 'acme/webapp',
+        number: 139,
+        targetBot: raw,
+      })
+      assert.equal(answer.ok, false)
+      assert.match(answer.message, pattern)
+      assert.equal(target.handoffs.length, 0)
+    }
+    assert.equal(target.ghCalls.length, 0, 'invalid targetBot is rejected before gh is called')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Agent CLI RPCs expose activeRun, refuse a duplicate run and clear after cancel', async () => {
+  const target = state()
+  target.spawnBehavior = 'hang'
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    const pending = worker.request('taskflow.runAgentCliAction', {
+      cliId: 'opencode',
+      action: 'install',
+    }) as Promise<AgentCliRunResult>
+    await delay(50)
+    const listed = (await worker.request('taskflow.listAgentClis', {})) as ListAgentClisResult
+    assert.equal(listed.activeRun?.cliId, 'opencode')
+    assert.match(listed.activeRun?.commandDisplay ?? '', /npm install -g opencode-ai@latest/)
+    const duplicate = (await worker.request('taskflow.runAgentCliAction', {
+      cliId: 'codex',
+      action: 'install',
+    })) as AgentCliRunResult
+    assert.equal(duplicate.ok, false)
+    assert.match(duplicate.message, /已有 Agent CLI 安装任务正在执行/)
+    assert.equal(target.spawns.length, 1)
+    const cancelled = await worker.request('taskflow.cancelAgentCliAction', { cliId: 'opencode' })
+    assert.equal(cancelled.ok, true)
+    const result = await pending
+    assert.equal(result.cancelled, true)
+    const after = (await worker.request('taskflow.listAgentClis', {})) as ListAgentClisResult
+    assert.equal(after.activeRun, null)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a vanished linked chat no longer locks the Issue as 处理中 after a full scan', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const first = await worker.request('taskflow.dispatchIssue', { repo: 'acme/webapp', number: 139 })
+    assert.equal(first.ok, true)
+    assert.equal(first.newChatId, 'chat-new-1')
+    target.chatsByBot['bot-orch'] = target.chatsByBot['bot-orch']!.filter((chat) => chat.id !== 'chat-new-1')
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const listed = (await worker.request('taskflow.listIssues', {})) as ListIssuesResult
+    assert.equal(listed.issues.find((row) => row.issueKey === 'acme/webapp#139')?.linked, undefined)
+    const again = await worker.request('taskflow.dispatchIssue', { repo: 'acme/webapp', number: 139 })
+    assert.equal(again.ok, true)
+    assert.equal(again.alreadyLinked, undefined)
+    assert.equal(again.newChatId, 'chat-new-2')
+    const stored = Object.values(worker.host.data().storage)[0] as { issueLinks?: { orchestratorChatId: string }[] }
+    assert.equal(stored.issueLinks?.length, 1)
+    assert.equal(stored.issueLinks?.[0]?.orchestratorChatId, 'chat-new-2')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('switching the orchestrator Bot frees Issue links created under the previous Bot', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const first = await worker.request('taskflow.dispatchIssue', { repo: 'acme/webapp', number: 139 })
+    assert.equal(first.ok, true)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Tester' })
+    const listed = (await worker.request('taskflow.listIssues', {})) as ListIssuesResult
+    assert.equal(listed.issues.find((row) => row.issueKey === 'acme/webapp#139')?.linked, undefined)
+    const again = await worker.request('taskflow.dispatchIssue', { repo: 'acme/webapp', number: 139 })
+    assert.equal(again.ok, true)
+    assert.equal(again.alreadyLinked, undefined)
+    assert.equal(target.handoffs.at(-1)?.bot, 'Tester')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('changing orcaCli clears the discovered GitHub repo cache', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.listIssues', { discoveryOnly: true })
+    const firstCount = target.repoListCalls
+    assert.ok(firstCount >= 1)
+    await worker.request('taskflow.listIssues', { discoveryOnly: true })
+    assert.equal(target.repoListCalls, firstCount, 'repo discovery stays cached while settings are unchanged')
+    await worker.request('taskflow.saveSettings', { orcaCli: '/opt/custom/orca' })
+    await worker.request('taskflow.listIssues', { discoveryOnly: true })
+    const afterChange = target.repoListCalls
+    assert.ok(afterChange > firstCount, 'changing orcaCli invalidates the repo cache')
+    await worker.request('taskflow.listIssues', { discoveryOnly: true })
+    assert.equal(target.repoListCalls, afterChange)
+  } finally {
+    await worker.deactivate()
+  }
+})

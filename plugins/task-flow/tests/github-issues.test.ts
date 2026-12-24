@@ -372,3 +372,165 @@ test('buildIssueDispatch carries the structured context, author relation and no-
   assert.equal(external.body.includes('x'.repeat(1201)), false)
   assert.ok(external.body.includes('x'.repeat(1200)))
 })
+
+/* ------------------------------------------------------------------ wave 1B follow-up hardening */
+
+import {
+  canonicalIssueUrl,
+  isSafeHttpUrl,
+  isValidRepo,
+  validateDispatchTargetBot,
+} from '../src/github-issues.ts'
+
+test('isSafeHttpUrl accepts only http/https and rejects javascript:/file:/data:/relative', () => {
+  assert.equal(isSafeHttpUrl('https://github.com/acme/webapp/issues/1'), true)
+  assert.equal(isSafeHttpUrl('http://example.com/x'), true)
+  for (const bad of [
+    'javascript:alert(1)',
+    'JavaScript:alert(1)',
+    'file:///etc/passwd',
+    'data:text/html,<script>alert(1)</script>',
+    'mailto:owner@example.com',
+    '/relative/path',
+    '',
+    'not a url',
+    null,
+    undefined,
+  ]) {
+    assert.equal(isSafeHttpUrl(bad as string | null | undefined), false, `expected ${String(bad)} to be refused`)
+  }
+})
+
+test('repo validation rejects traversal, option injection and malformed owner/repo forms', () => {
+  for (const bad of [
+    '../..',
+    '..',
+    '-foo/bar',
+    '--flag/repo',
+    'owner/..',
+    'owner/.',
+    'owner/-repo',
+    'owner',
+    'owner/repo/extra',
+    '/owner/repo',
+    'owner/',
+    'own_er/repo',
+    'a'.repeat(40) + '/repo',
+  ]) {
+    assert.equal(isValidRepo(bad), false, `expected ${bad} to be refused`)
+  }
+  for (const good of ['acme/webapp', 'a/b', 'A1/B.repo_name-2', 'my-org/.github', 'owner/repo.js']) {
+    assert.equal(isValidRepo(good), true, `expected ${good} to be accepted`)
+  }
+  assert.equal(parseGithubCanonicalKey('github.com/-foo/bar'), null)
+  assert.equal(parseGithubCanonicalKey('github.com/owner/..'), null)
+  assert.deepEqual(parseRepoListSetting('-foo/bar, --flag/repo, ../.., acme/webapp'), ['acme/webapp'])
+  assert.equal(parseIssueKey('-foo/bar#1'), null)
+  assert.equal(parseIssueKey('owner/..#1'), null)
+})
+
+test('unsafe Issue URLs fall back to the canonical GitHub URL in every path', async () => {
+  const { calls, execFile } = fakeGh((_file, args) => {
+    if (args[0] === 'issue' && args[1] === 'list') {
+      return {
+        code: 0,
+        stdout: JSON.stringify([
+          {
+            number: 7,
+            title: 'Unsafe url',
+            author: { login: 'owner' },
+            labels: [],
+            updatedAt: '2026-01-01T00:00:00Z',
+            url: 'javascript:alert(1)',
+          },
+        ]),
+      }
+    }
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        title: 'Unsafe view url',
+        body: 'x',
+        author: { login: 'owner' },
+        labels: [],
+        url: 'data:text/html,<script>alert(1)</script>',
+      }),
+    }
+  })
+  const client = createGhClient({ execFile })
+  const listed = await client.listIssues('acme/webapp')
+  assert.equal(listed.ok, true)
+  if (listed.ok) {
+    assert.equal(listed.rows[0]?.url, canonicalIssueUrl('acme/webapp', 7))
+  }
+  const view = await client.issueView('acme/webapp', 7)
+  assert.equal(view.ok, true)
+  if (view.ok) {
+    assert.equal(view.issue.url, canonicalIssueUrl('acme/webapp', 7))
+  }
+  assert.ok(calls.length >= 2)
+  const sanitized = sanitizeIssueLinks([
+    {
+      issueKey: 'acme/webapp#7',
+      url: 'file:///etc/passwd',
+      orchestratorChatId: 'chat-1',
+      bot: 'Orch',
+      createdAt: 1,
+    },
+  ])
+  assert.equal(sanitized[0]?.url, canonicalIssueUrl('acme/webapp', 7))
+})
+
+test('viewerLogin does not cache a failed or empty login and retries next time', async () => {
+  let attempts = 0
+  const { execFile } = fakeGh(() => {
+    attempts += 1
+    if (attempts === 1) return { code: 1, stderr: 'HTTP 401: Bad credentials' }
+    if (attempts === 2) return { code: 0, stdout: JSON.stringify({ login: '   ' }) }
+    return { code: 0, stdout: JSON.stringify({ login: 'owner' }) }
+  })
+  const client = createGhClient({ execFile, now: () => 1000 })
+  assert.equal(await client.viewerLogin(), null)
+  assert.equal(await client.viewerLogin(), null)
+  assert.equal(await client.viewerLogin(), 'owner')
+  assert.equal(attempts, 3)
+  assert.equal(await client.viewerLogin(), 'owner')
+  assert.equal(attempts, 3, 'a real login is cached for five minutes')
+})
+
+test('listIssuesForRepos skips gh api user when there are no rows', async () => {
+  const { calls, execFile } = fakeGh((_file, args) => {
+    if (args[0] === 'api') return { code: 0, stdout: JSON.stringify({ login: 'owner' }) }
+    return { code: 0, stdout: '[]' }
+  })
+  const client = createGhClient({ execFile })
+  const result = await client.listIssuesForRepos(['acme/webapp', 'acme/cli-core'])
+  assert.equal(result.rows.length, 0)
+  assert.equal(result.viewerLogin, null)
+  assert.equal(calls.some((call) => call.args[0] === 'api'), false)
+})
+
+test('validateDispatchTargetBot refuses control chars, unknown bots and the orchestrator itself', () => {
+  const bots = [
+    { id: 'bot-orch', name: 'Orch' },
+    { id: 'bot-tester', name: 'Tester' },
+  ]
+  assert.deepEqual(validateDispatchTargetBot({ raw: '', bots, orchestrator: 'Orch' }), {
+    ok: true,
+    targetBot: '',
+  })
+  assert.deepEqual(validateDispatchTargetBot({ raw: 'Tester', bots, orchestrator: 'Orch' }), {
+    ok: true,
+    targetBot: 'Tester',
+  })
+  assert.equal(validateDispatchTargetBot({ raw: 'Tester\nrm -rf', bots, orchestrator: 'Orch' }).ok, false)
+  assert.equal(validateDispatchTargetBot({ raw: 'Tester\u0000', bots, orchestrator: 'Orch' }).ok, false)
+  const unknown = validateDispatchTargetBot({ raw: 'Ghost', bots, orchestrator: 'Orch' })
+  assert.equal(unknown.ok, false)
+  if (!unknown.ok) assert.match(unknown.message, /未找到指定的首轮 Bot/)
+  for (const self of ['Orch', 'bot-orch']) {
+    const rejected = validateDispatchTargetBot({ raw: self, bots, orchestrator: 'Orch' })
+    assert.equal(rejected.ok, false)
+    if (!rejected.ok) assert.match(rejected.message, /编排 Bot 自身/)
+  }
+})

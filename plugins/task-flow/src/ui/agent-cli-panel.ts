@@ -3,6 +3,7 @@
 // state with copy-command + retry. The front end never composes a command: it only displays and
 // confirms the immutable whitelist plan the worker returned.
 import type {
+  AgentCliActiveRunView,
   AgentCliItemView,
   AgentCliManagerView,
   AgentCliProgress,
@@ -19,6 +20,15 @@ type FailureState = {
   message: string
 }
 
+export type AgentCliRunningState = {
+  cliId: string
+  runId: string
+  tail: string[]
+  commandDisplay: string
+  /** True while this panel owns the in-flight RPC; false when restored from `activeRun`. */
+  local?: boolean
+}
+
 type PanelState = {
   loading: boolean
   loaded: boolean
@@ -26,14 +36,23 @@ type PanelState = {
   items: AgentCliItemView[]
   managers: AgentCliManagerView[]
   confirmCliId: string | null
-  running: {
-    cliId: string
-    runId: string
-    tail: string[]
-    commandDisplay: string
-  } | null
+  running: AgentCliRunningState | null
   failures: Record<string, FailureState>
   notice: string | null
+}
+
+/** Restores the live running row after a tab switch / drawer reopen. */
+export function runningFromActiveRun(
+  activeRun: AgentCliActiveRunView | null | undefined,
+): AgentCliRunningState | null {
+  if (!activeRun || !activeRun.cliId) return null
+  return {
+    cliId: activeRun.cliId,
+    runId: activeRun.runId ?? '',
+    tail: Array.isArray(activeRun.tail) ? [...activeRun.tail] : [],
+    commandDisplay: activeRun.commandDisplay ?? '',
+    local: false,
+  }
 }
 
 /** The compact status label + tone for one CLI row (pure, unit-testable). */
@@ -103,8 +122,13 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       item.source === 'orca'
         ? `<span class="tf-cli-source tf-cli-source--orca">Orca 托管</span>`
         : `<span class="tf-cli-source tf-cli-source--external">外部工具链</span>`
-    const dotClass =
-      failure || (running && !item.installed) ? 'tf-dot--danger' : status.tone === 'success' ? 'tf-dot--success' : 'tf-dot--idle'
+    const dotClass = running
+      ? 'tf-dot--working'
+      : failure
+        ? 'tf-dot--danger'
+        : status.tone === 'success'
+          ? 'tf-dot--success'
+          : 'tf-dot--idle'
     const actionLabel = item.action === 'update' ? '检查更新' : '安装'
     const canRun = canRunAgentCli(item)
     const busy = state.running !== null
@@ -142,9 +166,6 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       !canRun && !running && !failure
         ? `<div class="tf-cli-manual">请手动执行：<code>${escapeHtml(item.manualCommand)}</code></div>`
         : ''
-    const failureHead = failure
-      ? ''
-      : ''
     return `<div class="tf-cli-row${confirming || running || failure ? ' is-open' : ''}" data-cli-id="${escapeHtml(item.id)}">
       <div class="tf-cli-row__main">
         <div class="tf-cli-row__text">
@@ -158,7 +179,6 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
         ${running || failure ? '' : actionButton}
       </div>
       ${manual}
-      ${failureHead}
       ${body}
     </div>`
   }
@@ -202,6 +222,13 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       state.loaded = true
       state.items = Array.isArray(answer.items) ? answer.items : []
       state.managers = Array.isArray(answer.managers) ? answer.managers : []
+      const restored = runningFromActiveRun(answer.activeRun)
+      if (restored) {
+        // A local run already owns its own terminal handling; otherwise restore the live row.
+        if (!state.running?.local) state.running = restored
+      } else if (state.running && !state.running.local) {
+        state.running = null
+      }
       if (!answer.ok && answer.message) state.error = answer.message
       render()
     } catch (failure) {
@@ -224,7 +251,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
     state.confirmCliId = null
     state.notice = null
     delete state.failures[item.id]
-    state.running = { cliId: item.id, runId: '', tail: [], commandDisplay: command.display }
+    state.running = { cliId: item.id, runId: '', tail: [], commandDisplay: command.display, local: true }
     render()
     try {
       const result = (await orca.plugin.request(
@@ -274,19 +301,37 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
   const onProgress = (progress: AgentCliProgress): void => {
     if (disposed) return
     const running = state.running
-    if (!running || running.cliId !== progress.cliId) return
-    if (!running.runId && progress.runId) running.runId = progress.runId
-    running.tail = Array.isArray(progress.tail) ? progress.tail : running.tail
-    // Patch just the log box so streaming lines never rebuild the whole tab.
-    const log = container.querySelector<HTMLElement>(`[data-cli-id="${progress.cliId}"] [data-role="cli-log"]`)
-    if (log) {
-      const lines = running.tail.length > 0 ? running.tail : ['（暂无输出）']
-      log.innerHTML = lines.map((line) => `<div class="tf-cli-log__line">${escapeHtml(line)}</div>`).join('')
-      log.scrollLeft = log.scrollWidth
-      log.scrollTop = log.scrollHeight
+    const matches = Boolean(running && running.cliId === progress.cliId)
+    if (running && matches) {
+      if (!running.runId && progress.runId) running.runId = progress.runId
+      running.tail = Array.isArray(progress.tail) ? progress.tail : running.tail
+      // Patch just the log box so streaming lines never rebuild the whole tab.
+      const log = container.querySelector<HTMLElement>(`[data-cli-id="${progress.cliId}"] [data-role="cli-log"]`)
+      if (log) {
+        const lines = running.tail.length > 0 ? running.tail : ['（暂无输出）']
+        log.innerHTML = lines.map((line) => `<div class="tf-cli-log__line">${escapeHtml(line)}</div>`).join('')
+        log.scrollTop = log.scrollHeight
+      }
+      const cancel = container.querySelector<HTMLElement>(`[data-role="cli-cancel"][data-cli-id="${progress.cliId}"]`)
+      if (cancel && running.runId) cancel.dataset.runId = running.runId
+      // A local runAction awaits the RPC result and owns its own terminal transition.
+      if (running.local) return
     }
-    const cancel = container.querySelector<HTMLElement>(`[data-role="cli-cancel"][data-cli-id="${progress.cliId}"]`)
-    if (cancel && running.runId) cancel.dataset.runId = running.runId
+    if (progress.phase !== 'done' && progress.phase !== 'error' && progress.phase !== 'cancelled') return
+    const current = state.running && state.running.cliId === progress.cliId ? state.running : null
+    if (current) state.running = null
+    if (progress.phase === 'error') {
+      const item = findItem(progress.cliId)
+      state.failures[progress.cliId] = {
+        exitCode: progress.exitCode ?? null,
+        tail: Array.isArray(progress.tail) ? [...progress.tail] : [],
+        commandDisplay: current?.commandDisplay || item?.commandPlan?.display || '',
+        message: progress.message ?? '执行失败',
+      }
+    }
+    if (progress.phase === 'cancelled') state.notice = '已取消执行'
+    else if (progress.message) state.notice = progress.message
+    void loadList()
   }
 
   container.addEventListener('click', (event) => {
@@ -336,7 +381,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       const item = findItem(target?.dataset.cliId ?? '')
       if (!item) return
       const failure = state.failures[item.id]
-      const text = failure?.commandDisplay ?? item.commandPlan?.display ?? item.manualCommand
+      const text = failure?.commandDisplay || item.commandPlan?.display || item.manualCommand
       void copyText(text).then((ok) => {
         if (disposed) return
         state.notice = ok ? `已复制命令：${text}` : `复制失败，请手动复制：${text}`

@@ -1859,3 +1859,24 @@ test('isUnsupportedCloseChatsAnswer only matches an answer about missing bot cha
     'a successful exit is never an unsupported answer',
   )
 })
+
+/* ------------------------------------------------------------------ wave 1B follow-up hardening */
+
+test('createExecFile does not misclassify a maxBuffer overflow as a timeout', async () => {
+  const { createExecFile } = await import('../src/orca-cli.ts')
+  const execFile = createExecFile(process.platform, process.env)
+  const overflow = await execFile(
+    process.execPath,
+    ['-e', 'process.stdout.write("x".repeat(200000))'],
+    { timeoutMs: 5_000, maxBuffer: 1024 },
+  )
+  assert.notEqual(overflow.code, 0)
+  assert.notEqual(overflow.timedOut, true, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER is not a timeout')
+  const timedOut = await execFile(
+    process.execPath,
+    ['-e', 'setTimeout(() => {}, 5000)'],
+    { timeoutMs: 80, maxBuffer: 1024 },
+  )
+  assert.notEqual(timedOut.code, 0)
+  assert.equal(timedOut.timedOut, true, 'a real execFile timeout still carries the flag')
+})

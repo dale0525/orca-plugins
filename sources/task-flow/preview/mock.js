@@ -1592,11 +1592,20 @@
         }
       }
       case 'taskflow.listAgentClis': {
+        const live = mockCliRuns.values().next().value
         return {
           ok: true,
           items: mockCliItems.map((item) => ({ ...item })),
           managers: mockCliManagers.map((manager) => ({ ...manager })),
           checkedAt: Date.now(),
+          activeRun: live
+            ? {
+                cliId: live.cliId,
+                runId: live.runId,
+                commandDisplay: live.commandDisplay,
+                tail: [...live.tail],
+              }
+            : null,
         }
       }
       case 'taskflow.runAgentCliAction': {
@@ -1633,15 +1642,17 @@
         const commandDisplay = command.display
         emitProgress('start', { message: `开始执行：${commandDisplay}` })
         const failScenario = scenario === 'cli-failed'
-        const runningScenario = scenario === 'cli-running'
+        const runningScenario = scenario === 'cli-running' || scenario === 'cli-cancelled'
         const lines = failScenario
           ? ['npm ERR! code EACCES', 'npm ERR! syscall mkdir /usr/local/lib/node_modules', '建议检查 npm 全局前缀权限或手动执行命令']
           : ['added 1 package in 2s', `${item.name} ${action === 'update' ? '已更新' : '已安装'}`]
         return new Promise((resolve) => {
           let step = 0
+          const liveTail = []
           const pushLine = () => {
             if (step >= lines.length) return
-            emitProgress('output', { stream: failScenario ? 'stderr' : 'stdout', line: lines[step], tail: lines.slice(0, step + 1) })
+            liveTail.push(lines[step])
+            emitProgress('output', { stream: failScenario ? 'stderr' : 'stdout', line: lines[step], tail: [...liveTail] })
             step += 1
           }
           const timer = setInterval(() => {
@@ -1650,16 +1661,25 @@
           }, 180)
           if (runningScenario) {
             mockCliRuns.set(runId, {
+              cliId,
+              runId,
+              commandDisplay,
+              tail: liveTail,
               cancelled: false,
               resolve: (result) => resolve(result),
             })
-            emitProgress('output', { stream: 'stdout', line: 'npm http fetch GET 200 https://registry.npmjs.org/opencode-ai', tail: ['npm http fetch GET 200 https://registry.npmjs.org/opencode-ai'] })
+            liveTail.push('npm http fetch GET 200 https://registry.npmjs.org/opencode-ai')
+            emitProgress('output', {
+              stream: 'stdout',
+              line: 'npm http fetch GET 200 https://registry.npmjs.org/opencode-ai',
+              tail: [...liveTail],
+            })
             return
           }
           setTimeout(() => {
             clearInterval(timer)
             if (failScenario) {
-              emitProgress('error', { exitCode: 1, tail: lines, message: '安装失败（退出码 1）' })
+              emitProgress('error', { exitCode: 1, tail: [...liveTail], message: '安装失败（退出码 1）' })
               resolve({
                 ok: false,
                 cliId,
@@ -1667,7 +1687,7 @@
                 action,
                 exitCode: 1,
                 command,
-                tail: lines,
+                tail: [...liveTail],
                 installed: item.installed,
                 version: item.version,
                 orcaRecognized: item.orcaRecognized,
@@ -1680,7 +1700,7 @@
             item.orcaRecognized = true
             item.action = 'update'
             const message = `${action === 'update' ? '更新' : '安装'}完成：${item.name} ${item.version}`
-            emitProgress('done', { exitCode: 0, tail: lines, message })
+            emitProgress('done', { exitCode: 0, tail: [...liveTail], message })
             resolve({
               ok: true,
               cliId,
@@ -1688,7 +1708,7 @@
               action,
               exitCode: 0,
               command,
-              tail: lines,
+              tail: [...liveTail],
               installed: true,
               version: item.version,
               orcaRecognized: true,
@@ -1707,7 +1727,7 @@
         const entry = mockCliRuns.get(targetRunId)
         if (!entry) return { ok: false, message: '当前没有正在执行的安装任务' }
         entry.cancelled = true
-        const cliId = String(input?.cliId ?? '')
+        const cliId = String(input?.cliId || entry.cliId || '')
         const item = mockCliItems.find((candidate) => candidate.id === cliId)
         emitPlugin('taskflow.agentCliProgress', {
           cliId,

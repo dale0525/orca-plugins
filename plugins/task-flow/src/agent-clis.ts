@@ -2,11 +2,12 @@
 // version probing with a whitelisted environment, package-manager detection, immutable whitelist
 // install/update commands, and a cancellable streaming runner. Nothing here ever runs a shell string,
 // elevates privileges, or edits a shell profile.
-import { spawn } from 'node:child_process'
+import { execFile as execFileCallback, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
+  AgentCliActiveRunView,
   AgentCliCommand,
   AgentCliItemView,
   AgentCliManagerView,
@@ -18,7 +19,7 @@ import type {
 } from './protocol.ts'
 import { planSpawn, type ExecFileFn } from './orca-cli.ts'
 
-export type { AgentCliCommand, AgentCliItemView, AgentCliManagerView, AgentCliRunResult }
+export type { AgentCliActiveRunView, AgentCliCommand, AgentCliItemView, AgentCliManagerView, AgentCliRunResult }
 
 export type AgentCliCatalogEntry = {
   id: string
@@ -328,8 +329,18 @@ export function toolchainEnv(
   for (const key of TOOLCHAIN_ENV_KEYS) {
     if (env[key] !== undefined) out[key] = env[key]
   }
-  const pathKey = out.PATH !== undefined ? 'PATH' : out.Path !== undefined ? 'Path' : 'PATH'
-  const existing = (out[pathKey] ?? '').split(platform === 'win32' ? ';' : ':').filter(Boolean)
+  const separator = platform === 'win32' ? ';' : ':'
+  // Windows environments can carry both `PATH` and `Path`; merge both before deduping so the child
+  // sees every directory and the env object never keeps two case-variant keys.
+  const rawPath =
+    platform === 'win32'
+      ? [out.PATH, out.Path].filter((value): value is string => typeof value === 'string').join(';')
+      : (out.PATH ?? out.Path ?? '')
+  if (platform === 'win32') {
+    delete out.PATH
+    delete out.Path
+  }
+  const existing = rawPath.split(separator).filter(Boolean)
   const common = commonBinDirs(home, platform)
   const merged: string[] = []
   const seen = new Set<string>()
@@ -340,7 +351,8 @@ export function toolchainEnv(
     seen.add(key)
     merged.push(dir)
   }
-  out[pathKey] = merged.join(platform === 'win32' ? ';' : ':')
+  const pathKey = platform === 'win32' ? 'Path' : out.PATH !== undefined || out.Path === undefined ? 'PATH' : 'Path'
+  out[pathKey] = merged.join(separator)
   return out
 }
 
@@ -372,6 +384,8 @@ export type AgentCliProbeDeps = {
   home?: string
   exists?: (path: string) => boolean
   now?: () => number
+  /** Checked between probes so a cancelled run stops probing promptly. */
+  shouldAbort?: () => boolean
 }
 
 async function runProbe(
@@ -395,6 +409,7 @@ export async function probePackageManagers(deps: AgentCliProbeDeps): Promise<Age
   const env = toolchainEnv(deps.env ?? process.env, home, platform)
   const managers: AgentCliManagerView[] = []
   for (const manager of managerOrderFor(platform)) {
+    if (deps.shouldAbort?.()) break
     const result = await runProbe(deps.execFile, managerFile(manager, platform), ['--version'], env)
     const ok = result.code === 0
     managers.push({
@@ -467,25 +482,80 @@ export type SpawnProcess = {
   kill(signal?: NodeJS.Signals): void
 }
 
+export type SpawnProcessOptions = {
+  env: Record<string, string | undefined>
+  windowsVerbatimArguments?: boolean
+  /** The caller already ran `planSpawn`; skip planning a second time. */
+  planned?: boolean
+}
+
 export type SpawnProcessFn = (
   file: string,
   args: string[],
-  options: { env: Record<string, string | undefined>; windowsVerbatimArguments?: boolean },
+  options: SpawnProcessOptions,
 ) => SpawnProcess
+
+export type SpawnChildOptions = {
+  env: NodeJS.ProcessEnv
+  stdio: ['ignore', 'pipe', 'pipe']
+  windowsHide: boolean
+  windowsVerbatimArguments?: boolean
+  detached?: boolean
+}
+
+type SpawnedChild = {
+  pid?: number
+  stdout?: { setEncoding(encoding: BufferEncoding): unknown; on(event: 'data', listener: (text: string) => void): unknown } | null
+  stderr?: { setEncoding(encoding: BufferEncoding): unknown; on(event: 'data', listener: (text: string) => void): unknown } | null
+  on(event: string, listener: (...args: any[]) => void): unknown
+  kill(signal?: NodeJS.Signals): boolean
+}
+
+export type SpawnHooks = {
+  spawn?: (file: string, args: string[], options: SpawnChildOptions) => SpawnedChild
+  /** Injected in tests so POSIX process-group kills never touch a real process. */
+  killProcess?: (pid: number, signal?: NodeJS.Signals) => void
+  /** Injected in tests so Windows tree termination never spawns a real `taskkill`. */
+  taskkill?: (pid: number) => void
+}
 
 /** The real spawn seam: argument array, no shell, piped stdout/stderr, hidden window. */
 export function createSpawnProcess(
   platform: NodeJS.Platform = process.platform,
   baseEnv: Record<string, string | undefined> = process.env,
+  hooks: SpawnHooks = {},
 ): SpawnProcessFn {
+  const spawnImpl = hooks.spawn ?? (spawn as unknown as NonNullable<SpawnHooks['spawn']>)
+  const killProcess = hooks.killProcess ?? ((pid: number, signal?: NodeJS.Signals) => process.kill(pid, signal))
+  const runTaskkill =
+    hooks.taskkill ??
+    ((pid: number) => {
+      try {
+        execFileCallback('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {})
+      } catch {
+        // taskkill unavailable: fall back to child.kill below.
+      }
+    })
   return (file, args, options) => {
-    const plan = planSpawn(file, args, { platform, env: baseEnv })
+    // The manager already planned the spawn (including cmd.exe escaping); do not plan twice. A
+    // direct caller still gets the safe plan here, and the caller's verbatim flag is always kept.
+    const plan = options.planned
+      ? {
+          ok: true as const,
+          file,
+          args,
+          ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        }
+      : planSpawn(file, args, { platform, env: baseEnv })
+    const windowsVerbatimArguments =
+      options.windowsVerbatimArguments === true || (plan.ok && plan.windowsVerbatimArguments === true)
     const child = plan.ok
-      ? spawn(plan.file, plan.args, {
+      ? spawnImpl(plan.file, plan.args, {
           env: options.env as NodeJS.ProcessEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
-          ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          ...(platform !== 'win32' ? { detached: true } : {}),
         })
       : null
     const dataCallbacks: ((chunk: { stream: 'stdout' | 'stderr'; text: string }) => void)[] = []
@@ -533,6 +603,22 @@ export function createSpawnProcess(
         exitCallbacks.push(callback)
       },
       kill(signal) {
+        if (exited) return
+        const pid = child.pid
+        if (platform === 'win32') {
+          if (typeof pid === 'number' && pid > 0) {
+            runTaskkill(pid)
+            return
+          }
+        } else if (typeof pid === 'number' && pid > 0) {
+          try {
+            // Negative pid targets only the process group we created with `detached: true`.
+            killProcess(-pid, signal ?? 'SIGTERM')
+            return
+          } catch {
+            // Fall back to the direct child when the group is already gone.
+          }
+        }
         try {
           child.kill(signal ?? 'SIGTERM')
         } catch {
@@ -548,10 +634,19 @@ export type AgentCliManagerDeps = AgentCliProbeDeps & {
   listOrcaInstalled?: () => Promise<RawInstalledAgent[] | null>
   /** Hard timeout for one install/update run (default 10 minutes). */
   runTimeoutMs?: number
+  /** Grace period between SIGTERM and SIGKILL (default 3 seconds). */
+  killGraceMs?: number
+}
+
+export type AgentCliListResult = {
+  items: AgentCliItemView[]
+  managers: AgentCliManagerView[]
+  checkedAt: number
+  activeRun: AgentCliActiveRunView | null
 }
 
 export type AgentCliManager = {
-  list(): Promise<{ items: AgentCliItemView[]; managers: AgentCliManagerView[]; checkedAt: number }>
+  list(): Promise<AgentCliListResult>
   run(input: {
     cliId: string
     action?: 'install' | 'update'
@@ -564,13 +659,22 @@ export type AgentCliManager = {
 type ActiveRun = {
   cliId: string
   runId: string
+  action: 'install' | 'update'
+  commandDisplay: string
+  tail: string[]
   cancelled: boolean
+  timedOut: boolean
   process: SpawnProcess | null
+  timeoutTimer: ReturnType<typeof setTimeout> | null
   killTimer: ReturnType<typeof setTimeout> | null
 }
 
 const MAX_TAIL_LINES = 40
+const MAX_LINE_CHARS = 500
+const MAX_BUFFER_CHARS = 16 * 1024
 const RUN_TIMEOUT_MS = 10 * 60_000
+const KILL_GRACE_MS = 3_000
+const LINE_BREAK = /\r\n|\r|\n/
 
 function orcaRecognizedSet(rows: readonly RawInstalledAgent[] | null): Set<string> {
   const set = new Set<string>()
@@ -596,6 +700,18 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
   const spawnFn = deps.spawn ?? createSpawnProcess(platform, deps.env ?? process.env)
   const active = new Map<string, ActiveRun>()
   let seq = 0
+  const killGraceMs = deps.killGraceMs ?? KILL_GRACE_MS
+
+  const activeRunView = (): AgentCliActiveRunView | null => {
+    const record = active.values().next().value as ActiveRun | undefined
+    if (!record) return null
+    return {
+      cliId: record.cliId,
+      runId: record.runId,
+      commandDisplay: record.commandDisplay,
+      tail: [...record.tail],
+    }
+  }
 
   const listOrcaInstalled = async (): Promise<RawInstalledAgent[] | null> => {
     if (!deps.listOrcaInstalled) return null
@@ -606,11 +722,7 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
     }
   }
 
-  const list = async (): Promise<{
-    items: AgentCliItemView[]
-    managers: AgentCliManagerView[]
-    checkedAt: number
-  }> => {
+  const list = async (): Promise<AgentCliListResult> => {
     const managers = await probePackageManagers(deps)
     const recognized = orcaRecognizedSet(await listOrcaInstalled())
     const items: AgentCliItemView[] = []
@@ -648,7 +760,7 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
         manualCommand: entry.manualCommand,
       })
     }
-    return { items, managers, checkedAt: now() }
+    return { items, managers, checkedAt: now(), activeRun: activeRunView() }
   }
 
   const run = async (input: {
@@ -670,25 +782,14 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
       version: null as string | null,
       orcaRecognized: false,
     }
+    // Single-active lock, taken synchronously before any await: a second click (or a remounted
+    // panel) is refused even while the first run is still probing package managers.
+    if (active.size > 0) {
+      return { ...base, ok: false, message: '已有 Agent CLI 安装任务正在执行，请先等待完成或取消' }
+    }
     if (!entry) {
       return { ...base, ok: false, message: '未知的 Agent CLI，无法生成安装命令' }
     }
-    const managers = await probePackageManagers(deps)
-    const manager = selectPackageManager(entry, managers, platform)
-    const command = manager ? resolveAgentCliCommand(entry, manager, action, platform) : null
-    if (!manager || !command) {
-      return {
-        ...base,
-        ok: false,
-        message: `未检测到可用的包管理器，请手动执行：${entry.manualCommand}`,
-      }
-    }
-    const spawnEnv = toolchainEnv(deps.env ?? process.env, home, platform)
-    const plan = planSpawn(command.file, command.args, { platform, env: spawnEnv })
-    if (!plan.ok) {
-      return { ...base, ok: false, command, message: plan.error }
-    }
-
     const tail: string[] = []
     const emit = (
       phase: AgentCliProgress['phase'],
@@ -702,103 +803,213 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
         ...extra,
       })
     }
-    const pushTail = (line: string): void => {
-      const trimmed = line.replace(/\r$/, '')
-      if (trimmed.length === 0) return
+    const pushTail = (line: string): string | null => {
+      const trimmed = line.replace(/\r$/, '').slice(0, MAX_LINE_CHARS)
+      if (trimmed.length === 0) return null
       tail.push(trimmed)
       if (tail.length > MAX_TAIL_LINES) tail.splice(0, tail.length - MAX_TAIL_LINES)
+      return trimmed
     }
-
-    emit('start', { command, message: `开始执行：${command.display}` })
-    const record: ActiveRun = { cliId: entry.id, runId, cancelled: false, process: null, killTimer: null }
+    const record: ActiveRun = {
+      cliId: entry.id,
+      runId,
+      action,
+      commandDisplay: '正在检测包管理器…',
+      tail,
+      cancelled: false,
+      timedOut: false,
+      process: null,
+      timeoutTimer: null,
+      killTimer: null,
+    }
     active.set(runId, record)
-
-    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-      let buffer = ''
-      const handleChunk = (stream: 'stdout' | 'stderr', text: string): void => {
-        buffer += text
-        let newlineAt = buffer.indexOf('\n')
-        while (newlineAt >= 0) {
-          const line = buffer.slice(0, newlineAt)
-          buffer = buffer.slice(newlineAt + 1)
-          pushTail(line)
-          emit('output', { stream, line: line.replace(/\r$/, ''), tail: [...tail] })
-          newlineAt = buffer.indexOf('\n')
-        }
+    let settled = false
+    let command: AgentCliCommand | null = null
+    const unrefTimer = (timer: ReturnType<typeof setTimeout> | null): void => {
+      if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
+        ;(timer as { unref: () => void }).unref()
       }
-      let settled = false
-      const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
-        if (settled) return
-        settled = true
-        if (buffer.trim().length > 0) {
-          pushTail(buffer)
-          emit('output', { stream: 'stdout', line: buffer.replace(/\r$/, ''), tail: [...tail] })
-        }
-        resolve({ code, signal })
+    }
+    const clearTimers = (): void => {
+      if (record.timeoutTimer) {
+        clearTimeout(record.timeoutTimer)
+        record.timeoutTimer = null
       }
-      let child: SpawnProcess
+      if (record.killTimer) {
+        clearTimeout(record.killTimer)
+        record.killTimer = null
+      }
+    }
+    const terminate = (signal: NodeJS.Signals = 'SIGTERM'): void => {
+      const child = record.process
+      if (!child) return
       try {
-        child = spawnFn(plan.file, plan.args, {
-          env: spawnEnv,
-          ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-        })
-      } catch (error) {
-        pushTail(error instanceof Error ? error.message : String(error))
-        finish(1, null)
-        return
+        child.kill(signal)
+      } catch {
+        // already gone
       }
-      record.process = child
-      child.onData((chunk) => handleChunk(chunk.stream, chunk.text))
-      child.onExit((code, signal) => finish(code, signal))
-      // A hung install must not linger forever; kill it like a user cancel.
-      const timeout = setTimeout(() => {
-        if (settled) return
-        record.cancelled = true
-        child.kill('SIGTERM')
-      }, deps.runTimeoutMs ?? RUN_TIMEOUT_MS)
-      if (typeof (timeout as { unref?: () => void }).unref === 'function') {
-        (timeout as { unref: () => void }).unref()
+      if (signal !== 'SIGKILL' && !record.killTimer) {
+        record.killTimer = setTimeout(() => {
+          record.killTimer = null
+          if (settled) return
+          try {
+            record.process?.kill('SIGKILL')
+          } catch {
+            // already gone
+          }
+        }, killGraceMs)
+        unrefTimer(record.killTimer)
       }
-    })
-
-    if (record.killTimer) clearTimeout(record.killTimer)
-    active.delete(runId)
-
-    // Re-verify both sources after the process exits: the version probe and `orca agent installed`.
-    const recognized = orcaRecognizedSet(await listOrcaInstalled())
-    const orcaRecognized = isRecognized(entry, recognized)
-    const probe = await probeAgentCli(entry, deps)
-    const installed = orcaRecognized || probe.installed
-    const resultBase: AgentCliRunResult = {
-      ...base,
-      command,
-      exitCode: exit.code,
-      tail: [...tail],
-      installed,
-      version: probe.version,
-      orcaRecognized,
     }
-    if (record.cancelled) {
+    const cancelledResult = (): AgentCliRunResult => {
       const message = '已取消执行'
-      emit('cancelled', { tail: [...tail], exitCode: exit.code, message })
-      return { ...resultBase, ok: false, cancelled: true, message }
+      emit('cancelled', { tail: [...tail], exitCode: null, message })
+      return {
+        ...base,
+        command,
+        tail: [...tail],
+        ok: false,
+        cancelled: true,
+        exitCode: null,
+        message,
+      }
     }
-    if (exit.code !== 0) {
-      const message = `安装失败（退出码 ${exit.code ?? '未知'}）`
-      emit('error', { tail: [...tail], exitCode: exit.code, message })
-      return { ...resultBase, ok: false, message }
-    }
-    if (!installed || !orcaRecognized) {
-      const message = installed
-        ? '安装完成，但 Orca 暂未识别该 CLI，请重开 Orca 或检查 PATH'
-        : '命令已执行成功，但未探测到该 CLI，请检查 PATH 或重开 Orca'
+    try {
+      const managers = await probePackageManagers({ ...deps, shouldAbort: () => record.cancelled })
+      if (record.cancelled) return cancelledResult()
+      const manager = selectPackageManager(entry, managers, platform)
+      command = manager ? resolveAgentCliCommand(entry, manager, action, platform) : null
+      if (!manager || !command) {
+        return {
+          ...base,
+          ok: false,
+          message: `未检测到可用的包管理器，请手动执行：${entry.manualCommand}`,
+        }
+      }
+      record.commandDisplay = command.display
+      if (record.cancelled) return cancelledResult()
+      const spawnEnv = toolchainEnv(deps.env ?? process.env, home, platform)
+      const plan = planSpawn(command.file, command.args, { platform, env: spawnEnv })
+      if (!plan.ok) {
+        return { ...base, ok: false, command, message: plan.error }
+      }
+
+      emit('start', { command, message: `开始执行：${command.display}` })
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        let buffer = ''
+        const drain = (stream: 'stdout' | 'stderr'): void => {
+          while (true) {
+            const index = buffer.search(LINE_BREAK)
+            if (index < 0) break
+            const delimiter = buffer.startsWith('\r\n', index) ? '\r\n' : buffer[index]!
+            const line = buffer.slice(0, index)
+            buffer = buffer.slice(index + delimiter.length)
+            const normalized = pushTail(line)
+            if (normalized !== null) emit('output', { stream, line: normalized, tail: [...tail] })
+          }
+          if (buffer.length > MAX_BUFFER_CHARS) buffer = buffer.slice(buffer.length - MAX_BUFFER_CHARS)
+        }
+        const handleChunk = (stream: 'stdout' | 'stderr', text: string): void => {
+          buffer += text
+          drain(stream)
+        }
+        const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+          if (settled) return
+          settled = true
+          clearTimers()
+          if (buffer.length > 0) {
+            const normalized = pushTail(buffer)
+            if (normalized !== null) emit('output', { stream: 'stdout', line: normalized, tail: [...tail] })
+            buffer = ''
+          }
+          resolve({ code, signal })
+        }
+        let child: SpawnProcess
+        try {
+          child = spawnFn(plan.file, plan.args, {
+            env: spawnEnv,
+            ...(plan.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+            planned: true,
+          })
+        } catch (error) {
+          pushTail(error instanceof Error ? error.message : String(error))
+          finish(1, null)
+          return
+        }
+        record.process = child
+        child.onData((chunk) => handleChunk(chunk.stream, chunk.text))
+        child.onExit((code, signal) => finish(code, signal))
+        // A hung install must not linger forever; terminate its process tree with a SIGKILL fallback.
+        record.timeoutTimer = setTimeout(() => {
+          if (settled) return
+          record.timedOut = true
+          terminate('SIGTERM')
+        }, deps.runTimeoutMs ?? RUN_TIMEOUT_MS)
+        unrefTimer(record.timeoutTimer)
+      })
+      clearTimers()
+
+      if (record.timedOut || record.cancelled) {
+        const timedOut = record.timedOut
+        const message = timedOut ? '执行超时，已终止安装进程' : '已取消执行'
+        emit(timedOut ? 'error' : 'cancelled', {
+          tail: [...tail],
+          exitCode: exit.code,
+          ...(timedOut ? { timedOut: true } : {}),
+          message,
+        })
+        return {
+          ...base,
+          command,
+          exitCode: exit.code,
+          tail: [...tail],
+          ok: false,
+          ...(timedOut ? { timedOut: true } : { cancelled: true }),
+          message,
+        }
+      }
+
+      // Re-verify both sources after a normal exit: the version probe and `orca agent installed`.
+      const recognized = orcaRecognizedSet(await listOrcaInstalled())
+      const orcaRecognized = isRecognized(entry, recognized)
+      const probe = await probeAgentCli(entry, deps)
+      const installed = orcaRecognized || probe.installed
+      const resultBase: AgentCliRunResult = {
+        ...base,
+        command,
+        exitCode: exit.code,
+        tail: [...tail],
+        installed,
+        version: probe.version,
+        orcaRecognized,
+      }
+      if (exit.code !== 0) {
+        const message = `安装失败（退出码 ${exit.code ?? '未知'}）`
+        emit('error', { tail: [...tail], exitCode: exit.code, message })
+        return { ...resultBase, ok: false, message }
+      }
+      if (!installed || !orcaRecognized) {
+        const message = installed
+          ? '安装完成，但 Orca 暂未识别该 CLI，请重开 Orca 或检查 PATH'
+          : '命令已执行成功，但未探测到该 CLI，请检查 PATH 或重开 Orca'
+        emit('done', { tail: [...tail], exitCode: 0, message })
+        return { ...resultBase, ok: true, needsOrcaRestart: true, message }
+      }
+      const versionLabel = probe.version ? ` ${probe.version}` : ''
+      const message = `${action === 'update' ? '更新' : '安装'}完成：${entry.name}${versionLabel}`
       emit('done', { tail: [...tail], exitCode: 0, message })
-      return { ...resultBase, ok: true, needsOrcaRestart: true, message }
+      return { ...resultBase, ok: true, message }
+    } finally {
+      clearTimers()
+      if (record.process && !settled) {
+        try {
+          record.process.kill('SIGKILL')
+        } catch {
+          // already gone
+        }
+      }
+      active.delete(runId)
     }
-    const versionLabel = probe.version ? ` ${probe.version}` : ''
-    const message = `${action === 'update' ? '更新' : '安装'}完成：${entry.name}${versionLabel}`
-    emit('done', { tail: [...tail], exitCode: 0, message })
-    return { ...resultBase, ok: true, message }
   }
 
   const cancel = (input?: { runId?: string; cliId?: string }): { ok: boolean; message: string; runId?: string } => {
@@ -817,14 +1028,15 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
       } catch {
         // already gone
       }
-      if (!record.killTimer) {
+      if (record.process && !record.killTimer) {
         record.killTimer = setTimeout(() => {
+          record.killTimer = null
           try {
             record.process?.kill('SIGKILL')
           } catch {
             // already gone
           }
-        }, 3_000)
+        }, killGraceMs)
         if (typeof (record.killTimer as { unref?: () => void }).unref === 'function') {
           (record.killTimer as { unref: () => void }).unref()
         }
@@ -840,12 +1052,15 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
     dispose() {
       for (const record of active.values()) {
         record.cancelled = true
+        if (record.timeoutTimer) clearTimeout(record.timeoutTimer)
+        if (record.killTimer) clearTimeout(record.killTimer)
+        record.timeoutTimer = null
+        record.killTimer = null
         try {
           record.process?.kill('SIGKILL')
         } catch {
           // already gone
         }
-        if (record.killTimer) clearTimeout(record.killTimer)
       }
       active.clear()
     },

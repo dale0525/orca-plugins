@@ -27,6 +27,7 @@ import {
 } from './board-sync.ts'
 import { avatarHtml } from '../ui/avatar.ts'
 import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
+import { isSafeHttpUrl } from '../github-issues.ts'
 import { mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountIssuesDrawer } from '../ui/issues-drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
@@ -202,6 +203,7 @@ let todoLastFocus: HTMLElement | null = null
 function handleOverlayLockChange(): void {
   refreshBoardLock()
   flushDeferredColumns()
+  githubIssuesButton.classList.toggle('is-active', issuesDrawer.isOpen())
 }
 
 const drawer = mountSettingsDrawer(drawerRoot, {
@@ -2168,7 +2170,8 @@ document.addEventListener('click', (event) => {
     }
     if (action === 'open-issue-url') {
       const url = actionElement?.dataset.url
-      if (url) window.open(url, '_blank', 'noopener,noreferrer')
+      // Client-side second line of defence: only http/https URLs may ever be opened.
+      if (url && isSafeHttpUrl(url)) window.open(url, '_blank', 'noopener,noreferrer')
       return
     }
   }
@@ -2397,13 +2400,11 @@ orchestratorPill.addEventListener('click', () => {
 githubIssuesButton.addEventListener('click', () => {
   if (issuesDrawer.isOpen()) {
     issuesDrawer.close()
-    githubIssuesButton.classList.remove('is-active')
     return
   }
   drawer.close()
   watchdogDrawer.close()
   issuesDrawer.open()
-  githubIssuesButton.classList.add('is-active')
 })
 // The save button follows the orchestrator pick: it stays disabled until one is chosen, without
 // rebuilding the card (which would drop focus out of an in-progress orca path).

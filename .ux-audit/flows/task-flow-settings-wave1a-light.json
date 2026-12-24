@@ -11,7 +11,7 @@
       "action": "goto",
       "url": "{{baseUrl}}/src/editor/index.html?open=drawer&width=1280&theme=light",
       "expect": {
-        "visible": "Task Flow 配置"
+        "visible": "Task Flow 设置"
       },
       "screenshot": "viewport"
     },

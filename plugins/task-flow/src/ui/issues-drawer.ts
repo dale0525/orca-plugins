@@ -41,6 +41,8 @@ type IssuesState = {
   notice: string | null
   lastContextSignature: string
   lastFocused: HTMLElement | null
+  /** Monotonic request id so a slow response from an earlier filter never overwrites a newer one. */
+  loadSeq: number
 }
 
 const FOCUSABLE = 'button:not(:disabled), select, input, [tabindex]:not([tabindex="-1"])'
@@ -127,6 +129,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
     notice: null,
     lastContextSignature: '',
     lastFocused: null,
+    loadSeq: 0,
   }
 
   const orchestratorName = (): string => (host.snapshot()?.settings.orchestratorBot ?? '').trim()
@@ -148,7 +151,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
 
   const visibleRows = (): GhIssueRow[] =>
     filterIssueRows(state.issues, {
-      repo: 'all',
+      repo: state.selectedRepo,
       query: state.query,
       label: state.selectedLabel,
     })
@@ -198,6 +201,12 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
       } else {
         slot.innerHTML = ''
       }
+      return
+    }
+    // When every repo failed there are no rows: the empty state below already shows the message
+    // and its retry button, so the banner must not repeat the same error a second time.
+    if (state.issues.length === 0 && state.repos.length > 0) {
+      slot.innerHTML = ''
       return
     }
     const retry = error.retryable
@@ -342,6 +351,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
 
   const loadIssues = async (refresh = false): Promise<void> => {
     if (!state.open) return
+    const seq = ++state.loadSeq
     state.loading = true
     state.notice = null
     renderList()
@@ -354,7 +364,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
         },
         { timeoutMs: 30_000 },
       ) as ListIssuesResult
-      if (!state.open) return
+      if (!state.open || seq !== state.loadSeq) return
       state.loading = false
       state.loaded = true
       state.repos = Array.isArray(answer.repos) ? answer.repos : []
@@ -374,7 +384,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
       renderTagBar()
       renderList()
     } catch (failure) {
-      if (!state.open) return
+      if (!state.open || seq !== state.loadSeq) return
       state.loading = false
       state.loaded = true
       state.error = {
@@ -445,6 +455,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
   const close = (): void => {
     if (!state.open) return
     state.open = false
+    state.loadSeq += 1
     root.classList.add('tf-hidden')
     root.innerHTML = ''
     host.onLockChange?.()
@@ -530,6 +541,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
     open() {
       if (state.open) return
       state.open = true
+      state.loadSeq += 1
       state.loading = false
       state.loaded = false
       state.issues = []
@@ -542,6 +554,7 @@ export function mountIssuesDrawer(root: HTMLElement, host: IssuesDrawerHost): Is
       state.busyIssueKey = null
       state.lastFocused = document.activeElement as HTMLElement | null
       state.lastContextSignature = contextSignature(host.snapshot())
+      root.classList.remove('tf-hidden')
       host.onLockChange?.()
       renderShell()
       const panel = root.querySelector<HTMLElement>('.tf-drawer')

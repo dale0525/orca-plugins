@@ -93,6 +93,35 @@
         "overflow",
         "console"
       ]
+    },
+    {
+      "name": "打开取消场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?open=cli&scenario=cli-cancelled&width=1280&theme=light",
+      "expect": {
+        "visible": "Agent CLI 工具"
+      }
+    },
+    {
+      "name": "等待执行并自动点击取消",
+      "action": "wait",
+      "ms": 1600
+    },
+    {
+      "name": "取消后显示已取消执行",
+      "action": "assert",
+      "expect": {
+        "visible": "已取消执行"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "取消态无溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
     }
   ]
 }

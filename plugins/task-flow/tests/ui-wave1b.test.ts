@@ -7,7 +7,7 @@ import {
   formatIssueTime,
   issueLabelTone,
 } from '../src/ui/issues-drawer.ts'
-import { agentCliStatus, canRunAgentCli } from '../src/ui/agent-cli-panel.ts'
+import { agentCliStatus, canRunAgentCli, runningFromActiveRun } from '../src/ui/agent-cli-panel.ts'
 import type { AgentCliItemView, GhIssueRow } from '../src/protocol.ts'
 
 const row = (overrides: Partial<GhIssueRow> = {}): GhIssueRow => ({
@@ -105,4 +105,24 @@ test('agent CLI row status and action availability are pure presentation rules',
     tone: 'idle',
   })
   assert.equal(canRunAgentCli({ ...base, commandPlan: null }), false)
+})
+
+test('runningFromActiveRun restores a remounted panel into the live running state', () => {
+  assert.equal(runningFromActiveRun(null), null)
+  assert.equal(runningFromActiveRun(undefined), null)
+  assert.deepEqual(
+    runningFromActiveRun({
+      cliId: 'opencode',
+      runId: 'mock-opencode-1',
+      commandDisplay: 'npm install -g opencode-ai@latest',
+      tail: ['added 1 package'],
+    }),
+    {
+      cliId: 'opencode',
+      runId: 'mock-opencode-1',
+      commandDisplay: 'npm install -g opencode-ai@latest',
+      tail: ['added 1 package'],
+      local: false,
+    },
+  )
 })

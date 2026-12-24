@@ -75,10 +75,15 @@
                   function (confirm) {
                     confirm.click()
                     if (scenario === 'cli-cancelled') {
-                      setTimeout(function () {
-                        var cancel = document.querySelector('[data-role="cli-cancel"]')
-                        if (cancel) cancel.click()
-                      }, 350)
+                      waitFor(
+                        function () {
+                          return document.querySelector('[data-role="cli-cancel"]')
+                        },
+                        5000,
+                        function (cancel) {
+                          cancel.click()
+                        },
+                      )
                     }
                   },
                 )

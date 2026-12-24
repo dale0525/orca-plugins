@@ -583,11 +583,20 @@ export type AgentCliManagerView = {
   version?: string | null
 }
 
+/** The single in-flight install/update, exposed so a remounted panel can restore its live UI. */
+export type AgentCliActiveRunView = {
+  cliId: string
+  runId: string
+  commandDisplay: string
+  tail: string[]
+}
+
 export type ListAgentClisResult = {
   ok: boolean
   items: AgentCliItemView[]
   managers: AgentCliManagerView[]
   checkedAt: number
+  activeRun?: AgentCliActiveRunView | null
   message?: string
 }
 
@@ -597,6 +606,7 @@ export type AgentCliRunResult = {
   runId: string
   action: 'install' | 'update'
   cancelled?: boolean
+  timedOut?: boolean
   exitCode: number | null
   command: AgentCliCommand | null
   tail: string[]
@@ -615,6 +625,7 @@ export type AgentCliProgress = {
   line?: string
   tail: string[]
   exitCode?: number | null
+  timedOut?: boolean
   message?: string
 }
 

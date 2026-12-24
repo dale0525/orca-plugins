@@ -2,7 +2,7 @@
 // (never part of the 15s board poll), Chinese error classification, the issueLinks dedup state machine
 // and the structured dispatch body the orchestrator receives. Every `gh` call is an argument array —
 // never a shell string — with a bounded timeout, bounded output and a small whitelist environment.
-import { NO_REPLY_HINT, type AuthorRelation, type GhError, type GhIssueRow, type IssueLink, type RawRepo } from './protocol.ts'
+import { NO_REPLY_HINT, type AuthorRelation, type GhError, type GhIssueRow, type IssueLink, type RawBot, type RawRepo } from './protocol.ts'
 import type { ExecFileFn, ExecFileResult } from './orca-cli.ts'
 
 const GH_TIMEOUT_MS = 9_000
@@ -15,7 +15,25 @@ const DEFAULT_ISSUE_LIMIT = 30
 const MAX_ISSUE_LIMIT = 100
 const REPO_LIST_CONCURRENCY = 2
 
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/
+const REPO_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/
+
+/** Only http/https URLs may ever be opened or persisted as an Issue link. */
+export function isSafeHttpUrl(value: string | null | undefined): boolean {
+  const text = (value ?? '').trim()
+  if (text.length === 0) return false
+  try {
+    const parsed = new URL(text)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/** The canonical fallback URL for one Issue, used when an external URL fails the whitelist. */
+export function canonicalIssueUrl(repo: string, number: number): string {
+  return `https://github.com/${repo}/issues/${number}`
+}
 
 /** The `gh` environment whitelist: auth/config/proxy/PATH only, never the whole process env. */
 const GH_ENV_KEYS = [
@@ -80,7 +98,7 @@ export function parseGithubCanonicalKey(canonicalKey: string | null | undefined)
   const repo = parts[2]!.trim().replace(/\.git$/i, '')
   if (!owner || !repo) return null
   const key = `${owner}/${repo}`
-  return REPO_PATTERN.test(key) ? key : null
+  return isValidRepo(key) ? key : null
 }
 
 /** The GitHub repos discovered from `orca repo list --json` (hidden and non-GitHub rows ignored). */
@@ -105,7 +123,7 @@ export function parseRepoListSetting(raw: string | null | undefined): string[] {
   const seen = new Set<string>()
   for (const token of (raw ?? '').split(/[\s,，;；]+/)) {
     const value = token.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '')
-    if (!REPO_PATTERN.test(value)) continue
+    if (!isValidRepo(value)) continue
     const folded = value.toLowerCase()
     if (seen.has(folded)) continue
     seen.add(folded)
@@ -121,7 +139,7 @@ export function mergeRepoLists(...lists: readonly (readonly string[])[]): string
   for (const list of lists) {
     for (const raw of list) {
       const value = raw.trim()
-      if (!REPO_PATTERN.test(value)) continue
+      if (!isValidRepo(value)) continue
       const folded = value.toLowerCase()
       if (seen.has(folded)) continue
       seen.add(folded)
@@ -147,18 +165,74 @@ export function issueKeyOf(repo: string, number: number): string {
   return `${repo.trim()}#${number}`
 }
 
-/** Whether a raw string is a well-formed `owner/repo` identifier. */
+/**
+ * Whether a raw string is a well-formed `owner/repo` identifier. The owner must start with an
+ * alphanumeric (so `-foo/bar` and `--flag/repo` are refused) and the repo name must not be `.`,
+ * `..`, or start with `-` (so path traversal and option injection never reach `gh --repo`).
+ */
 export function isValidRepo(value: string): boolean {
-  return REPO_PATTERN.test(value.trim())
+  const text = value.trim()
+  const slash = text.indexOf('/')
+  if (slash <= 0 || slash !== text.lastIndexOf('/') || slash === text.length - 1) return false
+  const owner = text.slice(0, slash)
+  const repo = text.slice(slash + 1)
+  if (!OWNER_PATTERN.test(owner)) return false
+  if (!REPO_NAME_PATTERN.test(repo)) return false
+  if (repo === '.' || repo === '..' || repo.startsWith('-')) return false
+  return repo.length <= 100
 }
 
 /** `owner/repo#123` → `{ repo, number }`, or `null` when malformed. */
 export function parseIssueKey(issueKey: string): { repo: string; number: number } | null {
-  const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/.exec(issueKey.trim())
-  if (!match) return null
-  const number = Number(match[2])
+  const text = issueKey.trim()
+  const hash = text.lastIndexOf('#')
+  if (hash <= 0) return null
+  const repo = text.slice(0, hash)
+  const rawNumber = text.slice(hash + 1)
+  if (!/^\d+$/.test(rawNumber)) return null
+  if (!isValidRepo(repo)) return null
+  const number = Number(rawNumber)
   if (!Number.isInteger(number) || number <= 0) return null
-  return { repo: match[1]!, number }
+  return { repo, number }
+}
+
+/**
+ * Validates the optional first-round Bot a dispatcher picked: no control characters/newlines, must
+ * be a known Bot from `orca bot list`, and must never be the orchestrator Bot itself.
+ */
+export function validateDispatchTargetBot(input: {
+  raw: string | null | undefined
+  bots: readonly RawBot[]
+  orchestrator: string
+}): { ok: true; targetBot: string } | { ok: false; message: string } {
+  const original = input.raw ?? ''
+  if (/[\u0000-\u001f\u007f]/.test(original)) {
+    return { ok: false, message: '指定的首轮 Bot 名称包含非法字符' }
+  }
+  const text = original.trim()
+  if (text.length === 0) return { ok: true, targetBot: '' }
+  if (text.length > 64) return { ok: false, message: '指定的首轮 Bot 名称过长' }
+  const matchBot = (selector: string): RawBot | null => {
+    const needle = selector.trim()
+    if (!needle) return null
+    return (
+      input.bots.find((bot) => bot.id === needle) ??
+      input.bots.find((bot) => bot.name === needle) ??
+      input.bots.find((bot) => bot.name.toLowerCase() === needle.toLowerCase()) ??
+      null
+    )
+  }
+  const target = matchBot(text)
+  if (!target) return { ok: false, message: `未找到指定的首轮 Bot：${text}` }
+  const orchestrator = matchBot(input.orchestrator)
+  if (
+    target.name === input.orchestrator.trim() ||
+    target.id === input.orchestrator.trim() ||
+    (orchestrator && target.id === orchestrator.id)
+  ) {
+    return { ok: false, message: '首轮 Bot 不能是编排 Bot 自身，请选择其他 Bot 或留空自动路由' }
+  }
+  return { ok: true, targetBot: target.name }
 }
 
 /** Keeps only well-shaped persisted Issue links (deduped by issueKey, newest wins). */
@@ -171,11 +245,12 @@ export function sanitizeIssueLinks(raw: unknown): IssueLink[] {
     const issueKey = typeof record.issueKey === 'string' ? record.issueKey.trim().slice(0, 256) : ''
     const parsed = parseIssueKey(issueKey)
     if (!parsed) continue
-    const url = typeof record.url === 'string' ? record.url.trim().slice(0, 1024) : ''
+    const rawUrl = typeof record.url === 'string' ? record.url.trim().slice(0, 1024) : ''
     const orchestratorChatId =
       typeof record.orchestratorChatId === 'string' ? record.orchestratorChatId.trim().slice(0, 128) : ''
     const bot = typeof record.bot === 'string' ? record.bot.trim().slice(0, 128) : ''
-    if (!url || !orchestratorChatId || !bot) continue
+    if (!rawUrl || !orchestratorChatId || !bot) continue
+    const url = isSafeHttpUrl(rawUrl) ? rawUrl : canonicalIssueUrl(parsed.repo, parsed.number)
     const createdAt =
       typeof record.createdAt === 'number' && Number.isFinite(record.createdAt) ? record.createdAt : 0
     const link: IssueLink = {
@@ -454,7 +529,8 @@ export function createGhClient(options: GhClientOptions): GhClient {
       const number = Number(raw.number)
       if (!Number.isInteger(number) || number <= 0) continue
       const title = typeof raw.title === 'string' ? raw.title.trim() : ''
-      const url = typeof raw.url === 'string' ? raw.url.trim() : `https://github.com/${repo}/issues/${number}`
+      const rawUrl = typeof raw.url === 'string' ? raw.url.trim() : ''
+      const url = isSafeHttpUrl(rawUrl) ? rawUrl : canonicalIssueUrl(repo, number)
       rows.push({
         repo,
         number,
@@ -481,7 +557,8 @@ export function createGhClient(options: GhClientOptions): GhClient {
         login = null
       }
     }
-    viewerCache = { at: now(), login }
+    // Only a real non-empty login is cached; a failed/empty probe must retry next time.
+    if (login) viewerCache = { at: now(), login }
     return login
   }
 
@@ -549,10 +626,8 @@ export function createGhClient(options: GhClientOptions): GhClient {
       }
     }
     const title = typeof parsed.title === 'string' ? parsed.title.trim() : ''
-    const url =
-      typeof parsed.url === 'string' && parsed.url.trim()
-        ? parsed.url.trim()
-        : `https://github.com/${repo}/issues/${number}`
+    const rawUrl = typeof parsed.url === 'string' ? parsed.url.trim() : ''
+    const url = isSafeHttpUrl(rawUrl) ? rawUrl : canonicalIssueUrl(repo, number)
     return {
       ok: true,
       issue: {
@@ -592,7 +667,8 @@ export function createGhClient(options: GhClientOptions): GhClient {
           allCached = false
         }
       }
-      const login = await viewerLogin(refresh)
+      // No rows means there is no author to compare against; skip the extra `gh api user` call.
+      const login = rows.length === 0 ? null : await viewerLogin(refresh)
       return { rows, errors, fromCache: allCached, viewerLogin: login }
     },
     clearCache() {

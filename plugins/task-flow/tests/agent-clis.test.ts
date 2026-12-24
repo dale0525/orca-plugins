@@ -4,6 +4,7 @@ import { AGENT_CLI_CATALOG } from '../src/agent-clis.ts'
 import {
   commandArgsFor,
   createAgentCliManager,
+  createSpawnProcess,
   findAgentCliEntry,
   managerFile,
   managerOrderFor,
@@ -14,6 +15,7 @@ import {
   selectPackageManager,
   toolchainEnv,
   TOOLCHAIN_ENV_KEYS,
+  type SpawnHooks,
   type SpawnProcess,
   type SpawnProcessFn,
 } from '../src/agent-clis.ts'
@@ -168,7 +170,7 @@ type FakeProcess = SpawnProcess & {
   exit: (code: number | null) => void
 }
 
-function fakeSpawnFactory(): { spawns: FakeProcess[]; spawn: SpawnProcessFn } {
+function fakeSpawnFactory(autoExitOnKill = true): { spawns: FakeProcess[]; spawn: SpawnProcessFn } {
   const spawns: FakeProcess[] = []
   const spawn: SpawnProcessFn = (file, args) => {
     const dataCbs: ((chunk: { stream: 'stdout' | 'stderr'; text: string }) => void)[] = []
@@ -185,7 +187,7 @@ function fakeSpawnFactory(): { spawns: FakeProcess[]; spawn: SpawnProcessFn } {
       },
       kill(signal) {
         proc.killed.push(signal ?? 'SIGTERM')
-        for (const callback of exitCbs) callback(null, (signal ?? 'SIGTERM') as NodeJS.Signals)
+        if (autoExitOnKill) for (const callback of exitCbs) callback(null, (signal ?? 'SIGTERM') as NodeJS.Signals)
       },
       emit(stream, text) {
         for (const callback of dataCbs) callback({ stream, text })
@@ -402,3 +404,315 @@ test('planSpawn keeps Windows batch shims escaped and rejects control characters
   assert.equal(percent.ok, false)
 })
 
+/* ------------------------------------------------------------------ wave 1B follow-up fixes */
+
+const tick = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('toolchainEnv merges PATH and Path on Windows without duplicate keys', () => {
+  const env = toolchainEnv(
+    {
+      PATH: 'C:\\Tools\\a;C:\\Shared',
+      Path: 'c:\\shared;C:\\Tools\\b',
+      SystemRoot: 'C:\\Windows',
+    },
+    'C:\\Users\\tester',
+    'win32',
+  )
+  assert.equal(env.PATH, undefined)
+  const entries = (env.Path ?? '').split(';').map((entry) => entry.toLowerCase())
+  assert.ok(entries.includes('c:\\tools\\a'))
+  assert.ok(entries.includes('c:\\tools\\b'))
+  assert.ok(entries.includes('c:\\shared'))
+  assert.equal(entries.filter((entry) => entry === 'c:\\shared').length, 1)
+  assert.equal(new Set(entries).size, entries.length)
+})
+
+test('createSpawnProcess keeps windowsVerbatimArguments for npm.cmd/pnpm.cmd plans and never plans twice', () => {
+  const spawnCalls: {
+    file: string
+    args: string[]
+    options: { windowsVerbatimArguments?: boolean; detached?: boolean }
+  }[] = []
+  const child = () => ({
+    pid: 4242,
+    stdout: { setEncoding() {}, on() {} },
+    stderr: { setEncoding() {}, on() {} },
+    on() {},
+    kill() {
+      return true
+    },
+  })
+  const hooks: SpawnHooks = {
+    spawn: (file, args, options) => {
+      spawnCalls.push({ file, args: [...args], options })
+      return child()
+    },
+  }
+  for (const manager of ['npm.cmd', 'pnpm.cmd']) {
+    const plan = planSpawn(manager, ['install', '-g', 'opencode-ai@latest'], {
+      platform: 'win32',
+      exists: () => false,
+      env: { SystemRoot: 'C:\\Windows' },
+    })
+    assert.equal(plan.ok, true)
+    if (!plan.ok) continue
+    const spawnProcess = createSpawnProcess('win32', { SystemRoot: 'C:\\Windows' }, hooks)
+    spawnProcess(plan.file, plan.args, {
+      env: { Path: 'C:\\Windows' },
+      windowsVerbatimArguments: plan.windowsVerbatimArguments,
+      planned: true,
+    })
+    const call = spawnCalls.at(-1)!
+    assert.match(call.file, /cmd\.exe$/i)
+    assert.ok(call.args.includes('/d') && call.args.includes('/s') && call.args.includes('/c'))
+    assert.equal(call.options.windowsVerbatimArguments, true)
+  }
+  // A direct raw `npm.cmd` call (without `planned`) still goes through planSpawn once.
+  const direct = createSpawnProcess('win32', { SystemRoot: 'C:\\Windows' }, hooks)
+  direct('npm.cmd', ['--version'], { env: {} })
+  const rawCall = spawnCalls.at(-1)!
+  assert.match(rawCall.file, /cmd\.exe$/i)
+  assert.equal(rawCall.options.windowsVerbatimArguments, true)
+})
+
+test('createSpawnProcess detaches POSIX children and kills only their process group', () => {
+  const spawnCalls: {
+    file: string
+    args: string[]
+    options: { windowsVerbatimArguments?: boolean; detached?: boolean }
+  }[] = []
+  const kills: { pid: number; signal?: NodeJS.Signals }[] = []
+  let closeCb: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null
+  const spawnProcess = createSpawnProcess('darwin', { PATH: '/usr/bin' }, {
+    spawn: (file, args, options) => {
+      spawnCalls.push({ file, args: [...args], options })
+      return {
+        pid: 5151,
+        stdout: { setEncoding() {}, on() {} },
+        stderr: { setEncoding() {}, on() {} },
+        on(event: string, listener: (...args: any[]) => void) {
+          if (event === 'close') closeCb = listener as typeof closeCb
+        },
+        kill() {
+          return true
+        },
+      }
+    },
+    killProcess: (pid, signal) => {
+      kills.push({ pid, signal })
+    },
+  })
+  const proc = spawnProcess('npm', ['install', '-g', 'opencode-ai@latest'], { env: { PATH: '/usr/bin' } })
+  assert.equal(spawnCalls[0]?.options.detached, true)
+  assert.equal(spawnCalls[0]?.options.windowsVerbatimArguments, undefined)
+  proc.kill('SIGTERM')
+  assert.deepEqual(kills, [{ pid: -5151, signal: 'SIGTERM' }])
+  closeCb?.(0, null)
+  // After exit the process group is never touched again.
+  proc.kill('SIGKILL')
+  assert.equal(kills.length, 1)
+})
+
+test('createSpawnProcess terminates the Windows tree with taskkill /PID /T /F', () => {
+  const taskkills: number[] = []
+  const spawnProcess = createSpawnProcess('win32', { SystemRoot: 'C:\\Windows' }, {
+    spawn: () => ({
+      pid: 6262,
+      stdout: { setEncoding() {}, on() {} },
+      stderr: { setEncoding() {}, on() {} },
+      on() {},
+      kill() {
+        return true
+      },
+    }),
+    taskkill: (pid) => taskkills.push(pid),
+  })
+  const proc = spawnProcess('npm.cmd', ['--version'], { env: {} })
+  proc.kill('SIGTERM')
+  assert.deepEqual(taskkills, [6262])
+})
+
+test('the manager takes a single-active lock synchronously and can cancel during probing', async () => {
+  let releaseProbe: (() => void) | null = null
+  let probeStarted = false
+  const execFile: ExecFileFn = async (file, args) => {
+    if (!probeStarted && args[0] === '--version') {
+      probeStarted = true
+      await new Promise<void>((resolve) => {
+        releaseProbe = resolve
+      })
+    }
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0', stderr: '', code: 0 }
+    return { stdout: '', stderr: 'spawn ENOENT', code: 1 }
+  }
+  const { spawns, spawn } = fakeSpawnFactory()
+  const manager = createAgentCliManager({
+    execFile,
+    spawn,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [],
+  })
+  const first = manager.run({ cliId: 'opencode', action: 'install' })
+  const second = await manager.run({ cliId: 'codex', action: 'install' })
+  assert.equal(second.ok, false)
+  assert.match(second.message, /已有 Agent CLI 安装任务正在执行/)
+  assert.equal(spawns.length, 0)
+  const listed = await manager.list()
+  assert.equal(listed.activeRun?.cliId, 'opencode')
+  assert.equal(listed.activeRun?.runId.startsWith('cli-'), true)
+  const cancelled = manager.cancel({})
+  assert.equal(cancelled.ok, true)
+  releaseProbe!()
+  const firstResult = await first
+  assert.equal(firstResult.ok, false)
+  assert.equal(firstResult.cancelled, true)
+  assert.equal(firstResult.message, '已取消执行')
+  assert.equal(spawns.length, 0)
+  const after = await manager.list()
+  assert.equal(after.activeRun, null)
+})
+
+test('manager.list exposes the live activeRun tail and blocks a duplicate run', async () => {
+  const { execFile } = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const { spawns, spawn } = fakeSpawnFactory()
+  const manager = createAgentCliManager({
+    execFile,
+    spawn,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [],
+  })
+  const running = manager.run({ cliId: 'opencode', action: 'install' })
+  await tick()
+  const child = spawns[0]!
+  child.emit('stdout', 'fetching package\n')
+  const listed = await manager.list()
+  assert.equal(listed.activeRun?.cliId, 'opencode')
+  assert.equal(listed.activeRun?.commandDisplay, 'npm install -g opencode-ai@latest')
+  assert.deepEqual(listed.activeRun?.tail, ['fetching package'])
+  const duplicate = await manager.run({ cliId: 'codex', action: 'install' })
+  assert.equal(duplicate.ok, false)
+  assert.match(duplicate.message, /已有 Agent CLI 安装任务正在执行/)
+  child.exit(0)
+  await running
+  assert.equal((await manager.list()).activeRun, null)
+})
+
+test('timeout is distinct from cancel, escalates SIGTERM to SIGKILL and keeps the log tail', async () => {
+  const { execFile } = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const { spawns, spawn } = fakeSpawnFactory(false)
+  const manager = createAgentCliManager({
+    execFile,
+    spawn,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [],
+    runTimeoutMs: 20,
+    killGraceMs: 60,
+  })
+  const progress: { phase: string; timedOut?: boolean; message?: string }[] = []
+  const running = manager.run({
+    cliId: 'opencode',
+    action: 'install',
+    onProgress: (event) => progress.push({ phase: event.phase, timedOut: event.timedOut, message: event.message }),
+  })
+  await tick()
+  const child = spawns[0]!
+  child.emit('stdout', 'partial output\n')
+  await tick(35)
+  assert.deepEqual(child.killed, ['SIGTERM'])
+  await tick(60)
+  assert.deepEqual(child.killed, ['SIGTERM', 'SIGKILL'])
+  child.exit(null)
+  const result = await running
+  assert.equal(result.ok, false)
+  assert.equal(result.timedOut, true)
+  assert.equal(result.cancelled, undefined)
+  assert.match(result.message, /超时/)
+  assert.ok(result.tail.includes('partial output'))
+  assert.equal(progress.at(-1)?.phase, 'error')
+  assert.equal(progress.at(-1)?.timedOut, true)
+})
+
+test('a normal exit clears the timeout timer so no stray kill fires later', async () => {
+  const { execFile } = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const { spawns, spawn } = fakeSpawnFactory(false)
+  const manager = createAgentCliManager({
+    execFile,
+    spawn,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [],
+    runTimeoutMs: 30,
+    killGraceMs: 10,
+  })
+  const running = manager.run({ cliId: 'opencode', action: 'install' })
+  await tick()
+  const child = spawns[0]!
+  child.exit(0)
+  await running
+  await tick(60)
+  assert.deepEqual(child.killed, [])
+})
+
+test('CLI output splits on CR/LF progress lines and hard-caps buffer, lines and tail', async () => {
+  const { execFile } = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const { spawns, spawn } = fakeSpawnFactory()
+  const manager = createAgentCliManager({
+    execFile,
+    spawn,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [],
+  })
+  const outputLines: string[] = []
+  const running = manager.run({
+    cliId: 'opencode',
+    action: 'install',
+    onProgress: (event) => {
+      if (event.phase === 'output' && typeof event.line === 'string') outputLines.push(event.line)
+      if (event.phase === 'output') {
+        assert.ok(event.tail.length <= 40)
+        assert.ok(event.tail.every((line) => line.length <= 500))
+      }
+    },
+  })
+  await tick()
+  const child = spawns[0]!
+  child.emit('stdout', 'x'.repeat(700) + '\rstep 1\rstep 2\n')
+  child.emit('stdout', 'y'.repeat(20000) + '\n')
+  child.emit('stdout', Array.from({ length: 60 }, (_, index) => `row-${index}`).join('\n') + '\n')
+  child.exit(0)
+  const result = await running
+  assert.ok(outputLines.includes('step 1'))
+  assert.ok(outputLines.includes('step 2'))
+  assert.ok(outputLines.some((line) => line === 'x'.repeat(500)))
+  assert.ok(outputLines.some((line) => line === 'y'.repeat(500)))
+  assert.ok(outputLines.every((line) => line.length <= 500))
+  assert.ok(result.tail.length <= 40)
+  assert.ok(result.tail.every((line) => line.length <= 500))
+  assert.equal(result.tail.at(-1), 'row-59')
+})

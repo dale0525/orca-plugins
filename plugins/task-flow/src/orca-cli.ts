@@ -257,8 +257,14 @@ export function createExecFile(
           // own message is the only evidence, and losing it would turn「找不到 orca」into「退出码 1」.
           const detail = (stderr ?? '').trim().length > 0 ? (stderr ?? '') : error ? String((error as Error).message ?? '') : ''
           // A killed child is the only evidence execFile gives for its own timeout; keep the flag so
-          // callers (GitHub Issues) can classify a timeout apart from a generic exit-1 failure.
-          const timedOut = Boolean(error && (error as { killed?: boolean }).killed)
+          // callers (GitHub Issues) can classify a timeout apart from a generic exit-1 failure. A
+          // maxBuffer overflow also kills the child, but that is not a timeout.
+          const errorCode = error && (error as { code?: unknown }).code
+          const timedOut = Boolean(
+            error &&
+              (error as { killed?: boolean }).killed &&
+              errorCode !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+          )
           resolve({ stdout: stdout ?? '', stderr: detail, code, ...(timedOut ? { timedOut: true } : {}) })
         },
       )
