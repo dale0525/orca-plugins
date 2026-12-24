@@ -719,6 +719,7 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
       error: 'W'.repeat(50_000),
     },
   }
+  ;(snapshot.settings as unknown as Record<string, unknown>).extraMutable = 'Z'.repeat(500_000)
   assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > 200 * 1024)
   const trimmed = hardTrimSnapshot(snapshot)
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') < 200 * 1024)

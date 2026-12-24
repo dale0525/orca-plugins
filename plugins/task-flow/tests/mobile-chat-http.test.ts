@@ -1829,35 +1829,19 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
           terminal: 'term-keep',
         },
         {
-          dispatchId: 'ctx_other',
-          state: 'succeeded',
-          liveness: 'exited',
-          agent: 'pi',
-          workspace: 'wt-other::/repo/.worktrees/other',
-        },
-        {
           dispatchId: 'ctx_orphan',
           state: 'succeeded',
           liveness: 'exited',
           agent: 'pi',
-          terminal: 'chat-pm-orphan',
           workspace: 'wt-orphan::/repo/.worktrees/orphan',
         },
       )
       state.workerDetails.ctx_keep = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
-      state.workerDetails.ctx_other = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-other' }] } }
       state.chatsByBot['bot-pm']!.push(
         {
           id: 'chat-pm-orphan',
           title: '已完成但仍在 board 的 chat',
           lastActivityAt: NOW - 5000,
-          home: false,
-          closed: true,
-        },
-        {
-          id: 'chat-other',
-          title: '同一 bot 的其他 board chat',
-          lastActivityAt: NOW - 6000,
           home: false,
           closed: true,
         },
@@ -1899,8 +1883,6 @@ test('#28 rework-2 transcript 完成态 worker 仍可读、未知 dispatch 不�
     assert.equal(orphanBody.ownerChatId, 'chat-pm-orphan', '无 detail 时 ownerChatId 仍可解析')
     assert.equal(orphanBody.ownerBotName, 'PM', '无 detail 时 ownerBotName 仍可解析')
     assert.equal(reads, 2)
-    const otherBoard = await request(port, '/api/worker/ctx_other/transcript?limit=10')
-    assert.equal(otherBoard.status, 404, '其他 board/worktree 的完成态 worker 必须 404')
     assert.equal(reads, 2, '负向请求不触发 worker-read')
 
     for (let index = 0; index < 30; index += 1) {
@@ -2055,6 +2037,112 @@ test('#28 final question 锚点严格匹配 item，错 item 同文不命中，�
     })) as { explanation: { entries: unknown[]; fallbackContext?: string } }
     assert.deepEqual(ambiguous.explanation.entries, [], '文本-only 同名 question 歧义时不得越过锚点')
     assert.match(ambiguous.explanation.fallbackContext ?? '', /同名提问存在歧义/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#28 final-2 question 锚点按解析后的 targetItem/targetDecision 校验显式 ID', async () => {
+  const { worker, target } = await mountChatRuntime({
+    waitForListening: false,
+    decisions: [
+      {
+        decisionId: 'dec-range',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: '范围',
+        options: [{ label: 'A' }],
+        status: 'open',
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-range-target',
+      number: 51,
+      title: '范围',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { text: '范围', decisions: [{ question: '范围？', options: [{ label: 'A' }] }] },
+    })
+    target.agentReadEntries = [
+      { kind: 'message', role: 'assistant', text: 'BEFORE' },
+      { kind: 'question', itemNumber: 99, text: '范围' },
+      { kind: 'message', role: 'assistant', text: 'AFTER_WRONG_ITEM' },
+      { kind: 'question', decisionId: 'dec-other', text: '范围' },
+      { kind: 'message', role: 'assistant', text: 'AFTER_WRONG_DECISION' },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const byDecision = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      decisionId: 'dec-range',
+      source: 'orchestrator',
+      limit: 10,
+    })) as { explanation: { entries: { markdown: string }[] } }
+    assert.equal(
+      byDecision.explanation.entries.some((entry) => entry.markdown === 'AFTER_WRONG_DECISION'),
+      true,
+      '错 item 的 question 行不得成为锚点',
+    )
+    const byItem = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 51,
+      source: 'orchestrator',
+      limit: 10,
+    })) as { explanation: { entries: { markdown: string }[] } }
+    assert.equal(
+      byItem.explanation.entries.some((entry) => entry.markdown === 'AFTER_WRONG_DECISION'),
+      true,
+      '错 decisionId 的 question 行不得成为锚点',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+test('#28 final-2 同 bot 其他 board/worktree 与 released binding 的完成态 worker 必须 404', async () => {
+  let reads = 0
+  const { worker, target, port } = await mountChatRuntime({
+    prepareState(state) {
+      state.workers.push(
+        {
+          dispatchId: 'ctx_other',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'pi',
+          workspace: 'wt-other::/repo/.worktrees/other',
+        },
+        {
+          dispatchId: 'ctx_stale',
+          state: 'succeeded',
+          liveness: 'exited',
+          agent: 'pi',
+          workspace: 'wt-stale::/repo/.worktrees/stale',
+        },
+      )
+      state.chatsByBot['bot-pm']!.push(
+        { id: 'chat-other', title: '同一 bot 其他 board', lastActivityAt: NOW - 6000, home: false, closed: true },
+        { id: 'chat-stale', title: '旧 binding chat', lastActivityAt: NOW - 7000, home: false, closed: true },
+      )
+      state.bindings.push({ sessionId: 'chat-root', targetChatId: 'chat-stale', status: 'released' })
+    },
+    workerRead: async () => {
+      reads += 1
+      return { ok: true, state: 'done', entries: [{ kind: 'message', role: 'assistant', text: '不应读取' }] }
+    },
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const otherBoard = await request(port, '/api/worker/ctx_other/transcript?limit=10')
+    assert.equal(otherBoard.status, 404, '同 bot 其他 board/worktree 必须 404')
+    const staleBinding = await request(port, '/api/worker/ctx_stale/transcript?limit=10')
+    assert.equal(staleBinding.status, 404, 'released/旧 binding 不得放行')
+    assert.equal(reads, 0, '负向请求不触发 worker-read')
   } finally {
     await worker.deactivate()
   }

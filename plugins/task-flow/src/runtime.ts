@@ -1743,6 +1743,53 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
       },
     }
   }
+  // Second cleanup can itself be followed by another mutable field sneaking over the cap; keep
+  // stripping to a minimal skeleton until the hard byte contract holds.
+  if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > SNAPSHOT_SAFE_BYTES) {
+    bounded = {
+      ...bounded,
+      cards: [],
+      tree: null,
+      sessions: [],
+      todos: [],
+      bots: [],
+      warnings: [],
+      projects: [],
+      cliError: null,
+      focus: {
+        mode: 'none',
+        chatId: null,
+        botId: null,
+        botName: null,
+        botChatOptions: [],
+        note: '',
+        highlightedNodeId: null,
+      },
+      watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+      settings: {
+        orchestratorBot: '',
+        closeoutBot: '',
+        bindingFilePath: '',
+        refreshSeconds: bounded.settings.refreshSeconds,
+        autoCollapseArchivedHours: bounded.settings.autoCollapseArchivedHours,
+        enablePromptProtocolHook: false,
+        showHomeChat: false,
+        showBoardProjectInSidebar: false,
+        closeOrchestratorOnReclaim: false,
+        orcaCli: '',
+        githubIssueExtraRepos: '',
+        githubIssueExcludedRepos: '',
+        watchdogEnabled: false,
+        watchdogIntervalMinutes: bounded.settings.watchdogIntervalMinutes,
+        watchdogAutoDispatch: false,
+        watchdogAutoDelegate: false,
+        watchdogStaleHours: bounded.settings.watchdogStaleHours,
+        enableMobileWeb: false,
+        mobileWebPort: bounded.settings.mobileWebPort,
+      },
+      mobileWeb: { enabled: false, listening: false, port: null, configuredPort: bounded.mobileWeb.configuredPort, addresses: [] },
+    }
+  }
   return bounded
 }
 
@@ -6742,6 +6789,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // real CLI carries no timestamps, so without such a row we simply take the newest readable
     // assistant explanations. This is an implementation fallback, not a front-end error state.
     const normalizeQuestionText = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
+    const targetItemNumber =
+      targetItem && typeof targetItem.number === 'number' && Number.isFinite(targetItem.number)
+        ? Math.trunc(targetItem.number)
+        : undefined
+    const targetDecisionId = targetDecision?.decisionId
     type QuestionAnchorLookup = { index?: number; ambiguous: boolean }
     const questionAnchorIndex = (entries: unknown[]): QuestionAnchorLookup => {
       const wantedText = normalizeQuestionText(questionText)
@@ -6754,15 +6806,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const explicitItem = record.itemNumber ?? record.number
         const hasExplicitItem = explicitItem !== undefined && explicitItem !== null
         const explicitDecision = String(record.decisionId ?? '').trim()
-        // Reject any row that explicitly belongs to a different item/decision before considering
-        // text: one card's question must never anchor another card's explanation.
-        if (itemNumberParam !== undefined && hasExplicitItem) {
+        // Validate explicit ids against the resolved target item/decision, not just the request
+        // params. Any row naming a different item/decision is rejected before text matching.
+        if (hasExplicitItem) {
           const number = Number(explicitItem)
-          if (!Number.isFinite(number) || Math.trunc(number) !== itemNumberParam) continue
+          if (
+            targetItemNumber === undefined ||
+            !Number.isFinite(number) ||
+            Math.trunc(number) !== targetItemNumber
+          ) {
+            continue
+          }
         }
-        if (decisionIdParam && explicitDecision.length > 0 && explicitDecision !== decisionIdParam) continue
-        if (itemNumberParam !== undefined && hasExplicitItem) return { index, ambiguous: false }
-        if (decisionIdParam && explicitDecision.length > 0) return { index, ambiguous: false }
+        if (explicitDecision.length > 0) {
+          if (targetDecisionId === undefined || explicitDecision !== targetDecisionId) continue
+        }
+        if (hasExplicitItem || explicitDecision.length > 0) return { index, ambiguous: false }
         // Only rows without an explicit id may be matched by text, using normalized equality or a
         // clear one-way prefix; never a two-way `includes`. Two same-text rows are ambiguous, so
         // neither is used as an anchor rather than guessing/crossing cards.
@@ -6923,7 +6982,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (normalized) visibleChats.set(normalized, normalizeBotForChat(botId))
     }
     const visibleWorktrees = new Set<string>()
+    const boardRootChats = new Set<string>()
+    const visibleWorktreeChats = new Set<string>()
     for (const card of snapshot.cards) {
+      const rootChat = normalizeSessionId(card.orchestratorChatId)
+      if (rootChat) boardRootChats.add(rootChat)
       addChat(card.orchestratorChatId, card.orchestratorBotId)
       for (const participant of card.participants) addChat(participant.chatId, participant.botId)
       for (const worker of card.workers) addChat(worker.chatId, null)
@@ -6933,20 +6996,37 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
     }
     for (const node of snapshot.tree?.nodes ?? []) {
+      if (node.depth === 0) {
+        const rootChat = normalizeSessionId(node.chatId)
+        if (rootChat) boardRootChats.add(rootChat)
+      }
       addChat(node.chatId, node.botId)
       for (const worker of node.workers) addChat(worker.chatId, node.botId)
       for (const worktree of node.worktrees) {
-        if (worktree.chatId) addChat(worktree.chatId, node.botId)
+        if (worktree.chatId) {
+          addChat(worktree.chatId, node.botId)
+          const worktreeChat = normalizeSessionId(worktree.chatId)
+          if (worktreeChat) visibleWorktreeChats.add(worktreeChat)
+        }
         if (worktree.path) visibleWorktrees.add(normalizePathForCompare(worktree.path))
       }
     }
-    // A binding rooted on one of these visible chats is the explicit "current board root" relation
-    // that keeps a closed/orphan downstream chat readable after its participant row is gone.
+    // Only a live binding whose session is a current board root (or whose target is a visible
+    // worktree chat) may bridge a closed/orphan chat into the whitelist. Released/closed/stale or
+    // cross-board bindings must never widen it.
     for (const binding of lastBindings) {
+      const status = String(binding.status ?? '').trim().toLowerCase()
+      if (status === 'released' || status === 'closed' || status === 'archived') continue
       const sessionId = normalizeSessionId(binding.sessionId)
       const targetId = normalizeSessionId(binding.targetChatId)
-      if (sessionId && visibleChats.has(sessionId) && targetId) addChat(targetId, null)
-      else if (targetId && visibleChats.has(targetId) && sessionId) addChat(sessionId, null)
+      const rootedOnBoard = Boolean(sessionId && boardRootChats.has(sessionId))
+      const rootedOnWorktree = Boolean(
+        (sessionId && visibleWorktreeChats.has(sessionId)) ||
+          (targetId && visibleWorktreeChats.has(targetId)),
+      )
+      if (!rootedOnBoard && !rootedOnWorktree) continue
+      if (sessionId && rootedOnBoard && targetId) addChat(targetId, null)
+      else if (targetId && rootedOnWorktree && sessionId) addChat(sessionId, null)
     }
     const rawWorker = lastWorkers.find((worker) => worker.dispatchId === dispatchId)
     const detail = lastWorkerDetails[dispatchId]
@@ -6955,10 +7035,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     )
     const workRow = workEntry?.[1].find((row) => row.dispatchId === dispatchId)
     if (!rawWorker && !detail && !workRow) return false
-    const ownerChatCandidates = [
-      workerTerminalSessionId(detail),
-      rawWorker?.terminal ?? null,
-    ].map((value) => normalizeSessionId(value)).filter((value): value is string => Boolean(value))
+    const activeBindingChats = lastBindings
+      .filter((binding) => {
+        const status = String(binding.status ?? '').trim().toLowerCase()
+        return status !== 'released' && status !== 'closed' && status !== 'archived'
+      })
+      .map((binding) => normalizeSessionId(binding.targetChatId))
+      .filter((value): value is string => Boolean(value))
+    const detailOwnerChat = normalizeSessionId(workerTerminalSessionId(detail))
+    const ownerChatCandidates = (
+      detailOwnerChat ? [detailOwnerChat] : activeBindingChats
+    ).filter((value): value is string => Boolean(value))
     if (ownerChatCandidates.some((chatId) => visibleChats.has(chatId))) return true
     const workspace =
       rawWorker?.workspace ??
@@ -7029,12 +7116,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const work = Object.values(lastWorkByBot)
         .flatMap((rows) => rows)
         .find((row) => row.dispatchId === id)
-      // Same owner candidates as the board-visibility check: a completed worker without detail can
-      // still resolve its chat from the raw worker row's terminal instead of losing owner metadata.
-      const ownerChatCandidates = [
-        workerTerminalSessionId(detail),
-        rawWorker?.terminal ?? null,
-      ].map((value) => normalizeSessionId(value)).filter((value): value is string => Boolean(value))
+      // Same owner candidates as the board-visibility check. A raw worker terminal is a
+      // `structworker_…` handle, not a chat id, so a detail-less completed worker resolves its owner
+      // chat from a live binding's targetChatId (the only real chat source available without detail).
+      const activeBindingChats = lastBindings
+        .filter((binding) => {
+          const status = String(binding.status ?? '').trim().toLowerCase()
+          return status !== 'released' && status !== 'closed' && status !== 'archived'
+        })
+        .map((binding) => normalizeSessionId(binding.targetChatId))
+        .filter((value): value is string => Boolean(value))
+      const detailOwnerChat = normalizeSessionId(workerTerminalSessionId(detail))
+      const ownerChatCandidates = (
+        detailOwnerChat ? [detailOwnerChat] : activeBindingChats
+      ).filter((value): value is string => Boolean(value))
       const ownerChatId = ownerChatCandidates[0] ?? undefined
       const ownerBotId = ownerChatId ? botIdForChat(ownerChatId) : null
       let read: WorkerReadResult | null = null
