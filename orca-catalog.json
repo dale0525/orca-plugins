@@ -406,7 +406,7 @@
       "releases": [
         {
           "version": "0.2.4",
-          "contentHash": "666fe267153f3b3ddfbfba4e0c05134e4eb7f8a55de06e445f6ed1a3d045702b",
+          "contentHash": "d3957e4ead763bf1d263e0830ae798dae5ece68dfef87036c39630b13086db12",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.276",
           "name": "网文创作工作台",
@@ -465,7 +465,7 @@
             "storage:own"
           ],
           "license": "MIT",
-          "commit": "7c4303fdd35b9d3fee09492a18d1b5651efc71e3"
+          "commit": "4f76961ac255dedfdf59245f35e14e7531a61b5f"
         },
         {
           "version": "0.2.3",
