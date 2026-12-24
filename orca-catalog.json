@@ -464,7 +464,8 @@
             "settings:own",
             "storage:own"
           ],
-          "license": "MIT"
+          "license": "MIT",
+          "commit": "7c4303fdd35b9d3fee09492a18d1b5651efc71e3"
         },
         {
           "version": "0.2.3",
