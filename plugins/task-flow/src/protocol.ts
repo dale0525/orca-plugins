@@ -58,6 +58,29 @@ export type WorkerNode = {
   superseded?: boolean
 }
 
+/**
+ * One live worker summarised for a card/drawer, cross-checked against {@link WorkerNode}. The global
+ * dedup key is `dispatchId`: the same worker must never be counted or rendered twice across nodes.
+ */
+export type WorkerSummary = {
+  dispatchId: string
+  title: string
+  state: 'working' | 'waiting'
+  elapsedMs: number
+  agent: string
+  model?: string
+  ownerBotName?: string
+  /** Where a click should jump: the worker terminal, or the owning chat. */
+  focusTarget: {
+    kind: 'worker' | 'chat'
+    chatId?: string
+    terminalId?: string
+    botId?: string
+    botName?: string
+    workspaceId?: string
+  }
+}
+
 export type ChangedFile = { code: string; path: string }
 
 export type WorktreeNode = {
@@ -176,13 +199,20 @@ export type AvatarInfo =
   | { kind: 'mascot'; value: string }
   | { kind: 'initials'; value: string; tone: string }
   | { kind: 'agent'; agent: string }
-  | {
-      kind: 'botAvatar'
-      botId: string
-      fingerprint: string
-      fallbackInitials: string
-      fallbackTone: string
-    }
+  | BotAvatarRef
+
+/**
+ * The lightweight bot-avatar reference carried in the 15s snapshot's {@link AvatarInfo}. It never
+ * inlines image bytes: the front end pulls them on demand from `GET /api/avatar/:botId?v=<fingerprint>`
+ * (desktop: `taskflow.getAvatar`), caching by `botId + fingerprint`.
+ */
+export type BotAvatarRef = {
+  kind: 'botAvatar'
+  botId: string
+  fingerprint: string
+  fallbackInitials: string
+  fallbackTone: string
+}
 
 /** Where a flow card jumps when clicked: a bot chat, a worker terminal, or a workspace. */
 export type FocusTarget = {
@@ -236,8 +266,15 @@ export type FlowCardNode = {
   isActiveFocus?: boolean
   /** True when this branch already delivered its stage this round (greyed「本轮已交付」). */
   isDelivered?: boolean
-  /** Live (unsettled) worker count hanging off this branch. */
+  /**
+   * 子树去重活跃 Worker 数：本分支子树内（含本节点）按 `dispatchId` 去重后的活跃 Worker 数。
+   * 全仓统一口径，节点级与卡片级不出现分裂。
+   */
   activeWorkerCount?: number
+  /** 与 `activeWorkerCount` 同口径的子树去重活跃 Worker 数（显式别名，向后兼容，供 #28 递归推导填入）。 */
+  subtreeActiveWorkerCount?: number
+  /** 该分支子树内去重后的活跃 Worker 明细（按需渲染；缺省时前端仅用计数）。 */
+  activeWorkers?: WorkerSummary[]
 }
 
 /**
@@ -283,7 +320,15 @@ export type CardParticipant = {
   isActiveFocus: boolean
   isDelivered: boolean
   activityText: string
+  /**
+   * 子树去重活跃 Worker 数：本参与者子树内（含自身）按 `dispatchId` 去重后的活跃 Worker 数。
+   * 与 {@link FlowCardNode.activeWorkerCount} 同口径。
+   */
   activeWorkerCount: number
+  /** 与 `activeWorkerCount` 同口径的子树去重活跃 Worker 数（显式别名，向后兼容）。 */
+  subtreeActiveWorkerCount?: number
+  /** 该参与者子树内去重后的活跃 Worker 明细（按需渲染；缺省时前端仅用计数）。 */
+  activeWorkers?: WorkerSummary[]
 }
 
 export type BoardCard = {
@@ -491,6 +536,10 @@ export type StoredDecision = {
   options: DecisionOption[]
   recommended?: string
   multi?: boolean
+  /**
+   * 兜底摘要，硬上限 1000 字符（沿用既有截断，不占用 15s 快照）。完整的 Markdown 解释按需走实时
+   * `agentRead`，见 {@link NeedsYouContextResponse.explanation}，不在此持久化展开。
+   */
   context?: string
   status: 'open' | 'resolved'
   answer?: string
@@ -1298,6 +1347,131 @@ export type RawTerminalTopology = {
   visualLayouts: RawVisualLayout[]
 }
 
+/* --- v0.9.0 Wave 1 shared contracts (T0, Refs #27) ---------------------------------------
+ * Pure data / RPC / HTTP contracts locked here so the downstream backend (#28), desktop (#29) and
+ * mobile (#30) tickets only ever edit their own mock files. Every new field is optional, so old
+ * snapshots and persisted rows deserialize unchanged (zero-migration).
+ */
+
+/**
+ * The on-demand needs-you context payload (question card + real-time Markdown explanation).
+ *
+ * This DTO is fetched only when the person opens the card — it is NEVER carried in the 15s wire
+ * snapshot (that snapshot must stay under the 200KiB cap; a full Markdown transcript would blow it).
+ *
+ * Request contract:
+ * - Desktop RPC: `taskflow.getNeedsYouContext({ chatId, decisionId?, itemNumber?, source?, limit? })`.
+ * - Mobile HTTP: `GET /api/chat/:chatId/needs-you-context?source=orchestrator|downstream&limit=N&decisionId=...`
+ *   (`source` and `limit` decide whose original words to pull — the orchestrator's own dialogue or the
+ *   downstream bot that asked — and how many earlier entries to expand).
+ */
+export type NeedsYouContextRequest = {
+  chatId: string
+  decisionId?: string
+  itemNumber?: number
+  /** Whose original dialogue to explain: the orchestrator root, or the downstream bot that asked. */
+  source?: 'orchestrator' | 'downstream'
+  /** How many explanation entries to return (expand earlier dialogue); the server clamps it. */
+  limit?: number
+}
+
+export type NeedsYouContextResponse = {
+  chatId: string
+  itemNumber?: number
+  itemVersion?: number
+  decisionId?: string
+  items?: {
+    itemNumber?: number
+    itemVersion?: number
+    decisionId?: string
+    title: string
+    ask: string
+  }[]
+  question: {
+    text: string
+    gist?: string
+    decisions: {
+      question: string
+      options: { label: string; detail?: string; recommended?: boolean }[]
+      multi?: boolean
+    }[]
+    imageCount: number
+  }
+  explanation: {
+    source: 'orchestrator' | 'downstream'
+    sourceChatId: string
+    sourceBotName?: string
+    entries: { role: 'assistant' | 'user'; markdown: string; timestamp?: string }[]
+    hasMore: boolean
+    fallbackContext?: string
+  }
+  downstreamChatId?: string
+  downstreamBotName?: string
+}
+
+/**
+ * The `needs-you` 拍板 submission contract. Reuses the existing CAS/idempotency semantics: the caller
+ * passes `itemVersion` / `decisionId` as the compare-and-set guard and `clientRequestId` as the
+ * idempotency key, so a retried submit is a no-op and a stale one is rejected with a `conflict`.
+ *
+ * Request contract: desktop RPC `taskflow.answerNeedsYou({...})`; mobile HTTP `POST` mirrors it.
+ */
+export type AnswerNeedsYouRequest = {
+  chatId: string
+  itemNumber?: number
+  itemVersion?: number
+  decisionId?: string
+  clientRequestId?: string
+  answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+}
+
+export type AnswerNeedsYouResponse = {
+  ok: boolean
+  /** `item_changed`: the item advanced past `itemVersion`; `decision_closed`: already answered. */
+  conflict?: 'item_changed' | 'decision_closed'
+  error?: string
+}
+
+/**
+ * The read-only mobile worker-progress endpoint.
+ *
+ * Contract: `GET /api/worker/:dispatchId/transcript?limit=N` → a {@link WorkerTranscriptResponse}.
+ * It is read-only and served to LAN/Tailscale phone browsers (NOT loopback-only): it reuses the
+ * mobile board's Host/Origin/Sec-Fetch-Site checks, protocol-noise redaction, and clamps `limit ≤ 100`
+ * with the same rate limiting, so a phone can watch a worker's progress without any write surface.
+ */
+export type WorkerTranscriptRequest = {
+  dispatchId: string
+  limit?: number
+}
+
+export type WorkerTranscriptResponse = {
+  dispatchId: string
+  title?: string
+  ownerBotName?: string
+  ownerChatId?: string
+  status: { state: string; active: boolean; elapsedMs?: number; agent?: string; model?: string }
+  entries: {
+    kind: 'message' | 'tool'
+    role?: 'assistant' | 'user' | 'system'
+    text?: string
+    label?: string
+    timestamp?: string
+  }[]
+  /** True when `limit` cut the transcript; the caller can raise `limit` (capped at 100) to expand. */
+  truncated: boolean
+}
+
+/**
+ * The raw bot-avatar byte endpoint.
+ *
+ * Contract: `GET /api/avatar/:botId?v=<fingerprint>` returns raw `image/*` bytes with
+ * `ETag: "<fingerprint>"` and `Cache-Control: public, max-age=31536000, immutable`. The 15s snapshot
+ * only ever carries the lightweight {@link BotAvatarRef} — image bytes (or base64) are NEVER inlined.
+ * Desktop pulls the same bytes via `taskflow.getAvatar`.
+ */
+/* The block above documents the endpoint; it is not a declaration of its own. */
+
 declare module 'orca' {
   interface PluginRequests {
     'taskflow.getSnapshot': {
@@ -1425,6 +1599,16 @@ declare module 'orca' {
     'taskflow.cancelAgentCliAction': {
       input: { runId?: string; cliId?: string }
       output: { ok: boolean; message: string; runId?: string }
+    }
+    /** On-demand needs-you context (never part of the 15s snapshot). See NeedsYouContextRequest. */
+    'taskflow.getNeedsYouContext': {
+      input: NeedsYouContextRequest
+      output: NeedsYouContextResponse
+    }
+    /** needs-you 拍板 submit, reusing CAS/idempotency. See AnswerNeedsYouRequest. */
+    'taskflow.answerNeedsYou': {
+      input: AnswerNeedsYouRequest
+      output: AnswerNeedsYouResponse
     }
   }
 

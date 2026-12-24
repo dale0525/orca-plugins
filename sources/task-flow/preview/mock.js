@@ -1445,6 +1445,39 @@
     }
   }
 
+  // v0.9.0 T0: minimal, contract-valid needs-you context sample for the on-demand RPC probe. The
+  // full payload is built by #28; here it just proves the desktop overlay renders a real response.
+  function needsYouContextSample(input) {
+    const chatId = (input && input.chatId) || 'chat-root'
+    const source = input && input.source === 'downstream' ? 'downstream' : 'orchestrator'
+    return {
+      chatId,
+      decisionId: input && input.decisionId,
+      question: {
+        text: '这个改动要覆盖哪些范围？',
+        gist: '示例：结构合法的 needs-you 上下文',
+        decisions: [
+          {
+            question: '选择执行范围',
+            options: [
+              { label: '仅 T0 契约', detail: '只落契约与预览骨架', recommended: true },
+              { label: '含后端实现', detail: '一起做 #28' },
+            ],
+            multi: false,
+          },
+        ],
+        imageCount: 0,
+      },
+      explanation: {
+        source,
+        sourceChatId: source === 'downstream' ? 'chat-x' : chatId,
+        sourceBotName: source === 'downstream' ? 'demo-bot' : undefined,
+        entries: [{ role: 'assistant', markdown: '这里是**示例**解释正文，真实内容由 #28 实时 agentRead 提供。' }],
+        hasMore: false,
+      },
+    }
+  }
+
   function respond(name, input) {
     switch (name) {
       case 'taskflow.getSnapshot':
@@ -1454,6 +1487,11 @@
       case 'taskflow.getAvatar':
         // A deterministic offline face per bot, so the board's on-demand `<img>` path is exercised.
         return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
+      case 'taskflow.getNeedsYouContext':
+        // On-demand only; never part of the 15s snapshot.
+        return needsYouContextSample(input)
+      case 'taskflow.answerNeedsYou':
+        return { ok: true }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
       case 'taskflow.saveSettings': {

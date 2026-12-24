@@ -61,6 +61,67 @@
       chatId: chatId || null,
     }
   }
+
+  // v0.9.0 T0: minimal, contract-valid samples for the three new mobile endpoint families. Downstream
+  // #30 extends these; they only need to prove the contract shape in the preview.
+  const AVATAR_PNG_BYTES = Uint8Array.from(
+    atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='),
+    (c) => c.charCodeAt(0),
+  )
+  function avatarPng(botId) {
+    return new Response(AVATAR_PNG_BYTES, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/png',
+        ETag: '"fp-' + botId + '"',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    })
+  }
+  function workerTranscriptSample(dispatchId, url) {
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 20))
+    return {
+      dispatchId,
+      title: '示例 Worker 进展',
+      ownerBotName: 'demo-bot',
+      ownerChatId: 'chat-root',
+      status: { state: 'working', active: true, elapsedMs: 42000, agent: 'codex', model: 'gpt-5' },
+      entries: [
+        { kind: 'message', role: 'assistant', text: '正在读取受影响模块并定位根因…' },
+        { kind: 'tool', label: 'rg "activeWorkerCount" src' },
+      ].slice(0, limit),
+      truncated: false,
+    }
+  }
+  function needsYouContextSample(chatId, url) {
+    const source = url.searchParams.get('source') === 'downstream' ? 'downstream' : 'orchestrator'
+    return {
+      chatId,
+      decisionId: url.searchParams.get('decisionId') || undefined,
+      question: {
+        text: '这个改动要覆盖哪些范围？',
+        gist: '示例：结构合法的 needs-you 上下文',
+        decisions: [
+          {
+            question: '选择执行范围',
+            options: [
+              { label: '仅 T0 契约', detail: '只落契约与预览骨架', recommended: true },
+              { label: '含后端实现', detail: '一起做 #28' },
+            ],
+            multi: false,
+          },
+        ],
+        imageCount: 0,
+      },
+      explanation: {
+        source,
+        sourceChatId: source === 'downstream' ? 'chat-x' : chatId,
+        sourceBotName: source === 'downstream' ? 'demo-bot' : undefined,
+        entries: [{ role: 'assistant', markdown: '这里是**示例**解释正文，真实内容由 #28 实时 agentRead 提供。' }],
+        hasMore: false,
+      },
+    }
+  }
   function todo(id, title, description, minutesAgo, targetBot, project) {
     const entry = {
       id,
@@ -1622,12 +1683,16 @@
       return json(buildSnapshot())
     }
     if (segments[1] === 'avatar' && method === 'GET') {
-      return json({ dataUrl: null, fingerprint: null })
+      return avatarPng(segments[2] || 'unknown')
+    }
+    if (segments[1] === 'worker' && segments[2] && segments[3] === 'transcript' && method === 'GET') {
+      return json(workerTranscriptSample(segments[2], url))
     }
     if (segments[1] === 'chat' && segments[2]) {
       const chatId = segments[2]
       const sub = segments[3]
       if (sub === 'messages' && method === 'GET') return getMessages(chatId, url)
+      if (sub === 'needs-you-context' && method === 'GET') return json(needsYouContextSample(chatId, url))
       if (sub === 'send' && method === 'POST') return sendMessage(chatId, body || {})
       if (sub === 'decision' && method === 'GET') return getDecision(chatId)
       if (sub === 'decision' && method === 'POST') return postDecision(chatId, body || {})
@@ -1710,5 +1775,36 @@
       return lastDecisionPost
     },
     bump,
+  }
+
+  // v0.9.0 T0 contract probe: for the two new-endpoint scenarios, fetch through the intercepted
+  // `/api/*` path and dump the JSON in a fixed overlay so the endpoint is reviewable before #30's UI
+  // exists. Preview-only; the request never reaches a real backend.
+  if (scenario === 'needs-you-context' || scenario === 'worker-transcript') {
+    window.addEventListener('load', function () {
+      const panel = document.createElement('pre')
+      panel.setAttribute('data-preview-probe', '')
+      panel.style.cssText =
+        'position:fixed;left:12px;right:12px;bottom:12px;max-height:46vh;overflow:auto;z-index:99999;' +
+        'margin:0;padding:12px 14px;border-radius:10px;background:#0b0e13ee;color:#e6edf3;' +
+        'font:11px/1.5 ui-monospace,monospace;border:1px solid #30363d;box-shadow:0 8px 30px #0009'
+      panel.textContent = '加载中…'
+      document.body.appendChild(panel)
+      const request =
+        scenario === 'worker-transcript'
+          ? fetch('/api/worker/dispatch-x/transcript?limit=10').then(function (response) {
+              return response.json()
+            })
+          : fetch('/api/chat/chat-root/needs-you-context?source=orchestrator&limit=10').then(function (response) {
+              return response.json()
+            })
+      Promise.resolve(request)
+        .then(function (value) {
+          panel.textContent = JSON.stringify(value, null, 2)
+        })
+        .catch(function (error) {
+          panel.textContent = '请求失败：' + (error && error.message ? error.message : String(error))
+        })
+    })
   }
 })()
