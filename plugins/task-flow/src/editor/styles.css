@@ -1533,7 +1533,8 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-xs);
   background: var(--tf-surface-raised);
-  color: var(--tf-accent);
+  /* #29 UX 临界对比度：项目胶囊原 accent(#2563eb) 在 surface-raised 上仅 4.42/4.32，改次级灰后 6.46/6.44。 */
+  color: var(--tf-text-secondary);
   font-size: 11px;
   line-height: 16px;
   overflow: hidden;
@@ -1579,7 +1580,8 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-sm);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  /* #29 UX 临界对比度：+N 微标原 muted 4.44(暗)，改次级灰后 ≥6.4。 */
+  color: var(--tf-text-secondary);
   font-family: var(--tf-font-mono);
   font-size: 10px;
   line-height: 12px;
@@ -1602,7 +1604,8 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-xs);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  /* #29 UX 临界对比度：活动行原 muted 4.44(暗)，改次级灰后 ≥6.4。 */
+  color: var(--tf-text-secondary);
   font-size: 12px;
   line-height: 16px;
   overflow-wrap: anywhere;
@@ -2181,6 +2184,8 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-xs);
   background: var(--tf-surface-raised);
+  /* #29 UX 临界对比度：Worker 归属轻标原 muted 4.44(暗)，改次级灰后 ≥6.4；耗时沿用 muted。 */
+  color: var(--tf-text-secondary);
 }
 
 /* Reset the legacy two-line worker row's time rule: the time now sits right after the title. */

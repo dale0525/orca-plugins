@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-board-light",
-  "description": "手机网页版 M1 看板（亮色 390×844）：5 泳道 Tab 切换与计数徽标、各泳道卡片与操作按钮、待确认摘要、明暗主题循环切换与 Toast、无横向溢出/无 console 报错，并记录 FAB 与 Tab 热区尺寸。运行于 preview（/mobile/）。",
+  "description": "手机网页版 M1 看板（亮色 390×844）：5 泳道 Tab 切换与计数徽标、各泳道卡片与操作按钮、等你拍板 chip 与「去审阅」按钮、明暗主题循环切换与 Toast、无横向溢出/无 console 报错，并记录 FAB 与 Tab 热区尺寸。运行于 preview（/mobile/）。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -147,18 +147,18 @@
       "screenshot": "none"
     },
     {
-      "name": "待你确认卡片显示确认摘要",
+      "name": "待你确认卡片显示「等你拍板」chip",
       "action": "assert",
       "expect": {
-        "text": "待确认：移动端看板默认采用哪种接入方式？"
+        "text": "等你拍板"
       },
       "screenshot": "none"
     },
     {
-      "name": "待你确认卡片有去拍板按钮",
+      "name": "待你确认卡片有「去审阅」按钮",
       "action": "assert",
       "expect": {
-        "visible": "[data-action=\"go-decision\"]"
+        "visible": "article.card--needs_confirm [data-action=\"go-decision\"]"
       },
       "screenshot": "none"
     },

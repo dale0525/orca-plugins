@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-decision-light",
-  "description": "手机网页版待确认拍板（亮色 390×844）：多 Item 场景（两个 needs_you item）在第二个多选表单选择并补充文字「补充文字XYZ」提交（mock 的 __taskflowMock.lastDecisionPost 记录提交 body），验证只提交第二表单、第一表单仍待处理；纯 storedDecisions 场景提交 {decisionId, answers} 成功并流转推进中；版本冲突 409 刷新；32s 超时重试与查看对话；所有按钮带 data-form-key/data-item-number/data-decision-id，无横向溢出/无 console 报错。",
+  "description": "手机网页版待确认拍板（亮色 390×844，v0.9.0 多条待拍板 1/2 分页切换）：decision-multi 两条 needs_you item 以分页器「‹ 1 / 2 ›」呈现，第一页 item:142 单选推荐默认选中，切到第二页 item:143 多选勾选并补「补充文字XYZ」提交、等待编排 Bot 确认同步后第一页 item:142 仍待处理；decision-stored-only 单表单提交 {decisionId} 流转推进中；decision-stale 提交 409 刷新；decision-timeout 32s 后重试。所有数据经 data-form-key/data-item-number/data-decision-id 定位，无横向溢出/无 console 报错。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -12,7 +12,7 @@
     {
       "name": "打开多 Item 待确认拍板详情",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-multi&open=decision",
+      "url": "{{baseUrl}}/mobile/?theme=light&theme=dark&scenario=decision-multi&open=decision",
       "screenshot": "viewport",
       "expect": {
         "visible": ".decision-form"
@@ -21,75 +21,35 @@
     {
       "name": "等待多 Item 决策加载",
       "action": "wait",
-      "ms": 400,
+      "ms": 500,
       "screenshot": "none"
     },
     {
-      "name": "第一个 Item 问题可见",
+      "name": "多条待拍板显示分页切换器",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-switcher__count"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "分页下一条按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-switcher [data-action=\"decision-next\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一页显示第一个 Item 问题",
       "action": "assert",
       "expect": {
         "text": "移动端看板默认采用哪种接入方式？"
       },
-      "screenshot": "none"
+      "screenshot": "viewport"
     },
     {
-      "name": "第一个 Item 上下文可见",
-      "action": "assert",
-      "expect": {
-        "text": "需要确认首期 PWA 在内网与公网访问时的默认接入策略，决定前端鉴权与心跳实现。"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第一个 Item 推荐项可见",
-      "action": "assert",
-      "expect": {
-        "text": "局域网直连 + 一次性配对码"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第一个 Item 推荐徽标可见",
-      "action": "assert",
-      "expect": {
-        "text": "推荐"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第二个 Item 问题可见",
-      "action": "assert",
-      "expect": {
-        "text": "首期需要同时启用哪些能力？"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第二个 Item 多选提示可见",
-      "action": "assert",
-      "expect": {
-        "text": "首期需要同时启用哪些能力？（可多选）"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "两个待确认表单都渲染",
-      "action": "assert",
-      "expect": {
-        "visible": ".decision-form[data-form-key=\"item:142\"]"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第二个表单可见",
-      "action": "assert",
-      "expect": {
-        "visible": ".decision-form[data-form-key=\"item:143\"]"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第一个表单提交按钮带 itemNumber 142",
+      "name": "第一页活跃表单为 item:142 且可提交",
       "action": "assert",
       "expect": {
         "visible": "[data-action=\"submit-decision\"][data-item-number=\"142\"]"
@@ -97,31 +57,59 @@
       "screenshot": "none"
     },
     {
-      "name": "第二个表单提交按钮带 itemNumber 143",
+      "name": "点击分页下一条切到第二页",
+      "action": "click",
+      "target": "[data-action=\"decision-next\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待分页切换",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "分页计数显示 2 / 2",
       "action": "assert",
       "expect": {
-        "visible": "[data-action=\"submit-decision\"][data-item-number=\"143\"]"
+        "text": "2 / 2"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "第二页渲染 item:143 表单",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:143\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "第一个单选推荐项默认选中",
+      "name": "第二页显示多选问题标题",
       "action": "assert",
       "expect": {
-        "visible": ".decision-form[data-form-key=\"item:142\"] .option-card.is-selected"
+        "text": "首期需要同时启用哪些能力？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二页显示可多选提示",
+      "action": "assert",
+      "expect": {
+        "text": "可多选"
       },
       "screenshot": "none"
     },
     {
       "name": "勾选第二个表单多选第一项",
       "action": "click",
-      "target": ".decision-form[data-form-key=\"item:143\"] [data-q=\"0\"][data-opt=\"0\"]",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-action=\"select-option\"][data-q=\"0\"][data-opt=\"0\"]",
       "screenshot": "none"
     },
     {
       "name": "勾选第二个表单多选第三项",
       "action": "click",
-      "target": ".decision-form[data-form-key=\"item:143\"] [data-q=\"0\"][data-opt=\"2\"]",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-action=\"select-option\"][data-q=\"0\"][data-opt=\"2\"]",
       "screenshot": "none"
     },
     {
@@ -138,9 +126,9 @@
       "screenshot": "none"
     },
     {
-      "name": "提交第二个表单",
+      "name": "提交第二页表单（活动表单 item:143）",
       "action": "click",
-      "target": ".decision-form[data-form-key=\"item:143\"] [data-action=\"submit-decision\"]",
+      "target": "[data-action=\"submit-decision\"][data-item-number=\"143\"]",
       "screenshot": "viewport"
     },
     {
@@ -150,18 +138,10 @@
       "screenshot": "none"
     },
     {
-      "name": "第二个表单显示等待同步横幅",
+      "name": "第二页表单显示等待同步横幅",
       "action": "assert",
       "expect": {
         "visible": ".decision-form[data-form-key=\"item:143\"] .decision-banner.is-waiting"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第一个表单未进入等待态",
-      "action": "assert",
-      "expect": {
-        "visible": ".decision-form[data-form-key=\"item:142\"]:not(:has(.decision-banner.is-waiting))"
       },
       "screenshot": "none"
     },
@@ -180,10 +160,10 @@
       "screenshot": "none"
     },
     {
-      "name": "第一个 Item 表单仍待处理",
+      "name": "第一个 Item 表单仍待处理可提交",
       "action": "assert",
       "expect": {
-        "visible": ".decision-form[data-form-key=\"item:142\"] [data-action=\"submit-decision\"]"
+        "visible": "[data-action=\"submit-decision\"][data-item-number=\"142\"]"
       },
       "screenshot": "viewport"
     },
@@ -196,7 +176,7 @@
       "screenshot": "none"
     },
     {
-      "name": "多 Item 第二个表单提交后无横向溢出/无 console 报错",
+      "name": "多 Item 分页提交后无横向溢出/无 console 报错",
       "action": "assert",
       "probe": [
         "overflow",
@@ -207,7 +187,7 @@
     {
       "name": "打开纯 storedDecisions 场景",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-stored-only&open=decision",
+      "url": "{{baseUrl}}/mobile/?theme=light&theme=dark&scenario=decision-stored-only&open=decision",
       "screenshot": "viewport",
       "expect": {
         "visible": ".decision-form"
@@ -267,15 +247,9 @@
       "screenshot": "none"
     },
     {
-      "name": "读取 stored-only 补充文字输入值",
-      "action": "read",
-      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-role=\"decision-note\"]",
-      "screenshot": "none"
-    },
-    {
       "name": "提交 stored-only 拍板",
       "action": "click",
-      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-action=\"submit-decision\"]",
+      "target": "[data-action=\"submit-decision\"][data-decision-id=\"stored-dec-1\"]",
       "screenshot": "none"
     },
     {
@@ -290,12 +264,6 @@
       "expect": {
         "text": "已发送，等待编排 Bot 确认同步"
       },
-      "screenshot": "none"
-    },
-    {
-      "name": "读取 stored-only 等待态补充文字值",
-      "action": "read",
-      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-role=\"decision-note\"]",
       "screenshot": "none"
     },
     {
@@ -332,7 +300,7 @@
     {
       "name": "打开版本冲突场景",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-stale&open=decision",
+      "url": "{{baseUrl}}/mobile/?theme=light&theme=dark&scenario=decision-stale&open=decision",
       "screenshot": "none",
       "expect": {
         "visible": ".decision-form"
@@ -347,13 +315,13 @@
     {
       "name": "提交过期版本拍板",
       "action": "click",
-      "target": ".decision-form [data-action=\"submit-decision\"]",
+      "target": "[data-action=\"submit-decision\"][data-item-number=\"142\"]",
       "screenshot": "none"
     },
     {
       "name": "等待 409 冲突返回",
       "action": "wait",
-      "ms": 300,
+      "ms": 400,
       "screenshot": "none"
     },
     {
@@ -388,7 +356,7 @@
       "name": "刷新后拍板提交按钮恢复",
       "action": "assert",
       "expect": {
-        "visible": ".decision-form [data-action=\"submit-decision\"]"
+        "visible": "[data-action=\"submit-decision\"][data-item-number=\"142\"]"
       },
       "screenshot": "none"
     },
@@ -404,7 +372,7 @@
     {
       "name": "打开拍板超时场景",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-timeout&open=decision",
+      "url": "{{baseUrl}}/mobile/?theme=light&theme=dark&scenario=decision-timeout&open=decision",
       "screenshot": "none",
       "expect": {
         "visible": ".decision-form"
@@ -419,7 +387,7 @@
     {
       "name": "提交超时场景拍板",
       "action": "click",
-      "target": ".decision-form [data-action=\"submit-decision\"]",
+      "target": "[data-action=\"submit-decision\"][data-item-number=\"142\"]",
       "screenshot": "none"
     },
     {

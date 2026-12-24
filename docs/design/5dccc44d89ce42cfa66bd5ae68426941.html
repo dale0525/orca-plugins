@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>Task Flow · 默认编排</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-container": "#868382",
+            "on-error-container": "#93000a",
+            "inverse-surface": "#303031",
+            "inverse-on-surface": "#f2f0f0",
+            "outline-variant": "#c4c7c7",
+            "on-surface": "#1b1c1c",
+            "on-background": "#1b1c1c",
+            "on-tertiary": "#ffffff",
+            "on-primary-container": "#858383",
+            "surface-tint": "#5f5e5e",
+            "background": "#fbf9f9",
+            "on-tertiary-fixed-variant": "#484645",
+            "tertiary": "#000000",
+            "primary-fixed-dim": "#c8c6c5",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary-fixed": "#1c1b1b",
+            "primary-container": "#1c1b1b",
+            "tertiary-fixed": "#e6e2df",
+            "surface-bright": "#fbf9f9",
+            "surface": "#fbf9f9",
+            "tertiary-fixed-dim": "#cac6c4",
+            "secondary-fixed": "#7ffc97",
+            "on-secondary-fixed": "#002109",
+            "secondary": "#006e2d",
+            "surface-container-high": "#e9e8e7",
+            "primary-fixed": "#e5e2e1",
+            "secondary-container": "#7cf994",
+            "on-error": "#ffffff",
+            "on-primary-fixed-variant": "#474746",
+            "on-primary": "#ffffff",
+            "tertiary-container": "#1c1b1a",
+            "on-secondary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "primary": "#000000",
+            "on-secondary-fixed-variant": "#005320",
+            "on-tertiary-fixed": "#1c1b1a",
+            "outline": "#747878",
+            "inverse-primary": "#c8c6c5",
+            "surface-container": "#efeded",
+            "surface-container-highest": "#e3e2e2",
+            "surface-container-low": "#f5f3f3",
+            "surface-variant": "#e3e2e2",
+            "surface-dim": "#dbdad9",
+            "error-container": "#ffdad6",
+            "surface-container-lowest": "#ffffff",
+            "error": "#ba1a1a",
+            "on-surface-variant": "#444748"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "gutter": "1rem",
+            "space-lg": "1rem",
+            "margin": "1.5rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "label-md": ["Geist"],
+            "label-sm": ["Geist"],
+            "body-md": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "body-sm": ["Geist"],
+            "headline-lg": ["Geist"],
+            "body-lg": ["Geist"],
+            "headline-md": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-sm": ["Geist"]
+          },
+          "fontSize": {
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-low text-on-surface antialiased selection:bg-primary selection:text-on-primary">
+<div class="max-w-[390px] mx-auto min-h-screen bg-surface-container-low border-x border-outline-variant flex flex-col w-full overflow-x-hidden">
+<!-- 1. 顶部精简导航栏 -->
+<header class="sticky top-0 z-20 bg-surface-container-lowest border-b border-outline-variant shadow-none">
+<div class="flex justify-between items-center w-full px-space-lg h-12 max-w-[390px] mx-auto">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-primary" data-icon="view_kanban">view_kanban</span>
+<h1 class="font-headline-sm text-headline-sm text-on-surface tracking-tight truncate">Task Flow · 默认编排</h1>
+</div>
+<div class="flex items-center gap-space-xs shrink-0">
+<button aria-label="刷新" class="rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface active:scale-95 transition-colors duration-150 w-10 h-10" type="button">
+<span class="material-symbols-outlined" data-icon="refresh">refresh</span>
+</button>
+<button aria-label="切换主题" class="rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface active:scale-95 transition-colors duration-150 w-10 h-10" type="button">
+<span class="material-symbols-outlined" data-icon="dark_mode">dark_mode</span>
+</button>
+</div>
+</div>
+</header>
+<!-- 2. 顶部横向泳道切换胶囊条 -->
+<nav aria-label="泳道筛选" class="bg-surface-container-lowest border-b border-outline-variant">
+<div class="flex items-center gap-space-sm px-space-lg py-space-sm overflow-x-auto no-scrollbar w-full flex-nowrap">
+<button class="shrink-0 inline-flex items-center gap-1.5 px-space-md py-1 rounded-full border border-outline-variant bg-surface-container-lowest text-on-surface-variant font-label-md text-label-md hover:bg-surface-container transition-colors min-h-[40px] whitespace-nowrap" type="button">
+<span>全部</span>
+<span class="font-mono-sm text-mono-sm">6</span>
+</button>
+<button class="shrink-0 inline-flex items-center gap-1.5 px-space-md py-1 rounded-full bg-primary text-on-primary font-label-md text-label-md min-h-[40px] whitespace-nowrap" style="background-color: #2563eb; color: #ffffff; border-color: #2563eb;" type="button">
+<span>推进中</span>
+<span class="font-mono-sm text-mono-sm">2</span>
+</button>
+<button class="shrink-0 inline-flex items-center gap-1.5 px-space-md py-1 rounded-full border border-outline-variant bg-surface-container-lowest text-on-surface font-label-md text-label-md hover:bg-surface-container transition-colors min-h-[40px] whitespace-nowrap" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>待确认</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">2</span>
+</button>
+<button class="shrink-0 inline-flex items-center gap-1.5 px-space-md py-1 rounded-full border border-outline-variant bg-surface-container-lowest text-on-surface font-label-md text-label-md hover:bg-surface-container transition-colors min-h-[40px] whitespace-nowrap" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-error"></span>
+<span>阻塞</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">1</span>
+</button>
+<button class="shrink-0 inline-flex items-center gap-1.5 px-space-md py-1 rounded-full border border-outline-variant bg-surface-container-lowest text-on-surface font-label-md text-label-md hover:bg-surface-container transition-colors min-h-[40px] whitespace-nowrap" type="button">
+<span>待办</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">1</span>
+</button>
+</div>
+</nav>
+<!-- 3. 卡片列表区 -->
+<main class="flex-1 px-space-lg py-space-md space-y-space-md pb-8">
+<!-- 卡片 1（推进中） -->
+<article class="bg-surface-container-lowest border border-outline-variant rounded-lg p-space-lg space-y-space-md">
+<!-- 顶部标题与相对时间 -->
+<div class="flex items-start justify-between gap-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">任务卡片体验优化</h2>
+<span class="shrink-0 font-body-sm text-body-sm text-on-surface-variant pt-0.5">刚刚更新</span>
+</div>
+<!-- 活跃 Bot 行 1（已展开） -->
+<div class="space-y-space-sm">
+<button class="w-full flex items-center justify-between gap-space-sm py-1 text-left rounded hover:bg-surface-container-low transition-colors" onclick="toggleWorkerList('worker-list-1', 'chevron-1')" type="button">
+<div class="flex items-center gap-space-sm min-w-0">
+<img class="w-6 h-6 rounded-full object-cover border border-outline-variant shrink-0" data-alt="A realistic studio portrait headshot of an East Asian male project manager in his early thirties wearing minimalist dark-rimmed glasses and a crisp charcoal crewneck sweater. The lighting is soft, even, and high-key against a clean neutral off-white background, matching a modern light-mode minimalist engineering workbench aesthetic with sharp clarity." src="https://lh3.googleusercontent.com/aida-public/AB6AXuD-bEQbGavHawwNFvhG2j2Z-8B4agGwr2lY3CyPd1veq-DXzUYRUuq5br08jJam1o247_ZCLSq7QLBCcTgW69w6I-p0_jjngp4EesBreds6xKo7x6elfu5Umu9b_U09pdInN3onYO2-VA2nN_B3XfjSHGWHz2lA5diQqLuZfhM6o8twXgUiuaOzmfakUgqkWU4hlgn8T20IJxLqqWe-a83vqd59VRKmMMfSHJBBWaTejr2uNmaVLAOkJ_phV8xiuzs"/>
+<span class="font-label-md text-label-md text-on-surface truncate">项目经理</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed font-label-sm text-label-sm shrink-0" style="background-color: rgba(146, 64, 14, 0.12); color: #92400e;">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed animate-pulse" style="background-color: #b45309;"></span>
+<span>推进中</span>
+</span>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<span class="px-2 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-label-sm text-label-sm">2 个 Worker</span>
+<span class="material-symbols-outlined text-on-surface-variant transition-transform duration-150" data-icon="expand_more" id="chevron-1">expand_more</span>
+</div>
+</button>
+<!-- 原地展开的逐条 Worker 清单 -->
+<div class="border border-outline-variant bg-surface-container-low rounded divide-y divide-outline-variant" id="worker-list-1">
+<!-- Worker 1 -->
+<div class="flex items-center justify-between gap-space-sm px-space-md py-space-sm">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed shrink-0" style="background-color: #b45309;"></span>
+<span class="font-body-md text-body-md text-on-surface truncate">前端卡片组件改造</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant shrink-0">4m</span>
+</div>
+<button class="shrink-0 px-2.5 rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label-sm text-label-sm hover:bg-surface-container active:scale-95 transition-colors inline-flex items-center gap-0.5 min-h-[44px]" type="button">
+<span>查看</span>
+<span class="font-mono-sm text-mono-sm">↗</span>
+</button>
+</div>
+<!-- Worker 2 -->
+<div class="flex items-center justify-between gap-space-sm px-space-md py-space-sm">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed shrink-0" style="background-color: #b45309;"></span>
+<span class="font-body-md text-body-md text-on-surface truncate">移动端头像与列表适配</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant shrink-0">9m</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm shrink-0">项目经理</span>
+</div>
+<button class="shrink-0 px-2.5 rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label-sm text-label-sm hover:bg-surface-container active:scale-95 transition-colors inline-flex items-center gap-0.5 min-h-[44px]" type="button">
+<span>查看</span>
+<span class="font-mono-sm text-mono-sm">↗</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 活跃 Bot 行 2（折叠态） -->
+<div class="pt-space-xs border-t border-outline-variant">
+<button class="w-full flex items-center justify-between gap-space-sm py-1 text-left rounded hover:bg-surface-container-low transition-colors" type="button">
+<div class="flex items-center gap-space-sm min-w-0">
+<img class="w-6 h-6 rounded-full object-cover border border-outline-variant shrink-0" data-alt="A realistic studio portrait headshot of a young East Asian female UI designer in her late twenties with sleek shoulder-length hair wearing a minimalist white collared shirt. High-key soft studio lighting against a clean light gray background, reflecting a crisp, modern light-mode minimalist design system aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuD92iHp9MgHhHwhqKexBCEPaZO28QEBiwn_kt2OARgKqKdzdCHH8-GA7rh0-2H2z7MLMRGo1K8VM6xGPV_eDND6gVgw5ns2LJYoHPTwf9FptsFexrnSexaX3e8tTkCQCc9xhoHgtARFOBf6wuiFHqQ8xoKtjkQfZvKn1T0K4kIg3lPokyZOn_JH-pu7AW9jYJEY0ah3V8wGUZfounHQZrnUUcgpAMjCE1KqYS9u6Ke6Jtbp50kP-jmygnR9_Jq819k"/>
+<span class="font-label-md text-label-md text-on-surface truncate">UI 设计师</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed font-label-sm text-label-sm shrink-0" style="background-color: rgba(146, 64, 14, 0.12); color: #92400e;">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed" style="background-color: #b45309;"></span>
+<span>推进中</span>
+</span>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<span class="px-2 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-label-sm text-label-sm">1 个 Worker</span>
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="chevron_right">chevron_right</span>
+</div>
+</button>
+</div>
+</article>
+<!-- 卡片 2（待你确认） -->
+<article class="bg-secondary-container/25 border border-secondary/40 rounded-lg p-space-lg space-y-space-md">
+<!-- 顶部标题 -->
+<div class="flex items-start justify-between gap-space-sm">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">手机端头像与详情改版</h2>
+</div>
+<!-- 内容行 -->
+<div class="flex items-center justify-between gap-space-sm">
+<div class="flex items-center gap-space-sm min-w-0">
+<img class="w-6 h-6 rounded-full object-cover border border-outline-variant shrink-0" data-alt="A realistic studio portrait headshot of an East Asian female product manager in her early thirties with a confident, calm expression, wearing a tailored light gray blazer over a black tee. Soft, diffused daylight against a clean off-white studio backdrop, aligned with a minimalist monochrome engineering interface." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDIz9Hr1668Yi1h4cM5uh35B1CUlNyDaA9_EAZBp93p3QiE8TRClzgf36T25asczXyCdr6WXEJJVN3hzZI2ZAZJ0zOGzH1wwuB6cRl0ohgkcSurFhBDtOHkHtNR5QgDLIXplWFA1TPL9TRV0Vi-6FzdVG1EKxC7-u3hnz07yc0gEbprmzTSCUOTXPPjVqXnbF0xV62ZGE7-fGUp55nzU-_ljYvoAChULhiS4bbiQ9Qd7v1Yr8h-65u0CMvaoY8CJ8c"/>
+<span class="font-label-md text-label-md text-on-surface shrink-0">产品经理</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-secondary-container text-on-secondary-container font-label-sm text-label-sm shrink-0">等你拍板</span>
+</div>
+<button class="shrink-0 px-2.5 rounded inline-flex items-center gap-0.5 text-secondary font-label-md text-label-md hover:bg-secondary-container/50 active:scale-95 transition-colors min-h-[44px]" type="button">
+<span>去审阅</span>
+<span class="font-mono-md text-mono-md">›</span>
+</button>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">有 1 条方案对比待你确认</p>
+</article>
+</main>
+</div>
+<script>
+    function toggleWorkerList(listId, chevronId) {
+      const list = document.getElementById(listId);
+      const chevron = document.getElementById(chevronId);
+      if (!list || !chevron) return;
+      const isHidden = list.classList.contains('hidden');
+      if (isHidden) {
+        list.classList.remove('hidden');
+        chevron.textContent = 'expand_more';
+      } else {
+        list.classList.add('hidden');
+        chevron.textContent = 'chevron_right';
+      }
+    }
+  </script>
+</body></html>
