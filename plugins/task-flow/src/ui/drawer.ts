@@ -1,11 +1,19 @@
 // The one settings drawer both surfaces open from their gear button: orchestrator/closeout bot,
 // the prompt-protocol hook, the poll interval and the archive fold window. It reads the current
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
-import type { ListIssuesResult, SettingsView, Snapshot, WatchdogView } from '../protocol.ts'
+import type {
+  ListIssuesResult,
+  MobileWebAddress,
+  MobileWebView,
+  SettingsView,
+  Snapshot,
+  WatchdogView,
+} from '../protocol.ts'
 import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
 import { parseRepoListSetting } from '../github-issues.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
+import { renderQrSvg } from '../mobile-qr.ts'
 
 export type DrawerHost = {
   snapshot(): Snapshot | null
@@ -19,6 +27,171 @@ export type DrawerHost = {
 /** The bot list fields the two `<select>`s render, so an unchanged poll skips rewriting them. */
 export function botListSignature(bots: readonly { id: string; name: string }[] | undefined): string {
   return (bots ?? []).map((bot) => `${bot.id}\u0000${bot.name}`).join('\u0001')
+}
+
+export const DEFAULT_MOBILE_WEB_PORT = 41744
+export const MOBILE_WEB_PORT_MIN = 1024
+export const MOBILE_WEB_PORT_MAX = 65535
+
+export type MobilePortCheck = { ok: true; port: number } | { ok: false; message: string }
+
+/** The drawer validates the port before sending anything, so an illegal value is never saved. */
+export function validateMobileWebPort(raw: string | number | null | undefined): MobilePortCheck {
+  const text = typeof raw === 'number' ? (Number.isFinite(raw) ? String(raw) : '') : (raw ?? '').trim()
+  if (text === '') return { ok: false, message: '请输入 1024–65535 之间的端口号' }
+  if (!/^\d+$/.test(text)) return { ok: false, message: '端口号需为 1024–65535 之间的整数' }
+  const port = Number(text)
+  if (!Number.isInteger(port) || port < MOBILE_WEB_PORT_MIN || port > MOBILE_WEB_PORT_MAX) {
+    return { ok: false, message: '端口号需在 1024–65535 之间' }
+  }
+  return { ok: true, port }
+}
+
+/** The QR code and copy affordance carry the bare address only — never a query string or token. */
+export function pureMobileUrl(url: string): string {
+  const stripped = url.trim().replace(/[?#].*$/, '')
+  if (stripped === '') return ''
+  return stripped.endsWith('/') ? stripped : `${stripped}/`
+}
+
+export function mobileAddressKindLabel(kind: string): '局域网' | 'Tailscale' {
+  return kind === 'tailscale' ? 'Tailscale' : '局域网'
+}
+
+/** Drop wildcard bind addresses and duplicates; never show `0.0.0.0` in the settings drawer. */
+export function normalizeMobileAddresses(
+  addresses: readonly Partial<MobileWebAddress>[] | null | undefined,
+): MobileWebAddress[] {
+  const result: MobileWebAddress[] = []
+  const seen = new Set<string>()
+  for (const entry of addresses ?? []) {
+    const url = typeof entry?.url === 'string' ? entry.url.trim() : ''
+    if (url === '' || url.includes('0.0.0.0') || seen.has(url)) continue
+    seen.add(url)
+    const kind = entry?.kind === 'tailscale' ? 'tailscale' : 'lan'
+    const label =
+      typeof entry?.label === 'string' && entry.label.trim() !== ''
+        ? entry.label.trim()
+        : mobileAddressKindLabel(kind)
+    result.push({ url, kind, label })
+  }
+  return result
+}
+
+export type MobileStatus = { tone: 'ok' | 'error' | 'pending' | 'info'; text: string }
+
+export const MOBILE_WEB_POLL_TIMEOUT_TEXT = '配置已保存，服务正在生效，请稍后刷新查看'
+export const MOBILE_WEB_STOP_PENDING_TEXT = '关闭开关并保存后停止手机网页版看板服务'
+
+/** Shown under the switch when the listener is still up but the person just toggled it off. */
+export function mobileOffNotice(view: MobileWebView | null | undefined, enabled: boolean): string | null {
+  if (enabled) return null
+  return view?.listening ? MOBILE_WEB_STOP_PENDING_TEXT : null
+}
+
+export function mobileStatusView(
+  view: MobileWebView | null | undefined,
+  options: {
+    enabled: boolean
+    port?: number | null
+    applying?: boolean
+    timedOut?: boolean
+    pollError?: string | null
+  },
+): MobileStatus {
+  if (options.applying) return { tone: 'pending', text: '正在应用配置…' }
+  if (options.pollError) return { tone: 'error', text: options.pollError }
+  if (view?.error && (view.enabled || options.enabled)) return { tone: 'error', text: view.error }
+  if (view?.listening) {
+    const actualPort = view.port ?? view.configuredPort
+    let text = `已开启，实际端口 ${actualPort}`
+    if (view.configuredPort && view.port && view.port !== view.configuredPort) {
+      text += `（配置端口 ${view.configuredPort} 被占用，已自动顺延）`
+    }
+    if (options.port != null && options.port !== view.configuredPort) {
+      text += `；端口修改为 ${options.port} 后保存生效`
+    }
+    if (!options.enabled) text += '；关闭开关并保存后停止服务'
+    return { tone: 'ok', text }
+  }
+  if (options.timedOut) return { tone: 'info', text: MOBILE_WEB_POLL_TIMEOUT_TEXT }
+  if (!view) {
+    return options.enabled
+      ? { tone: 'pending', text: '保存配置后生效' }
+      : { tone: 'info', text: '已关闭' }
+  }
+  if (view.enabled) return { tone: 'pending', text: '正在启动手机网页版看板…' }
+  if (options.enabled) return { tone: 'pending', text: '已开启开关，保存配置后生效' }
+  return { tone: 'info', text: '已关闭' }
+}
+
+export function mobileStateSettled(
+  view: MobileWebView | null | undefined,
+  desiredEnabled: boolean,
+  desiredPort: number,
+): boolean {
+  if (!view) return false
+  if (typeof view.configuredPort === 'number' && view.configuredPort !== desiredPort) return false
+  if (desiredEnabled) return view.enabled && (view.listening || Boolean(view.error))
+  return !view.enabled && !view.listening
+}
+
+export type CopyTextDeps = {
+  clipboard?: { writeText(text: string): Promise<void> } | null
+  legacyCopy?: (text: string) => boolean
+}
+
+/** HTTP non-secure contexts have no async clipboard, so fall back to a temporary textarea. */
+export function legacyCopyText(text: string): boolean {
+  if (
+    typeof document === 'undefined' ||
+    typeof document.createElement !== 'function' ||
+    typeof document.execCommand !== 'function'
+  ) {
+    return false
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.top = '-1000px'
+  area.style.left = '-1000px'
+  area.style.opacity = '0'
+  const body = document.body
+  if (!body) return false
+  body.appendChild(area)
+  try {
+    area.focus()
+    area.select()
+    return document.execCommand('copy')
+  } catch {
+    return false
+  } finally {
+    area.remove()
+  }
+}
+
+export async function copyText(text: string, deps?: CopyTextDeps): Promise<boolean> {
+  const clipboard =
+    deps && 'clipboard' in deps
+      ? deps.clipboard
+      : typeof navigator !== 'undefined'
+        ? navigator.clipboard
+        : undefined
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    try {
+      await clipboard.writeText(text)
+      return true
+    } catch {
+      // Permission denial / insecure context: try the legacy path below.
+    }
+  }
+  const legacy = deps?.legacyCopy ?? legacyCopyText
+  try {
+    return legacy(text)
+  } catch {
+    return false
+  }
 }
 
 type FormValues = Pick<
@@ -39,6 +212,8 @@ type FormValues = Pick<
   | 'watchdogAutoDispatch'
   | 'watchdogAutoDelegate'
   | 'watchdogStaleHours'
+  | 'enableMobileWeb'
+  | 'mobileWebPort'
 >
 
 const FOCUSABLE = 'button:not(:disabled), select, input, [tabindex]:not([tabindex="-1"])'
@@ -65,11 +240,54 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   let discoveredRepos: string[] = []
   let repoDiscoveryError: string | null = null
   let repoDiscoveryState: 'idle' | 'loading' | 'loaded' | 'error' = 'idle'
+  let portError: string | null = null
+  let selectedMobileUrl: string | null = null
+  let mobileOverride: MobileWebView | null = null
+  let settingsOverride: SettingsView | null = null
+  let mobileApplying = false
+  let mobilePollTimedOut = false
+  let mobilePollError: string | null = null
+  let mobilePollTimer: ReturnType<typeof setTimeout> | null = null
+  let mobilePollToken = 0
+  let mobileCopyNotice: { text: string; tone: 'ok' | 'error' } | null = null
+  let lastHostMobileSignature: string | null = null
+  let lastMobileStatusHtml: string | null = null
+  let lastMobileAddressesHtml: string | null = null
 
   const botOptions = (selected: string): string => botOptionsHtml(host.snapshot()?.bots ?? [], selected, '（未配置）')
 
+  /** Prefer the just-saved settings until the host snapshot catches up after `saveSettings`. */
+  const liveSettings = (): SettingsView | undefined => {
+    const hostSettings = host.snapshot()?.settings
+    if (!settingsOverride) return hostSettings
+    const matchesHost =
+      hostSettings &&
+      (hostSettings.enableMobileWeb ?? false) === (settingsOverride.enableMobileWeb ?? false) &&
+      (hostSettings.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT) ===
+        (settingsOverride.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT)
+    return matchesHost ? hostSettings : settingsOverride
+  }
+
+  const mobileWebView = (): MobileWebView | null =>
+    mobileOverride ?? host.snapshot()?.mobileWeb ?? null
+
+  const mobileHostSignature = (snapshot: Snapshot | null): string =>
+    JSON.stringify({
+      mobileWeb: snapshot?.mobileWeb ?? null,
+      enabled: snapshot?.settings?.enableMobileWeb ?? false,
+      port: snapshot?.settings?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT,
+    })
+
+  const stopMobilePoll = (): void => {
+    mobilePollToken += 1
+    if (mobilePollTimer !== null) {
+      clearTimeout(mobilePollTimer)
+      mobilePollTimer = null
+    }
+  }
+
   const values = (): FormValues => {
-    const settings = host.snapshot()?.settings
+    const settings = liveSettings()
     return {
       orchestratorBot: settings?.orchestratorBot ?? '',
       closeoutBot: settings?.closeoutBot ?? '',
@@ -87,6 +305,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       watchdogAutoDispatch: settings?.watchdogAutoDispatch ?? true,
       watchdogAutoDelegate: settings?.watchdogAutoDelegate ?? true,
       watchdogStaleHours: settings?.watchdogStaleHours ?? 24,
+      enableMobileWeb: settings?.enableMobileWeb ?? false,
+      mobileWebPort: settings?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT,
     }
   }
 
@@ -139,6 +359,169 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     }
     if (!open || activeTab !== 'board') return
     renderGithubRepoList((draft ?? values()).githubIssueExcludedRepos)
+  }
+
+  const showPortError = (message: string | null): void => {
+    portError = message
+    const input = root.querySelector<HTMLInputElement>('[data-field="mobileWebPort"]')
+    if (input) {
+      if (message) input.setAttribute('aria-invalid', 'true')
+      else input.removeAttribute('aria-invalid')
+    }
+    const errorEl = root.querySelector<HTMLElement>('[data-role="mobile-port-error"]')
+    if (errorEl) {
+      errorEl.textContent = message ?? ''
+      errorEl.classList.toggle('tf-hidden', !message)
+    }
+  }
+
+  const updateCopyNoticeDom = (): void => {
+    const notice = root.querySelector<HTMLElement>('[data-role="mobile-copy-notice"]')
+    if (!notice) return
+    if (!mobileCopyNotice) {
+      notice.textContent = ''
+      notice.className = 'tf-field__notice tf-hidden'
+      return
+    }
+    notice.textContent = mobileCopyNotice.text
+    notice.className = `tf-field__notice tf-field__notice--${mobileCopyNotice.tone}`
+  }
+
+  const renderMobileAddressesHtml = (view: MobileWebView | null, enabled: boolean): string => {
+    if (!enabled) return ''
+    const addresses = normalizeMobileAddresses(view?.addresses)
+    if (view?.listening && addresses.length > 0) {
+      const selected = addresses.find((address) => address.url === selectedMobileUrl) ?? addresses[0]!
+      selectedMobileUrl = selected.url
+      const pureUrl = pureMobileUrl(selected.url)
+      let qrHtml = ''
+      try {
+        qrHtml = `<figure class="tf-mobile-qr" role="img" aria-label="手机网页版看板地址二维码：${escapeHtml(pureUrl)}">
+          <div class="tf-mobile-qr__svg" aria-hidden="true">${renderQrSvg(pureUrl)}</div>
+          <figcaption class="tf-mobile-qr__caption">扫码打开 ${escapeHtml(pureUrl)}</figcaption>
+        </figure>`
+      } catch {
+        qrHtml = `<p class="tf-field__hint tf-danger">二维码生成失败，请复制上方地址访问。</p>`
+      }
+      const list = addresses
+        .map((address) => {
+          const isSelected = address.url === selected.url
+          const kindLabel = mobileAddressKindLabel(address.kind)
+          const kindClass = address.kind === 'tailscale' ? 'tailscale' : 'lan'
+          return `<div class="tf-mobile-address${isSelected ? ' is-selected' : ''}">
+            <button class="tf-mobile-address__select" type="button" data-role="mobile-select-address" data-url="${escapeHtml(address.url)}" aria-pressed="${isSelected ? 'true' : 'false'}" title="点击选择该地址的二维码">
+              <span class="tf-mobile-address__kind tf-mobile-address__kind--${kindClass}">${kindLabel}</span>
+              <span class="tf-mobile-address__url">${escapeHtml(address.url)}</span>
+            </button>
+            <button class="tf-mobile-copy-btn" type="button" data-role="mobile-copy" data-url="${escapeHtml(address.url)}" aria-label="复制地址 ${escapeHtml(address.url)}" title="复制地址">
+              ${icon('copy', 14)}<span>复制</span>
+            </button>
+          </div>`
+        })
+        .join('')
+      return `<div class="tf-mobile-address-list" role="group" aria-label="可用访问地址">${list}</div>${qrHtml}`
+    }
+    if (view?.listening && addresses.length === 0) {
+      return `<p class="tf-field__hint tf-mobile-web__empty">未检测到可用局域网或 Tailscale 地址，请检查网络</p>`
+    }
+    if (view?.enabled && view.error) return ''
+    return `<p class="tf-field__hint">保存配置并启动服务后，将在这里显示局域网 / Tailscale 访问地址与二维码。</p>`
+  }
+
+  const renderMobileDynamic = (): void => {
+    const statusSlot = root.querySelector<HTMLElement>('[data-role="mobile-status"]')
+    const addressSlot = root.querySelector<HTMLElement>('[data-role="mobile-addresses"]')
+    const offNotice = root.querySelector<HTMLElement>('[data-role="mobile-off-notice"]')
+    if (!statusSlot && !addressSlot && !offNotice) return
+    const enabledBox = root.querySelector<HTMLInputElement>('[data-field="enableMobileWeb"]')
+    const portInput = root.querySelector<HTMLInputElement>('[data-field="mobileWebPort"]')
+    const fallback = values()
+    const enabled = enabledBox ? enabledBox.checked : fallback.enableMobileWeb
+    const portCheck = validateMobileWebPort(portInput?.value ?? String(fallback.mobileWebPort))
+    const desiredPort = portCheck.ok ? portCheck.port : null
+    const view = mobileWebView()
+    if (offNotice) {
+      let offText = mobileOffNotice(view, enabled)
+      if (!enabled) {
+        if (mobileApplying) offText = '正在应用配置…'
+        else if (mobilePollError) offText = mobilePollError
+        else if (mobilePollTimedOut) offText = MOBILE_WEB_POLL_TIMEOUT_TEXT
+      }
+      offNotice.textContent = offText ?? ''
+      offNotice.classList.toggle('tf-hidden', !offText)
+    }
+    if (statusSlot) {
+      const status = mobileStatusView(view, {
+        enabled,
+        port: desiredPort,
+        applying: mobileApplying,
+        timedOut: mobilePollTimedOut,
+        pollError: mobilePollError,
+      })
+      const statusHtml = `${status.tone === 'error' ? icon('warning', 14) : ''}<span>${escapeHtml(status.text)}</span>`
+      const statusKey = `${status.tone}\u0000${statusHtml}`
+      if (statusKey !== lastMobileStatusHtml) {
+        lastMobileStatusHtml = statusKey
+        statusSlot.className = `tf-mobile-web__status tf-mobile-web__status--${status.tone}`
+        statusSlot.innerHTML = statusHtml
+      }
+    }
+    if (addressSlot) {
+      const addressesHtml = renderMobileAddressesHtml(view, enabled)
+      if (addressesHtml !== lastMobileAddressesHtml) {
+        lastMobileAddressesHtml = addressesHtml
+        addressSlot.innerHTML = addressesHtml
+      }
+    }
+  }
+
+  const startMobilePoll = (desiredEnabled: boolean, desiredPort: number): void => {
+    stopMobilePoll()
+    mobilePollTimedOut = false
+    if (typeof orca === 'undefined' || typeof orca.plugin?.request !== 'function') {
+      mobileApplying = false
+      renderMobileDynamic()
+      return
+    }
+    const token = mobilePollToken
+    let attempts = 0
+    let lastError: string | null = null
+    const poll = async (): Promise<void> => {
+      if (!open || token !== mobilePollToken) return
+      attempts += 1
+      try {
+        const next = (await orca.plugin.request('taskflow.getSnapshot', {})) as Snapshot
+        if (!open || token !== mobilePollToken) return
+        lastError = null
+        if (next?.mobileWeb) mobileOverride = next.mobileWeb
+        if (next?.settings) settingsOverride = next.settings
+        const view = mobileWebView()
+        if (view && mobileStateSettled(view, desiredEnabled, desiredPort)) {
+          mobileApplying = false
+          mobilePollError = null
+          mobilePollTimedOut = false
+          renderMobileDynamic()
+          return
+        }
+        renderMobileDynamic()
+      } catch (failure) {
+        if (!open || token !== mobilePollToken) return
+        lastError = failure instanceof Error ? failure.message : String(failure)
+      }
+      if (attempts >= 20) {
+        mobileApplying = false
+        if (lastError && !mobileOverride) mobilePollError = `读取手机网页版看板状态失败：${lastError}`
+        else mobilePollTimedOut = true
+        renderMobileDynamic()
+        return
+      }
+      mobilePollTimer = setTimeout(() => {
+        void poll()
+      }, 200)
+    }
+    mobilePollTimer = setTimeout(() => {
+      void poll()
+    }, 80)
   }
 
   const render = (): void => {
@@ -317,6 +700,42 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                 <button class="tf-secondary-btn" type="button" data-role="watchdog-now">立即巡检</button>
               </div>
             </section>
+            <section class="tf-field-group tf-mobile-web" data-role="mobile-settings">
+              <div class="tf-mobile-web__head">
+                <h3 class="tf-mobile-web__title">手机网页版看板</h3>
+              </div>
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
+                  <span class="tf-field__label">启用手机网页版看板</span>
+                  <span class="tf-field__hint">仅限可信局域网/Tailscale 设备免密直连；修改开关或端口后需点击「保存配置」生效，无需重启 Orca。</span>
+                </span>
+                <span class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="enableMobileWeb" aria-controls="tf-mobile-details" aria-expanded="${current.enableMobileWeb ? 'true' : 'false'}"${current.enableMobileWeb ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">启用手机网页版看板</span>
+                </span>
+              </label>
+              <p class="tf-field__hint tf-mobile-web__off-notice tf-hidden" data-role="mobile-off-notice" role="status" aria-live="polite"></p>
+              <div class="tf-mobile-web__details${current.enableMobileWeb ? '' : ' tf-hidden'}" id="tf-mobile-details" data-role="mobile-details">
+                <div class="tf-field">
+                  <label class="tf-field__label" for="tf-mobile-port">监听端口</label>
+                  <input class="tf-input" id="tf-mobile-port" type="number" min="${MOBILE_WEB_PORT_MIN}" max="${MOBILE_WEB_PORT_MAX}" step="1" inputmode="numeric" autocomplete="off" data-field="mobileWebPort" value="${escapeHtml(String(current.mobileWebPort))}" aria-describedby="tf-mobile-port-hint tf-mobile-port-error" />
+                  <p class="tf-field__hint" id="tf-mobile-port-hint">1024–65535，默认 ${DEFAULT_MOBILE_WEB_PORT}；被占用时自动顺延并展示实际端口，修改后需点击「保存配置」生效。</p>
+                  <p class="tf-field__error tf-danger tf-hidden" id="tf-mobile-port-error" data-role="mobile-port-error" role="alert"></p>
+                </div>
+                <div class="tf-field">
+                  <span class="tf-field__label">当前状态</span>
+                  <div class="tf-mobile-web__status" data-role="mobile-status" aria-live="polite"></div>
+                </div>
+                <div class="tf-field">
+                  <span class="tf-field__label">访问地址与二维码</span>
+                  <div data-role="mobile-addresses"></div>
+                  <p class="tf-field__hint">二维码只编码纯访问地址，不含任何参数或口令。</p>
+                  <p class="tf-field__notice${mobileCopyNotice ? ` tf-field__notice--${mobileCopyNotice.tone}` : ' tf-hidden'}" data-role="mobile-copy-notice" role="status" aria-live="polite">${mobileCopyNotice ? escapeHtml(mobileCopyNotice.text) : ''}</p>
+                </div>
+              </div>
+            </section>
             </div>
             <div class="tf-settings-pane${activeTab === 'cli' ? '' : ' tf-hidden'}" data-role="pane-cli">
               <div class="tf-cli-panel-root" data-role="cli-panel"></div>
@@ -336,9 +755,14 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       </div>
     `
     root.classList.remove('tf-hidden')
+    portError = null
     lastBotSignature = botListSignature(host.snapshot()?.bots)
+    lastHostMobileSignature = mobileHostSignature(host.snapshot())
+    lastMobileStatusHtml = null
+    lastMobileAddressesHtml = null
     if (activeTab === 'board') {
       renderGithubRepoList(current.githubIssueExcludedRepos)
+      renderMobileDynamic()
       void loadDiscoveredRepos()
     } else {
       const panelRoot = root.querySelector<HTMLElement>('[data-role="cli-panel"]')
@@ -350,6 +774,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     open = false
     saving = false
     error = null
+    stopMobilePoll()
+    mobileApplying = false
+    mobilePollTimedOut = false
+    mobilePollError = null
+    portError = null
+    selectedMobileUrl = null
+    mobileOverride = null
+    settingsOverride = null
+    mobileCopyNotice = null
+    lastHostMobileSignature = null
+    lastMobileStatusHtml = null
+    lastMobileAddressesHtml = null
     lastBotSignature = null
     activeTab = 'board'
     draft = null
@@ -400,6 +836,9 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const watchdogAuto = pick<HTMLInputElement>('watchdogAutoDispatch')
     const watchdogAutoDelegate = pick<HTMLInputElement>('watchdogAutoDelegate')
     const watchdogStale = pick<HTMLInputElement>('watchdogStaleHours')
+    const mobileEnabled = pick<HTMLInputElement>('enableMobileWeb')
+    const mobilePort = pick<HTMLInputElement>('mobileWebPort')
+    const parsedPort = validateMobileWebPort(mobilePort?.value ?? '')
     return {
       orchestratorBot: orchestrator?.value ?? '',
       closeoutBot: closeout?.value ?? '',
@@ -417,6 +856,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       watchdogAutoDispatch: watchdogAuto?.checked ?? true,
       watchdogAutoDelegate: watchdogAutoDelegate?.checked ?? true,
       watchdogStaleHours: Number(watchdogStale?.value ?? 24),
+      enableMobileWeb: mobileEnabled?.checked ?? false,
+      mobileWebPort: parsedPort.ok ? parsedPort.port : (liveSettings()?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT),
     }
   }
 
@@ -437,18 +878,52 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
 
   const save = async (): Promise<void> => {
     if (saving) return
+    const portInput = root.querySelector<HTMLInputElement>('[data-field="mobileWebPort"]')
+    const portCheck = validateMobileWebPort(
+      portInput?.value ?? String(liveSettings()?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT),
+    )
+    if (!portCheck.ok) {
+      showPortError(portCheck.message)
+      portInput?.focus?.()
+      portInput?.scrollIntoView?.({ block: 'nearest' })
+      return
+    }
+    showPortError(null)
     saving = true
     error = null
+    mobileCopyNotice = null
+    updateCopyNoticeDom()
+    const beforeSettings = host.snapshot()?.settings
+    const beforeEnabled = beforeSettings?.enableMobileWeb ?? false
+    const beforePort = beforeSettings?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT
     const saveButton = root.querySelector<HTMLButtonElement>('[data-role="drawer-save"]')
     if (saveButton) {
       saveButton.disabled = true
       saveButton.textContent = '保存中…'
     }
     try {
-      const answer = await orca.plugin.request('taskflow.saveSettings', readForm())
+      const form = readForm()
+      const answer = await orca.plugin.request('taskflow.saveSettings', form)
       saving = false
-      host.onSaved(answer.settings)
-      close()
+      const saved = answer.settings
+      const savedEnabled = saved?.enableMobileWeb ?? form.enableMobileWeb
+      const savedPort = saved?.mobileWebPort ?? form.mobileWebPort
+      const mobileChanged = savedEnabled !== beforeEnabled || savedPort !== beforePort
+      host.onSaved(saved)
+      if (mobileChanged) {
+        // Mobile start/stop rebinds asynchronously: keep the drawer open and poll until the
+        // snapshot reflects the new listening state, so the effective port and QR appear in place.
+        settingsOverride = saved
+        mobileOverride = null
+        mobilePollError = null
+        mobilePollTimedOut = false
+        mobileApplying = true
+        draft = null
+        render()
+        startMobilePoll(savedEnabled, savedPort)
+      } else {
+        close()
+      }
     } catch (failure) {
       saving = false
       error = `保存失败：${failure instanceof Error ? failure.message : String(failure)}`
@@ -463,7 +938,32 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     else if (role === 'drawer-backdrop' && event.target === target) close()
     else if (role === 'drawer-save') void save()
     else if (role === 'watchdog-now') void rescan()
-    else if (role === 'tab-board' || role === 'tab-cli') {
+    else if (role === 'mobile-copy') {
+      const url = pureMobileUrl(target?.dataset.url ?? '')
+      if (url) {
+        void copyText(url).then((ok) => {
+          mobileCopyNotice = ok
+            ? { text: `已复制地址：${url}`, tone: 'ok' }
+            : { text: '复制失败，请手动选中地址复制', tone: 'error' }
+          updateCopyNoticeDom()
+        })
+      }
+    } else if (role === 'mobile-select-address') {
+      const url = target?.dataset.url ?? ''
+      if (url) {
+        selectedMobileUrl = url
+        renderMobileDynamic()
+        const buttons = root.querySelectorAll<HTMLButtonElement>('[data-role="mobile-select-address"]')
+        if (buttons && typeof buttons.length === 'number') {
+          for (const button of buttons) {
+            if (button?.dataset?.url === url) {
+              button.focus()
+              break
+            }
+          }
+        }
+      }
+    } else if (role === 'tab-board' || role === 'tab-cli') {
       const next: SettingsTab = role === 'tab-cli' ? 'cli' : 'board'
       if (next === activeTab) return
       if (activeTab === 'board') draft = readForm()
@@ -500,6 +1000,44 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     }
   })
 
+  root.addEventListener('change', (event) => {
+    const target = event.target as HTMLInputElement | null
+    if (target?.dataset?.field !== 'enableMobileWeb') return
+    mobilePollTimedOut = false
+    mobilePollError = null
+    const details = root.querySelector<HTMLElement>('[data-role="mobile-details"]')
+    if (details) details.classList.toggle('tf-hidden', !target.checked)
+    target.setAttribute('aria-expanded', target.checked ? 'true' : 'false')
+    if (!target.checked) {
+      const portInput = root.querySelector<HTMLInputElement>('[data-field="mobileWebPort"]')
+      if (portInput && !validateMobileWebPort(portInput.value).ok) {
+        portInput.value = String(liveSettings()?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT)
+      }
+      showPortError(null)
+    }
+    mobileCopyNotice = null
+    updateCopyNoticeDom()
+    renderMobileDynamic()
+  })
+
+  root.addEventListener('focusout', (event) => {
+    const target = event.target as HTMLInputElement | null
+    if (target?.dataset?.field !== 'mobileWebPort') return
+    const check = validateMobileWebPort(target.value)
+    if (!check.ok) {
+      showPortError(check.message)
+      return
+    }
+    showPortError(null)
+    renderMobileDynamic()
+  })
+
+  root.addEventListener('input', (event) => {
+    const target = event.target as HTMLInputElement | null
+    if (target?.dataset?.field !== 'mobileWebPort' || !portError) return
+    if (validateMobileWebPort(target.value).ok) showPortError(null)
+  })
+
   root.addEventListener('submit', (event) => {
     event.preventDefault()
     void save()
@@ -518,6 +1056,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       open = true
       saving = false
       error = null
+      stopMobilePoll()
+      mobileApplying = false
+      mobilePollTimedOut = false
+      mobilePollError = null
+      portError = null
+      selectedMobileUrl = null
+      mobileOverride = null
+      settingsOverride = null
+      mobileCopyNotice = null
+      lastHostMobileSignature = null
+      lastMobileStatusHtml = null
+      lastMobileAddressesHtml = null
       activeTab = tab ?? 'board'
       draft = null
       discoveredRepos = []
@@ -538,22 +1088,30 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       const snapshot = host.snapshot()
       if (!snapshot) return
       const signature = botListSignature(snapshot.bots)
-      if (signature === lastBotSignature) return
-      lastBotSignature = signature
-      const active = document.activeElement
-      const field = active instanceof HTMLElement ? active.dataset.field : undefined
-      // Only the bot lists can change under an open drawer; keep the rest of the form as typed.
-      const orchestrator = root.querySelector<HTMLSelectElement>('[data-field="orchestratorBot"]')
-      const closeout = root.querySelector<HTMLSelectElement>('[data-field="closeoutBot"]')
-      if (orchestrator) {
-        const value = orchestrator.value
-        orchestrator.innerHTML = botOptions(value)
+      if (signature !== lastBotSignature) {
+        lastBotSignature = signature
+        const active = document.activeElement
+        const field = active instanceof HTMLElement ? active.dataset.field : undefined
+        // Only the bot lists can change under an open drawer; keep the rest of the form as typed.
+        const orchestrator = root.querySelector<HTMLSelectElement>('[data-field="orchestratorBot"]')
+        const closeout = root.querySelector<HTMLSelectElement>('[data-field="closeoutBot"]')
+        if (orchestrator) {
+          const value = orchestrator.value
+          orchestrator.innerHTML = botOptions(value)
+        }
+        if (closeout) {
+          const value = closeout.value
+          closeout.innerHTML = botOptions(value)
+        }
+        if (field) root.querySelector<HTMLElement>(`[data-field="${field}"]`)?.focus()
       }
-      if (closeout) {
-        const value = closeout.value
-        closeout.innerHTML = botOptions(value)
+      // The mobile service reconciles asynchronously; repaint only its status/address slots.
+      const mobileSignature = mobileHostSignature(snapshot)
+      if (mobileSignature !== lastHostMobileSignature) {
+        lastHostMobileSignature = mobileSignature
+        if (!mobileApplying && snapshot.mobileWeb) mobileOverride = snapshot.mobileWeb
+        if (!mobileApplying) renderMobileDynamic()
       }
-      if (field) root.querySelector<HTMLElement>(`[data-field="${field}"]`)?.focus()
     },
   }
 }

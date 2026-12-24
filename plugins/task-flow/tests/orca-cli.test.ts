@@ -203,6 +203,110 @@ test('the chat a handoff landed in is read from every spelling the CLI has used'
   assert.equal(chatIdOf(null), '')
 })
 
+test('agentSend writes the message to a 0600 temporary file and removes it', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
+  let seenPath = ''
+  let seenText = ''
+  let seenMode = 0
+  const { execFile, calls } = fakeExec((_file, args) => {
+    const index = args.indexOf('--text-file')
+    seenPath = args[index + 1] ?? ''
+    seenMode = statSync(seenPath).mode & 0o777
+    seenText = readFileSync(seenPath, 'utf8')
+    return ok(JSON.stringify({ ok: true, result: { requestId: 'req-1', delivery: 'admitted_queued' } }))
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    const result = await cli.agentSend('orca_session_id:chat-1234', '第一行\n--json')
+    assert.deepEqual(result, { ok: true, requestId: 'req-1', delivery: 'admitted_queued' })
+    assert.equal(seenText, '第一行\n--json')
+    assert.equal(seenMode, 0o600, 'the temporary message file is owner-only')
+    assert.equal(existsSync(seenPath), false, 'the temporary message file is removed')
+    assert.deepEqual(calls[0]?.args, [
+      'agent',
+      'send',
+      'orca_session_id:chat-1234',
+      '--text-file',
+      seenPath,
+      '--json',
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('agentSend falls back to one --text=<value> argument when --text-file is unknown', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args.includes('--text-file')) {
+      return {
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'invalid_argument', message: 'Unknown flag --text-file for command: agent send' },
+        }),
+        stderr: '',
+        code: 1,
+      }
+    }
+    return ok(JSON.stringify({ ok: true, result: { requestId: 'req-2', delivery: 'admitted_queued' } }))
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    const text = '--json\nhello'
+    const result = await cli.agentSend('chat-1234', text)
+    assert.deepEqual(result, { ok: true, requestId: 'req-2', delivery: 'admitted_queued' })
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1]?.args, [
+      'agent',
+      'send',
+      'orca_session_id:chat-1234',
+      `--text=${text}`,
+      '--json',
+    ])
+    assert.equal(calls[1]?.args.includes('--text'), false, 'the value is not a separate argv item')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('agentRead and agentSend reject malformed chat ids without invoking the CLI', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
+  const { execFile, calls } = fakeExec(() => ok(JSON.stringify({ ok: true, result: {} })))
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    for (const chatId of [
+      '',
+      'orca_session_id:abc',
+      'orca_session_id:abcd efgh',
+      'orca_session_id:abcd/efgh',
+      'orca_session_id:abcd\nefgh',
+      'orca_session_id:abcd:efgh',
+      `orca_session_id:${'a'.repeat(129)}`,
+    ]) {
+      const read = await cli.agentRead(chatId)
+      assert.equal(read.ok, false, `read ${JSON.stringify(chatId)}`)
+      assert.ok(read.error)
+      const send = await cli.agentSend(chatId, 'hello')
+      assert.equal(send.ok, false, `send ${JSON.stringify(chatId)}`)
+      assert.ok(send.error)
+    }
+    assert.equal(calls.length, 0, 'invalid ids never spawn the CLI')
+    const valid = await cli.agentRead('orca_session_id:chat-1234')
+    assert.equal(valid.ok, true)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0]?.args, [
+      'agent',
+      'read',
+      'orca_session_id:chat-1234',
+      '--limit',
+      '50',
+      '--json',
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('worker stop, release and chat open are plain argument arrays with their exit code', async () => {
   const { execFile, calls } = fakeExec((_file, args) => {
     if (args.includes('worker-stop')) return ok('{"ok":true}')

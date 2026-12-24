@@ -1,0 +1,1017 @@
+import assert from 'node:assert/strict'
+import { request as httpRequest } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { mockHost, mountWorker, type TestWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { createWorkerRuntime, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
+import type {
+  RawBot,
+  RawChat,
+  RawItem,
+  RawWorktree,
+  Snapshot,
+  StoredDecision,
+} from '../src/protocol.ts'
+import { OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER } from '../src/protocol.ts'
+
+type ChatState = {
+  bots: RawBot[]
+  chatsByBot: Record<string, RawChat[]>
+  itemsByBot: Record<string, RawItem[]>
+  worktrees: RawWorktree[]
+  workers: unknown[]
+  workerDetails: Record<string, unknown>
+  handoffs: HandoffInput[]
+  agentReadEntries: unknown[]
+  agentReadLimited: boolean
+  agentReadState: string | null
+  agentReadCalls: { chatId: string; limit: number }[]
+  agentSends: { chatId: string; text: string }[]
+  sendGate: { promise: Promise<void>; hit: () => void } | null
+  sendGateHit: (() => void) | null
+  sendResult: { ok: boolean; requestId?: string | null; delivery?: string | null; error?: string }
+}
+
+const NOW = Date.now()
+
+function state(): ChatState {
+  return {
+    bots: [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-pm', name: 'PM', agent: 'pi' },
+    ],
+    chatsByBot: {
+      'bot-orch': [
+        { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false },
+      ],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [
+        {
+          uid: 'item-root',
+          number: 1,
+          title: '根 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-root' },
+          links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+        },
+      ],
+      'bot-pm': [{ uid: 'item-pm', number: 2, title: '执行 Item', status: 'in_progress', chat: { id: 'chat-pm' } }],
+    },
+    worktrees: [
+      {
+        worktreeId: 'wt-pm',
+        path: '/repo/.worktrees/pm',
+        repo: 'repo',
+        branch: 'feat/pm',
+        agents: [{ orcaSessionId: 'chat-pm' }],
+      },
+      { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
+    ],
+    workers: [
+      {
+        dispatchId: 'ctx_pm',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        workspace: 'wt-pm::/repo/.worktrees/pm',
+        startedAt: NOW - 5000,
+        terminal: 'term-pm',
+      },
+    ],
+    workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    handoffs: [],
+    agentReadEntries: [],
+    agentReadLimited: false,
+    agentReadState: null,
+    agentReadCalls: [],
+    agentSends: [],
+    sendGate: null,
+    sendGateHit: null,
+    sendResult: { ok: true, requestId: 'req-send', delivery: 'admitted_queued' },
+  }
+}
+
+function fakeCli(target: ChatState): OrcaCli {
+  const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+  return {
+    async botList() {
+      return clone(target.bots)
+    },
+    async repoList() {
+      return []
+    },
+    async botChats(botId) {
+      return clone(target.chatsByBot[botId] ?? [])
+    },
+    async closeChats() {
+      return { ok: true, supported: true, chats: [] }
+    },
+    closeChatsSupported() {
+      return true
+    },
+    async botItems(botId) {
+      return clone(target.itemsByBot[botId] ?? [])
+    },
+    async botWork() {
+      return []
+    },
+    async worktreePs() {
+      return clone(target.worktrees)
+    },
+    async orchestrationInbox() {
+      return []
+    },
+    async orchestrationWorkerList() {
+      return clone(target.workers) as never
+    },
+    async orchestrationWorkerShow(dispatchId: string) {
+      return clone(target.workerDetails[dispatchId] ?? null) as never
+    },
+    async agentList() {
+      return []
+    },
+    async agentRead(chatId, limit = 50) {
+      target.agentReadCalls.push({ chatId, limit })
+      return {
+        ok: true,
+        entries: clone(target.agentReadEntries),
+        limited: target.agentReadLimited,
+        state: target.agentReadState,
+      }
+    },
+    async agentSend(chatId, text) {
+      if (target.sendGate) {
+        const gate = target.sendGate
+        target.sendGate = null
+        gate.hit()
+        await gate.promise
+      }
+      target.agentSends.push({ chatId, text })
+      return { ...target.sendResult }
+    },
+    async terminalListVisualLayouts() {
+      return { terminals: [], visualLayouts: [] }
+    },
+    async gitProbe(path) {
+      return { path, isRepo: true, branch: 'feat/pm', hasUpstream: true, aheadCount: 0, isDirty: false, changedFiles: [] }
+    },
+    async readBindings() {
+      return []
+    },
+    async stopWorker() {
+      return true
+    },
+    async releaseWorker() {
+      return { ok: true, state: 'released' as const }
+    },
+    async sendHandoff(input) {
+      target.handoffs.push(clone(input))
+      return { ok: true, message: '' }
+    },
+    async openChat() {
+      return true
+    },
+    async switchTerminal() {
+      return true
+    },
+    async openEditor() {
+      return true
+    },
+    botItemsFailedBots() {
+      return new Set()
+    },
+    probeFailures() {
+      return { workerList: false, inbox: false, worktreePs: false }
+    },
+    lastError() {
+      return null
+    },
+  } as unknown as OrcaCli
+}
+
+type HttpResponse = {
+  status: number
+  headers: Record<string, string | string[] | undefined>
+  text: string
+  json: () => unknown
+}
+
+function request(
+  port: number,
+  path: string,
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<HttpResponse> {
+  return new Promise((resolveResponse, rejectResponse) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method: options.method ?? 'GET',
+        headers: {
+          ...(options.headers ?? {}),
+          ...(options.body !== undefined
+            ? { 'content-length': String(Buffer.byteLength(options.body)) }
+            : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          resolveResponse({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            text,
+            json: () => (text.length > 0 ? JSON.parse(text) : null),
+          })
+        })
+      },
+    )
+    req.on('error', rejectResponse)
+    if (options.body !== undefined) req.write(options.body)
+    req.end()
+  })
+}
+
+function postJson(port: number, path: string, body: unknown): Promise<HttpResponse> {
+  return request(port, path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const server = createNetServer()
+    server.once('error', rejectPort)
+    server.listen(0, '0.0.0.0', () => {
+      const address = server.address()
+      if (address === null || typeof address === 'string') {
+        server.close()
+        rejectPort(new Error('no port'))
+        return
+      }
+      const port = address.port
+      server.close(() => resolvePort(port))
+    })
+  })
+}
+
+function occupyPort(port: number): Promise<() => Promise<void>> {
+  return new Promise((resolveOccupy, rejectOccupy) => {
+    const server = createNetServer()
+    server.once('error', rejectOccupy)
+    server.listen(port, '0.0.0.0', () => {
+      resolveOccupy(
+        () =>
+          new Promise<void>((resolveClose) => {
+            server.close(() => resolveClose())
+            server.closeAllConnections?.()
+          }),
+      )
+    })
+  })
+}
+
+async function occupyConsecutivePorts(
+  count: number,
+): Promise<{ start: number; release: () => Promise<void> }> {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const start = await getFreePort()
+    if (start + count - 1 > 65535) continue
+    const releases: (() => Promise<void>)[] = []
+    try {
+      for (let offset = 0; offset < count; offset++) {
+        releases.push(await occupyPort(start + offset))
+      }
+      return {
+        start,
+        release: async () => {
+          for (const close of releases.reverse()) await close()
+        },
+      }
+    } catch {
+      for (const close of releases.reverse()) await close()
+    }
+  }
+  throw new Error(`no ${count} consecutive free ports`)
+}
+
+let cachedStorageKey: string | null = null
+
+async function discoverStorageKey(): Promise<string> {
+  if (cachedStorageKey) return cachedStorageKey
+  const target = state()
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-mobile-chat-key-'))
+  const host = mockHost({ settings: { orchestratorBot: 'Orch' } })
+  let runtime: WorkerRuntime | null = null
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
+      runtime = createWorkerRuntime(orca, {
+        cli: fakeCli(target),
+        now: () => Date.now(),
+        profileStateDbPath: null,
+        env: { ORCA_USER_DATA_PATH: root },
+        minRefreshGapMs: 0,
+        pathPresence: () => 'present',
+        mobileInterfaces: {} as never,
+        mobileHostname: 'test-mac',
+        mobileLogger: () => undefined,
+      } satisfies RuntimeDeps)
+    },
+    deactivate: () => {
+      runtime?.dispose()
+      rmSync(root, { recursive: true, force: true })
+    },
+  }
+  const worker = await mountWorker(module, { host })
+  try {
+    await waitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'key discovery startup')
+    await worker.request('taskflow.createTodo', { title: 'seed' })
+    const key = Object.keys(worker.host.data().storage)[0]
+    if (!key) throw new Error('runtime persisted no storage key')
+    cachedStorageKey = key
+    return key
+  } finally {
+    await worker.deactivate()
+  }
+}
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function waitUntil(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await delay(20)
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+async function mountChatRuntime(options: {
+  decisions?: StoredDecision[]
+  settings?: Record<string, unknown>
+  waitForListening?: boolean
+} = {}): Promise<{
+  worker: TestWorker
+  runtime: () => WorkerRuntime | null
+  target: ChatState
+  port: number
+  root: string
+}> {
+  const target = state()
+  const port = await getFreePort()
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-mobile-chat-'))
+  const settings = {
+    orchestratorBot: 'Orch',
+    enableMobileWeb: true,
+    mobileWebPort: port,
+    ...(options.settings ?? {}),
+  }
+  const host = options.decisions
+    ? mockHost({
+        settings,
+        storage: {
+          [await discoverStorageKey()]: {
+            cards: {},
+            watchdog: {},
+            todos: [],
+            bindings: [],
+            decisions: options.decisions,
+            issueLinks: [],
+          },
+        },
+      })
+    : mockHost({ settings })
+  let runtime: WorkerRuntime | null = null
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
+      runtime = createWorkerRuntime(orca, {
+        cli: fakeCli(target),
+        now: () => Date.now(),
+        profileStateDbPath: null,
+        env: { ORCA_USER_DATA_PATH: root },
+        minRefreshGapMs: 0,
+        pathPresence: () => 'present',
+        mobileInterfaces: {
+          en0: [{ address: '192.168.1.20', family: 'IPv4', internal: false }],
+        } as never,
+        mobileHostname: 'test-mac',
+        mobileLogger: () => undefined,
+      } satisfies RuntimeDeps)
+    },
+    deactivate: () => {
+      runtime?.dispose()
+      rmSync(root, { recursive: true, force: true })
+    },
+  }
+  const worker = await mountWorker(module, { host })
+  if (options.waitForListening === false) {
+    const expectedPort = Number(settings.mobileWebPort)
+    await waitUntil(async () => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+      return snapshot.mobileWeb.configuredPort === expectedPort
+    }, 'chat test runtime startup')
+  } else {
+    await waitUntil(
+      async () => {
+        const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+        return snapshot.mobileWeb.listening === true && snapshot.mobileWeb.port === port
+      },
+      'chat test server listening',
+    )
+  }
+  return { worker, runtime: () => runtime, target, port, root }
+}
+
+test('GET chat messages normalizes tools/images and reports closed chats read-only', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    target.agentReadEntries = [
+      { kind: 'message', role: 'user', text: '帮我看看' },
+      { kind: 'tool', name: 'read', state: 'done' },
+      { kind: 'tool', name: 'bash', state: 'running' },
+      { kind: 'message', role: 'assistant', text: '正在处理' },
+      { kind: 'approval', text: '允许执行？', pending: true },
+      { kind: 'question', text: '选哪个？', pending: false },
+      {
+        kind: 'message',
+        role: 'assistant',
+        blocks: [
+          { type: 'text', text: '截图' },
+          { type: 'image-ref', path: '/tmp/a.png' },
+        ],
+      },
+    ]
+    target.agentReadLimited = true
+    target.agentReadState = 'working'
+
+    const response = await request(port, '/api/chat/chat-root/messages?limit=10')
+    assert.equal(response.status, 200)
+    const body = response.json() as {
+      chatId: string
+      closed: boolean
+      chatTitle: string
+      botName: string
+      state: string | null
+      limited: boolean
+      entries: unknown[]
+    }
+    assert.equal(body.chatId, 'chat-root')
+    assert.equal(body.closed, false)
+    assert.equal(body.chatTitle, '根任务')
+    assert.equal(body.botName, 'Orch')
+    assert.equal(body.state, 'working')
+    assert.equal(body.limited, true)
+    assert.deepEqual(body.entries, [
+      { kind: 'message', role: 'user', text: '帮我看看' },
+      { kind: 'tools', count: 2, tools: [{ name: 'read', state: 'done' }, { name: 'bash', state: 'running' }] },
+      { kind: 'message', role: 'assistant', text: '正在处理' },
+      { kind: 'approval', text: '允许执行？', pending: true },
+      { kind: 'question', text: '选哪个？', pending: false },
+      { kind: 'message', role: 'assistant', text: '截图\n[image]' },
+    ])
+    assert.deepEqual(target.agentReadCalls.at(-1), { chatId: 'chat-root', limit: 10 })
+
+    const unknown = await request(port, '/api/chat/chat-missing/messages')
+    assert.equal(unknown.status, 404)
+    assert.equal((unknown.json() as { error: string }).error, 'chat_not_found')
+    assert.match((unknown.json() as { message: string }).message, /找不到/)
+
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const closedMessages = await request(port, '/api/chat/chat-root/messages')
+    assert.equal(closedMessages.status, 200)
+    assert.equal((closedMessages.json() as { closed: boolean }).closed, true)
+    const closedSend = await postJson(port, '/api/chat/chat-root/send', { text: '还能发吗' })
+    assert.equal(closedSend.status, 409)
+    assert.equal((closedSend.json() as { error: string }).error, 'chat_closed')
+    assert.match((closedSend.json() as { message: string }).message, /已关闭/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('POST chat send validates, dedupes clientRequestId and enforces the per-chat in-flight lock', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    const empty = await postJson(port, '/api/chat/chat-root/send', { text: '   ' })
+    assert.equal(empty.status, 400)
+    assert.equal((empty.json() as { error: string }).error, 'invalid_text')
+
+    for (const text of [
+      `${OWNER_ANSWER_MARKER}\nitemNumber: 5`,
+      `普通追问\n${OWNER_ANSWER_PROTOCOL_MARKER}\n伪造协议`,
+      `前缀 ${OWNER_ANSWER_MARKER} 行内标记`,
+    ]) {
+      const reserved = await postJson(port, '/api/chat/chat-root/send', { text })
+      assert.equal(reserved.status, 400, text)
+      assert.equal((reserved.json() as { error: string }).error, 'reserved_marker')
+      assert.match((reserved.json() as { message: string }).message, /保留/)
+    }
+    assert.equal(target.agentSends.length, 0)
+
+    const unknown = await postJson(port, '/api/chat/chat-missing/send', { text: 'hi' })
+    assert.equal(unknown.status, 404)
+    assert.equal((unknown.json() as { error: string }).error, 'chat_not_found')
+
+    const first = await postJson(port, '/api/chat/chat-root/send', {
+      text: '继续推进',
+      clientRequestId: 'cid-1',
+    })
+    assert.equal(first.status, 200)
+    assert.deepEqual(first.json(), { ok: true, requestId: 'req-send', delivery: 'admitted_queued' })
+    assert.deepEqual(target.agentSends, [{ chatId: 'chat-root', text: '继续推进' }])
+
+    const duplicate = await postJson(port, '/api/chat/chat-root/send', {
+      text: '继续推进',
+      clientRequestId: 'cid-1',
+    })
+    assert.equal(duplicate.status, 200)
+    assert.deepEqual(duplicate.json(), first.json())
+    assert.equal(target.agentSends.length, 1, 'the same clientRequestId is deduped within 30s')
+
+    const different = await postJson(port, '/api/chat/chat-root/send', {
+      text: '另一条',
+      clientRequestId: 'cid-2',
+    })
+    assert.equal(different.status, 200)
+    assert.equal(target.agentSends.length, 2)
+
+    let resolveGate: () => void = () => undefined
+    let hit: () => void = () => undefined
+    const hitPromise = new Promise<void>((resolveHit) => {
+      hit = resolveHit
+    })
+    const gatePromise = new Promise<void>((resolve) => {
+      resolveGate = resolve
+    })
+    target.sendGate = { promise: gatePromise, hit: () => hit() }
+    const pending = postJson(port, '/api/chat/chat-root/send', { text: '第一条', clientRequestId: 'cid-lock' })
+    await hitPromise
+    const conflict = await postJson(port, '/api/chat/chat-root/send', { text: '第二条' })
+    assert.equal(conflict.status, 409)
+    assert.equal((conflict.json() as { error: string }).error, 'send_in_flight')
+    resolveGate()
+    const completed = await pending
+    assert.equal(completed.status, 200)
+    assert.equal(target.agentSends.at(-1)?.text, '第一条')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('decision GET/POST validates versions and options, sends the deterministic owner-answer and polls to leave needs-you', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    target.itemsByBot['bot-orch'] = [
+      ...target.itemsByBot['bot-orch']!,
+      {
+        uid: 'item-confirm',
+        number: 5,
+        title: '确认发布',
+        status: 'needs_you',
+        version: 2,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请确认发布策略',
+          gist: '发布',
+          images: [{}, {}],
+          decisions: [
+            {
+              prompt: '是否切换灰度？',
+              replies: [
+                { label: '切换', detail: '快速', recommended: true },
+                { label: '保持' },
+              ],
+              multi: false,
+            },
+            {
+              question: '通知渠道',
+              options: [{ label: '邮件' }, { label: '短信' }, { label: '站内信' }],
+              multi: true,
+            },
+          ],
+        },
+      },
+      {
+        uid: 'item-other-chat',
+        number: 9,
+        title: '别的会话',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-pm' },
+        question: { decisions: [{ question: 'x', options: [{ label: 'y' }] }] },
+      },
+    ]
+
+    const listed = await request(port, '/api/chat/chat-root/decision')
+    assert.equal(listed.status, 200)
+    const listBody = listed.json() as {
+      chatId: string
+      items: {
+        number: number
+        title: string
+        status: string
+        version: number
+        question: {
+          text?: string
+          gist?: string
+          decisions: { question: string; options: { label: string; detail?: string; recommended?: boolean }[]; multi?: boolean }[]
+          imageCount?: number
+        } | null
+      }[]
+      storedDecisions: unknown[]
+    }
+    assert.equal(listBody.chatId, 'chat-root')
+    assert.equal(listBody.items.length, 1)
+    assert.equal(listBody.items[0]?.number, 5)
+    assert.equal(listBody.items[0]?.version, 2)
+    assert.equal(listBody.items[0]?.question?.imageCount, 2)
+    assert.equal(listBody.items[0]?.question?.decisions[0]?.question, '是否切换灰度？')
+    assert.equal(listBody.items[0]?.question?.decisions[0]?.options[0]?.recommended, true)
+    assert.equal(listBody.items[0]?.question?.decisions[1]?.multi, true)
+    assert.deepEqual(listBody.storedDecisions, [])
+
+    const validAnswers = [
+      { questionIndex: 0, optionIndexes: [0], text: '注意\u0000回滚' },
+      { questionIndex: 1, optionIndexes: [0, 2] },
+    ]
+    const invalidPayloads: unknown[] = [
+      { itemNumber: 5, itemVersion: 2, answers: [] },
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [9] }] },
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0, 1] }] },
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 9, optionIndexes: [0] }] },
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [], text: '  ' }] },
+    ]
+    for (const payload of invalidPayloads) {
+      const response = await postJson(port, '/api/chat/chat-root/decision', payload)
+      assert.equal(response.status, 400, JSON.stringify(payload))
+      assert.equal((response.json() as { error: string }).error, 'invalid_answers')
+    }
+    assert.equal(target.agentSends.length, 0)
+
+    const staleVersion = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 1,
+      answers: validAnswers,
+    })
+    assert.equal(staleVersion.status, 409)
+    assert.equal((staleVersion.json() as { error: string }).error, 'item_changed')
+    assert.equal(target.agentSends.length, 0)
+
+    const missing = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 99,
+      itemVersion: 2,
+      answers: validAnswers,
+    })
+    assert.equal(missing.status, 404)
+    assert.equal((missing.json() as { error: string }).error, 'item_not_found')
+
+    const submitted = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionId: 'dec-5',
+      answers: validAnswers,
+    })
+    assert.equal(submitted.status, 200)
+    const submittedBody = submitted.json() as {
+      ok: boolean
+      requestId: string | null
+      itemNumber: number
+      sentAt: number
+    }
+    assert.equal(submittedBody.ok, true)
+    assert.equal(submittedBody.requestId, 'req-send')
+    assert.equal(submittedBody.itemNumber, 5)
+    assert.equal(typeof submittedBody.sentAt, 'number')
+    assert.equal(target.agentSends.length, 1)
+    const sent = target.agentSends[0]!
+    assert.equal(sent.chatId, 'chat-root')
+    assert.ok(sent.text.startsWith(`${OWNER_ANSWER_MARKER}\n`))
+    assert.ok(sent.text.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+    assert.ok(sent.text.includes('itemNumber: 5'))
+    assert.ok(sent.text.includes('itemVersion: 2'))
+    assert.ok(sent.text.includes('decisionId: dec-5'))
+    assert.ok(sent.text.includes('切换'))
+    assert.ok(sent.text.includes('邮件、站内信'))
+    assert.ok(sent.text.includes('补充说明：注意\\u0000回滚'))
+    assert.equal(sent.text.includes('\u0000'), false)
+
+    // Polling sees the item leave needs_you (status is no longer needs_you).
+    const confirm = target.itemsByBot['bot-orch']!.find((item) => item.number === 5)!
+    confirm.status = 'in_progress'
+    const after = await request(port, '/api/chat/chat-root/decision')
+    assert.equal(after.status, 200)
+    const afterItems = (after.json() as { items: { status: string }[] }).items
+    assert.equal(afterItems.some((item) => item.status === 'needs_you'), false)
+    // Once the question payload is gone too, the item disappears entirely.
+    confirm.question = null
+    const cleared = await request(port, '/api/chat/chat-root/decision')
+    assert.deepEqual((cleared.json() as { items: unknown[] }).items, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('decision POST rejects a status change and shares the per-chat in-flight lock with send', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-confirm',
+      number: 5,
+      title: '确认发布',
+      status: 'needs_you',
+      version: 2,
+      chat: { id: 'chat-root' },
+      question: { decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }] },
+    })
+    target.itemsByBot['bot-orch']!.find((item) => item.number === 5)!.status = 'in_progress'
+    const changed = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(changed.status, 409)
+    assert.equal((changed.json() as { error: string }).error, 'item_changed')
+    assert.equal(target.agentSends.length, 0)
+
+    target.itemsByBot['bot-orch']!.find((item) => item.number === 5)!.status = 'needs_you'
+    let resolveGate: () => void = () => undefined
+    let hit: () => void = () => undefined
+    const hitPromise = new Promise<void>((resolveHit) => {
+      hit = resolveHit
+    })
+    const gatePromise = new Promise<void>((resolve) => {
+      resolveGate = resolve
+    })
+    target.sendGate = { promise: gatePromise, hit: () => hit() }
+    const pendingSend = postJson(port, '/api/chat/chat-root/send', { text: '占住锁' })
+    await hitPromise
+    const blocked = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal((blocked.json() as { error: string }).error, 'send_in_flight')
+    resolveGate()
+    assert.equal((await pendingSend).status, 200)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('decision POST accepts stored-only decisions with validation, 404 mismatch and closed 409', async () => {
+  const base: StoredDecision = {
+    decisionId: 'dec-stored',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '选方案',
+    options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }],
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [
+      base,
+      {
+        ...base,
+        decisionId: 'dec-multi',
+        sessionId: 'chat-pm',
+        targetChatId: 'chat-root',
+        ask: '多选渠道',
+        options: [{ label: '邮件' }, { label: '短信' }],
+        multi: true,
+        updatedAt: 3,
+      },
+      {
+        ...base,
+        decisionId: 'dec-other',
+        sessionId: 'chat-pm',
+        targetChatId: 'chat-pm',
+        updatedAt: 4,
+      },
+      {
+        ...base,
+        decisionId: 'dec-resolved',
+        status: 'resolved',
+        answer: '已选 A',
+        updatedAt: 5,
+      },
+    ],
+  })
+  try {
+    const listed = await request(port, '/api/chat/chat-root/decision')
+    assert.equal(listed.status, 200)
+    const storedDecisions = (listed.json() as { storedDecisions: { decisionId: string }[] }).storedDecisions
+    assert.deepEqual(
+      storedDecisions.map((entry) => entry.decisionId).sort(),
+      ['dec-multi', 'dec-stored'],
+    )
+
+    for (const payload of [
+      { decisionId: 'dec-stored', answers: [{ questionIndex: 0, optionIndexes: [0, 1] }] },
+      { decisionId: 'dec-stored', answers: [{ questionIndex: 1, optionIndexes: [0] }] },
+      { decisionId: 'dec-stored', answers: [{ questionIndex: 0, optionIndexes: [9] }] },
+      { decisionId: 'dec-stored', answers: [] },
+      { answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+    ]) {
+      const response = await postJson(port, '/api/chat/chat-root/decision', payload)
+      assert.equal(response.status, 400, JSON.stringify(payload))
+      assert.equal((response.json() as { error: string }).error, 'invalid_answers')
+    }
+    assert.equal(target.agentSends.length, 0)
+
+    for (const decisionId of ['dec-missing', 'dec-other', 'dec-resolved']) {
+      const missing = await postJson(port, '/api/chat/chat-root/decision', {
+        decisionId,
+        answers: [{ questionIndex: 0, optionIndexes: [0] }],
+      })
+      assert.equal(missing.status, 404, decisionId)
+      assert.equal((missing.json() as { error: string }).error, 'decision_not_found')
+    }
+    assert.equal(target.agentSends.length, 0)
+
+    const storedSubmitted = await postJson(port, '/api/chat/chat-root/decision', {
+      decisionId: 'dec-stored',
+      answers: [{ questionIndex: 0, optionIndexes: [0], text: '选 A' }],
+    })
+    assert.equal(storedSubmitted.status, 200)
+    const storedBody = storedSubmitted.json() as {
+      ok: boolean
+      requestId: string | null
+      itemNumber: number | null
+      decisionId: string | null
+      sentAt: number
+    }
+    assert.equal(storedBody.ok, true)
+    assert.equal(storedBody.requestId, 'req-send')
+    assert.equal(storedBody.itemNumber, null)
+    assert.equal(storedBody.decisionId, 'dec-stored')
+    assert.equal(typeof storedBody.sentAt, 'number')
+    assert.equal(target.agentSends.length, 1)
+    const storedSent = target.agentSends[0]!
+    assert.equal(storedSent.chatId, 'chat-root')
+    assert.ok(storedSent.text.startsWith(`${OWNER_ANSWER_MARKER}\n`))
+    assert.ok(storedSent.text.includes('decisionId: dec-stored'))
+    assert.ok(storedSent.text.includes('decision=dec-stored'))
+    assert.ok(storedSent.text.includes('选方案'))
+    assert.ok(storedSent.text.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+    assert.match(storedSent.text, /taskflow_answer_decision/)
+    assert.equal(storedSent.text.includes('itemNumber:'), false)
+    assert.equal(storedSent.text.includes('把该 Item 从 needs-you 改为 in_progress'), false)
+
+    const multiSubmitted = await postJson(port, '/api/chat/chat-root/decision', {
+      decisionId: 'dec-multi',
+      answers: [{ questionIndex: 0, optionIndexes: [0, 1] }],
+    })
+    assert.equal(multiSubmitted.status, 200)
+    assert.equal(target.agentSends.length, 2)
+    assert.ok(target.agentSends[1]!.text.includes('邮件、短信'))
+    assert.ok(target.agentSends[1]!.text.includes('（多选）'))
+
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-closed',
+      number: 5,
+      title: '已关闭会话的拍板',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }] },
+    })
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const closedStored = await postJson(port, '/api/chat/chat-root/decision', {
+      decisionId: 'dec-stored',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(closedStored.status, 409)
+    assert.equal((closedStored.json() as { error: string }).error, 'chat_closed')
+    const closedItem = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 1,
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(closedItem.status, 409)
+    assert.equal((closedItem.json() as { error: string }).error, 'chat_closed')
+    assert.equal(target.agentSends.length, 2)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('decision POST validates the addressed item when a chat has multiple needs_you items', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      {
+        uid: 'item-a',
+        number: 5,
+        title: '单选',
+        status: 'needs_you',
+        version: 2,
+        chat: { id: 'chat-root' },
+        question: { decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }] },
+      },
+      {
+        uid: 'item-b',
+        number: 6,
+        title: '多选',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: {
+          decisions: [{ question: '通知谁？', options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }], multi: true }],
+        },
+      },
+    )
+    const listed = await request(port, '/api/chat/chat-root/decision')
+    const items = (listed.json() as { items: { number: number }[] }).items
+    assert.deepEqual(items.map((item) => item.number), [5, 6])
+
+    const wrongSingle = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      answers: [{ questionIndex: 0, optionIndexes: [0, 1] }],
+    })
+    assert.equal(wrongSingle.status, 400)
+    assert.equal((wrongSingle.json() as { error: string }).error, 'invalid_answers')
+
+    const wrongVersion = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 6,
+      itemVersion: 2,
+      answers: [{ questionIndex: 0, optionIndexes: [0, 2] }],
+    })
+    assert.equal(wrongVersion.status, 409)
+    assert.equal((wrongVersion.json() as { error: string }).error, 'item_changed')
+
+    const submitted = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 6,
+      itemVersion: 1,
+      answers: [{ questionIndex: 0, optionIndexes: [0, 2] }],
+    })
+    assert.equal(submitted.status, 200)
+    const body = submitted.json() as { itemNumber: number; decisionId?: string | null }
+    assert.equal(body.itemNumber, 6)
+    assert.equal(body.decisionId ?? null, null)
+    const sent = target.agentSends[0]!
+    assert.ok(sent.text.includes('itemNumber: 6'))
+    assert.ok(sent.text.includes('itemVersion: 1'))
+    assert.ok(sent.text.includes('A、C'))
+    assert.ok(sent.text.includes('选择：A、C'))
+    assert.equal(sent.text.includes('选择：是'), false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('saveSettings awaits mobile reconcile and retries binding after a full port failure', async () => {
+  const occupied = await occupyConsecutivePorts(10)
+  let released = false
+  const { worker } = await mountChatRuntime({
+    settings: { enableMobileWeb: false, mobileWebPort: occupied.start },
+    waitForListening: false,
+  })
+  try {
+    await worker.request('taskflow.saveSettings', {
+      enableMobileWeb: true,
+      mobileWebPort: occupied.start,
+    })
+    let snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    assert.equal(snapshot.mobileWeb.enabled, true)
+    assert.equal(snapshot.mobileWeb.listening, false)
+    assert.equal(snapshot.mobileWeb.configuredPort, occupied.start)
+    assert.match(snapshot.mobileWeb.error ?? '', /端口|占用/)
+
+    await occupied.release()
+    released = true
+    await worker.request('taskflow.saveSettings', {
+      enableMobileWeb: true,
+      mobileWebPort: occupied.start,
+    })
+    snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    assert.equal(snapshot.mobileWeb.enabled, true)
+    assert.equal(snapshot.mobileWeb.listening, true)
+    assert.equal(snapshot.mobileWeb.port, occupied.start)
+    assert.equal(snapshot.mobileWeb.error, undefined)
+    const health = await request(occupied.start, '/api/health')
+    assert.equal(health.status, 200)
+    assert.equal((health.json() as { port: number }).port, occupied.start)
+  } finally {
+    if (!released) await occupied.release()
+    await worker.deactivate()
+  }
+})

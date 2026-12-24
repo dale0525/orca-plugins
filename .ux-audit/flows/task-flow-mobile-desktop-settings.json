@@ -1,0 +1,524 @@
+{
+  "name": "task-flow-mobile-desktop-settings",
+  "description": "桌面设置抽屉手机网页版看板（暗色 1440×900）：覆盖关闭态（开关未勾选、详情/端口不可见并记录 read 状态）、开启态地址列表（局域网+Tailscale URL）、一键复制成功反馈、内联纯地址二维码 SVG/caption、复制降级反馈、无地址中文提示（过滤 0.0.0.0）、端口顺延实际端口、全占中文错误，以及端口表单校验；每个场景独立 URL（mobile-web-off|on|no-address|port-shift|error，copy=fallback）且无横向溢出/无 console 报错。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开关闭态手机网页版设置",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=mobile-web-off&open=drawer&width=1440",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": "Task Flow 设置"
+      }
+    },
+    {
+      "name": "等待设置抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到手机网页版看板分组",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "手机网页版看板分组标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "手机网页版看板"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "手机网页版设置分组可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-settings\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录关闭态启用开关（应为未勾选）",
+      "action": "read",
+      "target": "[data-field=\"enableMobileWeb\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "记录关闭态详情容器（应不可见）",
+      "action": "read",
+      "target": "[data-role=\"mobile-details\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "记录关闭态端口输入框（应不可见）",
+      "action": "read",
+      "target": "#tf-mobile-port",
+      "screenshot": "none"
+    },
+    {
+      "name": "关闭态截图：仅显示启用开关",
+      "action": "assert",
+      "expect": {
+        "visible": "label:has([data-field=\"enableMobileWeb\"])"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "关闭态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开开启态手机网页版设置",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=mobile-web-on&open=drawer&width=1440",
+      "screenshot": "none",
+      "expect": {
+        "visible": "Task Flow 设置"
+      }
+    },
+    {
+      "name": "等待开启态抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到手机网页版看板分组",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "开启态实际端口状态可见",
+      "action": "assert",
+      "expect": {
+        "text": "已开启，实际端口 41744"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网地址标签可见",
+      "action": "assert",
+      "expect": {
+        "text": "局域网"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Tailscale 地址标签可见",
+      "action": "assert",
+      "expect": {
+        "text": "Tailscale"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网 URL 可见",
+      "action": "assert",
+      "expect": {
+        "text": "http://192.168.1.20:41744/"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Tailscale URL 可见",
+      "action": "assert",
+      "expect": {
+        "text": "http://100.64.0.5:41744/"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "局域网复制按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-copy\"][data-url=\"http://192.168.1.20:41744/\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "内联二维码 SVG 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-mobile-qr__svg svg"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "二维码 caption 为纯地址",
+      "action": "assert",
+      "expect": {
+        "text": "扫码打开 http://192.168.1.20:41744/"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录二维码 figure 的 aria-label（纯地址）",
+      "action": "read",
+      "target": ".tf-mobile-qr",
+      "screenshot": "none"
+    },
+    {
+      "name": "二维码 aria-label 仅含纯地址不含参数或口令",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-mobile-qr[aria-label=\"手机网页版看板地址二维码：http://192.168.1.20:41744/\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击局域网地址复制",
+      "action": "click",
+      "target": "[data-role=\"mobile-copy\"][data-url=\"http://192.168.1.20:41744/\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待复制反馈",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "复制成功反馈可见",
+      "action": "assert",
+      "expect": {
+        "text": "已复制地址：http://192.168.1.20:41744/"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "地址列表与二维码截图",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-addresses\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "开启态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "填写非法低端口 80",
+      "action": "fill",
+      "target": "#tf-mobile-port",
+      "value": "80",
+      "screenshot": "none"
+    },
+    {
+      "name": "保存非法低端口触发校验",
+      "action": "click",
+      "target": "[data-role=\"drawer-save\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待低端口校验提示",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "低端口校验错误仍可见",
+      "action": "assert",
+      "expect": {
+        "text": "端口号需在 1024–65535 之间"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复默认端口 41744",
+      "action": "fill",
+      "target": "#tf-mobile-port",
+      "value": "41744",
+      "screenshot": "none"
+    },
+    {
+      "name": "打开复制降级场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=mobile-web-on&open=drawer&width=1440&copy=fallback",
+      "screenshot": "none",
+      "expect": {
+        "visible": "Task Flow 设置"
+      }
+    },
+    {
+      "name": "等待抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到手机网页版看板分组",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击局域网地址复制（降级）",
+      "action": "click",
+      "target": "[data-role=\"mobile-copy\"][data-url=\"http://192.168.1.20:41744/\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待降级反馈",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "复制降级反馈可见",
+      "action": "assert",
+      "expect": {
+        "text": "复制失败，请手动选中地址复制"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "复制降级反馈元素可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-copy-notice\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "复制降级态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开无地址场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=mobile-web-no-address&open=drawer&width=1440",
+      "screenshot": "none",
+      "expect": {
+        "visible": "Task Flow 设置"
+      }
+    },
+    {
+      "name": "等待抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到手机网页版看板分组",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "无地址中文提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "未检测到可用局域网或 Tailscale 地址，请检查网络"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录无地址列表文本（不含 0.0.0.0）",
+      "action": "read",
+      "target": "[data-role=\"mobile-addresses\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "无地址提示截图",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-details\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "无地址态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开端口顺延场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=mobile-web-port-shift&open=drawer&width=1440",
+      "screenshot": "none",
+      "expect": {
+        "visible": "Task Flow 设置"
+      }
+    },
+    {
+      "name": "等待抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到手机网页版看板分组",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "端口顺延状态精确可见",
+      "action": "assert",
+      "expect": {
+        "text": "已开启，实际端口 41745（配置端口 41744 被占用，已自动顺延）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "顺延后的局域网 URL 可见",
+      "action": "assert",
+      "expect": {
+        "text": "http://192.168.1.20:41745/"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "顺延后的二维码 SVG 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-mobile-qr__svg svg"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "端口顺延态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开全占错误场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=mobile-web-error&open=drawer&width=1440",
+      "screenshot": "none",
+      "expect": {
+        "visible": "Task Flow 设置"
+      }
+    },
+    {
+      "name": "等待抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚动到手机网页版看板分组",
+      "action": "scroll",
+      "target": "[role=\"dialog\"] .tf-drawer__body",
+      "direction": "down",
+      "amount": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动稳定",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "全占中文错误提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "10 个候选端口全被占用"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "错误状态区可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-status\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录错误态地址区文本",
+      "action": "read",
+      "target": "[data-role=\"mobile-addresses\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "全占错误截图",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"mobile-details\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "全占错误态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

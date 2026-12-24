@@ -4,7 +4,16 @@
 
 0.5.10 落地**收尾安全护栏与 UX 优化**：主 worktree 禁删硬护栏、幽灵 / 非 Git / 超 24 个 worktree 全量探测放行、0-worktree 与干净子 worktree 收尾选择、「完成收尾」loading 防重与「已完成」动态分页；并完成首轮评审加固——严格区分 `EACCES` 探测失败与已确认非 Git、主 worktree + 非 Git 混合场景仍强制降级档位 A、`> 24` worktree 的收尾复检不截断尾部、每按钮独立 spinner、滚动近底 O(1) 守卫与筛选变更重置分页。
 
-0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。
+0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。
+
+## 0.8.0 · 手机网页版看板（PWA）
+
+- **独立 HTTP 服务与端口**：新增设置 `enableMobileWeb`（默认关闭）与 `mobileWebPort`（默认 `41744`，范围 1024–65535；被占时自动顺延至 `41744–41753`，全被占给中文错误不崩溃）。开启后 worker 监听 `0.0.0.0`，切换开关/端口 50ms 去抖串行即时生效（无需重启 Orca）并发出开启/无地址/关闭三态系统通知；本地 MCP `127.0.0.1:41743` 始终只锁回环。
+- **网络发现与安全边界**：实时枚举 `os.networkInterfaces()`（不缓存），过滤 `127.0.0.0/8`、`169.254.0.0/16` 与虚拟网卡，保留 `100.64.0.0/10` 并标注 Tailscale；Host/Origin 每请求实时校验（兼容局域网 IP、Tailscale IP 与 `*.ts.net` MagicDNS、`http`/`https` 与 80/443），写请求要求 JSON Content-Type、Origin 与 Host 主机一致、拒绝 `Sec-Fetch-Site: cross-site` 与 `no-cors`；`/api/settings`、`/api/agent-clis*`、`/api/open*`、`/api/focus*`、`/api/board/open`、`/api/select-chat` 仅本机访问（非 loopback 403 `local_only`，入口与 handler 双重校验）。
+- **移动端 1A 全功能**：单列 5 泳道（待办/推进中/待你确认/异常阻塞/已完成）与计数徽标；待办 CRUD 与一键开始；GitHub Issues 筛选与一键派单；卡片详情查看 1:N 下游与最近对话（`orca agent read --limit 50` 按需读取、工具调用折叠为胶囊、`[图片]` 占位、已关闭会话只读）；发追问（`orca agent send`，per-chat 在途锁 + `clientRequestId` 去重）；待你确认拍板（完整问题/背景/选项/推荐/多选/补充文字；提交以 `[task-flow:owner-answer]` 确定性协议发给编排会话，2s 轮询确认离开 `needs-you`，超时提示与一键重试，版本冲突 409 刷新；支持纯 `storedDecisions` 与多 needs-you Item）；完成收尾（先 `taskflow.moveCard` 权威预检，干净卡片直接流转、脏态才弹保护框；支持档位与重试关闭）；健康巡检查看与一键转交。
+- **PWA 与断连**：`manifest.webmanifest` + 静态 PNG 图标 + 轻量 Service Worker（`/api/*` 严格 network-only、静态壳 network-first、版本化 cache）；HTTP 局域网下按规范不注册 SW（无 Secure Context，可添加主屏），HTTPS（如 Tailscale Serve）下支持完整 PWA；5s heartbeat 签名轮询 + `visibilitychange` 回前台立即刷新；断连显示「与电脑 Orca 连接中断，正在重连…」并禁用写按钮，指数退避恢复后自动刷新。
+- **桌面设置分区**：设置抽屉「看板设置」新增「手机网页版看板」分区：开关/端口校验/实际端口与顺延说明/局域网与 Tailscale 地址列表/一键复制（HTTP 下 `execCommand` 降级）/内联纯地址 SVG 二维码/无地址提示；手机端不暴露 Agent CLI 安装、`orcaCli` 路径与监听开关等本机管理入口。
+- **Preview 与验收**：`sources/task-flow/preview/` 新增 `/mobile/` 路由与场景 mock（明暗、空态、断连恢复、已关闭会话、拍板成功/超时/版本冲突/stored-only/多 Item、收尾脏态、Issues 四类异常、Watchdog），配套 14 条明暗 `.ux-audit` 移动剧本；桌面既有 17 条剧本零回归。
 
 ## 0.7.0 · GitHub Issues 一键派单与 Agent CLI 管理器
 
@@ -162,6 +171,8 @@
 | `showHomeChat` | 是否把编排 Bot 的主聊天（Home）也显示为一条泳道会话，默认关闭。关闭时主聊天不进卡片；关闭/开启都只影响主聊天本身 |
 | `showBoardProjectInSidebar` | 是否在 Orca 左侧栏显示 `Task Flow` 项目，默认关闭。关闭时首次注册/启动后自动隐藏该项目（全宽看板照常可用，从状态栏或命令打开）；开启时在左侧栏显示。看板设置抽屉与 Orca 原生设置同键同步，切换即时生效 |
 | `closeOrchestratorOnReclaim` | 收尾完成并解绑后是否自动关闭非 Home 的编排根会话，默认开启；被拒绝只记温和提示，不阻塞卡片完成 |
+| `enableMobileWeb` | 是否启用手机网页版看板（局域网/Tailscale 免密直连），默认关闭。开启后绑定 `0.0.0.0` 并即时生效，无需重启 Orca；桌面设置抽屉列出可用地址、复制与纯地址二维码 |
+| `mobileWebPort` | 手机网页版看板固定端口，默认 `41744`，范围 1024–65535；被占时自动顺延至 `41744–41753`。本地 MCP `127.0.0.1:41743` 不受影响 |
 | `githubIssueExtraRepos` | 可选，追加到 GitHub Issues 抽屉的仓库列表（逗号/换行分隔 `owner/repo`），默认空 |
 | `githubIssueExcludedRepos` | 可选，从自动发现的仓库中排除的 `owner/repo` 列表，默认空 |
 | `orcaCli` | `orca` 命令路径；**留空自动跨平台探测**（macOS 应用包 / Windows 安装目录 / Linux 常见路径），再退回 PATH |

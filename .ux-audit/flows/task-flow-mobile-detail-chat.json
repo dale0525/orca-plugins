@@ -1,0 +1,387 @@
+{
+  "name": "task-flow-mobile-detail-chat",
+  "description": "手机网页版卡片详情与对话（暗色 390×844）：1:N 下游列表（3 个下游 Bot）、最近对话、工具折叠胶囊展开、发送追问成功与自动刷新助手回复、[图片] 占位符、已关闭会话只读提示与输入框/发送按钮禁用态记录；非法 javascript: issueLink 降级为不可点击 span。运行于 preview（/mobile/）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开推进中会话详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&lane=in_progress&open=detail",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".detail-scroll"
+      }
+    },
+    {
+      "name": "等待详情与对话加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "详情标题正确",
+      "action": "assert",
+      "expect": {
+        "text": "实现 OAuth2 登录与会话刷新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "详情头部状态徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".detail-head-main .status-chip"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "1:N 下游面板标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "关联下游 (3)"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游 Coordinator Bot 可见",
+      "action": "assert",
+      "expect": {
+        "text": "Coordinator Bot"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游接口工程师可见",
+      "action": "assert",
+      "expect": {
+        "text": "接口工程师"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游审核助手可见",
+      "action": "assert",
+      "expect": {
+        "text": "审核助手"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游列表展开可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#downstream-list"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "最近对话标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "最近对话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "用户消息可见",
+      "action": "assert",
+      "expect": {
+        "text": "请拆解认证模块接口契约并安排下游实现。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "工具折叠胶囊可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tool-pill"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开工具折叠胶囊",
+      "action": "click",
+      "target": ".tool-pill",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待工具列表展开",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后工具 repo.tree 可见",
+      "action": "assert",
+      "expect": {
+        "text": "repo.tree"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后工具 git.diff 可见",
+      "action": "assert",
+      "expect": {
+        "text": "git.diff"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "工具列表展开容器可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tool-list"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "输入追问内容",
+      "action": "fill",
+      "target": "#followup-input",
+      "value": "请补充断点续传的验收步骤",
+      "screenshot": "none"
+    },
+    {
+      "name": "发送追问",
+      "action": "click",
+      "target": ".followup-send",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待发送反馈",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "发送成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已发送追问"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "追问消息追加到对话",
+      "action": "assert",
+      "expect": {
+        "text": "请补充断点续传的验收步骤"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待自动刷新助手回复",
+      "action": "wait",
+      "ms": 1500,
+      "screenshot": "none"
+    },
+    {
+      "name": "助手回复自动出现在对话",
+      "action": "assert",
+      "expect": {
+        "text": "编排助手正在处理"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "发送后输入框仍可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#followup-input"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "详情对话无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开含图片占位的会话详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&lane=needs_confirm&open=detail",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".detail-scroll"
+      }
+    },
+    {
+      "name": "等待详情与对话加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "待确认卡片详情标题正确",
+      "action": "assert",
+      "expect": {
+        "text": "为移动端看板补充 PWA 离线缓存与推送通知开关"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "工具折叠胶囊显示 3 项工具",
+      "action": "assert",
+      "expect": {
+        "text": "已调用 3 项工具"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "图片消息渲染为占位符",
+      "action": "assert",
+      "expect": {
+        "visible": ".img-placeholder"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "图片占位文本为 [图片]",
+      "action": "assert",
+      "expect": {
+        "text": "[图片]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "图片上下文助手回复可见",
+      "action": "assert",
+      "expect": {
+        "text": "已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开非法协议 issueLink 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=unsafe-issue-link&lane=needs_confirm&open=detail",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".detail-scroll"
+      }
+    },
+    {
+      "name": "等待非法协议详情加载",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "非法 issueLink 渲染为不可点击 span",
+      "action": "assert",
+      "expect": {
+        "visible": "span.issue-chip--unsafe:not([href])"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "非法 issueLink 仍显示 issueKey 文本",
+      "action": "assert",
+      "expect": {
+        "text": "acme/webapp#999"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录非法 issueLink span 属性",
+      "action": "read",
+      "target": "span.issue-chip--unsafe",
+      "screenshot": "none"
+    },
+    {
+      "name": "非法协议详情截图",
+      "action": "assert",
+      "expect": {
+        "visible": ".issue-chip--unsafe"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "非法协议场景无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开已关闭会话详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=chat-closed&lane=in_progress&open=detail",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".detail-scroll"
+      }
+    },
+    {
+      "name": "等待已关闭会话加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "已关闭会话只读提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "该会话已关闭，仅支持查看历史"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已关闭会话输入框仍可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#followup-input"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已关闭会话发送按钮仍可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".followup-send"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录已关闭会话输入框禁用态",
+      "action": "read",
+      "target": "#followup-input",
+      "screenshot": "none"
+    },
+    {
+      "name": "记录已关闭会话发送按钮禁用态",
+      "action": "read",
+      "target": ".followup-send",
+      "screenshot": "none"
+    },
+    {
+      "name": "已关闭会话仍可查看历史消息",
+      "action": "assert",
+      "expect": {
+        "text": "请拆解认证模块接口契约并安排下游实现。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已关闭会话只读态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

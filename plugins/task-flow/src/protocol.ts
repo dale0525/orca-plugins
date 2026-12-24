@@ -643,6 +643,21 @@ export type FocusResult = {
   highlightedNodeId: string | null
 }
 
+export type MobileWebAddress = { url: string; kind: 'lan' | 'tailscale'; label: string }
+
+/** The lightweight mobile web board state carried in every snapshot (<1KB). */
+export type MobileWebView = {
+  enabled: boolean
+  listening: boolean
+  /** The actually listening port, or null when not listening. */
+  port: number | null
+  /** The configured port setting (defaults to 41744). */
+  configuredPort: number
+  /** Chinese error message, e.g. when all candidate ports are occupied. */
+  error?: string
+  addresses: MobileWebAddress[]
+}
+
 export type SettingsView = {
   orchestratorBot: string
   closeoutBot: string
@@ -663,6 +678,10 @@ export type SettingsView = {
   watchdogAutoDispatch: boolean
   watchdogAutoDelegate: boolean
   watchdogStaleHours: number
+  /** Whether the passwordless LAN/Tailscale mobile web board listener is enabled. */
+  enableMobileWeb: boolean
+  /** The preferred listener port; falls back to 41744 when invalid. */
+  mobileWebPort: number
 }
 
 /** The four families the health watchdog scans. */
@@ -843,6 +862,8 @@ export type Snapshot = {
   settings: SettingsView
   statusBar: { needsConfirm: number; blocked: number }
   watchdog: WatchdogView
+  /** The mobile web board listener state, recomputed addresses included (<1KB). */
+  mobileWeb: MobileWebView
   warnings: string[]
 }
 
@@ -952,6 +973,8 @@ export type RawItem = {
   number?: number
   title: string
   status: string
+  /** The item's optimistic-concurrency version, when the CLI reports one. */
+  version?: number
   description?: string | null
   doneMeans?: string | null
   chat?: { id: string; kind?: string; title?: string } | null
@@ -1349,6 +1372,56 @@ declare module 'orca' {
     'taskflow.agentCliProgress': AgentCliProgress
   }
 }
+
+/* --- Mobile web board (v0.8.0) ----------------------------------------------------------- */
+
+export type MobileToolPill = { name: string; state: string }
+
+/** One normalized chat entry for GET /api/chat/:chatId/messages. */
+export type MobileChatEntry =
+  | { kind: 'message'; role: 'assistant' | 'user' | 'system'; text: string }
+  | { kind: 'tools'; count: number; tools: MobileToolPill[] }
+  | { kind: 'approval' | 'question'; text: string; pending?: boolean }
+
+export type MobileDecisionOption = { label: string; detail?: string; recommended?: boolean }
+
+export type MobileDecisionQuestion = {
+  question: string
+  options: MobileDecisionOption[]
+  multi?: boolean
+}
+
+export type MobileDecisionItemQuestion = {
+  text?: string
+  gist?: string
+  decisions: MobileDecisionQuestion[]
+  imageCount?: number
+}
+
+export type MobileDecisionItem = {
+  number: number
+  title: string
+  status: string
+  version: number
+  question: MobileDecisionItemQuestion | null
+}
+
+export type MobileStoredDecision = {
+  decisionId: string
+  ask: string
+  options: MobileDecisionOption[]
+  multi: boolean
+  context?: string
+  status: 'open' | 'resolved'
+  answer?: string
+}
+
+/** The message marker that starts every deterministic owner-answer submission from the mobile board. */
+export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
+/** The idempotency marker of the protocol block appended to owner-answer messages. */
+export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
+/** The plugin release version used for static asset version substitution. */
+export const TASK_FLOW_VERSION = '0.8.0'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'

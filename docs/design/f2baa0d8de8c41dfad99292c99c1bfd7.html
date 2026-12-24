@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" name="viewport"/>
+<title>任务详情 - 移动端看板 PWA</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-background": "#e1e2e9",
+            "on-tertiary-container": "#340080",
+            "tertiary": "#d0bcff",
+            "secondary-container": "#00b954",
+            "on-tertiary": "#3c0091",
+            "primary-container": "#4d8eff",
+            "primary": "#adc6ff",
+            "secondary-fixed": "#6bff8f",
+            "inverse-on-surface": "#2e3036",
+            "on-secondary-container": "#004119",
+            "surface-container-lowest": "#0b0e13",
+            "surface-dim": "#111319",
+            "tertiary-container": "#a078ff",
+            "on-surface": "#e1e2e9",
+            "primary-fixed": "#d8e2ff",
+            "on-primary-container": "#00285d",
+            "background": "#111319",
+            "error": "#ffb4ab",
+            "on-secondary-fixed": "#002109",
+            "inverse-primary": "#005ac2",
+            "on-primary-fixed-variant": "#004395",
+            "outline-variant": "#424754",
+            "surface-bright": "#36393f",
+            "tertiary-fixed-dim": "#d0bcff",
+            "surface-tint": "#adc6ff",
+            "surface-variant": "#32353b",
+            "surface-container": "#1d2025",
+            "primary-fixed-dim": "#adc6ff",
+            "secondary-fixed-dim": "#4ae176",
+            "surface": "#111319",
+            "error-container": "#93000a",
+            "on-error": "#690005",
+            "on-secondary": "#003915",
+            "on-tertiary-fixed-variant": "#5516be",
+            "surface-container-low": "#191c21",
+            "surface-container-highest": "#32353b",
+            "on-primary": "#002e6a",
+            "on-surface-variant": "#c2c6d6",
+            "inverse-surface": "#e1e2e9",
+            "surface-container-high": "#272a30",
+            "tertiary-fixed": "#e9ddff",
+            "on-secondary-fixed-variant": "#005321",
+            "on-tertiary-fixed": "#23005c",
+            "outline": "#8c909f",
+            "secondary": "#4ae176",
+            "on-error-container": "#ffdad6",
+            "on-primary-fixed": "#001a42"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "mono-sm": [
+              "JetBrains Mono"
+            ],
+            "body-md": [
+              "Inter"
+            ],
+            "headline-sm": [
+              "Inter"
+            ],
+            "body-sm": [
+              "Inter"
+            ],
+            "mono-md": [
+              "JetBrains Mono"
+            ],
+            "title-md": [
+              "Inter"
+            ],
+            "headline-md": [
+              "Inter"
+            ],
+            "label-sm": [
+              "Inter"
+            ],
+            "label-md": [
+              "Inter"
+            ],
+            "title-sm": [
+              "Inter"
+            ]
+          },
+          "fontSize": {
+            "mono-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "fontWeight": "400"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-sm": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "mono-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "title-md": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-md": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.02em",
+                "fontWeight": "500"
+              }
+            ],
+            "label-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "500"
+              }
+            ],
+            "title-sm": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "500"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-primary-container selection:text-on-primary-container">
+<div class="max-w-[390px] mx-auto min-h-screen flex flex-col bg-background border-x border-outline-variant/40">
+<header class="sticky top-0 z-20 flex justify-between items-center w-full h-[52px] px-4 bg-surface dark:bg-surface border-b border-outline-variant dark:border-outline-variant">
+<button class="min-w-[44px] min-h-[44px] -ml-2 px-2 flex items-center gap-1 text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface rounded-lg active:scale-95 transition-colors duration-150" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+<span class="font-label-md text-label-md">返回</span>
+</button>
+<div class="flex items-center gap-1.5 min-w-0 px-2 flex-1 justify-center">
+<h1 class="font-title-md text-title-md text-on-surface dark:text-on-surface truncate" title="为移动端看板补充 PWA 离线缓存与推送通知开关">为移动端看板补充 PWA 离线缓存…</h1>
+<span class="shrink-0 px-1.5 py-0.5 rounded bg-secondary/15 text-secondary border border-secondary/30 font-label-sm text-label-sm">待你确认</span>
+</div>
+<button class="min-h-[36px] px-3 rounded-lg border border-outline-variant text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface font-label-md text-label-md active:scale-95 transition-colors duration-150 shrink-0" type="button">
+        收尾
+      </button>
+</header>
+<main class="flex-1 overflow-y-auto px-4 py-3 bg-background space-y-2 pb-20"><p class="font-title-sm text-title-sm text-on-surface" style="font-size: 13px;">为移动端看板补充 PWA 离线缓存与推送通知开关</p>
+<section class="bg-surface-container border border-outline-variant rounded-xl p-3">
+<button class="w-full flex items-center justify-between text-left active:scale-[0.99] transition-transform duration-150 min-h-[36px]" id="downstream-toggle" type="button">
+<span class="font-title-sm text-title-sm text-on-surface">关联下游 (2)</span>
+<span class="material-symbols-outlined text-on-surface-variant transition-transform duration-150" id="downstream-arrow">expand_less</span>
+</button>
+<div class="mt-2.5 space-y-2 pt-2 border-t border-outline-variant/60" id="downstream-list">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-2 h-2 rounded-full shrink-0" style="background-color: #fbbf24;"></span>
+<span class="font-body-sm text-body-sm text-on-surface truncate">接口工程师</span>
+</div>
+<span class="font-mono-sm text-mono-sm shrink-0" style="color: #fbbf24;">推进中 · 1 Worker</span>
+</div>
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<span class="font-body-sm text-body-sm text-on-surface truncate">审核助手</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-secondary shrink-0">已交付</span>
+</div>
+</div>
+</section>
+<section class="bg-surface-container border border-secondary/45 rounded-xl p-3 space-y-2">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5 text-secondary font-label-sm text-label-sm">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+<span>待你确认</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">已等你 18m</span>
+</div>
+<div class="space-y-1">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">移动端看板默认采用哪种接入方式？</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant">需要确认首期 PWA 在内网与公网访问时的默认接入策略，决定前端鉴权与心跳实现。</p>
+</div>
+<div class="space-y-1.5" id="decision-options">
+<button class="option-card w-full min-h-[48px] p-3 rounded-lg border border-primary-container bg-primary-container/15 text-left flex items-start gap-2.5 transition-colors duration-150" data-option="1" type="button">
+<span class="option-dot mt-0.5 w-4 h-4 rounded-full border-4 border-primary-container bg-on-primary-fixed shrink-0"></span>
+<div class="min-w-0 flex-1 space-y-0.5">
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="font-title-sm text-title-sm text-on-surface">局域网直连 + 一次性配对码</span>
+<span class="px-1.5 py-0.5 rounded bg-primary text-on-primary-fixed font-label-sm text-label-sm">推荐</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">零配置启动，扫码或输码即连</p>
+</div>
+</button>
+<button class="option-card w-full min-h-[48px] p-3 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container-high text-left flex items-start gap-2.5 transition-colors duration-150" data-option="2" style="border-color: #6b7280;" type="button">
+<span class="option-dot mt-0.5 w-4 h-4 rounded-full border border-outline-variant bg-transparent shrink-0" style="border-color: #6b7280;"></span>
+<div class="min-w-0 flex-1 space-y-0.5">
+<span class="font-title-sm text-title-sm text-on-surface block">反向代理 Token 鉴权</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant">适合挂在自有域名 HTTPS 后长期访问</p>
+</div>
+</button>
+<button class="option-card w-full min-h-[48px] p-3 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container-high text-left flex items-start gap-2.5 transition-colors duration-150" data-option="3" style="border-color: #6b7280;" type="button">
+<span class="option-dot mt-0.5 w-4 h-4 rounded-full border border-outline-variant bg-transparent shrink-0" style="border-color: #6b7280;"></span>
+<div class="min-w-0 flex-1 space-y-0.5">
+<span class="font-title-sm text-title-sm text-on-surface block">仅本机只读预览模式</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant">不开放拍板与新建操作</p>
+</div>
+</button>
+</div>
+<input class="w-full px-3 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container transition-colors duration-150 h-[44px]" placeholder="补充说明（可选）…" type="text"/>
+<button class="w-full h-[44px] rounded-lg bg-primary text-on-primary-fixed font-title-sm text-title-sm hover:bg-primary-fixed active:scale-[0.98] transition-all duration-150" id="confirm-decision-btn" type="button">
+          确认拍板并发送
+        </button>
+</section>
+<section class="space-y-2.5 pt-1">
+<h3 class="font-label-md text-label-md text-on-surface-variant">最近对话</h3>
+<div class="flex justify-end">
+<div class="bg-on-primary text-on-background rounded-xl rounded-tr px-3 py-2 max-w-[85%] font-body-sm text-body-sm">
+            请先评估移动端看板的鉴权方案，给出推荐选项。
+          </div>
+</div>
+<div class="flex justify-start">
+<div class="bg-surface-container border border-outline-variant rounded-xl rounded-tl p-3 max-w-[92%] space-y-2">
+<button class="inline-flex items-center gap-1.5 min-h-[28px] px-2.5 py-1 rounded bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-high font-mono-sm text-mono-sm text-on-surface-variant transition-colors duration-150 cursor-pointer" type="button"><span>✓ 已调用 3 项工具 · 全部完成 ▸</span></button>
+<p class="font-body-sm text-body-sm text-on-surface">
+              已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。
+            </p>
+</div>
+</div>
+</section>
+</main>
+<footer class="sticky bottom-0 z-20 bg-surface border-t border-outline-variant px-4 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] flex items-center gap-2">
+<input class="flex-1 h-[44px] px-3 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container transition-colors duration-150" placeholder="给编排助手发追问或指令…" type="text"/>
+<button class="min-w-[64px] h-[44px] px-4 rounded-lg bg-primary text-on-primary-fixed font-title-sm text-title-sm hover:bg-primary-fixed active:scale-95 transition-all duration-150 shrink-0" type="button">
+        发送
+      </button>
+</footer>
+</div>
+<script>
+    const toggleBtn = document.getElementById('downstream-toggle');
+    const listEl = document.getElementById('downstream-list');
+    const arrowEl = document.getElementById('downstream-arrow');
+
+    toggleBtn.addEventListener('click', () => {
+      const isHidden = listEl.classList.toggle('hidden');
+      arrowEl.textContent = isHidden ? 'expand_more' : 'expand_less';
+    });
+
+    const optionCards = document.querySelectorAll('.option-card');
+    optionCards.forEach(card => {
+      card.addEventListener('click', () => {
+        optionCards.forEach(c => {
+          c.classList.remove('border-primary-container', 'bg-primary-container/15');
+          c.classList.add('border-outline-variant', 'bg-surface-container-low', 'hover:bg-surface-container-high');
+          const dot = c.querySelector('.option-dot');
+          dot.classList.remove('border-4', 'border-primary-container', 'bg-on-primary-fixed');
+          dot.classList.add('border', 'border-outline-variant', 'bg-transparent');
+        });
+
+        card.classList.remove('border-outline-variant', 'bg-surface-container-low', 'hover:bg-surface-container-high');
+        card.classList.add('border-primary-container', 'bg-primary-container/15');
+        const activeDot = card.querySelector('.option-dot');
+        activeDot.classList.remove('border', 'border-outline-variant', 'bg-transparent');
+        activeDot.classList.add('border-4', 'border-primary-container', 'bg-on-primary-fixed');
+      });
+    });
+
+    const confirmBtn = document.getElementById('confirm-decision-btn');
+    confirmBtn.addEventListener('click', () => {
+      confirmBtn.textContent = '已拍板并发送 ✓';
+      confirmBtn.classList.remove('bg-primary', 'text-on-primary-fixed');
+      confirmBtn.classList.add('bg-secondary', 'text-on-secondary');
+    });
+  </script>
+</body></html>

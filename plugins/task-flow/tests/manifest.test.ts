@@ -21,8 +21,8 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
   }
 }
 
-test('the manifest is 0.7.0 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.7.0')
+test('the manifest is 0.8.0 and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, '0.8.0')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',
@@ -30,7 +30,7 @@ test('the manifest is 0.7.0 and declares workspace:write so terminal.focus can w
   assert.ok(manifest.capabilities.some((capability) => capability.kind === 'workspace:read'))
 })
 
-test('0.7.0 adds zero capabilities: the exact 0.6.0 capability set stays unchanged', () => {
+test('0.8.0 adds zero capabilities: the exact 0.6.0 capability set stays unchanged', () => {
   assert.deepEqual(
     manifest.capabilities.map((capability) => capability.kind).sort(),
     [
@@ -114,4 +114,34 @@ test('0.6.0 declares the loopback MCP server and the closeOrchestratorOnReclaim 
   assert.equal(setting?.type, 'boolean')
   assert.equal(setting?.default, true)
   assert.equal(setting?.title, '收尾完成后自动关闭编排会话')
+})
+
+test('0.8.0 declares the two mobile web settings with the contract defaults and bounds', () => {
+  const settings = manifest.contributes.settings
+  const enable = settings.find((entry) => entry.key === 'enableMobileWeb') as
+    | { type?: string; default?: unknown; title?: string; description?: string }
+    | undefined
+  assert.ok(enable, 'enableMobileWeb is declared')
+  assert.equal(enable?.type, 'boolean')
+  assert.equal(enable?.default, false)
+  assert.match(enable?.title ?? '', /手机网页版看板/)
+  assert.match(enable?.description ?? '', /局域网|Tailscale/)
+
+  const port = settings.find((entry) => entry.key === 'mobileWebPort') as
+    | {
+        type?: string
+        default?: unknown
+        minimum?: number
+        maximum?: number
+        title?: string
+        description?: string
+      }
+    | undefined
+  assert.ok(port, 'mobileWebPort is declared')
+  assert.equal(port?.type, 'integer')
+  assert.equal(port?.default, 41744)
+  assert.equal(port?.minimum, 1024)
+  assert.equal(port?.maximum, 65535)
+  assert.match(port?.title ?? '', /端口/)
+  assert.match(port?.description ?? '', /41744/)
 })

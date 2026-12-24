@@ -2,7 +2,13 @@
 // prompt hook and every board RPC handler. All IO arrives through `OrcaCli` and the Orca
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { IncomingMessage } from 'node:http'
 import { existsSync } from 'node:fs'
+import {
+  hostname as osHostname,
+  networkInterfaces as osNetworkInterfaces,
+  type NetworkInterfaceInfo,
+} from 'node:os'
 import { join } from 'node:path'
 import {
   BOARD_FILE_NAME,
@@ -43,10 +49,31 @@ import {
   DECISION_MARKER,
   DOWNGRADE_MARKER,
   NO_REPLY_HINT,
+  OWNER_ANSWER_MARKER,
+  OWNER_ANSWER_PROTOCOL_MARKER,
+  TASK_FLOW_VERSION,
   UNBIND_MARKER,
   normalizePathForCompare,
   snapshotSignature,
 } from './protocol.ts'
+import {
+  DEFAULT_MOBILE_WEB_PORT,
+  listMobileAddresses,
+  type InterfacesMap,
+} from './mobile-network.ts'
+import {
+  buildOwnerAnswerMessage,
+  isNeedsYouStatus,
+  normalizeAgentReadEntries,
+  normalizeDecisionItem,
+  normalizeStoredDecision,
+} from './mobile-chat.ts'
+import {
+  MobileHttpError,
+  startMobileWebServer,
+  type MobileWebHandlers,
+  type MobileWebServer,
+} from './web-server.ts'
 import {
   createExecFile,
   createOrcaCli,
@@ -77,7 +104,7 @@ import {
   type SpawnProcessFn,
 } from './agent-clis.ts'
 import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
-import { decidePromptHook, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
+import { decidePromptHook, detectOwnerAnswerPrompt, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
   applyWatchdogState,
   buildDelegationToOrchestrator,
@@ -112,6 +139,9 @@ import type {
   LaneId,
   LocalTodo,
   IssueLink,
+  MobileDecisionItem,
+  MobileDecisionQuestion,
+  MobileWebView,
   ProjectOption,
   RawBot,
   RawChat,
@@ -201,6 +231,8 @@ export const DEFAULT_SETTINGS: SettingsView = {
   watchdogAutoDispatch: true,
   watchdogAutoDelegate: true,
   watchdogStaleHours: 24,
+  enableMobileWeb: false,
+  mobileWebPort: DEFAULT_MOBILE_WEB_PORT,
 }
 
 type StoredState = {
@@ -252,6 +284,16 @@ export type RuntimeDeps = {
   platform?: NodeJS.Platform
   /** Override home for common-path probing (unit tests). */
   home?: string
+  /** Injected network-interface reader for mobile address discovery (defaults to live os.networkInterfaces). */
+  mobileInterfaces?: InterfacesMap | (() => InterfacesMap)
+  /** Injected hostname for mobile Host allow-listing (defaults to live os.hostname). */
+  mobileHostname?: string | (() => string)
+  /** Injected static asset directory for mobile web tests. */
+  mobileStaticRoot?: string
+  /** Injected remote-address seam for mobile loopback/local-only checks. */
+  mobileResolveRemoteAddress?: (request: IncomingMessage) => string | undefined
+  /** Injected logger for mobile web request/listener logs. */
+  mobileLogger?: (message: string) => void
 }
 
 /**
@@ -337,6 +379,16 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
         ? raw.watchdogAutoDelegate
         : DEFAULT_SETTINGS.watchdogAutoDelegate,
     watchdogStaleHours: clampNumber(raw.watchdogStaleHours, DEFAULT_SETTINGS.watchdogStaleHours, 1, 168),
+    enableMobileWeb:
+      typeof raw.enableMobileWeb === 'boolean'
+        ? raw.enableMobileWeb
+        : DEFAULT_SETTINGS.enableMobileWeb,
+    mobileWebPort: (() => {
+      const parsed = typeof raw.mobileWebPort === 'number' ? raw.mobileWebPort : Number(raw.mobileWebPort)
+      return Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65535
+        ? parsed
+        : DEFAULT_SETTINGS.mobileWebPort
+    })(),
   }
 }
 
@@ -1500,6 +1552,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastWatchdogScanAt: number | null = null
   let decisionSeq = 0
   let mcpServer: McpHttpServer | null = null
+  /** The singleton mobile web board listener and its reconciliation state. */
+  let mobileServer: MobileWebServer | null = null
+  let mobileWebError: string | undefined
+  let mobileWebApplied: { enabled: boolean; port: number } | null = null
+  let mobileReconcileTimer: ReturnType<typeof setTimeout> | null = null
+  let mobileReconcileChain: Promise<void> = Promise.resolve()
+  /** Per-chat in-flight send/decision locks and 30s clientRequestId dedupe cache. */
+  const mobileSendLocks = new Set<string>()
+  const mobileSendCache = new Map<
+    string,
+    { at: number; result: { requestId: string | null; delivery: string | null } }
+  >()
   let inFlight: Promise<Snapshot | null> | null = null
   /** Whether the run being shared right now was asked to bypass the Git/avatar caches. */
   let inFlightFresh = false
@@ -2520,6 +2584,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       settings,
       statusBar: graph.statusBar,
       watchdog: watchdogNowView(),
+      mobileWeb: mobileWebView(),
       warnings: snapshotWarnings(),
     })
   }
@@ -3582,6 +3647,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       settings,
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: watchdogNowView(),
+      mobileWeb: mobileWebView(),
       warnings: snapshotWarnings(),
     }
   }
@@ -4977,8 +5043,616 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   // --- registrations -----------------------------------------------------------------------
 
+  const requestHandlers = new Map<string, (input: unknown, context: unknown) => unknown>()
   const handle = (name: string, handler: (input: never, context: never) => unknown): void => {
-    disposables.push(orca.panels.handle(name as never, handler as never))
+    const wrapped = (input: unknown, context: unknown): unknown => handler(input as never, context as never)
+    requestHandlers.set(name, wrapped)
+    disposables.push(orca.panels.handle(name as never, wrapped as never))
+  }
+  /** Reusable dispatch for the mobile HTTP layer: the exact same panel handlers, no behavior drift. */
+  const invoke = async (name: string, input?: unknown): Promise<unknown> => {
+    const handler = requestHandlers.get(name)
+    if (!handler) throw Object.assign(new Error(`未知请求：${name}`), { code: 'unknown_method' })
+    return await handler(input, undefined)
+  }
+
+  const objectRecord = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {}
+
+  const MOBILE_SEND_DEDUPE_MS = 30_000
+  const MOBILE_RECONCILE_DEBOUNCE_MS = 50
+
+  const currentMobileInterfaces = (): InterfacesMap => {
+    const injected =
+      typeof deps.mobileInterfaces === 'function' ? deps.mobileInterfaces() : deps.mobileInterfaces
+    return injected ?? osNetworkInterfaces()
+  }
+
+  const currentMobileHostname = (): string => {
+    const injected =
+      typeof deps.mobileHostname === 'function' ? deps.mobileHostname() : deps.mobileHostname
+    return injected ?? osHostname()
+  }
+
+  const mobileWebView = (): MobileWebView => {
+    const port = mobileServer?.port ?? null
+    const addresses = port !== null ? listMobileAddresses(currentMobileInterfaces(), port) : []
+    return {
+      enabled: settings.enableMobileWeb === true,
+      listening: port !== null,
+      port,
+      configuredPort: settings.mobileWebPort,
+      ...(mobileWebError ? { error: mobileWebError } : {}),
+      addresses,
+    }
+  }
+
+  type MobileChatInfo = {
+    chatId: string
+    title: string
+    botId: string | null
+    botName: string
+    closed: boolean
+  }
+
+  const findMobileChat = (snapshot: Snapshot | null, chatId: string): MobileChatInfo | null => {
+    const raw = (chatId ?? '').trim()
+    const wanted = normalizeSessionId(raw) ?? raw.toLowerCase()
+    if (!wanted) return null
+    const matches = (candidate: string | null | undefined): boolean =>
+      (normalizeSessionId(candidate) ?? (candidate ?? '').trim().toLowerCase()) === wanted
+    const botNameOf = (botId: string | null, botName?: string | null): string => {
+      if (botName && botName.trim().length > 0) return botName.trim()
+      if (botId) {
+        const fromSnapshot = snapshot?.bots.find((bot) => bot.id === botId)
+        if (fromSnapshot) return fromSnapshot.name
+      }
+      for (const [id, chats] of Object.entries(lastChatsByBot)) {
+        if (!chats.some((chat) => matches(chat.id))) continue
+        const fromSnapshot = snapshot?.bots.find((bot) => bot.id === id)
+        return fromSnapshot?.name ?? id
+      }
+      return botId ?? ''
+    }
+    const fromNode = (node: {
+      chatId: string
+      chatTitle?: string
+      botId?: string | null
+      botName?: string | null
+      closed?: boolean
+    }): MobileChatInfo => ({
+      chatId: node.chatId,
+      title: node.chatTitle || node.chatId,
+      botId: node.botId ?? null,
+      botName: botNameOf(node.botId ?? null, node.botName ?? null),
+      closed: node.closed === true || chatIsClosed(node.chatId),
+    })
+    for (const node of snapshot?.tree?.nodes ?? []) {
+      if (matches(node.chatId)) return fromNode(node)
+    }
+    const session = snapshot?.sessions.find((entry) => matches(entry.chatId))
+    if (session) {
+      return {
+        chatId: session.chatId,
+        title: session.title || session.chatId,
+        botId: session.botId,
+        botName: botNameOf(session.botId, session.botName),
+        closed: session.closed === true || chatIsClosed(session.chatId),
+      }
+    }
+    const card = snapshot?.cards.find((entry) => matches(entry.orchestratorChatId))
+    if (card) {
+      const root = lastTrees.get(card.cardId)?.root
+      const botId = card.orchestratorBotId ?? root?.botId ?? null
+      return {
+        chatId: card.orchestratorChatId,
+        title: card.title || card.orchestratorChatId,
+        botId,
+        botName: botNameOf(botId, root?.botName ?? null),
+        closed: chatIsClosed(card.orchestratorChatId),
+      }
+    }
+    for (const tree of lastTrees.values()) {
+      for (const node of tree.nodes ?? []) {
+        if (matches(node.chatId)) return fromNode(node)
+      }
+    }
+    return null
+  }
+
+  const requireMobileChat = async (
+    chatId: string,
+    errorCode = 'chat_not_found',
+  ): Promise<{ snapshot: Snapshot; info: MobileChatInfo }> => {
+    const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+    const info = findMobileChat(snapshot, chatId)
+    if (!info) throw new MobileHttpError(404, errorCode, '找不到该会话')
+    return { snapshot, info }
+  }
+
+  const mobileBotIdForChat = (info: MobileChatInfo): string | null => {
+    if (info.botId) return info.botId
+    const wanted = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
+    for (const [botId, chats] of Object.entries(lastChatsByBot)) {
+      if (chats.some((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)) {
+        return botId
+      }
+    }
+    return null
+  }
+
+  const mobileGetChatMessages = async (input: { chatId: string; limit: number }): Promise<unknown> => {
+    const { info } = await requireMobileChat(input.chatId)
+    const client = getCli()
+    if (typeof client.agentRead !== 'function') {
+      throw new MobileHttpError(502, 'agent_read_unavailable', '当前 Orca 版本不支持读取会话消息')
+    }
+    const read = await client.agentRead(info.chatId, input.limit)
+    if (!read.ok) {
+      throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read.error ?? '未知错误'}`)
+    }
+    return {
+      chatId: info.chatId,
+      closed: info.closed,
+      chatTitle: info.title,
+      botName: info.botName,
+      state: read.state ?? null,
+      limited: read.limited === true,
+      entries: normalizeAgentReadEntries(read.entries),
+    }
+  }
+
+  const mobileSendChatMessage = async (input: {
+    chatId: string
+    text: unknown
+    clientRequestId?: unknown
+  }): Promise<unknown> => {
+    if (typeof input.text !== 'string' || input.text.trim().length === 0) {
+      throw new MobileHttpError(400, 'invalid_text', '消息内容不能为空')
+    }
+    if (input.text.length > 8000) {
+      throw new MobileHttpError(400, 'invalid_text', '消息内容过长（最多 8000 字）')
+    }
+    if (
+      input.text
+        .split(/\r?\n/)
+        .some((line) => line.includes(OWNER_ANSWER_MARKER) || line.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+    ) {
+      throw new MobileHttpError(400, 'reserved_marker', '消息不能包含 Task Flow 保留的拍板标记')
+    }
+    const { info } = await requireMobileChat(input.chatId)
+    if (info.closed) {
+      throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
+    }
+    const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
+    const clientRequestId =
+      typeof input.clientRequestId === 'string' ? input.clientRequestId.trim().slice(0, 128) : ''
+    const cacheKey = clientRequestId.length > 0 ? `${normalizedChat}:${clientRequestId}` : ''
+    const at = now()
+    if (cacheKey) {
+      for (const [key, entry] of mobileSendCache) {
+        if (at - entry.at > MOBILE_SEND_DEDUPE_MS) mobileSendCache.delete(key)
+      }
+      const cached = mobileSendCache.get(cacheKey)
+      if (cached && at - cached.at <= MOBILE_SEND_DEDUPE_MS) {
+        return { ok: true, ...cached.result }
+      }
+    }
+    if (mobileSendLocks.has(normalizedChat)) {
+      throw new MobileHttpError(409, 'send_in_flight', '该会话正在发送消息，请稍候')
+    }
+    mobileSendLocks.add(normalizedChat)
+    try {
+      const client = getCli()
+      if (typeof client.agentSend !== 'function') {
+        throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
+      }
+      const sent = await client.agentSend(info.chatId, input.text)
+      if (!sent.ok) {
+        throw new MobileHttpError(502, 'send_failed', `发送消息失败：${sent.error ?? '未知错误'}`)
+      }
+      const result = { requestId: sent.requestId ?? null, delivery: sent.delivery ?? null }
+      if (cacheKey) {
+        mobileSendCache.set(cacheKey, { at: now(), result })
+        while (mobileSendCache.size > 200) {
+          const oldest = mobileSendCache.keys().next().value as string | undefined
+          if (oldest === undefined) break
+          mobileSendCache.delete(oldest)
+        }
+      }
+      return { ok: true, ...result }
+    } finally {
+      mobileSendLocks.delete(normalizedChat)
+    }
+  }
+
+  const mobileGetChatDecision = async (input: { chatId: string }): Promise<unknown> => {
+    const { info } = await requireMobileChat(input.chatId)
+    const wanted = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
+    const botId = mobileBotIdForChat(info)
+    let items: MobileDecisionItem[] = []
+    if (botId) {
+      const client = getCli()
+      if (typeof client.botItems !== 'function') {
+        throw new MobileHttpError(502, 'items_unavailable', '当前 Orca 版本不支持读取拍板项')
+      }
+      const rawItems = await client.botItems(botId, { all: true })
+      if (client.botItemsFailedBots?.().has(botId)) {
+        throw new MobileHttpError(502, 'items_failed', '读取待拍板项失败，请稍后重试')
+      }
+      items = rawItems
+        .filter((item) => {
+          const itemChat = normalizeSessionId(item.chat?.id)
+          if (itemChat !== wanted) return false
+          return isNeedsYouStatus(item.status) || Boolean(item.question)
+        })
+        .map((item) => normalizeDecisionItem(item))
+        .sort((left, right) => left.number - right.number)
+    }
+    const storedDecisions = stored.decisions
+      .filter((decision) => {
+        if (decision.status !== 'open') return false
+        const sessionId = normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()
+        const targetId = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
+        return sessionId === wanted || targetId === wanted
+      })
+      .map((decision) => normalizeStoredDecision(decision))
+    return { chatId: info.chatId, items, storedDecisions }
+  }
+
+  const mobileAnswerChatDecision = async (input: {
+    chatId: string
+    body: unknown
+  }): Promise<unknown> => {
+    const record = objectRecord(input.body)
+    const rawItemNumber = record.itemNumber
+    let itemNumber: number | null = null
+    if (rawItemNumber !== undefined && rawItemNumber !== null && rawItemNumber !== '') {
+      const parsedItemNumber = Number(rawItemNumber)
+      if (!Number.isInteger(parsedItemNumber) || parsedItemNumber < 0) {
+        throw new MobileHttpError(400, 'invalid_answers', '拍板项编号无效')
+      }
+      if (parsedItemNumber > 0) itemNumber = parsedItemNumber
+    }
+    const decisionId =
+      typeof record.decisionId === 'string' && record.decisionId.trim().length > 0
+        ? record.decisionId.trim().slice(0, 128)
+        : undefined
+    let itemVersion = 0
+    if (itemNumber !== null) {
+      const parsedVersion = Number(record.itemVersion)
+      if (!Number.isInteger(parsedVersion) || parsedVersion < 0) {
+        throw new MobileHttpError(400, 'invalid_answers', '拍板项版本无效')
+      }
+      itemVersion = parsedVersion
+    } else if (!decisionId) {
+      throw new MobileHttpError(400, 'invalid_answers', '缺少 decisionId')
+    }
+    if (!Array.isArray(record.answers) || record.answers.length === 0) {
+      throw new MobileHttpError(400, 'invalid_answers', '请选择拍板选项')
+    }
+    const answers: { questionIndex: number; optionIndexes: number[]; text?: string }[] = []
+    for (const rawEntry of record.answers) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        throw new MobileHttpError(400, 'invalid_answers', '拍板选项参数无效')
+      }
+      const entry = rawEntry as Record<string, unknown>
+      const questionIndex = Number(entry.questionIndex)
+      if (!Number.isInteger(questionIndex) || questionIndex < 0) {
+        throw new MobileHttpError(400, 'invalid_answers', '问题编号无效')
+      }
+      if (entry.optionIndexes !== undefined && !Array.isArray(entry.optionIndexes)) {
+        throw new MobileHttpError(400, 'invalid_answers', '选项编号无效')
+      }
+      const optionIndexes: number[] = []
+      for (const rawIndex of Array.isArray(entry.optionIndexes) ? entry.optionIndexes : []) {
+        const optionIndex = Number(rawIndex)
+        if (!Number.isInteger(optionIndex) || optionIndex < 0) {
+          throw new MobileHttpError(400, 'invalid_answers', '选项编号无效')
+        }
+        if (optionIndexes.includes(optionIndex)) {
+          throw new MobileHttpError(400, 'invalid_answers', '选项编号重复')
+        }
+        optionIndexes.push(optionIndex)
+      }
+      let text: string | undefined
+      if (entry.text !== undefined && entry.text !== null) {
+        if (typeof entry.text !== 'string') {
+          throw new MobileHttpError(400, 'invalid_answers', '补充说明必须是文本')
+        }
+        const trimmed = entry.text.trim()
+        if (trimmed.length > 2000) {
+          throw new MobileHttpError(400, 'invalid_answers', '补充说明过长（最多 2000 字）')
+        }
+        if (trimmed.length > 0) text = trimmed
+      }
+      if (optionIndexes.length === 0 && text === undefined) {
+        throw new MobileHttpError(400, 'invalid_answers', '每个问题至少选择一个选项或填写补充说明')
+      }
+      answers.push({ questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
+    }
+    const { info } = await requireMobileChat(
+      input.chatId,
+      itemNumber !== null ? 'item_not_found' : 'chat_not_found',
+    )
+    if (info.closed) {
+      throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
+    }
+    const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
+    if (mobileSendLocks.has(normalizedChat)) {
+      throw new MobileHttpError(409, 'send_in_flight', '该会话正在发送消息，请稍候')
+    }
+    mobileSendLocks.add(normalizedChat)
+    try {
+      const validateAnswers = (decisions: MobileDecisionQuestion[]): void => {
+        for (const answer of answers) {
+          if (decisions.length === 0) {
+            if (answer.questionIndex !== 0) {
+              throw new MobileHttpError(400, 'invalid_answers', '问题编号超出范围')
+            }
+            if (answer.optionIndexes.length > 0) {
+              throw new MobileHttpError(400, 'invalid_answers', '该问题没有可选项')
+            }
+            continue
+          }
+          const question: MobileDecisionQuestion | undefined = decisions[answer.questionIndex]
+          if (!question) throw new MobileHttpError(400, 'invalid_answers', '问题编号超出范围')
+          if (answer.optionIndexes.length > 0) {
+            if (!question.multi && answer.optionIndexes.length > 1) {
+              throw new MobileHttpError(400, 'invalid_answers', '该问题为单选，不能选择多个选项')
+            }
+            for (const optionIndex of answer.optionIndexes) {
+              if (!question.options[optionIndex]) {
+                throw new MobileHttpError(400, 'invalid_answers', '选项编号超出范围')
+              }
+            }
+          }
+        }
+      }
+      const client = getCli()
+      if (itemNumber !== null) {
+        if (typeof client.botItems !== 'function') {
+          throw new MobileHttpError(502, 'items_unavailable', '当前 Orca 版本不支持读取拍板项')
+        }
+        const botId = mobileBotIdForChat(info)
+        if (!botId) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
+        const rawItems = await client.botItems(botId, { all: true })
+        if (client.botItemsFailedBots?.().has(botId)) {
+          throw new MobileHttpError(502, 'items_failed', '读取待拍板项失败，请稍后重试')
+        }
+        const item = rawItems.find((candidate) => {
+          const itemChat = normalizeSessionId(candidate.chat?.id)
+          if (itemChat !== normalizedChat) return false
+          const number = typeof candidate.number === 'number' ? Math.trunc(candidate.number) : 0
+          return number === itemNumber
+        })
+        if (!item) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
+        if (!isNeedsYouStatus(item.status)) {
+          throw new MobileHttpError(409, 'item_changed', '该拍板项状态已变化，请刷新后重试')
+        }
+        const normalizedItem = normalizeDecisionItem(item)
+        if (normalizedItem.version !== itemVersion) {
+          throw new MobileHttpError(409, 'item_changed', '该拍板项版本已变化，请刷新后重试')
+        }
+        const decisions = normalizedItem.question?.decisions ?? []
+        validateAnswers(decisions)
+        if (typeof client.agentSend !== 'function') {
+          throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
+        }
+        const message = buildOwnerAnswerMessage({
+          chatId: info.chatId,
+          itemNumber,
+          itemVersion,
+          itemTitle: normalizedItem.title,
+          ...(decisionId ? { decisionId } : {}),
+          questions: decisions,
+          answers,
+        })
+        const sent = await client.agentSend(info.chatId, message)
+        if (!sent.ok) {
+          throw new MobileHttpError(502, 'send_failed', `发送拍板答复失败：${sent.error ?? '未知错误'}`)
+        }
+        return {
+          ok: true,
+          requestId: sent.requestId ?? null,
+          itemNumber,
+          ...(decisionId ? { decisionId } : {}),
+          sentAt: now(),
+        }
+      }
+      const decision = stored.decisions.find((candidate) => {
+        if (candidate.status !== 'open' || candidate.decisionId !== decisionId) return false
+        const sessionId = normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()
+        const targetId = normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()
+        return sessionId === normalizedChat || targetId === normalizedChat
+      })
+      if (!decision) throw new MobileHttpError(404, 'decision_not_found', '找不到该待确认记录')
+      const storedQuestion: MobileDecisionQuestion = {
+        question: decision.ask,
+        options: decision.options.map((option) => ({
+          label: option.label,
+          ...(option.detail ? { detail: option.detail } : {}),
+        })),
+        ...(decision.multi === true ? { multi: true } : {}),
+      }
+      validateAnswers([storedQuestion])
+      if (typeof client.agentSend !== 'function') {
+        throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
+      }
+      const message = buildOwnerAnswerMessage({
+        chatId: info.chatId,
+        decisionId: decision.decisionId,
+        questions: [storedQuestion],
+        answers,
+      })
+      const sent = await client.agentSend(info.chatId, message)
+      if (!sent.ok) {
+        throw new MobileHttpError(502, 'send_failed', `发送拍板答复失败：${sent.error ?? '未知错误'}`)
+      }
+      return {
+        ok: true,
+        requestId: sent.requestId ?? null,
+        itemNumber: null,
+        decisionId: decision.decisionId,
+        sentAt: now(),
+      }
+    } finally {
+      mobileSendLocks.delete(normalizedChat)
+    }
+  }
+
+  const mobileWebHandlers = (): MobileWebHandlers => ({
+    getSnapshot: (input) => invoke('taskflow.getSnapshot', input),
+    heartbeat: () => invoke('taskflow.heartbeat', undefined),
+    getAvatar: (input) => invoke('taskflow.getAvatar', input),
+    getChatMessages: (input) => mobileGetChatMessages(input),
+    sendChatMessage: (input) => mobileSendChatMessage(input),
+    getChatDecision: (input) => mobileGetChatDecision(input),
+    answerChatDecision: (input) => mobileAnswerChatDecision(input),
+    listIssues: (input) => invoke('taskflow.listIssues', input),
+    dispatchIssue: (body) => invoke('taskflow.dispatchIssue', body),
+    createTodo: (body) => invoke('taskflow.createTodo', body),
+    updateTodo: ({ id, body }) => invoke('taskflow.updateTodo', { ...objectRecord(body), id }),
+    deleteTodo: ({ id }) => invoke('taskflow.deleteTodo', { id }),
+    startTodo: ({ id }) => invoke('taskflow.startTodo', { id }),
+    moveCard: ({ cardId, toLane }) => invoke('taskflow.moveCard', { cardId, toLane }),
+    inspectCleanup: ({ cardId }) => invoke('taskflow.inspectCleanup', { cardId }),
+    executeCleanup: ({ cardId, body }) => invoke('taskflow.executeCleanup', { ...objectRecord(body), cardId }),
+    retryCloseChats: ({ cardId }) => invoke('taskflow.retryCloseChats', { cardId }),
+    archiveCard: ({ cardId, archived }) => invoke('taskflow.archiveCard', { cardId, archived }),
+    getWatchdog: () => watchdogNowView(),
+    runWatchdogNow: () => invoke('taskflow.runWatchdogNow', undefined),
+    triggerWatchdogAction: ({ alertId }) => invoke('taskflow.triggerWatchdogAction', { alertId }),
+    delegateWatchdog: ({ alertId }) => invoke('taskflow.delegateWatchdogToOrchestrator', { alertId }),
+    ignoreWatchdogAlert: (body) => invoke('taskflow.ignoreWatchdogAlert', body),
+    restoreWatchdogIgnored: ({ alertId }) =>
+      invoke('taskflow.restoreWatchdogIgnored', { alertId }),
+    getSettings: () => settings,
+    saveSettings: (body) => invoke('taskflow.saveSettings', body),
+    listAgentClis: (input) => invoke('taskflow.listAgentClis', input),
+    runAgentCliAction: (body) => invoke('taskflow.runAgentCliAction', body),
+    cancelAgentCliAction: (body) => invoke('taskflow.cancelAgentCliAction', body),
+    openBoard: () => invoke('taskflow.openBoard', undefined),
+    openNode: (body) => invoke('taskflow.openNode', body),
+    focusNode: (body) => invoke('taskflow.focusNode', body),
+    selectChat: (body) => invoke('taskflow.selectChat', { chatId: objectRecord(body).chatId ?? null }),
+  })
+
+  const closeMobileServer = async (): Promise<void> => {
+    const server = mobileServer
+    mobileServer = null
+    if (!server) return
+    try {
+      await server.close()
+    } catch (error) {
+      orca.log(`task-flow: 关闭手机网页版看板失败：${String(error)}`)
+    }
+  }
+
+  const notifyMobileWeb = async (title: string, body: string): Promise<void> => {
+    await orca.host
+      .call('notifications.show', { title, body })
+      .catch((error) => {
+        orca.log(`task-flow: 手机网页版看板通知未能送达：${String(error)}`)
+      })
+  }
+
+  /** Serialized listener reconciliation: start/rebind/stop only when settings actually moved. */
+  const reconcileMobileWeb = async (): Promise<void> => {
+    if (disposed) return
+    const desired = {
+      enabled: settings.enableMobileWeb === true,
+      port: settings.mobileWebPort,
+    }
+    const previous = mobileWebApplied
+    const settled =
+      previous !== null && previous.enabled === desired.enabled && previous.port === desired.port
+    // A failed start leaves `previous === desired` with no listener; never let that short-circuit
+    // block a later save/onDidChange retry from binding the port again.
+    if (settled && !(desired.enabled && !mobileServer)) {
+      if (!desired.enabled && mobileServer) await closeMobileServer()
+      return
+    }
+    if (!desired.enabled) {
+      const wasEnabled = previous?.enabled === true
+      const hadState = previous !== null || mobileServer !== null || mobileWebError !== undefined
+      await closeMobileServer()
+      mobileWebError = undefined
+      mobileWebApplied = { ...desired }
+      if (wasEnabled) {
+        await notifyMobileWeb('手机网页版看板已关闭', '已停止监听并释放端口')
+        if (!disposed) void refresh(false, { bypassGap: true })
+      } else if (hadState && previous !== null) {
+        if (!disposed) void refresh(false, { bypassGap: true })
+      }
+      return
+    }
+    const wasEnabled = previous?.enabled === true
+    if (mobileServer) await closeMobileServer()
+    mobileWebError = undefined
+    try {
+      const server = await startMobileWebServer({
+        port: desired.port,
+        handlers: mobileWebHandlers(),
+        version: TASK_FLOW_VERSION,
+        interfaces: () => currentMobileInterfaces(),
+        hostname: () => currentMobileHostname(),
+        ...(deps.mobileStaticRoot ? { staticRoot: deps.mobileStaticRoot } : {}),
+        ...(deps.mobileResolveRemoteAddress
+          ? { resolveRemoteAddress: deps.mobileResolveRemoteAddress }
+          : {}),
+        logger: deps.mobileLogger ?? ((message) => orca.log(message)),
+      })
+      if (disposed) {
+        await server.close()
+        return
+      }
+      mobileServer = server
+      mobileWebApplied = { ...desired }
+      if (!wasEnabled) {
+        const addresses = listMobileAddresses(currentMobileInterfaces(), server.port)
+        if (addresses.length > 0) {
+          await notifyMobileWeb('手机网页版看板已开启', `访问地址：${addresses[0]!.url}`)
+        } else {
+          await notifyMobileWeb('手机网页版看板已开启', '未检测到可用局域网或 Tailscale 地址，请检查网络')
+        }
+      }
+    } catch (error) {
+      mobileServer = null
+      mobileWebError = error instanceof Error ? error.message : String(error)
+      mobileWebApplied = { ...desired }
+      orca.log(`task-flow: 手机网页版看板未启动（${mobileWebError}）`)
+    }
+    if (!disposed) void refresh(false, { bypassGap: true })
+  }
+
+  const enqueueMobileWebReconcile = (): Promise<void> => {
+    mobileReconcileChain = mobileReconcileChain
+      .then(() => reconcileMobileWeb())
+      .catch((error) => {
+        orca.log(`task-flow: 手机网页版看板协调失败：${String(error)}`)
+      })
+    return mobileReconcileChain
+  }
+
+  const scheduleMobileWebReconcile = (): void => {
+    if (disposed) return
+    if (mobileReconcileTimer) clearTimeout(mobileReconcileTimer)
+    mobileReconcileTimer = setTimeout(() => {
+      mobileReconcileTimer = null
+      void enqueueMobileWebReconcile()
+    }, MOBILE_RECONCILE_DEBOUNCE_MS)
+    ;(mobileReconcileTimer as { unref?: () => void }).unref?.()
+  }
+
+  const flushMobileWebReconcile = async (): Promise<void> => {
+    if (mobileReconcileTimer) {
+      clearTimeout(mobileReconcileTimer)
+      mobileReconcileTimer = null
+    }
+    await enqueueMobileWebReconcile()
   }
 
   disposables.push(
@@ -5056,6 +5730,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // A sidebar-visibility toggle must show up at once; the cache dedupes a concurrent onDidChange sync.
     if (changed.includes('showBoardProjectInSidebar')) await syncBoardProjectVisibility()
     scheduleWatchdog()
+    const mobileTouched =
+      changed.includes('enableMobileWeb') ||
+      changed.includes('mobileWebPort') ||
+      Boolean(input && ('enableMobileWeb' in input || 'mobileWebPort' in input))
+    if (mobileTouched) await flushMobileWebReconcile()
+    else scheduleMobileWebReconcile()
     // A saved configuration is an explicit instruction: rebuild with fresh faces and Git state.
     const snapshot = await refresh(true)
     return {
@@ -6076,7 +6756,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // make it police itself and drop its own replies (or answer a downstream `handoff` as if it
         // were the dispatched worker). A downstream (status)/(reply) report still gets a concise
         // three-state reminder so the orchestrator records this session accurately.
-        if (isOrchestratorOwnTerminal(event.terminalId)) {
+        const ownerAnswerNeedsBlock =
+          detectOwnerAnswerPrompt(event.prompt) !== null &&
+          !event.prompt.includes(OWNER_ANSWER_PROTOCOL_MARKER)
+        if (isOrchestratorOwnTerminal(event.terminalId) && !ownerAnswerNeedsBlock) {
           if (
             settings.enablePromptProtocolHook &&
             event.inputKind === 'orchestration' &&
@@ -6186,6 +6869,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           void syncBoardProjectVisibility()
         }
         scheduleWatchdog()
+        scheduleMobileWebReconcile()
         // The new configuration decides the Bot faces and the Git probes: never serve the old caches.
         return refresh(true)
       })
@@ -6195,6 +6879,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   void (async () => {
     await loadStored()
     await loadSettings()
+    await reconcileMobileWeb()
     // Startup is「board active」for a short while (the first-install board is opening), so an early
     // agent event is never wrongly suppressed as a background heartbeat.
     lastBoardRequestAt = now()
@@ -6238,10 +6923,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (debounceTimer) clearTimeout(debounceTimer)
       if (gapTimer) clearTimeout(gapTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
+      if (mobileReconcileTimer) clearTimeout(mobileReconcileTimer)
       timer = null
       debounceTimer = null
       gapTimer = null
       watchdogTimer = null
+      mobileReconcileTimer = null
+      void mobileReconcileChain
+        .catch(() => undefined)
+        .finally(() => closeMobileServer())
+      void closeMobileServer()
+      mobileSendLocks.clear()
+      mobileSendCache.clear()
       // Stop the first-install registration poll: clear its pending timer and wake its loop to exit.
       if (boardPollTimer) clearTimeout(boardPollTimer)
       boardPollTimer = null

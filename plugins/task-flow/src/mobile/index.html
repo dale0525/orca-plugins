@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0d1015" id="theme-color-meta" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Task Flow" />
+    <title>Task Flow · 移动看板</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="disconnect-bar" class="disconnect-bar" role="status" aria-live="polite" hidden></div>
+    <div id="app" class="app-shell">
+      <header id="app-header" class="app-header"></header>
+      <main id="view-root" class="view-root" tabindex="-1"></main>
+      <footer id="detail-footer" class="detail-footer" hidden></footer>
+    </div>
+    <div id="drawer-root"></div>
+    <div id="modal-root"></div>
+    <div id="toast-root" aria-live="polite"></div>
+    <noscript><p class="noscript">需要启用 JavaScript 才能使用 Task Flow 手机网页版看板。</p></noscript>
+  </body>
+</html>

@@ -1,0 +1,224 @@
+{
+  "name": "task-flow-mobile-disconnected",
+  "description": "手机网页版断连与恢复（暗色 390×844）：scenario=disconnected-recover 首屏在线渲染，两次 heartbeat 失败后断连条出现、FAB 与卡片收尾写按钮均 disabled（read 记录属性）且不触发写请求，mock 恢复在线后自动重连刷新、断连条消失、写按钮恢复并成功打开新建待办弹窗；无横向溢出/无 console 报错。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开可恢复断连场景（先在线后断连再恢复）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=disconnected-recover",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": "#view-root"
+      }
+    },
+    {
+      "name": "等待首屏快照与写入口渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "初始在线：5 泳道 Tab 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tabs"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "初始在线：FAB 写入口可用",
+      "action": "assert",
+      "expect": {
+        "visible": ".fab:not([disabled])"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录初始断连条（应隐藏）",
+      "action": "read",
+      "target": "#disconnect-bar",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待两次 heartbeat 失败进入断连态",
+      "action": "wait",
+      "ms": 10000,
+      "screenshot": "none"
+    },
+    {
+      "name": "断连状态条可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#disconnect-bar"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "断连状态条文案精确",
+      "action": "assert",
+      "expect": {
+        "text": "与电脑 Orca 连接中断，正在重连…"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "断连时 FAB 写按钮 disabled",
+      "action": "assert",
+      "expect": {
+        "visible": ".fab[disabled]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "断连时卡片收尾写按钮 disabled",
+      "action": "assert",
+      "expect": {
+        "visible": "article.card [data-action=\"finish-card\"][disabled]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录断连时 FAB 的 disabled 属性",
+      "action": "read",
+      "target": ".fab",
+      "screenshot": "none"
+    },
+    {
+      "name": "记录断连时收尾按钮的 disabled 属性",
+      "action": "read",
+      "target": "article.card[data-card-id=\"chat-root\"] [data-action=\"finish-card\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "断连时切换到待办泳道检查待办写按钮",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"unassigned\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待待办泳道渲染",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "断连时待办开始按钮 disabled",
+      "action": "assert",
+      "expect": {
+        "visible": ".card [data-action=\"start-todo\"][disabled]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "断连时待办编辑按钮 disabled",
+      "action": "assert",
+      "expect": {
+        "visible": ".card [data-action=\"edit-todo\"][disabled]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "断连时待办删除按钮 disabled",
+      "action": "assert",
+      "expect": {
+        "visible": ".card [data-action=\"delete-todo\"][disabled]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录断连时待办开始按钮的 disabled 属性",
+      "action": "read",
+      "target": ".card[data-card-id=\"todo-pkce\"] [data-action=\"start-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "断连态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "等待 mock 恢复在线并自动重连刷新",
+      "action": "wait",
+      "ms": 3000,
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复后 FAB 写按钮重新可用",
+      "action": "assert",
+      "expect": {
+        "visible": ".fab:not([disabled])"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "恢复后看板泳道仍完整",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tabs"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "自动重连成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已重新连接电脑 Orca"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "记录恢复后断连条（应隐藏）",
+      "action": "read",
+      "target": "#disconnect-bar",
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复后点击 FAB 验证写操作恢复",
+      "action": "click",
+      "target": ".fab",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待新建待办弹窗",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复后写操作可打开新建待办",
+      "action": "assert",
+      "expect": {
+        "text": "新建待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复后写弹窗截图",
+      "action": "assert",
+      "expect": {
+        "visible": ".modal"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "恢复后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

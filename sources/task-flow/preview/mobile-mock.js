@@ -1,0 +1,1683 @@
+/* Preview-only mobile mock API. Injected by sources/task-flow/preview/server.mjs into /mobile/.
+   It intercepts same-origin /api/* requests and implements the full Wave 2 HTTP contract against
+   an in-memory state machine, so every mobile interaction can be verified in a real browser without
+   touching the plugin runtime. Never shipped inside plugins/task-flow/. */
+;(function () {
+  const params = new URLSearchParams(location.search)
+  const scenario = params.get('scenario') || 'default'
+  const themeParam = params.get('theme')
+  if (themeParam === 'light' || themeParam === 'dark') {
+    document.documentElement.classList.toggle('dark', themeParam === 'dark')
+    document.documentElement.dataset.theme = themeParam
+  }
+
+  const realFetch = window.fetch.bind(window)
+  const NOW = Date.now()
+  const MINUTE = 60_000
+  const HOUR = 60 * MINUTE
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  let version = 0
+  let disconnected = scenario === 'disconnected'
+  // `disconnected-recover` starts connected so the board (and its write controls) renders, drops
+  // offline after 1.2s long enough for two heartbeat failures, then comes back online. That lets a
+  // replay prove both the disabled write controls and the automatic reconnect refresh.
+  if (scenario === 'disconnected-recover') {
+    disconnected = false
+    setTimeout(() => {
+      disconnected = true
+    }, 1200)
+    setTimeout(() => {
+      disconnected = false
+      bump()
+    }, 11500)
+  }
+  function bump() {
+    version += 1
+  }
+
+  function json(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+    })
+  }
+
+  function initials(value, tone) {
+    return { kind: 'initials', value, tone: tone || 'tone-0' }
+  }
+  function botAvatar(botId, value, tone) {
+    return { kind: 'botAvatar', botId, fingerprint: 'fp-' + botId, fallbackInitials: value, fallbackTone: tone || 'tone-0' }
+  }
+  function worker(agent, model, state, elapsedMs, active, chatId) {
+    return {
+      dispatchId: `ctx-${agent}-${Math.round(elapsedMs / 1000)}`,
+      agent,
+      model,
+      state,
+      active,
+      elapsedMs,
+      terminalId: `term-${agent}`,
+      chatId: chatId || null,
+    }
+  }
+  function todo(id, title, description, minutesAgo, targetBot, project) {
+    const entry = {
+      id,
+      title,
+      description,
+      createdAt: NOW - minutesAgo * MINUTE,
+      updatedAt: NOW - minutesAgo * MINUTE,
+    }
+    if (targetBot) entry.targetBot = targetBot
+    if (project) entry.project = project
+    return entry
+  }
+  function participant(patch) {
+    return {
+      botId: null,
+      botName: '',
+      chatId: '',
+      avatar: initials('?'),
+      status: 'working',
+      isActiveFocus: false,
+      isDelivered: false,
+      activityText: '',
+      activeWorkerCount: 0,
+      ...patch,
+    }
+  }
+  function card(patch) {
+    return {
+      cardId: 'chat-root',
+      orchestratorChatId: 'chat-root',
+      orchestratorBotId: 'bot-orchestrator',
+      avatar: initials('OR', 'tone-0'),
+      title: '未命名任务',
+      lane: 'unassigned',
+      subStatus: '待分配',
+      activityText: '',
+      targetBots: [],
+      participants: [],
+      waitingSince: null,
+      projects: [],
+      branches: [],
+      activeWorkerCount: 0,
+      workers: [],
+      confirmSummary: '',
+      cleanupState: 'idle',
+      cleanupMessage: null,
+      driftAlerts: [],
+      archived: false,
+      updatedAt: NOW - 18 * MINUTE,
+      embeddedNodes: [],
+      ...patch,
+    }
+  }
+  function todoCard(entry) {
+    return card({
+      cardId: entry.id,
+      orchestratorChatId: entry.id,
+      orchestratorBotId: null,
+      avatar: initials(String(entry.title || '待办').slice(0, 2), 'tone-0'),
+      title: entry.title,
+      lane: 'unassigned',
+      subStatus: entry.starting ? '创建编排会话中…' : '待分配',
+      activityText: entry.description || '',
+      projects: entry.project && entry.project.name ? [entry.project.name] : [],
+      branches: [],
+      updatedAt: entry.updatedAt,
+      todo: entry,
+    })
+  }
+
+  const projects = [
+    { id: 'repo-acme-web', name: 'acme/webapp', path: '/workspace/acme-webapp', kind: 'git' },
+    { id: 'repo-acme-cli', name: 'acme/cli-core', path: '/workspace/acme-cli', kind: 'git' },
+    { id: 'repo-taskflow', name: 'taskflow-ide', path: '/workspace/taskflow', kind: 'folder' },
+  ]
+  const bots = [
+    { id: 'bot-orchestrator', name: '编排 Bot', agent: 'pi' },
+    { id: 'bot-pm', name: 'Coordinator Bot', agent: 'pi' },
+    { id: 'bot-research', name: '调研专家', agent: 'pi' },
+    { id: 'bot-api', name: '接口工程师', agent: 'pi' },
+    { id: 'bot-review', name: '审核助手', agent: 'codex' },
+    { id: 'bot-ux', name: 'UX Bot', agent: 'codex' },
+    { id: 'bot-fe', name: '前端工程师', agent: 'codex' },
+    { id: 'bot-qa', name: '测试工程师', agent: 'pi' },
+    { id: 'bot-closeout', name: '收尾专家', agent: 'pi' },
+  ]
+  const settings = {
+    orchestratorBot: '编排 Bot',
+    closeoutBot: '收尾专家',
+    bindingFilePath: '',
+    refreshSeconds: 15,
+    autoCollapseArchivedHours: 24,
+    enablePromptProtocolHook: true,
+    showHomeChat: false,
+    showBoardProjectInSidebar: false,
+    closeOrchestratorOnReclaim: true,
+    orcaCli: '',
+    githubIssueExtraRepos: '',
+    githubIssueExcludedRepos: '',
+    watchdogEnabled: true,
+    watchdogIntervalMinutes: 5,
+    watchdogAutoDispatch: true,
+    watchdogAutoDelegate: true,
+    watchdogStaleHours: 4,
+    enableMobileWeb: true,
+    mobileWebPort: 41744,
+  }
+
+  let todos =
+    scenario === 'empty'
+      ? []
+      : [
+          todo('todo-pkce', '补齐 OAuth2 PKCE 降级单测', '覆盖无 PKCE 场景与过期回调的降级路径', 25, '调研专家', projects[0]),
+          todo('todo-virtual', '优化看板长列表虚拟滚动', '超 50 条会话时保持 60fps 平滑滚动', 80),
+          todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155, '', projects[1]),
+        ]
+
+  const sessionCards = []
+  if (scenario !== 'empty') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-root',
+        orchestratorChatId: 'chat-root',
+        avatar: initials('OR', 'tone-0'),
+        title: '实现 OAuth2 登录与会话刷新',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-pm', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['feat/auth-flow'],
+        activityText: 'Coordinator Bot 正在拆解接口契约；审核助手已交付评审结论',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-pm',
+            avatar: botAvatar('bot-pm', '项', 'tone-1'),
+            status: 'working',
+            isActiveFocus: true,
+            activityText: '拆解认证模块接口契约与单测清单',
+            activeWorkerCount: 1,
+          }),
+          participant({
+            botId: 'bot-api',
+            botName: '接口工程师',
+            chatId: 'chat-api',
+            avatar: botAvatar('bot-api', '接', 'tone-5'),
+            status: 'working',
+            activityText: '实现断点续传状态同步',
+            activeWorkerCount: 1,
+          }),
+          participant({
+            botId: 'bot-review',
+            botName: '审核助手',
+            chatId: 'chat-review',
+            avatar: botAvatar('bot-review', '审', 'tone-2'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '已交付：登录弹窗与错误提示评审结论',
+          }),
+        ],
+        activeWorkerCount: 2,
+        workers: [
+          worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true, 'chat-pm'),
+          worker('pi', 'deepseek-flash', 'working', 4 * MINUTE, true, 'chat-pm'),
+        ],
+        waitingSince: NOW - 32 * MINUTE,
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+      card({
+        cardId: 'chat-cli',
+        orchestratorChatId: 'chat-cli',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-1'),
+        title: '重构 CLI 任务状态同步接口以支持断点续传',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-cli-api', closed: false }],
+        projects: ['acme/cli-core'],
+        branches: ['feat/resume-sync'],
+        activityText: '接口工程师正在实现断点续传状态同步',
+        participants: [
+          participant({
+            botId: 'bot-api',
+            botName: '接口工程师',
+            chatId: 'chat-cli-api',
+            avatar: botAvatar('bot-api', '接', 'tone-5'),
+            status: 'working',
+            isActiveFocus: true,
+            activityText: '实现断点续传状态同步',
+            activeWorkerCount: 1,
+          }),
+          participant({
+            botId: 'bot-qa',
+            botName: '测试工程师',
+            chatId: 'chat-cli-qa',
+            avatar: botAvatar('bot-qa', '测', 'tone-6'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '已交付：断点续传回归用例',
+          }),
+        ],
+        activeWorkerCount: 1,
+        workers: [worker('pi', 'deepseek-flash', 'working', 12 * MINUTE, true, 'chat-cli-api')],
+        waitingSince: NOW - 32 * MINUTE,
+        updatedAt: NOW - 5 * MINUTE,
+      }),
+      card({
+        cardId: 'chat-mobile-pwa',
+        orchestratorChatId: 'chat-mobile-pwa',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-2'),
+        title: '为移动端看板补充 PWA 离线缓存与推送通知开关',
+        lane: 'needs_confirm',
+        subStatus: '等待你确认',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-mobile-pwa', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['feat/mobile-pwa'],
+        issueLink: { issueKey: 'acme/webapp#142', url: 'https://github.com/acme/webapp/issues/142' },
+        activityText: '方案已评估完成，等待你拍板接入方式',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-mobile-pwa',
+            avatar: botAvatar('bot-pm', '项', 'tone-1'),
+            status: 'needs_you',
+            isActiveFocus: true,
+            activityText: '等待确认移动端看板接入方式',
+          }),
+          participant({
+            botId: 'bot-api',
+            botName: '接口工程师',
+            chatId: 'chat-mobile-pwa-api',
+            avatar: botAvatar('bot-api', '接', 'tone-5'),
+            status: 'working',
+            activityText: '梳理移动端心跳与重连策略',
+            activeWorkerCount: 1,
+          }),
+        ],
+        activeWorkerCount: 1,
+        workers: [worker('codex', 'gpt-5-codex', 'working', 6 * MINUTE, true, 'chat-mobile-pwa')],
+        confirmSummary: '移动端看板默认采用哪种接入方式？',
+        waitingSince: NOW - 18 * MINUTE,
+        updatedAt: NOW - 9 * MINUTE,
+      }),
+      card({
+        cardId: 'chat-oauth',
+        orchestratorChatId: 'chat-oauth',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-4'),
+        title: '接入第三方 OAuth 回调域名白名单',
+        lane: 'blocked',
+        subStatus: '阻塞',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-oauth', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['fix/oauth-whitelist'],
+        activityText: '等待 owner 在生产环境配置回调域名白名单',
+        confirmSummary: '等待 owner 配置生产回调 URL',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-oauth',
+            avatar: botAvatar('bot-pm', '项', 'tone-1'),
+            status: 'blocked',
+            isActiveFocus: true,
+            activityText: '等待生产回调域名白名单配置',
+            activeWorkerCount: 1,
+          }),
+        ],
+        activeWorkerCount: 1,
+        workers: [worker('codex', 'gpt-5-codex', 'blocked', 34 * MINUTE, false, 'chat-oauth')],
+        waitingSince: NOW - 28 * MINUTE,
+        updatedAt: NOW - 14 * MINUTE,
+      }),
+      card({
+        cardId: 'chat-contrast',
+        orchestratorChatId: 'chat-contrast',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-5'),
+        title: '修复插件面板暗色主题对比度',
+        lane: 'done',
+        subStatus: '清理中',
+        targetBots: [{ botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-contrast-ux', closed: false }],
+        projects: ['taskflow-ide'],
+        branches: ['fix/contrast'],
+        activityText: '对比度修复已交付，正在关闭下游会话',
+        participants: [
+          participant({
+            botId: 'bot-ux',
+            botName: 'UX Bot',
+            chatId: 'chat-contrast-ux',
+            avatar: botAvatar('bot-ux', 'UX', 'tone-2'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '验证 WCAG AA 文本对比度',
+          }),
+        ],
+        cleanupState: 'cleaning',
+        cleanupMessage: '正在关闭下游会话',
+        waitingSince: NOW - 4 * MINUTE,
+        updatedAt: NOW - 4 * MINUTE,
+      }),
+      card({
+        cardId: 'chat-shortcuts',
+        orchestratorChatId: 'chat-shortcuts',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-6'),
+        title: '新增任务流快捷键导航',
+        lane: 'done',
+        subStatus: '已回收',
+        targetBots: [{ botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-shortcuts-fe', closed: true }],
+        projects: ['acme/webapp'],
+        branches: ['feat/shortcuts'],
+        activityText: '快捷键导航已交付并回收',
+        participants: [
+          participant({
+            botId: 'bot-fe',
+            botName: '前端工程师',
+            chatId: 'chat-shortcuts-fe',
+            avatar: botAvatar('bot-fe', '前', 'tone-0'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '实现快捷键导航与回归',
+          }),
+        ],
+        cleanupState: 'reclaimed',
+        cleanupMessage: '全部下游会话已回收',
+        waitingSince: NOW - 2 * HOUR,
+        updatedAt: NOW - 2 * HOUR,
+      }),
+    )
+  }
+
+  if (scenario === 'cleanup-looking') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-looking',
+        orchestratorChatId: 'chat-looking',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-3'),
+        title: '收尾时标签页正被查看',
+        lane: 'done',
+        subStatus: '清理中',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-looking-down', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['fix/looking'],
+        activityText: '下游会话标签页正被查看，切离后自动完成回收',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-looking-down',
+            avatar: botAvatar('bot-pm', '项', 'tone-1'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '等待关闭下游会话',
+          }),
+        ],
+        cleanupState: 'cleaning',
+        cleanupMessage: '标签页正被查看，切离后自动完成',
+        cleanupIssues: [
+          {
+            chatId: 'chat-looking-down',
+            kind: 'looking',
+            reason: 'Someone is looking at it.',
+            message: '标签页正被查看，切离后自动完成',
+            retryable: true,
+          },
+        ],
+        waitingSince: NOW - 2 * MINUTE,
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+  }
+
+  if (scenario === 'unsafe-issue-link') {
+    const unsafeCard = sessionCards.find((candidate) => candidate.cardId === 'chat-mobile-pwa')
+    if (unsafeCard) {
+      unsafeCard.issueLink = { issueKey: 'acme/webapp#999', url: 'javascript:alert(1)' }
+    }
+  }
+
+  const linkedIssueScenario = scenario === 'issues' || scenario === 'issues-linked' || scenario === 'issues-external'
+  if (linkedIssueScenario) {
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-issue-136',
+        orchestratorChatId: 'chat-issue-136',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-1'),
+        title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        activityText: '编排 Bot 已接手 GitHub Issue acme/webapp#136，正在路由给专业 Bot',
+        projects: ['acme/webapp'],
+        branches: ['perf/virtual-scroll'],
+        issueLink: { issueKey: 'acme/webapp#136', url: 'https://github.com/acme/webapp/issues/136' },
+        participants: [
+          participant({
+            botId: 'bot-orchestrator',
+            botName: '编排 Bot',
+            chatId: 'chat-issue-136',
+            avatar: initials('OR', 'tone-1'),
+            status: 'working',
+            isActiveFocus: true,
+            activityText: '正在路由给专业 Bot',
+          }),
+        ],
+        waitingSince: NOW - 3 * MINUTE,
+        updatedAt: NOW - 3 * MINUTE,
+      }),
+    )
+  }
+
+  /* ---- chat messages ------------------------------------------------------- */
+  const chatMessages = new Map()
+  const chatClosed = new Set()
+  function seedChat(chatId, entries) {
+    chatMessages.set(chatId, entries.map((entry) => ({ ...entry })))
+  }
+  seedChat('chat-mobile-pwa', [
+    { kind: 'message', role: 'user', text: '请先评估移动端看板的鉴权方案，给出推荐选项。' },
+    {
+      kind: 'tools',
+      count: 3,
+      tools: [
+        { name: 'repo.search', state: 'done' },
+        { name: 'docs.read', state: 'done' },
+        { name: 'issue.list', state: 'done' },
+      ],
+    },
+    { kind: 'message', role: 'assistant', text: '已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。' },
+    { kind: 'message', role: 'user', text: '[image]' },
+    { kind: 'message', role: 'assistant', text: '已收到截图，方案保持不变，请在上方拍板。' },
+  ])
+  seedChat('chat-root', [
+    { kind: 'message', role: 'user', text: '请拆解认证模块接口契约并安排下游实现。' },
+    {
+      kind: 'tools',
+      count: 4,
+      tools: [
+        { name: 'repo.tree', state: 'done' },
+        { name: 'bot.dispatch', state: 'done' },
+        { name: 'test.run', state: 'done' },
+        { name: 'git.diff', state: 'done' },
+      ],
+    },
+    { kind: 'message', role: 'assistant', text: '已把接口契约交给 Coordinator Bot，接口工程师正在推进断点续传实现。' },
+    { kind: 'question', text: '是否需要在首轮完成后自动跑一次回归测试？', pending: false },
+  ])
+  seedChat('chat-cli', [
+    { kind: 'message', role: 'user', text: '请重构 CLI 状态同步接口，支持断点续传。' },
+    { kind: 'tools', count: 2, tools: [{ name: 'repo.read', state: 'done' }, { name: 'test.run', state: 'running' }] },
+    { kind: 'message', role: 'assistant', text: '已梳理同步协议，正在补齐断点续传的重试与幂等键。' },
+  ])
+  seedChat('chat-oauth', [
+    { kind: 'message', role: 'user', text: '接入第三方 OAuth 回调域名白名单。' },
+    { kind: 'message', role: 'assistant', text: '需要 owner 先在电脑端配置生产环境回调 URL 白名单，当前任务阻塞。' },
+  ])
+  seedChat('chat-contrast', [
+    { kind: 'message', role: 'user', text: '修复插件面板暗色主题对比度问题。' },
+    { kind: 'message', role: 'assistant', text: '已修复并验证 WCAG AA 对比度，正在关闭下游会话。' },
+  ])
+  seedChat('chat-shortcuts', [
+    { kind: 'message', role: 'user', text: '新增任务流快捷键导航。' },
+    { kind: 'message', role: 'assistant', text: '快捷键导航已交付，全部下游会话已回收。' },
+  ])
+  seedChat('chat-looking', [
+    { kind: 'message', role: 'user', text: '完成收尾并关闭下游会话。' },
+    { kind: 'message', role: 'assistant', text: '下游会话标签页正被查看，切离后会自动完成关闭。' },
+  ])
+  seedChat('chat-issue-136', [
+    { kind: 'message', role: 'user', text: '请接手 GitHub Issue acme/webapp#136 并评估虚拟滚动方案。' },
+    { kind: 'message', role: 'assistant', text: '已接手 Issue，正在路由给专业 Bot 评估长列表渲染性能。' },
+  ])
+  if (scenario === 'chat-closed') chatClosed.add('chat-root')
+
+  let requestSeq = 0
+  const lastSendRequests = new Map()
+  const pendingSends = new Map()
+
+  /* ---- decisions ----------------------------------------------------------- */
+  const decisionItems = new Map()
+  const storedDecisionItems = new Map()
+  const decisionPending = new Map()
+  let lastDecisionPost = null
+  if (scenario !== 'empty') {
+    const accessQuestion = {
+      question: '移动端看板默认采用哪种接入方式？',
+      options: [
+        { label: '局域网直连 + 一次性配对码', detail: '零配置启动，扫码或输码即连', recommended: true },
+        { label: '反向代理 Token 鉴权', detail: '适合挂在自有域名 HTTPS 后长期访问' },
+        { label: '仅本机只读预览模式', detail: '不开放拍板与新建操作' },
+      ],
+      multi: false,
+    }
+    const capabilitiesQuestion = {
+      question: '首期需要同时启用哪些能力？（可多选）',
+      options: [
+        { label: '离线壳缓存', detail: '静态壳资源缓存，/api 仍走网络', recommended: true },
+        { label: '明暗主题手动切换', detail: '支持 system / light / dark', recommended: true },
+        { label: '拍板补充文字', detail: '允许在选项之外附一句说明' },
+      ],
+      multi: true,
+    }
+    const baseItem = {
+      number: 142,
+      title: '为移动端看板补充 PWA 离线缓存与推送通知开关',
+      status: 'needs_you',
+      version: 3,
+      question: {
+        text: '移动端看板默认采用哪种接入方式？',
+        gist: '需要确认首期 PWA 在内网与公网访问时的默认接入策略，决定前端鉴权与心跳实现。',
+        decisions: [accessQuestion],
+        imageCount: 0,
+      },
+    }
+    if (scenario === 'decision-multi') {
+      decisionItems.set('chat-mobile-pwa', [
+        baseItem,
+        {
+          number: 143,
+          title: '首期移动端能力范围确认',
+          status: 'needs_you',
+          version: 1,
+          question: {
+            text: '首期需要同时启用哪些能力？',
+            gist: '确认首期移动端 PWA 能力范围，可多选。',
+            decisions: [capabilitiesQuestion],
+            imageCount: 0,
+          },
+        },
+      ])
+    } else if (scenario === 'decision-stored-only') {
+      decisionItems.set('chat-mobile-pwa', [])
+      storedDecisionItems.set('chat-mobile-pwa', [
+        {
+          decisionId: 'stored-dec-1',
+          ask: '是否启用离线壳缓存策略？',
+          options: [
+            { label: '启用（推荐）', detail: '静态壳资源缓存，/api 仍走网络', recommended: true },
+            { label: '暂不启用', detail: '仅在线使用，不缓存静态壳' },
+          ],
+          multi: false,
+          context: '离线壳缓存可提升弱网打开速度，需确认首期是否启用。',
+          status: 'open',
+        },
+      ])
+      const storedCard = sessionCards.find((candidate) => candidate.orchestratorChatId === 'chat-mobile-pwa')
+      if (storedCard) {
+        storedCard.confirmSummary = '是否启用离线壳缓存策略？'
+        storedCard.activityText = '方案已评估完成，等待你确认离线壳缓存策略'
+      }
+    } else {
+      decisionItems.set('chat-mobile-pwa', [baseItem])
+    }
+  }
+
+  /* ---- watchdog ------------------------------------------------------------ */
+  const watchdogAlerts =
+    scenario === 'empty'
+      ? []
+      : [
+          {
+            id: 'worker_stalled_or_orphan:ctx-claude-204',
+            kind: 'worker_stalled_or_orphan',
+            subKind: 'unverifiable_worker',
+            severity: 'critical',
+            title: 'Worker 存活未知：ctx-claude-204',
+            detail:
+              'dispatch ctx-claude-204 的存活状态无法核实（liveness=unverifiable，terminalState=release_unknown），属红线：插件不会盲杀或自动重派。',
+            humanHint:
+              '通常是 Orca 重启或进程脱管导致无法核实存活；可一键交给编排 Bot 排查（不会删除代码）。',
+            remediationMode: 'escalate_only',
+            targetChatId: 'chat-pm',
+            dispatchId: 'ctx-claude-204',
+            stateSignature: 'ctx-claude-204:unverifiable',
+            detectedAt: NOW - 6 * MINUTE,
+            attempts: 0,
+            maxAttempts: 2,
+            status: 'escalated',
+            lastActionAt: NOW - 6 * MINUTE,
+            lastActionMessage: '已升级给编排 Bot 与 owner',
+          },
+          {
+            id: 'orphan_chat_or_item:orphan_downstream_chat:chat-legacy',
+            kind: 'orphan_chat_or_item',
+            subKind: 'orphan_downstream_chat',
+            severity: 'warning',
+            title: '残留下游会话：UX Bot',
+            detail: '下游会话 chat-legacy 的上游任务已关闭，它仍未关闭，需要清理。',
+            humanHint:
+              '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
+            remediationMode: 'auto_orchestrator_cleanup',
+            targetChatId: 'chat-legacy',
+            routingChatId: 'chat-root',
+            targetBotName: 'UX Bot',
+            stateSignature: 'chat-legacy:orphan',
+            detectedAt: NOW - 4 * MINUTE,
+            attempts: 2,
+            maxAttempts: 2,
+            status: 'circuit_broken',
+            lastActionAt: NOW - 18 * MINUTE,
+            lastActionMessage: '已升级给编排 Bot 与 owner',
+          },
+          {
+            id: 'worker_stalled_or_orphan:ctx-codex-180',
+            kind: 'worker_stalled_or_orphan',
+            subKind: 'reclaimable_worker',
+            severity: 'warning',
+            title: '可安全释放的残留 Worker：ctx-codex-180',
+            detail:
+              'dispatch ctx-codex-180 已终结（state=succeeded）且终端标记为 reclaimable，可直接 worker-release，不涉及代码或分支。',
+            remediationMode: 'auto_release_worker',
+            targetChatId: 'chat-ux',
+            dispatchId: 'ctx-codex-180',
+            detectedAt: NOW - 9 * MINUTE,
+            attempts: 0,
+            maxAttempts: 2,
+            status: 'open',
+          },
+          {
+            id: 'orphan_worktree:/workspace/acme-cli',
+            kind: 'orphan_worktree',
+            subKind: 'orphan_worktree',
+            severity: 'info',
+            title: '闲置 Worktree：fix/webhook-retry',
+            detail:
+              '/workspace/acme-cli（fix/webhook-retry）无活跃 Worker、无未关闭会话关联，当前存在未提交改动 1 个文件、未推送提交 2 个。只报告：插件绝不自动删除任何 worktree 或分支。',
+            humanHint:
+              '无活跃任务关联的独立工作树，属于低噪提示：只展示在巡检抽屉，不会自动委派或清理，可按需交给编排 Bot 核查是否已合入。',
+            remediationMode: 'drawer_only',
+            worktreePath: '/workspace/acme-cli',
+            stateSignature: 'worktree:/workspace/acme-cli:1:2',
+            detectedAt: NOW - 3 * MINUTE,
+            attempts: 0,
+            maxAttempts: 2,
+            status: 'open',
+          },
+        ]
+  if (scenario === 'watchdog') {
+    watchdogAlerts.push({
+      id: 'quota_resume_overdue:ctx-codex-301',
+      kind: 'quota_resume_overdue',
+      subKind: 'quota_resume_overdue',
+      severity: 'critical',
+      title: '额度恢复未续跑：ctx-codex-301',
+      detail: '额度限流已恢复，dispatch ctx-codex-301 已终止，之后没有新的派发或回信。',
+      humanHint: '未能定位归属执行子会话，可在抽屉手动点击交由编排 Bot 新建对话转派。',
+      remediationMode: 'auto_orchestrator_resume',
+      routingFallbackReason: '未能定位归属执行子会话',
+      stateSignature: 'quota_resume_overdue|ctx-codex-301|critical|failed||',
+      detectedAt: NOW - 7 * MINUTE,
+      attempts: 0,
+      maxAttempts: 2,
+      status: 'open',
+    })
+  }
+  const permanentlyIgnoredIds = new Set()
+  let watchdogLastScanAt = NOW - 2 * MINUTE
+
+  function visibleWatchdogAlerts() {
+    return watchdogAlerts.filter(
+      (alert) =>
+        alert.status !== 'auto_dispatched' &&
+        alert.status !== 'delegated' &&
+        !permanentlyIgnoredIds.has(alert.id),
+    )
+  }
+  function watchdogView() {
+    const alerts = visibleWatchdogAlerts()
+    const critical = alerts.filter((alert) => alert.severity === 'critical').length
+    const warning = alerts.filter((alert) => alert.severity === 'warning').length
+    const info = alerts.filter((alert) => alert.severity === 'info').length
+    return {
+      enabled: settings.watchdogEnabled !== false,
+      lastScanAt: watchdogLastScanAt,
+      alerts,
+      counts: { total: critical + warning, critical, warning, info },
+      permanentlyIgnoredCount: watchdogAlerts.filter((alert) => permanentlyIgnoredIds.has(alert.id)).length,
+    }
+  }
+
+  /* ---- GitHub Issues ------------------------------------------------------- */
+  const issueRepos = scenario === 'empty' ? [] : ['acme/webapp', 'acme/cli-core']
+  function issue(entry) {
+    const repo = entry.repo || 'acme/webapp'
+    const number = entry.number || 100
+    return {
+      repo,
+      number,
+      title: '示例 Issue',
+      author: 'maintainer',
+      labels: [],
+      updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
+      url: `https://github.com/${repo}/issues/${number}`,
+      issueKey: `${repo}#${number}`,
+      authorRelation: 'owner',
+      ...entry,
+    }
+  }
+  const issueState = {
+    issues: [
+      issue({
+        repo: 'acme/webapp',
+        number: 142,
+        title: '支持多仓库 Issue 列表按标签过滤并自动去重关联会话',
+        labels: ['ready-for-agent', 'enhancement'],
+        updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
+      }),
+      issue({
+        repo: 'acme/cli-core',
+        number: 139,
+        title: 'Windows 终端下执行增量构建时路径分隔符解析异常',
+        author: 'contributor',
+        labels: ['bug'],
+        updatedAt: new Date(NOW - 2 * HOUR).toISOString(),
+        authorRelation: 'external',
+      }),
+      issue({
+        repo: 'acme/webapp',
+        number: 136,
+        title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
+        labels: ['spec'],
+        updatedAt: new Date(NOW - 26 * HOUR).toISOString(),
+      }),
+      issue({
+        repo: 'acme/webapp',
+        number: 131,
+        title: '补充 CLI 鉴权失败时的错误码映射文档',
+        labels: ['ready-for-agent'],
+        updatedAt: new Date(NOW - 3 * HOUR).toISOString(),
+      }),
+    ],
+    repos: [...issueRepos],
+    discovered: [...issueRepos],
+    error: null,
+  }
+  if (scenario === 'empty' || scenario === 'issues-empty') issueState.issues = []
+  if (scenario === 'issues-no-repos') {
+    issueState.issues = []
+    issueState.repos = []
+    issueState.discovered = []
+  }
+  const issueErrors = {
+    'issues-gh-missing': {
+      kind: 'not_installed',
+      message:
+        '未安装 GitHub CLI（gh）。请先安装 gh（macOS 可用 brew install gh，Windows 可用 winget install GitHub.cli），完成后重试',
+      retryable: true,
+    },
+    'issues-gh-auth': {
+      kind: 'not_logged_in',
+      message: 'GitHub CLI（gh）未登录，请先执行 gh auth login 后重试',
+      retryable: true,
+    },
+    'issues-rate-limit': {
+      kind: 'rate_limited',
+      message: 'GitHub API 触发限流，请稍后重试',
+      retryable: true,
+    },
+    'issues-timeout': {
+      kind: 'timeout',
+      message: '访问 GitHub 超时，请检查网络后重试',
+      retryable: true,
+    },
+  }
+  if (issueErrors[scenario]) {
+    issueState.issues = []
+    issueState.error = issueErrors[scenario]
+  }
+  if (linkedIssueScenario) {
+    const linked = issueState.issues.find((row) => row.number === 136)
+    if (linked) linked.linked = { chatId: 'chat-issue-136', bot: '编排 Bot' }
+  }
+
+  /* ---- snapshot ------------------------------------------------------------ */
+  function buildSnapshot() {
+    const cards = todos.map(todoCard).concat(sessionCards.map((entry) => ({ ...entry })))
+    const needsConfirm = cards.filter((entry) => entry.lane === 'needs_confirm').length
+    const blocked = cards.filter((entry) => entry.lane === 'blocked').length
+    return {
+      generatedAt: Date.now(),
+      focus: {
+        mode: 'selected',
+        chatId: 'chat-root',
+        botId: 'bot-orchestrator',
+        botName: '编排 Bot',
+        botChatOptions: [],
+        note: '已锁定所选会话',
+        highlightedNodeId: null,
+      },
+      tree: {
+        root: {
+          chatId: 'chat-root',
+          botId: 'bot-orchestrator',
+          botName: '编排 Bot',
+          chatTitle: '实现 OAuth2 登录与会话刷新',
+          closed: false,
+          home: true,
+          depth: 0,
+        },
+        nodes: [],
+        flowNodes: [],
+        driftAlerts: [],
+        generatedAt: Date.now(),
+      },
+      cards,
+      sessions: cards
+        .filter((entry) => !entry.todo && entry.lane !== 'done')
+        .map((entry) => ({
+          chatId: entry.orchestratorChatId,
+          botId: entry.orchestratorBotId,
+          botName: '编排 Bot',
+          title: entry.title,
+          lane: entry.lane,
+          closed: false,
+        })),
+      bots,
+      todos,
+      projects,
+      orchestratorConfigured: Boolean(settings.orchestratorBot),
+      cliError: null,
+      settings: { ...settings },
+      statusBar: { needsConfirm, blocked },
+      watchdog: watchdogView(),
+      warnings: [],
+      mobileWeb: {
+        enabled: true,
+        listening: true,
+        port: 41744,
+        configuredPort: 41744,
+        addresses: [{ url: 'http://192.168.1.20:41744', kind: 'lan', label: '局域网' }],
+      },
+    }
+  }
+
+  /* ---- cleanup fixtures ---------------------------------------------------- */
+  function findSessionCard(cardId) {
+    return sessionCards.find((entry) => entry.cardId === cardId) || null
+  }
+  function dirtyInspection(cardId) {
+    return {
+      cardId,
+      isClean: false,
+      downstreamSessions: [
+        {
+          chatId: 'chat-pm',
+          botId: 'bot-pm',
+          botName: 'Coordinator Bot',
+          title: 'Coordinator Bot · 拆解认证模块接口契约与单测清单',
+          depth: 1,
+          closed: false,
+          openItemCount: 1,
+          primaryItem: { number: 104, status: 'in_progress' },
+        },
+        {
+          chatId: 'chat-ux',
+          botId: 'bot-ux',
+          botName: '审核助手',
+          title: '审核助手 · 评审结论',
+          depth: 2,
+          closed: false,
+          openItemCount: 1,
+          primaryItem: { number: 108, status: 'planned' },
+        },
+      ],
+      activeWorkers: [worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true, 'chat-pm')],
+      settledWorkers: [],
+      worktrees: [
+        {
+          path: '/workspace/acme-webapp',
+          chatId: 'chat-pm',
+          repo: 'acme-webapp',
+          branch: 'feat/mobile-pwa',
+          pr: '#42',
+          isMainWorktree: false,
+          isDirty: true,
+          changedFiles: [
+            { code: 'M', path: 'src/pwa/sw.js' },
+            { code: 'M', path: 'src/pwa/manifest.webmanifest' },
+            { code: 'A', path: 'src/pwa/mobile.css' },
+            { code: '??', path: 'src/pwa/__tests__/mobile.spec.ts' },
+          ],
+          aheadCount: 1,
+          hasUpstream: true,
+          isRepo: true,
+        },
+      ],
+      cleanChildWorktrees: [],
+      reasons: [
+        '仍有 1 个活跃 Worker：codex(ctx-codex-480)',
+        '/workspace/acme-webapp 有未提交改动：M src/pwa/sw.js',
+        '/workspace/acme-webapp 有 1 个未推送提交',
+      ],
+    }
+  }
+  function cleanInspection(cardId) {
+    return {
+      cardId,
+      isClean: true,
+      downstreamSessions: [],
+      activeWorkers: [],
+      settledWorkers: [],
+      worktrees: [],
+      cleanChildWorktrees: [],
+      reasons: [],
+    }
+  }
+  function inspectionFor(cardId) {
+    const entry = findSessionCard(cardId)
+    if (!entry) return null
+    if (scenario === 'cleanup-clean') return cleanInspection(cardId)
+    if (scenario === 'cleanup-dirty') return dirtyInspection(cardId)
+    if (entry.lane === 'done' || entry.cleanupState === 'reclaimed') return cleanInspection(cardId)
+    return dirtyInspection(cardId)
+  }
+
+  /* ---- request handlers ---------------------------------------------------- */
+
+  function chatMeta(chatId) {
+    const entry = sessionCards.find((candidate) => candidate.orchestratorChatId === chatId) || null
+    return {
+      card: entry,
+      chatTitle: entry ? entry.title : chatId,
+      botName: entry && entry.participants && entry.participants[0] ? entry.participants[0].botName : '编排 Bot',
+      state: entry ? entry.lane : null,
+    }
+  }
+
+  function getMessages(chatId, url) {
+    const known = chatMessages.has(chatId)
+    if (!known) return json({ error: 'chat_not_found', message: '找不到该会话' }, 404)
+    const entries = chatMessages.get(chatId) || []
+    const limitRaw = Number(url.searchParams.get('limit') || 50)
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 50
+    const meta = chatMeta(chatId)
+    return json({
+      chatId,
+      closed: chatClosed.has(chatId),
+      chatTitle: meta.chatTitle,
+      botName: meta.botName,
+      state: meta.state,
+      limited: entries.length >= limit,
+      entries: entries.slice(-limit),
+    })
+  }
+
+  function sendMessage(chatId, body) {
+    const text = typeof body.text === 'string' ? body.text.trim() : ''
+    if (!text) return json({ error: 'invalid_text', message: '消息内容不能为空' }, 400)
+    if (text.includes('[task-flow:owner-answer]')) {
+      return json({ error: 'reserved_marker', message: '消息包含保留协议标记，请直接使用拍板按钮提交' }, 400)
+    }
+    if (!chatMessages.has(chatId)) return json({ error: 'chat_not_found', message: '找不到该会话' }, 404)
+    if (chatClosed.has(chatId)) return json({ error: 'chat_closed', message: '该会话已关闭，仅支持查看历史' }, 409)
+    const clientRequestId = typeof body.clientRequestId === 'string' ? body.clientRequestId : ''
+    if (clientRequestId) {
+      const cached = lastSendRequests.get(chatId + ':' + clientRequestId)
+      if (cached && Date.now() - cached.at < 30000) return json(cached.response)
+    }
+    if (pendingSends.has(chatId)) {
+      return json({ error: 'send_in_flight', message: '上一条消息仍在发送中，请稍候' }, 409)
+    }
+    pendingSends.set(chatId, Date.now())
+    requestSeq += 1
+    const response = { ok: true, requestId: `req-${requestSeq}`, delivery: 'sent' }
+    const entries = chatMessages.get(chatId)
+    entries.push({ kind: 'message', role: 'user', text })
+    bump()
+    setTimeout(() => {
+      pendingSends.delete(chatId)
+      entries.push({
+        kind: 'message',
+        role: 'assistant',
+        text: `已收到你的指令：「${text.slice(0, 60)}」，编排助手正在处理。`,
+      })
+      bump()
+    }, 700)
+    if (clientRequestId) lastSendRequests.set(chatId + ':' + clientRequestId, { at: Date.now(), response })
+    return json(response)
+  }
+
+  function getDecision(chatId) {
+    const items = decisionItems.get(chatId) || []
+    const storedDecisions = storedDecisionItems.get(chatId) || []
+    const pending = decisionPending.get(chatId)
+    if (pending && !pending.timeout) {
+      pending.remaining -= 1
+      if (pending.remaining <= 0) {
+        if (pending.kind === 'stored') {
+          const stored = storedDecisions.find((entry) => entry.decisionId === pending.decisionId)
+          if (stored) {
+            stored.status = 'resolved'
+            stored.answer = pending.answer || ''
+          }
+        } else {
+          const item = items.find((entry) => entry.number === pending.itemNumber)
+          if (item) {
+            item.status = 'in_progress'
+            item.question = null
+            item.version += 1
+          }
+        }
+        const entry = sessionCards.find((candidate) => candidate.orchestratorChatId === chatId)
+        const remainingItems = items.some((candidate) => candidate && candidate.status === 'needs_you')
+        const remainingStored = storedDecisions.some((candidate) => candidate && candidate.status === 'open')
+        if (entry && !remainingItems && !remainingStored) {
+          entry.lane = 'in_progress'
+          entry.subStatus = '进行中'
+          entry.confirmSummary = ''
+          entry.activityText = '已确认接入方式，正在推进实现'
+          entry.waitingSince = Date.now()
+          entry.updatedAt = Date.now()
+          if (entry.participants && entry.participants[0]) {
+            entry.participants[0].status = 'working'
+            entry.participants[0].activityText = '按拍板方案推进移动端看板实现'
+          }
+        }
+        bump()
+        decisionPending.delete(chatId)
+      }
+    }
+    return json({ chatId, items, storedDecisions })
+  }
+
+  function postDecision(chatId, body) {
+    lastDecisionPost = JSON.parse(JSON.stringify(body))
+    if (!chatMessages.has(chatId)) return json({ error: 'chat_not_found', message: '找不到该会话' }, 404)
+    if (!Array.isArray(body.answers) || body.answers.length === 0) {
+      return json({ error: 'invalid_answers', message: '请先选择拍板选项' }, 400)
+    }
+    for (const answer of body.answers) {
+      if (
+        !answer ||
+        typeof answer.questionIndex !== 'number' ||
+        !Array.isArray(answer.optionIndexes) ||
+        answer.optionIndexes.length === 0
+      ) {
+        return json({ error: 'invalid_answers', message: '请先选择拍板选项' }, 400)
+      }
+    }
+    const existing = decisionPending.get(chatId)
+    if (existing && Date.now() - existing.at < 200) {
+      return json({ error: 'send_in_flight', message: '上一次拍板仍在发送中，请稍候再试' }, 409)
+    }
+    const decisionId = typeof body.decisionId === 'string' ? body.decisionId.trim() : ''
+    const hasItemNumber = body.itemNumber !== undefined && body.itemNumber !== null
+    if (hasItemNumber) {
+      const items = decisionItems.get(chatId) || []
+      const item = items.find((entry) => entry.number === Number(body.itemNumber))
+      if (!item) return json({ error: 'item_not_found', message: '找不到该决策项' }, 404)
+      if (item.status !== 'needs_you' || Number(item.version) !== Number(body.itemVersion)) {
+        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
+      }
+      if (scenario === 'decision-stale') {
+        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
+      }
+      requestSeq += 1
+      decisionPending.set(chatId, {
+        kind: 'item',
+        itemNumber: item.number,
+        itemVersion: item.version,
+        remaining: 1,
+        timeout: scenario === 'decision-timeout',
+        at: Date.now(),
+      })
+      return json({
+        ok: true,
+        requestId: `req-${requestSeq}`,
+        itemNumber: item.number,
+        ...(decisionId ? { decisionId } : {}),
+        sentAt: Date.now(),
+      })
+    }
+    if (decisionId) {
+      const storedDecisions = storedDecisionItems.get(chatId) || []
+      const stored = storedDecisions.find((entry) => entry.decisionId === decisionId)
+      if (!stored) return json({ error: 'decision_not_found', message: '找不到该待确认决策' }, 404)
+      if (stored.status !== 'open') {
+        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
+      }
+      if (scenario === 'decision-stale') {
+        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
+      }
+      requestSeq += 1
+      decisionPending.set(chatId, {
+        kind: 'stored',
+        decisionId,
+        remaining: 1,
+        timeout: scenario === 'decision-timeout',
+        at: Date.now(),
+      })
+      return json({ ok: true, requestId: `req-${requestSeq}`, itemNumber: null, decisionId, sentAt: Date.now() })
+    }
+    return json({ error: 'invalid_answers', message: '请选择拍板项或待确认决策' }, 400)
+  }
+
+  function listIssues(url) {
+    const repo = (url.searchParams.get('repo') || '').trim().toLowerCase()
+    const limitRaw = Number(url.searchParams.get('limit') || 0)
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 0
+    if (issueState.repos.length === 0) {
+      return json({
+        ok: true,
+        repos: [],
+        discovered: issueState.discovered,
+        issues: [],
+        fetchedAt: Date.now(),
+      })
+    }
+    if (issueState.error) {
+      return json({
+        ok: false,
+        repos: issueState.repos,
+        discovered: issueState.discovered,
+        issues: [],
+        error: issueState.error,
+        errors: issueState.repos.map((entry) => ({ repo: entry, error: issueState.error })),
+        fetchedAt: Date.now(),
+      })
+    }
+    let rows = issueState.issues.filter((row) => !repo || row.repo.toLowerCase() === repo)
+    rows = rows.map((row) => ({ ...row }))
+    if (limit > 0) rows = rows.slice(0, limit)
+    return json({
+      ok: true,
+      repos: issueState.repos,
+      discovered: issueState.discovered,
+      issues: rows,
+      fetchedAt: Date.now(),
+      fromCache: false,
+    })
+  }
+
+  function dispatchIssue(body) {
+    if (!settings.orchestratorBot) {
+      return json({ ok: false, message: '请先在电脑端设置中配置编排 Bot，再派单 Issue' })
+    }
+    const repo = String(body.repo || '')
+    const number = Number(body.number || 0)
+    const issueKey = `${repo}#${number}`
+    const row = issueState.issues.find((entry) => entry.issueKey.toLowerCase() === issueKey.toLowerCase())
+    if (!row) return json({ ok: false, message: '找不到该 Issue' })
+    if (row.linked) {
+      return json({
+        ok: true,
+        alreadyLinked: true,
+        message: '该 Issue 已有处理中的编排会话',
+        issueKey: row.issueKey,
+        newChatId: row.linked.chatId,
+      })
+    }
+    const newChatId = `chat-issue-${number}`
+    const link = {
+      issueKey: row.issueKey,
+      url: row.url,
+      orchestratorChatId: newChatId,
+      bot: settings.orchestratorBot,
+      createdAt: Date.now(),
+    }
+    row.linked = { chatId: newChatId, bot: settings.orchestratorBot }
+    if (!sessionCards.some((entry) => entry.cardId === newChatId)) {
+      sessionCards.unshift(
+        card({
+          cardId: newChatId,
+          orchestratorChatId: newChatId,
+          orchestratorBotId: 'bot-orchestrator',
+          avatar: initials('OR', 'tone-2'),
+          title: row.title,
+          lane: 'in_progress',
+          subStatus: '进行中',
+          activityText: `编排 Bot 已接手 GitHub Issue ${row.issueKey}，正在路由给专业 Bot`,
+          projects: [row.repo],
+          branches: [],
+          issueLink: { issueKey: row.issueKey, url: row.url },
+          participants: [
+            participant({
+              botId: 'bot-orchestrator',
+              botName: '编排 Bot',
+              chatId: newChatId,
+              avatar: initials('OR', 'tone-2'),
+              status: 'working',
+              isActiveFocus: true,
+              activityText: '正在路由给专业 Bot',
+            }),
+          ],
+          waitingSince: Date.now(),
+          updatedAt: Date.now(),
+        }),
+      )
+      seedChat(newChatId, [
+        { kind: 'message', role: 'user', text: `请接手 GitHub Issue ${row.issueKey} 并开始处理。` },
+        { kind: 'message', role: 'assistant', text: `已接手 ${row.issueKey}，正在路由给专业 Bot。` },
+      ])
+    }
+    bump()
+    return json({
+      ok: true,
+      message: '已创建编排会话',
+      issueKey: row.issueKey,
+      newChatId,
+      link,
+    })
+  }
+
+  let todoSeq = 0
+  function createTodo(body) {
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    if (!title) return json({ ok: false, message: '待办标题不能为空' })
+    todoSeq += 1
+    const project =
+      body.project && typeof body.project === 'object' && body.project.id && body.project.name
+        ? body.project
+        : undefined
+    const entry = todo(
+      'todo-new-' + todoSeq,
+      title,
+      typeof body.description === 'string' ? body.description : '',
+      0,
+      typeof body.targetBot === 'string' ? body.targetBot : '',
+      project,
+    )
+    todos.push(entry)
+    bump()
+    return json({ ok: true, todo: entry })
+  }
+  function updateTodo(id, body) {
+    const entry = todos.find((candidate) => candidate.id === id)
+    if (!entry) return json({ ok: false, message: '找不到该待办' })
+    if (body.title !== undefined) entry.title = String(body.title).trim()
+    if (body.description !== undefined) entry.description = String(body.description)
+    if (body.targetBot !== undefined) {
+      if (body.targetBot) entry.targetBot = String(body.targetBot)
+      else delete entry.targetBot
+    }
+    if (body.project !== undefined) {
+      if (body.project && typeof body.project === 'object' && body.project.id && body.project.name) {
+        entry.project = body.project
+      } else {
+        delete entry.project
+      }
+    }
+    entry.updatedAt = Date.now()
+    bump()
+    return json({ ok: true, todo: entry })
+  }
+  function deleteTodo(id) {
+    todos = todos.filter((entry) => entry.id !== id)
+    bump()
+    return json({ ok: true, message: '已删除待办' })
+  }
+  function startTodo(id) {
+    const entry = todos.find((candidate) => candidate.id === id)
+    if (!entry) return json({ ok: false, message: '找不到该待办' })
+    if (!settings.orchestratorBot) {
+      return json({ ok: false, message: '尚未配置编排 Bot，无法创建编排会话' })
+    }
+    todos = todos.filter((candidate) => candidate.id !== id)
+    const newChatId = `chat-started-${entry.id}`
+    sessionCards.unshift(
+      card({
+        cardId: newChatId,
+        orchestratorChatId: newChatId,
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-1'),
+        title: entry.title,
+        lane: 'in_progress',
+        subStatus: '进行中',
+        activityText: '编排 Bot 正在创建首轮编排，稍后转入推进中',
+        projects: entry.project && entry.project.name ? [entry.project.name] : [],
+        branches: [],
+        participants: [
+          participant({
+            botId: 'bot-orchestrator',
+            botName: '编排 Bot',
+            chatId: newChatId,
+            avatar: initials('OR', 'tone-1'),
+            status: 'working',
+            isActiveFocus: true,
+            activityText: '正在创建首轮编排',
+          }),
+        ],
+        waitingSince: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    )
+    seedChat(newChatId, [
+      { kind: 'message', role: 'user', text: entry.title },
+      { kind: 'message', role: 'assistant', text: '已创建编排会话，正在拆解任务并准备派发。' },
+    ])
+    bump()
+    return json({ ok: true, message: '已创建编排会话', newChatId })
+  }
+
+  function moveCard(cardId, body) {
+    const entry = findSessionCard(cardId)
+    if (!entry) return json({ error: 'card_not_found', message: '找不到该卡片' }, 404)
+    const toLane = String(body.toLane || '')
+    if (toLane === 'done' && entry.lane !== 'done') {
+      const inspection = inspectionFor(cardId)
+      if (inspection && !inspection.isClean) {
+        return json({ ok: true, lane: entry.lane, requiresInspection: true, inspection })
+      }
+      entry.lane = 'done'
+      entry.subStatus = '已完成'
+      entry.updatedAt = Date.now()
+      bump()
+      return json({ ok: true, lane: 'done', requiresInspection: false, message: '已开始收尾' })
+    }
+    return json({ ok: true, lane: entry.lane, requiresInspection: false, message: '已开始收尾' })
+  }
+  function executeCleanup(cardId, body) {
+    const entry = findSessionCard(cardId)
+    if (!entry) return json({ error: 'card_not_found', message: '找不到该卡片' }, 404)
+    const mode = body.mode
+    const tier = body.closeoutTier === 'B' ? 'B' : 'A'
+    if (mode === 'delegate_closeout_then_clean') {
+      entry.lane = 'done'
+      entry.subStatus = '收尾中'
+      entry.cleanupState = 'closing_out'
+      entry.cleanupMessage = `已把档位 ${tier} 收尾请求委派给 ${settings.closeoutBot || '收尾专家'}，等待其回报后再次只读探测 Git`
+      entry.updatedAt = Date.now()
+      bump()
+      return json({
+        cardId,
+        cleanupState: 'closing_out',
+        message: entry.cleanupMessage,
+        pendingChatIds: [],
+        closeoutChatId: 'chat-closeout',
+      })
+    }
+    entry.lane = 'done'
+    entry.subStatus = '已回收'
+    entry.cleanupState = 'reclaimed'
+    entry.cleanupMessage = '关联会话已关闭，改动已保留'
+    delete entry.cleanupIssues
+    entry.updatedAt = Date.now()
+    bump()
+    return json({
+      cardId,
+      cleanupState: 'reclaimed',
+      message: entry.cleanupMessage,
+      pendingChatIds: [],
+    })
+  }
+  function retryCloseChats(cardId) {
+    const entry = findSessionCard(cardId)
+    if (!entry) return json({ ok: false, message: '找不到这张卡片的清理状态', cleanupState: 'idle' })
+    if (entry.cleanupState !== 'cleaning' && entry.cleanupState !== 'blocked') {
+      return json({ ok: false, message: '当前没有需要重试关闭的会话', cleanupState: entry.cleanupState })
+    }
+    entry.cleanupState = 'reclaimed'
+    entry.subStatus = '已回收'
+    entry.cleanupMessage = '全部下游会话已回收'
+    delete entry.cleanupIssues
+    entry.updatedAt = Date.now()
+    bump()
+    return json({
+      ok: true,
+      message: '全部下游会话已回收',
+      cleanupState: 'reclaimed',
+      cleanupMessage: '全部下游会话已回收',
+    })
+  }
+  function archiveCard(cardId, body) {
+    const entry = findSessionCard(cardId)
+    if (!entry) return json({ error: 'card_not_found', message: '找不到该卡片' }, 404)
+    entry.archived = Boolean(body.archived)
+    entry.updatedAt = Date.now()
+    bump()
+    return json({ ok: true })
+  }
+
+  function runWatchdogNow() {
+    watchdogLastScanAt = Date.now()
+    const view = watchdogView()
+    const infoCount = view.counts.info || 0
+    bump()
+    return json({
+      ok: true,
+      message:
+        view.counts.total === 0 && infoCount === 0
+          ? '巡检完成：当前没有需要处理的巡检异常'
+          : `巡检完成：发现 ${view.counts.total} 项待处理${view.counts.critical > 0 ? `，其中 ${view.counts.critical} 项红线待人工核实` : ''}${infoCount > 0 ? `，另有 ${infoCount} 条低噪提示` : ''}`,
+      scannedAt: watchdogLastScanAt,
+      watchdog: view,
+    })
+  }
+  function watchdogAction(alertId) {
+    const alert = watchdogAlerts.find((entry) => entry.id === alertId)
+    if (!alert) return json({ ok: false, message: '这条告警已经消失', watchdog: watchdogView() })
+    if (alert.remediationMode === 'escalate_only') {
+      return json({ ok: true, message: '红线项不会自动处置，已升级给编排 Bot 与 owner', watchdog: watchdogView() })
+    }
+    alert.attempts = Math.min(alert.maxAttempts, alert.attempts + 1)
+    alert.status = alert.attempts >= alert.maxAttempts ? 'circuit_broken' : 'auto_dispatched'
+    alert.lastActionAt = Date.now()
+    alert.lastActionMessage =
+      alert.remediationMode === 'auto_release_worker'
+        ? `已自动释放 Worker ${alert.dispatchId}（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+        : alert.remediationMode === 'auto_orchestrator_cleanup'
+          ? `已把清理指令发给编排 Bot（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+          : `已把结构化处置指令发给编排 Bot（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+    const message = alert.status === 'auto_dispatched' ? `已自动处置并隐藏：${alert.title}` : alert.lastActionMessage
+    bump()
+    return json({ ok: true, message, watchdog: watchdogView() })
+  }
+  function delegateWatchdog(alertId) {
+    const alert = watchdogAlerts.find((entry) => entry.id === alertId)
+    if (!alert) return json({ ok: false, message: '这条告警已经消失', watchdog: watchdogView() })
+    if (!settings.orchestratorBot) return json({ ok: false, message: '请先配置编排 Bot', watchdog: watchdogView() })
+    const index = watchdogAlerts.indexOf(alert)
+    const chatId = 'chat-delegated-' + index
+    alert.status = 'delegated'
+    alert.lastActionAt = Date.now()
+    alert.lastActionMessage = `已交给 ${settings.orchestratorBot} 处理`
+    if (!sessionCards.some((entry) => entry.cardId === chatId)) {
+      sessionCards.unshift(
+        card({
+          cardId: chatId,
+          orchestratorChatId: chatId,
+          orchestratorBotId: 'bot-orchestrator',
+          avatar: initials('OR', 'tone-2'),
+          title: alert.title,
+          lane: 'in_progress',
+          subStatus: '进行中',
+          activityText: `编排 Bot 已接手巡检异常，正在路由给专业 Bot：${alert.title}`,
+          projects: [],
+          branches: [],
+          participants: [
+            participant({
+              botId: 'bot-orchestrator',
+              botName: '编排 Bot',
+              chatId,
+              avatar: initials('OR', 'tone-2'),
+              status: 'working',
+              isActiveFocus: true,
+              activityText: '正在处理巡检转交异常',
+            }),
+          ],
+          waitingSince: Date.now(),
+          updatedAt: Date.now(),
+        }),
+      )
+      seedChat(chatId, [
+        { kind: 'message', role: 'user', text: `请处理巡检异常：${alert.title}` },
+        { kind: 'message', role: 'assistant', text: '已接手巡检异常，正在核查现状并按安全前提处置。' },
+      ])
+    }
+    bump()
+    return json({
+      ok: true,
+      message: `已交给 ${settings.orchestratorBot} 新建会话处理`,
+      newChatId: chatId,
+      watchdog: watchdogView(),
+    })
+  }
+  function ignoreWatchdog(body) {
+    const alert = watchdogAlerts.find((entry) => entry.id === body.alertId)
+    if (!alert) return json({ ok: false, message: '这条告警已经消失', watchdog: watchdogView() })
+    if (body.permanent === true) {
+      permanentlyIgnoredIds.add(alert.id)
+      bump()
+      return json({ ok: true, message: '已设为不再提醒，状态变化后会自动恢复', watchdog: watchdogView() })
+    }
+    const hours = typeof body.hours === 'number' && Number.isFinite(body.hours) ? Math.max(1, Math.min(168, body.hours)) : 24
+    alert.status = 'ignored'
+    bump()
+    return json({ ok: true, message: `已忽略该告警 ${hours} 小时，状态变化后会自动解除`, watchdog: watchdogView() })
+  }
+  function restoreWatchdog(body) {
+    if (body.alertId) {
+      let restored = permanentlyIgnoredIds.delete(body.alertId) ? 1 : 0
+      const alert = watchdogAlerts.find((entry) => entry.id === body.alertId)
+      if (alert && alert.status === 'ignored') {
+        alert.status = 'open'
+        restored += 1
+      }
+      if (restored > 0) bump()
+      return json({
+        ok: true,
+        restoredCount: restored,
+        message: restored ? '已撤销不再提醒' : '这条巡检项当前没有被设为不再提醒',
+        watchdog: watchdogView(),
+      })
+    }
+    const restoredCount = permanentlyIgnoredIds.size
+    permanentlyIgnoredIds.clear()
+    let restoredIgnored = 0
+    for (const alert of watchdogAlerts) {
+      if (alert.status === 'ignored') {
+        alert.status = 'open'
+        restoredIgnored += 1
+      }
+    }
+    if (restoredCount + restoredIgnored > 0) bump()
+    return json({
+      ok: true,
+      restoredCount: restoredCount + restoredIgnored,
+      message:
+        restoredCount + restoredIgnored > 0
+          ? `已恢复 ${restoredCount + restoredIgnored} 条不再提醒的巡检项`
+          : '当前没有不再提醒的巡检项',
+      watchdog: watchdogView(),
+    })
+  }
+
+  async function handleApi(url, method, body) {
+    const segments = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part))
+    // segments[0] === 'api'
+    if (segments[1] === 'health' && method === 'GET') {
+      return json({ ok: true, version: '0.8.0-preview', port: 41744 })
+    }
+    if (segments[1] === 'heartbeat' && method === 'GET') {
+      return json({
+        ok: true,
+        signature: scenario === 'error' ? 'error-1' : `mock-${version}`,
+        generatedAt: new Date().toISOString(),
+      })
+    }
+    if (segments[1] === 'snapshot' && method === 'GET') {
+      if (scenario === 'error') {
+        return json({ error: 'internal', message: '无法读取看板快照（预览模拟错误）' }, 500)
+      }
+      return json(buildSnapshot())
+    }
+    if (segments[1] === 'avatar' && method === 'GET') {
+      return json({ dataUrl: null, fingerprint: null })
+    }
+    if (segments[1] === 'chat' && segments[2]) {
+      const chatId = segments[2]
+      const sub = segments[3]
+      if (sub === 'messages' && method === 'GET') return getMessages(chatId, url)
+      if (sub === 'send' && method === 'POST') return sendMessage(chatId, body || {})
+      if (sub === 'decision' && method === 'GET') return getDecision(chatId)
+      if (sub === 'decision' && method === 'POST') return postDecision(chatId, body || {})
+    }
+    if (segments[1] === 'issues') {
+      if (segments.length === 2 && method === 'GET') return listIssues(url)
+      if (segments[2] === 'dispatch' && method === 'POST') return dispatchIssue(body || {})
+    }
+    if (segments[1] === 'todo') {
+      if (segments.length === 2 && method === 'POST') return createTodo(body || {})
+      const id = segments[2]
+      if (id && segments.length === 3 && method === 'PATCH') return updateTodo(id, body || {})
+      if (id && segments.length === 3 && method === 'DELETE') return deleteTodo(id)
+      if (id && segments[3] === 'start' && method === 'POST') return startTodo(id)
+    }
+    if (segments[1] === 'card' && segments[2]) {
+      const cardId = segments[2]
+      const sub = segments[3]
+      if (sub === 'move' && method === 'POST') return moveCard(cardId, body || {})
+      if (sub === 'cleanup' && method === 'GET') {
+        const inspection = inspectionFor(cardId)
+        if (!inspection) return json({ error: 'card_not_found', message: '找不到该卡片' }, 404)
+        return json(inspection)
+      }
+      if (sub === 'cleanup' && method === 'POST') return executeCleanup(cardId, body || {})
+      if (sub === 'retry-close-chats' && method === 'POST') return retryCloseChats(cardId)
+      if (sub === 'archive' && method === 'POST') return archiveCard(cardId, body || {})
+    }
+    if (segments[1] === 'watchdog') {
+      if (segments.length === 2 && method === 'GET') return json({ ok: true, watchdog: watchdogView() })
+      const sub = segments[2]
+      if (sub === 'run' && method === 'POST') return runWatchdogNow()
+      if (sub === 'action' && method === 'POST') return watchdogAction(body && body.alertId)
+      if (sub === 'delegate' && method === 'POST') return delegateWatchdog(body && body.alertId)
+      if (sub === 'ignore' && method === 'POST') return ignoreWatchdog(body || {})
+      if (sub === 'restore' && method === 'POST') return restoreWatchdog(body || {})
+    }
+    return json({ error: 'not_found', message: '接口不存在' }, 404)
+  }
+
+  window.fetch = async function (input, init) {
+    const rawUrl = typeof input === 'string' ? input : input && input.url ? input.url : ''
+    let url
+    try {
+      url = new URL(rawUrl, location.origin)
+    } catch {
+      return realFetch(input, init)
+    }
+    if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) {
+      return realFetch(input, init)
+    }
+    if (disconnected) {
+      await sleep(40)
+      throw new TypeError('Failed to fetch')
+    }
+    const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase()
+    let body = null
+    if (init && typeof init.body === 'string' && init.body) {
+      try {
+        body = JSON.parse(init.body)
+      } catch {
+        body = null
+      }
+    }
+    if (scenario === 'loading' && (url.pathname === '/api/snapshot' || url.pathname === '/api/heartbeat')) {
+      await sleep(2200)
+    }
+    return handleApi(url, method, body)
+  }
+
+  window.__taskflowMock = {
+    scenario,
+    disconnect(value) {
+      disconnected = value !== false
+    },
+    isDisconnected() {
+      return disconnected
+    },
+    get lastDecisionPost() {
+      return lastDecisionPost
+    },
+    bump,
+  }
+})()

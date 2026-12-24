@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" name="viewport"/>
+<title>Task Flow - 移动端看板</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error-container": "#ffdad6",
+            "secondary": "#4ae176",
+            "surface": "#111319",
+            "on-secondary-container": "#004119",
+            "tertiary-container": "#a078ff",
+            "surface-container": "#1d2025",
+            "on-primary-container": "#00285d",
+            "tertiary-fixed-dim": "#d0bcff",
+            "on-tertiary": "#3c0091",
+            "on-primary-fixed": "#001a42",
+            "surface-dim": "#111319",
+            "error-container": "#93000a",
+            "inverse-on-surface": "#2e3036",
+            "primary-fixed": "#d8e2ff",
+            "outline-variant": "#424754",
+            "surface-variant": "#32353b",
+            "surface-bright": "#36393f",
+            "secondary-fixed-dim": "#4ae176",
+            "outline": "#8c909f",
+            "on-tertiary-fixed": "#23005c",
+            "on-background": "#e1e2e9",
+            "on-surface-variant": "#c2c6d6",
+            "primary": "#adc6ff",
+            "surface-container-high": "#272a30",
+            "on-secondary": "#003915",
+            "background": "#111319",
+            "surface-container-highest": "#32353b",
+            "tertiary": "#d0bcff",
+            "inverse-surface": "#e1e2e9",
+            "secondary-fixed": "#6bff8f",
+            "error": "#ffb4ab",
+            "surface-container-lowest": "#0b0e13",
+            "primary-fixed-dim": "#adc6ff",
+            "on-error": "#690005",
+            "on-tertiary-fixed-variant": "#5516be",
+            "on-tertiary-container": "#340080",
+            "inverse-primary": "#005ac2",
+            "secondary-container": "#00b954",
+            "on-primary-fixed-variant": "#004395",
+            "surface-tint": "#adc6ff",
+            "tertiary-fixed": "#e9ddff",
+            "on-secondary-fixed": "#002109",
+            "on-secondary-fixed-variant": "#005321",
+            "primary-container": "#4d8eff",
+            "on-surface": "#e1e2e9",
+            "surface-container-low": "#191c21",
+            "on-primary": "#002e6a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "title-md": ["Inter"],
+            "title-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-primary/20 selection:text-primary">
+<div class="mx-auto w-full max-w-[390px] min-h-screen bg-surface-container-lowest flex flex-col relative border-x border-outline-variant/40">
+<!-- 1. 顶部精简导航栏 -->
+<header class="sticky top-0 z-30 bg-surface dark:bg-surface border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full h-[52px] shrink-0 px-2.5">
+<div class="flex items-center min-w-0 gap-1.5">
+<h1 class="text-headline-sm font-headline-sm text-on-surface dark:text-on-surface tracking-tight truncate">Task Flow</h1>
+<div class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-secondary/10 border border-secondary/30 shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span class="font-label-sm text-label-sm text-secondary">编排助手</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button aria-label="GitHub Issues" class="w-9 h-9 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="bug_report">bug_report</span>
+</button>
+<button aria-label="巡检告警" class="h-9 px-2 flex items-center gap-1.5 rounded-lg bg-error/10 border border-error/30 text-error hover:bg-error/20 active:scale-95 transition-all duration-150" type="button">
+<span class="w-1.5 h-1.5 rounded-full bg-error"></span>
+<span class="font-label-sm text-label-sm whitespace-nowrap">巡检 2</span>
+</button>
+<button aria-label="切换亮色模式" class="w-9 h-9 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="light_mode">light_mode</span>
+</button>
+<button aria-label="刷新看板" class="w-9 h-9 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" id="refresh-btn" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="refresh">refresh</span>
+</button>
+</div>
+</header>
+<!-- 2. 横向可滚动 5 泳道分段 Tab 条 -->
+<nav aria-label="泳道切换" class="sticky top-[52px] z-20 bg-surface border-b border-outline-variant relative shrink-0"><div class="overflow-x-auto no-scrollbar whitespace-nowrap"><div class="flex items-center h-10 px-2 gap-1 min-w-max" id="swimlane-tabs"><button class="lane-tab h-10 px-2 rounded-lg flex items-center gap-1 font-label-md text-[12px] text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" data-lane="todo" type="button"><span class="w-2 h-2 rounded-full bg-primary"></span><span>待办</span><span class="font-mono-sm text-mono-sm opacity-80">3</span></button><button class="lane-tab active h-10 px-2 flex items-center gap-1 font-label-md text-[12px] text-on-surface border-b-2 border-[#70a8ff] transition-colors" data-lane="in-progress" type="button"><span class="w-2 h-2 rounded-full" style="background-color: #fbbf24;"></span><span>推进中</span><span class="font-mono-sm text-mono-sm text-primary">2</span></button><button class="lane-tab h-10 px-2 rounded-lg flex items-center gap-1 font-label-md text-[12px] text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" data-lane="confirm" type="button"><span class="w-2 h-2 rounded-full bg-secondary"></span><span>待你确认</span><span class="font-mono-sm text-mono-sm opacity-80">1</span></button><button class="lane-tab h-10 px-2 rounded-lg flex items-center gap-1 font-label-md text-[12px] text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" data-lane="blocked" type="button"><span class="w-2 h-2 rounded-full" style="background-color: #fb923c;"></span><span>异常阻塞</span><span class="font-mono-sm text-mono-sm opacity-80">1</span></button><button class="lane-tab h-10 px-2 pr-6 rounded-lg flex items-center gap-1 font-label-md text-[12px] text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" data-lane="done" type="button"><span class="w-2 h-2 rounded-full bg-outline"></span><span>已完成</span><span class="font-mono-sm text-mono-sm opacity-80">4</span></button></div></div><div class="pointer-events-none absolute top-0 right-0 bottom-0 w-8 bg-gradient-to-l from-surface to-transparent"></div></nav>
+<!-- 3. 主内容区：单列任务卡片流 -->
+<main class="flex-1 p-3 flex flex-col gap-3 pb-24">
+<!-- 第一张卡：「待你确认」高亮卡 -->
+<article class="bg-surface-container-low border border-secondary/40 rounded-xl p-3 flex flex-col gap-2.5">
+<div class="flex items-start justify-between gap-2">
+<h2 class="font-title-sm text-on-surface leading-snug text-[14px]">
+            为移动端看板补充 PWA 离线缓存与推送通知开关
+          </h2>
+</div>
+<!-- 元信息行 -->
+<div class="flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant/60 font-mono-sm text-mono-sm text-on-surface-variant">
+            acme/webapp
+          </span>
+<a class="inline-flex items-center gap-1 px-1.5 rounded-lg bg-surface-container border border-outline-variant/60 font-mono-sm text-mono-sm text-primary hover:bg-surface-container-high transition-colors min-h-[28px] py-1" href="#issue-142">
+<span class="material-symbols-outlined text-[12px]" data-icon="link">link</span>
+            acme/webapp#142
+          </a>
+<span class="font-label-sm text-label-sm text-secondary ml-auto">
+            已等你 18m
+          </span>
+</div>
+<!-- 1:N 参与 Bot 紧凑头像组 -->
+<div class="flex items-center gap-1.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant mr-1">协作</span>
+<span class="rounded-lg bg-primary/20 border border-primary/40 text-primary font-label-sm text-label-sm flex items-center justify-center w-6 h-6">编</span>
+<span class="rounded-lg bg-secondary/20 border border-secondary/40 text-secondary font-label-sm text-label-sm flex items-center justify-center w-6 h-6">接</span>
+<span class="rounded-lg bg-tertiary/20 border border-tertiary/40 text-tertiary font-label-sm text-label-sm flex items-center justify-center w-6 h-6">审</span>
+</div>
+<!-- 醒目绿色软底待确认问题摘要条 -->
+<div class="px-2.5 py-2 rounded-lg bg-secondary/10 border border-secondary/25">
+<p class="font-body-sm text-body-sm text-secondary">
+            待确认：移动端看板默认采用哪种接入方式？
+          </p>
+</div>
+<!-- 底部双操作按钮 -->
+<div class="grid grid-cols-2 gap-2 pt-0.5">
+<button class="h-11 px-3 rounded-lg bg-primary text-on-primary-fixed font-label-md text-label-md font-semibold flex items-center justify-center hover:bg-primary-fixed active:scale-[0.98] transition-all duration-150" type="button">
+            去拍板
+          </button>
+<button class="h-11 px-3 rounded-lg bg-transparent border border-outline-variant text-on-surface font-label-md text-label-md flex items-center justify-center gap-1 hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">
+<span>✓</span>
+<span>完成收尾</span>
+</button>
+</div>
+</article>
+<!-- 第二张卡：「推进中」标准卡 -->
+<article class="bg-surface-container-low border border-outline-variant rounded-xl p-3 flex flex-col gap-2.5 relative overflow-hidden">
+<div class="absolute top-0 left-0 right-0 h-[2px]" style="background-color: #fbbf24;"></div>
+<div class="flex items-start justify-between gap-2 pt-0.5">
+<h2 class="font-title-sm text-on-surface leading-snug text-[14px]">
+            重构 CLI 任务状态同步接口以支持断点续传
+          </h2>
+</div>
+<!-- 元信息行 -->
+<div class="flex flex-wrap items-center gap-2">
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-surface-container-high border border-outline-variant/60 font-mono-sm text-mono-sm text-on-surface-variant">
+            acme/cli-core
+          </span>
+<span class="font-label-sm text-label-sm text-on-surface-variant ml-auto">
+            运行 32m
+          </span>
+</div>
+<!-- 活动下游 Bot 紧凑行 -->
+<div class="px-2.5 py-2 rounded-lg flex items-center gap-2" style="background-color: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.32);"><span class="rounded-lg font-label-sm text-label-sm flex items-center justify-center shrink-0 w-6 h-6" style="background-color: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.32); color: #fbbf24;">接</span><p class="font-body-sm text-body-sm truncate" style="color: #fbbf24;">接口工程师 · 推进中 · 1 个 Worker 运行中</p></div>
+<!-- 已交付折叠行 -->
+<button class="w-full px-2.5 py-2 rounded-lg bg-surface-container border border-outline-variant/50 flex items-center justify-between text-left hover:bg-surface-container-high transition-colors" id="delivered-toggle" type="button">
+<span class="font-body-sm text-body-sm text-on-surface-variant">
+<span class="inline-block transition-transform duration-150" id="delivered-arrow">▸</span> 已交付 1 项（审核助手 · 10m 前）
+          </span>
+</button>
+<div class="hidden px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant/40 font-mono-sm text-mono-sm text-on-surface-variant" id="delivered-detail">
+          • sync_checkpoint.ts 单元测试已通过 (14/14)
+        </div>
+<!-- 底部双操作按钮 -->
+<div class="grid grid-cols-2 gap-2 pt-0.5">
+<button class="h-11 px-3 rounded-lg bg-transparent border border-outline-variant text-on-surface font-label-md text-label-md flex items-center justify-center hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">
+            查看对话
+          </button>
+<button class="h-11 px-3 rounded-lg bg-transparent border border-outline-variant text-on-surface font-label-md text-label-md flex items-center justify-center gap-1 hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">
+<span>✓</span>
+<span>完成收尾</span>
+</button>
+</div>
+</article>
+</main>
+<!-- 4. 右下角悬浮按钮 (FAB) -->
+<div class="fixed bottom-5 right-4 z-30 max-w-[390px]">
+<button class="h-11 px-4 rounded-xl bg-primary text-on-primary-fixed border border-primary-fixed/40 font-label-md text-label-md font-semibold flex items-center gap-1.5 shadow-lg hover:bg-primary-fixed active:scale-95 transition-all duration-150" type="button">
+<span>+</span>
+<span>新建待办</span>
+</button>
+</div>
+</div>
+<script>
+    // 泳道 Tab 切换交互
+    const laneTabs = document.querySelectorAll('.lane-tab');
+    laneTabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        laneTabs.forEach(t => {
+          t.classList.remove('active', 'bg-surface-container-high', 'text-on-surface', 'border', 'border-primary/60');
+          t.classList.add('text-on-surface-variant');
+        });
+        tab.classList.add('active', 'bg-surface-container-high', 'text-on-surface', 'border', 'border-primary/60');
+        tab.classList.remove('text-on-surface-variant');
+      });
+    });
+
+    // 已交付折叠行切换
+    const deliveredToggle = document.getElementById('delivered-toggle');
+    const deliveredDetail = document.getElementById('delivered-detail');
+    const deliveredArrow = document.getElementById('delivered-arrow');
+    if (deliveredToggle && deliveredDetail && deliveredArrow) {
+      deliveredToggle.addEventListener('click', () => {
+        const isHidden = deliveredDetail.classList.contains('hidden');
+        deliveredDetail.classList.toggle('hidden', !isHidden);
+        deliveredArrow.style.transform = isHidden ? 'rotate(90deg)' : 'rotate(0deg)';
+      });
+    }
+
+    // 刷新按钮微交互
+    const refreshBtn = document.getElementById('refresh-btn');
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', () => {
+        const icon = refreshBtn.querySelector('.material-symbols-outlined');
+        icon.classList.add('animate-spin');
+        setTimeout(() => icon.classList.remove('animate-spin'), 500);
+      });
+    }
+  </script>
+</body></html>

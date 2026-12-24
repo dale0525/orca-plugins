@@ -18,6 +18,11 @@ const HOST = process.env.HOST ?? '127.0.0.1'
 
 const MOCK_TAG = '<script src="/preview/mock.js"></script>'
 const ACTIONS_TAG = '<script src="/preview/actions.js" defer></script>'
+const MOBILE_ROOT = resolve(join(PLUGIN_ROOT, 'src', 'mobile'))
+const MOBILE_SCRIPT_TAG = '<script src="/preview/mobile-mock.js"></script>'
+const PREVIEW_VERSION = `preview-${Date.now()}`
+const MOBILE_ROOT_ASSETS = new Set(['/app.js', '/app.css', '/manifest.webmanifest', '/sw.js'])
+const MOBILE_ICONS = new Set(['/icons/icon-192.png', '/icons/icon-512.png', '/icons/apple-touch-icon.png'])
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -26,6 +31,7 @@ const MIME = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.ts': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
 }
@@ -73,6 +79,32 @@ function landingPage() {
     ['视图 F · CLI 失败重试（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-failed&open=cli&width=1440'],
     ['视图 F · CLI 取消（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-cancelled&open=cli&width=1440'],
     ['视图 F · CLI 无包管理器（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-no-manager&open=cli&width=1440'],
+    ['手机端 · M1 看板（暗色 390×844）', '/mobile/?theme=dark'],
+    ['手机端 · M1 看板（亮色 390×844）', '/mobile/?theme=light'],
+    ['手机端 · M2 详情 + 拍板 + 对话（暗色）', '/mobile/?theme=dark&lane=needs_confirm&open=detail'],
+    ['手机端 · M2 详情 + 拍板 + 对话（亮色）', '/mobile/?theme=light&lane=needs_confirm&open=detail'],
+    ['手机端 · M2 拍板等待成功（decision-sent）', '/mobile/?theme=dark&open=decision&scenario=decision-sent'],
+    ['手机端 · M2 拍板超时（decision-timeout）', '/mobile/?theme=dark&open=decision&scenario=decision-timeout'],
+    ['手机端 · M2 拍板版本冲突（decision-stale）', '/mobile/?theme=dark&open=decision&scenario=decision-stale'],
+    ['手机端 · 待办 CRUD / 新建待办弹窗', '/mobile/?theme=dark&lane=unassigned&open=todo'],
+    ['手机端 · GitHub Issues 抽屉（默认）', '/mobile/?theme=dark&open=issues'],
+    ['手机端 · Issues 处理中关联（issues-linked）', '/mobile/?theme=dark&scenario=issues-linked&open=issues'],
+    ['手机端 · Issues 空态（issues-empty）', '/mobile/?theme=dark&scenario=issues-empty&open=issues'],
+    ['手机端 · Issues 无仓库（issues-no-repos）', '/mobile/?theme=dark&scenario=issues-no-repos&open=issues'],
+    ['手机端 · Issues gh 未安装（issues-gh-missing）', '/mobile/?theme=dark&scenario=issues-gh-missing&open=issues'],
+    ['手机端 · Issues gh 未登录（issues-gh-auth）', '/mobile/?theme=dark&scenario=issues-gh-auth&open=issues'],
+    ['手机端 · Issues 限流（issues-rate-limit）', '/mobile/?theme=dark&scenario=issues-rate-limit&open=issues'],
+    ['手机端 · Issues 超时（issues-timeout）', '/mobile/?theme=dark&scenario=issues-timeout&open=issues'],
+    ['手机端 · 健康巡检抽屉（默认）', '/mobile/?theme=dark&open=watchdog'],
+    ['手机端 · 健康巡检（watchdog 场景）', '/mobile/?theme=dark&scenario=watchdog&open=watchdog'],
+    ['手机端 · 收尾脏态保护弹窗（cleanup-dirty）', '/mobile/?theme=dark&scenario=cleanup-dirty&open=cleanup'],
+    ['手机端 · 清理中正被查看（cleanup-looking）', '/mobile/?theme=dark&scenario=cleanup-looking&lane=done&open=cleanup'],
+    ['手机端 · 已关闭会话只读（chat-closed）', '/mobile/?theme=dark&scenario=chat-closed&lane=in_progress&open=detail'],
+    ['手机端 · 空态（empty）', '/mobile/?theme=dark&scenario=empty'],
+    ['手机端 · 加载态（loading）', '/mobile/?theme=dark&scenario=loading'],
+    ['手机端 · 错误态（error）', '/mobile/?theme=dark&scenario=error'],
+    ['手机端 · 断连重连（disconnected）', '/mobile/?theme=dark&scenario=disconnected'],
+    ['手机端 · 多选拍板（decision-multi）', '/mobile/?theme=dark&scenario=decision-multi&open=decision'],
   ]
   const items = rows
     .map(([label, href]) => `<li><a href="${href}" target="_blank" rel="noreferrer">${label}</a><code>${href}</code></li>`)
@@ -107,6 +139,54 @@ function landingPage() {
 </html>`
 }
 
+function safePathname(rawPathname) {
+  let decoded
+  try {
+    decoded = decodeURIComponent(rawPathname)
+  } catch {
+    const error = new Error('malformed path encoding')
+    error.code = 'EBADPATH'
+    throw error
+  }
+  // Node refuses NUL in file paths with an internal error; treat it as a bad request instead.
+  if (decoded.includes('\u0000')) {
+    const error = new Error('NUL in path')
+    error.code = 'EBADPATH'
+    throw error
+  }
+  return decoded
+}
+
+function injectMobileMock(html) {
+  if (html.includes(MOBILE_SCRIPT_TAG)) return html
+  const appTag = '<script type="module" src="/app.js"></script>'
+  if (html.includes(appTag)) return html.replace(appTag, `    ${MOBILE_SCRIPT_TAG}\n    ${appTag}`)
+  return html.replace('</head>', `    ${MOBILE_SCRIPT_TAG}\n  </head>`)
+}
+
+async function serveMobileFile(response, relativePath, options = {}) {
+  const target = normalize(join(MOBILE_ROOT, relativePath))
+  if (target !== MOBILE_ROOT && !target.startsWith(MOBILE_ROOT + sep)) {
+    response.writeHead(403).end('forbidden')
+    return
+  }
+  const extension = extname(target)
+  const raw = await readFile(target)
+  let body = raw
+  if (extension === '.html') {
+    let text = raw.toString('utf8')
+    if (options.inject) text = injectMobileMock(text)
+    body = text
+  } else if (options.transform && (relativePath === '/sw.js' || relativePath === '/manifest.webmanifest')) {
+    body = raw.toString('utf8').replaceAll('__TASK_FLOW_VERSION__', PREVIEW_VERSION)
+  }
+  response.writeHead(200, {
+    'content-type': MIME[extension] ?? 'application/octet-stream',
+    'cache-control': 'no-store',
+  })
+  response.end(body)
+}
+
 function injectMock(html) {
   let output = html
   if (!output.includes(MOCK_TAG)) {
@@ -132,7 +212,7 @@ async function serveFile(response, filePath, inject) {
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-    const pathname = decodeURIComponent(url.pathname)
+    const pathname = safePathname(url.pathname)
     if (pathname === '/favicon.ico') {
       response.writeHead(204).end()
       return
@@ -140,6 +220,27 @@ const server = createServer(async (request, response) => {
     if (pathname === '/' || pathname === '/index.html') {
       response.writeHead(200, { 'content-type': MIME['.html'], 'cache-control': 'no-store' })
       response.end(landingPage())
+      return
+    }
+    if (pathname === '/mobile' || pathname === '/mobile/') {
+      await serveMobileFile(response, '/index.html', { inject: true, transform: true })
+      return
+    }
+    if (pathname.startsWith('/mobile/')) {
+      const relative = pathname.slice('/mobile'.length)
+      await serveMobileFile(response, relative, { inject: relative === '/index.html', transform: true })
+      return
+    }
+    if (MOBILE_ROOT_ASSETS.has(pathname)) {
+      await serveMobileFile(response, pathname, { transform: true })
+      return
+    }
+    if (MOBILE_ICONS.has(pathname)) {
+      await serveMobileFile(response, pathname)
+      return
+    }
+    if (pathname === '/apple-touch-icon.png') {
+      await serveMobileFile(response, '/icons/apple-touch-icon.png')
       return
     }
     // `/preview/*` is served from this folder; everything else is the plugin's own surface.
@@ -153,9 +254,9 @@ const server = createServer(async (request, response) => {
     }
     await serveFile(response, target, pathname.endsWith('index.html'))
   } catch (error) {
-    const code = error && error.code === 'ENOENT' ? 404 : 500
+    const code = error && error.code === 'ENOENT' ? 404 : error && error.code === 'EBADPATH' ? 400 : 500
     response.writeHead(code, { 'content-type': 'text/plain; charset=utf-8' })
-    response.end(code === 404 ? 'not found' : String(error))
+    response.end(code === 404 ? 'not found' : code === 400 ? 'bad request' : String(error))
   }
 })
 

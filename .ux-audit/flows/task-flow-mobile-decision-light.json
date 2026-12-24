@@ -1,0 +1,499 @@
+{
+  "name": "task-flow-mobile-decision-light",
+  "description": "手机网页版待确认拍板（亮色 390×844）：多 Item 场景（两个 needs_you item）在第二个多选表单选择并补充文字「补充文字XYZ」提交（mock 的 __taskflowMock.lastDecisionPost 记录提交 body），验证只提交第二表单、第一表单仍待处理；纯 storedDecisions 场景提交 {decisionId, answers} 成功并流转推进中；版本冲突 409 刷新；32s 超时重试与查看对话；所有按钮带 data-form-key/data-item-number/data-decision-id，无横向溢出/无 console 报错。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开多 Item 待确认拍板详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-multi&open=decision",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".decision-form"
+      }
+    },
+    {
+      "name": "等待多 Item 决策加载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个 Item 问题可见",
+      "action": "assert",
+      "expect": {
+        "text": "移动端看板默认采用哪种接入方式？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个 Item 上下文可见",
+      "action": "assert",
+      "expect": {
+        "text": "需要确认首期 PWA 在内网与公网访问时的默认接入策略，决定前端鉴权与心跳实现。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个 Item 推荐项可见",
+      "action": "assert",
+      "expect": {
+        "text": "局域网直连 + 一次性配对码"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个 Item 推荐徽标可见",
+      "action": "assert",
+      "expect": {
+        "text": "推荐"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二个 Item 问题可见",
+      "action": "assert",
+      "expect": {
+        "text": "首期需要同时启用哪些能力？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二个 Item 多选提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "首期需要同时启用哪些能力？（可多选）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "两个待确认表单都渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二个表单可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:143\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个表单提交按钮带 itemNumber 142",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"submit-decision\"][data-item-number=\"142\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二个表单提交按钮带 itemNumber 143",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"submit-decision\"][data-item-number=\"143\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个单选推荐项默认选中",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"] .option-card.is-selected"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "勾选第二个表单多选第一项",
+      "action": "click",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-q=\"0\"][data-opt=\"0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "勾选第二个表单多选第三项",
+      "action": "click",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-q=\"0\"][data-opt=\"2\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "填写第二个表单补充文字（补充文字XYZ）",
+      "action": "fill",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-role=\"decision-note\"]",
+      "value": "补充文字XYZ",
+      "screenshot": "none"
+    },
+    {
+      "name": "读取第二个表单补充文字输入值",
+      "action": "read",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-role=\"decision-note\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "提交第二个表单",
+      "action": "click",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-action=\"submit-decision\"]",
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待进入等待同步态",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "第二个表单显示等待同步横幅",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:143\"] .decision-banner.is-waiting"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个表单未进入等待态",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"]:not(:has(.decision-banner.is-waiting))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待第二个 Item 确认同步",
+      "action": "wait",
+      "ms": 2300,
+      "screenshot": "none"
+    },
+    {
+      "name": "第二个 Item 确认同步成功横幅可见",
+      "action": "assert",
+      "expect": {
+        "text": "编排 Bot 已确认同步，任务已推进"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一个 Item 表单仍待处理",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"] [data-action=\"submit-decision\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "第一个 Item 问题仍在",
+      "action": "assert",
+      "expect": {
+        "text": "移动端看板默认采用哪种接入方式？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "多 Item 第二个表单提交后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开纯 storedDecisions 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-stored-only&open=decision",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".decision-form"
+      }
+    },
+    {
+      "name": "等待 stored-only 决策加载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 问题标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "是否启用离线壳缓存策略？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 推荐项可见",
+      "action": "assert",
+      "expect": {
+        "text": "启用（推荐）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 第二项可见",
+      "action": "assert",
+      "expect": {
+        "text": "暂不启用"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 提交按钮带 decisionId 且无 itemNumber",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"submit-decision\"][data-decision-id=\"stored-dec-1\"]:not([data-item-number])"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 表单无 itemNumber 输入",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"stored:stored-dec-1\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "填写 stored-only 补充文字（补充文字XYZ）",
+      "action": "fill",
+      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-role=\"decision-note\"]",
+      "value": "补充文字XYZ",
+      "screenshot": "none"
+    },
+    {
+      "name": "读取 stored-only 补充文字输入值",
+      "action": "read",
+      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-role=\"decision-note\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "提交 stored-only 拍板",
+      "action": "click",
+      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-action=\"submit-decision\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待 stored-only 进入等待态",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 等待同步提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "已发送，等待编排 Bot 确认同步"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "读取 stored-only 等待态补充文字值",
+      "action": "read",
+      "target": ".decision-form[data-form-key=\"stored:stored-dec-1\"] [data-role=\"decision-note\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待 stored-only 确认同步",
+      "action": "wait",
+      "ms": 2300,
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 确认同步成功横幅可见",
+      "action": "assert",
+      "expect": {
+        "text": "编排 Bot 已确认同步，任务已推进"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "stored-only 成功后卡片流转推进中",
+      "action": "assert",
+      "expect": {
+        "visible": ".detail-head-main .status-chip"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "stored-only 成功后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开版本冲突场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-stale&open=decision",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".decision-form"
+      }
+    },
+    {
+      "name": "等待冲突场景决策加载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "提交过期版本拍板",
+      "action": "click",
+      "target": ".decision-form [data-action=\"submit-decision\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待 409 冲突返回",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "版本冲突提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "该决策项已被更新或已处理，请刷新后重试"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "刷新决策按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"refresh-decision\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点击刷新决策",
+      "action": "click",
+      "target": "[data-action=\"refresh-decision\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待刷新决策表单",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "刷新后拍板提交按钮恢复",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form [data-action=\"submit-decision\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "版本冲突刷新后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开拍板超时场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=decision-timeout&open=decision",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".decision-form"
+      }
+    },
+    {
+      "name": "等待超时场景决策加载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "提交超时场景拍板",
+      "action": "click",
+      "target": ".decision-form [data-action=\"submit-decision\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待进入等待同步态",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "超时场景等待提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "已发送，等待编排 Bot 确认同步"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待 32s 超时提示",
+      "action": "wait",
+      "ms": 32000,
+      "screenshot": "none"
+    },
+    {
+      "name": "超时未确认提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "编排 Bot 尚未确认同步，可能仍在处理或消息未送达。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "超时重试按钮带 form 标识",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"retry-decision\"][data-form-key=\"item:142\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "超时查看对话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"scroll-chat\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点击超时重试",
+      "action": "click",
+      "target": "[data-action=\"retry-decision\"][data-form-key=\"item:142\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待重试进入等待同步态",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "重试后等待同步提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "已发送，等待编排 Bot 确认同步"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "拍板超时重试后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

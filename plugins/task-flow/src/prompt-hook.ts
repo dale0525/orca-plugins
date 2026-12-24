@@ -6,10 +6,15 @@ import {
   CLEANUP_PROTOCOL_MARKER,
   DOWNGRADE_MARKER,
   ORCHESTRATOR_STATE_MARKER,
+  OWNER_ANSWER_MARKER,
+  OWNER_ANSWER_PROTOCOL_MARKER,
   PROTOCOL_MARKER,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
 } from './protocol.ts'
+import { buildOwnerAnswerBlock } from './mobile-chat.ts'
+
+export { buildOwnerAnswerBlock }
 
 export type PromptHookEvent = {
   agent: string | null
@@ -30,7 +35,7 @@ export type PromptHookContext = {
 
 export type PromptHookDecision =
   | { action: 'pass'; reason: string }
-  | { action: 'inject'; kind: 'protocol' | 'cleanup'; prompt: string; reason: string }
+  | { action: 'inject'; kind: 'protocol' | 'cleanup' | 'owner-answer'; prompt: string; reason: string }
 
 const SESSION_ID_PATTERN = /orca_session_id:([A-Za-z0-9._-]{4,})/g
 /** Orca's mail preamble starts with `──── From: …`; a `From:` line is the same header unboxed. */
@@ -46,6 +51,26 @@ function firstLineMatching(prompt: string, pattern: RegExp): string | null {
     if (pattern.test(line)) return line
   }
   return null
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Whether a prompt is a real deterministic owner-answer message: the marker must start a line and be
+ * followed by a structure line (`itemNumber:` or `decisionId:`). An ordinary message that merely
+ * quotes the marker inline is never treated as an owner answer.
+ */
+export function detectOwnerAnswerPrompt(prompt: string): 'item' | 'decision' | null {
+  const markerLine = new RegExp(`(?:^|\\r?\\n)${escapeRegExp(OWNER_ANSWER_MARKER)}\\r?\\n`)
+  const match = markerLine.exec(prompt)
+  if (!match) return null
+  const tail = prompt.slice(match.index + match[0].length)
+  const hasItem = /(?:^|\r?\n)itemNumber:\s*\d+/.test(tail)
+  const hasDecision = /(?:^|\r?\n)decisionId:\s*\S+/.test(tail)
+  if (!hasItem && !hasDecision) return null
+  return hasItem ? 'item' : 'decision'
 }
 
 /**
@@ -161,6 +186,21 @@ export function decidePromptHook(
   if (!context.enabled) return { action: 'pass', reason: '协议注入已关闭' }
   if (context.orchestratorBot.trim().length === 0) {
     return { action: 'pass', reason: '未配置编排 Bot' }
+  }
+  // The mobile board's deterministic owner-answer message carries its own marker and is addressed
+  // to the orchestrator; it is gated by the global switch and configured orchestrator bot, never by
+  // inputKind or dispatch shape. Only a strict line-start marker plus structure line qualifies.
+  const ownerAnswerKind = detectOwnerAnswerPrompt(event.prompt)
+  if (ownerAnswerKind !== null) {
+    if (event.prompt.includes(OWNER_ANSWER_PROTOCOL_MARKER)) {
+      return { action: 'pass', reason: '已包含 owner 拍板协议块' }
+    }
+    return {
+      action: 'inject',
+      kind: 'owner-answer',
+      prompt: injectBlock(event.prompt, buildOwnerAnswerBlock(ownerAnswerKind)),
+      reason: 'owner 拍板答复',
+    }
   }
   if (event.inputKind !== 'orchestration') {
     return { action: 'pass', reason: `非编排派发（${event.inputKind}）` }

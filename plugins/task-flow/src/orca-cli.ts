@@ -375,6 +375,23 @@ export type HandoffInput = {
 
 export type HandoffResult = { ok: boolean; message: string; messageId?: string }
 
+/** The parsed answer of `orca agent read <id> --limit <n> --json`. */
+export type AgentReadResult = {
+  ok: boolean
+  entries: unknown[]
+  limited: boolean
+  state: string | null
+  error?: string
+}
+
+/** The parsed receipt of `orca agent send <id> --text-file … --json`. */
+export type AgentSendResult = {
+  ok: boolean
+  requestId: string | null
+  delivery: string | null
+  error?: string
+}
+
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
   /** `orca repo list --json`: Git projects registered in Orca (the fallback for the todo project picker).
@@ -397,6 +414,10 @@ export type OrcaCli = {
   orchestrationWorkerList(): Promise<RawWorker[]>
   orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
   agentList(): Promise<RawAgent[]>
+  /** `orca agent read <orca_session_id:<id>> --limit <n> --json`: the recent conversation entries. */
+  agentRead(chatId: string, limit?: number): Promise<AgentReadResult>
+  /** `orca agent send <orca_session_id:<id>> --text-file <0600 tmp> --json`: send one message to a chat. */
+  agentSend(chatId: string, text: string): Promise<AgentSendResult>
   /** `orca agent installed --json`: the Agent CLIs Orca recognises on this host (null on failure). */
   agentInstalled?(): Promise<RawInstalledAgent[] | null>
   /** The middle-bar terminal topology, read-only and fail-open: `null` on a failed probe (distinct
@@ -892,10 +913,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     args: string[],
     timeout = timeoutMs,
     priority: CliPriority = 'background',
+    maxBuffer = MAX_OUTPUT_BYTES,
   ): Promise<ExecFileResult> =>
     limiter.run(priority, async () => {
       try {
-        return await execFile(binary, args, { timeoutMs: timeout, maxBuffer: MAX_OUTPUT_BYTES })
+        return await execFile(binary, args, { timeoutMs: timeout, maxBuffer })
       } catch (error) {
         return { stdout: '', stderr: error instanceof Error ? error.message : String(error), code: 1 }
       }
@@ -1084,6 +1106,104 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async agentList() {
       return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')
+    },
+    async agentRead(chatId, limit = 50) {
+      const rawId = (chatId ?? '').trim()
+      if (rawId.length === 0) {
+        return { ok: false, entries: [], limited: false, state: null, error: '缺少会话 id' }
+      }
+      const bare = rawId.replace(/^orca_session_id:/i, '')
+      if (!/^[A-Za-z0-9._-]{4,128}$/.test(bare)) {
+        return { ok: false, entries: [], limited: false, state: null, error: '会话 id 格式无效' }
+      }
+      const parsedLimit = Number.isFinite(limit) ? Math.trunc(limit) : 50
+      const safeLimit = Math.max(1, Math.min(100, parsedLimit))
+      const result = await run(
+        ['agent', 'read', `orca_session_id:${bare}`, '--limit', String(safeLimit), '--json'],
+        10_000,
+        'interactive',
+        4 * 1024 * 1024,
+      )
+      const envelope = closeEnvelope(result.stdout)
+      if (result.code !== 0 || !envelope || envelope.ok === false) {
+        const error =
+          (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
+          result.stderr.trim().slice(0, 300) ||
+          (result.code === 0 ? 'orca agent read 没有返回可解析的 JSON' : `退出码 ${result.code}`)
+        return { ok: false, entries: [], limited: false, state: null, error }
+      }
+      const payload = recordOf(envelope.result) ?? recordOf(envelope)
+      const entries = Array.isArray(payload?.entries)
+        ? payload.entries.filter((entry) => entry && typeof entry === 'object')
+        : []
+      return {
+        ok: true,
+        entries,
+        limited: payload?.limited === true,
+        state: stringOf(payload?.state),
+      }
+    },
+    async agentSend(chatId, text) {
+      const rawId = (chatId ?? '').trim()
+      if (rawId.length === 0) {
+        return { ok: false, requestId: null, delivery: null, error: '缺少会话 id' }
+      }
+      const bare = rawId.replace(/^orca_session_id:/i, '')
+      if (!/^[A-Za-z0-9._-]{4,128}$/.test(bare)) {
+        return { ok: false, requestId: null, delivery: null, error: '会话 id 格式无效' }
+      }
+      let dir: string | null = null
+      try {
+        dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-send-'))
+        const textPath = join(dir, 'message.txt')
+        await writeFile(textPath, text, { encoding: 'utf8', mode: 0o600 })
+        const baseArgs = ['agent', 'send', `orca_session_id:${bare}`]
+        let result = await run(
+          [...baseArgs, '--text-file', textPath, '--json'],
+          15_000,
+          'interactive',
+          4 * 1024 * 1024,
+        )
+        let envelope = closeEnvelope(result.stdout)
+        const firstErrorText = `${typeof envelope?.error?.message === 'string' ? envelope.error.message : ''}\n${result.stderr}`.toLowerCase()
+        if (result.code !== 0 && /unknown flag[^\n]*--text-file/.test(firstErrorText)) {
+          // Older Orca CLIs only accept `--text`; use the single `--text=<value>` form so a message
+          // starting with `-` cannot be parsed as another flag.
+          result = await run([...baseArgs, `--text=${text}`, '--json'], 15_000, 'interactive', 4 * 1024 * 1024)
+          envelope = closeEnvelope(result.stdout)
+        }
+        if (result.code !== 0 || envelope?.ok === false) {
+          const error =
+            (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
+            result.stderr.trim().slice(0, 300) ||
+            `退出码 ${result.code}`
+          return { ok: false, requestId: null, delivery: null, error }
+        }
+        const payload = recordOf(envelope?.result) ?? recordOf(envelope)
+        if (payload?.status === 'refused') {
+          return {
+            ok: false,
+            requestId: null,
+            delivery: null,
+            error: stringOf(payload.message) ?? '消息被会话拒绝',
+          }
+        }
+        const receipt = recordOf(payload?.receipt)
+        return {
+          ok: true,
+          requestId: stringOf(payload?.requestId) ?? stringOf(receipt?.requestId),
+          delivery: stringOf(payload?.delivery) ?? stringOf(receipt?.delivery),
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          requestId: null,
+          delivery: null,
+          error: error instanceof Error ? error.message : String(error),
+        }
+      } finally {
+        if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {})
+      }
     },
     async agentInstalled() {
       const value = await runJson(['agent', 'installed', '--json'], 'orca agent installed')

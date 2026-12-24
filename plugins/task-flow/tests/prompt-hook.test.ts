@@ -4,6 +4,7 @@ import {
   appendOrchestratorStateHint,
   buildCleanupBlock,
   buildOrchestratorStateHint,
+  buildOwnerAnswerBlock,
   buildProtocolBlock,
   decidePromptHook,
   extractOriginSessionIds,
@@ -13,7 +14,7 @@ import {
   type PromptHookContext,
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
 
 const DISPATCH = [
   '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
@@ -232,4 +233,62 @@ test('the protocol block is idempotent on its marker and a downgrade correction 
   assert.equal(decision.action, 'pass')
   if (decision.action !== 'pass') return
   assert.match(decision.reason, /降级纠偏/)
+})
+
+test('an owner-answer message gets the owner-answer protocol block idempotently, even outside orchestration', () => {
+  const prompt = `${OWNER_ANSWER_MARKER}\nitemNumber: 7\nitemVersion: 3\n\nowner 拍板结果：\n- 选择：方案 A`
+  for (const inputKind of ['driving', 'launch', 'orchestration'] as const) {
+    const decision = decidePromptHook(event(prompt, inputKind), context())
+    assert.equal(decision.action, 'inject', inputKind)
+    if (decision.action !== 'inject') continue
+    assert.equal(decision.kind, 'owner-answer')
+    assert.ok(decision.prompt.startsWith(prompt))
+    assert.ok(decision.prompt.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+    assert.ok(decision.prompt.includes(OWNER_ANSWER_MARKER))
+    const again = decidePromptHook(event(decision.prompt, inputKind), context())
+    assert.equal(again.action, 'pass')
+    if (again.action === 'pass') assert.match(again.reason, /owner 拍板协议块/)
+  }
+  assert.equal(buildOwnerAnswerBlock(), buildOwnerAnswerBlock())
+  assert.ok(buildOwnerAnswerBlock().startsWith(OWNER_ANSWER_PROTOCOL_MARKER))
+})
+
+test('owner-answer injection requires a strict line-start marker, structure line and configured orchestrator', () => {
+  const inlineQuote = `随便说说，日志里引用了 ${OWNER_ANSWER_MARKER}\nitemNumber: 7\n但这不是拍板`
+  assert.equal(decidePromptHook(event(inlineQuote, 'driving'), context()).action, 'pass')
+  const noStructure = `${OWNER_ANSWER_MARKER}\n只是普通文本`
+  assert.equal(decidePromptHook(event(noStructure, 'driving'), context()).action, 'pass')
+  const validItem = `${OWNER_ANSWER_MARKER}\nitemNumber: 7\nitemVersion: 2`
+  assert.equal(
+    decidePromptHook(event(validItem, 'driving'), context({ orchestratorBot: '   ' })).action,
+    'pass',
+    'an unconfigured orchestrator bot never receives owner-answer injection',
+  )
+  assert.equal(decidePromptHook(event(validItem, 'driving'), context()).action, 'inject')
+
+  const decisionOnly = `${OWNER_ANSWER_MARKER}\ndecisionId: dec-9\ndecision=dec-9\n\nowner 拍板结果：`
+  const decision = decidePromptHook(event(decisionOnly, 'driving'), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'owner-answer')
+  assert.ok(decision.prompt.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+  assert.match(decision.prompt, /taskflow_answer_decision/)
+  assert.equal(decision.prompt.includes('把该 Item 从 needs-you 改为 in_progress'), false)
+  assert.equal(decision.prompt.includes('itemNumber 与 itemVersion'), false)
+})
+
+test('owner-answer injection stays off when the protocol hook is disabled', () => {
+  const prompt = `${OWNER_ANSWER_MARKER}\nitemNumber: 7`
+  const decision = decidePromptHook(event(prompt, 'driving'), context({ enabled: false }))
+  assert.equal(decision.action, 'pass')
+  if (decision.action === 'pass') assert.match(decision.reason, /已关闭/)
+})
+
+test('owner-answer markers do not change cleanup, watchdog or downgrade decisions', () => {
+  const cleanup = `──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (handoff) ────\n${CLEANUP_MARKER} 关闭会话`
+  assert.equal(decidePromptHook(event(cleanup), context()).action, 'inject')
+  const watchdog = `${WATCHDOG_MARKER} 自治处置`
+  assert.equal(decidePromptHook(event(watchdog), context()).action, 'pass')
+  const downgrade = `${DOWNGRADE_MARKER} 纠偏`
+  assert.equal(decidePromptHook(event(downgrade), context()).action, 'pass')
 })

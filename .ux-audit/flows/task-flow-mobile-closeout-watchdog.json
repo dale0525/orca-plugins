@@ -1,0 +1,439 @@
+{
+  "name": "task-flow-mobile-closeout-watchdog",
+  "description": "手机网页版收尾与巡检（暗色 390×844）：完成收尾：干净卡片点击直接走 /api/card/:id/move 流转到已完成且不弹保护框；脏态保护弹窗（受影响会话/Worker、Git 未保存改动、档位 B、未清理原因）→委派收尾并流转收尾提交中；清理中标签页被查看→一键重试关闭→已回收；健康巡检抽屉红线异常查看与一键转交编排 Bot 并跳转新会话。运行于 preview（/mobile/，cleanup-dirty/cleanup-looking/watchdog 场景）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开干净卡片场景（进行中泳道）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=cleanup-clean&lane=in_progress",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".lane-tab"
+      }
+    },
+    {
+      "name": "等待干净卡片看板渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片可见",
+      "action": "assert",
+      "expect": {
+        "text": "实现 OAuth2 登录与会话刷新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击干净卡片完成收尾",
+      "action": "click",
+      "target": "article.card[data-card-id=\"chat-root\"] [data-action=\"finish-card\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待完成收尾响应",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片直接提示已开始收尾",
+      "action": "assert",
+      "expect": {
+        "text": "已开始收尾"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片未弹保护框仍停留在看板",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tab"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片直接流转到已完成泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"done\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待已完成泳道切换",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片出现在已完成泳道",
+      "action": "assert",
+      "expect": {
+        "visible": "article.card--done[data-card-id=\"chat-root\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "干净卡片完成收尾后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开收尾脏态保护弹窗",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=cleanup-dirty&open=cleanup",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".modal"
+      }
+    },
+    {
+      "name": "等待收尾预检弹窗",
+      "action": "wait",
+      "ms": 1100,
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾保护确认弹窗标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "收尾保护确认"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "受影响会话与 Worker 区块可见",
+      "action": "assert",
+      "expect": {
+        "text": "受影响会话与 Worker"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Git 未保存改动区块可见",
+      "action": "assert",
+      "expect": {
+        "text": "Git 未保存改动（1）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "档位 B 选项可见",
+      "action": "assert",
+      "expect": {
+        "text": "顺便合并 PR 并清理已合并分支与 Worktree（档位 B）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "未清理原因区块可见",
+      "action": "assert",
+      "expect": {
+        "text": "未清理原因"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "委派收尾主按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"cleanup-action\"][data-mode=\"delegate\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "保留改动仅关闭会话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"cleanup-action\"][data-mode=\"keep\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾弹窗无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "勾选档位 B",
+      "action": "click",
+      "target": "[data-role=\"modal-tier-b\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待档位 B 选中",
+      "action": "wait",
+      "ms": 150,
+      "screenshot": "none"
+    },
+    {
+      "name": "委派收尾 Bot 执行档位 B",
+      "action": "click",
+      "target": "[data-action=\"cleanup-action\"][data-mode=\"delegate\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待收尾委派返回",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "档位 B 委派反馈 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已把档位 B 收尾请求委派给"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾弹窗已关闭",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tabs"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切换到已完成泳道查看收尾中卡片",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"done\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾中卡片可见",
+      "action": "assert",
+      "expect": {
+        "text": "实现 OAuth2 登录与会话刷新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾提交中状态条可见",
+      "action": "assert",
+      "expect": {
+        "text": "收尾提交中…"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "收尾委派后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开清理中标签页被查看场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=cleanup-looking&lane=done&open=cleanup",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".lane-tabs"
+      }
+    },
+    {
+      "name": "等待已完成泳道渲染",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "被查看卡片标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "收尾时标签页正被查看"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "标签页正被查看提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "标签页正被查看，切离后自动完成"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "一键重试关闭按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"retry-close\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点击一键重试关闭",
+      "action": "click",
+      "target": "[data-action=\"retry-close\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待重试关闭完成",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "重试关闭后显示已回收",
+      "action": "assert",
+      "expect": {
+        "text": "全部下游会话已回收"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "重试关闭后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开健康巡检抽屉（watchdog 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=watchdog&open=watchdog",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".drawer"
+      }
+    },
+    {
+      "name": "等待巡检抽屉加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "健康巡检抽屉标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "健康巡检"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "红线告警卡可见",
+      "action": "assert",
+      "expect": {
+        "text": "额度恢复未续跑：ctx-codex-301"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "红线说明可见",
+      "action": "assert",
+      "expect": {
+        "text": "红线：不会自动处置"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "红线告警转交按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"watchdog-delegate\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "巡检抽屉无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "一键转交红线告警给编排 Bot",
+      "action": "click",
+      "target": "[data-action=\"watchdog-delegate\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待转交返回",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "转交成功 notice 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已交给 编排 Bot 新建会话处理"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "转交后查看对话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"watchdog-jump-new\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点击查看对话跳转新会话",
+      "action": "click",
+      "target": "[data-action=\"watchdog-jump-new\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待新会话详情加载",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "转交新会话详情标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "额度恢复未续跑：ctx-codex-301"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "转交新会话详情页可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "巡检转交跳转后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

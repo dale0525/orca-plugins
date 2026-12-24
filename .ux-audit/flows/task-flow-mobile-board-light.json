@@ -1,0 +1,307 @@
+{
+  "name": "task-flow-mobile-board-light",
+  "description": "手机网页版 M1 看板（亮色 390×844）：5 泳道 Tab 切换与计数徽标、各泳道卡片与操作按钮、待确认摘要、明暗主题循环切换与 Toast、无横向溢出/无 console 报错，并记录 FAB 与 Tab 热区尺寸。运行于 preview（/mobile/）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 390×844 看板（待办泳道）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&lane=unassigned",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".lane-tab"
+      }
+    },
+    {
+      "name": "等待首屏快照渲染",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "5 泳道 Tab 全部渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tabs .lane-tab"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "待办泳道计数徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tab[data-lane=\"unassigned\"] .lane-tab__count"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "推进中泳道计数徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tab[data-lane=\"in_progress\"] .lane-tab__count"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "待你确认泳道计数徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tab[data-lane=\"needs_confirm\"] .lane-tab__count"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "异常阻塞泳道计数徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tab[data-lane=\"blocked\"] .lane-tab__count"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已完成泳道计数徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".lane-tab[data-lane=\"done\"] .lane-tab__count"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "待办卡片可见",
+      "action": "assert",
+      "expect": {
+        "visible": "article.card--unassigned"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "待办卡片标题正确",
+      "action": "assert",
+      "expect": {
+        "text": "补齐 OAuth2 PKCE 降级单测"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "首屏无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console",
+        "touch-target"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "切换到推进中泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"in_progress\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "推进中显示会话卡片",
+      "action": "assert",
+      "expect": {
+        "text": "实现 OAuth2 登录与会话刷新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "推进中显示第二张卡片",
+      "action": "assert",
+      "expect": {
+        "text": "重构 CLI 任务状态同步接口以支持断点续传"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "推进中卡片操作按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "article.card--in_progress [data-action=\"open-card\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "切换到待你确认泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"needs_confirm\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "待你确认卡片显示确认摘要",
+      "action": "assert",
+      "expect": {
+        "text": "待确认：移动端看板默认采用哪种接入方式？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "待你确认卡片有去拍板按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"go-decision\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切换到异常阻塞泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"blocked\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "异常阻塞卡片可见",
+      "action": "assert",
+      "expect": {
+        "text": "接入第三方 OAuth 回调域名白名单"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切换到已完成泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"done\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "已完成卡片可见",
+      "action": "assert",
+      "expect": {
+        "text": "修复插件面板暗色主题对比度"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已完成卡片有归档按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "article.card--done [data-action=\"archive-card\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切换到待办泳道准备切换主题",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"unassigned\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "记录主按钮热区尺寸",
+      "action": "read",
+      "target": ".fab",
+      "screenshot": "none"
+    },
+    {
+      "name": "记录泳道 Tab 热区尺寸",
+      "action": "read",
+      "target": ".lane-tab[data-lane=\"needs_confirm\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "亮色起点点击主题按钮切到暗色",
+      "action": "click",
+      "target": "[data-action=\"theme\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待暗色生效",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "暗色切换 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "主题：暗色"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次点击主题按钮切到跟随系统",
+      "action": "click",
+      "target": "[data-action=\"theme\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待跟随系统",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "跟随系统 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "主题：跟随系统"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第三次点击主题按钮切回亮色",
+      "action": "click",
+      "target": "[data-action=\"theme\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待亮色生效",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "亮色切换 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "主题：亮色"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "泳道切换与主题切换后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

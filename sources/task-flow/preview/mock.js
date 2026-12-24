@@ -4,6 +4,21 @@
   const params = new URLSearchParams(location.search)
   const theme = params.get('theme') === 'light' ? 'light' : 'dark'
   const scenario = params.get('scenario') ?? 'default'
+  const copyMode = params.get('copy')
+  // Make the mobile-web copy path deterministic in the preview: success by default, and a
+  // deliberate clipboard + execCommand failure under `?copy=fallback` so the downgrade notice
+  // is screenshot-able too.
+  if (scenario === 'mobile-web-on' || copyMode) {
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: copyMode === 'fallback' ? null : { writeText: function () { return Promise.resolve() } },
+      })
+    } catch {}
+    try {
+      document.execCommand = function () { return copyMode !== 'fallback' }
+    } catch {}
+  }
 
   // The host theme variables Orca injects into a frame, painted with the design's own palette so
   // the preview shows the same light/dark surfaces the app would.
@@ -729,6 +744,8 @@
     closeOrchestratorOnReclaim: true,
     githubIssueExtraRepos: '',
     githubIssueExcludedRepos: '',
+    enableMobileWeb: false,
+    mobileWebPort: 41744,
   }
   // The first-run scenario starts genuinely unconfigured, so the card's 2B「不预选」is the real state.
   if (scenario === 'no-orchestrator') {
@@ -738,6 +755,67 @@
   if (scenario === 'issues-no-orchestrator') {
     settings.orchestratorBot = ''
   }
+
+  /* ---- 0.8.0 mobile web board fixtures ------------------------------------ */
+  const MOBILE_WEB_DEFAULT_PORT = 41744
+  function mobileWebAddresses(port) {
+    return [
+      { url: `http://192.168.1.20:${port}/`, kind: 'lan', label: 'Wi-Fi' },
+      { url: `http://100.64.0.5:${port}/`, kind: 'tailscale', label: '' },
+    ]
+  }
+  function mobileWebFixture() {
+    switch (scenario) {
+      case 'mobile-web-on':
+        return {
+          enabled: true,
+          listening: true,
+          port: 41744,
+          configuredPort: 41744,
+          addresses: mobileWebAddresses(41744),
+        }
+      case 'mobile-web-no-address':
+        // A wildcard bind row must be dropped by the drawer and end in the explicit no-address hint.
+        return {
+          enabled: true,
+          listening: true,
+          port: 41744,
+          configuredPort: 41744,
+          addresses: [{ url: 'http://0.0.0.0:41744/', kind: 'lan', label: 'wildcard' }],
+        }
+      case 'mobile-web-port-shift':
+        return {
+          enabled: true,
+          listening: true,
+          port: 41745,
+          configuredPort: 41744,
+          addresses: mobileWebAddresses(41745),
+        }
+      case 'mobile-web-error':
+        return {
+          enabled: true,
+          listening: false,
+          port: null,
+          configuredPort: 41744,
+          error: '10 个候选端口全被占用',
+          addresses: [],
+        }
+      case 'mobile-web-off':
+      default:
+        return {
+          enabled: false,
+          listening: false,
+          port: null,
+          configuredPort: MOBILE_WEB_DEFAULT_PORT,
+          addresses: [],
+        }
+    }
+  }
+  if (scenario.indexOf('mobile-web-') === 0) {
+    settings.enableMobileWeb = scenario !== 'mobile-web-off'
+    settings.mobileWebPort = MOBILE_WEB_DEFAULT_PORT
+  }
+  const mobileWeb = mobileWebFixture()
 
   /* ---- 0.7.0 view E (GitHub Issues) + view F (Agent CLI manager) preview fixtures ---- */
   const githubDiscoveredRepos = ['acme/webapp', 'acme/cli-core']
@@ -1265,6 +1343,7 @@
     settings,
     statusBar: { needsConfirm: 1, blocked: 1 },
     watchdog: watchdogView(),
+    mobileWeb: mobileWeb,
     warnings: [],
   }
 
@@ -1283,6 +1362,7 @@
       settings: { ...settings, orchestratorBot: '', closeoutBot: '' },
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
+      mobileWeb: mobileWeb,
       warnings: [],
     }
   }
@@ -1305,6 +1385,7 @@
       settings: { ...settings, orchestratorBot: '编排 Bot', orcaCli: '/opt/homebrew/bin/orca' },
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
+      mobileWeb: mobileWeb,
       warnings: [],
     }
   }
@@ -1323,6 +1404,7 @@
     settings,
     statusBar: { needsConfirm: 0, blocked: 0 },
     watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
+    mobileWeb: mobileWeb,
     warnings: [],
   }
 
@@ -1374,13 +1456,20 @@
         return { dataUrl: avatarDataUrl(input?.botId), fingerprint: 'fp-' + (input?.botId ?? '') }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
-      case 'taskflow.saveSettings':
+      case 'taskflow.saveSettings': {
         Object.assign(settings, input ?? {})
         Object.assign(snapshot.settings, input ?? {})
+        if (input && ('enableMobileWeb' in input || 'mobileWebPort' in input)) {
+          const port = Number.isFinite(settings.mobileWebPort) ? settings.mobileWebPort : MOBILE_WEB_DEFAULT_PORT
+          snapshot.mobileWeb = settings.enableMobileWeb
+            ? { enabled: true, listening: true, port, configuredPort: port, addresses: mobileWebAddresses(port) }
+            : { enabled: false, listening: false, port: null, configuredPort: port, addresses: [] }
+        }
         // `showHomeChat` changes the switcher's list immediately, exactly as the real snapshot does.
         snapshot.sessions = buildSessions()
         // Persisted for the rest of the session, so a later `getSnapshot` reads the saved values.
         return { ok: true, settings, warnings: [] }
+      }
       case 'taskflow.moveCard':
         if (input && input.toLane === 'done') {
           return { ok: true, lane: 'in_progress', requiresInspection: true, inspection }

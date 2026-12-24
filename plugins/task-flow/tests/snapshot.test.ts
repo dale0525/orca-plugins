@@ -173,6 +173,7 @@ function wireSnapshot(input: GraphInput): Snapshot {
     settings: DEFAULT_SETTINGS,
     statusBar: graph.statusBar,
     watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+    mobileWeb: { enabled: false, listening: false, port: null, configuredPort: 41744, addresses: [] },
     warnings: [],
   })
 }
@@ -348,6 +349,7 @@ function snapshotOfCards(cards: BoardCard[]): Snapshot {
     settings: DEFAULT_SETTINGS,
     statusBar: { needsConfirm: 0, blocked: 0 },
     watchdog: { enabled: false, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0 } },
+    mobileWeb: { enabled: false, listening: false, port: null, configuredPort: 41744, addresses: [] },
     warnings: [],
   }
 }
@@ -421,4 +423,24 @@ test('hard trim drops the project picker list before trimming active-card detail
     'active-card detail survives when dropping projects already fits the budget',
   )
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= 200 * 1024)
+})
+
+test('the snapshot mobileWeb field is tiny even with live LAN/Tailscale addresses', () => {
+  const snapshot: Snapshot = {
+    ...wireSnapshot(bigInput()),
+    mobileWeb: {
+      enabled: true,
+      listening: true,
+      port: 41744,
+      configuredPort: 41744,
+      addresses: [
+        { url: 'http://my-mac.tail1234.ts.net:41744', kind: 'tailscale', label: 'Tailscale' },
+        { url: 'http://192.168.1.20:41744', kind: 'lan', label: 'en0' },
+      ],
+    },
+  }
+  const mobileBytes = Buffer.byteLength(JSON.stringify(snapshot.mobileWeb), 'utf8')
+  assert.ok(mobileBytes < 1024, `mobileWeb (${mobileBytes} bytes) stays well under 1 KiB`)
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot), 'utf8') < 200 * 1024)
+  assert.equal('question' in (snapshot.tree?.nodes[0]?.items[0] ?? {}), false)
 })

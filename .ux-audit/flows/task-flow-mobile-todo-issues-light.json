@@ -1,0 +1,607 @@
+{
+  "name": "task-flow-mobile-todo-issues-light",
+  "description": "手机网页版待办与 GitHub Issues（亮色 390×844）：待办新建（标题/描述/首轮 Bot/绑定项目）、编辑、删除确认、一键开始确认并流转到推进中；Issues 抽屉仓库/标签/搜索筛选、外部提出徽标、已关联处理中入口、派单确认 Toast，以及空态、无仓库空态与错误态（issues-gh-missing）。运行于 preview（/mobile/）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开待办泳道",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&lane=unassigned",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".fab"
+      }
+    },
+    {
+      "name": "等待首屏快照渲染",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击 FAB 打开新建待办弹窗",
+      "action": "click",
+      "target": ".fab",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "新建待办弹窗标题",
+      "action": "assert",
+      "expect": {
+        "visible": "#modal-title"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "弹窗标题为新建待办",
+      "action": "assert",
+      "expect": {
+        "text": "新建待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "填写待办标题",
+      "action": "fill",
+      "target": "#todo-title",
+      "value": "UI 审计-手机待办",
+      "screenshot": "none"
+    },
+    {
+      "name": "填写待办描述",
+      "action": "fill",
+      "target": "#todo-desc",
+      "value": "由移动端新建并验证 CRUD",
+      "screenshot": "none"
+    },
+    {
+      "name": "选择首轮 Bot",
+      "action": "select",
+      "target": "[data-modal-field=\"targetBot\"]",
+      "value": "调研专家",
+      "screenshot": "none"
+    },
+    {
+      "name": "绑定项目 acme/webapp",
+      "action": "select",
+      "target": "[data-modal-field=\"projectId\"]",
+      "value": "repo-acme-web",
+      "screenshot": "none"
+    },
+    {
+      "name": "提交创建待办",
+      "action": "click",
+      "target": "[data-action=\"todo-submit\"]",
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待新待办落卡",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "新待办卡片出现",
+      "action": "assert",
+      "expect": {
+        "text": "UI 审计-手机待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "创建成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已创建待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击新待办编辑按钮",
+      "action": "click",
+      "target": "article.card:has-text(\"UI 审计-手机待办\") [data-action=\"edit-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待编辑弹窗",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "编辑弹窗标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "编辑待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "修改待办标题",
+      "action": "fill",
+      "target": "#todo-title",
+      "value": "UI 审计-手机待办（已编辑）",
+      "screenshot": "none"
+    },
+    {
+      "name": "保存待办修改",
+      "action": "click",
+      "target": "[data-action=\"todo-submit\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待保存完成",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "编辑后的标题出现",
+      "action": "assert",
+      "expect": {
+        "text": "UI 审计-手机待办（已编辑）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "保存成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已保存待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击开始待办",
+      "action": "click",
+      "target": "article.card:has-text(\"UI 审计-手机待办（已编辑）\") [data-action=\"start-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待开始确认弹窗",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "开始待办确认弹窗出现",
+      "action": "assert",
+      "expect": {
+        "text": "确认开始待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "开始确认按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"confirm-ok\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "确认开始待办",
+      "action": "click",
+      "target": "[data-action=\"confirm-ok\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待开始完成",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "开始成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已创建编排会话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切换到推进中泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"in_progress\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "新会话卡片进入推进中",
+      "action": "assert",
+      "expect": {
+        "text": "UI 审计-手机待办（已编辑）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "切回待办泳道",
+      "action": "click",
+      "target": ".lane-tab[data-lane=\"unassigned\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待泳道切换",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击既有待办删除按钮",
+      "action": "click",
+      "target": "article.card:has-text(\"梳理插件发布脚本与 CHANGELOG\") [data-action=\"delete-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待删除确认弹窗",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "删除确认弹窗出现",
+      "action": "assert",
+      "expect": {
+        "text": "确认删除待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "确认删除待办",
+      "action": "click",
+      "target": "[data-action=\"confirm-ok\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待删除完成",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "删除成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已删除待办"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "待办 CRUD 后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 GitHub Issues 抽屉（关联态）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=issues-linked&open=issues",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".issues-drawer"
+      }
+    },
+    {
+      "name": "等待 Issue 列表渲染",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "Issues 抽屉标题",
+      "action": "assert",
+      "expect": {
+        "visible": "#issues-title"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Issue 卡片标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "支持多仓库 Issue 列表按标签过滤并自动去重关联会话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "外部提出徽标可见",
+      "action": "assert",
+      "expect": {
+        "text": "外部提出"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已关联 Issue 显示处理中入口",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"open-issue-chat\"][data-issue-key=\"acme/webapp#136\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Issues 初态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "按仓库筛选 acme/cli-core",
+      "action": "select",
+      "target": "#issues-repo",
+      "value": "acme/cli-core",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待仓库筛选生效",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "筛选后显示 cli-core Issue",
+      "action": "assert",
+      "expect": {
+        "text": "Windows 终端下执行增量构建时路径分隔符解析异常"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复全部仓库",
+      "action": "select",
+      "target": "#issues-repo",
+      "value": "all",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待仓库筛选重置",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "按 bug 标签筛选",
+      "action": "click",
+      "target": "[data-action=\"issues-tag\"][data-label=\"bug\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待标签筛选生效",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "bug 标签命中 Issue",
+      "action": "assert",
+      "expect": {
+        "text": "Windows 终端下执行增量构建时路径分隔符解析异常"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复全部标签",
+      "action": "click",
+      "target": "[data-action=\"issues-tag\"][data-label=\"\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待标签筛选重置",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "搜索 Issue 标题",
+      "action": "fill",
+      "target": "#issues-search",
+      "value": "增量构建",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待搜索生效",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "搜索命中 Issue",
+      "action": "assert",
+      "expect": {
+        "text": "Windows 终端下执行增量构建时路径分隔符解析异常"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "清空搜索词",
+      "action": "fill",
+      "target": "#issues-search",
+      "value": "",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待搜索重置",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "派单 acme/webapp#142",
+      "action": "click",
+      "target": "[data-action=\"dispatch-issue\"][data-issue-key=\"acme/webapp#142\"]",
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待派单响应",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "派单后 #142 变为处理中入口",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"open-issue-chat\"][data-issue-key=\"acme/webapp#142\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "派单成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已创建编排会话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "派单后无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 Issues 空态",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=issues-empty&open=issues",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".issues-drawer"
+      }
+    },
+    {
+      "name": "等待空态渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "Issues 空态文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "当前没有开放 Issue"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "空态提示刷新说明可见",
+      "action": "assert",
+      "expect": {
+        "text": "可点击右上角刷新重新拉取"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "空态刷新按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"issues-refresh\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "打开 Issues 无仓库空态",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=issues-no-repos&open=issues",
+      "screenshot": "none",
+      "expect": {
+        "visible": ".issues-drawer"
+      }
+    },
+    {
+      "name": "等待无仓库空态渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "无仓库空态标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "未发现已注册的 GitHub 仓库"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "无仓库空态指引可见",
+      "action": "assert",
+      "expect": {
+        "text": "请在电脑端 Orca 设置中注册 GitHub 仓库，或手动追加 owner/repo 后重试。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 Issues 错误态",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=issues-gh-missing&open=issues",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".issues-drawer"
+      }
+    },
+    {
+      "name": "等待错误态渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "错误态标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "无法拉取 Issue"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "错误态原因可见",
+      "action": "assert",
+      "expect": {
+        "text": "未安装 GitHub CLI（gh）。请先安装 gh（macOS 可用 brew install gh，Windows 可用 winget install GitHub.cli），完成后重试"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "错误态重试按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"issues-retry\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "Issues 错误态无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+
+<html class="light" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" name="viewport"/>
+<title>任务详情 · 移动端看板 PWA</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error-container": "#ffdad6",
+            "surface-variant": "#e3e2e2",
+            "secondary": "#006e2d",
+            "inverse-surface": "#303031",
+            "on-tertiary-fixed": "#1c1b1a",
+            "on-secondary-fixed-variant": "#005320",
+            "on-tertiary-container": "#868382",
+            "inverse-primary": "#c8c6c5",
+            "on-background": "#1b1c1c",
+            "tertiary-container": "#1c1b1a",
+            "on-primary": "#ffffff",
+            "on-secondary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "on-primary-container": "#858383",
+            "inverse-on-surface": "#f2f0f0",
+            "primary-fixed-dim": "#c8c6c5",
+            "surface-container-highest": "#e3e2e2",
+            "primary": "#000000",
+            "tertiary": "#000000",
+            "on-primary-fixed": "#1c1b1b",
+            "on-surface-variant": "#444748",
+            "surface-tint": "#5f5e5e",
+            "on-error": "#ffffff",
+            "surface-container-high": "#e9e8e7",
+            "on-surface": "#1b1c1c",
+            "on-primary-fixed-variant": "#474746",
+            "surface-bright": "#fbf9f9",
+            "secondary-fixed-dim": "#62df7d",
+            "on-tertiary-fixed-variant": "#484645",
+            "surface-container-lowest": "#ffffff",
+            "tertiary-fixed-dim": "#cac6c4",
+            "tertiary-fixed": "#e6e2df",
+            "on-secondary-fixed": "#002109",
+            "surface-container": "#efeded",
+            "outline-variant": "#c4c7c7",
+            "on-tertiary": "#ffffff",
+            "surface-container-low": "#f5f3f3",
+            "primary-fixed": "#e5e2e1",
+            "surface": "#fbf9f9",
+            "primary-container": "#1c1b1b",
+            "outline": "#747878",
+            "surface-dim": "#dbdad9",
+            "on-error-container": "#93000a",
+            "error": "#ba1a1a",
+            "secondary-container": "#7cf994",
+            "background": "#fbf9f9",
+            "secondary-fixed": "#7ffc97"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "margin": "1.5rem",
+            "gutter": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "headline-sm": ["Geist"],
+            "body-sm": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["Geist"],
+            "body-lg": ["Geist"],
+            "label-sm": ["Geist"],
+            "body-md": ["Geist"],
+            "headline-lg": ["Geist"],
+            "headline-md": ["Geist"]
+          },
+          "fontSize": {
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+    }
+    html, body {
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior-y: contain;
+    }
+    .safe-pb {
+      padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col max-w-[390px] mx-auto border-x border-outline-variant/60">
+<!-- 1. 顶部返回导航栏 -->
+<header class="sticky top-0 z-30 flex justify-between items-center w-full h-[52px] px-4 border-b border-outline-variant bg-surface-container-low">
+<!-- 左侧：「← 返回」触控按钮 -->
+<button class="flex items-center gap-1 min-w-[44px] min-h-[44px] -ml-2 px-2 rounded text-on-surface hover:bg-surface-container-high active:scale-95 transition-colors duration-150 shrink-0" onclick="history.back()" type="button">
+<span class="material-symbols-outlined text-on-surface">arrow_back</span>
+<span class="font-label-md text-label-md">返回</span>
+</button>
+<!-- 中间：单行截断任务标题 + 绿色状态徽章 -->
+<div class="flex items-center gap-1.5 min-w-0 flex-1 px-2">
+<h1 class="font-headline-sm text-headline-sm text-on-surface truncate" title="为移动端看板补充 PWA 离线缓存与推送通知开关">为移动端看板补充 PWA 离线缓存…</h1>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-secondary-container/40 text-on-secondary-container font-label-sm text-label-sm whitespace-nowrap shrink-0">待你确认</span>
+</div>
+<!-- 右侧：「收尾」轻量描边按钮 -->
+<button class="inline-flex items-center justify-center min-h-[36px] px-3 rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label-md text-label-md hover:bg-surface-container-high active:scale-95 transition-colors duration-150 shrink-0" id="finish-btn" type="button">
+      收尾
+    </button>
+</header>
+<!-- 2. 主滚动内容区 -->
+<main class="flex-1 overflow-y-auto px-3 bg-surface pt-2.5 pb-20 space-y-2.5"><p class="text-[13px] font-medium text-[#111827] leading-snug">为移动端看板补充 PWA 离线缓存与推送通知开关</p>
+<!-- 顶部可折叠 1:N 关联下游进度条 -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<button aria-expanded="true" class="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-surface-container-low transition-colors duration-150 min-h-[36px]" id="downstream-toggle" type="button">
+<span class="font-label-md text-label-md text-on-surface">关联下游 (2)</span>
+<span class="material-symbols-outlined text-on-surface-variant transition-transform duration-150" id="downstream-arrow">expand_less</span>
+</button>
+<div class="border-t border-outline-variant divide-y divide-outline-variant/60" id="downstream-body">
+<div class="flex items-center justify-between px-3 py-2">
+<div class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-error shrink-0" style="background-color: #b45309;"></span>
+<span class="font-body-md text-body-md text-on-surface">接口工程师</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-error-container" style="color: #92400e;">推进中 · 1 Worker</span>
+</div>
+<div class="flex items-center justify-between px-3 py-2">
+<div class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary shrink-0"></span>
+<span class="font-body-md text-body-md text-on-surface">审核助手</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">已交付</span>
+</div>
+</div>
+</section>
+<!-- 核心焦点块 · 「待你确认」一键拍板卡片 -->
+<section class="bg-surface-container-lowest border border-secondary/40 rounded-lg p-3 space-y-2">
+<!-- 头部标签 -->
+<div class="flex items-center justify-between">
+<span class="inline-flex items-center gap-1.5 font-label-sm text-label-sm text-secondary">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+          待你确认
+        </span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">已等你 18m</span>
+</div>
+<!-- 问题标题与简明上下文 -->
+<div class="space-y-1">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">移动端看板默认采用哪种接入方式？</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+          需要确认首期 PWA 在内网与公网访问时的默认接入策略，决定前端鉴权与心跳实现。
+        </p>
+</div>
+<!-- 3 个大热区单选选项卡片 -->
+<div aria-label="接入方式选择" class="space-y-2" role="radiogroup">
+<!-- 选项 1（默认选中） -->
+<button class="option-card w-full min-h-[48px] flex items-start gap-2.5 p-2.5 rounded-lg border border-primary bg-surface-container-low text-left transition-colors duration-150" data-option="1" style="border-color: #2563eb; background-color: #eff6ff;" type="button">
+<span class="option-radio mt-0.5 w-4 h-4 rounded-full border border-primary bg-primary flex items-center justify-center shrink-0" style="border-color: #2563eb; background-color: #2563eb;">
+<span class="w-1.5 h-1.5 rounded-full bg-on-primary"></span>
+</span>
+<div class="flex-1 min-w-0">
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="font-label-md text-label-md text-on-surface">局域网直连 + 一次性配对码</span>
+<span class="px-1.5 py-0.5 rounded bg-primary text-on-primary font-label-sm text-label-sm" style="background-color: #2563eb; color: #ffffff;">推荐</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">零配置启动，扫码或输码即连</p>
+</div>
+</button>
+<!-- 选项 2 -->
+<button class="option-card w-full min-h-[48px] flex items-start gap-2.5 p-2.5 rounded-lg border bg-surface-container-lowest text-left hover:bg-surface-container-low transition-colors duration-150 border-[#8c9197]" data-option="2" type="button">
+<span class="option-radio mt-0.5 w-4 h-4 rounded-full border bg-surface-container-lowest flex items-center justify-center shrink-0 border-[#8c9197]">
+<span class="w-1.5 h-1.5 rounded-full bg-transparent"></span>
+</span>
+<div class="flex-1 min-w-0">
+<span class="font-label-md text-label-md text-on-surface block">反向代理 Token 鉴权</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">适合挂在自有域名 HTTPS 后长期访问</p>
+</div>
+</button>
+<!-- 选项 3 -->
+<button class="option-card w-full min-h-[48px] flex items-start gap-2.5 p-2.5 rounded-lg border bg-surface-container-lowest text-left hover:bg-surface-container-low transition-colors duration-150 border-[#8c9197]" data-option="3" type="button">
+<span class="option-radio mt-0.5 w-4 h-4 rounded-full border bg-surface-container-lowest flex items-center justify-center shrink-0 border-[#8c9197]">
+<span class="w-1.5 h-1.5 rounded-full bg-transparent"></span>
+</span>
+<div class="flex-1 min-w-0">
+<span class="font-label-md text-label-md text-on-surface block">仅本机只读预览模式</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">不开放拍板与新建操作</p>
+</div>
+</button>
+</div>
+<!-- 可选极简补充说明单行输入框 -->
+<input class="w-full px-2.5 rounded border border-outline-variant bg-surface-container-lowest font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary transition-colors h-[44px] placeholder:text-[#595d62] placeholder:opacity-100" id="decision-note" placeholder="补充说明（可选）…" type="text"/>
+<!-- 全宽主按钮 -->
+<button class="w-full h-[44px] rounded bg-primary text-on-primary font-label-md text-label-md hover:bg-primary-container active:scale-95 transition-colors duration-150" id="confirm-decision-btn" style="background-color: #2563eb; color: #ffffff;" type="button">
+        确认拍板并发送
+      </button>
+</section>
+<!-- 最近对话流区 -->
+<section class="space-y-2.5 pt-1">
+<div class="flex items-center justify-between px-0.5">
+<h3 class="font-label-sm text-label-sm text-on-surface-variant">最近对话</h3>
+</div>
+<!-- 用户消息（右对齐） -->
+<div class="flex justify-end">
+<div class="max-w-[85%] rounded-lg px-3 py-2 bg-surface-container-high border border-outline-variant text-on-surface font-body-md text-body-md" style="background-color: #dbeafe; color: #1e3a8a;">
+          请先评估移动端看板的鉴权方案，给出推荐选项。
+        </div>
+</div>
+<!-- 编排助手回复（左对齐） -->
+<div class="flex justify-start">
+<div class="max-w-[92%] rounded-lg p-3 bg-surface-container-lowest border border-outline-variant space-y-2">
+<!-- 紧凑折叠态工具执行胶囊 -->
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-surface-container-low border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant hover:bg-surface-container transition-colors min-h-[28px]" id="tool-pill" type="button">
+<span>✓ 已调用 3 项工具 · 全部完成 ▸</span>
+</button>
+<p class="font-body-md text-body-md text-on-surface leading-relaxed">
+            已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。
+          </p>
+</div>
+</div>
+</section>
+</main>
+<!-- 3. 底部吸底追问输入栏 -->
+<footer class="sticky bottom-0 z-30 w-full bg-surface-container-lowest border-t border-outline-variant px-3 pt-2.5 safe-pb">
+<form class="flex items-center gap-2" id="followup-form">
+<input class="flex-1 min-w-0 h-[44px] px-3 rounded border border-outline-variant bg-surface-container-lowest font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary transition-colors placeholder:text-[#595d62] placeholder:opacity-100" id="followup-input" placeholder="给编排助手发追问或指令…" type="text"/>
+<button class="min-w-[60px] h-[44px] px-3.5 rounded bg-primary text-on-primary font-label-md text-label-md hover:bg-primary-container active:scale-95 transition-colors duration-150 shrink-0" style="background-color: #2563eb; color: #ffffff;" type="submit">
+        发送
+      </button>
+</form>
+</footer>
+<!-- 轻量状态提示 -->
+<div class="fixed top-16 left-1/2 -translate-x-1/2 z-50 hidden px-3 py-1.5 rounded bg-inverse-surface text-inverse-on-surface font-label-sm text-label-sm border border-outline-variant" id="toast">
+</div>
+<script>
+    const downstreamToggle = document.getElementById('downstream-toggle');
+    const downstreamBody = document.getElementById('downstream-body');
+    const downstreamArrow = document.getElementById('downstream-arrow');
+
+    downstreamToggle.addEventListener('click', () => {
+      const expanded = downstreamToggle.getAttribute('aria-expanded') === 'true';
+      downstreamToggle.setAttribute('aria-expanded', String(!expanded));
+      downstreamBody.classList.toggle('hidden');
+      downstreamArrow.style.transform = expanded ? 'rotate(180deg)' : 'rotate(0deg)';
+    });
+
+    const optionCards = document.querySelectorAll('.option-card');
+    optionCards.forEach(card => {
+      card.addEventListener('click', () => {
+        optionCards.forEach(c => {
+          c.classList.remove('border-primary', 'bg-surface-container-low');
+          c.classList.add('border-outline-variant', 'bg-surface-container-lowest');
+          const radio = c.querySelector('.option-radio');
+          radio.classList.remove('border-primary', 'bg-primary');
+          radio.classList.add('border-outline', 'bg-surface-container-lowest');
+          radio.firstElementChild.classList.remove('bg-on-primary');
+          radio.firstElementChild.classList.add('bg-transparent');
+        });
+        card.classList.remove('border-outline-variant', 'bg-surface-container-lowest');
+        card.classList.add('border-primary', 'bg-surface-container-low');
+        const activeRadio = card.querySelector('.option-radio');
+        activeRadio.classList.remove('border-outline', 'bg-surface-container-lowest');
+        activeRadio.classList.add('border-primary', 'bg-primary');
+        activeRadio.firstElementChild.classList.remove('bg-transparent');
+        activeRadio.firstElementChild.classList.add('bg-on-primary');
+      });
+    });
+
+    function showToast(msg) {
+      const toast = document.getElementById('toast');
+      toast.textContent = msg;
+      toast.classList.remove('hidden');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => toast.classList.add('hidden'), 2000);
+    }
+
+    document.getElementById('confirm-decision-btn').addEventListener('click', () => {
+      showToast('已确认拍板并发送至编排助手');
+    });
+
+    document.getElementById('finish-btn').addEventListener('click', () => {
+      showToast('已触发收尾检查');
+    });
+
+    document.getElementById('followup-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('followup-input');
+      if (input.value.trim()) {
+        showToast('追问已发送');
+        input.value = '';
+      }
+    });
+  </script>
+</body></html>
