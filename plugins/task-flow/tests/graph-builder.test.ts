@@ -6,6 +6,7 @@ import {
   decideLane,
   detectDrift,
   dispatchRefsOfLink,
+  hasDeliveredEvidence,
   normalizeSessionId,
   normalizeWorkerState,
   resolveActiveFlow,
@@ -249,6 +250,24 @@ test('a three-hop chain builds one tree with depth, workers and worktrees', () =
   assert.deepEqual(card.projects, ['repo'])
   assert.deepEqual(card.branches.sort(), ['feat/exp', 'feat/pm'])
   assert.equal(graph.statusBar.blocked, 0)
+})
+
+test('hasDeliveredEvidence is an inert stub and itemsKnown reflects failed bot item reads', () => {
+  const graph = buildGraph(chainInput({ itemsUnknownBots: ['bot-pm'] }))
+  const tree = graph.trees[0]!
+  const pm = tree.nodes.find((node) => node.chatId === 'chat-pm')!
+  const exp = tree.nodes.find((node) => node.chatId === 'chat-exp')!
+  assert.equal(pm.itemsKnown, false, 'a bot whose item read failed is marked unknown')
+  assert.equal(exp.itemsKnown, true, 'a successfully read bot is marked known')
+  assert.equal(tree.root.itemsKnown, true, 'the root bot is read successfully')
+
+  // 未提供 itemsUnknownBots（或为空）时，凡有 botId 的节点都是已知的。
+  const clean = buildGraph(chainInput())
+  assert.equal(clean.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')!.itemsKnown, true)
+
+  // 空桩：无论节点与上下文如何，hasDeliveredEvidence 恒返回 false。
+  assert.equal(hasDeliveredEvidence(pm, {}), false)
+  assert.equal(hasDeliveredEvidence(tree.root, { agents: [] }), false)
 })
 
 test('the status bar counts only the configured orchestrator\u2019s own cards', () => {
