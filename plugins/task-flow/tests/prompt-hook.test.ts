@@ -13,7 +13,7 @@ import {
   type PromptHookContext,
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, ORCHESTRATOR_STATE_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, PROTOCOL_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER } from '../src/protocol.ts'
 
 const DISPATCH = [
   '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
@@ -64,6 +64,15 @@ test('the two protocol blocks are deterministic and marked', () => {
   assert.ok(buildProtocolBlock().startsWith(PROTOCOL_MARKER))
   assert.match(buildProtocolBlock(), /orca orchestration reply/)
   assert.match(buildProtocolBlock(), /planned/)
+  for (const tool of [
+    'taskflow_request_decision',
+    'taskflow_dispatch',
+    'taskflow_answer_decision',
+    'taskflow_close_downstream',
+  ]) {
+    assert.ok(buildProtocolBlock().includes(tool), `protocol names ${tool}`)
+  }
+  assert.ok(buildProtocolBlock().includes(DOWNGRADE_MARKER))
   assert.ok(buildCleanupBlock().startsWith(CLEANUP_PROTOCOL_MARKER))
   assert.match(buildCleanupBlock(), /orca bot item done/)
   assert.match(buildCleanupBlock(), /结束本轮/)
@@ -207,4 +216,20 @@ test('the three-state hint is idempotent and names every state', () => {
   const once = appendOrchestratorStateHint(status)
   assert.ok(once.includes(ORCHESTRATOR_STATE_MARKER))
   assert.equal(appendOrchestratorStateHint(once), once, 'a second append never doubles the hint')
+})
+
+test('the protocol block is idempotent on its marker and a downgrade correction passes untouched', () => {
+  const block = buildProtocolBlock()
+  const once = injectBlock(DISPATCH, block)
+  assert.equal(injectBlock(once, block), once)
+  const downgrade = [
+    '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (handoff) ────',
+    `Subject: ${DOWNGRADE_MARKER} 请改用 taskflow_request_decision`,
+    '',
+    '把 needs-you 改回 planned。',
+  ].join('\n')
+  const decision = decidePromptHook(event(downgrade), context())
+  assert.equal(decision.action, 'pass')
+  if (decision.action !== 'pass') return
+  assert.match(decision.reason, /降级纠偏/)
 })

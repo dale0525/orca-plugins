@@ -27,6 +27,7 @@ type FormValues = Pick<
   | 'enablePromptProtocolHook'
   | 'showHomeChat'
   | 'showBoardProjectInSidebar'
+  | 'closeOrchestratorOnReclaim'
   | 'refreshSeconds'
   | 'autoCollapseArchivedHours'
   | 'watchdogEnabled'
@@ -64,6 +65,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       enablePromptProtocolHook: settings?.enablePromptProtocolHook ?? true,
       showHomeChat: settings?.showHomeChat ?? false,
       showBoardProjectInSidebar: settings?.showBoardProjectInSidebar ?? false,
+      closeOrchestratorOnReclaim: settings?.closeOrchestratorOnReclaim ?? true,
       refreshSeconds: settings?.refreshSeconds ?? 15,
       autoCollapseArchivedHours: settings?.autoCollapseArchivedHours ?? 24,
       watchdogEnabled: settings?.watchdogEnabled ?? true,
@@ -138,6 +140,18 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                   <span class="tf-switch__track"></span>
                   <span class="tf-switch__knob"></span>
                   <span class="tf-sr-only">在侧栏显示 Task Flow 项目</span>
+                </span>
+              </label>
+              <label class="tf-field tf-field--inline tf-field--switch">
+                <span class="tf-field__text">
+                  <span class="tf-field__label">收尾完成后自动关闭编排会话</span>
+                  <span class="tf-field__hint">默认开启。收尾完成并解绑后自动关闭非 Home、无未关闭 Item / 活跃 Worker 的编排会话；被拒绝时只给温和提示，不阻塞卡片完成。</span>
+                </span>
+                <span class="tf-switch">
+                  <input class="tf-switch__input" type="checkbox" data-field="closeOrchestratorOnReclaim"${current.closeOrchestratorOnReclaim ? ' checked' : ''} />
+                  <span class="tf-switch__track"></span>
+                  <span class="tf-switch__knob"></span>
+                  <span class="tf-sr-only">收尾完成后自动关闭编排会话</span>
                 </span>
               </label>
             </section>
@@ -255,6 +269,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const hook = pick<HTMLInputElement>('enablePromptProtocolHook')
     const showHome = pick<HTMLInputElement>('showHomeChat')
     const showBoardProject = pick<HTMLInputElement>('showBoardProjectInSidebar')
+    const closeOnReclaim = pick<HTMLInputElement>('closeOrchestratorOnReclaim')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
     const hours = pick<HTMLInputElement>('autoCollapseArchivedHours')
     const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
@@ -269,6 +284,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       enablePromptProtocolHook: hook?.checked ?? true,
       showHomeChat: showHome?.checked ?? false,
       showBoardProjectInSidebar: showBoardProject?.checked ?? false,
+      closeOrchestratorOnReclaim: closeOnReclaim?.checked ?? true,
       refreshSeconds: Number(refresh?.value ?? 15),
       autoCollapseArchivedHours: Number(hours?.value ?? 24),
       watchdogEnabled: watchdogOn?.checked ?? true,

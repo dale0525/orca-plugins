@@ -8,6 +8,7 @@ import {
   chatIdOf,
   ConcurrencyLimiter,
   createOrcaCli,
+  CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
   describeCliFailure,
   escapeCmdArgument,
@@ -15,6 +16,7 @@ import {
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
+  parseCloseChatOutcome,
   parsePorcelain,
   planSpawn,
   probeGit,
@@ -1702,4 +1704,120 @@ test('P2-5: terminalState falls back through resource and projection resource be
   assert.equal(workers.find((worker) => worker.dispatchId === 'ctx_resource')?.terminalState, 'retained')
   assert.equal(workers.find((worker) => worker.dispatchId === 'ctx_projection')?.terminalState, 'retained')
   assert.equal(workers.find((worker) => worker.dispatchId === 'ctx_state')?.terminalState, 'retained')
+})
+
+test('closeChats parses closed/already-closed/refused rows and never treats a refusal as closed', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'close') {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: {
+            bot: { id: 'bot-pm', name: 'PM' },
+            chats: [
+              { chatId: 'chat-a', title: 'A', status: 'closed' },
+              { chatId: 'chat-b', title: 'B', status: 'already-closed' },
+              { chatId: 'chat-c', title: 'C', status: 'refused', reason: 'Someone is looking at it.' },
+            ],
+          },
+        }),
+      )
+    }
+    return fail('unexpected call')
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const result = await cli.closeChats('bot-pm', ['chat-a', 'chat-b', 'chat-c', 'chat-a'])
+  assert.equal(result.ok, true)
+  assert.equal(result.supported, true)
+  assert.deepEqual(
+    result.chats.map((chat) => [chat.chatId, chat.status, chat.reason ?? null]),
+    [
+      ['chat-a', 'closed', null],
+      ['chat-b', 'already-closed', null],
+      ['chat-c', 'refused', 'Someone is looking at it.'],
+    ],
+  )
+  assert.deepEqual(calls[0]?.args, [
+    'bot',
+    'chats',
+    'close',
+    'chat-a',
+    'chat-b',
+    'chat-c',
+    '--bot',
+    'bot-pm',
+    '--json',
+  ])
+})
+
+test('closeChats batches more than 100 chats and keeps every outcome', async () => {
+  const batches: string[][] = []
+  const { execFile } = fakeExec((_file, args) => {
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'close') {
+      const ids = args.slice(3, args.indexOf('--bot'))
+      batches.push(ids)
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: { chats: ids.map((chatId) => ({ chatId, title: chatId, status: 'closed' })) },
+        }),
+      )
+    }
+    return fail('unexpected call')
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const ids = Array.from({ length: CLOSE_CHATS_BATCH_SIZE + 5 }, (_, index) => `chat-${index}`)
+  const result = await cli.closeChats('bot-pm', ids)
+  assert.equal(result.ok, true)
+  assert.equal(batches.length, 2)
+  assert.equal(batches[0]?.length, CLOSE_CHATS_BATCH_SIZE)
+  assert.equal(batches[1]?.length, 5)
+  assert.equal(result.chats.length, ids.length)
+})
+
+test('closeChats degrades and caches unsupported on an older CLI (unknown command), without spawning again', async () => {
+  const { execFile, calls } = fakeExec(() =>
+    fail(
+      JSON.stringify({
+        ok: false,
+        error: { code: 'invalid_argument', message: 'Unknown command: bot chats close' },
+      }),
+    ),
+  )
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const first = await cli.closeChats('bot-pm', ['chat-a'])
+  assert.equal(first.ok, false)
+  assert.equal(first.supported, false)
+  assert.equal(cli.closeChatsSupported?.(), false)
+  assert.equal(calls.length, 1)
+  const second = await cli.closeChats('bot-pm', ['chat-b'])
+  assert.equal(second.ok, false)
+  assert.equal(second.supported, false)
+  assert.equal(calls.length, 1, 'the unsupported result is cached and never spawns again')
+})
+
+test('closeChats handles exit 0 with ok:false as a failure, not success', async () => {
+  const { execFile } = fakeExec(() =>
+    ok(JSON.stringify({ ok: false, error: { code: 'action_failed', message: 'close failed' } })),
+  )
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const result = await cli.closeChats('bot-pm', ['chat-a'])
+  assert.equal(result.ok, false)
+  assert.equal(result.supported, true)
+  assert.match(result.error ?? '', /close failed/)
+})
+
+test('parseCloseChatOutcome normalises unknown statuses to refused', () => {
+  assert.deepEqual(parseCloseChatOutcome({ chatId: 'c1', status: 'closed' }), {
+    chatId: 'c1',
+    title: null,
+    status: 'closed',
+  })
+  assert.deepEqual(parseCloseChatOutcome({ chatId: 'c2', status: 'already-closed', title: 'T' }), {
+    chatId: 'c2',
+    title: 'T',
+    status: 'already-closed',
+  })
+  assert.equal(parseCloseChatOutcome({ chatId: 'c3', status: 'weird' })?.status, 'refused')
+  assert.equal(parseCloseChatOutcome({ status: 'closed' }), null)
 })

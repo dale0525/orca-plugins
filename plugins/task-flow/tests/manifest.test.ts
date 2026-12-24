@@ -10,18 +10,19 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
   description: string
   capabilities: { kind: string }[]
   contributes: {
-    settings: { key: string; type?: string; default?: unknown; description?: string }[]
+    settings: { key: string; type?: string; default?: unknown; description?: string; title?: string }[]
     panels?: unknown[]
     customEditors?: { id: string; entry: string }[]
     newFiles?: unknown[]
     commands?: { id: string }[]
     statusBarItems?: { id: string; command: string }[]
     hooks?: { event: string }[]
+    mcpServers?: { name: string; url: string }[]
   }
 }
 
-test('the manifest is 0.5.16 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.5.16')
+test('the manifest is 0.6.0 and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, '0.6.0')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',
@@ -79,4 +80,15 @@ test('the showBoardProjectInSidebar setting is a boolean that defaults to false 
   assert.ok(setting, 'the setting is declared')
   assert.equal(setting?.type, 'boolean')
   assert.equal(setting?.default, false)
+})
+
+test('0.6.0 declares the loopback MCP server and the closeOrchestratorOnReclaim setting (default true)', () => {
+  assert.deepEqual(manifest.contributes.mcpServers, [
+    { name: 'task-flow', url: 'http://127.0.0.1:41743/mcp' },
+  ])
+  const setting = manifest.contributes.settings.find((entry) => entry.key === 'closeOrchestratorOnReclaim')
+  assert.ok(setting, 'the setting is declared')
+  assert.equal(setting?.type, 'boolean')
+  assert.equal(setting?.default, true)
+  assert.equal(setting?.title, '收尾完成后自动关闭编排会话')
 })

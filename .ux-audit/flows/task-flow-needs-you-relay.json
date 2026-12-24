@@ -1,0 +1,90 @@
+{
+  "name": "task-flow-needs-you-relay",
+  "description": "task-flow 0.6.0 Watchdog 新增能力（暗色 1440×900）：孤儿下游会话 auto_close_chat 立即处置、下游误设 needs-you 的 relay/downgrade 处置、抽屉内提示与无溢出/无 console 报错。运行于项目自带 preview（scenario=wave1a&open=watchdog）。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开暗色巡检抽屉（wave1a 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=wave1a&open=watchdog&width=1440",
+      "expect": {
+        "visible": "健康巡检"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待首屏巡检快照渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "孤儿下游自动关闭告警可见",
+      "action": "assert",
+      "expect": {
+        "visible": "残留下游会话：Downstream Bot"
+      }
+    },
+    {
+      "name": "下游误设 needs-you 告警可见",
+      "action": "assert",
+      "expect": {
+        "visible": "下游误设待你确认：Downstream Bot"
+      }
+    },
+    {
+      "name": "初态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "对孤儿下游会话执行立即处置",
+      "action": "click",
+      "target": "[data-action=\"act\"][data-alert-id=\"orphan_chat_or_item:orphan_downstream_chat:chat-orphan\"]"
+    },
+    {
+      "name": "等待自动关闭处置反馈",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "顶部 notice 出现自动关闭反馈",
+      "action": "assert",
+      "expect": {
+        "visible": "已自动处置并隐藏：残留下游会话：Downstream Bot"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "对下游 needs-you 执行立即处置",
+      "action": "click",
+      "target": "[data-action=\"act\"][data-alert-id=\"orphan_chat_or_item:downstream_needs_you:chat-needsyou\"]"
+    },
+    {
+      "name": "等待 relay 处置反馈",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "顶部 notice 出现降级纠偏反馈",
+      "action": "assert",
+      "expect": {
+        "visible": "已通知编排 Bot 并向下游发送降级纠偏"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "收尾无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}

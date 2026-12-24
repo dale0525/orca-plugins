@@ -40,7 +40,11 @@ function landingPage() {
     ['视图 B · CLI 探测失败诊断（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-error&width=1440'],
     ['视图 B · CLI 探测失败诊断（亮色）', '/src/editor/index.html?theme=light&scenario=cli-error&width=1280'],
     ['视图 B · 筛选无命中 / 空态', '/src/editor/index.html?theme=dark&scenario=empty'],
-    ['视图 B · 配置抽屉', '/src/editor/index.html?theme=dark&open=drawer'],
+    ['视图 B · 配置抽屉（含自动关闭编排会话）', '/src/editor/index.html?theme=dark&open=drawer'],
+    ['视图 B · 清理中正被查看 + 一键重试关闭（暗色）', '/src/editor/index.html?theme=dark&scenario=cleanup-looking&width=1440'],
+    ['视图 B · 清理中正被查看 + 一键重试关闭（亮色）', '/src/editor/index.html?theme=light&scenario=cleanup-looking&width=1280'],
+    ['视图 B · 旧版 Orca 降级提示（暗色）', '/src/editor/index.html?theme=dark&scenario=old-cli&width=1440'],
+    ['视图 B · Watchdog 自动关孤儿 + needs-you 纠偏（暗色）', '/src/editor/index.html?theme=dark&scenario=wave1a&open=watchdog&width=1440'],
     ['视图 B · 健康巡检抽屉（暗色）', '/src/editor/index.html?theme=dark&open=watchdog&width=1440'],
     ['视图 B · 健康巡检抽屉（亮色）', '/src/editor/index.html?theme=light&open=watchdog&width=1280'],
     ['视图 B · 开始待办 Toast（暗色）', '/src/editor/index.html?theme=dark&open=toast&width=1440'],
@@ -78,7 +82,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error|no-orchestrator 切换边界态。</p>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-looking|old-cli|wave1a 切换边界态。</p>
   </body>
 </html>`
 }

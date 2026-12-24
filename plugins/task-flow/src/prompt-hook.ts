@@ -4,6 +4,7 @@
 import {
   CLEANUP_MARKER,
   CLEANUP_PROTOCOL_MARKER,
+  DOWNGRADE_MARKER,
   ORCHESTRATOR_STATE_MARKER,
   PROTOCOL_MARKER,
   WATCHDOG_ESCALATE_MARKER,
@@ -95,11 +96,12 @@ export function isCleanupDispatch(prompt: string): boolean {
 export function buildProtocolBlock(): string {
   return [
     PROTOCOL_MARKER,
-    '本会话受编排 Bot 管理，请遵守以下确定性状态流转协议：',
-    '1. 禁止把本会话名下的 Item 设为 needs-you 去打扰 owner；需要 owner 决策时，用 `orca orchestration reply` 把问题回传给编排 Bot。',
+    '本会话受编排 Bot 管理，请遵守以下确定性状态流转协议（硬规则，第二道防线）：',
+    '1. 禁止把本会话名下的 Item 设为 needs-you 去打扰 owner；需要 owner 决策时，调用 MCP 工具 `taskflow_request_decision`（ask ≤ 140 字符，附 options/context），由编排 Bot 在编排会话创建标准待确认卡片。',
     '2. 交付完成时，必须用 `orca orchestration reply`（或 `orca orchestration send --type handoff`）把结论回传给编排 Bot，不要停在本地自说自话。',
-    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态。',
+    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态；派单使用 `taskflow_dispatch`，回传拍板结果使用 `taskflow_answer_decision`，确认结清后使用 `taskflow_close_downstream`。',
     '4. 不要启动派发范围之外的 Worker；需要并行时先向编排 Bot 申请。',
+    `5. 若收到带 ${DOWNGRADE_MARKER} 的纠偏指令，立即把 needs-you Item 改回 planned，并改用 \`taskflow_request_decision\` 上报。`,
   ].join('\n')
 }
 
@@ -140,6 +142,8 @@ export function shouldAppendOrchestratorHint(prompt: string): boolean {
   if (prompt.includes(ORCHESTRATOR_STATE_MARKER)) return false
   // The watchdog's own nudge/escalation is addressed to the orchestrator; it is not a downstream reply.
   if (prompt.includes(WATCHDOG_MARKER) || prompt.includes(WATCHDOG_ESCALATE_MARKER)) return false
+  // The downgrade correction is a single-command instruction to the downstream bot, not a report.
+  if (prompt.includes(DOWNGRADE_MARKER)) return false
   if (!isOrchestrationDispatchPrompt(prompt)) return false
   const type = dispatchMessageType(prompt)
   return type === 'status' || type === 'reply'
@@ -168,6 +172,9 @@ export function decidePromptHook(
   }
   if (event.prompt.includes(PROTOCOL_MARKER) || event.prompt.includes(CLEANUP_PROTOCOL_MARKER)) {
     return { action: 'pass', reason: '已包含协议标记' }
+  }
+  if (event.prompt.includes(DOWNGRADE_MARKER)) {
+    return { action: 'pass', reason: '下游 needs-you 降级纠偏指令' }
   }
   if (!isOrchestrationDispatchPrompt(event.prompt)) {
     return { action: 'pass', reason: '不是编排派发格式' }

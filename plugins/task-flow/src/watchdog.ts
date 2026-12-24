@@ -18,6 +18,7 @@ import {
   type RawChat,
   type RawInboxMessage,
   type RawItem,
+  type RawItemQuestion,
   type RawWork,
   type RawWorker,
   type RawWorkerShow,
@@ -72,6 +73,8 @@ export type WatchdogSession = {
   workspacePaths?: string[]
   /** The session that spawned this one, when the tree knows it: lets `chainChatIds` walk any depth. */
   parentChatId?: string | null
+  /** The needs-you Items this session holds, with their structured question cards. */
+  needsYouItems?: { number: number | null; title: string; question?: RawItemQuestion | null }[]
 }
 
 /** One automatic attempt per alert, then the second trips the breaker. */
@@ -230,6 +233,28 @@ export type WatchdogAction =
       subject: string
       body: string
       type: 'handoff'
+    }
+  /** Silently close a settled, silent, unbound orphan downstream chat. */
+  | {
+      kind: 'auto_close_chat'
+      alertId: string
+      botId: string | null
+      bot: string
+      chatId: string
+    }
+  /** Relay a downstream needs-you decision to the orchestrator and send the downgrade correction. */
+  | {
+      kind: 'relay_needs_you'
+      alertId: string
+      orchestratorBot: string
+      sessionId: string
+      botId: string | null
+      bot: string
+      botName?: string
+      chatId: string
+      itemNumber?: number | null
+      itemTitle: string
+      question?: RawItemQuestion | null
     }
 
 export type WatchdogPlanInput = {
@@ -829,6 +854,13 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
           .map((worktree) => (worktree.path ?? '').trim())
           .filter((path) => path.length > 0),
         parentChatId: parentByChat.get(node.chatId) ?? null,
+        needsYouItems: node.items
+          .filter((item) => (item.status ?? '').trim().toLowerCase() === 'needs_you')
+          .map((item) => ({
+            number: item.number ?? null,
+            title: item.title,
+            ...(item.question ? { question: item.question } : {}),
+          })),
       })
     }
   }
@@ -1776,6 +1808,9 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     if (orchestrator && session.itemStatuses.includes('needs_you')) {
       // Execution-layer: mail the downstream Bot that actually holds the noisy Item.
       const routingChatId = resolveOpenChatId(session.chatId, chats)
+      const noisy = session.needsYouItems?.[0]
+      const noisyTitle =
+        noisy?.title ?? session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''
       alerts.push({
         ...base,
         id: `orphan_chat_or_item:downstream_needs_you:${session.chatId}`,
@@ -1783,9 +1818,14 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         severity: 'warning',
         stateSignature: chatSignature('downstream_needs_you'),
         title: `下游误设待你确认：${session.botName ?? session.chatId}`,
-        detail: `下游会话 ${session.chatId} 存在 needs-you Item「${session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
-        humanHint: '下游把等你拍板的问题留在了自己会话里；可一键交给编排 Bot 改回 planned 并把问题转达给你。',
+        detail: `下游会话 ${session.chatId} 存在 needs-you Item「${noisy?.title ?? session.itemTitles[session.itemStatuses.indexOf('needs_you')] ?? ''}」，应改回 planned 并把问题回传编排 Bot。`,
+        humanHint: '下游把等你拍板的问题留在了自己会话里；插件会把问题转达编排 Bot 并向下游发送降级纠偏，连续 2 个巡检周期未收敛才升级提醒。',
         remediationMode: 'auto_orchestrator_downgrade',
+        targetBotId: session.botId,
+        rootChatId: session.rootChatId,
+        needsYouItemNumber: noisy?.number ?? null,
+        needsYouItemTitle: noisyTitle,
+        ...(noisy?.question ? { needsYouQuestion: noisy.question } : {}),
         ...(routingChatId ? { routingChatId } : {}),
         ...(routingChatId && session.botName ? { routingBotName: session.botName } : {}),
       })
@@ -1841,6 +1881,42 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
         humanHint: '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
         remediationMode: 'auto_orchestrator_cleanup',
         ...(routingChatId && session.botName ? { routingChatId, routingBotName: session.botName } : {}),
+      })
+    }
+
+    // 0.6.0: a downstream chat that is verifiably settled (0 open Items, 0 live Workers, not
+    // working), silent past the stale window, unbound and with its upstream closed/reclaimed can be
+    // closed silently by `closeChats`. Never the orchestrator root, Home, or an actively bound chat.
+    const isOrchestratorOwned =
+      session.botId !== null && orchestrator !== null && session.botId === orchestrator.id
+    const autoCloseOrphan =
+      Boolean(orchestrator) &&
+      session.depth > 0 &&
+      !session.home &&
+      !isOrchestratorOwned &&
+      session.chatId !== session.rootChatId &&
+      session.closed !== true &&
+      !activelyBound &&
+      session.itemsKnown !== false &&
+      !hasOpenItem &&
+      session.activeWorkerCount === 0 &&
+      session.hasWorkingAgent !== true &&
+      upstreamGone &&
+      session.lastActivityAt !== null &&
+      options.now - session.lastActivityAt > staleMs
+    if (autoCloseOrphan) {
+      alerts.push({
+        ...base,
+        id: `orphan_chat_or_item:orphan_downstream_chat:${session.chatId}`,
+        subKind: 'orphan_downstream_chat',
+        severity: 'warning',
+        stateSignature: chatSignature('orphan_downstream_chat'),
+        title: `残留下游会话：${session.botName ?? session.chatId}`,
+        detail: `下游会话 ${session.chatId} 已结清并静默超过 ${Math.round(staleMs / 3_600_000)} 小时，上游任务已${session.rootClosed ? '关闭' : '回收'}且无活跃绑定，将自动关闭。`,
+        humanHint: '该下游会话已结清且无活跃绑定，插件会静默调用 closeChats 关闭；若标签页正被查看会降级为温和提示，不会升级或熔断。',
+        remediationMode: 'auto_close_chat',
+        targetBotId: session.botId,
+        ...(session.botName ? { routingBotName: session.botName } : {}),
       })
     }
 
@@ -2330,8 +2406,16 @@ export function applyWatchdogState(
     // A retained terminal converged: surface why it is protected and that automatic release stopped,
     // across every 15s refresh, until the state signature changes or a person retries by hand.
     if (entry.retainedReason !== undefined && entry.retainedSignature === stateSignature) {
-      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      if (entry.retainedReason === 'looking') {
+        next.lastActionMessage = '标签页正被查看，切离后自动关闭'
+        next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
+      } else if (entry.retainedReason.startsWith('refused:')) {
+        next.lastActionMessage = '该会话仍有未结清工作，已停止自动关闭，请人工处理'
+        next.humanHint = '该会话仍有未结清工作，已停止自动关闭；可人工确认后再处理。'
+      } else {
+        next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+        next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      }
     }
     return next
   })
@@ -2426,8 +2510,11 @@ function remediationSteps(alert: WatchdogAlert): string[] {
     case 'auto_orchestrator_downgrade':
       return [
         '1. 把下游会话的 needs-you Item 改回 planned。',
-        '2. 真正需要 owner 拍板的问题，直接在本会话输出结论（发件方 task-flow 看板无收件箱，请勿调用 `orca orchestration reply` 回复发起方）。',
+        '2. 真正需要 owner 拍板的问题，改用 MCP 工具 `taskflow_request_decision` 上报，由编排 Bot 在编排会话创建标准待确认卡片。',
+        '3. 不要在下游会话直接建 needs-you Item。',
       ]
+    case 'auto_close_chat':
+      return ['1. 该下游会话已结清且无活跃绑定，插件会静默调用 closeChats 关闭。']
     case 'auto_orchestrator_relay':
       return [
         `1. 把下游会话 ${alert.sourceChatId ?? alert.targetChatId ?? ''} 的回信补传给 owner（转达核心结论与需要 owner 决策的点）。`,
@@ -2550,13 +2637,21 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     // A terminal Orca retained is a settled answer: never spawn `worker-release` again every 15 minutes
     // for the same unchanged state. Only a state change or a manual retry clears this guard.
     if (
-      alert.remediationMode === 'auto_release_worker' &&
+      (alert.remediationMode === 'auto_release_worker' || alert.remediationMode === 'auto_close_chat') &&
       entry.retainedReason !== undefined &&
       entry.retainedSignature === stateSignature
     ) {
       next.status = 'open'
-      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      if (entry.retainedReason === 'looking') {
+        next.lastActionMessage = '标签页正被查看，切离后自动关闭'
+        next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
+      } else if (entry.retainedReason.startsWith('refused:')) {
+        next.lastActionMessage = '该会话仍有未结清工作，已停止自动关闭，请人工处理'
+        next.humanHint = '该会话仍有未结清工作，已停止自动关闭；可人工确认后再处理。'
+      } else {
+        next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+        next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      }
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
       alerts.push(next)
       continue
@@ -2565,6 +2660,105 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     // Drawer-only / info findings never auto-nudge, auto-delegate, escalate, notify or trip the breaker.
     if (alert.severity === 'info' || alert.remediationMode === 'drawer_only') {
       next.status = 'open'
+      alerts.push(next)
+      continue
+    }
+
+    // 0.6.0: downstream needs-you correction — first two real cycles relay the decision and send the
+    // single-command downgrade correction silently; only a finding still present after 2 cycles escalates.
+    if (alert.subKind === 'downstream_needs_you') {
+      const cycles = entry.seenCycles ?? 0
+      if (input.countCycle === false || cycles < 2) {
+        if (!input.autoDispatch) {
+          next.status = 'open'
+          alerts.push(next)
+          continue
+        }
+        const orchestratorName = orchestrator?.botName ?? alert.routingBotName ?? ''
+        if (!orchestrator || !orchestratorName) {
+          next.status = 'open'
+          alerts.push(next)
+          continue
+        }
+        entry.attempts = (entry.attempts ?? 0) + 1
+        entry.lastDispatchedAt = input.now
+        next.attempts = entry.attempts
+        next.status = 'auto_dispatched'
+        next.lastActionAt = input.now
+        next.lastActionMessage = '已通知编排 Bot 并向下游发送降级纠偏'
+        actions.push({
+          kind: 'relay_needs_you',
+          alertId: alert.id,
+          orchestratorBot: orchestratorName,
+          sessionId: alert.rootChatId ?? alert.escalateChatId ?? orchestrator.chatId ?? '',
+          botId: alert.targetBotId ?? null,
+          bot: alert.routingBotName ?? alert.targetBotName ?? '',
+          ...(alert.targetBotName ? { botName: alert.targetBotName } : {}),
+          chatId: alert.targetChatId ?? '',
+          ...(alert.needsYouItemNumber !== undefined ? { itemNumber: alert.needsYouItemNumber } : {}),
+          itemTitle: alert.needsYouItemTitle ?? '',
+          ...(alert.needsYouQuestion ? { question: alert.needsYouQuestion } : {}),
+        })
+        alerts.push(next)
+        continue
+      }
+      next.status = 'escalated'
+      if (entry.escalatedAt === undefined) {
+        entry.escalatedAt = input.now
+        if (orchestrator) {
+          actions.push(escalationHandoff(next, orchestrator))
+          next.lastActionMessage = '连续 2 个巡检周期未收敛，已升级给编排 Bot 与 owner'
+        } else {
+          next.lastActionMessage = '连续 2 个巡检周期未收敛，已提醒 owner（未配置编排 Bot）'
+        }
+        actions.push({
+          kind: 'notify',
+          alertId: alert.id,
+          title: `Task Flow 健康巡检：${alert.title}`,
+          body: alert.detail,
+        })
+        next.lastActionAt = input.now
+      } else if (entry.lastDispatchedAt !== undefined) {
+        next.lastActionAt = entry.lastDispatchedAt
+      }
+      alerts.push(next)
+      continue
+    }
+
+    // 0.6.0: silently auto-close a settled orphan downstream chat through `closeChats`.
+    if (alert.remediationMode === 'auto_close_chat') {
+      const priorAttempts = entry.attempts ?? 0
+      if (!input.autoDispatch) {
+        next.status = 'open'
+        alerts.push(next)
+        continue
+      }
+      if (!alert.targetChatId || !alert.targetBotName) {
+        next.status = 'open'
+        alerts.push(next)
+        continue
+      }
+      const coolingNow =
+        entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
+      if (coolingNow) {
+        next.status = priorAttempts > 0 ? 'auto_dispatched' : 'open'
+        next.lastActionAt = entry.lastDispatchedAt
+        alerts.push(next)
+        continue
+      }
+      entry.attempts = priorAttempts + 1
+      entry.lastDispatchedAt = input.now
+      next.attempts = entry.attempts
+      next.status = 'auto_dispatched'
+      next.lastActionAt = input.now
+      next.lastActionMessage = `已自动关闭孤儿下游会话 ${alert.targetChatId}（第 ${entry.attempts}/${alert.maxAttempts} 次）`
+      actions.push({
+        kind: 'auto_close_chat',
+        alertId: alert.id,
+        botId: alert.targetBotId ?? null,
+        bot: alert.targetBotName,
+        chatId: alert.targetChatId,
+      })
       alerts.push(next)
       continue
     }

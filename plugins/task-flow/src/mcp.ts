@@ -1,0 +1,609 @@
+// The plugin's own loopback MCP endpoint: four deterministic orchestration tools plus the small
+// Streamable-HTTP host Orca's MCP bridge expects. Every tool validates its input strictly, never
+// runs an arbitrary shell command, and never leaks credentials or local paths.
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { DecisionOption, RawItemQuestion } from './protocol.ts'
+
+/** The fixed loopback port advertised by `contributes.mcpServers[].url`. */
+export const TASK_FLOW_MCP_PORT = 41743
+/** Largest request body accepted; a tool call carries no payload worth more than this. */
+export const MAX_MCP_BODY_BYTES = 256 * 1024
+const SERVER_VERSION = '0.6.0'
+
+export const MCP_TOOL_NAMES = [
+  'taskflow_dispatch',
+  'taskflow_request_decision',
+  'taskflow_answer_decision',
+  'taskflow_close_downstream',
+] as const
+
+export type DispatchInput = {
+  sessionId: string
+  targetBot: string
+  roleTopic: string
+  body: string
+  chatId?: string
+  subject?: string
+  currentAction?: string
+}
+
+export type RequestDecisionInput = {
+  sessionId: string
+  chatId: string
+  ask: string
+  options: DecisionOption[]
+  recommended?: string
+  multi?: boolean
+  context?: string
+  sourceBot?: string
+}
+
+export type AnswerDecisionInput = {
+  decisionId: string
+  answer: string
+}
+
+export type CloseDownstreamInput = {
+  chatId: string
+  sessionId?: string
+  bot?: string
+}
+
+export type ToolResult = { ok: boolean } & Record<string, unknown>
+
+export type TaskFlowMcpTools = {
+  dispatch(input: DispatchInput): Promise<ToolResult>
+  requestDecision(input: RequestDecisionInput): Promise<ToolResult>
+  answerDecision(input: AnswerDecisionInput): Promise<ToolResult>
+  closeDownstream(input: CloseDownstreamInput): Promise<ToolResult>
+}
+
+export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string }
+
+const TOOL_DEFINITIONS = [
+  {
+    name: 'taskflow_dispatch',
+    description:
+      '向目标下游 Bot 派发结构化 handoff，并原子写入 Task Flow 的结构化绑定；目标会话已关闭或不存在时自动新建会话。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'targetBot', 'roleTopic', 'body'],
+      properties: {
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId' },
+        targetBot: { type: 'string', minLength: 1, maxLength: 128, description: '目标下游 Bot 名称或 id' },
+        roleTopic: { type: 'string', minLength: 1, maxLength: 200, description: '该分支的角色/主题' },
+        body: { type: 'string', minLength: 1, maxLength: 8000, description: '派发给下游的任务正文' },
+        chatId: { type: 'string', maxLength: 128, description: '可选：目标会话 chatId；关闭或不存在时自动新建' },
+        subject: { type: 'string', maxLength: 200, description: '可选：handoff 主题' },
+        currentAction: { type: 'string', maxLength: 300, description: '可选：该分支当前动作摘要' },
+      },
+    },
+  },
+  {
+    name: 'taskflow_request_decision',
+    description:
+      '下游 Bot 上报待 owner 拍板的决策（ask ≤ 140 字符、选项、推荐项与上下文）；插件落盘 decision 并通知编排 Bot 在其会话内创建标准 needs-you 卡片。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'chatId', 'ask', 'options'],
+      properties: {
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId' },
+        chatId: { type: 'string', minLength: 1, maxLength: 128, description: '下游会话 chatId' },
+        ask: { type: 'string', minLength: 1, maxLength: 140, description: '待拍板问题，最多 140 字符' },
+        options: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 8,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['label'],
+            properties: {
+              label: { type: 'string', minLength: 1, maxLength: 80 },
+              detail: { type: 'string', maxLength: 200 },
+            },
+          },
+        },
+        recommended: { type: 'string', maxLength: 80, description: '可选：推荐选项的 label' },
+        multi: { type: 'boolean', description: '可选：是否允许多选' },
+        context: { type: 'string', maxLength: 1000, description: '可选：补充背景' },
+        sourceBot: { type: 'string', maxLength: 128, description: '可选：来源 Bot 名称' },
+      },
+    },
+  },
+  {
+    name: 'taskflow_answer_decision',
+    description:
+      '按 decisionId 把 owner 拍板结果通过确定性 handoff 路由回原下游会话并标记 resolved；下游已关闭时自动新建会话并带上下文摘要。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['decisionId', 'answer'],
+      properties: {
+        decisionId: { type: 'string', minLength: 1, maxLength: 128 },
+        answer: { type: 'string', minLength: 1, maxLength: 1000 },
+      },
+    },
+  },
+  {
+    name: 'taskflow_close_downstream',
+    description:
+      '核验目标下游会话 0 开放 Item、0 活跃 Worker、非 working 后调用 bot chats close，并把结构化绑定更新为 released。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['chatId'],
+      properties: {
+        chatId: { type: 'string', minLength: 1, maxLength: 128 },
+        sessionId: { type: 'string', maxLength: 128, description: '可选：编排会话 chatId，用于定位绑定' },
+        bot: { type: 'string', maxLength: 128, description: '可选：目标 Bot 名称或 id' },
+      },
+    },
+  },
+] as const
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function textField(
+  record: Record<string, unknown>,
+  key: string,
+  options: { required?: boolean; max: number; allowControl?: boolean },
+): ValidationResult<string | undefined> {
+  const raw = record[key]
+  if (raw === undefined || raw === null) {
+    if (options.required) return { ok: false, error: `${key} 不能为空` }
+    return { ok: true, value: undefined }
+  }
+  if (typeof raw !== 'string') return { ok: false, error: `${key} 必须是字符串` }
+  const value = raw.trim()
+  if (options.required && value.length === 0) return { ok: false, error: `${key} 不能为空` }
+  if (value.length > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
+  if (value.includes('\0')) return { ok: false, error: `${key} 含非法控制字符` }
+  if (!options.allowControl && /[\r\n]/.test(value)) return { ok: false, error: `${key} 含非法控制字符` }
+  return { ok: true, value }
+}
+
+function rejectUnknownKeys(record: Record<string, unknown>, allowed: readonly string[]): string | null {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) return `未知字段 ${key}`
+  }
+  return null
+}
+
+export function validateDispatchInput(raw: unknown): ValidationResult<DispatchInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, [
+    'sessionId',
+    'targetBot',
+    'roleTopic',
+    'body',
+    'chatId',
+    'subject',
+    'currentAction',
+  ])
+  if (unknown) return { ok: false, error: unknown }
+  const sessionId = textField(raw, 'sessionId', { required: true, max: 128 })
+  if (!sessionId.ok) return sessionId
+  const targetBot = textField(raw, 'targetBot', { required: true, max: 128 })
+  if (!targetBot.ok) return targetBot
+  const roleTopic = textField(raw, 'roleTopic', { required: true, max: 200 })
+  if (!roleTopic.ok) return roleTopic
+  const body = textField(raw, 'body', { required: true, max: 8000, allowControl: true })
+  if (!body.ok) return body
+  const chatId = textField(raw, 'chatId', { max: 128 })
+  if (!chatId.ok) return chatId
+  const subject = textField(raw, 'subject', { max: 200 })
+  if (!subject.ok) return subject
+  const currentAction = textField(raw, 'currentAction', { max: 300 })
+  if (!currentAction.ok) return currentAction
+  return {
+    ok: true,
+    value: {
+      sessionId: sessionId.value as string,
+      targetBot: targetBot.value as string,
+      roleTopic: roleTopic.value as string,
+      body: body.value as string,
+      ...(chatId.value ? { chatId: chatId.value } : {}),
+      ...(subject.value ? { subject: subject.value } : {}),
+      ...(currentAction.value ? { currentAction: currentAction.value } : {}),
+    },
+  }
+}
+
+export function validateRequestDecisionInput(raw: unknown): ValidationResult<RequestDecisionInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, [
+    'sessionId',
+    'chatId',
+    'ask',
+    'options',
+    'recommended',
+    'multi',
+    'context',
+    'sourceBot',
+  ])
+  if (unknown) return { ok: false, error: unknown }
+  const sessionId = textField(raw, 'sessionId', { required: true, max: 128 })
+  if (!sessionId.ok) return sessionId
+  const chatId = textField(raw, 'chatId', { required: true, max: 128 })
+  if (!chatId.ok) return chatId
+  const ask = textField(raw, 'ask', { required: true, max: 140 })
+  if (!ask.ok) return ask
+  const context = textField(raw, 'context', { max: 1000 })
+  if (!context.ok) return context
+  const sourceBot = textField(raw, 'sourceBot', { max: 128 })
+  if (!sourceBot.ok) return sourceBot
+  const recommended = textField(raw, 'recommended', { max: 80 })
+  if (!recommended.ok) return recommended
+  if (raw.multi !== undefined && typeof raw.multi !== 'boolean') {
+    return { ok: false, error: 'multi 必须是布尔值' }
+  }
+  if (!Array.isArray(raw.options) || raw.options.length < 1 || raw.options.length > 8) {
+    return { ok: false, error: 'options 必须是 1–8 项的数组' }
+  }
+  const options: DecisionOption[] = []
+  const labels = new Set<string>()
+  for (const entry of raw.options) {
+    if (!isRecord(entry)) return { ok: false, error: 'options 每一项必须是对象' }
+    const entryUnknown = rejectUnknownKeys(entry, ['label', 'detail'])
+    if (entryUnknown) return { ok: false, error: entryUnknown }
+    const label = textField(entry, 'label', { required: true, max: 80 })
+    if (!label.ok) return label
+    const detail = textField(entry, 'detail', { max: 200 })
+    if (!detail.ok) return detail
+    const value = label.value as string
+    if (labels.has(value)) return { ok: false, error: `options 选项 label 重复：${value}` }
+    labels.add(value)
+    options.push({ label: value, ...(detail.value ? { detail: detail.value } : {}) })
+  }
+  if (recommended.value !== undefined && !labels.has(recommended.value)) {
+    return { ok: false, error: 'recommended 必须是某个 option 的 label' }
+  }
+  return {
+    ok: true,
+    value: {
+      sessionId: sessionId.value as string,
+      chatId: chatId.value as string,
+      ask: ask.value as string,
+      options,
+      ...(recommended.value ? { recommended: recommended.value } : {}),
+      ...(raw.multi === true ? { multi: true } : {}),
+      ...(context.value ? { context: context.value } : {}),
+      ...(sourceBot.value ? { sourceBot: sourceBot.value } : {}),
+    },
+  }
+}
+
+export function validateAnswerDecisionInput(raw: unknown): ValidationResult<AnswerDecisionInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, ['decisionId', 'answer'])
+  if (unknown) return { ok: false, error: unknown }
+  const decisionId = textField(raw, 'decisionId', { required: true, max: 128 })
+  if (!decisionId.ok) return decisionId
+  const answer = textField(raw, 'answer', { required: true, max: 1000 })
+  if (!answer.ok) return answer
+  return {
+    ok: true,
+    value: { decisionId: decisionId.value as string, answer: answer.value as string },
+  }
+}
+
+export function validateCloseDownstreamInput(raw: unknown): ValidationResult<CloseDownstreamInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, ['chatId', 'sessionId', 'bot'])
+  if (unknown) return { ok: false, error: unknown }
+  const chatId = textField(raw, 'chatId', { required: true, max: 128 })
+  if (!chatId.ok) return chatId
+  const sessionId = textField(raw, 'sessionId', { max: 128 })
+  if (!sessionId.ok) return sessionId
+  const bot = textField(raw, 'bot', { max: 128 })
+  if (!bot.ok) return bot
+  return {
+    ok: true,
+    value: {
+      chatId: chatId.value as string,
+      ...(sessionId.value ? { sessionId: sessionId.value } : {}),
+      ...(bot.value ? { bot: bot.value } : {}),
+    },
+  }
+}
+
+/**
+ * Reads the structured question card an Item carries (the `question` field of
+ * `orca bot item list --json`) into the decision shape the relay stores. Prose-only cards fall
+ * back to the item title with no options, so the owner still gets the question.
+ */
+export function parseQuestionForDecision(
+  question: RawItemQuestion | null | undefined,
+  fallbackTitle: string,
+): { ask: string; options: DecisionOption[]; recommended?: string; multi?: boolean; context?: string } {
+  const first = Array.isArray(question?.decisions) ? question.decisions[0] : undefined
+  const ask = (first?.question ?? question?.gist ?? question?.text ?? fallbackTitle ?? '').trim().slice(0, 140)
+  const options: DecisionOption[] = []
+  let recommended: string | undefined
+  for (const reply of first?.replies ?? []) {
+    const label = (reply?.label ?? '').trim().slice(0, 80)
+    if (!label) continue
+    if (options.some((option) => option.label === label)) continue
+    const detail = (reply?.detail ?? '').trim().slice(0, 200)
+    options.push({ label, ...(detail ? { detail } : {}) })
+    if (reply?.recommended === true && recommended === undefined) recommended = label
+  }
+  const context = (question?.text ?? '').trim().slice(0, 1000)
+  return {
+    ask: ask.length > 0 ? ask : '需要你确认',
+    options,
+    ...(recommended ? { recommended } : {}),
+    ...(first?.multi === true ? { multi: true } : {}),
+    ...(context ? { context } : {}),
+  }
+}
+
+/** The structured handoff body that carries a decision payload and the standard card steps. */
+export function buildDecisionHandoffBody(decision: {
+  decisionId: string
+  sessionId: string
+  targetChatId: string
+  targetBot: string
+  ask: string
+  options: DecisionOption[]
+  recommended?: string
+  multi?: boolean
+  context?: string
+}): string {
+  const payload = {
+    decisionId: decision.decisionId,
+    sessionId: decision.sessionId,
+    targetChatId: decision.targetChatId,
+    targetBot: decision.targetBot,
+    ask: decision.ask,
+    options: decision.options,
+    ...(decision.recommended ? { recommended: decision.recommended } : {}),
+    ...(decision.multi ? { multi: true } : {}),
+    ...(decision.context ? { context: decision.context } : {}),
+  }
+  const optionArgs = decision.options.map((option) => ` --option '${option.label.replace(/'/g, `'\\''`)}'`).join('')
+  return [
+    `[task-flow:decision] 待拍板决策 ${decision.decisionId}`,
+    '',
+    `来源下游会话：${decision.targetChatId}（${decision.targetBot}）`,
+    `问题：${decision.ask}`,
+    ...(decision.options.length > 0
+      ? [`选项：${decision.options.map((option) => `${option.label}${option.detail ? `（${option.detail}）` : ''}`).join(' / ')}`]
+      : []),
+    ...(decision.recommended ? [`推荐：${decision.recommended}`] : []),
+    ...(decision.context ? [`背景：${decision.context}`] : []),
+    '',
+    '```json',
+    JSON.stringify(payload, null, 2),
+    '```',
+    '',
+    '请在编排会话内创建标准「待你确认」卡片（不要在下游会话建 needs-you）：',
+    `1. orca bot item add --title '${decision.ask.replace(/'/g, `'\\''`)}' --done-means 'owner 已拍板并回传下游' --status planned --json`,
+    `2. orca bot item set <n> --status needs-you --comment '${(decision.context ?? decision.ask).replace(/'/g, `'\\''`).slice(0, 200)}' --ask '${decision.ask.replace(/'/g, `'\\''`)}'${optionArgs}`,
+    '3. owner 拍板后调用 MCP 工具 taskflow_answer_decision，传入 decisionId 与 answer，把结果路由回原下游会话。',
+  ].join('\n')
+}
+
+export function buildDecisionHandoffSubject(decision: { decisionId: string; ask: string }): string {
+  return `[task-flow:decision] 待拍板：${decision.ask.slice(0, 60)}（${decision.decisionId}）`
+}
+
+function jsonRpcError(id: unknown, code: number, message: string): unknown {
+  return { jsonrpc: '2.0', id: id ?? null, error: { code, message } }
+}
+
+/**
+ * The JSON-RPC dispatcher behind `/mcp`. `null` means「notification, no answer」.
+ */
+export function createMcpMessageHandler(input: {
+  tools: TaskFlowMcpTools
+  log?: (message: string) => void
+}): (message: unknown) => Promise<unknown> {
+  const { tools } = input
+  return async (message: unknown): Promise<unknown> => {
+    if (!isRecord(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+      return jsonRpcError(isRecord(message) ? message.id : null, -32600, 'Invalid Request')
+    }
+    const id = message.id
+    const method = message.method
+    const params = isRecord(message.params) ? message.params : {}
+    if (method.startsWith('notifications/')) return null
+    switch (method) {
+      case 'initialize':
+        return {
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'task-flow', version: SERVER_VERSION },
+          },
+        }
+      case 'ping':
+        return { jsonrpc: '2.0', id: id ?? null, result: {} }
+      case 'tools/list':
+        return { jsonrpc: '2.0', id: id ?? null, result: { tools: TOOL_DEFINITIONS } }
+      case 'tools/call': {
+        const name = typeof params.name === 'string' ? params.name : ''
+        const args = params.arguments
+        if (!(MCP_TOOL_NAMES as readonly string[]).includes(name)) {
+          return jsonRpcError(id, -32602, `Unknown tool: ${name}`)
+        }
+        let result: ToolResult
+        try {
+          if (name === 'taskflow_dispatch') {
+            const valid = validateDispatchInput(args)
+            result = valid.ok ? await tools.dispatch(valid.value) : { ok: false, error: valid.error }
+          } else if (name === 'taskflow_request_decision') {
+            const valid = validateRequestDecisionInput(args)
+            result = valid.ok ? await tools.requestDecision(valid.value) : { ok: false, error: valid.error }
+          } else if (name === 'taskflow_answer_decision') {
+            const valid = validateAnswerDecisionInput(args)
+            result = valid.ok ? await tools.answerDecision(valid.value) : { ok: false, error: valid.error }
+          } else {
+            const valid = validateCloseDownstreamInput(args)
+            result = valid.ok ? await tools.closeDownstream(valid.value) : { ok: false, error: valid.error }
+          }
+        } catch (error) {
+          result = { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+        return {
+          jsonrpc: '2.0',
+          id: id ?? null,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(result) }],
+            ...(result.ok === false ? { isError: true } : {}),
+          },
+        }
+      }
+      default:
+        return jsonRpcError(id, -32601, `Method not found: ${method}`)
+    }
+  }
+}
+
+export type McpHttpServer = {
+  readonly url: string
+  readonly port: number
+  close(): Promise<void>
+}
+
+export type McpHttpServerOptions = {
+  readonly port?: number | null
+  handleMessage(message: unknown): Promise<unknown>
+  readonly log?: (message: string) => void
+}
+
+function respondJson(response: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body)
+  response.statusCode = status
+  response.setHeader('Content-Type', 'application/json; charset=utf-8')
+  response.setHeader('Content-Length', Buffer.byteLength(text))
+  response.end(text)
+}
+
+function readBody(request: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let tooLarge = false
+    request.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > MAX_MCP_BODY_BYTES) {
+        tooLarge = true
+        chunks.length = 0
+        return
+      }
+      if (!tooLarge) chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (tooLarge) {
+        reject(Object.assign(new Error('request body too large'), { code: 'too_large' }))
+        return
+      }
+      resolve(Buffer.concat(chunks))
+    })
+    request.on('error', reject)
+  })
+}
+
+/** Starts the loopback Streamable-HTTP MCP endpoint (127.0.0.1 only). */
+export async function startTaskFlowMcpHttpServer(
+  options: McpHttpServerOptions,
+): Promise<McpHttpServer | null> {
+  const requestedPort = options.port === undefined ? TASK_FLOW_MCP_PORT : options.port
+  if (requestedPort === null) return null
+  const log = options.log ?? (() => undefined)
+  const server = createServer((request, response) => {
+    void handleRequest(request, response).catch((error: unknown) => {
+      log(`MCP request failed: ${String(error)}`)
+      if (!response.headersSent) respondJson(response, 500, { error: 'internal_error' })
+      else response.end()
+    })
+  })
+  const port = await new Promise<number>((resolve, reject) => {
+    const onError = (error: NodeJS.ErrnoException): void => {
+      server.removeListener('listening', onListening)
+      reject(error)
+    }
+    const onListening = (): void => {
+      server.removeListener('error', onError)
+      const address = server.address()
+      if (address === null || typeof address === 'string') {
+        reject(new Error('listener gave no TCP address'))
+        return
+      }
+      resolve(address.port)
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(requestedPort, '127.0.0.1')
+  })
+  server.on('error', (error) => log(`MCP listener error: ${String(error)}`))
+  const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`])
+  const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://[::1]:${port}`])
+
+  async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const host = typeof request.headers.host === 'string' ? request.headers.host.toLowerCase() : ''
+    if (!allowedHosts.has(host)) {
+      respondJson(response, 403, { error: 'forbidden_host' })
+      return
+    }
+    const origin = typeof request.headers.origin === 'string' ? request.headers.origin.toLowerCase() : null
+    if (origin !== null && !allowedOrigins.has(origin)) {
+      respondJson(response, 403, { error: 'forbidden_origin' })
+      return
+    }
+    const url = new URL(request.url ?? '/', `http://127.0.0.1:${port}`)
+    if (url.pathname !== '/mcp') {
+      respondJson(response, 404, { error: 'not_found' })
+      return
+    }
+    if (request.method !== 'POST') {
+      response.statusCode = 405
+      response.setHeader('Allow', 'POST')
+      response.end()
+      return
+    }
+    let body: Buffer
+    try {
+      body = await readBody(request)
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'too_large') {
+        respondJson(response, 413, { error: 'request_too_large' })
+        return
+      }
+      respondJson(response, 400, jsonRpcError(null, -32700, 'Parse error'))
+      return
+    }
+    let message: unknown
+    try {
+      message = JSON.parse(body.toString('utf8'))
+    } catch {
+      respondJson(response, 400, jsonRpcError(null, -32700, 'Parse error'))
+      return
+    }
+    const result = await options.handleMessage(message)
+    if (result === null) {
+      response.statusCode = 202
+      response.end()
+      return
+    }
+    respondJson(response, 200, result)
+  }
+
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    port,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections?.()
+      }),
+  }
+}

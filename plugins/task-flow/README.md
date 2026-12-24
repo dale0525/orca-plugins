@@ -1,6 +1,27 @@
 # Task Flow
 
-全宽 5 列 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起落地**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**与**创建 / 编辑待办弹窗**。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 B 的纯净 5 泳道 1:N 主卡、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。0.5.1 只保留这一块全宽看板：**右侧会话关联面板已彻底移除**（连同其命令、预览入口与视图 A 设计稿），后台不再为右栏做 2 秒焦点轮询，并把多 Bot 头像、下游状态与亮色对比度收敛干净。0.5.2 把首次安装体验收口：**全局唯一看板、零配置跨平台自动探测 `orca` CLI、首次安装自动打开一次、看板内「首次配置」引导卡**。0.5.3 给红线 / 熔断告警加上**「交给编排 Bot 处理」一键转交**：卡片用人话说清成因与将做的处置，点一下就变成一条标准编排新任务，并立刻从巡检里隐藏 24 小时。0.5.4 修复 Git 预检把**已注册的嵌套 worktree**（如 Orca 建在 `<repo>/.worktrees/<name>` 且仓库未忽略 `.worktrees/` 时的 `?? .worktrees/<name>/`）误判为主工作树脏、导致收尾必然卡 `blocked` 的缺陷。0.5.5 修复「收尾中」把「下游会话已回收」硬编码为 `chat.closed === true`、导致非 Home 已完工会话永久卡「收尾中」的问题：新增「已结清静默」判定与 3 分钟硬超时兜底。0.5.10 落地**收尾安全护栏与 UX 优化**：主 worktree 禁删硬护栏、幽灵 / 非 Git / 超 24 个 worktree 全量探测放行、0-worktree 与干净子 worktree 收尾选择、「完成收尾」loading 防重与「已完成」动态分页；并完成首轮评审加固——严格区分 `EACCES` 探测失败与已确认非 Git、主 worktree + 非 Git 混合场景仍强制降级档位 A、`> 24` worktree 的收尾复检不截断尾部、每按钮独立 spinner、滚动近底 O(1) 守卫与筛选变更重置分页。
+全宽 5 列 Todo 泳道看板。只读汇总编排 Bot、下游 Bot 会话、Item、Worker 与 Worktree 状态，检测 4 类漂移，并在把卡片拖到「已完成」时拦截脏态：要么级联清理下游会话，要么委派收尾 Bot 精准提交后再清理。0.2.0 起附带**分级自治的健康巡检（Watchdog）**：定期只读核查额度恢复未续跑、僵死 Worker、残留会话与孤儿 Worktree，安全项静默自愈，红线项只上报。0.3.0 起落地**全宽 5 列看板（本地待办 CRUD/一键建编排会话 + 单编排会话卡 + 紧凑内嵌下游）**与**创建 / 编辑待办弹窗**。0.5.0 把「1 个编排会话 → N 个下游 Bot」升级为主视图：**视图 B 的纯净 5 泳道 1:N 主卡、视图 D 的「指定首轮处理 Bot」、5B 悬浮 Toast 与「✓ 完成收尾」**。0.5.1 只保留这一块全宽看板：**右侧会话关联面板已彻底移除**（连同其命令、预览入口与视图 A 设计稿），后台不再为右栏做 2 秒焦点轮询，并把多 Bot 头像、下游状态与亮色对比度收敛干净。0.5.2 把首次安装体验收口：**全局唯一看板、零配置跨平台自动探测 `orca` CLI、首次安装自动打开一次、看板内「首次配置」引导卡**。0.5.3 给红线 / 熔断告警加上**「交给编排 Bot 处理」一键转交**：卡片用人话说清成因与将做的处置，点一下就变成一条标准编排新任务，并立刻从巡检里隐藏 24 小时。0.5.4 修复 Git 预检把**已注册的嵌套 worktree**（如 Orca 建在 `<repo>/.worktrees/<name>` 且仓库未忽略 `.worktrees/` 时的 `?? .worktrees/<name>/`）误判为主工作树脏、导致收尾必然卡 `blocked` 的缺陷。0.5.5 修复「收尾中」把「下游会话已回收」硬编码为 `chat.closed === true`、导致非 Home 已完工会话永久卡「收尾中」的问题：新增「已结清静默」判定与 3 分钟硬超时兜底。0.6.0 落地**收尾会话关闭与 MCP 协作协议**：收尾清理在 Condition B 满足时先调用 `orca bot chats close`，区分「标签页正被查看（可一键重试关闭）」「仍有未结清工作（阻塞）」「需人工处理」三类拒绝原因；`closeOrchestratorOnReclaim` 默认开启，收尾完成后自动关闭非 Home 的编排根会话（拒绝只记温和提示，不阻塞卡片完成）；结构化 `bindings[]` / `decisions[]` 落盘到插件自有存储并只读合并旧 Markdown 绑定表；内置本地 loopback MCP 服务（`127.0.0.1:41743`）提供 `taskflow_dispatch` / `taskflow_request_decision` / `taskflow_answer_decision` / `taskflow_close_downstream` 四个确定性工具；Watchdog 新增 `orphan_downstream_chat` 静默 `auto_close_chat` 与下游 needs-you 结构化 relay + `[task-flow:downgrade]` 纠偏（连续 2 个巡检周期未收敛才升级）；旧版 Orca 无 `bot chats close` 时自动缓存降级并给温和提示。
+
+0.5.10 落地**收尾安全护栏与 UX 优化**：主 worktree 禁删硬护栏、幽灵 / 非 Git / 超 24 个 worktree 全量探测放行、0-worktree 与干净子 worktree 收尾选择、「完成收尾」loading 防重与「已完成」动态分页；并完成首轮评审加固——严格区分 `EACCES` 探测失败与已确认非 Git、主 worktree + 非 Git 混合场景仍强制降级档位 A、`> 24` worktree 的收尾复检不截断尾部、每按钮独立 spinner、滚动近底 O(1) 守卫与筛选变更重置分页。
+
+## 0.6.0 · 收尾关闭、MCP 决策协作与 Watchdog 纠偏
+
+- **收尾清理先调用 `closeChats`**：`cleaning` 阶段满足 Condition B（0 开放 Item、0 活跃 Worker、无 working Agent、已结清）时，按归属 Bot 批量调用 `orca bot chats close <ids...> --bot <bot> --json`（每批 ≤100）。`closed` / `already-closed` 判为已回收；拒绝原因按固定英文原文映射为三类中文：
+  - `Someone is looking at it.` → 保持 `cleaning`，提示「标签页正被查看，切离后自动完成」并给可重试标记，卡片提供「一键重试关闭」按钮（RPC `taskflow.retryCloseChats`），保留 45s 提示与 180s 硬超时；
+  - 仍有开放 Item / working / 运行中 Worker / 未读邮件 / 待回复 → 明确中文阻塞原因并转 `blocked`；
+  - automation / Home / group / 外部应用 / 其他 → 标「需人工处理」并写阻塞原因，不做无效重试。
+- **`closeOrchestratorOnReclaim`（默认开启）**：`reclaimed` 且解绑 handoff 已发出后，若编排根会话不是 Home、0 开放 Item、0 活跃 Worker、非 working，则调用 `closeChats` 关闭根会话；被拒绝（含正被查看）只写日志并在收尾结果保留温和提示，绝不阻塞卡片完成。设置抽屉与 manifest 同步新增「收尾完成后自动关闭编排会话」开关。
+- **结构化绑定与决策存储**：插件自有 `orca.storage` 新增 `bindings[]`（`sessionId,targetChatId,targetBot,status,roleTopic,currentAction,updatedAt`）与 `decisions[]`（含下游 `chatId`、问题、选项、推荐项、上下文与 resolved 答案/路由会话）。看板以插件存储为主事实，同时只读合并旧 `bindingFilePath` Markdown 表并按 `(sessionId,targetChatId)` 去重。
+- **本地 loopback MCP 服务（`contributes.mcpServers`）**：固定监听 `http://127.0.0.1:41743/mcp`（仅 `127.0.0.1`，Host/Origin 校验，body ≤256KiB；端口占用 `EADDRINUSE` 时只记日志不崩溃）。四个工具均严格 JSON Schema 校验、长度/枚举限制、无任意 shell、无敏感信息泄漏、幂等：
+  - `taskflow_dispatch`：实时 `bot chats` 验证目标会话（closed/不存在自动 `--chat new`），发送 handoff，原子写入 `bindings[]`，返回 `chatId` / `messageId`；
+  - `taskflow_request_decision`：校验 `ask ≤ 140` 字符、`options[{label,detail}]`、`recommended?`、`multi?`、`context`，落盘 decision 并向 `orchestratorBot` 发送带机器可读 payload 与标准卡片创建指引（`orca bot item add/set --status needs-you ...`）的结构化 handoff，返回 `decisionId`；
+  - `taskflow_answer_decision`：按 `decisionId` 把 owner 决定通过 `orca orchestration send --from plugin:task-flow` 路由回原下游会话（已关闭则 `--chat new` 并带上下文摘要），标记 resolved，重复调用幂等；
+  - `taskflow_close_downstream`：核验 0 开放 Item、0 活跃 Worker、非 working 后调用 `closeChats`，把绑定更新为 `released`。
+  - 说明：`orca bot item` 写命令不支持 `--from plugin:task-flow`，插件不依赖直接写 owner/Bot Item；卡片由编排 Bot 在自己的会话内创建。
+- **Watchdog 自动关孤儿 + needs-you 纠偏**：新增 `orphan_downstream_chat` 执行动作 `auto_close_chat`：对已结清、静默超过 `watchdogStaleHours`、无活跃绑定、上游已关闭/回收的下游会话静默调用 `closeChats`；`Someone is looking at it.` 降级为抽屉内温和提示，不升级不熔断；绝不关闭编排根会话、Home 或有活跃绑定的会话。下游 `needs_you` 时读取 Item 的 `question/options` 生成结构化 decision 通知编排 Bot，并向下游发送固定标记 `[task-flow:downgrade]` 的单命令纠偏 handoff；连续 2 个巡检周期仍未收敛才升为人工可见告警。
+- **Prompt Hook 第二道防线**：协议块引用四个 MCP 工具名与硬规则，保留幂等 marker；`[task-flow:downgrade]` 纠偏指令直接放行不追加协议。
+- **旧版 Orca 降级**：首次遇到 CLI 未知子命令/参数（`bot chats close` 不支持）时缓存 `closeChatsSupported=false`，后续不再 spawn；既有 Condition A/B 回收流程照常工作，并在快照 `warnings` 给一次温和降级提示，看板顶部显示提示条。
+- **预览与 UX 审计剧本**：`?scenario=cleanup-looking`（正被查看 + 一键重试关闭）、`?scenario=old-cli`（旧版降级提示）、`?scenario=wave1a&open=watchdog`（auto_close 与 needs-you relay）；新增 `.ux-audit/flows/task-flow-needs-you-relay*.json`、`task-flow-closeout-retry*.json`、`task-flow-settings-wave1a*.json`，明暗双主题覆盖。
 
 ## 0.5.10 · 收尾安全护栏 + 完成收尾 loading + 已完成动态分页
 
@@ -33,7 +54,7 @@
 - **转交即标准编排新任务**：`taskflow.delegateWatchdogToOrchestrator` 用纯函数 `buildDelegationToOrchestrator(alert)` 生成 `{ subject, body }`，**绝不含 `[task-flow:watchdog]` / `[task-flow:escalate]` 标记**（因此不会被静默闭环），也不硬编码任何 Bot 名；经 `sendHandoff({ bot: <编排 Bot>, chat: 'new', … })` 新建编排会话，自动出现在看板「推进中」列，由编排 Bot 路由给专业 Bot 查明并安全善后。五类告警各有专属人话文案（存活未知 / 疑似僵死 / 残留 Worktree / 假忙 Item / 额度恢复未续跑），兜底项给「安全前提下直接处置闭环，有风险请列出选项让我拍板」。
 - **转交后零噪隐藏 24 小时**：发送成功后 `stored.watchdog[alertId]` 写入 `delegatedUntil = now + 24h` 与 `delegatedChatId`，`WatchdogAlertStatus` 新增 `'delegated'`；`watchdogView()` 把 `delegated` 与 `auto_dispatched` 一并从可见告警列表与顶栏「巡检 N」计数中隐藏，`planWatchdogActions` 在该窗口内**既不自动重派也不再次升级**。告警在后续扫描中消失时 `pruneWatchdogState` 自动清历史；24 小时后异常仍在则自动重新浮现提醒。发送失败**绝不写 `delegatedUntil`**，返回真实错误原因。
 - **顺滑反馈与快捷直达**：成功后该卡片立即从抽屉消失，顶部 notice 显示 `已交给 <编排 Bot> 处理：<标题>`，并在返回 `newChatId` 时紧跟一个「立即前往对话」按钮（≥24px，点击直接 `host.onJump({ chatId })` 跳去该新建对话并关闭抽屉）；即使抽屉已无剩余异常，notice 与跳转按钮仍保留可见。
-- **预览**：`?open=watchdog` 的 mock 增加 `unverifiable_worker`（红线待人工，完整展示 `humanHint` +「交给小秘书处理」主按钮）与 `orphan_worktree`、`circuit_broken`；mock RPC 实现 `taskflow.delegateWatchdogToOrchestrator`，点击后卡片消失、显示顶部 notice +「立即前往对话」，并同步往看板「推进中」列加一条对应卡片。
+- **预览**：`?open=watchdog` 的 mock 增加 `unverifiable_worker`（红线待人工，完整展示 `humanHint` +「交给编排 Bot 处理」主按钮）与 `orphan_worktree`、`circuit_broken`；mock RPC 实现 `taskflow.delegateWatchdogToOrchestrator`，点击后卡片消失、显示顶部 notice +「立即前往对话」，并同步往看板「推进中」列加一条对应卡片。
 - **A1 分级自动委派（设置项 `watchdogAutoDelegate`，默认开启）**：手动按钮之外，后台也可对**持续 2 个巡检周期**仍未消失的存活未知 Worker（`unverifiable_worker`）与自动恢复失败已熔断的异常（`circuit_broken`）**自动新建编排 Bot 会话**做只读排查与安全结案；残留 Worktree 永不被自动委派。自动文案（`buildDelegationToOrchestrator(alert, { mode: 'auto' })`）明确 A1 动作边界：先只读核查归属 / 运行状态 / 是否留有未提交或未推送改动，**仅当确认彻底退出且无任何残留改动**时才允许 `worker-stop`（`stop_unknown` 则 `worker-abandon`）或修正明显失真的 Item 状态无损结案，其余情况一律只汇报现状与选项让 owner 拍板，**严禁删除任何代码 / 分支 / worktree**；两种模式都不携带 `[task-flow:watchdog]` / `[task-flow:escalate]` 标记。看板配置抽屉同步提供「自动委派异常给编排 Bot」开关。
 
 ## 0.5.2 · 首次安装即用：全局唯一看板 + 零配置打开 + 首次配置引导卡
@@ -51,7 +72,7 @@
 ## 0.5.1 · 专注全宽 5 列看板（减法 + 视觉收敛）
 
 - **右侧面板彻底移除**：`contributes.panels`、`taskFlow.showPanel`、`src/panel/` 三件套（`index.html` / `panel.ts` / `styles.css`）与视图 A 设计稿 `docs/design/ac06f1a6…` 全部删除；`openBoard()` 失败时不再降级切右栏，而是提示「可在 + 菜单里新建一个「Task Flow 看板」文件」。`hooks`（`agent.prompt.before`）与 `statusBarItems`（`task-flow-status`）保持不变，`trusted-worker` 自动激活与 `keepWarm` 保活不受影响；`orca.panels.handle` / `orca.panels.post` 与 `taskflow.openNode` / `taskflow.focusNode` 保留——自定义编辑器 `.taskflow` 看板仍通过这两条通道与 worker 通信。后台那个 2 秒轮询（`probeActive`）只服务于右栏跟随中间栏焦点，看板每次自己的轮询已经重算焦点，所以整段删除，后台 CLI 调用随之减少。
-- **主卡头部去掉编排 Bot 头像**：全宽看板里每张主卡本身就是编排 Bot（小秘书）的会话，头像属重复噪音；释放出的水平空间全部让给主卡标题，视觉更利落。参与的下游 Bot 头像组与分支行内头像保持不变。
+- **主卡头部去掉编排 Bot 头像**：全宽看板里每张主卡本身就是编排 Bot（编排 Bot）的会话，头像属重复噪音；释放出的水平空间全部让给主卡标题，视觉更利落。参与的下游 Bot 头像组与分支行内头像保持不变。
 - **下游分支不再重复「等你拍板」**：主卡泳道与头部徽章已经表达「待你确认」，回传待确认的分支只保留一枚 7px 绿色状态圆点（`title` 兜底），只有「推进中」/「异常阻塞」分支保留极简文字标签与 Worker 计数；「已交付：… ▸」折叠行不变。
 - **多 Bot 头像零溢出**：副行容器与左侧文本区严格 `min-width: 0`，项目轻徽标改为可缩 `inline-block`（`overflow: hidden + text-overflow: ellipsis`，`title` 带全量项目/分支）；参与者头像组**最多平铺 3 个**（优先「当前焦点」→ 待确认/阻塞 → 推进中 → 其余），其余收进 `+N` 紧凑胶囊（`title` 列出全部参与 Bot 名称），3 头像 + `+N` ≤ ~82px 且 `flex-shrink: 0`，卡片与内部容器统一 `min-width: 0; max-width: 100%; box-sizing: border-box`。1280px / 1440px 下一个任务绑定 5–6 个下游 Bot 加长项目名也零横向溢出（预览 mock 常驻一张 5 Bot + 长项目名的 1:N 卡用于实测）。
 - **亮色「推进中 / 进行中」对比度达标**：亮色 `--tf-working` 从 `#b45309`（12% 浅橙底上仅 4.25:1）提深到 `#92400e`（Amber-800），同一底色上实测 5.9:1，越过 WCAG AA 4.5:1；暗色 `--tf-working: #fbbf24` 不动，保持原有高对比。
@@ -67,7 +88,7 @@
 - **主卡 1:N 展示**：头部标题（2 行截断 + `title`）+ 中文状态徽章；副行为项目微标（带 `title`）+ 阶段时长（`运行 14m` / `已等你 2h` / `阻塞 28m`，阻塞态 100% 不透明 `#fca5a5` / 亮色 `--tf-danger`）+ 参与者头像组（**正间距 4–5px**，≤1280px 收到 `4px`，绝不因负边距裁掉 6px 状态点；0.5.1 起最多平铺 3 个 + `+N` 溢出胶囊）；中部 `activityText` 软底（推进中软琥珀底 / 待你确认绿软框 / 异常阻塞红软框）；活动下游为紧凑行（头像 + Bot 名 + 状态 + 单行活动 + `N 个 Worker 运行中`），点击原地展开详情并「查看现场」；**4A** 已交付参与者折叠成一行「已交付：调研专家、UI 设计师 ▸」，展开态跨 15s 轮询保持。
 - **3A 整卡点击与完成收尾**：单击主卡（内嵌按钮除外）即聚焦/打开该编排会话，并在卡上保留本地选中态高亮；非「待办」/「已完成」卡片右下角有轻量「✓ 完成收尾」（≥ 26px，`stopPropagation()`，走与拖拽同一套 `moveToDone` 脏态预检）。
 - **5B 留在看板的 Toast**：从待办「开始」或拖入「推进中」建会话后**不跳走**，底部居中悬浮 `已创建编排会话「<标题>」` + 高对比「立即前往对话」（用返回的 `newChatId` 跳转）+ ≥24×24px 关闭；每个泳道滚动区留 `padding-bottom: 64px`，Toast 不会盖住卡片。
-- **视图 D · 指定首轮处理 Bot**：创建/编辑待办弹窗新增「指定首轮处理 Bot（可选）」`<select>`，默认「由小秘书自动判断」，选项来自 `snapshot.bots` 的真实中文 Bot 名（排除编排 Bot、不出现模型名），`targetBot` 随创建/编辑透传；提示改为「创建后加入「待办」列，点击「开始」即可在后台创建编排会话并留在当前看板。」
+- **视图 D · 指定首轮处理 Bot**：创建/编辑待办弹窗新增「指定首轮处理 Bot（可选）」`<select>`，默认「由编排 Bot 自动判断」，选项来自 `snapshot.bots` 的真实中文 Bot 名（排除编排 Bot、不出现模型名），`targetBot` 随创建/编辑透传；提示改为「创建后加入「待办」列，点击「开始」即可在后台创建编排会话并留在当前看板。」
 - **视图 C · 收尾影响面**：受影响会话逐条列出整棵 1:N 树下所有未关闭的下游会话（`planned` 文案改为「将解除后台保活」/「将关闭」），并说明收尾后会自动解除该编排会话的全部下游绑定。
 - **快照瘦身与解绑**：resident 快照剥离深层 `tree.nodes` 历史与全部 `changedFiles`（收尾预检时重探），`cards[].workers` 只留活跃/未结；`Buffer.byteLength > 200KiB` 时硬裁剪并记 `orca.log`（宿主上限 256KiB）。清理到 `reclaimed` 或不再有 `pendingChatIds` 时发一次解绑，由 `cleanup.unboundSent` 去重；`closing_out` 仍有待办时不解绑。
 
@@ -114,7 +135,8 @@
 | `customEditors` | `board`：`.taskflow` 全宽 5 列泳道看板（唯一界面，无右侧面板） |
 | `commands` | `taskFlow.openBoard` / `taskFlow.refresh` |
 | `statusBarItems` | `task-flow-status`：待确认 / 阻塞摘要；有红线巡检项时追加「巡检 N」，点击打开看板 |
-| `hooks` | `agent.prompt.before`：给编排链路的下游派发注入确定性状态流转协议 |
+| `mcpServers` | `task-flow`：`http://127.0.0.1:41743/mcp`（本地 loopback MCP：dispatch / request_decision / answer_decision / close_downstream） |
+| `hooks` | `agent.prompt.before`：给编排链路的下游派发注入确定性状态流转协议（引用 MCP 工具与硬规则） |
 | `events` | `workspace.changed` / `workspace.created` / `workspace.removed` / `agent.status.changed` |
 
 ## 设置
@@ -129,6 +151,7 @@
 | `enablePromptProtocolHook` | 是否注入下游状态流转协议，默认开启 |
 | `showHomeChat` | 是否把编排 Bot 的主聊天（Home）也显示为一条泳道会话，默认关闭。关闭时主聊天不进卡片；关闭/开启都只影响主聊天本身 |
 | `showBoardProjectInSidebar` | 是否在 Orca 左侧栏显示 `Task Flow` 项目，默认关闭。关闭时首次注册/启动后自动隐藏该项目（全宽看板照常可用，从状态栏或命令打开）；开启时在左侧栏显示。看板设置抽屉与 Orca 原生设置同键同步，切换即时生效 |
+| `closeOrchestratorOnReclaim` | 收尾完成并解绑后是否自动关闭非 Home 的编排根会话，默认开启；被拒绝只记温和提示，不阻塞卡片完成 |
 | `orcaCli` | `orca` 命令路径；**留空自动跨平台探测**（macOS 应用包 / Windows 安装目录 / Linux 常见路径），再退回 PATH |
 | `watchdogEnabled` | 是否启用后台定期健康巡检，默认开启 |
 | `watchdogIntervalMinutes` | 后台巡检与自治判定的间隔，默认 5，范围 1–60 |
@@ -161,7 +184,7 @@
 
 - 所有 `orca` 调用都是 `execFile` 参数数组，从不拼接 shell 字符串；多行正文写入临时文件后走 `--body-file`，用完即删。
 - 只读采集：`bot list` / `bot chats` / `bot item list` / `bot work list` / `worktree ps` / `orchestration inbox` / `orchestration worker-list` / `orchestration worker-show` / `agent list`，外加本地 `git status` / `rev-parse` / `rev-list`。
-- 写动作只有四个：`orchestration worker-stop`、`orchestration worker-release`、`orchestration send`（清理、收尾与巡检处置 handoff）、`bot chats open`。
+- 写动作只有五个：`orchestration worker-stop`、`orchestration worker-release`、`orchestration send`（清理、收尾、巡检处置与决策 handoff）、`bot chats open`、`bot chats close`（收尾回收 / 自动关孤儿下游 / 自动关闭编排根会话，均带明确前置核验）。
 - 清理从不删除 worktree、从不丢弃本地代码：只停 Worker、释放已结束 Worker、逐级关闭下游会话。巡检同样不删除任何 worktree 或分支。
 
 ## 看板文件为什么不在工作区里
@@ -205,10 +228,10 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator|cli-error`、`?open=modal|todo|toast|drawer|watchdog`。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
+预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator|cli-error|cleanup-looking|old-cli|wave1a`、`?open=modal|todo|toast|drawer|watchdog`。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
 
 ## 已知边界
 
 - 没有上游分支的 worktree 会被判为「无法确认是否已推送」，因此预检不干净；这是保守判断，避免把未推送的提交当成已交付。
-- 会话回收依赖 Orca 原生机制：清理只负责关闭 Item 并结束下游会话，若下游会话仍停留在前台标签页，会提示切离该标签页。
+- 会话回收优先调用 `orca bot chats close`；旧版 Orca 无该子命令时缓存降级为既有 Condition A/B 流程并提示；若下游会话仍停留在前台标签页，会提示「标签页正被查看，切离后自动完成」并提供「一键重试关闭」。
 - 收尾 Bot 的「已回报」判定基于该会话是否已回复或已关闭；轮询窗口内未回报则停止自动清理并置为 `blocked`。

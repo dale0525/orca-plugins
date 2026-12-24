@@ -149,6 +149,8 @@ const openingCards = new Set<string>()
 const startingTodoIds = new Set<string>()
 /** Card ids whose「完成收尾」preflight/complete request is in flight, so a double click never re-fires. */
 const movingCardIds = new Set<string>()
+/** Card ids whose「一键重试关闭」request is in flight, so a double click never re-fires. */
+const retryingCloseCards = new Set<string>()
 /** How many「已完成」cards are currently rendered; grows by `DONE_PAGE_SIZE` on「加载更多」, kept across polls. */
 let doneVisibleLimit = DONE_PAGE_SIZE
 /** Downstream branches the person expanded; survives the 15s poll because it is module state. */
@@ -176,7 +178,7 @@ type TodoModalState = {
   id?: string
   title: string
   description: string
-  /** Optional first-round bot name; empty means「由小秘书自动判断」. */
+  /** Optional first-round bot name; empty means「由编排 Bot 自动判断」. */
   targetBot: string
   /** Optional bound project; null means「不绑定项目」. */
   project: TodoProjectBinding | null
@@ -318,10 +320,22 @@ function cleanupStrip(card: BoardCard): string {
   switch (card.cleanupState) {
     case 'closing_out':
       return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 收尾提交中…</span></div>`
-    case 'cleaning':
+    case 'cleaning': {
+      const looking = (card.cleanupIssues ?? []).some((issue) => issue.kind === 'looking')
+      if (looking) {
+        const busy = retryingCloseCards.has(card.cardId)
+        return `<div class="tf-card__cleanup tf-card__cleanup--running">
+          <span class="tf-card__cleanup-text" title="标签页正被查看，切离后自动完成"><span class="tf-dot tf-dot--accent tf-pulse"></span> 标签页正被查看，切离后自动完成</span>
+          <button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${busy ? ' disabled' : ''}>${busy ? '重试中…' : '一键重试关闭'}</button>
+        </div>`
+      }
       return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 清理中…</span></div>`
-    case 'reclaimed':
-      return `<div class="tf-card__cleanup"><span class="tf-card__cleanup-text"><span class="tf-success">${icon('check-circle', 13)}</span> 已回收</span></div>`
+    }
+    case 'reclaimed': {
+      const note = card.cleanupOrchestratorNote?.trim()
+      const label = note ? `已回收 · ${note}` : '已回收'
+      return `<div class="tf-card__cleanup"><span class="tf-card__cleanup-text" title="${escapeHtml(label)}"><span class="tf-success">${icon('check-circle', 13)}</span> ${escapeHtml(label)}</span></div>`
+    }
     case 'blocked': {
       // In「异常阻塞」the card's own activity line already prints exactly this message, so repeating it
       // in the strip would show it twice: keep a short label and the「查看」link to the details.
@@ -909,14 +923,20 @@ function renderError(): void {
 function renderNote(): void {
   const cards = snapshot?.cards ?? []
   const empty = anyFilterActive() && cards.length > 0 && cards.filter(matches).length === 0
-  if (!empty) {
-    noteBar.classList.add('tf-hidden')
-    noteBar.innerHTML = ''
+  if (empty) {
+    noteBar.classList.remove('tf-hidden')
+    noteBar.innerHTML = `<span class="tf-truncate">当前筛选无命中</span>
+      <button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`
     return
   }
-  noteBar.classList.remove('tf-hidden')
-  noteBar.innerHTML = `<span class="tf-truncate">当前筛选无命中</span>
-    <button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`
+  const degradation = (snapshot?.warnings ?? []).find((warning) => warning.includes('不支持自动关闭会话'))
+  if (degradation) {
+    noteBar.classList.remove('tf-hidden')
+    noteBar.innerHTML = `<span class="tf-truncate" title="${escapeHtml(degradation)}">${escapeHtml(degradation)}</span>`
+    return
+  }
+  noteBar.classList.add('tf-hidden')
+  noteBar.innerHTML = ''
 }
 
 function renderRefresh(): void {
@@ -1371,7 +1391,7 @@ function resolveModalTodoProject(value: string): TodoProjectBinding | null {
 function botSelectOptions(selected: string): string {
   const bots = snapshot?.bots ?? []
   const orchestrator = (snapshot?.settings.orchestratorBot ?? '').trim().toLowerCase()
-  const options = ['<option value="">由小秘书自动判断</option>']
+  const options = ['<option value="">由编排 Bot 自动判断</option>']
   for (const bot of bots) {
     // Only real bot names, never an agent/model label; the orchestrator itself is not a first-round bot.
     if (!bot.name) continue
@@ -1784,6 +1804,26 @@ async function inspectCard(cardId: string): Promise<void> {
   }
 }
 
+async function retryCloseChats(cardId: string): Promise<void> {
+  if (retryingCloseCards.has(cardId)) return
+  retryingCloseCards.add(cardId)
+  renderColumns()
+  try {
+    const answer = (await orca.plugin.request('taskflow.retryCloseChats', { cardId })) as
+      | { ok?: boolean; message?: string }
+      | null
+    if (answer?.ok) showToast(answer.message || '已重试关闭', 1800)
+    else showToast(answer?.message || '重试关闭失败', 2400)
+    await load(true)
+  } catch (failure) {
+    showToast(`重试关闭失败：${failure instanceof Error ? failure.message : String(failure)}`, 2400)
+    await load()
+  } finally {
+    retryingCloseCards.delete(cardId)
+    renderColumns()
+  }
+}
+
 async function startTodo(cardId: string): Promise<void> {
   const card = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
   const todo = card?.todo
@@ -2026,6 +2066,11 @@ document.addEventListener('click', (event) => {
     if (action === 'inspect') {
       const cardId = actionElement?.dataset.cardId
       if (cardId) void inspectCard(cardId)
+      return
+    }
+    if (action === 'retry-close') {
+      const cardId = actionElement?.dataset.cardId
+      if (cardId) void retryCloseChats(cardId)
       return
     }
     if (action === 'start-todo') {

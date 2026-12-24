@@ -5,7 +5,7 @@
   "id": "task-flow",
   "publisher": "dale0525",
   "name": "Task Flow",
-  "version": "0.5.16",
+  "version": "0.6.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/task-flow",
   "description": "全宽 5 列 Todo 泳道看板：本地待办 CRUD 与一键建编排会话，严格单编排会话主卡 + 紧凑内嵌下游的 1:N 展示，只读汇总编排 Bot、下游 Bot 会话、Worker 与 Worktree 状态，检测 4 类漂移，并在拖到「已完成」时拦截脏态、级联清理下游会话或委派收尾 Bot 精准提交。",
@@ -53,6 +53,12 @@
         "tone": "neutral",
         "tooltip": "待确认与阻塞的任务摘要（点击打开全宽看板）",
         "command": "taskFlow.openBoard"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "task-flow",
+        "url": "http://127.0.0.1:41743/mcp"
       }
     ],
     "hooks": [{ "event": "agent.prompt.before" }],
@@ -128,6 +134,13 @@
         "description": "关闭（默认）时自动隐藏 Orca 左侧栏中的 Task Flow 项目，但保留全宽看板；开启时在左侧栏显示该项目。切换后立即生效。",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "closeOrchestratorOnReclaim",
+        "title": "收尾完成后自动关闭编排会话",
+        "description": "默认开启。收尾完成并发出解绑 handoff 后，自动关闭非 Home、0 未关闭 Item、0 活跃 Worker 且非 working 的编排根会话；被拒绝时只给温和提示，不阻塞卡片完成。",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "orcaCli",

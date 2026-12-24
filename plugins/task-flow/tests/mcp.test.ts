@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  buildDecisionHandoffBody,
+  createMcpMessageHandler,
+  MCP_TOOL_NAMES,
+  parseQuestionForDecision,
+  startTaskFlowMcpHttpServer,
+  validateAnswerDecisionInput,
+  validateCloseDownstreamInput,
+  validateDispatchInput,
+  validateRequestDecisionInput,
+  type TaskFlowMcpTools,
+  type ToolResult,
+} from '../src/mcp.ts'
+
+function fakeTools(overrides: Partial<TaskFlowMcpTools> = {}): TaskFlowMcpTools & { calls: unknown[] } {
+  const calls: unknown[] = []
+  return {
+    calls,
+    async dispatch(input) {
+      calls.push({ tool: 'dispatch', input })
+      return { ok: true, chatId: 'chat-target', messageId: 'msg-1' }
+    },
+    async requestDecision(input) {
+      calls.push({ tool: 'requestDecision', input })
+      return { ok: true, decisionId: 'dec-1', status: 'open' }
+    },
+    async answerDecision(input) {
+      calls.push({ tool: 'answerDecision', input })
+      return { ok: true, decisionId: input.decisionId, status: 'resolved' }
+    },
+    async closeDownstream(input) {
+      calls.push({ tool: 'closeDownstream', input })
+      return { ok: true, chatId: input.chatId, status: 'closed' }
+    },
+    ...overrides,
+  }
+}
+
+test('dispatch validation rejects missing fields, unknown keys, oversized strings and control chars', () => {
+  assert.equal(
+    validateDispatchInput({ sessionId: 'chat-root', targetBot: 'PM', roleTopic: '调研', body: '做调研' }).ok,
+    true,
+  )
+  assert.equal(validateDispatchInput({ sessionId: 'chat-root' }).ok, false)
+  assert.equal(
+    validateDispatchInput({
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: '做调研',
+      extra: true,
+    }).ok,
+    false,
+  )
+  assert.equal(
+    validateDispatchInput({
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: 'x'.repeat(201),
+      body: '做调研',
+    }).ok,
+    false,
+  )
+  assert.equal(
+    validateDispatchInput({
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: 'bad\0body',
+    }).ok,
+    false,
+  )
+})
+
+test('request_decision validation enforces ask <= 140, option limits, unique labels and recommended', () => {
+  const base = {
+    sessionId: 'chat-root',
+    chatId: 'chat-pm',
+    ask: '要不要合并',
+    options: [{ label: '合并', detail: '直接合并' }, { label: '先观察' }],
+  }
+  assert.equal(validateRequestDecisionInput(base).ok, true)
+  assert.equal(validateRequestDecisionInput({ ...base, ask: 'x'.repeat(141) }).ok, false)
+  assert.equal(validateRequestDecisionInput({ ...base, options: [] }).ok, false)
+  assert.equal(
+    validateRequestDecisionInput({ ...base, options: Array.from({ length: 9 }, (_, i) => ({ label: `o${i}` })) }).ok,
+    false,
+  )
+  assert.equal(
+    validateRequestDecisionInput({ ...base, options: [{ label: 'A' }, { label: 'A' }] }).ok,
+    false,
+  )
+  assert.equal(validateRequestDecisionInput({ ...base, recommended: '不存在' }).ok, false)
+  assert.equal(validateRequestDecisionInput({ ...base, recommended: '合并' }).ok, true)
+  assert.equal(validateRequestDecisionInput({ ...base, multi: 'yes' }).ok, false)
+  assert.equal(validateRequestDecisionInput({ ...base, context: 'x'.repeat(1001) }).ok, false)
+  assert.equal(validateRequestDecisionInput({ ...base, unknown: 1 }).ok, false)
+})
+
+test('answer_decision and close_downstream validation reject bad shapes', () => {
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '合并' }).ok, true)
+  assert.equal(validateAnswerDecisionInput({ decisionId: '', answer: '合并' }).ok, false)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1' }).ok, false)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '合并', extra: 1 }).ok, false)
+  assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm' }).ok, true)
+  assert.equal(validateCloseDownstreamInput({ chatId: '' }).ok, false)
+  assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm', bogus: true }).ok, false)
+})
+
+test('parseQuestionForDecision reads the needs-you question card structure', () => {
+  const parsed = parseQuestionForDecision(
+    {
+      text: '请选择发布策略',
+      decisions: [
+        {
+          question: '是否切换灰度方案？',
+          multi: true,
+          replies: [
+            { label: '切换', detail: '先 10% 流量', recommended: true },
+            { label: '保持'},
+            { label: '切换' },
+          ],
+        },
+      ],
+    },
+    'fallback title',
+  )
+  assert.equal(parsed.ask, '是否切换灰度方案？')
+  assert.deepEqual(parsed.options, [
+    { label: '切换', detail: '先 10% 流量' },
+    { label: '保持' },
+  ])
+  assert.equal(parsed.recommended, '切换')
+  assert.equal(parsed.multi, true)
+  assert.equal(parsed.context, '请选择发布策略')
+  const fallback = parseQuestionForDecision(null, '只有标题')
+  assert.equal(fallback.ask, '只有标题')
+  assert.deepEqual(fallback.options, [])
+})
+
+test('decision handoff body carries the machine-readable payload and standard card steps', () => {
+  const body = buildDecisionHandoffBody({
+    decisionId: 'dec-1',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '要不要合并',
+    options: [{ label: '合并', detail: '直接合并' }, { label: '先观察' }],
+    recommended: '合并',
+    context: '测试背景',
+  })
+  assert.match(body, /\[task-flow:decision\]/)
+  assert.match(body, /orca bot item add/)
+  assert.match(body, /orca bot item set <n> --status needs-you/)
+  assert.match(body, /taskflow_answer_decision/)
+  assert.match(body, /"decisionId": "dec-1"/)
+})
+
+test('JSON-RPC handler answers initialize/tools/list and rejects invalid tool input', async () => {
+  const tools = fakeTools()
+  const handle = createMcpMessageHandler({ tools })
+  const init = (await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })) as {
+    result: { serverInfo: { name: string; version: string } }
+  }
+  assert.equal(init.result.serverInfo.name, 'task-flow')
+  assert.equal(init.result.serverInfo.version, '0.6.0')
+  assert.equal(await handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null)
+  const list = (await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' })) as {
+    result: { tools: { name: string; inputSchema: { additionalProperties: boolean } }[] }
+  }
+  assert.deepEqual(
+    list.result.tools.map((tool) => tool.name).sort(),
+    [...MCP_TOOL_NAMES].sort(),
+  )
+  assert.ok(list.result.tools.every((tool) => tool.inputSchema.additionalProperties === false))
+
+  const unknown = (await handle({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'nope', arguments: {} },
+  })) as { error?: { code: number } }
+  assert.equal(unknown.error?.code, -32602)
+
+  const invalid = (await handle({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_request_decision',
+      arguments: { sessionId: 'chat-root', chatId: 'chat-pm', ask: 'x'.repeat(141), options: [{ label: 'A' }] },
+    },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(invalid.result.isError, true)
+  assert.equal(JSON.parse(invalid.result.content[0]!.text).ok, false)
+  assert.equal(tools.calls.length, 0, 'invalid input never reaches the tool handler')
+
+  const valid = (await handle({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_dispatch',
+      arguments: { sessionId: 'chat-root', targetBot: 'PM', roleTopic: '调研', body: '做调研' },
+    },
+  })) as { result: { content: { text: string }[]; isError?: boolean } }
+  assert.equal(valid.result.isError, undefined)
+  assert.deepEqual(JSON.parse(valid.result.content[0]!.text), {
+    ok: true,
+    chatId: 'chat-target',
+    messageId: 'msg-1',
+  })
+  assert.equal(tools.calls.length, 1)
+})
+
+test('a tool that throws is reported as an isError result, not a crash', async () => {
+  const tools = fakeTools({
+    async dispatch(): Promise<ToolResult> {
+      throw new Error('boom')
+    },
+  })
+  const handle = createMcpMessageHandler({ tools })
+  const answer = (await handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_dispatch',
+      arguments: { sessionId: 'chat-root', targetBot: 'PM', roleTopic: '调研', body: '做调研' },
+    },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(answer.result.isError, true)
+  assert.match(answer.result.content[0]!.text, /boom/)
+})
+
+test('the loopback HTTP host answers JSON-RPC, 202 for notifications and 405 for GET/DELETE', async () => {
+  const tools = fakeTools()
+  const server = await startTaskFlowMcpHttpServer({
+    port: 0,
+    handleMessage: createMcpMessageHandler({ tools }),
+  })
+  assert.ok(server)
+  if (!server) return
+  try {
+    const post = (body: unknown) =>
+      fetch(server.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    assert.equal(init.status, 200)
+    assert.equal(((await init.json()) as { result: { serverInfo: { name: string } } }).result.serverInfo.name, 'task-flow')
+    const notification = await post({ jsonrpc: '2.0', method: 'notifications/initialized' })
+    assert.equal(notification.status, 202)
+    const get = await fetch(server.url, { method: 'GET' })
+    assert.equal(get.status, 405)
+    assert.equal(get.headers.get('allow'), 'POST')
+  } finally {
+    await server.close()
+  }
+})

@@ -129,6 +129,8 @@ export type ItemNode = {
   chatId: string | null
   workerCount: number
   activeWorkerCount: number
+  /** The needs-you question card structure, when the Item carries one. */
+  question?: RawItemQuestion | null
 }
 
 export type SessionNode = {
@@ -304,6 +306,10 @@ export type BoardCard = {
   confirmSummary: string
   cleanupState: CleanupState
   cleanupMessage: string | null
+  /** Why Orca refused to close a downstream chat (looking / blocked / manual). */
+  cleanupIssues?: CleanupCloseIssue[]
+  /** A light note when the orchestrator root chat could not be closed after reclaim. */
+  cleanupOrchestratorNote?: string
   driftAlerts: DriftAlert[]
   archived: boolean
   updatedAt: number
@@ -357,6 +363,76 @@ export type CleanupOutcome = {
   /** Chat ids still expected to close before the card counts as reclaimed. */
   pendingChatIds: string[]
   closeoutChatId?: string
+  closeIssues?: CleanupCloseIssue[]
+  orchestratorCloseNote?: string
+}
+
+/** Why Orca refused to close a chat, normalised for the board. */
+export type CleanupCloseIssue = {
+  chatId: string
+  /** `looking`: retryable after the person leaves the tab; `blocked`: settled work remains; `manual`: needs a human. */
+  kind: 'looking' | 'blocked' | 'manual'
+  /** The raw English reason Orca returns. */
+  reason: string
+  /** One Chinese line the board can show. */
+  message: string
+  retryable: boolean
+}
+
+/** One chat's answer from `orca bot chats close`. */
+export type CloseChatStatus = 'closed' | 'already-closed' | 'refused'
+
+export type CloseChatOutcome = {
+  chatId: string
+  title: string | null
+  status: CloseChatStatus
+  reason?: string | null
+}
+
+/** The whole answer of one or more `orca bot chats close` calls. */
+export type CloseChatsResult = {
+  ok: boolean
+  /** False when the CLI does not support `bot chats close` (an older Orca). */
+  supported: boolean
+  chats: CloseChatOutcome[]
+  error?: string
+}
+
+/** One structured downstream binding, owned by this plugin's own storage. */
+export type StoredBinding = {
+  sessionId: string
+  targetChatId: string
+  targetBot: string
+  /** `active` while the branch is live; `released` after its chat was closed. */
+  status: 'active' | 'released'
+  roleTopic?: string
+  currentAction?: string
+  updatedAt: number
+}
+
+/** One option of a structured decision. */
+export type DecisionOption = {
+  label: string
+  detail?: string
+}
+
+/** One structured decision relayed from a downstream chat to the orchestrator. */
+export type StoredDecision = {
+  decisionId: string
+  sessionId: string
+  targetChatId: string
+  targetBot: string
+  ask: string
+  options: DecisionOption[]
+  recommended?: string
+  multi?: boolean
+  context?: string
+  status: 'open' | 'resolved'
+  answer?: string
+  routedToChatId?: string
+  createdAt: number
+  updatedAt: number
+  resolvedAt?: number
 }
 
 /** The persisted cleanup/archive state of one card. */
@@ -380,6 +456,10 @@ export type StoredCardState = {
     closeoutTier?: CloseoutTier
     /** Set once the finish-line「[task-flow:unbind]」handoff went out, so it is never re-sent. */
     unboundSent?: boolean
+    /** Why Orca refused to close a downstream chat, carried for the board's hint and retry button. */
+    closeIssues?: CleanupCloseIssue[]
+    /** A light note when the orchestrator root chat could not be closed after reclaim. */
+    orchestratorCloseNote?: string
   }
 }
 
@@ -406,6 +486,7 @@ export type SettingsView = {
   enablePromptProtocolHook: boolean
   showHomeChat: boolean
   showBoardProjectInSidebar: boolean
+  closeOrchestratorOnReclaim: boolean
   orcaCli: string
   watchdogEnabled: boolean
   watchdogIntervalMinutes: number
@@ -439,6 +520,7 @@ export type WatchdogSubKind =
  */
 export type WatchdogRemediationMode =
   | 'auto_release_worker'
+  | 'auto_close_chat'
   | 'auto_orchestrator_resume'
   | 'auto_orchestrator_cleanup'
   | 'auto_orchestrator_unbind'
@@ -477,6 +559,14 @@ export type WatchdogAlert = {
   /** The chat or worktree the alert is about, so the drawer can jump to it. */
   targetChatId?: string
   targetBotName?: string
+  /** The bot id owning `targetChatId`, when known, so auto-close can address it directly. */
+  targetBotId?: string
+  /** The orchestrator session root chat the finding hangs off, when known. */
+  rootChatId?: string
+  /** The needs-you Item behind a `downstream_needs_you` finding. */
+  needsYouItemNumber?: number | null
+  needsYouItemTitle?: string
+  needsYouQuestion?: RawItemQuestion | null
   /** The chat a remediation handoff should be mailed to; absent means the orchestrator home. */
   routingChatId?: string
   /** The bot a remediation handoff should be mailed to; absent means the orchestrator bot. */
@@ -650,6 +740,28 @@ export type RawItemLink = {
   settledAt?: number | null
 }
 
+/** The structured question card an Item carries while its status is `needs-you`. */
+export type RawItemQuestionReply = {
+  label?: string
+  detail?: string
+  recommended?: boolean
+}
+
+export type RawItemQuestionDecision = {
+  question?: string
+  replies?: RawItemQuestionReply[]
+  multi?: boolean
+}
+
+export type RawItemQuestion = {
+  eventId?: string
+  text?: string
+  gist?: string
+  decisions?: RawItemQuestionDecision[]
+  images?: unknown[]
+  partiallyAnswered?: boolean
+}
+
 export type RawItem = {
   uid: string
   number?: number
@@ -659,6 +771,8 @@ export type RawItem = {
   doneMeans?: string | null
   chat?: { id: string; kind?: string; title?: string } | null
   links?: RawItemLink[] | null
+  /** Present on `orca bot item list --json` when the item is in Needs you. */
+  question?: RawItemQuestion | null
 }
 
 export type RawWork = {
@@ -949,6 +1063,10 @@ declare module 'orca' {
       input: CleanupRequest
       output: CleanupOutcome
     }
+    'taskflow.retryCloseChats': {
+      input: { cardId: string }
+      output: { ok: boolean; message: string; cleanupState: CleanupState; cleanupMessage?: string }
+    }
     'taskflow.openNode': {
       input: { chatId?: string; botId?: string }
       output: { ok: boolean; message: string }
@@ -1030,6 +1148,10 @@ export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
 /** Marks the one-time finish-line handoff that asks the secretary to drop every binding row. */
 export const UNBIND_MARKER = '[task-flow:unbind]'
+/** Marks the single-command correction sent to a downstream bot that built a needs-you item itself. */
+export const DOWNGRADE_MARKER = '[task-flow:downgrade]'
+/** Marks a structured handoff carrying a decision payload. */
+export const DECISION_MARKER = '[task-flow:decision]'
 /** Marks the structured self-healing instruction the watchdog mails the orchestrator bot. */
 export const WATCHDOG_MARKER = '[task-flow:watchdog]'
 /** Marks the single escalation the watchdog mails once an alert trips its breaker or is a red line. */

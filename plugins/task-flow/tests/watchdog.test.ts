@@ -1439,11 +1439,13 @@ test('an execution-layer needs-you alert is routed to the downstream Bot, not th
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
   })
-  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
-  assert.ok(handoff && handoff.kind === 'send_handoff')
-  if (handoff?.kind !== 'send_handoff') return
-  assert.equal(handoff.bot, 'PM', 'the downstream Bot that owns the Item is the recipient')
-  assert.equal(handoff.chat, 'chat-pm')
+  const relay = plan.actions.find((action) => action.kind === 'relay_needs_you')
+  assert.ok(relay && relay.kind === 'relay_needs_you')
+  if (relay?.kind !== 'relay_needs_you') return
+  assert.equal(relay.orchestratorBot, 'Orch', 'the decision is relayed to the orchestrator')
+  assert.equal(relay.bot, 'PM', 'the downgrade correction goes to the downstream Bot')
+  assert.equal(relay.chatId, 'chat-pm')
+  assert.equal(relay.itemTitle, '要不要合并')
 })
 
 test('a quota resume alert routes to the downstream Bot that owns the worker', () => {
@@ -1681,12 +1683,12 @@ test('a downstream needs-you downgrade asks to reply to the orchestrator, never 
     autoDispatch: true,
     orchestrator: { botName: 'Orch', chatId: 'chat-orch-home' },
   })
-  const handoff = plan.actions.find((action) => action.kind === 'send_handoff')
-  if (handoff?.kind !== 'send_handoff') return assert.fail('expected a downgrade handoff')
-  assert.equal(handoff.bot, 'PM', 'the execution-layer nudge still goes downstream')
-  assert.match(handoff.body, /直接在本会话输出结论/, 'the question goes back without a failing reply')
-  assert.match(handoff.body, /请勿调用 `orca orchestration reply` 回复发起方/)
-  assert.doesNotMatch(handoff.body, /回传给你自己/)
+  const relay = plan.actions.find((action) => action.kind === 'relay_needs_you')
+  if (relay?.kind !== 'relay_needs_you') return assert.fail('expected a relay_needs_you action')
+  assert.equal(relay.bot, 'PM', 'the downgrade correction goes downstream')
+  assert.equal(relay.orchestratorBot, 'Orch', 'the decision is relayed to the orchestrator')
+  assert.equal(relay.sessionId, 'chat-root')
+  assert.equal(relay.chatId, 'chat-pm')
 })
 
 test('a quota resume in an independent session routes to the downstream bot matched by coordinator', () => {
@@ -4207,4 +4209,162 @@ test('P2-5: retainedReason falls back to worker.projection.resource.retainedReas
   })
   const target = input({ workers: [residual] })
   assert.equal(isHarmlessAbandonedResidual(target, residual, undefined), true)
+})
+
+/* ------------------------------------------------------------------ 0.6.0 auto-close + relay */
+
+test('a settled silent orphan downstream chat becomes an auto_close_chat finding', () => {
+  const target = input({
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }),
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        rootClosed: true,
+        lastActivityAt: NOW - 5 * HOUR,
+        itemsKnown: true,
+        itemStatuses: [],
+      }),
+    ],
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 6 * HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 5 * HOUR },
+    ],
+  })
+  const alerts = bySubKind(scan(target), 'orphan_downstream_chat')
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0]?.remediationMode, 'auto_close_chat')
+  assert.equal(alerts[0]?.targetChatId, 'chat-pm')
+  assert.equal(alerts[0]?.targetBotId, 'bot-pm')
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts,
+    state: {},
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  const action = plan.actions.find((entry) => entry.kind === 'auto_close_chat')
+  assert.ok(action && action.kind === 'auto_close_chat')
+  if (action?.kind !== 'auto_close_chat') return
+  assert.equal(action.chatId, 'chat-pm')
+  assert.equal(action.botId, 'bot-pm')
+  assert.equal(plan.alerts[0]?.status, 'auto_dispatched')
+})
+
+test('auto_close_chat never targets the orchestrator root, Home, bound chats, busy or fresh chats', () => {
+  const cases: { name: string; patch: Partial<WatchdogSession>; bindings?: BindingRow[] }[] = [
+    { name: 'root', patch: { chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' } },
+    { name: 'home', patch: { chatId: 'chat-home', home: true, rootClosed: true, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true } },
+    { name: 'orchestrator-owned', patch: { chatId: 'chat-own', botId: 'bot-orch', botName: 'Orch', rootClosed: true, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true } },
+    {
+      name: 'active-binding',
+      patch: { chatId: 'chat-bound', botId: 'bot-pm', botName: 'PM', rootClosed: true, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true },
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-bound', targetBot: 'PM', status: 'working' }],
+    },
+    { name: 'working', patch: { chatId: 'chat-working', botId: 'bot-pm', botName: 'PM', rootClosed: true, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true, hasWorkingAgent: true } },
+    { name: 'active-worker', patch: { chatId: 'chat-worker', botId: 'bot-pm', botName: 'PM', rootClosed: true, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true, activeWorkerCount: 1 } },
+    { name: 'recent', patch: { chatId: 'chat-recent', botId: 'bot-pm', botName: 'PM', rootClosed: true, lastActivityAt: NOW - HOUR, itemsKnown: true } },
+    { name: 'upstream-open', patch: { chatId: 'chat-open-root', botId: 'bot-pm', botName: 'PM', rootClosed: false, rootReclaimed: false, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true } },
+    { name: 'open-item', patch: { chatId: 'chat-item', botId: 'bot-pm', botName: 'PM', rootClosed: true, lastActivityAt: NOW - 5 * HOUR, itemsKnown: true, itemStatuses: ['planned'] } },
+  ]
+  for (const entry of cases) {
+    const target = input({
+      sessions: [session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }), session(entry.patch)],
+      bindings: entry.bindings ?? [],
+    })
+    const alerts = bySubKind(scan(target), 'orphan_downstream_chat').filter(
+      (alert) => alert.remediationMode === 'auto_close_chat',
+    )
+    assert.equal(alerts.length, 0, entry.name)
+  }
+})
+
+test('a looking refusal on auto_close_chat degrades to a drawer hint with no breaker or escalation', () => {
+  const alert: WatchdogAlert = {
+    id: 'orphan_chat_or_item:orphan_downstream_chat:chat-orphan',
+    kind: 'orphan_chat_or_item',
+    subKind: 'orphan_downstream_chat',
+    severity: 'warning',
+    title: '残留下游会话：PM',
+    detail: '已结清静默超阈值',
+    remediationMode: 'auto_close_chat',
+    targetChatId: 'chat-orphan',
+    targetBotName: 'PM',
+    detectedAt: NOW,
+    attempts: 0,
+    maxAttempts: 2,
+    status: 'open',
+  }
+  const state: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: 'orphan_chat_or_item',
+      attempts: 0,
+      retainedReason: 'looking',
+      retainedSignature: watchdogStateSignature(alert),
+    },
+  }
+  const plan = planWatchdogActions({
+    now: NOW,
+    alerts: [alert],
+    state,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(plan.actions.length, 0, 'no retry, no notify, no escalation')
+  assert.equal(plan.alerts[0]?.status, 'open')
+  assert.match(plan.alerts[0]?.lastActionMessage ?? '', /标签页正被查看/)
+  const applied = applyWatchdogState(plan.alerts, state, NOW)
+  assert.match(applied[0]?.lastActionMessage ?? '', /标签页正被查看/)
+})
+
+test('downstream needs-you relays for the first cycle and only escalates after 2 cycles', () => {
+  const target = input({
+    sessions: [
+      session({ chatId: 'chat-root', depth: 0, botId: 'bot-orch', botName: 'Orch' }),
+      session({
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        itemStatuses: ['needs_you'],
+        itemTitles: ['要不要合并'],
+        itemsKnown: true,
+      }),
+    ],
+  })
+  const alerts = bySubKind(scan(target), 'downstream_needs_you')
+  assert.equal(alerts.length, 1)
+  const first = planWatchdogActions({
+    now: NOW,
+    alerts,
+    state: {},
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.ok(first.actions.some((action) => action.kind === 'relay_needs_you'))
+  assert.equal(first.alerts[0]?.status, 'auto_dispatched')
+  const second = planWatchdogActions({
+    now: NOW + MINUTE,
+    alerts,
+    state: first.state,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(second.actions.some((action) => action.kind === 'relay_needs_you'), false)
+  assert.ok(second.actions.some((action) => action.kind === 'notify'), 'after 2 cycles the owner is notified')
+  assert.equal(second.alerts[0]?.status, 'escalated')
+  const manual = planWatchdogActions({
+    now: NOW + MINUTE,
+    alerts,
+    state: first.state,
+    autoDispatch: true,
+    countCycle: false,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.ok(manual.actions.some((action) => action.kind === 'relay_needs_you'), 'manual retry acts immediately')
 })

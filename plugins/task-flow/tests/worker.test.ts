@@ -15,12 +15,15 @@ import {
   deriveAgentsFromWorktrees,
   evictWorkerDetailCache,
   freshestProbes,
+  mergeBindings,
   mergeChatsWithClosedHistory,
   isPermanentDeliveryFailure,
   mergeItemsWithClosedHistory,
   orderDispatchesForDetails,
   pathPresenceOf,
   resolveNewChatId,
+  sanitizeBindings,
+  sanitizeDecisions,
   sanitizeTodos,
   type RuntimeDeps,
   type WorkerRuntime,
@@ -77,6 +80,13 @@ type FakeState = {
   releases: string[]
   /** Per-dispatch `worker-release` answers; a missing dispatch defaults to `released`. */
   releaseResults: Record<string, WorkerReleaseResult>
+  /** Every `bot chats close` call, so tests can assert the 0.6 cleanup chain reached it. */
+  closeChatsCalls: { botId: string; chatIds: string[] }[]
+  /** Per-chat `bot chats close` answers; a missing chat defaults to `closed`. */
+  closeChatOutcomes: Record<string, { status: 'closed' | 'already-closed' | 'refused'; reason?: string }>
+  /** False simulates an older Orca whose CLI has no `bot chats close`. */
+  closeChatsSupported: boolean
+  closeChatsError: string | null
   handoffs: HandoffInput[]
   /** When set, every `sendHandoff` fails the way the CLI does without a sender terminal. */
   handoffError: string | null
@@ -210,6 +220,10 @@ function state(): FakeState {
     stops: [],
     releases: [],
     releaseResults: {},
+    closeChatsCalls: [],
+    closeChatOutcomes: {},
+    closeChatsSupported: true,
+    closeChatsError: null,
     handoffs: [],
     handoffError: null,
     handoffReceipt: null,
@@ -341,6 +355,27 @@ function fakeCli(target: FakeState): OrcaCli {
       target.releases.push(dispatchId)
       return clone(target.releaseResults[dispatchId] ?? { ok: true, state: 'released' as const })
     },
+    closeChatsSupported() {
+      return target.closeChatsSupported
+    },
+    async closeChats(botId, chatIds) {
+      target.closeChatsCalls.push({ botId, chatIds: [...chatIds] })
+      if (!target.closeChatsSupported) {
+        return { ok: false, supported: false, chats: [], error: 'unknown command: bot chats close' }
+      }
+      if (target.closeChatsError !== null) {
+        return { ok: false, supported: true, chats: [], error: target.closeChatsError }
+      }
+      return {
+        ok: true,
+        supported: true,
+        chats: chatIds.map((chatId) => ({
+          chatId,
+          title: null,
+          ...(target.closeChatOutcomes[chatId] ?? { status: 'closed' as const }),
+        })),
+      }
+    },
     async sendHandoff(input) {
       target.handoffs.push(clone(input))
       if (target.handoffError !== null) return { ok: false, message: target.handoffError }
@@ -367,6 +402,15 @@ function fakeCli(target: FakeState): OrcaCli {
       return !target.editorOpenFails
     },
   }
+}
+
+/**
+ * Keeps the orchestrator root chat in the open-tab set, so the card survives even after its root
+ * Item and worker are settled (the graph drops non-open history roots otherwise).
+ */
+function keepRootOpen(target: FakeState): void {
+  const home = target.worktrees.find((worktree) => worktree.botHome === true)
+  if (home) home.agents = [{ orcaSessionId: 'chat-root' }]
 }
 
 /** A finished worker: the tree is clean, so a drag to done needs no pre-flight dialog. */
@@ -407,7 +451,7 @@ async function settlePolls(target: FakeState): Promise<void> {
 
 async function mount(
   target: FakeState,
-  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'pathPresence' | 'profileStateDbPath' | 'eventDebounceMs' | 'minRefreshGapMs' | 'buildGraph'> & { host?: MockHost } = {},
+  options: Pick<RuntimeDeps, 'decide' | 'env' | 'now' | 'pathPresence' | 'profileStateDbPath' | 'eventDebounceMs' | 'minRefreshGapMs' | 'buildGraph' | 'mcpPort'> & { host?: MockHost } = {},
 ): Promise<{ worker: TestWorker; runtime: () => WorkerRuntime | null }> {
   const { host, ...deps } = options
   let runtime: WorkerRuntime | null = null
@@ -7887,4 +7931,379 @@ test('P2-4: restoreWatchdogIgnored counts only live restored alerts and sweeps s
   } finally {
     await worker.deactivate()
   }
+})
+
+/* ------------------------------------------------------------------ 0.6.0 cleanup / MCP / storage */
+
+test('0.6 cleanup calls closeChats on Condition-B chats and closes the non-Home root after reclaim', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'done',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm')),
+      'downstream closeChats is attempted for a Condition-B chat',
+    )
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-orch' && call.chatIds.includes('chat-root')),
+      'closeOrchestratorOnReclaim defaults to true and closes the non-Home root',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('closeOrchestratorOnReclaim can be turned off and a root refusal never blocks the card', async () => {
+  const offTarget = state()
+  keepRootOpen(offTarget)
+  settleDownstreamWorker(offTarget)
+  offTarget.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  offTarget.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'done',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  const clock = { value: Date.now() }
+  const off = await mount(offTarget, { now: () => clock.value })
+  try {
+    await settle(off.worker)
+    await off.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', closeOrchestratorOnReclaim: false })
+    await off.worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    offTarget.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await off.worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await off.worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
+    assert.equal(
+      offTarget.closeChatsCalls.some((call) => call.botId === 'bot-orch'),
+      false,
+      'turning the setting off never closes the root',
+    )
+  } finally {
+    await off.worker.deactivate()
+  }
+
+  const refusedTarget = state()
+  keepRootOpen(refusedTarget)
+  settleDownstreamWorker(refusedTarget)
+  refusedTarget.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  refusedTarget.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'done',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  refusedTarget.closeChatOutcomes['chat-root'] = { status: 'refused', reason: 'Someone is looking at it.' }
+  const refused = await mount(refusedTarget, { now: () => clock.value })
+  try {
+    await settle(refused.worker)
+    await refused.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await refused.worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    refusedTarget.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await refused.worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await refused.worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed', 'a refused root close never blocks card completion')
+    assert.match(snapshot.cards[0]?.cleanupOrchestratorNote ?? '', /标签页正被查看/)
+  } finally {
+    await refused.worker.deactivate()
+  }
+})
+
+test('a looking refusal keeps cleaning with the hint and 一键重试关闭 advances to reclaimed', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.closeChatOutcomes['chat-pm'] = { status: 'refused', reason: 'Someone is looking at it.' }
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(card?.cleanupState, 'cleaning')
+    assert.match(card?.cleanupMessage ?? '', /标签页正被查看，切离后自动完成/)
+    assert.equal(card?.cleanupIssues?.[0]?.kind, 'looking')
+    assert.equal(card?.cleanupIssues?.[0]?.retryable, true)
+
+    target.closeChatOutcomes['chat-pm'] = { status: 'closed' }
+    const retry = await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    assert.equal(retry.ok, true)
+    assert.equal(retry.cleanupState, 'reclaimed')
+    const after = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(after.cards.find((candidate) => candidate.cardId === 'chat-root')?.cleanupState, 'reclaimed')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('an open-items refusal blocks immediately with the Chinese reason', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.closeChatOutcomes['chat-pm'] = { status: 'refused', reason: 'It has open items.' }
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(card?.cleanupState, 'blocked')
+    assert.match(card?.cleanupMessage ?? '', /仍有未关闭 Item/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('an older Orca without bot chats close degrades to the old reclaim and emits one gentle warning', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.closeChatsSupported = false
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: clock.value, home: false, closed: false },
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
+    assert.ok(
+      snapshot.warnings.some((warning) => warning.includes('不支持自动关闭会话')),
+      'the degraded mode shows a gentle snapshot warning',
+    )
+    assert.equal(target.closeChatsCalls.length, 0, 'the cached unsupported flag never spawns again')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+async function waitForMcpUrl(runtime: () => WorkerRuntime | null): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const url = runtime()?.mcpUrl
+    if (url) return url
+    await delay(20)
+  }
+  throw new Error('the MCP endpoint never started')
+}
+
+async function mcpCall(url: string, name: string, args: unknown): Promise<{
+  isError?: boolean
+  result: { ok: boolean; [key: string]: unknown }
+}> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  })
+  const payload = (await response.json()) as {
+    result: { isError?: boolean; content: { text: string }[] }
+  }
+  return {
+    ...(payload.result.isError ? { isError: true } : {}),
+    result: JSON.parse(payload.result.content[0]!.text) as { ok: boolean; [key: string]: unknown },
+  }
+}
+
+test('the loopback MCP tools persist bindings/decisions, route handoffs and stay idempotent', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-1' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+
+    const invalid = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: 'x'.repeat(141),
+      options: [{ label: 'A' }],
+    })
+    assert.equal(invalid.isError, true)
+    assert.equal(invalid.result.ok, false)
+
+    const dispatch = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '调研',
+      body: '做调研',
+      chatId: 'chat-pm',
+      currentAction: '拆解问题',
+    })
+    assert.equal(dispatch.result.ok, true)
+    assert.equal(dispatch.result.chatId, 'chat-pm')
+    assert.ok(dispatch.result.messageId)
+    assert.equal(target.handoffs.at(-1)?.bot, 'PM')
+    assert.equal(target.handoffs.at(-1)?.chat, 'chat-pm')
+    let persisted = Object.values(worker.host.data().storage)[0] as {
+      bindings?: { sessionId: string; targetChatId: string; targetBot: string; status: string; roleTopic?: string; currentAction?: string }[]
+      decisions?: { decisionId: string; status: string; answer?: string; routedToChatId?: string }[]
+    }
+    assert.equal(persisted.bindings?.length, 1)
+    assert.deepEqual(
+      {
+        sessionId: persisted.bindings?.[0]?.sessionId,
+        targetChatId: persisted.bindings?.[0]?.targetChatId,
+        targetBot: persisted.bindings?.[0]?.targetBot,
+        status: persisted.bindings?.[0]?.status,
+        roleTopic: persisted.bindings?.[0]?.roleTopic,
+        currentAction: persisted.bindings?.[0]?.currentAction,
+      },
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        roleTopic: '调研',
+        currentAction: '拆解问题',
+      },
+    )
+
+    const request = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '要不要合并',
+      options: [{ label: '合并', detail: '直接合并' }, { label: '先观察' }],
+      recommended: '合并',
+      context: '测试背景',
+    })
+    assert.equal(request.result.ok, true)
+    const decisionId = request.result.decisionId as string
+    assert.ok(decisionId)
+    assert.equal(target.handoffs.at(-1)?.bot, 'Orch')
+    assert.equal(target.handoffs.at(-1)?.chat, 'chat-root')
+    assert.match(target.handoffs.at(-1)?.body ?? '', /orca bot item set <n> --status needs-you/)
+    assert.match(target.handoffs.at(-1)?.body ?? '', new RegExp(decisionId))
+    const handoffsAfterRequest = target.handoffs.length
+    const requestAgain = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '要不要合并',
+      options: [{ label: '合并', detail: '直接合并' }, { label: '先观察' }],
+      recommended: '合并',
+      context: '测试背景',
+    })
+    assert.equal(requestAgain.result.decisionId, decisionId)
+    assert.equal(requestAgain.result.idempotent, true)
+    assert.equal(target.handoffs.length, handoffsAfterRequest, 'idempotent request does not re-send')
+    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    assert.equal(persisted.decisions?.length, 1)
+    assert.equal(persisted.decisions?.[0]?.status, 'open')
+
+    const answer = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '先观察' })
+    assert.equal(answer.result.ok, true)
+    assert.equal(answer.result.status, 'resolved')
+    assert.equal(target.handoffs.at(-1)?.bot, 'PM')
+    assert.equal(target.handoffs.at(-1)?.chat, 'chat-pm')
+    assert.match(target.handoffs.at(-1)?.body ?? '', /先观察/)
+    const handoffsAfterAnswer = target.handoffs.length
+    const answerAgain = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '先观察' })
+    assert.equal(answerAgain.result.alreadyResolved, true)
+    assert.equal(target.handoffs.length, handoffsAfterAnswer, 'resolved decisions are idempotent')
+    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    assert.equal(persisted.decisions?.[0]?.status, 'resolved')
+    assert.equal(persisted.decisions?.[0]?.answer, '先观察')
+
+    target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+    const closed = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
+    assert.equal(closed.result.ok, true)
+    assert.equal(closed.result.status, 'closed')
+    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    assert.equal(persisted.bindings?.[0]?.status, 'released')
+    assert.ok(
+      target.closeChatsCalls.some((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm')),
+    )
+
+    target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'in_progress', chat: { id: 'chat-pm' } }]
+    const blocked = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
+    assert.equal(blocked.result.ok, false)
+    assert.match(String(blocked.result.error), /未关闭 Item/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('mergeBindings keeps plugin storage primary and deduplicates legacy Markdown rows', () => {
+  const merged = mergeBindings(
+    [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        roleTopic: '调研',
+        updatedAt: 1_700_000_000_000,
+      },
+    ],
+    [
+      { sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'PM', status: 'waiting_user' },
+      { sessionId: 'chat-root', targetChatId: 'chat-legacy', targetBot: 'Old', status: 'waiting_bot' },
+    ],
+  )
+  assert.equal(merged.length, 2)
+  assert.equal(merged[0]?.status, 'active')
+  assert.equal(merged[0]?.roleTopic, '调研')
+  assert.equal(merged[1]?.targetChatId, 'chat-legacy')
+  assert.equal(merged[1]?.status, 'waiting_bot')
+  assert.deepEqual(sanitizeBindings([{ sessionId: 'x' }, { sessionId: 'a', targetChatId: 'b', targetBot: 'T', status: 'bad' }]), [
+    { sessionId: 'a', targetChatId: 'b', targetBot: 'T', status: 'active', updatedAt: 0 },
+  ])
+  assert.deepEqual(sanitizeDecisions([{ decisionId: 'd1' }, { decisionId: 'd2', sessionId: 's', targetChatId: 'c', targetBot: 'T', ask: 'Q', options: [{ label: 'A' }], status: 'resolved', answer: 'A' }]).length, 1)
 })

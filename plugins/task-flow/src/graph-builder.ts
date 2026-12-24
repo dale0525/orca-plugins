@@ -1566,6 +1566,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         chatId,
         workerCount: linkedWorkers.length,
         activeWorkerCount: active,
+        ...(item.question ? { question: item.question } : {}),
       }
     })
 
@@ -1965,6 +1966,12 @@ export function buildGraph(input: GraphInput): GraphResult {
       confirmSummary: confirmSummaryOf(node, stats.descendants, driftAlerts, bindingRows),
       cleanupState,
       cleanupMessage: stored.cleanup?.message ?? null,
+      ...(stored.cleanup?.closeIssues && stored.cleanup.closeIssues.length > 0
+        ? { cleanupIssues: stored.cleanup.closeIssues }
+        : {}),
+      ...(stored.cleanup?.orchestratorCloseNote
+        ? { cleanupOrchestratorNote: stored.cleanup.orchestratorCloseNote }
+        : {}),
       driftAlerts,
       archived: stored.archivedAt !== undefined,
       updatedAt: stats.latestActivityAt || input.now,

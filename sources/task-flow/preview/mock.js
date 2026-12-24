@@ -256,7 +256,7 @@
     kind: 'orchestrator',
     parentNodeId: null,
     avatar: A.bot('bot-orchestrator', '秘', 'tone-0'),
-    botName: '小秘书',
+    botName: '编排 Bot',
     title: '实现 OAuth2 登录与会话刷新',
     agent: 'pi',
     model: 'deepseek-flash',
@@ -273,7 +273,7 @@
     kind: 'bot',
     parentNodeId: 'session:chat-root',
     avatar: A.bot('bot-pm', '项', 'tone-1'),
-    botName: '项目经理',
+    botName: 'Coordinator Bot',
     title: '拆解认证模块接口契约与单测清单',
     agent: 'claude',
     model: 'sonnet-4',
@@ -292,7 +292,7 @@
     kind: 'bot',
     parentNodeId: 'session:chat-root',
     avatar: A.bot('bot-ux', 'UX', 'tone-2'),
-    botName: 'UX 审计师',
+    botName: 'UX Bot',
     title: '静态稿挑刺：登录弹窗与错误提示',
     agent: 'codex',
     model: 'o4-mini',
@@ -354,7 +354,7 @@
       kind: 'bot',
       parentNodeId: 'session:chat-root',
       avatar: A.mascot('pm'),
-      botName: 'PM Bot',
+      botName: 'Coordinator Bot',
       title: '拆解认证模块接口契约与单测清单',
       agent: 'antigravity',
       model: 'gemini-4-neon',
@@ -386,7 +386,7 @@
       kind: 'bot',
       parentNodeId: 'session:chat-root',
       avatar: A.emoji('🧐'),
-      botName: 'UX Auditor',
+      botName: 'UX Bot',
       title: '静态稿挑刺：登录弹窗与错误提示',
       agent: 'codex',
       model: 'gpt-5-codex',
@@ -405,14 +405,14 @@
       title: '实现 OAuth2 登录与会话刷新',
       lane: 'in_progress',
       subStatus: '进行中',
-      targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-pm', closed: false }],
+      targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-pm', closed: false }],
       projects: ['acme-web'],
       branches: ['feat/auth-flow'],
-      activityText: '项目经理正在拆解接口契约；调研与审计结论已交付',
+      activityText: 'Coordinator Bot正在拆解接口契约；调研与审计结论已交付',
       participants: [
-        participant({ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-pm', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'working', isActiveFocus: true, activityText: '拆解认证模块接口契约与单测清单', activeWorkerCount: 1 }),
+        participant({ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-pm', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'working', isActiveFocus: true, activityText: '拆解认证模块接口契约与单测清单', activeWorkerCount: 1 }),
         participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：认证流程调研结论' }),
-        participant({ botId: 'bot-ux', botName: 'UX 审计师', chatId: 'chat-ux', avatar: A.bot('bot-ux', 'UX', 'tone-2'), status: 'done', isDelivered: true, activityText: '已交付：登录弹窗与错误提示评审结论' }),
+        participant({ botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-ux', avatar: A.bot('bot-ux', 'UX', 'tone-2'), status: 'done', isDelivered: true, activityText: '已交付：登录弹窗与错误提示评审结论' }),
       ],
       activeWorkerCount: 2,
       workers: [
@@ -510,12 +510,12 @@
       title: '接入第三方 OAuth 回调域名白名单',
       lane: 'blocked',
       subStatus: '阻塞',
-      targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-oauth', closed: false }],
+      targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-oauth', closed: false }],
       projects: ['acme-web'],
       branches: ['fix/oauth-whitelist'],
       activityText: '等待 owner 在生产环境配置回调域名白名单',
       participants: [
-        participant({ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-oauth', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'blocked', isActiveFocus: true, activityText: '等待生产回调域名白名单配置', activeWorkerCount: 1 }),
+        participant({ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-oauth', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'blocked', isActiveFocus: true, activityText: '等待生产回调域名白名单配置', activeWorkerCount: 1 }),
       ],
       activeWorkerCount: 1,
       workers: [worker('codex', 'gpt-5-codex', 'blocked', 34 * MINUTE, false, 'chat-oauth')],
@@ -547,12 +547,12 @@
       title: '重构多工作树并发清理策略',
       lane: 'needs_confirm',
       subStatus: '等待你确认',
-      targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-wt', closed: false }],
+      targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-wt', closed: false }],
       projects: ['taskflow-ide'],
       branches: ['docs/worktree-lock'],
       activityText: '清理方案已交付，等你确认是否落地',
       participants: [
-        participant({ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-wt', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'needs_you', isActiveFocus: true, activityText: '等待确认多工作树清理方案' }),
+        participant({ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-wt', avatar: A.bot('bot-pm', '项', 'tone-1'), status: 'needs_you', isActiveFocus: true, activityText: '等待确认多工作树清理方案' }),
       ],
       waitingSince: NOW - 2 * HOUR,
       confirmSummary: '方案已交付，待 owner 确认落地',
@@ -583,12 +583,12 @@
       title: '修复插件面板暗色主题对比度',
       lane: 'done',
       subStatus: '清理中',
-      targetBots: [{ botId: 'bot-ux', botName: 'UX 审计师', chatId: 'chat-contrast-ux', closed: false }],
+      targetBots: [{ botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-contrast-ux', closed: false }],
       projects: ['taskflow-ide'],
       branches: ['fix/contrast'],
       activityText: '对比度修复已交付，正在关闭下游会话',
       participants: [
-        participant({ botId: 'bot-ux', botName: 'UX 审计师', chatId: 'chat-contrast-ux', avatar: A.bot('bot-ux', 'UX', 'tone-2'), status: 'done', isDelivered: true, activityText: '验证 WCAG AA 文本对比度' }),
+        participant({ botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-contrast-ux', avatar: A.bot('bot-ux', 'UX', 'tone-2'), status: 'done', isDelivered: true, activityText: '验证 WCAG AA 文本对比度' }),
       ],
       waitingSince: NOW - 4 * MINUTE,
       cleanupState: 'cleaning',
@@ -599,7 +599,7 @@
           kind: 'bot',
           parentNodeId: 'session:chat-contrast',
           avatar: A.emoji('🧐'),
-          botName: 'UX Auditor',
+          botName: 'UX Bot',
           title: '验证 WCAG AA 文本对比度',
           agent: 'codex',
           model: 'gpt-5-codex',
@@ -658,8 +658,8 @@
       {
         chatId: 'chat-pm',
         botId: 'bot-pm',
-        botName: 'PM Bot',
-        title: 'PM Bot · 拆解认证模块接口契约与单测清单',
+        botName: 'Coordinator Bot',
+        title: 'Coordinator Bot · 拆解认证模块接口契约与单测清单',
         depth: 1,
         closed: false,
         openItemCount: 1,
@@ -668,8 +668,8 @@
       {
         chatId: 'chat-ux',
         botId: 'bot-ux',
-        botName: 'UX Auditor',
-        title: 'UX Auditor · 静态稿挑刺',
+        botName: 'UX Bot',
+        title: 'UX Bot · 静态稿挑刺',
         depth: 2,
         closed: false,
         openItemCount: 1,
@@ -700,11 +700,11 @@
   }
 
   const bots = [
-    { id: 'bot-orchestrator', name: '小秘书', agent: 'pi' },
-    { id: 'bot-pm', name: '项目经理', agent: 'pi' },
+    { id: 'bot-orchestrator', name: '编排 Bot', agent: 'pi' },
+    { id: 'bot-pm', name: 'Coordinator Bot', agent: 'pi' },
     { id: 'bot-research', name: '调研专家', agent: 'pi' },
     { id: 'bot-ui', name: 'UI 设计师', agent: 'codex' },
-    { id: 'bot-ux', name: 'UX 审计师', agent: 'codex' },
+    { id: 'bot-ux', name: 'UX Bot', agent: 'codex' },
     { id: 'bot-closeout', name: '收尾专家', agent: 'pi' },
     { id: 'bot-fe', name: '前端工程师', agent: 'codex' },
     { id: 'bot-api', name: '接口工程师', agent: 'pi' },
@@ -713,7 +713,7 @@
   ]
 
   const settings = {
-    orchestratorBot: '小秘书',
+    orchestratorBot: '编排 Bot',
     closeoutBot: 'Closeout Bot',
     bindingFilePath: '',
     refreshSeconds: 15,
@@ -726,6 +726,7 @@
     watchdogAutoDispatch: true,
     watchdogAutoDelegate: true,
     watchdogStaleHours: 4,
+    closeOrchestratorOnReclaim: true,
   }
   // The first-run scenario starts genuinely unconfigured, so the card's 2B「不预选」is the real state.
   if (scenario === 'no-orchestrator') {
@@ -736,7 +737,7 @@
   /* Three tiers of representative findings: a red-line unverifiable worker (critical), a broken
      downstream-chat cleanup and a reclaimable worker (warning), plus the two low-noise drawer-only
      hints — 2B (covered by a later run) and 4A (idle worktree). Auto-handled items are hidden so the
-     drawer stays zero-noise; the preview RPCs below mutate these in place so「立即处置」/「交给小秘书
+     drawer stays zero-noise; the preview RPCs below mutate these in place so「立即处置」/「交给编排 Bot
      处理」/「不再提醒」make the card vanish, drop the pill count and (for a delegation) add a real
      「推进中」card. */
   const watchdogAlerts = [
@@ -780,13 +781,13 @@
       kind: 'orphan_chat_or_item',
       subKind: 'orphan_downstream_chat',
       severity: 'warning',
-      title: '残留下游会话：UX Auditor',
+      title: '残留下游会话：UX Bot',
       detail: '下游会话 chat-legacy 的上游任务已关闭，它仍未关闭，需要清理。',
       humanHint: '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
       remediationMode: 'auto_orchestrator_cleanup',
       targetChatId: 'chat-legacy',
       routingChatId: 'chat-root',
-      targetBotName: 'UX Auditor',
+      targetBotName: 'UX Bot',
       stateSignature: 'chat-legacy:orphan',
       detectedAt: NOW - 4 * MINUTE,
       attempts: 2,
@@ -852,6 +853,84 @@
       status: 'open',
     },
   ]
+  // 0.6.0 scenario fixtures: kept off the default scenario so existing board/closeout/watchdog
+  // flows keep their exact card and alert counts.
+  if (scenario === 'cleanup-looking') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-looking',
+        orchestratorChatId: 'chat-looking',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-2'),
+        title: '收尾时标签页正被查看',
+        lane: 'done',
+        subStatus: '清理中',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-looking-down', closed: false }],
+        projects: ['acme-web'],
+        branches: ['fix/looking'],
+        activityText: '下游会话标签页正被查看，切离后自动完成回收',
+        participants: [],
+        waitingSince: NOW - 2 * MINUTE,
+        cleanupState: 'cleaning',
+        cleanupMessage: '标签页正被查看，切离后自动完成',
+        cleanupIssues: [
+          {
+            chatId: 'chat-looking-down',
+            kind: 'looking',
+            reason: 'Someone is looking at it.',
+            message: '标签页正被查看，切离后自动完成',
+            retryable: true,
+          },
+        ],
+        embeddedNodes: [],
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+  }
+  if (scenario === 'wave1a') {
+    watchdogAlerts.push(
+      {
+        id: 'orphan_chat_or_item:orphan_downstream_chat:chat-orphan',
+        kind: 'orphan_chat_or_item',
+        subKind: 'orphan_downstream_chat',
+        severity: 'warning',
+        title: '残留下游会话：Downstream Bot',
+        detail:
+          '下游会话 chat-orphan 已结清并静默超过 4 小时，上游任务已关闭且无活跃绑定，将自动关闭。',
+        humanHint:
+          '该下游会话已结清且无活跃绑定，插件会静默调用 closeChats 关闭；若标签页正被查看会降级为温和提示，不会升级或熔断。',
+        remediationMode: 'auto_close_chat',
+        targetChatId: 'chat-orphan',
+        targetBotName: 'Downstream Bot',
+        stateSignature: 'chat-orphan:auto-close',
+        detectedAt: NOW - 3 * MINUTE,
+        attempts: 0,
+        maxAttempts: 2,
+        status: 'open',
+      },
+      {
+        id: 'orphan_chat_or_item:downstream_needs_you:chat-needsyou',
+        kind: 'orphan_chat_or_item',
+        subKind: 'downstream_needs_you',
+        severity: 'warning',
+        title: '下游误设待你确认：Downstream Bot',
+        detail:
+          '下游会话 chat-needsyou 存在 needs-you Item「是否需要切换灰度方案」，应改回 planned 并把问题回传编排 Bot。',
+        humanHint:
+          '下游把等你拍板的问题留在了自己会话里；插件会把问题转达编排 Bot 并向下游发送降级纠偏，连续 2 个巡检周期未收敛才升级提醒。',
+        remediationMode: 'auto_orchestrator_downgrade',
+        targetChatId: 'chat-needsyou',
+        routingChatId: 'chat-needsyou',
+        routingBotName: 'Downstream Bot',
+        needsYouItemTitle: '是否需要切换灰度方案',
+        stateSignature: 'chat-needsyou:needs-you',
+        detectedAt: NOW - 2 * MINUTE,
+        attempts: 0,
+        maxAttempts: 2,
+        status: 'open',
+      },
+    )
+  }
   let watchdogLastScanAt = NOW - 2 * MINUTE
   // Permanent「不再提醒」entries: hidden from the drawer and counted separately from the 24h
   // temporary ignore (which keeps the alert visible with an「已忽略 24h」chip).
@@ -909,7 +988,7 @@
       .map((c) => ({
         chatId: c.orchestratorChatId,
         botId: c.orchestratorBotId,
-        botName: '小秘书',
+        botName: '编排 Bot',
         title: c.title,
         lane: c.lane,
         closed: false,
@@ -918,8 +997,8 @@
       rows.push({
         chatId: 'chat-home',
         botId: 'bot-orchestrator',
-        botName: '小秘书',
-        title: '小秘书 · Home',
+        botName: '编排 Bot',
+        title: '编排 Bot · Home',
         lane: 'unassigned',
         closed: false,
       })
@@ -986,7 +1065,7 @@
       orchestratorConfigured: false,
       cliError:
         '找不到可执行的 orca CLI（尝试路径：/Applications/Orca.app/Contents/Resources/bin/orca；spawn ENOENT）。请在 Task Flow 设置的「orca 命令路径」里填写本机 orca 的绝对路径，或确认 Orca 已正确安装。',
-      settings: { ...settings, orchestratorBot: '小秘书', orcaCli: '/opt/homebrew/bin/orca' },
+      settings: { ...settings, orchestratorBot: '编排 Bot', orcaCli: '/opt/homebrew/bin/orca' },
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: { enabled: true, lastScanAt: null, alerts: [], counts: { total: 0, critical: 0, warning: 0, info: 0 }, permanentlyIgnoredCount: 0 },
       warnings: [],
@@ -1018,7 +1097,14 @@
     if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
     if (scenario === 'cli-error') return cliErrorSnapshot()
     // Recompute the watchdog view so an item auto-handled by a prior RPC is already hidden.
-    return { ...snapshot, watchdog: watchdogView() }
+    const base = { ...snapshot, watchdog: watchdogView() }
+    if (scenario === 'old-cli') {
+      return {
+        ...base,
+        warnings: ['当前 Orca 版本不支持自动关闭会话（bot chats close），已降级为既有回收流程'],
+      }
+    }
+    return base
   }
 
   /**
@@ -1073,6 +1159,29 @@
           pendingChatIds: [],
           closeoutChatId: 'chat-closeout',
         }
+      case 'taskflow.retryCloseChats': {
+        const target = sessionCards.find((entry) => entry.cardId === input?.cardId)
+        if (!target) return { ok: false, message: '找不到这张卡片的清理状态', cleanupState: 'idle' }
+        if (target.cleanupState !== 'cleaning' && target.cleanupState !== 'blocked') {
+          return {
+            ok: false,
+            message: '当前没有需要重试关闭的会话',
+            cleanupState: target.cleanupState,
+          }
+        }
+        target.cleanupState = 'reclaimed'
+        target.subStatus = '已回收'
+        target.cleanupMessage = '全部下游会话已回收'
+        delete target.cleanupIssues
+        snapshot.cards = buildCards()
+        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+        return {
+          ok: true,
+          message: '全部下游会话已回收',
+          cleanupState: 'reclaimed',
+          cleanupMessage: '全部下游会话已回收',
+        }
+      }
       case 'taskflow.openNode':
         return { ok: true, message: '已打开会话' }
       case 'taskflow.openBoard':
@@ -1109,7 +1218,7 @@
         if (!entry) return { ok: false, message: '找不到该待办' }
         if (input.title !== undefined) entry.title = input.title.trim()
         if (input.description !== undefined) entry.description = input.description
-        // An empty string means「由小秘书自动判断」: drop the field so reopening edit shows the default.
+        // An empty string means「由编排 Bot 自动判断」: drop the field so reopening edit shows the default.
         if (input.targetBot !== undefined) {
           if (input.targetBot) entry.targetBot = input.targetBot
           else delete entry.targetBot
@@ -1149,7 +1258,7 @@
           title: entry.title,
           lane: 'in_progress',
           subStatus: '进行中',
-          activityText: '小秘书正在创建首轮编排，稍后转入推进中',
+          activityText: '编排 Bot正在创建首轮编排，稍后转入推进中',
           projects: entry.project && entry.project.name ? [entry.project.name] : [],
           branches: [],
           waitingSince: Date.now(),
@@ -1194,7 +1303,11 @@
         alert.lastActionMessage =
           alert.remediationMode === 'auto_release_worker'
             ? `已自动释放 Worker ${alert.dispatchId}（第 ${alert.attempts}/${alert.maxAttempts} 次）`
-            : `已把结构化处置指令发给编排 Bot（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+            : alert.remediationMode === 'auto_close_chat'
+              ? `已自动关闭孤儿下游会话 ${alert.targetChatId}（第 ${alert.attempts}/${alert.maxAttempts} 次）`
+              : alert.remediationMode === 'auto_orchestrator_downgrade'
+                ? '已通知编排 Bot 并向下游发送降级纠偏'
+                : `已把结构化处置指令发给编排 Bot（第 ${alert.attempts}/${alert.maxAttempts} 次）`
         // An auto-handled item is hidden from the fresh view, so say so and let the card vanish.
         const message =
           alert.status === 'auto_dispatched' ? `已自动处置并隐藏：${alert.title}` : alert.lastActionMessage
@@ -1264,7 +1377,7 @@
             title: alert.title,
             lane: 'in_progress',
             subStatus: '进行中',
-            activityText: `小秘书已接手巡检异常，正在路由给专业 Bot：${alert.title}`,
+            activityText: `编排 Bot已接手巡检异常，正在路由给专业 Bot：${alert.title}`,
             projects: [],
             branches: [],
             waitingSince: Date.now(),

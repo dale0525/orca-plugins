@@ -7,7 +7,9 @@ import {
   CLEANUP_MARKER,
   CLOSED_ITEM_STATUSES,
   isConfirmedNonGit,
+  type CleanupCloseIssue,
   type CleanupOutcome,
+  type CloseChatOutcome,
   type CleanupRequest,
   type CleanupState,
   type CloseoutInspection,
@@ -585,6 +587,104 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
   }
 }
 
+/** The three refusal families the board distinguishes. */
+export type CloseRefusalKind = 'looking' | 'blocked' | 'manual'
+
+export type CloseRefusalClassification = {
+  kind: CloseRefusalKind
+  /** One Chinese line the card can show. */
+  message: string
+  retryable: boolean
+}
+
+/**
+ * Maps Orca's fixed English refusal reasons to the board's three Chinese families:
+ * `looking` stays in「收尾中」with a one-click retry; `blocked` names what work remains;
+ * `manual` marks a chat Orca will never close on its own (automation / Home / group / other app).
+ */
+export function classifyCloseRefusal(reason: string | null | undefined): CloseRefusalClassification {
+  const text = (reason ?? '').trim()
+  if (/someone is looking at it/i.test(text)) {
+    return { kind: 'looking', message: '标签页正被查看，切离后自动完成', retryable: true }
+  }
+  if (/has open items/i.test(text)) {
+    return { kind: 'blocked', message: '仍有未关闭 Item', retryable: false }
+  }
+  if (/is working, has a message waiting, or waits for an answer/i.test(text)) {
+    return { kind: 'blocked', message: '会话仍在工作或等待回复', retryable: false }
+  }
+  if (/has running workers, unread mail or an unanswered request/i.test(text)) {
+    return { kind: 'blocked', message: '仍有运行中 Worker、未读邮件或待回复请求', retryable: false }
+  }
+  if (/an automation runs in it/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：该会话运行着自动化任务', retryable: false }
+  }
+  if (/is a home chat/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：Home 对话不会被自动关闭', retryable: false }
+  }
+  if (/belongs to a group chat/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：群聊会话不会被自动关闭', retryable: false }
+  }
+  if (/answers a conversation in another app/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：外部应用会话不会被自动关闭', retryable: false }
+  }
+  if (/teammate/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：他人会话或他人正在查看', retryable: false }
+  }
+  if (/is a worker/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：Worker 终端不能作为会话关闭', retryable: false }
+  }
+  if (/no such chat/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：目标会话不存在或不属于该 Bot', retryable: false }
+  }
+  if (/is the chat you are asking from/i.test(text)) {
+    return { kind: 'manual', message: '需人工处理：不能关闭发起命令的会话', retryable: false }
+  }
+  return {
+    kind: 'manual',
+    message: `需人工处理：${text.length > 0 ? text : 'Orca 拒绝关闭该会话'}`,
+    retryable: false,
+  }
+}
+
+/** Condition B: zero open Items, zero live Workers, no working Agent, and settled by activity or grace. */
+export function conditionBSatisfied(
+  facts: ChatCleanupFacts | undefined,
+  startedAt: number,
+  now: number,
+): boolean {
+  if (!facts) return false
+  if (facts.openItemsCount !== 0) return false
+  if (facts.activeWorkerCount !== 0) return false
+  if (facts.hasWorkingAgent) return false
+  const settledByActivity = facts.lastActivityAt !== null && facts.lastActivityAt >= startedAt
+  const settledByGrace = now - startedAt >= CLEANING_SETTLE_GRACE_MS
+  return settledByActivity || settledByGrace
+}
+
+/**
+ * The pending chats that are Condition-B settled right now and should get a `bot chats close`
+ * attempt this round. A chat Orca already reports closed is skipped (nothing to close).
+ */
+export function closeCandidatesFor(input: {
+  pendingChatIds: string[]
+  chatsClosed: Record<string, boolean>
+  chatFacts?: Record<string, ChatCleanupFacts>
+  startedAt: number
+  now: number
+}): string[] {
+  const out: string[] = []
+  for (const raw of input.pendingChatIds) {
+    const chatId = normalizeSessionId(raw) ?? raw
+    if (input.chatsClosed[chatId] === true) continue
+    const fact = input.chatFacts?.[chatId]
+    if (fact?.closed === true) continue
+    if (!conditionBSatisfied(fact, input.startedAt, input.now)) continue
+    out.push(chatId)
+  }
+  return out
+}
+
 export type AdvanceInput = {
   state: NonNullable<StoredCardState['cleanup']>
   /**
@@ -603,6 +703,10 @@ export type AdvanceInput = {
   worktreePaths: string[]
   /** Whether the closeout chat replied or went idle since the delegation. */
   closeoutReplyObserved: boolean
+  /** Per-chat answers from `bot chats close` attempted for Condition-B chats this round. */
+  closeResults?: Record<string, CloseChatOutcome>
+  /** False when the running Orca CLI has no `bot chats close` (degrade to the old Condition A/B flow). */
+  closeSupported?: boolean
   now: number
 }
 
@@ -628,6 +732,8 @@ export type AdvanceResult = {
   actions: ('continue_clean' | 'reclaim' | 'blocked' | 'none')[]
   message: string
   pendingChatIds: string[]
+  /** Refusals / blockers still attached to the pending chats. */
+  issues: CleanupCloseIssue[]
 }
 
 function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): string[] {
@@ -669,13 +775,7 @@ function isChatReclaimed(chatId: string, input: AdvanceInput): boolean {
   const facts = input.chatFacts?.[chatId]
   if (!facts) return false
   if (facts.closed === true) return true
-  // Unknown items are never treated as zero: this chat can only be reclaimed by Condition A.
-  if (facts.openItemsCount !== 0) return false
-  if (facts.activeWorkerCount !== 0) return false
-  if (facts.hasWorkingAgent) return false
-  const settledByActivity = facts.lastActivityAt !== null && facts.lastActivityAt >= input.state.startedAt
-  const settledByGrace = input.now - input.state.startedAt >= CLEANING_SETTLE_GRACE_MS
-  return settledByActivity || settledByGrace
+  return conditionBSatisfied(facts, input.state.startedAt, input.now)
 }
 
 /** A named reason per still-open chat, so a hard timeout says exactly what is stuck. */
@@ -706,6 +806,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
   const pendingChatIds = (input.state.pendingChatIds ?? []).map(
     (chatId) => normalizeSessionId(chatId) ?? chatId,
   )
+  const previousIssues = input.state.closeIssues ?? []
 
   if (input.state.state === 'reclaimed' || input.state.state === 'blocked') {
     return {
@@ -713,28 +814,73 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       actions: ['none'],
       message: input.state.message ?? '',
       pendingChatIds,
+      issues: previousIssues,
     }
   }
 
   if (input.state.state === 'cleaning') {
-    const stillOpen = pendingChatIds.filter((chatId) => !isChatReclaimed(chatId, input))
+    const stillOpen: string[] = []
+    const issues: CleanupCloseIssue[] = []
+    for (const chatId of pendingChatIds) {
+      const fact = input.chatFacts?.[chatId]
+      if (input.chatsClosed[chatId] === true || fact?.closed === true) continue
+      const closeResult = input.closeResults?.[chatId]
+      if (input.closeSupported !== false && closeResult) {
+        if (closeResult.status === 'closed' || closeResult.status === 'already-closed') continue
+        const classified = classifyCloseRefusal(closeResult.reason)
+        issues.push({
+          chatId,
+          kind: classified.kind,
+          reason: closeResult.reason ?? '',
+          message: classified.message,
+          retryable: classified.retryable,
+        })
+        stillOpen.push(chatId)
+        continue
+      }
+      // An older Orca without `bot chats close` keeps the pre-0.6 Condition A/B flow unchanged.
+      if (isChatReclaimed(chatId, input)) continue
+      stillOpen.push(chatId)
+    }
     if (stillOpen.length === 0) {
       return {
         state: 'reclaimed',
         actions: ['reclaim'],
         message: '全部下游会话已回收',
         pendingChatIds: [],
+        issues: [],
+      }
+    }
+    const hardIssues = issues.filter((issue) => issue.kind !== 'looking')
+    if (hardIssues.length > 0) {
+      return {
+        state: 'blocked',
+        actions: ['blocked'],
+        message: `收尾被拒绝：${hardIssues.map((issue) => `${issue.chatId}（${issue.message}）`).join('；')}`,
+        pendingChatIds: stillOpen,
+        issues,
       }
     }
     // A chat that never settles (an open Item, a stuck Worker, a runaway Agent, or an item list we could
     // not verify) must not spin in「收尾中」forever: past the hard timeout the card goes `blocked` with a
     // precise per-chat reason instead of a blanket「仍有未关闭 Item」claim.
     if (input.now - input.state.startedAt > CLEANING_HARD_TIMEOUT_MS) {
+      const reasonText = issues.length > 0 ? issues.map((issue) => `${issue.chatId}（${issue.message}）`).join('；') : describeStillOpen(stillOpen, input.chatFacts)
       return {
         state: 'blocked',
         actions: ['blocked'],
-        message: `收尾超时：${describeStillOpen(stillOpen, input.chatFacts)}，已停止自动收尾，请人工介入或拖拽重置`,
+        message: `收尾超时：${reasonText}，已停止自动收尾，请人工介入或拖拽重置`,
         pendingChatIds: stillOpen,
+        issues,
+      }
+    }
+    if (issues.some((issue) => issue.kind === 'looking')) {
+      return {
+        state: 'cleaning',
+        actions: ['none'],
+        message: '标签页正被查看，切离后自动完成',
+        pendingChatIds: stillOpen,
+        issues,
       }
     }
     // Past the soft window we hint at a foreground tab, but keep polling.
@@ -744,6 +890,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         actions: ['none'],
         message: CLEANUP_HINT,
         pendingChatIds: stillOpen,
+        issues,
       }
     }
     return {
@@ -751,6 +898,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       actions: ['none'],
       message: `等待 ${stillOpen.length} 个下游会话回收`,
       pendingChatIds: stillOpen,
+      issues,
     }
   }
 
@@ -764,6 +912,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         actions: ['blocked'],
         message: '收尾 Bot 未在时限内回报，已停止自动清理，请人工确认',
         pendingChatIds,
+        issues: previousIssues,
       }
     }
     return {
@@ -771,6 +920,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       actions: ['none'],
       message: '等待收尾 Bot 回报',
       pendingChatIds,
+      issues: previousIssues,
     }
   }
 
@@ -781,6 +931,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       actions: ['continue_clean'],
       message: '收尾后已全部干净，接续执行下游会话关闭流程',
       pendingChatIds,
+      issues: previousIssues,
     }
   }
   return {
@@ -788,5 +939,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     actions: ['blocked'],
     message: `收尾后仍不干净，已停止自动清理：${reasons.join('；')}`,
     pendingChatIds,
+    issues: previousIssues,
   }
 }

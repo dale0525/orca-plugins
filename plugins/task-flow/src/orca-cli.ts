@@ -10,6 +10,8 @@ import { join, resolve, sep } from 'node:path'
 import type {
   BindingRow,
   ChangedFile,
+  CloseChatOutcome,
+  CloseChatsResult,
   GitProbe,
   RawAgent,
   RawBot,
@@ -370,6 +372,14 @@ export type OrcaCli = {
    *  keep its last good project cache instead of locking an empty list. */
   repoList(): Promise<RawRepo[] | null>
   botChats(botId: string, options?: { all?: boolean }): Promise<RawChat[]>
+  /**
+   * `orca bot chats close <ids...> --bot <botId> --json`: closes up to 100 chats per call and
+   * returns each chat's outcome. An older CLI that does not know the subcommand degrades gracefully:
+   * the result carries `supported: false` and every later call returns it without spawning.
+   */
+  closeChats(botId: string, chatIds: string[]): Promise<CloseChatsResult>
+  /** Whether the CLI has answered `bot chats close` successfully (or not yet been probed). */
+  closeChatsSupported?(): boolean
   botItems(botId: string, options?: { all?: boolean }): Promise<RawItem[]>
   botWork(botId: string): Promise<RawWork[]>
   worktreePs(limit: number): Promise<RawWorktree[]>
@@ -496,6 +506,72 @@ function jsonPayload(stdout: string): Record<string, unknown> | null {
   const record = recordOf(parsed)
   if (!record) return null
   return recordOf(record.result) ?? record
+}
+
+/** The largest batch `orca bot chats close` accepts in one call. */
+export const CLOSE_CHATS_BATCH_SIZE = 100
+
+type CloseChatsEnvelope = {
+  ok?: unknown
+  result?: unknown
+  error?: { code?: unknown; message?: unknown }
+}
+
+/** Parses the `{ ok, result, error }` envelope without collapsing `ok: false`. */
+function closeEnvelope(stdout: string): CloseChatsEnvelope | null {
+  const text = stdout.trim()
+  if (text.length === 0) return null
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed as CloseChatsEnvelope
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether a failed `bot chats close` answer means the running Orca is too old to know the
+ * subcommand (an unknown command / flag), which is the one failure that caches the degraded mode.
+ * A real refusal (permission, busy, transient) is never treated as unsupported.
+ */
+export function isUnsupportedCloseChatsAnswer(input: {
+  code: number
+  stdout: string
+  stderr: string
+}): boolean {
+  const envelope = closeEnvelope(input.stdout)
+  const errorCode = typeof envelope?.error?.code === 'string' ? envelope.error.code : ''
+  const errorMessage = typeof envelope?.error?.message === 'string' ? envelope.error.message : ''
+  const text = `${errorMessage}\n${input.stderr}`.toLowerCase()
+  if (text.length === 0) return false
+  if (errorCode !== '' && errorCode !== 'invalid_argument' && errorCode !== 'unknown_command') {
+    return false
+  }
+  if (/unknown command[^\n]*(bot\s+chats|bot\s+chats\s+close)/i.test(text)) return true
+  if (/unknown (?:sub)?command[^\n]*close/i.test(text)) return true
+  if (/unknown flag[^\n]*(--bot|--json|close)/i.test(text) && /bot\s+chats/i.test(text)) return true
+  if (/is not a (?:known )?command|no such command|unrecognized (?:command|subcommand)/i.test(text)) return true
+  return false
+}
+
+/** Normalises one `chats[]` row from `orca bot chats close --json`. */
+export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
+  const record = recordOf(value)
+  if (!record) return null
+  const chatId = stringOf(record.chatId) ?? stringOf(record.chat_id) ?? stringOf(record.id)
+  if (!chatId) return null
+  const rawStatus = stringOf(record.status)?.toLowerCase() ?? ''
+  const status: CloseChatOutcome['status'] =
+    rawStatus === 'closed' || rawStatus === 'already-closed' ? rawStatus : 'refused'
+  const title = stringOf(record.title)
+  const reason = stringOf(record.reason)
+  return {
+    chatId,
+    title: title ?? null,
+    status,
+    ...(reason ? { reason } : {}),
+  }
 }
 
 /**
@@ -783,6 +859,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   let bindingsCache: { path: string; mtimeMs: number; size: number; rows: BindingRow[] } | null = null
   /** The last outcome of each read-only probe (see `OrcaCli.probeFailures`). */
   const probeFailed = { workerList: false, inbox: false, worktreePs: false }
+  /** Cached after the first「unknown command」answer: an older Orca has no `bot chats close`. */
+  let closeChatsSupported = true
 
   const run = async (
     args: string[],
@@ -859,6 +937,52 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         ),
         'chats',
       )
+    },
+    closeChatsSupported() {
+      return closeChatsSupported
+    },
+    async closeChats(botId, chatIds) {
+      const ids = [...new Set(chatIds.map((id) => id.trim()).filter((id) => id.length > 0))]
+      if (!closeChatsSupported) {
+        return { ok: false, supported: false, chats: [], error: 'unsupported' }
+      }
+      if (ids.length === 0) return { ok: true, supported: true, chats: [] }
+      const chats: CloseChatOutcome[] = []
+      for (let offset = 0; offset < ids.length; offset += CLOSE_CHATS_BATCH_SIZE) {
+        const batch = ids.slice(offset, offset + CLOSE_CHATS_BATCH_SIZE)
+        const result = await run(
+          ['bot', 'chats', 'close', ...batch, '--bot', botId, '--json'],
+          timeoutMs,
+          'interactive',
+        )
+        const envelope = closeEnvelope(result.stdout)
+        const okValue = envelope?.ok
+        if (result.code !== 0 || okValue === false) {
+          if (isUnsupportedCloseChatsAnswer(result)) {
+            closeChatsSupported = false
+            const message =
+              (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
+              result.stderr.trim().slice(0, 300) ||
+              `退出码 ${result.code}`
+            return { ok: false, supported: false, chats: [], error: message }
+          }
+          const message =
+            (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
+            result.stderr.trim().slice(0, 300) ||
+            `退出码 ${result.code}`
+          return { ok: false, supported: true, chats, error: message }
+        }
+        const payload = recordOf(envelope?.result) ?? recordOf(envelope)
+        const rows = payload?.chats
+        if (!Array.isArray(rows)) {
+          return { ok: false, supported: true, chats, error: 'orca bot chats close 没有返回可解析的 chats 数组' }
+        }
+        for (const row of rows) {
+          const outcome = parseCloseChatOutcome(row)
+          if (outcome) chats.push(outcome)
+        }
+      }
+      return { ok: true, supported: true, chats }
     },
     async botItems(botId, options) {
       const all = options?.all ?? true

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   advanceCleanup,
+  classifyCloseRefusal,
+  closeCandidatesFor,
+  conditionBSatisfied,
   buildCloseoutRequestBody,
   buildCloseoutRequestSubject,
   buildCleanupHandoffBody,
@@ -1350,4 +1353,145 @@ test('a fully pushed closeout request carries no redundant upstream guidance', (
   assert.doesNotMatch(body, /set-upstream-to/)
   assert.doesNotMatch(body, /git push -u/)
   assert.doesNotMatch(body, /上游跟踪/)
+})
+
+/* ------------------------------------------------------------------ 0.6.0 closeChats chain */
+
+test('classifyCloseRefusal maps the fixed English reasons to the three Chinese families', () => {
+  const looking = classifyCloseRefusal('Someone is looking at it.')
+  assert.equal(looking.kind, 'looking')
+  assert.equal(looking.retryable, true)
+  assert.match(looking.message, /标签页正被查看/)
+  for (const reason of [
+    'It has open items.',
+    'It is working, has a message waiting, or waits for an answer.',
+    'It has running workers, unread mail or an unanswered request.',
+  ]) {
+    const blocked = classifyCloseRefusal(reason)
+    assert.equal(blocked.kind, 'blocked', reason)
+    assert.equal(blocked.retryable, false)
+    assert.match(blocked.message, /Item|工作|Worker/)
+  }
+  for (const reason of [
+    'An automation runs in it.',
+    'It is a Home Chat.',
+    'It belongs to a group chat.',
+    'It answers a conversation in another app, such as Slack.',
+    'Something unexpected.',
+  ]) {
+    const manual = classifyCloseRefusal(reason)
+    assert.equal(manual.kind, 'manual', reason)
+    assert.equal(manual.retryable, false)
+    assert.match(manual.message, /需人工处理/)
+  }
+})
+
+test('closeCandidatesFor only returns Condition-B settled, still-open chats', () => {
+  const candidates = closeCandidatesFor({
+    pendingChatIds: ['chat-a', 'chat-b', 'chat-c'],
+    chatsClosed: { 'chat-a': false, 'chat-b': false, 'chat-c': false },
+    chatFacts: {
+      'chat-a': settledFacts({ lastActivityAt: NOW }),
+      'chat-b': settledFacts({ openItemsCount: 1, lastActivityAt: NOW }),
+      'chat-c': settledFacts({ lastActivityAt: NOW, closed: true }),
+    },
+    startedAt: NOW,
+    now: NOW + 1000,
+  })
+  assert.deepEqual(candidates, ['chat-a'])
+  assert.equal(conditionBSatisfied(settledFacts({ activeWorkerCount: 1 }), NOW, NOW + 20_000), false)
+  assert.equal(conditionBSatisfied(settledFacts({ hasWorkingAgent: true }), NOW, NOW + 20_000), false)
+})
+
+test('advanceCleanup reclaims on closed/already-closed close results', () => {
+  for (const status of ['closed', 'already-closed'] as const) {
+    const result = advanceCleanup({
+      state: cleaningState(NOW),
+      chatsClosed: { 'chat-pm': false },
+      chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+      closeResults: { 'chat-pm': { chatId: 'chat-pm', title: null, status } },
+      closeSupported: true,
+      gitProbes: {},
+      worktreePaths: [],
+      closeoutReplyObserved: false,
+      now: NOW + 1000,
+    })
+    assert.equal(result.state, 'reclaimed', status)
+    assert.deepEqual(result.actions, ['reclaim'])
+  }
+})
+
+test('advanceCleanup keeps cleaning with the looking hint and retryable issue when someone is viewing', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'Someone is looking at it.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'cleaning')
+  assert.match(result.message, /标签页正被查看，切离后自动完成/)
+  assert.equal(result.issues.length, 1)
+  assert.equal(result.issues[0]?.kind, 'looking')
+  assert.equal(result.issues[0]?.retryable, true)
+  assert.deepEqual(result.pendingChatIds, ['chat-pm'])
+})
+
+test('advanceCleanup blocks immediately with the Chinese reason for open items / working / workers', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'It has open items.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'blocked')
+  assert.match(result.message, /仍有未关闭 Item/)
+  assert.equal(result.issues[0]?.kind, 'blocked')
+})
+
+test('advanceCleanup marks manual refusals as 需人工处理 and never retries them', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'An automation runs in it.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'blocked')
+  assert.match(result.message, /需人工处理/)
+  assert.equal(result.issues[0]?.kind, 'manual')
+})
+
+test('an older CLI without closeChats degrades to the pre-0.6 Condition B reclaim', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeSupported: false,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'reclaimed')
+  assert.deepEqual(result.actions, ['reclaim'])
 })

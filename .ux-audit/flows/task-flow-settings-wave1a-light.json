@@ -1,0 +1,79 @@
+{
+  "name": "task-flow-settings-wave1a-light",
+  "description": "task-flow 0.6.0 设置与兼容降级（亮色 1280×800）：配置抽屉展示「收尾完成后自动关闭编排会话」默认开启开关；旧版 Orca 场景在看板显示温和降级提示；无溢出/无 console 报错。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开配置抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&open=drawer&width=1440",
+      "expect": {
+        "visible": "Task Flow 配置"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待抽屉动画",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "收尾完成后自动关闭编排会话开关可见",
+      "action": "assert",
+      "expect": {
+        "visible": "收尾完成后自动关闭编排会话"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "抽屉无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "Escape 关闭配置抽屉",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "等待抽屉关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "打开旧版 Orca 降级提示场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=old-cli&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "等待快照渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "旧版 Orca 降级提示可见",
+      "action": "assert",
+      "expect": {
+        "visible": "当前 Orca 版本不支持自动关闭会话（bot chats close），已降级为既有回收流程"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "收尾无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}
