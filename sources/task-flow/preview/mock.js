@@ -1579,6 +1579,7 @@
       '',
       '- 统一桌面端与移动端头像映射逻辑，复用 `bot-avatars.ts` 中的角色语义色与默认兜底策略。',
       '- 针对 `needs-you` 状态卡片，保留完整的 Worker 展开清单与 Markdown 表格渲染能力。',
+      '- 安全渲染与对比模板见 [Markdown 安全规范](https://example.com/md-safety) 与 [更早对话样例](https://example.com/transcript)。',
       '',
       '| 维度 | 方案 A（推荐） | 方案 B |',
       '| :--- | :--- | :--- |',

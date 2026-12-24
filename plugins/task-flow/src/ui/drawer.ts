@@ -1166,16 +1166,29 @@ export function mergeNeedsYouItemList(
   // (e.g. already answered) instead of keeping stale pager entries around.
   if (fresh.length > 1) return [...fresh]
   if (fresh.length === 0) return previous.length > 0 ? [...previous] : needsYouItems(context)
-  // A single echoed item may be just "the current one": merge it by identity, never shrink the pager.
+  // A single echoed item may be just "the current one": merge it by identity. A single item whose
+  // identity is not in the previous list is authoritative too — it is the only remaining pending
+  // decision, so replace the list instead of keeping an already-closed entry clickable.
   if (previous.length === 0) return [...fresh]
   const item = fresh[0]!
   const keyOf = (entry: NeedsYouItem): string =>
     entry.decisionId ?? (entry.itemNumber != null ? `#${entry.itemNumber}` : entry.title)
   const index = previous.findIndex((entry) => keyOf(entry) === keyOf(item))
-  if (index < 0) return [...previous, item]
+  if (index < 0) return [...fresh]
   const merged = [...previous]
   merged[index] = { ...merged[index], ...item }
   return merged
+}
+
+/** Re-locate the pager index matching the freshly fetched context; fallback clamps to bounds. */
+export function resolveContextItemIndex(
+  items: readonly NeedsYouItem[],
+  context: NeedsYouContextResponse | null,
+  fallbackIndex: number,
+): number {
+  const index = items.findIndex((entry) => contextMatchesItem(context, entry))
+  if (index >= 0) return index
+  return Math.min(Math.max(0, fallbackIndex), Math.max(0, items.length - 1))
 }
 
 /** Whether a fetched context really belongs to the pager item currently being shown. */
@@ -1184,9 +1197,13 @@ export function contextMatchesItem(
   item: NeedsYouItem | undefined,
 ): boolean {
   if (!context || !item) return false
-  if (item.decisionId && context.decisionId && item.decisionId !== context.decisionId) return false
-  if (item.itemNumber != null && context.itemNumber != null && item.itemNumber !== context.itemNumber) return false
-  return true
+  const itemHasIdentity = Boolean(item.decisionId) || item.itemNumber != null
+  if (!itemHasIdentity) return true
+  // When the pager item carries any identity, the context must positively match at least one of
+  // them; otherwise a payload that omits decisionId/itemNumber could display or submit another item.
+  const decisionMatches = Boolean(item.decisionId && context.decisionId === item.decisionId)
+  const numberMatches = item.itemNumber != null && context.itemNumber === item.itemNumber
+  return decisionMatches || numberMatches
 }
 
 /** Wrap the `‹ 1 / 2 ›` pager index; an empty list always resolves to 0. */
@@ -1356,8 +1373,17 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       if (!source || options.sourceOverride) source = answer.explanation.source
       loading = false
       fetchError = null
-      // A fresh context can advance the pending list under us; keep the index inside its bounds.
-      itemIndex = Math.min(itemIndex, Math.max(0, itemList.length - 1))
+      // An authoritative list may be reordered (a previously-first item was answered). Re-locate the
+      // index by the fetched context identity instead of trusting the old numeric index.
+      const nextIndex = resolveContextItemIndex(itemList, answer, itemIndex)
+      if (nextIndex !== itemIndex) {
+        selections = []
+        note = ''
+        conflict = null
+        submitError = null
+        clientRequestId = ''
+      }
+      itemIndex = nextIndex
       // Match the design's default: preselect each question's recommended option the first time a
       // payload arrives, so the person can confirm (or change) rather than start from nothing.
       if (selections.length === 0) {
@@ -1635,7 +1661,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     // have been replaced by that repaint, so re-find it by chat id instead of using a detached node.
     host.onLockChange?.()
     const restored = host.onClosed ? host.onClosed(closingChatId) : false
-    if (!restored) lastFocused?.focus()
+    // A deferred board repaint may have detached lastFocused; never focus a dead node.
+    if (!restored && lastFocused && lastFocused.isConnected !== false) lastFocused.focus()
     lastFocused = null
   }
 

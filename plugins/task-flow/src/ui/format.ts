@@ -220,6 +220,13 @@ export function workerFocusPlan(target: WorkerFocusInput): WorkerFocusPlan | nul
 }
 
 /**
+ * Every element that can hold Tab focus inside a modal/drawer. Markdown links and contenteditable
+ * nodes are included so Tab can reach the rendered explanation and continue to the options/submit.
+ */
+export const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
+
+/**
  * Where a Tab/Shift+Tab must land inside a modal/drawer. `activeIndex < 0` covers a focus that sits
  * on the container shell itself or anywhere outside it: such a focus is pulled to first/last by
  * direction. Returns null when the browser should perform its normal move (or there is nothing to

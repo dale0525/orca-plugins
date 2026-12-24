@@ -35,6 +35,7 @@ import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
   activeParticipants,
   escapeHtml,
+  FOCUSABLE_SELECTOR,
   botOptionsHtml,
   dedupeActiveWorkers,
   flowStatusMeta,
@@ -272,8 +273,13 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
     const card = [...columns.querySelectorAll<HTMLElement>('.tf-card')].find(
       (element) => element.dataset.chatId === chatId || element.dataset.cardId === chatId,
     )
-    card?.focus()
-    return Boolean(card)
+    if (card) {
+      card.focus()
+      return true
+    }
+    // The card may be gone after a repaint; keep focus in the top bar instead of leaving it on body.
+    orchestratorPill.focus()
+    return true
   },
 })
 
@@ -2176,13 +2182,26 @@ columns.addEventListener('drop', (event) => {
 /* ------------------------------------------------------------------ events */
 
 function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
-  const focusable = [...container.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter(
+  const focusable = [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
     (element) => element.offsetParent !== null,
   )
   if (focusable.length === 0) return
   const active = document.activeElement as HTMLElement | null
+  const activeInside = active ? container.contains(active) : false
   const activeIndex = active ? focusable.indexOf(active) : -1
-  const targetIndex = focusTrapTarget(activeIndex, focusable.length, event.shiftKey)
+  // The dialog shell itself has tabindex="-1" and is not in the focusable list; treat it like an
+  // outside focus so Shift+Tab/Tab land on last/first instead of escaping to the aria-hidden board.
+  const activeIsShell = Boolean(active && (active === container || (activeInside && active.getAttribute('tabindex') === '-1')))
+  let targetIndex: number | null
+  if (activeIsShell || !activeInside) {
+    targetIndex = focusTrapTarget(-1, focusable.length, event.shiftKey)
+  } else if (activeIndex >= 0) {
+    targetIndex = focusTrapTarget(activeIndex, focusable.length, event.shiftKey)
+  } else {
+    // Focus is on an interactive node this trap does not enumerate (e.g. a rendered Markdown
+    // element): let the browser move naturally instead of forcing it back to the first control.
+    targetIndex = null
+  }
   if (targetIndex !== null) {
     event.preventDefault()
     focusable[targetIndex]?.focus()

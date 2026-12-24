@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeParticipants, dedupeActiveWorkers, focusTrapTarget, workerFocusPlan } from '../src/ui/format.ts'
+import { activeParticipants, dedupeActiveWorkers, FOCUSABLE_SELECTOR, focusTrapTarget, workerFocusPlan } from '../src/ui/format.ts'
 import {
   buildNeedsYouAnswers,
   cycleNeedsYouIndex,
@@ -12,6 +12,7 @@ import {
   needsYouSubmitLabel,
   contextMatchesItem,
   mergeNeedsYouItemList,
+  resolveContextItemIndex,
   mountNeedsYouDrawer,
   toggleNeedsYouOption,
 } from '../src/ui/drawer.ts'
@@ -132,11 +133,44 @@ test('a full multi-item response replaces the list and drops already-answered it
   assert.equal(merged[0]?.title, '保留（更新）')
 })
 
+test('a single authoritative item with a new identity replaces stale pager entries', () => {
+  const previous = [
+    { itemNumber: 1, itemVersion: 1, decisionId: 'd1', title: '已拍板', ask: '问一' },
+    { itemNumber: 2, itemVersion: 1, decisionId: 'd2', title: '旧待拍板', ask: '问二' },
+  ]
+  const merged = mergeNeedsYouItemList(previous, context({
+    items: [{ itemNumber: 3, itemVersion: 1, decisionId: 'd3', title: '唯一剩余', ask: '问三' }],
+  }))
+  assert.deepEqual(merged.map((entry) => entry.decisionId), ['d3'], 'an unmatched single item is authoritative, not appended')
+})
+
 test('contextMatchesItem rejects a cached explanation from another item', () => {
   const item = { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: '新条目', ask: '新问题' }
   assert.equal(contextMatchesItem(context(), item), false)
   assert.equal(contextMatchesItem(context({ itemNumber: 406, decisionId: 'dec-406' }), item), true)
   assert.equal(contextMatchesItem(null, item), false)
+  assert.equal(
+    contextMatchesItem(context({ itemNumber: undefined, decisionId: undefined }), { itemNumber: 406, decisionId: 'dec-406', title: 'x', ask: 'x' }),
+    false,
+    'a context lacking identity cannot satisfy an item that has one',
+  )
+  assert.equal(contextMatchesItem(context({ itemNumber: 406 }), { itemNumber: 406, title: 'x', ask: 'x' }), true)
+})
+
+test('resolveContextItemIndex follows the fetched identity through an authoritative reorder', () => {
+  const items = [
+    { itemNumber: 2, itemVersion: 2, decisionId: 'd2', title: '第二条', ask: '问二' },
+    { itemNumber: 3, itemVersion: 1, decisionId: 'd3', title: '第三条', ask: '问三' },
+  ]
+  assert.equal(resolveContextItemIndex(items, context({ itemNumber: 2, decisionId: 'd2' }), 1), 0)
+  assert.equal(resolveContextItemIndex(items, context({ itemNumber: 3, decisionId: 'd3' }), 0), 1)
+  assert.equal(resolveContextItemIndex(items, null, 5), 1, 'unknown context clamps the fallback')
+})
+
+test('the focusable selector includes rendered Markdown links and contenteditable nodes', () => {
+  assert.match(FOCUSABLE_SELECTOR, /a\[href\]/)
+  assert.match(FOCUSABLE_SELECTOR, /contenteditable/)
+  assert.match(FOCUSABLE_SELECTOR, /button:not\(:disabled\)/)
 })
 
 test('focusTrapTarget pulls a focus on the container shell back in by direction', () => {
