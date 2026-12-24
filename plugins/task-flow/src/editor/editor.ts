@@ -12,6 +12,7 @@ import {
   type CloseoutInspection,
   type FlowCardNode,
   type FlowCardStatus,
+  type FocusTarget,
   type LaneId,
   type ProjectOption,
   type Snapshot,
@@ -28,13 +29,17 @@ import {
 import { avatarHtml } from '../ui/avatar.ts'
 import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
 import { isSafeHttpUrl } from '../github-issues.ts'
-import { mountSettingsDrawer } from '../ui/drawer.ts'
+import { mountNeedsYouDrawer, mountSettingsDrawer } from '../ui/drawer.ts'
 import { mountIssuesDrawer } from '../ui/issues-drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
+  activeParticipants,
   escapeHtml,
+  FOCUSABLE_SELECTOR,
   botOptionsHtml,
+  dedupeActiveWorkers,
   flowStatusMeta,
+  trapFocusTargetElement,
   formatDuration,
   itemStatusLabel,
   laneDotClass,
@@ -42,6 +47,7 @@ import {
   projectOptionsHtml,
   resolveTodoProject,
   todoClock,
+  workerFocusPlan,
   workerLabel,
   workerLine,
 } from '../ui/format.ts'
@@ -90,6 +96,7 @@ const modalRoot = must('modal-root')
 const todoModalRoot = must('todo-modal-root')
 const drawerRoot = must('drawer-root')
 const watchdogRoot = must('watchdog-drawer-root')
+const needsYouRoot = must('needs-you-drawer-root')
 const watchdogPill = must<HTMLButtonElement>('watchdog-pill')
 const githubIssuesButton = must<HTMLButtonElement>('github-issues')
 const issuesDrawerRoot = must('issues-drawer-root')
@@ -160,8 +167,6 @@ const retryingCloseCards = new Set<string>()
 let doneVisibleLimit = DONE_PAGE_SIZE
 /** Downstream branches the person expanded; survives the 15s poll because it is module state. */
 const expandedBranches = new Set<string>()
-/** Per-card「已交付」fold state, keyed by cardId so it too survives polling. */
-const expandedDelivered = new Set<string>()
 /**
  * The card a click just revealed, so its highlight is immediate and independent of the snapshot. A
  * snapshot that reports an active conversation takes over again (see `adoptSnapshot`).
@@ -250,6 +255,31 @@ const issuesDrawer = mountIssuesDrawer(issuesDrawerRoot, {
   onToast: (message, action, ms) => {
     if (action) showActionToast(message, action.label, action.onClick, ms ?? 5000)
     else showToast(message, ms ?? 3000)
+  },
+})
+
+// The「待你确认」card opens this wide (600px) review drawer instead of jumping away, so the person can
+// read the full pre-decision explanation and submit the decision without leaving the board.
+const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
+  botIdForChat,
+  onJump: (chatId, botId) => {
+    void openChat(chatId, botId ?? null)
+  },
+  onLockChange: handleOverlayLockChange,
+  onToast: (message) => showToast(message),
+  onSubmitted: () => void load(true),
+  onClosed: (chatId) => {
+    // Re-find the card after any deferred repaint: the node that opened the drawer may be replaced.
+    const card = [...columns.querySelectorAll<HTMLElement>('.tf-card')].find(
+      (element) => element.dataset.chatId === chatId || element.dataset.cardId === chatId,
+    )
+    if (card) {
+      card.focus()
+      return true
+    }
+    // The card may be gone after a repaint; keep focus in the top bar instead of leaving it on body.
+    orchestratorPill.focus()
+    return true
   },
 })
 
@@ -441,49 +471,107 @@ function phaseClock(card: BoardCard): { text: string; tone: string } {
 /** The 1:N participant face group: three faces stay flat, the rest collapse into a「+N」chip, so a
  * five-or-more-bot card can never push its secondary row past the card's right edge. */
 function participantAvatars(card: BoardCard): string {
-  if (card.participants.length === 0) return ''
-  const { shown, hidden } = participantFaceSplit(card.participants)
+  // Only unresolved active branches get a face. Delivered branches are gone entirely (no grey
+  // avatars, no「已交付」fold); a fully delivered card therefore shows a clean main card only.
+  const participants = activeParticipants(card.participants)
+  if (participants.length === 0) return ''
+  const { shown, hidden } = participantFaceSplit(participants)
   const faces = shown
     .map(
       (participant) =>
-        `<span class="tf-participant-avatar${participant.isDelivered ? ' is-delivered' : ''}" title="${escapeHtml(participant.botName)}">${avatarHtml(participant.avatar, 'sm')}</span>`,
+        `<span class="tf-participant-avatar" title="${escapeHtml(participant.botName)}">${avatarHtml(participant.avatar, 'sm')}</span>`,
     )
     .join('')
-  // The chip names every participant, so nothing is lost when four or more faces fold away.
-  const names = card.participants.map((participant) => participant.botName).join('、')
+  // The chip names every active participant, so nothing is lost when four or more faces fold away.
+  const names = participants.map((participant) => participant.botName).join('、')
   const overflow =
     hidden.length > 0
-      ? `<span class="tf-orch-avatars__more" title="${escapeHtml(`${card.participants.length} 个下游 Bot：${names}`)}">+${hidden.length}</span>`
+      ? `<span class="tf-orch-avatars__more" title="${escapeHtml(`${participants.length} 个下游 Bot：${names}`)}">+${hidden.length}</span>`
       : ''
-  return `<span class="tf-orch-avatars" aria-label="下游 Bot（共 ${card.participants.length} 个）">${faces}${overflow}</span>`
+  return `<span class="tf-orch-avatars" aria-label="下游 Bot（共 ${participants.length} 个）">${faces}${overflow}</span>`
 }
 
-/** The expanded detail of one active branch: full activity, worktree, workers and「查看现场」. */
+/** One worker row on a branch: its state dot, task title, elapsed time, owner tag and「直达 ↗」. */
+type BranchWorkerRow = {
+  dispatchId: string
+  focusNodeId: string
+  title: string
+  state: 'working' | 'waiting' | 'blocked'
+  elapsedMs: number
+  ownerBotName?: string
+  focusTarget: {
+    kind: 'worker' | 'chat'
+    chatId?: string
+    terminalId?: string
+    botId?: string
+    botName?: string
+    workspaceId?: string
+  }
+}
+
+/**
+ * The active workers under one branch. Prefers the subtree-deduped `activeWorkers[]` the backend ships;
+ * older snapshots that only carry `embeddedNodes` fall back to those worker nodes, so a stale payload
+ * still lists something clickable.
+ */
+function branchWorkerRows(card: BoardCard, participant: CardParticipant): BranchWorkerRow[] {
+  const summaries = dedupeActiveWorkers(participant.activeWorkers)
+  if (summaries.length > 0) {
+    return summaries.map((worker) => ({
+      dispatchId: worker.dispatchId,
+      focusNodeId: `worker:${worker.dispatchId}`,
+      title: worker.title,
+      state: worker.state === 'waiting' ? 'waiting' : 'working',
+      elapsedMs: worker.elapsedMs,
+      ownerBotName: worker.ownerBotName,
+      focusTarget: worker.focusTarget,
+    }))
+  }
+  return card.embeddedNodes
+    .filter(
+      (entry) =>
+        entry.kind === 'worker' &&
+        entry.parentNodeId === `session:${participant.chatId}` &&
+        (entry.status === 'working' || entry.status === 'waiting' || entry.status === 'blocked'),
+    )
+    .map((entry) => ({
+      dispatchId: entry.nodeId,
+      focusNodeId: entry.nodeId,
+      title: entry.title,
+      state: entry.status === 'blocked' ? ('blocked' as const) : entry.status === 'waiting' ? ('waiting' as const) : ('working' as const),
+      elapsedMs: entry.startedAt && entry.startedAt > 0 ? Date.now() - entry.startedAt : 0,
+      focusTarget: {
+        kind: entry.focusTarget.kind === 'chat' ? ('chat' as const) : ('worker' as const),
+        chatId: entry.focusTarget.chatId,
+        terminalId: entry.focusTarget.terminalId,
+        botId: entry.focusTarget.botId,
+        botName: entry.focusTarget.botName,
+        workspaceId: entry.focusTarget.workspaceId,
+      },
+    }))
+}
+
+function workerRowHtml(worker: BranchWorkerRow): string {
+  const dotTone = worker.state === 'blocked' ? 'tf-dot--danger' : 'tf-dot--working'
+  const breathe = worker.state === 'working' ? ' tf-pulse' : ''
+  const owner = worker.ownerBotName
+    ? `<span class="tf-branch__worker-owner" title="由 ${escapeHtml(worker.ownerBotName)} 派发">${escapeHtml(worker.ownerBotName)}</span>`
+    : ''
+  return `<div class="tf-branch__worker" data-dispatch-id="${escapeHtml(worker.dispatchId)}">
+    <span class="tf-branch__worker-dot ${dotTone}${breathe}" aria-hidden="true"></span>
+    <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(worker.title)}">${escapeHtml(worker.title)}</span>
+    <span class="tf-branch__worker-time">${escapeHtml(formatDuration(worker.elapsedMs))}</span>
+    ${owner}
+    <button class="tf-branch__worker-jump" type="button" data-action="open-worker" data-focus-kind="${escapeHtml(worker.focusTarget.kind ?? 'worker')}" data-chat-id="${escapeHtml(worker.focusTarget.chatId ?? '')}" data-bot-id="${escapeHtml(worker.focusTarget.botId ?? '')}" data-bot-name="${escapeHtml(worker.focusTarget.botName ?? '')}" data-workspace-id="${escapeHtml(worker.focusTarget.workspaceId ?? '')}" data-terminal-id="${escapeHtml(worker.focusTarget.terminalId ?? '')}" data-node-id="${escapeHtml(worker.focusNodeId)}" data-dispatch-id="${escapeHtml(worker.dispatchId)}">直达 ↗</button>
+  </div>`
+}
+
+/** The expanded detail of one active branch: full activity, worktree, deduped workers and「查看现场」. */
 function branchDetailHtml(card: BoardCard, participant: CardParticipant): string {
   if (!expandedBranches.has(participant.chatId)) return ''
   const node = participantNode(card, participant.chatId)
   const project = node ? [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ') : ''
-  const workers = card.embeddedNodes
-    .filter(
-      (entry) => entry.kind === 'worker' && entry.parentNodeId === `session:${participant.chatId}`,
-    )
-    .map((entry) => {
-      const meta = flowStatusMeta(entry.status)
-      const agentLine = [entry.agent, entry.model].filter((part): part is string => Boolean(part)).join(' · ')
-      const elapsed =
-        entry.startedAt && entry.startedAt > 0 ? formatDuration(Date.now() - entry.startedAt) : '—'
-      return `<div class="tf-branch__worker">
-        <div class="tf-branch__worker-row">
-          <span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>
-          <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</span>
-        </div>
-        <div class="tf-branch__worker-row">
-          ${agentLine ? `<span class="tf-branch__worker-meta tf-truncate" title="${escapeHtml(agentLine)}">${escapeHtml(agentLine)}</span>` : ''}
-          <span class="tf-branch__worker-time">${escapeHtml(elapsed)}</span>
-        </div>
-      </div>`
-    })
-    .join('')
+  const workers = branchWorkerRows(card, participant).map((worker) => workerRowHtml(worker)).join('')
   return `<div class="tf-branch__detail">
     <p class="tf-branch__detail-text">${escapeHtml(participant.activityText)}</p>
     ${project ? `<div class="tf-branch__detail-meta tf-mono-sm" title="${escapeHtml(project)}">${escapeHtml(project)}</div>` : ''}
@@ -496,9 +584,10 @@ function branchDetailHtml(card: BoardCard, participant: CardParticipant): string
 function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
   const expanded = expandedBranches.has(participant.chatId)
   const meta = flowStatusMeta(participant.status)
+  const workerCount = participant.activeWorkerCount ?? participant.subtreeActiveWorkerCount ?? 0
   const workers =
-    participant.activeWorkerCount > 0
-      ? `<span class="tf-branch__workers">${participant.activeWorkerCount} 个 Worker 运行中</span>`
+    workerCount > 0
+      ? `<span class="tf-branch__workers" title="${workerCount} 个活跃 Worker">${workerCount} 个 Worker</span>`
       : ''
   // The main card already says「待你确认」in its own badge and lane, so a downstream branch that
   // came back for a sign-off only keeps a compact dot; only live work and real faults keep a label.
@@ -515,37 +604,11 @@ function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
           ${status}
         </span>
         <span class="tf-branch__activity tf-truncate" title="${escapeHtml(participant.activityText)}">${escapeHtml(participant.activityText)}</span>
-        ${workers}
       </span>
+      ${workers}
       <span class="tf-branch__caret">${icon(expanded ? 'chevron-down' : 'chevron-right', 14)}</span>
     </button>
     ${branchDetailHtml(card, participant)}
-  </div>`
-}
-
-/** 4A: every delivered branch folds into one row「已交付：A、B ▸」that expands inline. */
-function deliveredRowHtml(card: BoardCard): string {
-  const delivered = card.participants.filter((participant) => participant.isDelivered)
-  if (delivered.length === 0) return ''
-  const expanded = expandedDelivered.has(card.cardId)
-  const names = delivered.map((participant) => participant.botName).join('、')
-  const list = expanded
-    ? delivered
-        .map(
-          (participant) => `<div class="tf-delivered__item">
-            ${avatarHtml(participant.avatar, 'sm')}
-            <span class="tf-delivered__name tf-truncate" title="${escapeHtml(participant.botName)}">${escapeHtml(participant.botName)}</span>
-            <span class="tf-delivered__activity tf-truncate" title="${escapeHtml(participant.activityText)}">${escapeHtml(participant.activityText)}</span>
-          </div>`,
-        )
-        .join('')
-    : ''
-  return `<div class="tf-delivered">
-    <button class="tf-delivered__row" type="button" data-action="toggle-delivered" data-card-id="${escapeHtml(card.cardId)}" aria-expanded="${expanded ? 'true' : 'false'}">
-      <span class="tf-delivered__text tf-truncate" title="已交付：${escapeHtml(names)}">已交付：${escapeHtml(names)}</span>
-      ${icon(expanded ? 'chevron-down' : 'chevron-right', 13)}
-    </button>
-    ${list ? `<div class="tf-delivered__list">${list}</div>` : ''}
   </div>`
 }
 
@@ -569,11 +632,9 @@ function orchidCardHtml(card: BoardCard): string {
         : card.lane === 'in_progress'
           ? 'working'
           : 'idle'
-  const branches = card.participants
-    .filter((participant) => !participant.isDelivered)
+  const branches = activeParticipants(card.participants)
     .map((participant) => branchRowHtml(card, participant))
     .join('')
-  const delivered = deliveredRowHtml(card)
   const cleanup = showsCleanupStrip(card.lane, card.cleanupState) ? cleanupStrip(card) : ''
   // A main card in「待你确认」says so itself, and only its still-open downstream branches keep a
   // compact「已回传」dot. A card in the finish-line transition says「收尾中」instead of「推进中」.
@@ -611,7 +672,6 @@ function orchidCardHtml(card: BoardCard): string {
     </div>
     <div class="tf-orch-activity tf-orch-activity--${activityTone}" title="${escapeHtml(activity)}">${escapeHtml(activity)}</div>
     ${branches ? `<div class="tf-branches">${branches}</div>` : ''}
-    ${delivered}
     ${cleanup}
     ${finish}
   </article>`
@@ -897,11 +957,13 @@ function renderColumns(): void {
     onboardingSignature = signature
     columns.innerHTML = `${unassignedColumn(visible)}${onboardingCardHtml()}`
     columnsMode = 'onboarding'
+    columns.classList.add('tf-columns--onboarding')
     hydrateBotAvatars(columns, fetchAvatar)
     return
   }
   onboardingSignature = null
   onboardingPick = null
+  columns.classList.remove('tf-columns--onboarding')
   renderBoardColumns()
 }
 
@@ -982,7 +1044,7 @@ function render(): void {
       dragging: draggingCardId !== null,
       overlayOpen: overlayOpenFor({
         modalOpen: Boolean(modal || todoModal),
-        drawerOpen: drawer.isOpen(),
+        drawerOpen: drawer.isOpen() || needsYouDrawer.isOpen(),
         watchdogDrawerOpen: watchdogDrawer.isOpen(),
         issuesDrawerOpen: issuesDrawer.isOpen(),
       }),
@@ -1002,6 +1064,7 @@ function render(): void {
   drawer.refresh()
   watchdogDrawer.refresh()
   issuesDrawer.refresh()
+  needsYouDrawer.refresh()
   githubIssuesButton.classList.toggle('is-active', issuesDrawer.isOpen())
 }
 
@@ -1044,7 +1107,7 @@ let lastBoardLocked = false
 /** One lock owner for every overlay: modals and both drawers all write through this single state. */
 function refreshBoardLock(): void {
   const locked = Boolean(
-    modal || todoModal || drawer.isOpen() || watchdogDrawer.isOpen() || issuesDrawer.isOpen(),
+    modal || todoModal || drawer.isOpen() || needsYouDrawer.isOpen() || watchdogDrawer.isOpen() || issuesDrawer.isOpen(),
   )
   if (locked === lastBoardLocked) return
   lastBoardLocked = locked
@@ -1065,7 +1128,7 @@ function flushDeferredColumns(): void {
       dragging: draggingCardId !== null,
       overlayOpen: overlayOpenFor({
         modalOpen: Boolean(modal || todoModal),
-        drawerOpen: drawer.isOpen(),
+        drawerOpen: drawer.isOpen() || needsYouDrawer.isOpen(),
         watchdogDrawerOpen: watchdogDrawer.isOpen(),
         issuesDrawerOpen: issuesDrawer.isOpen(),
       }),
@@ -1812,6 +1875,69 @@ function selectChatLocally(chatId: string): void {
   else if (columnsMode === 'board') renderBoardColumns()
 }
 
+/**
+ * Open a worker (or its owning chat) from a branch row without ever triggering the card jump.
+ * A worker focus target always names a terminal: `kind === 'worker'` or a `terminalId` focuses the
+ * worker node/terminal (`taskflow.focusNode`), and only a pure chat target opens the owning chat.
+ */
+function openWorkerFocus(target: {
+  kind: 'worker' | 'chat'
+  chatId?: string
+  botId?: string
+  botName?: string
+  workspaceId?: string
+  terminalId?: string
+  nodeId?: string
+  dispatchId?: string
+}): void {
+  const plan = workerFocusPlan(target)
+  // Fall back to the owning chat when the terminal plan has no usable identity; never fail silently.
+  if (!plan) {
+    if (target.chatId) openChat(target.chatId, target.botId ?? null)
+    else {
+      error = '无法定位 Worker 终端或所属会话，请刷新后重试'
+      renderError()
+    }
+    return
+  }
+  if (plan.method === 'focusNode') {
+    void orca.plugin
+      .request('taskflow.focusNode', { nodeId: plan.nodeId, focusTarget: plan.focusTarget })
+      .then((answer) => {
+        if (answer?.ok) return
+        // The runtime could not focus the terminal: fall back to the owning chat rather than no-op.
+        if (target.chatId) openChat(target.chatId, target.botId ?? null)
+        else {
+          error = `打开 Worker 失败：${answer?.message ?? '未知原因'}`
+          renderError()
+        }
+      })
+      .catch((failure: unknown) => {
+        if (target.chatId) {
+          openChat(target.chatId, target.botId ?? null)
+          return
+        }
+        error = `打开 Worker 失败：${failure instanceof Error ? failure.message : String(failure)}`
+        renderError()
+      })
+    return
+  }
+  void openChat(plan.chatId, plan.botId ?? null)
+}
+
+/** Card-body activation: the「待你确认」lane opens the wide review drawer; every other lane jumps. */
+function activateCard(card: BoardCard): void {
+  if (card.lane === 'needs_confirm') {
+    needsYouDrawer.open({
+      chatId: card.orchestratorChatId,
+      title: card.title,
+      summary: card.confirmSummary || card.activityText || card.subStatus,
+    })
+    return
+  }
+  openCard(card)
+}
+
 function openCard(card: BoardCard): void {
   // A double click on the same card must not fire two jumps: lock it and show a busy hint until it lands.
   if (openingCards.has(card.cardId)) return
@@ -2056,25 +2182,18 @@ columns.addEventListener('drop', (event) => {
 /* ------------------------------------------------------------------ events */
 
 function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
-  const focusable = [...container.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter(
-    (element) => element.offsetParent !== null,
-  )
-  if (focusable.length === 0) return
-  const first = focusable[0]!
-  const last = focusable[focusable.length - 1]!
   const active = document.activeElement as HTMLElement | null
-  if (event.shiftKey && (active === first || !container.contains(active))) {
+  const target = trapFocusTargetElement(container, active, FOCUSABLE_SELECTOR, event.shiftKey)
+  if (target) {
     event.preventDefault()
-    last.focus()
-  } else if (!event.shiftKey && active === last) {
-    event.preventDefault()
-    first.focus()
+    target.focus()
   }
 }
 
 document.addEventListener('click', (event) => {
   const target = event.target as HTMLElement | null
   if (target?.closest('#todo-modal-root')) return // handled by the todo modal's own listeners
+  if (target?.closest('#needs-you-drawer-root')) return // handled by the needs-you drawer's own listeners
 
   const actionElement = target?.closest<HTMLElement>('[data-action]')
   const action = actionElement?.dataset.action
@@ -2132,12 +2251,20 @@ document.addEventListener('click', (event) => {
       renderColumns()
       return
     }
-    if (action === 'toggle-delivered') {
-      const cardId = actionElement?.dataset.cardId
-      if (!cardId) return
-      if (expandedDelivered.has(cardId)) expandedDelivered.delete(cardId)
-      else expandedDelivered.add(cardId)
-      renderColumns()
+    if (action === 'open-worker') {
+      // Never let a「直达 ↗」click also bubble into the card's own jump.
+      event.stopPropagation()
+      const kind = actionElement?.dataset.focusKind === 'chat' ? 'chat' : 'worker'
+      openWorkerFocus({
+        kind,
+        chatId: actionElement?.dataset.chatId || undefined,
+        botId: actionElement?.dataset.botId || undefined,
+        terminalId: actionElement?.dataset.terminalId || undefined,
+        nodeId: actionElement?.dataset.nodeId || undefined,
+        dispatchId: actionElement?.dataset.dispatchId || undefined,
+        botName: actionElement?.dataset.botName || undefined,
+        workspaceId: actionElement?.dataset.workspaceId || undefined,
+      })
       return
     }
     if (action === 'focus-chat') {
@@ -2220,7 +2347,7 @@ document.addEventListener('click', (event) => {
   if (card && !target?.closest('button')) {
     const cardId = card.dataset.cardId
     const found = snapshot?.cards.find((candidate) => candidate.cardId === cardId)
-    if (found && !found.todo) openCard(found)
+    if (found && !found.todo) activateCard(found)
   }
 })
 
@@ -2254,6 +2381,20 @@ document.addEventListener('keydown', (event) => {
     }
     return
   }
+  if (needsYouDrawer.isOpen()) {
+    // The review drawer owns Escape and focus while it is open, so the board's card shortcuts and
+    // Enter/space activation can never fire underneath it.
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      needsYouDrawer.close()
+      return
+    }
+    if (event.key === 'Tab') {
+      trapFocus(needsYouRoot, event)
+      return
+    }
+    return
+  }
   if (event.key !== 'Enter' && event.key !== ' ') return
   // A key pressed inside a card's own button/input must activate that control, not open the card.
   if ((event.target as HTMLElement | null)?.closest('button, input, textarea, select, a')) return
@@ -2261,7 +2402,7 @@ document.addEventListener('keydown', (event) => {
   if (!card) return
   event.preventDefault()
   const found = snapshot?.cards.find((candidate) => candidate.cardId === card.dataset.cardId)
-  if (found && !found.todo) openCard(found)
+  if (found && !found.todo) activateCard(found)
 })
 
 // Todo modal interactions: it lives outside the board, so it gets its own delegated listeners.

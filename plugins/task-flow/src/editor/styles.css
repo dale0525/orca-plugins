@@ -313,23 +313,48 @@ body {
 }
 
 .tf-columns {
+  /* R2: every lane keeps a fixed width and the board scrolls horizontally instead of shrinking a
+     right-hand column into vertical single characters.「推进中」is 340px so an expanded worker title
+     stays readable. */
+  display: flex;
+  gap: 12px;
+  width: max-content;
+  min-width: 100%;
+  height: 100%;
+}
+
+/* The first-run screen is not five lanes: restore a grid so「待办」keeps one column and the
+   onboarding card spans the other four. */
+.tf-columns--onboarding {
   display: grid;
   grid-template-columns: repeat(5, minmax(232px, 1fr));
-  gap: 12px;
-  height: 100%;
+  width: auto;
   min-width: 0;
+}
+
+.tf-columns--onboarding .tf-column {
+  width: auto;
 }
 
 .tf-column {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
+  width: 280px;
   height: 100%;
   min-height: 0;
-  min-width: 0;
   background: var(--tf-lane);
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-md);
   overflow: hidden;
+}
+
+.tf-column[data-lane="unassigned"] {
+  width: 260px;
+}
+
+.tf-column[data-lane="in_progress"] {
+  width: 340px;
 }
 
 .tf-column.is-drop-target {
@@ -2087,4 +2112,748 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
 
 .tf-orch-issue:hover {
   background: color-mix(in srgb, var(--tf-accent) 22%, transparent);
+}
+
+/* ---------------------------------------------------------------- v0.9.0 · worker rows & jump */
+
+/* One active worker under an expanded bot branch: a state dot, a single-line title that ellipsizes,
+   the owner tag (only when a downstream bot dispatched it), the elapsed time and a ≥26px「直达 ↗」. */
+.tf-branch__workers {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-secondary);
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+
+.tf-branch__detail {
+  gap: 4px;
+}
+
+.tf-branch__worker {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-canvas);
+}
+
+.tf-branch__worker-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.tf-branch__worker-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--tf-text);
+  font-family: var(--tf-font-sans);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-branch__worker-owner,
+.tf-branch__worker-time {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--tf-text-muted);
+}
+
+.tf-branch__worker-owner {
+  padding: 0 4px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface-raised);
+}
+
+/* Reset the legacy two-line worker row's time rule: the time now sits right after the title. */
+.tf-branch__worker-time {
+  margin-left: 0;
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+/* The hit target is 26px tall with 0 8px padding, so a long title never squeezes it. */
+.tf-branch__worker-jump {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.tf-branch__worker-jump:hover {
+  background: var(--tf-hover);
+  border-color: var(--tf-accent-line);
+}
+
+.tf-branch__worker-jump:focus-visible {
+  outline: 2px solid var(--tf-accent);
+  outline-offset: 2px;
+}
+
+/* ---------------------------------------------------------------- v0.9.0 · wide needs-you drawer */
+
+#needs-you-drawer-root {
+  position: fixed;
+  inset: 0;
+  z-index: 82;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.tf-ny-backdrop {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--tf-canvas) 70%, transparent);
+}
+
+/* 600px wide, clamped on small viewports, with the reading area (~58%) scrolling independently. */
+.tf-ny-drawer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 600px;
+  max-width: calc(100vw - 48px);
+  height: 100%;
+  min-height: 0;
+  background: var(--tf-surface);
+  border-left: 1px solid var(--tf-border);
+  box-shadow: -8px 0 24px color-mix(in srgb, #000 22%, transparent);
+}
+
+.tf-ny-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+}
+
+.tf-ny-head__main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tf-ny-title {
+  margin: 0;
+  min-width: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--tf-text);
+}
+
+.tf-ny-pager {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--tf-text-muted);
+}
+
+.tf-ny-pager__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  background: transparent;
+  color: var(--tf-text);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tf-ny-pager__btn:hover {
+  background: var(--tf-hover);
+}
+
+.tf-ny-pager__count {
+  padding: 0 6px;
+  border-left: 1px solid var(--tf-border);
+  border-right: 1px solid var(--tf-border);
+  color: var(--tf-text);
+}
+
+.tf-ny-head__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.tf-ny-jump {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tf-ny-jump:hover {
+  background: var(--tf-hover);
+}
+
+.tf-ny-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--tf-r-xs);
+  background: transparent;
+  color: var(--tf-text-muted);
+  cursor: pointer;
+}
+
+.tf-ny-close:hover {
+  background: var(--tf-hover);
+  color: var(--tf-text);
+}
+
+/* Upper reading area: independent scroll at ~58% of the drawer. */
+.tf-ny-read {
+  flex: 0 0 58%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 20px 16px;
+  background: var(--tf-surface);
+}
+
+.tf-ny-source {
+  display: inline-flex;
+  gap: 2px;
+  margin-bottom: 12px;
+  padding: 2px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+}
+
+.tf-ny-source__tab {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--tf-r-xs);
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tf-ny-source__tab.is-active {
+  border-color: var(--tf-border);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+}
+
+.tf-ny-loading,
+.tf-ny-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tf-ny-fallback,
+.tf-ny-conflict,
+.tf-ny-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--tf-danger-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-ny-fallback__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tf-ny-fallback__summary {
+  margin: 0;
+  color: var(--tf-text);
+}
+
+.tf-ny-retry {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tf-ny-more {
+  padding-top: 8px;
+}
+
+.tf-ny-more__btn {
+  border: 0;
+  background: transparent;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+  cursor: pointer;
+}
+
+.tf-ny-more__btn:hover {
+  color: var(--tf-text);
+}
+
+/* Lower sticky decision area: 1px top divider, its own scroll and a fixed footer. */
+.tf-ny-decide {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  border-top: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+  padding: 12px 20px 14px;
+}
+
+.tf-ny-decide--empty {
+  justify-content: center;
+}
+
+.tf-ny-decide__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.tf-ny-question__title {
+  margin: 0 0 4px;
+  color: var(--tf-text);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.tf-ny-question__gist {
+  margin: 0 0 10px;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-ny-decision + .tf-ny-decision {
+  margin-top: 10px;
+}
+
+.tf-ny-decision__question {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.tf-ny-decision__hint {
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.tf-ny-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tf-ny-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.tf-ny-option:hover {
+  border-color: var(--tf-accent-line);
+}
+
+.tf-ny-option.is-selected {
+  border-color: var(--tf-accent);
+  background: var(--tf-accent-soft);
+}
+
+.tf-ny-option__input {
+  margin: 2px 0 0;
+  flex: 0 0 auto;
+  accent-color: var(--tf-accent);
+}
+
+.tf-ny-option__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tf-ny-option__label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.tf-ny-option__badge {
+  padding: 0 5px;
+  border: 1px solid var(--tf-confirm-line);
+  border-radius: var(--tf-r-full);
+  background: var(--tf-confirm-soft);
+  color: var(--tf-confirm);
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 500;
+}
+
+.tf-ny-option__detail {
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.tf-ny-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.tf-ny-note__label {
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-ny-note__input {
+  width: 100%;
+  min-height: 52px;
+  padding: 7px 9px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface);
+  color: var(--tf-text);
+  font-family: var(--tf-font-sans);
+  font-size: 12px;
+  line-height: 16px;
+  resize: none;
+}
+
+.tf-ny-note__input:focus {
+  outline: none;
+  border-color: var(--tf-accent);
+}
+
+.tf-ny-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: 0 0 auto;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-ny-foot__hint {
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-ny-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 34px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tf-ny-submit:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.tf-ny-submit:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.tf-ny-submit:focus-visible,
+.tf-ny-jump:focus-visible,
+.tf-ny-close:focus-visible,
+.tf-ny-source__tab:focus-visible,
+.tf-ny-pager__btn:focus-visible,
+.tf-ny-retry:focus-visible {
+  outline: 2px solid var(--tf-accent);
+  outline-offset: 2px;
+}
+
+.tf-ny-conflict {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.tf-ny-error {
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+/* ---------------------------------------------------------------- v0.9.0 · desktop Markdown */
+
+.tf-ny-md .md-body {
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+
+.tf-ny-md .md-p {
+  margin: 0 0 10px;
+}
+
+.tf-ny-md .md-h {
+  margin: 14px 0 8px;
+  color: var(--tf-text);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.tf-ny-md .md-h1 { font-size: 18px; }
+.tf-ny-md .md-h2 { font-size: 16px; }
+.tf-ny-md .md-h3 { font-size: 15px; }
+.tf-ny-md .md-h4 { font-size: 13px; }
+
+.tf-ny-md .md-ul,
+.tf-ny-md .md-oll {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.tf-ny-md .md-li {
+  margin: 2px 0;
+}
+
+.tf-ny-md .md-link {
+  color: var(--tf-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tf-ny-md .md-quote {
+  margin: 10px 0;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--tf-accent);
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.tf-ny-md .md-hr {
+  margin: 14px 0;
+  border: 0;
+  border-top: 1px solid var(--tf-border);
+}
+
+.tf-ny-md .md-code-inline {
+  padding: 1px 5px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-lane);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+/* Code blocks and tables scroll horizontally inside the 600px drawer and never blow it out. */
+.tf-ny-md .md-codeblock {
+  margin: 10px 0;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.tf-ny-md .md-code-lang {
+  display: inline-block;
+  padding: 4px 8px;
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+}
+
+.tf-ny-md .md-pre {
+  margin: 0;
+  padding: 0 10px 10px;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.tf-ny-md .md-code {
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--tf-text);
+  white-space: pre;
+}
+
+.tf-ny-md .md-table-wrap {
+  margin: 10px 0;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.tf-ny-md .md-table {
+  width: 100%;
+  min-width: 420px;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-ny-md .md-table th,
+.tf-ny-md .md-table td {
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--tf-border);
+  border-right: 1px solid var(--tf-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.tf-ny-md .md-table th:last-child,
+.tf-ny-md .md-table td:last-child {
+  border-right: 0;
+}
+
+.tf-ny-md .md-table thead th {
+  background: var(--tf-lane);
+  color: var(--tf-text);
+  font-weight: 600;
+}
+
+.tf-ny-md .md-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.tf-ny-md .md-task {
+  display: inline-block;
+  min-width: 12px;
+}
+
+/* First-run grid: a 260px lane would exceed its ~246px track at 1280px, so let the todo lane fill
+   the grid cell instead of keeping the board's fixed width. */
+.tf-columns--onboarding .tf-column[data-lane="unassigned"] {
+  width: auto;
+}
+
+/* Non-blocking read error: keep the already-loaded explanation visible above this strip. */
+.tf-ny-read-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--tf-danger-line);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+  font-size: 12px;
+  line-height: 16px;
 }

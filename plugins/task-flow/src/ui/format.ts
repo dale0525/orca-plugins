@@ -1,6 +1,14 @@
 // Small, pure presentation helpers shared by the full-width board's surfaces. Every string here is
 // derived from the snapshot alone, so every card words the same state the same way.
-import type { FlowCardStatus, LaneId, ProjectOption, TodoProjectBinding, WorkerNode } from '../protocol.ts'
+import type {
+  FlowCardStatus,
+  FocusTarget,
+  LaneId,
+  ProjectOption,
+  TodoProjectBinding,
+  WorkerNode,
+  WorkerSummary,
+} from '../protocol.ts'
 
 export function escapeHtml(value: string): string {
   return value
@@ -115,7 +123,9 @@ export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
       return { label: '推进中', tone: 'working', breathe: true }
     case 'planned':
     case 'idle':
-      return { label: '本轮已交付', tone: 'planned', breathe: false }
+      // A planned/idle branch has not delivered anything this round; calling it「已交付」was the
+      // misleading 4A label.「待命」says the truth and keeps the delivered fold gone entirely.
+      return { label: '待命', tone: 'planned', breathe: false }
     case 'needs_you':
       return { label: '等你拍板', tone: 'confirm', breathe: false }
     case 'blocked':
@@ -126,15 +136,146 @@ export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
     case 'done':
       return { label: '已完成', tone: 'success', breathe: false }
     default:
-      return { label: '本轮已交付', tone: 'planned', breathe: false }
+      return { label: '待命', tone: 'planned', breathe: false }
   }
 }
 
 /** How many downstream faces the main card's secondary row lays flat before collapsing into「+N」. */
 export const PARTICIPANT_FACE_LIMIT = 3
 
-/** The only three fields the face ordering needs, so a full `CardParticipant` fits as-is. */
-type FaceCandidate = { status: FlowCardStatus; isActiveFocus?: boolean; isDelivered?: boolean }
+/** The statuses that count as a live, unresolved branch on a main card. */
+const ACTIVE_FLOW_STATUSES = new Set<FlowCardStatus>(['working', 'waiting', 'blocked', 'failed', 'needs_you'])
+
+/** True only for the three active states the clean main card keeps (推进中 / 异常阻塞 / 等你拍板). */
+export function isActiveFlowStatus(status: FlowCardStatus): boolean {
+  return ACTIVE_FLOW_STATUSES.has(status)
+}
+
+/**
+ * The participants a clean main card still shows: unresolved active branches only. A delivered
+ * branch (or a planned/idle one) is never rendered — no grey face, no「已交付」fold, no empty row.
+ */
+export function activeParticipants<T extends { status: FlowCardStatus; isDelivered?: boolean }>(
+  participants: readonly T[],
+): T[] {
+  return participants.filter((participant) => !participant.isDelivered && isActiveFlowStatus(participant.status))
+}
+
+/**
+ * The de-duplicated active-worker list for a bot subtree. The same dispatchId may reach the board
+ * through more than one branch level; it must count and render exactly once.
+ */
+export function dedupeActiveWorkers(workers: readonly WorkerSummary[] | null | undefined): WorkerSummary[] {
+  const seen = new Set<string>()
+  const result: WorkerSummary[] = []
+  for (const worker of workers ?? []) {
+    const dispatchId = worker?.dispatchId?.trim()
+    if (!dispatchId || seen.has(dispatchId)) continue
+    seen.add(dispatchId)
+    result.push(worker)
+  }
+  return result
+}
+
+/** The focus fields a worker row carries, all directly from `WorkerSummary.focusTarget`. */
+export type WorkerFocusInput = {
+  kind: 'worker' | 'chat'
+  chatId?: string
+  botId?: string
+  botName?: string
+  workspaceId?: string
+  terminalId?: string
+  /** The flow node id (`worker:<dispatchId>`) when known. */
+  nodeId?: string
+  dispatchId?: string
+}
+
+export type WorkerFocusPlan =
+  | { method: 'focusNode'; nodeId: string; focusTarget: FocusTarget }
+  | { method: 'openNode'; chatId: string; botId?: string }
+
+/**
+ * The exact jump a「直达 ↗」must make. A worker target is a terminal, never its owning bot chat: when
+ * `kind === 'worker'` (or a terminal id exists) the plan focuses the worker node/terminal; only a
+ * pure chat target falls back to `openNode(chatId)`. Returning null means there is nothing to open.
+ */
+export function workerFocusPlan(target: WorkerFocusInput): WorkerFocusPlan | null {
+  if (target.terminalId || target.kind === 'worker') {
+    const nodeId = target.nodeId || (target.dispatchId ? `worker:${target.dispatchId}` : '')
+    // Without a node/terminal/chat there is nothing to focus: fall through to the chat fallback.
+    if (nodeId || target.terminalId || target.chatId) {
+      const focusTarget: FocusTarget = {
+        kind: 'worker',
+        ...(target.chatId ? { chatId: target.chatId } : {}),
+        ...(target.botId ? { botId: target.botId } : {}),
+        ...(target.botName ? { botName: target.botName } : {}),
+        ...(target.terminalId ? { terminalId: target.terminalId } : {}),
+        ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+      }
+      return { method: 'focusNode', nodeId, focusTarget }
+    }
+  }
+  if (target.chatId) return { method: 'openNode', chatId: target.chatId, ...(target.botId ? { botId: target.botId } : {}) }
+  return null
+}
+
+/**
+ * Every element that can hold Tab focus inside a modal/drawer. Markdown links and contenteditable
+ * nodes are included so Tab can reach the rendered explanation and continue to the options/submit.
+ */
+export const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
+
+/**
+ * Where a Tab/Shift+Tab must land inside a modal/drawer. `activeIndex < 0` covers a focus that sits
+ * on the container shell itself or anywhere outside it: such a focus is pulled to first/last by
+ * direction. Returns null when the browser should perform its normal move (or there is nothing to
+ * focus). Pure so the focus-trap edge cases are unit-testable without a DOM.
+ */
+export function focusTrapTarget(activeIndex: number, count: number, shift: boolean): number | null {
+  if (!Number.isInteger(count) || count <= 0) return null
+  if (!Number.isInteger(activeIndex) || activeIndex < 0 || activeIndex >= count) {
+    return shift ? count - 1 : 0
+  }
+  if (shift && activeIndex === 0) return count - 1
+  if (!shift && activeIndex === count - 1) return 0
+  return null
+}
+
+/**
+ * The element a Tab/Shift+Tab keydown must move focus to inside a dialog container, or null when the
+ * browser should perform its normal focus move. Links and contenteditable nodes are part of the
+ * focusable set, and a focus on the dialog shell/outside is pulled to last/first by direction.
+ */
+export function trapFocusTargetElement(
+  container: ParentNode & { contains(node: Node | null): boolean },
+  active: HTMLElement | null,
+  selector: string,
+  shift: boolean,
+): HTMLElement | null {
+  const focusable = [...container.querySelectorAll<HTMLElement>(selector)].filter(
+    (element) => element.offsetParent !== null,
+  )
+  if (focusable.length === 0) return null
+  const activeInside = active ? container.contains(active) : false
+  const activeIndex = active ? focusable.indexOf(active) : -1
+  const activeIsShell = Boolean(
+    active && (active === container || (activeInside && active.getAttribute('tabindex') === '-1')),
+  )
+  let targetIndex: number | null
+  if (activeIsShell || !activeInside) {
+    targetIndex = focusTrapTarget(-1, focusable.length, shift)
+  } else if (activeIndex >= 0) {
+    targetIndex = focusTrapTarget(activeIndex, focusable.length, shift)
+  } else {
+    // Focus is on an interactive node this trap does not enumerate: let the browser move naturally.
+    targetIndex = null
+  }
+  return targetIndex === null ? null : focusable[targetIndex] ?? null
+}
+
+/** The only fields the face ordering needs, so a full `CardParticipant` fits as-is. */
+type FaceCandidate = { status: FlowCardStatus; isActiveFocus?: boolean }
 
 /**
  * The 1:N face order for the main card's secondary row: the focused branch first, then the ones that
@@ -150,7 +291,7 @@ export function participantFaceSplit<T extends FaceCandidate>(
     if (participant.isActiveFocus) return 0
     if (participant.status === 'needs_you' || participant.status === 'blocked' || participant.status === 'failed') return 1
     if (participant.status === 'working' || participant.status === 'waiting') return 2
-    return participant.isDelivered ? 4 : 3
+    return 3
   }
   const ordered = participants
     .map((participant, index) => ({ participant, index, rank: tier(participant) }))
