@@ -1462,7 +1462,7 @@ export type WorkerTranscriptResponse = {
   truncated: boolean
 }
 
-/**
+/*
  * The raw bot-avatar byte endpoint.
  *
  * Contract: `GET /api/avatar/:botId?v=<fingerprint>` returns raw `image/*` bytes with
@@ -1470,7 +1470,15 @@ export type WorkerTranscriptResponse = {
  * only ever carries the lightweight {@link BotAvatarRef} — image bytes (or base64) are NEVER inlined.
  * Desktop pulls the same bytes via `taskflow.getAvatar`.
  */
-/* The block above documents the endpoint; it is not a declaration of its own. */
+
+/*
+ * 共享 Markdown 渲染器冻结约定（跨端唯一，Issue #27 item 8）
+ *
+ * `plugins/task-flow/src/mobile/markdown.js` 冻结为跨端唯一的安全 Markdown 渲染器：纯 JS、零依赖、
+ * 先转义后组装（escape-then-assemble）、仅放行 http/https/mailto 协议、XSS fail-closed。
+ * 桌面 `editor/` 必须通过 `import '../mobile/markdown.js'` 只读复用该文件，**不迁移、不复制**，
+ * 以避免双端渲染逻辑分叉；明暗主题与双端样式各自独立维护，不进此模块。
+ */
 
 declare module 'orca' {
   interface PluginRequests {

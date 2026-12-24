@@ -38,11 +38,11 @@ const AVATAR_PNG = Buffer.from(
 // only extend those mock modules, so this router never needs to change.
 function matchApiRoute(pathname) {
   let m = /^\/api\/avatar\/([^/]+)$/.exec(pathname)
-  if (m) return { kind: 'avatar', botId: decodeURIComponent(m[1]) }
+  if (m) return { kind: 'avatar', botId: m[1] }
   m = /^\/api\/worker\/([^/]+)\/transcript$/.exec(pathname)
-  if (m) return { kind: 'workerTranscript', dispatchId: decodeURIComponent(m[1]) }
+  if (m) return { kind: 'workerTranscript', dispatchId: m[1] }
   m = /^\/api\/chat\/([^/]+)\/needs-you-context$/.exec(pathname)
-  if (m) return { kind: 'needsYouContext', chatId: decodeURIComponent(m[1]) }
+  if (m) return { kind: 'needsYouContext', chatId: m[1] }
   return null
 }
 
@@ -300,7 +300,7 @@ const server = createServer(async (request, response) => {
       if (apiRoute.kind === 'avatar') {
         response.writeHead(200, {
           'content-type': 'image/png',
-          etag: `"fp-${apiRoute.botId}"`,
+          etag: `"fp-${encodeURIComponent(apiRoute.botId)}"`,
           'cache-control': 'public, max-age=31536000, immutable',
         })
         response.end(AVATAR_PNG)
