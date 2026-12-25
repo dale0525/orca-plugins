@@ -1277,10 +1277,15 @@ function cleanupStripHtml(card) {
     return `<div class="cleanup-strip is-running"><span class="cleanup-strip__text"><span class="dot dot--sm dot-accent tf-pulse"></span> 正在清理文件与分支…</span></div>`
   }
   if (cleanupState === 'cleaning') {
-    // x/y straight from the per-session items; without items, fall back to the plain sentence.
-    const items = Array.isArray(card.cleanupProgress && card.cleanupProgress.items) ? card.cleanupProgress.items : []
-    const total = items.length
-    const closed = items.filter((item) => item && item.state === 'closed').length
+    // P2-1: x/y from the accurate CleanupProgress.total/closed (items are capped at 20 and would
+    // distort the denominator); fall back to the per-item count only when those fields are missing.
+    const progress = card.cleanupProgress
+    const items = Array.isArray(progress && progress.items) ? progress.items : []
+    const total = typeof (progress && progress.total) === 'number' ? progress.total : items.length
+    const closed =
+      typeof (progress && progress.closed) === 'number'
+        ? progress.closed
+        : items.filter((item) => item && item.state === 'closed').length
     const text = total > 0 ? `正在关闭对话（已关 ${closed}/${total}）…` : '正在关闭对话…'
     return `<div class="cleanup-strip is-running" data-cleanup-kind="progress"><span class="cleanup-strip__text"><span class="dot dot--sm dot-accent tf-pulse"></span> ${esc(text)}</span></div>`
   }

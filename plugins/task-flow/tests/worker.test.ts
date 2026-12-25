@@ -127,6 +127,8 @@ type FakeState = {
   botListError: string | null
   /** Bot ids whose `bot item list` should fail (as a broken CLI would): their chats' items become「未知」. */
   itemsFailBots: string[]
+  /** Chat ids whose paged per-chat `bot item` probe should report unknown (a transient probe hiccup). */
+  itemsForChatUnknown: Set<string>
   /** Read-only probes that fail this round (empty list + probeFailures flag), like a real CLI hiccup. */
   workerListFails: boolean
   inboxFails: boolean
@@ -247,6 +249,7 @@ function state(): FakeState {
     pollCalls: 0,
     chatsFetch: {},
     itemsFetch: {},
+    itemsForChatUnknown: new Set(),
     pollTimes: [],
     agentListCalls: 0,
     terminalLayoutCalls: 0,
@@ -303,8 +306,9 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async botItemsForChat(botId, chatId) {
       target.itemsFetch[botId] = (target.itemsFetch[botId] ?? 0) + 1
-      if (target.itemsFailBots.includes(botId)) return { ok: false, items: [], unknown: true }
       const wanted = chatId.replace(/^(?:orca_session_id:|session:|chat:)/i, '').toLowerCase()
+      if (target.itemsForChatUnknown.has(wanted)) return { ok: false, items: [], unknown: true }
+      if (target.itemsFailBots.includes(botId)) return { ok: false, items: [], unknown: true }
       const items = (target.itemsByBot[botId] ?? []).filter(
         (item) =>
           (item.chat?.id ?? '').replace(/^(?:orca_session_id:|session:|chat:)/i, '').toLowerCase() === wanted,
@@ -10316,6 +10320,117 @@ test('#40 P0-1 Watchdog 孤儿连续 3 轮同因硬拒后停止自动重试', as
     const fourth = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(closeCount(), 3, 'a paused orphan is never auto-retried on the 4th round')
     assert.equal(fourth.watchdog.counts.total, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('B1 孤儿连续硬拒在静默放过前复核最新就绪度：item 探针转 unknown 时不放过', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.workers[0]!.startedAt = NOW - 30 * 60 * 60 * 1000
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '执行任务',
+      lastActivityAt: NOW - 30 * 60 * 60 * 1000,
+      home: false,
+      closed: false,
+    },
+  ]
+  target.closeChatOutcomes['chat-pm'] = { status: 'refused', reason: 'An automation runs in it.' }
+  const clock = { value: Date.now() }
+  const { worker } = await mount(target, { now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const alertId = 'orphan_chat_or_item:orphan_downstream_chat:chat-pm'
+    const closeCount = (): number =>
+      target.closeChatsCalls.filter((call) => call.chatIds.includes('chat-pm')).length
+    for (let round = 1; round <= 2; round += 1) {
+      if (round > 1) clock.value += 16 * 60_000
+      await worker.request('taskflow.runWatchdogNow', {})
+    }
+    assert.equal(closeCount(), 2, 'two hard refusals bank the streak')
+    assert.equal(storedWatchdog(worker)[alertId]?.hardRefusalCount, 2)
+    assert.equal(storedWatchdog(worker)[alertId]?.legacyPausedAt, undefined)
+    // 3rd round: the paged per-chat item probe now fails (unknown) even though the snapshot still looks
+    // settled. The silent pass must NOT happen — an unknown item probe can never prove「safe to let go」.
+    target.itemsForChatUnknown.add('chat-pm')
+    clock.value += 16 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(closeCount(), 3, 'the 3rd refusal is still attempted and counted')
+    assert.equal(storedWatchdog(worker)[alertId]?.hardRefusalCount, 3)
+    assert.equal(
+      storedWatchdog(worker)[alertId]?.legacyPausedAt,
+      undefined,
+      'an unknown item probe blocks the silent pass (复核不通过则不放过)',
+    )
+    assert.ok(
+      !worker.logs.some((line) => line.includes('静默放过')),
+      'no silent-pass log while the item probe is unknown',
+    )
+    // 4th round: it keeps retrying instead of being silently archived while the probe stays unknown.
+    clock.value += 16 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(closeCount(), 4, 'an unconfirmed orphan keeps retrying, never silently archived')
+    assert.equal(storedWatchdog(worker)[alertId]?.legacyPausedAt, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('B1 chatAlerts 在 inbox 探针失败时不生成 auto_close（与 orphanReaper 对齐）', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  target.workers[0]!.startedAt = NOW - 30 * 60 * 60 * 1000
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'in_progress',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [{ uid: 'item-pm', title: '执行 Item', status: 'done', chat: { id: 'chat-pm' } }]
+  target.chatsByBot['bot-orch'] = [
+    { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '执行任务',
+      lastActivityAt: NOW - 30 * 60 * 60 * 1000,
+      home: false,
+      closed: false,
+    },
+  ]
+  // The inbound-inbox probe fails this round: an empty unread set proves nothing, so no auto-close may fire.
+  target.inboxFails = true
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const closeCount = (): number =>
+      target.closeChatsCalls.filter((call) => call.chatIds.includes('chat-pm')).length
+    await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(closeCount(), 0, 'no auto_close_chat is generated while the inbox probe is unknown')
+    const closeAlerts = target.closeChatsCalls.filter((call) => call.chatIds.includes('chat-pm'))
+    assert.equal(closeAlerts.length, 0)
   } finally {
     await worker.deactivate()
   }

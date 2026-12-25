@@ -381,10 +381,15 @@ function cleanupStrip(card: BoardCard): string {
     case 'closing_out':
       return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 正在清理文件与分支…</span></div>`
     case 'cleaning': {
-      // x/y straight from the per-session items; without items, fall back to the plain sentence.
-      const items = Array.isArray(card.cleanupProgress?.items) ? card.cleanupProgress.items : []
-      const total = items.length
-      const closed = items.filter((item) => item?.state === 'closed').length
+      // P2-1: x/y from the accurate CleanupProgress.total/closed (items are capped at 20 and would
+      // distort the denominator); fall back to the per-item count only when those fields are missing.
+      const progress = card.cleanupProgress
+      const items = Array.isArray(progress?.items) ? progress.items : []
+      const total = typeof progress?.total === 'number' ? progress.total : items.length
+      const closed =
+        typeof progress?.closed === 'number'
+          ? progress.closed
+          : items.filter((item) => item?.state === 'closed').length
       const text = total > 0 ? `正在关闭对话（已关 ${closed}/${total}）…` : '正在关闭对话…'
       return `<div class="tf-card__cleanup tf-card__cleanup--running" data-cleanup-kind="progress"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> ${escapeHtml(text)}</span></div>`
     }

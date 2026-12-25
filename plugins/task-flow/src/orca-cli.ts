@@ -677,13 +677,19 @@ export function describeCloseChatsFailure(
 
 /**
  * True when a `bot chats close` refusal reason means the chat simply does not exist any more
- * (`has no such chat` / `not found` / `has no chat`). A genuine refusal that proves the chat still
- * exists (a Home chat, a group chat, someone else's chat) never matches this: those keep `refused`.
+ * (`has no such chat` / `chat not found` / `has no chat`). Only chat-scoped phrasings count: a bare
+ * `not found` is deliberately NOT matched, so a `bot` / `terminal` / dispatch `not found` never makes a
+ * chat look gone while it really exists. A genuine refusal that proves the chat still exists (a Home
+ * chat, a group chat, someone else's chat) never matches this either: those keep `refused`.
  */
 export function isMissingChatRefusal(reason: string | null | undefined): boolean {
   const text = String(reason ?? '').trim().toLowerCase()
   if (text === '') return false
-  return /has no such chat|no such chat|has no chat|chat not found|\bnot found\b/.test(text)
+  // `\bnot found\b` is only trusted when a `chat` word sits on the same line, so「bot/terminal not found」
+  // is never misread as a gone chat. Existing `has no such chat` / `no chat` hits are preserved.
+  return /has no such chat|no such chat|has no chat|\bchat\b[^\n]*\bnot found\b|\bnot found\b[^\n]*\bchat\b/.test(
+    text,
+  )
 }
 
 /** Normalises one `chats[]` row from `orca bot chats close --json`. */

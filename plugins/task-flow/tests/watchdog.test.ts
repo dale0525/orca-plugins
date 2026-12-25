@@ -4903,6 +4903,35 @@ test('a hard-refusal streak only silently passes when the safety red lines are a
   assert.equal(isLegacyPausedAlert(state), true)
 })
 
+test('B1: an unknown inbox probe or an open-items/safety refusal forces safetyClear=false', () => {
+  const alert = pausedOrphanAlert()
+  const fresh = (): WatchdogState[string] => ({ signature: watchdogSignature(alert), kind: alert.kind }) as WatchdogState[string]
+  // A caller that asserts safetyClear:true must still never silent-pass on a failed inbound probe.
+  let inboxState = fresh()
+  for (let i = 0; i < ORPHAN_HARD_REFUSAL_LIMIT; i += 1) {
+    inboxState = recordHardRefusalForAlert(inboxState, 'hard_platform', NOW + i, {
+      safetyClear: true,
+      probeFailures: { inbox: true },
+    })
+  }
+  assert.equal(inboxState.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+  assert.equal(isLegacyPausedAlert(inboxState), false, 'a failed inbox probe never silently passes')
+  // The `open_items` / `safety` refusal categories are themselves a red line: never silently passed even
+  // when the caller wrongfully claims safetyClear.
+  for (const signature of ['open_items', 'safety: active worker']) {
+    let categoryState = fresh()
+    for (let i = 0; i < ORPHAN_HARD_REFUSAL_LIMIT; i += 1) {
+      categoryState = recordHardRefusalForAlert(categoryState, signature, NOW + i, { safetyClear: true })
+    }
+    assert.equal(categoryState.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+    assert.equal(
+      isLegacyPausedAlert(categoryState),
+      false,
+      `category ${signature} must never silently pass`,
+    )
+  }
+})
+
 test('looking and transient busy refusals never accumulate hard-refusal strikes', () => {
   const alert = pausedOrphanAlert()
   let state = {

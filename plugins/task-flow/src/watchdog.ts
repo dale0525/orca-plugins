@@ -99,7 +99,7 @@ const WORKTREE_MIN_STALE_HOURS = 24
 const HOUR_MS = 3_600_000
 /** The full-scan Orphan Reaper's own silent-hours threshold (independent of `staleHours`). */
 export const ORPHAN_CLOSE_STALE_HOURS = 4
-/** Consecutive same-reason hard refusals before an orphan auto-close pauses into the legacy list. */
+/** Consecutive same-reason hard refusals before an orphan auto-close is silently let go (静默放过). */
 export const ORPHAN_HARD_REFUSAL_LIMIT = 3
 /** How many chats the full-scan Orphan Reaper inspects in a single round; the rest continue next round. */
 export const REAPER_MAX_PER_ROUND = 100
@@ -285,7 +285,11 @@ export type WatchdogAlertState = {
   hardRefusalCount?: number
   /** The refusal signature the current `hardRefusalCount` streak belongs to. */
   hardRefusalSignature?: string
-  /** Epoch ms the orphan auto-close paused into the legacy-window list after the refusal limit. */
+  /**
+   * Epoch ms the orphan auto-close was silently let go (静默放过) after the refusal limit. The field
+   * keeps its historical `legacyPausedAt` name (renaming it would churn persisted state) but now means
+   * the silent-pass stamp recorded by {@link recordHardRefusalForAlert}.
+   */
   legacyPausedAt?: number
 }
 
@@ -307,7 +311,7 @@ export function recordHardRefusalForAlert(
   state: WatchdogAlertState,
   signature: string,
   now: number,
-  options: { safetyClear?: boolean } = {},
+  options: { safetyClear?: boolean; probeFailures?: WatchdogProbeFailures } = {},
 ): WatchdogAlertState {
   const sig = String(signature ?? '').trim()
   // `looking` (viewed tab) and transient busy/unread are recoverable backoffs, never hard refusals:
@@ -320,7 +324,14 @@ export function recordHardRefusalForAlert(
     (state.hardRefusalCount ?? 0) > 0
   const count = same ? (state.hardRefusalCount ?? 0) + 1 : 1
   const stamp = finiteStamp(now) ?? 0
-  const safetyClear = options.safetyClear !== false
+  // B1: never silently pass while the safety red lines may still be unclear. An `open_items` / `safety`
+  // refusal category, or a failed inbound-inbox probe, overrides any caller-supplied `safetyClear` so
+  // the alert keeps blocking/retrying instead of vanishing into the silent-pass state.
+  const safetyClear =
+    options.safetyClear !== false &&
+    category !== 'open_items' &&
+    category !== 'safety' &&
+    options.probeFailures?.inbox !== true
   const next: WatchdogAlertState = {
     ...state,
     hardRefusalCount: count,
@@ -2090,6 +2101,9 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       session.botId !== null && orchestrator !== null && session.botId === orchestrator.id
     const autoCloseOrphan =
       Boolean(orchestrator) &&
+      // A failed inbound-inbox probe makes an empty unread set untrustworthy: never auto-close on an
+      // unknown unread state (aligned with `orphanReaperAlerts`, which skips wholesale on pf.inbox).
+      input.probeFailures?.inbox !== true &&
       session.depth > 0 &&
       !session.home &&
       !isOrchestratorOwned &&
@@ -2801,8 +2815,8 @@ export function applyWatchdogState(
         next.autoHandled = true
       }
     }
-    // A paused legacy alert stays out of every visible surface (no red-dot count / drawer alarm);
-    // the legacy-window list is its only home.
+    // A silently-let-go (静默放过) alert stays out of every visible surface (no red-dot count / drawer alarm);
+    // the silent-pass state is its only home.
     if (isLegacyPausedAlert(entry)) {
       next.autoHandled = true
       next.severity = 'info'
@@ -3029,8 +3043,8 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       continue
     }
 
-    // Paused after repeated same-reason hard refusals: stop generating `auto_close_chat` so the
-    // orphan no longer spins every round; it now lives in the legacy-window list instead.
+    // Silently let go (静默放过) after repeated same-reason hard refusals: stop generating `auto_close_chat`
+    // so the orphan no longer spins every round; it now lives only in the silent-pass state.
     if (isLegacyPausedAlert(entry)) {
       next.status = 'open'
       next.autoHandled = true

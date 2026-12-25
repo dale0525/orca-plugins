@@ -6265,6 +6265,92 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { ok: true, messages: lastInbox, unknown: false }
   }
 
+  /**
+   * B1: recompute a single chat's LATEST close readiness at the moment the orphan stop-loss is about to
+   * silently let an alert go. The 15s snapshot must never fan out per-chat inbox reads, but this rare
+   * threshold check may: it re-reads the target's Items and inbound unread so a chat that quietly gained
+   * an open Item / unread mail / active Worker / running Agent / needs-you is never silently archived.
+   */
+  const latestChatReadiness = async (chatId: string): Promise<ChatCloseReadiness | null> => {
+    const wanted = normalizeSessionId(chatId) ?? chatId.trim().toLowerCase()
+    if (!wanted) return null
+    const client = getCli()
+    const tree =
+      [...lastTrees.values()].find((candidate) =>
+        candidate.nodes.some((node) => (normalizeSessionId(node.chatId) ?? node.chatId) === wanted),
+      ) ??
+      ({ root: null, nodes: [], flowNodes: [], driftAlerts: [], generatedAt: now() } as unknown as SessionRelationTree)
+    const botId = botIdForChat(wanted)
+    const readinessMap = await chatCleanupFactsOf({
+      tree,
+      chatsByBot: lastChatsByBot,
+      itemsByBot: lastItemsByBot,
+      workers: lastWorkers,
+      workerDetails: lastWorkerDetails,
+      agents: lastAgents,
+      unknownItemBots: lastItemsUnknownBots,
+      extraChatIds: [wanted],
+      targetChatIds: [wanted],
+      ...(botId ? { resolveBotId: () => botId } : {}),
+      fetchItemsForChat: (b, c) => fetchItemsForChatVia(client, b, c),
+      fetchUnreadForChat: (c) => fetchUnreadForChatVia(client, c),
+    })
+    return readinessMap[wanted] ?? null
+  }
+
+  /** B1: a chat is safe to silently let go only when every safety red line is provably clear. */
+  const readinessAllowsSilentPass = (readiness: ChatCloseReadiness | null): boolean => {
+    if (!readiness) return false
+    return (
+      readiness.itemsUnknown === false &&
+      readiness.openItemsCount === 0 &&
+      readiness.pendingNeedsYouItemIds.length === 0 &&
+      readiness.activeWorkerCount === 0 &&
+      readiness.runningOrWaitingAgent === false &&
+      readiness.unreadUnknown === false &&
+      readiness.unreadCount === 0
+    )
+  }
+
+  /**
+   * P2-2/B3: the shared pre-close safety red lines (active Worker / running-waiting Agent / pending
+   * needs-you / unknown item probe / unknown unread probe). Both moveCard→done and the mobile
+   * executeCleanup endpoint call this so neither path can bypass the guard.
+   */
+  const cardSafetyReasonsFor = (tree: SessionRelationTree): string[] => {
+    const downstream = tree.nodes.filter((node) => node.depth > 0)
+    const downstreamChatIds = new Set(
+      downstream.map((node) => normalizeSessionId(node.chatId)).filter((id): id is string => Boolean(id)),
+    )
+    const safetyReasons: string[] = []
+    const activeWorkers = downstream
+      .flatMap((node) => node.workers)
+      .filter((worker) => worker.active || normalizeWorkerState(worker.state) === 'working').length
+    if (activeWorkers > 0) safetyReasons.push(`仍有 ${activeWorkers} 个活跃 Worker`)
+    if (
+      lastAgents.some(
+        (agent) =>
+          downstreamChatIds.has(normalizeSessionId(agent.orcaSessionId) ?? '') &&
+          agentIsRunningOrWaiting(agent.state),
+      )
+    ) {
+      safetyReasons.push('仍有运行中或等待回复的 Agent')
+    }
+    const needsYouCount = downstream
+      .flatMap((node) => node.items)
+      .filter((item) => String(item.status ?? '').trim().toLowerCase().replace(/-/g, '_') === 'needs_you').length
+    if (needsYouCount > 0) safetyReasons.push(`仍有 ${needsYouCount} 项待你拍板的事项`)
+    const unknownItems = downstream.some(
+      (node) =>
+        node.itemsKnown === false ||
+        Boolean(node.botId && lastItemsUnknownBots.has(node.botId)),
+    )
+    if (unknownItems) safetyReasons.push('开放 Item 探针失败，无法确认是否已结清')
+    const unreadUnknown = getCli().probeFailures?.().inbox === true
+    if (unreadUnknown) safetyReasons.push('未读邮件探针失败，无法确认是否清净')
+    return safetyReasons
+  }
+
   const cardSafetyFrom = (
     tree: SessionRelationTree,
     targetIds: string[],
@@ -8512,9 +8598,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             signature: prior ? watchdogSignature(prior) : alertId,
             attempts: prior?.attempts ?? 0,
           }
-        // An `auto_close_chat` alert only exists once the chat is settled (0 items / 0 workers / 0
-        // needs-you / no unread / no active binding), so its safety red lines are clear by construction.
-        const next = recordHardRefusalForAlert(base, signature, now(), { safetyClear: true })
+        // B1: never trust the alert's construction to prove safety. At the point the streak would reach
+        // the silent-pass threshold, re-verify the target chat's LATEST readiness; any red line or an
+        // unknown item/unread probe keeps the alert blocking/retrying instead of silently archiving it.
+        const sameStreak = base.hardRefusalSignature === signature && (base.hardRefusalCount ?? 0) > 0
+        const prospectiveCount = sameStreak ? (base.hardRefusalCount ?? 0) + 1 : 1
+        let safetyClear = false
+        if (prospectiveCount >= ORPHAN_HARD_REFUSAL_LIMIT) {
+          const readiness = prior?.targetChatId ? await latestChatReadiness(prior.targetChatId) : null
+          safetyClear = readinessAllowsSilentPass(readiness)
+        }
+        const next = recordHardRefusalForAlert(base, signature, now(), {
+          safetyClear,
+          probeFailures: getCli().probeFailures?.(),
+        })
         plan.state[alertId] = next
         if (next.legacyPausedAt !== undefined && base.legacyPausedAt === undefined) {
           orca.log(
@@ -10043,7 +10140,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     startTodo: ({ id }) => invoke('taskflow.startTodo', { id }),
     moveCard: ({ cardId, toLane }) => invoke('taskflow.moveCard', { cardId, toLane }),
     inspectCleanup: ({ cardId }) => invoke('taskflow.inspectCleanup', { cardId }),
-    executeCleanup: ({ cardId, body }) => invoke('taskflow.executeCleanup', { ...objectRecord(body), cardId }),
+    executeCleanup: ({ cardId, body }) => {
+      // B3/P2-2: the mobile `POST /api/card/:cardId/cleanup` endpoint reuses moveCard's pre-close safety
+      // red lines so a direct phone trigger can never bypass the desktop「拖到已完成」guard. On any hit,
+      // return blocked with plain Chinese reasons and execute nothing (defense in depth).
+      const tree = lastTrees.get(cardId)
+      const safetyReasons = tree ? cardSafetyReasonsFor(tree) : []
+      if (safetyReasons.length > 0) {
+        return {
+          cardId,
+          cleanupState: 'blocked',
+          blocked: true,
+          message: safetyReasons.join('；'),
+          reasons: safetyReasons,
+        }
+      }
+      return invoke('taskflow.executeCleanup', { ...objectRecord(body), cardId })
+    },
     retryCloseChats: ({ cardId }) => invoke('taskflow.retryCloseChats', { cardId }),
     archiveCard: ({ cardId, archived }) => invoke('taskflow.archiveCard', { cardId, archived }),
     getWatchdog: () => watchdogNowView(),
@@ -10303,36 +10416,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!tree) return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
     // v0.10.0 safety redline: active Worker / running-waiting Agent / pending needs-you / open Item /
     // unknown item probe must never auto-archive the card; require an explicit inspection instead.
-    const downstream = tree.nodes.filter((node) => node.depth > 0)
-    const downstreamChatIds = new Set(
-      downstream.map((node) => normalizeSessionId(node.chatId)).filter((id): id is string => Boolean(id)),
-    )
-    const safetyReasons: string[] = []
-    const activeWorkers = downstream
-      .flatMap((node) => node.workers)
-      .filter((worker) => worker.active || normalizeWorkerState(worker.state) === 'working').length
-    if (activeWorkers > 0) safetyReasons.push(`仍有 ${activeWorkers} 个活跃 Worker`)
-    if (
-      lastAgents.some(
-        (agent) =>
-          downstreamChatIds.has(normalizeSessionId(agent.orcaSessionId) ?? '') &&
-          agentIsRunningOrWaiting(agent.state),
-      )
-    ) {
-      safetyReasons.push('仍有运行中或等待回复的 Agent')
-    }
-    const needsYouCount = downstream
-      .flatMap((node) => node.items)
-      .filter((item) => String(item.status ?? '').trim().toLowerCase().replace(/-/g, '_') === 'needs_you').length
-    if (needsYouCount > 0) safetyReasons.push(`仍有 ${needsYouCount} 项待你拍板的事项`)
-    const unknownItems = downstream.some(
-      (node) =>
-        node.itemsKnown === false ||
-        Boolean(node.botId && lastItemsUnknownBots.has(node.botId)),
-    )
-    if (unknownItems) safetyReasons.push('开放 Item 探针失败，无法确认是否已结清')
-    const unreadUnknown = getCli().probeFailures?.().inbox === true
-    if (unreadUnknown) safetyReasons.push('未读邮件探针失败，无法确认是否清净')
+    const safetyReasons = cardSafetyReasonsFor(tree)
     if (safetyReasons.length > 0) {
       return {
         ok: true as const,
@@ -10572,7 +10656,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         )
       : undefined
     // Fallback order owner pinned: an explicit botId first, then the live chat read (`botIdForChat`, so
-    // an already-quarantined legacy window still resolves to its real Bot), then the last graph tree, then
+    // an already silently-let-go (静默放过) chat still resolves to its real Bot), then the last graph tree, then
     // the configured orchestrator. Without a bot, `bot chats open` cannot disambiguate a bare chat id.
     // The bot list comes from the last snapshot, never from a fresh refresh: a jump must answer at once
     // instead of waiting on a full graph rebuild.

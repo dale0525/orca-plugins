@@ -517,6 +517,23 @@ test('GET chat messages normalizes tools/images and reports closed chats read-on
   }
 })
 
+test('POST /api/card/:id/cleanup reuses moveCard safety red lines and blocks on an active Worker', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const blocked = await postJson(port, '/api/card/chat-root/cleanup', { mode: 'auto_clean' })
+    assert.equal(blocked.status, 200)
+    const body = blocked.json() as { cleanupState: string; blocked?: boolean; message: string; reasons?: string[] }
+    assert.equal(body.blocked, true)
+    assert.equal(body.cleanupState, 'blocked')
+    assert.ok((body.reasons ?? []).length > 0, 'plain Chinese reasons are surfaced')
+    assert.match(body.message, /活跃 Worker/)
+    assert.equal(target.handoffs.length, 0, 'the guard blocks before anything executes')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('POST chat send validates, dedupes clientRequestId and enforces the per-chat in-flight lock', async () => {
   const { worker, target, port } = await mountChatRuntime()
   try {
