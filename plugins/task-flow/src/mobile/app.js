@@ -4609,8 +4609,11 @@ function handleClick(event) {
 
   const backdrop = target.closest('[data-role="modal-backdrop"], [data-role="issues-backdrop"], [data-role="watchdog-backdrop"]')
   if (backdrop && event.target === backdrop) {
-    if (backdrop.dataset.role === 'modal-backdrop') closeModal()
-    else if (backdrop.dataset.role === 'issues-backdrop') closeIssues()
+    if (backdrop.dataset.role === 'modal-backdrop') {
+      // The create/edit todo modal never closes on a backdrop click; confirm/cleanup keep the old behavior.
+      if (state.modal && state.modal.type === 'todo') return
+      closeModal()
+    } else if (backdrop.dataset.role === 'issues-backdrop') closeIssues()
     else closeWatchdog()
     return
   }

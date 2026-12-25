@@ -2530,10 +2530,8 @@ todoModalRoot.addEventListener('click', (event) => {
     if (!todoBusy) closeTodoModal()
     return
   }
-  if (role === 'todo-backdrop') {
-    const backdrop = target?.closest<HTMLElement>('[data-role="todo-backdrop"]')
-    if (!todoBusy && backdrop && event.target === backdrop) closeTodoModal()
-  }
+  // Clicking the blank backdrop must NOT close the create/edit todo modal: only the explicit close
+  // / cancel buttons, Esc, or a successful submit close it (protects unsaved input from misclicks).
 })
 
 // Enable / disable the primary button live, mirror typed values into the modal state (so a poll
