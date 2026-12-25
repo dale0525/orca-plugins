@@ -4351,7 +4351,7 @@ test('#41 evaluateSubtreeProgress 共享子节点 Set copy-on-write 不污染兄
 
 /* ------------------------------------------------------------ v0.10.0 Issue #40 projection */
 
-test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedNotice，旧 blocked 收敛走 done', () => {
+test('#40 卡片投影 cleanupProgress，旧 blocked 收敛走 done', () => {
   const graph = buildGraph(
     chainInput({
       cardStates: {
@@ -4379,8 +4379,6 @@ test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedN
                 lastReasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
               },
             },
-            isolatedCount: 1,
-            archivedNotice: '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
           },
         },
       },
@@ -4393,8 +4391,6 @@ test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedN
   assert.equal(card.cleanupProgress?.closed, 1)
   assert.equal(card.cleanupProgress?.pending, 0)
   assert.deepEqual(card.cleanupProgress?.items?.map((item) => item.state).sort(), ['closed', 'quarantined'])
-  assert.equal(card.cleanupIsolatedCount, 1)
-  assert.match(card.cleanupArchivedNotice ?? '', /任务已归档/)
 })
 
 test('#40 quarantined 目标不计入阻塞红字，blocked 卡片只投影真正阻塞原因', () => {

@@ -2773,10 +2773,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         (rootChat?.lastSaid ? cleanReplyText(rootChat.lastSaid) : '') ||
         cleanDisplayTitle(node.chatTitle)
     } else if (lane === 'done') {
-      activityText =
-        stored.cleanup?.archivedNotice?.trim() ||
-        subStatus ||
-        cleanDisplayTitle(node.chatTitle)
+      activityText = subStatus || cleanDisplayTitle(node.chatTitle)
     } else {
       const working = participants.filter((entry) => entry.status === 'working')
       const seenWorkerIds = new Set<string>()
@@ -2871,14 +2868,6 @@ export function buildGraph(input: GraphInput): GraphResult {
         : {}),
       ...(cleanupProgressOf(stored.cleanup)
         ? { cleanupProgress: cleanupProgressOf(stored.cleanup) }
-        : {}),
-      ...(() => {
-        const isolated = stored.cleanup?.isolatedCount ??
-          Object.values(stored.cleanup?.targets ?? {}).filter((record) => record.state === 'quarantined').length
-        return isolated > 0 ? { cleanupIsolatedCount: isolated } : {}
-      })(),
-      ...(stored.cleanup?.archivedNotice
-        ? { cleanupArchivedNotice: sanitizeReasonText(stored.cleanup.archivedNotice) }
         : {}),
       driftAlerts,
       archived: stored.archivedAt !== undefined,

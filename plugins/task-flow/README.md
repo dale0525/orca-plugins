@@ -10,9 +10,9 @@
 
 - **确定性优先秒关 + 精准关项核对**：触发收尾后对每个下游会话先做只读就绪度核查（分页查全开放 Item、活跃 Worker、running/waiting Agent、未决 needs-you、按需入站未读）；已清净会话直接 `bot chats close --bot` 秒关，跳过 LLM 文字指令；仅「无活跃 Worker/无 needs-you 但仍有开放 Item」的会话发最小定向 `[task-flow:cleanup]`（指名残留 Item ID），发完后用分页 `bot item list --bot --chat` 确定性核对归零再关窗。修复 `botItems` 未分页、未读误把 `from_handle` 方向计入等缺陷。
 - **逐会话状态机 + 有界重试，废除 all-or-nothing 与 blocked 终态**：每个下游会话独立跟踪状态、保留同批已成功关闭成果，临时拦截（looking/短暂忙碌/刚到未读）按 30/90/180s 有界退避重试最多 3 次。
-- **归档与关窗解耦 + 安全红线 + 死锁隔离**：存在活跃 Worker / 运行或等待中 Agent / 未决 needs-you / 重试后仍开放 Item / 探针 unknown 时严格阻断归档，卡片展示逐项进度「已关 N/M」、纯中文阻塞原因（含 Bot 名/会话标题，绝不泄漏本机路径或英文裸错）与一键重试；安全红线全清、仅剩少数因宿主硬拦截（死请求/open_bot_requests、automation、系统保护）无法关闭的窗口时，将其标记 `quarantined` 停止自动空转、写入顶层「底层遗留窗口」清单（不计入看板红点告警），主卡自动 `archivedAt` 归档并给温和提示，不再假性报「收尾失败」。升级前已卡 `blocked` 的旧卡片首次推进自动按逐目标重算收敛归档并隔离。
-- **Watchdog 孤儿止损**：同一已结清孤儿会话连续 3 次同原因硬拒关（确认 0 开放 Item/0 活跃 Worker；looking/临时 busy 不计）自动转入低噪「底层遗留窗口（已暂停重试）」、停止每轮空转、不计入巡检红点。
-- **双端最小增量 UI**：桌面与手机明暗双主题呈现逐项进度/中文原因/一键重试/归档温和提示，巡检抽屉新增低噪折叠区「底层遗留窗口（已隔离 · 暂停重试）」并支持「重测关闭 / 忽略 / 恢复查看」（桌面 RPC 与手机 HTTP 统一 `taskflow.retryLegacyChat/ignoreLegacyChat/restoreLegacyChat`）。全部新增字段 optional、100% 向后兼容旧 `storage.json` 与快照，15 秒快照仍守 200KiB。
+- **归档与关窗解耦 + 安全红线 + 死锁隔离**：存在活跃 Worker / 运行或等待中 Agent / 未决 needs-you / 重试后仍开放 Item / 探针 unknown 时严格阻断归档，卡片展示逐项进度「已关 N/M」、纯中文阻塞原因（含 Bot 名/会话标题，绝不泄漏本机路径或英文裸错）与一键重试；安全红线全清、仅剩少数因宿主硬拦截（死请求/open_bot_requests、automation、系统保护）无法关闭的窗口时，将其标记 `quarantined` 停止自动空转（计入逐项进度、不计入看板红点告警），主卡自动 `archivedAt` 归档，不再假性报「收尾失败」。升级前已卡 `blocked` 的旧卡片首次推进自动按逐目标重算收敛归档并隔离。
+- **Watchdog 孤儿止损**：同一已结清孤儿会话连续 3 次同原因硬拒关（确认 0 开放 Item/0 活跃 Worker；looking/临时 busy 不计）自动暂停自动重试、停止每轮空转、不计入巡检红点。
+- **双端最小增量 UI**：v0.11.0 起桌面与手机明暗双主题只呈现极简三态进度（「正在清理文件与分支…」/「正在关闭对话（已关 x/y）…」/「已收尾」）、中文阻塞原因与一键重试，归档文案保持干净（不再展示归档温和提示或「底层遗留窗口」分组），并移除多档位收尾弹窗。全部新增字段 optional、100% 向后兼容旧 `storage.json` 与快照，15 秒快照仍守 200KiB。
 
 ## 0.9.1 · 0-Item 静默下游不再误显推进中、宽屏列宽自适应与待确认审阅四层重构
 
@@ -76,7 +76,7 @@
 - **Watchdog 自动关孤儿 + needs-you 纠偏**：新增 `orphan_downstream_chat` 执行动作 `auto_close_chat`：对已结清、静默超过 `watchdogStaleHours`、无活跃绑定、上游已关闭/回收的下游会话静默调用 `closeChats`；`Someone is looking at it.` 降级为抽屉内温和提示，不升级不熔断；绝不关闭编排根会话、Home 或有活跃绑定的会话。下游 `needs_you` 时读取 Item 的 `question/options` 生成结构化 decision 通知编排 Bot，并向下游发送固定标记 `[task-flow:downgrade]` 的单命令纠偏 handoff；连续 2 个巡检周期仍未收敛才升为人工可见告警。
 - **Prompt Hook 第二道防线**：协议块引用四个 MCP 工具名与硬规则，保留幂等 marker；`[task-flow:downgrade]` 纠偏指令直接放行不追加协议。
 - **旧版 Orca 降级**：首次遇到 CLI 未知子命令/参数（`bot chats close` 不支持）时缓存 `closeChatsSupported=false`，后续不再 spawn；既有 Condition A/B 回收流程照常工作，并在快照 `warnings` 给一次温和降级提示，看板顶部显示提示条。
-- **预览与 UX 审计剧本**：`?scenario=cleanup-looking`（正被查看 + 一键重试关闭）、`?scenario=old-cli`（旧版降级提示）、`?scenario=wave1a&open=watchdog`（auto_close 与 needs-you relay）；新增 `.ux-audit/flows/task-flow-needs-you-relay*.json`、`task-flow-closeout-retry*.json`、`task-flow-settings-wave1a*.json`，明暗双主题覆盖。
+- **预览与 UX 审计剧本**：`?scenario=old-cli`（旧版降级提示）、`?scenario=wave1a&open=watchdog`（auto_close 与 needs-you relay）；新增 `.ux-audit/flows/task-flow-needs-you-relay*.json`、`task-flow-closeout-retry*.json`、`task-flow-settings-wave1a*.json`，明暗双主题覆盖。
 
 ## 0.5.10 · 收尾安全护栏 + 完成收尾 loading + 已完成动态分页
 
@@ -279,7 +279,7 @@ orca plugin check plugins/task-flow
 
 ## 设计稿与本地预览
 
-- Stitch 定稿 HTML 在仓库根 `docs/design/`（视图 B 纯净 5 泳道看板 / 视图 D 创建待办弹窗 / 视图 C 收尾保护弹窗 / 0.7.0 视图 E GitHub Issues 抽屉与视图 F Agent CLI 管理器，各含暗色与亮色两版），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。视图 A（右侧 1:N DAG 面板）已在 0.5.1 随面板删除。
+- Stitch 定稿 HTML 在仓库根 `docs/design/`（视图 B 纯净 5 泳道看板 / 视图 D 创建待办弹窗 / 0.7.0 视图 E GitHub Issues 抽屉与视图 F Agent CLI 管理器，各含暗色与亮色两版），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。视图 A（右侧 1:N DAG 面板）已在 0.5.1 随面板删除，视图 C 多档位收尾保护弹窗已在 v0.11.0 移除。
 - 看板是**无构建的原生 CSS**（无 `node_modules/`、安装期不构建）：颜色只来自 Orca 注入的 `--orca-*` 变量，语义状态色在 `src/ui/base.css` 里按明暗双主题各定义一次；几何、字号、圆角与间距逐像素对齐定稿稿。
 - 真实浏览器预览（数据来自 `sources/task-flow/preview/mock.js`，只在本地跑，不进入插件运行时与安装包）：
 
@@ -287,7 +287,7 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=dark|light`、`?scenario=default|empty|loading|error|no-orchestrator|cli-error|cleanup-looking|old-cli|wave1a|issues-empty|issues-no-repos|issues-gh-missing|issues-gh-auth|issues-rate-limit|issues-timeout|issues-linked|issues-external|issues-no-orchestrator|cli-missing|cli-installed|cli-no-manager|cli-confirm|cli-running|cli-failed|cli-cancelled`、`?open=modal|todo|toast|drawer|watchdog|issues|cli`。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=modal` 模拟拖到「已完成」弹出收尾保护弹窗（视图 C），`?open=watchdog` 直接打开健康巡检抽屉（mock 提供三类需要人看的合成数据：1 条待处理、1 条已熔断、1 条脏孤儿 Worktree 红线；点「立即处置」后该项即时隐藏、计数减少）。
+预览参数：`?theme=light`（缺省暗色）、`?scenario=default|empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-residual|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|issues-*|cli-*`（移动端另有 `disconnected|decision-sent|decision-timeout|decision-stale|decision-multi|needs-you-context|chat-closed` 等）、`?open=finish|todo|toast|drawer|watchdog|issues|cli|needs-you|workers|needs-you-context|worker-transcript`（移动端 `?open=todo|issues|watchdog|decision|detail|bot-chat|worker|cleanup`）。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。收尾三态场景：`cleanup-closing-out`（正在清理文件与分支…）、`cleanup-partial`（正在关闭对话（已关 1/3）…）、`archived-clean`（归档干净：已收尾）；`cleanup-blocked` 展示阻塞态中文原因与重试，`cleanup-safety` 配合 `?open=finish` 展示安全阻断仅中文 Toast（无多档位弹窗），`cleanup-dirty` / `cleanup-residual` 展示脏态与残留委派。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=finish` 点击「完成收尾」触发收尾/安全阻断提示，`?open=watchdog` 直接打开健康巡检抽屉（无遗留分组；mock 提供需要人看的合成数据，点「立即处置」后该项即时隐藏、计数减少）。
 
 ## 已知边界
 

@@ -9943,7 +9943,7 @@ test('#40 部分成功保留已关成果，临时拦截按退避有界重试', a
   }
 })
 
-test('#40 安全解耦归档置 archivedAt/isolatedCount/notice，且无泄漏', async () => {
+test('#40 安全解耦归档置 archivedAt，且无泄漏', async () => {
   const target = state()
   keepRootOpen(target)
   settleDownstreamWorker(target)
@@ -9960,18 +9960,15 @@ test('#40 安全解耦归档置 archivedAt/isolatedCount/notice，且无泄漏',
     const card = snapshot.cards[0]
     assert.equal(card?.archived, true)
     assert.equal(card?.cleanupState, 'reclaimed')
-    assert.equal(card?.cleanupIsolatedCount, 1)
-    assert.match(card?.cleanupArchivedNotice ?? '', /任务已归档/)
     assert.equal(card?.cleanupProgress?.total, 1)
     assert.equal(card?.cleanupProgress?.pending, 0)
+    assert.equal(card?.cleanupProgress?.items?.[0]?.state, 'quarantined')
     const leakedText = JSON.stringify({
       message: card?.cleanupMessage,
-      notice: card?.cleanupArchivedNotice,
       reasons: card?.cleanupIssues?.map((issue) => issue.message),
     })
     assert.doesNotMatch(leakedText, /\/Applications|\/Users|Command failed/)
     assert.doesNotMatch(card?.cleanupMessage ?? '', /chat-pm/)
-    assert.doesNotMatch(card?.cleanupArchivedNotice ?? '', /chat-pm/)
     assert.equal('legacyWindows' in snapshot, false, '遗留窗口字段已移除')
   } finally {
     await worker.deactivate()
@@ -10030,7 +10027,7 @@ test('#40 旧 blocked 卡片首次推进自动收敛归档', async () => {
     const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
     assert.equal(card?.lane, 'done', 'an old blocked card converges to done/archived')
     assert.equal(card?.archived, true)
-    assert.equal(card?.cleanupIsolatedCount, 1)
+    assert.equal(card?.cleanupProgress?.items?.[0]?.state, 'quarantined')
     assert.equal('legacyWindows' in snapshot, false)
   } finally {
     await worker.deactivate()
@@ -10437,11 +10434,11 @@ test('#40 P1-5 sanitizeCardStates 清洗脏 cleanup 字段并零迁移保留老�
   assert.deepEqual(target?.openItemIds, ['item-1'])
   assert.match(target?.lastReasonText ?? '', /[\u4e00-\u9fff]/)
   assert.doesNotMatch(target?.lastReasonText ?? '', /Command failed|\/Users\/alice/)
-  assert.equal(dirty.cleanup?.isolatedCount, undefined)
-  assert.equal(dirty.cleanup?.isolatedAt, undefined)
-  assert.equal(dirty.cleanup?.legacyLocked, undefined)
-  assert.doesNotMatch(dirty.cleanup?.archivedNotice ?? '', /\/Users\/alice/)
-  assert.match(dirty.cleanup?.archivedNotice ?? '', /[\u4e00-\u9fff]/)
+  const dirtyCleanup = dirty.cleanup as unknown as Record<string, unknown> | undefined
+  assert.equal(dirtyCleanup?.isolatedCount, undefined)
+  assert.equal(dirtyCleanup?.isolatedAt, undefined)
+  assert.equal(dirtyCleanup?.legacyLocked, undefined)
+  assert.equal(dirtyCleanup?.archivedNotice, undefined)
   assert.deepEqual(sanitized['chat-old'], oldCard, 'old valid data is preserved losslessly')
 })
 
@@ -10493,7 +10490,7 @@ test('#40 P1-5 loadStored 对脏 cards 调用 sanitizeCardStates 并落盘清洗
     assert.equal(cleanup?.targets?.['chat-pm']?.attempts, undefined)
     assert.match(cleanup?.targets?.['chat-pm']?.lastReasonText ?? '', /[\u4e00-\u9fff]/)
     assert.doesNotMatch(cleanup?.targets?.['chat-pm']?.lastReasonText ?? '', /ENOENT|\/Users\/alice/)
-    assert.doesNotMatch(cleanup?.archivedNotice ?? '', /Command failed|\/Applications/)
+    assert.equal(cleanup?.archivedNotice, undefined)
   } finally {
     await worker.deactivate()
   }

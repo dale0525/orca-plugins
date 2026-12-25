@@ -1526,8 +1526,7 @@ test('advanceCleanup quarantines and safely archives a manual-only window', () =
   assert.equal(result.state, 'reclaimed')
   assert.equal(result.archived, true)
   assert.equal(result.archivedAt, NOW + 1000)
-  assert.equal(result.isolatedCount, 1)
-  assert.match(result.archivedNotice ?? '', /任务已归档/)
+  assert.equal(result.isolatedItems.length, 1)
   assert.equal(result.targets['chat-pm']?.state, 'quarantined')
   assert.equal(result.issues.length, 0, 'a quarantined window never shows as red blocking text')
   assert.doesNotMatch(result.message, /chat-pm/)
@@ -1569,8 +1568,8 @@ test('advanceCleanup bounds hard-platform refusals to 3 retries then isolates an
     })
   }
   assert.equal(last.state, 'reclaimed')
-  assert.equal(last.isolatedCount, 1)
-  assert.match(last.archivedNotice ?? '', /任务已归档/)
+  assert.equal(last.isolatedItems.length, 1)
+  assert.equal(last.targets['chat-pm']?.state, 'quarantined')
 })
 
 test('an older CLI without closeChats degrades to the pre-0.6 Condition B reclaim', () => {
@@ -1637,8 +1636,7 @@ test('#40 旧 blocked 卡片首次推进自动收敛归档并隔离平台锁死�
   })
   assert.equal(result.state, 'reclaimed')
   assert.equal(result.archived, true)
-  assert.equal(result.isolatedCount, 1)
-  assert.match(result.archivedNotice ?? '', /任务已归档/)
+  assert.equal(result.isolatedItems.length, 1)
   assert.equal(result.targets['chat-pm']?.state, 'quarantined')
   assert.equal(result.issues.length, 0)
 })
@@ -1953,7 +1951,7 @@ test('advanceCleanup treats a gone close result as closed with no failed attempt
   assert.equal(result.targets['chat-pm']?.state, 'closed')
   assert.equal(result.targets['chat-pm']?.attempts, undefined, 'gone never books a failed attempt')
   assert.equal(result.targets['chat-pm']?.quarantinedAt, undefined, 'gone is never quarantined')
-  assert.equal(result.isolatedCount, 0, 'gone produces no isolated-window notice')
+  assert.equal(result.isolatedItems.length, 0, 'gone produces no isolated item')
 })
 
 // --- C4: main-worktree + reuse double guard ---

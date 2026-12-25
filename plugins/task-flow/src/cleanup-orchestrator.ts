@@ -37,7 +37,6 @@ import {
   classifyCloseRefusalV2,
   decideCardConvergence,
   decideTargetAction,
-  formatArchivedNotice,
   legacyReasonKindForCategory,
   reasonTextForCategory,
   sanitizeReasonText,
@@ -800,10 +799,6 @@ export type AdvanceResult = {
   changed: boolean
   archived?: boolean
   archivedAt?: number
-  isolatedCount?: number
-  archivedNotice?: string
-  legacyLocked?: boolean
-  isolatedAt?: number
   isolatedItems: IsolatedWindowDecision[]
   cleanupProgress?: CleanupProgress
 }
@@ -1023,10 +1018,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       sendCleanup: [],
       changed: false,
       isolatedItems: [],
-      ...(input.state.isolatedCount !== undefined ? { isolatedCount: input.state.isolatedCount } : {}),
-      ...(input.state.archivedNotice ? { archivedNotice: input.state.archivedNotice } : {}),
-      ...(input.state.legacyLocked ? { legacyLocked: true } : {}),
-      ...(input.state.isolatedAt !== undefined ? { isolatedAt: input.state.isolatedAt } : {}),
     }
   }
 
@@ -1288,29 +1279,20 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     const finalPending = decision.pendingChatIds
     const stateChanged =
       decision.canArchive
-        ? input.state.state !== 'reclaimed' ||
-          (decision.cleanupIsolatedCount > 0 && input.state.archivedNotice === undefined) ||
-          input.state.isolatedCount !== decision.cleanupIsolatedCount
+        ? input.state.state !== 'reclaimed'
         : decision.nextState === 'blocked'
           ? input.state.state !== 'blocked'
           : input.state.state !== 'cleaning'
     const realChanged = !targetsEqual(originalTargets, targets) || stateChanged
 
     if (decision.canArchive) {
-      const isolatedCount = decision.cleanupIsolatedCount
+      const isolatedCount = decision.isolatedItems.length
       const archivedAt =
         isolatedCount > 0 || legacyBlocked ? (decision.archivedAt ?? input.now) : undefined
-      const archivedNotice = decision.cleanupArchivedNotice
-      const isolatedAt =
-        isolatedCount > 0 ? (input.state.isolatedAt ?? input.now) : input.state.isolatedAt
-      const message =
-        isolatedCount > 0 && archivedNotice
-          ? archivedNotice
-          : '全部下游会话已回收'
       return {
         state: 'reclaimed',
         actions: ['reclaim'],
-        message,
+        message: '全部下游会话已回收',
         pendingChatIds: [],
         issues: [],
         targets,
@@ -1318,10 +1300,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         sendCleanup,
         changed: realChanged || archivedAt !== undefined,
         ...(archivedAt !== undefined ? { archived: true, archivedAt } : {}),
-        isolatedCount,
-        ...(archivedNotice ? { archivedNotice } : {}),
-        ...(isolatedCount > 0 || input.state.legacyLocked ? { legacyLocked: true } : {}),
-        ...(isolatedAt !== undefined ? { isolatedAt } : {}),
         isolatedItems: decision.isolatedItems,
         cleanupProgress: decision.cleanupProgress,
       }
@@ -1341,10 +1319,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         closeChatIds,
         sendCleanup,
         changed: realChanged,
-        ...(input.state.isolatedCount !== undefined ? { isolatedCount: input.state.isolatedCount } : {}),
-        ...(input.state.archivedNotice ? { archivedNotice: input.state.archivedNotice } : {}),
-        ...(input.state.legacyLocked ? { legacyLocked: true } : {}),
-        ...(input.state.isolatedAt !== undefined ? { isolatedAt: input.state.isolatedAt } : {}),
         isolatedItems: decision.isolatedItems,
         cleanupProgress: decision.cleanupProgress,
       }
@@ -1380,10 +1354,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       closeChatIds,
       sendCleanup,
       changed: realChanged,
-      ...(input.state.isolatedCount !== undefined ? { isolatedCount: input.state.isolatedCount } : {}),
-      ...(input.state.archivedNotice ? { archivedNotice: input.state.archivedNotice } : {}),
-      ...(input.state.legacyLocked ? { legacyLocked: true } : {}),
-      ...(input.state.isolatedAt !== undefined ? { isolatedAt: input.state.isolatedAt } : {}),
       isolatedItems: decision.isolatedItems,
       cleanupProgress: decision.cleanupProgress,
     }

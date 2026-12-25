@@ -1276,20 +1276,11 @@ function sanitizeCardCleanup(raw: Record<string, unknown>): NonNullable<StoredCa
     cleanup.targets = targets
   } else delete cleanup.targets
 
-  const isolatedAt = cardStampOf(raw.isolatedAt)
-  if (isolatedAt !== null) cleanup.isolatedAt = isolatedAt
-  else delete cleanup.isolatedAt
-
-  if (typeof raw.legacyLocked === 'boolean') cleanup.legacyLocked = raw.legacyLocked
-  else delete cleanup.legacyLocked
-
-  const archivedNotice = typeof raw.archivedNotice === 'string' ? raw.archivedNotice.trim() : ''
-  if (archivedNotice.length > 0) cleanup.archivedNotice = sanitizeReasonText(archivedNotice)
-  else delete cleanup.archivedNotice
-
-  const isolatedCount = cardStampOf(raw.isolatedCount)
-  if (isolatedCount !== null) cleanup.isolatedCount = isolatedCount
-  else delete cleanup.isolatedCount
+  // v0.10.0 deadlock-isolation fields were removed in v0.11.0; drop any legacy persisted values.
+  delete cleanup.isolatedAt
+  delete cleanup.legacyLocked
+  delete cleanup.archivedNotice
+  delete cleanup.isolatedCount
 
   return cleanup as unknown as NonNullable<StoredCardState['cleanup']>
 }
@@ -1969,10 +1960,6 @@ function sameCleanup(
   }
   const leftShape = JSON.stringify({
     targets: left.targets ?? null,
-    isolatedAt: left.isolatedAt ?? null,
-    legacyLocked: left.legacyLocked ?? null,
-    isolatedCount: left.isolatedCount ?? null,
-    archivedNotice: left.archivedNotice ?? null,
     pendingChatIds: left.pendingChatIds ?? [],
     closeIssues: left.closeIssues ?? null,
     unboundSent: left.unboundSent ?? null,
@@ -1981,10 +1968,6 @@ function sameCleanup(
   })
   const rightShape = JSON.stringify({
     targets: right.targets ?? null,
-    isolatedAt: right.isolatedAt ?? null,
-    legacyLocked: right.legacyLocked ?? null,
-    isolatedCount: right.isolatedCount ?? null,
-    archivedNotice: right.archivedNotice ?? null,
     pendingChatIds: right.pendingChatIds ?? [],
     closeIssues: right.closeIssues ?? null,
     unboundSent: right.unboundSent ?? null,
@@ -2280,9 +2263,6 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
               pending: card.cleanupProgress.pending,
             },
           }
-        : {}),
-      ...(card.cleanupIsolatedCount !== undefined
-        ? { cleanupIsolatedCount: card.cleanupIsolatedCount }
         : {}),
       issueLink: undefined,
       todo: undefined,
@@ -6556,10 +6536,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         updatedAt: advanced.changed ? now() : cleanup.updatedAt,
         pendingChatIds: advanced.pendingChatIds,
         targets: advanced.targets,
-        ...(advanced.isolatedCount !== undefined ? { isolatedCount: advanced.isolatedCount } : {}),
-        ...(advanced.archivedNotice ? { archivedNotice: advanced.archivedNotice } : {}),
-        ...(advanced.legacyLocked ? { legacyLocked: true } : {}),
-        ...(advanced.isolatedAt !== undefined ? { isolatedAt: advanced.isolatedAt } : {}),
       }
       delete nextCleanupBase.closeIssues
       if (advanced.issues.length > 0) nextCleanupBase.closeIssues = advanced.issues
@@ -10321,10 +10297,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         pendingChatIds,
         targets,
       }
-      delete nextCleanup.archivedNotice
-      delete nextCleanup.isolatedAt
-      delete nextCleanup.legacyLocked
-      delete nextCleanup.isolatedCount
       delete nextCleanup.closeIssues
       stored = {
         ...stored,

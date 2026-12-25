@@ -383,10 +383,6 @@ export type BoardCard = {
    * {@link CLEANUP_PROGRESS_ITEMS_LIMIT}）；超出时只保留计数，绝不为明细撑破 200KiB。
    */
   cleanupProgress?: CleanupProgress
-  /** 安全解耦归档时被隔离（quarantined）的底层窗口数。 */
-  cleanupIsolatedCount?: number
-  /** 安全解耦归档后的温和中文提示（如「任务已归档；有 N 个底层窗口被系统锁死，已自动隔离」）。 */
-  cleanupArchivedNotice?: string
 }
 
 /** The only GitHub Issue fields that ride inside the 15s snapshot (kept tiny for the 200KiB cap). */
@@ -617,14 +613,6 @@ export type StoredCardState = {
      * advance.
      */
     targets?: Record<string, CleanupTargetRecord>
-    /** Epoch ms the card-level cleanup was isolated (stopped auto-retrying) after safety cleared. */
-    isolatedAt?: number
-    /** True when the card itself is locked by the host / legacy state and only quarantined windows remain. */
-    legacyLocked?: boolean
-    /** Gentle Chinese notice produced by safety-decoupled archiving. */
-    archivedNotice?: string
-    /** Count of quarantined windows carried on the card (mirrors BoardCard.cleanupIsolatedCount). */
-    isolatedCount?: number
   }
 }
 

@@ -761,7 +761,7 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
 
 /* ------------------------------------------------------------ v0.10.0 Issue #40 snapshot */
 
-test('#40 快照含 cleanupProgress 仍 <200KiB，hardTrim 保留计数与 isolatedCount 并丢明细', () => {
+test('#40 快照含 cleanupProgress 仍 <200KiB，hardTrim 保留计数并丢明细', () => {
   const base = wireSnapshot(bigInput())
   const withNewFields: Snapshot = {
     ...base,
@@ -780,8 +780,6 @@ test('#40 快照含 cleanupProgress 仍 <200KiB，hardTrim 保留计数与 isola
           retryable: true,
         })),
       },
-      cleanupIsolatedCount: 5,
-      cleanupArchivedNotice: '任务已归档；有 5 个底层窗口被系统锁死，已自动隔离',
     })),
   }
   const trimmed = trimSnapshotForWire(withNewFields)
@@ -795,7 +793,6 @@ test('#40 快照含 cleanupProgress 仍 <200KiB，hardTrim 保留计数与 isola
     assert.equal(card.cleanupProgress?.closed, 20)
     assert.equal(card.cleanupProgress?.pending, 5)
     assert.equal(card.cleanupProgress?.items, undefined, 'hard trim drops per-target items')
-    assert.equal(card.cleanupIsolatedCount, 5)
   }
 })
 
