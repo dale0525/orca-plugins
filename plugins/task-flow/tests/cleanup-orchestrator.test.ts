@@ -119,6 +119,7 @@ type Recorder = {
   io: CleanupIo
   stops: string[]
   releases: string[]
+  abandons: string[]
   handoffs: { bot: string; chat?: string; subject: string; body: string }[]
   events: string[]
 }
@@ -130,15 +131,21 @@ function recorder(
     handoffChatId?: string
     /** What the inbox fallback resolves a `--chat new` receipt to. */
     inboxChatId?: string
+    /** Force `worker-release` to answer `retained` (exit 0 but did not release) for one dispatch. */
+    releaseOk?: boolean | ((dispatchId: string) => boolean)
+    /** Whether the fallback `worker-abandon` succeeds. */
+    abandonOk?: boolean
   } = {},
 ): Recorder {
   const stops: string[] = []
   const releases: string[] = []
+  const abandons: string[] = []
   const handoffs: { bot: string; chat?: string; subject: string; body: string }[] = []
   const events: string[] = []
   return {
     stops,
     releases,
+    abandons,
     handoffs,
     events,
     io: {
@@ -150,7 +157,13 @@ function recorder(
       async releaseWorker(dispatchId) {
         releases.push(dispatchId)
         events.push(`release:${dispatchId}`)
-        return true
+        if (typeof options.releaseOk === 'function') return options.releaseOk(dispatchId)
+        return options.releaseOk ?? true
+      },
+      async abandonWorker(dispatchId) {
+        abandons.push(dispatchId)
+        events.push(`abandon:${dispatchId}`)
+        return options.abandonOk ?? true
       },
       async sendHandoff(input) {
         handoffs.push({ bot: input.bot, chat: input.chat, subject: input.subject, body: input.body })
@@ -2001,4 +2014,127 @@ test('a child worktree another task actively reuses is excluded from every close
   })
   assert.equal(inspection.worktrees.some((worktree) => worktree.path === '/repo/.worktrees/reused'), false)
   assert.deepEqual(inspection.cleanChildWorktrees, [])
+})
+
+/* ------------------------------------ finished-but-parked workers (issue #48 v0.11.1) */
+
+/** A parked-done worker as `buildWorkerNode` reports it: done, not active, marked finishedParked. */
+function parkedWorker(dispatchId: string, patch: Partial<WorkerNode> = {}): WorkerNode {
+  return worker(dispatchId, { active: false, state: 'done', finishedParked: true, ...patch })
+}
+
+test('inspectCleanup treats a finished, parked worker as settled: never active, never blocking, clean', () => {
+  const parked = inspectCleanup({
+    cardId: 'chat-root',
+    tree: tree({ pm: { workers: [parkedWorker('ctx-park')] } }),
+    gitProbes: {},
+  })
+  assert.deepEqual(parked.activeWorkers, [], 'a parked done worker is not an active worker')
+  assert.deepEqual(
+    parked.settledWorkers.map((w) => w.dispatchId),
+    ['ctx-park'],
+    'it is settled work',
+  )
+  assert.equal(parked.isClean, true, 'it never blocks a clean closeout')
+
+  // A genuinely running worker alongside it still counts as active.
+  const mixed = inspectCleanup({
+    cardId: 'chat-root',
+    tree: tree({ pm: { workers: [worker('ctx-work'), parkedWorker('ctx-park')] } }),
+    gitProbes: {},
+  })
+  assert.deepEqual(mixed.activeWorkers.map((w) => w.dispatchId), ['ctx-work'])
+  assert.ok(mixed.settledWorkers.some((w) => w.dispatchId === 'ctx-park'), 'parked stays settled')
+})
+
+test('planStandardCleanup always releases a finished parked worker (with or without terminalId), stops the live one', () => {
+  const plan = planStandardCleanup(
+    tree({
+      pm: { workers: [worker('ctx-work'), parkedWorker('ctx-park-term')] },
+      exp: { workers: [parkedWorker('ctx-park-bare', { terminalId: undefined })] },
+    }),
+  )
+  assert.deepEqual(plan.stops.map((entry) => entry.dispatchId), ['ctx-work'], 'only the live worker is stopped')
+  assert.deepEqual(
+    plan.releases.map((entry) => entry.dispatchId),
+    ['ctx-park-term', 'ctx-park-bare'],
+    'a parked done worker is released even without a terminalId (released by dispatchId)',
+  )
+})
+
+test('standard cleanup releases (never stops) a finished parked worker, and abandons when release is retained', async () => {
+  const built = tree({ pm: { workers: [worker('ctx-work'), parkedWorker('ctx-park')] } })
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: built, gitProbes: {} })
+
+  // Release succeeds: release, never stop.
+  const rec = recorder()
+  await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'auto_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: null,
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.deepEqual(rec.stops, ['ctx-work'], 'the live worker is stopped')
+  assert.deepEqual(rec.releases, ['ctx-park'], 'the parked worker is released, not stopped')
+  assert.deepEqual(rec.abandons, [], 'no abandon when release succeeds')
+
+  // Release is retained (exit 0, did not release): fall through to abandon.
+  const recRetained = recorder({ releaseOk: (dispatchId) => dispatchId !== 'ctx-park' })
+  await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'auto_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: null,
+    fallbackChat: null,
+    io: recRetained.io,
+  })
+  assert.deepEqual(recRetained.releases, ['ctx-park'], 'release is attempted first')
+  assert.deepEqual(recRetained.abandons, ['ctx-park'], 'a retained release falls back to worker-abandon')
+})
+
+test('delegate closeout (with a worktree) releases finished parked workers too, instead of leaving them', async () => {
+  const { tree: built, inspection } = delegationFixture({
+    pm: { workers: [worker('ctx-work'), parkedWorker('ctx-park')] },
+  })
+  assert.deepEqual(inspection.activeWorkers.map((w) => w.dispatchId), ['ctx-work'], 'parked is not active')
+  const rec = recorder({ releaseOk: (dispatchId) => dispatchId !== 'ctx-park' })
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.deepEqual(
+    rec.events,
+    ['stop:ctx-work', 'release:ctx-park', 'abandon:ctx-park', 'handoff:new'],
+    'the live worker stops, the parked one is released (retained → abandon) before the handoff',
+  )
+  assert.ok(!rec.releases.includes('ctx-work'), 'the live worker is never released')
+  assert.equal(result.cleanupState, 'closing_out')
+})
+
+test('a retained release of a plain settled worker is not abandoned: narrowing to finishedParked only', async () => {
+  // A settled worker that is NOT `finishedParked` (has a terminalId, already done) — a retained
+  // release must stay a warning, never escalate to worker-abandon (that would be out of scope).
+  const built = tree({ pm: { workers: [worker('ctx-settled', { active: false, state: 'done' })] } })
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: built, gitProbes: {} })
+  const rec = recorder({ releaseOk: () => false })
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'auto_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: null,
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.deepEqual(rec.releases, ['ctx-settled'], 'the settled worker is still released')
+  assert.deepEqual(rec.abandons, [], 'a non-finishedParked worker is never fenced via abandon')
+  assert.ok(
+    result.warnings.some((warning) => warning.includes('ctx-settled') && warning.includes('释放')),
+    'a retained release of a plain settled worker only warns',
+  )
 })

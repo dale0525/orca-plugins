@@ -4617,3 +4617,142 @@ test('空白 creator 字段且无兜底映射时安全忽略，不挂到不存�
     '空白 creator 归一化为 null，不产生归属',
   )
 })
+
+/* ------------------------------------------- parked-done workers (issue #48 v0.11.1) */
+
+/** A raw worker row Orca parks after its terminal exited: `stage.activity==='done'` is the tell. */
+function parkedRow(dispatchId: string) {
+  return {
+    dispatchId,
+    state: 'ready',
+    workerState: 'ready',
+    dispatchStatus: 'dispatched',
+    liveness: 'live',
+    agent: 'pi',
+    startedAt: NOW - 5000,
+    projection: { stage: { activity: 'done' } },
+  }
+}
+
+/** A genuinely running raw worker, optionally carrying a (non-done) projected activity. */
+function runningRow(dispatchId: string, activity?: string) {
+  return {
+    dispatchId,
+    state: 'working',
+    liveness: 'live',
+    agent: 'pi',
+    startedAt: NOW - 5000,
+    ...(activity ? { projection: { stage: { activity } } } : {}),
+  }
+}
+
+/** `chainInput` with the two workers replaced by caller-supplied raw rows. */
+function chainWithWorkers(workers: Record<string, unknown>[]) {
+  return buildGraph(chainInput({ workers: workers as never }))
+}
+
+function nodeOfWorker(graph: ReturnType<typeof buildGraph>, dispatchId: string) {
+  const node = graph.trees
+    .flatMap((tree) => tree.nodes)
+    .find((candidate) => candidate.workers.some((worker) => worker.dispatchId === dispatchId))
+  return node?.workers.find((worker) => worker.dispatchId === dispatchId)
+}
+
+test('a parked-done worker is state done / not active / finishedParked, and never counted as live work', () => {
+  const graph = chainWithWorkers([parkedRow('ctx_pm'), parkedRow('ctx_exp')])
+
+  for (const dispatchId of ['ctx_pm', 'ctx_exp']) {
+    const worker = nodeOfWorker(graph, dispatchId)
+    assert.ok(worker, `${dispatchId} stays on the tree as history rather than vanishing`)
+    assert.equal(worker?.state, 'done', 'a parked done worker is done, never working')
+    assert.equal(worker?.active, false, 'done + not live is never active')
+    assert.equal(worker?.finishedParked, true, 'the finishedParked flag marks it for cleanup')
+  }
+
+  // No live worker anywhere → the card's「推进中」worker count is 0.
+  const card = graph.cards[0]!
+  assert.equal(card.activeWorkerCount, 0, 'parked workers never inflate the card count')
+  assert.ok(
+    !graph.flowNodes.some(
+      (node) => node.kind === 'worker' && (node.nodeId === 'worker:ctx_pm' || node.nodeId === 'worker:ctx_exp'),
+    ),
+    'no parked worker is rendered as a live worker flow node',
+  )
+})
+
+test('a closed bot whose only worker is parked-done reads as closed, not working', () => {
+  const graph = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
+      },
+      workers: [parkedRow('ctx_pm'), parkedRow('ctx_exp')] as never,
+    }),
+  )
+  const pm = graph.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')!
+  assert.equal(pm.workers[0]?.finishedParked, true)
+  // Before the fix the parked row read as a live `working` worker and this returned 'working'.
+  assert.notEqual(flowStatusOfNode(pm), 'working', 'a finished, parked worker never keeps a closed bot「推进中」')
+
+  const live = buildGraph(
+    chainInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
+      },
+      workers: [runningRow('ctx_pm'), runningRow('ctx_exp')] as never,
+    }),
+  )
+  const pmLive = live.trees[0]!.nodes.find((node) => node.chatId === 'chat-pm')!
+  assert.equal(flowStatusOfNode(pmLive), 'working', 'a genuinely running worker still drives「推进中」')
+})
+
+test('activity working/running stays active and is counted', () => {
+  for (const activity of ['working', 'running']) {
+    const graph = chainWithWorkers([runningRow('ctx_pm', activity), runningRow('ctx_exp', activity)])
+    const worker = nodeOfWorker(graph, 'ctx_pm')
+    assert.equal(worker?.state, 'working', `${activity} normalises to working`)
+    assert.equal(worker?.active, true, `${activity} is live`)
+    assert.equal(worker?.finishedParked, undefined, `${activity} is not parked`)
+    assert.equal(graph.cards[0]!.activeWorkerCount, 2, `${activity} workers are counted`)
+    const pmBot = graph.flowNodes.find((node) => node.nodeId === 'session:chat-pm')
+    assert.equal(pmBot?.directActiveWorkerCount, 1)
+    assert.equal(pmBot?.directActiveWorkers?.[0]?.dispatchId, 'ctx_pm')
+  }
+})
+
+test('a worker with no projected stage falls back to the legacy working reading (old Orca compat)', () => {
+  const legacy = {
+    dispatchId: 'ctx_pm',
+    state: 'ready',
+    workerState: 'ready',
+    dispatchStatus: 'dispatched',
+    liveness: 'live',
+    agent: 'pi',
+    startedAt: NOW - 5000,
+    // No `projection.stage` at all — an older CLI.
+  }
+  const graph = chainWithWorkers([legacy, runningRow('ctx_exp')])
+  const worker = nodeOfWorker(graph, 'ctx_pm')
+  assert.equal(worker?.state, 'working', 'a missing stage is not evidence of done; keep the legacy reading')
+  assert.equal(worker?.active, true, 'a ready+live worker with no stage stays live')
+  assert.notEqual(worker?.finishedParked, true)
+  assert.equal(graph.cards[0]!.activeWorkerCount, 2, 'the fallback worker is still counted')
+})
+
+test('mixed 1 working + 1 parked counts only the working worker; all parked counts zero', () => {
+  const mixed = chainWithWorkers([runningRow('ctx_pm'), parkedRow('ctx_exp')])
+  assert.equal(mixed.cards[0]!.activeWorkerCount, 1, 'only the running worker is counted')
+  assert.equal(nodeOfWorker(mixed, 'ctx_pm')?.active, true)
+  assert.equal(nodeOfWorker(mixed, 'ctx_exp')?.active, false)
+  assert.equal(mixed.flowNodes.find((node) => node.nodeId === 'session:chat-pm')?.directActiveWorkerCount, 1)
+  assert.equal(mixed.flowNodes.find((node) => node.nodeId === 'session:chat-exp')?.directActiveWorkerCount, 0)
+
+  const allParked = chainWithWorkers([parkedRow('ctx_pm'), parkedRow('ctx_exp')])
+  assert.equal(allParked.cards[0]!.activeWorkerCount, 0, 'all parked → zero active workers')
+  assert.equal(allParked.flowNodes.find((node) => node.nodeId === 'session:chat-pm')?.directActiveWorkerCount, 0)
+  assert.equal(allParked.flowNodes.find((node) => node.nodeId === 'session:chat-exp')?.directActiveWorkerCount, 0)
+})

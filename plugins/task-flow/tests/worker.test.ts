@@ -390,6 +390,9 @@ function fakeCli(target: FakeState): OrcaCli {
       }
       return true
     },
+    async abandonWorker() {
+      return true
+    },
     async releaseWorker(dispatchId) {
       target.releases.push(dispatchId)
       return clone(target.releaseResults[dispatchId] ?? { ok: true, state: 'released' as const })
@@ -6389,6 +6392,75 @@ test('cleanup facts attribute a multi-hop follow-up worker so the chat is never 
   assert.equal(facts['chat-pm']?.activeWorkerCount, 1, 'a follow-up worker keeps its session busy')
   assert.equal(facts['chat-pm']?.runningOrWaitingAgent, false)
   assert.equal(facts['chat-pm']?.openItemsCount, 1)
+})
+
+test('a parked-done worker never counts toward a chat readiness activeWorkerCount, but a running one does', async () => {
+  const node = (chatId: string, patch: Partial<SessionNode> = {}): SessionNode => ({
+    chatId,
+    botId: 'bot-pm',
+    botName: 'PM',
+    chatTitle: chatId,
+    closed: false,
+    home: false,
+    depth: 1,
+    lastActivityAt: NOW,
+    items: [],
+    workers: [],
+    worktrees: [],
+    driftAlerts: [],
+    children: [],
+    ...patch,
+  })
+  const root = node('chat-root', { depth: 0, botId: 'bot-orch', botName: 'Orch' })
+  const child = node('chat-pm')
+  const tree: SessionRelationTree = { root, nodes: [root, child], flowNodes: [], driftAlerts: [], generatedAt: NOW }
+  const base = {
+    tree,
+    chatsByBot: { 'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW, closed: false }] },
+    itemsByBot: {
+      'bot-pm': [
+        {
+          uid: 'item-pm',
+          title: '执行 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-pm' },
+          links: [{ kind: 'dispatch', ref: 'ctx_park' }],
+        },
+      ],
+    },
+    workerDetails: { ctx_park: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    agents: [],
+    unknownItemBots: new Set<string>(),
+    extraChatIds: [],
+    inbox: [],
+  }
+
+  const parked = await chatCleanupFactsOf({
+    ...base,
+    workers: [
+      {
+        dispatchId: 'ctx_park',
+        state: 'ready',
+        workerState: 'ready',
+        dispatchStatus: 'dispatched',
+        liveness: 'live',
+        agent: 'pi',
+        startedAt: NOW - 60_000,
+        projection: { stage: { activity: 'done' } },
+      },
+    ],
+  })
+  assert.equal(
+    parked['chat-pm']?.activeWorkerCount,
+    0,
+    'a finished, parked worker never keeps its chat busy (so the chat can close)',
+  )
+
+  const working = await chatCleanupFactsOf({
+    ...base,
+    workers: [{ dispatchId: 'ctx_park', state: 'working', liveness: 'live', agent: 'pi', startedAt: NOW - 60_000 }],
+  })
+  assert.equal(working['chat-pm']?.activeWorkerCount, 1, 'a genuinely running worker still counts')
 })
 
 // --- 0.5.12: an orphan closeout chat left behind by a blocked cleanup -------------------------

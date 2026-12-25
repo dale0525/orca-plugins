@@ -2404,3 +2404,13 @@ test('orchestrationWorkerList 经 workerOf 透传 creator 两种拼写，空白�
   assert.equal(byId.get('ctx_blank')?.creatorOrcaSessionId, null, '纯空白字段不属于有效 creator')
   assert.equal(byId.get('ctx_absent')?.creatorOrcaSessionId, null, '缺字段为 null 而非 undefined')
 })
+
+test('worker abandon is `orchestration worker-abandon --dispatch <id> --json` and reports the exit code', async () => {
+  const { execFile, calls } = fakeExec(() => ok('{"ok":true}'))
+  const cli = createOrcaCli({ execFile })
+  assert.equal(await cli.abandonWorker('ctx_9'), true)
+  assert.deepEqual(calls[0]?.args, ['orchestration', 'worker-abandon', '--dispatch', 'ctx_9', '--json'])
+
+  const { execFile: failExec } = fakeExec(() => fail('fence refused'))
+  assert.equal(await createOrcaCli({ execFile: failExec }).abandonWorker('ctx_x'), false)
+})

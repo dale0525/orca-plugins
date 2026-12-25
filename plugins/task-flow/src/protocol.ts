@@ -56,6 +56,12 @@ export type WorkerNode = {
    * for history, but it is never rendered as a live failed conversation nor counted as live work.
    */
   superseded?: boolean
+  /**
+   * A worker whose terminal already exited but which Orca keeps parked (`projection.stage.activity`
+   * is `done`). Parked and finished, it is never a live worker: it must not count as active nor block
+   * a closeout, but the cleanup still has to release it. Optional for backward compatibility.
+   */
+  finishedParked?: boolean
 }
 
 /**
@@ -1173,6 +1179,7 @@ export type RawWorkerProjection = {
   evidence?: { durable?: unknown; liveStatus?: string | null; lastObservedAt?: string | null } | null
   attention?: { categories?: string[]; requiresAction?: boolean | null } | null
   nextAction?: { kind?: string | null } | null
+  stage?: { activity?: string | null; observedAt?: string | number | null } | null
 }
 
 export type RawWorker = {
@@ -1199,6 +1206,22 @@ export type RawWorker = {
   /** The session that created the dispatch, when a newer `worker-list` already carries it (forward-compat). */
   creatorOrcaSessionId?: string | null
   creator_orca_session_id?: string | null
+}
+
+/**
+ * The authoritative activity Orca's daemon projects on a worker row, lower-cased. `done` is the only
+ * value that pins a worker as an already-exited, parked terminal; `undefined` (an older CLI) and every
+ * other value fall back to the legacy `liveness`+`state` reading, so a genuinely running worker is
+ * never hidden.
+ */
+export function stageActivityOf(raw: RawWorker | null | undefined): string | null {
+  const a = raw?.projection?.stage?.activity
+  return typeof a === 'string' ? a.trim().toLowerCase() : null
+}
+
+/** True only when Orca explicitly projects `stage.activity === 'done'` (a finished, parked worker). */
+export function isFinishedParkedWorker(raw: RawWorker | null | undefined): boolean {
+  return stageActivityOf(raw) === 'done'
 }
 
 export type RawWorkerShow = {
