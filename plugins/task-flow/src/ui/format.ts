@@ -119,8 +119,10 @@ export type FlowStatusMeta = { label: string; tone: FlowStatusTone; breathe: boo
 export function flowStatusMeta(status: FlowCardStatus): FlowStatusMeta {
   switch (status) {
     case 'working':
-    case 'waiting':
       return { label: '推进中', tone: 'working', breathe: true }
+    case 'waiting':
+      // Waiting on downstream / parked workers / external events: a soft static badge, no pulse.
+      return { label: '等待中', tone: 'idle', breathe: false }
     case 'planned':
     case 'idle':
       // A planned/idle branch has not delivered anything this round; calling it「已交付」was the

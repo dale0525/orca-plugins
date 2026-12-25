@@ -463,6 +463,8 @@ test('#28 activeWorkers 明细参与两阶段裁剪，wire 快照稳定 < 200KiB
     activeWorkerCount: hugeWorkers.length,
     subtreeActiveWorkerCount: hugeWorkers.length,
     activeWorkers: hugeWorkers,
+    directActiveWorkerCount: hugeWorkers.length,
+    directActiveWorkers: hugeWorkers,
   }))
   card.participants = [
     {
@@ -477,6 +479,8 @@ test('#28 activeWorkers 明细参与两阶段裁剪，wire 快照稳定 < 200KiB
       activeWorkerCount: hugeWorkers.length,
       subtreeActiveWorkerCount: hugeWorkers.length,
       activeWorkers: hugeWorkers,
+      directActiveWorkerCount: hugeWorkers.length,
+      directActiveWorkers: hugeWorkers,
     },
   ]
   const snapshot = snapshotOfCards([card])
@@ -491,7 +495,9 @@ test('#28 activeWorkers 明细参与两阶段裁剪，wire 快照稳定 < 200KiB
   )
   const active = trimmed.cards[0]!
   assert.equal(active.participants[0]?.activeWorkers, undefined, 'participant activeWorkers detail is dropped')
+  assert.equal(active.participants[0]?.directActiveWorkers, undefined, 'participant directActiveWorkers detail is dropped')
   assert.ok(active.activeWorkerCount > 0, 'only the detail is dropped; the count survives')
+  assert.equal(active.participants[0]?.directActiveWorkerCount, hugeWorkers.length, 'direct count survives')
 })
 
 test('#28 rework trimSnapshotForWire 真实路径：未超限保留 tree.flowNodes.activeWorkers，超限时裁剪并守住 200KiB', () => {
@@ -500,6 +506,18 @@ test('#28 rework trimSnapshotForWire 真实路径：未超限保留 tree.flowNod
     activeWorkerCount: 1,
     subtreeActiveWorkerCount: 1,
     activeWorkers: [
+      {
+        dispatchId: 'ctx-1',
+        title: '小 Worker',
+        state: 'working' as const,
+        elapsedMs: 1,
+        agent: 'pi',
+        ownerBotName: 'PM',
+        focusTarget: { kind: 'worker' as const, chatId: 'chat-pm' },
+      },
+    ],
+    directActiveWorkerCount: 1,
+    directActiveWorkers: [
       {
         dispatchId: 'ctx-1',
         title: '小 Worker',
@@ -534,6 +552,8 @@ test('#28 rework trimSnapshotForWire 真实路径：未超限保留 tree.flowNod
   }
   const small = trimSnapshotForWire({ ...snapshotOfCards([boardCard('active', 'in_progress', 0)]), tree: smallTree })
   assert.equal(small.tree?.flowNodes[0]?.activeWorkers?.length, 1, '预算内保留 activeWorkers 明细')
+  assert.equal(small.tree?.flowNodes[0]?.directActiveWorkers?.length, 1, '预算内保留 directActiveWorkers 明细')
+  assert.equal(small.tree?.flowNodes[0]?.directActiveWorkerCount, 1)
 
   const hugeWorkers = Array.from({ length: 500 }, (_, index) => ({
     dispatchId: `ctx-${index}`,
@@ -552,12 +572,16 @@ test('#28 rework trimSnapshotForWire 真实路径：未超限保留 tree.flowNod
       title: '巨大标题'.repeat(400),
       activeWorkers: hugeWorkers,
       activeWorkerCount: hugeWorkers.length,
+      directActiveWorkers: hugeWorkers,
+      directActiveWorkerCount: hugeWorkers.length,
     })),
   }
   const big = trimSnapshotForWire({ ...snapshotOfCards([boardCard('active', 'in_progress', 0)]), tree: hugeTree })
   assert.ok(Buffer.byteLength(JSON.stringify(big), 'utf8') < 200 * 1024)
   for (const node of big.tree?.flowNodes ?? []) {
     assert.equal(node.activeWorkers, undefined, '超限后 tree.flowNodes.activeWorkers 被裁剪')
+    assert.equal(node.directActiveWorkers, undefined, '超限后 tree.flowNodes.directActiveWorkers 被裁剪')
+    assert.equal(node.directActiveWorkerCount, hugeWorkers.length, '超限裁剪仍保留 directActiveWorkerCount')
   }
 })
 

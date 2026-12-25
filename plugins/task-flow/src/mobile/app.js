@@ -1484,6 +1484,7 @@ function renderTodoCard(card) {
 
 const CARD_STATUS_META = {
   working: { label: '推进中', tone: 'working', dot: 'dot-working', pulse: true },
+  waiting: { label: '等待中', tone: 'idle', dot: 'dot-idle', pulse: false },
   needs_you: { label: '等你拍板', tone: 'confirm', dot: 'dot-confirm' },
   blocked: { label: '异常阻塞', tone: 'blocked', dot: 'dot-blocked' },
   failed: { label: '异常阻塞', tone: 'blocked', dot: 'dot-blocked' },
@@ -1523,8 +1524,8 @@ function workerRowsHtml(workers, card, participant) {
 function botBranchHtml(card, participant) {
   const key = `${card.cardId}:${participant.chatId}`
   const expanded = state.expandedWorkers.has(key)
-  const workers = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
-  const count = Number(participant.activeWorkerCount || workers.length || 0)
+  const workers = Array.isArray(participant.directActiveWorkers) ? participant.directActiveWorkers : []
+  const count = Number(participant.directActiveWorkerCount ?? workers.length ?? 0)
   return `<div class="bot-branch">
     <div class="bot-row" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(participant.chatId || '')}" data-bot-id="${esc(participant.botId || '')}" data-bot-name="${esc(participant.botName || '下游 Bot')}" role="button" tabindex="0">
       <div class="bot-row__main">
@@ -2208,7 +2209,8 @@ function renderDetailMain({ preserveScroll = true } = {}) {
                     : status === 'done'
                       ? 'dot-success'
                       : 'dot-idle'
-            const statusText = `${FLOW_STATUS_LABEL[status] || status}${p.activeWorkerCount > 0 ? ` · ${p.activeWorkerCount} Worker` : ''}`
+            const directCount = Number(p.directActiveWorkerCount ?? 0)
+            const statusText = `${FLOW_STATUS_LABEL[status] || status}${directCount > 0 ? ` · ${directCount} Worker` : ''}`
             return `<div class="downstream-item" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(p.chatId || '')}" data-bot-id="${esc(p.botId || '')}" data-bot-name="${esc(p.botName || '下游 Bot')}" role="button" tabindex="0" title="${esc(p.activityText || '')}">
               <div class="downstream-item__main">
                 <span class="dot dot--sm ${dotClass}"></span>
@@ -5132,8 +5134,8 @@ function handleInitialOpen() {
       return
     }
     const participants = activeParticipants(card.participants)
-    const target = participants.find((participant) => (participant.activeWorkers || []).some((worker) => worker.dispatchId === dispatchId)) || participants[0] || null
-    const workerEntry = target ? (target.activeWorkers || []).find((worker) => worker.dispatchId === dispatchId) : null
+    const target = participants.find((participant) => (participant.directActiveWorkers || []).some((worker) => worker.dispatchId === dispatchId)) || participants[0] || null
+    const workerEntry = target ? (target.directActiveWorkers || []).find((worker) => worker.dispatchId === dispatchId) : null
     showWorker(dispatchId, {
       cardId: card.cardId,
       ownerChatId: params.get('worker-owner-chat') || (workerEntry && workerEntry.focusTarget && workerEntry.focusTarget.chatId) || (target && target.chatId) || '',

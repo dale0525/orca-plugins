@@ -304,7 +304,7 @@
     return entry
   }
   function participant(patch) {
-    return {
+    const row = {
       botId: null,
       botName: '',
       chatId: '',
@@ -316,6 +316,15 @@
       activeWorkerCount: 0,
       ...patch,
     }
+    if (!Array.isArray(row.directActiveWorkers) && Array.isArray(row.activeWorkers)) {
+      row.directActiveWorkers = row.activeWorkers
+    }
+    if (row.directActiveWorkerCount === undefined) {
+      row.directActiveWorkerCount = Array.isArray(row.directActiveWorkers)
+        ? row.directActiveWorkers.length
+        : Number(row.activeWorkerCount || 0)
+    }
+    return row
   }
   function card(patch) {
     return {
@@ -629,12 +638,33 @@
   }
 
   // v0.9.0 mobile (#30) R2 board: real bot avatars, per-branch active workers and one 404 avatar.
+  // #41 v0.9.2: strict-direct Worker lists, a static waiting Bot and a closed-but-live Bot sample.
   const isV090 = scenario.startsWith('v090-')
   if (isV090) {
     const rootCard = sessionCards.find((entry) => entry.cardId === 'chat-root')
     if (rootCard) {
       rootCard.avatar = botAvatar('bot-orchestrator', '编', 'tone-0')
-      rootCard.activeWorkerCount = 3
+      rootCard.activeWorkerCount = 4
+      const pmWorker1 = workerSummary('ctx-worker-1', '前端卡片组件改造', 'working', 4 * MINUTE, 'Coordinator Bot', {
+        kind: 'chat',
+        chatId: 'chat-pm',
+        botName: 'Coordinator Bot',
+      })
+      const feWorker2 = workerSummary('ctx-worker-2', '移动端头像与列表适配', 'waiting', 9 * MINUTE, '前端工程师', {
+        kind: 'chat',
+        chatId: 'chat-fe',
+        botName: '前端工程师',
+      })
+      const apiWorker3 = workerSummary('ctx-worker-3', '断点续传状态同步', 'working', 12 * MINUTE, '接口工程师', {
+        kind: 'chat',
+        chatId: 'chat-api',
+        botName: '接口工程师',
+      })
+      const closedWorker4 = workerSummary('ctx-worker-4', '已关闭会话保留的活跃 Worker', 'working', 7 * MINUTE, '后端工程师', {
+        kind: 'chat',
+        chatId: 'chat-closed-live',
+        botName: '后端工程师',
+      })
       rootCard.participants = [
         participant({
           botId: 'bot-pm',
@@ -645,18 +675,23 @@
           isActiveFocus: true,
           activityText: '拆解认证模块接口契约与单测清单',
           activeWorkerCount: 2,
-          activeWorkers: [
-            workerSummary('ctx-worker-1', '前端卡片组件改造', 'working', 4 * MINUTE, 'Coordinator Bot', {
-              kind: 'chat',
-              chatId: 'chat-pm',
-              botName: 'Coordinator Bot',
-            }),
-            workerSummary('ctx-worker-2', '移动端头像与列表适配', 'waiting', 9 * MINUTE, '前端工程师', {
-              kind: 'chat',
-              chatId: 'chat-pm',
-              botName: 'Coordinator Bot',
-            }),
-          ],
+          subtreeActiveWorkerCount: 2,
+          activeWorkers: [pmWorker1, feWorker2],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [pmWorker1],
+        }),
+        participant({
+          botId: 'bot-fe',
+          botName: '前端工程师',
+          chatId: 'chat-fe',
+          avatar: botAvatar('bot-fe', '前', 'tone-0'),
+          status: 'waiting',
+          activityText: '移动端头像与列表适配（直属 Worker 停泊等待中）',
+          activeWorkerCount: 1,
+          subtreeActiveWorkerCount: 1,
+          activeWorkers: [feWorker2],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [feWorker2],
         }),
         participant({
           botId: 'bot-api',
@@ -666,13 +701,23 @@
           status: 'working',
           activityText: '实现断点续传状态同步',
           activeWorkerCount: 1,
-          activeWorkers: [
-            workerSummary('ctx-worker-3', '断点续传状态同步', 'working', 12 * MINUTE, '接口工程师', {
-              kind: 'chat',
-              chatId: 'chat-api',
-              botName: '接口工程师',
-            }),
-          ],
+          subtreeActiveWorkerCount: 1,
+          activeWorkers: [apiWorker3],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [apiWorker3],
+        }),
+        participant({
+          botId: 'bot-be',
+          botName: '后端工程师',
+          chatId: 'chat-closed-live',
+          avatar: botAvatar('bot-be', '后', 'tone-7'),
+          status: 'working',
+          activityText: '会话已关闭但仍有活跃 Worker，保持可见',
+          activeWorkerCount: 1,
+          subtreeActiveWorkerCount: 1,
+          activeWorkers: [closedWorker4],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [closedWorker4],
         }),
         participant({
           botId: 'bot-ghost',
@@ -682,6 +727,8 @@
           status: 'blocked',
           activityText: '头像加载失败时降级为 initials 字母头像',
           activeWorkerCount: 0,
+          directActiveWorkerCount: 0,
+          directActiveWorkers: [],
         }),
       ]
     }

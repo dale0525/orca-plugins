@@ -106,6 +106,8 @@ export type DeliveredEvidence = {
    * 本节点及其全部祖先都不得判为已交付——递归「推进中」的最后一道闸。
    */
   descendantActiveWorkerCount?: number
+  /** 子树内是否仍有「未完成活跃下游」（与 waiting 判定共用同一口径）。 */
+  hasUnfinishedActiveDownstream?: boolean
 }
 
 const isTerminalItemStatus = (status: string): boolean =>
@@ -114,7 +116,20 @@ const isTerminalItemStatus = (status: string): boolean =>
 /** A worker still doing real work: `working` or parked `waiting`, never a superseded/resolved failure. */
 function isLiveWorker(worker: WorkerNode): boolean {
   if (worker.superseded === true) return false
-  return worker.active === true || worker.state === 'working' || worker.state === 'waiting'
+  const state = normalizeWorkerState(worker.state)
+  if (state === 'blocked' || state === 'failed' || state === 'done') return false
+  return worker.active === true || state === 'working' || state === 'waiting'
+}
+
+/** A worker that is truly running (`working` after normalization); drives「推进中」. */
+function isRunningWorker(worker: WorkerNode): boolean {
+  if (!isLiveWorker(worker)) return false
+  return normalizeWorkerState(worker.state) === 'working'
+}
+
+/** A session agent that is truly working after the same normalization used for workers. */
+function isAgentWorking(agent: RawAgent): boolean {
+  return normalizeWorkerState(agent.state) === 'working'
 }
 
 /** One live worker with the owning session identity, for subtree aggregation/dedupe. */
@@ -167,11 +182,12 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
   if (node.itemsKnown !== true) return false
   // 3. 刚派单未建 Item / 纯聊天：防 every([])===true 误判。
   if (node.items.length === 0) return false
-  // 4. 仍有活跃 Worker 或下游 agent 处于 working：在途，绝不判已交付。
+  // 4. 仍有活跃 Worker、下游 agent 处于 working，或子树内仍有未完成活跃下游：在途，绝不判已交付。
   const agents = ctx.agents ?? []
   if (node.workers.some((worker) => isLiveWorker(worker))) return false
   if ((ctx.descendantActiveWorkerCount ?? 0) > 0) return false
-  if (agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working')) return false
+  if (ctx.hasUnfinishedActiveDownstream === true) return false
+  if (agents.some((agent) => isAgentWorking(agent))) return false
   // 5. 绑定处于在途 / 阻塞 / 待确认态 → false。注意 `active` 不再一刀切拦截：结构化「已绑定未交付」
   //    的默认态应允许被交付证据覆盖。
   const bindingStatus = (ctx.binding?.status ?? '').trim().toLowerCase()
@@ -264,14 +280,16 @@ function persistedDeliveryOk(binding?: BindingRow): boolean {
 export function isNonBlockingHelper(node: SessionNode, ctx: DeliveredEvidence): boolean {
   // 与 hasDeliveredEvidence 同口径：Item 读取失败的未知态绝不判为可剔除。
   if (node.itemsKnown !== true) return false
-  // 条件 1：0 Item 且无任何活跃 / 故障工作。
+  // 条件 1：0 Item 且无任何活跃 / 故障工作（live Worker 含停泊 waiting，均不得忽略）。
   if (node.items.length !== 0) return false
-  if (node.workers.some((worker) => worker.active)) return false
+  if (node.workers.some((worker) => isLiveWorker(worker))) return false
   const agents = ctx.agents ?? []
-  if (agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working')) return false
+  if (agents.some((agent) => isAgentWorking(agent))) return false
   if (
     node.workers.some(
-      (worker) => worker.superseded !== true && (worker.state === 'blocked' || worker.state === 'failed'),
+      (worker) =>
+        worker.superseded !== true &&
+        (normalizeWorkerState(worker.state) === 'blocked' || normalizeWorkerState(worker.state) === 'failed'),
     )
   ) {
     return false
@@ -595,7 +613,7 @@ const CONFIRM_BINDING = new Set(['waiting_user', 'needs_confirm', 'needs_you'])
 const WORKING_BINDING = new Set(['working', 'waiting_bot', 'pending_new_bot', 'active'])
 const RELEASED_BINDING_STATUS = 'released'
 
-/** A bot session's flow status: closed, working, then real faults, confirmations and its items. */
+/** A bot session's flow status: closed, working, then real faults, confirmations, waiting and its items. */
 export type NodeStatusContext = {
   /** The 1:N binding row that owns this downstream chat, when one exists. */
   binding?: BindingRow
@@ -603,9 +621,11 @@ export type NodeStatusContext = {
   agents?: RawAgent[]
   /**
    * 子树去重活跃 Worker 数（不含本节点自身，仅后代）。任何后代仍有 working/waiting Worker 时，
-   * 本节点及其全部祖先都保持「推进中」。
+   * 本节点及其全部祖先都不得判为已交付——递归「推进中」的最后一道闸。
    */
   descendantActiveWorkerCount?: number
+  /** 子树内是否仍有「未完成活跃下游」（由 buildFlowNodesForTree 后序预计算；缺省时按同一口径递归推导）。 */
+  hasUnfinishedActiveDownstream?: boolean
   /** 快照时钟（epoch ms），用于交付态静默阈值判定。 */
   now?: number
   /** 该下游已回传 / 编排根已收到回复的客观证据（由调用处派生）。 */
@@ -616,43 +636,311 @@ export type NodeStatusContext = {
   isChatClosed?: (chatId: string) => boolean
 }
 
-export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext = {}): FlowCardStatus {
-  if (node.closed) return 'closed'
-  const agents = context.agents ?? []
-  const bindingStatus = (context.binding?.status ?? '').trim().toLowerCase()
-  // 交付证据优先：active 绑定且已交付时不再计作 working。
-  const delivered = hasDeliveredEvidence(node, {
+export type NodeProgress = {
+  status: FlowCardStatus
+  delivered: boolean
+  helperNonBlocking: boolean
+  ignoredAsDownstream: boolean
+  hasUnfinishedActiveDescendant: boolean
+  descendantActiveWorkerCount: number
+  /** Deduped live workers in this node's whole subtree, in tree order (self first). */
+  activeWorkers: SubtreeActiveWorker[]
+}
+
+/** Downstream delivered rule shared by flowStatusOfNode and buildGraph: blocked/failed never delivered. */
+function nodeDelivered(node: SessionNode, context: NodeStatusContext): boolean {
+  if (node.depth <= 0) return false
+  if (
+    node.workers.some(
+      (worker) =>
+        worker.superseded !== true &&
+        (normalizeWorkerState(worker.state) === 'blocked' || normalizeWorkerState(worker.state) === 'failed'),
+    )
+  ) {
+    return false
+  }
+  return hasDeliveredEvidence(node, {
     agents: context.agents,
     binding: context.binding,
     now: context.now,
     replyArrived: context.replyArrived,
     rootItemDone: context.rootItemDone,
     descendantActiveWorkerCount: context.descendantActiveWorkerCount,
+    hasUnfinishedActiveDownstream: context.hasUnfinishedActiveDownstream,
   })
-  const working =
-    node.workers.some((worker) => isLiveWorker(worker)) ||
-    (context.descendantActiveWorkerCount ?? 0) > 0 ||
-    agents.some((agent) => (agent.state ?? '').trim().toLowerCase() === 'working') ||
-    (WORKING_BINDING.has(bindingStatus) && !delivered)
-  if (working) return 'working'
-  const statuses = node.items.map((item) => item.status)
+}
+
+function agentsForNode(node: SessionNode, context: NodeStatusContext): RawAgent[] {
+  const all = context.agents ?? []
+  const nodeId = normalizeSessionId(node.chatId) ?? node.chatId
+  return all.filter(
+    (agent) => (normalizeSessionId(agent.orcaSessionId) ?? agent.orcaSessionId) === nodeId,
+  )
+}
+
+/**
+ * Single post-order status/progress pass shared by buildGraph and direct flowStatusOfNode calls.
+ * The「未完成活跃下游」口径 is computed exactly once here and fed to delivered/helper/closed-idle/status,
+ * so direct callers and the graph builder can never drift apart.
+ */
+export function evaluateSubtreeProgress(
+  root: SessionNode,
+  context: NodeStatusContext = {},
+  resolveNodeContext?: (node: SessionNode) => NodeStatusContext,
+): Map<string, NodeProgress> {
+  type ActiveList = {
+    entries: SubtreeActiveWorker[]
+    next: ActiveList | null
+    size: number
+    cached?: SubtreeActiveWorker[]
+  }
+  const progressByChat = new Map<string, NodeProgress>()
+  const activeIdsByChat = new Map<string, Set<string>>()
+  const activeListsByChat = new Map<string, ActiveList>()
+  const visiting = new Set<SessionNode>()
+  const emptyActiveIds = new Set<string>()
+  const emptyActiveList: ActiveList = { entries: [], next: null, size: 0, cached: [] }
+  const materializeActiveList = (list: ActiveList): SubtreeActiveWorker[] => {
+    if (list.cached) return list.cached
+    const out: SubtreeActiveWorker[] = []
+    let current: ActiveList | null = list
+    while (current) {
+      for (const entry of current.entries) out.push(entry)
+      current = current.next
+    }
+    list.cached = out
+    return out
+  }
+  const listFromEntries = (entries: SubtreeActiveWorker[]): ActiveList => ({
+    entries,
+    next: null,
+    size: entries.length,
+    cached: entries,
+  })
+  const cycleProgress = (): NodeProgress => ({
+    status: 'working',
+    delivered: false,
+    helperNonBlocking: false,
+    ignoredAsDownstream: false,
+    hasUnfinishedActiveDescendant: true,
+    descendantActiveWorkerCount: 0,
+    activeWorkers: [],
+  })
+  const progressOf = (node: SessionNode, isRootCall: boolean): NodeProgress => {
+    const cached = progressByChat.get(node.chatId)
+    if (cached) return cached
+    if (visiting.has(node)) return cycleProgress()
+    visiting.add(node)
+    try {
+      const childProgress = node.children.map((child) => progressOf(child, false))
+      const childIds = node.children.map(
+        (child, index) =>
+          activeIdsByChat.get(child.chatId) ??
+          new Set(childProgress[index]!.activeWorkers.map((entry) => entry.worker.dispatchId)),
+      )
+      const childLists = node.children.map(
+        (child) => activeListsByChat.get(child.chatId) ?? emptyActiveList,
+      )
+      const hasUnfinishedActiveDescendant = childProgress.some(
+        (child) => !child.ignoredAsDownstream || child.hasUnfinishedActiveDescendant,
+      )
+      const ownLiveEntries: SubtreeActiveWorker[] = []
+      const ownSeen = new Set<string>()
+      for (const worker of node.workers) {
+        if (!isLiveWorker(worker) || ownSeen.has(worker.dispatchId)) continue
+        ownSeen.add(worker.dispatchId)
+        ownLiveEntries.push({
+          worker,
+          ownerChatId: node.chatId,
+          ownerBotId: node.botId,
+          ownerBotName: node.botName,
+        })
+      }
+      const nonEmptyChildren = childProgress
+        .map((progress, index) => ({
+          progress,
+          ids: childIds[index]!,
+          list: childLists[index]!,
+        }))
+        .filter((entry) => entry.list.size > 0)
+      let descendantIds: Set<string>
+      let activeIds: Set<string>
+      let activeList: ActiveList
+      let descendantActiveWorkerCount = 0
+      if (nonEmptyChildren.length === 0) {
+        descendantIds = emptyActiveIds
+        if (ownLiveEntries.length === 0) {
+          activeIds = emptyActiveIds
+          activeList = emptyActiveList
+        } else {
+          activeIds = new Set(ownLiveEntries.map((entry) => entry.worker.dispatchId))
+          activeList = listFromEntries(ownLiveEntries)
+        }
+      } else if (nonEmptyChildren.length === 1 && ownLiveEntries.length === 0) {
+        // Single-child chain with no own workers shares the child's immutable list/set (no O(n²) copies).
+        const only = nonEmptyChildren[0]!
+        descendantIds = only.ids
+        descendantActiveWorkerCount = only.ids.size
+        activeIds = only.ids
+        activeList = only.list
+      } else if (nonEmptyChildren.length === 1 && ownLiveEntries.length > 0) {
+        const only = nonEmptyChildren[0]!
+        descendantIds = only.ids
+        descendantActiveWorkerCount = only.ids.size
+        const duplicateOwn = ownLiveEntries.some((entry) => only.ids.has(entry.worker.dispatchId))
+        if (duplicateOwn) {
+          const seen = new Set<string>()
+          const merged: SubtreeActiveWorker[] = []
+          for (const entry of ownLiveEntries) {
+            if (seen.has(entry.worker.dispatchId)) continue
+            seen.add(entry.worker.dispatchId)
+            merged.push(entry)
+          }
+          for (const entry of materializeActiveList(only.list)) {
+            if (seen.has(entry.worker.dispatchId)) continue
+            seen.add(entry.worker.dispatchId)
+            merged.push(entry)
+          }
+          activeList = listFromEntries(merged)
+        } else {
+          // Prepend own workers to the shared child list: O(1) along a chain where every node has one Worker.
+          activeList = {
+            entries: ownLiveEntries,
+            next: only.list,
+            size: ownLiveEntries.length + only.list.size,
+          }
+        }
+        activeIds = new Set(only.ids)
+        for (const entry of ownLiveEntries) activeIds.add(entry.worker.dispatchId)
+      } else {
+        let largestChildIds = nonEmptyChildren[0]!.ids
+        for (const entry of nonEmptyChildren) {
+          if (entry.ids.size > largestChildIds.size) largestChildIds = entry.ids
+        }
+        descendantIds = new Set(largestChildIds)
+        for (const entry of nonEmptyChildren) {
+          for (const id of entry.ids) descendantIds.add(id)
+        }
+        descendantActiveWorkerCount = descendantIds.size
+        if (ownLiveEntries.length === 0) {
+          const seen = new Set<string>()
+          const merged: SubtreeActiveWorker[] = []
+          for (const child of nonEmptyChildren) {
+            for (const entry of materializeActiveList(child.list)) {
+              if (seen.has(entry.worker.dispatchId)) continue
+              seen.add(entry.worker.dispatchId)
+              merged.push(entry)
+            }
+          }
+          activeList = listFromEntries(merged)
+          activeIds = descendantIds
+        } else {
+          const seen = new Set<string>()
+          const merged: SubtreeActiveWorker[] = []
+          for (const entry of ownLiveEntries) {
+            if (seen.has(entry.worker.dispatchId)) continue
+            seen.add(entry.worker.dispatchId)
+            merged.push(entry)
+          }
+          for (const child of nonEmptyChildren) {
+            for (const entry of materializeActiveList(child.list)) {
+              if (seen.has(entry.worker.dispatchId)) continue
+              seen.add(entry.worker.dispatchId)
+              merged.push(entry)
+            }
+          }
+          activeList = listFromEntries(merged)
+          activeIds = descendantIds
+          for (const entry of ownLiveEntries) activeIds.add(entry.worker.dispatchId)
+        }
+      }
+      const nodeContext: NodeStatusContext = resolveNodeContext
+        ? resolveNodeContext(node)
+        : {
+            ...context,
+            agents: agentsForNode(node, context),
+            binding: isRootCall ? context.binding : undefined,
+            replyArrived: isRootCall ? context.replyArrived : undefined,
+            rootItemDone: context.rootItemDone,
+          }
+      const statusContext: NodeStatusContext = {
+        ...nodeContext,
+        descendantActiveWorkerCount,
+        hasUnfinishedActiveDownstream: hasUnfinishedActiveDescendant,
+      }
+      const delivered = node.depth > 0 && nodeDelivered(node, statusContext)
+      const helperNonBlocking = isNonBlockingHelper(node, statusContext)
+      const agents = statusContext.agents ?? []
+      const agentsWorking = agents.some((agent) => isAgentWorking(agent))
+      const ownLiveWorker = node.workers.some((worker) => isLiveWorker(worker))
+      const closedIdle = node.closed === true && !ownLiveWorker && !agentsWorking
+      const ignoredAsDownstream = !ownLiveWorker && (delivered || helperNonBlocking || closedIdle)
+      const progress: NodeProgress = {
+        status: flowStatusOfNodeCore(node, statusContext),
+        delivered,
+        helperNonBlocking,
+        ignoredAsDownstream,
+        hasUnfinishedActiveDescendant,
+        descendantActiveWorkerCount,
+        get activeWorkers(): SubtreeActiveWorker[] {
+          return materializeActiveList(activeList)
+        },
+      }
+      progressByChat.set(node.chatId, progress)
+      activeIdsByChat.set(node.chatId, activeIds)
+      activeListsByChat.set(node.chatId, activeList)
+      return progress
+    } finally {
+      visiting.delete(node)
+    }
+  }
+  progressOf(root, true)
+  return progressByChat
+}
+
+function flowStatusOfNodeCore(node: SessionNode, context: NodeStatusContext): FlowCardStatus {
+  const agents = context.agents ?? []
+  const agentWorking = agents.some((agent) => isAgentWorking(agent))
+  const bindingStatus = (context.binding?.status ?? '').trim().toLowerCase()
+  const directLiveWorkers = node.workers.filter((worker) => isLiveWorker(worker))
+  const directRunning = directLiveWorkers.some((worker) => isRunningWorker(worker))
+  const hasUnfinishedActiveDownstream = context.hasUnfinishedActiveDownstream === true
+  // 交付证据优先：active 绑定且已交付时不再计作 waiting。
+  const delivered = nodeDelivered(node, context)
+  // 1. closed：若自身有直属活跃 Worker 或 working agent，不提前返回 closed，透传至 2/3/4 完整计算，
+  //    确保「已关闭但仍带 live Worker」的下游 Bot 仍在活跃列表可见；node.closed 字段本身不变。
+  if (node.closed && directLiveWorkers.length === 0 && !agentWorking) return 'closed'
+  // 2. 推进中（真实运行态优先）：自身 working agent，或直属 Worker 真正 running（不含停泊 waiting）。
+  if (agentWorking || directRunning) return 'working'
+  // 3. 自身异常 / 待确认：只读本节点自身信号，不继承下游异常。
+  const statuses = node.items.map((item) => (item.status ?? '').trim().toLowerCase())
   const blockedWorker = node.workers.some(
-    (worker) => worker.superseded !== true && worker.state === 'blocked',
+    (worker) => worker.superseded !== true && normalizeWorkerState(worker.state) === 'blocked',
   )
   if (statuses.includes('blocked') || blockedWorker || BLOCKING_BINDING.has(bindingStatus)) return 'blocked'
   const failedWorker = node.workers.some(
-    (worker) => worker.superseded !== true && worker.state === 'failed',
+    (worker) => worker.superseded !== true && normalizeWorkerState(worker.state) === 'failed',
   )
-  if (failedWorker) return 'failed'
+  if (failedWorker || statuses.includes('failed')) return 'failed'
   if (statuses.includes('needs_you') || CONFIRM_BINDING.has(bindingStatus)) return 'needs_you'
+  // 4. 等待中：存在未完成活跃下游（即使自身 Item 仍为 in_progress，只要自身无运行态就优先 waiting），
+  //    或存在停泊 waiting 的直属 Worker，或自身 Item waiting / 非 delivered 的在途结构化绑定。
+  const waitingWorker = directLiveWorkers.some((worker) => !isRunningWorker(worker))
+  const waitingBinding = WORKING_BINDING.has(bindingStatus) && !delivered
+  if (
+    hasUnfinishedActiveDownstream ||
+    waitingWorker ||
+    statuses.includes('waiting') ||
+    waitingBinding
+  ) {
+    return 'waiting'
+  }
+  // 5. 无未完成活跃下游时的本地执行兜底。
   if (statuses.includes('in_progress')) return 'working'
-  if (statuses.includes('waiting')) return 'waiting'
+  // 6. 已交付 / 空闲 / 计划：沿用 isNonBlockingHelper → idle 与 delivered/depth 规则。
   // planned/idle 只在已交付时才是「本轮已交付」；未交付的下游保活/空态仍是推进中，
   // 否则前端会把在途任务误标成「本轮已交付」。根节点无活跃时保持原有 planned/idle。
   if (statuses.includes('planned')) return delivered || node.depth <= 0 ? 'planned' : 'working'
-  // 0-Item 已静默/已回收的下游协助子会话：命中 isNonBlockingHelper 的 fail-safe 守卫（无活跃 Worker/Agent、
-  // 有客观结束证据、非在途绑定）时回落为 idle，不再被下方兜底误判为「推进中」。语义与 hasDeliveredEvidence
-  // 隔离：不改其交付判定、不把 0-Item 误推为 delivered。
   if (
     node.depth > 0 &&
     node.items.length === 0 &&
@@ -664,11 +952,16 @@ export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext =
       rootItemDone: context.rootItemDone,
       isChatClosed: context.isChatClosed,
       descendantActiveWorkerCount: context.descendantActiveWorkerCount,
+      hasUnfinishedActiveDownstream,
     })
   ) {
     return 'idle'
   }
   return delivered || node.depth <= 0 ? 'idle' : 'working'
+}
+
+export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext = {}): FlowCardStatus {
+  return evaluateSubtreeProgress(node, context).get(node.chatId)?.status ?? 'idle'
 }
 
 function flowStatusOfWorkState(state: WorkerState): FlowCardStatus {
@@ -1841,27 +2134,6 @@ export function buildGraph(input: GraphInput): GraphResult {
     isChatClosed,
   })
 
-  /** Whether a downstream branch already delivered its stage this round (no live work, nothing open). */
-  const isDeliveredNode = (node: SessionNode, context: NodeStatusContext = {}): boolean => {
-    if (node.depth <= 0) return false
-    // 保留既有 fail-safe：未被覆盖的 blocked / failed worker 绝不算已交付。
-    if (
-      node.workers.some(
-        (worker) => worker.superseded !== true && (worker.state === 'blocked' || worker.state === 'failed'),
-      )
-    ) {
-      return false
-    }
-    return hasDeliveredEvidence(node, {
-      agents: context.agents,
-      binding: context.binding,
-      now: context.now,
-      replyArrived: context.replyArrived,
-      rootItemDone: context.rootItemDone,
-      descendantActiveWorkerCount: context.descendantActiveWorkerCount,
-    })
-  }
-
   const isChatClosed = (chatId: string): boolean => {
     const ref = chatIndex.get(normalizeSessionId(chatId) ?? '')
     if (!ref) return true
@@ -1937,14 +2209,17 @@ export function buildGraph(input: GraphInput): GraphResult {
     }
   }
 
-  /** Every live (working/waiting) worker in a node's own subtree, deduped by `dispatchId`, in tree order. */
-  const subtreeActiveSummaries = (node: SessionNode, includeSelf: boolean): WorkerSummary[] =>
-    collectSubtreeActiveWorkers(node, includeSelf).map((entry) =>
-      workerSummaryOf(entry.worker, entry.ownerChatId, {
-        botId: entry.ownerBotId,
-        botName: entry.ownerBotName,
-      }),
-    )
+  /** Only the live workers a node itself dispatched (never descends into child bots), deduped by id. */
+  const directActiveSummaries = (node: SessionNode): WorkerSummary[] => {
+    const seen = new Set<string>()
+    const out: WorkerSummary[] = []
+    for (const worker of node.workers) {
+      if (!isLiveWorker(worker) || seen.has(worker.dispatchId)) continue
+      seen.add(worker.dispatchId)
+      out.push(workerSummaryOf(worker, node.chatId, { botId: node.botId, botName: node.botName }))
+    }
+    return out
+  }
 
   const buildWorktreeNodes = (chatId: string, workers: WorkerNode[]): WorktreeNode[] => {
     const byPath = new Map<string, { worktree: RawWorktree | null; dispatchId: string | null }>()
@@ -2025,7 +2300,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       if (child) children.push(child)
     }
 
-    const agentStates = (agentsBySession.get(chatId) ?? []).map((agent) => agent.state)
+    const agentStates = (agentsBySession.get(chatId) ?? []).map((agent) => normalizeWorkerState(agent.state))
     const node: SessionNode = {
       chatId,
       botId: ref?.botId ?? null,
@@ -2106,17 +2381,53 @@ export function buildGraph(input: GraphInput): GraphResult {
    * `orchestrator` node, each of its workers a `worker` node hung under it. This is what both the
    * panel's inline list and the board's `embeddedNodes` render, and what two-way linking matches.
    */
-  const buildFlowNodesForTree = (root: SessionNode): FlowCardNode[] => {
+    const summaryCache = new Map<string, WorkerSummary>()
+    const summaryOfEntry = (entry: SubtreeActiveWorker): WorkerSummary => {
+      const key = `${entry.ownerChatId}\u0000${entry.worker.dispatchId}`
+      let summary = summaryCache.get(key)
+      if (!summary) {
+        summary = workerSummaryOf(entry.worker, entry.ownerChatId, {
+          botId: entry.ownerBotId,
+          botName: entry.ownerBotName,
+        })
+        summaryCache.set(key, summary)
+      }
+      return summary
+    }
+    const summariesOf = (entries: SubtreeActiveWorker[]): WorkerSummary[] =>
+      entries.map((entry) => summaryOfEntry(entry))
+
+  const buildFlowNodesForTree = (
+    root: SessionNode,
+  ): { nodes: FlowCardNode[]; progress: Map<string, NodeProgress> } => {
     const out: FlowCardNode[] = []
     const rootChatId = normalizeSessionId(root.chatId) ?? root.chatId
     const rootItemDone = rootItemDoneOf(root)
+    // Single shared post-order pass: status/delivered/helper/active-worker summaries are all computed
+    // once and reused by flow nodes and participants, avoiding per-node subtree rescans.
+    const progressByChat = evaluateSubtreeProgress(
+      root,
+      { now: input.now, rootItemDone, isChatClosed },
+      (node) => {
+        const binding = node.depth > 0 ? bindingFor(rootChatId, node.chatId) : undefined
+        const agents = agentsBySession.get(node.chatId)
+        return deliveryContextOf(node, { binding, agents }, rootItemDone)
+      },
+    )
+
     // A session still holds live work when it (or a descendant) is un-closed and carries a non-done
-    // worker or an open item. A closed bot with no live subtree is history and is dropped entirely.
-    const hasLiveSubtree = (node: SessionNode): boolean =>
-      (node.closed !== true &&
-        (node.workers.some((worker) => worker.state !== 'done' && worker.superseded !== true) ||
-          node.items.some((item) => isOpenItem(item.status)))) ||
-      node.children.some(hasLiveSubtree)
+    // worker or an open item, OR when it is closed yet still owns a live Worker / working agent
+    // (closed+live must stay visible so its Worker never disappears from the board).
+    const hasLiveSubtree = (node: SessionNode): boolean => {
+      const ownLive =
+        node.workers.some((worker) => isLiveWorker(worker)) ||
+        (agentsBySession.get(node.chatId) ?? []).some((agent) => isAgentWorking(agent))
+      const openWork =
+        node.closed !== true &&
+        (node.workers.some((worker) => normalizeWorkerState(worker.state) !== 'done' && worker.superseded !== true) ||
+          node.items.some((item) => isOpenItem(item.status)))
+      return ownLive || openWork || node.children.some(hasLiveSubtree)
+    }
     const walkBot = (node: SessionNode, parentFlowId: string | null): void => {
       if (node.closed === true && !hasLiveSubtree(node)) return
       const nodeId = `session:${node.chatId}`
@@ -2124,14 +2435,10 @@ export function buildGraph(input: GraphInput): GraphResult {
       const worktree = node.worktrees.find((candidate) => candidate.repo) ?? node.worktrees[0]
       const botHomeId = node.botName ? botHomeIdByName.get(node.botName) : undefined
       const binding = node.depth > 0 ? bindingFor(rootChatId, node.chatId) : undefined
-      const agents = agentsBySession.get(node.chatId)
-      const descendantActiveWorkerCount = subtreeActiveSummaries(node, false).length
-      const statusContext: NodeStatusContext = {
-        ...deliveryContextOf(node, { binding, agents }, rootItemDone),
-        descendantActiveWorkerCount,
-      }
-      const delivered = node.depth > 0 && isDeliveredNode(node, statusContext)
-      const activeWorkers = subtreeActiveSummaries(node, true)
+      const progress = progressByChat.get(node.chatId)!
+      const delivered = progress.delivered
+      const activeWorkers = summariesOf(progress.activeWorkers)
+      const directWorkers = directActiveSummaries(node)
       const branchActivity =
         node.depth === 0
           ? (activeItemOfNode(node)?.title ?? cleanDisplayTitle(node.chatTitle))
@@ -2147,7 +2454,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         model: botModelOf(node),
         startedAt: node.lastActivityAt,
         lastActivityAt: node.lastActivityAt,
-        status: flowStatusOfNode(node, statusContext),
+        status: progress.status,
         projectName: worktree?.repo ?? null,
         branch: worktree?.branch ?? null,
         worktreePath: worktree?.path ?? null,
@@ -2160,6 +2467,8 @@ export function buildGraph(input: GraphInput): GraphResult {
         activeWorkerCount: activeWorkers.length,
         subtreeActiveWorkerCount: activeWorkers.length,
         activeWorkers,
+        directActiveWorkerCount: directWorkers.length,
+        directActiveWorkers: directWorkers,
         focusTarget: {
           kind: 'chat',
           chatId: node.chatId,
@@ -2174,7 +2483,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       for (const worker of node.workers) {
         // A done or already-resolved worker is history, not a live conversation: keep only the
         // running/waiting/blocked/failed attempts that are still open.
-        if (worker.state === 'done' || worker.superseded === true) continue
+        if (normalizeWorkerState(worker.state) === 'done' || worker.superseded === true) continue
         const work = workByDispatch.get(worker.dispatchId)
         const detail = input.workerDetails[worker.dispatchId]
         const workerPath = worker.workspacePath ?? worktree?.path ?? null
@@ -2228,7 +2537,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       for (const child of node.children) walkBot(child, nodeId)
     }
     walkBot(root, null)
-    return out
+    return { nodes: out, progress: progressByChat }
   }
 
   const trees: SessionRelationTree[] = []
@@ -2245,7 +2554,9 @@ export function buildGraph(input: GraphInput): GraphResult {
     const { node, stats } = built
     const nodes = [node, ...stats.descendants]
     const driftAlerts = nodes.flatMap((candidate) => candidate.driftAlerts)
-    const treeFlowNodes = buildFlowNodesForTree(node)
+    const builtFlow = buildFlowNodesForTree(node)
+    const treeFlowNodes = builtFlow.nodes
+    const treeProgress = builtFlow.progress
     trees.push({ root: node, nodes, flowNodes: treeFlowNodes, driftAlerts, generatedAt: input.now })
     for (const flowNode of treeFlowNodes) {
       flowNodes.push(flowNode)
@@ -2263,10 +2574,8 @@ export function buildGraph(input: GraphInput): GraphResult {
     const activeDownstream = nodes.some(
       (candidate) =>
         candidate.depth > 0 &&
-        !candidate.closed &&
         (candidate.workers.some((worker) => isLiveWorker(worker)) ||
-          candidate.workers.some((worker) => worker.state === 'working' || worker.state === 'waiting') ||
-          (agentsBySession.get(candidate.chatId) ?? []).some((agent) => agent.state === 'working')),
+          (agentsBySession.get(candidate.chatId) ?? []).some((agent) => isAgentWorking(agent))),
     )
 
     // The 1:N participants: every downstream branch as the main card shows it (avatar, status,
@@ -2282,28 +2591,34 @@ export function buildGraph(input: GraphInput): GraphResult {
       seenParticipant.add(candidate.chatId)
       if (!candidate.botId && !candidate.botName) continue
       const binding = bindingFor(rootId, candidate.chatId)
+      const progress = treeProgress.get(candidate.chatId)
       const agents = agentsBySession.get(candidate.chatId)
-      const descendantActiveWorkerCount = subtreeActiveSummaries(candidate, false).length
-      const statusContext: NodeStatusContext = {
+      const fallbackContext: NodeStatusContext = {
         ...deliveryContextOf(candidate, { binding, agents }, rootItemDone),
-        descendantActiveWorkerCount,
+        descendantActiveWorkerCount: progress?.descendantActiveWorkerCount ?? 0,
+        ...(progress ? { hasUnfinishedActiveDownstream: progress.hasUnfinishedActiveDescendant } : {}),
       }
-      const delivered = isDeliveredNode(candidate, statusContext)
-      const helperNonBlocking = isNonBlockingHelper(candidate, statusContext)
-      const activeWorkers = subtreeActiveSummaries(candidate, true)
+      const delivered = progress ? progress.delivered : nodeDelivered(candidate, fallbackContext)
+      const helperNonBlocking = progress
+        ? progress.helperNonBlocking
+        : isNonBlockingHelper(candidate, fallbackContext)
+      const activeWorkers = summariesOf(progress ? progress.activeWorkers : [])
+      const directWorkers = directActiveSummaries(candidate)
       participantDelivery.push({ chatId: candidate.chatId, delivered, helperNonBlocking })
       participants.push({
         botId: candidate.botId,
         botName: candidate.botName ?? candidate.botId ?? candidate.chatTitle,
         chatId: candidate.chatId,
         avatar: botAvatarFor(candidate.botId, candidate.botName),
-        status: flowStatusOfNode(candidate, statusContext),
+        status: progress ? progress.status : flowStatusOfNode(candidate, fallbackContext),
         isActiveFocus: binding?.isActiveFocus === true,
         isDelivered: delivered,
         activityText: downstreamActivityText(candidate, binding, delivered),
         activeWorkerCount: activeWorkers.length,
         subtreeActiveWorkerCount: activeWorkers.length,
         activeWorkers,
+        directActiveWorkerCount: directWorkers.length,
+        directActiveWorkers: directWorkers,
       })
     }
 
@@ -2315,7 +2630,9 @@ export function buildGraph(input: GraphInput): GraphResult {
       (candidate) =>
         candidate.items.some((item) => item.status === 'blocked') ||
         candidate.workers.some(
-          (worker) => !worker.superseded && (worker.state === 'blocked' || worker.state === 'failed'),
+          (worker) =>
+            !worker.superseded &&
+            (normalizeWorkerState(worker.state) === 'blocked' || normalizeWorkerState(worker.state) === 'failed'),
         ),
     )
     const hasActiveWork =
@@ -2392,18 +2709,32 @@ export function buildGraph(input: GraphInput): GraphResult {
         subStatus ||
         cleanDisplayTitle(node.chatTitle)
     } else {
-      const working = participants.filter(
-        (entry) => entry.status === 'working' || (entry.activeWorkerCount > 0 && entry.status !== 'done'),
-      )
+      const working = participants.filter((entry) => entry.status === 'working')
+      const seenWorkerIds = new Set<string>()
+      let fallbackWorkerCount = 0
+      for (const entry of working) {
+        const workers = Array.isArray(entry.activeWorkers) ? entry.activeWorkers : []
+        if (workers.length > 0) {
+          for (const worker of workers) {
+            if (worker?.dispatchId) seenWorkerIds.add(worker.dispatchId)
+          }
+        } else {
+          fallbackWorkerCount += Number(entry.activeWorkerCount ?? 0)
+        }
+      }
+      const workingWorkerCount = seenWorkerIds.size + fallbackWorkerCount
       if (working.length === 1) {
         const only = working[0]!
-        const count = only.activeWorkerCount
         activityText =
-          count > 0 ? `${only.botName} 正在 ${only.activityText}（${count} 个 Worker 运行中）` : `${only.botName} 正在 ${only.activityText}`
+          workingWorkerCount > 0
+            ? `${only.botName} 正在 ${only.activityText}（${workingWorkerCount} 个 Worker 运行中）`
+            : `${only.botName} 正在 ${only.activityText}`
       } else if (working.length > 1) {
         const names = working.map((entry) => entry.botName).join('、')
-        const total = working.reduce((sum, entry) => sum + entry.activeWorkerCount, 0)
-        activityText = total > 0 ? `${names} 正在协同推进（${total} 个 Worker 运行中）` : `${names} 正在协同推进`
+        activityText =
+          workingWorkerCount > 0
+            ? `${names} 正在协同推进（${workingWorkerCount} 个 Worker 运行中）`
+            : `${names} 正在协同推进`
       } else if (participants.length > 0) {
         activityText = participants[0]!.activityText
       } else {
@@ -2576,7 +2907,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       const built = buildNode(focusChatId, 0, new Set<string>())
       if (built) {
         const nodes = [built.node, ...built.stats.descendants]
-        const focusFlowNodes = buildFlowNodesForTree(built.node)
+        const focusFlowNodes = buildFlowNodesForTree(built.node).nodes
         trees.unshift({
           root: built.node,
           nodes,

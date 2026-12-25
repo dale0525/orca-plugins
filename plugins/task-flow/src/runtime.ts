@@ -1913,17 +1913,17 @@ export function trimSnapshotForWire(snapshot: Snapshot): Snapshot {
   return hardTrimSnapshot(trimmed)
 }
 
-/** Drop the per-card live worker detail (the `activeWorkers[]` lists) while keeping the counts, so a
- *  bloated snapshot can shrink without losing「推进中」/数量 semantics. */
+/** Drop the per-card live worker detail (the `activeWorkers[]` / `directActiveWorkers[]` lists) while
+ *  keeping the counts, so a bloated snapshot can shrink without losing「推进中」/数量 semantics. */
 function stripActiveWorkerDetail(card: BoardCard): BoardCard {
   return {
     ...card,
     participants: card.participants.map((participant) => {
-      const { activeWorkers: _participantWorkers, ...rest } = participant
+      const { activeWorkers: _participantWorkers, directActiveWorkers: _participantDirect, ...rest } = participant
       return rest
     }),
     embeddedNodes: card.embeddedNodes.map((node) => {
-      const { activeWorkers: _nodeWorkers, ...rest } = node
+      const { activeWorkers: _nodeWorkers, directActiveWorkers: _nodeDirect, ...rest } = node
       return rest
     }),
   }
@@ -1966,7 +1966,7 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
           ...slimTreeForSnapshot(snapshot.tree),
           nodes: [],
           flowNodes: snapshot.tree.flowNodes.map((node) => {
-            const { activeWorkers: _nodeWorkers, ...rest } = node
+            const { activeWorkers: _nodeWorkers, directActiveWorkers: _nodeDirect, ...rest } = node
             return rest
           }),
         }

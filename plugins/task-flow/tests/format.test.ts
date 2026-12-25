@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   activeParticipants,
@@ -29,12 +30,13 @@ test('the lane chips follow the same tones', () => {
   assert.equal(laneChipClass('unassigned'), '')
 })
 
-test('flow status tones map working/waiting to yellow, blocked/failed to red and planned/idle to 待命', () => {
+test('flow status tones map working to yellow, waiting to a static idle badge, blocked/failed to red and planned/idle to 待命', () => {
   assert.equal(flowStatusMeta('working').tone, 'working')
   assert.equal(flowStatusMeta('working').breathe, true)
   assert.equal(flowStatusMeta('working').label, '推进中')
-  assert.equal(flowStatusMeta('waiting').tone, 'working', 'ordinary waiting is推进中, not异常阻塞')
-  assert.equal(flowStatusMeta('waiting').label, '推进中')
+  assert.equal(flowStatusMeta('waiting').tone, 'idle', 'waiting is a soft static badge, not a fault')
+  assert.equal(flowStatusMeta('waiting').label, '等待中')
+  assert.equal(flowStatusMeta('waiting').breathe, false, 'waiting never breathes')
   assert.equal(flowStatusMeta('blocked').tone, 'danger', 'only real faults are异常阻塞 (red)')
   assert.equal(flowStatusMeta('blocked').label, '异常阻塞')
   assert.equal(flowStatusMeta('failed').tone, 'danger')
@@ -250,4 +252,15 @@ test('resolveTodoProject keeps a saved unknown project through switching away an
     resolveTodoProject('repo-unknown', { snapshotProjects, modalInitialProject: initial }),
     null,
   )
+})
+
+
+test('#41 桌面端等待中为静态柔和徽标且使用高对比度 token；Bot 行只渲染直属 Worker', () => {
+  const css = readFileSync(new URL('../src/ui/base.css', import.meta.url), 'utf8')
+  const editor = readFileSync(new URL('../src/editor/editor.ts', import.meta.url), 'utf8')
+  assert.match(css, /\.tf-flow-status--idle\s*\{[^}]*color:\s*var\(--tf-[^)]+\)/, 'idle/waiting badge uses an explicit text token')
+  assert.match(css, /\.tf-flow-status--idle\s*\{[^}]*background:\s*var\(--tf-surface-raised\)/)
+  assert.match(editor, /dedupeActiveWorkers\(participant\.directActiveWorkers\)/, 'branch rows read strict-direct workers')
+  assert.match(editor, /const workerCount = participant\.directActiveWorkerCount \?\? branchWorkerRows\(card, participant\)\.length/, 'badge count is strict-direct with old-snapshot fallback')
+  assert.match(editor, /worker\.ownerBotName && worker\.ownerBotName !== participantBotName/, 'own workers never repeat the owner tag')
 })

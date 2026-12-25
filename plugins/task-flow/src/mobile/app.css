@@ -3181,7 +3181,7 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
 .status-badge--idle {
   border-color: var(--tf-border);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  color: var(--tf-text-secondary);
 }
 
 .card-activity {

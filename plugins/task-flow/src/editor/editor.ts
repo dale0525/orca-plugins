@@ -592,14 +592,13 @@ type BranchWorkerRow = {
 }
 
 /**
- * The active workers under one branch. Prefers the subtree-deduped `activeWorkers[]` the backend ships;
- * older snapshots that only carry `embeddedNodes` fall back to those worker nodes, so a stale payload
- * still lists something clickable.
+ * The active workers directly under one branch. Prefers the strict-direct `directActiveWorkers[]` the
+ * backend ships (never another downstream Bot's workers); older snapshots that only carry
+ * `embeddedNodes` fall back to those direct worker nodes, so a stale payload still lists something clickable.
  */
 function branchWorkerRows(card: BoardCard, participant: CardParticipant): BranchWorkerRow[] {
-  const summaries = dedupeActiveWorkers(participant.activeWorkers)
-  if (summaries.length > 0) {
-    return summaries.map((worker) => ({
+  if (Array.isArray(participant.directActiveWorkers)) {
+    return dedupeActiveWorkers(participant.directActiveWorkers).map((worker) => ({
       dispatchId: worker.dispatchId,
       focusNodeId: `worker:${worker.dispatchId}`,
       title: worker.title,
@@ -633,12 +632,13 @@ function branchWorkerRows(card: BoardCard, participant: CardParticipant): Branch
     }))
 }
 
-function workerRowHtml(worker: BranchWorkerRow): string {
+function workerRowHtml(worker: BranchWorkerRow, participantBotName: string): string {
   const dotTone = worker.state === 'blocked' ? 'tf-dot--danger' : 'tf-dot--working'
   const breathe = worker.state === 'working' ? ' tf-pulse' : ''
-  const owner = worker.ownerBotName
-    ? `<span class="tf-branch__worker-owner" title="由 ${escapeHtml(worker.ownerBotName)} 派发">${escapeHtml(worker.ownerBotName)}</span>`
-    : ''
+  const owner =
+    worker.ownerBotName && worker.ownerBotName !== participantBotName
+      ? `<span class="tf-branch__worker-owner" title="由 ${escapeHtml(worker.ownerBotName)} 派发">${escapeHtml(worker.ownerBotName)}</span>`
+      : ''
   return `<div class="tf-branch__worker" data-dispatch-id="${escapeHtml(worker.dispatchId)}">
     <span class="tf-branch__worker-dot ${dotTone}${breathe}" aria-hidden="true"></span>
     <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(worker.title)}">${escapeHtml(worker.title)}</span>
@@ -653,7 +653,9 @@ function branchDetailHtml(card: BoardCard, participant: CardParticipant): string
   if (!expandedBranches.has(participant.chatId)) return ''
   const node = participantNode(card, participant.chatId)
   const project = node ? [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ') : ''
-  const workers = branchWorkerRows(card, participant).map((worker) => workerRowHtml(worker)).join('')
+  const workers = branchWorkerRows(card, participant)
+    .map((worker) => workerRowHtml(worker, participant.botName))
+    .join('')
   return `<div class="tf-branch__detail">
     <p class="tf-branch__detail-text">${escapeHtml(participant.activityText)}</p>
     ${project ? `<div class="tf-branch__detail-meta tf-mono-sm" title="${escapeHtml(project)}">${escapeHtml(project)}</div>` : ''}
@@ -666,7 +668,7 @@ function branchDetailHtml(card: BoardCard, participant: CardParticipant): string
 function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
   const expanded = expandedBranches.has(participant.chatId)
   const meta = flowStatusMeta(participant.status)
-  const workerCount = participant.activeWorkerCount ?? participant.subtreeActiveWorkerCount ?? 0
+  const workerCount = participant.directActiveWorkerCount ?? branchWorkerRows(card, participant).length
   const workers =
     workerCount > 0
       ? `<span class="tf-branch__workers" title="${workerCount} 个活跃 Worker">${workerCount} 个 Worker</span>`

@@ -435,3 +435,15 @@ test('mobile preview mock ships structured needs-you samples with mixed timestam
   assert.match(mock, /这里是\*\*示例\*\*解释正文/, 'legacy default sample remains for fallback preview')
   assert.doesNotMatch(mock, /\/Users\/|\/Volumes\/|task-flow v0\.9\.0 私有/)
 })
+
+
+test('#41 v0.9.2 mobile: waiting is static idle, Bot rows read strict-direct workers, owner tag is cross-owner only', () => {
+  const js = read('app.js')
+  const css = read('app.css')
+  assert.match(js, /waiting: \{ label: '等待中', tone: 'idle', dot: 'dot-idle', pulse: false \}/)
+  assert.match(js, /participant\.directActiveWorkers/)
+  assert.match(js, /participant\.directActiveWorkerCount \?\? workers\.length \?\? 0/)
+  assert.match(js, /p\.directActiveWorkerCount/)
+  assert.match(js, /worker\.ownerBotName && worker\.ownerBotName !== participant\.botName/)
+  assert.match(css, /\.status-badge--idle\s*\{[^}]*color:\s*var\(--tf-/)
+})
