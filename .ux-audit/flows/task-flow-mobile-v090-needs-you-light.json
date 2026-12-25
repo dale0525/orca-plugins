@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-v090-needs-you-light",
-  "description": "v0.9.0 手机 M2（亮色 390×844）needs-you 选项前完整 Markdown 与多条拍板：?scenario=v090-needs-you&open=decision 渲染选项前 Bot 说明（Markdown 表格/代码块不溢出、窄屏零横向溢出）、主对话/来源 Bot 原话分段切换、展开更早对话、「1 / 2」分页切换与吸底「确认提交」。无横向溢出/无 console。",
+  "description": "v0.9.1 手机 M2-v2（亮色 390×844）needs-you 四层审阅页：?scenario=v090-needs-you&open=decision 按「来源脉络条 → 置顶最新重点卡（发言人 + 最新 · 对应下方选项 + 完整 Markdown 表格/代码块不溢出不撑破）→ 默认收起的前序对话脉络（展开后 #1/#2 序号与发言人头像/名称/角色、展开更早对话）→ 请拍板选项与吸底确认提交」呈现，主对话/来源 Bot 原话分段切换、多条待拍板 1 / 2 分页切换、390px 零横向溢出、无 console。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -14,7 +14,7 @@
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&scenario=v090-needs-you&open=decision",
       "expect": {
-        "visible": ".needs-context"
+        "visible": ".needs-flow"
       },
       "screenshot": "viewport"
     },
@@ -22,6 +22,54 @@
       "name": "等待详情与选项前说明渲染",
       "action": "wait",
       "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "第一层来源脉络条可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".needs-chain"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "来源脉络显示发起方与转呈方",
+      "action": "assert",
+      "expect": {
+        "text": "提出方案"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二层置顶最新重点卡可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".needs-core"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "最新重点卡「最新 · 对应下方选项」徽章",
+      "action": "assert",
+      "expect": {
+        "text": "最新 · 对应下方选项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第三层前序对话脉络折叠头可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".needs-timeline__toggle"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "前序对话脉络计数 3 条默认折叠",
+      "action": "assert",
+      "expect": {
+        "text": "前序对话脉络（3 条）"
+      },
       "screenshot": "none"
     },
     {
@@ -113,11 +161,59 @@
       "screenshot": "none"
     },
     {
-      "name": "展开更早对话按钮可见",
+      "name": "点击展开前序对话脉络",
+      "action": "click",
+      "target": ".needs-timeline__toggle",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待前序时间线展开",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "前序时间线列表可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".needs-timeline__list"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后显示 #1/#2 序号与真实发言人",
+      "action": "assert",
+      "expect": {
+        "text": "#2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后显示角色微标",
+      "action": "assert",
+      "expect": {
+        "text": "Coordinator Bot"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后底部加载更早对话按钮可见",
       "action": "assert",
       "expect": {
         "visible": ".needs-context__more"
       },
+      "screenshot": "none"
+    },
+    {
+      "name": "折叠前序对话脉络",
+      "action": "click",
+      "target": ".needs-timeline__toggle",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待折叠",
+      "action": "wait",
+      "ms": 300,
       "screenshot": "none"
     },
     {

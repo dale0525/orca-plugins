@@ -3600,6 +3600,79 @@ test('#28 rework root depth<=0 无活跃时保持 planned/idle，不被误标为
   assert.equal(flowStatusOfNode(downstreamNode({ depth: 0, items: [statusItem('in_progress')] })), 'working')
 })
 
+test('#38 0-Item 已静默/已回收下游协助子会话回落 idle，不再误显推进中', () => {
+  // depth>0、items=[]、itemsKnown=true、无活跃 Worker/Agent、静默过 15min 阈值、无绑定 → idle。
+  const silent = downstreamNode({ items: [], itemsKnown: true, lastActivityAt: NOW - 20 * 60_000 })
+  assert.equal(
+    flowStatusOfNode(silent, { now: NOW, isChatClosed: () => false }),
+    'idle',
+    '静默过阈值的 0-Item 协助子会话应为 idle，而非 working',
+  )
+  // 非阻塞绑定（released）+ 静默证据 → 同样 idle。
+  assert.equal(
+    flowStatusOfNode(silent, {
+      now: NOW,
+      binding: activeBinding({ status: 'released', updatedAt: new Date(NOW - 30 * 60_000).toISOString() }),
+      isChatClosed: () => false,
+    }),
+    'idle',
+    '非阻塞（released）绑定 + 静默证据 → idle',
+  )
+  // 已关闭（客观结束证据）的 0-Item 协助子会话 → idle。
+  assert.equal(
+    flowStatusOfNode(silent, { now: NOW, isChatClosed: () => true }),
+    'idle',
+    '已关闭的 0-Item 协助子会话 → idle',
+  )
+})
+
+test('#38 0-Item fail-safe 对照：证据不足时不得误判 idle（保持原 working 兜底）', () => {
+  // now 落在 15min 静默阈内、无关闭/回传证据 → 不得 idle。
+  const fresh = downstreamNode({ items: [], itemsKnown: true, lastActivityAt: NOW - 2 * 60_000 })
+  assert.equal(
+    flowStatusOfNode(fresh, { now: NOW, isChatClosed: () => false }),
+    'working',
+    '静默阈内、无结束证据的 0-Item 协助子会话仍 fail-safe 为 working',
+  )
+  // 仍有 active worker（即便静默过阈值）→ working。
+  const active = downstreamNode({
+    items: [],
+    itemsKnown: true,
+    lastActivityAt: NOW - 20 * 60_000,
+    workers: [activeWorker()],
+  })
+  assert.equal(
+    flowStatusOfNode(active, { now: NOW, isChatClosed: () => false }),
+    'working',
+    '仍有活跃 Worker 时绝不误判 idle',
+  )
+  // 仍有 working agent → working。
+  const workingAgent = downstreamNode({ items: [], itemsKnown: true, lastActivityAt: NOW - 20 * 60_000 })
+  assert.equal(
+    flowStatusOfNode(workingAgent, {
+      now: NOW,
+      isChatClosed: () => false,
+      agents: [{ orcaSessionId: 'chat-pm', state: 'working' }],
+    }),
+    'working',
+    '仍有运行中 Agent 时绝不误判 idle',
+  )
+  // itemsKnown=false（Item 读取失败）→ fail-safe 不得 idle。
+  const unknown = downstreamNode({ items: [], itemsKnown: false, lastActivityAt: NOW - 20 * 60_000 })
+  assert.notEqual(
+    flowStatusOfNode(unknown, { now: NOW, isChatClosed: () => false }),
+    'idle',
+    'itemsKnown=false 时绝不误判 idle',
+  )
+})
+
+test('#38 root depth<=0 现有行为不回归（0-Item 空态仍为 idle）', () => {
+  assert.equal(
+    flowStatusOfNode(downstreamNode({ depth: 0, items: [], lastActivityAt: NOW - 20 * 60_000 }), { now: NOW }),
+    'idle',
+  )
+})
+
 test('#28 rework stale waiting liveness=exited 不阻塞子树回落为已交付', () => {
   const base = chainInput()
   const graph = buildGraph({

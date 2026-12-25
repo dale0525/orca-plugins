@@ -42,7 +42,7 @@ export type PromptHookDecision =
 
 const SESSION_ID_PATTERN = /orca_session_id:([A-Za-z0-9._-]{4,})/g
 /** Orca's mail preamble starts with `──── From: …`; a `From:` line is the same header unboxed. */
-const FROM_HEADER = /^(?:─+\s*)?From:/
+export const FROM_HEADER = /^(?:─+\s*)?From:/
 const SUBJECT_HEADER = /^Subject:/
 /** The message type is the last parenthesised token of the `From:` header, e.g. `(handoff)`. */
 const MESSAGE_TYPE = /\(([a-z_]+)\)[^()]*$/

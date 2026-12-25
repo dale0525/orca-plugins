@@ -22,6 +22,31 @@ type PureApi = {
   needsYouNextLimit: (current: number) => number
   workerTranscriptPath: (dispatchId: string, limit?: number) => string
   transcriptViewState: (worker: unknown) => string
+  needsSpeakerLabel: (kind: string) => string
+  normalizeNeedsText: (text: string) => string
+  isNeedsStructured: (exp: unknown) => boolean
+  needsSourceHops: (exp: unknown) => { role: string; kind: string; botName?: string; botId?: string; chatId?: string }[]
+  needsSpeakerModel: (
+    entry: unknown,
+    exp: unknown,
+  ) => { role: string; kind: string; name: string; label: string; botId: string; timestamp: string }
+  needsCoreModel: (exp: unknown) => {
+    coreEntry: unknown
+    coreSummary: string
+    bodyMarkdown: string
+    summaryMarkdown: string
+    speaker: { role: string; kind: string; name: string; label: string; botId: string; timestamp: string }
+  }
+  needsTimelineModel: (exp: unknown) => {
+    index: number
+    role: string
+    kind: string
+    name: string
+    label: string
+    botId: string
+    timestamp: string
+    entry: unknown
+  }[]
 }
 
 function pureApi(): PureApi {
@@ -31,7 +56,7 @@ function pureApi(): PureApi {
   assert.ok(start >= 0 && end > start, 'the pure-helper block markers exist')
   const block = source.slice(source.indexOf('\n', start) + 1, source.lastIndexOf('\n', end))
   const factory = new Function(
-    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, transcriptViewState }`,
+    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel }`,
   )
   return factory() as PureApi
 }
@@ -243,6 +268,12 @@ test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the
     ['light --tf-focus-text (worker-more)', '#1d4ed8', '#ededee'],
     ['dark --tf-focus-text (active pill)', '#93c5fd', '#243045'],
     ['dark --tf-focus-text (worker-more)', '#93c5fd', '#282e37'],
+    ['light needs badge text/bg', '#ffffff', '#2563eb'],
+    ['dark needs badge text/bg', '#adc6ff', '#1e2f4d'],
+    ['light needs timeline text/bg', '#4b5563', '#f5f3f3'],
+    ['dark needs timeline text/bg', '#a8b3c2', '#191c21'],
+    ['light needs head muted/bg', '#57606a', '#eff6ff'],
+    ['dark needs head muted/bg', '#8b949e', '#1b2537'],
   ]
   for (const [name, fg, bg] of cases) {
     assert.ok(contrast(fg, bg) >= 4.5, `${name} contrast ${contrast(fg, bg).toFixed(2)} must be >= 4.5`)
@@ -260,4 +291,137 @@ test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the
   assert.match(css, /\.needs-context__more\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
   // P2: the source-Bot segmented tab exposes the full bot name via title for narrow-screen truncation
   assert.match(js, /data-source="downstream" title="来源 Bot 原话（\$\{esc\(sourceBotName\)\}）"/)
+})
+
+
+test('M2-v2 structured explanation model consumes sourceChain/coreSummary/speaker* and preserves legacy fallback', () => {
+  const api = pureApi()
+  const coreMarkdown = [
+    '## 核心方案对比与取舍',
+    '',
+    '- 所有拍板选项与确认动作均需满足单手拇指热区规范',
+    '- 390px 窄屏零横向溢出',
+  ].join('\n')
+  const entries = [
+    { role: 'user', markdown: '发起需求：移动端审阅页需要四层信息结构。', index: 0, speakerKind: 'owner', speakerName: '你', isLatest: false, isCore: false },
+    { role: 'assistant', markdown: '方案分析：先讲来源脉络，再讲最新重点。', timestamp: '10:12', index: 1, speakerKind: 'bot', speakerName: '产品经理', speakerBotId: 'bot-pm', isLatest: false, isCore: false },
+    { role: 'user', markdown: '补充要求：前序对话默认收起。', timestamp: '10:15', index: 2, speakerKind: 'owner', speakerName: '你', isLatest: false, isCore: false },
+    { role: 'assistant', markdown: coreMarkdown, timestamp: '10:18', index: 3, speakerKind: 'bot', speakerName: '编排助手', speakerBotId: 'bot-orchestrator', isLatest: true, isCore: true },
+  ]
+  const exp = {
+    source: 'orchestrator',
+    sourceChatId: 'chat-root',
+    sourceBotName: '编排助手',
+    sourceChain: [
+      { role: 'originator', kind: 'bot', botName: '产品经理', botId: 'bot-pm', chatId: 'chat-pm' },
+      { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator', chatId: 'chat-root' },
+    ],
+    coreSummary: '所有拍板选项与确认动作均需满足单手拇指热区规范',
+    entries,
+    hasMore: true,
+  }
+
+  assert.equal(api.isNeedsStructured(exp), true)
+  const legacy = {
+    source: 'orchestrator',
+    sourceChatId: 'chat-root',
+    entries: [{ role: 'assistant', markdown: '旧的平铺解释正文' }],
+    hasMore: false,
+  }
+  assert.equal(api.isNeedsStructured(legacy), false, 'old fixtures stay on the v0.9.0 fallback path')
+
+  assert.equal(api.needsSpeakerLabel('owner'), '你')
+  assert.equal(api.needsSpeakerLabel('bot'), 'Bot')
+  assert.equal(api.needsSpeakerLabel('plugin'), '插件')
+  assert.equal(api.needsSpeakerLabel('worker'), 'Worker')
+  assert.equal(api.needsSpeakerLabel('run'), '运行')
+  assert.equal(api.needsSpeakerLabel('unknown'), '')
+  assert.equal(api.normalizeNeedsText('## A\n- B'), 'A B', 'normalization matches the desktop rule')
+  const unknownSpeaker = api.needsSpeakerModel({ role: 'user', speakerKind: 'unknown', markdown: 'x' }, exp)
+  assert.equal(unknownSpeaker.label, '')
+  assert.equal(unknownSpeaker.timestamp, '')
+
+  assert.deepEqual(api.needsSourceHops(exp).map((hop) => hop.role), ['originator', 'relay'])
+  assert.deepEqual(api.needsSourceHops({ sourceChain: [exp.sourceChain[0]] }), [], 'single-hop chains stay hidden')
+  assert.deepEqual(api.needsSourceHops({}), [], 'missing chains stay hidden')
+
+  const core = api.needsCoreModel(exp)
+  assert.equal(core.coreEntry, entries[3])
+  assert.equal(core.bodyMarkdown, coreMarkdown, 'contained coreSummary dedupes to the more complete isCore body')
+  assert.equal(core.summaryMarkdown, '')
+  assert.equal(core.speaker.name, '编排助手')
+  assert.equal(core.speaker.label, 'Bot')
+  assert.equal(core.speaker.botId, 'bot-orchestrator')
+  assert.equal(core.speaker.timestamp, '10:18')
+  const distinct = api.needsCoreModel({ ...exp, coreSummary: '独立补充的决策背景摘要' })
+  assert.equal(distinct.bodyMarkdown, coreMarkdown)
+  assert.equal(distinct.summaryMarkdown, '独立补充的决策背景摘要', 'a distinct coreSummary stays as a weaker summary block')
+  const longerSummary = api.needsCoreModel({ ...exp, coreSummary: `${coreMarkdown}\n\n补充一行更完整的背景。` })
+  assert.equal(longerSummary.bodyMarkdown, `${coreMarkdown}\n\n补充一行更完整的背景。`, 'contained isCore dedupes to the longer summary')
+  assert.equal(longerSummary.summaryMarkdown, '')
+
+  const noCoreEntries = entries.map((entry) => ({ ...entry, isCore: false, isLatest: false }))
+  const fallback = api.needsCoreModel({ ...exp, coreSummary: '', entries: noCoreEntries })
+  assert.equal(fallback.coreEntry, noCoreEntries[noCoreEntries.length - 1], 'no isCore/isLatest falls back to the final entry')
+  assert.equal(fallback.bodyMarkdown, coreMarkdown)
+  assert.equal(api.needsTimelineModel({ ...exp, coreSummary: '', entries: noCoreEntries }).length, 3, 'fallback core is excluded from the prior timeline')
+  const onlySummary = api.needsCoreModel({ coreSummary: '只有摘要，没有条目', entries: [] })
+  assert.equal(onlySummary.coreEntry, null)
+  assert.equal(onlySummary.bodyMarkdown, '只有摘要，没有条目')
+  assert.equal(onlySummary.summaryMarkdown, '')
+
+  const timeline = api.needsTimelineModel(exp)
+  assert.equal(timeline.length, 3, 'timeline excludes the pinned core entry')
+  assert.deepEqual(timeline.map((item) => `#${item.index + 1}`), ['#1', '#2', '#3'])
+  assert.equal(timeline[0]?.timestamp, '', 'missing timestamps stay empty instead of faking a time')
+  assert.equal(timeline[1]?.timestamp, '10:12')
+  assert.equal(timeline[1]?.label, 'Bot')
+  assert.equal(timeline[2]?.label, '你')
+  assert.equal(timeline[2]?.name, '你')
+})
+
+test('M2-v2 HTML/CSS wires source chain, pinned core card, collapsed timeline #index, decision anchor and fallback', () => {
+  const js = read('app.js')
+  const css = read('app.css')
+  assert.match(js, /isNeedsStructured\(exp\)/)
+  assert.match(js, /needsSourceHops\(exp\)/)
+  assert.match(js, /class="needs-chain" aria-label="来源脉络"/)
+  assert.match(js, /class="needs-chain__arrow" aria-hidden="true">→</)
+  assert.match(js, /kind: 'botAvatar', botId: speaker\.botId/)
+  assert.match(js, /hydrateAvatarImages\(zone\)/)
+  assert.match(js, /最新 · 对应下方选项/)
+  assert.match(js, /aria-label="最新待拍板重点"/)
+  assert.match(js, /renderMarkdown\(core\.bodyMarkdown\)/)
+  assert.match(js, /needs-core__summary/)
+  assert.match(js, /前序对话脉络（\$\{items\.length\} 条）▾/)
+  assert.match(js, /data-action="toggle-needs-timeline"/)
+  assert.match(js, /data-action="needs-earlier"[\s\S]*?展开更早对话/)
+  assert.match(js, /#\$\{item\.index \+ 1\}/)
+  assert.match(js, /timelineOpen: false/)
+  assert.match(js, /case 'toggle-needs-timeline'/)
+  assert.match(js, /基于以上说明，请拍板：/)
+  assert.match(js, /currentCoreSummary\(\) \? ' hidden' : ''/)
+  assert.match(js, /选项前 Bot 说明/)
+  assert.match(css, /\.needs-core\s*\{[\s\S]*?border-left:\s*3px solid var\(--tf-needs-accent\)/)
+  assert.match(css, /\.needs-core__badge\s*\{[\s\S]*?background:\s*var\(--tf-needs-badge-bg\)/)
+  assert.match(css, /\.needs-core__summary\s*\{[\s\S]*?background:\s*var\(--tf-lane\)/)
+  assert.match(css, /\.needs-timeline__list::before/)
+  assert.match(css, /\.needs-timeline__index\s*\{[^}]*display:\s*inline/)
+  assert.doesNotMatch(css, /\.needs-timeline__index\s*\{[^}]*display:\s*none/)
+  assert.match(css, /--tf-needs-head-bg:\s*#eff6ff/i)
+  assert.match(css, /--tf-needs-head-bg:\s*#1b2537/i)
+})
+
+test('mobile preview mock ships structured needs-you samples with mixed timestamp entries and no private paths', () => {
+  const mock = readFileSync(new URL('../../../sources/task-flow/preview/mobile-mock.js', import.meta.url), 'utf8')
+  assert.match(mock, /sourceChain:/)
+  assert.match(mock, /coreSummary:/)
+  assert.match(mock, /speakerKind: 'owner'/)
+  assert.match(mock, /speakerKind: 'bot'/)
+  assert.match(mock, /speakerBotId: 'bot-pm'/)
+  assert.match(mock, /speakerBotId: 'bot-orchestrator'/)
+  assert.match(mock, /isCore: true/)
+  assert.match(mock, /isLatest: true/)
+  assert.match(mock, /这里是\*\*示例\*\*解释正文/, 'legacy default sample remains for fallback preview')
+  assert.doesNotMatch(mock, /\/Users\/|\/Volumes\/|task-flow v0\.9\.0 私有/)
 })

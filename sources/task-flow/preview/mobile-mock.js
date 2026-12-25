@@ -166,13 +166,15 @@
       'const strategy = await confirm({ multi: false })',
       '```',
     ].join('\n')
+    const richCoreSummary = '所有拍板选项与确认动作均需满足单手拇指热区规范'
     const richDownstream = [
       '## 产品经理原始需求摘要',
       '',
       '“手机端审阅页不能只给一个干巴巴的确认按钮，必须把 **needs-you** 前面的关键结论和对比表带出来，方便通勤时直接拍板。”',
       '',
-      '补充要求：来源 Bot 原话与主对话说明要能分段切换，历史可展开。',
+      '补充要求：来源 Bot 原话与核心说明要能分段切换，历史可展开。',
     ].join('\n')
+    const richDownstreamCoreSummary = '补充要求：来源 Bot 原话与核心说明要能分段切换，历史可展开。'
     return {
       chatId,
       decisionId: url.searchParams.get('decisionId') || undefined,
@@ -196,16 +198,91 @@
       explanation: {
         source,
         sourceChatId: source === 'downstream' ? 'chat-pm' : chatId,
-        sourceBotName: rich ? (source === 'downstream' ? 'Coordinator Bot' : 'Coordinator Bot') : source === 'downstream' ? 'demo-bot' : undefined,
+        sourceBotName: rich ? 'Coordinator Bot' : source === 'downstream' ? 'demo-bot' : undefined,
+        sourceChain: rich
+          ? [
+              { role: 'originator', kind: 'bot', botName: 'Coordinator Bot', botId: 'bot-pm', chatId: 'chat-pm' },
+              { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator', chatId },
+            ]
+          : undefined,
+        coreSummary: rich ? (source === 'downstream' ? richDownstreamCoreSummary : richCoreSummary) : undefined,
         entries: rich
           ? source === 'downstream'
             ? [
-                { role: 'assistant', markdown: richDownstream, timestamp: '10:22' },
-                { role: 'user', markdown: '请把对比表也带出来，方便我直接拍板。', timestamp: '10:24' },
+                {
+                  role: 'user',
+                  markdown: '请先按原始需求整理，别丢掉产品经理的判断依据。',
+                  index: 0,
+                  speakerKind: 'owner',
+                  speakerName: '你',
+                  isLatest: false,
+                  isCore: false,
+                },
+                {
+                  role: 'assistant',
+                  markdown: '已记录：方案对比需要覆盖首屏耗时、改动范围与未读噪音。',
+                  timestamp: '10:20',
+                  index: 1,
+                  speakerKind: 'bot',
+                  speakerName: 'Coordinator Bot',
+                  speakerBotId: 'bot-pm',
+                  isLatest: false,
+                  isCore: false,
+                },
+                {
+                  role: 'assistant',
+                  markdown: richDownstream,
+                  timestamp: '10:22',
+                  index: 2,
+                  speakerKind: 'bot',
+                  speakerName: 'Coordinator Bot',
+                  speakerBotId: 'bot-pm',
+                  isLatest: true,
+                  isCore: true,
+                },
               ]
             : [
-                { role: 'assistant', markdown: richMain, timestamp: '10:14' },
-                { role: 'assistant', markdown: '### 更多背景\n\n首期只做双端同构升级，暂不引入新依赖。', timestamp: '10:18' },
+                {
+                  role: 'user',
+                  markdown: '移动端审阅页不能只给一个确认按钮，需要把最新拍板重点和来源脉络分层呈现。',
+                  index: 0,
+                  speakerKind: 'owner',
+                  speakerName: '你',
+                  isLatest: false,
+                  isCore: false,
+                },
+                {
+                  role: 'assistant',
+                  markdown: '先按四层结构整理：来源脉络、最新重点、前序脉络与决策区。',
+                  timestamp: '10:12',
+                  index: 1,
+                  speakerKind: 'bot',
+                  speakerName: 'Coordinator Bot',
+                  speakerBotId: 'bot-pm',
+                  isLatest: false,
+                  isCore: false,
+                },
+                {
+                  role: 'user',
+                  markdown: '补充：来源 Bot 原话与核心说明需要支持分段切换。',
+                  timestamp: '10:15',
+                  index: 2,
+                  speakerKind: 'owner',
+                  speakerName: '你',
+                  isLatest: false,
+                  isCore: false,
+                },
+                {
+                  role: 'assistant',
+                  markdown: richMain,
+                  timestamp: '10:18',
+                  index: 3,
+                  speakerKind: 'bot',
+                  speakerName: '编排助手',
+                  speakerBotId: 'bot-orchestrator',
+                  isLatest: true,
+                  isCore: true,
+                },
               ]
           : [{ role: 'assistant', markdown: '这里是**示例**解释正文，真实内容由 #28 实时 agentRead 提供。' }],
         hasMore: rich ? limit < 30 : false,

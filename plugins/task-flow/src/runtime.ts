@@ -114,7 +114,7 @@ import {
   type SpawnProcessFn,
 } from './agent-clis.ts'
 import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
-import { decidePromptHook, detectOwnerAnswerPrompt, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
+import { decidePromptHook, detectOwnerAnswerPrompt, extractOriginSessionIds, FROM_HEADER, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
   applyWatchdogState,
   buildDelegationToOrchestrator,
@@ -153,9 +153,12 @@ import type {
   LocalTodo,
   IssueLink,
   MobileDecisionItem,
+  MobileDecisionQuestion,
   NeedsYouContextRequest,
   NeedsYouContextResponse,
-  MobileDecisionQuestion,
+  NeedsYouExplanationEntry,
+  NeedsYouSpeakerKind,
+  NeedsYouSourceHop,
   MobileWebView,
   ProjectOption,
   RawBot,
@@ -1909,21 +1912,132 @@ export function cleanExplanationMarkdown(raw: string): string {
   return cleaned
 }
 
-/** One cleaned assistant explanation entry. */
-export type NeedsYouExplanationEntry = { role: 'assistant' | 'user'; markdown: string; timestamp?: string }
+export type { NeedsYouExplanationEntry }
+
+/** Speaker-resolution context: maps chat ids / bot ids to labels without inventing ids. */
+export type NeedsYouSpeakerContext = {
+  botIdForChat: (chatId: string) => string | null
+  botNameForId: (botId: string | null | undefined) => string | undefined
+  sourceChatId: string
+  sourceBotName?: string
+  knownBots?: { id: string; name: string }[]
+}
 
 export type NeedsYouExplanationOptions = {
-  /** Optional positional anchor: only assistant explanations before this raw-entry index are used. */
+  /** Optional positional anchor: only explanations before this raw-entry index are used. */
   beforeIndex?: number
+  /** Optional speaker-resolution context. Omitting it keeps the legacy assistant-only labels. */
+  speakerContext?: NeedsYouSpeakerContext
+}
+
+/** A raw session handle (`ORCA_SESSION_ID:…` / `orca_session_id:…`) is never shown as a speaker name. */
+function isRawSessionHandle(label: string): boolean {
+  return /^orca_session_id:/i.test(label)
+}
+
+/** The readable `From:` label of a raw explanation, or null when it carries no header. */
+export function extractFromHeader(raw: string): string | null {
+  const lines = String(raw ?? '').replace(/\r\n?/g, '\n').split('\n')
+  for (const line of lines) {
+    if (!FROM_HEADER.test(line)) continue
+    let rest = line.replace(FROM_HEADER, '')
+    // Drop a trailing box-drawing separator such as `────` after the label.
+    rest = rest.replace(/[─—]+\s*$/u, '')
+    const paren = rest.indexOf('(')
+    if (paren >= 0) rest = rest.slice(0, paren)
+    const label = rest.trim()
+    return label.length > 0 ? label : null
+  }
+  return null
 }
 
 /**
- * Turn `orca agent read` entries into the bounded, cleaned explanation list: only assistant text
- * messages survive (system/user/tool/question rows and empty/cleaned-away text are dropped). The
- * real CLI carries no timestamps at all, so there is deliberately no time filtering. By default the
- * last `limit` assistant explanations in original order are kept; when a positional question
- * anchor is supplied, only explanations before it are considered. `hasMore` reports whether earlier
- * assistant explanations were cut off and can still be expanded.
+ * Decide who is speaking in one explanation, strictly before any protocol stripping. Never invents a
+ * `speakerBotId`: it is set only when a real bot is resolved. An assistant is always the source
+ * chat's bot; a user without a `From:` header is the owner, otherwise the header label is classified
+ * as plugin / worker / run / resolved session bot / known bot / unknown. Orca's canonical preamble
+ * carries the only resolvable `orca_session_id:<id>` inside parentheses, so the WHOLE header line is
+ * scanned (via `extractOriginSessionIds`) rather than the truncated human label. A raw
+ * `ORCA_SESSION_ID:`/`orca_session_id:` handle is never surfaced as `speakerName`.
+ */
+export function parseExplanationSpeaker(
+  raw: string,
+  role: 'assistant' | 'user',
+  ctx: NeedsYouSpeakerContext,
+): { speakerKind: NeedsYouSpeakerKind; speakerName?: string; speakerBotId?: string } {
+  if (role === 'assistant') {
+    const botId = ctx.botIdForChat(ctx.sourceChatId)
+    const speakerName = ctx.botNameForId(botId) ?? ctx.sourceBotName
+    return {
+      speakerKind: 'bot',
+      ...(speakerName ? { speakerName } : {}),
+      ...(botId ? { speakerBotId: botId } : {}),
+    }
+  }
+  const label = extractFromHeader(raw)
+  if (label === null) return { speakerKind: 'owner', speakerName: '你' }
+  const low = label.toLowerCase()
+  if (low.includes('plugin:')) {
+    const name = label.replace(/^plugin:/i, '').trim() || 'plugin'
+    return { speakerKind: 'plugin', speakerName: name }
+  }
+  if (low.includes('structworker_')) {
+    return { speakerKind: 'worker', speakerName: label }
+  }
+  if (low.includes('run:')) {
+    return { speakerKind: 'run', speakerName: label }
+  }
+  // The human-readable name is the `From:` label unless it is itself a raw session handle.
+  const humanLabel = isRawSessionHandle(label) ? undefined : label
+  // Scan every `orca_session_id:<id>` in the header line, including parenthesised ones.
+  const sessionIds = extractOriginSessionIds(raw)
+  if (sessionIds.length > 0) {
+    for (const id of sessionIds) {
+      const botId = ctx.botIdForChat(id)
+      if (botId) {
+        const botName = ctx.botNameForId(botId) ?? humanLabel
+        return {
+          speakerKind: 'bot',
+          ...(botName ? { speakerName: botName } : {}),
+          speakerBotId: botId,
+        }
+      }
+    }
+    // A session marker is present but no bot resolves: unknown, never echo the raw handle.
+    return { speakerKind: 'unknown', ...(humanLabel ? { speakerName: humanLabel } : {}) }
+  }
+  if (humanLabel) {
+    const known = ctx.knownBots?.find((bot) => bot.name === humanLabel)
+    if (known) return { speakerKind: 'bot', speakerName: known.name, speakerBotId: known.id }
+  }
+  return { speakerKind: 'unknown', ...(humanLabel ? { speakerName: humanLabel } : {}) }
+}
+
+/**
+ * Whether a cleaned explanation is a `NO_REPLY` placeholder (with or without wrapping Markdown) or
+ * pure whitespace. Never matches ordinary prose.
+ */
+export function isNoReplyMarkdown(md: string): boolean {
+  let value = String(md ?? '').trim()
+  // Peel any wrapping backticks / asterisks / underscores,
+  // e.g. `` `NO_REPLY` ``, `*NO_REPLY*`, `_NO_REPLY_`.
+  let previous = ''
+  while (value !== previous) {
+    previous = value
+    value = value.replace(/^[`*_]+/u, '').replace(/[`*_]+$/u, '').trim()
+  }
+  if (value.length === 0) return true
+  return /^NO_REPLY[.。!！]?$/i.test(value)
+}
+
+/**
+ * Turn `orca agent read` entries into the bounded, cleaned explanation list: assistant and user text
+ * messages survive (system/tool/question rows, empty/cleaned-away text and `NO_REPLY` placeholders
+ * are dropped). The real CLI carries no timestamps at all, so there is deliberately no time
+ * filtering. By default the last `limit` entries in original order are kept; when a positional
+ * question anchor is supplied, only explanations before it are considered. `hasMore` reports whether
+ * earlier entries were cut off. Each kept entry gains a 0-based `index`, `isLatest` (last one) and
+ * `isCore` (the last assistant row), plus speaker metadata resolved from the raw (pre-clean) text.
  */
 export function needsYouExplanationEntries(
   rawEntries: unknown[],
@@ -1934,6 +2048,11 @@ export function needsYouExplanationEntries(
     typeof options.beforeIndex === 'number' && Number.isFinite(options.beforeIndex)
       ? Math.max(0, Math.trunc(options.beforeIndex))
       : undefined
+  const speakerContext: NeedsYouSpeakerContext = options.speakerContext ?? {
+    botIdForChat: () => null,
+    botNameForId: () => undefined,
+    sourceChatId: '',
+  }
   const all: NeedsYouExplanationEntry[] = []
   const rawList = Array.isArray(rawEntries) ? rawEntries : []
   for (let index = 0; index < rawList.length; index += 1) {
@@ -1944,7 +2063,8 @@ export function needsYouExplanationEntries(
     const kind = String(record.kind ?? '').trim().toLowerCase()
     if (kind.length > 0 && kind !== 'message' && kind !== 'text') continue
     const role = String(record.role ?? '').trim().toLowerCase()
-    if (role !== 'assistant' && role !== '') continue
+    if (role !== 'assistant' && role !== 'user' && role !== '') continue
+    const effectiveRole: 'assistant' | 'user' = role === 'user' ? 'user' : 'assistant'
     let text = typeof record.text === 'string' ? record.text : ''
     if (text.trim().length === 0 && Array.isArray(record.blocks)) {
       text = (record.blocks as unknown[])
@@ -1956,13 +2076,35 @@ export function needsYouExplanationEntries(
         .filter((part) => part.length > 0)
         .join('\n')
     }
+    // Resolve the speaker from the raw text before cleaning strips the `From:` header.
+    const speaker = parseExplanationSpeaker(text, effectiveRole, speakerContext)
     const markdown = cleanExplanationMarkdown(text)
     if (markdown.length === 0) continue
+    if (isNoReplyMarkdown(markdown)) continue
     const timestamp = typeof record.timestamp === 'string' ? record.timestamp : undefined
-    all.push({ role: 'assistant', markdown, ...(timestamp ? { timestamp } : {}) })
+    all.push({
+      role: effectiveRole,
+      markdown,
+      ...(timestamp ? { timestamp } : {}),
+      speakerKind: speaker.speakerKind,
+      ...(speaker.speakerName !== undefined ? { speakerName: speaker.speakerName } : {}),
+      ...(speaker.speakerBotId !== undefined ? { speakerBotId: speaker.speakerBotId } : {}),
+    })
   }
   const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.trunc(limit)) : 6
   const entries = all.slice(-safeLimit)
+  let lastAssistantIndex = -1
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i]!.role === 'assistant') {
+      lastAssistantIndex = i
+      break
+    }
+  }
+  entries.forEach((entry, i) => {
+    entry.index = i
+    entry.isLatest = i === entries.length - 1
+    entry.isCore = i === lastAssistantIndex
+  })
   return { entries, hasMore: all.length > safeLimit }
 }
 
@@ -6780,6 +6922,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!findMobileChat(visibleSnapshot, sourceChatId)) {
       throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
     }
+    const sourceBotName = botNameForId(botIdForChat(sourceChatId))
+    const speakerContext: NeedsYouSpeakerContext = {
+      botIdForChat,
+      botNameForId,
+      sourceChatId,
+      ...(sourceBotName ? { sourceBotName } : {}),
+      knownBots: (lastSnapshot?.bots ?? []).map((bot) => ({ id: bot.id, name: bot.name })),
+    }
     const client = getCli()
     if (typeof client.agentRead !== 'function') {
       throw new MobileHttpError(502, 'agent_read_unavailable', '当前 Orca 版本不支持读取会话消息')
@@ -6854,6 +7004,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       const anchored = needsYouExplanationEntries(rawEntries, limit, {
         ...(lookup.index !== undefined ? { beforeIndex: lookup.index } : {}),
+        speakerContext,
       })
       // If a matching question anchor exists but there are no assistant explanations before it,
       // return an empty explanation. Never fall back past the anchor into post-answer messages.
@@ -6895,6 +7046,53 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       fallbackParts.push('更早的对话已达读取上限，无法继续展开')
     }
     const fallbackContext = fallbackParts.length > 0 ? fallbackParts.join('；') : undefined
+    // Core summary: prefer the stored decision's context, then a question gist that differs from the
+    // question text once whitespace is normalised. Never repeat the same text in the decision area.
+    const normalizeSummary = (value: string): string => value.replace(/\s+/g, ' ').trim()
+    let coreSummary: string | undefined
+    if (targetDecision?.context?.trim()) {
+      coreSummary = targetDecision.context.trim()
+    } else {
+      const gist =
+        question && 'gist' in question && typeof question.gist === 'string' ? question.gist.trim() : ''
+      if (gist.length > 0 && normalizeSummary(gist) !== normalizeSummary(questionText)) {
+        coreSummary = gist
+      }
+    }
+    // Source chain: the downstream originator and the root relay bot, deduped to one hop when they
+    // are the same chat. Omitted when there is no resolvable originator (single-party direct raise).
+    const buildSourceChain = (): NeedsYouSourceHop[] | undefined => {
+      const rawOriginChatId = downstreamChatId ?? targetDecision?.targetChatId ?? null
+      const originChatId = rawOriginChatId
+        ? (normalizeSessionId(rawOriginChatId) ?? rawOriginChatId)
+        : null
+      if (!originChatId) return undefined
+      const rootId = normalizeSessionId(rootChatId) ?? rootChatId
+      const originBotId = botIdForChat(originChatId) ?? undefined
+      const originName = botNameForId(originBotId) ?? targetDecision?.targetBot ?? undefined
+      const hops: NeedsYouSourceHop[] = [
+        {
+          role: 'originator',
+          kind: 'bot',
+          ...(originName ? { botName: originName } : {}),
+          ...(originBotId ? { botId: originBotId } : {}),
+          chatId: originChatId,
+        },
+      ]
+      if (rootId && rootId !== originChatId) {
+        const relayBotId = botIdForChat(rootId) ?? undefined
+        const relayName = botNameForId(relayBotId) ?? undefined
+        hops.push({
+          role: 'relay',
+          kind: 'bot',
+          ...(relayName ? { botName: relayName } : {}),
+          ...(relayBotId ? { botId: relayBotId } : {}),
+          chatId: rootId,
+        })
+      }
+      return hops
+    }
+    const sourceChain = buildSourceChain()
     return {
       chatId: visibleChatId,
       ...(normalizedTarget && normalizedTarget.number > 0 ? { itemNumber: normalizedTarget.number } : {}),
@@ -6916,6 +7114,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         entries,
         hasMore,
         ...(fallbackContext ? { fallbackContext } : {}),
+        ...(coreSummary ? { coreSummary } : {}),
+        ...(sourceChain ? { sourceChain } : {}),
       },
       ...(downstreamChatId ? { downstreamChatId } : {}),
       ...(botNameForId(botIdForChat(downstreamChatId ?? '')) ? { downstreamBotName: botNameForId(botIdForChat(downstreamChatId ?? '')) } : {}),

@@ -646,6 +646,24 @@ export function flowStatusOfNode(node: SessionNode, context: NodeStatusContext =
   // planned/idle 只在已交付时才是「本轮已交付」；未交付的下游保活/空态仍是推进中，
   // 否则前端会把在途任务误标成「本轮已交付」。根节点无活跃时保持原有 planned/idle。
   if (statuses.includes('planned')) return delivered || node.depth <= 0 ? 'planned' : 'working'
+  // 0-Item 已静默/已回收的下游协助子会话：命中 isNonBlockingHelper 的 fail-safe 守卫（无活跃 Worker/Agent、
+  // 有客观结束证据、非在途绑定）时回落为 idle，不再被下方兜底误判为「推进中」。语义与 hasDeliveredEvidence
+  // 隔离：不改其交付判定、不把 0-Item 误推为 delivered。
+  if (
+    node.depth > 0 &&
+    node.items.length === 0 &&
+    isNonBlockingHelper(node, {
+      agents: context.agents,
+      binding: context.binding,
+      now: context.now,
+      replyArrived: context.replyArrived,
+      rootItemDone: context.rootItemDone,
+      isChatClosed: context.isChatClosed,
+      descendantActiveWorkerCount: context.descendantActiveWorkerCount,
+    })
+  ) {
+    return 'idle'
+  }
   return delivered || node.depth <= 0 ? 'idle' : 'working'
 }
 

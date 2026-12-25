@@ -1656,6 +1656,81 @@
             multi: false,
           },
         ]
+    const orchestratorEntries = [
+      {
+        role: 'user',
+        markdown: '消息列表超过 50 条后翻页卡顿，需要评估按会话聚合折叠，还是先做游标分页。',
+        timestamp: new Date(NOW - 12 * MINUTE).toISOString(),
+        index: 0,
+        speakerKind: 'owner',
+        speakerName: '你',
+        isLatest: false,
+        isCore: false,
+      },
+      {
+        role: 'assistant',
+        markdown: '已排查接口与索引，按会话聚合配合游标分页改动最小且无重复拉取，建议优先方案 A。',
+        timestamp: new Date(NOW - 5 * MINUTE).toISOString(),
+        index: 1,
+        speakerKind: 'bot',
+        speakerName: '产品经理',
+        speakerBotId: 'bot-pm',
+        isLatest: false,
+        isCore: false,
+      },
+      {
+        role: 'assistant',
+        markdown: orchestratorMarkdown,
+        timestamp: new Date(NOW - 1 * MINUTE).toISOString(),
+        index: 2,
+        speakerKind: 'bot',
+        speakerName: '编排助手',
+        speakerBotId: 'bot-orchestrator',
+        isLatest: true,
+        isCore: true,
+      },
+    ]
+    // 无 timestamp 的样本：验证「缺失时间戳时不造假时间」。
+    const worktreeEntries = [
+      {
+        role: 'user',
+        markdown: '多个工作树并发收尾时如何避免互相踩锁？',
+        index: 0,
+        speakerKind: 'owner',
+        speakerName: '你',
+      },
+      {
+        role: 'assistant',
+        markdown: '建议先做工作树预检再并发回收，异常时可退回逐树串行清理。',
+        index: 1,
+        speakerKind: 'bot',
+        speakerName: '项目经理',
+        speakerBotId: 'bot-wt-pm',
+      },
+      {
+        role: 'assistant',
+        markdown: worktreeMarkdown,
+        index: 2,
+        speakerKind: 'bot',
+        speakerName: '编排助手',
+        speakerBotId: 'bot-orchestrator',
+        isLatest: true,
+        isCore: true,
+      },
+    ]
+    const downstreamEntries = [
+      {
+        role: 'assistant',
+        markdown: downstreamMarkdown,
+        index: 0,
+        speakerKind: 'bot',
+        speakerName: isWorktreeGc ? '项目经理' : '产品经理',
+        speakerBotId: isWorktreeGc ? 'bot-wt-pm' : 'bot-pm',
+        isLatest: true,
+        isCore: true,
+        ...(isWorktreeGc ? {} : { timestamp: new Date(NOW - 8 * MINUTE).toISOString() }),
+      },
+    ]
     return {
       chatId,
       itemNumber: selected.itemNumber,
@@ -1672,18 +1747,21 @@
         source,
         sourceChatId: source === 'downstream' ? (isWorktreeGc ? 'chat-wt-pm' : 'chat-ny-pm') : chatId,
         sourceBotName: source === 'downstream' ? (isWorktreeGc ? '项目经理' : '产品经理') : undefined,
-        entries: [
-          {
-            role: 'assistant',
-            markdown: source === 'downstream'
-              ? downstreamMarkdown
-              : isWorktreeGc
-                ? worktreeMarkdown
-                : orchestratorMarkdown,
-            timestamp: new Date(NOW - 8 * MINUTE).toISOString(),
-          },
-        ],
+        entries: source === 'downstream'
+          ? downstreamEntries
+          : isWorktreeGc
+            ? worktreeEntries
+            : orchestratorEntries,
         hasMore: true,
+        // 两跳来源脉络：产品经理提出方案 → 编排助手整理待拍板。
+        sourceChain: [
+          { role: 'originator', kind: 'bot', botName: isWorktreeGc ? '项目经理' : '产品经理', botId: isWorktreeGc ? 'bot-wt-pm' : 'bot-pm' },
+          { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator' },
+        ],
+        // 非工作树场景给一段与正文不同的背景摘要；工作树场景的摘要已包含在正文中（去重不叠字）。
+        coreSummary: isWorktreeGc
+          ? '先按 worktree 锁粒度串行收尾，再并发回收已合并分支。'
+          : '方案 A：桌面端与手机端一次同构，统一 Markdown 阅读区、来源对话与 Worker 展开清单，兼顾信息密度与一致性。',
         fallbackContext: isWorktreeGc
           ? '采用预检后并发回收；工期不足则改为保守串行。'
           : '方案 A 双端同构；若工期不足则降级为桌面端先行。',

@@ -1,15 +1,18 @@
 {
   "name": "task-flow-v090-needs-you-drawer-light",
-  "description": "v0.9.0 桌面 600px needs-you 审阅抽屉（亮色 1440×900）：needs-you-review 渲染完整 Markdown 解释（标题/表格/代码块）、主对话与来源 Bot 原话分段切换、多条待拍板「1 / 2」分页切换后可多选；Esc 关闭回到看板；并覆盖 needs-you-conflict 提交冲突文案与 needs-you-error 解释读取失败降级重试。抽屉对比度/溢出/截断/重叠探针 0 P1。",
+  "description": "v0.9.1 桌面 600px needs-you 审阅抽屉四层信息层级（亮色 1920×1080）：needs-you-review 按「来源脉络条 → 置顶最新重点卡（3px 主题色竖条 + 发言人 + 最新 · 对应下方选项）→ 默认收起的前序对话脉络（展开后 #1/#2 真实发言人与展开更早对话）→ 基于以上说明请拍板」呈现完整 Markdown（标题/表格/代码块）、主对话与来源 Bot 原话分段切换、多条待拍板 1 / 2 分页切换后可多选；Esc 关闭回到看板；并覆盖 needs-you-conflict 提交冲突文案与 needs-you-error 解释读取失败降级重试。抽屉对比度/溢出/截断/重叠探针 0 P1。",
   "targetType": "web",
-  "viewport": "desktop",
+  "viewport": {
+    "width": 1920,
+    "height": 1080
+  },
   "colorScheme": "light",
   "networkPolicy": "none",
   "steps": [
     {
       "name": "打开 600px needs-you 审阅抽屉（needs-you-review, open=needs-you, 1440）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-review&open=needs-you&width=1440&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-review&open=needs-you&width=1920&theme=light",
       "expect": {
         "visible": ".tf-ny-drawer"
       },
@@ -42,6 +45,54 @@
       "action": "assert",
       "expect": {
         "visible": ".tf-ny-md"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第一层来源脉络条可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-chain"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "来源脉络显示发起方与转呈方",
+      "action": "assert",
+      "expect": {
+        "text": "产品经理"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二层置顶最新重点卡可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-core"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "最新重点卡右上「最新 · 对应下方选项」徽章",
+      "action": "assert",
+      "expect": {
+        "text": "最新 · 对应下方选项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第三层前序对话脉络默认收起",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-prior:not([open])"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "前序对话脉络计数 2 条",
+      "action": "assert",
+      "expect": {
+        "text": "前序对话脉络（2 条）"
       },
       "screenshot": "none"
     },
@@ -134,11 +185,78 @@
       "screenshot": "none"
     },
     {
-      "name": "展开更早对话按钮可见",
+      "name": "展开前序对话脉络折叠头可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-prior__summary"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击展开前序对话脉络",
+      "action": "click",
+      "target": ".tf-ny-prior__summary",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待前序时间线展开",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "滚读前序时间线到底",
+      "action": "scroll",
+      "target": ".tf-ny-read",
+      "direction": "down",
+      "amount": 30,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待滚动",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "展开后显示真实发言人与序号 #1/#2",
+      "action": "assert",
+      "expect": {
+        "text": "#2"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后底部加载更早对话按钮可见",
       "action": "assert",
       "expect": {
         "visible": ".tf-ny-more__btn"
       },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开态四层对比度/溢出/截断/重叠探针",
+      "action": "assert",
+      "probe": [
+        "contrast",
+        "overflow",
+        "truncation",
+        "overlap"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "回滚阅读区到顶部",
+      "action": "scroll",
+      "target": ".tf-ny-read",
+      "direction": "up",
+      "amount": 40,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待回顶",
+      "action": "wait",
+      "ms": 300,
       "screenshot": "none"
     },
     {
@@ -219,7 +337,7 @@
     {
       "name": "打开冲突态（needs-you-conflict）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-conflict&open=needs-you&width=1440&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-conflict&open=needs-you&width=1920&theme=light",
       "expect": {
         "visible": ".tf-ny-drawer"
       },
@@ -262,7 +380,7 @@
     {
       "name": "打开解释读取失败态（needs-you-error）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-error&open=needs-you&width=1440&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-error&open=needs-you&width=1920&theme=light",
       "expect": {
         "visible": ".tf-ny-drawer"
       },

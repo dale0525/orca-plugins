@@ -1375,6 +1375,31 @@ export type NeedsYouContextRequest = {
   limit?: number
 }
 
+/** Who is speaking in the needs-you explanation: a bot, the owner, a plugin, a worker, a run, or unknown. */
+export type NeedsYouSpeakerKind = 'bot' | 'owner' | 'plugin' | 'worker' | 'run' | 'unknown'
+
+/** One hop in the needs-you source chain: who originated the message and who relayed it. */
+export type NeedsYouSourceHop = {
+  role: 'originator' | 'relay'
+  kind: NeedsYouSpeakerKind
+  botName?: string
+  botId?: string
+  chatId?: string
+}
+
+/** One cleaned explanation entry with optional speaker/order metadata. */
+export type NeedsYouExplanationEntry = {
+  role: 'assistant' | 'user'
+  markdown: string
+  timestamp?: string
+  index?: number
+  speakerKind?: NeedsYouSpeakerKind
+  speakerName?: string
+  speakerBotId?: string
+  isLatest?: boolean
+  isCore?: boolean
+}
+
 export type NeedsYouContextResponse = {
   chatId: string
   itemNumber?: number
@@ -1401,9 +1426,11 @@ export type NeedsYouContextResponse = {
     source: 'orchestrator' | 'downstream'
     sourceChatId: string
     sourceBotName?: string
-    entries: { role: 'assistant' | 'user'; markdown: string; timestamp?: string }[]
+    entries: NeedsYouExplanationEntry[]
     hasMore: boolean
     fallbackContext?: string
+    coreSummary?: string
+    sourceChain?: NeedsYouSourceHop[]
   }
   downstreamChatId?: string
   downstreamBotName?: string

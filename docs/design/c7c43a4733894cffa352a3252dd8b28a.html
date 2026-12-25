@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Orca Task Flow — 待确认审阅抽屉</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-highest": "#32353b",
+            "surface-dim": "#111319",
+            "tertiary-fixed": "#e9ddff",
+            "primary-fixed-dim": "#adc6ff",
+            "secondary-container": "#00b954",
+            "tertiary-fixed-dim": "#d0bcff",
+            "surface-variant": "#32353b",
+            "on-primary": "#002e6a",
+            "surface": "#111319",
+            "tertiary": "#d0bcff",
+            "on-tertiary-container": "#340080",
+            "on-secondary-fixed-variant": "#005321",
+            "on-tertiary-fixed": "#23005c",
+            "tertiary-container": "#a078ff",
+            "on-tertiary": "#3c0091",
+            "outline-variant": "#424754",
+            "on-secondary-fixed": "#002109",
+            "on-primary-fixed": "#001a42",
+            "error-container": "#93000a",
+            "on-error": "#690005",
+            "primary-container": "#4d8eff",
+            "on-tertiary-fixed-variant": "#5516be",
+            "outline": "#8c909f",
+            "background": "#111319",
+            "secondary-fixed": "#6bff8f",
+            "surface-container-lowest": "#0b0e13",
+            "on-secondary-container": "#004119",
+            "surface-tint": "#adc6ff",
+            "secondary": "#4ae176",
+            "surface-bright": "#36393f",
+            "inverse-on-surface": "#2e3036",
+            "inverse-surface": "#e1e2e9",
+            "on-surface-variant": "#c2c6d6",
+            "surface-container": "#1d2025",
+            "secondary-fixed-dim": "#4ae176",
+            "primary-fixed": "#d8e2ff",
+            "on-primary-container": "#00285d",
+            "surface-container-low": "#191c21",
+            "on-surface": "#e1e2e9",
+            "surface-container-high": "#272a30",
+            "inverse-primary": "#005ac2",
+            "error": "#ffb4ab",
+            "on-secondary": "#003915",
+            "on-primary-fixed-variant": "#004395",
+            "on-background": "#e1e2e9",
+            "on-error-container": "#ffdad6",
+            "primary": "#adc6ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "label-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "title-sm": ["Inter"],
+            "title-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-sm": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #262c38;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #363f50;
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-primary-container/30 selection:text-on-surface overflow-hidden h-screen w-screen">
+<!-- Background Kanban Workspace -->
+<div class="fixed inset-0 flex flex-col bg-surface-container-lowest">
+<!-- TopNavBar -->
+<header class="flex justify-between items-center w-full px-6 h-14 bg-surface-container-low border-b border-outline-variant shrink-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2.5">
+<div class="w-6 h-6 rounded-lg bg-primary-container/20 border border-primary-container/40 flex items-center justify-center">
+<span class="material-symbols-outlined text-primary text-[16px]">deployed_code</span>
+</div>
+<span class="font-headline-md text-headline-md text-on-surface tracking-tight">Orca Task Flow</span>
+</div>
+<div class="relative hidden md:flex items-center">
+<span class="material-symbols-outlined text-outline text-[16px] absolute left-2.5 pointer-events-none">search</span>
+<input class="bg-surface-container-lowest border border-outline-variant rounded-lg pl-8 pr-3 h-[30px] w-64 font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:border-primary-container focus:ring-0" placeholder="Search tasks, branches, or models..." type="text"/>
+</div>
+<nav class="hidden lg:flex items-center gap-5 ml-2">
+<a class="font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">All Lanes</a>
+<a class="font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">Running</a>
+<a class="font-label-md text-label-md text-primary border-b-2 border-primary pb-1 transition-colors duration-150" href="#">Needs You</a>
+<a class="font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">Done</a>
+</nav>
+</div>
+<div class="flex items-center gap-2.5">
+<button class="h-[30px] px-2.5 rounded-lg border border-outline-variant bg-transparent hover:bg-surface-container font-label-md text-label-md text-on-surface-variant flex items-center gap-1.5 transition-colors duration-150">
+<span class="material-symbols-outlined text-[15px]">filter_list</span>
+<span>Filter</span>
+</button>
+<button class="h-[30px] px-3 rounded-lg bg-primary-container hover:bg-primary-container/90 font-label-md text-label-md text-on-surface flex items-center gap-1.5 transition-colors duration-150">
+<span class="material-symbols-outlined text-[15px]">add</span>
+<span>New Task</span>
+</button>
+<div class="h-4 w-px bg-outline-variant mx-1"></div>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-150" data-icon="tune">
+<span class="material-symbols-outlined text-[18px]">tune</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container transition-colors duration-150 relative" data-icon="notifications">
+<span class="material-symbols-outlined text-[18px]">notifications</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container absolute top-1.5 right-1.5"></span>
+</button>
+<img alt="Operator Avatar" class="w-7 h-7 rounded-full object-cover border border-outline-variant ml-1" data-alt="A minimalist, high-contrast studio portrait of a software engineer in a dark-lit modern workspace, wearing subtle matte black headphones. The lighting uses cool slate-blue rim light against a deep obsidian background, matching a calm, utilitarian dark-mode IDE aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuD5Qrqg-1uUxNDXq2yoCwBBD4Uo1oVxlz5YuxfVvzGLwURSS1c7-rkX0rJE7bTFsRjBVfcJbA1Q6NFUYvN6iFrS0jYj1OcBLaGl_U-vvOheY2QPY_uawwbTOEF_BM8Q7RcRZpkySGTSNxGzc-0J_qvMDP8inekehIt4xAPnC162c0BhzAAAIdMEcsulfKOMuq9wZJgKCG-zuKWyva2ueT23jTHX5LarHSxJU6KTdoxk6ZlLQFrV1eOa9uIBWsKLWU0"/>
+</div>
+</header>
+<!-- Swimlane Grid -->
+<main class="flex-1 flex gap-gutter p-margin overflow-x-auto overflow-y-hidden">
+<!-- Lane 1: 待办 -->
+<section class="min-w-[280px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-outline"></span>
+<h2 class="font-title-md text-title-md text-on-surface">待办</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container font-mono-sm text-mono-sm text-on-surface-variant">4</span>
+</div>
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container">
+<span class="material-symbols-outlined text-[16px]">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container border border-outline-variant rounded-lg p-space-md hover:bg-surface-container-high transition-colors">
+<div class="flex items-start gap-2 mb-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">WebSocket 断线重连退避策略优化</h3>
+</div>
+<div class="flex items-center gap-1.5 flex-wrap mb-2.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">feat/ws-backoff</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest font-mono-sm text-mono-sm text-outline">claude-3.7</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span>@后端开发</span>
+<span>2 小时前</span>
+</div>
+</article>
+<article class="bg-surface-container border border-outline-variant rounded-lg p-space-md hover:bg-surface-container-high transition-colors">
+<div class="flex items-start gap-2 mb-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">权限校验中间件单元测试补齐</h3>
+</div>
+<div class="flex items-center gap-1.5 flex-wrap mb-2.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">test/auth-rbac</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest font-mono-sm text-mono-sm text-outline">gpt-4o</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span>@QA助手</span>
+<span>4 小时前</span>
+</div>
+</article>
+<article class="bg-surface-container border border-outline-variant rounded-lg p-space-md hover:bg-surface-container-high transition-colors">
+<div class="flex items-start gap-2 mb-2">
+<span class="w-2 h-2 rounded-full bg-outline mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">导出报表 CSV 编码兼容 UTF-8 BOM</h3>
+</div>
+<div class="flex items-center gap-1.5 flex-wrap mb-2.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">fix/csv-bom</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span>@待分配</span>
+<span>昨天</span>
+</div>
+</article>
+</div>
+</section>
+<!-- Lane 2: 推进中 -->
+<section class="min-w-[280px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+<h2 class="font-title-md text-title-md text-on-surface">推进中</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container font-mono-sm text-mono-sm text-on-surface-variant">3</span>
+</div>
+<button class="w-6 h-6 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container">
+<span class="material-symbols-outlined text-[16px]">add</span>
+</button>
+</div>
+<div class="p-space-sm space-y-space-sm overflow-y-auto flex-1">
+<article class="bg-surface-container border border-outline-variant rounded-lg p-space-md hover:bg-surface-container-high transition-colors">
+<div class="flex items-start gap-2 mb-2">
+<span class="w-2 h-2 rounded-full bg-primary-container mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">重构任务流事件总线订阅器</h3>
+</div>
+<div class="flex items-center gap-1.5 flex-wrap mb-2.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">refactor/event-bus</span>
+<span class="px-1.5 py-0.5 rounded bg-primary-container/15 text-primary font-mono-sm text-mono-sm">Running</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span>@架构助手</span>
+<span>18 分钟前</span>
+</div>
+</article>
+<article class="bg-surface-container border border-outline-variant rounded-lg p-space-md hover:bg-surface-container-high transition-colors">
+<div class="flex items-start gap-2 mb-2">
+<span class="w-2 h-2 rounded-full bg-primary-container mt-1.5 shrink-0"></span>
+<h3 class="font-title-sm text-title-sm text-on-surface">IDE 侧边栏虚拟列表滚动性能优化</h3>
+</div>
+<div class="flex items-center gap-1.5 flex-wrap mb-2.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant">perf/virtual-list</span>
+</div>
+<div class="flex items-center justify-between font-label-sm text-label-sm text-outline">
+<span>@前端开发</span>
+<span>42 分钟前</span>
+</div>
+</article>
+</div>
+</section>
+<!-- Lane 3: 待确认 (Partially covered by drawer) -->
+<section class="min-w-[280px] flex-1 bg-surface-container-low border border-outline-variant rounded-xl flex flex-col overflow-hidden">
+<div class="px-3 py-2.5 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<h2 class="font-title-md text-title-md text-on-surface">待确认</h2>
+<span class="px-1.5 py-0.5 rounded bg-surface-container font-mono-sm text-mono-sm text-on-surface-variant">2</span>
+</div>
+</div>
+</section>
+</main>
+</div>
+<!-- Translucent Dark Backdrop -->
+<div class="fixed inset-0 bg-surface-container-lowest/75 z-30"></div>
+<!-- 600px Right-Side Review Drawer -->
+<aside class="fixed top-0 right-0 bottom-0 w-[600px] max-w-full z-40 flex flex-col bg-surface-container-lowest border-l border-outline-variant">
+<!-- 1. 抽屉顶栏 -->
+<div class="bg-surface-container-low border-b border-outline-variant px-4 h-12 flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2.5 min-w-0">
+<h1 class="font-headline-sm text-headline-sm text-on-surface truncate">通知中心消息聚合与分页策略</h1>
+<div class="flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant shrink-0">
+<button class="hover:text-on-surface px-0.5">&lt;</button>
+<span>1 / 2</span>
+<button class="hover:text-on-surface px-0.5">&gt;</button>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0 ml-3">
+<button class="h-7 px-2.5 rounded border border-outline-variant bg-transparent hover:bg-surface-container font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors">
+          去原对话 ↗
+        </button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors font-title-md text-title-md">
+          ×
+        </button>
+</div>
+</div>
+<!-- 2. 顶部「来源脉络条」 -->
+<div class="bg-surface-container-low/70 border-b border-outline-variant px-4 py-2 flex items-center justify-between shrink-0 gap-2">
+<div class="flex items-center gap-1.5 font-label-sm text-label-sm min-w-0">
+<span class="w-5 h-5 rounded-full bg-tertiary-container/30 border border-tertiary/40 text-tertiary flex items-center justify-center font-label-sm text-label-sm shrink-0">产</span>
+<span class="text-on-surface font-medium shrink-0">产品经理</span>
+<span class="text-outline shrink-0">提出方案</span>
+<span class="text-outline mx-0.5 shrink-0">→</span>
+<span class="w-5 h-5 rounded-full bg-secondary-container/25 border border-secondary/40 text-secondary flex items-center justify-center font-label-sm text-label-sm shrink-0">编</span>
+<span class="text-on-surface font-medium shrink-0">编排助手</span>
+<span class="text-outline truncate">整理待拍板</span>
+</div>
+<div class="flex items-center bg-surface-container-lowest border border-outline-variant rounded p-0.5 shrink-0" id="source-tabs">
+<button class="px-2 py-0.5 rounded-sm font-label-sm text-label-sm bg-surface-container-high text-on-surface transition-colors" data-tab="summary">
+          核心说明与脉络
+        </button>
+<button class="px-2 py-0.5 rounded-sm font-label-sm text-label-sm text-outline hover:text-on-surface-variant transition-colors" data-tab="raw">
+          来源 Bot 原话
+        </button>
+</div>
+</div>
+<!-- 3. 上半独立滚动阅读区 (~58% height) -->
+<div class="flex-1 overflow-y-auto px-4 py-3.5 space-y-4">
+<!-- 模块 A: 最新待拍板重点 -->
+<section class="bg-surface-container border border-outline-variant border-l-[3px] border-l-primary-container rounded-lg overflow-hidden">
+<!-- Card Header -->
+<div class="bg-primary-container/10 border-b border-outline-variant px-3.5 py-2 flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="w-6 h-6 rounded-full bg-secondary-container/25 border border-secondary/40 text-secondary flex items-center justify-center font-label-sm text-label-sm shrink-0">编</span>
+<span class="font-title-sm text-title-sm text-on-surface font-semibold">编排助手</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">待拍板整理</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="px-2 py-0.5 rounded bg-primary-container/20 border border-primary-container/40 text-primary font-label-sm text-label-sm">最新 · 对应下方选项</span>
+<span class="font-label-sm text-label-sm text-outline">刚刚</span>
+</div>
+</div>
+<!-- Card Body (Markdown) -->
+<div class="p-3.5 space-y-3">
+<h3 class="font-title-sm text-title-sm text-on-surface font-semibold">核心方案对比与取舍</h3>
+<ul class="space-y-1.5 font-body-md text-body-md text-on-surface-variant list-disc pl-4">
+<li>
+              采用 <code class="bg-surface-container-high text-primary px-1.5 py-0.5 rounded font-mono-sm text-mono-sm">cursor_pagination</code> 游标分页可消除深度翻页时的全表偏移扫描，保障千条级消息列表响应稳定在 30ms 内。
+            </li>
+<li>
+              结合 <code class="bg-surface-container-high text-primary px-1.5 py-0.5 rounded font-mono-sm text-mono-sm">thread_group_id</code> 按会话维度折叠高频提醒，避免单一长讨论刷屏淹没其他关键通知。
+            </li>
+</ul>
+<!-- 3-Column Comparison Table -->
+<div class="border border-outline-variant rounded overflow-hidden">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="bg-surface-container-high border-b border-outline-variant font-label-sm text-label-sm text-on-surface">
+<th class="py-1.5 px-2.5 font-semibold">维度</th>
+<th class="py-1.5 px-2.5 font-semibold text-secondary">方案 A（推荐）</th>
+<th class="py-1.5 px-2.5 font-semibold">方案 B</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant font-body-sm text-body-sm text-on-surface-variant">
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface font-medium">查询性能</td>
+<td class="py-1.5 px-2.5">O(1) 索引定位，无深度偏移</td>
+<td class="py-1.5 px-2.5">O(1) 索引定位，列表仍膨胀</td>
+</tr>
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface font-medium">改动范围</td>
+<td class="py-1.5 px-2.5">聚合字段 + 游标接口</td>
+<td class="py-1.5 px-2.5">仅游标接口改造</td>
+</tr>
+<tr>
+<td class="py-1.5 px-2.5 text-on-surface font-medium">研发工时</td>
+<td class="py-1.5 px-2.5 font-mono-sm text-mono-sm">1.5 人日</td>
+<td class="py-1.5 px-2.5 font-mono-sm text-mono-sm">1.0 人日</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</section>
+<!-- 模块 B: 前序对话脉络 -->
+<section class="space-y-2.5">
+<button class="flex items-center gap-1.5 font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors">
+<span>前序对话脉络（3 条）▾</span>
+</button>
+<!-- Timeline -->
+<div class="relative pl-4 space-y-2.5 before:content-[''] before:absolute before:left-[5px] before:top-2 before:bottom-2 before:w-px before:bg-outline-variant">
+<!-- #1 -->
+<div class="relative bg-surface-container-low border border-outline-variant rounded-lg p-2.5">
+<span class="w-2 h-2 rounded-full bg-outline-variant absolute -left-[15px] top-3.5 ring-4 ring-surface-container-lowest"></span>
+<div class="flex items-center justify-between mb-1.5">
+<div class="flex items-center gap-2">
+<span class="font-mono-sm text-mono-sm text-outline">#1</span>
+<span class="w-5 h-5 rounded-full bg-surface-container-high border border-outline-variant text-on-surface flex items-center justify-center font-label-sm text-label-sm">你</span>
+<span class="font-title-sm text-title-sm text-on-surface font-semibold">你</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant font-label-sm text-label-sm text-outline">发起需求</span>
+</div>
+<span class="font-label-sm text-label-sm text-outline">12 分钟前</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              消息列表超过 50 条后翻页卡顿，需要评估按会话聚合折叠还是先做游标分页。
+            </p>
+</div>
+<!-- #2 -->
+<div class="relative bg-surface-container-low border border-outline-variant rounded-lg p-2.5">
+<span class="w-2 h-2 rounded-full bg-outline-variant absolute -left-[15px] top-3.5 ring-4 ring-surface-container-lowest"></span>
+<div class="flex items-center justify-between mb-1.5">
+<div class="flex items-center gap-2">
+<span class="font-mono-sm text-mono-sm text-outline">#2</span>
+<span class="w-5 h-5 rounded-full bg-tertiary-container/30 border border-tertiary/40 text-tertiary flex items-center justify-center font-label-sm text-label-sm">产</span>
+<span class="font-title-sm text-title-sm text-on-surface font-semibold">产品经理</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container border border-outline-variant font-label-sm text-label-sm text-outline">方案分析</span>
+</div>
+<span class="font-label-sm text-label-sm text-outline">5 分钟前</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              已排查接口与索引，按会话聚合配合游标分页改动最小且无重复拉取，建议优先方案 A。
+            </p>
+</div>
+</div>
+<button class="pl-4 font-label-sm text-label-sm text-outline hover:text-on-surface-variant transition-colors">
+          加载更早对话（1 条）▾
+        </button>
+</section>
+</div>
+<!-- 4. 下半吸底「拍板决策区」 -->
+<div class="shrink-0 border-t border-outline-variant bg-surface-container-lowest flex flex-col">
+<div class="px-4 pt-3 pb-2.5 space-y-2.5">
+<div>
+<p class="font-label-sm text-label-sm text-outline mb-0.5">基于以上说明，请拍板：</p>
+<h2 class="font-title-md text-title-md text-on-surface font-semibold">请选择通知中心聚合与分页的落地策略？</h2>
+</div>
+<!-- 3 Option Cards -->
+<div class="space-y-1.5" id="decision-options">
+<!-- Option 1 (Selected) -->
+<label class="option-card flex items-start gap-2.5 p-2.5 rounded-lg border border-primary-container bg-primary-container/10 cursor-pointer transition-colors">
+<input checked="" class="sr-only" name="strategy" type="radio" value="A"/>
+<span class="radio-dot w-3.5 h-3.5 rounded-full border border-primary-container flex items-center justify-center mt-0.5 shrink-0">
+<span class="w-2 h-2 rounded-full bg-primary-container"></span>
+</span>
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-title-sm text-title-sm text-on-surface font-semibold">方案 A：会话聚合 + 游标分页</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary-container/20 border border-secondary/40 text-secondary font-label-sm text-label-sm">推荐</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">一次解决列表膨胀与深度翻页卡顿，接口向后兼容。</p>
+</div>
+</label>
+<!-- Option 2 -->
+<label class="option-card flex items-start gap-2.5 p-2.5 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container cursor-pointer transition-colors">
+<input class="sr-only" name="strategy" type="radio" value="B"/>
+<span class="radio-dot w-3.5 h-3.5 rounded-full border border-outline-variant flex items-center justify-center mt-0.5 shrink-0"></span>
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-title-sm text-title-sm text-on-surface">方案 B：仅做游标分页，保留平铺列表</span>
+</div>
+<p class="font-body-sm text-body-sm text-outline mt-0.5">改动更小，但不解决同会话高频消息刷屏问题。</p>
+</div>
+</label>
+<!-- Option 3 -->
+<label class="option-card flex items-start gap-2.5 p-2.5 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container cursor-pointer transition-colors">
+<input class="sr-only" name="strategy" type="radio" value="C"/>
+<span class="radio-dot w-3.5 h-3.5 rounded-full border border-outline-variant flex items-center justify-center mt-0.5 shrink-0"></span>
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-title-sm text-title-sm text-on-surface">方案 C：单次限制 30 条，分页延后迭代</span>
+</div>
+<p class="font-body-sm text-body-sm text-outline mt-0.5">临时止血方案，历史消息需跳转原会话查看。</p>
+</div>
+</label>
+</div>
+<!-- Optional Note Input -->
+<input class="w-full h-[30px] bg-surface-container-lowest border border-outline-variant rounded px-2.5 font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:border-primary-container focus:ring-0" placeholder="补充说明或自定义回复（可选）..." type="text"/>
+</div>
+<!-- Sticky Footer Action Bar -->
+<div class="bg-surface-container-low border-t border-outline-variant px-4 py-2.5 flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-outline">提交后将唤醒产品经理继续推进</span>
+<button class="h-[34px] px-4 rounded bg-primary hover:bg-primary-fixed-dim text-on-primary-fixed font-label-md text-label-md font-semibold transition-colors">
+          确认提交
+        </button>
+</div>
+</div>
+</aside>
+<script>
+    const optionCards = document.querySelectorAll('#decision-options .option-card');
+    optionCards.forEach(card => {
+      card.addEventListener('click', () => {
+        optionCards.forEach(c => {
+          c.classList.remove('border-primary-container', 'bg-primary-container/10');
+          c.classList.add('border-outline-variant', 'bg-surface-container-low', 'hover:bg-surface-container');
+          const dot = c.querySelector('.radio-dot');
+          dot.classList.remove('border-primary-container');
+          dot.classList.add('border-outline-variant');
+          dot.innerHTML = '';
+        });
+
+        card.classList.remove('border-outline-variant', 'bg-surface-container-low', 'hover:bg-surface-container');
+        card.classList.add('border-primary-container', 'bg-primary-container/10');
+        const activeDot = card.querySelector('.radio-dot');
+        activeDot.classList.remove('border-outline-variant');
+        activeDot.classList.add('border-primary-container');
+        activeDot.innerHTML = '<span class="w-2 h-2 rounded-full bg-primary-container"></span>';
+      });
+    });
+
+    const tabButtons = document.querySelectorAll('#source-tabs button');
+    tabButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        tabButtons.forEach(b => {
+          b.classList.remove('bg-surface-container-high', 'text-on-surface');
+          b.classList.add('text-outline');
+        });
+        btn.classList.remove('text-outline');
+        btn.classList.add('bg-surface-container-high', 'text-on-surface');
+      });
+    });
+  </script>
+</body></html>

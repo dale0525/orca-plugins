@@ -1,0 +1,237 @@
+{
+  "name": "task-flow-v091-wide-board",
+  "description": "v0.9.1 桌面宽屏弹性列宽：1920×1080 明暗 5 列等比撑满无右白、2560×1440 撑满无右白、1280×800 守住最小宽（待办 260 / 推进中 340 / 其余 280）并可横向滚动到已完成列、?scenario=no-orchestrator 首次配置引导页 grid 零回归；全部状态溢出/截断/重叠/对比度/console 探针 0 命中。",
+  "targetType": "web",
+  "viewport": {
+    "width": 1920,
+    "height": 1080
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 1920×1080 暗色 5 列看板",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1920",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待布局稳定",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "1920 暗色 5 列全部存在",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column[data-lane=\"done\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "1920 暗色探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "切到 1920 亮色",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&theme=light&width=1920",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待亮色布局稳定",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "1920 亮色探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "切到 2560×1440 视口",
+      "action": "viewport",
+      "viewport": {
+        "width": 2560,
+        "height": 1440
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 2560×1440 暗色看板",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=2560",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待 2560 布局稳定",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "2560 5 列全部存在",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column[data-lane=\"done\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "2560 暗色探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "切到 1280×800 视口",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 1280×800 暗色看板",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1280",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待 1280 布局稳定",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "1280 最小宽下看板可横向滚动",
+      "action": "scroll",
+      "target": ".tf-board-main",
+      "direction": "right",
+      "amount": 20,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待横向滚动",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "1280 横向滚动后已完成列可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column[data-lane=\"done\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "1280 暗色探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "切回 1440×900 视口",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开首次配置引导页（暗色）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=no-orchestrator&width=1440",
+      "expect": {
+        "visible": ".tf-columns--onboarding"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待引导页布局",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "引导页暗色探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开首次配置引导页（亮色）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&theme=light&scenario=no-orchestrator&width=1440",
+      "expect": {
+        "visible": ".tf-columns--onboarding"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待亮色引导页布局",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "引导页亮色探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

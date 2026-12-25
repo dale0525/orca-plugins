@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" name="viewport"/>
+<title>待确认任务 - 通知中心消息聚合与分页策略</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-surface": "#1b1c1c",
+            "surface-container-lowest": "#ffffff",
+            "surface-bright": "#fbf9f9",
+            "on-tertiary-fixed-variant": "#484645",
+            "on-primary-container": "#858383",
+            "on-tertiary": "#ffffff",
+            "on-primary-fixed-variant": "#474746",
+            "surface-tint": "#5f5e5e",
+            "inverse-surface": "#303031",
+            "on-background": "#1b1c1c",
+            "outline": "#747878",
+            "secondary-fixed": "#7ffc97",
+            "secondary-container": "#7cf994",
+            "tertiary-fixed-dim": "#cac6c4",
+            "inverse-primary": "#c8c6c5",
+            "primary-fixed": "#e5e2e1",
+            "on-error-container": "#93000a",
+            "tertiary": "#000000",
+            "surface-dim": "#dbdad9",
+            "tertiary-container": "#1c1b1a",
+            "on-tertiary-fixed": "#1c1b1a",
+            "error": "#ba1a1a",
+            "surface-container": "#efeded",
+            "surface-variant": "#e3e2e2",
+            "on-primary": "#ffffff",
+            "surface-container-low": "#f5f3f3",
+            "inverse-on-surface": "#f2f0f0",
+            "primary-fixed-dim": "#c8c6c5",
+            "surface-container-high": "#e9e8e7",
+            "secondary": "#006e2d",
+            "outline-variant": "#c4c7c7",
+            "on-primary-fixed": "#1c1b1b",
+            "surface": "#fbf9f9",
+            "surface-container-highest": "#e3e2e2",
+            "on-tertiary-container": "#868382",
+            "on-secondary-fixed-variant": "#005320",
+            "on-surface-variant": "#444748",
+            "secondary-fixed-dim": "#62df7d",
+            "primary-container": "#1c1b1b",
+            "on-secondary-container": "#007230",
+            "background": "#fbf9f9",
+            "on-secondary": "#ffffff",
+            "primary": "#000000",
+            "on-error": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "tertiary-fixed": "#e6e2df",
+            "error-container": "#ffdad6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "gutter": "1rem",
+            "margin": "1.5rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "body-lg": ["Geist"],
+            "body-sm": ["Geist"],
+            "body-md": ["Geist"],
+            "headline-sm": ["Geist"],
+            "headline-lg": ["Geist"],
+            "label-sm": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "label-md": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Geist"]
+          },
+          "fontSize": {
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 20px;
+      line-height: 1;
+      user-select: none;
+    }
+    .pb-safe {
+      padding-bottom: max(12px, env(safe-area-inset-bottom));
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md antialiased selection:bg-primary-fixed selection:text-on-surface">
+<div class="w-full max-w-[390px] mx-auto min-h-screen bg-surface-container-lowest border-x border-outline-variant overflow-x-hidden flex flex-col relative">
+<header class="fixed top-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-50 flex justify-between items-center px-space-lg h-12 bg-surface-container-low border-b border-outline-variant">
+<div class="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
+<button aria-label="返回" class="min-w-[44px] min-h-[44px] -ml-2.5 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150 shrink-0" data-icon="arrow_back" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<h1 class="font-headline-sm text-headline-sm text-on-surface truncate" title="通知中心消息聚合与分页策略">通知中心消息聚合与分页策略</h1>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="h-7 px-2 rounded-full bg-surface-container-lowest border border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant hover:bg-surface-container transition-colors duration-150" id="task-pager-btn" title="切换待确认任务" type="button">1 / 2</button>
+<a class="min-h-[32px] px-2.5 py-1 rounded bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface hover:bg-surface-container transition-colors duration-150 flex items-center gap-0.5" href="#chat">
+<span>去对话</span>
+<span class="font-mono-sm text-mono-sm">↗</span>
+</a>
+</div>
+</header>
+<div class="h-12 shrink-0"></div>
+<section class="bg-surface-container-low border-b border-outline-variant px-space-lg py-space-md space-y-2.5">
+<div class="flex items-center flex-wrap gap-x-1.5 gap-y-1 font-body-sm text-body-sm text-on-surface-variant">
+<span class="inline-flex items-center gap-1.5">
+<span class="w-5 h-5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm flex items-center justify-center shrink-0" style="background-color: #4f46e5; color: #ffffff;">产</span>
+<span class="text-on-surface font-medium">产品经理</span>
+<span>提出方案</span>
+</span>
+<span class="text-on-surface-variant font-mono-sm text-mono-sm">→</span>
+<span class="inline-flex items-center gap-1.5">
+<span class="w-5 h-5 rounded-full bg-secondary text-on-secondary font-label-sm text-label-sm flex items-center justify-center shrink-0">编</span>
+<span class="text-on-surface font-medium">编排助手</span>
+<span>整理待拍板</span>
+</span>
+</div>
+<div aria-label="审阅视角切换" class="grid grid-cols-2 p-0.5 bg-surface-container rounded-lg border border-outline-variant" role="tablist">
+<button aria-selected="true" class="tab-btn min-h-[36px] rounded px-2 font-label-md text-label-md bg-surface-container-lowest text-on-surface border border-outline-variant transition-colors duration-150" data-tab="summary" role="tab" type="button">核心说明与脉络</button>
+<button aria-selected="false" class="tab-btn min-h-[36px] rounded px-2 font-label-md text-label-md text-on-surface-variant hover:text-on-surface border border-transparent transition-colors duration-150" data-tab="raw" role="tab" type="button">来源 Bot 原话</button>
+</div>
+</section>
+<main class="flex-1 px-space-lg py-space-lg space-y-4 pb-24">
+<div class="space-y-4" id="view-summary">
+<article class="relative bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<div class="absolute left-0 top-0 bottom-0 w-[3px] bg-primary" style="background-color: #2563eb;"></div>
+<div class="pl-3.5 pr-3 py-3 border-b border-outline-variant flex items-center justify-between gap-2 bg-surface-container-lowest" style="background-color: #eff6ff;">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-[22px] h-[22px] rounded-full bg-secondary text-on-secondary font-label-sm text-label-sm flex items-center justify-center shrink-0">编</span>
+<span class="font-label-md text-label-md text-on-surface font-semibold truncate">编排助手</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-on-surface-variant shrink-0">待拍板整理</span>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm shrink-0" style="background-color: #2563eb; color: #ffffff;">最新 · 对应下方选项</span>
+</div>
+<div class="pl-3.5 pr-3 py-3 space-y-3">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">核心方案对比与取舍</h2>
+<ul class="space-y-1.5 font-body-md text-body-md text-on-surface-variant list-disc pl-4">
+<li>
+                列表超过 50 条后传统页码查询出现深分页抖动，需通过 <code class="font-mono-sm text-mono-sm bg-surface-container px-1.5 py-0.5 rounded text-on-surface">cursor_pagination</code> 消除重复与漏读。
+              </li>
+<li>
+                通知中心高频场景为同任务连续动态，按会话聚合折叠可降低 60% 首屏噪音。
+              </li>
+</ul>
+<div class="border border-outline-variant rounded overflow-hidden">
+<table class="w-full table-fixed border-collapse text-left">
+<thead>
+<tr class="bg-surface-container-low border-b border-outline-variant">
+<th class="w-[24%] px-2 py-1.5 font-label-sm text-label-sm text-on-surface-variant">维度</th>
+<th class="w-[38%] px-2 py-1.5 font-label-sm text-label-sm text-on-surface border-l border-outline-variant" style="color: #1d4ed8; font-weight: 700;">方案 A</th>
+<th class="w-[38%] px-2 py-1.5 font-label-sm text-label-sm text-on-surface-variant border-l border-outline-variant">方案 B</th>
+</tr>
+</thead>
+<tbody class="font-body-sm text-body-sm divide-y divide-outline-variant">
+<tr>
+<td class="px-2 py-1.5 text-on-surface-variant bg-surface-container-low">改动量</td>
+<td class="px-2 py-1.5 text-on-surface font-medium border-l border-outline-variant">低（复用会话索引）</td>
+<td class="px-2 py-1.5 text-on-surface-variant border-l border-outline-variant">中（全表游标改造）</td>
+</tr>
+<tr>
+<td class="px-2 py-1.5 text-on-surface-variant bg-surface-container-low">首屏噪音</td>
+<td class="px-2 py-1.5 text-on-surface font-medium border-l border-outline-variant">低（同任务折叠）</td>
+<td class="px-2 py-1.5 text-on-surface-variant border-l border-outline-variant">高（平铺全部消息）</td>
+</tr>
+<tr>
+<td class="px-2 py-1.5 text-on-surface-variant bg-surface-container-low">翻页性能</td>
+<td class="px-2 py-1.5 text-on-surface font-medium border-l border-outline-variant">O(1) 稳定</td>
+<td class="px-2 py-1.5 text-on-surface-variant border-l border-outline-variant">O(1) 稳定</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</article>
+<section class="space-y-2.5">
+<button aria-expanded="true" class="w-full min-h-[36px] flex items-center justify-between text-left font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" id="timeline-toggle" type="button">
+<span>前序对话脉络（3 条）▾</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">展开中</span>
+</button>
+<div class="relative pl-4 space-y-2.5" id="timeline-content">
+<div class="absolute left-[7px] top-3 bottom-3 w-px bg-outline-variant"></div>
+<div class="relative bg-surface-container-low border border-outline-variant rounded-lg p-3 space-y-1.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#1</span>
+<span class="w-5 h-5 rounded-full bg-surface-container-highest text-on-surface font-label-sm text-label-sm flex items-center justify-center shrink-0">你</span>
+<span class="font-label-md text-label-md text-on-surface truncate">你</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-label-sm text-label-sm text-on-surface-variant shrink-0">发起需求</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant shrink-0">12m 前</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                消息列表超过 50 条后翻页卡顿，需评估聚合折叠还是游标分页。
+              </p>
+</div>
+<div class="relative bg-surface-container-low border border-outline-variant rounded-lg p-3 space-y-1.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#2</span>
+<span class="w-5 h-5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm flex items-center justify-center shrink-0" style="background-color: #4f46e5; color: #ffffff;">产</span>
+<span class="font-label-md text-label-md text-on-surface truncate">产品经理</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant font-label-sm text-label-sm text-on-surface-variant shrink-0">方案分析</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant shrink-0">5m 前</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+                按会话聚合配合游标分页改动最小，建议优先方案 A。
+              </p>
+</div>
+<button class="w-full min-h-[36px] py-1.5 rounded border border-dashed border-outline-variant font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150" id="load-earlier-btn" type="button">加载更早对话（1 条）▾</button>
+</div>
+</section>
+</div>
+<div class="hidden space-y-3" id="view-raw">
+<div class="bg-surface-container-low border border-outline-variant rounded-lg p-3 space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">编排助手 · 原始输出</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">2m 前</span>
+</div>
+<pre class="font-mono-sm text-mono-sm text-on-surface-variant whitespace-pre-wrap break-words leading-relaxed">[needs-you] 通知中心消息聚合与分页策略已整理完毕：
+1. 推荐使用 cursor_pagination 替代 offset；
+2. 建议按 task_id 聚合折叠，降低首屏噪音；
+3. 请在下方拍板最终落地策略。</pre>
+</div>
+</div>
+<section class="pt-4 border-t border-outline-variant space-y-3">
+<div class="space-y-1">
+<p class="font-label-sm text-label-sm text-on-surface-variant">基于以上说明，请拍板：</p>
+<h3 class="font-headline-sm text-headline-sm text-on-surface">请选择通知中心聚合与分页的落地策略？</h3>
+</div>
+<div aria-label="落地策略选项" class="space-y-2" role="radiogroup">
+<button aria-checked="true" class="option-card w-full min-h-[44px] text-left p-3 rounded-lg border border-primary bg-surface-container-low transition-colors duration-150 flex items-start gap-2.5" data-option="A" role="radio" style="border-color: #2563eb; background-color: #eff6ff;" type="button">
+<span class="radio-dot mt-0.5 w-4 h-4 rounded-full border border-primary bg-primary flex items-center justify-center shrink-0" style="border-color: #2563eb; background-color: #2563eb;">
+<span class="w-1.5 h-1.5 rounded-full bg-on-primary"></span>
+</span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="flex items-center flex-wrap gap-1.5">
+<span class="font-label-md text-label-md text-on-surface font-semibold">方案 A：会话聚合 + 游标分页</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary-container text-on-secondary-fixed font-label-sm text-label-sm">推荐</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">同任务动态折叠展示，配合游标分页兼顾性能与阅读效率。</p>
+</div>
+</button>
+<button aria-checked="false" class="option-card w-full min-h-[44px] text-left p-3 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low transition-colors duration-150 flex items-start gap-2.5" data-option="B" role="radio" type="button">
+<span class="radio-dot mt-0.5 w-4 h-4 rounded-full border border-outline-variant bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="font-label-md text-label-md text-on-surface font-semibold">方案 B：仅做游标分页，保留平铺列表</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">不改变现有消息平铺结构，仅解决深分页卡顿问题。</p>
+</div>
+</button>
+<button aria-checked="false" class="option-card w-full min-h-[44px] text-left p-3 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low transition-colors duration-150 flex items-start gap-2.5" data-option="C" role="radio" type="button">
+<span class="radio-dot mt-0.5 w-4 h-4 rounded-full border border-outline-variant bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="font-label-md text-label-md text-on-surface font-semibold">方案 C：单次限制 30 条，分页延后迭代</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">先通过截断缓解前端渲染压力，下个迭代再做完整改造。</p>
+</div>
+</button>
+</div>
+<div>
+<input class="w-full min-h-[44px] px-3 py-2 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-md text-body-md text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:border-primary focus:ring-0" id="custom-note" placeholder="补充说明或自定义回复（可选）..." type="text"/>
+</div>
+</section>
+</main>
+<footer class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-40 bg-surface-container-lowest border-t border-outline-variant px-space-lg pt-2.5 pb-safe">
+<button class="w-full h-[44px] rounded-lg bg-primary text-on-primary font-label-md text-label-md hover:bg-primary-container transition-colors duration-150 flex items-center justify-center" id="submit-btn" style="background-color: #2563eb; color: #ffffff;" type="button">确认提交</button>
+</footer>
+</div>
+<script>
+    const tabBtns = document.querySelectorAll('.tab-btn');
+    const viewSummary = document.getElementById('view-summary');
+    const viewRaw = document.getElementById('view-raw');
+
+    tabBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        tabBtns.forEach(b => {
+          const active = b.dataset.tab === target;
+          b.setAttribute('aria-selected', active);
+          if (active) {
+            b.classList.add('bg-surface-container-lowest', 'text-on-surface', 'border-outline-variant');
+            b.classList.remove('text-on-surface-variant', 'border-transparent');
+          } else {
+            b.classList.remove('bg-surface-container-lowest', 'text-on-surface', 'border-outline-variant');
+            b.classList.add('text-on-surface-variant', 'border-transparent');
+          }
+        });
+        viewSummary.classList.toggle('hidden', target !== 'summary');
+        viewRaw.classList.toggle('hidden', target !== 'raw');
+      });
+    });
+
+    const timelineToggle = document.getElementById('timeline-toggle');
+    const timelineContent = document.getElementById('timeline-content');
+    timelineToggle.addEventListener('click', () => {
+      const expanded = timelineToggle.getAttribute('aria-expanded') === 'true';
+      timelineToggle.setAttribute('aria-expanded', !expanded);
+      timelineContent.classList.toggle('hidden', expanded);
+      timelineToggle.querySelector('span:first-child').textContent = expanded ? '前序对话脉络（3 条）▸' : '前序对话脉络（3 条）▾';
+      timelineToggle.querySelector('span:last-child').textContent = expanded ? '已折叠' : '展开中';
+    });
+
+    const optionCards = document.querySelectorAll('.option-card');
+    let selectedOption = 'A';
+    optionCards.forEach(card => {
+      card.addEventListener('click', () => {
+        selectedOption = card.dataset.option;
+        optionCards.forEach(c => {
+          const isSelected = c.dataset.option === selectedOption;
+          c.setAttribute('aria-checked', isSelected);
+          const dot = c.querySelector('.radio-dot');
+          if (isSelected) {
+            c.classList.add('border-primary', 'bg-surface-container-low');
+            c.classList.remove('border-outline-variant', 'bg-surface-container-lowest');
+            dot.classList.add('border-primary', 'bg-primary');
+            dot.classList.remove('border-outline-variant', 'bg-surface-container-lowest');
+            dot.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-on-primary"></span>';
+          } else {
+            c.classList.remove('border-primary', 'bg-surface-container-low');
+            c.classList.add('border-outline-variant', 'bg-surface-container-lowest');
+            dot.classList.remove('border-primary', 'bg-primary');
+            dot.classList.add('border-outline-variant', 'bg-surface-container-lowest');
+            dot.innerHTML = '';
+          }
+        });
+      });
+    });
+
+    const submitBtn = document.getElementById('submit-btn');
+    submitBtn.addEventListener('click', () => {
+      submitBtn.textContent = `已确认提交（方案 ${selectedOption}）`;
+      submitBtn.classList.remove('bg-primary');
+      submitBtn.classList.add('bg-secondary');
+      setTimeout(() => {
+        submitBtn.textContent = '确认提交';
+        submitBtn.classList.add('bg-primary');
+        submitBtn.classList.remove('bg-secondary');
+      }, 1800);
+    });
+  </script>
+</body></html>

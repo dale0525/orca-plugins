@@ -470,6 +470,138 @@ function transcriptViewState(worker) {
   if (entries.length === 0) return 'empty'
   return 'ready'
 }
+
+const NEEDS_SPEAKER_LABELS = { owner: '你', bot: 'Bot', plugin: '插件', worker: 'Worker', run: '运行' }
+
+function needsSpeakerLabel(kind) {
+  return typeof kind === 'string' && Object.prototype.hasOwnProperty.call(NEEDS_SPEAKER_LABELS, kind)
+    ? NEEDS_SPEAKER_LABELS[kind]
+    : ''
+}
+
+function normalizeNeedsText(text) {
+  return String(text || '')
+    .replace(/[#>*_`~-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function isNeedsStructured(exp) {
+  if (!exp || typeof exp !== 'object') return false
+  if (Array.isArray(exp.sourceChain) && exp.sourceChain.length > 0) return true
+  if (typeof exp.coreSummary === 'string' && exp.coreSummary.trim()) return true
+  const entries = Array.isArray(exp.entries) ? exp.entries : []
+  return entries.some(
+    (entry) =>
+      entry &&
+      (entry.index != null ||
+        Boolean(entry.speakerKind) ||
+        Boolean(entry.speakerName) ||
+        Boolean(entry.speakerBotId) ||
+        entry.isCore != null ||
+        entry.isLatest != null),
+  )
+}
+
+function needsSourceHops(exp) {
+  const raw = exp && Array.isArray(exp.sourceChain) ? exp.sourceChain : []
+  const hops = raw.filter(
+    (hop) => hop && typeof hop === 'object' && (hop.role === 'originator' || hop.role === 'relay'),
+  )
+  return hops.length >= 2 ? hops : []
+}
+
+function needsSpeakerModel(entry, exp) {
+  const e = entry || {}
+  const kind = ['bot', 'owner', 'plugin', 'worker', 'run', 'unknown'].includes(e.speakerKind)
+    ? e.speakerKind
+    : e.role === 'user'
+      ? 'owner'
+      : 'bot'
+  const rawName = typeof e.speakerName === 'string' ? e.speakerName.trim() : ''
+  const fallbackName =
+    kind === 'owner'
+      ? '你'
+      : kind === 'bot'
+        ? (exp && typeof exp.sourceBotName === 'string' && exp.sourceBotName.trim()) || 'Bot'
+        : needsSpeakerLabel(kind) || '发言方'
+  const botId = typeof e.speakerBotId === 'string' ? e.speakerBotId.trim() : ''
+  const timestamp = typeof e.timestamp === 'string' && e.timestamp.trim() ? e.timestamp.trim() : ''
+  return {
+    role: e.role === 'user' ? 'user' : 'assistant',
+    kind,
+    name: rawName || fallbackName,
+    label: needsSpeakerLabel(kind),
+    botId,
+    timestamp,
+  }
+}
+
+function needsHopModel(hop) {
+  const h = hop || {}
+  const kind = ['bot', 'owner', 'plugin', 'worker', 'run', 'unknown'].includes(h.kind) ? h.kind : 'unknown'
+  const rawName = typeof h.botName === 'string' ? h.botName.trim() : ''
+  const botId = typeof h.botId === 'string' ? h.botId.trim() : ''
+  return {
+    role: h.role === 'relay' ? 'relay' : 'originator',
+    kind,
+    name: rawName || needsSpeakerLabel(kind) || '参与方',
+    label: needsSpeakerLabel(kind),
+    botId,
+    action: h.role === 'relay' ? '整理待拍板' : '提出方案',
+  }
+}
+
+function needsCoreModel(exp) {
+  const entries = Array.isArray(exp && exp.entries)
+    ? exp.entries.filter((entry) => entry && typeof entry === 'object')
+    : []
+  // Mirror the desktop rule: the flagged core, else the latest, else the final entry.
+  const coreEntry =
+    entries.find((entry) => entry.isCore === true) ||
+    entries.find((entry) => entry.isLatest === true) ||
+    entries[entries.length - 1] ||
+    null
+  const rawSummary = exp && typeof exp.coreSummary === 'string' ? exp.coreSummary.trim() : ''
+  let bodyMarkdown = coreEntry && typeof coreEntry.markdown === 'string' ? coreEntry.markdown.trim() : ''
+  let summaryMarkdown = ''
+  if (rawSummary) {
+    const bodyNorm = normalizeNeedsText(bodyMarkdown)
+    const summaryNorm = normalizeNeedsText(rawSummary)
+    if (bodyNorm === '') bodyMarkdown = rawSummary
+    else if (bodyNorm === summaryNorm) {
+      // Identical text: keep the body only.
+    } else if (summaryNorm.includes(bodyNorm)) {
+      // The summary is more complete: promote it to the body and drop the shorter copy.
+      bodyMarkdown = rawSummary
+    } else if (bodyNorm.includes(summaryNorm)) {
+      // The body already contains the summary: skip the weaker duplicate block.
+    } else {
+      summaryMarkdown = rawSummary
+    }
+  }
+  return {
+    coreEntry,
+    coreSummary: rawSummary,
+    bodyMarkdown,
+    summaryMarkdown,
+    speaker: needsSpeakerModel(coreEntry || { role: 'assistant' }, exp),
+  }
+}
+
+function needsTimelineModel(exp) {
+  const entries = Array.isArray(exp && exp.entries)
+    ? exp.entries.filter((entry) => entry && typeof entry === 'object')
+    : []
+  const coreEntry = needsCoreModel(exp).coreEntry
+  const rest = coreEntry ? entries.filter((entry) => entry !== coreEntry) : entries
+  return rest.map((entry, position) => {
+    const rawIndex = Number(entry.index)
+    const index = Number.isFinite(rawIndex) && rawIndex >= 0 ? Math.floor(rawIndex) : position
+    const speaker = needsSpeakerModel(entry, exp)
+    return { ...speaker, entry, index }
+  })
+}
 /* ------------------------------------------------------------------ end pure helpers */
 
 const avatarNegativeCache = new Set()
@@ -1248,6 +1380,7 @@ function createDetailState(card) {
     },
     needsContext: {
       collapsed: false,
+      timelineOpen: false,
       source: 'orchestrator',
       limit: 10,
       loading: false,
@@ -1424,13 +1557,117 @@ function renderDecisionForm(form, card, dec) {
       <span class="decision-label"><span class="dot dot--sm dot-confirm"></span><span>待你确认</span></span>
       <span class="decision-time">${esc(waitLabel(card))}</span>
     </div>
+    <p class="decision-context-anchor">基于以上说明，请拍板：</p>
     <h2 class="decision-title">${esc(question.text || item.title || '待确认')}</h2>
-    ${question.gist ? `<p class="decision-gist">${esc(question.gist)}</p>` : ''}
+    ${question.gist ? `<p class="decision-gist"${currentCoreSummary() ? ' hidden' : ''}>${esc(question.gist)}</p>` : ''}
     ${question.imageCount > 0 ? `<p class="decision-gist">含 ${question.imageCount} 张图片，请在电脑端查看原图。</p>` : ''}
     ${questionsHtml}
     <input class="decision-note" type="text" data-role="decision-note" data-form-key="${esc(form.key)}"${itemNumberAttr}${decisionIdAttr} placeholder="补充说明（可选）…" value="${esc(note)}" aria-label="补充说明"${locked ? ' disabled' : ''}>
     ${statusHtml}
   </section>`
+}
+
+function needsSpeakerAvatarHtml(speaker) {
+  const name = (speaker && (speaker.name || speaker.label)) || '?'
+  const initials = String(name).slice(0, 1) || '?'
+  if (speaker && speaker.botId) {
+    return avatarHtml(
+      { kind: 'botAvatar', botId: speaker.botId, fallbackInitials: initials, fallbackTone: toneFor(name) },
+      name,
+      'tf-avatar--sm',
+    )
+  }
+  return avatarHtml({ kind: 'initials', value: initials, tone: toneFor(name) }, name, 'tf-avatar--sm')
+}
+
+function needsSpeakerMetaHtml(speaker) {
+  const roleTag = speaker && speaker.label ? `<span class="needs-role-tag">${esc(speaker.label)}</span>` : ''
+  return `${needsSpeakerAvatarHtml(speaker)}<span class="needs-speaker-name">${esc((speaker && speaker.name) || '')}</span>${roleTag}`
+}
+
+function needsSourceTabsHtml(sourceBotName, source) {
+  if (!sourceBotName) return ''
+  return `<div class="segmented" role="tablist" aria-label="解释来源切换">
+        <button class="segmented__btn${source === 'orchestrator' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'orchestrator' ? 'true' : 'false'}" data-action="needs-source" data-source="orchestrator">核心说明与脉络</button>
+        <button class="segmented__btn${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream' ? 'true' : 'false'}" data-action="needs-source" data-source="downstream" title="来源 Bot 原话（${esc(sourceBotName)}）">来源 Bot 原话（${esc(sourceBotName)}）</button>
+      </div>`
+}
+
+function needsSourceChainHtml(exp) {
+  const hops = needsSourceHops(exp)
+  if (hops.length === 0) return ''
+  const items = hops
+    .map((hop) => {
+      const model = needsHopModel(hop)
+      return `<span class="needs-chain__hop">${needsSpeakerAvatarHtml(model)}<span class="needs-chain__name">${esc(model.name)}</span><span class="needs-chain__action">${esc(model.action)}</span></span>`
+    })
+    .join('<span class="needs-chain__arrow" aria-hidden="true">→</span>')
+  return `<div class="needs-chain" aria-label="来源脉络">${items}</div>`
+}
+
+function needsCoreCardHtml(core, exp) {
+  const speaker = core.speaker || needsSpeakerModel(null, exp)
+  const time = speaker.timestamp ? `<span class="needs-core__time">${esc(speaker.timestamp)}</span>` : ''
+  const head = core.coreEntry
+    ? `<div class="needs-core__head">
+      <div class="needs-core__speaker">${needsSpeakerMetaHtml(speaker)}${time}</div>
+      <span class="needs-core__badge">最新 · 对应下方选项</span>
+    </div>`
+    : ''
+  const body = core.bodyMarkdown
+    ? `<div class="md-body needs-core__md">${renderMarkdown(core.bodyMarkdown)}</div>`
+    : ''
+  const summary = core.summaryMarkdown
+    ? `<div class="md-body needs-core__summary">${renderMarkdown(core.summaryMarkdown)}</div>`
+    : ''
+  return `<article class="needs-core" aria-label="最新待拍板重点">${head}<div class="needs-core__body">${body}${summary}</div></article>`
+}
+
+function needsTimelineHtml(exp) {
+  const items = needsTimelineModel(exp)
+  const hasMore = Boolean(exp && exp.hasMore)
+  if (items.length === 0 && !hasMore) return ''
+  const more = hasMore
+    ? `<button class="needs-context__more needs-timeline__more" type="button" data-action="needs-earlier">展开更早对话 ▾</button>`
+    : ''
+  if (items.length === 0) return `<section class="needs-timeline">${more}</section>`
+  const open = Boolean(state.detail && state.detail.needsContext && state.detail.needsContext.timelineOpen)
+  const rows = items
+    .map((item) => {
+      const time = item.timestamp ? `<span class="needs-timeline__time">${esc(item.timestamp)}</span>` : ''
+      const roleTag = item.label ? `<span class="needs-role-tag">${esc(item.label)}</span>` : ''
+      return `<div class="needs-timeline__item is-${item.role}">
+        <div class="needs-timeline__row">
+          <div class="needs-timeline__who">
+            <span class="needs-timeline__index">#${item.index + 1}</span>
+            ${needsSpeakerAvatarHtml(item)}
+            <span class="needs-speaker-name">${esc(item.name)}</span>
+            ${roleTag}
+          </div>
+          ${time}
+        </div>
+        <div class="md-body needs-timeline__md">${renderMarkdown((item.entry && item.entry.markdown) || '')}</div>
+      </div>`
+    })
+    .join('')
+  return `<section class="needs-timeline">
+    <button class="needs-timeline__toggle" type="button" data-action="toggle-needs-timeline" aria-expanded="${open ? 'true' : 'false'}">
+      <span>前序对话脉络（${items.length} 条）▾</span>
+      <span class="needs-timeline__state">${open ? '展开中' : '已折叠'}</span>
+    </button>
+    <div class="needs-timeline__list"${open ? '' : ' hidden'}>${rows}${more}</div>
+  </section>`
+}
+
+function currentCoreSummary() {
+  const nc = state.detail && state.detail.needsContext
+  const exp = nc && nc.data && nc.data.explanation
+  return Boolean(exp && typeof exp.coreSummary === 'string' && exp.coreSummary.trim())
+}
+
+function syncCoreSummaryGist() {
+  const gist = document.querySelector('.decision-form .decision-gist')
+  if (gist) gist.hidden = currentCoreSummary()
 }
 
 function needsContextEntriesHtml(data) {
@@ -1465,30 +1702,41 @@ function needsContextHtml(card) {
   const needsYouParticipant = (card.participants || []).find((participant) => participant && participant.status === 'needs_you')
   const sourceBotName = (exp && exp.sourceBotName) || (data && data.downstreamBotName) || (needsYouParticipant && needsYouParticipant.botName) || ''
   const source = nc.source === 'downstream' ? 'downstream' : 'orchestrator'
-  const tabs = sourceBotName
-    ? `<div class="segmented" role="tablist" aria-label="解释来源切换">
-        <button class="segmented__btn${source === 'orchestrator' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'orchestrator' ? 'true' : 'false'}" data-action="needs-source" data-source="orchestrator">主对话说明</button>
-        <button class="segmented__btn${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream' ? 'true' : 'false'}" data-action="needs-source" data-source="downstream" title="来源 Bot 原话（${esc(sourceBotName)}）">来源 Bot 原话（${esc(sourceBotName)}）</button>
-      </div>`
-    : ''
-  let bodyHtml = ''
-  if (nc.loading && !nc.loaded) {
-    bodyHtml = `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取选项前说明…</div>`
-  } else if (nc.error) {
-    bodyHtml = `<div class="state-inline is-error">${icon('warning', 14)} 读取选项前说明失败：${esc(nc.error)}</div><button class="btn secondary" type="button" data-action="needs-retry">重试</button>`
-  } else if (!data) {
-    bodyHtml = `<div class="state-inline">暂无选项前说明</div>`
-  } else {
-    const more = exp && exp.hasMore ? `<button class="needs-context__more" type="button" data-action="needs-earlier">展开更早对话 ▾</button>` : ''
-    bodyHtml = `${needsContextEntriesHtml(data)}${more}`
-  }
-  return `<section class="panel needs-context">
+  const tabs = needsSourceTabsHtml(sourceBotName, source)
+  const legacyPanel = (content) => `<section class="panel needs-context">
     <button class="panel__head needs-context__head" type="button" data-action="toggle-needs-context" aria-expanded="${nc.collapsed ? 'false' : 'true'}">
       <span>选项前 Bot 说明</span>
       <span class="needs-context__toggle">${nc.collapsed ? '展开 ▾' : '收起 ▴'}</span>
     </button>
-    <div class="needs-context__body"${nc.collapsed ? ' hidden' : ''}>${tabs}${bodyHtml}</div>
+    <div class="needs-context__body"${nc.collapsed ? ' hidden' : ''}>${tabs}${content}</div>
   </section>`
+
+  if (nc.loading && !nc.loaded) {
+    return legacyPanel(`<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取选项前说明…</div>`)
+  }
+  if (nc.error) {
+    return legacyPanel(
+      `<div class="state-inline is-error">${icon('warning', 14)} 读取选项前说明失败：${esc(nc.error)}</div><button class="btn secondary" type="button" data-action="needs-retry">重试</button>`,
+    )
+  }
+  if (!data) {
+    return legacyPanel(`<div class="state-inline">暂无选项前说明</div>`)
+  }
+  if (isNeedsStructured(exp)) {
+    const core = needsCoreModel(exp)
+    const chainHtml = needsSourceChainHtml(exp)
+    if (core.bodyMarkdown || core.summaryMarkdown || chainHtml) {
+      const strip =
+        chainHtml || tabs
+          ? `<section class="needs-source">${chainHtml}${tabs ? `<div class="needs-source__tabs">${tabs}</div>` : ''}</section>`
+          : ''
+      const coreHtml = core.bodyMarkdown || core.summaryMarkdown ? needsCoreCardHtml(core, exp) : ''
+      const timelineHtml = needsTimelineHtml(exp)
+      return `<div class="needs-flow">${strip}${coreHtml}${timelineHtml}</div>`
+    }
+  }
+  const more = exp && exp.hasMore ? `<button class="needs-context__more" type="button" data-action="needs-earlier">展开更早对话 ▾</button>` : ''
+  return legacyPanel(`${needsContextEntriesHtml(data)}${more}`)
 }
 
 function renderNeedsContext() {
@@ -1500,6 +1748,8 @@ function renderNeedsContext() {
     return
   }
   zone.innerHTML = needsContextHtml(card)
+  hydrateAvatarImages(zone)
+  syncCoreSummaryGist()
 }
 
 function decisionZoneHtml(card) {
@@ -3980,6 +4230,12 @@ function handleClick(event) {
       renderNeedsContext()
       return
     }
+    case 'toggle-needs-timeline': {
+      if (!state.detail) return
+      state.detail.needsContext.timelineOpen = !state.detail.needsContext.timelineOpen
+      renderNeedsContext()
+      return
+    }
     case 'needs-source': {
       if (!state.detail) return
       const source = actionEl.dataset.source === 'downstream' ? 'downstream' : 'orchestrator'
@@ -3988,6 +4244,7 @@ function handleClick(event) {
       nc.source = source
       nc.limit = 10
       nc.loaded = false
+      nc.timelineOpen = false
       void loadNeedsContext()
       return
     }

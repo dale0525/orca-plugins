@@ -9685,12 +9685,13 @@ test('#28 rework-2 needsYouExplanationEntries 不靠时间戳：默认取最新 
     { kind: 'tool', name: 'rg' },
   ]
   const defaults = needsYouExplanationEntries(raw, 10)
-  assert.deepEqual(defaults.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释', '锚点之后的解释'])
+  // #38 §2 起 user 发言保留（不再作为噪音丢弃），仅 system/tool/question 被丢弃。
+  assert.deepEqual(defaults.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释', 'USER_NOISE', '锚点之后的解释'])
   assert.equal(defaults.hasMore, false)
   const anchored = needsYouExplanationEntries(raw, 10, { beforeIndex: 4 })
-  assert.deepEqual(anchored.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释'])
+  assert.deepEqual(anchored.entries.map((entry) => entry.markdown), ['更早解释', '紧邻解释', 'USER_NOISE'])
   const bounded = needsYouExplanationEntries(raw, 2)
-  assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['紧邻解释', '锚点之后的解释'])
+  assert.deepEqual(bounded.entries.map((entry) => entry.markdown), ['USER_NOISE', '锚点之后的解释'])
   assert.equal(bounded.hasMore, true)
 })
 
