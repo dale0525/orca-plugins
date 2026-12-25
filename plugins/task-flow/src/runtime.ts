@@ -774,14 +774,39 @@ export function observeLastAskedEdges(
     const child = normalizeSessionId(row.targetChatId)
     if (child) parented.add(child)
   }
-  // A delivered chat has already reported back up, so its parent link is settled elsewhere.
+  // A chat that has truly reported back UP has its parent link settled elsewhere. Build the ancestor
+  // chain from the known parent edges + the structured bindings, so a DOWNWARD dispatch (a parent
+  // mailing its child bot) is never mistaken for a return: only a reply, or a handoff whose `to` is an
+  // ancestor of its sender, marks the sender as delivered and suppresses its own lastAsked edge.
+  const parentOf = new Map<string, string>()
+  for (const edge of byKey.values()) {
+    if (!parentOf.has(edge.child)) parentOf.set(edge.child, edge.parent)
+  }
+  for (const row of bindings) {
+    const child = normalizeSessionId(row.targetChatId)
+    const parent = normalizeSessionId(row.sessionId)
+    if (child && parent && !parentOf.has(child)) parentOf.set(child, parent)
+  }
+  const ancestorsOf = (chatId: string): Set<string> => {
+    const seen = new Set<string>()
+    let cursor = parentOf.get(chatId)
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      cursor = parentOf.get(cursor)
+    }
+    return seen
+  }
   const delivered = new Set<string>()
   for (const message of inbox) {
-    const type = (message.type ?? '').trim().toLowerCase()
     const from = normalizeSessionId(message.from_handle)
     if (!from) continue
     const to = normalizeSessionId(message.to_handle)
-    if (isReplyMail(message) || (type === 'handoff' && to !== null && to !== from && known.has(to))) {
+    if (isReplyMail(message)) {
+      delivered.add(from)
+      continue
+    }
+    const type = (message.type ?? '').trim().toLowerCase()
+    if (type === 'handoff' && to !== null && to !== from && ancestorsOf(from).has(to)) {
       delivered.add(from)
     }
   }
@@ -977,9 +1002,12 @@ export function observeDeliveryEvidence(
 /**
  * Records the downward delegation edges this inbox window still carries into the persisted
  * `discoveredEdges` store, so a multilevel chain survives after its dispatch message scrolls out of
- * the 60-row window. The direction judgement mirrors the graph-builder inbox pass exactly:
- * - a `handoff` is dropped when {@link isReturnHandoffMessage} says it travels back up to an ancestor;
- * - every other row is dropped when {@link isReplyMail} marks it reply/status/worker_done/`Re:`.
+ * the 60-row window. This stage enforces direction + topology itself (it does NOT go through the
+ * graph-builder's `addEdge`):
+ * - a message that travels up to an ancestor (`to` ∈ ancestors of `from`) is a return for EVERY type
+ *   (handoff, question, …), so it is dropped rather than persisted as a reverse edge;
+ * - a reply-class row ({@link isReplyMail}: reply / status / worker_done / `Re:`) is dropped;
+ * - a self-loop (`from === to`) is dropped.
  * Only a downward edge whose normalized `from`/`to` are both non-empty is upserted (same
  * `(parent, child)` refreshes `updatedAt`). Pure and exported for direct testing; returns a new array
  * only when something changed. This stage records `source: 'inbox'` only (no `lastAsked` yet).
@@ -1019,12 +1047,13 @@ export function observeDiscoveredEdges(
     const from = normalizeSessionId(message.from_handle)
     const to = normalizeSessionId(message.to_handle)
     if (!from || !to) continue
-    const type = (message.type ?? '').trim().toLowerCase()
-    if (type === 'handoff') {
-      if (isReturnHandoffMessage(message, ancestorsOf(from))) continue
-    } else if (isReplyMail(message)) {
-      continue
-    }
+    // A self-loop is never an edge, and a message that travels up to an ancestor is a return for
+    // EVERY type (handoff, question, …) — not just handoff/reply. `ancestorsOf` folds in the forward
+    // edges already accepted earlier in this same oldest-first pass, so a dispatch that arrives before
+    // its return always claims the parent slot first and the later reverse edge is dropped.
+    if (from === to) continue
+    if (ancestorsOf(from).has(to)) continue
+    if (isReplyMail(message)) continue
     const key = `${from}\u0000${to}`
     const existing = byKey.get(key)
     if (!existing) {
@@ -4927,8 +4956,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let workEdges = stored.discoveredEdges ?? []
     let deepInbox: RawInboxMessage[] = []
     if (fullScan && !hasBackfilledEdges) {
-      hasBackfilledEdges = true
-      deepInbox = await client.orchestrationInbox(DEEP_LIMIT)
+      const deep = await client.orchestrationInbox(DEEP_LIMIT)
+      // Only latch on a REAL success. `orchestrationInbox` swallows a failed probe into `[]` and flags
+      // it via `probeFailures().inbox`, so checking the flag keeps a transient failure from permanently
+      // stranding this process on the shallow window — the next full scan retries.
+      if (client.probeFailures?.().inbox !== true) {
+        deepInbox = deep
+        hasBackfilledEdges = true
+      }
     }
     const observed = observeDiscoveredEdges(
       workEdges,

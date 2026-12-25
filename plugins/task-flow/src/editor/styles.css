@@ -3,14 +3,15 @@
    docs/design/26c32d16afdc4df9abc4b99c1e80320c.html (view C). */
 
 /* Multilevel delegation guide line: a soft, theme-specific rule drawn on the left of deeper branch
-   rows. It is never pure black/white — the light mix reads soft against white and the dark mix
-   against the dark canvas, so nested levels stay legible without a hard divider. */
+   rows. Contrast is tuned to clear WCAG AA non-text (≥3:1) against its surface while staying a soft
+   mix: light uses a small dark slate base over the white canvas (~3.5:1), dark uses a light slate
+   base over the dark canvas (~3.8:1). Neither is pure black/white; nested levels stay legible. */
 :root {
-  --tf-guide-line: color-mix(in srgb, var(--tf-line-static) 36%, transparent);
+  --tf-guide-line: color-mix(in srgb, #334155 62%, transparent);
 }
 
 html.dark {
-  --tf-guide-line: color-mix(in srgb, var(--tf-line-static) 52%, transparent);
+  --tf-guide-line: color-mix(in srgb, #94a3b8 65%, transparent);
 }
 
 body {

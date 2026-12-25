@@ -35,7 +35,8 @@
   --tf-focus-line: #3b82f6;
   --tf-focus-text: #1d4ed8;
   --tf-line-static: #64748b;
-  --tf-guide-line: color-mix(in srgb, var(--tf-line-static) 36%, transparent);
+  /* AA non-text: dark slate base over the white card (~3.5:1). */
+  --tf-guide-line: color-mix(in srgb, #334155 62%, transparent);
   --tf-accent-button: #2563eb;
   --tf-ring: var(--orca-ring);
 
@@ -129,7 +130,8 @@ html.dark {
   --tf-accent: #4d8eff;
   --tf-accent-text: #001a42;
   --tf-focus-text: #93c5fd;
-  --tf-guide-line: color-mix(in srgb, var(--tf-line-static) 52%, transparent);
+  /* AA non-text: light slate base over the dark card (~3.4-3.6:1). */
+  --tf-guide-line: color-mix(in srgb, #94a3b8 65%, transparent);
   --tf-accent-button: #70a8ff;
   --tf-working: #fbbf24;
   --tf-working-dot: #fbbf24;

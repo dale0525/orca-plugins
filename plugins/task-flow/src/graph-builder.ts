@@ -1882,12 +1882,13 @@ export function buildGraph(input: GraphInput): GraphResult {
 
   // Persisted multilevel downstream delegation edges, recorded by earlier inbox windows before the
   // dispatch message could scroll out of the 60-row view. They run through the same `addEdge` guards
-  // as every other source (chatIndex membership, single-parent, orchestrator-never-a-child, acyclic),
-  // and are inserted after bindings but before the live inbox pass so an in-window dispatch still wins.
-  for (const edge of input.discoveredEdges ?? []) {
-    // `lastAsked`-sourced edges are speculative: they are applied only after the live inbox pass below,
-    // so a real in-window dispatch (or a binding) always wins and they fill a blank parent only.
-    if (edge.source === 'lastAsked') continue
+  // as every other source (chatIndex membership, single-parent, orchestrator-never-a-child, acyclic).
+  // Applied OLDEST-FIRST (matching the live inbox pass below): the earliest forward dispatch claims
+  // the parent slot first, so a later reverse edge (e.g. a newer `question`/return) is dropped by
+  // `addEdge`'s single-parent/acyclic guards instead of displacing the real forward edge.
+  for (const edge of [...(input.discoveredEdges ?? [])]
+    .filter((entry) => entry.source !== 'lastAsked')
+    .sort((left, right) => left.updatedAt - right.updatedAt)) {
     addEdge(edge.parent, edge.child)
   }
 

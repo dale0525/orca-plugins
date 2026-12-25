@@ -6,6 +6,7 @@ import {
   DIRTY_EDGE_MISS_LIMIT,
   MAX_STORED_EDGES,
   STORED_EDGE_TTL_MS,
+  observeDiscoveredEdges,
   observeLastAskedEdges,
   reclaimDirtyEdges,
   resolveLastAskedParent,
@@ -62,6 +63,7 @@ function inboxMessage(
   to: string | null,
   type: string | null,
   subject: string | null = null,
+  createdAt: number = NOW,
 ): RawInboxMessage {
   return {
     id,
@@ -69,7 +71,7 @@ function inboxMessage(
     to_handle: to,
     type,
     subject,
-    created_at: new Date(NOW).toISOString(),
+    created_at: new Date(createdAt).toISOString(),
     read: 1,
   }
 }
@@ -332,4 +334,113 @@ test('buildGraph: reply / status / worker_done / Re: mail never builds a parent 
 
 test('DEEP_LIMIT is the deep cold-start window (500)', () => {
   assert.equal(DEEP_LIMIT, 500)
+})
+
+/* ------------------------------------------- P1-1 regression (probe A) -------------------------------------------- */
+
+test('P1-1 probe A: a newer reverse `question` never displaces the forward chain (pm & exp stay on the card)', () => {
+  const t1 = NOW - 60_000
+  const t2 = NOW
+  // Scan 1 (T1): the forward delegation edges are already persisted.
+  const seeded: StoredEdge[] = [
+    { parent: 'chat-root', child: 'chat-pm', updatedAt: t1, source: 'inbox' },
+    { parent: 'chat-pm', child: 'chat-exp', updatedAt: t1, source: 'inbox' },
+  ]
+  // Scan 2 (T2): a NEWER reverse `question` exp→pm arrives in the live inbox.
+  const observed = observeDiscoveredEdges(
+    seeded,
+    [inboxMessage('m-rev', 'orca_session_id:chat-exp', 'orca_session_id:chat-pm', 'question', '请问', t2)],
+    t2,
+  )
+  assert.equal(
+    observed.edges.some((edge) => edge.parent === 'chat-exp' && edge.child === 'chat-pm'),
+    false,
+    'an upward question is dropped, never persisted as a reverse edge',
+  )
+  const trimmed = trimDiscoveredEdges(observed.edges, t2)
+  const graph = buildGraph(baseInput({ discoveredEdges: trimmed }))
+  const card = graph.cards.find((entry) => entry.orchestratorChatId === 'chat-root')
+  assert.ok(card, 'the orchestrator root still owns a card')
+  const ids = card!.participants.map((entry) => entry.chatId)
+  assert.ok(ids.includes('chat-pm'), 'pm still hangs off the root')
+  assert.ok(ids.includes('chat-exp'), 'exp still hangs off the chain (the whole subtree never detaches)')
+  const depths = new Map(card!.participants.map((entry) => [entry.chatId, entry.depth]))
+  assert.equal(depths.get('chat-pm'), 1, 'pm keeps its depth-1 parent link')
+  assert.equal(depths.get('chat-exp'), 2, 'exp keeps its depth-2 parent link')
+})
+
+test('P1-1 probe A (cold start): a return handoff beside a deeper forward edge never persists the reverse', () => {
+  const t1 = NOW - 60_000
+  const t2 = NOW
+  const deepInbox = [
+    inboxMessage('m-fwd', 'orca_session_id:chat-pm', 'orca_session_id:chat-exp', 'handoff', '派发专家', t1),
+    inboxMessage('m-ret', 'orca_session_id:chat-exp', 'orca_session_id:chat-pm', 'handoff', '回传', t2),
+  ]
+  const result = observeDiscoveredEdges([], deepInbox, t2)
+  assert.equal(
+    result.edges.some((edge) => edge.parent === 'chat-exp' && edge.child === 'chat-pm'),
+    false,
+    'the return handoff (exp→pm) is not persisted',
+  )
+  assert.equal(
+    result.edges.some((edge) => edge.parent === 'chat-pm' && edge.child === 'chat-exp'),
+    true,
+    'the forward edge (pm→exp) survives',
+  )
+})
+
+/* ------------------------------------------- P1-2 regression (probe B) -------------------------------------------- */
+
+test('P1-2 probe B: a downward dispatch never suppresses a mid-layer bot’s lastAsked parent', () => {
+  const chats: Record<string, RawChat[]> = {
+    'bot-orch': [chat('chat-root', '根任务')],
+    'bot-pm': [
+      chat('chat-pm', '执行任务', {
+        lastAsked: '──── From: 编排 Bot (orca_session_id:chat-root) (handoff) ────\nSubject: 派单',
+      }),
+    ],
+    'bot-exp': [chat('chat-exp', '专家任务')],
+  }
+  // pm already dispatched exp (a DOWNWARD handoff). Its `to` is known, but it is NOT an ancestor of pm.
+  const inbox = [inboxMessage('m-dispatch', 'orca_session_id:chat-pm', 'orca_session_id:chat-exp', 'handoff', '派发专家')]
+  const result = observeLastAskedEdges(chats, inbox, [], [], NOW)
+  assert.equal(result.changed, true)
+  assert.deepEqual(
+    result.edges,
+    [{ parent: 'chat-root', child: 'chat-pm', updatedAt: NOW, source: 'lastAsked' }],
+    'the mid-layer pm still gets its parent back even though it dispatched a child bot',
+  )
+})
+
+test('P1-2: a genuine upward return handoff still suppresses the sender’s lastAsked', () => {
+  const chats: Record<string, RawChat[]> = {
+    'bot-orch': [chat('chat-root', '根任务')],
+    'bot-pm': [chat('chat-pm', '执行任务')],
+    'bot-exp': [
+      chat('chat-exp', '专家任务', {
+        lastAsked: '──── From: PM (orca_session_id:chat-pm) (handoff) ────\nSubject: 派单',
+      }),
+    ],
+  }
+  // exp → pm is a REAL return (pm is exp's binding parent), so exp has delivered and is suppressed.
+  const bindings: BindingRow[] = [{ sessionId: 'chat-pm', targetChatId: 'chat-exp', status: 'active' }]
+  const inbox = [inboxMessage('m-ret', 'orca_session_id:chat-exp', 'orca_session_id:chat-pm', 'handoff', '回传')]
+  const result = observeLastAskedEdges(chats, inbox, bindings, [], NOW)
+  assert.equal(
+    result.edges.some((edge) => edge.child === 'chat-exp'),
+    false,
+    'a true upward return handoff suppresses the lastAsked fill',
+  )
+})
+
+/* --------------------------------------------- P2-5 self-loop guard ------------------------------------------------ */
+
+test('P2-5: a from===to self-loop mail never persists a self edge', () => {
+  const result = observeDiscoveredEdges(
+    [],
+    [inboxMessage('m-self', 'orca_session_id:chat-pm', 'orca_session_id:chat-pm', 'handoff', '自环')],
+    NOW,
+  )
+  assert.equal(result.changed, false)
+  assert.deepEqual(result.edges, [])
 })

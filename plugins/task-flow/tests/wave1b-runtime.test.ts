@@ -46,6 +46,10 @@ type FakeState = {
   inbox: RawInboxMessage[]
   /** Every `orchestrationInbox(limit)` the runtime asked for, so a test can prove the deep sweep ran once. */
   inboxLimits: number[]
+  /** When set, an `orchestrationInbox` call with this exact limit fails (returns [] + flags probe failure). */
+  inboxFailsAtLimit: number | null
+  /** Whether the most recent `orchestrationInbox` call failed, surfaced through `probeFailures()`. */
+  lastInboxFailed: boolean
   installedAgents: { id: string; name: string }[]
   spawns: FakeProcess[]
   spawnBehavior: 'success' | 'fail' | 'hang'
@@ -93,6 +97,8 @@ function state(): FakeState {
     agentCalls: [],
     inbox: [],
     inboxLimits: [],
+    inboxFailsAtLimit: null,
+    lastInboxFailed: false,
     installedAgents: [{ id: 'pi', name: 'Pi' }],
     spawns: [],
     spawnBehavior: 'success',
@@ -124,7 +130,9 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async orchestrationInbox(limit?: number) {
       target.inboxLimits.push(limit ?? 0)
-      return clone(target.inbox)
+      const failed = target.inboxFailsAtLimit !== null && limit === target.inboxFailsAtLimit
+      target.lastInboxFailed = failed
+      return failed ? [] : clone(target.inbox)
     },
     async orchestrationWorkerList() {
       return []
@@ -192,7 +200,7 @@ function fakeCli(target: FakeState): OrcaCli {
       return new Set()
     },
     probeFailures() {
-      return { workerList: false, inbox: false, worktreePs: false }
+      return { workerList: false, inbox: target.lastInboxFailed, worktreePs: false }
     },
     lastError() {
       return null
@@ -1017,6 +1025,41 @@ test('cold-start deep-window backfill still runs once when the store already has
       target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
       1,
       'a restart whose store is not empty still backfills once (the latch is not keyed on storage)',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('P2-1: a failed cold-start deep sweep does not latch — the next full scan retries', async () => {
+  const target = state()
+  target.inboxFailsAtLimit = DEEP_LIMIT
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    assert.equal(
+      target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
+      1,
+      'the first full scan attempted the deep sweep',
+    )
+    assert.equal(target.lastInboxFailed, true, 'the deep sweep failed')
+
+    // Heal the probe, then force another full scan: the latch must still be open so it retries.
+    target.inboxFailsAtLimit = null
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
+      2,
+      'the deep sweep retried after the failure (the latch was not set on failure)',
+    )
+    assert.equal(target.lastInboxFailed, false)
+
+    // Now it succeeded and latched: a further full scan must not sweep the deep window again.
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
+      2,
+      'once a deep sweep succeeds the latch closes',
     )
   } finally {
     await worker.deactivate()
