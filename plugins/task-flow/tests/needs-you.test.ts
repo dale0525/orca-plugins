@@ -6,9 +6,16 @@ import {
   cycleNeedsYouIndex,
   needsYouCanSubmit,
   needsYouConflictText,
+  needsYouCoreCardHtml,
+  needsYouCoreEntry,
   needsYouDownstreamLabel,
   needsYouHasDownstreamSource,
+  needsYouHasStructuredExplanation,
   needsYouItems,
+  needsYouNormalizeText,
+  needsYouPriorHtml,
+  needsYouSourceChainHtml,
+  needsYouSpeakerLabel,
   needsYouSubmitLabel,
   contextMatchesItem,
   mergeNeedsYouItemList,
@@ -639,4 +646,214 @@ test('the mounted drawer runs open/fetch/source/expand/switch/submit/409 state a
     ;(globalThis as { document?: unknown }).document = prevDocument
     ;(globalThis as { orca?: unknown }).orca = prevOrca
   }
+})
+
+/* ------------------------------------------------------------------ v0.9.1 #38 four-layer reading */
+
+function structuredContext(): NeedsYouContextResponse {
+  return context({
+    question: {
+      text: '请选择通知中心聚合与分页的落地策略？',
+      gist: '对比两种方案',
+      decisions: [
+        {
+          question: '选择落地策略',
+          options: [
+            { label: '方案 A', detail: '双端同构', recommended: true },
+            { label: '方案 B', detail: '仅桌面' },
+          ],
+          multi: false,
+        },
+      ],
+      imageCount: 0,
+    },
+    explanation: {
+      source: 'orchestrator',
+      sourceChatId: 'chat-root',
+      coreSummary: '方案 A 兼顾一致性与信息密度。',
+      sourceChain: [
+        { role: 'originator', kind: 'bot', botName: '产品经理', botId: 'bot-pm' },
+        { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator' },
+      ],
+      entries: [
+        {
+          role: 'user',
+          markdown: '消息列表超过 50 条后翻页卡顿。',
+          timestamp: '2026-01-01T10:00:00.000Z',
+          index: 0,
+          speakerKind: 'owner',
+          speakerName: '你',
+          isLatest: false,
+          isCore: false,
+        },
+        {
+          role: 'assistant',
+          markdown: '已排查接口与索引，建议优先方案 A。',
+          timestamp: '2026-01-01T10:05:00.000Z',
+          index: 1,
+          speakerKind: 'bot',
+          speakerName: '产品经理',
+          speakerBotId: 'bot-pm',
+          isLatest: false,
+          isCore: false,
+        },
+        {
+          role: 'assistant',
+          markdown: '核心方案：会话聚合 + 游标分页。',
+          index: 2,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          speakerBotId: 'bot-orchestrator',
+          isLatest: true,
+          isCore: true,
+        },
+      ],
+      hasMore: true,
+    },
+  })
+}
+
+test('speaker kinds map to Chinese role chips and unknown renders none', () => {
+  assert.equal(needsYouSpeakerLabel('owner'), '你')
+  assert.equal(needsYouSpeakerLabel('bot'), 'Bot')
+  assert.equal(needsYouSpeakerLabel('plugin'), '插件')
+  assert.equal(needsYouSpeakerLabel('worker'), 'Worker')
+  assert.equal(needsYouSpeakerLabel('run'), '运行')
+  assert.equal(needsYouSpeakerLabel('unknown'), '')
+  assert.equal(needsYouSpeakerLabel(undefined), '')
+})
+
+test('text normalisation collapses whitespace and strips markdown noise for dedupe', () => {
+  assert.equal(needsYouNormalizeText('## 方案 A\n\n- 双端   同构'), needsYouNormalizeText('方案 A 双端 同构'))
+})
+
+test('the core entry prefers isCore, then isLatest, then the final entry', () => {
+  const ctx = structuredContext()
+  assert.equal(needsYouCoreEntry(ctx.explanation.entries)?.speakerName, '编排助手')
+  const noCore = [
+    { role: 'assistant' as const, markdown: 'a' },
+    { role: 'assistant' as const, markdown: 'b', isLatest: true },
+  ]
+  assert.equal(needsYouCoreEntry(noCore)?.markdown, 'b')
+  assert.equal(needsYouCoreEntry([{ role: 'user' as const, markdown: 'only' }])?.markdown, 'only')
+  assert.equal(needsYouCoreEntry([]), undefined)
+})
+
+test('a v0.9.0 flat payload is not treated as structured; new fields are', () => {
+  assert.equal(needsYouHasStructuredExplanation(context()), false, 'old fixture keeps the flat read')
+  assert.equal(needsYouHasStructuredExplanation(structuredContext()), true)
+  assert.equal(
+    needsYouHasStructuredExplanation(context({ explanation: { source: 'orchestrator', sourceChatId: 'x', entries: [], hasMore: false, coreSummary: '摘要' } })),
+    true,
+    'a lone coreSummary is structured too',
+  )
+})
+
+test('the source chain bar renders a two-hop chain and hides on a single hop', () => {
+  const chain = needsYouSourceChainHtml([
+    { role: 'originator', kind: 'bot', botName: '产品经理', botId: 'bot-pm' },
+    { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator' },
+  ])
+  assert.match(chain, /tf-ny-chain/)
+  assert.match(chain, /产品经理/)
+  assert.match(chain, /编排助手/)
+  assert.match(chain, /提出方案/)
+  assert.match(chain, /整理待拍板/)
+  assert.match(chain, /→/)
+  assert.equal(needsYouSourceChainHtml([{ role: 'originator', kind: 'bot', botName: '只有一跳' }]), '')
+  assert.equal(needsYouSourceChainHtml(undefined), '')
+})
+
+test('the pinned core card shows avatar, name, role, badge and hides a fake time when none exists', () => {
+  const ctx = structuredContext()
+  const core = needsYouCoreEntry(ctx.explanation.entries)
+  const html = needsYouCoreCardHtml(core, ctx.explanation.coreSummary)
+  assert.match(html, /tf-ny-core__badge">最新 · 对应下方选项/)
+  assert.match(html, /编排助手/)
+  assert.match(html, /tf-ny-role">Bot/)
+  assert.match(html, /data-bot-id="bot-orchestrator"/, 'the bot face is a hydratable placeholder')
+  assert.doesNotMatch(html, /tf-ny-core__time/, 'a missing timestamp must not fabricate a time')
+  assert.match(html, /tf-ny-core__summary/, 'a distinct coreSummary renders as a weaker background note')
+  const withTime = needsYouCoreCardHtml({ role: 'assistant', markdown: 'x', timestamp: '刚刚', speakerKind: 'bot', speakerName: 'A' }, undefined)
+  assert.match(withTime, /tf-ny-core__time">刚刚/)
+})
+
+test('identical coreSummary and core body are de-duplicated, never stacked', () => {
+  const text = '方案 A 兼顾一致性与信息密度。'
+  const html = needsYouCoreCardHtml({ role: 'assistant', markdown: text, speakerKind: 'bot', speakerName: '编排助手' }, text)
+  assert.equal(html.split(text).length - 1, 1, 'the duplicated text appears exactly once')
+  assert.doesNotMatch(html, /tf-ny-core__summary/)
+  // The summary being a superset promotes it to the body and drops the shorter copy.
+  const promoted = needsYouCoreCardHtml({ role: 'assistant', markdown: '短句', speakerKind: 'bot', speakerName: 'A' }, '短句，以及更多完整说明')
+  assert.doesNotMatch(promoted, /tf-ny-core__summary/)
+  assert.match(promoted, /更多完整说明/)
+})
+
+test('prior dialogue is a default-collapsed details block with a correct count and #index rows', () => {
+  const prior = structuredContext().explanation.entries.filter((entry) => entry.isCore !== true)
+  const html = needsYouPriorHtml(prior, true)
+  assert.match(html, /<details class="tf-ny-prior">/)
+  assert.doesNotMatch(html, /<details class="tf-ny-prior" open>/, 'it starts collapsed')
+  assert.match(html, /前序对话脉络（2 条）/)
+  assert.match(html, /#1/)
+  assert.match(html, /#2/)
+  assert.match(html, /data-ny="more"/, 'hasMore keeps the「展开更早对话」button at the list bottom')
+  assert.equal(needsYouPriorHtml([], false), '', 'no prior entries hides the block')
+})
+
+test('the mounted drawer renders the four-layer structured read and de-dupes the gist', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  ;(globalThis as { document?: unknown }).document = { activeElement: null }
+  const ctx = structuredContext()
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string) => {
+        if (name === 'taskflow.getNeedsYouContext') return ctx
+        return { ok: true }
+      },
+    },
+  }
+  let html = ''
+  const root = {
+    classList: { add() {}, remove() {}, contains() { return false } },
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(value: string) {
+      html = value
+    },
+    addEventListener: () => undefined,
+    querySelector: () => null,
+    contains: () => true,
+  }
+  try {
+    const drawer = mountNeedsYouDrawer(root as unknown as HTMLElement, {})
+    drawer.open({ chatId: 'chat-root', title: '通知中心消息聚合与分页策略' })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.match(html, /tf-ny-chain/, 'layer 1 source chain')
+    assert.match(html, /产品经理[\s\S]*→[\s\S]*编排助手/)
+    assert.match(html, /tf-ny-core__badge">最新 · 对应下方选项/)
+    assert.match(html, /tf-ny-core__body/)
+    assert.match(html, /<details class="tf-ny-prior">/, 'layer 3 prior timeline present and collapsed')
+    assert.match(html, /前序对话脉络（2 条）/)
+    assert.match(html, /基于以上说明，请拍板：/, 'layer 4 transition anchor')
+    assert.doesNotMatch(html, /tf-ny-question__gist/, 'a coreSummary suppresses the duplicated gist')
+    assert.doesNotMatch(html, /tf-ny-core__time/, 'the pinned core entry has no timestamp, so no fake time')
+    assert.match(html, /tf-ny-role">你/, 'owner role chip')
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
+})
+
+test('a missing timestamp never fabricates a relative time on prior rows', () => {
+  const html = needsYouPriorHtml(
+    [{ role: 'assistant', markdown: '无时间戳', index: 0, speakerKind: 'bot', speakerName: '产品经理' }],
+    false,
+  )
+  assert.match(html, /产品经理/)
+  assert.doesNotMatch(html, /tf-ny-tl__time/)
+  assert.doesNotMatch(html, /刚刚|分钟前/)
 })

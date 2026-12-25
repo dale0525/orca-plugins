@@ -7,12 +7,17 @@ import type {
   MobileWebAddress,
   MobileWebView,
   NeedsYouContextResponse,
+  NeedsYouExplanationEntry,
+  NeedsYouSourceHop,
+  NeedsYouSpeakerKind,
   SettingsView,
   Snapshot,
   WatchdogView,
 } from '../protocol.ts'
 import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
+import { avatarHtml } from './avatar.ts'
+import { hydrateBotAvatars } from './bot-avatars.ts'
 import { parseRepoListSetting } from '../github-issues.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
 import { renderQrSvg } from '../mobile-qr.ts'
@@ -1306,6 +1311,176 @@ export function needsYouDownstreamLabel(context: NeedsYouContextResponse | null)
   return name ? `来源 Bot 原话（${name}）` : '来源 Bot 原话'
 }
 
+/* --- v0.9.1 §5 four-layer needs-you reading --- */
+
+/** Map a speaker kind to the small role chip label; `unknown`/absent renders no chip. */
+export function needsYouSpeakerLabel(kind: NeedsYouSpeakerKind | undefined): string {
+  switch (kind) {
+    case 'owner':
+      return '你'
+    case 'bot':
+      return 'Bot'
+    case 'plugin':
+      return '插件'
+    case 'worker':
+      return 'Worker'
+    case 'run':
+      return '运行'
+    default:
+      return ''
+  }
+}
+
+/** Collapse whitespace and strip Markdown noise, so a repeated summary and body compare equal. */
+export function needsYouNormalizeText(value: string | undefined): string {
+  return (value ?? '').replace(/[#>*_`~-]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+/** The main-card「置顶」entry: the flagged core, else the latest, else the final one. */
+export function needsYouCoreEntry(
+  entries: readonly NeedsYouExplanationEntry[],
+): NeedsYouExplanationEntry | undefined {
+  if (entries.length === 0) return undefined
+  return entries.find((entry) => entry.isCore === true) ?? entries.find((entry) => entry.isLatest === true) ?? entries[entries.length - 1]
+}
+
+/** Whether a payload carries any v0.9.1 structured field; otherwise the drawer keeps the v0.9.0 flat read. */
+export function needsYouHasStructuredExplanation(context: NeedsYouContextResponse | null): boolean {
+  if (!context) return false
+  const explanation = context.explanation
+  if (explanation.coreSummary) return true
+  if ((explanation.sourceChain?.length ?? 0) > 0) return true
+  return (explanation.entries ?? []).some(
+    (entry) =>
+      entry.index != null ||
+      Boolean(entry.speakerKind) ||
+      Boolean(entry.speakerName) ||
+      Boolean(entry.speakerBotId) ||
+      entry.isCore != null ||
+      entry.isLatest != null,
+  )
+}
+
+function needsYouInitial(name: string): string {
+  return (name || '').trim().slice(0, 1) || '?'
+}
+
+/** A speaker's real face: the bot's resolved avatar when a botId is known, else an initials chip. */
+export function needsYouSpeakerAvatar(
+  speaker: { speakerKind?: NeedsYouSpeakerKind; speakerName?: string; speakerBotId?: string } | undefined,
+): string {
+  const name = speaker?.speakerName || (speaker?.speakerKind === 'owner' ? '你' : '')
+  const initials = needsYouInitial(name)
+  if (speaker?.speakerBotId) {
+    return avatarHtml(
+      { kind: 'botAvatar', botId: speaker.speakerBotId, fingerprint: '', fallbackInitials: initials, fallbackTone: name || speaker.speakerBotId },
+      'sm',
+    )
+  }
+  return avatarHtml({ kind: 'initials', value: initials, tone: name }, 'sm')
+}
+
+function needsYouRoleChip(kind: NeedsYouSpeakerKind | undefined): string {
+  const label = needsYouSpeakerLabel(kind)
+  return label ? `<span class="tf-ny-role">${escapeHtml(label)}</span>` : ''
+}
+
+/** Layer 1 · the source chain bar (`发起方 → 转呈方`); hidden for a single hop or none. */
+export function needsYouSourceChainHtml(hops: readonly NeedsYouSourceHop[] | undefined): string {
+  if (!hops || hops.length < 2) return ''
+  const parts = hops.map((hop) => {
+    const name = hop.botName || (hop.kind === 'owner' ? '你' : '')
+    const avatar = hop.botId
+      ? avatarHtml(
+          { kind: 'botAvatar', botId: hop.botId, fingerprint: '', fallbackInitials: needsYouInitial(name), fallbackTone: name || hop.botId },
+          'sm',
+        )
+      : avatarHtml({ kind: 'initials', value: needsYouInitial(name), tone: name }, 'sm')
+    const verb = hop.role === 'originator' ? '提出方案' : '整理待拍板'
+    return `<span class="tf-ny-chain__hop"><span class="tf-ny-chain__avatar">${avatar}</span><span class="tf-ny-chain__name">${escapeHtml(name)}</span><span class="tf-ny-chain__verb">${escapeHtml(verb)}</span></span>`
+  })
+  return `<div class="tf-ny-chain" aria-label="来源脉络">${parts.join('<span class="tf-ny-chain__arrow" aria-hidden="true">→</span>')}</div>`
+}
+
+/**
+ * Layer 2 · the pinned「最新待拍板重点」card. The body and the `coreSummary` are de-duplicated by a
+ * whitespace-stripped comparison, so the same text is never printed twice; when they differ, the
+ * summary shows as a weaker background note above the body. A missing timestamp renders no time.
+ */
+export function needsYouCoreCardHtml(
+  core: NeedsYouExplanationEntry | undefined,
+  coreSummary: string | undefined,
+): string {
+  if (!core && !coreSummary) return ''
+  const name = core?.speakerName || (core?.speakerKind === 'owner' ? '你' : '编排助手')
+  let bodyMarkdown = core?.markdown ?? ''
+  let summaryBlock = ''
+  if (coreSummary && coreSummary.trim() !== '') {
+    const bodyNorm = needsYouNormalizeText(bodyMarkdown)
+    const summaryNorm = needsYouNormalizeText(coreSummary)
+    if (bodyNorm === '') bodyMarkdown = coreSummary
+    else if (bodyNorm === summaryNorm) {
+      // Identical text: keep the body only.
+    } else if (summaryNorm.includes(bodyNorm)) {
+      // The summary is the more complete one: promote it to the body and drop the shorter copy.
+      bodyMarkdown = coreSummary
+    } else if (bodyNorm.includes(summaryNorm)) {
+      // The body already contains the summary: skip the weaker duplicate block.
+    } else {
+      summaryBlock = `<div class="tf-ny-core__summary tf-ny-md">${renderMarkdown(coreSummary)}</div>`
+    }
+  }
+  const head = core
+    ? `<div class="tf-ny-core__head">
+        <div class="tf-ny-core__who">
+          <span class="tf-ny-core__avatar">${needsYouSpeakerAvatar(core)}</span>
+          <span class="tf-ny-core__name">${escapeHtml(name)}</span>
+          ${needsYouRoleChip(core.speakerKind)}
+        </div>
+        <div class="tf-ny-core__meta">
+          <span class="tf-ny-core__badge">最新 · 对应下方选项</span>
+          ${core.timestamp ? `<span class="tf-ny-core__time">${escapeHtml(core.timestamp)}</span>` : ''}
+        </div>
+      </div>`
+    : ''
+  return `<article class="tf-ny-core">${head}<div class="tf-ny-core__body tf-ny-md">${renderMarkdown(bodyMarkdown)}</div>${summaryBlock}</article>`
+}
+
+/** Layer 3 · the default-collapsed「前序对话脉络（N 条）」timeline of earlier entries. */
+export function needsYouPriorHtml(
+  priorEntries: readonly NeedsYouExplanationEntry[],
+  hasMore: boolean,
+): string {
+  const more = hasMore
+    ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
+    : ''
+  if (priorEntries.length === 0) return more
+  const cards = priorEntries
+    .map((entry, index) => {
+      const number = (entry.index ?? index) + 1
+      const name =
+        entry.speakerName ||
+        (entry.speakerKind === 'owner' ? '你' : entry.role === 'user' ? '你' : '')
+      return `<div class="tf-ny-tl">
+        <div class="tf-ny-tl__head">
+          <div class="tf-ny-tl__who">
+            <span class="tf-ny-tl__num">#${number}</span>
+            <span class="tf-ny-tl__avatar">${needsYouSpeakerAvatar(entry)}</span>
+            <span class="tf-ny-tl__name">${escapeHtml(name)}</span>
+            ${needsYouRoleChip(entry.speakerKind)}
+          </div>
+          ${entry.timestamp ? `<span class="tf-ny-tl__time">${escapeHtml(entry.timestamp)}</span>` : ''}
+        </div>
+        <div class="tf-ny-tl__body tf-ny-md">${renderMarkdown(entry.markdown)}</div>
+      </div>`
+    })
+    .join('')
+  return `<details class="tf-ny-prior">
+    <summary class="tf-ny-prior__summary">前序对话脉络（${priorEntries.length} 条）<span class="tf-ny-prior__caret" aria-hidden="true">▾</span></summary>
+    <div class="tf-ny-timeline">${cards}${more}</div>
+  </details>`
+}
+
 export type NeedsYouDrawerHost = {
   /** The bot that owns a chat, so「去原对话」opens the right `--bot`. */
   botIdForChat?(chatId: string): string | undefined
@@ -1560,11 +1735,36 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         </div>`
     } else if (context && consistent) {
       const entries = context.explanation.entries ?? []
-      const markdown = entries.length > 0
-        ? entries.map((entry) => renderMarkdown(entry.markdown)).join('')
-        : context.explanation.fallbackContext
-          ? renderMarkdown(context.explanation.fallbackContext)
-          : '<div class="tf-ny-empty">暂无解释内容</div>'
+      const structured = needsYouHasStructuredExplanation(context)
+      let body: string
+      let expand = ''
+      if (structured) {
+        // v0.9.1 §5 four layers: source chain → pinned core card → collapsed prior timeline. The
+        // lower decision area is drawn separately below; its「展开更早对话」lives inside the timeline.
+        const core = needsYouCoreEntry(entries)
+        const coreIndex = core ? entries.indexOf(core) : -1
+        const priorEntries = core ? entries.filter((_, index) => index !== coreIndex) : entries.slice()
+        const chain = needsYouSourceChainHtml(context.explanation.sourceChain)
+        const coreCard = needsYouCoreCardHtml(core, context.explanation.coreSummary)
+        const prior = needsYouPriorHtml(priorEntries, context.explanation.hasMore)
+        body = `${chain}${coreCard}${prior}`
+        if (body.trim() === '') {
+          body = context.explanation.fallbackContext
+            ? `<div class="tf-ny-md">${renderMarkdown(context.explanation.fallbackContext)}</div>`
+            : '<div class="tf-ny-empty">暂无解释内容</div>'
+        }
+      } else {
+        // v0.9.0 flat fallback: no structured fields, concatenate the entries exactly as before.
+        body =
+          entries.length > 0
+            ? `<div class="tf-ny-md">${entries.map((entry) => renderMarkdown(entry.markdown)).join('')}</div>`
+            : context.explanation.fallbackContext
+              ? `<div class="tf-ny-md">${renderMarkdown(context.explanation.fallbackContext)}</div>`
+              : '<div class="tf-ny-empty">暂无解释内容</div>'
+        expand = context.explanation.hasMore
+          ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
+          : ''
+      }
       const fallback = fetchError && context.explanation.fallbackContext
         ? `<p class="tf-ny-fallback__summary">${escapeHtml(context.explanation.fallbackContext)}</p>`
         : ''
@@ -1572,10 +1772,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       const readError = fetchError
         ? `<div class="tf-ny-read-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(fetchError)}</span><button class="tf-ny-retry" type="button" data-ny="retry">重试</button></div>`
         : ''
-      const expand = context.explanation.hasMore
-        ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
-        : ''
-      reading = `${sourceTabs}${readError}<div class="tf-ny-md">${markdown}</div>${fallback}${expand}`
+      reading = `${sourceTabs}${readError}${body}${fallback}${expand}`
     } else if (context) {
       // A context that belongs to another item must never be shown as this item's explanation.
       reading = `<div class="tf-ny-fallback" role="alert">
@@ -1624,8 +1821,9 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
             ${conflictBanner}
             ${errorBanner}
             <div class="tf-ny-decide__scroll">
+              <p class="tf-ny-decide__anchor">基于以上说明，请拍板：</p>
               <h3 class="tf-ny-question__title">${escapeHtml(context.question.text)}</h3>
-              ${context.question.gist ? `<p class="tf-ny-question__gist">${escapeHtml(context.question.gist)}</p>` : ''}
+              ${context.question.gist && !context.explanation.coreSummary ? `<p class="tf-ny-question__gist">${escapeHtml(context.question.gist)}</p>` : ''}
               ${decisionsHtml}
               <label class="tf-ny-note">
                 <span class="tf-ny-note__label">补充说明 / 自定义回复（可选）</span>
@@ -1659,6 +1857,24 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         <div class="tf-ny-read">${reading}</div>
         ${decisionArea}
       </aside>`
+    // Upgrade any bot-avatar placeholders to real faces on demand (real DOM only; a unit-test fake
+    // root has no querySelectorAll, and a hydrate failure must never break the drawer).
+    if (
+      typeof orca !== 'undefined' &&
+      orca.plugin?.request &&
+      typeof (root as unknown as { querySelectorAll?: unknown }).querySelectorAll === 'function'
+    ) {
+      try {
+        hydrateBotAvatars(root, (botId) =>
+          orca.plugin.request('taskflow.getAvatar', { botId }) as Promise<{
+            dataUrl: string | null
+            fingerprint: string | null
+          }>,
+        )
+      } catch {
+        // Progressive enhancement only.
+      }
+    }
     // Restore focus AFTER the innerHTML swap: the loading re-render used to drop it to BODY. A
     // focused option wins, then a focused action button, then the note box, then the drawer shell
     // itself so Tab can never escape into the aria-hidden board.

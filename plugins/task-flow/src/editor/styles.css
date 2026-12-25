@@ -313,13 +313,14 @@ body {
 }
 
 .tf-columns {
-  /* R2: every lane keeps a fixed width and the board scrolls horizontally instead of shrinking a
-     right-hand column into vertical single characters.「推进中」is 340px so an expanded worker title
-     stays readable. */
+  /* v0.9.1 §4: flexible minimum widths. Each lane keeps a `flex-basis` floor (so a narrow window
+     keeps readable columns and scrolls instead of collapsing), while extra width is shared evenly
+     to fill the canvas with no right-hand gap. `width: min(100%, 2600px)` fills the canvas up to a
+     2600px cap and then centres — unlike `min-width:100%`, it cannot override the cap on 4K screens. */
   display: flex;
   gap: 12px;
-  width: max-content;
-  min-width: 100%;
+  width: min(100%, 2600px);
+  margin-inline: auto;
   height: 100%;
 }
 
@@ -333,14 +334,16 @@ body {
 }
 
 .tf-columns--onboarding .tf-column {
+  flex: none;
+  max-width: none;
   width: auto;
 }
 
 .tf-column {
   display: flex;
-  flex: 0 0 auto;
+  flex: 1 0 280px;
   flex-direction: column;
-  width: 280px;
+  width: auto;
   height: 100%;
   min-height: 0;
   background: var(--tf-lane);
@@ -350,11 +353,13 @@ body {
 }
 
 .tf-column[data-lane="unassigned"] {
-  width: 260px;
+  flex-basis: 260px;
+  width: auto;
 }
 
 .tf-column[data-lane="in_progress"] {
-  width: 340px;
+  flex-basis: 340px;
+  width: auto;
 }
 
 .tf-column.is-drop-target {
@@ -2861,4 +2866,260 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   color: var(--tf-danger);
   font-size: 12px;
   line-height: 16px;
+}
+
+/* ---------------------------------------------------------------- v0.9.1 D2 四层 needs-you 阅读区 */
+
+/* 第一层 · 来源脉络条：发起方 → 转呈方，单跳或无来源时由 JS 整块隐藏。 */
+.tf-ny-chain {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tf-ny-chain__hop {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-ny-chain__avatar .tf-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+
+.tf-ny-chain__name {
+  color: var(--tf-text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tf-ny-chain__verb {
+  color: var(--tf-text-muted);
+}
+
+.tf-ny-chain__arrow {
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  margin: 0 2px;
+}
+
+/* 第二层 · 置顶「最新待拍板重点」主卡：左侧 3px 主题色强调竖条。 */
+.tf-ny-core {
+  margin: 0 0 14px;
+  border: 1px solid var(--tf-border);
+  border-left: 3px solid var(--tf-accent);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-surface);
+  overflow: hidden;
+}
+
+.tf-ny-core__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-accent-soft);
+}
+
+.tf-ny-core__who {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-ny-core__avatar .tf-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+}
+
+.tf-ny-core__name {
+  color: var(--tf-text);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.tf-ny-core__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.tf-ny-core__badge {
+  padding: 1px 8px;
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-accent-button);
+  color: var(--tf-accent-text);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tf-ny-core__time {
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.tf-ny-core__body {
+  padding: 12px;
+}
+
+.tf-ny-core__summary {
+  margin: 0 12px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.tf-ny-core__summary .md-body {
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+/* 第三层 · 前序对话脉络：默认收起，展开后为次级浅底时间线。 */
+.tf-ny-prior {
+  margin: 0;
+  border: 0;
+}
+
+.tf-ny-prior__summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  padding: 4px 0;
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+
+.tf-ny-prior__summary::-webkit-details-marker {
+  display: none;
+}
+
+.tf-ny-prior__summary:hover {
+  color: var(--tf-text);
+}
+
+.tf-ny-prior__caret {
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.tf-ny-prior[open] .tf-ny-prior__caret {
+  transform: rotate(180deg);
+}
+
+.tf-ny-timeline {
+  margin-top: 6px;
+  padding-left: 14px;
+  border-left: 1px solid var(--tf-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tf-ny-tl {
+  padding: 10px 12px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-sm);
+  background: var(--tf-lane);
+}
+
+.tf-ny-tl__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.tf-ny-tl__who {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-ny-tl__num {
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-ny-tl__avatar .tf-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+
+.tf-ny-tl__name {
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.tf-ny-tl__time {
+  color: var(--tf-text-muted);
+  font-family: var(--tf-font-mono);
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.tf-ny-tl__body .md-body {
+  color: var(--tf-text-muted);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+/* 发言角色微标：轻量描边芯片，「unknown」由 JS 省略不渲染。 */
+.tf-ny-role {
+  padding: 0 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text-muted);
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 第四层 · 决策区过渡锚点。 */
+.tf-ny-decide__anchor {
+  margin: 0 0 2px;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 15px;
 }
