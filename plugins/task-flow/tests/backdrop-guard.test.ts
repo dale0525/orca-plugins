@@ -12,7 +12,7 @@ test('#41 desktop todo modal ignores backdrop clicks but keeps close/cancel/Esc/
   assert.doesNotMatch(editor, /role === 'todo-backdrop'/, 'no click-to-close branch remains for the todo backdrop')
   assert.match(editor, /role === 'todo-close' \|\| role === 'todo-cancel'/, 'explicit close/cancel still close the todo modal')
   assert.match(editor, /if \(event\.key === 'Escape'\)[\s\S]*?closeTodoModal\(\)/, 'Esc still closes the todo modal')
-  assert.match(editor, /if \(modalRole === 'modal-backdrop'\)[\s\S]*?closeModal\(\)/, 'cleanup modal backdrop behavior is untouched')
+  assert.doesNotMatch(editor, /if \(modalRole === 'modal-backdrop'\)/, 'the multi-tier cleanup modal (and its backdrop branch) is gone')
 })
 
 test('#41 mobile todo modal ignores backdrop clicks while confirm/cleanup keep closing', () => {

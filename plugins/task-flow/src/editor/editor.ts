@@ -2,14 +2,14 @@
 // anchor `.taskflow` document: the file only gives this tab a place to live.「待分配」is the local
 // todo list (create / edit / delete / start), while the other four lanes hold exactly one card per
 // orchestrator session with its downstream bots and workers nested inside. Dragging a card to
-// 「已完成」goes through the worker's inspection first, and only a dirty tree opens the modal.
+// 「已完成」asks the worker to start the automatic closeout; a safety-redline refusal surfaces as a
+// plain Chinese toast, never a multi-choice dialog.
 import {
   LANES,
   LANE_TITLES,
   snapshotSignature,
   type BoardCard,
   type CardParticipant,
-  type CloseoutInspection,
   type FlowCardNode,
   type FlowCardStatus,
   type FocusTarget,
@@ -17,7 +17,6 @@ import {
   type ProjectOption,
   type Snapshot,
   type TodoProjectBinding,
-  type WorktreeNode,
 } from '../protocol.ts'
 import {
   heartbeatNeedsReload,
@@ -41,38 +40,26 @@ import {
   flowStatusMeta,
   trapFocusTargetElement,
   formatDuration,
-  itemStatusLabel,
   laneDotClass,
   participantFaceSplit,
   projectOptionsHtml,
   resolveTodoProject,
   todoClock,
   workerFocusPlan,
-  workerLabel,
-  workerLine,
 } from '../ui/format.ts'
 import { icon } from '../ui/icons.ts'
 import { patchKeyedList } from '../ui/keyed.ts'
 import {
   CLEANUP_GENERIC_ERROR,
   DONE_PAGE_SIZE,
-  archivedGentleNotice,
-  classifyCloseoutModal,
-  cleanupProgressRows,
-  cleanupProgressSummary,
   finishButtonState,
-  hasRetryableCleanup,
-  isCleanupLooking,
   loadMoreLabel,
-  mainWorktreeNote,
   paginateDoneCards,
   safeCleanupMessage,
+  sanitizeCleanupReasonText,
   shouldLoadMoreOnScroll,
   showsCleanupStrip,
-  submitButtonState,
-  tierBAllowed,
   watchdogPillModel,
-  worktreeRoleLabel,
 } from '../ui/board-logic.ts'
 
 function must<T extends HTMLElement>(id: string): T {
@@ -100,7 +87,6 @@ const toastElement = must('toast')
 // The floating toast must stay above every overlay and remain clickable/announced while the board
 // is made inert under a drawer or modal, so it lives directly on the body.
 document.body.appendChild(toastElement)
-const modalRoot = must('modal-root')
 const todoModalRoot = must('todo-modal-root')
 const drawerRoot = must('drawer-root')
 const watchdogRoot = must('watchdog-drawer-root')
@@ -161,7 +147,6 @@ let columnsMode: 'board' | 'onboarding' | null = null
 /** Guards against repainting the filters/refresh button/modal when nothing they show changed. */
 let lastRepoSignature: string | null = null
 let lastSyncing: boolean | null = null
-let lastModalHtml: string | null = null
 /** Cards whose jump is in flight, so a double click never fires two requests. */
 const openingCards = new Set<string>()
 
@@ -180,16 +165,6 @@ const expandedBranches = new Set<string>()
  * snapshot that reports an active conversation takes over again (see `adoptSnapshot`).
  */
 let localSelectedChatId: string | null = null
-
-type ModalState = { cardId: string; inspection: CloseoutInspection }
-type ModalBusyAction = 'delegate' | 'keep' | 'stop' | 'clean-keep' | 'clean-delegate'
-let modal: ModalState | null = null
-let modalBusy = false
-/** Which submit button was clicked, so only it shows a spinner +「处理中…」; the other stays disabled. */
-let modalBusyAction: ModalBusyAction | null = null
-let modalError: string | null = null
-let modalTierB = false
-let modalLastFocus: HTMLElement | null = null
 
 type TodoModalState = {
   mode: 'create' | 'edit'
@@ -373,8 +348,8 @@ function anyFilterActive(): boolean {
 
 /** The orchestrator card's own status, derived from its lane and cleanup progress. */
 function orchStatus(card: BoardCard): FlowCardStatus {
-  // A safely decoupled archived card is done, never a red failed/blocked card.
-  if (archivedGentleNotice(card)) return 'done'
+  // An archived card is done, never a red failed/blocked card.
+  if (card.archived) return 'done'
   switch (card.lane) {
     case 'in_progress':
       return 'working'
@@ -399,90 +374,32 @@ function statusBadge(status: FlowCardStatus, label?: string): string {
 /* ------------------------------------------------------------------ card rendering */
 
 function cleanupStrip(card: BoardCard): string {
-  const archivedNotice = archivedGentleNotice(card)
   const retryBusy = retryingCloseCards.has(card.cardId)
-  const retryButton = `<button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${retryBusy ? ' disabled' : ''} title="一键重试关闭">${retryBusy ? '重试中…' : '一键重试'}</button>`
-  const inspectButton = `<button class="tf-card__cleanup-link" type="button" data-action="inspect" data-card-id="${escapeHtml(card.cardId)}">查看</button>`
-  if (archivedNotice) {
-    return `<div class="tf-card__cleanup tf-card__cleanup--gentle" data-cleanup-kind="archived">
-      <span class="tf-card__cleanup-text" title="${escapeHtml(archivedNotice)}"><span class="tf-success">${icon('check-circle', 13)}</span> ${escapeHtml(archivedNotice)}</span>
-    </div>`
-  }
-  const summary = cleanupProgressSummary(card.cleanupProgress)
-  const rows = cleanupProgressRows(card.cleanupProgress)
-  const retryable = hasRetryableCleanup(card)
-  const itemsHtml =
-    rows.length > 0
-      ? `<ul class="tf-card__cleanup-items">${rows
-          .map((row) => {
-            const label = row.title ? `${row.botName} · ${row.title}` : row.botName
-            return `<li class="tf-card__cleanup-item tf-card__cleanup-item--${row.state}">
-              <span class="tf-card__cleanup-item-head">
-                <span class="tf-card__cleanup-item-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
-                <span class="tf-chip tf-chip--md tf-label-sm tf-card__cleanup-item-state">${escapeHtml(row.stateLabel)}</span>
-              </span>
-              ${row.reasonText ? `<span class="tf-card__cleanup-item-reason">${escapeHtml(row.reasonText)}</span>` : ''}
-            </li>`
-          })
-          .join('')}</ul>`
-      : ''
-  const progressBlock = summary
-    ? `<div class="tf-card__cleanup-head"><span class="tf-card__cleanup-progress tf-label-md">${escapeHtml(summary)}</span></div>`
-    : ''
   switch (card.cleanupState) {
     case 'closing_out':
-      return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 收尾提交中…</span></div>`
+      return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 正在清理文件与分支…</span></div>`
     case 'cleaning': {
-      const looking = isCleanupLooking(card)
-      if (summary || rows.length > 0 || looking || retryable) {
-        const statusText = looking ? '标签页正被查看，切离后自动完成' : '清理中…'
-        return `<div class="tf-card__cleanup tf-card__cleanup--structured tf-card__cleanup--running" data-cleanup-kind="progress">
-          ${progressBlock}
-          <div class="tf-card__cleanup-row">
-            <span class="tf-card__cleanup-text" title="${escapeHtml(statusText)}"><span class="tf-dot tf-dot--accent tf-pulse"></span> ${escapeHtml(statusText)}</span>
-            ${retryable ? retryButton : ''}
-          </div>
-          ${itemsHtml}
-        </div>`
-      }
-      return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 清理中…</span></div>`
+      // x/y straight from the per-session items; without items, fall back to the plain sentence.
+      const items = Array.isArray(card.cleanupProgress?.items) ? card.cleanupProgress.items : []
+      const total = items.length
+      const closed = items.filter((item) => item?.state === 'closed').length
+      const text = total > 0 ? `正在关闭对话（已关 ${closed}/${total}）…` : '正在关闭对话…'
+      return `<div class="tf-card__cleanup tf-card__cleanup--running" data-cleanup-kind="progress"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> ${escapeHtml(text)}</span></div>`
     }
-    case 'reclaimed': {
-      const note = card.cleanupOrchestratorNote?.trim()
-      const label = note ? `已回收 · ${note}` : '已回收'
-      return `<div class="tf-card__cleanup"><span class="tf-card__cleanup-text" title="${escapeHtml(label)}"><span class="tf-success">${icon('check-circle', 13)}</span> ${escapeHtml(label)}</span></div>`
-    }
+    case 'reclaimed':
+      return `<div class="tf-card__cleanup tf-card__cleanup--done"><span class="tf-card__cleanup-text"><span class="tf-success">${icon('check-circle', 13)}</span> 已收尾</span></div>`
     case 'blocked': {
       // Legacy snapshots may still carry a raw cleanupMessage (paths / raw English errors / chatId):
       // always pass it through the sanitizer and fall back to generic Chinese「清理异常」.
       const safeReason = safeCleanupMessage(card.cleanupMessage)
       const reason = safeReason === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${safeReason}`
-      // Safety-redline blocks keep manual retry always available, even when every item is marked
-      // non-retryable by the backend projection.
-      const actions = `${retryButton}${inspectButton}`
-      if (summary || rows.length > 0) {
-        return `<div class="tf-card__cleanup tf-card__cleanup--structured tf-card__cleanup--error" data-cleanup-kind="blocked">
-          ${progressBlock}
-          <div class="tf-card__cleanup-row">
-            <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
-            <span class="tf-card__cleanup-actions">${actions}</span>
-          </div>
-          ${itemsHtml}
-        </div>`
-      }
+      const retryButton = `<button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${retryBusy ? ' disabled' : ''} title="重试收尾">${retryBusy ? '重试中…' : '重试'}</button>`
       return `<div class="tf-card__cleanup tf-card__cleanup--error" data-cleanup-kind="blocked">
         <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
-        <span class="tf-card__cleanup-actions">${actions}</span>
+        <span class="tf-card__cleanup-actions">${retryButton}</span>
       </div>`
     }
     default:
-      if (summary || rows.length > 0) {
-        return `<div class="tf-card__cleanup tf-card__cleanup--structured" data-cleanup-kind="progress">
-          ${progressBlock}
-          ${retryable ? `<div class="tf-card__cleanup-row"><span class="tf-card__cleanup-text">清理中…</span>${retryButton}</div>` : ''}
-          ${itemsHtml}
-        </div>`
-      }
       return ''
   }
 }
@@ -719,7 +636,7 @@ function orchidCardHtml(card: BoardCard): string {
   const branches = activeParticipants(card.participants)
     .map((participant) => branchRowHtml(card, participant))
     .join('')
-  const cleanup = showsCleanupStrip(card.lane, card.cleanupState, Boolean(archivedGentleNotice(card))) ? cleanupStrip(card) : ''
+  const cleanup = showsCleanupStrip(card.lane, card.cleanupState) ? cleanupStrip(card) : ''
   // A main card in「待你确认」says so itself, and only its still-open downstream branches keep a
   // compact「已回传」dot. A card in the finish-line transition says「收尾中」instead of「推进中」.
   const cleaning = card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning'
@@ -729,7 +646,7 @@ function orchidCardHtml(card: BoardCard): string {
   // can never fire twice.
   const finish =
     card.lane !== 'done' && card.lane !== 'unassigned'
-      ? `<div class="tf-orch-card__foot"><button class="tf-orch-card__finish${moving.busy ? ' is-busy' : ''}" type="button" data-action="finish-card" data-card-id="${escapeHtml(card.cardId)}" title="先做收尾预检，再决定收尾方式"${moving.busy ? ' disabled' : ''}>${moving.busy ? `<span class="tf-spin">${icon('refresh', 13)}</span>` : icon('check', 13)}${escapeHtml(moving.label)}</button></div>`
+      ? `<div class="tf-orch-card__foot"><button class="tf-orch-card__finish${moving.busy ? ' is-busy' : ''}" type="button" data-action="finish-card" data-card-id="${escapeHtml(card.cardId)}" title="完成并自动收尾（安全红线不通过时会提示原因）"${moving.busy ? ' disabled' : ''}>${moving.busy ? `<span class="tf-spin">${icon('refresh', 13)}</span>` : icon('check', 13)}${escapeHtml(moving.label)}</button></div>`
       : ''
   return `<article class="tf-card tf-orch-card${selected ? ' is-selected' : ''}${moving.busy ? ' is-busy' : ''}${draggingCardId === card.cardId ? ' is-dragging' : ''}"
       data-card-id="${escapeHtml(card.cardId)}"
@@ -1127,7 +1044,7 @@ function render(): void {
     shouldDeferColumnsRender({
       dragging: draggingCardId !== null,
       overlayOpen: overlayOpenFor({
-        modalOpen: Boolean(modal || todoModal),
+        modalOpen: Boolean(todoModal),
         drawerOpen: drawer.isOpen() || needsYouDrawer.isOpen(),
         watchdogDrawerOpen: watchdogDrawer.isOpen(),
         issuesDrawerOpen: issuesDrawer.isOpen(),
@@ -1143,7 +1060,6 @@ function render(): void {
   renderNote()
   renderRefresh()
   renderWatchdogPill()
-  renderModal()
   renderTodoModal()
   drawer.refresh()
   watchdogDrawer.refresh()
@@ -1188,10 +1104,10 @@ function hideToast(): void {
 /** Guarded so a repaint that changes no lock state never touches the board's attributes again. */
 let lastBoardLocked = false
 
-/** One lock owner for every overlay: modals and both drawers all write through this single state. */
+/** One lock owner for every overlay: the todo modal and both drawers all write through this state. */
 function refreshBoardLock(): void {
   const locked = Boolean(
-    modal || todoModal || drawer.isOpen() || needsYouDrawer.isOpen() || watchdogDrawer.isOpen() || issuesDrawer.isOpen(),
+    todoModal || drawer.isOpen() || needsYouDrawer.isOpen() || watchdogDrawer.isOpen() || issuesDrawer.isOpen(),
   )
   if (locked === lastBoardLocked) return
   lastBoardLocked = locked
@@ -1204,14 +1120,14 @@ function refreshBoardLock(): void {
   }
 }
 
-/** Run a repaint deferred while dragging or behind a modal as soon as the board is visible again. */
+/** Run a repaint deferred while dragging or behind an overlay as soon as the board is visible again. */
 function flushDeferredColumns(): void {
   if (!pendingColumnsRender) return
   if (
     shouldDeferColumnsRender({
       dragging: draggingCardId !== null,
       overlayOpen: overlayOpenFor({
-        modalOpen: Boolean(modal || todoModal),
+        modalOpen: Boolean(todoModal),
         drawerOpen: drawer.isOpen() || needsYouDrawer.isOpen(),
         watchdogDrawerOpen: watchdogDrawer.isOpen(),
         issuesDrawerOpen: issuesDrawer.isOpen(),
@@ -1222,329 +1138,6 @@ function flushDeferredColumns(): void {
   }
   pendingColumnsRender = false
   renderColumns()
-}
-
-/* ------------------------------------------------------------------ modal (view C) */
-
-function gitCodeClass(code: string): string {
-  switch (code) {
-    case 'M':
-      return 'tf-git-file__code--modified'
-    case 'A':
-      return 'tf-git-file__code--added'
-    case 'D':
-      return 'tf-git-file__code--deleted'
-    default:
-      return 'tf-git-file__code--untracked'
-  }
-}
-
-function dirtyWorktrees(inspection: CloseoutInspection): WorktreeNode[] {
-  return inspection.worktrees.filter((worktree) => {
-    if (worktree.probeError) return true
-    // A non-Git folder or a ghost gone from disk has no Git changes: never「脏」.
-    if (worktree.isRepo === false || worktree.missing) return false
-    return worktree.isDirty || worktree.aheadCount > 0 || !worktree.hasUpstream
-  })
-}
-
-function gitSection(inspection: CloseoutInspection): string {
-  const dirty = dirtyWorktrees(inspection)
-  if (dirty.length === 0) return ''
-  const groups = dirty
-    .map((worktree) => {
-      const repo = worktree.repo ?? worktree.path.split('/').filter(Boolean).pop() ?? '—'
-      const counts: string[] = []
-      // The design orders the group badge as `1 unpushed commit · 4 files`.
-      if (worktree.aheadCount > 0) {
-        counts.push(`${worktree.aheadCount} unpushed commit${worktree.aheadCount === 1 ? '' : 's'}`)
-      }
-      if (worktree.changedFiles.length > 0) {
-        counts.push(`${worktree.changedFiles.length} file${worktree.changedFiles.length === 1 ? '' : 's'}`)
-      }
-      if (!worktree.hasUpstream) counts.push('无上游分支')
-      if (worktree.probeError) counts.push('Git 探测失败')
-      const files = worktree.changedFiles
-        .map(
-          (file) => `<div class="tf-git-file">
-            <span class="tf-git-file__code ${gitCodeClass(file.code)}">${escapeHtml(file.code)}</span>
-            <span class="tf-git-file__path" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>
-          </div>`,
-        )
-        .join('')
-      return `<div class="tf-git-group">
-        <div class="tf-git-group__head">
-          <div class="tf-git-group__repo">
-            ${icon('folder', 14)}
-            <span>${escapeHtml(repo)}</span>
-            <span class="tf-muted">·</span>
-            <span class="tf-git-group__branch" title="${escapeHtml(worktree.branch ?? '（无分支）')}">${escapeHtml(worktree.branch ?? '（无分支）')}</span>
-          </div>
-          <span class="tf-git-group__role">${escapeHtml(worktreeRoleLabel(worktree))}</span>
-          <span class="tf-modal__row-tag${worktree.aheadCount > 0 || !worktree.hasUpstream ? ' tf-modal__row-tag--warning' : ''}">${escapeHtml(counts.join(' · ') || '有改动')}</span>
-        </div>
-        ${files ? `<div class="tf-git-group__files">${files}</div>` : ''}
-      </div>`
-    })
-    .join('')
-  return `<section class="tf-modal__section">
-    <h3 class="tf-modal__section-title">Git 脏状态明细</h3>
-    <div class="tf-modal__group tf-modal__group--scroll tf-scroll">${groups}</div>
-  </section>`
-}
-
-function sessionTag(status: string | null): string {
-  return status === 'planned' ? '将解除保活' : '将关闭'
-}
-
-function sessionsSection(inspection: CloseoutInspection): string {
-  const rows = inspection.downstreamSessions
-    .filter((session) => !session.closed)
-    .map((session) => {
-      const item = session.primaryItem
-      const statusText =
-        item?.status === 'planned' ? '将解除后台保活' : item ? itemStatusLabel(item.status) : ''
-      const itemLabel = item ? `${item.number !== null ? `#${item.number} · ` : ''}${statusText}` : ''
-      return `<div class="tf-modal__row">
-        <div class="tf-modal__row-main">
-          ${icon('robot', 16)}
-          <span class="tf-modal__row-name tf-title-sm" title="${escapeHtml(session.title)}">${escapeHtml(session.botName ?? session.title)}</span>
-          ${itemLabel ? `<span class="tf-mono-sm tf-nowrap">${escapeHtml(itemLabel)}</span>` : ''}
-        </div>
-        <span class="tf-modal__row-tag">${sessionTag(item?.status ?? null)}</span>
-      </div>`
-    })
-    .join('')
-  const workerRows = inspection.activeWorkers
-    .map(
-      (worker) => `<div class="tf-modal__row">
-        <div class="tf-modal__row-main">
-          <span class="tf-dot tf-dot--working tf-pulse"></span>
-          <span class="tf-mono-md tf-truncate" title="${escapeHtml(workerLabel(worker))}">${escapeHtml(`${workerLabel(worker)} · ${workerLine(worker).text}`)}</span>
-        </div>
-        <span class="tf-modal__row-tag tf-modal__row-tag--danger">将停止</span>
-      </div>`,
-    )
-    .join('')
-  if (!rows && !workerRows) return ''
-  return `<section class="tf-modal__section">
-    <h3 class="tf-modal__section-title">受影响会话与 Worker</h3>
-    <p class="tf-modal__section-hint">收尾完成后会自动解除该编排会话的全部下游绑定。</p>
-    <div class="tf-modal__group">${rows}${workerRows}</div>
-  </section>`
-}
-
-function busySpinner(): string {
-  return `<span class="tf-spin">${icon('refresh', 13)}</span>`
-}
-
-/** Whether the given submit button is the one currently in flight (only it shows a spinner +「处理中…」). */
-function actionBusy(action: ModalBusyAction): boolean {
-  return modalBusy && modalBusyAction === action
-}
-
-/** The shared modal shell so every closeout dialog (dirty / stop-workers / clean-children) matches. */
-function closeoutShell(opts: {
-  heading: string
-  headingIcon: string
-  target: string
-  lede: string
-  bodyHtml: string
-  footHtml: string
-}): string {
-  const busyAttr = modalBusy ? ' disabled' : ''
-  return `<div class="tf-modal" role="dialog" aria-modal="true" aria-labelledby="tf-modal-title" aria-describedby="tf-modal-lede">
-    <div class="tf-modal__head">
-      <div class="tf-modal__title-row">
-        <h2 class="tf-headline-sm tf-modal__title" id="tf-modal-title"><span class="tf-warning">${opts.headingIcon}</span>${escapeHtml(opts.heading)}</h2>
-        <button class="tf-icon-btn" type="button" data-role="modal-close" aria-label="关闭" title="关闭"${busyAttr}>${icon('close', 18)}</button>
-      </div>
-      <div class="tf-modal__target" title="${escapeHtml(opts.target)}">${escapeHtml(opts.target)}</div>
-      <p class="tf-modal__lede" id="tf-modal-lede">${escapeHtml(opts.lede)}</p>
-    </div>
-    <div class="tf-modal__body tf-scroll">${opts.bodyHtml}</div>
-    <div class="tf-modal__foot">${opts.footHtml}</div>
-  </div>`
-}
-
-/** The classic protection dialog: dirty worktrees / probe errors block a plain move. */
-function dirtyModalHtml(inspection: CloseoutInspection, target: string): string {
-  const busyAttr = modalBusy ? ' disabled' : ''
-  const dirty = dirtyWorktrees(inspection)
-  const blockers: string[] = []
-  if (inspection.activeWorkers.length > 0) blockers.push(`${inspection.activeWorkers.length} 个活跃 Worker`)
-  if (dirty.length > 0) blockers.push(`${dirty.length} 个脏 / 未推送 / 无上游分支的 Worktree`)
-  const lede = blockers.length > 0
-    ? `检测到 ${blockers.join('、')}，直接移入「已完成」可能导致未保存工作丢失。`
-    : '直接移入「已完成」会级联关闭下游会话，请确认收尾方式。'
-  const showTierB = tierBAllowed(inspection)
-  const note = mainWorktreeNote(inspection)
-  const tierSection = showTierB
-    ? `<section class="tf-modal__section">
-        <label class="tf-modal__tier">
-          <input class="tf-modal__checkbox" type="checkbox" data-role="modal-tier-b"${modalTierB ? ' checked' : ''}${busyAttr} />
-          <span class="tf-modal__tier-text">
-            <span class="tf-modal__tier-title">顺便合并 PR 并清理已合并分支与 Worktree（档位 B）</span>
-            <span class="tf-modal__tier-hint">默认仅执行档位 A 精准提交推送，保留分支与工作区。</span>
-            ${note ? `<span class="tf-modal__tier-hint">${escapeHtml(note)}</span>` : ''}
-          </span>
-        </label>
-      </section>`
-    : `<section class="tf-modal__section">
-        <p class="tf-modal__tier-note">${icon('check', 14)}<span>${escapeHtml(note ?? '本卡片没有可合并清理的子 worktree，档位 B 不适用。')}</span></p>
-      </section>`
-  const delegate = submitButtonState(actionBusy('delegate'), '委派收尾 Bot 精准提交并关闭会话')
-  const keep = submitButtonState(actionBusy('keep'), '保留改动，仅关闭会话')
-  const bodyHtml = `${sessionsSection(inspection)}${gitSection(inspection)}${tierSection}${
-    modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''
-  }`
-  const footHtml = `<button class="tf-ghost-btn" type="button" data-role="modal-jump"${busyAttr}>取消并跳转工作区</button>
-    <div class="tf-modal__actions">
-      <button class="tf-secondary-btn" type="button" data-role="modal-keep"${busyAttr}>${actionBusy('keep') ? busySpinner() : ''}${escapeHtml(keep.label)}</button>
-      <button class="tf-primary-btn" type="button" data-role="modal-delegate"${busyAttr}>${actionBusy('delegate') ? busySpinner() : ''}${escapeHtml(delegate.label)}</button>
-    </div>`
-  return closeoutShell({ heading: '收尾保护确认', headingIcon: icon('warning', 20), target, lede, bodyHtml, footHtml })
-}
-
-/** 0-worktree + active workers only: a single「stop workers and close sessions」action, no delegation. */
-function stopWorkersModalHtml(inspection: CloseoutInspection, target: string): string {
-  const busyAttr = modalBusy ? ' disabled' : ''
-  const lede = `检测到 ${inspection.activeWorkers.length} 个活跃 Worker；该任务没有需要 Git 收尾的 worktree，将停止 Worker 并关闭所有关联会话。`
-  const stop = submitButtonState(actionBusy('stop'), '停止活跃 Worker 并关闭所有关联会话')
-  const bodyHtml = `${sessionsSection(inspection)}${
-    modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''
-  }`
-  const footHtml = `<button class="tf-ghost-btn" type="button" data-role="modal-close"${busyAttr}>取消</button>
-    <div class="tf-modal__actions">
-      <button class="tf-primary-btn" type="button" data-role="modal-stop-workers"${busyAttr}>${actionBusy('stop') ? busySpinner() : ''}${escapeHtml(stop.label)}</button>
-    </div>`
-  return closeoutShell({ heading: '收尾保护确认', headingIcon: icon('warning', 20), target, lede, bodyHtml, footHtml })
-}
-
-/** 2A: clean non-main child worktrees — keep them, or 顺带 let the closeout bot clean them (tier B). */
-function cleanChildrenModalHtml(inspection: CloseoutInspection, target: string): string {
-  const busyAttr = modalBusy ? ' disabled' : ''
-  const children = inspection.cleanChildWorktrees ?? []
-  const lede = '子 worktree 工作区干净且已推送，可直接关闭会话，或顺带委派收尾 Bot 按条件合并 PR 并清理这些子 worktree。'
-  const rows = children
-    .map(
-      (worktree) => `<div class="tf-modal__row">
-        <div class="tf-modal__row-main">${icon('folder', 16)}<span class="tf-modal__row-name tf-mono-sm tf-truncate" title="${escapeHtml(worktree.path)}">${escapeHtml(worktree.path)}</span></div>
-        <span class="tf-modal__row-tag">${escapeHtml(worktree.branch ?? '干净')}</span>
-      </div>`,
-    )
-    .join('')
-  const bodyHtml = `<section class="tf-modal__section">
-      <h3 class="tf-modal__section-title">干净的子 worktree（${children.length}）</h3>
-      <p class="tf-modal__section-hint">收尾完成后会自动解除该编排会话的全部下游绑定。</p>
-      <div class="tf-modal__group">${rows}</div>
-    </section>${
-    modalError ? `<div class="tf-modal__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(modalError)}</span></div>` : ''
-  }`
-  const keep = submitButtonState(actionBusy('clean-keep'), '仅关闭会话，保留 worktree')
-  const delegate = submitButtonState(actionBusy('clean-delegate'), '顺带委派收尾 Bot 清理子 worktree 并关闭会话（档位 B）')
-  const footHtml = `<button class="tf-ghost-btn" type="button" data-role="modal-close"${busyAttr}>取消</button>
-    <div class="tf-modal__actions">
-      <button class="tf-secondary-btn" type="button" data-role="modal-clean-keep"${busyAttr}>${actionBusy('clean-keep') ? busySpinner() : ''}${escapeHtml(keep.label)}</button>
-      <button class="tf-primary-btn" type="button" data-role="modal-clean-delegate"${busyAttr}>${actionBusy('clean-delegate') ? busySpinner() : ''}${escapeHtml(delegate.label)}</button>
-    </div>`
-  return closeoutShell({ heading: '干净子 worktree 收尾选择', headingIcon: icon('check-circle', 20), target, lede, bodyHtml, footHtml })
-}
-
-function renderModal(): void {
-  if (!modal) {
-    if (lastModalHtml !== '') {
-      lastModalHtml = ''
-      modalRoot.innerHTML = ''
-    }
-    refreshBoardLock()
-    return
-  }
-  // A re-render (a poll, a failed cleanup) must not drop keyboard focus out of the dialog.
-  const focusedRole = (document.activeElement as HTMLElement | null)?.dataset?.role ?? null
-  const card = snapshot?.cards.find((candidate) => candidate.cardId === modal?.cardId)
-  const inspection = modal.inspection
-  const title = card?.title ?? inspection.cardId
-  const itemNumber = inspection.downstreamSessions[0]?.primaryItem?.number
-  const target = `即将移入「已完成」：${title}${itemNumber !== null && itemNumber !== undefined ? ` · #${itemNumber}` : ''}`
-  const mode = classifyCloseoutModal(inspection)
-  const inner =
-    mode === 'stop_workers_only'
-      ? stopWorkersModalHtml(inspection, target)
-      : mode === 'clean_children'
-        ? cleanChildrenModalHtml(inspection, target)
-        : dirtyModalHtml(inspection, target)
-  const html = `<div class="tf-modal-backdrop" data-role="modal-backdrop">${inner}</div>`
-  // An unchanged modal (a poll that touched nothing it shows) must not be rebuilt out from under the
-  // person's keyboard focus.
-  if (html === lastModalHtml) {
-    refreshBoardLock()
-    return
-  }
-  lastModalHtml = html
-  modalRoot.innerHTML = html
-  refreshBoardLock()
-  if (focusedRole) modalRoot.querySelector<HTMLElement>(`[data-role="${focusedRole}"]`)?.focus()
-}
-
-function openModal(cardId: string, inspection: CloseoutInspection): void {
-  modal = { cardId, inspection }
-  modalBusy = false
-  modalBusyAction = null
-  modalError = null
-  modalTierB = false
-  modalLastFocus = document.activeElement as HTMLElement | null
-  renderModal()
-  const mode = classifyCloseoutModal(inspection)
-  const primaryRole =
-    mode === 'stop_workers_only'
-      ? 'modal-stop-workers'
-      : mode === 'clean_children'
-        ? 'modal-clean-delegate'
-        : 'modal-delegate'
-  modalRoot.querySelector<HTMLElement>(`[data-role="${primaryRole}"]`)?.focus()
-}
-
-function closeModal(): void {
-  modal = null
-  modalBusy = false
-  modalBusyAction = null
-  modalError = null
-  renderModal()
-  flushDeferredColumns()
-  modalLastFocus?.focus()
-  modalLastFocus = null
-}
-
-async function runCleanup(
-  mode: 'delegate_closeout_then_clean' | 'keep_changes_close_sessions',
-  opts: { forceTierB?: boolean; action: ModalBusyAction },
-): Promise<void> {
-  if (!modal || modalBusy) return
-  modalBusy = true
-  modalBusyAction = opts.action
-  modalError = null
-  renderModal()
-  try {
-    const tierB = opts.forceTierB ?? modalTierB
-    const answer = await orca.plugin.request(
-      'taskflow.executeCleanup',
-      {
-        cardId: modal.cardId,
-        mode,
-        ...(mode === 'delegate_closeout_then_clean' ? { closeoutTier: tierB ? ('B' as const) : ('A' as const) } : {}),
-      },
-      { timeoutMs: 120_000 },
-    )
-    closeModal()
-    showToast(answer.message)
-    await load(true)
-  } catch (failure) {
-    modalBusy = false
-    modalBusyAction = null
-    modalError = `清理失败：${failure instanceof Error ? failure.message : String(failure)}`
-    renderModal()
-  }
 }
 
 /* ------------------------------------------------------------------ modal (view D: todo) */
@@ -1744,11 +1337,11 @@ async function submitTodo(): Promise<void> {
 const seenArchivedNotices = new Map<string, string>()
 let archivedNoticesInitialized = false
 
-/** Toast once when a card transitions into safe-decoupled archived state (or its notice changes). */
+/** Toast once when a card transitions into the archived state (clean「已归档」). */
 function syncArchivedNoticeToasts(next: Snapshot): void {
   const current = new Map<string, string>()
   for (const card of next.cards ?? []) {
-    const notice = archivedGentleNotice(card)
+    const notice = card.archived ? '已归档' : ''
     if (notice) current.set(card.cardId, notice)
   }
   if (!archivedNoticesInitialized) {
@@ -2063,16 +1656,6 @@ function openCard(card: BoardCard): void {
   })
 }
 
-async function inspectCard(cardId: string): Promise<void> {
-  try {
-    const inspection = await orca.plugin.request('taskflow.inspectCleanup', { cardId }, { timeoutMs: 60_000 })
-    openModal(cardId, inspection)
-  } catch (failure) {
-    error = `预检失败：${failure instanceof Error ? failure.message : String(failure)}`
-    renderError()
-  }
-}
-
 async function retryCloseChats(cardId: string): Promise<void> {
   if (retryingCloseCards.has(cardId)) return
   retryingCloseCards.add(cardId)
@@ -2158,13 +1741,18 @@ async function moveToDone(cardId: string): Promise<void> {
   renderColumns()
   try {
     const answer = await orca.plugin.request('taskflow.moveCard', { cardId, toLane: 'done' }, { timeoutMs: 120_000 })
-    if (answer.requiresInspection && answer.inspection) {
-      // The worker already answered the preflight: open the dialog and release the busy state at once
-      // (the `finally` clears `movingCardIds`) instead of paying a redundant full refresh here.
-      openModal(cardId, answer.inspection)
+    if (answer.requiresInspection) {
+      // `requiresInspection` now means a safety-redline refusal only: show the plain Chinese reason(s),
+      // never a multi-choice dialog, and never start any cleanup.
+      const inspection = answer.inspection
+      const rawReasons = inspection && Array.isArray(inspection.reasons) ? inspection.reasons : []
+      const reasons = rawReasons
+        .map((reason) => sanitizeCleanupReasonText(String(reason ?? '')))
+        .filter((reason) => reason.length > 0)
+      showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试', 4000)
       return
     }
-    showToast('已移入「已完成」，收尾与清理已开始')
+    showToast('已开始收尾')
     await load(true)
   } catch (failure) {
     error = `移入「已完成」失败：${failure instanceof Error ? failure.message : String(failure)}`
@@ -2325,11 +1913,6 @@ document.addEventListener('click', (event) => {
       void load(true)
       return
     }
-    if (action === 'inspect') {
-      const cardId = actionElement?.dataset.cardId
-      if (cardId) void inspectCard(cardId)
-      return
-    }
     if (action === 'retry-close') {
       const cardId = actionElement?.dataset.cardId
       if (cardId) void retryCloseChats(cardId)
@@ -2415,46 +1998,6 @@ document.addEventListener('click', (event) => {
     }
   }
 
-  const modalRole = target?.closest<HTMLElement>('[data-role]')?.dataset.role
-  if (modalRole) {
-    if (modalRole === 'modal-close') {
-      if (!modalBusy) closeModal()
-      return
-    }
-    if (modalRole === 'modal-backdrop') {
-      const backdrop = target?.closest<HTMLElement>('[data-role="modal-backdrop"]')
-      if (!modalBusy && backdrop && event.target === backdrop) closeModal()
-      return
-    }
-    if (modalRole === 'modal-delegate') {
-      void runCleanup('delegate_closeout_then_clean', { action: 'delegate' })
-      return
-    }
-    if (modalRole === 'modal-keep') {
-      void runCleanup('keep_changes_close_sessions', { action: 'keep' })
-      return
-    }
-    if (modalRole === 'modal-stop-workers') {
-      void runCleanup('keep_changes_close_sessions', { action: 'stop' })
-      return
-    }
-    if (modalRole === 'modal-clean-keep') {
-      void runCleanup('keep_changes_close_sessions', { action: 'clean-keep' })
-      return
-    }
-    if (modalRole === 'modal-clean-delegate') {
-      // The clean-children path always delegates at tier B (the child worktrees are clean and pushed).
-      void runCleanup('delegate_closeout_then_clean', { forceTierB: true, action: 'clean-delegate' })
-      return
-    }
-    if (modalRole === 'modal-jump') {
-      const dirty = modal ? dirtyWorktrees(modal.inspection)[0] : undefined
-      const chatId = dirty?.chatId ?? snapshot?.cards.find((card) => card.cardId === modal?.cardId)?.orchestratorChatId
-      closeModal()
-      if (chatId) void orca.plugin.request('taskflow.openNode', { chatId, ...(botIdForChat(chatId) ? { botId: botIdForChat(chatId) } : {}) })
-      return
-    }
-  }
   const card = target?.closest<HTMLElement>('.tf-card')
   if (card && !target?.closest('button')) {
     const cardId = card.dataset.cardId
@@ -2477,18 +2020,6 @@ document.addEventListener('keydown', (event) => {
     }
     if (event.key === 'Tab') {
       trapFocus(todoModalRoot, event)
-      return
-    }
-    return
-  }
-  if (modal) {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      if (!modalBusy) closeModal()
-      return
-    }
-    if (event.key === 'Tab') {
-      trapFocus(modalRoot, event)
       return
     }
     return
@@ -2558,13 +2089,6 @@ todoModalRoot.addEventListener('focusout', (event) => {
 todoModalRoot.addEventListener('submit', (event) => {
   event.preventDefault()
   void submitTodo()
-})
-
-modalRoot.addEventListener('change', (event) => {
-  const target = event.target as HTMLElement | null
-  if (target?.dataset.role === 'modal-tier-b') {
-    modalTierB = (target as HTMLInputElement).checked
-  }
 })
 
 todoModalRoot.addEventListener('change', (event) => {

@@ -610,6 +610,12 @@ body {
   color: var(--tf-danger);
 }
 
+.tf-card__cleanup--done {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+  color: var(--tf-success);
+}
+
 .tf-card__cleanup-text {
   min-width: 0;
   overflow: hidden;
@@ -648,112 +654,11 @@ body {
   border-radius: 4px;
 }
 
-/* Structured cleanup strip (v0.10.0): per-target progress, Chinese reasons and archived gentle note.
-   Every text block wraps anywhere so a long Bot/title never widens the card or overflows the lane. */
-.tf-card__cleanup--structured,
-.tf-card__cleanup--gentle {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-}
-
-.tf-card__cleanup--structured .tf-card__cleanup-text,
-.tf-card__cleanup--gentle .tf-card__cleanup-text {
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.tf-card__cleanup--gentle {
-  border-color: var(--tf-success-line);
-  background: var(--tf-success-soft);
-  color: var(--tf-success);
-}
-
-.tf-card__cleanup-head,
-.tf-card__cleanup-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.tf-card__cleanup-progress {
-  color: var(--tf-text);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
 .tf-card__cleanup-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   flex: 0 0 auto;
-}
-
-.tf-card__cleanup-items {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  min-width: 0;
-}
-
-.tf-card__cleanup-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 4px 6px;
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-xs);
-  background: var(--tf-surface);
-  color: var(--tf-text-muted);
-}
-
-.tf-card__cleanup-item--closed {
-  border-color: var(--tf-success-line);
-  background: var(--tf-success-soft);
-}
-
-.tf-card__cleanup-item--looking {
-  border-color: var(--tf-accent-line);
-  background: var(--tf-accent-soft);
-}
-
-.tf-card__cleanup-item-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
-}
-
-.tf-card__cleanup-item-name {
-  min-width: 0;
-  color: var(--tf-text);
-  font-weight: 500;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.tf-card__cleanup-item-state {
-  flex: 0 0 auto;
-}
-
-.tf-card__cleanup-item-reason {
-  color: var(--tf-text-secondary);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.tf-card__cleanup--error .tf-card__cleanup-item {
-  background: var(--tf-surface);
 }
 
 .tf-card__cleanup-link {
@@ -830,247 +735,6 @@ body {
   margin: 0;
 }
 
-.tf-modal__target {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding: 6px 12px;
-  border: 1px solid color-mix(in srgb, var(--tf-border) 60%, transparent);
-  border-radius: var(--tf-r-xs);
-  background: color-mix(in srgb, var(--tf-surface-raised) 60%, transparent);
-  color: var(--tf-text);
-  font-size: 12px;
-  line-height: 16px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tf-modal__lede {
-  margin: 6px 0 0;
-  color: var(--tf-text-muted);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.tf-modal__body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: 16px;
-  overflow-y: auto;
-}
-
-.tf-modal__section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.tf-modal__section-title {
-  margin: 0;
-  color: var(--tf-text-muted);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-}
-
-.tf-modal__group {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-sm);
-  background: var(--tf-lane);
-  overflow: hidden;
-}
-
-.tf-modal__group--scroll {
-  max-height: 220px;
-  overflow-y: auto;
-  background: var(--tf-canvas);
-}
-
-.tf-modal__row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  min-width: 0;
-}
-
-.tf-modal__row + .tf-modal__row {
-  border-top: 1px solid var(--tf-border);
-}
-
-.tf-modal__row-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  color: var(--tf-text-muted);
-}
-
-.tf-modal__row-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tf-modal__row-tag {
-  flex: 0 0 auto;
-  padding: 2px 6px;
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-xs);
-  background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
-  font-size: 11px;
-  line-height: 14px;
-  letter-spacing: 0.02em;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.tf-modal__row-tag--warning {
-  border-color: var(--tf-warning-line);
-  background: var(--tf-warning-soft);
-  color: var(--tf-warning);
-}
-
-.tf-modal__row-tag--danger {
-  border-color: var(--tf-danger-line);
-  background: var(--tf-danger-soft);
-  color: var(--tf-danger);
-}
-
-/* git groups: one scroll container, no sticky headers that could stack */
-.tf-git-group + .tf-git-group {
-  border-top: 1px solid var(--tf-border);
-}
-
-.tf-git-group__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  background: var(--tf-lane);
-  border-bottom: 1px solid var(--tf-border);
-}
-
-.tf-git-group__repo {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--tf-text);
-  font-family: var(--tf-font-mono);
-  font-size: 11px;
-  line-height: 14px;
-}
-
-.tf-git-group__branch {
-  color: var(--tf-accent);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tf-git-group__files {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 12px;
-}
-
-.tf-git-file {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  padding: 2px 0;
-  font-family: var(--tf-font-mono);
-  font-size: 11px;
-  line-height: 14px;
-}
-
-.tf-git-file__code {
-  width: 16px;
-  flex: 0 0 auto;
-  text-align: center;
-  font-weight: 500;
-}
-
-.tf-git-file__code--modified {
-  color: var(--tf-warning);
-}
-
-.tf-git-file__code--added {
-  color: var(--tf-success);
-}
-
-.tf-git-file__code--untracked {
-  color: var(--tf-idle);
-}
-
-.tf-git-file__code--deleted {
-  color: var(--tf-danger);
-}
-
-.tf-git-file__path {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--tf-text-muted);
-}
-
-/* tier B opt-in */
-.tf-modal__tier {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  cursor: pointer;
-}
-
-.tf-modal__checkbox {
-  width: 14px;
-  height: 14px;
-  margin: 2px 0 0;
-  flex: 0 0 auto;
-  accent-color: var(--tf-accent);
-  cursor: pointer;
-}
-
-.tf-modal__tier-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.tf-modal__tier-title {
-  color: var(--tf-text);
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  transition: color 0.15s ease;
-}
-
-.tf-modal__tier:hover .tf-modal__tier-title {
-  color: var(--tf-accent);
-}
-
-.tf-modal__tier-hint {
-  color: var(--tf-text-muted);
-  font-size: 11px;
-  line-height: 14px;
-}
-
 .tf-modal__error {
   display: flex;
   align-items: flex-start;
@@ -1082,23 +746,6 @@ body {
   color: var(--tf-danger);
   font-size: 12px;
   line-height: 16px;
-}
-
-.tf-modal__foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex: 0 0 auto;
-  padding: 12px 16px;
-  background: var(--tf-lane);
-  border-top: 1px solid var(--tf-border);
-}
-
-.tf-modal__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 
 /* ---------------------------------------------------------------- boundary states */
@@ -2059,15 +1706,6 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   color: var(--tf-text);
 }
 
-/* ---------------------------------------------------------------- view C hint */
-
-.tf-modal__section-hint {
-  margin: -2px 0 6px;
-  color: var(--tf-text-muted);
-  font-size: 11px;
-  line-height: 15px;
-}
-
 @media (max-width: 1280px) {
   .tf-orch-avatars {
     gap: 4px;
@@ -2136,27 +1774,6 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
 .tf-secondary-btn .tf-spin {
   display: inline-flex;
   margin-right: 2px;
-}
-
-.tf-git-group__role {
-  flex: 0 0 auto;
-  padding: 1px 6px;
-  border: 1px solid var(--tf-border);
-  border-radius: var(--tf-r-xs);
-  color: var(--tf-text-muted);
-  font-size: 10px;
-  line-height: 14px;
-  white-space: nowrap;
-}
-
-.tf-modal__tier-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin: 0;
-  color: var(--tf-text-muted);
-  font-size: 12px;
-  line-height: 16px;
 }
 
 .tf-load-more {
