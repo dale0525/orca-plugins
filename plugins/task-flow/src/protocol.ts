@@ -1196,6 +1196,9 @@ export type RawWorker = {
   dispatchedAt?: string | null
   createdAt?: string | null
   projection?: RawWorkerProjection | null
+  /** The session that created the dispatch, when a newer `worker-list` already carries it (forward-compat). */
+  creatorOrcaSessionId?: string | null
+  creator_orca_session_id?: string | null
 }
 
 export type RawWorkerShow = {
