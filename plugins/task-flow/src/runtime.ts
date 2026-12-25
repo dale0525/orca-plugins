@@ -115,6 +115,7 @@ import {
   leaksInternalPathOrCommand,
   pathPresenceOf,
   type ActiveTerminalIdentity,
+  type DispatchShowResult,
   type ExecFileFn,
   type HandoffResult,
   type OrcaCli,
@@ -249,6 +250,19 @@ const MAX_BOTS = 16
 const MAX_WORKER_DETAILS = 12
 /** Upper bound on the settled-detail cache; a periodic wipe is forbidden (it drops live cards). */
 const MAX_WORKER_DETAIL_CACHE = 500
+/** A dispatch creator is immutable, so its resolved id is cached for the process; bounded LRU wipe. */
+const MAX_CREATOR_CACHE = 500
+/** After a failed `dispatch-show` probe, wait this long before retrying that dispatch (short TTL). */
+const CREATOR_BACKOFF_MS = 30_000
+/** At most this many `dispatch-show` probes run at once per refresh, so a cold start never storms. */
+const MAX_CREATOR_CONCURRENCY = 6
+/**
+ * Wall-clock budget for the whole creator-probe phase of one refresh: a slow/hung CLI must never hold
+ * the board refresh past its poll interval. Targets left unresolved retry on the next round.
+ */
+const CREATOR_PROBE_BUDGET_MS = 2_500
+/** Hard cap on how many creator probes a single refresh may start, even if each answers quickly. */
+const MAX_CREATOR_PROBES_PER_REFRESH = 24
 /** At most this many `worker-show` probes run at once in one refresh, so a cold start or a failing
  *  CLI can never fan the detail probes out into a CLI storm. */
 const MAX_WORKER_DETAIL_CONCURRENCY = 6
@@ -1644,6 +1658,147 @@ export function evictWorkerDetailCache(
     if (cache.size <= limit) return
     if (!activeDispatchIds.has(dispatchId)) cache.delete(dispatchId)
   }
+}
+
+/** Bounded in-memory caches for the dispatch-creator fallback (see {@link resolveCreatorFallbacks}). */
+export type CreatorProbeCache = {
+  /** `dispatchId -> creator chat id`; an empty string means「resolved, no creator」. LRU-bounded. */
+  creatorChat: Map<string, string>
+  /** `dispatchId -> earliest epoch ms to retry after a failed probe` (short-TTL backoff). */
+  backoffUntil: Map<string, number>
+}
+
+/** A fresh, empty creator cache (one per runtime instance). */
+export function createCreatorProbeCache(): CreatorProbeCache {
+  return { creatorChat: new Map<string, string>(), backoffUntil: new Map<string, number>() }
+}
+
+/** A `worker-list` row still doing real work: only these ever need a `dispatch-show` creator probe. */
+function isLiveRawWorkerRow(worker: RawWorker): boolean {
+  if ((worker.liveness ?? 'live') !== 'live') return false
+  const state = normalizeWorkerState(worker.state ?? '')
+  return state === 'working' || state === 'waiting'
+}
+
+/** Move a hit to the end of the Map so the least-recently-used creator is evicted first. */
+function touchCreatorCache(cache: Map<string, string>, dispatchId: string): string | undefined {
+  const value = cache.get(dispatchId)
+  if (value === undefined) return undefined
+  cache.delete(dispatchId)
+  cache.set(dispatchId, value)
+  return value
+}
+
+/** Store a resolved creator, evicting the least-recently-used entry once the cap is exceeded. */
+function setCreatorCache(cache: Map<string, string>, dispatchId: string, creator: string): void {
+  if (cache.has(dispatchId)) cache.delete(dispatchId)
+  cache.set(dispatchId, creator)
+  while (cache.size > MAX_CREATOR_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
+
+/** Record a failed probe's retry-after, keeping the backoff map bounded the same way. */
+function setCreatorBackoff(cache: CreatorProbeCache, dispatchId: string, until: number): void {
+  cache.backoffUntil.delete(dispatchId)
+  cache.backoffUntil.set(dispatchId, until)
+  while (cache.backoffUntil.size > MAX_CREATOR_CACHE) {
+    const oldest = cache.backoffUntil.keys().next().value
+    if (oldest === undefined) break
+    cache.backoffUntil.delete(oldest)
+  }
+}
+
+/**
+ * Resolve the creator-session fallback for live workers that have **no** item.links ownership. Only
+ * such a worker (a bare `worker-start` with no `--item`) needs a `dispatch-show --task` probe; every
+ * immutable answer is cached by dispatch id so a later poll never calls the CLI again, while a failed
+ * probe backs off for a short TTL instead of retrying every round. Returns the `dispatchId -> creator
+ * chat id` map to plumb into `GraphInput.creatorChatByDispatch`.
+ */
+export async function resolveCreatorFallbacks(args: {
+  workers: readonly RawWorker[]
+  /** Dispatch ids that an Item already links to: they have an authoritative owner, never probe them. */
+  itemLinkedDispatchIds: ReadonlySet<string>
+  cache: CreatorProbeCache
+  now: number
+  fetchCreator: (taskId: string) => Promise<DispatchShowResult>
+  concurrency?: number
+  /** Wall-clock budget for the probe phase; targets left unresolved retry on the next round. */
+  budgetMs?: number
+  /** Hard cap on how many probes this round may start. */
+  maxProbes?: number
+  /** Monotonic clock in ms, injectable for tests; defaults to `Date.now`. */
+  clock?: () => number
+}): Promise<Record<string, string>> {
+  const { workers, itemLinkedDispatchIds, cache, now, fetchCreator } = args
+  const result: Record<string, string> = {}
+  const targets: RawWorker[] = []
+  for (const worker of workers) {
+    const dispatchId = worker.dispatchId
+    if (!dispatchId || itemLinkedDispatchIds.has(dispatchId)) continue
+    if (!isLiveRawWorkerRow(worker)) continue
+    const taskId = (worker.taskId ?? '').trim()
+    if (taskId.length === 0) continue
+    // Forward-compat: a newer `worker-list` that already names the creator needs no CLI probe at all.
+    // Only a trimmed non-empty value counts: a blank field must not mask the fallback map.
+    const inlineCreator = [worker.creatorOrcaSessionId, worker.creator_orca_session_id]
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .find((value) => value.length > 0)
+    if (inlineCreator) continue
+    const cached = touchCreatorCache(cache.creatorChat, dispatchId)
+    if (cached !== undefined) {
+      if (cached) result[dispatchId] = cached
+      continue
+    }
+    if ((cache.backoffUntil.get(dispatchId) ?? 0) > now) continue
+    targets.push(worker)
+  }
+  const clock = args.clock ?? (() => Date.now())
+  const deadline = clock() + (args.budgetMs ?? CREATOR_PROBE_BUDGET_MS)
+  const batch = targets.slice(0, args.maxProbes ?? MAX_CREATOR_PROBES_PER_REFRESH)
+  const TIMED_OUT = Symbol('creator-probe-budget')
+  await mapWithConcurrency(batch, args.concurrency ?? MAX_CREATOR_CONCURRENCY, async (worker) => {
+    const dispatchId = worker.dispatchId
+    const taskId = (worker.taskId ?? '').trim()
+    const remaining = deadline - clock()
+    if (remaining <= 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let answer: DispatchShowResult | typeof TIMED_OUT
+    try {
+      answer = await Promise.race<DispatchShowResult | typeof TIMED_OUT>([
+        fetchCreator(taskId).catch(() => ({ ok: false, creatorOrcaSessionId: null, dispatchId: null })),
+        new Promise<typeof TIMED_OUT>((resolve) => {
+          timer = setTimeout(() => resolve(TIMED_OUT), remaining)
+        }),
+      ])
+    } catch {
+      // A thrown/timed-out probe must never break a board refresh; treat it as a miss to back off.
+      answer = { ok: false, creatorOrcaSessionId: null, dispatchId: null }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+    // Out of budget: leave this dispatch unresolved (no cache, no backoff) so the next round retries it.
+    if (answer === TIMED_OUT) return
+    if (!answer.ok) {
+      setCreatorBackoff(cache, dispatchId, now + CREATOR_BACKOFF_MS)
+      return
+    }
+    // A `dispatch-show --task` may answer with another dispatch in the same lineage: never cache or
+    // attach a creator for the wrong dispatch id.
+    const answeredId = (answer.dispatchId ?? '').trim()
+    if (answeredId && answeredId !== dispatchId) {
+      setCreatorBackoff(cache, dispatchId, now + CREATOR_BACKOFF_MS)
+      return
+    }
+    cache.backoffUntil.delete(dispatchId)
+    const creator = normalizeSessionId(answer.creatorOrcaSessionId)
+    setCreatorCache(cache.creatorChat, dispatchId, creator ?? '')
+    if (creator) result[dispatchId] = creator
+  })
+  return result
 }
 
 /**
@@ -4212,6 +4367,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** When each cached worker detail was fetched, and the worker state at that moment (live-cache TTL). */
   const workerDetailAt = new Map<string, number>()
   const workerDetailState = new Map<string, string>()
+  /** Dispatch-creator fallback cache: immutable per-dispatch creator ids + a short failure backoff. */
+  const creatorProbeCache = createCreatorProbeCache()
   const warnings: string[] = []
   const shellEnv = deps.shellEnv ?? process.env
   /** GitHub Issues on-demand client: its own `gh` seam, never touched by the 15s poll. */
@@ -5009,11 +5166,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     // Every dispatch the current cards link to: used for cache reuse, eviction and the stale check.
     const linkedDispatchIds = new Set<string>()
+    // Dispatch ids that an Item links to: they already have an authoritative owner in the graph, so
+    // they never need a `dispatch-show` creator probe (a bare `worker-start` writes no such link).
+    const itemLinkedDispatchIds = new Set<string>()
     for (const items of Object.values(itemsByBot)) {
       for (const item of items) {
         for (const link of item.links ?? []) {
           if (link.kind !== 'dispatch') continue
-          for (const ref of dispatchRefsOfLink(link)) linkedDispatchIds.add(ref)
+          for (const ref of dispatchRefsOfLink(link)) {
+            linkedDispatchIds.add(ref)
+            itemLinkedDispatchIds.add(ref)
+          }
         }
       }
     }
@@ -5104,6 +5267,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // oldest non-active entries only, and never an entry a current card still links to.
     evictWorkerDetailCache(workerDetailCache, linkedDispatchIds, MAX_WORKER_DETAIL_CACHE)
 
+    // A bare `worker-start` (no `--item`) leaves its live Worker with no item.links owner, so the
+    // graph cannot hang it under its Bot and the board drops it. Resolve the dispatch's authoritative
+    // creator for those unlinked live workers only, with an immutable per-dispatch cache and a short
+    // failure backoff, so a later poll costs zero CLI calls and one bad probe never drags a refresh.
+    const creatorChatByDispatch = await resolveCreatorFallbacks({
+      workers,
+      itemLinkedDispatchIds,
+      cache: creatorProbeCache,
+      now: now(),
+      fetchCreator: (taskId) => client.orchestrationDispatchShow(taskId),
+    })
+
     // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
     // without the front end reading the disk. A bot with no local home falls back to initials.
     await resolveBotFaces(usedBots, worktrees, fresh)
@@ -5144,6 +5319,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       worktrees,
       workers,
       workerDetails,
+      creatorChatByDispatch,
       agents,
       inbox,
       bindings,

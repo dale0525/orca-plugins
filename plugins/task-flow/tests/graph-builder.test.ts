@@ -4435,3 +4435,136 @@ test('#40 quarantined 目标不计入阻塞红字，blocked 卡片只投影真�
   assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-pm')?.retryable, true)
   assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-exp')?.retryable, false)
 })
+
+/* ---------------------------------------------- creator 兜底归属（v0.10.4） ---------------------------------------------- */
+
+test('无 item.links 的活跃 Worker 按 creator 兜底挂入 depth-2 Bot', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    // ctx_bare 不被任何 Item 链接，只靠 creator=chat-exp（depth-2）兜底归属；顺带移除 item 链接的
+    // ctx_exp，让该 depth-2 Bot 只拥有这个无链接 Worker（复现二极 Bot 下 Worker 未显示的真实场景）。
+    workers: [
+      ...base.workers.filter((worker) => worker.dispatchId !== 'ctx_exp'),
+      {
+        dispatchId: 'ctx_bare',
+        taskId: 'task-bare',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        workspace: 'wt-exp::/repo/.worktrees/exp',
+        startedAt: NOW - 1000,
+        terminal: 'term-bare',
+      },
+    ],
+    creatorChatByDispatch: { ctx_bare: 'chat-exp' },
+  })
+  const card = graph.cards[0]!
+  const exp = card.participants.find((participant) => participant.chatId === 'chat-exp')!
+  assert.ok((exp.directActiveWorkerCount ?? 0) >= 1, 'depth-2 Bot 直接拥有该兜底 Worker')
+  assert.deepEqual(exp.directActiveWorkers?.map((worker) => worker.dispatchId), ['ctx_bare'])
+  const workerNode = card.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_bare')
+  assert.ok(workerNode, '该兜底 Worker 出现在内嵌节点里')
+  assert.equal(workerNode?.kind, 'worker')
+  assert.equal(workerNode?.parentNodeId, 'session:chat-exp', '挂在 depth-2 Bot 会话之下')
+})
+
+test('worker 行自带 creatorOrcaSessionId 时无需 creatorChatByDispatch（前向兼容）', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      ...base.workers,
+      {
+        dispatchId: 'ctx_selfcreator',
+        taskId: 'task-self',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        creatorOrcaSessionId: 'chat-exp',
+      },
+    ],
+  })
+  const workerNode = graph.cards[0]!.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_selfcreator')
+  assert.equal(workerNode?.parentNodeId, 'session:chat-exp', '直接读取 worker 行自带的 creator')
+})
+
+test('item.links 归属优先于 creator 兜底：已有 owner 绝不被覆盖', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    // ctx_exp 由 item-pm 的 dispatch 链接归属到 chat-exp；即便 creator 指向 chat-root 也不得改写。
+    creatorChatByDispatch: { ctx_exp: 'chat-root' },
+  })
+  const exp = graph.cards[0]!.participants.find((participant) => participant.chatId === 'chat-exp')!
+  assert.ok(exp.directActiveWorkers?.some((worker) => worker.dispatchId === 'ctx_exp'), '仍归属 item.links 的 chat-exp')
+  const rootNode = graph.trees[0]!.flowNodes.find((node) => node.nodeId === 'session:chat-root')!
+  assert.equal(rootNode.directActiveWorkerCount, 0, 'creator 不得把 item.links 的 Worker 抢到根')
+})
+
+test('creator 不在 chatIndex 时安全忽略，Worker 不挂到不存在的节点', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      ...base.workers,
+      {
+        dispatchId: 'ctx_orphan',
+        taskId: 'task-orphan',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        startedAt: NOW - 1000,
+        terminal: 'term-orphan',
+      },
+    ],
+    creatorChatByDispatch: { ctx_orphan: 'chat-does-not-exist' },
+  })
+  assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_orphan'), '不在树里的 creator 不产生 Worker 节点')
+  assert.ok(!graph.cards[0]!.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_orphan'))
+})
+
+test('空白 creator 字段不遮蔽 creatorByDispatch 兜底（P2-1）', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      ...base.workers.filter((worker) => worker.dispatchId !== 'ctx_exp'),
+      {
+        dispatchId: 'ctx_blank',
+        taskId: 'task-blank',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        // 行自带字段是纯空白：不得掩盖 creatorByDispatch 的权威归属。
+        creatorOrcaSessionId: '   ',
+        creator_orca_session_id: '',
+      },
+    ],
+    creatorChatByDispatch: { ctx_blank: 'chat-exp' },
+  })
+  const workerNode = graph.cards[0]!.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_blank')
+  assert.equal(workerNode?.parentNodeId, 'session:chat-exp', '空白行字段回落到 creatorByDispatch')
+})
+
+test('空白 creator 字段且无兜底映射时安全忽略，不挂到不存在的节点（P2-1）', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      ...base.workers,
+      {
+        dispatchId: 'ctx_blank_only',
+        taskId: 'task-blank-only',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        creatorOrcaSessionId: '   ',
+      },
+    ],
+  })
+  assert.ok(
+    !graph.cards[0]!.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_blank_only'),
+    '空白 creator 归一化为 null，不产生归属',
+  )
+})
