@@ -37,6 +37,7 @@ import {
   type SessionNode,
   type SessionRelationTree,
   type StoredCardState,
+  type StoredEdge,
   type TargetBot,
   type WorkerNode,
   type WorkerState,
@@ -60,6 +61,8 @@ export type GraphInput = {
   agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
+  /** Persisted downstream delegation edges observed in earlier inbox windows (multilevel). */
+  discoveredEdges?: StoredEdge[]
   gitProbes: Record<string, GitProbe>
   cardStates: Record<string, StoredCardState>
   focusedWorkspace: FocusedWorkspace | null
@@ -1877,6 +1880,14 @@ export function buildGraph(input: GraphInput): GraphResult {
     if (parent && child) addEdge(parent, child)
   }
 
+  // Persisted multilevel downstream delegation edges, recorded by earlier inbox windows before the
+  // dispatch message could scroll out of the 60-row view. They run through the same `addEdge` guards
+  // as every other source (chatIndex membership, single-parent, orchestrator-never-a-child, acyclic),
+  // and are inserted after bindings but before the live inbox pass so an in-window dispatch still wins.
+  for (const edge of input.discoveredEdges ?? []) {
+    addEdge(edge.parent, edge.child)
+  }
+
   // Mail only fills the gaps the dispatch links and the binding table left. Reply-class mail
   // (`status` / `worker_done` / `reply`) travels bottom-up and would invert the chain, so it is
   // dropped before the oldest-first pass that keeps the tree deterministic. A `handoff` is judged by
@@ -2619,6 +2630,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         activeWorkers,
         directActiveWorkerCount: directWorkers.length,
         directActiveWorkers: directWorkers,
+        depth: candidate.depth,
       })
     }
 

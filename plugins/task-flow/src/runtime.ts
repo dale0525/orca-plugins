@@ -70,7 +70,7 @@ import {
   type TaskFlowMcpTools,
   type ToolResult,
 } from './mcp.ts'
-import { buildGraph, dispatchRefsOfLink, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { buildGraph, dispatchRefsOfLink, isReplyMail, mailCreatedAt, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, type GraphInput, type GraphResult } from './graph-builder.ts'
 import {
   CLEANUP_MARKER,
   CLOSED_ITEM_STATUSES,
@@ -175,6 +175,7 @@ import type {
   DecisionOption,
   StoredBinding,
   StoredDecision,
+  StoredEdge,
   CloseoutTier,
   FlowCardNode,
   FocusResult,
@@ -266,6 +267,9 @@ const ROOT_CLOSE_SETTLE_MS = 10_000
 export const MAX_STORED_BINDINGS = 200
 export const MAX_STORED_DECISIONS = 200
 export const STORED_DECISION_TTL_MS = 30 * 24 * 60 * 60_000
+/** Capacity / expiry bounds for the persisted multilevel downstream delegation edges. */
+export const MAX_STORED_EDGES = 300
+export const STORED_EDGE_TTL_MS = 30 * 24 * 60 * 60_000
 /** One stable gentle warning shown whenever the running Orca CLI lacks `bot chats close`. */
 export const CLOSE_UNSUPPORTED_WARNING =
   '当前 Orca 版本不支持自动关闭会话（bot chats close），已降级为既有回收流程'
@@ -302,6 +306,8 @@ type StoredState = {
   decisions: StoredDecision[]
   /** GitHub Issue → orchestrator chat links (dedup + main-card badge source of truth). */
   issueLinks: IssueLink[]
+  /** Persisted multilevel downstream delegation edges observed in earlier inbox windows. */
+  discoveredEdges?: StoredEdge[]
   /** v0.10.0 quarantined bottom-layer windows (top-level list, never counted in watchdog totals). */
   legacyChats?: LegacyChatStore
   /** Set once the first-install board open has succeeded, so a restart never steals focus again. */
@@ -582,6 +588,24 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
   return out
 }
 
+/** Keeps only well-shaped persisted delegation edges; missing/invalid fields are dropped, never invented. */
+export function sanitizeDiscoveredEdges(raw: unknown): StoredEdge[] {
+  if (!Array.isArray(raw)) return []
+  const out: StoredEdge[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const record = entry as Record<string, unknown>
+    const parent = normalizeSessionId(typeof record.parent === 'string' ? record.parent : '')
+    const child = normalizeSessionId(typeof record.child === 'string' ? record.child : '')
+    if (!parent || !child || parent === child) continue
+    const updatedAt =
+      typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0
+    const source = record.source === 'lastAsked' ? 'lastAsked' : 'inbox'
+    out.push({ parent, child, updatedAt, source })
+  }
+  return out
+}
+
 /** Keeps only well-shaped structured decisions from persisted storage. */
 export function sanitizeDecisions(raw: unknown): StoredDecision[] {
   if (!Array.isArray(raw)) return []
@@ -657,6 +681,24 @@ export function trimDecisions(
     )
     .sort((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, MAX_STORED_DECISIONS)
+}
+
+/**
+ * Deduplicates persisted delegation edges by `(parent, child)` keeping the newest `updatedAt`, drops
+ * edges older than the 30-day TTL, orders newest-first and caps the set at {@link MAX_STORED_EDGES}.
+ */
+export function trimDiscoveredEdges(edges: readonly StoredEdge[], nowMs: number): StoredEdge[] {
+  const cutoff = nowMs - STORED_EDGE_TTL_MS
+  const byKey = new Map<string, StoredEdge>()
+  for (const edge of edges) {
+    if (edge.updatedAt < cutoff) continue
+    const key = `${edge.parent}\u0000${edge.child}`
+    const existing = byKey.get(key)
+    if (!existing || edge.updatedAt >= existing.updatedAt) byKey.set(key, edge)
+  }
+  return [...byKey.values()]
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_STORED_EDGES)
 }
 
 /**
@@ -792,6 +834,71 @@ export function observeDeliveryEvidence(
     }
   })
   return { bindings: changed ? next : (bindings as StoredBinding[]), changed }
+}
+
+/**
+ * Records the downward delegation edges this inbox window still carries into the persisted
+ * `discoveredEdges` store, so a multilevel chain survives after its dispatch message scrolls out of
+ * the 60-row window. The direction judgement mirrors the graph-builder inbox pass exactly:
+ * - a `handoff` is dropped when {@link isReturnHandoffMessage} says it travels back up to an ancestor;
+ * - every other row is dropped when {@link isReplyMail} marks it reply/status/worker_done/`Re:`.
+ * Only a downward edge whose normalized `from`/`to` are both non-empty is upserted (same
+ * `(parent, child)` refreshes `updatedAt`). Pure and exported for direct testing; returns a new array
+ * only when something changed. This stage records `source: 'inbox'` only (no `lastAsked` yet).
+ */
+export function observeDiscoveredEdges(
+  edges: readonly StoredEdge[],
+  inbox: readonly RawInboxMessage[],
+  nowMs: number = Date.now(),
+): { edges: StoredEdge[]; changed: boolean } {
+  const byKey = new Map<string, StoredEdge>()
+  for (const edge of edges) {
+    const key = `${edge.parent}\u0000${edge.child}`
+    const existing = byKey.get(key)
+    if (!existing || edge.updatedAt >= existing.updatedAt) byKey.set(key, edge)
+  }
+  // A live parent map seeded from the persisted edges: a return handoff (`to` is an ancestor of `from`)
+  // is what the graph-builder drops, and folding each accepted downward edge in keeps a same-window
+  // dispatch/return pair from inverting the chain.
+  const parentOf = new Map<string, string>()
+  for (const edge of byKey.values()) {
+    if (!parentOf.has(edge.child)) parentOf.set(edge.child, edge.parent)
+  }
+  const ancestorsOf = (chatId: string): Set<string> => {
+    const seen = new Set<string>()
+    let cursor = parentOf.get(chatId)
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      cursor = parentOf.get(cursor)
+    }
+    return seen
+  }
+  // Oldest-first, matching the graph-builder inbox pass, so a dispatch that arrives before its return
+  // handoff always establishes the forward edge first.
+  const ordered = [...inbox].sort((left, right) => mailCreatedAt(left) - mailCreatedAt(right))
+  let changed = false
+  for (const message of ordered) {
+    const from = normalizeSessionId(message.from_handle)
+    const to = normalizeSessionId(message.to_handle)
+    if (!from || !to) continue
+    const type = (message.type ?? '').trim().toLowerCase()
+    if (type === 'handoff') {
+      if (isReturnHandoffMessage(message, ancestorsOf(from))) continue
+    } else if (isReplyMail(message)) {
+      continue
+    }
+    const key = `${from}\u0000${to}`
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, { parent: from, child: to, updatedAt: nowMs, source: 'inbox' })
+      changed = true
+    } else if (existing.updatedAt !== nowMs || existing.source !== 'inbox') {
+      byKey.set(key, { parent: from, child: to, updatedAt: nowMs, source: 'inbox' })
+      changed = true
+    }
+    if (!parentOf.has(to)) parentOf.set(to, from)
+  }
+  return { edges: [...byKey.values()], changed }
 }
 
 /**
@@ -4001,7 +4108,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const dispatchingIssues = new Set<string>()
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
-  let stored: StoredState = { cards: {}, watchdog: {}, todos: [], bindings: [], decisions: [], issueLinks: [] }
+  let stored: StoredState = { cards: {}, watchdog: {}, todos: [], bindings: [], decisions: [], issueLinks: [], discoveredEdges: [] }
   /** The watchdog JSON last actually written to / loaded from storage, so quiet cycles skip writes. */
   let lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
   const avatarCache: AvatarCache = new Map()
@@ -4513,6 +4620,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       stored = { ...stored, bindings: trimBindings(evidence.bindings) }
       await persist()
     }
+    // Fold the still-visible downward delegation edges into the persisted multilevel store before the
+    // graph sees them, so a chain keeps its L1→L2→… hops after the dispatch scrolls out of the window.
+    const discovered = observeDiscoveredEdges(stored.discoveredEdges ?? [], inbox, now())
+    if (discovered.changed) {
+      stored = { ...stored, discoveredEdges: trimDiscoveredEdges(discovered.edges, now()) }
+      await persist()
+    }
     const bindings = mergeBindings(stored.bindings, legacyBindings)
 
     // A bot that shows up in a binding / inbox / bot home but in no cached `bot list` means the
@@ -4821,6 +4935,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       agents,
       inbox,
       bindings,
+      discoveredEdges: stored.discoveredEdges ?? [],
       gitProbes: {},
       cardStates: stored.cards,
       focusedWorkspace: context
@@ -6538,6 +6653,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const bindings = (raw as { bindings?: unknown }).bindings
       const decisions = (raw as { decisions?: unknown }).decisions
       const issueLinks = (raw as { issueLinks?: unknown }).issueLinks
+      const discoveredEdges = (raw as { discoveredEdges?: unknown }).discoveredEdges
       const legacyChats = (raw as { legacyChats?: unknown }).legacyChats
       const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
       stored = {
@@ -6550,6 +6666,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         bindings: trimBindings(sanitizeBindings(bindings)),
         decisions: trimDecisions(sanitizeDecisions(decisions), now()),
         issueLinks: trimIssueLinks(sanitizeIssueLinks(issueLinks)),
+        discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(discoveredEdges), now()),
         ...(legacyChats !== undefined ? { legacyChats: sanitizeLegacyChatStore(legacyChats) } : {}),
         ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
       }
