@@ -59,6 +59,8 @@ export function pathPresenceOf(path: string): 'present' | 'absent' | 'unknown' {
 
 const DEFAULT_TIMEOUT_MS = 15_000
 const GIT_TIMEOUT_MS = 8_000
+/** A dispatch-show probe is supplementary ownership: a hung CLI must not hold a whole refresh. */
+const DISPATCH_SHOW_TIMEOUT_MS = 8_000
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const MAX_BINDING_FILE_BYTES = 512 * 1024
 
@@ -392,6 +394,13 @@ export type AgentSendResult = {
   error?: string
 }
 
+/**
+ * The answer of `orca orchestration dispatch-show --task <taskId> --json`: the dispatch's authoritative
+ * creator session. `ok` is false on a failed / timed-out / unparsable probe so a caller can back off
+ * and retry instead of mistaking a broken read for「no creator」.
+ */
+export type DispatchShowResult = { ok: boolean; creatorOrcaSessionId: string | null }
+
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
   /** `orca repo list --json`: Git projects registered in Orca (the fallback for the todo project picker).
@@ -430,6 +439,12 @@ export type OrcaCli = {
   ): Promise<{ ok: boolean; messages: RawInboxMessage[]; unknown: boolean }>
   orchestrationWorkerList(): Promise<RawWorker[]>
   orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
+  /**
+   * `orca orchestration dispatch-show --task <taskId> --json`: the dispatch's authoritative creator
+   * session. Only a bare `worker-start` (no item.links owner) needs this; `ok` is false on a failed /
+   * unparsable probe so a caller can back off briefly and retry.
+   */
+  orchestrationDispatchShow(taskId: string): Promise<DispatchShowResult>
   agentList(): Promise<RawAgent[]>
   /** `orca agent read <orca_session_id:<id>> --limit <n> --json`: the recent conversation entries. */
   agentRead(chatId: string, limit?: number): Promise<AgentReadResult>
@@ -1239,6 +1254,25 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       if (result.code !== 0) return null
       const value = unwrap(result.stdout)
       return value && typeof value === 'object' ? (value as RawWorkerShow) : null
+    },
+    async orchestrationDispatchShow(taskId) {
+      // A shorter timeout than the other probes: this only supplements an active worker's ownership,
+      // so a hung CLI must never hold a whole board refresh hostage.
+      const task = String(taskId ?? '').trim()
+      if (task.length === 0) return { ok: false, creatorOrcaSessionId: null }
+      const result = await run(
+        ['orchestration', 'dispatch-show', '--task', task, '--json'],
+        DISPATCH_SHOW_TIMEOUT_MS,
+      )
+      if (result.code !== 0) return { ok: false, creatorOrcaSessionId: null }
+      const value = unwrap(result.stdout)
+      if (value === null) return { ok: false, creatorOrcaSessionId: null }
+      // The payload may sit inside `dispatch` or be the dispatch itself; read both spellings Orca uses.
+      const record = recordOf(value)
+      const dispatch = recordOf(record?.dispatch) ?? record
+      const creator =
+        stringOf(dispatch?.creator_orca_session_id) ?? stringOf(dispatch?.creatorOrcaSessionId)
+      return { ok: true, creatorOrcaSessionId: creator?.trim() ?? null }
     },
     async agentList() {
       return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')

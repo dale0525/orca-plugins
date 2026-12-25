@@ -58,6 +58,13 @@ export type GraphInput = {
   worktrees: RawWorktree[]
   workers: RawWorker[]
   workerDetails: Record<string, RawWorkerShow>
+  /**
+   * Per-dispatch creator fallback (`dispatchId -> creator chat id`), resolved by the runtime from
+   * `orca orchestration dispatch-show` only for a live worker that has no item.links ownership. An
+   * item.links owner always wins; this only fills a bare `worker-start` that would otherwise hang
+   * off no node (`directActiveWorkerCount` staying 0 and the board dropping it).
+   */
+  creatorChatByDispatch?: Record<string, string>
   agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
@@ -122,6 +129,16 @@ function isLiveWorker(worker: WorkerNode): boolean {
   const state = normalizeWorkerState(worker.state)
   if (state === 'blocked' || state === 'failed' || state === 'done') return false
   return worker.active === true || state === 'working' || state === 'waiting'
+}
+
+/**
+ * The same liveness test for a raw `worker-list` row, used only to decide whether an unlinked worker
+ * is worth a `dispatch-show` creator probe: a terminal/exited row needs no ownership fallback.
+ */
+function isLiveRawWorker(worker: RawWorker): boolean {
+  if ((worker.liveness ?? 'live') !== 'live') return false
+  const state = normalizeWorkerState(worker.state ?? '')
+  return state === 'working' || state === 'waiting'
 }
 
 /** A worker that is truly running (`working` after normalization); drives「推进中」. */
@@ -1832,6 +1849,20 @@ export function buildGraph(input: GraphInput): GraphResult {
   // the predecessor's `handedOnTo` (backward) still name the chain. Attribute those dispatches to the
   // session their predecessor runs in — otherwise the board reads zero active workers while one runs.
   propagateDispatchOwners(ownerOfDispatch, input.workers ?? [], input.workerDetails ?? {})
+  // A bare `worker-start` (no `--item`) writes no item.links, so `ownerOfDispatch` never names it and
+  // its live Worker would hang off no node (`directActiveWorkerCount` stays 0, the board drops it).
+  // The dispatch itself carries the authoritative creator session; the runtime resolves it from
+  // `dispatch-show` and passes it in. Only fill dispatches still unowned: an item.links owner (or its
+  // propagated follow-up owner) always wins, and the creator must be a real chat in the tree.
+  const creatorByDispatch = input.creatorChatByDispatch ?? {}
+  for (const worker of input.workers ?? []) {
+    const dispatchId = worker.dispatchId
+    if (!dispatchId || ownerOfDispatch.has(dispatchId) || !isLiveRawWorker(worker)) continue
+    const creatorRaw =
+      worker.creatorOrcaSessionId ?? worker.creator_orca_session_id ?? creatorByDispatch[dispatchId]
+    const creator = normalizeSessionId(creatorRaw)
+    if (creator && chatIndex.has(creator)) ownerOfDispatch.set(dispatchId, creator)
+  }
   for (const [dispatchId, owner] of ownerOfDispatch) {
     // Node workers stay exactly the links plus the live `worker-list` rows: a cached detail that only
     // bridged a multi-hop chain is ownership evidence, not a new conversation on the board.

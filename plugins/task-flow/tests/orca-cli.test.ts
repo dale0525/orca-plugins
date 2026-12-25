@@ -2284,3 +2284,37 @@ test('P0-3: parseCloseChatOutcome drops a refusal reason that leaks a raw path o
     { chatId: 'c9', title: null, status: 'refused' },
   )
 })
+
+test('orchestrationDispatchShow 解析两种 creator 拼写，失败/超时/坏 JSON 一律 ok:false', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args[0] === 'orchestration' && args[1] === 'dispatch-show') {
+      const task = args[args.indexOf('--task') + 1]
+      if (task === 'task-nested') {
+        return ok(JSON.stringify({ ok: true, result: { dispatch: { creator_orca_session_id: 'chat-exp' } } }))
+      }
+      if (task === 'task-flat') {
+        return ok(JSON.stringify({ ok: true, result: { creatorOrcaSessionId: 'chat-pm' } }))
+      }
+      if (task === 'task-none') return ok(JSON.stringify({ ok: true, result: { dispatch: { id: 'd1' } } }))
+      if (task === 'task-timeout') {
+        return { stdout: '', stderr: 'Command failed: orca orchestration dispatch-show', code: 1, timedOut: true }
+      }
+      if (task === 'task-bad-json') return ok('not-json')
+      return fail('boom')
+    }
+    return ok('{}')
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-nested'), { ok: true, creatorOrcaSessionId: 'chat-exp' })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-flat'), { ok: true, creatorOrcaSessionId: 'chat-pm' })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-none'), { ok: true, creatorOrcaSessionId: null })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-timeout'), { ok: false, creatorOrcaSessionId: null })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-bad-json'), { ok: false, creatorOrcaSessionId: null })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-fail'), { ok: false, creatorOrcaSessionId: null })
+  assert.deepEqual(await cli.orchestrationDispatchShow(''), { ok: false, creatorOrcaSessionId: null })
+
+  const dispatchCall = calls.find((call) => call.args[1] === 'dispatch-show')!
+  assert.deepEqual(dispatchCall.args, ['orchestration', 'dispatch-show', '--task', 'task-nested', '--json'])
+  assert.equal(dispatchCall.file, '/opt/orca', 'runs the real subcommand as an argument array')
+})
