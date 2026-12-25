@@ -3765,3 +3765,91 @@ test('#28 rework binding-only 下级分支的 Worker 仍标注 ownerBotName 与 
   assert.equal(pm.activeWorkers?.[0]?.focusTarget.botId, 'bot-pm')
   assert.equal(pm.activeWorkers?.[0]?.focusTarget.botName, 'PM')
 })
+
+/* ------------------------------------------------------------ v0.10.0 Issue #40 projection */
+
+test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedNotice，旧 blocked 收敛走 done', () => {
+  const graph = buildGraph(
+    chainInput({
+      cardStates: {
+        'chat-root': {
+          archivedAt: NOW - 1000,
+          cleanup: {
+            state: 'reclaimed',
+            mode: 'auto_clean',
+            startedAt: NOW - 5000,
+            updatedAt: NOW - 1000,
+            pendingChatIds: [],
+            targets: {
+              'chat-pm': {
+                chatId: 'chat-pm',
+                botName: 'PM',
+                title: '执行任务',
+                state: 'closed',
+              },
+              'chat-exp': {
+                chatId: 'chat-exp',
+                botName: 'Expert',
+                title: '专家任务',
+                state: 'quarantined',
+                lastReasonKind: 'platform_locked',
+                lastReasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+              },
+            },
+            isolatedCount: 1,
+            archivedNotice: '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+          },
+        },
+      },
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'done')
+  assert.equal(card.archived, true)
+  assert.equal(card.cleanupProgress?.total, 2)
+  assert.equal(card.cleanupProgress?.closed, 1)
+  assert.equal(card.cleanupProgress?.pending, 0)
+  assert.deepEqual(card.cleanupProgress?.items?.map((item) => item.state).sort(), ['closed', 'quarantined'])
+  assert.equal(card.cleanupIsolatedCount, 1)
+  assert.match(card.cleanupArchivedNotice ?? '', /任务已归档/)
+})
+
+test('#40 quarantined 目标不计入阻塞红字，blocked 卡片只投影真正阻塞原因', () => {
+  const graph = buildGraph(
+    chainInput({
+      cardStates: {
+        'chat-root': {
+          cleanup: {
+            state: 'blocked',
+            mode: 'auto_clean',
+            startedAt: NOW - 5000,
+            updatedAt: NOW - 1000,
+            pendingChatIds: ['chat-pm'],
+            message: '仍有 1 个未关闭 Item',
+            targets: {
+              'chat-pm': {
+                chatId: 'chat-pm',
+                state: 'blocked_safety',
+                lastReasonKind: 'blocked',
+                lastReasonText: '仍有 1 个未关闭 Item',
+              },
+              'chat-exp': {
+                chatId: 'chat-exp',
+                state: 'quarantined',
+                lastReasonKind: 'platform_locked',
+                lastReasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+              },
+            },
+          },
+        },
+      },
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.lane, 'blocked')
+  assert.doesNotMatch(card.activityText, /系统锁死|chat-exp/)
+  assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-exp')?.state, 'quarantined')
+  assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-pm')?.state, 'blocked')
+  assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-pm')?.retryable, true)
+  assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-exp')?.retryable, false)
+})

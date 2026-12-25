@@ -18,7 +18,11 @@ import {
   splitHostHeader,
   type InterfacesMap,
 } from './mobile-network.ts'
-import type { WatchdogView } from './protocol.ts'
+import {
+  LEGACY_CHAT_HTTP_ROUTES,
+  legacyChatHttpPath,
+  type WatchdogView,
+} from './protocol.ts'
 
 export const MAX_MOBILE_BODY_BYTES = 128 * 1024
 export const MOBILE_HEADERS_TIMEOUT_MS = 10_000
@@ -79,6 +83,9 @@ export type MobileWebHandlers = {
   inspectCleanup?(input: { cardId: string }): unknown
   executeCleanup?(input: { cardId: string; body: unknown }): unknown
   retryCloseChats?(input: { cardId: string }): unknown
+  retryLegacyChat?(input: { chatId: string }): unknown
+  ignoreLegacyChat?(input: { chatId: string }): unknown
+  restoreLegacyChat?(input: { chatId: string }): unknown
   archiveCard?(input: { cardId: string; archived: boolean }): unknown
   getWatchdog?(): WatchdogView | { watchdog: WatchdogView }
   runWatchdogNow?(input?: unknown): unknown
@@ -608,6 +615,44 @@ function buildRoute(
       label: 'POST /api/todo/:id/start',
       write: true,
       run: () => requireHandler(handlers, 'startTodo')({ id: segments[2]! }),
+    }
+  }
+
+  // `/api/legacy/:chatId/{retry,ignore,restore}` (frozen v0.10.0 legacy-window actions)
+  if (
+    segments.length === 4 &&
+    segments[0] === 'api' &&
+    segments[1] === 'legacy' &&
+    method === 'POST'
+  ) {
+    const rawChatId = segments[2]!
+    let chatId = rawChatId
+    try {
+      chatId = decodeURIComponent(rawChatId)
+    } catch {
+      chatId = rawChatId
+    }
+    const action = segments[3]!
+    if (action === 'retry') {
+      return {
+        label: LEGACY_CHAT_HTTP_ROUTES.retry || legacyChatHttpPath('retry', chatId),
+        write: true,
+        run: () => requireHandler(handlers, 'retryLegacyChat')({ chatId }),
+      }
+    }
+    if (action === 'ignore') {
+      return {
+        label: LEGACY_CHAT_HTTP_ROUTES.ignore || legacyChatHttpPath('ignore', chatId),
+        write: true,
+        run: () => requireHandler(handlers, 'ignoreLegacyChat')({ chatId }),
+      }
+    }
+    if (action === 'restore') {
+      return {
+        label: LEGACY_CHAT_HTTP_ROUTES.restore || legacyChatHttpPath('restore', chatId),
+        write: true,
+        run: () => requireHandler(handlers, 'restoreLegacyChat')({ chatId }),
+      }
     }
   }
 

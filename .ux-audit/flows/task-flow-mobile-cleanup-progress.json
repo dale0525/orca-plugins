@@ -1,0 +1,122 @@
+{
+  "name": "task-flow-mobile-cleanup-progress",
+  "description": "手机网页版收尾逐项进度（暗色 390×844）：结构化 cleanupProgress 展示「已关 3/4」、逐项 Bot 名/会话标题与中文原因（标签页正被查看，切离后自动完成），可重试时展示「一键重试」并保留 data-action=retry-close；点击后推进为「已回收」并给出 Toast；无横向溢出/无 console 报错，不泄漏路径/英文裸错/chatId。运行于 preview（/mobile/，scenario=cleanup-partial）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开收尾逐项进度场景（已完成泳道）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=cleanup-partial&lane=done",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".lane-tab"
+      }
+    },
+    {
+      "name": "等待看板渲染",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "逐项进度卡片标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "收尾逐项进度：已关 3/4"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "卡片展示已关 3/4 进度摘要",
+      "action": "assert",
+      "expect": {
+        "visible": "已关 3/4"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "结构化收尾条可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-cleanup-kind=\"progress\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "逐项展示中文原因",
+      "action": "assert",
+      "expect": {
+        "text": "标签页正被查看，切离后自动完成"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "逐项展示 Bot 名与会话标题",
+      "action": "assert",
+      "expect": {
+        "text": "UX Bot · 标签页正被查看"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "可重试时展示一键重试按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"retry-close\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "初态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "点击一键重试",
+      "action": "click",
+      "target": "[data-action=\"retry-close\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待重试完成",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "卡片推进为已回收",
+      "action": "assert",
+      "expect": {
+        "text": "全部下游会话已回收"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "重试反馈 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".toast"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

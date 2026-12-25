@@ -407,10 +407,27 @@ export type OrcaCli = {
   closeChats(botId: string, chatIds: string[], options?: { priority?: CliPriority }): Promise<CloseChatsResult>
   /** Whether the CLI has answered `bot chats close` successfully (or not yet been probed). */
   closeChatsSupported?(): boolean
+  /** Every page of `orca bot item list --bot <id> [--all] --json`, following `nextCursor`. */
   botItems(botId: string, options?: { all?: boolean }): Promise<RawItem[]>
+  /**
+   * Every page of `orca bot item list --bot <id> --chat <chatId> --json` for one chat. Any failed
+   * or unparsable page returns `{ ok: false, unknown: true }` (never an empty success).
+   */
+  botItemsForChat(
+    botId: string,
+    chatId: string,
+  ): Promise<{ ok: boolean; items: RawItem[]; unknown: boolean }>
   botWork(botId: string): Promise<RawWork[]>
   worktreePs(limit: number): Promise<RawWorktree[]>
   orchestrationInbox(limit: number): Promise<RawInboxMessage[]>
+  /**
+   * `orca orchestration inbox --terminal orca_session_id:<chatId> --limit <limit> --full --json`
+   * (on-demand per-chat read). A failed or unparsable probe returns `{ ok: false, unknown: true }`.
+   */
+  orchestrationInboxForChat(
+    chatId: string,
+    limit?: number,
+  ): Promise<{ ok: boolean; messages: RawInboxMessage[]; unknown: boolean }>
   orchestrationWorkerList(): Promise<RawWorker[]>
   orchestrationWorkerShow(dispatchId: string): Promise<RawWorkerShow | null>
   agentList(): Promise<RawAgent[]>
@@ -552,6 +569,9 @@ function jsonPayload(stdout: string): Record<string, unknown> | null {
 
 /** The largest batch `orca bot chats close` accepts in one call. */
 export const CLOSE_CHATS_BATCH_SIZE = 100
+
+/** Hard page cap for a cursor-paged `bot item list` probe, so a bad cursor can never loop forever. */
+export const BOT_ITEMS_MAX_PAGES = 50
 
 type CloseChatsEnvelope = {
   ok?: unknown
@@ -973,6 +993,49 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     return value
   }
 
+  /**
+   * Reads every page of a `bot item list` probe. A failed / unparsable page, a repeated cursor or
+   * exhausting the page cap is `{ ok: false, unknown: true }`; callers must never read that as 0.
+   */
+  const fetchAllBotItems = async (
+    botId: string,
+    extraArgs: string[],
+    label: string,
+  ): Promise<{ ok: boolean; items: RawItem[]; unknown: boolean }> => {
+    const items: RawItem[] = []
+    const seenCursors = new Set<string>()
+    let cursor: string | null = null
+    for (let page = 0; page < BOT_ITEMS_MAX_PAGES; page += 1) {
+      const args = [
+        'bot',
+        'item',
+        'list',
+        '--bot',
+        botId,
+        ...extraArgs,
+        ...(cursor ? ['--cursor', cursor] : []),
+        '--json',
+      ]
+      const value = await runJson(args, label)
+      const record = recordOf(value)
+      const rows = record?.items
+      if (value === null || !Array.isArray(rows)) {
+        return { ok: false, items, unknown: true }
+      }
+      for (const row of rows) {
+        if (row && typeof row === 'object') items.push(row as RawItem)
+      }
+      const rawNext = record?.nextCursor ?? record?.next_cursor
+      const next = typeof rawNext === 'string' && rawNext.trim().length > 0 ? rawNext.trim() : null
+      if (!next) return { ok: true, items, unknown: false }
+      if (seenCursors.has(next)) return { ok: false, items, unknown: true }
+      seenCursors.add(next)
+      if (page === BOT_ITEMS_MAX_PAGES - 1) return { ok: false, items, unknown: true }
+      cursor = next
+    }
+    return { ok: false, items, unknown: true }
+  }
+
   return {
     binaryPath() {
       return binary
@@ -1082,23 +1145,24 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async botItems(botId, options) {
       const all = options?.all ?? true
-      const value = await runJson(
-        ['bot', 'item', 'list', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
+      const result = await fetchAllBotItems(
+        botId,
+        all ? ['--all'] : [],
         'orca bot item list',
       )
-      // `runJson` returns `null` for a failed / unparsable fetch. Treat a payload whose `items` is not an
-      // array the same way: remember the Bot as failed so a caller never reads the resulting empty list as
-      // 「这个 Bot 确实 0 个 Item」and wrongly settles a chat that still has open ones.
-      const rows =
-        value && typeof value === 'object'
-          ? (value as Record<string, unknown>).items
-          : undefined
-      if (value === null || !Array.isArray(rows)) {
+      // A failed page or malformed payload is remembered as a failure so a caller never reads the
+      // resulting empty list as「这个 Bot 确实 0 个 Item」and wrongly settles a chat that still has open ones.
+      if (!result.ok) {
         botItemsFailed.add(botId)
         return []
       }
       botItemsFailed.delete(botId)
-      return rows.filter((row) => row && typeof row === 'object') as RawItem[]
+      return result.items
+    },
+    async botItemsForChat(botId, chatId) {
+      const targetChatId = String(chatId ?? '').trim()
+      if (targetChatId.length === 0) return { ok: false, items: [], unknown: true }
+      return fetchAllBotItems(botId, ['--chat', targetChatId], 'orca bot item list')
     },
     async botWork(botId) {
       return listOf<RawWork>(
@@ -1125,6 +1189,30 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       )
       probeFailed.inbox = rows === null
       return rows ?? []
+    },
+    async orchestrationInboxForChat(chatId, limit = 50) {
+      const bare = String(chatId ?? '')
+        .trim()
+        .replace(/^(?:orca_session_id:|session:|chat:)/i, '')
+      if (bare.length === 0) return { ok: false, messages: [], unknown: true }
+      const rows = rowsOf<RawInboxMessage>(
+        await runJson(
+          [
+            'orchestration',
+            'inbox',
+            '--terminal',
+            `orca_session_id:${bare}`,
+            '--limit',
+            String(limit),
+            '--full',
+            '--json',
+          ],
+          'orca orchestration inbox',
+        ),
+        'messages',
+      )
+      if (rows === null) return { ok: false, messages: [], unknown: true }
+      return { ok: true, messages: rows, unknown: false }
     },
     async orchestrationWorkerList() {
       const rows = rowsOf<unknown>(

@@ -368,6 +368,15 @@ export type BoardCard = {
   todo?: LocalTodo
   /** The minimal GitHub Issue badge a card dispatched from an Issue carries (issueKey + URL only). */
   issueLink?: IssueLinkBadge
+  /**
+   * 逐目标收尾进度（v0.10.0）。`items` 为逐会话明细，快照里最多保留 20 条（见
+   * {@link CLEANUP_PROGRESS_ITEMS_LIMIT}）；超出时只保留计数，绝不为明细撑破 200KiB。
+   */
+  cleanupProgress?: CleanupProgress
+  /** 安全解耦归档时被隔离（quarantined）的底层窗口数。 */
+  cleanupIsolatedCount?: number
+  /** 安全解耦归档后的温和中文提示（如「任务已归档；有 N 个底层窗口被系统锁死，已自动隔离至底层遗留清单」）。 */
+  cleanupArchivedNotice?: string
 }
 
 /** The only GitHub Issue fields that ride inside the 15s snapshot (kept tiny for the 200KiB cap). */
@@ -429,6 +438,10 @@ export type CleanupCloseIssue = {
   /** One Chinese line the board can show. */
   message: string
   retryable: boolean
+  /** v0.10.0: finer-grained refusal category; absent on legacy persisted issues. */
+  category?: CloseRefusalCategory
+  /** v0.10.0: sanitised pure-Chinese reason line (no paths / raw English errors); absent on legacy rows. */
+  reasonText?: string
 }
 
 /** One chat's answer from `orca bot chats close`. */
@@ -578,6 +591,23 @@ export type StoredCardState = {
     closeIssues?: CleanupCloseIssue[]
     /** A light note when the orchestrator root chat could not be closed after reclaim. */
     orchestratorCloseNote?: string
+    /* --- v0.10.0 per-target state machine (all optional, zero-migration) --- */
+    /**
+     * Per-target cleanup state, keyed by `chatId` (a Record, not an array: one target per chat is an
+     * invariant and lookups by chatId are O(1)). Absent on legacy rows, which are recomputed on first
+     * advance.
+     */
+    targets?: Record<string, CleanupTargetRecord>
+    /** Epoch ms the card-level cleanup was isolated (stopped auto-retrying) after safety cleared. */
+    isolatedAt?: number
+    /** True when the card itself is locked by the host / legacy state and only quarantined windows remain. */
+    legacyLocked?: boolean
+    /** Chat ids the person chose to ignore in the「底层遗留窗口」list (persisted, never resurrected by polling). */
+    ignoredLegacyChatIds?: string[]
+    /** Gentle Chinese notice produced by safety-decoupled archiving. */
+    archivedNotice?: string
+    /** Count of quarantined windows carried on the card (mirrors BoardCard.cleanupIsolatedCount). */
+    isolatedCount?: number
   }
 }
 
@@ -973,6 +1003,10 @@ export type Snapshot = {
   watchdog: WatchdogView
   /** The mobile web board listener state, recomputed addresses included (<1KB). */
   mobileWeb: MobileWebView
+  /** v0.10.0: low-noise「底层遗留窗口」projection; never counted in watchdog red-dot totals. */
+  legacyWindows?: LegacyWindowItem[]
+  /** v0.10.0: chat ids currently ignored in the legacy-window list. */
+  legacyIgnoredChatIds?: string[]
   warnings: string[]
 }
 
@@ -1645,6 +1679,19 @@ declare module 'orca' {
       input: AnswerNeedsYouRequest
       output: AnswerNeedsYouResponse
     }
+    /** v0.10.0 legacy-window actions (frozen names; see LEGACY_CHAT_RPC_METHODS). */
+    'taskflow.retryLegacyChat': {
+      input: LegacyChatActionInput
+      output: LegacyChatActionResult
+    }
+    'taskflow.ignoreLegacyChat': {
+      input: LegacyChatActionInput
+      output: LegacyChatActionResult
+    }
+    'taskflow.restoreLegacyChat': {
+      input: LegacyChatActionInput
+      output: LegacyChatActionResult
+    }
   }
 
   interface PluginPanelEvents {
@@ -1800,3 +1847,191 @@ export function buildReturnCommandHint(sessionId: string): string {
  */
 export const NO_REPLY_HINT =
   '（提示：本消息由 task-flow 看板以插件身份代用户发出，发件方无收件箱；请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。）'
+
+/* --- v0.10.0 cleanup / legacy-window contracts (T0, Refs #40) ---------------------------
+ * Every new field is optional so existing storage.json rows and 15s snapshots deserialize
+ * unchanged (zero-migration). Names below are frozen: WP1..WP5 share these exact types and
+ * action names instead of guessing each other's interfaces.
+ */
+
+/**
+ * One downstream chat's cleanup progress shown on a card. `items` is capped at
+ * {@link CLEANUP_PROGRESS_ITEMS_LIMIT} (20) inside the 15s snapshot; when there are more targets,
+ * the snapshot keeps only the counts (`total`/`closed`/`pending`).
+ */
+export type CleanupProgress = {
+  total: number
+  closed: number
+  pending: number
+  /** Per-chat detail; at most {@link CLEANUP_PROGRESS_ITEMS_LIMIT} entries are sent. */
+  items?: CleanupProgressItem[]
+}
+
+/** Hard cap on `CleanupProgress.items` inside a snapshot (guards the 200KiB snapshot budget). */
+export const CLEANUP_PROGRESS_ITEMS_LIMIT = 20
+
+export type CleanupProgressItem = {
+  chatId: string
+  botName?: string
+  title?: string
+  state: 'closed' | 'pending' | 'looking' | 'blocked' | 'manual' | 'quarantined'
+  reasonText?: string
+  retryable?: boolean
+}
+
+/** Per-target cleanup state machine states. */
+export type CleanupTargetState =
+  | 'pending'
+  | 'scanning'
+  | 'closing'
+  | 'waiting_items'
+  | 'retrying'
+  | 'closed'
+  | 'quarantined'
+  | 'blocked_safety'
+
+/** Slim per-target view fed into card-level convergence (shared by policy and runtime). */
+export type CardConvergenceTarget = {
+  chatId: string
+  state: CleanupTargetState
+  botName?: string
+  title?: string
+  lastReasonKind?: string
+  lastReasonText?: string
+}
+
+/** Persisted per-chat cleanup state (stored under `StoredCardState.cleanup.targets[chatId]`). */
+export type CleanupTargetRecord = {
+  chatId: string
+  botName?: string
+  title?: string
+  state: CleanupTargetState
+  /** Number of bounded retries / cleanup attempts already performed for this target. */
+  attempts?: number
+  /** Epoch ms of the next allowed retry (backoff 30s / 90s / 180s). */
+  nextRetryAt?: number
+  /** Last refusal classification (CloseRefusalCategory or LegacyChatReasonKind, as persisted). */
+  lastReasonKind?: string
+  /** Sanitised pure-Chinese reason line; never contains local paths or raw English errors. */
+  lastReasonText?: string
+  /** Open item ids still blocking this chat (used for the minimal targeted cleanup). */
+  openItemIds?: string[]
+  /** Epoch ms the target was quarantined (stopped auto-retrying). */
+  quarantinedAt?: number
+}
+
+/* --- Legacy windows (quarantined bottom-layer windows, top-level list) ------------------ */
+
+export type LegacyChatReasonKind = 'platform_locked' | 'blocked' | 'manual' | 'unknown'
+
+export type LegacyChatSource = 'cleanup' | 'watchdog'
+
+/** Persisted record of one quarantined/legacy window (owned by storage; never a WatchdogAlert). */
+export type LegacyChatRecord = {
+  chatId: string
+  botName: string
+  sessionTitle?: string
+  reasonKind: LegacyChatReasonKind
+  reasonText: string
+  rootCardId?: string
+  source: LegacyChatSource
+  attempts: number
+  lastAttemptAt: number
+  quarantinedAt: number
+  ignoredAt?: number
+}
+
+/** Minimal display projection of a legacy window carried in `Snapshot.legacyWindows`. */
+export type LegacyWindowItem = {
+  chatId: string
+  botName: string
+  sessionTitle?: string
+  reasonKind: LegacyChatReasonKind
+  reasonText: string
+  rootCardId?: string
+  source?: LegacyChatSource
+  detectedAt: number
+  ignored?: boolean
+}
+
+/* --- Read-only close readiness (fail-safe unknown semantics) ---------------------------- */
+
+/**
+ * The read-only readiness probe result for one chat. `null` counts and `*Unknown` flags mean
+ * **fail-safe unknown**: a probe failure is NEVER treated as `0`, so it can never make a chat look
+ * clean enough to close or archive.
+ */
+export type ChatCloseReadiness = {
+  chatId: string
+  closed: boolean
+  /** Open item count; `null` when the probe failed (see `itemsUnknown`). */
+  openItemsCount: number | null
+  /** True when the paged item probe failed or could not be parsed: never treated as 0. */
+  itemsUnknown: boolean
+  openItemIds?: string[]
+  activeWorkerCount: number
+  /** True when the chat has a running/waiting agent (from worktrees[].agents or agent list). */
+  runningOrWaitingAgent: boolean
+  /** Open items in `needs-you` status: safety red line, never auto-closed. */
+  pendingNeedsYouItemIds: string[]
+  /** Inbound (`to_handle` only) unread count; `null` when the probe failed. */
+  unreadCount: number | null
+  /** True when the inbound inbox probe failed: never treated as 0. */
+  unreadUnknown: boolean
+}
+
+/**
+ * v0.10.0 refusal category. `looking` / `temporary` are recoverable (bounded retry); `open_items`
+ * means precise item cleanup is needed; `hard_platform` / `manual` are quarantine candidates once
+ * safety is clear; `safety` blocks archiving outright; `unknown` is an unclassified refusal.
+ */
+export type CloseRefusalCategory =
+  | 'looking'
+  | 'temporary'
+  | 'open_items'
+  | 'hard_platform'
+  | 'safety'
+  | 'manual'
+  | 'unknown'
+
+/* --- Frozen dual-end legacy-window action contract -------------------------------------- */
+
+/** Request body for every legacy-window action (desktop RPC and mobile HTTP). */
+export type LegacyChatActionInput = { chatId: string }
+
+/** Shared result type for every legacy-window action (desktop RPC and mobile HTTP). */
+export type LegacyChatActionResult = {
+  ok: boolean
+  chatId: string
+  /** True when the window was removed from the legacy list (manual retry closed it). */
+  removed?: boolean
+  message?: string
+  /** Sanitised pure-Chinese reason line when the manual retry was refused. */
+  reasonText?: string
+}
+
+/** The three legacy-window action names (shared by desktop RPC methods and mobile routes). */
+export const LEGACY_CHAT_ACTIONS = ['retryLegacyChat', 'ignoreLegacyChat', 'restoreLegacyChat'] as const
+export type LegacyChatAction = (typeof LEGACY_CHAT_ACTIONS)[number]
+
+/** Frozen desktop plugin RPC method names for the legacy-window actions. */
+export const LEGACY_CHAT_RPC_METHODS = {
+  retry: 'taskflow.retryLegacyChat',
+  ignore: 'taskflow.ignoreLegacyChat',
+  restore: 'taskflow.restoreLegacyChat',
+} as const
+
+/** Frozen mobile HTTP endpoints for the legacy-window actions (all POST, JSON body `{chatId}`). */
+export const LEGACY_CHAT_HTTP_ROUTES = {
+  retry: 'POST /api/legacy/:chatId/retry',
+  ignore: 'POST /api/legacy/:chatId/ignore',
+  restore: 'POST /api/legacy/:chatId/restore',
+} as const
+
+/** Build the mobile HTTP path for one legacy-window action. */
+export function legacyChatHttpPath(
+  action: 'retry' | 'ignore' | 'restore',
+  chatId: string,
+): string {
+  return `/api/legacy/${encodeURIComponent(chatId)}/${action}`
+}

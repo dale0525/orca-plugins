@@ -1262,6 +1262,12 @@
       status: 'open',
     },
   ]
+  // v0.10.0 legacy-only: no ordinary watchdog alerts remain; only quarantined legacy windows.
+  if (scenario === 'legacy-only') watchdogAlerts.length = 0
+  // v0.10.0 legacy windows live outside `watchdog` and never inflate the top-bar pill count.
+  const legacyWindows = []
+  const legacyIgnoredChatIds = new Set()
+
   // 0.6.0 scenario fixtures: kept off the default scenario so existing board/closeout/watchdog
   // flows keep their exact card and alert counts.
   if (scenario === 'cleanup-looking') {
@@ -1295,6 +1301,123 @@
         updatedAt: NOW - 2 * MINUTE,
       }),
     )
+  }
+  if (scenario === 'cleanup-partial') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-partial',
+        orchestratorChatId: 'chat-partial',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-2'),
+        title: '收尾逐项进度：已关 3/4',
+        lane: 'done',
+        subStatus: '清理中',
+        targetBots: [
+          { botId: 'bot-pm', botName: '项目经理', chatId: 'chat-partial-pm', closed: true },
+          { botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-partial-fe', closed: true },
+          { botId: 'bot-qa', botName: '测试工程师', chatId: 'chat-partial-qa', closed: true },
+          { botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-partial-ux', closed: false },
+        ],
+        projects: ['acme-web'],
+        branches: ['feat/cleanup-progress'],
+        activityText: '3 个下游会话已关闭，剩余 1 个标签页正被查看',
+        participants: [],
+        waitingSince: NOW - 2 * MINUTE,
+        cleanupState: 'cleaning',
+        cleanupMessage: '正在关闭下游会话',
+        cleanupProgress: {
+          total: 4,
+          closed: 3,
+          pending: 1,
+          items: [
+            { chatId: 'chat-partial-pm', botName: '项目经理', title: '梳理收尾链路', state: 'closed' },
+            { chatId: 'chat-partial-fe', botName: '前端工程师', title: '收尾进度条组件', state: 'closed' },
+            { chatId: 'chat-partial-qa', botName: '测试工程师', title: '回归验证关窗路径', state: 'closed' },
+            {
+              chatId: 'chat-partial-ux',
+              botName: 'UX Bot',
+              title: '标签页正被查看',
+              state: 'looking',
+              reasonText: '标签页正被查看，切离后自动完成',
+              retryable: true,
+            },
+          ],
+        },
+        embeddedNodes: [],
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+  }
+  if (scenario === 'legacy-isolated' || scenario === 'legacy-only') {
+    legacyWindows.push(
+      {
+        chatId: 'chat-legacy-dead',
+        botName: '接口工程师',
+        sessionTitle: '收尾死请求会话',
+        reasonKind: 'platform_locked',
+        reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+        source: 'cleanup',
+        detectedAt: NOW - 6 * MINUTE,
+        ignored: false,
+      },
+      {
+        chatId: 'chat-legacy-manual',
+        botName: 'Coordinator Bot',
+        sessionTitle: 'Home 对话残留窗口',
+        reasonKind: 'manual',
+        reasonText: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
+        source: 'watchdog',
+        detectedAt: NOW - 8 * MINUTE,
+      },
+    )
+    if (scenario === 'legacy-isolated') {
+      legacyWindows.push({
+        chatId: 'chat-legacy-ignored',
+        botName: 'UX Bot',
+        sessionTitle: '已忽略的残留窗口',
+        reasonKind: 'blocked',
+        reasonText: '仍有未关闭 Item',
+        source: 'watchdog',
+        detectedAt: NOW - 10 * MINUTE,
+        ignored: true,
+      })
+      legacyIgnoredChatIds.add('chat-legacy-ignored')
+    }
+  }
+  if (scenario === 'archived-gentle') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-archived-gentle',
+        orchestratorChatId: 'chat-archived-gentle',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-4'),
+        title: '安全解耦归档示例',
+        lane: 'done',
+        subStatus: '已归档',
+        targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-archived-dead', closed: false }],
+        projects: ['acme-api'],
+        branches: ['fix/archived-notice'],
+        activityText: '业务任务已归档，2 个底层窗口被系统锁死并自动隔离',
+        participants: [],
+        waitingSince: NOW - 5 * MINUTE,
+        cleanupState: 'blocked',
+        cleanupMessage: 'Command failed: bot chats close',
+        cleanupIsolatedCount: 2,
+        cleanupArchivedNotice: '任务已归档；有 2 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+        archived: true,
+        embeddedNodes: [],
+        updatedAt: NOW - 5 * MINUTE,
+      }),
+    )
+    legacyWindows.push({
+      chatId: 'chat-archived-dead',
+      botName: '接口工程师',
+      sessionTitle: '宿主死请求会话',
+      reasonKind: 'platform_locked',
+      reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+      source: 'cleanup',
+      detectedAt: NOW - 5 * MINUTE,
+    })
   }
   if (scenario.startsWith('issues')) {
     sessionCards.unshift(
@@ -1456,6 +1579,8 @@
     settings,
     statusBar: { needsConfirm: 1, blocked: 1 },
     watchdog: watchdogView(),
+    legacyWindows: legacyWindows,
+    legacyIgnoredChatIds: Array.from(legacyIgnoredChatIds),
     mobileWeb: mobileWeb,
     warnings: [],
   }
@@ -1529,7 +1654,12 @@
     if (scenario === 'no-orchestrator') return noOrchestratorSnapshot()
     if (scenario === 'cli-error') return cliErrorSnapshot()
     // Recompute the watchdog view so an item auto-handled by a prior RPC is already hidden.
-    const base = { ...snapshot, watchdog: watchdogView() }
+    const base = {
+      ...snapshot,
+      watchdog: watchdogView(),
+      legacyWindows: snapshot.legacyWindows ?? legacyWindows,
+      legacyIgnoredChatIds: Array.from(legacyIgnoredChatIds),
+    }
     if (scenario === 'old-cli') {
       return {
         ...base,
@@ -1856,6 +1986,54 @@
           pendingChatIds: [],
           closeoutChatId: 'chat-closeout',
         }
+      case 'taskflow.retryLegacyChat': {
+        const chatId = String(input?.chatId ?? '')
+        const index = legacyWindows.findIndex((entry) => entry.chatId === chatId)
+        if (index < 0) {
+          return { ok: false, chatId, removed: false, message: '找不到该底层遗留窗口' }
+        }
+        const item = legacyWindows[index]
+        if (item.reasonKind === 'manual') {
+          item.reasonText = '重测关闭仍被拒绝：该会话需人工处理（Home 对话、群聊、外部应用或他人会话）'
+          snapshot.legacyWindows = legacyWindows.map((entry) => ({ ...entry }))
+          emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+          return {
+            ok: false,
+            chatId,
+            removed: false,
+            message: '重测关闭仍被拒绝，已保持暂停自动重试',
+            reasonText: item.reasonText,
+          }
+        }
+        legacyWindows.splice(index, 1)
+        legacyIgnoredChatIds.delete(chatId)
+        snapshot.legacyWindows = legacyWindows.map((entry) => ({ ...entry }))
+        snapshot.legacyIgnoredChatIds = Array.from(legacyIgnoredChatIds)
+        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+        return { ok: true, chatId, removed: true, message: '已关闭该底层遗留窗口并移出清单' }
+      }
+      case 'taskflow.ignoreLegacyChat': {
+        const chatId = String(input?.chatId ?? '')
+        const item = legacyWindows.find((entry) => entry.chatId === chatId)
+        if (!item) return { ok: false, chatId, message: '找不到该底层遗留窗口' }
+        item.ignored = true
+        legacyIgnoredChatIds.add(chatId)
+        snapshot.legacyWindows = legacyWindows.map((entry) => ({ ...entry }))
+        snapshot.legacyIgnoredChatIds = Array.from(legacyIgnoredChatIds)
+        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+        return { ok: true, chatId, message: '已忽略该底层遗留窗口' }
+      }
+      case 'taskflow.restoreLegacyChat': {
+        const chatId = String(input?.chatId ?? '')
+        const item = legacyWindows.find((entry) => entry.chatId === chatId)
+        if (!item) return { ok: false, chatId, message: '找不到该底层遗留窗口' }
+        item.ignored = false
+        legacyIgnoredChatIds.delete(chatId)
+        snapshot.legacyWindows = legacyWindows.map((entry) => ({ ...entry }))
+        snapshot.legacyIgnoredChatIds = Array.from(legacyIgnoredChatIds)
+        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
+        return { ok: true, chatId, message: '已恢复显示该底层遗留窗口' }
+      }
       case 'taskflow.retryCloseChats': {
         const target = sessionCards.find((entry) => entry.cardId === input?.cardId)
         if (!target) return { ok: false, message: '找不到这张卡片的清理状态', cleanupState: 'idle' }
@@ -1870,6 +2048,7 @@
         target.subStatus = '已回收'
         target.cleanupMessage = '全部下游会话已回收'
         delete target.cleanupIssues
+        delete target.cleanupProgress
         snapshot.cards = buildCards()
         emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
         return {

@@ -274,6 +274,11 @@ test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the
     ['dark needs timeline text/bg', '#a8b3c2', '#191c21'],
     ['light needs head muted/bg', '#57606a', '#eff6ff'],
     ['dark needs head muted/bg', '#8b949e', '#1b2537'],
+    // v0.10.0 #40 UX-Fix-A: cleanup/legacy micro-text on their effective composited backgrounds.
+    ['light cleanup-strip running focus on accent-soft over delivered', '#1d4ed8', '#dee7f9'],
+    ['dark cleanup-strip running focus on accent-soft over delivered', '#93c5fd', '#1f2a3c'],
+    ['light wd-badge/status-chip secondary on raised', '#4b5563', '#ededee'],
+    ['dark wd-badge/status-chip secondary on raised', '#a8b3c2', '#282e37'],
   ]
   for (const [name, fg, bg] of cases) {
     assert.ok(contrast(fg, bg) >= 4.5, `${name} contrast ${contrast(fg, bg).toFixed(2)} must be >= 4.5`)
@@ -289,6 +294,11 @@ test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the
   assert.match(css, /\.session-pill\.is-active\s*\{[^}]*color:\s*var\(--tf-focus-text\)/)
   assert.match(css, /\.worker-more\s*\{[^}]*color:\s*var\(--tf-focus-text\)/)
   assert.match(css, /\.needs-context__more\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(css, /\.cleanup-strip\.is-running\s*\{[^}]*color:\s*var\(--tf-focus-text\)/)
+  assert.match(css, /\.wd-badge\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(css, /\.status-chip\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  // v0.10.0 #40 UX-Fix-A: leave the 44px FAB height clear below the last card (92px + 44px).
+  assert.match(css, /\.board-list\s*\{[^}]*padding:\s*12px 12px calc\(136px \+ env\(safe-area-inset-bottom\)\)/)
   // P2: the source-Bot segmented tab exposes the full bot name via title for narrow-screen truncation
   assert.match(js, /data-source="downstream" title="来源 Bot 原话（\$\{esc\(sourceBotName\)\}）"/)
 })

@@ -1,0 +1,93 @@
+{
+  "name": "task-flow-archived-notice",
+  "description": "task-flow v0.10.0 安全解耦归档温和提示（暗色 1440×900）：archived 卡片消费 cleanupIsolatedCount/cleanupArchivedNotice，展示「任务已归档；有 2 个底层窗口被系统锁死，已自动隔离至底层遗留清单」温和提示而非红字「清理异常」，可点击「查看遗留清单」打开巡检抽屉并自动展开底层遗留窗口分组；无溢出/无 console 报错、不泄漏路径/英文裸错。运行于 preview（scenario=archived-gentle）。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开看板（archived-gentle 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=archived-gentle&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待首屏渲染",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "归档卡片展示温和中文提示",
+      "action": "assert",
+      "expect": {
+        "visible": "任务已归档；有 2 个底层窗口被系统锁死，已自动隔离至底层遗留清单"
+      }
+    },
+    {
+      "name": "温和提示条以归档样式渲染",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-cleanup-kind=\"archived\"]"
+      }
+    },
+    {
+      "name": "提供查看遗留清单入口",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"open-legacy-windows\"]"
+      }
+    },
+    {
+      "name": "初态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "点击查看遗留清单",
+      "action": "click",
+      "target": "[data-action=\"open-legacy-windows\"]"
+    },
+    {
+      "name": "等待巡检抽屉打开",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "自动展开底层遗留窗口分组（aria-expanded=true）",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"toggle-legacy\"][aria-expanded=\"true\"]"
+      }
+    },
+    {
+      "name": "抽屉展示底层遗留窗口分组",
+      "action": "assert",
+      "expect": {
+        "visible": "底层遗留窗口（已隔离 · 暂停重试）"
+      }
+    },
+    {
+      "name": "抽屉展示对应遗留会话",
+      "action": "assert",
+      "expect": {
+        "visible": "宿主死请求会话"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "归档提示与抽屉无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}

@@ -1258,6 +1258,201 @@ test('botItems treats a real empty items array as known (not a failed fetch)', a
   assert.equal(cli.botItemsFailedBots?.()?.has('b1'), false, 'an empty array is a real answer, not a failure')
 })
 
+test('botItems follows nextCursor across pages and merges every item', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    const cursorAt = args.indexOf('--cursor')
+    if (cursorAt === -1) {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: {
+            items: [{ uid: 'i1', title: 'A', status: 'planned' }],
+            nextCursor: 'page-2',
+          },
+        }),
+      )
+    }
+    assert.equal(args[cursorAt + 1], 'page-2')
+    return ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          items: [{ uid: 'i2', title: 'B', status: 'in_progress' }],
+          nextCursor: null,
+        },
+      }),
+    )
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const items = await cli.botItems('b1')
+  assert.deepEqual(items.map((item) => item.uid), ['i1', 'i2'])
+  assert.equal(cli.botItemsFailedBots?.().has('b1'), false)
+  assert.deepEqual(calls[0]?.args, ['bot', 'item', 'list', '--bot', 'b1', '--all', '--json'])
+  assert.deepEqual(calls[1]?.args, [
+    'bot',
+    'item',
+    'list',
+    '--bot',
+    'b1',
+    '--all',
+    '--cursor',
+    'page-2',
+    '--json',
+  ])
+})
+
+test('botItems marks the bot failed when a later page fails or is unparsable', async () => {
+  const failedPage = fakeExec((_file, args) => {
+    if (!args.includes('--cursor')) {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: {
+            items: [{ uid: 'i1', title: 'A', status: 'planned' }],
+            nextCursor: 'page-2',
+          },
+        }),
+      )
+    }
+    return fail('page 2 exploded')
+  })
+  const cli = createOrcaCli({ execFile: failedPage.execFile, orcaCli: '/opt/orca' })
+  assert.deepEqual(await cli.botItems('b1'), [])
+  assert.equal(cli.botItemsFailedBots?.().has('b1'), true)
+  assert.deepEqual(cli.probeFailures().botItemsBots, ['b1'])
+
+  const malformedPage = fakeExec((_file, args) => {
+    if (!args.includes('--cursor')) {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: { items: [{ uid: 'i1', title: 'A', status: 'planned' }], nextCursor: 'page-2' },
+        }),
+      )
+    }
+    return ok(JSON.stringify({ ok: true, result: { items: 'nope' } }))
+  })
+  const cli2 = createOrcaCli({ execFile: malformedPage.execFile, orcaCli: '/opt/orca' })
+  assert.deepEqual(await cli2.botItems('b1'), [])
+  assert.equal(cli2.botItemsFailedBots?.().has('b1'), true)
+})
+
+test('botItemsForChat passes --chat and follows nextCursor without marking the global bot fetch failed', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    const cursorAt = args.indexOf('--cursor')
+    if (cursorAt === -1) {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: {
+            items: [{ uid: 'c1', title: 'C1', status: 'in_progress', chat: { id: 'chat-a' } }],
+            nextCursor: 'n2',
+          },
+        }),
+      )
+    }
+    assert.equal(args[cursorAt + 1], 'n2')
+    return ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          items: [{ uid: 'c2', title: 'C2', status: 'needs-you', chat: { id: 'chat-a' } }],
+        },
+      }),
+    )
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const result = await cli.botItemsForChat('b1', 'chat-a')
+  assert.equal(result.ok, true)
+  assert.equal(result.unknown, false)
+  assert.deepEqual(result.items.map((item) => item.uid), ['c1', 'c2'])
+  assert.deepEqual(calls[0]?.args, ['bot', 'item', 'list', '--bot', 'b1', '--chat', 'chat-a', '--json'])
+  assert.deepEqual(calls[1]?.args, [
+    'bot',
+    'item',
+    'list',
+    '--bot',
+    'b1',
+    '--chat',
+    'chat-a',
+    '--cursor',
+    'n2',
+    '--json',
+  ])
+  assert.equal(cli.botItemsFailedBots?.().has('b1'), false)
+})
+
+test('botItemsForChat returns unknown on a failed or unparsable page, never an empty success', async () => {
+  const { execFile } = fakeExec((_file, args) => {
+    if (!args.includes('--cursor')) {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: {
+            items: [{ uid: 'i1', title: 'A', status: 'planned' }],
+            nextCursor: 'page-2',
+          },
+        }),
+      )
+    }
+    return ok(JSON.stringify({ ok: true, result: { items: 'nope' } }))
+  })
+  const cli = createOrcaCli({ execFile })
+  const result = await cli.botItemsForChat('b1', 'chat-a')
+  assert.equal(result.ok, false)
+  assert.equal(result.unknown, true)
+  assert.deepEqual(result.items.map((item) => item.uid), ['i1'])
+
+  const failing = createOrcaCli({ execFile: fakeExec(() => fail('boom')).execFile })
+  const failed = await failing.botItemsForChat('b1', 'chat-a')
+  assert.equal(failed.ok, false)
+  assert.equal(failed.unknown, true)
+  assert.deepEqual(failed.items, [])
+})
+
+test('orchestrationInboxForChat queries one terminal and reports failures unknown', async () => {
+  const message = { id: 'm1', to_handle: 'orca_session_id:chat-a', read: 0 }
+  const { execFile, calls } = fakeExec(() =>
+    ok(JSON.stringify({ ok: true, result: { messages: [message] } })),
+  )
+  const cli = createOrcaCli({ execFile })
+  const result = await cli.orchestrationInboxForChat('chat-a')
+  assert.deepEqual(result, { ok: true, messages: [message], unknown: false })
+  assert.deepEqual(calls[0]?.args, [
+    'orchestration',
+    'inbox',
+    '--terminal',
+    'orca_session_id:chat-a',
+    '--limit',
+    '50',
+    '--full',
+    '--json',
+  ])
+  await cli.orchestrationInboxForChat('orca_session_id:chat-b', 7)
+  assert.deepEqual(calls[1]?.args, [
+    'orchestration',
+    'inbox',
+    '--terminal',
+    'orca_session_id:chat-b',
+    '--limit',
+    '7',
+    '--full',
+    '--json',
+  ])
+
+  const failing = createOrcaCli({ execFile: fakeExec(() => fail('boom')).execFile })
+  const failed = await failing.orchestrationInboxForChat('chat-a')
+  assert.equal(failed.ok, false)
+  assert.equal(failed.unknown, true)
+  assert.deepEqual(failed.messages, [])
+
+  const malformed = createOrcaCli({ execFile: fakeExec(() => ok('not json')).execFile })
+  const bad = await malformed.orchestrationInboxForChat('chat-a')
+  assert.equal(bad.ok, false)
+  assert.equal(bad.unknown, true)
+  assert.deepEqual(bad.messages, [])
+})
+
 test('the CLI concurrency limiter never runs more than MAX background processes at once', async () => {
   let active = 0
   let peak = 0

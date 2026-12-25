@@ -166,7 +166,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_close_downstream',
     description:
-      '核验目标下游会话 0 开放 Item、0 活跃 Worker、非 working 后调用 bot chats close，并把结构化绑定更新为 released。',
+      '复用统一只读就绪度核验目标下游会话：分页确认 0 开放 Item、0 待拍板 needs-you、0 活跃 Worker、无运行/等待中 Agent、无入站未读后调用 bot chats close，并把结构化绑定更新为 released；探针失败严格 fail-safe 拒绝，原因只输出脱敏中文。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

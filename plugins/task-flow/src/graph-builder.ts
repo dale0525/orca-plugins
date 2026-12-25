@@ -1,6 +1,7 @@
 // The relation tree and the five-lane state machine, as pure functions over probe rows. Nothing
 // here touches the file system, the network or a clock it was not handed, so every rule below is
 // directly testable.
+import { sanitizeReasonText } from './cleanup-policy.ts'
 import {
   LANES,
   CLOSED_ITEM_STATUSES,
@@ -9,7 +10,10 @@ import {
   type BindingRow,
   type BoardCard,
   type CardParticipant,
+  type CleanupProgress,
+  type CleanupProgressItem,
   type CleanupState,
+  CLEANUP_PROGRESS_ITEMS_LIMIT,
   type DriftAlert,
   type FlowCardNode,
   type FlowCardStatus,
@@ -924,15 +928,17 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
 
   if (facts.archived || closingOut || (facts.rootClosed && !facts.hasActiveDownstream)) {
     const subStatus =
-      facts.cleanupState === 'closing_out'
-        ? '收尾提交中'
-        : facts.cleanupState === 'cleaning'
-          ? '清理下游会话中'
-          : facts.cleanupState === 'reclaimed'
-            ? '已回收'
-            : facts.archived
-              ? '已归档'
-              : '会话已关闭'
+      facts.archived && facts.cleanupState === 'blocked'
+        ? '已归档'
+        : facts.cleanupState === 'closing_out'
+          ? '收尾提交中'
+          : facts.cleanupState === 'cleaning'
+            ? '清理下游会话中'
+            : facts.cleanupState === 'reclaimed'
+              ? '已回收'
+              : facts.archived
+                ? '已归档'
+                : '会话已关闭'
     return { lane: 'done', subStatus }
   }
 
@@ -975,6 +981,46 @@ export function decideLane(facts: LaneFacts): { lane: LaneId; subStatus: string 
     return { lane: 'needs_confirm', subStatus: DELIVERED_SUB_STATUS }
   }
   return { lane: 'in_progress', subStatus: LANE_SUB_STATUS.in_progress }
+}
+
+function cleanupProgressOf(
+  cleanup: NonNullable<StoredCardState['cleanup']> | undefined,
+): CleanupProgress | undefined {
+  if (!cleanup?.targets) return undefined
+  const records = Object.values(cleanup.targets)
+  if (records.length === 0) return undefined
+  const closed = records.filter((record) => record.state === 'closed').length
+  const quarantined = records.filter((record) => record.state === 'quarantined').length
+  const items: CleanupProgressItem[] = records.slice(0, CLEANUP_PROGRESS_ITEMS_LIMIT).map((record) => {
+    const state: CleanupProgressItem['state'] =
+      record.state === 'closed'
+        ? 'closed'
+        : record.state === 'quarantined'
+          ? 'quarantined'
+          : record.state === 'blocked_safety'
+            ? 'blocked'
+            : record.lastReasonKind === 'manual'
+              ? 'manual'
+              : record.lastReasonKind === 'looking'
+                ? 'looking'
+                : 'pending'
+    return {
+      chatId: record.chatId,
+      ...(record.botName ? { botName: record.botName } : {}),
+      ...(record.title ? { title: record.title } : {}),
+      state,
+      ...(record.lastReasonText
+        ? { reasonText: sanitizeReasonText(record.lastReasonText, record.chatId) }
+        : {}),
+      retryable: record.state !== 'closed' && record.state !== 'quarantined',
+    }
+  })
+  return {
+    total: records.length,
+    closed,
+    pending: records.length - closed - quarantined,
+    items,
+  }
 }
 
 export type FocusInput = {
@@ -2341,7 +2387,10 @@ export function buildGraph(input: GraphInput): GraphResult {
         (rootChat?.lastSaid ? cleanReplyText(rootChat.lastSaid) : '') ||
         cleanDisplayTitle(node.chatTitle)
     } else if (lane === 'done') {
-      activityText = subStatus || cleanDisplayTitle(node.chatTitle)
+      activityText =
+        stored.cleanup?.archivedNotice?.trim() ||
+        subStatus ||
+        cleanDisplayTitle(node.chatTitle)
     } else {
       const working = participants.filter(
         (entry) => entry.status === 'working' || (entry.activeWorkerCount > 0 && entry.status !== 'done'),
@@ -2419,6 +2468,17 @@ export function buildGraph(input: GraphInput): GraphResult {
         : {}),
       ...(stored.cleanup?.orchestratorCloseNote
         ? { cleanupOrchestratorNote: stored.cleanup.orchestratorCloseNote }
+        : {}),
+      ...(cleanupProgressOf(stored.cleanup)
+        ? { cleanupProgress: cleanupProgressOf(stored.cleanup) }
+        : {}),
+      ...(() => {
+        const isolated = stored.cleanup?.isolatedCount ??
+          Object.values(stored.cleanup?.targets ?? {}).filter((record) => record.state === 'quarantined').length
+        return isolated > 0 ? { cleanupIsolatedCount: isolated } : {}
+      })(),
+      ...(stored.cleanup?.archivedNotice
+        ? { cleanupArchivedNotice: sanitizeReasonText(stored.cleanup.archivedNotice) }
         : {}),
       driftAlerts,
       archived: stored.archivedAt !== undefined,
