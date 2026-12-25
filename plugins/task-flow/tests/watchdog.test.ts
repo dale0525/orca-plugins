@@ -4953,6 +4953,31 @@ test('legacyRecordFromPausedAlert maps reason, sanitises text, and fills timesta
   )
 })
 
+test('legacyRecordFromPausedAlert fills botId from the injected resolver and leaves it absent without one', () => {
+  const alert = pausedOrphanAlert()
+  let paused: WatchdogState[string] = {
+    signature: watchdogSignature(alert),
+    kind: alert.kind,
+    lastDispatchedAt: NOW - MINUTE,
+  }
+  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW - 2)
+  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW - 1)
+  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW)
+
+  const withBot = legacyRecordFromPausedAlert(alert, paused, NOW, (chatId, botName) => {
+    assert.equal(chatId, 'chat-orphan')
+    assert.equal(botName, 'PM')
+    return 'bot-pm'
+  })
+  assert.equal(withBot?.botId, 'bot-pm', 'the resolved owner is persisted on the legacy record')
+
+  const noBot = legacyRecordFromPausedAlert(alert, paused, NOW, () => null)
+  assert.equal(noBot !== null && 'botId' in noBot, false, 'an unresolved owner stays absent, never an empty string')
+  // Backward compatible: the pre-v0.10.1 three-argument call still yields a record with no botId.
+  const bare = legacyRecordFromPausedAlert(alert, paused, NOW)
+  assert.equal(bare !== null && 'botId' in bare, false)
+})
+
 test('a paused orphan alert emits no auto_close_chat and never counts in watchdog red-dot totals', () => {
   const alert = pausedOrphanAlert()
   const state: WatchdogState = {

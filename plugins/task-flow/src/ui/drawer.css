@@ -626,6 +626,16 @@ html.dark .tf-watchdog-pill--info:hover {
   line-height: 16px;
 }
 
+/* One-line cleanup tip above the legacy cards: jump first, then delete from the desktop context menu. */
+.tf-legacy-group__hint {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--tf-border);
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .tf-legacy-group__footer {
   display: flex;
   align-items: center;

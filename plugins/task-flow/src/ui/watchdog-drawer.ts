@@ -25,8 +25,9 @@ export type WatchdogDrawerHost = {
   onLockChange?(): void
   /** Called with the fresh view after every action, so the top bar's pill stays in step. */
   onWatchdog(view: WatchdogView): void
-  /** Reveal the chat or the worktree an alert is about. */
-  onJump(target: { chatId?: string; worktreePath?: string }): void
+  /** Reveal the chat or the worktree an alert is about. A legacy window passes its owning `botId` so
+   *  the jump targets the exact Bot instead of falling back to the orchestrator. */
+  onJump(target: { chatId?: string; botId?: string; worktreePath?: string }): void
   /**
    * Bottom-floating status line, optionally with one action button (the 5s「撤销」toast). The host
    * wires this to the board's existing toast so the drawer never grows a second toast of its own.
@@ -109,6 +110,7 @@ export function watchdogDrawerSignature(input: {
       windows: (input.legacyWindows ?? []).map((item) => [
         item.chatId,
         item.botName,
+        item.botId ?? '',
         item.sessionTitle ?? '',
         item.reasonKind,
         item.reasonText,
@@ -138,6 +140,7 @@ function legacyCardHtml(
   const reasonText = override || row.reasonText
   const busy = busyIds.has(row.chatId)
   const botLine = row.botName && row.botName !== row.title ? `Bot：${row.botName}` : '底层遗留会话'
+  const jumpBotAttr = item.botId ? ` data-bot-id="${escapeHtml(item.botId)}"` : ''
   return `<article class="tf-wd-card tf-wd-card--info tf-legacy-card" data-chat-id="${escapeHtml(row.chatId)}">
     <div class="tf-wd-card__head">
       <span class="tf-dot tf-dot--8 tf-dot--idle"></span>
@@ -149,6 +152,7 @@ function legacyCardHtml(
     <div class="tf-wd-card__foot">
       <span class="tf-label-sm tf-muted">${item.source === 'watchdog' ? '来源：巡检止损' : '来源：收尾隔离'}</span>
       <div class="tf-wd-card__actions">
+        <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="legacy-jump" data-chat-id="${escapeHtml(row.chatId)}"${jumpBotAttr}>跳转定位</button>
         <button class="tf-secondary-btn tf-wd-card__btn" type="button" data-action="legacy-retry" data-chat-id="${escapeHtml(row.chatId)}"${busy ? ' disabled' : ''}>${busy ? '重测中…' : '重测关闭'}</button>
         <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="legacy-ignore" data-chat-id="${escapeHtml(row.chatId)}"${busy ? ' disabled' : ''}>忽略</button>
       </div>
@@ -347,6 +351,7 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
               <span class="tf-legacy-group__caret" aria-hidden="true">${icon(legacyExpanded ? 'chevron-down' : 'chevron-right', 14)}</span>
             </button>
             <div class="tf-wd-group__body" id="tf-legacy-group-body"${legacyExpanded ? '' : ' hidden'}>
+              <p class="tf-legacy-group__hint">跳转后可在桌面右键该对话选择「删除对话」彻底清理</p>
               ${
                 legacyActive.length > 0
                   ? legacyActive
@@ -817,6 +822,11 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     }
     if (action === 'legacy-retry') {
       void retryLegacy(chatId)
+      return
+    }
+    if (action === 'legacy-jump') {
+      const botId = target.dataset.botId ?? ''
+      host.onJump({ chatId, ...(botId ? { botId } : {}) })
       return
     }
     if (action === 'legacy-ignore') {

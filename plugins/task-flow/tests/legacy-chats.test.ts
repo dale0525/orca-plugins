@@ -208,3 +208,25 @@ test('ignoredLegacyChatIds lists only currently ignored chat ids in store order'
   assert.deepEqual(ignoredLegacyChatIds(restored), ['chat-a', 'chat-c'])
   assert.deepEqual(ignoredLegacyChatIds({}), [])
 })
+
+test('legacy chat botId is optional: preserved when present, projected to the item, absent on old records', () => {
+  const store: LegacyChatStore = {
+    'chat-with-bot': record({ chatId: 'chat-with-bot', botId: 'bot-pm' }),
+    'chat-old': record({ chatId: 'chat-old' }),
+  }
+  const cleaned = sanitizeLegacyChatStore(store)
+  assert.equal(cleaned['chat-with-bot']?.botId, 'bot-pm', 'sanitisation keeps a real botId')
+  assert.equal('botId' in (cleaned['chat-old'] ?? {}), false, 'a record written before v0.10.1 has no botId')
+
+  const windows = toLegacyWindows(store)
+  assert.equal(windows.find((item) => item.chatId === 'chat-with-bot')?.botId, 'bot-pm')
+  assert.equal(
+    'botId' in (windows.find((item) => item.chatId === 'chat-old') ?? {}),
+    false,
+    'an unknown bot stays absent instead of a fabricated empty string',
+  )
+
+  // A blank/whitespace botId is dropped, never persisted as a bogus owner.
+  const dirty = sanitizeLegacyChatStore({ 'chat-dirty-bot': record({ chatId: 'chat-dirty-bot', botId: '   ' }) })
+  assert.equal('botId' in (dirty['chat-dirty-bot'] ?? {}), false)
+})

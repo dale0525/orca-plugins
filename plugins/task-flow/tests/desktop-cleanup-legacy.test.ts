@@ -193,6 +193,92 @@ test('watchdog drawer renders the collapsed legacy group with Chinese reason and
   }
 })
 
+test('legacy card offers a「跳转定位」button that jumps to the window with its owning bot', () => {
+  const previousDocument = globalThis.document
+  const previousHTMLElement = globalThis.HTMLElement
+  let html = ''
+  const classes = new Set<string>()
+  const panel = { focus: () => undefined }
+  let clickHandler: ((event: unknown) => void) | null = null
+  const jumps: { chatId?: string; botId?: string; worktreePath?: string }[] = []
+  const root = {
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(value: string) {
+      html = value
+    },
+    classList: {
+      add: (name: string) => classes.add(name),
+      remove: (name: string) => classes.delete(name),
+      toggle: (name: string, on?: boolean) =>
+        on === undefined
+          ? classes.has(name)
+            ? classes.delete(name)
+            : classes.add(name)
+          : on
+            ? classes.add(name)
+            : classes.delete(name),
+      contains: (name: string) => classes.has(name),
+    },
+    addEventListener: (type: string, handler: (event: unknown) => void) => {
+      if (type === 'click') clickHandler = handler
+    },
+    querySelector: (selector: string) => (selector === '.tf-drawer' ? panel : null),
+    querySelectorAll: () => [],
+  }
+  ;(globalThis as { document?: unknown }).document = { addEventListener: () => undefined, activeElement: null }
+  ;(globalThis as { HTMLElement?: unknown }).HTMLElement = class {}
+  try {
+    const watchdog: WatchdogView = {
+      enabled: true,
+      lastScanAt: 1_000_000,
+      alerts: [],
+      counts: { total: 0, critical: 0, warning: 0, info: 0 },
+    }
+    const snapshot = {
+      settings: { orchestratorBot: '' },
+      bots: [],
+      watchdog,
+      legacyWindows: [
+        {
+          chatId: 'chat-legacy-dead',
+          botName: '接口工程师',
+          botId: 'bot-api',
+          sessionTitle: '收尾死请求会话',
+          reasonKind: 'platform_locked',
+          reasonText: '该窗口被宿主系统锁死',
+          source: 'cleanup',
+          detectedAt: 1_000_000,
+        },
+      ],
+      legacyIgnoredChatIds: [],
+    } as unknown as Snapshot
+    const drawer = mountWatchdogDrawer(root as unknown as HTMLElement, {
+      snapshot: () => snapshot,
+      onWatchdog: () => undefined,
+      onJump: (target) => jumps.push(target),
+    })
+    drawer.open(undefined, { expandLegacy: true })
+    assert.match(html, /data-action="legacy-jump"/)
+    assert.match(html, /data-bot-id="bot-api"/, 'the button carries the owning bot id from the item')
+    assert.match(html, /class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="legacy-jump"/, 'reuses the alert card jump button style')
+    assert.match(html, /跳转定位/)
+    assert.match(html, /跳转后可在桌面右键该对话选择「删除对话」彻底清理/)
+    assert.ok(clickHandler, 'the drawer registers a click handler')
+    clickHandler!({
+      target: {
+        closest: () => ({ dataset: { action: 'legacy-jump', chatId: 'chat-legacy-dead', botId: 'bot-api' } }),
+      },
+    })
+    assert.deepEqual(jumps, [{ chatId: 'chat-legacy-dead', botId: 'bot-api' }])
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = previousDocument
+    ;(globalThis as { HTMLElement?: unknown }).HTMLElement = previousHTMLElement
+  }
+})
+
 test('desktop drawer source uses the frozen legacy RPC contract and semantic styles', () => {
   assert.match(drawerSource, /LEGACY_CHAT_RPC_METHODS\.retry/)
   assert.match(drawerSource, /LEGACY_CHAT_RPC_METHODS\.ignore/)
@@ -202,7 +288,11 @@ test('desktop drawer source uses the frozen legacy RPC contract and semantic sty
   assert.match(drawerSource, /底层遗留窗口（已隔离 · 暂停重试）/)
   assert.match(drawerSource, /data-action="legacy-retry"/)
   assert.match(drawerSource, /data-action="legacy-ignore"/)
+  assert.match(drawerSource, /data-action="legacy-jump"/)
   assert.match(drawerSource, /data-action="restore-legacy-ignored"/)
+  // The jump answer is awaited and a failed open surfaces a Chinese toast (no silent discard).
+  assert.match(editorSource, /const answer = await orca\.plugin\.request\('taskflow\.openNode'/)
+  assert.match(editorSource, /if \(!answer\.ok\) showToast\(answer\.message/)
   assert.match(drawerCss, /overflow-wrap:\s*anywhere/)
   assert.match(editorCss, /overflow-wrap:\s*anywhere/)
   assert.doesNotMatch(drawerCss, /backdrop-filter\s*:/)
@@ -230,6 +320,8 @@ test('desktop cleanup-partial chips and reasons clear WCAG AA (>=4.5) in both th
     ['dark cleanup-item reason on nested accent-soft', '#a8b3c2', '#243658'],
     ['light neutral tf-chip secondary on raised', '#4b5563', '#ededee'],
     ['light cleanup-item reason on nested accent-soft', '#4b5563', '#cedcfa'],
+    ['dark legacy jump ghost on info lane (preview tokens)', '#8b949e', '#13171f'],
+    ['light legacy jump ghost on info lane (preview tokens)', '#57606a', '#f4f6f9'],
   ]
   for (const [name, fg, bg] of pairs) {
     assert.ok(contrast(fg, bg) >= 4.5, `${name} contrast ${contrast(fg, bg).toFixed(2)} must be >= 4.5`)

@@ -1940,6 +1940,8 @@ export type LegacyChatSource = 'cleanup' | 'watchdog'
 export type LegacyChatRecord = {
   chatId: string
   botName: string
+  /** Owning Bot id, when known at construction; absent on legacy records written before v0.10.1. */
+  botId?: string
   sessionTitle?: string
   reasonKind: LegacyChatReasonKind
   reasonText: string
@@ -1955,6 +1957,8 @@ export type LegacyChatRecord = {
 export type LegacyWindowItem = {
   chatId: string
   botName: string
+  /** Owning Bot id, so a jump can target the exact Bot instead of falling back to the orchestrator. */
+  botId?: string
   sessionTitle?: string
   reasonKind: LegacyChatReasonKind
   reasonText: string

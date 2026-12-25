@@ -375,6 +375,7 @@ export function legacyRecordFromPausedAlert(
   alert: WatchdogAlert,
   state: WatchdogAlertState,
   now: number,
+  resolveBotId?: (chatId: string, botName: string) => string | null,
 ): LegacyChatRecord | null {
   if (!isLegacyPausedAlert(state)) return null
   if (alert.subKind !== 'orphan_downstream_chat') return null
@@ -416,6 +417,8 @@ export function legacyRecordFromPausedAlert(
     quarantinedAt,
   }
   if (rootCardId !== '') record.rootCardId = rootCardId
+  const resolvedBotId = resolveBotId?.(chatId, botName) ?? null
+  if (resolvedBotId) record.botId = resolvedBotId
   return record
 }
 

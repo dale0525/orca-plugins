@@ -1,6 +1,6 @@
 {
   "name": "task-flow-legacy-only-light",
-  "description": "task-flow v0.10.0 legacy-only 场景（亮色 1280×800）：0 条普通 Watchdog 告警（counts.total=0、alerts 为空）仅剩 2 条未忽略底层遗留窗口时，顶栏显示低噪中性「巡检 · 遗留」入口（无红/黄点、不计入普通巡检计数）；点击入口打开巡检抽屉，展示「暂无异常」与底层遗留窗口分组，展开后可见 2 条遗留项的会话名/Bot 名/中文原因及「重测关闭」「忽略」动作；无横向溢出、无 console 报错。运行于 preview（scenario=legacy-only）。",
+  "description": "task-flow v0.10.0 legacy-only 场景（亮色 1280×800）：0 条普通 Watchdog 告警（counts.total=0、alerts 为空）仅剩 2 条未忽略底层遗留窗口时，顶栏显示低噪中性「巡检 · 遗留」入口（无红/黄点、不计入普通巡检计数）；点击入口打开巡检抽屉，展示「暂无异常」与底层遗留窗口分组，展开后可见 2 条遗留项的会话名/Bot 名/中文原因及「跳转定位」「重测关闭」「忽略」动作；跳转定位携带所属 Bot 精准命中，分组顶部提示可右键「删除对话」彻底清理；无横向溢出、无 console 报错。运行于 preview（scenario=legacy-only）。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "light",
@@ -175,6 +175,20 @@
         "visible": "[data-action=\"legacy-ignore\"][data-chat-id=\"chat-legacy-manual\"]"
       },
       "screenshot": "viewport"
+    },
+    {
+      "name": "遗留项提供「跳转定位」动作且携带所属 Bot",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-jump\"][data-chat-id=\"chat-legacy-dead\"][data-bot-id=\"bot-api\"]"
+      }
+    },
+    {
+      "name": "分组提示可右键「删除对话」彻底清理",
+      "action": "assert",
+      "expect": {
+        "visible": "跳转后可在桌面右键该对话选择「删除对话」彻底清理"
+      }
     },
     {
       "name": "展开态无横向溢出与 console 报错",

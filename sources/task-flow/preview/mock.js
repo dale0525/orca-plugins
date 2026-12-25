@@ -1399,6 +1399,7 @@
       {
         chatId: 'chat-legacy-dead',
         botName: '接口工程师',
+        botId: 'bot-api',
         sessionTitle: '收尾死请求会话',
         reasonKind: 'platform_locked',
         reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
@@ -1409,6 +1410,7 @@
       {
         chatId: 'chat-legacy-manual',
         botName: 'Coordinator Bot',
+        botId: 'bot-pm',
         sessionTitle: 'Home 对话残留窗口',
         reasonKind: 'manual',
         reasonText: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
@@ -1420,6 +1422,7 @@
       legacyWindows.push({
         chatId: 'chat-legacy-ignored',
         botName: 'UX Bot',
+        botId: 'bot-ux',
         sessionTitle: '已忽略的残留窗口',
         reasonKind: 'blocked',
         reasonText: '仍有未关闭 Item',
@@ -1458,6 +1461,7 @@
     legacyWindows.push({
       chatId: 'chat-archived-dead',
       botName: '接口工程师',
+      botId: 'bot-api',
       sessionTitle: '宿主死请求会话',
       reasonKind: 'platform_locked',
       reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',

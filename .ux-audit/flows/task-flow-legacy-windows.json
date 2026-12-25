@@ -1,6 +1,6 @@
 {
   "name": "task-flow-legacy-windows",
-  "description": "task-flow v0.10.0 巡检抽屉底层遗留窗口（暗色 1440×900）：低噪折叠区「底层遗留窗口（已隔离 · 暂停重试）」默认折叠、aria-expanded/aria-controls 可展开，展示会话标题/Bot 名/中文原因，提供「重测关闭」「忽略」「已忽略 N 条 · 恢复查看」；重测成功移除、忽略乐观隐藏、恢复查看回显；不计入顶栏巡检红点；无溢出/无 console 报错。运行于 preview（scenario=legacy-isolated&open=watchdog）。",
+  "description": "task-flow v0.10.0 巡检抽屉底层遗留窗口（暗色 1440×900）：低噪折叠区「底层遗留窗口（已隔离 · 暂停重试）」默认折叠、aria-expanded/aria-controls 可展开，展示会话标题/Bot 名/中文原因，提供「跳转定位」「重测关闭」「忽略」「已忽略 N 条 · 恢复查看」；跳转定位携带所属 Bot 精准命中，分组顶部提示可右键「删除对话」彻底清理；重测成功移除、忽略乐观隐藏、恢复查看回显；不计入顶栏巡检红点；无溢出/无 console 报错。运行于 preview（scenario=legacy-isolated&open=watchdog）。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "dark",
@@ -85,6 +85,20 @@
       "action": "assert",
       "expect": {
         "visible": "[data-action=\"legacy-ignore\"]"
+      }
+    },
+    {
+      "name": "新增「跳转定位」按钮且携带所属 Bot",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-jump\"][data-chat-id=\"chat-legacy-dead\"][data-bot-id=\"bot-api\"]"
+      }
+    },
+    {
+      "name": "分组提示可右键「删除对话」彻底清理",
+      "action": "assert",
+      "expect": {
+        "visible": "跳转后可在桌面右键该对话选择「删除对话」彻底清理"
       }
     },
     {

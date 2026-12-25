@@ -66,6 +66,7 @@ function normalizeRecord(
   const resolvedQuarantinedAt = quarantinedAt ?? lastAttemptAt
   const ignoredAt = stampOf(raw.ignoredAt)
   const botName = textOf(raw.botName) || DEFAULT_BOT_NAME
+  const botId = textOf(raw.botId)
   const sessionTitle = textOf(raw.sessionTitle)
   const rootCardId = textOf(raw.rootCardId)
   const rawReason = typeof raw.reasonText === 'string' ? raw.reasonText : ''
@@ -79,6 +80,7 @@ function normalizeRecord(
     lastAttemptAt,
     quarantinedAt: resolvedQuarantinedAt,
   }
+  if (botId !== '') record.botId = botId
   if (sessionTitle !== '') record.sessionTitle = sessionTitle
   if (rootCardId !== '') record.rootCardId = rootCardId
   if (ignoredAt !== null) record.ignoredAt = ignoredAt
@@ -152,6 +154,7 @@ export function toLegacyWindows(store: LegacyChatStore): LegacyWindowItem[] {
       detectedAt: record.quarantinedAt,
       ignored: record.ignoredAt !== undefined,
     }
+    if (record.botId) item.botId = record.botId
     if (record.sessionTitle) item.sessionTitle = record.sessionTitle
     if (record.rootCardId) item.rootCardId = record.rootCardId
     return item

@@ -3357,6 +3357,29 @@ test('opening a chat without a bot id still names the configured orchestrator bo
   }
 })
 
+test('opening a legacy chat absent from every tree resolves its owning bot from the live chat read', async () => {
+  const target = state()
+  // A quarantined legacy window lives only in the live `bot chats` read, never in a rebuilt card tree.
+  target.chatsByBot['bot-closeout'] = [
+    { id: 'chat-legacy-orphan', title: '底层遗留会话', lastActivityAt: NOW - 3000, home: false, closed: false },
+  ]
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    // A configured orchestrator exists, so a missing bot id would wrongly fall back to it.
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const answer = await worker.request('taskflow.openNode', { chatId: 'chat-legacy-orphan' })
+    assert.equal(answer.ok, true)
+    assert.deepEqual(
+      target.opened,
+      [{ botId: 'bot-closeout', chatId: 'chat-legacy-orphan' }],
+      'the live chat read names the owning bot instead of the configured orchestrator',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('an unbind in flight never overwrites a card a person dragged back out', async () => {
   const target = state()
   settleDownstreamWorker(target)
@@ -9918,6 +9941,11 @@ test('#40 安全解耦归档置 archivedAt/isolatedCount/notice 并写入底层�
     assert.doesNotMatch(card?.cleanupArchivedNotice ?? '', /chat-pm/)
     assert.equal(snapshot.legacyWindows?.length, 1)
     assert.equal(snapshot.legacyWindows?.[0]?.chatId, 'chat-pm')
+    assert.equal(
+      snapshot.legacyWindows?.[0]?.botId,
+      'bot-pm',
+      '收尾隔离构造期用 botIdForChat(chatId) ?? resolveBot(bots,botName)?.id 填出所属 Bot',
+    )
     assert.match(snapshot.legacyWindows?.[0]?.reasonText ?? '', /需人工处理/)
   } finally {
     await worker.deactivate()

@@ -6230,9 +6230,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const item of advanced.isolatedItems) {
         if (stored.legacyChats?.[item.chatId]) continue
         const targetRecord = advanced.targets[item.chatId]
+        const itemBotName = item.botName || botNameForChat(item.chatId) || '未知 Bot'
+        const itemBotId =
+          botIdForChat(item.chatId) ?? resolveBot(snapshot.bots, itemBotName)?.id ?? null
         legacyRecords.push({
           chatId: item.chatId,
-          botName: item.botName || botNameForChat(item.chatId) || '未知 Bot',
+          botName: itemBotName,
+          ...(itemBotId ? { botId: itemBotId } : {}),
           ...(item.title ? { sessionTitle: item.title } : {}),
           reasonKind: item.reasonKind,
           reasonText: sanitizeReasonText(item.reasonText, item.chatId),
@@ -8050,7 +8054,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const nextEntry = recordHardRefusalForAlert(base, signature, now())
         plan.state[alertId] = nextEntry
         if (isLegacyPausedAlert(nextEntry) && prior) {
-          const record = legacyRecordFromPausedAlert(prior, nextEntry, now())
+          const record = legacyRecordFromPausedAlert(prior, nextEntry, now(), (chatId, botName) =>
+            botIdForChat(chatId) ?? resolveBot(lastSnapshot?.bots ?? [], botName)?.id ?? null,
+          )
           if (record) legacyRecords.push(record)
         }
       }
@@ -10222,10 +10228,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           (candidate) => normalizeSessionId(candidate.focusTarget.chatId) === wanted,
         )
       : undefined
-    // A chat the last graph knows still names its owning bot; otherwise the configured orchestrator
-    // is the only safe fallback. Without a bot, `bot chats open` cannot disambiguate a bare chat id.
-    // The bot list comes from the last snapshot, never from a fresh refresh: a jump must answer at
-    // once instead of waiting on a full graph rebuild.
+    // Fallback order owner pinned: an explicit botId first, then the live chat read (`botIdForChat`, so
+    // an already-quarantined legacy window still resolves to its real Bot), then the last graph tree, then
+    // the configured orchestrator. Without a bot, `bot chats open` cannot disambiguate a bare chat id.
+    // The bot list comes from the last snapshot, never from a fresh refresh: a jump must answer at once
+    // instead of waiting on a full graph rebuild.
     const knownBotId =
       (wanted
         ? [...lastTrees.values()]
@@ -10236,7 +10243,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       settings.orchestratorBot.trim().length > 0
         ? resolveBot(lastSnapshot?.bots ?? [], settings.orchestratorBot)
         : null
-    const fallbackBotId = input.botId ?? knownBotId ?? configuredBot?.id ?? null
+    const fallbackBotId = input.botId ?? botIdForChat(input.chatId) ?? knownBotId ?? configuredBot?.id ?? null
     const target: FocusTarget = cached?.focusTarget ?? {
       kind: 'chat',
       chatId: input.chatId,
@@ -10250,7 +10257,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       selectedChatId = input.chatId
       manualHighlightNodeId = null
     }
-    return { ok, message: ok ? '已打开会话' : '打开会话失败，请查看 orca plugin logs' }
+    return { ok, message: ok ? '已打开会话' : '打开会话失败：该会话可能已关闭或所属 Bot 已删除，请刷新后重试' }
   }))
 
   /** Reveals a flow card's conversation in the middle bar, following the same cascade for both a bot

@@ -239,8 +239,22 @@ const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
     if (snapshot) snapshot = { ...snapshot, watchdog }
     renderWatchdogPill()
   },
-  onJump: ({ chatId }) => {
-    if (chatId) void orca.plugin.request('taskflow.openNode', { chatId, ...(botIdForChat(chatId) ? { botId: botIdForChat(chatId) } : {}) })
+  onJump: ({ chatId, botId }) => {
+    if (!chatId) return
+    const targetBotId = botId ?? botIdForChat(chatId)
+    // A jump can fail when the chat is gone or its Bot was deleted: await the answer and surface the
+    // backend's already-Chinese failure message, staying silent on success (the chat simply opens).
+    void (async () => {
+      try {
+        const answer = await orca.plugin.request('taskflow.openNode', {
+          chatId,
+          ...(targetBotId ? { botId: targetBotId } : {}),
+        })
+        if (!answer.ok) showToast(answer.message || '打开会话失败，请刷新后重试')
+      } catch {
+        showToast('打开会话失败：会话可能已不存在或所属 Bot 已删除，请稍后重试')
+      }
+    })()
   },
   onToast: (message, action, ms) => {
     if (action) showActionToast(message, action.label, action.onClick, ms ?? 5000)
