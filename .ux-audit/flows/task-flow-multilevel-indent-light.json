@@ -1,0 +1,107 @@
+{
+  "name": "task-flow-multilevel-indent-light",
+  "description": "#44 桌面亮色 1440：?theme=light&scenario=multilevel-delegation 多级下游 Bot 缩进。校验父→子前序 1/2/3/4、一级无额外缩进与引导线、depth2/depth3 逐级 15px 递进（tf-branch--d2 / tf-branch--d3 类、::before 引导线）、depth4 按 3 级封顶（四级行 data-depth=3 与三级同级 = 兄弟链 1+2+3+3）、0 横向溢出，并展开一级直属 Worker。",
+  "targetType": "web",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开多级委派看板（multilevel-delegation, 1440 亮色）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=multilevel-delegation&width=1440",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"]" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待看板渲染",
+      "action": "wait",
+      "ms": 1100,
+      "screenshot": "none"
+    },
+    {
+      "name": "一级协调分支（depth=1）渲染",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-depth=\"1\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "二级实施分支（depth=2）渲染",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-depth=\"2\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "三级验收分支（depth=3）渲染",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-depth=\"3\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "一级保持原有排版：无 d2/d3 缩进类",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-depth=\"1\"]:not(.tf-branch--d2):not(.tf-branch--d3)" },
+      "screenshot": "none"
+    },
+    {
+      "name": "二级递进：带 tf-branch--d2 缩进类（15px）",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch.tf-branch--d2[data-depth=\"2\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "三级递进：带 tf-branch--d3 缩进类（再 15px）",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch.tf-branch--d3[data-depth=\"3\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "父子紧邻顺序且 depth4 封顶：兄弟链 1→2→3→3（四级 data-depth=3）",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-depth=\"1\"] + .tf-branch[data-depth=\"2\"] + .tf-branch[data-depth=\"3\"] + .tf-branch[data-depth=\"3\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "四级观察行（封顶渲染）文案存在",
+      "action": "assert",
+      "expect": { "text": "四级观察" },
+      "screenshot": "none"
+    },
+    {
+      "name": "干净多级树探针：对比度/溢出/截断/重叠 0",
+      "action": "assert",
+      "probe": ["contrast", "overflow", "truncation", "overlap"],
+      "screenshot": "none"
+    },
+    {
+      "name": "展开一级协调的直属 Worker",
+      "action": "click",
+      "target": ".tf-card[data-card-id=\"chat-multilevel\"] [data-action=\"toggle-branch\"][data-chat-id=\"chat-ml-l1\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待分支展开",
+      "action": "wait",
+      "ms": 350,
+      "screenshot": "none"
+    },
+    {
+      "name": "一级分支渲染直属 Worker 行",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-chat-id=\"chat-ml-l1\"] .tf-branch__worker" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "直属 Worker「整理多级委派契约」可见",
+      "action": "assert",
+      "expect": { "text": "整理多级委派契约" },
+      "screenshot": "none"
+    },
+    {
+      "name": "直属 Worker 有直达按钮",
+      "action": "assert",
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-multilevel\"] .tf-branch[data-chat-id=\"chat-ml-l1\"] .tf-branch__worker-jump[data-action=\"open-worker\"]" },
+      "screenshot": "none"
+    }
+  ]
+}
