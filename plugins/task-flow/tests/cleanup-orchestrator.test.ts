@@ -2116,3 +2116,25 @@ test('delegate closeout (with a worktree) releases finished parked workers too, 
   assert.ok(!rec.releases.includes('ctx-work'), 'the live worker is never released')
   assert.equal(result.cleanupState, 'closing_out')
 })
+
+test('a retained release of a plain settled worker is not abandoned: narrowing to finishedParked only', async () => {
+  // A settled worker that is NOT `finishedParked` (has a terminalId, already done) — a retained
+  // release must stay a warning, never escalate to worker-abandon (that would be out of scope).
+  const built = tree({ pm: { workers: [worker('ctx-settled', { active: false, state: 'done' })] } })
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: built, gitProbes: {} })
+  const rec = recorder({ releaseOk: () => false })
+  const result = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'auto_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: null,
+    fallbackChat: null,
+    io: rec.io,
+  })
+  assert.deepEqual(rec.releases, ['ctx-settled'], 'the settled worker is still released')
+  assert.deepEqual(rec.abandons, [], 'a non-finishedParked worker is never fenced via abandon')
+  assert.ok(
+    result.warnings.some((warning) => warning.includes('ctx-settled') && warning.includes('释放')),
+    'a retained release of a plain settled worker only warns',
+  )
+})

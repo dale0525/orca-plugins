@@ -6194,6 +6194,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const reused = new Set<string>()
     for (const worker of lastWorkers) {
       if (ownDispatches.has(worker.dispatchId)) continue
+      // A finished, parked worker (stage.activity === 'done') is not live: it must never mark another
+      // task's worktree as reused, or its own worktree would be wrongly excluded from cleanup.
+      if (isFinishedParkedWorker(worker)) continue
       if (normalizeWorkerState(worker.state) !== 'working') continue
       const path = workspacePathOf(worker.workspace)
       if (path && ownPaths.has(path)) reused.add(path)

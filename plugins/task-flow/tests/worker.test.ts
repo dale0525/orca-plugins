@@ -390,6 +390,9 @@ function fakeCli(target: FakeState): OrcaCli {
       }
       return true
     },
+    async abandonWorker() {
+      return true
+    },
     async releaseWorker(dispatchId) {
       target.releases.push(dispatchId)
       return clone(target.releaseResults[dispatchId] ?? { ok: true, state: 'released' as const })

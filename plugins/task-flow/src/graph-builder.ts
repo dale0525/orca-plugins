@@ -2069,6 +2069,9 @@ export function buildGraph(input: GraphInput): GraphResult {
   // runs in, so a worker in its own chat keeps that chat — and its card — alive after the tab hides.
   const liveWorkingDispatches = new Set<string>()
   for (const worker of input.workers ?? []) {
+    // A finished, parked worker (stage.activity === 'done') must not keep a root card visible: it is
+    // not live work, so it never makes its owning session an activeWorkerSession.
+    if (isFinishedParkedWorker(worker)) continue
     if (normalizeWorkerState(worker.state) !== 'working') continue
     if ((worker.liveness ?? 'live') !== 'live') continue
     liveWorkingDispatches.add(worker.dispatchId)

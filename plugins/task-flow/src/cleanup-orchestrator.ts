@@ -623,7 +623,9 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
     if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
   }
   for (const worker of plan.releases) {
-    const ok = await releaseOrAbandon(io, worker.dispatchId)
+    const ok = worker.finishedParked
+      ? await releaseOrAbandon(io, worker.dispatchId)
+      : await io.releaseWorker(worker.dispatchId)
     if (!ok) warnings.push(`释放 Worker ${worker.dispatchId} 失败`)
   }
 
