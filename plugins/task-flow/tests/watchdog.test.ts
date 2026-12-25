@@ -5,8 +5,12 @@ import {
   buildDelegationToOrchestrator,
   collectWatchdogInput,
   isHarmlessAbandonedResidual,
+  isLegacyPausedAlert,
+  legacyRecordFromPausedAlert,
+  ORPHAN_HARD_REFUSAL_LIMIT,
   planWatchdogActions,
   pruneWatchdogState,
+  recordHardRefusalForAlert,
   scanWatchdog,
   watchdogSignature,
   watchdogStateSignature,
@@ -4547,7 +4551,7 @@ test('each of the six safety guards keeps a detached chat out of the Reaper', ()
     {
       name: 'unread-mail',
       patch: {
-        inbox: [{ id: 'm', from_handle: 'orca_session_id:chat-orphan', to_handle: 'orca_session_id:chat-root', read: 0, created_at: new Date(NOW - 10 * MINUTE).toISOString() }],
+        inbox: [{ id: 'm', from_handle: 'orca_session_id:chat-root', to_handle: 'orca_session_id:chat-orphan', read: 0, created_at: new Date(NOW - 10 * MINUTE).toISOString() }],
       },
     },
     {
@@ -4838,4 +4842,268 @@ test('P1-R1: a Bot-owned active Worker we cannot pin to a chat skips only that B
     ['chat-other'],
     'only the owning Bot is skipped; other Bots still reap their orphans',
   )
+})
+
+/* ------------------------------------------------------------------ WP3: orphan stop-loss + unread direction */
+
+function pausedOrphanAlert(patch: Partial<WatchdogAlert> = {}): WatchdogAlert {
+  return viewAlert({
+    id: 'orphan_chat_or_item:orphan_downstream_chat:chat-orphan',
+    subKind: 'orphan_downstream_chat',
+    remediationMode: 'auto_close_chat',
+    targetChatId: 'chat-orphan',
+    targetBotName: 'PM',
+    targetBotId: 'bot-pm',
+    rootChatId: 'chat-root',
+    autoHandled: true,
+    ...patch,
+  })
+}
+
+test('3 consecutive same-reason hard refusals pause the orphan into the legacy list', () => {
+  const alert = pausedOrphanAlert()
+  const base: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: alert.kind,
+      lastDispatchedAt: NOW - 5 * MINUTE,
+    },
+  }
+  const before = clone(base)
+  const first = recordHardRefusalForAlert(base[alert.id]!, 'hard_platform', NOW - 2 * MINUTE)
+  assert.equal(first.hardRefusalCount, 1)
+  assert.equal(first.hardRefusalSignature, 'hard_platform')
+  assert.equal(isLegacyPausedAlert(first), false)
+  const second = recordHardRefusalForAlert(first, 'hard_platform', NOW - MINUTE)
+  assert.equal(second.hardRefusalCount, 2)
+  assert.equal(isLegacyPausedAlert(second), false)
+  const third = recordHardRefusalForAlert(second, 'hard_platform', NOW)
+  assert.equal(third.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+  assert.equal(third.legacyPausedAt, NOW)
+  assert.equal(isLegacyPausedAlert(third), true)
+  assert.deepEqual(base, before, 'the input state is never mutated')
+
+  // A different refusal reason resets the streak instead of carrying the old count over.
+  const switched = recordHardRefusalForAlert(second, 'manual', NOW)
+  assert.equal(switched.hardRefusalCount, 1)
+  assert.equal(switched.hardRefusalSignature, 'manual')
+  assert.equal(isLegacyPausedAlert(switched), false)
+})
+
+test('looking and transient busy refusals never accumulate hard-refusal strikes', () => {
+  const alert = pausedOrphanAlert()
+  let state = {
+    signature: watchdogSignature(alert),
+    kind: alert.kind,
+  } as WatchdogState[string]
+  for (const signature of ['looking', 'temporary', 'busy', 'refused:temporary']) {
+    for (let i = 0; i < 3; i += 1) {
+      state = recordHardRefusalForAlert(state, signature, NOW + i)
+    }
+    assert.equal(state.hardRefusalCount, undefined, `${signature} must not count as a hard refusal`)
+    assert.equal(isLegacyPausedAlert(state), false)
+  }
+})
+
+test('legacyRecordFromPausedAlert maps reason, sanitises text, and fills timestamps', () => {
+  const alert = pausedOrphanAlert()
+  const base: WatchdogState[string] = {
+    signature: watchdogSignature(alert),
+    kind: alert.kind,
+    lastDispatchedAt: NOW - 5 * MINUTE,
+  }
+  let paused = recordHardRefusalForAlert(base, 'refused:hard_platform', NOW - 2 * MINUTE)
+  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW - MINUTE)
+  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW)
+
+  const record = legacyRecordFromPausedAlert(alert, paused, NOW + MINUTE)
+  assert.ok(record)
+  assert.equal(record.chatId, 'chat-orphan')
+  assert.equal(record.botName, 'PM')
+  assert.equal(record.source, 'watchdog')
+  assert.equal(record.reasonKind, 'platform_locked')
+  assert.equal(record.quarantinedAt, NOW)
+  assert.equal(record.lastAttemptAt, NOW - 5 * MINUTE)
+  assert.equal(record.attempts, 3)
+  assert.equal(record.rootCardId, 'chat-root')
+  assert.match(record.reasonText, /[\u4e00-\u9fff]/)
+  assert.doesNotMatch(record.reasonText, /\/Applications|Command failed|chat-orphan|ENOENT/i)
+
+  // Raw English/path-bearing refusal signatures are still mapped to a pure-Chinese reason line.
+  let dirty: WatchdogState[string] = {
+    signature: watchdogSignature(alert),
+    kind: alert.kind,
+    lastDispatchedAt: NOW - MINUTE,
+  }
+  const dirtySig = 'refused:manual /Applications/Orca.app Command failed'
+  dirty = recordHardRefusalForAlert(dirty, dirtySig, NOW - 2)
+  dirty = recordHardRefusalForAlert(dirty, dirtySig, NOW - 1)
+  dirty = recordHardRefusalForAlert(dirty, dirtySig, NOW)
+  const dirtyRecord = legacyRecordFromPausedAlert(alert, dirty, NOW)
+  assert.ok(dirtyRecord)
+  assert.equal(dirtyRecord.reasonKind, 'manual')
+  assert.match(dirtyRecord.reasonText, /[\u4e00-\u9fff]/)
+  assert.doesNotMatch(dirtyRecord.reasonText, /\/Applications|Command failed|ENOENT/i)
+
+  assert.equal(legacyRecordFromPausedAlert(alert, base, NOW), null, 'not paused → no record')
+  assert.equal(
+    legacyRecordFromPausedAlert(pausedOrphanAlert({ subKind: 'ghost_in_progress' }), paused, NOW),
+    null,
+    'only orphan_downstream_chat alerts become legacy records',
+  )
+})
+
+test('a paused orphan alert emits no auto_close_chat and never counts in watchdog red-dot totals', () => {
+  const alert = pausedOrphanAlert()
+  const state: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: alert.kind,
+      lastDispatchedAt: NOW - 5 * MINUTE,
+    },
+  }
+  let paused = recordHardRefusalForAlert(state[alert.id]!, 'hard_platform', NOW - 2 * MINUTE)
+  paused = recordHardRefusalForAlert(paused, 'hard_platform', NOW - MINUTE)
+  paused = recordHardRefusalForAlert(paused, 'hard_platform', NOW)
+  state[alert.id] = paused
+
+  const plan = planWatchdogActions({
+    now: NOW + WATCHDOG_COOLDOWN_MS + 1,
+    alerts: [alert],
+    state,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.equal(plan.actions.some((action) => action.kind === 'auto_close_chat'), false)
+  assert.equal(plan.actions.length, 0)
+  assert.equal(plan.alerts[0]?.autoHandled, true)
+  assert.equal(plan.alerts[0]?.severity, 'info')
+
+  const applied = applyWatchdogState([alert], state, NOW + MINUTE)
+  assert.equal(applied[0]?.autoHandled, true)
+  assert.equal(applied[0]?.severity, 'info')
+  const view = watchdogView(applied, { enabled: true, lastScanAt: NOW + MINUTE, state })
+  assert.equal(view.alerts.some((entry) => entry.id === alert.id), false)
+  assert.equal(view.counts.total, 0)
+  assert.equal(view.counts.critical, 0)
+  assert.equal(view.counts.warning, 0)
+
+  // Even if the caller passes the paused state with a fresh (not yet marked) alert, it stays hidden.
+  const directView = watchdogView([alert], { enabled: true, lastScanAt: NOW, state })
+  assert.equal(directView.alerts.length, 0)
+  assert.equal(directView.counts.total, 0)
+
+  // An unrelated warning still counts normally next to the paused orphan.
+  const other = viewAlert({
+    id: 'orphan_chat_or_item:ghost_in_progress:chat-other',
+    subKind: 'ghost_in_progress',
+    remediationMode: 'escalate_only',
+    severity: 'critical',
+    targetChatId: 'chat-other',
+  })
+  const mixed = watchdogView([alert, other], { enabled: true, lastScanAt: NOW, state })
+  assert.equal(mixed.counts.total, 1)
+  assert.equal(mixed.counts.critical, 1)
+  assert.equal(mixed.alerts.length, 1)
+})
+
+test('pruneWatchdogState keeps hard-refusal counters and the paused stamp while the alert is live', () => {
+  const alert = pausedOrphanAlert()
+  let entry: WatchdogState[string] = {
+    signature: watchdogSignature(alert),
+    kind: alert.kind,
+    lastDispatchedAt: NOW - MINUTE,
+  }
+  entry = recordHardRefusalForAlert(entry, 'hard_platform', NOW - 2)
+  entry = recordHardRefusalForAlert(entry, 'hard_platform', NOW - 1)
+  entry = recordHardRefusalForAlert(entry, 'hard_platform', NOW)
+  const state: WatchdogState = { [alert.id]: entry }
+  const pruned = pruneWatchdogState(state, [alert.id])
+  assert.deepEqual(pruned[alert.id], entry)
+  assert.equal(pruned[alert.id]?.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+  assert.equal(pruned[alert.id]?.hardRefusalSignature, 'hard_platform')
+  assert.equal(pruned[alert.id]?.legacyPausedAt, NOW)
+  const protectedByProbe = pruneWatchdogState(state, [], { botItemsBots: ['bot-pm'] })
+  assert.deepEqual(protectedByProbe[alert.id], entry)
+  assert.deepEqual(pruneWatchdogState(state, []), {})
+})
+
+test('the Reaper counts only inbound to_handle unread mail; from_handle never blocks', () => {
+  const fromOnly = reaperBase({
+    inbox: [
+      {
+        id: 'm',
+        from_handle: 'orca_session_id:chat-orphan',
+        to_handle: 'orca_session_id:chat-root',
+        read: 0,
+        created_at: new Date(NOW - 10 * MINUTE).toISOString(),
+      },
+    ],
+  })
+  const alerts = bySubKind(scan(fromOnly), 'orphan_downstream_chat')
+  assert.equal(alerts.length, 1, 'mail the orphan itself sent is not its own inbound unread')
+  assert.equal(alerts[0]?.remediationMode, 'auto_close_chat')
+})
+
+test('P0-1: auto_close_chat hard refusals retry after cooldown instead of retained short-circuit', () => {
+  const alert = pausedOrphanAlert()
+  // A legacy `retainedReason: 'refused:…'` marker must not lock the orphan out of retrying.
+  const legacy: WatchdogState = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      kind: alert.kind,
+      attempts: 1,
+      lastDispatchedAt: NOW,
+      retainedReason: 'refused:hard_platform',
+      retainedSignature: watchdogStateSignature(alert),
+    },
+  }
+  const plan = planWatchdogActions({
+    now: NOW + WATCHDOG_COOLDOWN_MS + 1,
+    alerts: [alert],
+    state: legacy,
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.ok(
+    plan.actions.some((action) => action.kind === 'auto_close_chat'),
+    'legacy refused retained marker is cleared and the close is retried',
+  )
+  assert.equal(plan.state[alert.id]?.retainedReason, undefined)
+  assert.equal(plan.state[alert.id]?.retainedSignature, undefined)
+
+  // 1st/2nd same-reason hard refusals keep the streak and stay hidden, not degraded to info.
+  const first = recordHardRefusalForAlert(
+    { ...plan.state[alert.id]!, lastDispatchedAt: NOW, attempts: 1 },
+    'hard_platform:该窗口被宿主系统锁死',
+    NOW,
+  )
+  assert.equal(isLegacyPausedAlert(first), false)
+  const second = recordHardRefusalForAlert(first, 'hard_platform:该窗口被宿主系统锁死', NOW + 1)
+  assert.equal(second.hardRefusalCount, 2)
+  assert.equal(isLegacyPausedAlert(second), false)
+  const retry = planWatchdogActions({
+    now: NOW + 1 + WATCHDOG_COOLDOWN_MS + 1,
+    alerts: [alert],
+    state: { [alert.id]: { ...second, lastDispatchedAt: NOW + 1 } },
+    autoDispatch: true,
+    countCycle: true,
+    orchestrator: { botName: 'Orch', chatId: 'chat-root' },
+  })
+  assert.ok(retry.actions.some((action) => action.kind === 'auto_close_chat'))
+
+  // Legacy refused retained must never paint the old「已停止自动关闭」copy.
+  const applied = applyWatchdogState(
+    [alert],
+    {
+      [alert.id]: {
+        ...legacy[alert.id]!,
+      },
+    },
+    NOW + 1,
+  )
+  assert.doesNotMatch(applied[0]?.lastActionMessage ?? '', /已停止自动关闭/)
+  assert.doesNotMatch(applied[0]?.humanHint ?? '', /已停止自动关闭/)
 })

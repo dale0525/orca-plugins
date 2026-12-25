@@ -5,11 +5,19 @@
 // Nothing here deletes a worktree or a line of local code.
 import {
   CLEANUP_MARKER,
+  CLEANUP_PROGRESS_ITEMS_LIMIT,
   CLOSED_ITEM_STATUSES,
   isConfirmedNonGit,
+  type CardConvergenceTarget,
+  type ChatCloseReadiness,
   type CleanupCloseIssue,
   type CleanupOutcome,
+  type CleanupProgress,
+  type CleanupProgressItem,
+  type CleanupTargetRecord,
+  type CleanupTargetState,
   type CloseChatOutcome,
+  type CloseRefusalCategory,
   type CleanupRequest,
   type CleanupState,
   type CloseoutInspection,
@@ -22,6 +30,20 @@ import {
 } from './protocol.ts'
 import { cleanDisplayTitle, normalizeSessionId } from './graph-builder.ts'
 import { leaksInternalPathOrCommand, type HandoffInput, type HandoffResult } from './orca-cli.ts'
+import {
+  MAX_CLEANUP_ATTEMPTS,
+  WAIT_ITEMS_GRACE_MS,
+  backoffDelayMs,
+  classifyCloseRefusalV2,
+  decideCardConvergence,
+  decideTargetAction,
+  formatArchivedNotice,
+  legacyReasonKindForCategory,
+  reasonTextForCategory,
+  sanitizeReasonText,
+  type CardConvergenceSafety,
+  type IsolatedWindowDecision,
+} from './cleanup-policy.ts'
 
 /** Waiting for downstream chats to be reclaimed. Past this we hint at a foreground tab and keep polling. */
 export const CLEANING_TIMEOUT_MS = 45_000
@@ -276,6 +298,21 @@ export function buildCleanupHandoffBody(session: DownstreamSession): string {
   ].join('\n')
 }
 
+/** 最小定向清理指令：只点名残留 Item ID，不要求下游自行判断是否收尾。 */
+export function buildMinimalCleanupBody(session: DownstreamSession, itemIds: string[]): string {
+  const ids = [...new Set(itemIds.map((id) => String(id ?? '').trim()).filter((id) => id.length > 0))]
+  return [
+    `${CLEANUP_MARKER} 关闭残留 Item`,
+    `本会话${session.title ? `「${session.title}」` : ''}仍有 ${ids.length} 个未关闭 Item：`,
+    ...ids.map((id) => `- ${id}`),
+    '',
+    '请只做下面这件事：',
+    '1. 逐个关闭上面列出的 Item（`orca bot item done <id>`，或 `orca bot item cancel <id>` 并给出原因）。',
+    '2. 不要新建 Item、不要启动 Worker，也不要转发清理消息。',
+    '3. 完成后立即结束本轮回复，不要继续调用工具。',
+  ].join('\n')
+}
+
 export function buildCloseoutRequestSubject(
   inspection: CloseoutInspection,
   requestedTier: CloseoutTier,
@@ -401,6 +438,7 @@ function cleanupStateOf(
   closeoutChatId?: string,
   closeoutTier?: CloseoutTier,
   closeoutBaselineLastSaid?: string,
+  targets?: Record<string, CleanupTargetRecord>,
 ): NonNullable<StoredCardState['cleanup']> {
   return {
     state,
@@ -412,6 +450,7 @@ function cleanupStateOf(
     ...(closeoutChatId ? { closeoutChatId } : {}),
     ...(closeoutTier ? { closeoutTier } : {}),
     ...(closeoutBaselineLastSaid !== undefined ? { closeoutBaselineLastSaid } : {}),
+    ...(targets && Object.keys(targets).length > 0 ? { targets } : {}),
   }
 }
 
@@ -459,7 +498,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
         type: 'handoff',
       })
       if (!sent.ok) {
-        const message = `收尾委派发送失败：${sent.message}`
+        const message = `收尾委派发送失败：${sanitizeReasonText(sent.message)}`
         return {
           cardId: request.cardId,
           cleanupState: 'blocked',
@@ -555,20 +594,21 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       primaryItem: null,
     }))
 
+  // v0.10.0: the standard cascade no longer mails an all-or-nothing cleanup handoff to every chat.
+  // It seeds one independent target per still-open downstream chat; `advanceCleanups` then closes the
+  // clean ones deterministically and sends a minimal item-scoped cleanup only where items remain.
+  const targets: Record<string, CleanupTargetRecord> = {}
   const pendingChatIds: string[] = []
   for (const session of [...plan.handoffs, ...extra]) {
-    const sent = await io.sendHandoff({
-      bot: session.botName || session.botId || session.chatId,
-      chat: session.chatId,
-      subject: `${CLEANUP_MARKER} 关闭会话`,
-      body: buildCleanupHandoffBody(session),
-      type: 'handoff',
-    })
-    // Store the bare normalised id so `advanceCleanup` can key `chatsClosed` / `chatFacts` by it; a
-    // prefixed or legacy persisted id would otherwise silently miss and keep the chat「open」forever.
     const chatId = normalizeSessionId(session.chatId) ?? session.chatId
-    if (sent.ok) pendingChatIds.push(chatId)
-    else warnings.push(`向会话 ${session.chatId} 发送清理 handoff 失败：${sent.message}`)
+    if (!chatId || targets[chatId]) continue
+    pendingChatIds.push(chatId)
+    targets[chatId] = {
+      chatId,
+      state: 'pending',
+      ...(session.botName ? { botName: session.botName } : {}),
+      ...(session.title && session.title !== session.chatId ? { title: session.title } : {}),
+    }
   }
 
   const modeNote =
@@ -578,19 +618,19 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
   const message =
     pendingChatIds.length === 0
       ? `已停止 ${plan.stops.length} 个 Worker、释放 ${plan.releases.length} 个；没有需要关闭的下游会话（${modeNote}）`
-      : `已停止 ${plan.stops.length} 个 Worker、释放 ${plan.releases.length} 个，并向 ${pendingChatIds.length} 个下游会话发出清理 handoff（${modeNote}）`
+      : `已停止 ${plan.stops.length} 个 Worker、释放 ${plan.releases.length} 个，待关闭 ${pendingChatIds.length} 个下游会话（${modeNote}）`
 
   return {
     cardId: request.cardId,
     cleanupState: 'cleaning',
     message,
     pendingChatIds,
-    state: cleanupStateOf(request, 'cleaning', now, message, pendingChatIds),
+    state: cleanupStateOf(request, 'cleaning', now, message, pendingChatIds, undefined, undefined, undefined, targets),
     warnings,
   }
 }
 
-/** The three refusal families the board distinguishes. */
+/** The three refusal families the board distinguishes (kept for legacy consumers). */
 export type CloseRefusalKind = 'looking' | 'blocked' | 'manual'
 
 export type CloseRefusalClassification = {
@@ -598,66 +638,34 @@ export type CloseRefusalClassification = {
   /** One Chinese line the card can show. */
   message: string
   retryable: boolean
+  /** v0.10.0 finer-grained refusal category. */
+  category: CloseRefusalCategory
+  /** v0.10.0 sanitised pure-Chinese reason line. */
+  reasonText: string
+}
+
+function legacyKindForCategory(category: CloseRefusalCategory): CloseRefusalKind {
+  if (category === 'looking' || category === 'temporary') return 'looking'
+  if (category === 'open_items' || category === 'safety') return 'blocked'
+  return 'manual'
 }
 
 /**
- * Maps Orca's fixed English refusal reasons to the board's three Chinese families:
- * `looking` stays in「收尾中」with a one-click retry; `blocked` names what work remains;
- * `manual` marks a chat Orca will never close on its own (automation / Home / group / other app).
+ * Maps Orca's fixed English refusal reasons to the board's Chinese families via the v0.10.0 policy.
+ * Old fields (`kind` / `message` / `retryable`) stay compatible; `category` / `reasonText` are new.
  */
-export function classifyCloseRefusal(reason: string | null | undefined): CloseRefusalClassification {
-  const text = (reason ?? '').trim()
-  // A reason that is already a sanitised Chinese fallback (or an already-prefixed line) must never be
-  // wrapped a second time — that produced「需人工处理：Orca 拒绝关闭该会话」double prefixes.
-  if (text === 'Orca 拒绝关闭该会话' || text === 'Orca 未返回可解析的关闭结果') {
-    return { kind: 'manual', message: text, retryable: false }
-  }
-  if (text.startsWith('需人工处理：')) {
-    return { kind: 'manual', message: text, retryable: false }
-  }
-  if (/someone is looking at it/i.test(text)) {
-    return { kind: 'looking', message: '标签页正被查看，切离后自动完成', retryable: true }
-  }
-  if (/has open items/i.test(text)) {
-    return { kind: 'blocked', message: '仍有未关闭 Item', retryable: false }
-  }
-  if (/is working, has a message waiting, or waits for an answer/i.test(text)) {
-    return { kind: 'blocked', message: '会话仍在工作或等待回复', retryable: false }
-  }
-  if (/has running workers, unread mail or an unanswered request/i.test(text)) {
-    return { kind: 'blocked', message: '仍有运行中 Worker、未读邮件或待回复请求', retryable: false }
-  }
-  if (/an automation runs in it/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：该会话运行着自动化任务', retryable: false }
-  }
-  if (/is a home chat/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：Home 对话不会被自动关闭', retryable: false }
-  }
-  if (/belongs to a group chat/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：群聊会话不会被自动关闭', retryable: false }
-  }
-  if (/answers a conversation in another app/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：外部应用会话不会被自动关闭', retryable: false }
-  }
-  if (/teammate/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：他人会话或他人正在查看', retryable: false }
-  }
-  if (/is a worker/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：Worker 终端不能作为会话关闭', retryable: false }
-  }
-  if (/no such chat/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：目标会话不存在或不属于该 Bot', retryable: false }
-  }
-  if (/is the chat you are asking from/i.test(text)) {
-    return { kind: 'manual', message: '需人工处理：不能关闭发起命令的会话', retryable: false }
-  }
+export function classifyCloseRefusal(
+  reason: string | null | undefined,
+  readiness?: ChatCloseReadiness,
+): CloseRefusalClassification {
+  const category = classifyCloseRefusalV2(reason, readiness)
+  const reasonText = reasonTextForCategory(category)
   return {
-    kind: 'manual',
-    // Never echo a leaked raw path / command line: fall back to a plain Chinese line when it smells of one.
-    message: `需人工处理：${
-      text.length > 0 && !leaksInternalPathOrCommand(text) ? text : 'Orca 拒绝关闭该会话'
-    }`,
-    retryable: false,
+    kind: legacyKindForCategory(category),
+    message: reasonText,
+    retryable: category === 'looking' || category === 'temporary',
+    category,
+    reasonText,
   }
 }
 
@@ -708,23 +716,27 @@ export type AdvanceInput = {
    */
   chatsClosed: Record<string, boolean>
   /**
-   * Per-chat facts for Condition B, keyed by normalised chat id. A chat missing here (or whose
-   * `openItemsCount` is `null` because its Bot's item list was not reliably read) can only be reclaimed
-   * via Condition A —「未知」is never treated as「零个开放 Item」.
+   * Legacy per-chat facts (Condition B / degraded old CLI). New callers pass `readiness` instead.
    */
   chatFacts?: Record<string, ChatCleanupFacts>
+  /** v0.10.0 per-chat read-only readiness (paged items / workers / agents / needs-you / unread). */
+  readiness?: Record<string, ChatCloseReadiness>
+  /** v0.10.0 card-level safety summary fed into convergence. */
+  cardSafety?: CardConvergenceSafety
+  /** Chats whose minimal targeted cleanup was sent this round. */
+  cleanupSent?: Record<string, boolean>
   gitProbes: Record<string, GitProbe>
   worktreePaths: string[]
   /** Whether the closeout chat replied or went idle since the delegation. */
   closeoutReplyObserved: boolean
-  /** Per-chat answers from `bot chats close` attempted for Condition-B chats this round. */
+  /** Per-chat answers from `bot chats close` attempted this round. */
   closeResults?: Record<string, CloseChatOutcome>
   /** False when the running Orca CLI has no `bot chats close` (degrade to the old Condition A/B flow). */
   closeSupported?: boolean
   now: number
 }
 
-/** The facts a `cleaning` chat must present before it counts as already settled (Condition B). */
+/** The facts a legacy `cleaning` chat must present before it counts as already settled (Condition B). */
 export type ChatCleanupFacts = {
   /** Orca reports the chat explicitly closed (`chat.closed === true`). */
   closed: boolean
@@ -746,20 +758,43 @@ export type AdvanceResult = {
   actions: ('continue_clean' | 'reclaim' | 'blocked' | 'none')[]
   message: string
   pendingChatIds: string[]
-  /** Refusals / blockers still attached to the pending chats. */
+  /** Refusals / blockers still attached to the pending chats (quarantined targets never appear here). */
   issues: CleanupCloseIssue[]
+  /** v0.10.0 per-target records to persist under `cleanup.targets`. */
+  targets: Record<string, CleanupTargetRecord>
+  /** Chats ready for a deterministic `bot chats close` attempt this round (pre-pass). */
+  closeChatIds: string[]
+  /** Minimal targeted cleanup directives to send this round (pre-pass). */
+  sendCleanup: { chatId: string; itemIds: string[] }[]
+  /** True only on a real state transition / actual retry — keeps 15s persistence quiet. */
+  changed: boolean
+  archived?: boolean
+  archivedAt?: number
+  isolatedCount?: number
+  archivedNotice?: string
+  legacyLocked?: boolean
+  isolatedAt?: number
+  isolatedItems: IsolatedWindowDecision[]
+  cleanupProgress?: CleanupProgress
+}
+
+function worktreeLabel(path: string, probe?: GitProbe): string {
+  const base = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() || '工作区'
+  const branch = probe?.branch?.trim()
+  return branch ? `${base}（分支 ${branch}）` : base
 }
 
 function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): string[] {
   const reasons: string[] = []
   for (const path of paths) {
     const probe = gitProbes[path]
+    const label = worktreeLabel(path, probe)
     if (!probe) {
-      reasons.push(`${path} 没有 Git 探测结果`)
+      reasons.push(`${label} 没有 Git 探测结果`)
       continue
     }
     if (probe.error) {
-      reasons.push(`${path} 的 Git 探测失败：${probe.error}`)
+      reasons.push(`${label} 的 Git 探测失败`)
       continue
     }
     // A ghost path gone from disk or a confirmed non-Git folder has no Git changes to protect.
@@ -769,20 +804,18 @@ function probeReasons(gitProbes: Record<string, GitProbe>, paths: string[]): str
         .slice(0, 6)
         .map((file) => `${file.code} ${file.path}`)
         .join('，')
-      reasons.push(`${path} 仍有未提交改动：${files}`)
+      reasons.push(`${label} 仍有未提交改动：${files}`)
     }
-    if (probe.aheadCount > 0) reasons.push(`${path} 仍有 ${probe.aheadCount} 个未推送提交`)
-    if (!probe.hasUpstream) reasons.push(`${path} 没有上游分支`)
+    if (probe.aheadCount > 0) reasons.push(`${label} 仍有 ${probe.aheadCount} 个未推送提交`)
+    if (!probe.hasUpstream) reasons.push(`${label} 没有上游分支`)
   }
   return reasons
 }
 
 /**
- * Condition A: the snapshot explicitly marks the chat closed (`chatsClosed[chatId] === true`). A chat that
- * merely dropped out of the open-tab list is NOT auto-reclaimed here — an absent / `false` entry stays
- * open, the conservative choice. Condition B: the chat is genuinely settled — zero open Items, zero live
- * Workers, no `working` Agent — and either it has been active since the cleanup started, or the settle
- * grace has elapsed. A chat whose item list is unknown never counts as settled.
+ * Condition A: the snapshot explicitly marks the chat closed (`chatsClosed[chatId] === true`). Condition B:
+ * the chat is genuinely settled — zero open Items, zero live Workers, no `working` Agent — and either it
+ * has been active since the cleanup started, or the settle grace has elapsed.
  */
 function isChatReclaimed(chatId: string, input: AdvanceInput): boolean {
   if (input.chatsClosed[chatId] === true) return true
@@ -792,138 +825,534 @@ function isChatReclaimed(chatId: string, input: AdvanceInput): boolean {
   return conditionBSatisfied(facts, input.state.startedAt, input.now)
 }
 
-/** A named reason per still-open chat, so a stuck card can say exactly what is holding it. */
-function describeStillOpen(
-  chatIds: string[],
-  facts: Record<string, ChatCleanupFacts> | undefined,
-): string {
-  return chatIds
-    .map((chatId) => {
-      const fact = facts?.[chatId]
-      if (!fact) return `${chatId}（无法核实会话状态）`
-      const bits: string[] = []
-      if (fact.openItemsCount === null) bits.push('Item 状态无法核实')
-      else if (fact.openItemsCount > 0) bits.push(`${fact.openItemsCount} 个未关闭 Item`)
-      if (fact.activeWorkerCount > 0) bits.push(`${fact.activeWorkerCount} 个运行中 Worker`)
-      if (fact.hasWorkingAgent) bits.push('Agent 仍在工作')
-      if (bits.length === 0) bits.push('尚未确认收尾完成')
-      return `${chatId}（${bits.join('，')}）`
-    })
-    .join('；')
+function readinessFromFacts(facts: ChatCleanupFacts | undefined): ChatCloseReadiness | undefined {
+  if (!facts) return undefined
+  return {
+    chatId: '',
+    closed: facts.closed,
+    openItemsCount: facts.openItemsCount,
+    itemsUnknown: facts.openItemsCount === null,
+    ...(facts.openItemsCount !== null && facts.openItemsCount > 0 ? {} : { openItemIds: [] }),
+    activeWorkerCount: facts.activeWorkerCount,
+    runningOrWaitingAgent: facts.hasWorkingAgent,
+    pendingNeedsYouItemIds: [],
+    unreadCount: 0,
+    unreadUnknown: false,
+  }
+}
+
+function categoryOfIssue(issue: CleanupCloseIssue | undefined): CloseRefusalCategory | undefined {
+  if (!issue) return undefined
+  if (issue.category) return issue.category
+  const classified = classifyCloseRefusalV2(issue.reason || issue.message)
+  if (classified !== 'unknown') return classified
+  if (issue.kind === 'looking') return 'looking'
+  if (issue.kind === 'manual') return 'manual'
+  if (issue.kind === 'blocked') return 'open_items'
+  return 'unknown'
+}
+
+function issueKindForCategory(category: CloseRefusalCategory): CleanupCloseIssue['kind'] {
+  return legacyKindForCategory(category)
+}
+
+function sanitizeIssue(issue: CleanupCloseIssue, chatId: string): CleanupCloseIssue {
+  const category = categoryOfIssue(issue) ?? 'unknown'
+  const reasonText = sanitizeReasonText(issue.reasonText ?? issue.message, chatId)
+  return {
+    chatId,
+    kind: issue.kind,
+    reason: '',
+    message: reasonText,
+    retryable: issue.retryable,
+    category,
+    reasonText,
+  }
+}
+
+function synthesizeTargets(state: NonNullable<StoredCardState['cleanup']>): Record<string, CleanupTargetRecord> {
+  if (state.targets && Object.keys(state.targets).length > 0) {
+    const out: Record<string, CleanupTargetRecord> = {}
+    for (const [key, record] of Object.entries(state.targets)) {
+      if (!record || typeof record !== 'object') continue
+      const chatId = normalizeSessionId(record.chatId || key) ?? (record.chatId || key)
+      if (!chatId) continue
+      out[chatId] = { ...record, chatId }
+    }
+    return out
+  }
+  const out: Record<string, CleanupTargetRecord> = {}
+  const issues = state.closeIssues ?? []
+  for (const raw of state.pendingChatIds ?? []) {
+    const chatId = normalizeSessionId(raw) ?? raw
+    if (!chatId || out[chatId]) continue
+    const issue = issues.find((candidate) => (normalizeSessionId(candidate.chatId) ?? candidate.chatId) === chatId)
+    const category = categoryOfIssue(issue)
+    const reasonText = issue ? sanitizeReasonText(issue.reasonText ?? issue.message, chatId) : undefined
+    out[chatId] = {
+      chatId,
+      state: issue ? 'blocked_safety' : 'pending',
+      ...(category ? { lastReasonKind: category } : {}),
+      ...(reasonText ? { lastReasonText: reasonText } : {}),
+    }
+  }
+  return out
+}
+
+function targetsEqual(
+  left: Record<string, CleanupTargetRecord>,
+  right: Record<string, CleanupTargetRecord>,
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function targetConvergenceView(record: CleanupTargetRecord): CardConvergenceTarget {
+  return {
+    chatId: record.chatId,
+    state: record.state,
+    ...(record.botName ? { botName: record.botName } : {}),
+    ...(record.title ? { title: record.title } : {}),
+    ...(record.lastReasonKind ? { lastReasonKind: record.lastReasonKind } : {}),
+    ...(record.lastReasonText ? { lastReasonText: record.lastReasonText } : {}),
+  }
+}
+
+function retryOrQuarantineFallback(
+  category: CloseRefusalCategory,
+  attempts: number,
+  now: number,
+): { state: CleanupTargetState; attempts: number; nextRetryAt?: number; reasonKind: string; reasonText: string; quarantined?: boolean } {
+  const reasonText = reasonTextForCategory(category)
+  if (attempts < MAX_CLEANUP_ATTEMPTS) {
+    return {
+      state: 'retrying',
+      attempts: attempts + 1,
+      nextRetryAt: now + backoffDelayMs(attempts),
+      reasonKind: category,
+      reasonText,
+    }
+  }
+  return {
+    state: 'quarantined',
+    attempts,
+    reasonKind: legacyReasonKindForCategory(category),
+    reasonText,
+    quarantined: true,
+  }
+}
+
+function progressStateOf(record: CleanupTargetRecord): CleanupProgressItem['state'] {
+  if (record.state === 'closed') return 'closed'
+  if (record.state === 'quarantined') return 'quarantined'
+  if (record.state === 'blocked_safety') return 'blocked'
+  if (record.lastReasonKind === 'manual') return 'manual'
+  if (record.lastReasonKind === 'looking') return 'looking'
+  return 'pending'
+}
+
+function progressFromTargets(targets: Record<string, CleanupTargetRecord>): CleanupProgress {
+  const list = Object.values(targets)
+  const closed = list.filter((record) => record.state === 'closed').length
+  const quarantined = list.filter((record) => record.state === 'quarantined').length
+  const items: CleanupProgressItem[] = list.slice(0, CLEANUP_PROGRESS_ITEMS_LIMIT).map((record) => ({
+    chatId: record.chatId,
+    ...(record.botName ? { botName: record.botName } : {}),
+    ...(record.title ? { title: record.title } : {}),
+    state: progressStateOf(record),
+    ...(record.lastReasonText ? { reasonText: sanitizeReasonText(record.lastReasonText, record.chatId) } : {}),
+    retryable: record.state !== 'closed' && record.state !== 'quarantined',
+  }))
+  return {
+    total: list.length,
+    closed,
+    pending: list.length - closed - quarantined,
+    ...(items.length > 0 ? { items } : {}),
+  }
 }
 
 /** One poll step of the cleanup state machine. Pure: the caller persists what it returns. */
 export function advanceCleanup(input: AdvanceInput): AdvanceResult {
-  // Fold every pending id to its bare normalised form once, so a `chat:` / `orca_session_id:` prefix (or a
-  // legacy persisted id) still finds its `chatsClosed` / `chatFacts` entry instead of silently missing.
   const pendingChatIds = (input.state.pendingChatIds ?? []).map(
     (chatId) => normalizeSessionId(chatId) ?? chatId,
   )
-  const previousIssues = input.state.closeIssues ?? []
+  const previousIssues = (input.state.closeIssues ?? []).map((issue) =>
+    sanitizeIssue(issue, normalizeSessionId(issue.chatId) ?? issue.chatId),
+  )
+  const legacyBlocked = input.state.state === 'blocked'
 
-  if (input.state.state === 'reclaimed' || input.state.state === 'blocked') {
+  if (input.state.state === 'reclaimed') {
+    const targets = synthesizeTargets(input.state)
     return {
-      state: input.state.state,
+      state: 'reclaimed',
       actions: ['none'],
       message: input.state.message ?? '',
       pendingChatIds,
       issues: previousIssues,
+      targets,
+      closeChatIds: [],
+      sendCleanup: [],
+      changed: false,
+      isolatedItems: [],
+      ...(input.state.isolatedCount !== undefined ? { isolatedCount: input.state.isolatedCount } : {}),
+      ...(input.state.archivedNotice ? { archivedNotice: input.state.archivedNotice } : {}),
+      ...(input.state.legacyLocked ? { legacyLocked: true } : {}),
+      ...(input.state.isolatedAt !== undefined ? { isolatedAt: input.state.isolatedAt } : {}),
     }
   }
 
-  if (input.state.state === 'cleaning') {
-    const stillOpen: string[] = []
+  if (
+    input.state.state === 'blocked' &&
+    pendingChatIds.length === 0 &&
+    !input.state.targets &&
+    previousIssues.length === 0
+  ) {
+    return {
+      state: 'blocked',
+      actions: ['none'],
+      message: input.state.message ?? '',
+      pendingChatIds,
+      issues: previousIssues,
+      targets: {},
+      closeChatIds: [],
+      sendCleanup: [],
+      changed: false,
+      isolatedItems: [],
+    }
+  }
+
+  if (input.state.state === 'cleaning' || input.state.state === 'blocked') {
+    const originalTargets = synthesizeTargets(input.state)
+    const targets: Record<string, CleanupTargetRecord> = {}
+    for (const [chatId, record] of Object.entries(originalTargets)) {
+      targets[chatId] = {
+        ...record,
+        ...(record.openItemIds ? { openItemIds: [...record.openItemIds] } : {}),
+      }
+    }
+    const closeChatIds: string[] = []
+    const sendCleanup: { chatId: string; itemIds: string[] }[] = []
     const issues: CleanupCloseIssue[] = []
-    for (const chatId of pendingChatIds) {
-      const fact = input.chatFacts?.[chatId]
-      if (input.chatsClosed[chatId] === true || fact?.closed === true) continue
-      if (input.closeSupported !== false) {
-        // With `bot chats close` available, only its real outcome may settle a pending chat. A
-        // missing result (not attempted yet, unknown owner Bot, or a CLI row omitted) is never
-        // silently treated as「已回收」via the old Condition B path.
-        const closeResult = input.closeResults?.[chatId]
-        if (!closeResult) {
-          stillOpen.push(chatId)
-          continue
+    const closeSupported = input.closeSupported !== false
+
+    for (const chatId of Object.keys(targets)) {
+      const record = targets[chatId]!
+      const rawReadiness = input.readiness?.[chatId]
+      const readiness = rawReadiness
+        ? { ...rawReadiness, chatId }
+        : readinessFromFacts(input.chatFacts?.[chatId])
+
+      if (record.state === 'quarantined') continue
+
+      const explicitlyClosed =
+        input.chatsClosed[chatId] === true ||
+        readiness?.closed === true ||
+        input.closeResults?.[chatId]?.status === 'closed' ||
+        input.closeResults?.[chatId]?.status === 'already-closed'
+      if (explicitlyClosed) {
+        if (record.state !== 'closed') {
+          record.state = 'closed'
+          delete record.nextRetryAt
+          delete record.openItemIds
         }
-        if (closeResult.status === 'closed' || closeResult.status === 'already-closed') continue
-        const classified = classifyCloseRefusal(closeResult.reason)
-        issues.push({
-          chatId,
-          kind: classified.kind,
-          reason: closeResult.reason ?? '',
-          message: classified.message,
-          retryable: classified.retryable,
-        })
-        stillOpen.push(chatId)
         continue
       }
-      // Only an older Orca without `bot chats close` keeps the pre-0.6 Condition A/B flow unchanged.
-      if (isChatReclaimed(chatId, input)) continue
-      stillOpen.push(chatId)
+
+      if (!closeSupported) {
+        // Older Orca without `bot chats close`: degrade to Condition A/B, never invent a quarantine.
+        const facts = input.chatFacts?.[chatId]
+        const degradedSettled =
+          isChatReclaimed(chatId, input) ||
+          (Boolean(readiness) &&
+            !readiness!.closed &&
+            !readiness!.itemsUnknown &&
+            readiness!.openItemsCount === 0 &&
+            readiness!.activeWorkerCount === 0 &&
+            !readiness!.runningOrWaitingAgent &&
+            readiness!.pendingNeedsYouItemIds.length === 0 &&
+            !readiness!.unreadUnknown &&
+            readiness!.unreadCount === 0 &&
+            input.now - input.state.startedAt >= CLEANING_SETTLE_GRACE_MS)
+        if (degradedSettled) {
+          record.state = 'closed'
+          delete record.nextRetryAt
+          delete record.openItemIds
+        } else if (record.state === 'closed' && !facts) {
+          record.state = 'pending'
+        }
+        continue
+      }
+
+      if (
+        record.state === 'retrying' &&
+        record.nextRetryAt !== undefined &&
+        input.now < record.nextRetryAt
+      ) {
+        continue
+      }
+
+      const closeResult = input.closeResults?.[chatId]
+      let refusalCategory: CloseRefusalCategory | undefined
+      if (closeResult && closeResult.status === 'refused') {
+        refusalCategory = classifyCloseRefusalV2(closeResult.reason, readiness)
+      }
+
+      if (!readiness) {
+        // No read-only readiness yet: keep the target pending, never guess it clean.
+        if (record.state === 'blocked_safety') {
+          const category = categoryOfIssue(previousIssues.find((issue) => issue.chatId === chatId))
+          if (category) {
+            issues.push({
+              chatId,
+              kind: issueKindForCategory(category),
+              reason: '',
+              message: sanitizeReasonText(record.lastReasonText ?? reasonTextForCategory(category), chatId),
+              retryable: true,
+              category,
+              reasonText: sanitizeReasonText(record.lastReasonText ?? reasonTextForCategory(category), chatId),
+            })
+          }
+        }
+        continue
+      }
+
+      const legacySynthesized = legacyBlocked && !input.state.targets?.[chatId]
+      let attempts = Math.max(0, Math.floor(record.attempts ?? 0))
+      if (legacySynthesized && record.state === 'blocked_safety' && record.lastReasonKind) {
+        const legacyCategory = record.lastReasonKind as CloseRefusalCategory
+        if (legacyCategory !== 'open_items' && legacyCategory !== 'safety') {
+          attempts = MAX_CLEANUP_ATTEMPTS
+        }
+      }
+
+      const startedAt =
+        record.state === 'waiting_items' && record.nextRetryAt !== undefined
+          ? record.nextRetryAt - WAIT_ITEMS_GRACE_MS
+          : input.state.startedAt
+
+      let action = decideTargetAction({
+        readiness,
+        ...(refusalCategory ? { refusal: { category: refusalCategory } } : {}),
+        attempts,
+        now: input.now,
+        startedAt,
+      })
+
+      if (action.action === 'close_now' && refusalCategory === 'open_items' && !readiness.closed) {
+        // Host still claims open items after our paged scan saw zero: retry boundedly, never spin.
+        const fallback = retryOrQuarantineFallback('open_items', attempts, input.now)
+        if (fallback.quarantined) {
+          action = {
+            action: 'quarantine',
+            category: 'open_items',
+            reasonKind: 'blocked',
+            reasonText: fallback.reasonText,
+          }
+        } else {
+          action = {
+            action: 'retry_backoff',
+            nextRetryAt: fallback.nextRetryAt as number,
+            attempts: fallback.attempts,
+            category: 'open_items',
+            reasonText: fallback.reasonText,
+          }
+        }
+      }
+
+      if (action.action === 'close_now') {
+        if (action.alreadyClosed) {
+          record.state = 'closed'
+          delete record.nextRetryAt
+          delete record.openItemIds
+          continue
+        }
+        if (closeResult) {
+          // close_now with a refused outcome (handled via classify above) — classify next step.
+          const category: CloseRefusalCategory = refusalCategory ?? 'unknown'
+          const next = decideTargetAction({
+            readiness,
+            refusal: { category },
+            attempts,
+            now: input.now,
+            startedAt,
+          })
+          if (next.action === 'close_now') {
+            const fallback = retryOrQuarantineFallback(category, attempts, input.now)
+            if (fallback.quarantined) {
+              record.state = 'quarantined'
+              record.quarantinedAt = input.now
+              record.lastReasonKind = fallback.reasonKind
+              record.lastReasonText = sanitizeReasonText(fallback.reasonText, chatId)
+              delete record.nextRetryAt
+            } else {
+              record.state = 'retrying'
+              record.attempts = fallback.attempts
+              record.nextRetryAt = fallback.nextRetryAt
+              record.lastReasonKind = category
+              record.lastReasonText = sanitizeReasonText(fallback.reasonText, chatId)
+              issues.push({
+                chatId,
+                kind: issueKindForCategory(category),
+                reason: '',
+                message: sanitizeReasonText(fallback.reasonText, chatId),
+                retryable: true,
+                category,
+                reasonText: sanitizeReasonText(fallback.reasonText, chatId),
+              })
+            }
+          } else {
+            // Re-run the normal action handling with the refusal-driven decision.
+            applyTargetAction({
+              action: next,
+              record,
+              readiness,
+              chatId,
+              now: input.now,
+              cleanupSent: input.cleanupSent?.[chatId] === true,
+              sendCleanup,
+              issues,
+            })
+          }
+          continue
+        }
+        // Pre-pass: this chat is ready for a deterministic close attempt this round.
+        closeChatIds.push(chatId)
+        record.state = 'closing'
+        continue
+      }
+
+      applyTargetAction({
+        action,
+        record,
+        readiness,
+        chatId,
+        now: input.now,
+        cleanupSent: input.cleanupSent?.[chatId] === true,
+        sendCleanup,
+        issues,
+      })
     }
-    if (stillOpen.length === 0) {
+
+    const convergenceTargets = Object.values(targets).map(targetConvergenceView)
+    const decision = decideCardConvergence({
+      targets: convergenceTargets,
+      ...(input.cardSafety ? { safety: input.cardSafety } : {}),
+      previousState: input.state.state,
+      now: input.now,
+    })
+
+    // A legacy blocked target converted to `quarantined` by convergence must be persisted as such.
+    for (const chatId of decision.quarantineChatIds) {
+      const record = targets[chatId]
+      if (!record) continue
+      if (record.state !== 'quarantined') {
+        record.state = 'quarantined'
+        record.quarantinedAt = input.now
+        if (!record.lastReasonKind) record.lastReasonKind = 'unknown'
+        if (!record.lastReasonText) record.lastReasonText = reasonTextForCategory('unknown')
+      }
+    }
+
+    const finalPending = decision.pendingChatIds
+    const stateChanged =
+      decision.canArchive
+        ? input.state.state !== 'reclaimed' ||
+          (decision.cleanupIsolatedCount > 0 && input.state.archivedNotice === undefined) ||
+          input.state.isolatedCount !== decision.cleanupIsolatedCount
+        : decision.nextState === 'blocked'
+          ? input.state.state !== 'blocked'
+          : input.state.state !== 'cleaning'
+    const realChanged = !targetsEqual(originalTargets, targets) || stateChanged
+
+    if (decision.canArchive) {
+      const isolatedCount = decision.cleanupIsolatedCount
+      const archivedAt =
+        isolatedCount > 0 || legacyBlocked ? (decision.archivedAt ?? input.now) : undefined
+      const archivedNotice = decision.cleanupArchivedNotice
+      const isolatedAt =
+        isolatedCount > 0 ? (input.state.isolatedAt ?? input.now) : input.state.isolatedAt
+      const message =
+        isolatedCount > 0 && archivedNotice
+          ? archivedNotice
+          : '全部下游会话已回收'
       return {
         state: 'reclaimed',
         actions: ['reclaim'],
-        message: '全部下游会话已回收',
+        message,
         pendingChatIds: [],
         issues: [],
+        targets,
+        closeChatIds,
+        sendCleanup,
+        changed: realChanged || archivedAt !== undefined,
+        ...(archivedAt !== undefined ? { archived: true, archivedAt } : {}),
+        isolatedCount,
+        ...(archivedNotice ? { archivedNotice } : {}),
+        ...(isolatedCount > 0 || input.state.legacyLocked ? { legacyLocked: true } : {}),
+        ...(isolatedAt !== undefined ? { isolatedAt } : {}),
+        isolatedItems: decision.isolatedItems,
+        cleanupProgress: decision.cleanupProgress,
       }
     }
-    const hardIssues = issues.filter((issue) => issue.kind !== 'looking')
-    if (hardIssues.length > 0) {
+
+    if (decision.blockedSafety) {
+      const message = sanitizeReasonText(decision.blockedReasons.join('；'))
+      // Keep only blocking issues (a quarantined window is never red text).
+      const blockingIssues = issues.filter((issue) => targets[issue.chatId]?.state === 'blocked_safety')
       return {
         state: 'blocked',
         actions: ['blocked'],
-        message: `收尾被拒绝：${hardIssues.map((issue) => `${issue.chatId}（${issue.message}）`).join('；')}`,
-        pendingChatIds: stillOpen,
-        issues,
+        message,
+        pendingChatIds: finalPending,
+        issues: blockingIssues,
+        targets,
+        closeChatIds,
+        sendCleanup,
+        changed: realChanged,
+        ...(input.state.isolatedCount !== undefined ? { isolatedCount: input.state.isolatedCount } : {}),
+        ...(input.state.archivedNotice ? { archivedNotice: input.state.archivedNotice } : {}),
+        ...(input.state.legacyLocked ? { legacyLocked: true } : {}),
+        ...(input.state.isolatedAt !== undefined ? { isolatedAt: input.state.isolatedAt } : {}),
+        isolatedItems: decision.isolatedItems,
+        cleanupProgress: decision.cleanupProgress,
       }
     }
-    // A chat that never settles is no longer abandoned to a permanent `blocked` after the old 180s
-    // hard timeout: the card keeps `cleaning` (retried each poll, with the looking backoff below) and
-    // the full-scan Orphan Reaper keeps converging the residual downstream sessions in the background.
-    if (issues.some((issue) => issue.kind === 'looking')) {
-      return {
-        state: 'cleaning',
-        actions: ['none'],
-        message: '标签页正被查看，切离后自动完成',
-        pendingChatIds: stillOpen,
-        issues,
-      }
+
+    // Still cleaning: waiting / retrying / minimal cleanup sent.
+    const retrying = Object.values(targets).find((record) => record.state === 'retrying')
+    const retryCategory = retrying?.lastReasonKind
+    let message = `等待 ${finalPending.length} 个下游会话回收`
+    if (retrying) {
+      message = sanitizeReasonText(
+        retrying.lastReasonText ??
+          (retryCategory ? reasonTextForCategory(retryCategory as CloseRefusalCategory) : ''),
+        retrying.chatId,
+      )
     }
-    // Past the old hard window the card stays in「收尾中」 (never a permanent blocked), but now names
-    // exactly what is stuck so the降频 background review is diagnosable instead of a silent spin.
     if (input.now - input.state.startedAt > CLEANING_HARD_TIMEOUT_MS) {
-      const detail =
-        issues.length > 0
-          ? issues.map((issue) => `${issue.chatId}（${issue.message}）`).join('；')
-          : describeStillOpen(stillOpen, input.chatFacts)
-      return {
-        state: 'cleaning',
-        actions: ['none'],
-        message: `收尾未完成：${detail}；已降频后台复查，可在看板手动处理或拖拽重置`,
-        pendingChatIds: stillOpen,
-        issues,
-      }
-    }
-    // Past the soft window we hint at a foreground tab, but keep polling.
-    if (input.now - input.state.startedAt > CLEANING_TIMEOUT_MS) {
-      return {
-        state: 'cleaning',
-        actions: ['none'],
-        message: CLEANUP_HINT,
-        pendingChatIds: stillOpen,
-        issues,
-      }
+      const reasons = Object.values(targets)
+        .filter((record) => record.state !== 'closed' && record.state !== 'quarantined')
+        .map((record) => sanitizeReasonText(record.lastReasonText ?? '尚未确认收尾完成', record.chatId))
+      const unique = [...new Set(reasons)].filter((reason) => reason.length > 0)
+      message = `收尾未完成：${unique.join('；') || '等待下游会话收敛'}；已降频后台复查`
+    } else if (input.now - input.state.startedAt > CLEANING_TIMEOUT_MS) {
+      message = CLEANUP_HINT
     }
     return {
       state: 'cleaning',
       actions: ['none'],
-      message: `等待 ${stillOpen.length} 个下游会话回收`,
-      pendingChatIds: stillOpen,
+      message,
+      pendingChatIds: finalPending,
       issues,
+      targets,
+      closeChatIds,
+      sendCleanup,
+      changed: realChanged,
+      ...(input.state.isolatedCount !== undefined ? { isolatedCount: input.state.isolatedCount } : {}),
+      ...(input.state.archivedNotice ? { archivedNotice: input.state.archivedNotice } : {}),
+      ...(input.state.legacyLocked ? { legacyLocked: true } : {}),
+      ...(input.state.isolatedAt !== undefined ? { isolatedAt: input.state.isolatedAt } : {}),
+      isolatedItems: decision.isolatedItems,
+      cleanupProgress: decision.cleanupProgress,
     }
   }
 
@@ -938,6 +1367,11 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         message: '收尾 Bot 未在时限内回报，已停止自动清理，请人工确认',
         pendingChatIds,
         issues: previousIssues,
+        targets: synthesizeTargets(input.state),
+        closeChatIds: [],
+        sendCleanup: [],
+        changed: input.state.state !== 'blocked',
+        isolatedItems: [],
       }
     }
     return {
@@ -946,6 +1380,11 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       message: '等待收尾 Bot 回报',
       pendingChatIds,
       issues: previousIssues,
+      targets: synthesizeTargets(input.state),
+      closeChatIds: [],
+      sendCleanup: [],
+      changed: false,
+      isolatedItems: [],
     }
   }
 
@@ -957,13 +1396,134 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       message: '收尾后已全部干净，接续执行下游会话关闭流程',
       pendingChatIds,
       issues: previousIssues,
+      targets: synthesizeTargets(input.state),
+      closeChatIds: [],
+      sendCleanup: [],
+      changed: true,
+      isolatedItems: [],
     }
   }
   return {
     state: 'blocked',
     actions: ['blocked'],
-    message: `收尾后仍不干净，已停止自动清理：${reasons.join('；')}`,
+    message: sanitizeReasonText(`收尾后仍不干净，已停止自动清理：${reasons.join('；')}`),
     pendingChatIds,
     issues: previousIssues,
+    targets: synthesizeTargets(input.state),
+    closeChatIds: [],
+    sendCleanup: [],
+    changed: input.state.state !== 'blocked',
+    isolatedItems: [],
   }
+}
+
+function applyTargetAction(input: {
+  action: ReturnType<typeof decideTargetAction>
+  record: CleanupTargetRecord
+  readiness: ChatCloseReadiness
+  chatId: string
+  now: number
+  cleanupSent: boolean
+  sendCleanup: { chatId: string; itemIds: string[] }[]
+  issues: CleanupCloseIssue[]
+}): void {
+  const { action, record, readiness, chatId, now, cleanupSent, sendCleanup, issues } = input
+  const attempts = Math.max(0, Math.floor(record.attempts ?? 0))
+  const openCount = readiness.openItemsCount ?? 0
+  const openIds = readiness.openItemIds ?? []
+
+  if (action.action === 'close_now') {
+    if (action.alreadyClosed) {
+      record.state = 'closed'
+      delete record.nextRetryAt
+      delete record.openItemIds
+      return
+    }
+    record.state = 'closing'
+    return
+  }
+
+  if (action.action === 'send_minimal_cleanup') {
+    record.openItemIds = [...action.itemIds]
+    record.lastReasonKind = 'open_items'
+    record.lastReasonText = `仍有 ${Math.max(openCount, action.itemIds.length)} 个未关闭 Item`
+    if (cleanupSent) {
+      record.state = 'waiting_items'
+      record.attempts = attempts + 1
+      record.nextRetryAt = now + WAIT_ITEMS_GRACE_MS
+    } else {
+      record.state = 'waiting_items'
+      sendCleanup.push({ chatId, itemIds: [...action.itemIds] })
+    }
+    return
+  }
+
+  if (action.action === 'wait_items') {
+    record.state = 'waiting_items'
+    record.nextRetryAt = action.nextCheckAt
+    record.openItemIds = [...action.itemIds]
+    record.lastReasonKind = 'open_items'
+    record.lastReasonText = `仍有 ${Math.max(openCount, action.itemIds.length)} 个未关闭 Item`
+    return
+  }
+
+  if (action.action === 'retry_backoff') {
+    record.state = 'retrying'
+    record.attempts = action.attempts
+    record.nextRetryAt = action.nextRetryAt
+    record.lastReasonKind = action.category
+    record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
+    if (openCount > 0) record.openItemIds = [...openIds]
+    else delete record.openItemIds
+    issues.push({
+      chatId,
+      kind: issueKindForCategory(action.category),
+      reason: '',
+      message: sanitizeReasonText(action.reasonText, chatId),
+      retryable: true,
+      category: action.category,
+      reasonText: sanitizeReasonText(action.reasonText, chatId),
+    })
+    return
+  }
+
+  if (action.action === 'quarantine') {
+    record.state = 'quarantined'
+    record.quarantinedAt = now
+    record.lastReasonKind = action.reasonKind
+    record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
+    delete record.nextRetryAt
+    delete record.openItemIds
+    return
+  }
+
+  // block_safety
+  const reasonText = sanitizeReasonText(action.reasonText, chatId)
+  const category: CloseRefusalCategory =
+    readiness.activeWorkerCount > 0 ||
+    readiness.runningOrWaitingAgent ||
+    readiness.pendingNeedsYouItemIds.length > 0 ||
+    readiness.itemsUnknown ||
+    readiness.unreadUnknown
+      ? 'safety'
+      : openCount > 0
+        ? 'open_items'
+        : 'safety'
+  record.state = 'blocked_safety'
+  // `blocked` is deliberately NOT quarantine-eligible in card convergence, so a safety/open-item
+  // block can never be auto-archived as a platform lock.
+  record.lastReasonKind = 'blocked'
+  record.lastReasonText = reasonText
+  delete record.nextRetryAt
+  if (openCount > 0) record.openItemIds = [...openIds]
+  else delete record.openItemIds
+  issues.push({
+    chatId,
+    kind: issueKindForCategory(category),
+    reason: '',
+    message: reasonText,
+    retryable: true,
+    category,
+    reasonText,
+  })
 }

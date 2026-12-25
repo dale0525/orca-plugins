@@ -1,7 +1,20 @@
 // Pure, DOM-free helpers the board and its closeout modal rely on: done-lane pagination, closeout
 // modal classification, the tier-B guard and the loading-state labels. Keeping them here (not inline
 // in the editor) makes every decision unit-testable without a browser.
-import { isConfirmedNonGit, type CleanupState, type CloseoutInspection, type LaneId, type WorktreeNode } from '../protocol.ts'
+import {
+  isConfirmedNonGit,
+  type BoardCard,
+  type CleanupProgress,
+  type CleanupProgressItem,
+  type CleanupState,
+  type CloseoutInspection,
+  type LaneId,
+  type LegacyChatReasonKind,
+  type LegacyWindowItem,
+  type Snapshot,
+  type WatchdogView,
+  type WorktreeNode,
+} from '../protocol.ts'
 
 /** First screen of「已完成」and each「加载更多」step. */
 export const DONE_PAGE_SIZE = 10
@@ -140,6 +153,272 @@ export function submitButtonState(busy: boolean, idleLabel: string): { busy: boo
  * Whether a card shows its cleanup strip.「已完成」cards always did, but a `blocked` cleanup lands in
  * 「异常阻塞」, where the strip — and its「查看」link to the closeout details — used to be unreachable.
  */
-export function showsCleanupStrip(lane: LaneId, cleanupState: CleanupState): boolean {
-  return lane === 'done' || cleanupState === 'blocked'
+export function showsCleanupStrip(
+  lane: LaneId,
+  cleanupState: CleanupState,
+  hasArchivedNotice = false,
+): boolean {
+  return lane === 'done' || cleanupState === 'blocked' || hasArchivedNotice
+}
+
+
+/* ------------------------------------------------------------------ v0.10.0 cleanup / legacy UI */
+
+/** 通用中文兜底：旧快照的 cleanupMessage 一旦含路径 / 英文裸错 / 裸 chatId 就降级成这句。 */
+export const CLEANUP_GENERIC_ERROR = '清理异常'
+
+const LOCAL_PATH_PATTERN =
+  /(?:\/(?:Users|Applications|Volumes|private|home|tmp|var|opt|usr|etc)\/[^\s，。；;：:、）)]*)|(?:[A-Za-z]:\\[^\s，。；;：:、）)]*)|(?:\/[\w.@-]+(?:\/[\w.@-]+)+)/g
+const CHAT_HANDLE_PATTERN = /(?:orca_session_id:|session:|chat:)[A-Za-z0-9_-]*/gi
+const BARE_CHAT_ID_PATTERN = /\b(?:chat|session|ctx)[-_][A-Za-z0-9_-]+\b/gi
+const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+const RAW_COMMAND_ERROR_PATTERN = /Command failed|ENOENT|EACCES|spawn\s|execFile/i
+const CJK_PATTERN = /[\u4e00-\u9fff]/
+
+/** 剥掉本机路径、chat handle / 裸 chatId、UUID 与多余空白；不判断是否中文。 */
+function stripSensitiveTokens(text: string | null | undefined, chatId?: string): string {
+  let cleaned = String(text ?? '').trim()
+  if (cleaned === '') return ''
+  if (chatId && chatId.trim() !== '') cleaned = cleaned.split(chatId.trim()).join('')
+  return cleaned
+    .replace(LOCAL_PATH_PATTERN, '')
+    .replace(CHAT_HANDLE_PATTERN, '')
+    .replace(BARE_CHAT_ID_PATTERN, '')
+    .replace(UUID_PATTERN, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[：:，,;；\-\s]+/, '')
+    .trim()
+}
+
+/** 面向用户的展示名（Bot 名 / 会话标题）：去掉敏感 token，但允许英文名字。 */
+export function sanitizeCleanupLabel(text: string | null | undefined, chatId?: string): string {
+  return stripSensitiveTokens(text, chatId).slice(0, 120)
+}
+
+/**
+ * 清理原因/提示的纯函数脱敏：去掉本机路径、chat handle / 裸 chatId、UUID 与英文裸错；
+ * 若结果为空或没有中文，返回空串（调用方再按场景降级到结构化中文兜底）。
+ */
+export function sanitizeCleanupReasonText(text: string | null | undefined, chatId?: string): string {
+  const cleaned = stripSensitiveTokens(text, chatId)
+  if (cleaned === '') return ''
+  if (RAW_COMMAND_ERROR_PATTERN.test(cleaned)) return ''
+  if (!CJK_PATTERN.test(cleaned)) return ''
+  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned
+}
+
+/** 旧快照 `cleanupMessage` 的安全兜底：安全中文保留，否则一律降级为通用中文「清理异常」。 */
+export function safeCleanupMessage(message: string | null | undefined, chatId?: string): string {
+  return sanitizeCleanupReasonText(message, chatId) || CLEANUP_GENERIC_ERROR
+}
+
+/** 卡片收尾进度摘要：「已关 N/M」；没有有效进度时返回空串。 */
+export function cleanupProgressSummary(progress?: CleanupProgress | null): string {
+  if (!progress) return ''
+  const rawTotal = Number(progress.total)
+  const itemsTotal = Array.isArray(progress.items) ? progress.items.length : 0
+  const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.floor(rawTotal) : itemsTotal
+  if (total <= 0) return ''
+  const rawClosed = Number(progress.closed)
+  const closed = Number.isFinite(rawClosed)
+    ? Math.max(0, Math.min(total, Math.floor(rawClosed)))
+    : 0
+  return `已关 ${closed}/${total}`
+}
+
+const PROGRESS_STATE_LABEL: Record<CleanupProgressItem['state'], string> = {
+  closed: '已关闭',
+  pending: '等待关闭',
+  looking: '正被查看',
+  blocked: '待处理',
+  manual: '需人工处理',
+  quarantined: '已隔离',
+}
+
+const PROGRESS_STATE_REASON: Record<CleanupProgressItem['state'], string> = {
+  closed: '',
+  pending: '等待关闭',
+  looking: '标签页正被查看，切离后自动完成',
+  blocked: CLEANUP_GENERIC_ERROR,
+  manual: '该会话需人工处理',
+  quarantined: '已隔离，暂停自动重试',
+}
+
+export type CleanupProgressRow = {
+  botName: string
+  title: string
+  state: CleanupProgressItem['state']
+  stateLabel: string
+  reasonText: string
+  retryable: boolean
+}
+
+/** 把 `cleanupProgress.items` 归一成可渲染的行：名字脱敏、原因脱敏、无 chatId 泄漏。 */
+export function cleanupProgressRows(progress?: CleanupProgress | null): CleanupProgressRow[] {
+  const items = Array.isArray(progress?.items) ? progress.items : []
+  return items.slice(0, 20).map((item) => {
+    const state = (item?.state ?? 'pending') as CleanupProgressItem['state']
+    const botName = sanitizeCleanupLabel(item?.botName, item?.chatId) || '下游会话'
+    const rawTitle = sanitizeCleanupLabel(item?.title, item?.chatId)
+    const title = rawTitle && rawTitle !== botName ? rawTitle : ''
+    const fallbackReason = PROGRESS_STATE_REASON[state] ?? CLEANUP_GENERIC_ERROR
+    const reason = sanitizeCleanupReasonText(item?.reasonText, item?.chatId) || fallbackReason
+    return {
+      botName,
+      title,
+      state,
+      stateLabel: PROGRESS_STATE_LABEL[state] ?? '待处理',
+      reasonText: reason,
+      retryable: item?.retryable === true,
+    }
+  })
+}
+
+/** 卡片上是否应展示「一键重试」：结构化逐项 retryable / looking，或旧 cleanupIssues 可重试。 */
+export function hasRetryableCleanup(
+  card: Pick<BoardCard, 'cleanupIssues' | 'cleanupProgress'>,
+): boolean {
+  const rows = cleanupProgressRows(card.cleanupProgress)
+  if (rows.some((row) => row.retryable || row.state === 'looking')) return true
+  return (card.cleanupIssues ?? []).some((issue) => issue.retryable === true || issue.kind === 'looking')
+}
+
+/** 是否处于友好的「正被查看」提示态（旧 cleanupIssues 与结构化 cleanupProgress 都认）。 */
+export function isCleanupLooking(card: Pick<BoardCard, 'cleanupIssues' | 'cleanupProgress'>): boolean {
+  if ((card.cleanupIssues ?? []).some((issue) => issue.kind === 'looking')) return true
+  return (card.cleanupProgress?.items ?? []).some((item) => item.state === 'looking')
+}
+
+const ARCHIVED_NOTICE_TEMPLATE = '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离至底层遗留清单'
+
+export type ArchivedNoticeCard = Pick<
+  BoardCard,
+  'archived' | 'cleanupArchivedNotice' | 'cleanupIsolatedCount'
+>
+
+/** 安全解耦归档卡片是否应展示温和提示（不是 blocked / 红字）。 */
+export function isArchivedGentle(card: ArchivedNoticeCard | null | undefined): boolean {
+  if (!card?.archived) return false
+  const count = Math.max(0, Math.floor(Number(card.cleanupIsolatedCount) || 0))
+  if (count > 0) return true
+  return String(card.cleanupArchivedNotice ?? '').trim().length > 0
+}
+
+/** 安全解耦归档的温和中文提示；非归档或没有隔离信息时返回空串。 */
+export function archivedGentleNotice(card: ArchivedNoticeCard | null | undefined): string {
+  if (!isArchivedGentle(card)) return ''
+  const notice = sanitizeCleanupReasonText(card?.cleanupArchivedNotice)
+  if (notice) return notice
+  const count = Math.max(0, Math.floor(Number(card?.cleanupIsolatedCount) || 0))
+  if (count > 0) return ARCHIVED_NOTICE_TEMPLATE.replace('{count}', String(count))
+  return '任务已归档；底层遗留窗口已自动隔离至底层遗留清单'
+}
+
+const LEGACY_REASON_FALLBACK: Record<LegacyChatReasonKind, string> = {
+  platform_locked: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+  blocked: '仍有未关闭 Item',
+  manual: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
+  unknown: CLEANUP_GENERIC_ERROR,
+}
+
+export type LegacyWindowRow = {
+  chatId: string
+  title: string
+  botName: string
+  reasonText: string
+  source: 'cleanup' | 'watchdog' | ''
+}
+
+/** 一条遗留窗口的安全展示数据：标题/Bot 名/中文原因都脱敏，绝不把 chatId 当文案。 */
+export function legacyWindowRow(item: LegacyWindowItem): LegacyWindowRow {
+  const botName = sanitizeCleanupLabel(item?.botName, item?.chatId) || '未知 Bot'
+  const sessionTitle = sanitizeCleanupLabel(item?.sessionTitle, item?.chatId)
+  const reasonText =
+    sanitizeCleanupReasonText(item?.reasonText, item?.chatId) ||
+    LEGACY_REASON_FALLBACK[item?.reasonKind] ||
+    CLEANUP_GENERIC_ERROR
+  return {
+    chatId: String(item?.chatId ?? ''),
+    title: sessionTitle || botName,
+    botName,
+    reasonText,
+    source: item?.source === 'watchdog' || item?.source === 'cleanup' ? item.source : '',
+  }
+}
+
+/** 过滤遗留窗口：被忽略（item.ignored 或 ignoredChatIds）的隐藏到 ignored，恢复后回到 active。 */
+export function legacyWindowRows(
+  windows: readonly LegacyWindowItem[] | null | undefined,
+  ignoredChatIds?: readonly string[] | null,
+): { active: LegacyWindowItem[]; ignored: LegacyWindowItem[] } {
+  const ignoredSet = new Set(
+    (ignoredChatIds ?? []).map((id) => String(id ?? '').trim()).filter((id) => id.length > 0),
+  )
+  const active: LegacyWindowItem[] = []
+  const ignored: LegacyWindowItem[] = []
+  for (const item of windows ?? []) {
+    if (!item || !item.chatId) continue
+    if (item.ignored === true || ignoredSet.has(item.chatId)) ignored.push(item)
+    else active.push(item)
+  }
+  return { active, ignored }
+}
+
+export type WatchdogPillModel = {
+  visible: boolean
+  strongTotal: number
+  critical: number
+  infoCount: number
+  legacyCount: number
+  legacyOnly: boolean
+}
+
+/** 是否存在未忽略的底层遗留窗口（仅决定低噪入口可见性，绝不进入巡检计数/红点）。 */
+export function hasUnignoredLegacyWindows(
+  snapshot:
+    | {
+        legacyWindows?: Snapshot['legacyWindows']
+        legacyIgnoredChatIds?: Snapshot['legacyIgnoredChatIds']
+      }
+    | null
+    | undefined,
+): boolean {
+  const split = legacyWindowRows(snapshot?.legacyWindows, snapshot?.legacyIgnoredChatIds)
+  return split.active.length > 0
+}
+
+/**
+ * 顶栏「巡检 N」pill 的计数模型：红点/提示数字严格只读 `snapshot.watchdog`，`legacyWindows`
+ *（含 source 为 watchdog 的遗留项）绝不重新计入 counts.total；只在没有任何普通告警时给出
+ * 一个不计数的中性「巡检 · 遗留」入口（legacyOnly）。
+ */
+export function watchdogPillModel(
+  snapshot:
+    | {
+        watchdog?: Snapshot['watchdog']
+        legacyWindows?: Snapshot['legacyWindows']
+        legacyIgnoredChatIds?: Snapshot['legacyIgnoredChatIds']
+      }
+    | null
+    | undefined,
+): WatchdogPillModel {
+  const watchdog: WatchdogView | undefined = snapshot?.watchdog
+  const enabled = Boolean(watchdog?.enabled)
+  const strongTotal = enabled ? Math.max(0, Math.floor(Number(watchdog?.counts?.total) || 0)) : 0
+  const critical = enabled
+    ? Math.max(0, Math.min(strongTotal, Math.floor(Number(watchdog?.counts?.critical) || 0)))
+    : 0
+  const infoCount = enabled ? Math.max(0, Math.floor(Number(watchdog?.counts?.info) || 0)) : 0
+  const legacyCount = legacyWindowRows(
+    snapshot?.legacyWindows,
+    snapshot?.legacyIgnoredChatIds,
+  ).active.length
+  return {
+    visible: strongTotal > 0 || infoCount > 0 || legacyCount > 0,
+    strongTotal,
+    critical,
+    infoCount,
+    legacyCount,
+    legacyOnly: strongTotal === 0 && infoCount === 0 && legacyCount > 0,
+  }
 }

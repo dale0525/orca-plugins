@@ -172,6 +172,9 @@ function apiHandlers(calls: { name: string; input: unknown }[]): MobileWebHandle
     inspectCleanup: record('inspectCleanup', { cardId: 'card-1' }),
     executeCleanup: record('executeCleanup', { cardId: 'card-1', cleanupState: 'reclaimed' }),
     retryCloseChats: record('retryCloseChats', { ok: true, message: 'ok' }),
+    retryLegacyChat: record('retryLegacyChat', { ok: true, chatId: 'chat-1', removed: true, message: 'ok' }),
+    ignoreLegacyChat: record('ignoreLegacyChat', { ok: true, chatId: 'chat-1', message: 'ok' }),
+    restoreLegacyChat: record('restoreLegacyChat', { ok: true, chatId: 'chat-1', message: 'ok' }),
     archiveCard: record('archiveCard', { ok: true }),
     getWatchdog: record('getWatchdog', {
       enabled: false,
@@ -327,6 +330,9 @@ test('API routes delegate to injected handlers and keep JSON no-store without CO
       ['POST', '/api/card/card-1/cleanup', { mode: 'auto_clean' }, 'executeCleanup'],
       ['POST', '/api/card/card-1/retry-close-chats', {}, 'retryCloseChats'],
       ['POST', '/api/card/card-1/archive', { archived: true }, 'archiveCard'],
+      ['POST', '/api/legacy/chat-1/retry', {}, 'retryLegacyChat'],
+      ['POST', '/api/legacy/chat-1/ignore', {}, 'ignoreLegacyChat'],
+      ['POST', '/api/legacy/chat-1/restore', {}, 'restoreLegacyChat'],
       ['POST', '/api/watchdog/run', {}, 'runWatchdogNow'],
       ['POST', '/api/watchdog/action', { alertId: 'a1' }, 'triggerWatchdogAction'],
       ['POST', '/api/watchdog/delegate', { alertId: 'a1' }, 'delegateWatchdog'],
@@ -354,6 +360,21 @@ test('API routes delegate to injected handlers and keep JSON no-store without CO
       id: 'todo-1',
       body: { title: '新标题' },
     })
+    for (const action of ['retry', 'ignore', 'restore'] as const) {
+      const response = await request(port, `/api/legacy/${encodeURIComponent('chat:1')}/${action}`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: '{}',
+      })
+      assert.equal(response.status, 200)
+      assert.deepEqual(calls.at(-1), { name: `${action}LegacyChat`, input: { chatId: 'chat:1' } })
+      assert.deepEqual(response.json(), {
+        ok: true,
+        chatId: 'chat-1',
+        ...(action === 'retry' ? { removed: true } : {}),
+        message: 'ok',
+      })
+    }
   } finally {
     await server.close()
   }

@@ -428,7 +428,7 @@ button:disabled {
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-xs);
   background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
+  color: var(--tf-text-secondary);
   white-space: nowrap;
 }
 

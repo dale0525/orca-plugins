@@ -1,0 +1,215 @@
+{
+  "name": "task-flow-mobile-legacy-windows-light",
+  "description": "手机网页版巡检抽屉底层遗留窗口（亮色 390×844）：低噪折叠区「底层遗留窗口（已隔离 · 暂停重试）」默认折叠、aria-expanded/aria-controls 可展开，展示会话标题/Bot 名/中文原因，提供「重测关闭」「忽略」「已忽略 N 条 · 恢复查看」；重测成功移除、忽略乐观隐藏、恢复查看回显；顶栏 pill 计数不变；无溢出/无 console 报错。运行于 preview（/mobile/，scenario=legacy-isolated&open=watchdog）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开健康巡检抽屉（legacy-isolated 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=legacy-isolated&open=watchdog",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".drawer"
+      }
+    },
+    {
+      "name": "等待巡检抽屉渲染",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "健康巡检抽屉标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "健康巡检"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "顶栏巡检 pill 计数只读 watchdog（巡检 3）",
+      "action": "assert",
+      "expect": {
+        "text": "巡检 3"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "遗留窗口折叠区标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "底层遗留窗口（已隔离 · 暂停重试）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "默认折叠且 aria-expanded=false",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"toggle-legacy\"][aria-expanded=\"false\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "折叠态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "展开底层遗留窗口分组",
+      "action": "click",
+      "target": "[data-action=\"toggle-legacy\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待展开渲染",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后 aria-expanded=true",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"toggle-legacy\"][aria-expanded=\"true\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示会话标题、Bot 名与中文原因",
+      "action": "assert",
+      "expect": {
+        "visible": "收尾死请求会话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示中文结构化原因",
+      "action": "assert",
+      "expect": {
+        "visible": "该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示重测关闭与忽略按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-retry\"][data-chat-id=\"chat-legacy-dead\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示忽略按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-ignore\"][data-chat-id=\"chat-legacy-manual\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示已忽略 1 条 · 恢复查看入口",
+      "action": "assert",
+      "expect": {
+        "visible": "已忽略 1 条 · 恢复查看"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "展开态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "点击重测关闭（成功移除该项）",
+      "action": "click",
+      "target": "[data-action=\"legacy-retry\"][data-chat-id=\"chat-legacy-dead\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待重测响应",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "重测成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".toast"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击忽略另一条遗留窗口",
+      "action": "click",
+      "target": "[data-action=\"legacy-ignore\"][data-chat-id=\"chat-legacy-manual\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待忽略持久化",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "已忽略数量更新为 2 条",
+      "action": "assert",
+      "expect": {
+        "visible": "已忽略 2 条 · 恢复查看"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击恢复查看",
+      "action": "click",
+      "target": "[data-action=\"restore-legacy-ignored\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待恢复响应",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复后被忽略项重新显示",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-retry\"][data-chat-id=\"chat-legacy-manual\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "顶栏 pill 计数保持不变（巡检 3）",
+      "action": "assert",
+      "expect": {
+        "text": "巡检 3"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复后无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

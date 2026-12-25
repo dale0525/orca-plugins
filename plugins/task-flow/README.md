@@ -6,6 +6,14 @@
 
 0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.10.0 · 收尾机制重构：归档与关窗解耦、确定性智能保洁与死锁隔离
+
+- **确定性优先秒关 + 精准关项核对**：触发收尾后对每个下游会话先做只读就绪度核查（分页查全开放 Item、活跃 Worker、running/waiting Agent、未决 needs-you、按需入站未读）；已清净会话直接 `bot chats close --bot` 秒关，跳过 LLM 文字指令；仅「无活跃 Worker/无 needs-you 但仍有开放 Item」的会话发最小定向 `[task-flow:cleanup]`（指名残留 Item ID），发完后用分页 `bot item list --bot --chat` 确定性核对归零再关窗。修复 `botItems` 未分页、未读误把 `from_handle` 方向计入等缺陷。
+- **逐会话状态机 + 有界重试，废除 all-or-nothing 与 blocked 终态**：每个下游会话独立跟踪状态、保留同批已成功关闭成果，临时拦截（looking/短暂忙碌/刚到未读）按 30/90/180s 有界退避重试最多 3 次。
+- **归档与关窗解耦 + 安全红线 + 死锁隔离**：存在活跃 Worker / 运行或等待中 Agent / 未决 needs-you / 重试后仍开放 Item / 探针 unknown 时严格阻断归档，卡片展示逐项进度「已关 N/M」、纯中文阻塞原因（含 Bot 名/会话标题，绝不泄漏本机路径或英文裸错）与一键重试；安全红线全清、仅剩少数因宿主硬拦截（死请求/open_bot_requests、automation、系统保护）无法关闭的窗口时，将其标记 `quarantined` 停止自动空转、写入顶层「底层遗留窗口」清单（不计入看板红点告警），主卡自动 `archivedAt` 归档并给温和提示，不再假性报「收尾失败」。升级前已卡 `blocked` 的旧卡片首次推进自动按逐目标重算收敛归档并隔离。
+- **Watchdog 孤儿止损**：同一已结清孤儿会话连续 3 次同原因硬拒关（确认 0 开放 Item/0 活跃 Worker；looking/临时 busy 不计）自动转入低噪「底层遗留窗口（已暂停重试）」、停止每轮空转、不计入巡检红点。
+- **双端最小增量 UI**：桌面与手机明暗双主题呈现逐项进度/中文原因/一键重试/归档温和提示，巡检抽屉新增低噪折叠区「底层遗留窗口（已隔离 · 暂停重试）」并支持「重测关闭 / 忽略 / 恢复查看」（桌面 RPC 与手机 HTTP 统一 `taskflow.retryLegacyChat/ignoreLegacyChat/restoreLegacyChat`）。全部新增字段 optional、100% 向后兼容旧 `storage.json` 与快照，15 秒快照仍守 200KiB。
+
 ## 0.9.1 · 0-Item 静默下游不再误显推进中、宽屏列宽自适应与待确认审阅四层重构
 
 - **0-Item 静默下游协助子会话不再误显「推进中」**：名下无开放待办（0 Item）、已确认拉取待办列表、无活跃 Worker 与运行中 Agent 且已有客观结束证据（已关闭 / 已回传 / 静默 ≥ 15min）的下游协助子会话自动判为 `idle` 并从卡片隐藏，不再被兜底逻辑误显「推进中」；刚派发（< 15min 且无结束证据）、`itemsKnown !== true` 或仍有活跃 Worker / Agent 时保持 fail-safe 不误隐藏。

@@ -1,0 +1,222 @@
+{
+  "name": "task-flow-mobile-legacy-only-light",
+  "description": "手机网页版 legacy-only 场景（亮色 390×844）：0 条普通 Watchdog 告警（counts.total=0、alerts 为空）仅剩 2 条未忽略底层遗留窗口时，顶栏显示低噪中性「巡检 · 遗留」入口（无红/黄点、不计入普通巡检计数）；点击入口打开巡检抽屉，展示「暂无异常」与底层遗留窗口分组，展开后可见 2 条遗留项的会话名/Bot 名/中文原因及「重测关闭」「忽略」动作；无横向溢出、无 console 报错。运行于 preview（/mobile/，scenario=legacy-only）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开手机看板（legacy-only 场景）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=legacy-only",
+      "expect": {
+        "visible": ".lane-tab"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待首屏渲染",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "顶栏出现中性「巡检 · 遗留」入口（非红/黄告警样式）",
+      "action": "assert",
+      "expect": {
+        "visible": ".wd-pill.wd-pill--info[data-action=\"open-watchdog\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "入口文案为「巡检 · 遗留」而非告警数字",
+      "action": "assert",
+      "expect": {
+        "text": "巡检 · 遗留"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "初态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "点击「巡检 · 遗留」入口",
+      "action": "click",
+      "target": ".wd-pill.wd-pill--info[data-action=\"open-watchdog\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待巡检抽屉打开",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "巡检抽屉打开",
+      "action": "assert",
+      "expect": {
+        "visible": ".drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "抽屉副标题显示暂无异常（普通告警计数为 0）",
+      "action": "assert",
+      "expect": {
+        "text": "暂无异常"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "底层遗留窗口折叠区标题可见且标明不计入巡检告警",
+      "action": "assert",
+      "expect": {
+        "text": "底层遗留窗口（已隔离 · 暂停重试）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "遗留分组显示未忽略 2 条且默认折叠",
+      "action": "assert",
+      "expect": {
+        "text": "不计入巡检告警 · 未忽略 2 条"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "默认折叠 aria-expanded=false",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"toggle-legacy\"][aria-expanded=\"false\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开底层遗留窗口分组",
+      "action": "click",
+      "target": "[data-action=\"toggle-legacy\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待展开渲染",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "展开后 aria-expanded=true",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"toggle-legacy\"][aria-expanded=\"true\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "两条遗留项均可见（会话名 + Bot 名）",
+      "action": "assert",
+      "expect": {
+        "visible": "article.legacy-card[data-chat-id=\"chat-legacy-dead\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "第二条遗留项可见",
+      "action": "assert",
+      "expect": {
+        "visible": "article.legacy-card[data-chat-id=\"chat-legacy-manual\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示第一条会话名",
+      "action": "assert",
+      "expect": {
+        "visible": "收尾死请求会话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示第一条 Bot 名",
+      "action": "assert",
+      "expect": {
+        "visible": "接口工程师"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示第二条会话名",
+      "action": "assert",
+      "expect": {
+        "visible": "Home 对话残留窗口"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示第二条 Bot 名",
+      "action": "assert",
+      "expect": {
+        "visible": "Coordinator Bot"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示中文平台锁死原因",
+      "action": "assert",
+      "expect": {
+        "visible": "该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展示中文人工处理原因",
+      "action": "assert",
+      "expect": {
+        "visible": "该会话需人工处理（Home 对话、群聊、外部应用或他人会话）"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "遗留项提供重测关闭动作",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-retry\"][data-chat-id=\"chat-legacy-dead\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "遗留项提供忽略动作",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"legacy-ignore\"][data-chat-id=\"chat-legacy-manual\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "展开态无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "顶栏入口仍为中性样式（不因遗留项计入告警计数）",
+      "action": "assert",
+      "expect": {
+        "visible": ".wd-pill.wd-pill--info[data-action=\"open-watchdog\"]"
+      },
+      "screenshot": "none"
+    }
+  ]
+}

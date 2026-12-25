@@ -120,6 +120,14 @@ function landingPage() {
     ['视图 B · 配置抽屉（含自动关闭编排会话）', '/src/editor/index.html?theme=dark&open=drawer'],
     ['视图 B · 清理中正被查看 + 一键重试关闭（暗色）', '/src/editor/index.html?theme=dark&scenario=cleanup-looking&width=1440'],
     ['视图 B · 清理中正被查看 + 一键重试关闭（亮色）', '/src/editor/index.html?theme=light&scenario=cleanup-looking&width=1280'],
+    ['视图 B · 收尾逐项进度「已关 3/4」（暗色）', '/src/editor/index.html?theme=dark&scenario=cleanup-partial&width=1440'],
+    ['视图 B · 收尾逐项进度「已关 3/4」（亮色）', '/src/editor/index.html?theme=light&scenario=cleanup-partial&width=1280'],
+    ['视图 B · 底层遗留窗口（已隔离 · 暂停重试）（暗色）', '/src/editor/index.html?theme=dark&scenario=legacy-isolated&open=watchdog&width=1440'],
+    ['视图 B · 底层遗留窗口（已隔离 · 暂停重试）（亮色）', '/src/editor/index.html?theme=light&scenario=legacy-isolated&open=watchdog&width=1280'],
+    ['视图 B · 无普通告警仅底层遗留窗口（legacy-only 暗色）', '/src/editor/index.html?theme=dark&scenario=legacy-only&width=1440'],
+    ['视图 B · 无普通告警仅底层遗留窗口（legacy-only 亮色）', '/src/editor/index.html?theme=light&scenario=legacy-only&width=1280'],
+    ['视图 B · 安全解耦归档温和提示（暗色）', '/src/editor/index.html?theme=dark&scenario=archived-gentle&width=1440'],
+    ['视图 B · 安全解耦归档温和提示（亮色）', '/src/editor/index.html?theme=light&scenario=archived-gentle&width=1280'],
     ['视图 B · 旧版 Orca 降级提示（暗色）', '/src/editor/index.html?theme=dark&scenario=old-cli&width=1440'],
     ['视图 B · Watchdog 自动关孤儿 + needs-you 纠偏（暗色）', '/src/editor/index.html?theme=dark&scenario=wave1a&open=watchdog&width=1440'],
     ['视图 B · 健康巡检抽屉（暗色）', '/src/editor/index.html?theme=dark&open=watchdog&width=1440'],
@@ -170,6 +178,11 @@ function landingPage() {
     ['手机端 · 健康巡检（watchdog 场景）', '/mobile/?theme=dark&scenario=watchdog&open=watchdog'],
     ['手机端 · 收尾脏态保护弹窗（cleanup-dirty）', '/mobile/?theme=dark&scenario=cleanup-dirty&open=cleanup'],
     ['手机端 · 清理中正被查看（cleanup-looking）', '/mobile/?theme=dark&scenario=cleanup-looking&lane=done&open=cleanup'],
+    ['手机端 · 收尾逐项进度「已关 3/4」（cleanup-partial）', '/mobile/?theme=dark&scenario=cleanup-partial'],
+    ['手机端 · 底层遗留窗口（legacy-isolated · watchdog）', '/mobile/?theme=dark&scenario=legacy-isolated&open=watchdog'],
+    ['手机端 · 无普通告警仅底层遗留（legacy-only 暗色）', '/mobile/?theme=dark&scenario=legacy-only'],
+    ['手机端 · 无普通告警仅底层遗留（legacy-only 亮色）', '/mobile/?theme=light&scenario=legacy-only'],
+    ['手机端 · 安全解耦归档温和提示（archived-gentle）', '/mobile/?theme=dark&scenario=archived-gentle'],
     ['手机端 · 已关闭会话只读（chat-closed）', '/mobile/?theme=dark&scenario=chat-closed&lane=in_progress&open=detail'],
     ['手机端 · 空态（empty）', '/mobile/?theme=dark&scenario=empty'],
     ['手机端 · 加载态（loading）', '/mobile/?theme=dark&scenario=loading'],
@@ -212,7 +225,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=issues 会打开 GitHub Issues 抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-looking|old-cli|wave1a|issues-*|cli-* 切换边界态。</p>
+    <p class="hint">?open=modal 会模拟把「进行中」卡片拖到「已完成」；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=issues 会打开 GitHub Issues 抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-looking|cleanup-partial|legacy-isolated|legacy-only|archived-gentle|old-cli|wave1a|issues-*|cli-* 切换边界态。</p>
   </body>
 </html>`
 }

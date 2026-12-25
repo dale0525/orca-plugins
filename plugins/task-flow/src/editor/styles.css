@@ -648,6 +648,124 @@ body {
   border-radius: 4px;
 }
 
+/* Structured cleanup strip (v0.10.0): per-target progress, Chinese reasons and archived gentle note.
+   Every text block wraps anywhere so a long Bot/title never widens the card or overflows the lane. */
+.tf-card__cleanup--structured,
+.tf-card__cleanup--gentle {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.tf-card__cleanup--structured .tf-card__cleanup-text,
+.tf-card__cleanup--gentle .tf-card__cleanup-text {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tf-card__cleanup--gentle {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+  color: var(--tf-success);
+}
+
+.tf-card__cleanup-head,
+.tf-card__cleanup-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-card__cleanup-progress {
+  color: var(--tf-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tf-card__cleanup-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.tf-card__cleanup-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.tf-card__cleanup-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-xs);
+  background: var(--tf-surface);
+  color: var(--tf-text-muted);
+}
+
+.tf-card__cleanup-item--closed {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+}
+
+.tf-card__cleanup-item--looking {
+  border-color: var(--tf-accent-line);
+  background: var(--tf-accent-soft);
+}
+
+.tf-card__cleanup-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tf-card__cleanup-item-name {
+  min-width: 0;
+  color: var(--tf-text);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tf-card__cleanup-item-state {
+  flex: 0 0 auto;
+}
+
+.tf-card__cleanup-item-reason {
+  color: var(--tf-text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tf-card__cleanup--error .tf-card__cleanup-item {
+  background: var(--tf-surface);
+}
+
+.tf-card__cleanup-link {
+  min-height: 26px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tf-card__cleanup * {
+    transition: none;
+  }
+}
+
 /* the drop slot: mounted only while a real drag hovers an allowed lane */
 .tf-dropzone {
   display: flex;

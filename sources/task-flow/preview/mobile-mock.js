@@ -408,6 +408,8 @@
           todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155, '', projects[1]),
         ]
 
+  const legacyWindows = []
+  const legacyIgnoredChatIds = new Set()
   const sessionCards = []
   if (scenario !== 'empty') {
     sessionCards.push(
@@ -778,6 +780,144 @@
     )
   }
 
+  if (scenario === 'cleanup-partial') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-partial',
+        orchestratorChatId: 'chat-partial',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-2'),
+        title: '收尾逐项进度：已关 3/4',
+        lane: 'done',
+        subStatus: '清理中',
+        targetBots: [
+          { botId: 'bot-pm', botName: '项目经理', chatId: 'chat-partial-pm', closed: true },
+          { botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-partial-fe', closed: true },
+          { botId: 'bot-qa', botName: '测试工程师', chatId: 'chat-partial-qa', closed: true },
+          { botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-partial-ux', closed: false },
+        ],
+        projects: ['acme/webapp'],
+        branches: ['feat/cleanup-progress'],
+        activityText: '3 个下游会话已关闭，剩余 1 个标签页正被查看',
+        participants: [
+          participant({
+            botId: 'bot-ux',
+            botName: 'UX Bot',
+            chatId: 'chat-partial-ux',
+            avatar: botAvatar('bot-ux', 'UX', 'tone-2'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '等待关闭下游会话',
+          }),
+        ],
+        cleanupState: 'cleaning',
+        cleanupMessage: '正在关闭下游会话',
+        cleanupProgress: {
+          total: 4,
+          closed: 3,
+          pending: 1,
+          items: [
+            { chatId: 'chat-partial-pm', botName: '项目经理', title: '梳理收尾链路', state: 'closed' },
+            { chatId: 'chat-partial-fe', botName: '前端工程师', title: '收尾进度条组件', state: 'closed' },
+            { chatId: 'chat-partial-qa', botName: '测试工程师', title: '回归验证关窗路径', state: 'closed' },
+            {
+              chatId: 'chat-partial-ux',
+              botName: 'UX Bot',
+              title: '标签页正被查看',
+              state: 'looking',
+              reasonText: '标签页正被查看，切离后自动完成',
+              retryable: true,
+            },
+          ],
+        },
+        waitingSince: NOW - 2 * MINUTE,
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+  }
+
+  if (scenario === 'legacy-isolated' || scenario === 'legacy-only') {
+    legacyWindows.push(
+      {
+        chatId: 'chat-legacy-dead',
+        botName: '接口工程师',
+        sessionTitle: '收尾死请求会话',
+        reasonKind: 'platform_locked',
+        reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+        source: 'cleanup',
+        detectedAt: NOW - 6 * MINUTE,
+        ignored: false,
+      },
+      {
+        chatId: 'chat-legacy-manual',
+        botName: 'Coordinator Bot',
+        sessionTitle: 'Home 对话残留窗口',
+        reasonKind: 'manual',
+        reasonText: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
+        source: 'watchdog',
+        detectedAt: NOW - 8 * MINUTE,
+      },
+    )
+    if (scenario === 'legacy-isolated') {
+      legacyWindows.push({
+        chatId: 'chat-legacy-ignored',
+        botName: 'UX Bot',
+        sessionTitle: '已忽略的残留窗口',
+        reasonKind: 'blocked',
+        reasonText: '仍有未关闭 Item',
+        source: 'watchdog',
+        detectedAt: NOW - 10 * MINUTE,
+        ignored: true,
+      })
+      legacyIgnoredChatIds.add('chat-legacy-ignored')
+    }
+  }
+
+  if (scenario === 'archived-gentle') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-archived-gentle',
+        orchestratorChatId: 'chat-archived-gentle',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-4'),
+        title: '安全解耦归档示例',
+        lane: 'done',
+        subStatus: '已归档',
+        targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-archived-dead', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['fix/archived-notice'],
+        activityText: '业务任务已归档，2 个底层窗口被系统锁死并自动隔离',
+        participants: [
+          participant({
+            botId: 'bot-api',
+            botName: '接口工程师',
+            chatId: 'chat-archived-dead',
+            avatar: botAvatar('bot-api', '接', 'tone-5'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '底层窗口被系统锁死',
+          }),
+        ],
+        cleanupState: 'blocked',
+        cleanupMessage: 'Command failed: bot chats close',
+        cleanupIsolatedCount: 2,
+        cleanupArchivedNotice: '任务已归档；有 2 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+        archived: true,
+        waitingSince: NOW - 5 * MINUTE,
+        updatedAt: NOW - 5 * MINUTE,
+      }),
+    )
+    legacyWindows.push({
+      chatId: 'chat-archived-dead',
+      botName: '接口工程师',
+      sessionTitle: '宿主死请求会话',
+      reasonKind: 'platform_locked',
+      reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
+      source: 'cleanup',
+      detectedAt: NOW - 5 * MINUTE,
+    })
+  }
+
   if (scenario === 'unsafe-issue-link') {
     const unsafeCard = sessionCards.find((candidate) => candidate.cardId === 'chat-mobile-pwa')
     if (unsafeCard) {
@@ -1028,7 +1168,7 @@
 
   /* ---- watchdog ------------------------------------------------------------ */
   const watchdogAlerts =
-    scenario === 'empty'
+    scenario === 'empty' || scenario === 'legacy-only'
       ? []
       : [
           {
@@ -1294,6 +1434,8 @@
       settings: { ...settings },
       statusBar: { needsConfirm, blocked },
       watchdog: watchdogView(),
+      legacyWindows: legacyWindows.map((entry) => ({ ...entry })),
+      legacyIgnoredChatIds: Array.from(legacyIgnoredChatIds),
       warnings: [],
       mobileWeb: {
         enabled: true,
@@ -1837,6 +1979,7 @@
     entry.subStatus = '已回收'
     entry.cleanupMessage = '全部下游会话已回收'
     delete entry.cleanupIssues
+    delete entry.cleanupProgress
     entry.updatedAt = Date.now()
     bump()
     return json({
@@ -1989,6 +2132,47 @@
     })
   }
 
+  function retryLegacyChatMock(chatId) {
+    const index = legacyWindows.findIndex((entry) => entry.chatId === chatId)
+    if (index < 0) {
+      return json({ ok: false, chatId, removed: false, message: '找不到该底层遗留窗口' })
+    }
+    const item = legacyWindows[index]
+    if (item.reasonKind === 'manual') {
+      item.reasonText = '重测关闭仍被拒绝：该会话需人工处理（Home 对话、群聊、外部应用或他人会话）'
+      bump()
+      return json({
+        ok: false,
+        chatId,
+        removed: false,
+        message: '重测关闭仍被拒绝，已保持暂停自动重试',
+        reasonText: item.reasonText,
+      })
+    }
+    legacyWindows.splice(index, 1)
+    legacyIgnoredChatIds.delete(chatId)
+    bump()
+    return json({ ok: true, chatId, removed: true, message: '已关闭该底层遗留窗口并移出清单' })
+  }
+
+  function ignoreLegacyChatMock(chatId) {
+    const item = legacyWindows.find((entry) => entry.chatId === chatId)
+    if (!item) return json({ ok: false, chatId, message: '找不到该底层遗留窗口' })
+    item.ignored = true
+    legacyIgnoredChatIds.add(chatId)
+    bump()
+    return json({ ok: true, chatId, message: '已忽略该底层遗留窗口' })
+  }
+
+  function restoreLegacyChatMock(chatId) {
+    const item = legacyWindows.find((entry) => entry.chatId === chatId)
+    if (!item) return json({ ok: false, chatId, message: '找不到该底层遗留窗口' })
+    item.ignored = false
+    legacyIgnoredChatIds.delete(chatId)
+    bump()
+    return json({ ok: true, chatId, message: '已恢复显示该底层遗留窗口' })
+  }
+
   async function handleApi(url, method, body) {
     const segments = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part))
     // segments[0] === 'api'
@@ -2058,6 +2242,13 @@
       if (sub === 'delegate' && method === 'POST') return delegateWatchdog(body && body.alertId)
       if (sub === 'ignore' && method === 'POST') return ignoreWatchdog(body || {})
       if (sub === 'restore' && method === 'POST') return restoreWatchdog(body || {})
+    }
+    if (segments[1] === 'legacy' && segments[2] && segments[3] && method === 'POST') {
+      const chatId = segments[2]
+      const action = segments[3]
+      if (action === 'retry') return retryLegacyChatMock(chatId)
+      if (action === 'ignore') return ignoreLegacyChatMock(chatId)
+      if (action === 'restore') return restoreLegacyChatMock(chatId)
     }
     return json({ error: 'not_found', message: '接口不存在' }, 404)
   }

@@ -54,16 +54,24 @@ import {
 import { icon } from '../ui/icons.ts'
 import { patchKeyedList } from '../ui/keyed.ts'
 import {
+  CLEANUP_GENERIC_ERROR,
   DONE_PAGE_SIZE,
+  archivedGentleNotice,
   classifyCloseoutModal,
+  cleanupProgressRows,
+  cleanupProgressSummary,
   finishButtonState,
+  hasRetryableCleanup,
+  isCleanupLooking,
   loadMoreLabel,
   mainWorktreeNote,
   paginateDoneCards,
+  safeCleanupMessage,
   shouldLoadMoreOnScroll,
   showsCleanupStrip,
   submitButtonState,
   tierBAllowed,
+  watchdogPillModel,
   worktreeRoleLabel,
 } from '../ui/board-logic.ts'
 
@@ -285,11 +293,14 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
 
 /** The「巡检 N」pill is absent until the scan actually finds something. */
 function renderWatchdogPill(): void {
-  const watchdog = snapshot?.watchdog
   // Strong findings are strictly `critical + warning`: low-noise hints never turn the pill red/yellow.
-  const strongTotal = watchdog?.enabled ? watchdog.counts.total : 0
-  const infoCount = watchdog?.enabled ? (watchdog.counts.info ?? 0) : 0
-  if (!watchdog || (strongTotal === 0 && infoCount === 0)) {
+  // `watchdogPillModel` keeps counts strictly on `snapshot.watchdog`; quarantined legacy windows never
+  // re-enter those counts and only surface as a neutral「巡检 · 遗留」entry when nothing else shows.
+  const model = watchdogPillModel(snapshot)
+  const strongTotal = model.strongTotal
+  const critical = model.critical
+  const infoCount = model.infoCount
+  if (!model.visible) {
     watchdogPill.classList.add('tf-hidden')
     watchdogPill.innerHTML = ''
     watchdogPill.removeAttribute('title')
@@ -298,7 +309,6 @@ function renderWatchdogPill(): void {
     return
   }
   if (strongTotal > 0) {
-    const critical = watchdog.counts.critical
     watchdogPill.className = `tf-watchdog-pill ${critical > 0 ? 'tf-watchdog-pill--danger' : 'tf-watchdog-pill--warning'}`
     watchdogPill.innerHTML = `<span class="tf-watchdog-pill__dot" aria-hidden="true"></span><span>巡检 ${strongTotal}</span>`
     const title = `健康巡检：${critical} 项红线 · ${strongTotal - critical} 项待处置${
@@ -308,10 +318,20 @@ function renderWatchdogPill(): void {
     watchdogPill.setAttribute('aria-label', title)
     return
   }
-  // Only low-noise hints left: a neutral pill with no red/yellow dot keeps the top bar quiet.
+  if (infoCount > 0) {
+    // Only low-noise hints left: a neutral pill with no red/yellow dot keeps the top bar quiet.
+    watchdogPill.className = 'tf-watchdog-pill tf-watchdog-pill--info'
+    watchdogPill.innerHTML = `<span>巡检 · ${infoCount} 条提示</span>`
+    const title = `健康巡检：${infoCount} 条低噪提示（点击查看）`
+    watchdogPill.title = title
+    watchdogPill.setAttribute('aria-label', title)
+    return
+  }
+  // No ordinary watchdog finding, but quarantined legacy windows remain reachable via a quiet
+  // neutral entry that never counts into watchdog.counts.total and carries no red/yellow dot.
   watchdogPill.className = 'tf-watchdog-pill tf-watchdog-pill--info'
-  watchdogPill.innerHTML = `<span>巡检 · ${infoCount} 条提示</span>`
-  const title = `健康巡检：${infoCount} 条低噪提示（点击查看）`
+  watchdogPill.innerHTML = `<span>巡检 · 遗留</span>`
+  const title = `健康巡检：${model.legacyCount} 条底层遗留窗口（点击查看）`
   watchdogPill.title = title
   watchdogPill.setAttribute('aria-label', title)
 }
@@ -347,6 +367,8 @@ function anyFilterActive(): boolean {
 
 /** The orchestrator card's own status, derived from its lane and cleanup progress. */
 function orchStatus(card: BoardCard): FlowCardStatus {
+  // A safely decoupled archived card is done, never a red failed/blocked card.
+  if (archivedGentleNotice(card)) return 'done'
   switch (card.lane) {
     case 'in_progress':
       return 'working'
@@ -371,16 +393,56 @@ function statusBadge(status: FlowCardStatus, label?: string): string {
 /* ------------------------------------------------------------------ card rendering */
 
 function cleanupStrip(card: BoardCard): string {
+  const archivedNotice = archivedGentleNotice(card)
+  const retryBusy = retryingCloseCards.has(card.cardId)
+  const retryButton = `<button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${retryBusy ? ' disabled' : ''} title="一键重试关闭">${retryBusy ? '重试中…' : '一键重试'}</button>`
+  const inspectButton = `<button class="tf-card__cleanup-link" type="button" data-action="inspect" data-card-id="${escapeHtml(card.cardId)}">查看</button>`
+  if (archivedNotice) {
+    const isolated = Math.max(0, Math.floor(Number(card.cleanupIsolatedCount) || 0))
+    const legacyLink =
+      isolated > 0
+        ? `<button class="tf-card__cleanup-link" type="button" data-action="open-legacy-windows">查看遗留清单</button>`
+        : ''
+    return `<div class="tf-card__cleanup tf-card__cleanup--gentle" data-cleanup-kind="archived">
+      <span class="tf-card__cleanup-text" title="${escapeHtml(archivedNotice)}"><span class="tf-success">${icon('check-circle', 13)}</span> ${escapeHtml(archivedNotice)}</span>
+      ${legacyLink}
+    </div>`
+  }
+  const summary = cleanupProgressSummary(card.cleanupProgress)
+  const rows = cleanupProgressRows(card.cleanupProgress)
+  const retryable = hasRetryableCleanup(card)
+  const itemsHtml =
+    rows.length > 0
+      ? `<ul class="tf-card__cleanup-items">${rows
+          .map((row) => {
+            const label = row.title ? `${row.botName} · ${row.title}` : row.botName
+            return `<li class="tf-card__cleanup-item tf-card__cleanup-item--${row.state}">
+              <span class="tf-card__cleanup-item-head">
+                <span class="tf-card__cleanup-item-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+                <span class="tf-chip tf-chip--md tf-label-sm tf-card__cleanup-item-state">${escapeHtml(row.stateLabel)}</span>
+              </span>
+              ${row.reasonText ? `<span class="tf-card__cleanup-item-reason">${escapeHtml(row.reasonText)}</span>` : ''}
+            </li>`
+          })
+          .join('')}</ul>`
+      : ''
+  const progressBlock = summary
+    ? `<div class="tf-card__cleanup-head"><span class="tf-card__cleanup-progress tf-label-md">${escapeHtml(summary)}</span></div>`
+    : ''
   switch (card.cleanupState) {
     case 'closing_out':
       return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 收尾提交中…</span></div>`
     case 'cleaning': {
-      const looking = (card.cleanupIssues ?? []).some((issue) => issue.kind === 'looking')
-      if (looking) {
-        const busy = retryingCloseCards.has(card.cardId)
-        return `<div class="tf-card__cleanup tf-card__cleanup--running">
-          <span class="tf-card__cleanup-text" title="标签页正被查看，切离后自动完成"><span class="tf-dot tf-dot--accent tf-pulse"></span> 标签页正被查看，切离后自动完成</span>
-          <button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${busy ? ' disabled' : ''}>${busy ? '重试中…' : '一键重试关闭'}</button>
+      const looking = isCleanupLooking(card)
+      if (summary || rows.length > 0 || looking || retryable) {
+        const statusText = looking ? '标签页正被查看，切离后自动完成' : '清理中…'
+        return `<div class="tf-card__cleanup tf-card__cleanup--structured tf-card__cleanup--running" data-cleanup-kind="progress">
+          ${progressBlock}
+          <div class="tf-card__cleanup-row">
+            <span class="tf-card__cleanup-text" title="${escapeHtml(statusText)}"><span class="tf-dot tf-dot--accent tf-pulse"></span> ${escapeHtml(statusText)}</span>
+            ${retryable ? retryButton : ''}
+          </div>
+          ${itemsHtml}
         </div>`
       }
       return `<div class="tf-card__cleanup tf-card__cleanup--running"><span class="tf-card__cleanup-text"><span class="tf-dot tf-dot--accent tf-pulse"></span> 清理中…</span></div>`
@@ -391,16 +453,36 @@ function cleanupStrip(card: BoardCard): string {
       return `<div class="tf-card__cleanup"><span class="tf-card__cleanup-text" title="${escapeHtml(label)}"><span class="tf-success">${icon('check-circle', 13)}</span> ${escapeHtml(label)}</span></div>`
     }
     case 'blocked': {
-      // In「异常阻塞」the card's own activity line already prints exactly this message, so repeating it
-      // in the strip would show it twice: keep a short label and the「查看」link to the details.
-      const duplicated = card.lane === 'blocked'
-      const reason = card.cleanupMessage ? `清理异常：${card.cleanupMessage}` : '清理异常'
-      return `<div class="tf-card__cleanup tf-card__cleanup--error">
-        <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(duplicated ? '收尾未完成' : reason)}</span>
-        <button class="tf-card__cleanup-link" type="button" data-action="inspect" data-card-id="${escapeHtml(card.cardId)}">查看</button>
+      // Legacy snapshots may still carry a raw cleanupMessage (paths / raw English errors / chatId):
+      // always pass it through the sanitizer and fall back to generic Chinese「清理异常」.
+      const safeReason = safeCleanupMessage(card.cleanupMessage)
+      const reason = safeReason === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${safeReason}`
+      // Safety-redline blocks keep manual retry always available, even when every item is marked
+      // non-retryable by the backend projection.
+      const actions = `${retryButton}${inspectButton}`
+      if (summary || rows.length > 0) {
+        return `<div class="tf-card__cleanup tf-card__cleanup--structured tf-card__cleanup--error" data-cleanup-kind="blocked">
+          ${progressBlock}
+          <div class="tf-card__cleanup-row">
+            <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
+            <span class="tf-card__cleanup-actions">${actions}</span>
+          </div>
+          ${itemsHtml}
+        </div>`
+      }
+      return `<div class="tf-card__cleanup tf-card__cleanup--error" data-cleanup-kind="blocked">
+        <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
+        <span class="tf-card__cleanup-actions">${actions}</span>
       </div>`
     }
     default:
+      if (summary || rows.length > 0) {
+        return `<div class="tf-card__cleanup tf-card__cleanup--structured" data-cleanup-kind="progress">
+          ${progressBlock}
+          ${retryable ? `<div class="tf-card__cleanup-row"><span class="tf-card__cleanup-text">清理中…</span>${retryButton}</div>` : ''}
+          ${itemsHtml}
+        </div>`
+      }
       return ''
   }
 }
@@ -635,7 +717,7 @@ function orchidCardHtml(card: BoardCard): string {
   const branches = activeParticipants(card.participants)
     .map((participant) => branchRowHtml(card, participant))
     .join('')
-  const cleanup = showsCleanupStrip(card.lane, card.cleanupState) ? cleanupStrip(card) : ''
+  const cleanup = showsCleanupStrip(card.lane, card.cleanupState, Boolean(archivedGentleNotice(card))) ? cleanupStrip(card) : ''
   // A main card in「待你确认」says so itself, and only its still-open downstream branches keep a
   // compact「已回传」dot. A card in the finish-line transition says「收尾中」instead of「推进中」.
   const cleaning = card.cleanupState === 'closing_out' || card.cleanupState === 'cleaning'
@@ -1657,9 +1739,37 @@ async function submitTodo(): Promise<void> {
  * A snapshot is authoritative: as soon as it reports an active conversation, that focus owns the
  * highlight again and the click's local override is dropped (so following the middle bar resumes).
  */
+const seenArchivedNotices = new Map<string, string>()
+let archivedNoticesInitialized = false
+
+/** Toast once when a card transitions into safe-decoupled archived state (or its notice changes). */
+function syncArchivedNoticeToasts(next: Snapshot): void {
+  const current = new Map<string, string>()
+  for (const card of next.cards ?? []) {
+    const notice = archivedGentleNotice(card)
+    if (notice) current.set(card.cardId, notice)
+  }
+  if (!archivedNoticesInitialized) {
+    archivedNoticesInitialized = true
+    seenArchivedNotices.clear()
+    for (const [cardId, notice] of current) seenArchivedNotices.set(cardId, notice)
+    return
+  }
+  let fresh: string | null = null
+  for (const [cardId, notice] of current) {
+    if (seenArchivedNotices.get(cardId) !== notice) fresh = notice
+  }
+  seenArchivedNotices.clear()
+  for (const [cardId, notice] of current) seenArchivedNotices.set(cardId, notice)
+  if (fresh) {
+    showActionToast(fresh, '查看遗留窗口', () => watchdogDrawer.open(watchdogPill, { expandLegacy: true }), 6000)
+  }
+}
+
 function adoptSnapshot(next: Snapshot): void {
   snapshot = next
   if (localSelectedChatId && next.focus.chatId !== null) localSelectedChatId = null
+  syncArchivedNoticeToasts(next)
   // Once an orchestrator is configured the first-run card is gone: its transient feedback is stale.
   if (next.orchestratorConfigured) {
     onboardingBusy = false
@@ -2293,6 +2403,10 @@ document.addEventListener('click', (event) => {
     }
     if (action === 'onboarding-save') {
       void saveOnboarding()
+      return
+    }
+    if (action === 'open-legacy-windows') {
+      watchdogDrawer.open(watchdogPill, { expandLegacy: true })
       return
     }
     if (action === 'open-issue-url') {

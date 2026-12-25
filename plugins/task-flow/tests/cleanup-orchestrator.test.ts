@@ -21,6 +21,7 @@ import {
   type CleanupIo,
 } from '../src/cleanup-orchestrator.ts'
 import type { GitProbe, SessionNode, SessionRelationTree, StoredCardState, WorkerNode } from '../src/protocol.ts'
+import { WAIT_ITEMS_GRACE_MS } from '../src/cleanup-policy.ts'
 import { buildGraph, type GraphInput } from '../src/graph-builder.ts'
 
 const NOW = 1_700_000_000_000
@@ -257,7 +258,7 @@ test('the cleanup handoff carries the marker and the close-out instructions', ()
   assert.doesNotMatch(body, /orca orchestration reply --id/)
 })
 
-test('auto_clean stops, releases and mails, then tracks what must close', async () => {
+test('auto_clean stops, releases and seeds per-target cleanup without mailing a blanket handoff', async () => {
   const rec = recorder()
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'auto_clean' },
@@ -272,10 +273,11 @@ test('auto_clean stops, releases and mails, then tracks what must close', async 
   })
   assert.deepEqual(rec.stops, ['ctx-pm'])
   assert.deepEqual(rec.releases, ['ctx-exp'])
-  assert.deepEqual(rec.handoffs.map((handoff) => handoff.chat), ['chat-exp', 'chat-pm'])
+  assert.deepEqual(rec.handoffs, [], 'the fast path decides per target instead of mailing every chat')
   assert.equal(result.cleanupState, 'cleaning')
   assert.deepEqual(result.pendingChatIds, ['chat-exp', 'chat-pm'])
   assert.equal(result.state.state, 'cleaning')
+  assert.deepEqual(Object.keys(result.state.targets ?? {}).sort(), ['chat-exp', 'chat-pm'])
   assert.match(result.message, /已停止 1 个 Worker/)
 })
 
@@ -292,7 +294,7 @@ test('keep_changes_close_sessions says the local changes stay put', async () => 
   assert.match(result.message, /保留本地改动/)
 })
 
-test('a failed handoff is reported but the cleanup still runs', async () => {
+test('the standard cascade seeds every open downstream target and mails nothing itself', async () => {
   const rec = recorder({ failHandoff: true })
   const result = await executeCleanup({
     request: { cardId: 'chat-root', mode: 'auto_clean' },
@@ -302,9 +304,10 @@ test('a failed handoff is reported but the cleanup still runs', async () => {
     fallbackChat: null,
     io: rec.io,
   })
-  assert.deepEqual(result.pendingChatIds, [])
-  assert.equal(result.warnings.length, 2)
-  assert.match(result.warnings[0] ?? '', /chat-exp/)
+  assert.deepEqual(result.pendingChatIds, ['chat-exp', 'chat-pm'])
+  assert.equal(rec.handoffs.length, 0)
+  assert.equal(result.warnings.length, 0)
+  assert.deepEqual(Object.keys(result.state.targets ?? {}).sort(), ['chat-exp', 'chat-pm'])
 })
 
 test('delegating a closeout opens a new chat with the structured tier A request', async () => {
@@ -551,6 +554,8 @@ test('closing_out waits, then continues only when Git is clean again', () => {
   assert.equal(stillDirty.state, 'blocked')
   assert.deepEqual(stillDirty.actions, ['blocked'])
   assert.match(stillDirty.message, /src\/a\.ts/)
+  assert.match(stillDirty.message, /pm/)
+  assert.doesNotMatch(stillDirty.message, /\/repo\/\.worktrees\/pm/)
 })
 
 test('a closeout waits minutes, not the 45s reclaim window, before it is called blocked', () => {
@@ -813,7 +818,8 @@ test('a working agent or a just-sent cleanup (inside grace, no activity yet) is 
     closeoutReplyObserved: false,
     now: NOW + CLEANING_SETTLE_GRACE_MS + 1,
   })
-  assert.equal(working.state, 'cleaning', 'a working Agent means the downstream Bot is still mid-turn')
+  assert.equal(working.state, 'blocked', 'a running/waiting Agent is a safety red line')
+  assert.match(working.message, /运行中|等待回复/)
 
   const justSent = advanceCleanup({
     state: cleaningState(NOW),
@@ -838,7 +844,8 @@ test('unknown item count is never read as zero open items', () => {
     closeoutReplyObserved: false,
     now: NOW + CLEANING_SETTLE_GRACE_MS + 1,
   })
-  assert.equal(unknown.state, 'cleaning', 'a failed item fetch must never reclaim a chat with open items')
+  assert.equal(unknown.state, 'blocked', 'a failed item probe is fail-safe unknown and blocks archiving')
+  assert.match(unknown.message, /探针失败/)
   assert.deepEqual(unknown.pendingChatIds, ['chat-pm'])
 
   const missing = advanceCleanup({
@@ -882,7 +889,7 @@ test('past the soft window it keeps cleaning with a hint, and never blocks perma
   assert.doesNotMatch(hard.message, /收尾超时/)
   // Past the old hard window the card now names what is stuck (diagnostic) and drops to background review.
   assert.match(hard.message, /收尾未完成/)
-  assert.match(hard.message, /chat-pm/)
+  assert.doesNotMatch(hard.message, /chat-pm/)
   assert.match(hard.message, /2 个未关闭 Item/)
   assert.match(hard.message, /降频后台复查/)
   assert.deepEqual(hard.pendingChatIds, ['chat-pm'])
@@ -945,7 +952,8 @@ test('an unknown item status past the old hard window keeps cleaning without cla
     closeoutReplyObserved: false,
     now: NOW + CLEANING_HARD_TIMEOUT_MS + 1,
   })
-  assert.equal(stillCleaning.state, 'cleaning', 'no permanent blocked for an unverifiable chat')
+  assert.equal(stillCleaning.state, 'blocked', 'unknown item status is fail-safe and blocks archiving')
+  assert.match(stillCleaning.message, /探针失败/)
   assert.doesNotMatch(stillCleaning.message, /仍有未关闭 Item 或运行中任务/)
   assert.doesNotMatch(stillCleaning.message, /收尾超时/)
 })
@@ -1140,11 +1148,11 @@ test('a delegate request with zero Git worktrees degrades to the standard cascad
     io: rec.io,
   })
   assert.equal(result.cleanupState, 'cleaning', 'it runs the standard cascade instead of closing_out')
-  assert.equal(rec.handoffs.some((handoff) => /closeout:/.test(handoff.subject)), false, 'no empty closeout request is sent')
+  assert.equal(rec.handoffs.length, 0, 'no empty closeout request and no blanket cleanup handoff is sent')
   assert.deepEqual(
-    rec.handoffs.map((handoff) => handoff.chat),
+    result.pendingChatIds,
     ['chat-exp', 'chat-pm'],
-    'the downstream chats still get the cleanup handoff',
+    'the downstream chats are still tracked as independent targets',
   )
 })
 
@@ -1370,43 +1378,54 @@ test('a fully pushed closeout request carries no redundant upstream guidance', (
 
 /* ------------------------------------------------------------------ 0.6.0 closeChats chain */
 
-test('classifyCloseRefusal maps the fixed English reasons to the three Chinese families', () => {
+test('classifyCloseRefusal maps fixed English reasons to v0.10 categories and pure-Chinese text', () => {
   const looking = classifyCloseRefusal('Someone is looking at it.')
   assert.equal(looking.kind, 'looking')
+  assert.equal(looking.category, 'looking')
   assert.equal(looking.retryable, true)
-  assert.match(looking.message, /标签页正被查看/)
-  for (const reason of [
-    'It has open items.',
-    'It is working, has a message waiting, or waits for an answer.',
-    'It has running workers, unread mail or an unanswered request.',
-  ]) {
-    const blocked = classifyCloseRefusal(reason)
-    assert.equal(blocked.kind, 'blocked', reason)
-    assert.equal(blocked.retryable, false)
-    assert.match(blocked.message, /Item|工作|Worker/)
-  }
+  assert.match(looking.reasonText, /标签页正被查看/)
+
+  const openItems = classifyCloseRefusal('It has open items.')
+  assert.equal(openItems.category, 'open_items')
+  assert.equal(openItems.kind, 'blocked')
+  assert.match(openItems.reasonText, /未关闭 Item/)
+
+  const working = classifyCloseRefusal('It is working, has a message waiting, or waits for an answer.')
+  assert.equal(working.category, 'safety')
+  assert.equal(working.kind, 'blocked')
+  assert.match(working.reasonText, /活跃 Worker|运行中/)
+
+  const platform = classifyCloseRefusal('It has running workers, unread mail or an unanswered request.')
+  assert.equal(platform.category, 'hard_platform')
+  assert.match(platform.reasonText, /系统锁死/)
+
   for (const reason of [
     'An automation runs in it.',
+    'Something unexpected.',
+  ]) {
+    const classified = classifyCloseRefusal(reason)
+    assert.equal(classified.retryable, false, reason)
+  }
+  for (const reason of [
     'It is a Home Chat.',
     'It belongs to a group chat.',
     'It answers a conversation in another app, such as Slack.',
-    'Something unexpected.',
   ]) {
     const manual = classifyCloseRefusal(reason)
-    assert.equal(manual.kind, 'manual', reason)
+    assert.equal(manual.category, 'manual', reason)
     assert.equal(manual.retryable, false)
-    assert.match(manual.message, /需人工处理/)
+    assert.match(manual.reasonText, /需人工处理/)
   }
+  assert.equal(classifyCloseRefusal('Something unexpected.').category, 'unknown')
 })
 
-test('P0-3/P1-5: classifyCloseRefusal strips a leaked path and never double-wraps an already-Chinese fallback', () => {
+test('P0-3/P1-5: classifyCloseRefusal strips a leaked path and never leaks raw English errors', () => {
   const leaked = classifyCloseRefusal('Command failed: /Applications/Orca.app/bin/orca bot chats close')
-  assert.equal(leaked.kind, 'manual')
   assert.doesNotMatch(leaked.message, /Applications|Command failed/)
   assert.match(leaked.message, /Orca 拒绝关闭该会话/)
-  // An already-sanitised fallback is returned verbatim (no「需人工处理：Orca 拒绝关闭该会话」double prefix).
+  // An already-sanitised fallback stays pure Chinese (no double-prefix / raw English).
   assert.equal(classifyCloseRefusal('Orca 拒绝关闭该会话').message, 'Orca 拒绝关闭该会话')
-  assert.equal(classifyCloseRefusal('需人工处理：某原因').message, '需人工处理：某原因')
+  assert.match(classifyCloseRefusal('需人工处理：某原因').message, /需人工处理/)
 })
 
 test('closeCandidatesFor only returns Condition-B settled, still-open chats', () => {
@@ -1466,8 +1485,8 @@ test('advanceCleanup keeps cleaning with the looking hint and retryable issue wh
   assert.deepEqual(result.pendingChatIds, ['chat-pm'])
 })
 
-test('advanceCleanup blocks immediately with the Chinese reason for open items / working / workers', () => {
-  const result = advanceCleanup({
+test('advanceCleanup retries an open-items refusal boundedly instead of blocking forever', () => {
+  const first = advanceCleanup({
     state: cleaningState(NOW),
     chatsClosed: { 'chat-pm': false },
     chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
@@ -1480,14 +1499,43 @@ test('advanceCleanup blocks immediately with the Chinese reason for open items /
     closeoutReplyObserved: false,
     now: NOW + 1000,
   })
-  assert.equal(result.state, 'blocked')
-  assert.match(result.message, /仍有未关闭 Item/)
-  assert.equal(result.issues[0]?.kind, 'blocked')
+  assert.equal(first.state, 'cleaning')
+  assert.match(first.message, /仍有未关闭 Item/)
+  assert.equal(first.issues[0]?.category, 'open_items')
+  assert.equal(first.targets['chat-pm']?.state, 'retrying')
+  assert.equal(first.targets['chat-pm']?.attempts, 1)
+  assert.equal(first.targets['chat-pm']?.nextRetryAt, NOW + 1000 + 30_000)
 })
 
-test('advanceCleanup marks manual refusals as 需人工处理 and never retries them', () => {
+test('advanceCleanup quarantines and safely archives a manual-only window', () => {
   const result = advanceCleanup({
     state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'It is a Home Chat.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'reclaimed')
+  assert.equal(result.archived, true)
+  assert.equal(result.archivedAt, NOW + 1000)
+  assert.equal(result.isolatedCount, 1)
+  assert.match(result.archivedNotice ?? '', /任务已归档/)
+  assert.equal(result.targets['chat-pm']?.state, 'quarantined')
+  assert.equal(result.issues.length, 0, 'a quarantined window never shows as red blocking text')
+  assert.doesNotMatch(result.message, /chat-pm/)
+})
+
+test('advanceCleanup bounds hard-platform refusals to 3 retries then isolates and archives', () => {
+  let state = cleaningState(NOW)
+  let now = NOW
+  let last = advanceCleanup({
+    state,
     chatsClosed: { 'chat-pm': false },
     chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
     closeResults: {
@@ -1497,11 +1545,30 @@ test('advanceCleanup marks manual refusals as 需人工处理 and never retries 
     gitProbes: {},
     worktreePaths: [],
     closeoutReplyObserved: false,
-    now: NOW + 1000,
+    now,
   })
-  assert.equal(result.state, 'blocked')
-  assert.match(result.message, /需人工处理/)
-  assert.equal(result.issues[0]?.kind, 'manual')
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    assert.equal(last.state, 'cleaning')
+    assert.equal(last.targets['chat-pm']?.attempts, attempt)
+    now = last.targets['chat-pm']?.nextRetryAt ?? now
+    state = { ...state, targets: last.targets, pendingChatIds: last.pendingChatIds }
+    last = advanceCleanup({
+      state,
+      chatsClosed: { 'chat-pm': false },
+      chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+      closeResults: {
+        'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'An automation runs in it.' },
+      },
+      closeSupported: true,
+      gitProbes: {},
+      worktreePaths: [],
+      closeoutReplyObserved: false,
+      now,
+    })
+  }
+  assert.equal(last.state, 'reclaimed')
+  assert.equal(last.isolatedCount, 1)
+  assert.match(last.archivedNotice ?? '', /任务已归档/)
 })
 
 test('an older CLI without closeChats degrades to the pre-0.6 Condition B reclaim', () => {
@@ -1533,4 +1600,334 @@ test('with closeChats supported, a missing close result is never reclaimed throu
   assert.equal(result.state, 'cleaning')
   assert.deepEqual(result.pendingChatIds, ['chat-pm'])
   assert.equal(result.actions.includes('reclaim'), false)
+})
+
+/* ------------------------------------------------------------ v0.10.0 Issue #40 pure policy */
+
+test('#40 旧 blocked 卡片首次推进自动收敛归档并隔离平台锁死窗口', () => {
+  const result = advanceCleanup({
+    state: {
+      state: 'blocked',
+      mode: 'auto_clean',
+      startedAt: NOW,
+      updatedAt: NOW,
+      pendingChatIds: ['chat-pm'],
+      closeIssues: [
+        {
+          chatId: 'chat-pm',
+          kind: 'manual',
+          reason: 'An automation runs in it.',
+          message: '需人工处理：该会话运行着自动化任务',
+          retryable: false,
+        },
+      ],
+    },
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'An automation runs in it.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'reclaimed')
+  assert.equal(result.archived, true)
+  assert.equal(result.isolatedCount, 1)
+  assert.match(result.archivedNotice ?? '', /任务已归档/)
+  assert.equal(result.targets['chat-pm']?.state, 'quarantined')
+  assert.equal(result.issues.length, 0)
+})
+
+test('#40 安全红线（活跃 Worker / unknown）绝不归档，消息不含 chatId/路径/英文裸错', () => {
+  const worker = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ activeWorkerCount: 2, lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'It is working, has a message waiting, or waits for an answer.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(worker.state, 'blocked')
+  assert.equal(worker.archived, undefined)
+  assert.doesNotMatch(worker.message, /chat-pm|\/Applications|\/Users|Command failed/)
+
+  const unknown = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ openItemsCount: null, lastActivityAt: NOW }) },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(unknown.state, 'blocked')
+  assert.equal(unknown.archived, undefined)
+  assert.match(unknown.message, /探针失败/)
+})
+
+test('#40 退避重试只在 nextRetryAt 到达后才再次动作', () => {
+  const first = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: 'Someone is looking at it.' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(first.state, 'cleaning')
+  assert.equal(first.targets['chat-pm']?.nextRetryAt, NOW + 31_000)
+  const waiting = advanceCleanup({
+    state: { ...cleaningState(NOW), targets: first.targets, pendingChatIds: first.pendingChatIds },
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 10_000,
+  })
+  assert.equal(waiting.changed, false)
+  assert.deepEqual(waiting.closeChatIds, [])
+  const retry = advanceCleanup({
+    state: { ...cleaningState(NOW), targets: waiting.targets, pendingChatIds: waiting.pendingChatIds },
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: { 'chat-pm': { chatId: 'chat-pm', title: null, status: 'closed' } },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 31_000,
+  })
+  assert.equal(retry.state, 'reclaimed')
+})
+
+test('#40 精准关项发出残留 Item ID，核对归零后才关窗', () => {
+  const readiness = {
+    'chat-pm': {
+      chatId: 'chat-pm',
+      closed: false,
+      openItemsCount: 2,
+      itemsUnknown: false,
+      openItemIds: ['item-a', 'item-b'],
+      activeWorkerCount: 0,
+      runningOrWaitingAgent: false,
+      pendingNeedsYouItemIds: [],
+      unreadCount: 0,
+      unreadUnknown: false,
+    },
+  }
+  const first = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.deepEqual(first.sendCleanup, [{ chatId: 'chat-pm', itemIds: ['item-a', 'item-b'] }])
+  assert.deepEqual(first.closeChatIds, [])
+  assert.equal(first.targets['chat-pm']?.state, 'waiting_items')
+
+  const sent = advanceCleanup({
+    state: { ...cleaningState(NOW), targets: first.targets, pendingChatIds: first.pendingChatIds },
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    cleanupSent: { 'chat-pm': true },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 2000,
+  })
+  assert.equal(sent.targets['chat-pm']?.attempts, 1)
+  assert.equal(sent.targets['chat-pm']?.nextRetryAt, NOW + 2000 + 60_000)
+  assert.deepEqual(sent.closeChatIds, [])
+
+  const zero = advanceCleanup({
+    state: { ...cleaningState(NOW), targets: sent.targets, pendingChatIds: sent.pendingChatIds },
+    chatsClosed: { 'chat-pm': false },
+    readiness: {
+      'chat-pm': {
+        ...readiness['chat-pm'],
+        openItemsCount: 0,
+        openItemIds: [],
+      },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 3000,
+  })
+  assert.deepEqual(zero.closeChatIds, ['chat-pm'])
+})
+
+
+test('#40 blocked_safety 的 cleanupProgress 与 issue 均为可手动重试', () => {
+  const readiness = {
+    'chat-pm': {
+      chatId: 'chat-pm',
+      closed: false,
+      openItemsCount: 0,
+      itemsUnknown: false,
+      openItemIds: [],
+      activeWorkerCount: 1,
+      runningOrWaitingAgent: false,
+      pendingNeedsYouItemIds: [],
+      unreadCount: 0,
+      unreadUnknown: false,
+    },
+  }
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'blocked')
+  assert.equal(result.cleanupProgress?.items?.[0]?.state, 'blocked')
+  assert.equal(result.cleanupProgress?.items?.[0]?.retryable, true)
+  assert.equal(result.issues[0]?.retryable, true)
+})
+
+test('#40 waiting_items 第 3 次发送后宽限期内不提前 block_safety，宽限期满才转 blocked', () => {
+  const readiness = {
+    'chat-pm': {
+      chatId: 'chat-pm',
+      closed: false,
+      openItemsCount: 1,
+      itemsUnknown: false,
+      openItemIds: ['item-pm'],
+      activeWorkerCount: 0,
+      runningOrWaitingAgent: false,
+      pendingNeedsYouItemIds: [],
+      unreadCount: 0,
+      unreadUnknown: false,
+    },
+  }
+  let state: NonNullable<StoredCardState['cleanup']> = cleaningState(NOW)
+  let now = NOW + 1000
+  let thirdSendAt = 0
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const pre = advanceCleanup({
+      state,
+      chatsClosed: { 'chat-pm': false },
+      readiness,
+      closeSupported: true,
+      gitProbes: {},
+      worktreePaths: [],
+      closeoutReplyObserved: false,
+      now,
+    })
+    assert.deepEqual(pre.sendCleanup, [{ chatId: 'chat-pm', itemIds: ['item-pm'] }])
+    const sent = advanceCleanup({
+      state: { ...state, targets: pre.targets, pendingChatIds: pre.pendingChatIds },
+      chatsClosed: { 'chat-pm': false },
+      readiness,
+      cleanupSent: { 'chat-pm': true },
+      closeSupported: true,
+      gitProbes: {},
+      worktreePaths: [],
+      closeoutReplyObserved: false,
+      now: now + 1,
+    })
+    assert.equal(sent.targets['chat-pm']?.attempts, attempt)
+    state = { ...state, targets: sent.targets, pendingChatIds: sent.pendingChatIds }
+    if (attempt === 3) thirdSendAt = now + 1
+    now = sent.targets['chat-pm']?.nextRetryAt ?? now + WAIT_ITEMS_GRACE_MS
+  }
+  assert.equal(state.targets?.['chat-pm']?.attempts, 3)
+  const inGrace = advanceCleanup({
+    state,
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: thirdSendAt + 15_000,
+  })
+  assert.equal(inGrace.state, 'cleaning', 'still inside the 60s item grace window')
+  assert.equal(inGrace.targets['chat-pm']?.state, 'waiting_items')
+  const afterGrace = advanceCleanup({
+    state,
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: thirdSendAt + WAIT_ITEMS_GRACE_MS,
+  })
+  assert.equal(afterGrace.state, 'blocked')
+  assert.equal(afterGrace.targets['chat-pm']?.state, 'blocked_safety')
+  assert.equal(afterGrace.actions.includes('blocked'), true)
+})
+
+test('#40 收尾委派发送失败与 closing_out 复检失败文案脱敏（无绝对路径/英文裸错）', async () => {
+  const failedRec = recorder({ failHandoff: true })
+  const { tree: built, inspection } = delegationFixture()
+  const failed = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    io: failedRec.io,
+  })
+  assert.equal(failed.cleanupState, 'blocked')
+  assert.match(failed.message, /[\u4e00-\u9fff]/)
+  assert.doesNotMatch(failed.message, /boom|Command failed|\/Users\/|\/Applications\//)
+
+  const base: NonNullable<StoredCardState['cleanup']> = {
+    state: 'closing_out',
+    mode: 'delegate_closeout_then_clean',
+    startedAt: NOW,
+    updatedAt: NOW,
+    pendingChatIds: [],
+    closeoutChatId: 'chat-closeout',
+  }
+  const dirty = advanceCleanup({
+    state: base,
+    chatsClosed: {},
+    gitProbes: {
+      '/Users/alice/repo/.worktrees/pm': {
+        path: '/Users/alice/repo/.worktrees/pm',
+        isRepo: true,
+        branch: 'feat/pm',
+        hasUpstream: true,
+        aheadCount: 0,
+        isDirty: true,
+        changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+      },
+    },
+    worktreePaths: ['/Users/alice/repo/.worktrees/pm'],
+    closeoutReplyObserved: true,
+    now: NOW + 3000,
+  })
+  assert.equal(dirty.state, 'blocked')
+  assert.match(dirty.message, /pm（分支 feat\/pm）/)
+  assert.match(dirty.message, /src\/a\.ts/)
+  assert.doesNotMatch(dirty.message, /\/Users\/alice|\/Applications\/|Command failed/)
 })

@@ -33,7 +33,16 @@ import {
   type WatchdogRemediationMode,
   type WatchdogSubKind,
   type WatchdogView,
+  type CloseRefusalCategory,
+  type LegacyChatReasonKind,
+  type LegacyChatRecord,
 } from './protocol.ts'
+import {
+  classifyCloseRefusalV2,
+  legacyReasonKindForCategory,
+  reasonTextForCategory,
+  sanitizeReasonText,
+} from './cleanup-policy.ts'
 import {
   dispatchRefsOfLink,
   normalizeSessionId,
@@ -94,6 +103,8 @@ const WORKTREE_MIN_STALE_HOURS = 24
 const HOUR_MS = 3_600_000
 /** The full-scan Orphan Reaper's own silent-hours threshold (independent of `staleHours`). */
 export const ORPHAN_CLOSE_STALE_HOURS = 4
+/** Consecutive same-reason hard refusals before an orphan auto-close pauses into the legacy list. */
+export const ORPHAN_HARD_REFUSAL_LIMIT = 3
 /** How many chats the full-scan Orphan Reaper inspects in a single round; the rest continue next round. */
 export const REAPER_MAX_PER_ROUND = 100
 /** The 5 finding kinds the watchdog handles autonomously and silently — never a visible alarm. */
@@ -274,9 +285,139 @@ export type WatchdogAlertState = {
    * degrades to a low-noise `info` drawer hint instead of retrying silently forever.
    */
   realFailures?: number
+  /** Consecutive same-reason hard refusals of `auto_close_chat` (looking / temporary busy never count). */
+  hardRefusalCount?: number
+  /** The refusal signature the current `hardRefusalCount` streak belongs to. */
+  hardRefusalSignature?: string
+  /** Epoch ms the orphan auto-close paused into the legacy-window list after the refusal limit. */
+  legacyPausedAt?: number
 }
 
 export type WatchdogState = Record<string, WatchdogAlertState>
+
+function finiteStamp(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
+}
+
+/**
+ * Records one hard refusal for an `auto_close_chat` alert. The streak only counts the same refusal
+ * signature; a different reason restarts at 1. Only when the same reason reaches
+ * {@link ORPHAN_HARD_REFUSAL_LIMIT} does the alert pause into the legacy list (`legacyPausedAt`).
+ */
+export function recordHardRefusalForAlert(
+  state: WatchdogAlertState,
+  signature: string,
+  now: number,
+): WatchdogAlertState {
+  const sig = String(signature ?? '').trim()
+  // `looking` (viewed tab) and transient busy/unread are recoverable backoffs, never hard refusals:
+  // they must not accumulate the stop-loss streak or pause the orphan.
+  const category = refusalCategoryFromText(sig)
+  if (category === 'looking' || category === 'temporary') return { ...state }
+  const same =
+    state.hardRefusalSignature !== undefined &&
+    state.hardRefusalSignature === sig &&
+    (state.hardRefusalCount ?? 0) > 0
+  const count = same ? (state.hardRefusalCount ?? 0) + 1 : 1
+  const stamp = finiteStamp(now) ?? 0
+  const next: WatchdogAlertState = {
+    ...state,
+    hardRefusalCount: count,
+    hardRefusalSignature: sig,
+  }
+  if (same && state.legacyPausedAt !== undefined) {
+    // Keep the original quarantine stamp once paused.
+    next.legacyPausedAt = state.legacyPausedAt
+  } else if (count >= ORPHAN_HARD_REFUSAL_LIMIT) {
+    next.legacyPausedAt = stamp
+  } else {
+    delete next.legacyPausedAt
+  }
+  return next
+}
+
+/** True when an alert has been paused into the legacy-window list and must stop auto-retrying. */
+export function isLegacyPausedAlert(state: WatchdogAlertState | undefined): boolean {
+  return (
+    state?.legacyPausedAt !== undefined &&
+    typeof state.legacyPausedAt === 'number' &&
+    Number.isFinite(state.legacyPausedAt)
+  )
+}
+
+function refusalCategoryFromText(text: string): CloseRefusalCategory {
+  const raw = String(text ?? '').trim()
+  if (raw === '') return 'unknown'
+  const lower = raw.toLowerCase()
+  if (
+    /hard_platform|platform_locked|open_bot_requests|dead[_ -]?request|automation|system protection|系统保护|死请求/.test(
+      lower,
+    )
+  ) {
+    return 'hard_platform'
+  }
+  if (/\bmanual\b|home chat|group chat|teammate|other app|外部应用|群聊|他人会话|home 对话/.test(lower)) {
+    return 'manual'
+  }
+  if (/open_items|open item|has open items|\bblocked\b|未关闭\s*item/.test(lower)) return 'open_items'
+  if (/\blooking\b|正被查看/.test(lower)) return 'looking'
+  if (/\bsafety\b|\bworker\b|working|活跃\s*worker|待拍板/.test(lower)) return 'safety'
+  if (/\btemporary\b|\bbusy\b|unread|忙碌|未读/.test(lower)) return 'temporary'
+  return classifyCloseRefusalV2(raw)
+}
+
+/**
+ * Builds the persisted legacy-window record from a paused `orphan_downstream_chat` alert. Returns
+ * null unless the alert is both paused and an auto-close orphan chat, so it can never invent a
+ * legacy record for an unrelated finding. All text is sanitised to pure Chinese.
+ */
+export function legacyRecordFromPausedAlert(
+  alert: WatchdogAlert,
+  state: WatchdogAlertState,
+  now: number,
+): LegacyChatRecord | null {
+  if (!isLegacyPausedAlert(state)) return null
+  if (alert.subKind !== 'orphan_downstream_chat') return null
+  const chatId = textOf(alert.targetChatId)
+  if (chatId === '') return null
+  const signature = textOf(state.hardRefusalSignature)
+  let category = refusalCategoryFromText(signature)
+  if (category === 'unknown') category = refusalCategoryFromText(textOf(alert.lastActionMessage))
+  if (category === 'unknown') category = refusalCategoryFromText(textOf(alert.detail))
+  const reasonKind: LegacyChatReasonKind = legacyReasonKindForCategory(category)
+  const reasonText =
+    category === 'unknown'
+      ? sanitizeReasonText(
+          signature || textOf(alert.lastActionMessage) || textOf(alert.detail),
+          chatId,
+        )
+      : reasonTextForCategory(category)
+  const quarantinedAt = finiteStamp(state.legacyPausedAt) ?? finiteStamp(now) ?? 0
+  const lastAttemptAt =
+    finiteStamp(state.lastDispatchedAt) ??
+    finiteStamp(alert.lastActionAt) ??
+    finiteStamp(alert.detectedAt) ??
+    quarantinedAt
+  const attempts = Math.max(
+    finiteStamp(state.hardRefusalCount) ?? 0,
+    finiteStamp(alert.attempts) ?? 0,
+  )
+  const botName =
+    textOf(alert.targetBotName) || textOf(alert.routingBotName) || '未知 Bot'
+  const rootCardId = textOf(alert.rootChatId)
+  const record: LegacyChatRecord = {
+    chatId,
+    botName,
+    reasonKind,
+    reasonText,
+    source: 'watchdog',
+    attempts,
+    lastAttemptAt,
+    quarantinedAt,
+  }
+  if (rootCardId !== '') record.rootCardId = rootCardId
+  return record
+}
 
 export type WatchdogAction =
   | { kind: 'release_worker'; alertId: string; dispatchId: string }
@@ -1825,14 +1966,13 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
   // Settled downstream chats use the independent Orphan-Reaper threshold (default 4h), not the 24h
   // keepalive window, so reclaimed-card residues converge on the same schedule as detached orphans.
   const orphanStaleMs = Math.max(1, options.orphanCloseStaleHours ?? ORPHAN_CLOSE_STALE_HOURS) * HOUR_MS
-  // Guard ⑤: a chat with unread mail still has someone waiting on it — never auto-close it.
+  // Guard ⑤: a chat with inbound unread mail (`to_handle` only) still has someone waiting on it —
+  // never auto-close it. Outbound mail this chat itself sent (`from_handle`) is not its own unread.
   const unreadChats = new Set<string>()
   for (const message of input.inbox) {
     if ((message.read ?? 1) !== 0) continue
-    for (const handle of [message.to_handle, message.from_handle]) {
-      const id = normalizeSessionId(handle)
-      if (id) unreadChats.add(id)
-    }
+    const id = normalizeSessionId(message.to_handle)
+    if (id) unreadChats.add(id)
   }
   // Without an orchestrator bot there is no orchestration chain to police: a plain downstream
   // session is not「非编排下游」and nobody could act on a needs-you or ghost finding.
@@ -2318,14 +2458,13 @@ function orphanReaperAlerts(input: WatchdogScanInput, options: WatchdogScanOptio
     if (detail !== undefined) continue
     if (input.workerDetailsTruncated === true) return alerts
   }
-  // Guard ⑤: a chat with unread mail still has someone waiting on it.
+  // Guard ⑤: inbound unread mail (`to_handle` only) still has someone waiting on it. Mail the chat
+  // itself sent (`from_handle`) must never block its own orphan cleanup.
   const unreadChats = new Set<string>()
   for (const message of input.inbox) {
     if ((message.read ?? 1) !== 0) continue
-    for (const handle of [message.to_handle, message.from_handle]) {
-      const id = normalizeSessionId(handle)
-      if (id) unreadChats.add(id)
-    }
+    const id = normalizeSessionId(message.to_handle)
+    if (id) unreadChats.add(id)
   }
   // Guard ⑥: a chat an active binding points at (by target chat OR owner session) is owned by an orchestration.
   const activeBindingChats = new Set<string>()
@@ -2533,6 +2672,8 @@ export function watchdogView(
         // A-class findings are handled silently: never a pill / count / drawer red dot. Only a genuine
         // 3-failure downgrade clears `autoHandled` (and sets `severity: 'info'`) so it shows in the drawer.
         alert.autoHandled !== true &&
+        // A paused legacy alert never counts as a normal watchdog alarm (no duplicate red dot).
+        !isLegacyPausedAlert(state[alert.id]) &&
         !isPermanentlyIgnored(alert),
     )
     .sort(compareWatchdogAlerts)
@@ -2687,14 +2828,13 @@ export function applyWatchdogState(
       next.lastActionMessage = '标签页正被查看，切离后自动关闭'
       next.humanHint = '标签页正被查看，切离后会自动关闭；不会升级告警或熔断。'
     }
-    if (entry.retainedReason !== undefined && entry.retainedSignature === stateSignature) {
-      if (entry.retainedReason.startsWith('refused:')) {
-        next.lastActionMessage = '该会话仍有未结清工作，已停止自动关闭，请人工处理'
-        next.humanHint = '该会话仍有未结清工作，已停止自动关闭；可人工确认后再处理。'
-      } else {
-        next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-        next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
-      }
+    if (
+      entry.retainedReason !== undefined &&
+      !entry.retainedReason.startsWith('refused:') &&
+      entry.retainedSignature === stateSignature
+    ) {
+      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
     }
     // A-class: keep the finding out of every visible surface while it is being handled silently. A
     // genuine failure streak (or the `looking` info hint above) degrades it to a low-noise `info`
@@ -2709,6 +2849,16 @@ export function applyWatchdogState(
       } else {
         next.autoHandled = true
       }
+    }
+    // A paused legacy alert stays out of every visible surface (no red-dot count / drawer alarm);
+    // the legacy-window list is its only home.
+    if (isLegacyPausedAlert(entry)) {
+      next.autoHandled = true
+      next.severity = 'info'
+      next.status = 'open'
+      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已转入底层遗留窗口并暂停自动重试'
+      next.humanHint = '该会话连续被宿主拒绝关闭，已转入底层遗留窗口并暂停自动重试；可在遗留清单手动重测或忽略。'
+      if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
     }
     return next
   })
@@ -2773,7 +2923,13 @@ export function pruneWatchdogState(
   const live = new Set(liveIds)
   const next: WatchdogState = {}
   for (const [id, entry] of Object.entries(state)) {
-    if (live.has(id) || (failedProbes && protectedByFailedProbe(id, entry, failedProbes))) {
+    // Live alerts (and probe-failure protected ones) keep the whole history, including the hard
+    // refusal streak / paused stamp, so the legacy stop-loss state is never silently reset.
+    if (live.has(id)) {
+      next[id] = entry
+      continue
+    }
+    if (failedProbes && protectedByFailedProbe(id, entry, failedProbes)) {
       next[id] = entry
     }
   }
@@ -2922,6 +3078,25 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       continue
     }
 
+    // Paused after repeated same-reason hard refusals: stop generating `auto_close_chat` so the
+    // orphan no longer spins every round; it now lives in the legacy-window list instead.
+    if (isLegacyPausedAlert(entry)) {
+      next.status = 'open'
+      next.autoHandled = true
+      next.severity = 'info'
+      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已转入底层遗留窗口并暂停自动重试'
+      next.humanHint = '该会话连续被宿主拒绝关闭，已转入底层遗留窗口并暂停自动重试；可在遗留清单手动重测或忽略。'
+      if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
+      alerts.push(next)
+      continue
+    }
+
+    // Legacy hard refusals were once persisted as `retainedReason: 'refused:…'`, which short-circuited
+    // every retry. They now converge through the bounded 3-strike hard-refusal stop-loss instead.
+    if (alert.remediationMode === 'auto_close_chat' && entry.retainedReason?.startsWith('refused:')) {
+      delete entry.retainedReason
+      delete entry.retainedSignature
+    }
     // A retained marker is bound to the semantic state signature: a real state change makes it stale.
     if (entry.retainedReason !== undefined && entry.retainedSignature !== stateSignature) {
       delete entry.retainedReason
@@ -2941,13 +3116,8 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       entry.retainedSignature === stateSignature
     ) {
       next.status = 'open'
-      if (entry.retainedReason.startsWith('refused:')) {
-        next.lastActionMessage = '该会话仍有未结清工作，已停止自动关闭，请人工处理'
-        next.humanHint = '该会话仍有未结清工作，已停止自动关闭；可人工确认后再处理。'
-      } else {
-        next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-        next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
-      }
+      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
       alerts.push(next)
       continue
