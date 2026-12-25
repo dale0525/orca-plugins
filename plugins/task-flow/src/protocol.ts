@@ -337,6 +337,8 @@ export type CardParticipant = {
   directActiveWorkerCount?: number
   /** 仅本 Bot 直接编排的活跃 Worker 明细（不下钻下游 Bot；用于 Bot 行展开列表）。 */
   directActiveWorkers?: WorkerSummary[]
+  /** 该参与者距编排根的层级深度（一级下游为 1）；旧快照缺省时按 1 渲染。 */
+  depth?: number
 }
 
 export type BoardCard = {
@@ -469,6 +471,14 @@ export type CloseChatsResult = {
   supported: boolean
   chats: CloseChatOutcome[]
   error?: string
+}
+
+/** One persisted downstream delegation edge: `parent` dispatched `child` (downward direction only). */
+export type StoredEdge = {
+  parent: string
+  child: string
+  updatedAt: number
+  source: 'inbox' | 'lastAsked'
 }
 
 /** One structured downstream binding, owned by this plugin's own storage. */
