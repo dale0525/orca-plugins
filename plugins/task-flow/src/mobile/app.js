@@ -384,6 +384,51 @@ function activeParticipants(participants) {
   )
 }
 
+function participantDirectWorkers(card, participant) {
+  if (!participant) return []
+  if (Array.isArray(participant.directActiveWorkers)) return participant.directActiveWorkers
+  if (typeof participant.directActiveWorkerCount === 'number') {
+    if (participant.directActiveWorkerCount <= 0) return []
+  }
+  const embedded = card && Array.isArray(card.embeddedNodes) ? card.embeddedNodes : []
+  const fromEmbedded = embedded
+    .filter(
+      (entry) =>
+        entry &&
+        entry.kind === 'worker' &&
+        entry.parentNodeId === `session:${participant.chatId}` &&
+        (entry.status === 'working' || entry.status === 'waiting' || entry.status === 'blocked'),
+    )
+    .map((entry) => {
+      const dispatchId = String(entry.nodeId || '').replace(/^worker:/, '')
+      return {
+        dispatchId,
+        title: entry.title || entry.botName || dispatchId,
+        state:
+          entry.status === 'blocked'
+            ? 'blocked'
+            : entry.status === 'waiting'
+              ? 'waiting'
+              : 'working',
+        elapsedMs: entry.startedAt && entry.startedAt > 0 ? Math.max(0, Date.now() - entry.startedAt) : 0,
+        agent: entry.agent || entry.botName || '',
+        focusTarget: entry.focusTarget || { kind: 'worker' },
+      }
+    })
+  if (fromEmbedded.length > 0) return fromEmbedded
+  const active = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
+  if (active.length === 0) return []
+  return active.filter((worker) => worker && worker.ownerBotName && worker.ownerBotName === participant.botName)
+}
+
+function participantDirectWorkerCount(card, participant) {
+  if (!participant) return 0
+  if (typeof participant.directActiveWorkerCount === 'number' && Number.isFinite(participant.directActiveWorkerCount)) {
+    return participant.directActiveWorkerCount
+  }
+  return participantDirectWorkers(card, participant).length
+}
+
 function flattenActiveWorkers(participants) {
   const out = []
   for (const p of Array.isArray(participants) ? participants : []) {
@@ -467,6 +512,25 @@ function workerTranscriptPath(dispatchId, limit) {
   const value = Number(limit)
   const safe = Number.isFinite(value) && value > 0 ? Math.min(100, Math.floor(value)) : 20
   return `/api/worker/${encodeURIComponent(String(dispatchId || ''))}/transcript?limit=${safe}`
+}
+
+function formatWorkerTime(value) {
+  if (value === null || value === undefined || value === '') return ''
+  let ms = NaN
+  if (typeof value === 'number') {
+    ms = value
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return ''
+    ms = /^\d+$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed)
+  } else {
+    return ''
+  }
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (part) => String(part).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 function transcriptViewState(worker) {
@@ -1484,6 +1548,7 @@ function renderTodoCard(card) {
 
 const CARD_STATUS_META = {
   working: { label: '推进中', tone: 'working', dot: 'dot-working', pulse: true },
+  waiting: { label: '等待中', tone: 'idle', dot: 'dot-idle', pulse: false },
   needs_you: { label: '等你拍板', tone: 'confirm', dot: 'dot-confirm' },
   blocked: { label: '异常阻塞', tone: 'blocked', dot: 'dot-blocked' },
   failed: { label: '异常阻塞', tone: 'blocked', dot: 'dot-blocked' },
@@ -1523,8 +1588,8 @@ function workerRowsHtml(workers, card, participant) {
 function botBranchHtml(card, participant) {
   const key = `${card.cardId}:${participant.chatId}`
   const expanded = state.expandedWorkers.has(key)
-  const workers = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
-  const count = Number(participant.activeWorkerCount || workers.length || 0)
+  const workers = participantDirectWorkers(card, participant)
+  const count = participantDirectWorkerCount(card, participant)
   return `<div class="bot-branch">
     <div class="bot-row" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(participant.chatId || '')}" data-bot-id="${esc(participant.botId || '')}" data-bot-name="${esc(participant.botName || '下游 Bot')}" role="button" tabindex="0">
       <div class="bot-row__main">
@@ -2208,7 +2273,8 @@ function renderDetailMain({ preserveScroll = true } = {}) {
                     : status === 'done'
                       ? 'dot-success'
                       : 'dot-idle'
-            const statusText = `${FLOW_STATUS_LABEL[status] || status}${p.activeWorkerCount > 0 ? ` · ${p.activeWorkerCount} Worker` : ''}`
+            const directCount = participantDirectWorkerCount(card, p)
+            const statusText = `${FLOW_STATUS_LABEL[status] || status}${directCount > 0 ? ` · ${directCount} Worker` : ''}`
             return `<div class="downstream-item" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(p.chatId || '')}" data-bot-id="${esc(p.botId || '')}" data-bot-name="${esc(p.botName || '下游 Bot')}" role="button" tabindex="0" title="${esc(p.activityText || '')}">
               <div class="downstream-item__main">
                 <span class="dot dot--sm ${dotClass}"></span>
@@ -2439,12 +2505,14 @@ function workerEntriesHtml(worker) {
   return entries
     .map((entry) => {
       if (!entry || !entry.kind) return ''
+      const timeText = formatWorkerTime(entry.timestamp)
+      const stamp = timeText ? `<span class="worker-entry__time">${esc(timeText)}</span>` : ''
       if (entry.kind === 'tool') {
-        const stamp = entry.timestamp ? `<span class="worker-entry__time">${esc(entry.timestamp)}</span>` : ''
-        return `<div class="worker-entry worker-entry--tool">${stamp}<code class="worker-entry__code">${esc(entry.label || entry.text || '工具调用')}</code></div>`
+        const isError = entry.isError === true
+        const errorTag = isError ? `<span class="worker-entry__error-tag">错误</span>` : ''
+        return `<div class="worker-entry worker-entry--tool${isError ? ' is-error' : ''}">${stamp}${errorTag}<code class="worker-entry__code">${esc(entry.label || entry.text || (isError ? '工具执行失败' : '工具调用'))}</code></div>`
       }
       const role = entry.role === 'user' ? 'user' : entry.role === 'system' ? 'system' : 'assistant'
-      const stamp = entry.timestamp ? `<span class="worker-entry__time">${esc(entry.timestamp)}</span>` : ''
       return `<div class="worker-entry worker-entry--${role}">${stamp}<div class="md-body worker-entry__md">${renderMarkdown(entry.text || '')}</div></div>`
     })
     .join('')
@@ -4607,8 +4675,11 @@ function handleClick(event) {
 
   const backdrop = target.closest('[data-role="modal-backdrop"], [data-role="issues-backdrop"], [data-role="watchdog-backdrop"]')
   if (backdrop && event.target === backdrop) {
-    if (backdrop.dataset.role === 'modal-backdrop') closeModal()
-    else if (backdrop.dataset.role === 'issues-backdrop') closeIssues()
+    if (backdrop.dataset.role === 'modal-backdrop') {
+      // The create/edit todo modal never closes on a backdrop click; confirm/cleanup keep the old behavior.
+      if (state.modal && state.modal.type === 'todo') return
+      closeModal()
+    } else if (backdrop.dataset.role === 'issues-backdrop') closeIssues()
     else closeWatchdog()
     return
   }
@@ -5132,8 +5203,15 @@ function handleInitialOpen() {
       return
     }
     const participants = activeParticipants(card.participants)
-    const target = participants.find((participant) => (participant.activeWorkers || []).some((worker) => worker.dispatchId === dispatchId)) || participants[0] || null
-    const workerEntry = target ? (target.activeWorkers || []).find((worker) => worker.dispatchId === dispatchId) : null
+    const target =
+      participants.find((participant) =>
+        participantDirectWorkers(card, participant).some((worker) => worker.dispatchId === dispatchId),
+      ) ||
+      participants[0] ||
+      null
+    const workerEntry = target
+      ? participantDirectWorkers(card, target).find((worker) => worker.dispatchId === dispatchId) || null
+      : null
     showWorker(dispatchId, {
       cardId: card.cardId,
       ownerChatId: params.get('worker-owner-chat') || (workerEntry && workerEntry.focusTarget && workerEntry.focusTarget.chatId) || (target && target.chatId) || '',

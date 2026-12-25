@@ -678,6 +678,14 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   background: var(--tf-success-soft);
 }
 
+/* Static「等待中」badge (and idle): the stronger secondary text token clears WCAG AA ≥ 4.5:1 on
+   surface-raised in both light (#4b5563 on ~#ededee = 6.46:1) and dark (#a8b3c2 on ~#282e37 = 6.44:1). */
+.tf-flow-status--idle {
+  color: var(--tf-text-secondary);
+  border-color: var(--tf-border);
+  background: var(--tf-surface-raised);
+}
+
 .tf-flow-status--working {
   color: var(--tf-working);
   border-color: var(--tf-working-line);

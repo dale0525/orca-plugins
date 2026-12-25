@@ -1,11 +1,8 @@
 {
   "name": "task-flow-mobile-v090-workers-chat",
-  "description": "v0.9.0 手机 M1（暗色 390×844）真实头像与逐枝 Worker 展开 + 下游 Bot 对话 + M3 Worker 只读：?scenario=v090-m1 看板渲染真实头像（/api/avatar 独立加载、404 降级 initials）、逐枝 Bot 的 Worker 计数与展开清单，点「查看」进入 M3 Worker 只读进展页（横幅「只读」、时间线、无输入框），并由下游 Bot 头像行直达其对话（.chat-page + 消息列表）。无横向溢出/无 console。",
+  "description": "v0.9.2 手机 M1（暗色 390×844）#41 直属 Worker / 静态「等待中」/ Worker 进展：?scenario=v090-m1 看板渲染真实头像、逐枝 Bot 直属 Worker 计数（Coordinator 仅 1 个直属 Worker），前端工程师行显示静态「等待中」、后端工程师（会话已关闭仍有活跃 Worker）保持可见。展开 Coordinator 直属 Worker 进入 M3 只读进展页，校验 HH:MM:SS 时间戳、工具调用摘要、isError 错态样式、路径/命令脱敏且无原始 reasoning 噪声；最后进下游 Bot 对话页确认无回归。无横向溢出/无 console。",
   "targetType": "web",
-  "viewport": {
-    "width": 390,
-    "height": 844
-  },
+  "viewport": { "width": 390, "height": 844 },
   "colorScheme": "dark",
   "networkPolicy": "none",
   "steps": [
@@ -13,9 +10,7 @@
       "name": "打开 v090-m1 看板（推进中泳道）",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?scenario=v090-m1&lane=in_progress",
-      "expect": {
-        "visible": ".bot-row"
-      },
+      "expect": { "visible": ".bot-row" },
       "screenshot": "viewport"
     },
     {
@@ -27,29 +22,35 @@
     {
       "name": "真实头像图片加载（/api/avatar 独立加载）",
       "action": "assert",
-      "expect": {
-        "visible": "img.tf-avatar__img"
-      },
+      "expect": { "visible": "img.tf-avatar__img" },
       "screenshot": "none"
     },
     {
       "name": "逐枝 Worker 计数胶囊可见",
       "action": "assert",
-      "expect": {
-        "text": "个 Worker"
-      },
+      "expect": { "text": "个 Worker" },
       "screenshot": "none"
     },
     {
-      "name": "Worker 展开按钮可见",
+      "name": "前端工程师行显示静态「等待中」",
       "action": "assert",
-      "expect": {
-        "visible": ".bot-row__expand[data-action=\"toggle-workers\"]"
-      },
+      "expect": { "text": "等待中" },
       "screenshot": "viewport"
     },
     {
-      "name": "展开 Coordinator Bot 的 Worker 清单",
+      "name": "前端工程师等待中态使用 idle 徽标（无脉冲）",
+      "action": "assert",
+      "expect": { "visible": ".bot-row[data-bot-id=\"bot-fe\"] .status-badge--idle" },
+      "screenshot": "none"
+    },
+    {
+      "name": "已关闭会话但仍有活跃 Worker 的后端工程师保持可见",
+      "action": "assert",
+      "expect": { "text": "后端工程师" },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开 Coordinator Bot 的直属 Worker 清单",
       "action": "click",
       "target": "article.card[data-card-id=\"chat-root\"] .bot-row[data-bot-id=\"bot-pm\"] .bot-row__expand",
       "screenshot": "none"
@@ -63,92 +64,98 @@
     {
       "name": "Worker 清单容器可见",
       "action": "assert",
-      "expect": {
-        "visible": "article.card[data-card-id=\"chat-root\"] .worker-list"
-      },
+      "expect": { "visible": "article.card[data-card-id=\"chat-root\"] .worker-list" },
       "screenshot": "viewport"
     },
     {
-      "name": "Worker 行可见（逐枝）",
+      "name": "直属 Worker 行可见（逐枝）",
       "action": "assert",
-      "expect": {
-        "visible": "article.card[data-card-id=\"chat-root\"] .worker-row"
-      },
+      "expect": { "visible": "article.card[data-card-id=\"chat-root\"] .worker-row" },
+      "screenshot": "none"
+    },
+    {
+      "name": "直属 Worker 标题「前端卡片组件改造」可见",
+      "action": "assert",
+      "expect": { "text": "前端卡片组件改造" },
       "screenshot": "none"
     },
     {
       "name": "Worker「查看」按钮可见",
       "action": "assert",
-      "expect": {
-        "visible": "article.card[data-card-id=\"chat-root\"] .worker-view-btn[data-action=\"open-worker\"]"
-      },
+      "expect": { "visible": "article.card[data-card-id=\"chat-root\"] .worker-view-btn[data-action=\"open-worker\"]" },
       "screenshot": "none"
     },
     {
-      "name": "打开首个 Worker 的 M3 只读进展页",
+      "name": "打开首个直属 Worker 的 M3 只读进展页",
       "action": "click",
       "target": "article.card[data-card-id=\"chat-root\"] .worker-view-btn[data-dispatch-id=\"ctx-worker-1\"]",
       "screenshot": "none"
     },
     {
-      "name": "等待 M3 Worker 页加载",
+      "name": "等待 M3 Worker 页加载进展",
       "action": "wait",
-      "ms": 700,
+      "ms": 900,
       "screenshot": "viewport"
     },
     {
       "name": "M3 Worker 只读页容器可见",
       "action": "assert",
-      "expect": {
-        "visible": ".worker-page"
-      },
+      "expect": { "visible": ".worker-page" },
       "screenshot": "none"
     },
     {
       "name": "M3 只读横幅「Worker 实时进展（只读）」",
       "action": "assert",
-      "expect": {
-        "text": "Worker 实时进展（只读）"
-      },
-      "screenshot": "viewport"
+      "expect": { "text": "Worker 实时进展（只读）" },
+      "screenshot": "none"
     },
     {
       "name": "Worker 时间线渲染",
       "action": "assert",
-      "expect": {
-        "visible": ".worker-timeline"
-      },
+      "expect": { "visible": ".worker-timeline" },
       "screenshot": "none"
     },
     {
-      "name": "Worker 进展条目渲染",
+      "name": "Worker 进展条目渲染（非空，不再恒显暂无进展）",
       "action": "assert",
-      "expect": {
-        "visible": ".worker-entry"
-      },
+      "expect": { "visible": ".worker-entry" },
       "screenshot": "none"
     },
     {
-      "name": "读取 Worker 只读页（确认无输入框）",
-      "action": "read",
-      "target": "#worker-scroll",
-      "screenshot": "none"
-    },
-    {
-      "name": "Worker 只读页无横向溢出",
+      "name": "进展条目显示 HH:MM:SS 可读时间戳",
       "action": "assert",
-      "probe": [
-        "overflow"
-      ],
+      "expect": { "visible": ".worker-entry__time" },
+      "screenshot": "none"
+    },
+    {
+      "name": "工具调用 isError 错态条目渲染",
+      "action": "assert",
+      "expect": { "visible": ".worker-entry--tool.is-error" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "错误条目显示「错误」标签",
+      "action": "assert",
+      "expect": { "text": "错误" },
+      "screenshot": "none"
+    },
+    {
+      "name": "路径/命令脱敏（可见「已脱敏」摘要）",
+      "action": "assert",
+      "expect": { "text": "已脱敏" },
+      "screenshot": "none"
+    },
+    {
+      "name": "Worker 只读页无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": ["overflow", "console"],
       "screenshot": "none"
     },
     {
       "name": "重新打开看板准备进入下游 Bot 对话",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?scenario=v090-m1&lane=in_progress",
-      "expect": {
-        "visible": ".bot-row"
-      },
+      "expect": { "visible": ".bot-row" },
       "screenshot": "none"
     },
     {
@@ -172,34 +179,25 @@
     {
       "name": "下游 Bot 对话页可见",
       "action": "assert",
-      "expect": {
-        "visible": ".chat-page"
-      },
+      "expect": { "visible": ".chat-page" },
       "screenshot": "none"
     },
     {
       "name": "下游 Bot 对话头部显示 Bot 名",
       "action": "assert",
-      "expect": {
-        "text": "Coordinator Bot"
-      },
+      "expect": { "text": "Coordinator Bot" },
       "screenshot": "none"
     },
     {
       "name": "下游 Bot 对话消息列表渲染",
       "action": "assert",
-      "expect": {
-        "visible": ".chat-list"
-      },
+      "expect": { "visible": ".chat-list" },
       "screenshot": "none"
     },
     {
-      "name": "下游 Bot 对话无横向溢出",
+      "name": "下游 Bot 对话无横向溢出/无 console 报错",
       "action": "assert",
-      "probe": [
-        "overflow",
-        "console"
-      ],
+      "probe": ["overflow", "console"],
       "screenshot": "none"
     }
   ]

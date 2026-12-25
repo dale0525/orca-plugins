@@ -946,7 +946,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-role]')
     const role = target?.dataset.role
     if (role === 'drawer-close' || role === 'drawer-cancel') close()
-    else if (role === 'drawer-backdrop' && event.target === target) close()
     else if (role === 'drawer-save') void save()
     else if (role === 'watchdog-now') void rescan()
     else if (role === 'mobile-copy') {

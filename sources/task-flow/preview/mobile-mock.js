@@ -105,16 +105,17 @@
       status: { state: 'working', active: true, elapsedMs: 4 * MINUTE + 38000, agent: 'codex', model: 'gpt-5-codex' },
     }
     if (scenario === 'v090-worker-truncated') {
-      const many = Array.from({ length: 45 }, (_, index) =>
-        index % 3 === 2
-          ? { kind: 'tool', label: `[test] case ${index + 1} passed`, timestamp: `14:${String(10 + (index % 50)).padStart(2, '0')}:00` }
+      const many = Array.from({ length: 45 }, (_, index) => {
+        const stamp = new Date(NOW - (45 - index) * 20_000).toISOString()
+        return index % 3 === 2
+          ? { kind: 'tool', label: `[test] case ${index + 1} passed`, timestamp: stamp }
           : {
               kind: 'message',
               role: index % 4 === 0 ? 'user' : 'assistant',
               text: `第 ${index + 1} 条进展：继续推进卡片与 Worker 清单渲染。`,
-              timestamp: `14:${String(10 + (index % 50)).padStart(2, '0')}:00`,
-            },
-      )
+              timestamp: stamp,
+            }
+      })
       return { ...base, entries: many.slice(0, limit), truncated: many.length > limit }
     }
     const entries = [
@@ -122,22 +123,24 @@
         kind: 'message',
         role: 'assistant',
         text: '## 前端卡片组件改造\n\n已移除底部「已交付」行，开始渲染逐条 Bot 会话与真实头像。',
-        timestamp: '14:18:04',
+        timestamp: new Date(NOW - 6 * MINUTE).toISOString(),
       },
-      { kind: 'tool', label: 'rg "delivered-toggle" src/mobile', timestamp: '14:18:30' },
+      { kind: 'tool', label: 'rg · {"pattern":"delivered-toggle","path":"[本地路径]"}', timestamp: new Date(NOW - 5 * MINUTE).toISOString() },
+      { kind: 'tool', label: '[命令已脱敏]', timestamp: new Date(NOW - 5 * MINUTE + 20_000).toISOString() },
       {
         kind: 'message',
         role: 'assistant',
         text: '正在实现活跃 Bot 展开态与 Worker 逐条清单：\n\n1. 头像经 `/api/avatar/:botId` 独立加载\n2. 状态徽章与推进中呼吸动效\n3. Worker「查看 ↗」按钮热区 44px',
-        timestamp: '14:21:39',
+        timestamp: new Date(NOW - 4 * MINUTE).toISOString(),
       },
-      { kind: 'tool', label: 'npm test -- mobile-v090', timestamp: '14:22:10' },
-      { kind: 'message', role: 'user', text: '注意 390px 不能横向溢出。', timestamp: '14:23:02' },
+      { kind: 'tool', label: 'npm test -- mobile-v090', timestamp: new Date(NOW - 3 * MINUTE).toISOString() },
+      { kind: 'tool', label: 'Error: 测试断言失败（已脱敏摘要）', timestamp: new Date(NOW - 2 * MINUTE).toISOString(), isError: true },
+      { kind: 'message', role: 'user', text: '注意 390px 不能横向溢出。', timestamp: new Date(NOW - 2 * MINUTE + 30_000).toISOString() },
       {
         kind: 'message',
         role: 'assistant',
         text: '已加入 `min-width: 0` 与横向滚动容器，390px 无溢出；表格与代码块可横向滚动。',
-        timestamp: '14:23:40',
+        timestamp: new Date(NOW - 1 * MINUTE).toISOString(),
       },
     ]
     return { ...base, entries: entries.slice(0, limit), truncated: entries.length > limit }
@@ -304,7 +307,7 @@
     return entry
   }
   function participant(patch) {
-    return {
+    const row = {
       botId: null,
       botName: '',
       chatId: '',
@@ -316,6 +319,15 @@
       activeWorkerCount: 0,
       ...patch,
     }
+    if (!Array.isArray(row.directActiveWorkers) && Array.isArray(row.activeWorkers)) {
+      row.directActiveWorkers = row.activeWorkers
+    }
+    if (row.directActiveWorkerCount === undefined) {
+      row.directActiveWorkerCount = Array.isArray(row.directActiveWorkers)
+        ? row.directActiveWorkers.length
+        : Number(row.activeWorkerCount || 0)
+    }
+    return row
   }
   function card(patch) {
     return {
@@ -629,12 +641,33 @@
   }
 
   // v0.9.0 mobile (#30) R2 board: real bot avatars, per-branch active workers and one 404 avatar.
+  // #41 v0.9.2: strict-direct Worker lists, a static waiting Bot and a closed-but-live Bot sample.
   const isV090 = scenario.startsWith('v090-')
   if (isV090) {
     const rootCard = sessionCards.find((entry) => entry.cardId === 'chat-root')
     if (rootCard) {
       rootCard.avatar = botAvatar('bot-orchestrator', '编', 'tone-0')
-      rootCard.activeWorkerCount = 3
+      rootCard.activeWorkerCount = 4
+      const pmWorker1 = workerSummary('ctx-worker-1', '前端卡片组件改造', 'working', 4 * MINUTE, 'Coordinator Bot', {
+        kind: 'chat',
+        chatId: 'chat-pm',
+        botName: 'Coordinator Bot',
+      })
+      const feWorker2 = workerSummary('ctx-worker-2', '移动端头像与列表适配', 'waiting', 9 * MINUTE, '前端工程师', {
+        kind: 'chat',
+        chatId: 'chat-fe',
+        botName: '前端工程师',
+      })
+      const apiWorker3 = workerSummary('ctx-worker-3', '断点续传状态同步', 'working', 12 * MINUTE, '接口工程师', {
+        kind: 'chat',
+        chatId: 'chat-api',
+        botName: '接口工程师',
+      })
+      const closedWorker4 = workerSummary('ctx-worker-4', '已关闭会话保留的活跃 Worker', 'working', 7 * MINUTE, '后端工程师', {
+        kind: 'chat',
+        chatId: 'chat-closed-live',
+        botName: '后端工程师',
+      })
       rootCard.participants = [
         participant({
           botId: 'bot-pm',
@@ -645,18 +678,23 @@
           isActiveFocus: true,
           activityText: '拆解认证模块接口契约与单测清单',
           activeWorkerCount: 2,
-          activeWorkers: [
-            workerSummary('ctx-worker-1', '前端卡片组件改造', 'working', 4 * MINUTE, 'Coordinator Bot', {
-              kind: 'chat',
-              chatId: 'chat-pm',
-              botName: 'Coordinator Bot',
-            }),
-            workerSummary('ctx-worker-2', '移动端头像与列表适配', 'waiting', 9 * MINUTE, '前端工程师', {
-              kind: 'chat',
-              chatId: 'chat-pm',
-              botName: 'Coordinator Bot',
-            }),
-          ],
+          subtreeActiveWorkerCount: 2,
+          activeWorkers: [pmWorker1, feWorker2],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [pmWorker1],
+        }),
+        participant({
+          botId: 'bot-fe',
+          botName: '前端工程师',
+          chatId: 'chat-fe',
+          avatar: botAvatar('bot-fe', '前', 'tone-0'),
+          status: 'waiting',
+          activityText: '移动端头像与列表适配（直属 Worker 停泊等待中）',
+          activeWorkerCount: 1,
+          subtreeActiveWorkerCount: 1,
+          activeWorkers: [feWorker2],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [feWorker2],
         }),
         participant({
           botId: 'bot-api',
@@ -666,13 +704,23 @@
           status: 'working',
           activityText: '实现断点续传状态同步',
           activeWorkerCount: 1,
-          activeWorkers: [
-            workerSummary('ctx-worker-3', '断点续传状态同步', 'working', 12 * MINUTE, '接口工程师', {
-              kind: 'chat',
-              chatId: 'chat-api',
-              botName: '接口工程师',
-            }),
-          ],
+          subtreeActiveWorkerCount: 1,
+          activeWorkers: [apiWorker3],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [apiWorker3],
+        }),
+        participant({
+          botId: 'bot-be',
+          botName: '后端工程师',
+          chatId: 'chat-closed-live',
+          avatar: botAvatar('bot-be', '后', 'tone-7'),
+          status: 'working',
+          activityText: '会话已关闭但仍有活跃 Worker，保持可见',
+          activeWorkerCount: 1,
+          subtreeActiveWorkerCount: 1,
+          activeWorkers: [closedWorker4],
+          directActiveWorkerCount: 1,
+          directActiveWorkers: [closedWorker4],
         }),
         participant({
           botId: 'bot-ghost',
@@ -682,6 +730,8 @@
           status: 'blocked',
           activityText: '头像加载失败时降级为 initials 字母头像',
           activeWorkerCount: 0,
+          directActiveWorkerCount: 0,
+          directActiveWorkers: [],
         }),
       ]
     }

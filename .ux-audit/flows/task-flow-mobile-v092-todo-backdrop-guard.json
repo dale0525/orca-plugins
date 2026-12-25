@@ -1,0 +1,215 @@
+{
+  "name": "task-flow-mobile-v092-todo-backdrop-guard",
+  "description": "v0.9.2 手机（暗色 390×844）#41 防误关：?scenario=v090-m1&lane=unassigned 打开新建待办输入文字后点空白遮罩不关闭且保留输入；取消按钮与 Esc 仍可关闭（关闭后重开夹层可点击间接自证）。另校验「开始待办」确认类弹窗点遮罩仍可正常关闭（回归）。全程探针 overflow/console 0。",
+  "targetType": "web",
+  "viewport": { "width": 390, "height": 844 },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 v090-m1 待办泳道",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?scenario=v090-m1&lane=unassigned",
+      "expect": { "visible": ".fab" },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待看板渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "打开新建待办弹窗（FAB）",
+      "action": "click",
+      "target": "button.fab[data-action=\"new-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "标题输入框可见",
+      "action": "assert",
+      "expect": { "visible": "#todo-title" },
+      "screenshot": "none"
+    },
+    {
+      "name": "填写待办标题",
+      "action": "fill",
+      "target": "#todo-title",
+      "value": "防误关手机输入XYZ",
+      "screenshot": "none"
+    },
+    {
+      "name": "点击弹窗上方空白遮罩（不应关闭）",
+      "action": "click",
+      "x": 200,
+      "y": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "点遮罩后弹窗仍打开且输入保留",
+      "action": "assert",
+      "expect": { "visible": "#todo-title" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点取消按钮关闭弹窗",
+      "action": "click",
+      "x": 89,
+      "y": 813,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "关闭后 FAB 可见（截图佐证）",
+      "action": "assert",
+      "expect": { "visible": ".fab" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次打开新建待办（若上一步未关闭则被遮罩拦截而失败）",
+      "action": "click",
+      "target": "button.fab[data-action=\"new-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "重开后标题框可见",
+      "action": "assert",
+      "expect": { "visible": "#todo-title" },
+      "screenshot": "none"
+    },
+    {
+      "name": "按 Esc 关闭弹窗",
+      "action": "press",
+      "key": "Escape",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "Esc 关闭后 FAB 可见（截图佐证）",
+      "action": "assert",
+      "expect": { "visible": ".fab" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次打开新建待办再手动取消（若 Esc 未关闭则被遮罩拦截而失败）",
+      "action": "click",
+      "target": "button.fab[data-action=\"new-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "标题框可见",
+      "action": "assert",
+      "expect": { "visible": "#todo-title" },
+      "screenshot": "none"
+    },
+    {
+      "name": "取消关闭弹窗（准备确认弹窗回归）",
+      "action": "click",
+      "x": 89,
+      "y": 813,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击首个待办「开始」触发确认弹窗",
+      "action": "click",
+      "x": 89,
+      "y": 227,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待确认弹窗",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "确认弹窗确认按钮可见（开始待办）",
+      "action": "assert",
+      "expect": { "visible": "[data-action=\"confirm-ok\"]" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点击确认弹窗上方空白遮罩（应可关闭）",
+      "action": "click",
+      "x": 200,
+      "y": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "确认弹窗已关闭（截图佐证）",
+      "action": "assert",
+      "expect": { "visible": ".fab" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次打开新建待办（若确认弹窗未关闭则被遮罩拦截而失败）",
+      "action": "click",
+      "target": "button.fab[data-action=\"new-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "标题框可见（确认弹窗遮罩行为回归通过）",
+      "action": "assert",
+      "expect": { "visible": "#todo-title" },
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾探针（无溢出/无 console）",
+      "action": "assert",
+      "probe": ["overflow", "console"],
+      "screenshot": "none"
+    }
+  ]
+}

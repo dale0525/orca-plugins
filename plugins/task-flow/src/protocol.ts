@@ -275,6 +275,10 @@ export type FlowCardNode = {
   subtreeActiveWorkerCount?: number
   /** 该分支子树内去重后的活跃 Worker 明细（按需渲染；缺省时前端仅用计数）。 */
   activeWorkers?: WorkerSummary[]
+  /** 仅本节点直接编排的活跃 Worker 数（不下钻 children；用于 Bot 行徽标与展开列表）。 */
+  directActiveWorkerCount?: number
+  /** 仅本节点直接编排的活跃 Worker 明细（不下钻 children；用于 Bot 行展开列表）。 */
+  directActiveWorkers?: WorkerSummary[]
 }
 
 /**
@@ -329,6 +333,10 @@ export type CardParticipant = {
   subtreeActiveWorkerCount?: number
   /** 该参与者子树内去重后的活跃 Worker 明细（按需渲染；缺省时前端仅用计数）。 */
   activeWorkers?: WorkerSummary[]
+  /** 仅本 Bot 直接编排的活跃 Worker 数（不下钻下游 Bot；用于 Bot 行徽标）。 */
+  directActiveWorkerCount?: number
+  /** 仅本 Bot 直接编排的活跃 Worker 明细（不下钻下游 Bot；用于 Bot 行展开列表）。 */
+  directActiveWorkers?: WorkerSummary[]
 }
 
 export type BoardCard = {
@@ -1518,6 +1526,8 @@ export type WorkerTranscriptResponse = {
     text?: string
     label?: string
     timestamp?: string
+    /** Tool-result entries carry the upstream error flag so the phone can style failures. */
+    isError?: boolean
   }[]
   /** True when `limit` cut the transcript; the caller can raise `limit` (capped at 100) to expand. */
   truncated: boolean

@@ -1913,17 +1913,17 @@ export function trimSnapshotForWire(snapshot: Snapshot): Snapshot {
   return hardTrimSnapshot(trimmed)
 }
 
-/** Drop the per-card live worker detail (the `activeWorkers[]` lists) while keeping the counts, so a
- *  bloated snapshot can shrink without losing「推进中」/数量 semantics. */
+/** Drop the per-card live worker detail (the `activeWorkers[]` / `directActiveWorkers[]` lists) while
+ *  keeping the counts, so a bloated snapshot can shrink without losing「推进中」/数量 semantics. */
 function stripActiveWorkerDetail(card: BoardCard): BoardCard {
   return {
     ...card,
     participants: card.participants.map((participant) => {
-      const { activeWorkers: _participantWorkers, ...rest } = participant
+      const { activeWorkers: _participantWorkers, directActiveWorkers: _participantDirect, ...rest } = participant
       return rest
     }),
     embeddedNodes: card.embeddedNodes.map((node) => {
-      const { activeWorkers: _nodeWorkers, ...rest } = node
+      const { activeWorkers: _nodeWorkers, directActiveWorkers: _nodeDirect, ...rest } = node
       return rest
     }),
   }
@@ -1966,7 +1966,7 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
           ...slimTreeForSnapshot(snapshot.tree),
           nodes: [],
           flowNodes: snapshot.tree.flowNodes.map((node) => {
-            const { activeWorkers: _nodeWorkers, ...rest } = node
+            const { activeWorkers: _nodeWorkers, directActiveWorkers: _nodeDirect, ...rest } = node
             return rest
           }),
         }
@@ -2517,6 +2517,1390 @@ export function needsYouExplanationEntries(
   return { entries, hasMore: all.length > safeLimit }
 }
 
+const MAX_TRANSCRIPT_ENTRY_CHARS = 4000
+const MAX_TRANSCRIPT_TOTAL_CHARS = 24000
+const MAX_TRANSCRIPT_TITLE_CHARS = 200
+const MAX_TRANSCRIPT_TOOL_INPUT_CHARS = 200
+const MAX_TRANSCRIPT_TOOL_RESULT_CHARS = 600
+
+/** Entries already normalized + sanitized by parseWorkerReadPayload, so the wire loop never re-sanitizes
+ *  a tool label like `rg · ...` (a second pass would mistake the leading tool name for a shell command). */
+const parsedTranscriptEntries = new WeakSet<object>()
+
+type ParsedTranscriptEntry = {
+  kind: 'message' | 'tool'
+  role?: 'assistant' | 'user' | 'system'
+  text?: string
+  label?: string
+  timestamp?: string
+  isError?: boolean
+}
+
+const SENSITIVE_KEY_STEMS = [
+  'passw',
+  'passphrase',
+  'passcode',
+  'passwd',
+  'pwd',
+  'secret',
+  'token',
+  'credential',
+  'authorization',
+  'apikey',
+  'privatekey',
+  'secretkey',
+  'accesskey',
+  'authkey',
+  'cookie',
+]
+
+const NON_SENSITIVE_PASS_AUTH_COMPACTS = new Set([
+  'compass',
+  'bypass',
+  'passenger',
+  'passage',
+  'passages',
+  'passive',
+  'passport',
+  'passports',
+  'trespass',
+  'overpass',
+  'underpass',
+  'surpass',
+  'author',
+  'authors',
+  'authoring',
+  'authorship',
+  'authority',
+  'authentic',
+  'authenticate',
+  'authenticated',
+  'authentication',
+])
+
+function hasControlledPassAuthStem(key: string): boolean {
+  const compact = keyCompactOf(key)
+  if (NON_SENSITIVE_PASS_AUTH_COMPACTS.has(compact)) return false
+  const words = keyWordsOf(key)
+  if (words.some((word) => ['pass', 'passes', 'auth'].includes(word))) return true
+  if (compact === 'pass' || compact.endsWith('pass') || compact.startsWith('pass')) return true
+  if (compact === 'auth' || compact.endsWith('auth') || compact.startsWith('auth')) return true
+  return false
+}
+
+const NON_ENV_UPPER_KEYS = new Set([
+  'ERROR',
+  'ERRORS',
+  'ERROR_MESSAGE',
+  'STATUS',
+  'STATUS_CODE',
+  'MESSAGE',
+  'MESSAGES',
+  'OUTPUT',
+  'OUTPUTS',
+  'STDOUT',
+  'STDERR',
+  'EXIT_CODE',
+  'EXIT_STATUS',
+  'FAILED',
+  'PASSED',
+  'SKIPPED',
+  'WARNINGS',
+  'WARNING',
+  'DURATION',
+  'DURATION_MS',
+  'CREATED_AT',
+  'UPDATED_AT',
+  'STARTED_AT',
+  'FINISHED_AT',
+  'FILE_PATH',
+  'IS_ERROR',
+  'BRANCH',
+  'COMMIT',
+  'AUTHOR',
+  'PATH',
+  'PATHS',
+  'CODE',
+  'CODES',
+  'TITLE',
+  'NAME',
+  'ID',
+  'IDS',
+  'TYPE',
+  'KIND',
+  'TEXT',
+  'DATA',
+  'RESULT',
+  'RESULTS',
+  'VALUE',
+  'VALUES',
+  'URL',
+  'URI',
+  'HOST',
+  'PORT',
+  'USER',
+  'USERNAME',
+  'METHOD',
+  'BODY',
+  'HEADERS',
+  'STATE',
+  'MODE',
+  'VERSION',
+  'SUCCESS',
+  'OK',
+  'LEVEL',
+  'TIME',
+  'TIMESTAMP',
+  'COUNT',
+  'TOTAL',
+  'ITEMS',
+  'ROWS',
+  'FIELDS',
+  'DETAIL',
+  'DETAILS',
+  'REASON',
+  'SUMMARY',
+  'SIZE',
+  'LENGTH',
+  'STACK',
+  'CONTENT',
+  'CONTENTS',
+  'CONTENT_TYPE',
+  'INFO',
+  'FOO',
+  'BAR',
+  'FOO_BAR',
+  'COMPASS',
+  'BYPASS',
+  'PASSENGER',
+  'AUTHORING',
+  'PROMPT',
+  'RESPONSE',
+  'REQUEST',
+  'ARGS',
+  'ARGUMENTS',
+  'INPUT',
+  'CWD',
+  'DIR',
+  'DIRECTORY',
+  'FILE',
+  'FILES',
+  'LINE',
+  'LINES',
+])
+
+function keyWordsOf(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
+function keyCompactOf(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+const NON_SENSITIVE_KEY_PATTERNS = [
+  /token(?:s)?(?:count|counts|total|totals|usage|limit|length|size|num|number|budget|rate|window|izer|izers)$/,
+  /^(?:prompt|completion|total|input|output|context|max|min)token(?:s)?$/,
+  /^tokenizer(?:s)?$/,
+  /^secretar(?:y|ies)$/,
+]
+
+function isNonSensitiveJsonKey(key: string): boolean {
+  const compact = keyCompactOf(key)
+  return NON_SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(compact))
+}
+
+function isTokensMetricKey(key: string): boolean {
+  return keyCompactOf(key) === 'tokens'
+}
+
+function isNumericTokenMetricValue(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value)
+  if (Array.isArray(value)) {
+    return value.every((item) => typeof item === 'number' && Number.isFinite(item))
+  }
+  return false
+}
+
+function isNumericTokenMetricAt(text: string, start: number): boolean {
+  if (start >= text.length) return false
+  if (text[start] === '[') {
+    const end = scanBalancedEnd(text, start)
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end))
+      return isNumericTokenMetricValue(parsed)
+    } catch {
+      return false
+    }
+  }
+  const match = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(text.slice(start))
+  if (!match) return false
+  const after = text[start + match[0].length]
+  return after === undefined || /[\s&?;,}\])]/.test(after)
+}
+
+function isSensitiveJsonKey(key: string): boolean {
+  if (isNonSensitiveJsonKey(key)) return false
+  const compact = keyCompactOf(key)
+  if (SENSITIVE_KEY_STEMS.some((stem) => compact.includes(stem))) return true
+  if (hasControlledPassAuthStem(key)) return true
+  const words = keyWordsOf(key)
+  return words.some((word) => ['key', 'pass', 'auth', 'pwd', 'cookie'].includes(word))
+}
+
+function isStructuredEnvNameLike(name: string): boolean {
+  if (NON_SENSITIVE_PASS_AUTH_COMPACTS.has(keyCompactOf(name))) return false
+  if (/[0-9_]/.test(name)) return true
+  return /(?:URL|URI|KEY|TOKEN|SECRET|PASS|AUTH|ENV)$/i.test(name)
+}
+
+function isCommandJsonKey(key: string): boolean {
+  const words = keyWordsOf(key)
+  return words.some((word) =>
+    ['command', 'commands', 'cmd', 'argv', 'script', 'exec', 'shell'].includes(word),
+  )
+}
+
+const ENV_CONTAINER_KEYS = new Set([
+  'env',
+  'envs',
+  'environment',
+  'environments',
+  'variable',
+  'variables',
+  'env_vars',
+  'envvars',
+  'env_variables',
+  'envvariables',
+  'environment_variables',
+  'environmentvariables',
+  'environment_vars',
+  'environmentvars',
+])
+
+function isEnvContainerKey(key: string): boolean {
+  return ENV_CONTAINER_KEYS.has(key.trim().toLowerCase())
+}
+
+function isEnvContainerStringPreserveKey(key: string): boolean {
+  const lower = key.trim().toLowerCase()
+  return lower === 'environment' || lower === 'environments'
+}
+
+function isEnvLikeVariableKey(key: string): boolean {
+  if (isEnvContainerKey(key) || isEnvContainerStringPreserveKey(key)) return false
+  const lower = key.trim().toLowerCase()
+  return lower.includes('_env') || lower.includes('env_')
+}
+
+function isEnvVariableKey(key: string): boolean {
+  const trimmed = key.trim()
+  if (!/^[A-Z][A-Z0-9_]{2,}$/.test(trimmed)) return false
+  return !NON_ENV_UPPER_KEYS.has(trimmed)
+}
+
+function isSensitiveFlag(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!/^--?[A-Za-z0-9_.-]+$/.test(trimmed)) return false
+  return isSensitiveJsonKey(trimmed.replace(/^--?/, ''))
+}
+
+const STRUCTURED_NAME_FIELD_KEYS = new Set(['name', 'key', 'flag', 'header'])
+const STRUCTURED_VALUE_FIELD_KEYS = new Set([
+  'value',
+  'values',
+  'val',
+  'vals',
+  'data',
+  'content',
+  'contents',
+  'default',
+  'defaults',
+  'secret',
+  'secrets',
+  'credential',
+  'credentials',
+])
+
+function isStructuredNameField(key: string): boolean {
+  return STRUCTURED_NAME_FIELD_KEYS.has(key.trim().toLowerCase())
+}
+
+function isStructuredValueField(key: string): boolean {
+  return STRUCTURED_VALUE_FIELD_KEYS.has(key.trim().toLowerCase())
+}
+
+function structuredNameKind(name: string): RedactionKind | null {
+  const trimmed = name.trim()
+  const isFlag = /^--?/.test(trimmed)
+  const flagName = isFlag ? trimmed.replace(/^--?/, '') : trimmed
+  if (isCommandJsonKey(flagName)) return 'command'
+  // A bare `key` is a generic prose/object property, not a credential name; `--key` still is.
+  if (!isFlag && flagName.toLowerCase() === 'key') return null
+  if (isSensitiveJsonKey(flagName) || (isFlag && flagName.toLowerCase() === 'key')) {
+    return 'credential'
+  }
+  if (isEnvLikeVariableKey(flagName)) return 'env'
+  if (isEnvVariableKey(flagName)) {
+    // Avoid treating ordinary all-caps words (VALUE/INFO/FOO) or generic flags as env names.
+    if (isFlag || !isStructuredEnvNameLike(flagName)) return null
+    return 'env'
+  }
+  return null
+}
+
+function structuredNameValueKind(obj: Record<string, unknown>): RedactionKind | null {
+  for (const [key, nested] of Object.entries(obj)) {
+    if (!isStructuredNameField(key) || typeof nested !== 'string') continue
+    const kind = structuredNameKind(nested)
+    if (kind) return kind
+  }
+  return null
+}
+
+function structuredMarkerForKind(kind: RedactionKind): string {
+  return kind === 'env' ? '[环境变量已脱敏]' : kind === 'command' ? '[命令已脱敏]' : '[凭据已脱敏]'
+}
+
+function structuredArrayPairKind(value: unknown): RedactionKind | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!/^--?[A-Za-z0-9_.{}-]+$/.test(trimmed) && !/^[A-Za-z0-9_.{}-]+$/.test(trimmed)) return null
+  return structuredNameKind(trimmed)
+}
+
+function tryStructuredJson(text: string, depth: number): string | null {
+  if (depth > 2) return null
+  const trimmed = text.trim()
+  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return null
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object') return null
+    return JSON.stringify(sanitizeStructuredValue(parsed, undefined, depth))
+  } catch {
+    return null
+  }
+}
+
+function sanitizeStructuredValue(
+  value: unknown,
+  keyHint: string | undefined,
+  depth: number,
+  envContext = false,
+): unknown {
+  if (keyHint && isCommandJsonKey(keyHint)) return '[命令已脱敏]'
+  const envContainer = keyHint ? isEnvContainerKey(keyHint) : false
+  if (keyHint && (envContext || envContainer) && isTokensMetricKey(keyHint)) {
+    return '[环境变量已脱敏]'
+  }
+  if (
+    keyHint &&
+    isTokensMetricKey(keyHint) &&
+    isNumericTokenMetricValue(value) &&
+    !envContext &&
+    !envContainer
+  ) {
+    return value
+  }
+  if (keyHint && isSensitiveJsonKey(keyHint)) return '[凭据已脱敏]'
+  if (keyHint && isEnvVariableKey(keyHint)) return '[环境变量已脱敏]'
+  if (keyHint && isEnvLikeVariableKey(keyHint)) return '[环境变量已脱敏]'
+  const valueIsContainer = Array.isArray(value) || (!!value && typeof value === 'object')
+  if (
+    keyHint &&
+    envContainer &&
+    !valueIsContainer &&
+    !(typeof value === 'string' && isEnvContainerStringPreserveKey(keyHint))
+  ) {
+    return '[环境变量已脱敏]'
+  }
+  if (keyHint && !envContainer && envContext) return '[环境变量已脱敏]'
+  if (typeof value === 'string') {
+    const nested = tryStructuredJson(value, depth + 1)
+    return nested ?? sanitizePlainTranscriptText(value)
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = []
+    let redactNextKind: RedactionKind | null = null
+    for (const item of value) {
+      if (redactNextKind) {
+        out.push(structuredMarkerForKind(redactNextKind))
+        redactNextKind = null
+        continue
+      }
+      if (envContext || envContainer) {
+        out.push(
+          item && typeof item === 'object'
+            ? sanitizeStructuredValue(item, undefined, depth + 1, true)
+            : '[环境变量已脱敏]',
+        )
+        continue
+      }
+      out.push(sanitizeStructuredValue(item, undefined, depth + 1, false))
+      const pairKind = structuredArrayPairKind(item)
+      if (pairKind) redactNextKind = pairKind
+    }
+    return out
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    const pairKind = structuredNameValueKind(obj)
+    const out: Record<string, unknown> = {}
+    for (const [key, nested] of Object.entries(obj)) {
+      if (pairKind && (isStructuredValueField(key) || !isStructuredNameField(key))) {
+        out[key] = structuredMarkerForKind(pairKind)
+        continue
+      }
+      if (pairKind && isStructuredNameField(key) && typeof nested === 'string') {
+        out[key] = nested
+        continue
+      }
+      out[key] = sanitizeStructuredValue(nested, key, depth + 1, envContext || envContainer)
+    }
+    return out
+  }
+  return value
+}
+
+function scanQuotedEnd(text: string, start: number, quote: string): number {
+  let i = start + 1
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2
+      continue
+    }
+    if (text[i] === quote) return i + 1
+    i += 1
+  }
+  return text.length
+}
+
+function backslashRunLength(text: string, start: number): number {
+  let i = start
+  while (text[i] === '\\') i += 1
+  return i - start
+}
+
+function countBackslashesBefore(text: string, index: number): number {
+  let count = 0
+  while (index - count >= 0 && text[index - count] === '\\') count += 1
+  return count
+}
+
+function escapedQuoteAt(text: string, start: number): string | null {
+  if (text[start] !== '\\') return null
+  const run = backslashRunLength(text, start)
+  const ch = text[start + run]
+  return ch === '"' || ch === "'" ? ch : null
+}
+
+function scanEscapedQuotedEnd(text: string, start: number, quote: string): number {
+  const run = backslashRunLength(text, start)
+  if (run === 0 || text[start + run] !== quote) return start
+  let i = start + run + 1
+  while (i < text.length) {
+    if (text[i] === quote && countBackslashesBefore(text, i - 1) >= run) return i + 1
+    i += 1
+  }
+  return text.length
+}
+
+function scanBalancedEnd(text: string, start: number): number {
+  const open = text[start]!
+  const close = open === '[' ? ']' : '}'
+  let depth = 0
+  let i = start
+  while (i < text.length) {
+    const ch = text[i]!
+    if (ch === '\\') {
+      const escapedQuote = escapedQuoteAt(text, i)
+      if (escapedQuote) {
+        i = scanEscapedQuotedEnd(text, i, escapedQuote)
+        continue
+      }
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = scanQuotedEnd(text, i, ch)
+      continue
+    }
+    if (ch === open) depth += 1
+    else if (ch === close) {
+      depth -= 1
+      if (depth === 0) return i + 1
+    }
+    i += 1
+  }
+  return text.length
+}
+
+const SAFE_ABSORB_BOUNDARY_KEYS = new Set([
+  'status',
+  'status_code',
+  'error',
+  'error_message',
+  'message',
+  'reason',
+  'code',
+  'state',
+  'result',
+  'success',
+  'failed',
+  'ok',
+  'count',
+  'total',
+  'duration',
+  'duration_ms',
+  'elapsed',
+  'elapsed_ms',
+  'exit_code',
+  'exitcode',
+  'level',
+  'type',
+  'mode',
+  'version',
+])
+
+function trySanitizeEmbeddedJson(fragment: string): string | null {
+  const candidates: [string, boolean][] = [[fragment, false]]
+  if (fragment.includes('\\"') || fragment.includes("\\'")) {
+    candidates.push([fragment.replace(/\\"/g, '"').replace(/\\'/g, "'"), true])
+  }
+  for (const [candidate, escaped] of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate)
+      if (!parsed || typeof parsed !== 'object') continue
+      const sanitized = JSON.stringify(sanitizeStructuredValue(parsed, undefined, 0))
+      return escaped ? sanitized.replace(/"/g, '\\"') : sanitized
+    } catch {
+      continue
+    }
+  }
+  return null
+}
+
+function scanPlainValueEnd(text: string, start: number, absorbSensitive = false): number {
+  if (start >= text.length) return start
+  const ch = text[start]!
+  if (ch === '\\') {
+    const escapedQuote = escapedQuoteAt(text, start)
+    if (escapedQuote) return scanEscapedQuotedEnd(text, start, escapedQuote)
+  }
+  if (ch === '"' || ch === "'" || ch === '`') return scanQuotedEnd(text, start, ch)
+  if (ch === '[' || ch === '{') return scanBalancedEnd(text, start)
+  let i = start
+  if (absorbSensitive) {
+    while (i < text.length) {
+      const current = text[i]!
+      if (/[\r\n}\])]/.test(current)) break
+      if (/[ \t]/.test(current)) {
+        let j = i
+        while (j < text.length && /[ \t]/.test(text[j]!)) j += 1
+        if (j < text.length) {
+          if (text[j] === '-' && /^--?[A-Za-z0-9]/.test(text.slice(j))) break
+          const keyMatch = /^([A-Za-z0-9_.{}-]+)\s*[:=]/.exec(text.slice(j))
+          if (keyMatch && SAFE_ABSORB_BOUNDARY_KEYS.has(keyMatch[1]!.toLowerCase())) break
+        }
+      }
+      i += 1
+    }
+    return i
+  }
+  while (i < text.length && !/[\s&?=;,}\]]/.test(text[i]!)) i += 1
+  return i
+}
+
+type QuotedToken = {
+  raw: string
+  end: number
+  quote: string
+  escaped: boolean
+}
+
+function readQuotedToken(text: string, start: number): QuotedToken | null {
+  const ch = text[start]
+  if (ch === '\\') {
+    const run = backslashRunLength(text, start)
+    const quote = text[start + run]
+    if (quote === '"' || quote === "'") {
+      const end = scanEscapedQuotedEnd(text, start, quote)
+      const closingBackslashes = countBackslashesBefore(text, end - 2)
+      const rawStart = start + run + 1
+      const rawEnd = end - 1 - closingBackslashes
+      if (rawEnd < rawStart) return null
+      return { raw: text.slice(rawStart, rawEnd), end, quote, escaped: true }
+    }
+  }
+  if (ch === '"' || ch === "'") {
+    const end = scanQuotedEnd(text, start, ch)
+    if (end <= start + 1) return null
+    return { raw: text.slice(start + 1, end - 1), end, quote: ch, escaped: false }
+  }
+  return null
+}
+
+type RedactionKind = 'env' | 'credential' | 'command'
+
+function classifyRedactionKey(
+  key: string,
+  valueChar: string | undefined,
+  text?: string,
+  valueStart?: number,
+): RedactionKind | null {
+  if (isCommandJsonKey(key)) return 'command'
+  if (
+    text !== undefined &&
+    valueStart !== undefined &&
+    isTokensMetricKey(key) &&
+    isNumericTokenMetricAt(text, valueStart)
+  ) {
+    return null
+  }
+  if (isSensitiveJsonKey(key)) return 'credential'
+  if (isEnvVariableKey(key)) return 'env'
+  if (isEnvLikeVariableKey(key)) return 'env'
+  if (isEnvContainerKey(key)) {
+    if (valueChar === '{' || valueChar === '[') return 'env'
+    return isEnvContainerStringPreserveKey(key) ? null : 'env'
+  }
+  return null
+}
+
+function markerForKind(kind: RedactionKind, text: string, valueStart: number): string {
+  const label = kind === 'env' ? '环境变量已脱敏' : kind === 'command' ? '命令已脱敏' : '凭据已脱敏'
+  if (text[valueStart] === '\\') {
+    const run = backslashRunLength(text, valueStart)
+    const quote = text[valueStart + run]
+    if (quote === '"' || quote === "'") {
+      const prefix = text.slice(valueStart, valueStart + run + 1)
+      return `${prefix}[${label}]${prefix}`
+    }
+  }
+  const quote = text[valueStart]
+  if (quote === '"' || quote === "'" || quote === '`') return `${quote}[${label}]${quote}`
+  return `[${label}]`
+}
+
+const KEY_TOKEN_RE = /^[A-Za-z0-9_.{}-]+$/
+const FLAG_TOKEN_RE = /^--?[A-Za-z0-9_.-]+$/
+const ENGLISH_STOPWORDS = new Set([
+  'a',
+  'about',
+  'above',
+  'after',
+  'again',
+  'against',
+  'all',
+  'am',
+  'an',
+  'and',
+  'any',
+  'are',
+  'as',
+  'at',
+  'be',
+  'because',
+  'been',
+  'before',
+  'being',
+  'below',
+  'between',
+  'both',
+  'but',
+  'by',
+  'can',
+  'could',
+  'did',
+  'do',
+  'does',
+  'doing',
+  'down',
+  'during',
+  'each',
+  'few',
+  'for',
+  'from',
+  'further',
+  'had',
+  'has',
+  'have',
+  'having',
+  'he',
+  'her',
+  'here',
+  'hers',
+  'herself',
+  'him',
+  'himself',
+  'his',
+  'how',
+  'i',
+  'if',
+  'in',
+  'into',
+  'is',
+  'it',
+  'its',
+  'itself',
+  'just',
+  'me',
+  'more',
+  'most',
+  'my',
+  'myself',
+  'no',
+  'nor',
+  'not',
+  'now',
+  'of',
+  'off',
+  'on',
+  'once',
+  'only',
+  'or',
+  'other',
+  'our',
+  'ours',
+  'ourselves',
+  'out',
+  'over',
+  'own',
+  'same',
+  'she',
+  'should',
+  'so',
+  'some',
+  'such',
+  'than',
+  'that',
+  'the',
+  'their',
+  'theirs',
+  'them',
+  'themselves',
+  'then',
+  'there',
+  'these',
+  'they',
+  'this',
+  'those',
+  'through',
+  'to',
+  'too',
+  'under',
+  'until',
+  'up',
+  'very',
+  'was',
+  'we',
+  'were',
+  'what',
+  'when',
+  'where',
+  'which',
+  'while',
+  'who',
+  'whom',
+  'why',
+  'will',
+  'with',
+  'would',
+  'you',
+  'your',
+  'yours',
+  'yourself',
+  'yourselves',
+])
+
+const PROSE_FLAG_CONTEXT_WORDS = new Set([
+  ...ENGLISH_STOPWORDS,
+  'said',
+  'says',
+  'asked',
+  'asks',
+  'wrote',
+  'writes',
+  'mentioned',
+  'mentions',
+  'called',
+  'calls',
+  'named',
+  'names',
+  'means',
+  'mean',
+  'meant',
+  'described',
+  'describes',
+  'explained',
+  'explains',
+  'requires',
+  'require',
+  'required',
+  'needs',
+  'need',
+  'needed',
+  'accepts',
+  'accept',
+  'takes',
+  'take',
+  'supports',
+  'support',
+  'allows',
+  'allow',
+  'used',
+  'uses',
+])
+
+const PROSE_FLAG_OBJECT_WORDS = new Set([
+  'option',
+  'flag',
+  'parameter',
+  'argument',
+  'setting',
+  'variable',
+  'field',
+  'syntax',
+  'format',
+  'usage',
+  'description',
+  'documentation',
+  'docs',
+  'requirement',
+  'required',
+  'optional',
+  'supported',
+  'available',
+  'property',
+  'value',
+  'name',
+  'word',
+])
+
+function nextWordAt(text: string, start: number): string | null {
+  if (start >= text.length) return null
+  let j = start
+  while (j < text.length && !/[\s&?=;,}\])"'`]/.test(text[j]!)) j += 1
+  if (j === start) return null
+  return text.slice(start, j)
+}
+
+function looksLikeSecretToken(token: string): boolean {
+  return !/^[a-z]+$/.test(token)
+}
+
+function isObviousProseFlagContext(text: string, flagStart: number): boolean {
+  const lineStart = text.lastIndexOf('\n', Math.max(0, flagStart - 1)) + 1
+  const before = text.slice(lineStart, flagStart).trim()
+  if (!before) return false
+  const lastToken = before
+    .split(/\s+/)
+    .pop()
+    ?.replace(/^["'`]+|["'`]+$/g, '')
+    .toLowerCase()
+  return lastToken ? PROSE_FLAG_CONTEXT_WORDS.has(lastToken) : false
+}
+
+/** Single-pass scanner for plain text key/value, assignment, URL-query and flag credentials. */
+function sanitizePlainStructuredText(text: string): string {
+  let out = ''
+  let i = 0
+  const n = text.length
+  const tryFlagValue = (
+    flagStart: number,
+    flagEnd: number,
+    quoted: boolean,
+  ): { valueStart: number; valueEnd: number } | null => {
+    let j = flagEnd
+    while (j < n && /\s/.test(text[j]!)) j += 1
+    let explicitSeparator = false
+    if (j < n && (text[j] === ',' || text[j] === '=' || text[j] === ':')) {
+      explicitSeparator = true
+      j += 1
+      while (j < n && /\s/.test(text[j]!)) j += 1
+    }
+    if (j >= n) return null
+    const next = text[j]!
+    if (next === ']' || next === '}' || next === ')') return null
+    if (next === '-' && /^--?[A-Za-z0-9_.-]/.test(text.slice(j))) return null
+    if (!explicitSeparator) {
+      const nextWord = nextWordAt(text, j)
+      const nextWordEnd = nextWord ? j + nextWord.length : j
+      const hasAssignmentSuffix = nextWordEnd < n && /[=&,;?]/.test(text[nextWordEnd]!)
+      if (nextWord && !hasAssignmentSuffix && ENGLISH_STOPWORDS.has(nextWord)) return null
+      const proseContext = isObviousProseFlagContext(text, flagStart)
+      if (quoted && proseContext && nextWord && !hasAssignmentSuffix && !looksLikeSecretToken(nextWord)) {
+        return null
+      }
+      if (!quoted && proseContext && nextWord && !hasAssignmentSuffix && PROSE_FLAG_OBJECT_WORDS.has(nextWord)) {
+        return null
+      }
+    }
+    const valueEnd = scanPlainValueEnd(text, j, true)
+    if (valueEnd <= j) return null
+    return { valueStart: j, valueEnd }
+  }
+  while (i < n) {
+    const ch = text[i]!
+    if (ch === '{' || ch === '[') {
+      const end = scanBalancedEnd(text, i)
+      if (end > i) {
+        const embedded = trySanitizeEmbeddedJson(text.slice(i, end))
+        if (embedded !== null) {
+          out += embedded
+          i = end
+          continue
+        }
+      }
+    }
+    // Quoted or escaped-quoted token: flag or key.
+    if (ch === '"' || ch === "'" || (ch === '\\' && escapedQuoteAt(text, i) !== null)) {
+      const token = readQuotedToken(text, i)
+      if (token) {
+        if (FLAG_TOKEN_RE.test(token.raw)) {
+          if (isSensitiveJsonKey(token.raw.replace(/^--?/, ''))) {
+            const value = tryFlagValue(i, token.end, true)
+            if (value) {
+              out += text.slice(i, value.valueStart) + '[凭据已脱敏]'
+              i = value.valueEnd
+              continue
+            }
+          }
+          // Consume the whole quoted flag token so an inner unquoted-flag pass cannot re-pair it.
+          out += text.slice(i, token.end)
+          i = token.end
+          continue
+        }
+        if (KEY_TOKEN_RE.test(token.raw)) {
+          let j = token.end
+          while (j < n && /\s/.test(text[j]!)) j += 1
+          if (j < n && (text[j] === ':' || text[j] === '=')) {
+            let v = j + 1
+            while (v < n && /\s/.test(text[v]!)) v += 1
+            const kind = classifyRedactionKey(token.raw, text[v], text, v)
+            if (kind) {
+              let scanStart = v
+              if (kind === 'credential') {
+                const authPrefix = /^(?:Bearer|Basic|Token)\s+/i.exec(text.slice(v))
+                if (authPrefix) {
+                  scanStart = v + authPrefix[0].length
+                }
+              }
+              const valueEnd = scanPlainValueEnd(text, scanStart, true)
+              out += text.slice(i, v) + markerForKind(kind, text, v)
+              i = valueEnd
+              continue
+            }
+          }
+        }
+      }
+    }
+    // Unquoted flag.
+    if (ch === '-' && (i === 0 || !/[A-Za-z0-9_.-]/.test(text[i - 1]!))) {
+      const match = /^--?[A-Za-z0-9_.-]+/.exec(text.slice(i))
+      if (match) {
+        const flagToken = match[0]
+        if (FLAG_TOKEN_RE.test(flagToken) && isSensitiveJsonKey(flagToken.replace(/^--?/, ''))) {
+          const value = tryFlagValue(i, i + flagToken.length, false)
+          if (value) {
+            out += text.slice(i, value.valueStart) + '[凭据已脱敏]'
+            i = value.valueEnd
+            continue
+          }
+        }
+      }
+    }
+    // Unquoted assignment key (including {{PASSWORD}} style keys).
+    if (
+      /[A-Za-z0-9_{]/.test(ch) &&
+      (i === 0 || !/[A-Za-z0-9_.{}-]/.test(text[i - 1]!))
+    ) {
+      let j = i
+      while (j < n && /[A-Za-z0-9_.{}-]/.test(text[j]!)) j += 1
+      const keyRaw = text.slice(i, j)
+      if (KEY_TOKEN_RE.test(keyRaw)) {
+        let k = j
+        while (k < n && /\s/.test(text[k]!)) k += 1
+        if (k < n && (text[k] === ':' || text[k] === '=')) {
+          let v = k + 1
+          while (v < n && /\s/.test(text[v]!)) v += 1
+          const kind = classifyRedactionKey(keyRaw, text[v], text, v)
+          if (kind) {
+            let scanStart = v
+            if (kind === 'credential') {
+              const authPrefix = /^(?:Bearer|Basic|Token)\s+/i.exec(text.slice(v))
+              if (authPrefix) scanStart = v + authPrefix[0].length
+            }
+            const valueEnd = scanPlainValueEnd(text, scanStart, true)
+            out += text.slice(i, v) + markerForKind(kind, text, v)
+            i = valueEnd
+            continue
+          }
+        }
+      }
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+function sanitizePlainTranscriptText(raw: string): string {
+  const base = cleanExplanationMarkdown(raw).replace(
+    /\[(?:task-flow|orchestration|worker)[^\]]*\]/giu,
+    '',
+  )
+  return sanitizePlainStructuredText(base)
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/giu, '[私钥已脱敏]')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
+      '[凭据已脱敏]',
+    )
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[凭据已脱敏]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~-]{8,}/giu, '[凭据已脱敏]')
+    .replace(/^\s*(?:\$|PS>)\s+.*$/gm, '[命令已脱敏]')
+    .replace(
+      /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp|cat|echo|rm|ls|sqlite3|find|grep|rg|sed|awk|head|tail|chmod|chown|cp|mv|mkdir|touch|python|python3|go|cargo|make)\s+.*$/gm,
+      '[命令已脱敏]',
+    )
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/@:]*):([^\s/?#]+)@/giu, '$1[凭据已脱敏]@')
+    .replace(/\bfile:\/\/\/[^\s"'`]+/giu, '[本地路径]')
+    .replace(
+      /\bhttps?:\/\/[^\s/"'`]+\/(?:Users|home|Volumes|private|var|tmp|root|mnt|[A-Za-z]:)\/[^\s"'`]*/giu,
+      '[本地路径]',
+    )
+    .replace(/(?<![:\w/])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+/g, '[本地路径]')
+    .replace(/\b[A-Za-z]:\\[^\s"'`]+/g, '[本地路径]')
+    .replace(/\\\\[A-Za-z0-9._$-]+\\[^\s"'`]*/g, '[本地路径]')
+    // Bare long random-looking tokens (letters + digits), excluding 40-hex git SHAs and UUIDs.
+    .replace(
+      /(?<![A-Za-z0-9_\-+/=])(?=[A-Za-z0-9_\-+/=]*[A-Za-z])(?=[A-Za-z0-9_\-+/=]*[0-9])[A-Za-z0-9_\-+/=]{24,}(?![A-Za-z0-9_\-+/=])/g,
+      (match) => {
+        if (/^[0-9a-f]{40}$/i.test(match)) return match
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return match
+        return '[凭据已脱敏]'
+      },
+    )
+}
+
+/**
+ * Redact protocol noise, credentials, local paths, commands and environment variables from one
+ * transcript block. JSON-parseable blocks are walked structurally (key-aware redaction of every
+ * nested value), non-JSON text uses hardened line/quote rules; single-entry length is capped.
+ */
+export function sanitizeTranscriptText(raw: unknown): { text: string; truncated: boolean } {
+  const input = typeof raw === 'string' ? raw : String(raw ?? '')
+  const trimmed = input.trim()
+  const structured =
+    trimmed.startsWith('{') || trimmed.startsWith('[') ? tryStructuredJson(trimmed, 0) : null
+  const cleaned = (structured ?? sanitizePlainTranscriptText(input)).trim()
+  if (cleaned.length > MAX_TRANSCRIPT_ENTRY_CHARS) {
+    return { text: cleaned.slice(0, MAX_TRANSCRIPT_ENTRY_CHARS), truncated: true }
+  }
+  return { text: cleaned, truncated: false }
+}
+
+function transcriptTimestampOf(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim().length > 0) return value
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return undefined
+}
+
+function transcriptRoleOf(value: unknown): 'assistant' | 'user' | 'system' {
+  const role = String(value ?? '').trim().toLowerCase()
+  return role === 'user' || role === 'system' ? role : 'assistant'
+}
+
+function stringifyToolValue(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return ''
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function conciseTranscriptText(text: string, max: number): { text: string; truncated: boolean } {
+  if (text.length <= max) return { text, truncated: false }
+  return { text: `${text.slice(0, Math.max(0, max - 1))}…`, truncated: true }
+}
+
+function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscriptEntry | null; truncated: boolean } {
+  if (typeof raw === 'string') {
+    const sanitized = sanitizeTranscriptText(raw)
+    if (sanitized.text.length === 0) return { entry: null, truncated: sanitized.truncated }
+    return {
+      entry: { kind: 'message', role: 'assistant', text: sanitized.text },
+      truncated: sanitized.truncated,
+    }
+  }
+  if (!raw || typeof raw !== 'object') return { entry: null, truncated: false }
+  const record = raw as Record<string, unknown>
+  const kindRaw = String(record.kind ?? record.type ?? '').trim().toLowerCase()
+  const timestamp = transcriptTimestampOf(record.timestamp)
+  const isToolResult = kindRaw === 'tool-result' || kindRaw === 'tool_result'
+  const isTool =
+    isToolResult || kindRaw === 'tool' || kindRaw === 'tool-call' || kindRaw === 'tool_call'
+  if (isTool) {
+    const isError = record.isError === true || record.is_error === true
+    const rawLabel = isToolResult
+      ? record.output ?? record.result ?? record.label ?? record.text ?? record.name ?? '工具'
+      : record.label ?? record.command ?? record.text ?? record.name ?? '工具'
+    const sanitized = sanitizeTranscriptText(rawLabel)
+    let label = sanitized.text
+    let truncated = sanitized.truncated
+    if (isToolResult) {
+      const short = conciseTranscriptText(label, MAX_TRANSCRIPT_TOOL_RESULT_CHARS)
+      label = short.text
+      truncated = truncated || short.truncated
+    }
+    if (label.length === 0) {
+      if (!isError) return { entry: null, truncated }
+      label = '工具执行失败'
+    }
+    return {
+      entry: {
+        kind: 'tool',
+        label,
+        ...(timestamp ? { timestamp } : {}),
+        ...(isError ? { isError: true } : {}),
+      },
+      truncated,
+    }
+  }
+  const rawText = record.text ?? record.content ?? record.message ?? record.line ?? record.output ?? ''
+  const sanitized = sanitizeTranscriptText(rawText)
+  if (sanitized.text.length === 0) return { entry: null, truncated: sanitized.truncated }
+  return {
+    entry: {
+      kind: 'message',
+      role: transcriptRoleOf(record.role ?? record.author),
+      text: sanitized.text,
+      ...(timestamp ? { timestamp } : {}),
+    },
+    truncated: sanitized.truncated,
+  }
+}
+
+/**
+ * Pure parser for one `orca orchestration worker-read` payload (or its `{ok, result}` envelope).
+ * Prefers the Orca 1.4.321 `transcript.messages[].blocks[]` shape, then falls back to
+ * `terminal.tail` and the legacy `entries`/`rows`/`lines` arrays. Never throws on unknown blocks.
+ */
+export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
+  if (!input || typeof input !== 'object') return { ok: false, error: 'worker-read 返回为空' }
+  let root = input as Record<string, unknown>
+  if (root.ok === false) {
+    const error = root.error
+    const message =
+      error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+        ? ((error as { message: string }).message as string)
+        : 'orca orchestration worker-read 读取失败'
+    return { ok: false, error: message }
+  }
+  const hasTopLevelPayload =
+    root.transcript !== undefined ||
+    root.entries !== undefined ||
+    root.rows !== undefined ||
+    root.lines !== undefined ||
+    root.terminal !== undefined ||
+    root.status !== undefined
+  if (
+    root.result &&
+    typeof root.result === 'object' &&
+    !hasTopLevelPayload
+  ) {
+    root = root.result as Record<string, unknown>
+  }
+  const transcript =
+    root.transcript && typeof root.transcript === 'object'
+      ? (root.transcript as Record<string, unknown>)
+      : null
+  const transcriptMessages = Array.isArray(transcript?.messages) ? transcript.messages : null
+  const terminal =
+    root.terminal && typeof root.terminal === 'object' ? (root.terminal as Record<string, unknown>) : null
+  const terminalTail = Array.isArray(terminal?.tail)
+    ? terminal.tail
+    : typeof terminal?.tail === 'string'
+      ? terminal.tail.split(/\r?\n/)
+      : null
+  const legacyEntries = Array.isArray(root.entries)
+    ? root.entries
+    : Array.isArray(root.rows)
+      ? root.rows
+      : Array.isArray(root.lines)
+        ? root.lines
+        : []
+
+  type ParsedEntries = { entries: ParsedTranscriptEntry[]; truncated: boolean }
+  const parseTranscriptMessages = (): ParsedEntries => {
+    const parsed: ParsedTranscriptEntry[] = []
+    let truncated = false
+    if (!transcriptMessages || transcriptMessages.length === 0) return { entries: parsed, truncated }
+    for (const rawMessage of transcriptMessages) {
+      if (!rawMessage || typeof rawMessage !== 'object') continue
+      const message = rawMessage as Record<string, unknown>
+      const messageRole = String(message.role ?? '').trim().toLowerCase()
+      if (messageRole === 'reasoning') continue
+      const timestamp = transcriptTimestampOf(message.timestamp)
+      const blocks =
+        Array.isArray(message.blocks) && message.blocks.length > 0
+          ? message.blocks
+          : typeof message.text === 'string' && message.text.trim().length > 0
+            ? [{ type: 'text', text: message.text }]
+            : []
+      const beforeMessageCount = parsed.length
+      for (const rawBlock of blocks) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue
+        const block = rawBlock as Record<string, unknown>
+        const blockType = String(block.type ?? block.kind ?? '').trim().toLowerCase()
+        if (blockType === 'reasoning' || blockType === 'thinking') continue
+        if (blockType === 'text') {
+          const sanitized = sanitizeTranscriptText(block.text ?? block.content ?? '')
+          if (sanitized.truncated) truncated = true
+          if (sanitized.text.length === 0) continue
+          parsed.push({
+            kind: 'message',
+            role: transcriptRoleOf(messageRole),
+            text: sanitized.text,
+            ...(timestamp ? { timestamp } : {}),
+          })
+          continue
+        }
+        if (blockType === 'tool-call' || blockType === 'tool_call') {
+          const rawName = block.name ?? block.toolName ?? block.tool ?? '工具'
+          const sanitizedName = sanitizeTranscriptText(rawName)
+          if (sanitizedName.truncated) truncated = true
+          const toolName = conciseTranscriptText(sanitizedName.text || '工具', 80)
+          if (toolName.truncated) truncated = true
+          const rawInput = block.input ?? block.arguments ?? block.args ?? block.parameters ?? ''
+          const sanitizedInput = sanitizeTranscriptText(stringifyToolValue(rawInput))
+          if (sanitizedInput.truncated) truncated = true
+          const summary = conciseTranscriptText(sanitizedInput.text, MAX_TRANSCRIPT_TOOL_INPUT_CHARS)
+          if (summary.truncated) truncated = true
+          const label = summary.text.length > 0 ? `${toolName.text} · ${summary.text}` : toolName.text
+          parsed.push({
+            kind: 'tool',
+            label,
+            ...(timestamp ? { timestamp } : {}),
+          })
+          continue
+        }
+        if (blockType === 'tool-result' || blockType === 'tool_result') {
+          const isError = block.isError === true || block.is_error === true || block.error === true
+          const rawOutput = block.output ?? block.result ?? block.content ?? block.text ?? ''
+          const sanitized = sanitizeTranscriptText(stringifyToolValue(rawOutput))
+          if (sanitized.truncated) truncated = true
+          const short = conciseTranscriptText(sanitized.text, MAX_TRANSCRIPT_TOOL_RESULT_CHARS)
+          if (short.truncated) truncated = true
+          let label = short.text
+          if (label.length === 0) {
+            if (!isError) continue
+            label = '工具执行失败'
+          }
+          parsed.push({
+            kind: 'tool',
+            label,
+            ...(timestamp ? { timestamp } : {}),
+            ...(isError ? { isError: true } : {}),
+          })
+          continue
+        }
+        // Unknown or empty block types degrade safely to a no-op.
+      }
+      if (
+        parsed.length === beforeMessageCount &&
+        typeof message.text === 'string' &&
+        message.text.trim().length > 0
+      ) {
+        const fallback = sanitizeTranscriptText(message.text)
+        if (fallback.truncated) truncated = true
+        if (fallback.text.length > 0) {
+          parsed.push({
+            kind: 'message',
+            role: transcriptRoleOf(messageRole),
+            text: fallback.text,
+            ...(timestamp ? { timestamp } : {}),
+          })
+        }
+      }
+    }
+    return { entries: parsed, truncated }
+  }
+  const parseTerminalTail = (): ParsedEntries => {
+    const parsed: ParsedTranscriptEntry[] = []
+    let truncated = false
+    for (const line of terminalTail ?? []) {
+      const sanitized = sanitizeTranscriptText(typeof line === 'string' ? line : stringifyToolValue(line))
+      if (sanitized.truncated) truncated = true
+      if (sanitized.text.length === 0) continue
+      parsed.push({ kind: 'message', role: 'assistant', text: sanitized.text })
+    }
+    return { entries: parsed, truncated }
+  }
+  const parseLegacyEntries = (): ParsedEntries => {
+    const parsed: ParsedTranscriptEntry[] = []
+    let truncated = false
+    for (const raw of legacyEntries) {
+      const normalized = normalizeLegacyTranscriptEntry(raw)
+      if (normalized.truncated) truncated = true
+      if (normalized.entry) parsed.push(normalized.entry)
+    }
+    return { entries: parsed, truncated }
+  }
+  // Fall back by displayable entries: non-empty transcript messages that are all filtered
+  // (reasoning/empty/unknown blocks) must not mask terminal.tail or legacy rows.
+  let parsed = parseTranscriptMessages()
+  if (parsed.entries.length === 0) parsed = parseTerminalTail()
+  if (parsed.entries.length === 0) parsed = parseLegacyEntries()
+  const entries = parsed.entries
+  const entriesTruncated = parsed.truncated
+  for (const entry of entries) parsedTranscriptEntries.add(entry)
+
+  const legacyCursor =
+    typeof root.cursor === 'string' && root.cursor.length > 0 ? root.cursor : null
+  const transcriptNextCursorRaw = transcript?.nextCursor ?? transcript?.next_cursor
+  const transcriptNextCursor =
+    typeof transcriptNextCursorRaw === 'string' && transcriptNextCursorRaw.length > 0
+      ? transcriptNextCursorRaw
+      : null
+  const legacyNextCursorRaw = root.nextCursor ?? root.next_cursor
+  const legacyNextCursor =
+    typeof legacyNextCursorRaw === 'string' && legacyNextCursorRaw.length > 0
+      ? legacyNextCursorRaw
+      : null
+  const cursor = transcriptNextCursor ?? legacyCursor
+  // Legacy `cursor` is an opaque request cursor, never proof that another page exists.
+  const nextCursor = transcriptNextCursor ?? legacyNextCursor
+  const statusObj =
+    root.status && typeof root.status === 'object' ? (root.status as Record<string, unknown>) : null
+  const statusWorker = typeof statusObj?.worker === 'string' ? statusObj.worker : null
+  const legacyState = typeof root.state === 'string' ? root.state : null
+  const stateRaw = statusWorker ?? legacyState
+  const state = stateRaw ? normalizeWorkerState(stateRaw) : null
+  const truncated =
+    entriesTruncated ||
+    transcript?.limited === true ||
+    Boolean(transcriptNextCursor) ||
+    transcript?.contentComplete === false ||
+    root.contentComplete === false ||
+    root.truncated === true ||
+    nextCursor !== null
+
+  return {
+    ok: true,
+    entries,
+    truncated,
+    cursor,
+    nextCursor,
+    ...(typeof root.title === 'string' ? { title: root.title } : {}),
+    state,
+  }
+}
+
 /** Parse and validate an uploaded avatar data URL: it must be a real `image/*` base64 payload. */
 export function parseImageAvatarDataUrl(
   dataUrl: string | null | undefined,
@@ -2608,29 +3992,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         envelope.result && typeof envelope.result === 'object'
           ? (envelope.result as Record<string, unknown>)
           : envelope
-      const rawEntries = Array.isArray(payload.entries)
-        ? payload.entries
-        : Array.isArray(payload.rows)
-          ? payload.rows
-          : Array.isArray(payload.lines)
-            ? payload.lines
-            : []
-      const cursor = typeof payload.cursor === 'string' && payload.cursor.length > 0 ? payload.cursor : null
-      const nextCursor =
-        typeof payload.nextCursor === 'string' && payload.nextCursor.length > 0
-          ? payload.nextCursor
-          : typeof payload.next_cursor === 'string' && payload.next_cursor.length > 0
-            ? payload.next_cursor
-            : null
-      return {
-        ok: true,
-        entries: rawEntries,
-        truncated: payload.truncated === true || nextCursor !== null,
-        cursor,
-        nextCursor,
-        title: typeof payload.title === 'string' ? payload.title : undefined,
-        state: typeof payload.state === 'string' ? payload.state : null,
-      }
+      return parseWorkerReadPayload(payload)
     })
 
   /** GitHub repos discovered from `orca repo list` (cached like the project picker). */
@@ -7965,52 +9327,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
-  const MAX_TRANSCRIPT_ENTRY_CHARS = 4000
-  const MAX_TRANSCRIPT_TOTAL_CHARS = 24000
-  const MAX_TRANSCRIPT_TITLE_CHARS = 200
   const TRANSCRIPT_RATE_WINDOW_MS = 10_000
   const TRANSCRIPT_RATE_MAX = 20
   const TRANSCRIPT_MAX_IN_FLIGHT = 2
   const transcriptRequestTimes: number[] = []
   let transcriptInFlight = 0
-
-  const sanitizeTranscriptText = (raw: unknown): { text: string; truncated: boolean } => {
-    const cleaned = cleanExplanationMarkdown(typeof raw === 'string' ? raw : String(raw ?? ''))
-      .replace(/\[(?:task-flow|orchestration|worker)[^\]]*\]/giu, '')
-      .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/giu, '[私钥已脱敏]')
-      .replace(
-        /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
-        '[凭据已脱敏]',
-      )
-      .replace(
-        /\b[A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)*[_-](?:token|secret|passw[a-z]*|pwd|key)\s*[:=]\s*(?:Bearer\s+)?\S+/giu,
-        '[凭据已脱敏]',
-      )
-      .replace(
-        /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|passw[a-z]*|authorization)\s*[:=]\s*(?:Bearer\s+)?\S+/giu,
-        '[凭据已脱敏]',
-      )
-      .replace(/\bBearer\s+[A-Za-z0-9._~-]{8,}/giu, '[凭据已脱敏]')
-      .replace(/^\s*[A-Z_][A-Z0-9_]{2,}=.*$/gm, '[环境变量已脱敏]')
-      .replace(/^\s*(?:\$|PS>)\s+.*$/gm, '[命令已脱敏]')
-      .replace(
-        /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp|cat|echo|rm|ls|sqlite3|find|grep|rg|sed|awk|head|tail|chmod|chown|cp|mv|mkdir|touch|python|python3|go|cargo|make)\s+.*$/gm,
-        '[命令已脱敏]',
-      )
-      .replace(/\bfile:\/\/\/[^\s"'`]+/giu, '[本地路径]')
-      .replace(
-        /\bhttps?:\/\/[^\s/"'`]+\/(?:Users|home|Volumes|private|var|tmp|root|mnt|[A-Za-z]:)\/[^\s"'`]*/giu,
-        '[本地路径]',
-      )
-      .replace(/(?<![:\w/])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+/g, '[本地路径]')
-      .replace(/\b[A-Za-z]:\\[^\s"'`]+/g, '[本地路径]')
-      .replace(/\\\\[^\s"'`]+/g, '[本地路径]')
-      .trim()
-    if (cleaned.length > MAX_TRANSCRIPT_ENTRY_CHARS) {
-      return { text: cleaned.slice(0, MAX_TRANSCRIPT_ENTRY_CHARS), truncated: true }
-    }
-    return { text: cleaned, truncated: false }
-  }
 
   /**
    * Owner chats for a worker without `workerDetail`: only bindings/worktrees that can be tied to
@@ -8241,62 +9562,26 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       let totalChars = 0
       let truncated = read.truncated === true || Boolean(read.nextCursor)
       for (const raw of rawEntries) {
-        if (typeof raw === 'string') {
-          const sanitized = sanitizeTranscriptText(raw)
-          if (sanitized.truncated) truncated = true
-          const text = sanitized.text
-          if (text.length === 0) continue
-          if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
-            truncated = true
-            break
-          }
-          totalChars += text.length
-          entries.push({ kind: 'message', role: 'assistant', text })
-          continue
-        }
-        if (!raw || typeof raw !== 'object') continue
-        const record = raw as Record<string, unknown>
-        const kindRaw = String(record.kind ?? record.type ?? '').trim().toLowerCase()
-        const kind: 'message' | 'tool' =
-          kindRaw === 'tool' || kindRaw === 'tool-call' || kindRaw === 'tool_call' ? 'tool' : 'message'
-        if (kind === 'tool') {
-          const sanitized = sanitizeTranscriptText(
-            record.label ?? record.command ?? record.text ?? record.name ?? '工具',
-          )
-          if (sanitized.truncated) truncated = true
-          const label = sanitized.text
-          if (label.length === 0) continue
-          if (totalChars + label.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
-            truncated = true
-            break
-          }
-          totalChars += label.length
-          entries.push({ kind, label, ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}) })
-          continue
-        }
-        const rawText =
-          record.text ?? record.content ?? record.message ?? record.line ?? record.output ?? ''
-        const sanitized = sanitizeTranscriptText(rawText)
-        if (sanitized.truncated) truncated = true
-        const text = sanitized.text
-        if (text.length === 0) continue
-        if (totalChars + text.length > MAX_TRANSCRIPT_TOTAL_CHARS) {
+        const normalized =
+          raw && typeof raw === 'object' && parsedTranscriptEntries.has(raw)
+            ? { entry: raw as ParsedTranscriptEntry, truncated: false }
+            : normalizeLegacyTranscriptEntry(raw)
+        if (normalized.truncated) truncated = true
+        const entry = normalized.entry
+        if (!entry) continue
+        const length = entry.kind === 'tool' ? (entry.label?.length ?? 0) : (entry.text?.length ?? 0)
+        if (totalChars + length > MAX_TRANSCRIPT_TOTAL_CHARS) {
           truncated = true
           break
         }
-        totalChars += text.length
-        const roleRaw = String(record.role ?? record.author ?? '').trim().toLowerCase()
-        const role = roleRaw === 'user' || roleRaw === 'system' ? roleRaw : 'assistant'
-        entries.push({
-          kind,
-          role,
-          text,
-          ...(typeof record.timestamp === 'string' ? { timestamp: record.timestamp } : {}),
-        })
+        totalChars += length
+        entries.push(entry)
       }
       const limitedEntries = entries.slice(0, safeLimit)
       if (entries.length > safeLimit) truncated = true
-      const state = read.state ?? normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
+      const state = read.state
+        ? normalizeWorkerState(read.state)
+        : normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
       const rawTitle = read.title ?? work?.title?.trim() ?? ''
       const sanitizedTitle = rawTitle ? sanitizeTranscriptText(rawTitle) : null
       let title = sanitizedTitle?.text ?? ''

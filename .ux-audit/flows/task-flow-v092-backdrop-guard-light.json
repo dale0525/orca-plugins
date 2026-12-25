@@ -1,0 +1,215 @@
+{
+  "name": "task-flow-v092-backdrop-guard-light",
+  "description": "v0.9.2 桌面（亮色 1440×900）#41 防误关：创建待办弹窗输入文字后点空白遮罩不关闭且保留输入，取消按钮与 Esc 仍可关闭（关闭后用后台按钮可点击间接自证）；Task Flow 设置抽屉点左侧空白遮罩不关闭，关闭按钮/Esc 仍可关闭（关闭后可再次打开齿轮间接自证）。全程探针 overflow/console 0。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开看板（1440）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?width=1440&theme=light",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待看板渲染",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "打开创建待办弹窗",
+      "action": "click",
+      "target": "[data-action=\"create-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "标题输入框可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#tf-todo-title-input"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "填写待办标题",
+      "action": "fill",
+      "target": "#tf-todo-title-input",
+      "value": "防误关-创建待办输入保留",
+      "screenshot": "none"
+    },
+    {
+      "name": "点击左侧空白遮罩（不应关闭弹窗）",
+      "action": "click",
+      "x": 80,
+      "y": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "点遮罩后弹窗仍打开（标题框仍在）",
+      "action": "assert",
+      "expect": {
+        "visible": "#tf-todo-title-input"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "点取消按钮关闭弹窗",
+      "action": "click",
+      "target": "[data-role=\"todo-cancel\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "取消后弹窗已关闭（截图佐证）",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次打开创建待办（若上一步未关闭则被遮罩拦截而失败）",
+      "action": "click",
+      "target": "[data-action=\"create-todo\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待弹窗挂载",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "重新打开后标题框可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#tf-todo-title-input"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "按 Esc 关闭弹窗",
+      "action": "press",
+      "key": "Escape",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "Esc 关闭后打开设置抽屉（若弹窗未关闭则齿轮被遮罩拦截而失败）",
+      "action": "click",
+      "target": "#open-settings",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待抽屉打开",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "设置抽屉已打开（取消按钮可见）",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"drawer-cancel\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击左侧看板空白遮罩（不应关闭抽屉）",
+      "action": "click",
+      "x": 300,
+      "y": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待",
+      "action": "wait",
+      "ms": 250,
+      "screenshot": "none"
+    },
+    {
+      "name": "点遮罩后抽屉仍打开（取消按钮仍在）",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"drawer-cancel\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "按 Esc 关闭设置抽屉",
+      "action": "press",
+      "key": "Escape",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "抽屉关闭（截图佐证）",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次打开设置抽屉（若上一步未关闭则齿轮被遮罩拦截而失败）",
+      "action": "click",
+      "target": "#open-settings",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待抽屉打开",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "重新打开后抽屉可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"drawer-cancel\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收尾探针（无溢出/无 console）",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

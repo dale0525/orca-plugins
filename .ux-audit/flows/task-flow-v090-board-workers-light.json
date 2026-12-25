@@ -1,98 +1,92 @@
 {
   "name": "task-flow-v090-board-workers-light",
-  "description": "v0.9.0 桌面看板（亮色 1440×900）递归 Worker 展开与微标对比度清零：?scenario=recursive-workers&open=workers 展开首个推进中 Bot 的 Worker 明细（标题/耗时/owner 微标/直达 ↗），再展开第二个 Bot 分支确认逐枝 Worker，已交付分支（调研专家）不渲染任何「已交付」折叠行；全板 contrast/overflow/truncation/overlap 探针 0 P1。",
+  "description": "v0.9.2 桌面看板（亮色 1440×900）#41 直属 Worker 与静态「等待中」：?scenario=recursive-workers&theme=light 校验架构师分支静态「等待中」（0 Worker 无计数胶囊）、项目经理分支仅 2 个直属 Worker（不混入前端工程师的 Worker），展开项目经理与测试工程师分支分别验证直属 Worker 明细与直达按钮，已交付分支（调研专家）不渲染。全板 contrast/overflow/truncation/overlap 探针 0 P1。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "light",
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "打开递归 Worker 看板（recursive-workers, open=workers, 1440）",
+      "name": "打开递归 Worker 看板（recursive-workers, 亮色 1440）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=recursive-workers&open=workers&width=1440&theme=light",
-      "expect": {
-        "visible": ".tf-column"
-      },
+      "url": "{{baseUrl}}/src/editor/index.html?scenario=recursive-workers&width=1440&theme=light",
+      "expect": { "visible": ".tf-column" },
       "screenshot": "viewport"
     },
     {
-      "name": "等待看板与首个 Bot 展开",
+      "name": "等待看板渲染",
       "action": "wait",
       "ms": 1100,
       "screenshot": "none"
     },
     {
-      "name": "推进中列首个卡片的分支已展开",
+      "name": "递归 Worker 主卡片可见",
       "action": "assert",
-      "expect": {
-        "visible": ".tf-column[data-lane=\"in_progress\"] .tf-branch__detail"
-      },
+      "expect": { "visible": ".tf-card[data-card-id=\"chat-recursive-workers\"]" },
+      "screenshot": "none"
+    },
+    {
+      "name": "架构师分支显示静态「等待中」状态徽标",
+      "action": "assert",
+      "expect": { "visible": ".tf-branch[data-chat-id=\"chat-rec-arch\"] .tf-flow-status" },
       "screenshot": "viewport"
     },
     {
-      "name": "展开区渲染 Worker 行",
+      "name": "页面出现「等待中」文案（架构师静态态）",
       "action": "assert",
-      "expect": {
-        "visible": ".tf-branch__worker"
-      },
+      "expect": { "text": "等待中" },
       "screenshot": "none"
     },
     {
-      "name": "Worker 标题含隐藏已交付折叠行任务",
+      "name": "项目经理分支仅显示 2 个直属 Worker 计数（不混入前端 Worker）",
       "action": "assert",
-      "expect": {
-        "text": "前端卡片组件改造与隐藏已交付折叠行"
-      },
+      "expect": { "text": "2 个 Worker" },
       "screenshot": "none"
     },
     {
-      "name": "Worker 行有直达按钮（open-worker）",
+      "name": "项目经理分支 Worker 计数胶囊可见",
       "action": "assert",
-      "expect": {
-        "visible": ".tf-branch__worker-jump[data-action=\"open-worker\"]"
-      },
+      "expect": { "visible": ".tf-branch[data-chat-id=\"chat-rec-pm\"] .tf-branch__workers" },
       "screenshot": "none"
     },
     {
-      "name": "Worker 行渲染耗时时长",
+      "name": "展开项目经理分支的直属 Worker 清单",
+      "action": "click",
+      "target": ".tf-card[data-card-id=\"chat-recursive-workers\"] [data-action=\"toggle-branch\"][data-chat-id=\"chat-rec-pm\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待分支展开",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "项目经理分支渲染直属 Worker 行",
       "action": "assert",
-      "expect": {
-        "visible": ".tf-branch__worker-time"
-      },
+      "expect": { "visible": ".tf-branch[data-chat-id=\"chat-rec-pm\"] .tf-branch__worker" },
       "screenshot": "none"
     },
     {
-      "name": "Worker 行渲染 owner 微标",
+      "name": "直属 Worker「前端卡片组件改造与隐藏已交付折叠行」可见",
       "action": "assert",
-      "expect": {
-        "visible": ".tf-branch__worker-owner"
-      },
+      "expect": { "text": "前端卡片组件改造与隐藏已交付折叠行" },
       "screenshot": "none"
     },
     {
-      "name": "活跃下游 Bot「项目经理」可见",
+      "name": "直属 Worker「Markdown 安全渲染单测」可见",
       "action": "assert",
-      "expect": {
-        "text": "项目经理"
-      },
+      "expect": { "text": "Markdown 安全渲染单测" },
       "screenshot": "none"
     },
     {
-      "name": "活跃下游 Bot「测试工程师」可见（已交付分支不渲染）",
+      "name": "直属 Worker 行有直达按钮",
       "action": "assert",
-      "expect": {
-        "text": "测试工程师"
-      },
-      "screenshot": "none"
+      "expect": { "visible": ".tf-branch[data-chat-id=\"chat-rec-pm\"] .tf-branch__worker-jump[data-action=\"open-worker\"]" },
+      "screenshot": "viewport"
     },
     {
-      "name": "读取递归卡片文本作为无已交付行证据",
-      "action": "read",
-      "target": ".tf-card[data-card-id=\"chat-recursive-workers\"]",
-      "screenshot": "none"
-    },
-    {
-      "name": "展开第二个 Bot（测试工程师）的 Worker 清单",
+      "name": "展开测试工程师分支的 Worker 清单",
       "action": "click",
       "target": ".tf-card[data-card-id=\"chat-recursive-workers\"] [data-action=\"toggle-branch\"][data-chat-id=\"chat-rec-qa\"]",
       "screenshot": "none"
@@ -104,30 +98,21 @@
       "screenshot": "none"
     },
     {
-      "name": "第二分支 Worker 任务标题可见",
+      "name": "测试工程师分支 Worker「回归验证直达按钮热区与 stopPropagation」可见",
       "action": "assert",
-      "expect": {
-        "text": "回归验证直达按钮热区与 stopPropagation"
-      },
+      "expect": { "text": "回归验证直达按钮热区与 stopPropagation" },
       "screenshot": "none"
     },
     {
-      "name": "第二分支渲染 Worker 行",
+      "name": "测试工程师分支渲染 Worker 行",
       "action": "assert",
-      "expect": {
-        "visible": ".tf-branch[data-chat-id=\"chat-rec-qa\"] .tf-branch__worker"
-      },
+      "expect": { "visible": ".tf-branch[data-chat-id=\"chat-rec-qa\"] .tf-branch__worker" },
       "screenshot": "viewport"
     },
     {
-      "name": "全板对比度/溢出/截断/重叠探针（原 4 处 text-muted 微标已清零，0 P1）",
+      "name": "全板对比度/溢出/截断/重叠探针",
       "action": "assert",
-      "probe": [
-        "contrast",
-        "overflow",
-        "truncation",
-        "overlap"
-      ],
+      "probe": ["contrast", "overflow", "truncation", "overlap"],
       "screenshot": "none"
     }
   ]

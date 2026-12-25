@@ -8,6 +8,7 @@ import {
   detectDrift,
   dispatchRefsOfLink,
   flowStatusOfNode,
+  evaluateSubtreeProgress,
   hasDeliveredEvidence,
   isNonBlockingHelper,
   normalizeSessionId,
@@ -1831,7 +1832,7 @@ test('a planned keepalive never masks a working/blocked/confirming binding or an
   for (const [status, expected] of [
     ['waiting_user', 'needs_you'],
     ['blocked', 'blocked'],
-    ['working', 'working'],
+    ['working', 'waiting'],
   ] as const) {
     const graph = buildGraph(
       chainInput({
@@ -2747,8 +2748,8 @@ function residualGrandchildInput(patch: Partial<GraphInput> = {}): GraphInput {
     chatsByBot: {
       'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
       'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
-      'bot-g1': [{ id: 'chat-g1', title: '孙任务1', lastActivityAt: NOW - 2000, home: false, closed: false }],
-      'bot-g2': [{ id: 'chat-g2', title: '孙任务2', lastActivityAt: NOW - 2000, home: false, closed: false }],
+      'bot-g1': [{ id: 'chat-g1', title: '孙任务1', lastActivityAt: NOW - 2000, home: false, closed: true }],
+      'bot-g2': [{ id: 'chat-g2', title: '孙任务2', lastActivityAt: NOW - 2000, home: false, closed: true }],
     },
     itemsByBot: {
       'bot-orch': [{ uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' } }],
@@ -3212,7 +3213,7 @@ test('R1 P2-2: reply-class mail only counts as return evidence when its target i
         chatsByBot: {
           'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
           'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
-          'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: false }],
+          'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
         },
         itemsByBot: {
           'bot-orch': [
@@ -3489,10 +3490,16 @@ test('#28 多层递归：只有最深后代有活跃 Worker 时，PM 与编排�
   const tree = graph.trees[0]!
   const rootNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-root')!
   const pmNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')!
-  assert.equal(pmNode.status, 'working', 'PM 虽无自有 Worker，但子树有活跃 Worker → 推进中')
+  assert.equal(pmNode.status, 'waiting', 'PM 自身无运行态，仅等待下游 Expert → 等待中')
   assert.equal(pmNode.activeWorkerCount, 1, 'PM 子树计数包含下层 Worker')
   assert.equal(pmNode.subtreeActiveWorkerCount, 1)
+  assert.equal(pmNode.directActiveWorkerCount, 0, 'PM 直属 Worker 数为 0，不含下游 Worker')
+  assert.equal(pmNode.directActiveWorkers?.length, 0)
+  const expNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')!
+  assert.equal(expNode.status, 'working', 'Expert 有直属运行中 Worker → 推进中')
+  assert.equal(expNode.directActiveWorkerCount, 1, 'Expert 直属 Worker 计数为 1')
   assert.equal(rootNode.activeWorkerCount, 1, '编排主卡也统计全子树 Worker')
+  assert.equal(rootNode.status, 'working', '整卡仍在推进中泳道')
 
   const card = graph.cards[0]!
   assert.equal(card.lane, 'in_progress', '全子树仍有活跃 Worker，卡片推进中')
@@ -3568,7 +3575,7 @@ test('#28 planned/idle 且 isDelivered=false 时不再显示为「本轮已交�
   assert.equal(pm.isDelivered, false, '没有客观交付证据 → 未交付')
   assert.notEqual(pm.status, 'planned', '未交付的 planned 不得退回「本轮已交付」标签')
   assert.notEqual(pm.status, 'idle')
-  assert.equal(pm.status, 'working', '未交付的保活分支仍是推进中')
+  assert.equal(pm.status, 'waiting', '未交付的在途绑定分支归入等待中，不再误显推进中')
 })
 
 // --- #28 rework: 优先级 / root 状态 / stale waiting / 跨节点去重 -------------------------
@@ -3764,6 +3771,581 @@ test('#28 rework binding-only 下级分支的 Worker 仍标注 ownerBotName 与 
   assert.equal(pm.activeWorkers?.[0]?.ownerBotName, 'PM')
   assert.equal(pm.activeWorkers?.[0]?.focusTarget.botId, 'bot-pm')
   assert.equal(pm.activeWorkers?.[0]?.focusTarget.botName, 'PM')
+})
+
+// --- #41 v0.9.2：直属 Worker 展示与等待中状态 ---------------------------------------------------
+
+test('#41 直属 Worker 计数与子树计数分流：上游不重复展示/计数下游 Worker', () => {
+  const graph = buildGraph(chainInput())
+  const tree = graph.trees[0]!
+  const rootNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-root')!
+  const pmNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')!
+  const expNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')!
+  assert.equal(rootNode.directActiveWorkerCount, 0, '编排根不直接拥有 Worker')
+  assert.equal(rootNode.activeWorkerCount, 2, '子树汇总仍包含全部下游 Worker')
+  assert.equal(pmNode.directActiveWorkerCount, 1, 'PM 只计自己直接编排的 ctx_pm')
+  assert.deepEqual(pmNode.directActiveWorkers?.map((worker) => worker.dispatchId), ['ctx_pm'])
+  assert.equal(pmNode.activeWorkerCount, 2, 'PM 子树汇总仍包含 Expert 的 Worker')
+  assert.equal(expNode.directActiveWorkerCount, 1)
+  assert.deepEqual(expNode.directActiveWorkers?.map((worker) => worker.dispatchId), ['ctx_exp'])
+
+  const card = graph.cards[0]!
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  const exp = card.participants.find((entry) => entry.chatId === 'chat-exp')!
+  assert.equal(pm.directActiveWorkerCount, 1)
+  assert.deepEqual(pm.directActiveWorkers?.map((worker) => worker.dispatchId), ['ctx_pm'])
+  assert.equal(pm.activeWorkerCount, 2, '参与者子树汇总不变')
+  assert.equal(exp.directActiveWorkerCount, 1)
+  assert.equal(card.activeWorkerCount, 2, '整卡子树计数不变')
+})
+
+test('#41 Item in_progress + 未完成活跃下游 → waiting（即使自身 Item 仍为 in_progress）', () => {
+  const graph = buildGraph(chainInput({ workers: [] }))
+  const tree = graph.trees[0]!
+  const pmNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')!
+  const expNode = tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')!
+  assert.equal(pmNode.primaryItem?.status, 'in_progress', 'PM 自身 Item 仍停留在 in_progress')
+  assert.equal(pmNode.status, 'waiting', '自身无运行态且下游未完成 → 优先 waiting，不得判 working')
+  assert.equal(expNode.status, 'working', '下游 EXP 自身 in_progress 且无下游 → 本地执行兜底 working')
+  const card = graph.cards[0]!
+  assert.equal(card.participants.find((entry) => entry.chatId === 'chat-pm')?.status, 'waiting')
+  assert.equal(card.lane, 'in_progress', '整卡仍按子树活跃保持在推进中泳道')
+})
+
+test('#41 closed + 活跃 Worker 透传：running → working、停泊 waiting → waiting，node.closed 不变', () => {
+  const closedExp = (state: 'working' | 'waiting') =>
+    buildGraph(
+      chainInput({
+        chatsByBot: {
+          'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+          'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+          'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
+        },
+        workers: [
+          {
+            dispatchId: 'ctx_exp',
+            state,
+            liveness: 'live',
+            agent: 'pi',
+            workspace: 'wt-exp::/repo/.worktrees/exp',
+            startedAt: NOW - 4000,
+            terminal: 'term-exp',
+          },
+        ],
+      }),
+    )
+  const running = closedExp('working')
+  const runningExp = running.trees[0]!.flowNodes.find((node) => node.nodeId === 'session:chat-exp')!
+  assert.equal(runningExp.status, 'working', 'closed 但有 running 直属 Worker → 透传 working')
+  assert.equal(running.trees[0]!.nodes.find((node) => node.chatId === 'chat-exp')?.closed, true, 'node.closed 保持 true')
+  assert.ok(
+    running.cards[0]!.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_exp'),
+    'closed 下游 Bot 的活跃 Worker 保留在卡片内不丢失',
+  )
+  assert.equal(
+    running.cards[0]!.participants.find((entry) => entry.chatId === 'chat-exp')?.status,
+    'working',
+  )
+  assert.equal(running.cards[0]!.lane, 'in_progress', '树内仍有 closed+live 下游 Worker 时整卡保持推进中')
+
+  const parked = closedExp('waiting')
+  const parkedExp = parked.trees[0]!.flowNodes.find((node) => node.nodeId === 'session:chat-exp')!
+  assert.equal(parkedExp.status, 'waiting', 'closed 但仅停泊 waiting 直属 Worker → 透传 waiting')
+  assert.equal(parked.trees[0]!.nodes.find((node) => node.chatId === 'chat-exp')?.closed, true)
+  assert.ok(parked.cards[0]!.embeddedNodes.some((node) => node.nodeId === 'session:chat-exp'))
+})
+
+test('#41 上游不继承下游异常：下游 blocked 时上游仍为 waiting', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      itemsByBot: {
+        'bot-orch': [
+          { uid: 'item-root', title: '根', status: 'in_progress', chat: { id: 'chat-root' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] },
+        ],
+        'bot-pm': [
+          { uid: 'item-pm', title: '等待专家', status: 'in_progress', chat: { id: 'chat-pm' }, links: [{ kind: 'dispatch', ref: 'ctx_exp' }] },
+        ],
+        'bot-exp': [{ uid: 'item-exp', title: '专家卡住', status: 'blocked', chat: { id: 'chat-exp' } }],
+      },
+    }),
+  )
+  const tree = graph.trees[0]!
+  assert.equal(tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')?.status, 'waiting')
+  assert.equal(tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')?.status, 'blocked')
+  assert.equal(graph.cards[0]!.lane, 'blocked')
+})
+
+test('#41 0-Item 未结束协助子会话拖住上游 waiting；已关闭/静默后放行本地 in_progress → working', () => {
+  const freshHelper = downstreamNode({
+    chatId: 'chat-h',
+    depth: 2,
+    items: [],
+    itemsKnown: true,
+    lastActivityAt: NOW - 2000,
+  })
+  const parent = downstreamNode({
+    chatId: 'chat-pm',
+    depth: 1,
+    items: [statusItem('in_progress')],
+    children: [freshHelper],
+  })
+  assert.equal(
+    flowStatusOfNode(parent, { now: NOW, isChatClosed: () => false }),
+    'waiting',
+    '未结束的 0-Item 协助子会话仍是未完成活跃下游 → 上游等待中',
+  )
+  const closedHelper = { ...freshHelper, closed: true }
+  assert.equal(
+    flowStatusOfNode({ ...parent, children: [closedHelper] }, { now: NOW, isChatClosed: () => false }),
+    'working',
+    '已关闭且无活跃 Worker 的协助子会话被忽略 → 上游按自身 in_progress 回落 working',
+  )
+})
+
+test('#41 flowStatusOfNode 直接调用与 buildGraph 同一口径：closed 子 Bot + working agent 仍算未完成活跃下游', () => {
+  const child = downstreamNode({
+    chatId: 'chat-child',
+    botId: 'bot-child',
+    botName: 'Child',
+    depth: 2,
+    closed: true,
+    items: [],
+    itemsKnown: true,
+    lastActivityAt: NOW - 2000,
+  })
+  const parent = downstreamNode({
+    chatId: 'chat-parent',
+    depth: 1,
+    items: [statusItem('in_progress')],
+    children: [child],
+  })
+  assert.equal(
+    flowStatusOfNode(parent, { now: NOW, isChatClosed: () => false }),
+    'working',
+    'closed 且无 Worker/Agent 的子 Bot 被忽略 → 上游按自身 in_progress 执行',
+  )
+  assert.equal(
+    flowStatusOfNode(parent, {
+      now: NOW,
+      isChatClosed: () => false,
+      agents: [{ orcaSessionId: 'chat-child', state: 'working' }],
+    }),
+    'waiting',
+    'closed 子 Bot 仍有 working agent → closedIdle 不成立 → 上游等待中',
+  )
+
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_exp: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-exp' }] } },
+      },
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
+      },
+      agents: [{ orcaSessionId: 'chat-exp', state: 'working' }],
+    }),
+  )
+  const tree = graph.trees[0]!
+  assert.equal(tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')?.status, 'working')
+  assert.equal(tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')?.status, 'waiting')
+})
+
+test('#41 closed 0-Item + 停泊 waiting 直属 Worker 不被忽略：Bot waiting、直属计数 1、上游 waiting', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [
+        {
+          dispatchId: 'ctx_wait',
+          state: 'waiting',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'wt-exp::/repo/.worktrees/exp',
+          startedAt: NOW - 4000,
+          terminal: 'term-wait',
+        },
+      ],
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_wait: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-exp' }] } },
+      },
+      itemsByBot: {
+        'bot-orch': [
+          { uid: 'item-root', title: '根', status: 'in_progress', chat: { id: 'chat-root' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] },
+        ],
+        'bot-pm': [
+          { uid: 'item-pm', title: '等待专家', status: 'in_progress', chat: { id: 'chat-pm' }, links: [{ kind: 'dispatch', ref: 'ctx_wait' }] },
+        ],
+        'bot-exp': [],
+      },
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-exp': [{ id: 'chat-exp', title: '专家任务', lastActivityAt: NOW - 3000, home: false, closed: true }],
+      },
+    }),
+  )
+  const tree = graph.trees[0]!
+  const exp = tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')!
+  const pm = tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')!
+  assert.equal(exp.status, 'waiting')
+  assert.equal(exp.directActiveWorkerCount, 1)
+  assert.deepEqual(exp.directActiveWorkers?.map((worker) => worker.dispatchId), ['ctx_wait'])
+  assert.equal(pm.status, 'waiting', '上游不得因 closed 0-Item + waiting Worker 被忽略而回落 working')
+  assert.equal(graph.cards[0]?.lane, 'in_progress')
+})
+
+test('#41 新口径：存在未完成活跃下游时，reply 证据不得把上游判为已交付', () => {
+  const planned = downstreamNode({ items: [statusItem('planned')], lastActivityAt: NOW - 30 * 60_000 })
+  assert.equal(hasDeliveredEvidence(planned, { now: NOW, replyArrived: true }), true)
+  assert.equal(
+    hasDeliveredEvidence(planned, { now: NOW, replyArrived: true, hasUnfinishedActiveDownstream: true }),
+    false,
+    '未完成活跃下游优先阻断 reply/静默/root 交付证据',
+  )
+
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_exp: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-exp' }] } },
+      },
+      itemsByBot: {
+        'bot-orch': [
+          { uid: 'item-root', title: '根', status: 'planned', chat: { id: 'chat-root' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] },
+        ],
+        'bot-pm': [
+          { uid: 'item-pm', title: '等待专家', status: 'planned', chat: { id: 'chat-pm' }, links: [{ kind: 'dispatch', ref: 'ctx_exp' }] },
+        ],
+        'bot-exp': [{ uid: 'item-exp', title: '专家进行中', status: 'in_progress', chat: { id: 'chat-exp' } }],
+      },
+      inbox: [
+        {
+          id: 'reply-pm',
+          from_handle: 'orca_session_id:chat-pm',
+          to_handle: 'orca_session_id:chat-root',
+          type: 'reply',
+          subject: '已回传',
+          created_at: new Date(NOW - 1000).toISOString(),
+          read: 1,
+        },
+      ],
+      bindings: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          updatedAt: new Date(NOW - 60_000).toISOString(),
+        },
+      ],
+    }),
+  )
+  const card = graph.cards[0]!
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, false, 'PM 收到 reply 但下游 EXP 仍未完成，不得判已交付')
+  assert.equal(pm.status, 'waiting')
+  assert.equal(card.lane, 'in_progress')
+})
+
+test('#41 fresh 0-Item 残余孙会话仍拖住 PM，不得因 0 Item 被忽略', () => {
+  const graph = buildGraph(
+    residualGrandchildInput({
+      chatsByBot: {
+        'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+        'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 30_000, home: false, closed: false }],
+        'bot-g1': [{ id: 'chat-g1', title: '孙任务1', lastActivityAt: NOW - 2000, home: false, closed: false }],
+        'bot-g2': [{ id: 'chat-g2', title: '孙任务2', lastActivityAt: NOW - 2000, home: false, closed: false }],
+      },
+    }),
+  )
+  const card = graph.cards[0]!
+  const pm = card.participants.find((entry) => entry.chatId === 'chat-pm')!
+  assert.equal(pm.isDelivered, false, 'fresh 0-Item 孙会话没有结束证据 → PM 不算已交付')
+  assert.equal(pm.status, 'waiting', '未完成活跃下游让 PM 保持等待中')
+  assert.equal(card.lane, 'in_progress', '卡不得误收敛到 needs_confirm')
+})
+
+test('#41 activityText 只计 working Bot 且 Worker 按 dispatchId 去重，不把 waiting 上游与子树重复累计', () => {
+  const graph = buildGraph(
+    chainInput({
+      workers: [
+        {
+          dispatchId: 'ctx_exp',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: 'wt-exp::/repo/.worktrees/exp',
+          startedAt: NOW - 4000,
+          terminal: 'term-exp',
+        },
+      ],
+      workerDetails: {
+        ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } },
+        ctx_exp: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-exp' }] } },
+      },
+    }),
+  )
+  const card = graph.cards[0]!
+  assert.equal(card.participants.find((entry) => entry.chatId === 'chat-pm')?.status, 'waiting')
+  assert.equal(card.participants.find((entry) => entry.chatId === 'chat-exp')?.status, 'working')
+  assert.match(card.activityText, /Expert 正在/)
+  assert.match(card.activityText, /1 个 Worker 运行中/)
+  assert.equal(card.activityText.includes('PM、Expert'), false, 'waiting 上游不计入「正在」')
+  assert.equal(card.activityText.includes('2 个 Worker'), false, 'Worker 不重复累计')
+})
+
+test('#41 isRunningWorker 要求归一化 working：active 但 blocked/failed 不覆盖异常判定；agent 状态同样归一化', () => {
+  const blocked = downstreamNode({
+    items: [statusItem('in_progress')],
+    workers: [{ dispatchId: 'w-blocked', agent: 'pi', state: 'blocked', active: true, elapsedMs: 1 }],
+  })
+  assert.equal(flowStatusOfNode(blocked), 'blocked', 'active=true 的 blocked Worker 不得被误判为 running')
+  const failed = downstreamNode({
+    items: [statusItem('in_progress')],
+    workers: [{ dispatchId: 'w-failed', agent: 'pi', state: 'failed', active: true, elapsedMs: 1 }],
+  })
+  assert.equal(flowStatusOfNode(failed), 'failed', 'active=true 的 failed Worker 不得被误判为 running')
+  const waiting = downstreamNode({
+    items: [statusItem('in_progress')],
+    workers: [{ dispatchId: 'w-waiting', agent: 'pi', state: 'waiting', active: true, elapsedMs: 1 }],
+  })
+  assert.equal(flowStatusOfNode(waiting), 'waiting', '停泊 waiting Worker 不得被误判为 running')
+
+  const child = downstreamNode({
+    chatId: 'chat-child',
+    botId: 'bot-child',
+    botName: 'Child',
+    depth: 2,
+    closed: true,
+    items: [],
+    itemsKnown: true,
+    lastActivityAt: NOW - 2000,
+  })
+  const parent = downstreamNode({
+    chatId: 'chat-parent',
+    depth: 1,
+    items: [statusItem('in_progress')],
+    children: [child],
+  })
+  assert.equal(
+    flowStatusOfNode(parent, {
+      now: NOW,
+      isChatClosed: () => false,
+      agents: [{ orcaSessionId: 'chat-child', state: 'ready' }],
+    }),
+    'waiting',
+    'agent state=ready 经 normalizeWorkerState 视为 working',
+  )
+  assert.equal(
+    flowStatusOfNode(parent, {
+      now: NOW,
+      isChatClosed: () => false,
+      agents: [{ orcaSessionId: 'chat-child', state: 'blocked' }],
+    }),
+    'working',
+    'agent state=blocked 不算 working，closed 子 Bot 仍可忽略',
+  )
+})
+
+test('#41 evaluateSubtreeProgress 直接调用继承 rootItemDone/now/isChatClosed，与 buildGraph 嵌套口径一致', () => {
+  const child = downstreamNode({
+    chatId: 'chat-child',
+    botId: 'bot-child',
+    botName: 'Child',
+    depth: 2,
+    items: [statusItem('planned')],
+    lastActivityAt: NOW - 2000,
+  })
+  const parent = downstreamNode({
+    chatId: 'chat-parent',
+    depth: 1,
+    items: [statusItem('in_progress')],
+    children: [child],
+  })
+  assert.equal(
+    flowStatusOfNode(parent, { now: NOW, isChatClosed: () => false }),
+    'waiting',
+    '未传 rootItemDone 时 planned 子节点未交付 → 上游 waiting',
+  )
+  assert.equal(
+    flowStatusOfNode(parent, { now: NOW, isChatClosed: () => false, rootItemDone: true }),
+    'working',
+    '后代继承 rootItemDone=true → planned 子节点交付被忽略 → 上游按 in_progress working',
+  )
+
+  const graph = buildGraph(
+    chainInput({
+      workers: [],
+      itemsByBot: {
+        'bot-orch': [
+          { uid: 'item-root', title: '根已完成', status: 'done', chat: { id: 'chat-root' }, links: [{ kind: 'dispatch', ref: 'ctx_pm' }] },
+        ],
+        'bot-pm': [
+          { uid: 'item-pm', title: '等待专家', status: 'in_progress', chat: { id: 'chat-pm' }, links: [{ kind: 'dispatch', ref: 'ctx_exp' }] },
+        ],
+        'bot-exp': [{ uid: 'item-exp', title: '专家计划', status: 'planned', chat: { id: 'chat-exp' } }],
+      },
+    }),
+  )
+  const tree = graph.trees[0]!
+  assert.equal(tree.flowNodes.find((node) => node.nodeId === 'session:chat-pm')?.status, 'working')
+  assert.equal(tree.flowNodes.find((node) => node.nodeId === 'session:chat-exp')?.status, 'planned')
+})
+
+test('#41 evaluateSubtreeProgress 环保护与深链不栈溢出', () => {
+  const a = downstreamNode({ chatId: 'cycle-a', depth: 1, items: [statusItem('in_progress')] })
+  const b = downstreamNode({ chatId: 'cycle-b', depth: 2, items: [statusItem('in_progress')] })
+  a.children = [b]
+  b.children = [a]
+  assert.equal(
+    flowStatusOfNode(a, { now: NOW, isChatClosed: () => false }),
+    'waiting',
+    '循环 SessionNode 不栈溢出，环上的未完成下游按 waiting 处理',
+  )
+
+  let root = downstreamNode({ chatId: 'deep-0', depth: 1, items: [statusItem('in_progress')] })
+  let current = root
+  for (let index = 1; index < 200; index += 1) {
+    const next = downstreamNode({
+      chatId: `deep-${index}`,
+      depth: index + 1,
+      items: [statusItem('in_progress')],
+    })
+    current.children = [next]
+    current = next
+  }
+  assert.equal(
+    flowStatusOfNode(root, { now: NOW, isChatClosed: () => false }),
+    'waiting',
+    '200 层深链可完成求值',
+  )
+})
+
+test('#41 blocked/failed worker 状态判定统一走 normalizeWorkerState', () => {
+  const permissionBlocked = downstreamNode({
+    items: [statusItem('in_progress')],
+    workers: [{ dispatchId: 'w-perm', agent: 'pi', state: 'permission' as never, active: false, elapsedMs: 1 }],
+  })
+  assert.equal(flowStatusOfNode(permissionBlocked), 'blocked')
+  const errorFailed = downstreamNode({
+    items: [statusItem('in_progress')],
+    workers: [{ dispatchId: 'w-err', agent: 'pi', state: 'error' as never, active: false, elapsedMs: 1 }],
+  })
+  assert.equal(flowStatusOfNode(errorFailed), 'failed')
+})
+
+test('#41 evaluateSubtreeProgress 带 Worker 深链共享列表且无重复 WorkerSummary 构造', () => {
+  let root = downstreamNode({ chatId: 'deepw-0', depth: 1, items: [statusItem('in_progress')] })
+  let current = root
+  for (let index = 1; index < 200; index += 1) {
+    const next = downstreamNode({
+      chatId: `deepw-${index}`,
+      depth: index + 1,
+      items: [statusItem('in_progress')],
+    })
+    current.children = [next]
+    current = next
+  }
+  current.workers = [
+    { dispatchId: 'ctx_deep_worker', agent: 'pi', state: 'working', active: true, elapsedMs: 1000 },
+  ]
+  const progress = evaluateSubtreeProgress(root, { now: NOW, isChatClosed: () => false })
+  assert.notEqual(flowStatusOfNode(root, { now: NOW, isChatClosed: () => false }), 'idle')
+  assert.equal(progress.get('deepw-199')?.status, 'working')
+  assert.equal(progress.get('deepw-0')?.activeWorkers.length, 1)
+  assert.equal(progress.get('deepw-0')?.descendantActiveWorkerCount, 1)
+  assert.strictEqual(
+    progress.get('deepw-0')?.activeWorkers,
+    progress.get('deepw-199')?.activeWorkers,
+    '单链祖先共享同一 activeWorkers 列表，避免 O(n²) 数组复制',
+  )
+})
+
+test('#41 evaluateSubtreeProgress 每层 own Worker 深链使用惰性共享列表', () => {
+  let root = downstreamNode({ chatId: 'deepown-0', depth: 1, items: [statusItem('in_progress')] })
+  let current = root
+  for (let index = 0; index < 300; index += 1) {
+    current.workers = [
+      {
+        dispatchId: `ctx_deepown_${index}`,
+        agent: 'pi',
+        state: 'working',
+        active: true,
+        elapsedMs: 1000,
+      },
+    ]
+    if (index === 299) break
+    const next = downstreamNode({
+      chatId: `deepown-${index + 1}`,
+      depth: index + 2,
+      items: [statusItem('in_progress')],
+    })
+    current.children = [next]
+    current = next
+  }
+  const progress = evaluateSubtreeProgress(root, { now: NOW, isChatClosed: () => false })
+  assert.notEqual(flowStatusOfNode(root, { now: NOW, isChatClosed: () => false }), 'idle')
+  assert.equal(progress.get('deepown-299')?.status, 'working')
+  assert.equal(progress.get('deepown-0')?.activeWorkers.length, 300)
+  assert.equal(progress.get('deepown-0')?.descendantActiveWorkerCount, 299)
+  assert.deepEqual(
+    progress
+      .get('deepown-0')!
+      .activeWorkers.slice(0, 3)
+      .map((entry) => entry.worker.dispatchId),
+    ['ctx_deepown_0', 'ctx_deepown_1', 'ctx_deepown_2'],
+    '每层 own Worker 的深链保持自顶向下的树序',
+  )
+})
+
+
+test('#41 evaluateSubtreeProgress 共享子节点 Set copy-on-write 不污染兄弟计数', () => {
+  const sharedLeaf = downstreamNode({
+    chatId: 'shared-leaf',
+    depth: 3,
+    items: [statusItem('in_progress')],
+    workers: [
+      { dispatchId: 'ctx_shared_leaf', agent: 'pi', state: 'working', active: true, elapsedMs: 1000 },
+    ],
+  })
+  const branchA = downstreamNode({
+    chatId: 'shared-a',
+    depth: 2,
+    items: [statusItem('in_progress')],
+    workers: [
+      { dispatchId: 'ctx_shared_a', agent: 'pi', state: 'working', active: true, elapsedMs: 1000 },
+    ],
+  })
+  branchA.children = [sharedLeaf]
+  const branchB = downstreamNode({
+    chatId: 'shared-b',
+    depth: 2,
+    items: [statusItem('in_progress')],
+  })
+  branchB.children = [sharedLeaf]
+  const root = downstreamNode({
+    chatId: 'shared-root',
+    depth: 1,
+    items: [statusItem('in_progress')],
+  })
+  root.children = [branchA, branchB]
+
+  const progress = evaluateSubtreeProgress(root, { now: NOW, isChatClosed: () => false })
+  assert.equal(progress.get('shared-a')?.descendantActiveWorkerCount, 1)
+  assert.equal(progress.get('shared-a')?.activeWorkers.length, 2)
+  assert.equal(progress.get('shared-b')?.descendantActiveWorkerCount, 1, '兄弟分支不得被共享 Set 别名污染')
+  assert.equal(progress.get('shared-b')?.activeWorkers.length, 1)
+  assert.deepEqual(
+    progress.get('shared-b')?.activeWorkers.map((entry) => entry.worker.dispatchId),
+    ['ctx_shared_leaf'],
+  )
+  assert.equal(progress.get('shared-root')?.descendantActiveWorkerCount, 2)
 })
 
 /* ------------------------------------------------------------ v0.10.0 Issue #40 projection */

@@ -239,7 +239,7 @@
 
   /* One downstream branch of a 1:N orchestrator card, as the board's participant row draws it. */
   function participant(patch) {
-    return {
+    const row = {
       botId: null,
       botName: '',
       chatId: '',
@@ -251,6 +251,17 @@
       activeWorkerCount: 0,
       ...patch,
     }
+    // Default fixtures: keep direct lists/counts in step with their own workers unless the scenario
+    // explicitly supplies a strict-direct split (subtree activeWorkers vs directActiveWorkers).
+    if (!Array.isArray(row.directActiveWorkers) && Array.isArray(row.activeWorkers)) {
+      row.directActiveWorkers = row.activeWorkers
+    }
+    if (row.directActiveWorkerCount === undefined) {
+      row.directActiveWorkerCount = Array.isArray(row.directActiveWorkers)
+        ? row.directActiveWorkers.length
+        : Number(row.activeWorkerCount || 0)
+    }
+    return row
   }
 
   function todoCard(entry) {
@@ -681,6 +692,10 @@
 
   /* ---- v0.9.0 Wave 2 desktop scenarios (Refs #29) ------------------------- */
   if (scenario === 'recursive-workers') {
+    const recFront = workerSummary({ dispatchId: 'ctx-rec-front', title: '前端卡片组件改造与隐藏已交付折叠行', elapsedMs: 4 * MINUTE, ownerBotName: '项目经理', focusTarget: { kind: 'worker', chatId: 'chat-rec-front', terminalId: 'term-front', botId: 'bot-pm' } })
+    const recMobile = workerSummary({ dispatchId: 'ctx-rec-mobile', title: '移动端头像与列表适配', elapsedMs: 9 * MINUTE, ownerBotName: '前端工程师', focusTarget: { kind: 'worker', chatId: 'chat-rec-mobile', terminalId: 'term-mobile', botId: 'bot-fe' } })
+    const recMd = workerSummary({ dispatchId: 'ctx-rec-md', title: 'Markdown 安全渲染单测', elapsedMs: 2 * MINUTE, state: 'waiting', ownerBotName: '项目经理', focusTarget: { kind: 'worker', chatId: 'chat-rec-md', terminalId: 'term-md', botId: 'bot-pm' } })
+    const recQa = workerSummary({ dispatchId: 'ctx-rec-qa', title: '回归验证直达按钮热区与 stopPropagation', elapsedMs: 6 * MINUTE, ownerBotName: '测试工程师', focusTarget: { kind: 'worker', chatId: 'chat-rec-qa', terminalId: 'term-qa', botId: 'bot-qa' } })
     sessionCards.unshift(
       card({
         cardId: 'chat-recursive-workers',
@@ -690,11 +705,29 @@
         title: '桌面看板 Worker 直达与多层递归改造',
         lane: 'in_progress',
         subStatus: '进行中',
-        targetBots: [{ botId: 'bot-pm', botName: '项目经理', chatId: 'chat-rec-pm', closed: false }],
+        targetBots: [
+          { botId: 'bot-arch', botName: '架构师', chatId: 'chat-rec-arch', closed: false },
+          { botId: 'bot-pm', botName: '项目经理', chatId: 'chat-rec-pm', closed: false },
+          { botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-rec-fe', closed: false },
+          { botId: 'bot-qa', botName: '测试工程师', chatId: 'chat-rec-qa', closed: false },
+        ],
         projects: ['acme-web'],
         branches: ['feat/worker-jump'],
-        activityText: '项目经理已把卡片改造拆给三名 Worker；UI 组仍在并行改审阅页',
+        activityText: '项目经理与前端工程师各自推进直属 Worker；架构师在等待下游回报',
         participants: [
+          participant({
+            botId: 'bot-arch',
+            botName: '架构师',
+            chatId: 'chat-rec-arch',
+            avatar: A.bot('bot-arch', '架', 'tone-7'),
+            status: 'waiting',
+            activityText: '等待下游前端工程师回报接口适配结果',
+            activeWorkerCount: 0,
+            subtreeActiveWorkerCount: 0,
+            activeWorkers: [],
+            directActiveWorkerCount: 0,
+            directActiveWorkers: [],
+          }),
           participant({
             botId: 'bot-pm',
             botName: '项目经理',
@@ -704,11 +737,23 @@
             isActiveFocus: true,
             activityText: '统筹卡片改造并派发 Worker',
             activeWorkerCount: 3,
-            activeWorkers: [
-              workerSummary({ dispatchId: 'ctx-rec-front', title: '前端卡片组件改造与隐藏已交付折叠行', elapsedMs: 4 * MINUTE, ownerBotName: '项目经理', focusTarget: { kind: 'worker', chatId: 'chat-rec-front', terminalId: 'term-front', botId: 'bot-pm' } }),
-              workerSummary({ dispatchId: 'ctx-rec-mobile', title: '移动端头像与列表适配', elapsedMs: 9 * MINUTE, ownerBotName: '前端工程师', focusTarget: { kind: 'worker', chatId: 'chat-rec-mobile', terminalId: 'term-mobile', botId: 'bot-fe' } }),
-              workerSummary({ dispatchId: 'ctx-rec-md', title: 'Markdown 安全渲染单测', elapsedMs: 2 * MINUTE, state: 'waiting', focusTarget: { kind: 'worker', chatId: 'chat-rec-md', terminalId: 'term-md', botId: 'bot-pm' } }),
-            ],
+            subtreeActiveWorkerCount: 3,
+            activeWorkers: [recFront, recMobile, recMd],
+            directActiveWorkerCount: 2,
+            directActiveWorkers: [recFront, recMd],
+          }),
+          participant({
+            botId: 'bot-fe',
+            botName: '前端工程师',
+            chatId: 'chat-rec-fe',
+            avatar: A.bot('bot-fe', '前', 'tone-0'),
+            status: 'working',
+            activityText: '移动端头像与列表适配',
+            activeWorkerCount: 1,
+            subtreeActiveWorkerCount: 1,
+            activeWorkers: [recMobile],
+            directActiveWorkerCount: 1,
+            directActiveWorkers: [recMobile],
           }),
           participant({
             botId: 'bot-qa',
@@ -718,16 +763,17 @@
             status: 'working',
             activityText: '回归验证 Worker 直达与展开',
             activeWorkerCount: 1,
-            activeWorkers: [
-              workerSummary({ dispatchId: 'ctx-rec-qa', title: '回归验证直达按钮热区与 stopPropagation', elapsedMs: 6 * MINUTE, focusTarget: { kind: 'worker', chatId: 'chat-rec-qa', terminalId: 'term-qa', botId: 'bot-qa' } }),
-            ],
+            subtreeActiveWorkerCount: 1,
+            activeWorkers: [recQa],
+            directActiveWorkerCount: 1,
+            directActiveWorkers: [recQa],
           }),
           participant({ botId: 'bot-research', botName: '调研专家', chatId: 'chat-rec-research', avatar: A.bot('bot-research', '研', 'tone-4'), status: 'done', isDelivered: true, activityText: '已交付：快捷键与热区调研结论' }),
         ],
         activeWorkerCount: 4,
         workers: [
           worker('codex', 'gpt-5-codex', 'working', 4 * MINUTE, true, 'chat-rec-pm'),
-          worker('pi', 'deepseek-flash', 'working', 9 * MINUTE, true, 'chat-rec-pm'),
+          worker('pi', 'deepseek-flash', 'working', 9 * MINUTE, true, 'chat-rec-fe'),
           worker('claude', 'sonnet-4', 'waiting', 2 * MINUTE, true, 'chat-rec-pm'),
         ],
         waitingSince: NOW - 14 * MINUTE,
