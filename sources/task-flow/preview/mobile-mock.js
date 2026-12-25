@@ -933,6 +933,109 @@
     )
   }
 
+  // v0.11.1 (issue #48): 已完工停泊 Worker 不再污染看板计数。仅展示夹具，真实数据由后端过滤。
+  if (scenario === 'parked-done') {
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-parked-mixed',
+        orchestratorChatId: 'chat-parked-mixed',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-1'),
+        title: '1 个真在跑 + 2 个已完工停泊 → Bot 只显示 1 个 Worker',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-parked-pm', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['feat/parked-done'],
+        activeWorkerCount: 1,
+        activityText: '协调 Bot 有 1 个 Worker 真在跑；另外 2 个已完工停泊的 Worker 不再计入',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-parked-pm',
+            avatar: botAvatar('bot-pm', '协', 'tone-1'),
+            status: 'working',
+            activityText: '只显示 1 个真在跑的 Worker',
+            activeWorkerCount: 1,
+            directActiveWorkerCount: 1,
+          }),
+        ],
+        embeddedNodes: [
+          {
+            nodeId: 'session:chat-parked-pm',
+            kind: 'bot',
+            parentNodeId: 'session:chat-parked-mixed',
+            avatar: botAvatar('bot-pm', '协', 'tone-1'),
+            botName: 'Coordinator Bot',
+            title: '只显示 1 个真在跑的 Worker',
+            status: 'working',
+            activeWorkerCount: 1,
+            directActiveWorkerCount: 1,
+            focusTarget: { kind: 'chat', chatId: 'chat-parked-pm' },
+          },
+          {
+            nodeId: 'worker:ctx-running',
+            kind: 'worker',
+            parentNodeId: 'session:chat-parked-pm',
+            avatar: { kind: 'agent', agent: 'codex' },
+            botName: 'codex',
+            title: '真在跑的 Worker',
+            status: 'working',
+            startedAt: NOW - 3 * MINUTE,
+            focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+          },
+        ],
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+    sessionCards.push(
+      card({
+        cardId: 'chat-parked-all',
+        orchestratorChatId: 'chat-parked-all',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-5'),
+        title: '全部已完工停泊 → 显示 0 个 Worker 且不推进中',
+        lane: 'needs_confirm',
+        subStatus: '本轮已交付',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-parked-pm2', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['feat/parked-done'],
+        activeWorkerCount: 0,
+        activityText: '两个 Worker 均已完工停泊：看板计 0 个 Worker，不显示为推进中',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-parked-pm2',
+            avatar: botAvatar('bot-pm', '协', 'tone-1'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '全部 Worker 已完工停泊',
+            activeWorkerCount: 0,
+            directActiveWorkerCount: 0,
+          }),
+        ],
+        embeddedNodes: [
+          {
+            nodeId: 'session:chat-parked-pm2',
+            kind: 'bot',
+            parentNodeId: 'session:chat-parked-all',
+            avatar: botAvatar('bot-pm', '协', 'tone-1'),
+            botName: 'Coordinator Bot',
+            title: '无推进中的 Worker',
+            status: 'done',
+            isDelivered: true,
+            activeWorkerCount: 0,
+            directActiveWorkerCount: 0,
+            focusTarget: { kind: 'chat', chatId: 'chat-parked-pm2' },
+          },
+        ],
+        updatedAt: NOW - 3 * MINUTE,
+      }),
+    )
+  }
+
   if (scenario === 'unsafe-issue-link') {
     const unsafeCard = sessionCards.find((candidate) => candidate.cardId === 'chat-mobile-pwa')
     if (unsafeCard) {

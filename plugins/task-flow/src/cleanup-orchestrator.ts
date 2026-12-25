@@ -68,6 +68,9 @@ const CLEANUP_HINT =
 export type CleanupIo = {
   stopWorker(dispatchId: string): Promise<boolean>
   releaseWorker(dispatchId: string): Promise<boolean>
+  /** `orca orchestration worker-abandon`: the fallback when a release is retained but a parked worker
+   *  must still not count as live. */
+  abandonWorker(dispatchId: string): Promise<boolean>
   sendHandoff(input: HandoffInput): Promise<HandoffResult>
   /**
    * The chat id a `--chat new` handoff created. `sendHandoff`'s receipt often carries no chat id, so
@@ -307,7 +310,7 @@ export function planStandardCleanup(tree: SessionRelationTree): CleanupPlan {
     if (seen.has(worker.dispatchId)) continue
     seen.add(worker.dispatchId)
     if (worker.active) stops.push(worker)
-    else if (worker.terminalId) releases.push(worker)
+    else if (worker.finishedParked || worker.terminalId) releases.push(worker)
   }
   const handoffs = downstreamSessionsOf(tree).filter((session) => !session.closed)
   return { stops, releases, handoffs }
@@ -483,6 +486,15 @@ function cleanupStateOf(
   }
 }
 
+/**
+ * Release a parked/settled worker, falling back to `worker-abandon` when the release is `retained`
+ * (Orca exits 0 but did not really release). Returns whether either path succeeded.
+ */
+async function releaseOrAbandon(io: CleanupIo, dispatchId: string): Promise<boolean> {
+  if (await io.releaseWorker(dispatchId)) return true
+  return io.abandonWorker(dispatchId) // worker-release 返回 retained/未真正释放时兜底
+}
+
 export async function executeCleanup(input: ExecuteCleanupInput): Promise<ExecuteCleanupResult> {
   const { request, tree, inspection, io } = input
   const now = io.now()
@@ -518,6 +530,14 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
       for (const worker of inspection.activeWorkers) {
         const ok = await io.stopWorker(worker.dispatchId)
         if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
+      }
+      // A finished-but-parked worker is not in `activeWorkers`, so the stop loop above skips it. It is
+      // still a real terminal the closeout must release (via dispatchId) before the closeout bot runs.
+      const allWorkers = tree.nodes.flatMap((n) => n.workers)
+      for (const worker of allWorkers) {
+        if (!worker.finishedParked) continue
+        const ok = await releaseOrAbandon(io, worker.dispatchId)
+        if (!ok) warnings.push(`释放停泊 Worker ${worker.dispatchId} 失败`)
       }
       const sent = await io.sendHandoff({
         bot: target.botName || target.botId,
@@ -603,7 +623,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
     if (!ok) warnings.push(`停止 Worker ${worker.dispatchId} 失败`)
   }
   for (const worker of plan.releases) {
-    const ok = await io.releaseWorker(worker.dispatchId)
+    const ok = await releaseOrAbandon(io, worker.dispatchId)
     if (!ok) warnings.push(`释放 Worker ${worker.dispatchId} 失败`)
   }
 

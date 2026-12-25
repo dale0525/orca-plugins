@@ -468,6 +468,9 @@ export type OrcaCli = {
    * retained terminal exits 0 yet did **not** release, so `ok` is derived from `state`.
    */
   releaseWorker(dispatchId: string): Promise<WorkerReleaseResult>
+  /** `orca orchestration worker-abandon --dispatch <id> --json`: fence a worker without claiming its
+   *  process stopped. The fallback when a release is `retained` and a parked worker must still go. */
+  abandonWorker(dispatchId: string): Promise<boolean>
   sendHandoff(input: HandoffInput): Promise<HandoffResult>
   openChat(botId: string, chatId: string): Promise<boolean>
   /** `orca terminal switch <handle>`: the CLI fallback when a terminal focus call fails. */
@@ -1472,6 +1475,13 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const result = await run(['orchestration', 'worker-stop', '--dispatch', dispatchId, '--json'])
       if (result.code !== 0) {
         warn(`worker-stop ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
+      }
+      return result.code === 0
+    },
+    async abandonWorker(dispatchId) {
+      const result = await run(['orchestration', 'worker-abandon', '--dispatch', dispatchId, '--json'])
+      if (result.code !== 0) {
+        warn(`worker-abandon ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
       }
       return result.code === 0
     },

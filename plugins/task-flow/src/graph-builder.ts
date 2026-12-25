@@ -6,6 +6,7 @@ import {
   LANES,
   CLOSED_ITEM_STATUSES,
   isReturnHandoffMessage,
+  isFinishedParkedWorker,
   type AvatarInfo,
   type BindingRow,
   type BoardCard,
@@ -2250,12 +2251,19 @@ export function buildGraph(input: GraphInput): GraphResult {
     const raw = workerByDispatch.get(dispatchId)
     const detail = input.workerDetails[dispatchId]
     const work = workByDispatch.get(dispatchId)
+    // Orca projects `stage.activity === 'done'` on a terminal it already exited but still parks. Such
+    // a worker is finished, never live — treating it as `working` both polluted the board count and
+    // blocked closeout. Only the explicit `done` value counts; anything else falls back to liveness.
+    const finishedParked = isFinishedParkedWorker(raw)
     const rawState = normalizeWorkerState(raw?.state ?? detail?.dispatch?.status)
     const live = (raw?.liveness ?? 'live') === 'live'
     // A stale `working`/`waiting` row whose liveness already exited is history, never live work that
     // permanently blocks an ancestor subtree from settling back to delivered.
-    const state: WorkerState =
-      (rawState === 'working' || rawState === 'waiting') && !live ? 'done' : rawState
+    const state: WorkerState = finishedParked
+      ? 'done'
+      : (rawState === 'working' || rawState === 'waiting') && !live
+        ? 'done'
+        : rawState
     const startedAt =
       raw?.startedAt ??
       work?.startedAt ??
@@ -2277,6 +2285,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       ...(workspacePath ? { workspacePath } : {}),
       ...(terminalSessionId ? { chatId: terminalSessionId } : {}),
       ...(isResolvedFailure(dispatchId) ? { superseded: true } : {}),
+      ...(finishedParked ? { finishedParked: true } : {}),
     }
   }
 

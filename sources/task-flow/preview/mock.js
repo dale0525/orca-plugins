@@ -1454,6 +1454,114 @@
       }),
     )
   }
+  // v0.11.1 (issue #48): 已完工停泊 Worker 不再污染看板计数。仅展示夹具：1 个真在跑 + 2 个已停泊 →
+  // Bot 只显示 1 个 Worker；全停泊 → 0 且不推进中。真实数据由后端 graph-builder 过滤，前端零改动。
+  if (scenario === 'parked-done') {
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-parked-mixed',
+        orchestratorChatId: 'chat-parked-mixed',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-1'),
+        title: '1 个真在跑 + 2 个已完工停泊 → Bot 只显示 1 个 Worker',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-parked-pm', closed: false }],
+        projects: ['acme-web'],
+        branches: ['feat/parked-done'],
+        activeWorkerCount: 1,
+        activityText: '协调 Bot 有 1 个 Worker 真在跑；另外 2 个已完工停泊的 Worker 不再计入，也不显示',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-parked-pm',
+            avatar: A.bot('bot-pm', '协', 'tone-1'),
+            status: 'working',
+            activityText: '只显示 1 个真在跑的 Worker；2 个已完工停泊的隐藏',
+            activeWorkerCount: 1,
+            directActiveWorkerCount: 1,
+          }),
+        ],
+        embeddedNodes: [
+          flowNode({
+            nodeId: 'session:chat-parked-pm',
+            kind: 'bot',
+            parentNodeId: 'session:chat-parked-mixed',
+            avatar: A.bot('bot-pm', '协', 'tone-1'),
+            botName: 'Coordinator Bot',
+            title: '只显示 1 个真在跑的 Worker',
+            status: 'working',
+            projectName: 'acme-web',
+            branch: 'feat/parked-done',
+            activeWorkerCount: 1,
+            directActiveWorkerCount: 1,
+            activityText: '2 个已完工停泊的 Worker 已被隐藏',
+          }),
+          flowNode({
+            nodeId: 'worker:ctx-running',
+            kind: 'worker',
+            parentNodeId: 'session:chat-parked-pm',
+            avatar: A.agent('codex'),
+            botName: 'codex',
+            title: '真在跑的 Worker',
+            status: 'working',
+            projectName: 'acme-web',
+            branch: 'feat/parked-done',
+            focusTarget: { kind: 'worker', terminalId: 'term-codex' },
+          }),
+        ],
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+    sessionCards.push(
+      card({
+        cardId: 'chat-parked-all',
+        orchestratorChatId: 'chat-parked-all',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-5'),
+        title: '全部已完工停泊 → 显示 0 个 Worker 且不推进中',
+        lane: 'needs_confirm',
+        subStatus: '本轮已交付',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-parked-pm2', closed: false }],
+        projects: ['acme-web'],
+        branches: ['feat/parked-done'],
+        activeWorkerCount: 0,
+        activityText: '两个 Worker 均已完工停泊：看板计 0 个 Worker，不显示为推进中，等待收尾确认',
+        participants: [
+          participant({
+            botId: 'bot-pm',
+            botName: 'Coordinator Bot',
+            chatId: 'chat-parked-pm2',
+            avatar: A.bot('bot-pm', '协', 'tone-1'),
+            status: 'done',
+            isDelivered: true,
+            activityText: '全部 Worker 已完工停泊',
+            activeWorkerCount: 0,
+            directActiveWorkerCount: 0,
+          }),
+        ],
+        embeddedNodes: [
+          flowNode({
+            nodeId: 'session:chat-parked-pm2',
+            kind: 'bot',
+            parentNodeId: 'session:chat-parked-all',
+            avatar: A.bot('bot-pm', '协', 'tone-1'),
+            botName: 'Coordinator Bot',
+            title: '无推进中的 Worker',
+            status: 'done',
+            isDelivered: true,
+            projectName: 'acme-web',
+            branch: 'feat/parked-done',
+            activeWorkerCount: 0,
+            directActiveWorkerCount: 0,
+            activityText: '全部 Worker 已完工停泊',
+          }),
+        ],
+        updatedAt: NOW - 3 * MINUTE,
+      }),
+    )
+  }
   if (scenario.startsWith('issues')) {
     sessionCards.unshift(
       card({

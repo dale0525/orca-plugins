@@ -72,6 +72,7 @@ import {
   UNBIND_MARKER,
   buildReturnCommandHint,
   isReturnHandoffMessage,
+  isFinishedParkedWorker,
   normalizeChatHandle,
   normalizePathForCompare,
   REPORT_KIND_LABEL,
@@ -1458,6 +1459,10 @@ export async function chatCleanupFactsOf(input: {
   const activeWorkerByChat = new Map<string, number>()
   propagateDispatchOwners(ownerByDispatch, workers, workerDetails)
   for (const worker of workers) {
+    // A finished-but-parked worker (stage.activity === 'done') is never live: its `state:'ready'`
+    // otherwise reads as `working` and keeps the owning chat from closing. This loop reads the raw
+    // row directly, so it must apply the same guard as buildWorkerNode.
+    if (isFinishedParkedWorker(worker)) continue
     if (normalizeWorkerState(worker.state) !== 'working') continue
     if ((worker.liveness ?? 'live') !== 'live') continue
     const owner = ownerByDispatch.get(worker.dispatchId)
@@ -5772,6 +5777,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const client = getCli()
     return {
       stopWorker: (dispatchId) => client.stopWorker(dispatchId),
+      abandonWorker: (dispatchId) => client.abandonWorker(dispatchId),
       releaseWorker: async (dispatchId) => {
         const result = await client.releaseWorker(dispatchId)
         if (!result.ok) {
