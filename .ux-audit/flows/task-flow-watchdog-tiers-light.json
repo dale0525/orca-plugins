@@ -58,7 +58,7 @@
     {
       "name": "忽略警告卡残留会话",
       "action": "click",
-      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"orphan_chat_or_item:orphan_downstream_chat:chat-legacy\"]"
+      "target": "[data-action=\"ignore-permanent\"][data-alert-id=\"orphan_chat_or_item:orphan_downstream_chat:chat-orphan-ux\"]"
     },
     { "name": "等待忽略生效", "action": "wait", "ms": 500 },
     {

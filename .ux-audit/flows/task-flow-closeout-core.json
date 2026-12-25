@@ -1,55 +1,78 @@
 {
   "name": "task-flow-closeout-core",
-  "description": "Task Flow 收尾护栏核心路径（B7 完成收尾预检 → 脏态收尾保护确认弹窗 → 档位 B 与受影响会话渲染 → 关闭弹窗）。运行于项目自带 preview mock（default 场景，真实脏 worktree + 活跃 Worker）。",
+  "description": "Task Flow v0.11.0 完成收尾核心路径（暗色 1440×900）：点击「完成收尾」触发 moveCard 安全红线阻断，仅弹出纯中文 Toast 原因，不再出现多档位收尾确认弹窗/档位 B/受影响会话弹窗；无横向溢出、无 console 报错。运行于 preview（scenario=cleanup-safety&open=finish）。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "dark",
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "open-board",
+      "name": "打开看板（cleanup-safety 场景）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440",
-      "expect": { "visible": "创建待办" },
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=cleanup-safety&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      },
       "screenshot": "viewport"
     },
     {
-      "name": "click-finish-closeout",
+      "name": "等待首屏渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击 chat-root 完成收尾",
       "action": "click",
       "target": "[data-action=finish-card][data-card-id=chat-root]",
-      "screenshot": "viewport"
+      "screenshot": "none"
     },
     {
-      "name": "wait-preflight-modal",
+      "name": "等待安全阻断返回",
       "action": "wait",
-      "ms": 500
+      "ms": 800,
+      "screenshot": "none"
     },
     {
-      "name": "assert-closeout-dialog",
+      "name": "中文阻断 Toast 可见",
       "action": "assert",
-      "expect": { "visible": "收尾保护确认" },
-      "probe": ["overflow", "console"],
+      "expect": {
+        "visible": "#toast"
+      },
       "screenshot": "viewport"
     },
     {
-      "name": "assert-tier-b-offered",
+      "name": "Toast 展示待拍板阻断原因",
       "action": "assert",
-      "expect": { "visible": "顺便合并 PR 并清理已合并分支与 Worktree（档位 B）" }
+      "expect": {
+        "text": "仍有 2 项待你拍板的事项"
+      },
+      "screenshot": "none"
     },
     {
-      "name": "assert-affected-sessions",
+      "name": "Toast 展示活跃 Worker 阻断原因",
       "action": "assert",
-      "expect": { "visible": "受影响会话与 Worker" }
+      "expect": {
+        "text": "仍有 1 个活跃 Worker"
+      },
+      "screenshot": "none"
     },
     {
-      "name": "close-dialog",
-      "action": "click",
-      "target": "[data-role=modal-close]"
+      "name": "无多档位收尾弹窗与档位按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has([data-role=\"modal-delegate\"])):not(:has(.tf-modal-backdrop)):not(:has-text(\"收尾保护确认\")):not(:has-text(\"档位 B\"))"
+      },
+      "screenshot": "none"
     },
     {
-      "name": "assert-back-on-board",
+      "name": "阻断后无横向溢出与 console 报错",
       "action": "assert",
-      "expect": { "visible": "创建待办" }
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
     }
   ]
 }
