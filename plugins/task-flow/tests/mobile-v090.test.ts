@@ -13,6 +13,8 @@ type PureApi = {
   avatarIsNegative: (botId: string, cache: Set<string>) => boolean
   activeParticipants: (participants: unknown[]) => { botName?: string; status?: string; isDelivered?: boolean }[]
   flattenActiveWorkers: (participants: unknown[]) => { dispatchId: string; ownerBotName: string }[]
+  participantDirectWorkers: (card: unknown, participant: unknown) => { dispatchId: string; title: string; state?: string }[]
+  participantDirectWorkerCount: (card: unknown, participant: unknown) => number
   formatDurationMs: (ms: number) => string
   sessionSwitcherModel: (
     card: unknown,
@@ -21,6 +23,7 @@ type PureApi = {
   needsYouContextPath: (chatId: string, opts?: { source?: string; limit?: number; decisionId?: string }) => string
   needsYouNextLimit: (current: number) => number
   workerTranscriptPath: (dispatchId: string, limit?: number) => string
+  formatWorkerTime: (value: unknown) => string
   transcriptViewState: (worker: unknown) => string
   needsSpeakerLabel: (kind: string) => string
   normalizeNeedsText: (text: string) => string
@@ -56,7 +59,7 @@ function pureApi(): PureApi {
   assert.ok(start >= 0 && end > start, 'the pure-helper block markers exist')
   const block = source.slice(source.indexOf('\n', start) + 1, source.lastIndexOf('\n', end))
   const factory = new Function(
-    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel }`,
+    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel }`,
   )
   return factory() as PureApi
 }
@@ -441,9 +444,117 @@ test('#41 v0.9.2 mobile: waiting is static idle, Bot rows read strict-direct wor
   const js = read('app.js')
   const css = read('app.css')
   assert.match(js, /waiting: \{ label: '等待中', tone: 'idle', dot: 'dot-idle', pulse: false \}/)
-  assert.match(js, /participant\.directActiveWorkers/)
-  assert.match(js, /participant\.directActiveWorkerCount \?\? workers\.length \?\? 0/)
-  assert.match(js, /p\.directActiveWorkerCount/)
+  assert.match(js, /participantDirectWorkers\(card, participant\)/)
+  assert.match(js, /participantDirectWorkerCount\(card, participant\)/)
+  assert.match(js, /participantDirectWorkerCount\(card, p\)/)
   assert.match(js, /worker\.ownerBotName && worker\.ownerBotName !== participant\.botName/)
   assert.match(css, /\.status-badge--idle\s*\{[^}]*color:\s*var\(--tf-/)
+})
+
+
+test('#41 手机端 Worker 时间戳格式化为本地 HH:MM:SS，无效/缺失不造假', () => {
+  const api = pureApi()
+  const epoch = Date.UTC(2024, 0, 2, 3, 4, 5)
+  const expected = (() => {
+    const date = new Date(epoch)
+    const pad = (part: number): string => String(part).padStart(2, '0')
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  })()
+  assert.equal(api.formatWorkerTime(epoch), expected, 'epoch ms 转本地 HH:MM:SS')
+  assert.equal(api.formatWorkerTime(String(epoch)), expected, '数字字符串也按 epoch ms 解析')
+  assert.equal(api.formatWorkerTime(new Date(epoch).toISOString()), expected, 'ISO 字符串转本地 HH:MM:SS')
+  assert.equal(api.formatWorkerTime(''), '')
+  assert.equal(api.formatWorkerTime(null), '')
+  assert.equal(api.formatWorkerTime(undefined), '')
+  assert.equal(api.formatWorkerTime(0), '', '0 视为缺失，不显示 1970')
+  assert.equal(api.formatWorkerTime('0'), '', '"0" 视为缺失，不显示 1970')
+  assert.equal(api.formatWorkerTime('not-a-timestamp'), '', '无效时间不伪造')
+  assert.equal(api.formatWorkerTime(Number.NaN), '')
+})
+
+test('#41 手机端 Worker 进展：时间戳/空态/错误态/isError 样式与真实条目渲染', () => {
+  const js = read('app.js')
+  const css = read('app.css')
+  assert.match(js, /const timeText = formatWorkerTime\(entry\.timestamp\)/)
+  assert.match(js, /worker-entry--tool\$\{isError \? ' is-error' : ''\}/)
+  assert.match(js, /entry\.isError === true/)
+  assert.match(js, /worker-entry__error-tag/)
+  assert.match(css, /\.worker-entry--tool\.is-error\s*\{[\s\S]*?var\(--tf-danger-line\)/)
+  assert.match(js, /if \(viewState === 'error'\)[\s\S]*?worker-retry/, '错误态与重试按钮保留')
+  assert.match(js, /if \(viewState === 'empty'\)[\s\S]*?暂无进展输出/, '仅真无条目时显示空态')
+  const api = pureApi()
+  assert.equal(api.transcriptViewState({ loading: false, error: null, data: { entries: [] } }), 'empty')
+  assert.equal(api.transcriptViewState({ loading: false, error: 'timeout', data: null }), 'error')
+  assert.equal(api.transcriptViewState({ loading: false, error: null, data: { entries: [{ kind: 'tool', label: 'x', isError: true }] } }), 'ready')
+})
+
+test('#41 手机旧快照无 direct 字段时仅按直属 embeddedNodes/归属回退，避免显示 0 Worker', () => {
+  const api = pureApi()
+  const card = {
+    embeddedNodes: [
+      {
+        nodeId: 'worker:ctx_pm',
+        kind: 'worker',
+        parentNodeId: 'session:chat-pm',
+        status: 'working',
+        title: 'PM 直属 Worker',
+        startedAt: Date.now() - 1000,
+        focusTarget: { kind: 'worker', chatId: 'worker-chat-pm' },
+      },
+      {
+        nodeId: 'worker:ctx_child',
+        kind: 'worker',
+        parentNodeId: 'session:chat-child',
+        status: 'working',
+        title: '子 Bot 的 Worker',
+        startedAt: Date.now() - 1000,
+        focusTarget: { kind: 'worker', chatId: 'worker-chat-child' },
+      },
+    ],
+  }
+  const oldParticipant = { chatId: 'chat-pm', botName: 'PM', status: 'working' }
+  assert.deepEqual(
+    api.participantDirectWorkers(card, oldParticipant).map((worker) => worker.dispatchId),
+    ['ctx_pm'],
+    '旧快照只回退到该 Bot 的直属 worker 节点，不取子树 Worker',
+  )
+  assert.equal(api.participantDirectWorkerCount(card, oldParticipant), 1)
+
+  const newParticipant = { chatId: 'chat-pm', botName: 'PM', directActiveWorkers: [], directActiveWorkerCount: 0 }
+  assert.deepEqual(api.participantDirectWorkers(card, newParticipant), [], '新快照显式空 direct 字段不回退')
+  assert.equal(api.participantDirectWorkerCount(card, newParticipant), 0)
+
+  const activeOnly = {
+    chatId: 'chat-pm',
+    botName: 'PM',
+    activeWorkers: [
+      { dispatchId: 'ctx_own', title: '直属', ownerBotName: 'PM' },
+      { dispatchId: 'ctx_sub', title: '子树', ownerBotName: 'Child' },
+      { dispatchId: 'ctx_unknown', title: '归属不明' },
+    ],
+  }
+  assert.deepEqual(
+    api.participantDirectWorkers({ embeddedNodes: [] }, activeOnly).map((worker) => worker.dispatchId),
+    ['ctx_own'],
+    '缺失 embeddedNodes 时只采纳 ownerBotName 明确等于本 Bot 的直属 Worker',
+  )
+
+  const blockedCard = {
+    embeddedNodes: [
+      {
+        nodeId: 'worker:ctx_blocked',
+        kind: 'worker',
+        parentNodeId: 'session:chat-pm',
+        status: 'blocked',
+        title: '阻塞 Worker',
+        startedAt: Date.now() - 1000,
+        focusTarget: { kind: 'worker', chatId: 'worker-chat-blocked' },
+      },
+    ],
+  }
+  const blockedWorker = api.participantDirectWorkers(blockedCard, {
+    chatId: 'chat-pm',
+    botName: 'PM',
+  })[0]
+  assert.equal(blockedWorker?.state, 'blocked', '旧快照 blocked 映射为 blocked 而非 working')
 })

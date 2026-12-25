@@ -3543,6 +3543,29 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   background: var(--tf-lane);
 }
 
+.worker-entry--tool.is-error {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+}
+
+.worker-entry--tool.is-error .worker-entry__code {
+  color: var(--tf-danger);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.worker-entry__error-tag {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border: 1px solid var(--tf-danger-line);
+  border-radius: 999px;
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
 .worker-entry__time {
   display: block;
   margin-bottom: 3px;

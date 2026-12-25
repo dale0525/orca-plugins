@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { createWorkerRuntime, parseImageAvatarDataUrl, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import { createWorkerRuntime, parseImageAvatarDataUrl, parseWorkerReadPayload, sanitizeTranscriptText, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import type {
   RawBot,
@@ -1674,10 +1674,37 @@ test('#28 rework worker transcript 总长 24000 截断、worker-read 失败中�
         stdout: JSON.stringify({
           ok: true,
           result: {
-            title: 'CLI 形状',
-            rows: [{ kind: 'message', role: 'assistant', text: '来自 rows' }],
-            nextCursor: 'cursor-2',
-            state: 'working',
+            dispatchId: 'ctx_pm',
+            source: 'transcript',
+            title: 'CLI 真实形状',
+            transcript: {
+              messages: [
+                {
+                  id: 'msg-1',
+                  timestamp: new Date(NOW - 20_000).toISOString(),
+                  role: 'assistant',
+                  blocks: [
+                    { type: 'text', text: '来自 transcript 的进展' },
+                    { type: 'reasoning', text: 'RAW_REASONING_MUST_DISAPPEAR' },
+                    { type: 'thinking', text: 'RAW_THINKING_MUST_DISAPPEAR' },
+                    { type: 'tool-call', name: 'rg', input: { pattern: 'activeWorkerCount', path: '/Users/alice/private/app.ts' } },
+                    { type: 'tool-result', output: 'ok result', isError: false },
+                    { type: 'unknown-future-block', payload: { any: true } },
+                    { type: 'text', text: '' },
+                  ],
+                },
+                {
+                  id: 'msg-2',
+                  timestamp: new Date(NOW - 10_000).toISOString(),
+                  role: 'reasoning',
+                  blocks: [{ type: 'text', text: 'ENTIRE_REASONING_MESSAGE_MUST_DISAPPEAR' }],
+                },
+              ],
+              nextCursor: 'cursor-2',
+              limited: true,
+              returnedMessageCount: 1,
+            },
+            status: { worker: 'ready', terminal: 'running', liveness: 'live' },
           },
         }),
       }
@@ -1687,15 +1714,1219 @@ test('#28 rework worker transcript 总长 24000 截断、worker-read 失败中�
     await defaultPath.worker.request('taskflow.getSnapshot', { refresh: true })
     const response = await request(defaultPath.port, '/api/worker/ctx_pm/transcript?limit=7')
     assert.equal(response.status, 200)
-    const body = response.json() as { entries: { text?: string }[]; truncated: boolean }
-    assert.equal(body.entries[0]?.text, '来自 rows')
-    assert.equal(body.truncated, true, 'nextCursor 存在视为还有更多，置 truncated')
+    const body = response.json() as {
+      title?: string
+      status: { state: string }
+      entries: { kind: string; role?: string; text?: string; label?: string; timestamp?: string; isError?: boolean }[]
+      truncated: boolean
+    }
+    assert.equal(body.title, 'CLI 真实形状')
+    assert.equal(body.status.state, 'working', 'status.worker ready 经 normalizeWorkerState 映射为 working')
+    assert.equal(body.truncated, true, 'transcript.limited / nextCursor 视为还有更多')
+    const message = body.entries.find((entry) => entry.kind === 'message')
+    assert.equal(message?.text, '来自 transcript 的进展')
+    assert.equal(message?.timestamp, new Date(NOW - 20_000).toISOString(), 'timestamp 保留原值供前端格式化')
+    const tools = body.entries.filter((entry) => entry.kind === 'tool')
+    assert.equal(tools.length, 2, 'tool-call 与 tool-result 各产出一条，未知/空块安全忽略')
+    assert.match(tools[0]?.label ?? '', /^rg · /)
+    assert.match(tools[0]?.label ?? '', /activeWorkerCount/)
+    assert.equal(tools[0]?.label?.includes('/Users/'), false, 'tool-call 入参路径脱敏')
+    assert.equal(tools[1]?.label, 'ok result')
+    assert.equal(tools[1]?.isError, undefined)
+    assert.equal(JSON.stringify(body.entries).includes('RAW_REASONING'), false, 'reasoning/thinking 块被过滤')
+    assert.equal(JSON.stringify(body.entries).includes('ENTIRE_REASONING'), false, 'role=reasoning 整条消息被过滤')
     assert.equal(calls.length, 1)
     assert.equal(calls[0]!.args.includes('--full'), false, '不得请求 --full 全量输出')
     assert.deepEqual(calls[0]!.args.slice(0, 2), ['orchestration', 'worker-read'])
     assert.ok(calls[0]!.args.includes('--limit'))
   } finally {
     await defaultPath.worker.deactivate()
+  }
+})
+
+test('#41 worker transcript 兼容旧 rows/entries/lines 与 terminal.tail，块级脱敏并映射 state', async () => {
+  // Pure parser: legacy rows/entries/lines remain accepted.
+  const fromRows = parseWorkerReadPayload({
+    title: '旧 rows',
+    rows: [{ kind: 'message', role: 'assistant', text: '来自 rows' }],
+    nextCursor: 'cursor-old',
+  })
+  assert.equal(fromRows.ok, true)
+  assert.equal((fromRows.entries?.[0] as { text?: string }).text, '来自 rows')
+  assert.equal(fromRows.truncated, true)
+  assert.equal(fromRows.nextCursor, 'cursor-old')
+  const fromLines = parseWorkerReadPayload({ lines: ['line-one', 'line-two'] })
+  assert.deepEqual(
+    (fromLines.entries as { text?: string }[]).map((entry) => entry.text),
+    ['line-one', 'line-two'],
+  )
+  const fromEntries = parseWorkerReadPayload({ entries: [{ kind: 'tool', label: 'git status --short' }] })
+  assert.equal((fromEntries.entries?.[0] as { label?: string }).label, '[命令已脱敏]')
+
+  // Endpoint path: terminal.tail lines become sanitized messages, state.worker waiting maps to waiting.
+  const tail = await mountChatRuntime({
+    workerReadExecFile: async () => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          terminal: {
+            tail: [
+              'line one progress',
+              'OPENAI_API_KEY=TAIL_ENV_SECRET',
+              '读取 /Users/alice/private/config.json',
+            ],
+          },
+          status: { worker: 'waiting', terminal: 'running', liveness: 'live' },
+        },
+      }),
+    }),
+  })
+  try {
+    await tail.worker.request('taskflow.getSnapshot', { refresh: true })
+    const response = await request(tail.port, '/api/worker/ctx_pm/transcript?limit=10')
+    assert.equal(response.status, 200)
+    const body = response.json() as {
+      status: { state: string; active: boolean }
+      entries: { kind: string; text?: string }[]
+    }
+    assert.equal(body.status.state, 'waiting')
+    assert.equal(body.status.active, true)
+    assert.equal(body.entries[0]?.text, 'line one progress')
+    const joined = body.entries.map((entry) => entry.text ?? '').join('\n')
+    assert.equal(joined.includes('TAIL_ENV_SECRET'), false)
+    assert.equal(joined.includes('/Users/'), false)
+    assert.match(joined, /凭据已脱敏|环境变量已脱敏/)
+    assert.match(joined, /本地路径/)
+  } finally {
+    await tail.worker.deactivate()
+  }
+})
+
+test('#41 worker transcript 旧 cursor 不得当 nextCursor，也不得据此标记 truncated', () => {
+  const legacy = parseWorkerReadPayload({
+    cursor: 'c1',
+    rows: [{ kind: 'message', role: 'assistant', text: '旧 rows' }],
+  })
+  assert.equal(legacy.ok, true)
+  assert.equal(legacy.cursor, 'c1', '旧 cursor 保留在 cursor 元数据')
+  assert.equal(legacy.nextCursor, null, '旧 cursor 不是下一页游标')
+  assert.equal(legacy.truncated, false, '旧 cursor 不得触发 truncated')
+
+  const withNext = parseWorkerReadPayload({
+    cursor: 'c1',
+    next_cursor: 'n2',
+    rows: [{ kind: 'message', role: 'assistant', text: '旧 rows' }],
+  })
+  assert.equal(withNext.nextCursor, 'n2')
+  assert.equal(withNext.truncated, true)
+
+  const transcriptNext = parseWorkerReadPayload({
+    transcript: { messages: [], next_cursor: 'tn3' },
+    cursor: 'legacy-c',
+  })
+  assert.equal(transcriptNext.nextCursor, 'tn3')
+  assert.equal(transcriptNext.truncated, true)
+})
+
+test('#41 worker transcript 解析后无可展示 entries 才回退，空 blocks 用 message.text', () => {
+  const onlyReasoningWithTail = parseWorkerReadPayload({
+    transcript: {
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          blocks: [
+            { type: 'reasoning', text: 'ONLY_REASONING' },
+            { type: 'thinking', text: 'ONLY_THINKING' },
+            { type: 'unknown', payload: 'ONLY_UNKNOWN' },
+          ],
+        },
+        { id: 'm2', role: 'reasoning', blocks: [{ type: 'text', text: 'WHOLE_REASONING' }] },
+      ],
+    },
+    terminal: { tail: ['fallback line from terminal'] },
+    rows: [{ kind: 'message', role: 'assistant', text: 'legacy should not win' }],
+  })
+  assert.deepEqual(
+    (onlyReasoningWithTail.entries as { text?: string }[]).map((entry) => entry.text),
+    ['fallback line from terminal'],
+    'messages 全被过滤后应回退 terminal.tail',
+  )
+  const onlyReasoningWithLegacy = parseWorkerReadPayload({
+    transcript: { messages: [{ role: 'assistant', blocks: [{ type: 'reasoning', text: 'HIDDEN' }] }] },
+    entries: [{ kind: 'message', role: 'assistant', text: 'legacy fallback' }],
+  })
+  assert.equal((onlyReasoningWithLegacy.entries?.[0] as { text?: string }).text, 'legacy fallback')
+
+  const emptyBlocksText = parseWorkerReadPayload({
+    transcript: {
+      messages: [{ id: 'm3', role: 'assistant', blocks: [], text: 'message text fallback' }],
+    },
+  })
+  assert.equal((emptyBlocksText.entries?.[0] as { text?: string }).text, 'message text fallback')
+
+  const unknownBlocksText = parseWorkerReadPayload({
+    transcript: {
+      messages: [
+        {
+          id: 'm4',
+          role: 'assistant',
+          blocks: [
+            { type: 'reasoning', text: 'HIDDEN_BLOCK' },
+            { type: 'unknown', payload: 'HIDDEN_UNKNOWN' },
+          ],
+          text: 'message text after empty blocks',
+        },
+      ],
+    },
+  })
+  assert.equal(
+    (unknownBlocksText.entries?.[0] as { text?: string }).text,
+    'message text after empty blocks',
+    'blocks 非空但解析无产出时用 message.text 兜底',
+  )
+})
+
+test('#41 worker transcript 块级脱敏：引号/转义 command、--api-key、token 数字、嵌套结构与 ERROR/STATUS 不过度脱敏', () => {
+  const flag = sanitizeTranscriptText("run tool --api-key 'sk-single-quote-secret' --verbose")
+  assert.equal(flag.text.includes('sk-single-quote-secret'), false, '单引号 --api-key 值已脱敏')
+  assert.match(flag.text, /--api-key \[凭据已脱敏\]/)
+
+  const singleQuoteJson = sanitizeTranscriptText(JSON.stringify({ command: "bash -c \"echo 'hi'\"" }))
+  assert.equal(singleQuoteJson.text.includes("echo 'hi'"), false)
+  assert.equal(singleQuoteJson.text.includes('bash -c'), false)
+  assert.match(singleQuoteJson.text, /命令已脱敏/)
+
+  const commandArray = sanitizeTranscriptText(JSON.stringify({ command: ['bash', '-c', "echo 'hi'"] }))
+  assert.equal(commandArray.text.includes('bash'), false, 'JSON command 数组整值脱敏')
+  assert.equal(commandArray.text.includes("echo 'hi'"), false)
+  assert.match(commandArray.text, /命令已脱敏/)
+
+  const numericToken = sanitizeTranscriptText('{"token":123456,"nested":[{"apiKey":"nested-secret"}]}')
+  assert.equal(numericToken.text.includes('123456'), false, '数字 token 也脱敏')
+  assert.equal(numericToken.text.includes('nested-secret'), false, '嵌套数组对象内的敏感键脱敏')
+  assert.match(numericToken.text, /凭据已脱敏/)
+
+  const notOverRedacted = sanitizeTranscriptText(
+    '{"ERROR":"boom","STATUS":"failed","message":"ok","path":"/Users/alice/private/app.ts"}',
+  )
+  assert.match(notOverRedacted.text, /"ERROR":"boom"/, 'ERROR 大写键不得整值误脱敏')
+  assert.match(notOverRedacted.text, /"STATUS":"failed"/, 'STATUS 大写键不得整值误脱敏')
+  assert.equal(notOverRedacted.text.includes('/Users/'), false)
+  assert.match(notOverRedacted.text, /本地路径/)
+
+  const bare = sanitizeTranscriptText('open /Users/alice/private/app.ts with BARE_TOKEN_1234567890abcdefghij')
+  assert.equal(bare.text.includes('/Users/'), false)
+  assert.equal(bare.text.includes('BARE_TOKEN_1234567890abcdefghij'), false, '裸长 token 已脱敏')
+  assert.match(bare.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript 非 JSON/代码围栏片段：command/token 数组与含 ] 字符串完整脱敏', () => {
+  const snippet = [
+    '```json',
+    '{"command":["bash","-c","echo SUPER_SECRET"]}',
+    '{"token":["first","second]part","THIRD_SECRET"]}',
+    '{"command":["echo ] inside","AFTER_SECRET"]}',
+    '```',
+  ].join('\n')
+  const res = sanitizeTranscriptText(snippet)
+  assert.equal(res.text.includes('SUPER_SECRET'), false, 'command 数组不得只脱敏首段')
+  assert.equal(res.text.includes('THIRD_SECRET'), false, 'token 数组整值脱敏')
+  assert.equal(res.text.includes('AFTER_SECRET'), false, '含 ] 字符串不得提前结束数组脱敏')
+  assert.equal(res.text.includes('second]part'), false)
+  assert.match(res.text, /命令已脱敏/)
+  assert.match(res.text, /凭据已脱敏/)
+
+  const incomplete = sanitizeTranscriptText('payload = {"command":["bash","-c","echo LEAKED_TAIL"')
+  assert.equal(incomplete.text.includes('LEAKED_TAIL'), false, '未闭合 command 数组也 fail-safe 脱敏')
+  assert.match(incomplete.text, /命令已脱敏/)
+
+  const pretty = sanitizeTranscriptText('```\n{\n  "command": [\n    "bash",\n    "echo PRETTY_SECRET"\n  ]\n}\n```')
+  assert.equal(pretty.text.includes('PRETTY_SECRET'), false, '多行 JSON 片段也完整脱敏')
+})
+
+test('#41 worker transcript 结构化 JSON 环境变量键正反与 URL userinfo 凭据脱敏', () => {
+  const envJson = sanitizeTranscriptText(
+    JSON.stringify({
+      DATABASE_URL: 'postgres://user:DBURLVAL@db.example.com/app',
+      PGPASSWORD: 'PGVAL',
+      REDIS_URL: 'redis://:REDISVAL@cache:6379/0',
+      MONGO_URI: 'mongodb://mongo:MONGOVAL@db:27017/x',
+      ERROR: 'boom',
+      STATUS: 'failed',
+      MESSAGE: 'ok message',
+      OUTPUT: 'visible output',
+      PATH: '/usr/bin/node',
+      env: { CUSTOM_VAR: 'CUSTOM_ENV_SECRET', lower_var: 'LOWER_ENV_SECRET' },
+      environment: { ANOTHER: 'ENV_PARENT_SECRET' },
+      variables: { THIRD: 'VARS_PARENT_SECRET' },
+      nested: [{ CUSTOM_THING: 'NESTED_ENV_SECRET' }],
+    }),
+  )
+  for (const secret of [
+    'DBURLVAL',
+    'PGVAL',
+    'REDISVAL',
+    'MONGOVAL',
+    'CUSTOM_ENV_SECRET',
+    'LOWER_ENV_SECRET',
+    'ENV_PARENT_SECRET',
+    'VARS_PARENT_SECRET',
+    'NESTED_ENV_SECRET',
+  ]) {
+    assert.equal(envJson.text.includes(secret), false, `${secret} 不应明文残留`)
+  }
+  assert.match(envJson.text, /"ERROR":"boom"/, 'ERROR 保留')
+  assert.match(envJson.text, /"STATUS":"failed"/, 'STATUS 保留')
+  assert.match(envJson.text, /"MESSAGE":"ok message"/, 'MESSAGE 保留')
+  assert.match(envJson.text, /"OUTPUT":"visible output"/, 'OUTPUT 保留')
+  assert.match(envJson.text, /"PATH":"\[本地路径\]"/, 'PATH 键保留（值仍按本地路径脱敏，不是环境变量）')
+  assert.equal(envJson.text.includes('"PATH":"[环境变量已脱敏]"'), false, 'PATH 键不得按环境变量脱敏')
+  assert.match(envJson.text, /环境变量已脱敏/)
+
+  const url = sanitizeTranscriptText(
+    'connect postgres://alice:{{PASSWORD_hh7kk2aa}}@db.example.com:5432/app',
+  )
+  assert.equal(url.text.includes('{{PASSWORD_hh7kk2aa}}'), false, 'URL userinfo 密码脱敏')
+  assert.equal(url.text.includes('alice:'), false, 'URL userinfo 用户名密码整体脱敏')
+  assert.match(url.text, /凭据已脱敏/)
+  assert.match(url.text, /db\.example\.com/)
+
+  const lowerUrlJson = sanitizeTranscriptText(
+    JSON.stringify({ url: 'https://bob:{{PASSWORD_hh7kk2aa}}@example.com/x' }),
+  )
+  assert.equal(lowerUrlJson.text.includes('{{PASSWORD_hh7kk2aa}}'), false, '小写 url 键的 userinfo 也脱敏')
+})
+
+test('#41 worker transcript JSON 数组 flag/value 拆分脱敏且保留普通参数', () => {
+  const structured = sanitizeTranscriptText(
+    JSON.stringify({
+      args: ['--api-key', 'SUPER_SECRET_VALUE'],
+      arguments: ['--token', 'ARG_TOKEN_SECRET', '--verbose'],
+      flags: ['--client-secret', 'CLIENT_SECRET_VALUE'],
+      top: ['tool', '--api-key', 'TOP_SECRET'],
+    }),
+  )
+  for (const secret of ['SUPER_SECRET_VALUE', 'ARG_TOKEN_SECRET', 'CLIENT_SECRET_VALUE', 'TOP_SECRET']) {
+    assert.equal(structured.text.includes(secret), false, `${secret} 不应明文残留`)
+  }
+  assert.match(structured.text, /--api-key/)
+  assert.match(structured.text, /--token/)
+  assert.match(structured.text, /--verbose/, '普通参数保持结构')
+  assert.match(structured.text, /凭据已脱敏/)
+
+  const topArray = sanitizeTranscriptText('["tool","--api-key","TOP_SECRET"]')
+  assert.equal(topArray.text.includes('TOP_SECRET'), false)
+  assert.match(topArray.text, /凭据已脱敏/)
+
+  const plain = sanitizeTranscriptText('fence ["tool","--api-key","PLAIN_TOP_SECRET"] end')
+  assert.equal(plain.text.includes('PLAIN_TOP_SECRET'), false, 'plain 兜底处理引号逗号分隔 flag+value')
+  assert.match(plain.text, /凭据已脱敏/)
+
+  const plainComma = sanitizeTranscriptText('run "--token", "QUOTED_FLAG_SECRET" now')
+  assert.equal(plainComma.text.includes('QUOTED_FLAG_SECRET'), false)
+  assert.match(plainComma.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript 裸长 token 排除 git SHA/UUID 过度脱敏', () => {
+  const sha = '0123456789abcdef0123456789abcdef01234567'
+  const uuid = '123e4567-e89b-12d3-a456-426614174000'
+  const bare = 'BARE_TOKEN_1234567890abcdefghij'
+  const result = sanitizeTranscriptText(`commit ${sha} uuid ${uuid} token ${bare}`)
+  assert.equal(result.text.includes(sha), true, '40 位纯 hex git SHA 保留')
+  assert.equal(result.text.includes(uuid), true, 'UUID 保留')
+  assert.equal(result.text.includes(bare), false, '裸长 token 仍脱敏')
+  assert.match(result.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript 非 JSON/代码围栏/截断片段环境变量键与无引号敏感值脱敏', () => {
+  const fenced = sanitizeTranscriptText(
+    '```json\n{"PGPASSWORD":"FENCED_PG_SECRET","DATABASE_URL":"postgres://u:DBVAL123@host/db","ERROR":"boom"}\n```',
+  )
+  assert.equal(fenced.text.includes('FENCED_PG_SECRET'), false)
+  assert.equal(fenced.text.includes('DBVAL123'), false)
+  assert.match(fenced.text, /环境变量已脱敏/)
+  assert.match(fenced.text, /"ERROR":"boom"/)
+
+  const prose = sanitizeTranscriptText('prefix {"REDIS_URL":"redis://:REDISVAL123@cache:6379/0"} suffix')
+  assert.equal(prose.text.includes('REDISVAL123'), false)
+  assert.match(prose.text, /环境变量已脱敏/)
+  assert.match(prose.text, /prefix .* suffix/)
+
+  const truncated = sanitizeTranscriptText('log {"MONGO_URI":"mongodb://mongo:MONGOVAL123@db/x"')
+  assert.equal(truncated.text.includes('MONGOVAL123'), false)
+  assert.match(truncated.text, /环境变量已脱敏/)
+
+  const unquotedEnv = sanitizeTranscriptText('PGPASSWORD: UNQUOTED_PG_SECRET')
+  assert.equal(unquotedEnv.text.includes('UNQUOTED_PG_SECRET'), false)
+  assert.match(unquotedEnv.text, /凭据已脱敏|环境变量已脱敏/)
+  const unquotedCred = sanitizeTranscriptText('pgpassword: lower_cred_secret')
+  assert.equal(unquotedCred.text.includes('lower_cred_secret'), false)
+  assert.match(unquotedCred.text, /凭据已脱敏/)
+
+  const spaced = sanitizeTranscriptText('token: hunter 2')
+  assert.equal(spaced.text.includes('hunter'), false, '无引号敏感值吸收到行边界，不留尾部片段')
+  assert.equal(spaced.text.includes('2'), false)
+  assert.match(spaced.text, /凭据已脱敏/)
+  const spacedQuoted = sanitizeTranscriptText('token: "hunter 2"')
+  assert.equal(spacedQuoted.text.includes('hunter'), false, '敏感键带引号值可含空格')
+  assert.equal(spacedQuoted.text.includes('2'), false)
+  assert.match(spacedQuoted.text, /凭据已脱敏/)
+  const spacedEnv = sanitizeTranscriptText('PGPASSWORD: hunter 2')
+  assert.equal(spacedEnv.text.includes('hunter'), false)
+  assert.match(spacedEnv.text, /凭据已脱敏|环境变量已脱敏/)
+})
+
+test('#41 worker transcript 小写复合凭据键敏感词干全覆盖', () => {
+  const keys = [
+    'passphrase',
+    'passcode',
+    'dbpassword',
+    'pgpassword',
+    'mysecret',
+    'accesstoken',
+    'refreshtoken',
+    'authtoken',
+    'mytoken',
+    'clientsecret',
+    'privatekey',
+    'secretkey',
+    'credentials',
+    'authorization',
+  ]
+  const payload = Object.fromEntries(keys.map((key, index) => [key, `COMPOUND_SECRET_${index}`]))
+  payload.ERROR = 'boom'
+  payload.STATUS = 'failed'
+  const res = sanitizeTranscriptText(JSON.stringify(payload))
+  for (let index = 0; index < keys.length; index += 1) {
+    assert.equal(res.text.includes(`COMPOUND_SECRET_${index}`), false, `${keys[index]} 敏感值已脱敏`)
+  }
+  assert.match(res.text, /"ERROR":"boom"/)
+  assert.match(res.text, /"STATUS":"failed"/)
+  assert.match(res.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript URL 空用户名与普通 userinfo 凭据脱敏', () => {
+  const u1 = 'URLV1'
+  const u2 = 'URLV2'
+  const u3 = 'URLV3'
+  const u4 = 'URLV4'
+  const u5 = 'URLV5'
+  const cases = [
+    [`redis://:${u1}@host:6379/0`, u1],
+    [`https://:${u2}@host/path`, u2],
+    [`postgres://user:${u3}@host/db`, u3],
+    ['https://user:p@ss@host/path', 'p@ss@host'],
+    [
+      JSON.stringify({ url: `redis://:${u4}@host`, connection: `https://:${u5}@host/x` }),
+      u4,
+    ],
+  ]
+  for (const [raw, secret] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 不应泄露`)
+    assert.match(res.text, /凭据已脱敏/)
+  }
+  const lastAt = sanitizeTranscriptText('https://user:p@ss@host/path')
+  assert.equal(lastAt.text.includes('p@ss@host'), false, 'userinfo 密码含未编码 @ 不残留 ss@host')
+  assert.equal(lastAt.text.includes('ss@host'), false)
+  assert.match(lastAt.text, /凭据已脱敏/)
+  assert.match(lastAt.text, /@host\/path/)
+
+  const both = sanitizeTranscriptText(
+    JSON.stringify({ url: `redis://:${u4}@host`, connection: `https://:${u5}@host/x` }),
+  )
+  assert.equal(both.text.includes(u4), false)
+  assert.equal(both.text.includes(u5), false)
+})
+
+test('#41 worker transcript 数组与 plain flag 密码类词干脱敏', () => {
+  const passwordFlag = '--' + 'pass' + 'word'
+  const flags = [
+    '--pgpassword',
+    '--dbpassword',
+    '--passphrase',
+    passwordFlag,
+    '--api-key',
+    '--client-secret',
+    '--authorization',
+  ]
+  const args = flags.flatMap((flag, index) => [flag, `FLAG_STEM_SECRET_${index}`])
+  const structured = sanitizeTranscriptText(JSON.stringify({ args, extra: ['--verbose', '--ok'] }))
+  for (let index = 0; index < flags.length; index += 1) {
+    assert.equal(structured.text.includes(`FLAG_STEM_SECRET_${index}`), false, `${flags[index]} 后继值已脱敏`)
+  }
+  for (const flag of flags) assert.equal(structured.text.includes(flag), true, `${flag} 结构保留`)
+  assert.equal(structured.text.includes('--verbose'), true)
+  assert.match(structured.text, /凭据已脱敏/)
+
+  const plain = sanitizeTranscriptText('run --pgpassword PLAIN_FLAG_SECRET --verbose')
+  assert.equal(plain.text.includes('PLAIN_FLAG_SECRET'), false)
+  assert.match(plain.text, /凭据已脱敏/)
+  const plainQuoted = sanitizeTranscriptText('run "--dbpassword","QUOTED_DB_SECRET" now')
+  assert.equal(plainQuoted.text.includes('QUOTED_DB_SECRET'), false)
+  assert.match(plainQuoted.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript 结构化 name/key/flag/header + value 对象组合严格脱敏', () => {
+  const cases: [string, string, string][] = [
+    [JSON.stringify({ headers: [{ name: 'x-api-key', value: 'HEADER_PAIR_SECRET' }] }), 'HEADER_PAIR_SECRET', 'x-api-key'],
+    [JSON.stringify({ args: { name: '--api-key', value: 'ARGS_PAIR_SECRET' } }), 'ARGS_PAIR_SECRET', '--api-key'],
+    [JSON.stringify({ params: [{ key: 'api_key', value: 'PARAMS_PAIR_SECRET' }] }), 'PARAMS_PAIR_SECRET', 'api_key'],
+    [JSON.stringify({ query: [{ key: 'token', value: 'QUERY_PAIR_SECRET' }] }), 'QUERY_PAIR_SECRET', 'token'],
+    [JSON.stringify({ flags: [{ flag: '--pgpassword', value: 'FLAGS_PAIR_SECRET' }] }), 'FLAGS_PAIR_SECRET', '--pgpassword'],
+    [JSON.stringify({ header: { name: 'Authorization', value: 'HEADER_OBJ_SECRET' } }), 'HEADER_OBJ_SECRET', 'Authorization'],
+  ]
+  for (const [raw, secret, name] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 不得泄漏`)
+    assert.equal(res.text.includes(name), true, `${name} 名称保留`)
+    assert.match(res.text, /凭据已脱敏|环境变量已脱敏|命令已脱敏/)
+  }
+
+  const benign = sanitizeTranscriptText(JSON.stringify({ name: 'color', value: 'red' }))
+  assert.equal(benign.text.includes('"name":"color"'), true)
+  assert.equal(benign.text.includes('"value":"red"'), true)
+  const benignPage = sanitizeTranscriptText(JSON.stringify({ name: 'page', value: '2' }))
+  assert.equal(benignPage.text.includes('"name":"page"'), true)
+  assert.equal(benignPage.text.includes('"value":"2"'), true)
+
+  const flat = sanitizeTranscriptText(JSON.stringify({ args: ['--api-key', 'FLAT_SECRET'] }))
+  assert.equal(flat.text.includes('FLAT_SECRET'), false)
+  assert.equal(flat.text.includes('--api-key'), true)
+  assert.match(flat.text, /凭据已脱敏/)
+
+  const toolInput = sanitizeTranscriptText(
+    JSON.stringify({ headers: [{ name: 'x-api-key', value: 'TOOL_INPUT_SECRET' }] }),
+  )
+  assert.equal(toolInput.text.includes('TOOL_INPUT_SECRET'), false)
+  assert.match(toolInput.text, /凭据已脱敏/)
+  const toolOutput = sanitizeTranscriptText(
+    JSON.stringify({ args: { name: '--token', value: 'TOOL_OUTPUT_SECRET' } }),
+  )
+  assert.equal(toolOutput.text.includes('TOOL_OUTPUT_SECRET'), false)
+  assert.match(toolOutput.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript plain/fenced/prefix/escaped 片段复用结构化 pair 脱敏', () => {
+  const fenced = '```json\n' + JSON.stringify({ headers: [{ name: 'x-api-key', value: 'FENCED_PAIR_SECRET' }] }) + '\n```'
+  const prefixed = 'payload = ' + JSON.stringify({ headers: [{ name: 'x-api-key', value: 'PREFIX_PAIR_SECRET' }] })
+  const escapedPair =
+    'payload = ' +
+    JSON.stringify(JSON.stringify({ headers: [{ name: 'x-api-key', value: 'ESC_PAIR_SECRET' }] }))
+  const escapedQuery =
+    'payload = ' +
+    JSON.stringify(JSON.stringify({ query: [['token', 'ESC_QUERY_SECRET']] }))
+  const cases: [string, string][] = [
+    [fenced, 'FENCED_PAIR_SECRET'],
+    [prefixed, 'PREFIX_PAIR_SECRET'],
+    [escapedPair, 'ESC_PAIR_SECRET'],
+    [escapedQuery, 'ESC_QUERY_SECRET'],
+    [JSON.stringify({ query: [['token', 'ARRAY_PAIR_SECRET']] }), 'ARRAY_PAIR_SECRET'],
+    [JSON.stringify({ headers: [['x-api-key', 'ARRAY_HEADER_SECRET']] }), 'ARRAY_HEADER_SECRET'],
+    [JSON.stringify({ headers: [{ name: 'x-api-key', content: 'CONTENT_SECRET' }] }), 'CONTENT_SECRET'],
+    [JSON.stringify({ headers: [{ name: 'x-api-key', default: 'DEFAULT_SECRET' }] }), 'DEFAULT_SECRET'],
+  ]
+  for (const [raw, secret] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 不得泄漏`)
+    assert.match(res.text, /凭据已脱敏|命令已脱敏|环境变量已脱敏/)
+  }
+
+  const benign = sanitizeTranscriptText(JSON.stringify({ name: 'color', value: 'red' }))
+  assert.equal(benign.text.includes('"name":"color"'), true)
+  assert.equal(benign.text.includes('"value":"red"'), true)
+  const flat = sanitizeTranscriptText(JSON.stringify({ args: ['--api-key', 'FLAT_KEEP_SECRET'] }))
+  assert.equal(flat.text.includes('FLAT_KEEP_SECRET'), false)
+  assert.match(flat.text, /凭据已脱敏/)
+
+  const toolInput = 'input = ' + JSON.stringify(JSON.stringify({ headers: [{ name: 'x-api-key', value: 'TOOL_ESC_INPUT_SECRET' }] }))
+  const toolOutput = 'output = ' + JSON.stringify(JSON.stringify({ args: { name: '--token', value: 'TOOL_ESC_OUTPUT_SECRET' } }))
+  for (const [raw, secret] of [
+    [toolInput, 'TOOL_ESC_INPUT_SECRET'],
+    [toolOutput, 'TOOL_ESC_OUTPUT_SECRET'],
+  ] as [string, string][]) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false)
+    assert.match(res.text, /凭据已脱敏/)
+  }
+})
+
+test('#41 worker transcript 数组 pair 大写敏感/env key 与占位符不跳过、良性大写不误伤', () => {
+  const placeholderKey = '{{' + 'PASSWORD' + '_KEY' + '}}'
+  const direct: [string, string][] = [
+    [JSON.stringify({ args: ['API_KEY', 'UPPER_API_SECRET'] }), 'UPPER_API_SECRET'],
+    [JSON.stringify(['PGPASSWORD', 'UPPER_PG_SECRET']), 'UPPER_PG_SECRET'],
+    [JSON.stringify(['TOKEN', 'UPPER_TOKEN_SECRET']), 'UPPER_TOKEN_SECRET'],
+    [JSON.stringify(['X-API-KEY', 'UPPER_X_SECRET']), 'UPPER_X_SECRET'],
+    [JSON.stringify({ args: [placeholderKey, 'UPPER_PLACEHOLDER_SECRET'] }), 'UPPER_PLACEHOLDER_SECRET'],
+    [JSON.stringify({ args: [['API_KEY', 'NESTED_UPPER_SECRET']] }), 'NESTED_UPPER_SECRET'],
+    [JSON.stringify({ args: ['api_key', 'LOWER_API_SECRET'] }), 'LOWER_API_SECRET'],
+    [JSON.stringify({ args: ['token', 'LOWER_TOKEN_SECRET'] }), 'LOWER_TOKEN_SECRET'],
+  ]
+  for (const [raw, secret] of direct) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 不得泄漏`)
+    assert.match(res.text, /凭据已脱敏|环境变量已脱敏|命令已脱敏/)
+  }
+
+  const fenced = '```json\n' + JSON.stringify({ args: ['API_KEY', 'FENCED_UPPER_SECRET'] }) + '\n```'
+  const prefixed = 'payload = ' + JSON.stringify({ args: ['TOKEN', 'PREFIX_UPPER_SECRET'] })
+  const escaped = 'payload = ' + JSON.stringify(JSON.stringify({ args: ['X-API-KEY', 'ESC_UPPER_SECRET'] }))
+  const toolInput = 'input = ' + JSON.stringify(JSON.stringify({ args: ['PGPASSWORD', 'TOOL_UPPER_INPUT_SECRET'] }))
+  const toolOutput = 'output = ' + JSON.stringify(JSON.stringify({ args: ['DATABASE_URL', 'TOOL_UPPER_OUTPUT_SECRET'] }))
+  for (const [raw, secret] of [
+    [fenced, 'FENCED_UPPER_SECRET'],
+    [prefixed, 'PREFIX_UPPER_SECRET'],
+    [escaped, 'ESC_UPPER_SECRET'],
+    [toolInput, 'TOOL_UPPER_INPUT_SECRET'],
+    [toolOutput, 'TOOL_UPPER_OUTPUT_SECRET'],
+  ] as [string, string][]) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false)
+    assert.match(res.text, /凭据已脱敏|环境变量已脱敏/)
+  }
+
+  const benignUpper = sanitizeTranscriptText(JSON.stringify({ args: ['INFO', 'VALUE'] }))
+  assert.equal(benignUpper.text.includes('INFO'), true)
+  assert.equal(benignUpper.text.includes('VALUE'), true)
+  const benignFoo = sanitizeTranscriptText(JSON.stringify({ args: ['FOO', 'BAR'] }))
+  assert.equal(benignFoo.text.includes('FOO'), true)
+  assert.equal(benignFoo.text.includes('BAR'), true)
+  const benignName = sanitizeTranscriptText(JSON.stringify({ name: 'key', value: 'Enter' }))
+  assert.equal(benignName.text.includes('"name":"key"'), true)
+  assert.equal(benignName.text.includes('"value":"Enter"'), true)
+})
+
+test('#41 worker transcript pass/auth 复合键与无分隔符大写 env/key 全路径脱敏', () => {
+  const plain: [string, string][] = [
+    ['dbpass=PLAIN_DBPASS_SECRET', 'PLAIN_DBPASS_SECRET'],
+    ['pgpass: PLAIN_PGPASS_SECRET', 'PLAIN_PGPASS_SECRET'],
+    ['--dbpass FLAG_DBPASS_SECRET', 'FLAG_DBPASS_SECRET'],
+    ['--pgpass FLAG_PGPASS_SECRET', 'FLAG_PGPASS_SECRET'],
+    ['myauth=PLAIN_MYAUTH_SECRET', 'PLAIN_MYAUTH_SECRET'],
+    ['--myauth FLAG_MYAUTH_SECRET', 'FLAG_MYAUTH_SECRET'],
+    ['DBPASS=UPPER_DBPASS_SECRET', 'UPPER_DBPASS_SECRET'],
+    ['PGPASS=UPPER_PGPASS_SECRET', 'UPPER_PGPASS_SECRET'],
+    ['DATABASEURL=UPPER_DATABASEURL_SECRET', 'UPPER_DATABASEURL_SECRET'],
+    ['REDISURL=UPPER_REDISURL_SECRET', 'UPPER_REDISURL_SECRET'],
+    ['OPENAIKEY=UPPER_OPENAIKEY_SECRET', 'UPPER_OPENAIKEY_SECRET'],
+  ]
+  for (const [raw, secret] of plain) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 不得泄漏`)
+    assert.match(res.text, /凭据已脱敏|环境变量已脱敏/)
+  }
+
+  const structured = sanitizeTranscriptText(
+    JSON.stringify({
+      dbpass: 'OBJ_DBPASS_SECRET',
+      pgpass: 'OBJ_PGPASS_SECRET',
+      myauth: 'OBJ_MYAUTH_SECRET',
+      objectPair: { name: 'dbpass', value: 'PAIR_DBPASS_SECRET' },
+      flagPair: { name: '--pgpass', content: 'PAIR_PGPASS_SECRET' },
+      authPair: { name: 'myauth', default: 'PAIR_MYAUTH_SECRET' },
+      arrayPair: { args: [['DBPASS', 'ARR_DBPASS_SECRET']] },
+      upperPairs: {
+        args: [
+          ['PGPASS', 'ARR_PGPASS_SECRET'],
+          ['DATABASEURL', 'ARR_DATABASEURL_SECRET'],
+          ['REDISURL', 'ARR_REDISURL_SECRET'],
+          ['OPENAIKEY', 'ARR_OPENAIKEY_SECRET'],
+        ],
+      },
+    }),
+  )
+  for (const secret of [
+    'OBJ_DBPASS_SECRET',
+    'OBJ_PGPASS_SECRET',
+    'OBJ_MYAUTH_SECRET',
+    'PAIR_DBPASS_SECRET',
+    'PAIR_PGPASS_SECRET',
+    'PAIR_MYAUTH_SECRET',
+    'ARR_DBPASS_SECRET',
+    'ARR_PGPASS_SECRET',
+    'ARR_DATABASEURL_SECRET',
+    'ARR_REDISURL_SECRET',
+    'ARR_OPENAIKEY_SECRET',
+  ]) {
+    assert.equal(structured.text.includes(secret), false, `${secret} 不得泄漏`)
+  }
+
+  const fenced = '```json\n' + JSON.stringify({ args: [['DBPASS', 'FENCED_DBPASS_SECRET']] }) + '\n```'
+  const prefixed = 'payload = ' + JSON.stringify({ args: [['DATABASEURL', 'PREFIX_DATABASEURL_SECRET']] })
+  const escaped = 'payload = ' + JSON.stringify(JSON.stringify({ args: [['REDISURL', 'ESC_REDISURL_SECRET']] }))
+  const toolInput = 'input = ' + JSON.stringify(JSON.stringify({ args: [['OPENAIKEY', 'TOOL_OPENAIKEY_INPUT_SECRET']] }))
+  const toolOutput = 'output = ' + JSON.stringify(JSON.stringify({ args: [['PGPASS', 'TOOL_PGPASS_OUTPUT_SECRET']] }))
+  for (const [raw, secret] of [
+    [fenced, 'FENCED_DBPASS_SECRET'],
+    [prefixed, 'PREFIX_DATABASEURL_SECRET'],
+    [escaped, 'ESC_REDISURL_SECRET'],
+    [toolInput, 'TOOL_OPENAIKEY_INPUT_SECRET'],
+    [toolOutput, 'TOOL_PGPASS_OUTPUT_SECRET'],
+  ] as [string, string][]) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false)
+    assert.match(res.text, /凭据已脱敏|环境变量已脱敏/)
+  }
+
+  const benign = sanitizeTranscriptText(
+    JSON.stringify({
+      compass: 'north',
+      bypass: 'route',
+      passenger: 'alice',
+      author: 'bob',
+      authoring: 'docs',
+      CONTENT_TYPE: 'application/json',
+      FOO_BAR: 'baz',
+    }),
+  )
+  for (const keep of ['"compass":"north"', '"bypass":"route"', '"passenger":"alice"', '"author":"bob"', '"authoring":"docs"', '"CONTENT_TYPE":"application/json"', '"FOO_BAR":"baz"']) {
+    assert.equal(benign.text.includes(keep), true, `${keep} 不应误脱敏`)
+  }
+  const benignPairs = sanitizeTranscriptText(
+    JSON.stringify({ args: [['COMPASS', 'north'], ['AUTHOR', 'bob'], ['CONTENT_TYPE', 'application/json'], ['FOO_BAR', 'baz']] }),
+  )
+  for (const keep of ['COMPASS', 'AUTHOR', 'CONTENT_TYPE', 'FOO_BAR', 'north', 'bob', 'application/json', 'baz']) {
+    assert.equal(benignPairs.text.includes(keep), true, `${keep} 不应误脱敏`)
+  }
+  const benignName = sanitizeTranscriptText(JSON.stringify({ name: 'key', value: 'Enter' }))
+  assert.equal(benignName.text.includes('"name":"key"'), true)
+  assert.equal(benignName.text.includes('"value":"Enter"'), true)
+})
+
+test('#41 worker transcript 转义 JSON 字符串敏感键与 env 容器非字符串原始值脱敏', () => {
+  const escapedCred = sanitizeTranscriptText('payload = "{\\"token\\":\\"ESCAPED_CRED_SECRET\\"}"')
+  assert.equal(escapedCred.text.includes('ESCAPED_CRED_SECRET'), false)
+  assert.match(escapedCred.text, /凭据已脱敏/)
+  const escapedEnv = sanitizeTranscriptText('payload = "{\\"PGPASSWORD\\":\\"ESCAPED_ENV_SECRET\\"}"')
+  assert.equal(escapedEnv.text.includes('ESCAPED_ENV_SECRET'), false)
+  assert.match(escapedEnv.text, /凭据已脱敏|环境变量已脱敏/)
+
+  const container = sanitizeTranscriptText(
+    JSON.stringify({ env: ['ENV_STRING_SECRET', 12345, true, null, { CUSTOM: 'ENV_NESTED_SECRET' }] }),
+  )
+  assert.equal(container.text.includes('ENV_STRING_SECRET'), false)
+  assert.equal(container.text.includes('12345'), false, 'env 容器数字也脱敏')
+  assert.equal(container.text.includes('ENV_NESTED_SECRET'), false)
+  assert.match(container.text, /\[环境变量已脱敏\]/)
+})
+
+test('#41 worker transcript 大写输出字段 allowlist 不被误当环境变量', () => {
+  const res = sanitizeTranscriptText(
+    JSON.stringify({
+      STDOUT: 'out',
+      STDERR: 'err',
+      EXIT_CODE: 0,
+      FAILED: false,
+      PASSED: 1,
+      SKIPPED: 0,
+      BRANCH: 'main',
+      COMMIT: 'abc123',
+      AUTHOR: 'me',
+      WARNINGS: [],
+      DURATION: 12,
+      DURATION_MS: 12,
+      CREATED_AT: 'now',
+      UPDATED_AT: 'now',
+      FILE_PATH: 'src/app.ts',
+      IS_ERROR: false,
+      ERROR: 'boom',
+      STATUS: 'failed',
+      MESSAGE: 'ok',
+      OUTPUT: 'visible',
+    }),
+  )
+  for (const key of [
+    'STDOUT',
+    'STDERR',
+    'EXIT_CODE',
+    'FAILED',
+    'PASSED',
+    'SKIPPED',
+    'BRANCH',
+    'COMMIT',
+    'AUTHOR',
+    'WARNINGS',
+    'DURATION',
+    'DURATION_MS',
+    'CREATED_AT',
+    'UPDATED_AT',
+    'FILE_PATH',
+    'IS_ERROR',
+    'ERROR',
+    'STATUS',
+    'MESSAGE',
+    'OUTPUT',
+  ]) {
+    assert.equal(res.text.includes(`"${key}":"[环境变量已脱敏]"`), false, `${key} 不得按环境变量脱敏`)
+    assert.equal(res.text.includes(`"${key}":`), true, `${key} 键保留`)
+  }
+})
+
+test('#41 worker transcript plain 同行多赋值/URL query 凭据不被非敏感项吞掉', () => {
+  const cases: [string, string[], string[]][] = [
+    ['status=ok token=QUERY_SECRET', ['QUERY_SECRET'], ['status=ok', 'token=']],
+    ['a=1 token=SECOND_SECRET', ['SECOND_SECRET'], ['a=1', 'token=']],
+    ['a=1 api_key=API_QUERY_SECRET', ['API_QUERY_SECRET'], ['a=1', 'api_key=']],
+    ['https://example.com/?token=URL_QUERY_SECRET', ['URL_QUERY_SECRET'], ['https://example.com/', 'token=']],
+    ['https://api.example.com/v1?api_key={{PASSWORD_yorq2cvb}}', ['{{PASSWORD_yorq2cvb}}'], ['api.example.com', 'api_key=']],
+    ['a=1&URL_EMPTY_REDIS=hunter2', ['hunter2'], ['a=1&', 'URL_EMPTY_REDIS=']],
+    ['user=alice URL_EMPTY_HTTPS=hunter2', ['hunter2'], ['user=alice', 'URL_EMPTY_HTTPS=']],
+  ]
+  for (const [raw, secrets, keep] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    for (const secret of secrets) assert.equal(res.text.includes(secret), false, `${secret} 不得泄露`)
+    for (const part of keep) assert.equal(res.text.includes(part), true, `${part} 不应被吞掉`)
+    assert.match(res.text, /凭据已脱敏|环境变量已脱敏/)
+  }
+  const eqFlag = sanitizeTranscriptText('run --api-key=EQ_FLAG_SECRET --verbose')
+  assert.equal(eqFlag.text.includes('EQ_FLAG_SECRET'), false)
+  assert.equal(eqFlag.text.includes('--verbose'), true, '= 形式 flag 不吞后续 --verbose')
+  assert.equal(eqFlag.text.includes(']]'), false, '不得产生多余 ]')
+  assert.match(eqFlag.text, /--api-key=\[凭据已脱敏\]/)
+})
+
+test('#41 worker transcript 任意位置转义 JSON 敏感键脱敏', () => {
+  const cases = [
+    'log={\\"command\\":[\\"bash\\",\\"-c\\",\\"echo ESCAPED_CMD_SECRET\\"]}',
+    'log={\\"PGPASSWORD\\":\\"ESCAPED_ENV_SECRET\\"}',
+    'body={\\"token\\":\\"UNQUOTED_ESCAPED_SECRET\\"}',
+    'payload = "prefix {\\"token\\":\\"PREFIX_SECRET\\"}"',
+    'payload = "\\"token\\":\\"QUOTED_PAYLOAD_SECRET\\""',
+    '{\\"token\\":\\"ONLY_OBJECT_SECRET\\"}',
+  ]
+  const secrets = [
+    'ESCAPED_CMD_SECRET',
+    'ESCAPED_ENV_SECRET',
+    'UNQUOTED_ESCAPED_SECRET',
+    'PREFIX_SECRET',
+    'QUOTED_PAYLOAD_SECRET',
+    'ONLY_OBJECT_SECRET',
+  ]
+  for (let index = 0; index < cases.length; index += 1) {
+    const res = sanitizeTranscriptText(cases[index]!)
+    assert.equal(res.text.includes(secrets[index]!), false, `${secrets[index]} 不应泄露`)
+    assert.match(res.text, /命令已脱敏|凭据已脱敏|环境变量已脱敏/)
+  }
+})
+
+test('#41 worker transcript 双层转义 JSON 敏感键脱敏且不产生乱码', () => {
+  const raw = String.raw`\\\"token\\\":\\\"DOUBLE_ESCAPED_SECRET\\\"`
+  const res = sanitizeTranscriptText(raw)
+  assert.equal(res.text.includes('DOUBLE_ESCAPED_SECRET'), false, '双层转义敏感值不得泄露')
+  assert.match(res.text, /凭据已脱敏/)
+  assert.equal(res.text.includes(']]'), false)
+  assert.equal(res.text.includes(String.raw`\\\"token\\\"`), true, '保留双层转义键风格')
+})
+
+test('#41 worker transcript 敏感键未引号值吸收空格/等号尾部且不在 prose 误配 flag', () => {
+  const spaced = sanitizeTranscriptText('token: abc def')
+  assert.equal(spaced.text.includes('abc'), false)
+  assert.equal(spaced.text.includes('def'), false)
+  assert.match(spaced.text, /token: \[凭据已脱敏\]$/)
+  const equals = sanitizeTranscriptText('token: abc=def')
+  assert.equal(equals.text.includes('abc'), false)
+  assert.equal(equals.text.includes('=def'), false)
+  assert.match(equals.text, /token: \[凭据已脱敏\]$/)
+
+  const prose = sanitizeTranscriptText('He said "--api-key" is required')
+  assert.equal(prose.text, 'He said "--api-key" is required', '普通 prose 不自动把后词当 flag 值')
+  const missing = sanitizeTranscriptText('run --api-key -v')
+  assert.equal(missing.text, 'run --api-key -v', '下一个 flag 不得被当作值')
+})
+
+test('#41 worker transcript env 容器键收窄、分类顺序与 environment 字符串保留', () => {
+  const cases: [string, string][] = [
+    [JSON.stringify({ CUSTOM_ENV: 'CUSTOM_ENV_SECRET' }), 'CUSTOM_ENV_SECRET'],
+    [JSON.stringify({ NODE_ENV: 'production' }), 'production'],
+    [JSON.stringify({ env: 'ENV_STRING_SECRET' }), 'ENV_STRING_SECRET'],
+    [JSON.stringify({ ENV_TOKEN: 'ENV_TOKEN_SECRET' }), 'ENV_TOKEN_SECRET'],
+    [JSON.stringify({ MY_ENV_SECRET: 'MY_ENV_SECRET_VALUE' }), 'MY_ENV_SECRET_VALUE'],
+    [JSON.stringify({ env_token: 'LOWER_ENV_TOKEN_SECRET' }), 'LOWER_ENV_TOKEN_SECRET'],
+    ['ENV_TOKEN: PLAIN_ENV_TOKEN_VALUE', 'PLAIN_ENV_TOKEN_VALUE'],
+    ['MY_ENV_SECRET: PLAIN_MY_ENV_SECRET', 'PLAIN_MY_ENV_SECRET'],
+    ['env_token=PLAIN_ENV_TOKEN_EQ', 'PLAIN_ENV_TOKEN_EQ'],
+    ['env: "PLAIN_ENV_COLON"', 'PLAIN_ENV_COLON'],
+    ['```json\n{"CUSTOM_ENV":"FENCED_CUSTOM_ENV_SECRET","environment":"production"}\n```', 'FENCED_CUSTOM_ENV_SECRET'],
+  ]
+  for (const [raw, secret] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 必须脱敏`)
+    assert.match(res.text, /环境变量已脱敏|凭据已脱敏/)
+  }
+  const fenced = sanitizeTranscriptText('```json\n{"CUSTOM_ENV":"FENCED_CUSTOM_ENV_SECRET","environment":"production"}\n```')
+  assert.match(fenced.text, /"environment":"production"/)
+
+  const preserved = sanitizeTranscriptText(
+    JSON.stringify({ environment: 'production', ERROR: 'boom', STATUS: 'failed' }),
+  )
+  assert.equal(preserved.text.includes('"environment":"production"'), true)
+  assert.equal(preserved.text.includes('"ERROR":"boom"'), true)
+  assert.equal(preserved.text.includes('"STATUS":"failed"'), true)
+
+  const containers = sanitizeTranscriptText(
+    JSON.stringify({ env: { FOO: 'ENV_OBJ_SECRET' }, environment: { BAR: 'ENV_NESTED_SECRET' } }),
+  )
+  assert.equal(containers.text.includes('ENV_OBJ_SECRET'), false)
+  assert.equal(containers.text.includes('ENV_NESTED_SECRET'), false)
+})
+
+test('#41 worker transcript plain flag 引号/无引号值不吞后续参数', () => {
+  const quoted = sanitizeTranscriptText("run '--api-key' 'FLAG_Q_SECRET' --verbose")
+  assert.equal(quoted.text.includes('FLAG_Q_SECRET'), false)
+  assert.equal(quoted.text.includes('--verbose'), true)
+  assert.match(quoted.text, /--api-key/)
+  assert.equal(quoted.text.includes(']]'), false)
+  const unquoted = sanitizeTranscriptText('run --pgpassword PLAIN_FLAG_SECRET --verbose')
+  assert.equal(unquoted.text.includes('PLAIN_FLAG_SECRET'), false)
+  assert.equal(unquoted.text.includes('--verbose'), true)
+  assert.match(unquoted.text, /凭据已脱敏/)
+  assert.equal(unquoted.text.includes(']]'), false)
+})
+
+test('#41 worker transcript 敏感 flag 任意命令/包装器/&& 无条件脱敏且保留 prose 豁免', () => {
+  const commands: [string, string][] = [
+    ['mytool --api-key CUSTOM_CMD_SECRET', 'CUSTOM_CMD_SECRET'],
+    ['pip install --api-key PIP_SECRET', 'PIP_SECRET'],
+    ['pytest --api-key PYTEST_SECRET', 'PYTEST_SECRET'],
+    ['java -jar app.jar --api-key JAVA_SECRET', 'JAVA_SECRET'],
+    ['ruby script.rb --api-key RUBY_SECRET', 'RUBY_SECRET'],
+  ]
+  for (const [raw, secret] of commands) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 必须脱敏`)
+    assert.match(res.text, /凭据已脱敏/)
+  }
+  const wrappers = ['sudo', 'timeout 5', 'xargs', 'env', 'nohup', 'nice', 'watch', 'command']
+  for (let index = 0; index < wrappers.length; index += 1) {
+    const secret = `WRAPPER_${index}_SECRET`
+    const res = sanitizeTranscriptText(`${wrappers[index]} --api-key ${secret}`)
+    assert.equal(res.text.includes(secret), false, `${wrappers[index]} 包装器后的 secret 必须脱敏`)
+    assert.match(res.text, /凭据已脱敏/)
+  }
+  const chained: [string, string][] = [
+    ['foo && --api-key CHAIN_AND_SECRET', 'CHAIN_AND_SECRET'],
+    ['foo & --api-key CHAIN_AMP_SECRET', 'CHAIN_AMP_SECRET'],
+    ['foo &--api-key CHAIN_AMP2_SECRET', 'CHAIN_AMP2_SECRET'],
+  ]
+  for (const [raw, secret] of chained) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 必须脱敏`)
+    assert.match(res.text, /凭据已脱敏/)
+  }
+  const quoted = sanitizeTranscriptText('mytool "--api-key" QUOTED_CMD_SECRET --verbose')
+  assert.equal(quoted.text.includes('QUOTED_CMD_SECRET'), false)
+  assert.equal(quoted.text.includes('--verbose'), true)
+  assert.match(quoted.text, /凭据已脱敏/)
+  const verbose = sanitizeTranscriptText('mytool --api-key VERBOSE_FLAG_SECRET --verbose')
+  assert.equal(verbose.text.includes('VERBOSE_FLAG_SECRET'), false)
+  assert.equal(verbose.text.includes('--verbose'), true)
+
+  const prose = sanitizeTranscriptText('He said "--api-key" is required')
+  assert.equal(prose.text, 'He said "--api-key" is required')
+  const proseSecret = sanitizeTranscriptText('He said "--api-key" SECRET_IN_PROSE')
+  assert.equal(proseSecret.text.includes('SECRET_IN_PROSE'), false, 'prose 中看似密钥的 token 仍须脱敏')
+  assert.match(proseSecret.text, /凭据已脱敏/)
+  const stopword = sanitizeTranscriptText('mytool --api-key is required')
+  assert.equal(stopword.text, 'mytool --api-key is required')
+  const quotedStopword = sanitizeTranscriptText('mytool "--api-key" is required')
+  assert.equal(quotedStopword.text, 'mytool "--api-key" is required')
+  const dash = sanitizeTranscriptText('run --api-key -v')
+  assert.equal(dash.text, 'run --api-key -v')
+})
+
+test('#41 worker transcript tokens 白名单仅数字/数字数组生效', () => {
+  const numericJson = sanitizeTranscriptText(JSON.stringify({ tokens: 100 }))
+  assert.equal(numericJson.text.includes('"tokens":100'), true)
+  const numericArray = sanitizeTranscriptText(JSON.stringify({ tokens: [100, 200] }))
+  assert.equal(numericArray.text.includes('"tokens":[100,200]'), true)
+  const numericPlain = sanitizeTranscriptText('tokens=100')
+  assert.equal(numericPlain.text.includes('tokens=100'), true)
+  const numericPlainArray = sanitizeTranscriptText('tokens=[100,200]')
+  assert.equal(numericPlainArray.text.includes('tokens=[100,200]'), true)
+
+  const cases: [string, string][] = [
+    [JSON.stringify({ tokens: 'TOKEN_STR_SECRET' }), 'TOKEN_STR_SECRET'],
+    [JSON.stringify({ tokens: ['TOKEN_ARR_SECRET'] }), 'TOKEN_ARR_SECRET'],
+    [JSON.stringify({ tokens: { access: 'TOKEN_OBJ_SECRET' } }), 'TOKEN_OBJ_SECRET'],
+    ['tokens=TOKEN_EQ_SECRET', 'TOKEN_EQ_SECRET'],
+    ['tokens: TOKEN_COLON_SECRET', 'TOKEN_COLON_SECRET'],
+    ['tokens=["TOKEN_PLAIN_ARR_SECRET"]', 'TOKEN_PLAIN_ARR_SECRET'],
+  ]
+  for (const [raw, secret] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 必须脱敏`)
+    assert.match(res.text, /凭据已脱敏/)
+    assert.equal(res.text.includes('tokens'), true, 'tokens 键名保留')
+  }
+})
+
+test('#41 worker transcript env 容器别名与含 _env 小写键脱敏', () => {
+  const cases: [string, string][] = [
+    [JSON.stringify({ environmentVariables: { FOO: 'ALIAS_ENV_SECRET' } }), 'ALIAS_ENV_SECRET'],
+    [JSON.stringify({ environment_variables: { FOO: 'ALIAS_SNAKE_SECRET' } }), 'ALIAS_SNAKE_SECRET'],
+    [JSON.stringify({ environmentVars: { FOO: 'ALIAS_VARS_SECRET' } }), 'ALIAS_VARS_SECRET'],
+    ['environmentVariables: {FOO: "ALIAS_PLAIN_SECRET"}', 'ALIAS_PLAIN_SECRET'],
+    [JSON.stringify({ custom_env: 'CUSTOM_ENV_SECRET' }), 'CUSTOM_ENV_SECRET'],
+    [JSON.stringify({ app_env: 'APP_ENV_SECRET' }), 'APP_ENV_SECRET'],
+    ['custom_env=CUSTOM_ENV_EQ_SECRET', 'CUSTOM_ENV_EQ_SECRET'],
+    ['app_env: "APP_ENV_COLON_SECRET"', 'APP_ENV_COLON_SECRET'],
+  ]
+  for (const [raw, secret] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes(secret), false, `${secret} 必须脱敏`)
+    assert.match(res.text, /环境变量已脱敏|凭据已脱敏/)
+  }
+  const keepJson = sanitizeTranscriptText(JSON.stringify({ environment: 'production' }))
+  assert.equal(keepJson.text.includes('"environment":"production"'), true)
+  const keepPlain = sanitizeTranscriptText('environment: "production"')
+  assert.equal(keepPlain.text.includes('environment: "production"'), true)
+})
+
+test('#41 worker transcript absorbSensitive 在明显 key=value/flag 边界停止', () => {
+  const status = sanitizeTranscriptText('token=SECRET status=ok')
+  assert.equal(status.text.includes('SECRET'), false)
+  assert.equal(status.text.includes('status=ok'), true)
+  assert.match(status.text, /凭据已脱敏/)
+
+  const flag = sanitizeTranscriptText('token: abc --verbose')
+  assert.equal(flag.text.includes('abc'), false)
+  assert.equal(flag.text.includes('--verbose'), true)
+  assert.match(flag.text, /凭据已脱敏/)
+
+  const mixed = sanitizeTranscriptText('token: abc def status=ok --verbose')
+  assert.equal(mixed.text.includes('abc'), false)
+  assert.equal(mixed.text.includes('def'), false)
+  assert.equal(mixed.text.includes('status=ok'), true)
+  assert.equal(mixed.text.includes('--verbose'), true)
+
+  const spacedSecret = sanitizeTranscriptText('token: abc def')
+  assert.equal(spacedSecret.text.includes('abc'), false)
+  assert.equal(spacedSecret.text.includes('def'), false)
+  assert.match(spacedSecret.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript stopword 只按完整 token 豁免，前缀停用词不得漏密钥', () => {
+  const secretTokens = [
+    'my_secret',
+    'my-secret',
+    'my123',
+    'is_secret',
+    'no_secret',
+    'in_prod',
+    'the_key',
+    'all_access',
+    'can_do',
+    'a_secret',
+    'a123456',
+    'is_very_secret',
+  ]
+  for (const token of secretTokens) {
+    const res = sanitizeTranscriptText(`mytool --api-key ${token}`)
+    assert.equal(res.text.includes(token), false, `${token} 必须整体脱敏`)
+    assert.match(res.text, /凭据已脱敏/)
+  }
+  const quoted = sanitizeTranscriptText('mytool "--api-key" my_secret')
+  assert.equal(quoted.text.includes('my_secret'), false)
+  assert.match(quoted.text, /凭据已脱敏/)
+  const afterVerbose = sanitizeTranscriptText('run --verbose --name foo --token AFTER_VERBOSE_SECRET')
+  assert.equal(afterVerbose.text.includes('AFTER_VERBOSE_SECRET'), false)
+  assert.match(afterVerbose.text, /凭据已脱敏/)
+
+  for (const word of ['my', 'is', 'no', 'all']) {
+    const res = sanitizeTranscriptText(`mytool --api-key ${word}`)
+    assert.equal(res.text, `mytool --api-key ${word}`, `精确停用词 ${word} 才豁免`)
+  }
+})
+
+test('#41 worker transcript prose 豁免收紧不误吞 option、say 的 secret 必脱敏', () => {
+  const prose = sanitizeTranscriptText('the --api-key option is required')
+  assert.equal(prose.text, 'the --api-key option is required', 'prose 中 option 不应被当作值脱敏')
+  const said = sanitizeTranscriptText('He said "--api-key" is required')
+  assert.equal(said.text, 'He said "--api-key" is required')
+  const say = sanitizeTranscriptText('say "--api-key" SECRET')
+  assert.equal(say.text.includes('SECRET'), false, 'say 后的 secret 不得漏')
+  assert.match(say.text, /凭据已脱敏/)
+})
+
+test('#41 worker transcript env 内嵌数字 tokens 必须先按环境变量脱敏', () => {
+  for (const raw of [
+    JSON.stringify({ env: { tokens: 12345 } }),
+    JSON.stringify({ environment: { tokens: 12345 } }),
+    JSON.stringify({ env: { tokens: [100, 200] } }),
+  ]) {
+    const res = sanitizeTranscriptText(raw)
+    assert.equal(res.text.includes('12345'), false)
+    assert.equal(res.text.includes('[100,200]'), false)
+    assert.match(res.text, /环境变量已脱敏/)
+  }
+  const topLevel = sanitizeTranscriptText(JSON.stringify({ tokens: 12345 }))
+  assert.equal(topLevel.text.includes('"tokens":12345'), true)
+})
+
+test('#41 worker transcript 敏感值含 = & , ; URL/冒号 时不残留后缀明文', () => {
+  const cases: [string, string[]][] = [
+    ['mytool --api-key SECRET=foo', ['SECRET', '=foo']],
+    ['mytool --api-key SECRET&foo=bar', ['SECRET', 'foo=bar']],
+    ['mytool --api-key SECRET,foo=bar', ['SECRET', 'foo=bar']],
+    ['mytool --api-key SECRET;foo=bar', ['SECRET', 'foo=bar']],
+    ['token: abc def:ghi', ['abc', 'def:ghi']],
+    ['token: abc https://x/y', ['abc', 'https://x/y']],
+    ['token: SECRET foo=bar', ['SECRET', 'foo=bar']],
+  ]
+  for (const [raw, residuals] of cases) {
+    const res = sanitizeTranscriptText(raw)
+    for (const residual of residuals) {
+      assert.equal(res.text.includes(residual), false, `${residual} 不得残留`)
+    }
+    assert.match(res.text, /凭据已脱敏/)
+  }
+  const verbose = sanitizeTranscriptText('mytool --api-key SECRET=foo --verbose')
+  assert.equal(verbose.text.includes('SECRET=foo'), false)
+  assert.equal(verbose.text.includes('--verbose'), true)
+})
+
+test('#41 worker transcript environmentName/environment_id/environmentId 配置字段保留', () => {
+  const payload = {
+    environmentName: 'production',
+    environment_id: 'prod-1',
+    environmentId: 'prod-2',
+    environment: 'production',
+  }
+  const res = sanitizeTranscriptText(JSON.stringify(payload))
+  for (const keep of [
+    '"environmentName":"production"',
+    '"environment_id":"prod-1"',
+    '"environmentId":"prod-2"',
+    '"environment":"production"',
+  ]) {
+    assert.equal(res.text.includes(keep), true, `${keep} 配置字段不应过度脱敏`)
+  }
+  const plain = sanitizeTranscriptText('environmentName=production environment_id=prod-1 environmentId=prod-2')
+  assert.equal(plain.text.includes('environmentName=production'), true)
+  assert.equal(plain.text.includes('environment_id=prod-1'), true)
+  assert.equal(plain.text.includes('environmentId=prod-2'), true)
+})
+
+test('#41 worker transcript 过度脱敏收窄：token 指标/secretary/environment 字符串', () => {
+  const payload = {
+    tokenCount: 3,
+    promptTokens: 10,
+    completionTokens: 5,
+    totalTokens: 15,
+    tokenizer: 'cl100k',
+    secretary: 'alice',
+    environment: 'production',
+    token: 'REAL_TOKEN',
+  }
+  const res = sanitizeTranscriptText(JSON.stringify(payload))
+  for (const keep of [
+    '"tokenCount":3',
+    '"promptTokens":10',
+    '"completionTokens":5',
+    '"totalTokens":15',
+    '"tokenizer":"cl100k"',
+    '"secretary":"alice"',
+    '"environment":"production"',
+  ]) {
+    assert.equal(res.text.includes(keep), true, `${keep} 不应被误脱敏`)
+  }
+  assert.equal(res.text.includes('REAL_TOKEN'), false)
+  assert.match(res.text, /凭据已脱敏/)
+
+  const plain = sanitizeTranscriptText('tokenCount=3 token=PLAIN_REAL_TOKEN')
+  assert.equal(plain.text.includes('tokenCount=3'), true)
+  assert.equal(plain.text.includes('PLAIN_REAL_TOKEN'), false)
+
+  const tokensPlain = sanitizeTranscriptText('tokens=100 token=REAL_TOKEN')
+  assert.equal(tokensPlain.text.includes('tokens=100'), true, 'tokens 纯复数指标保留')
+  assert.equal(tokensPlain.text.includes('REAL_TOKEN'), false)
+  const tokensJson = sanitizeTranscriptText(JSON.stringify({ tokens: 100, token: 'JSON_REAL_TOKEN' }))
+  assert.equal(tokensJson.text.includes('"tokens":100'), true)
+  assert.equal(tokensJson.text.includes('JSON_REAL_TOKEN'), false)
+})
+
+test('#41 worker transcript 块级脱敏覆盖 JSON 内嵌 command/路径/Token/KEY= 与 tool-result isError 截断', async () => {
+  const longResult = 'FAIL ' + 'z'.repeat(2000)
+  const { worker, port } = await mountChatRuntime({
+    workerReadExecFile: async () => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        ok: true,
+        result: {
+          transcript: {
+            messages: [
+              {
+                id: 'msg-tool',
+                timestamp: 1_700_000_000_000,
+                role: 'assistant',
+                blocks: [
+                  {
+                    type: 'tool-call',
+                    name: 'bash',
+                    input: JSON.stringify({
+                      command: "rm -rf /Users/alice/private/repo && echo 'hi'",
+                      token: 'sk-inline-token-secret-123456',
+                      OPENAI_API_KEY: 'KEY_INPUT_SECRET',
+                      cwd: '/Users/alice/private/repo',
+                    }),
+                  },
+                  {
+                    type: 'tool-result',
+                    output: JSON.stringify({
+                      ERROR: 'boom',
+                      STATUS: 'failed',
+                      output: longResult,
+                      path: '/Users/alice/private/repo/out.log',
+                      db_token: 'DB_RESULT_SECRET',
+                    }),
+                    isError: true,
+                  },
+                  { type: 'text', text: 'x'.repeat(5000) },
+                ],
+              },
+            ],
+            limited: false,
+            nextCursor: null,
+          },
+          status: { worker: 'working' },
+        },
+      }),
+    }),
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const response = await request(port, '/api/worker/ctx_pm/transcript?limit=10')
+    assert.equal(response.status, 200)
+    const body = response.json() as {
+      entries: { kind: string; text?: string; label?: string; timestamp?: string; isError?: boolean }[]
+      truncated: boolean
+    }
+    const toolCall = body.entries.find((entry) => entry.kind === 'tool' && !entry.isError)!
+    const toolResult = body.entries.find((entry) => entry.kind === 'tool' && entry.isError)!
+    const message = body.entries.find((entry) => entry.kind === 'message')!
+    assert.ok(toolCall && toolResult && message)
+    assert.equal(toolCall.timestamp, '1700000000000', 'epoch ms timestamp 保留为可解析字符串')
+    assert.equal(toolCall.label?.includes('sk-inline-token-secret'), false)
+    assert.equal(toolCall.label?.includes('KEY_INPUT_SECRET'), false)
+    assert.equal(toolCall.label?.includes('/Users/'), false)
+    assert.equal(toolCall.label?.includes('rm -rf'), false, 'JSON 内嵌 command 已脱敏')
+    assert.match(toolCall.label ?? '', /命令已脱敏/)
+    assert.equal(toolResult.isError, true, 'tool-result 的 isError 透传到手机端')
+    assert.equal(toolResult.label?.includes('DB_RESULT_SECRET'), false)
+    assert.equal(toolResult.label?.includes('/Users/'), false)
+    assert.equal(toolResult.label?.includes('[环境变量已脱敏]'), false, '普通 tool-result JSON 不应被环境变量规则整段替换')
+    assert.match(toolResult.label ?? '', /"ERROR":"boom"/, 'ERROR 大写键值保留')
+    assert.match(toolResult.label ?? '', /"STATUS":"failed"/, 'STATUS 大写键值保留')
+    assert.ok((toolResult.label?.length ?? 0) <= 600, 'tool-result 简洁截断，避免大段输出刷屏')
+    assert.ok((message.text?.length ?? 0) <= 4000, '单条消息上限 4000')
+    assert.equal(body.truncated, true, '块级截断/超长标记 truncated')
+  } finally {
+    await worker.deactivate()
   }
 })
 

@@ -105,16 +105,17 @@
       status: { state: 'working', active: true, elapsedMs: 4 * MINUTE + 38000, agent: 'codex', model: 'gpt-5-codex' },
     }
     if (scenario === 'v090-worker-truncated') {
-      const many = Array.from({ length: 45 }, (_, index) =>
-        index % 3 === 2
-          ? { kind: 'tool', label: `[test] case ${index + 1} passed`, timestamp: `14:${String(10 + (index % 50)).padStart(2, '0')}:00` }
+      const many = Array.from({ length: 45 }, (_, index) => {
+        const stamp = new Date(NOW - (45 - index) * 20_000).toISOString()
+        return index % 3 === 2
+          ? { kind: 'tool', label: `[test] case ${index + 1} passed`, timestamp: stamp }
           : {
               kind: 'message',
               role: index % 4 === 0 ? 'user' : 'assistant',
               text: `第 ${index + 1} 条进展：继续推进卡片与 Worker 清单渲染。`,
-              timestamp: `14:${String(10 + (index % 50)).padStart(2, '0')}:00`,
-            },
-      )
+              timestamp: stamp,
+            }
+      })
       return { ...base, entries: many.slice(0, limit), truncated: many.length > limit }
     }
     const entries = [
@@ -122,22 +123,24 @@
         kind: 'message',
         role: 'assistant',
         text: '## 前端卡片组件改造\n\n已移除底部「已交付」行，开始渲染逐条 Bot 会话与真实头像。',
-        timestamp: '14:18:04',
+        timestamp: new Date(NOW - 6 * MINUTE).toISOString(),
       },
-      { kind: 'tool', label: 'rg "delivered-toggle" src/mobile', timestamp: '14:18:30' },
+      { kind: 'tool', label: 'rg · {"pattern":"delivered-toggle","path":"[本地路径]"}', timestamp: new Date(NOW - 5 * MINUTE).toISOString() },
+      { kind: 'tool', label: '[命令已脱敏]', timestamp: new Date(NOW - 5 * MINUTE + 20_000).toISOString() },
       {
         kind: 'message',
         role: 'assistant',
         text: '正在实现活跃 Bot 展开态与 Worker 逐条清单：\n\n1. 头像经 `/api/avatar/:botId` 独立加载\n2. 状态徽章与推进中呼吸动效\n3. Worker「查看 ↗」按钮热区 44px',
-        timestamp: '14:21:39',
+        timestamp: new Date(NOW - 4 * MINUTE).toISOString(),
       },
-      { kind: 'tool', label: 'npm test -- mobile-v090', timestamp: '14:22:10' },
-      { kind: 'message', role: 'user', text: '注意 390px 不能横向溢出。', timestamp: '14:23:02' },
+      { kind: 'tool', label: 'npm test -- mobile-v090', timestamp: new Date(NOW - 3 * MINUTE).toISOString() },
+      { kind: 'tool', label: 'Error: 测试断言失败（已脱敏摘要）', timestamp: new Date(NOW - 2 * MINUTE).toISOString(), isError: true },
+      { kind: 'message', role: 'user', text: '注意 390px 不能横向溢出。', timestamp: new Date(NOW - 2 * MINUTE + 30_000).toISOString() },
       {
         kind: 'message',
         role: 'assistant',
         text: '已加入 `min-width: 0` 与横向滚动容器，390px 无溢出；表格与代码块可横向滚动。',
-        timestamp: '14:23:40',
+        timestamp: new Date(NOW - 1 * MINUTE).toISOString(),
       },
     ]
     return { ...base, entries: entries.slice(0, limit), truncated: entries.length > limit }

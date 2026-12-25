@@ -1526,6 +1526,8 @@ export type WorkerTranscriptResponse = {
     text?: string
     label?: string
     timestamp?: string
+    /** Tool-result entries carry the upstream error flag so the phone can style failures. */
+    isError?: boolean
   }[]
   /** True when `limit` cut the transcript; the caller can raise `limit` (capped at 100) to expand. */
   truncated: boolean
