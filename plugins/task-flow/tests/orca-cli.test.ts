@@ -2295,6 +2295,9 @@ test('orchestrationDispatchShow 解析两种 creator 拼写，失败/超时/坏 
       if (task === 'task-flat') {
         return ok(JSON.stringify({ ok: true, result: { creatorOrcaSessionId: 'chat-pm' } }))
       }
+      if (task === 'task-with-id') {
+        return ok(JSON.stringify({ ok: true, result: { dispatch: { id: 'ctx_123', creator_orca_session_id: 'chat-exp' } } }))
+      }
       if (task === 'task-none') return ok(JSON.stringify({ ok: true, result: { dispatch: { id: 'd1' } } }))
       if (task === 'task-timeout') {
         return { stdout: '', stderr: 'Command failed: orca orchestration dispatch-show', code: 1, timedOut: true }
@@ -2306,15 +2309,76 @@ test('orchestrationDispatchShow 解析两种 creator 拼写，失败/超时/坏 
   })
   const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
 
-  assert.deepEqual(await cli.orchestrationDispatchShow('task-nested'), { ok: true, creatorOrcaSessionId: 'chat-exp' })
-  assert.deepEqual(await cli.orchestrationDispatchShow('task-flat'), { ok: true, creatorOrcaSessionId: 'chat-pm' })
-  assert.deepEqual(await cli.orchestrationDispatchShow('task-none'), { ok: true, creatorOrcaSessionId: null })
-  assert.deepEqual(await cli.orchestrationDispatchShow('task-timeout'), { ok: false, creatorOrcaSessionId: null })
-  assert.deepEqual(await cli.orchestrationDispatchShow('task-bad-json'), { ok: false, creatorOrcaSessionId: null })
-  assert.deepEqual(await cli.orchestrationDispatchShow('task-fail'), { ok: false, creatorOrcaSessionId: null })
-  assert.deepEqual(await cli.orchestrationDispatchShow(''), { ok: false, creatorOrcaSessionId: null })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-nested'), {
+    ok: true,
+    creatorOrcaSessionId: 'chat-exp',
+    dispatchId: null,
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-flat'), {
+    ok: true,
+    creatorOrcaSessionId: 'chat-pm',
+    dispatchId: null,
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-with-id'), {
+    ok: true,
+    creatorOrcaSessionId: 'chat-exp',
+    dispatchId: 'ctx_123',
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-none'), {
+    ok: true,
+    creatorOrcaSessionId: null,
+    dispatchId: 'd1',
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-timeout'), {
+    ok: false,
+    creatorOrcaSessionId: null,
+    dispatchId: null,
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-bad-json'), {
+    ok: false,
+    creatorOrcaSessionId: null,
+    dispatchId: null,
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow('task-fail'), {
+    ok: false,
+    creatorOrcaSessionId: null,
+    dispatchId: null,
+  })
+  assert.deepEqual(await cli.orchestrationDispatchShow(''), {
+    ok: false,
+    creatorOrcaSessionId: null,
+    dispatchId: null,
+  })
 
   const dispatchCall = calls.find((call) => call.args[1] === 'dispatch-show')!
   assert.deepEqual(dispatchCall.args, ['orchestration', 'dispatch-show', '--task', 'task-nested', '--json'])
   assert.equal(dispatchCall.file, '/opt/orca', 'runs the real subcommand as an argument array')
+})
+
+test('orchestrationWorkerList 经 workerOf 透传 creator 两种拼写，空白不误报（P1-1）', async () => {
+  const { execFile } = fakeExec((_file, args) => {
+    if (args[1] === 'worker-list') {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: {
+            workers: [
+              { dispatchId: 'ctx_camel', taskId: 't1', state: 'working', creatorOrcaSessionId: 'chat-exp' },
+              { dispatchId: 'ctx_snake', taskId: 't2', state: 'working', creator_orca_session_id: 'chat-pm' },
+              { dispatchId: 'ctx_blank', taskId: 't3', state: 'working', creatorOrcaSessionId: '   ' },
+              { dispatchId: 'ctx_absent', taskId: 't4', state: 'working' },
+            ],
+          },
+        }),
+      )
+    }
+    return ok('{}')
+  })
+  const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
+  const workers = await cli.orchestrationWorkerList()
+  const byId = new Map(workers.map((worker) => [worker.dispatchId, worker]))
+  assert.equal(byId.get('ctx_camel')?.creatorOrcaSessionId, 'chat-exp', 'camelCase 拼写透传')
+  assert.equal(byId.get('ctx_snake')?.creator_orca_session_id, 'chat-pm', 'snake_case 拼写透传')
+  assert.equal(byId.get('ctx_blank')?.creatorOrcaSessionId, null, '纯空白字段不属于有效 creator')
+  assert.equal(byId.get('ctx_absent')?.creatorOrcaSessionId, null, '缺字段为 null 而非 undefined')
 })

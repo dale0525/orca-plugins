@@ -1858,8 +1858,15 @@ export function buildGraph(input: GraphInput): GraphResult {
   for (const worker of input.workers ?? []) {
     const dispatchId = worker.dispatchId
     if (!dispatchId || ownerOfDispatch.has(dispatchId) || !isLiveRawWorker(worker)) continue
-    const creatorRaw =
-      worker.creatorOrcaSessionId ?? worker.creator_orca_session_id ?? creatorByDispatch[dispatchId]
+    // First trimmed non-empty candidate wins: a blank/whitespace field must neither mask the fallback
+    // map nor be treated as an owner (normalizeSessionId('') is null).
+    const creatorRaw = [
+      worker.creatorOrcaSessionId,
+      worker.creator_orca_session_id,
+      creatorByDispatch[dispatchId],
+    ]
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .find((value) => value.length > 0)
     const creator = normalizeSessionId(creatorRaw)
     if (creator && chatIndex.has(creator)) ownerOfDispatch.set(dispatchId, creator)
   }

@@ -4523,3 +4523,48 @@ test('creator 不在 chatIndex 时安全忽略，Worker 不挂到不存在的节
   assert.ok(!graph.flowNodes.some((node) => node.nodeId === 'worker:ctx_orphan'), '不在树里的 creator 不产生 Worker 节点')
   assert.ok(!graph.cards[0]!.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_orphan'))
 })
+
+test('空白 creator 字段不遮蔽 creatorByDispatch 兜底（P2-1）', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      ...base.workers.filter((worker) => worker.dispatchId !== 'ctx_exp'),
+      {
+        dispatchId: 'ctx_blank',
+        taskId: 'task-blank',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        // 行自带字段是纯空白：不得掩盖 creatorByDispatch 的权威归属。
+        creatorOrcaSessionId: '   ',
+        creator_orca_session_id: '',
+      },
+    ],
+    creatorChatByDispatch: { ctx_blank: 'chat-exp' },
+  })
+  const workerNode = graph.cards[0]!.embeddedNodes.find((node) => node.nodeId === 'worker:ctx_blank')
+  assert.equal(workerNode?.parentNodeId, 'session:chat-exp', '空白行字段回落到 creatorByDispatch')
+})
+
+test('空白 creator 字段且无兜底映射时安全忽略，不挂到不存在的节点（P2-1）', () => {
+  const base = chainInput()
+  const graph = buildGraph({
+    ...base,
+    workers: [
+      ...base.workers,
+      {
+        dispatchId: 'ctx_blank_only',
+        taskId: 'task-blank-only',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        creatorOrcaSessionId: '   ',
+      },
+    ],
+  })
+  assert.ok(
+    !graph.cards[0]!.embeddedNodes.some((node) => node.nodeId === 'worker:ctx_blank_only'),
+    '空白 creator 归一化为 null，不产生归属',
+  )
+})

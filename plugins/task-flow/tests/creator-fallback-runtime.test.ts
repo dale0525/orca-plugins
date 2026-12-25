@@ -13,7 +13,7 @@ test('resolveCreatorFallbacks 只对无 item.links 的活 Worker 查询，且跨
   const calls: string[] = []
   const fetchCreator = async (taskId: string) => {
     calls.push(taskId)
-    return { ok: true, creatorOrcaSessionId: 'chat-exp' }
+    return { ok: true, creatorOrcaSessionId: 'chat-exp', dispatchId: null }
   }
   const cache = createCreatorProbeCache()
   const workers: RawWorker[] = [
@@ -78,7 +78,7 @@ test('resolveCreatorFallbacks 命中后按 dispatchId 持久缓存（creator 不
   const calls: string[] = []
   const fetchCreator = async (taskId: string) => {
     calls.push(taskId)
-    return { ok: true, creatorOrcaSessionId: 'chat-exp' }
+    return { ok: true, creatorOrcaSessionId: 'chat-exp', dispatchId: null }
   }
   await resolveCreatorFallbacks({
     workers: [worker({ dispatchId: 'ctx_bare', taskId: 't-bare' })],
@@ -101,7 +101,7 @@ test('resolveCreatorFallbacks 命中后按 dispatchId 持久缓存（creator 不
 
 test('creator 缓存按容量上限淘汰，不会随轮询无限增长', async () => {
   const cache = createCreatorProbeCache()
-  const fetchCreator = async () => ({ ok: true, creatorOrcaSessionId: 'chat-exp' })
+  const fetchCreator = async () => ({ ok: true, creatorOrcaSessionId: 'chat-exp', dispatchId: null })
   for (let index = 0; index < 520; index += 1) {
     await resolveCreatorFallbacks({
       workers: [worker({ dispatchId: `ctx_${index}`, taskId: `t_${index}` })],
@@ -112,4 +112,79 @@ test('creator 缓存按容量上限淘汰，不会随轮询无限增长', async 
     })
   }
   assert.ok(cache.creatorChat.size <= 500, `缓存被限制在上限内（实际 ${cache.creatorChat.size}）`)
+})
+
+test('空白 creator 字段不关闭兜底探测，也不被当作 owner（P2-1）', async () => {
+  const cache = createCreatorProbeCache()
+  let calls = 0
+  const fetchCreator = async () => {
+    calls += 1
+    return { ok: true, creatorOrcaSessionId: 'chat-exp', dispatchId: null }
+  }
+  const workers = [
+    worker({ dispatchId: 'ctx_blank', taskId: 't-blank', creatorOrcaSessionId: '   ', creator_orca_session_id: '' }),
+  ]
+  const result = await resolveCreatorFallbacks({ workers, itemLinkedDispatchIds: NEVER, cache, now: 1000, fetchCreator })
+  assert.equal(calls, 1, '空白/仅空白字段仍触发一次 dispatch-show 探测')
+  assert.deepEqual(result, { ctx_blank: 'chat-exp' }, '探测结果正常生效')
+})
+
+test('dispatch-show 返回的 dispatch.id 与当前 dispatchId 不同时放弃采用（不缓存不挂接，P2-3）', async () => {
+  const cache = createCreatorProbeCache()
+  let calls = 0
+  const fetchCreator = async () => {
+    calls += 1
+    return { ok: true, creatorOrcaSessionId: 'chat-exp', dispatchId: 'ctx_other' }
+  }
+  const workers = [worker({ dispatchId: 'ctx_bare', taskId: 't-bare' })]
+  const first = await resolveCreatorFallbacks({ workers, itemLinkedDispatchIds: NEVER, cache, now: 1000, fetchCreator })
+  assert.deepEqual(first, {}, '错谱系响应不产生归属')
+  assert.equal(cache.creatorChat.has('ctx_bare'), false, '错谱系响应不写入 creator 缓存')
+  // 已进入短暂退避，避免下一轮立即重复探测错误答案。
+  const during = await resolveCreatorFallbacks({
+    workers,
+    itemLinkedDispatchIds: NEVER,
+    cache,
+    now: 1000 + 15_000,
+    fetchCreator,
+  })
+  assert.deepEqual(during, {})
+  assert.equal(calls, 1)
+})
+
+test('dispatch-show 返回的 dispatch.id 与当前 dispatchId 一致时正常采用（P2-3）', async () => {
+  const cache = createCreatorProbeCache()
+  const fetchCreator = async () => ({ ok: true, creatorOrcaSessionId: 'chat-exp', dispatchId: 'ctx_bare' })
+  const workers = [worker({ dispatchId: 'ctx_bare', taskId: 't-bare' })]
+  const result = await resolveCreatorFallbacks({ workers, itemLinkedDispatchIds: NEVER, cache, now: 1000, fetchCreator })
+  assert.deepEqual(result, { ctx_bare: 'chat-exp' })
+  assert.equal(cache.creatorChat.get('ctx_bare'), 'chat-exp')
+})
+
+test('超出总时间预算的探测留待下一轮：不阻塞刷新、不缓存、不写退避（P2-2）', async () => {
+  const cache = createCreatorProbeCache()
+  let calls = 0
+  const hanging = () =>
+    new Promise<never>(() => {
+      // 永不 resolve，模拟 CLI 挂起
+    }).finally(() => {
+      calls += 1
+    })
+  const workers = [worker({ dispatchId: 'ctx_bare', taskId: 't-bare' })]
+  const started = Date.now()
+  const result = await resolveCreatorFallbacks({
+    workers,
+    itemLinkedDispatchIds: NEVER,
+    cache,
+    now: 1000,
+    fetchCreator: hanging as unknown as () => Promise<{ ok: boolean; creatorOrcaSessionId: string | null; dispatchId: string | null }>,
+    budgetMs: 40,
+    concurrency: 1,
+  })
+  const elapsed = Date.now() - started
+  assert.deepEqual(result, {}, '挂起探测不产生归属')
+  assert.ok(elapsed < 1_000, `按总时间预算提前返回（耗时 ${elapsed}ms）`)
+  assert.equal(cache.creatorChat.has('ctx_bare'), false, '未解析结果不缓存')
+  assert.equal(cache.backoffUntil.has('ctx_bare'), false, '预算超时不写失败退避，下一轮可重试')
+  assert.equal(calls, 0, '挂起探测尚未结算')
 })

@@ -256,6 +256,13 @@ const MAX_CREATOR_CACHE = 500
 const CREATOR_BACKOFF_MS = 30_000
 /** At most this many `dispatch-show` probes run at once per refresh, so a cold start never storms. */
 const MAX_CREATOR_CONCURRENCY = 6
+/**
+ * Wall-clock budget for the whole creator-probe phase of one refresh: a slow/hung CLI must never hold
+ * the board refresh past its poll interval. Targets left unresolved retry on the next round.
+ */
+const CREATOR_PROBE_BUDGET_MS = 2_500
+/** Hard cap on how many creator probes a single refresh may start, even if each answers quickly. */
+const MAX_CREATOR_PROBES_PER_REFRESH = 24
 /** At most this many `worker-show` probes run at once in one refresh, so a cold start or a failing
  *  CLI can never fan the detail probes out into a CLI storm. */
 const MAX_WORKER_DETAIL_CONCURRENCY = 6
@@ -1719,6 +1726,12 @@ export async function resolveCreatorFallbacks(args: {
   now: number
   fetchCreator: (taskId: string) => Promise<DispatchShowResult>
   concurrency?: number
+  /** Wall-clock budget for the probe phase; targets left unresolved retry on the next round. */
+  budgetMs?: number
+  /** Hard cap on how many probes this round may start. */
+  maxProbes?: number
+  /** Monotonic clock in ms, injectable for tests; defaults to `Date.now`. */
+  clock?: () => number
 }): Promise<Record<string, string>> {
   const { workers, itemLinkedDispatchIds, cache, now, fetchCreator } = args
   const result: Record<string, string> = {}
@@ -1730,7 +1743,11 @@ export async function resolveCreatorFallbacks(args: {
     const taskId = (worker.taskId ?? '').trim()
     if (taskId.length === 0) continue
     // Forward-compat: a newer `worker-list` that already names the creator needs no CLI probe at all.
-    if (worker.creatorOrcaSessionId || worker.creator_orca_session_id) continue
+    // Only a trimmed non-empty value counts: a blank field must not mask the fallback map.
+    const inlineCreator = [worker.creatorOrcaSessionId, worker.creator_orca_session_id]
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .find((value) => value.length > 0)
+    if (inlineCreator) continue
     const cached = touchCreatorCache(cache.creatorChat, dispatchId)
     if (cached !== undefined) {
       if (cached) result[dispatchId] = cached
@@ -1739,17 +1756,40 @@ export async function resolveCreatorFallbacks(args: {
     if ((cache.backoffUntil.get(dispatchId) ?? 0) > now) continue
     targets.push(worker)
   }
-  await mapWithConcurrency(targets, args.concurrency ?? MAX_CREATOR_CONCURRENCY, async (worker) => {
+  const clock = args.clock ?? (() => Date.now())
+  const deadline = clock() + (args.budgetMs ?? CREATOR_PROBE_BUDGET_MS)
+  const batch = targets.slice(0, args.maxProbes ?? MAX_CREATOR_PROBES_PER_REFRESH)
+  const TIMED_OUT = Symbol('creator-probe-budget')
+  await mapWithConcurrency(batch, args.concurrency ?? MAX_CREATOR_CONCURRENCY, async (worker) => {
     const dispatchId = worker.dispatchId
     const taskId = (worker.taskId ?? '').trim()
-    let answer: DispatchShowResult
+    const remaining = deadline - clock()
+    if (remaining <= 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let answer: DispatchShowResult | typeof TIMED_OUT
     try {
-      answer = await fetchCreator(taskId)
+      answer = await Promise.race<DispatchShowResult | typeof TIMED_OUT>([
+        fetchCreator(taskId).catch(() => ({ ok: false, creatorOrcaSessionId: null, dispatchId: null })),
+        new Promise<typeof TIMED_OUT>((resolve) => {
+          timer = setTimeout(() => resolve(TIMED_OUT), remaining)
+        }),
+      ])
     } catch {
       // A thrown/timed-out probe must never break a board refresh; treat it as a miss to back off.
-      answer = { ok: false, creatorOrcaSessionId: null }
+      answer = { ok: false, creatorOrcaSessionId: null, dispatchId: null }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
+    // Out of budget: leave this dispatch unresolved (no cache, no backoff) so the next round retries it.
+    if (answer === TIMED_OUT) return
     if (!answer.ok) {
+      setCreatorBackoff(cache, dispatchId, now + CREATOR_BACKOFF_MS)
+      return
+    }
+    // A `dispatch-show --task` may answer with another dispatch in the same lineage: never cache or
+    // attach a creator for the wrong dispatch id.
+    const answeredId = (answer.dispatchId ?? '').trim()
+    if (answeredId && answeredId !== dispatchId) {
       setCreatorBackoff(cache, dispatchId, now + CREATOR_BACKOFF_MS)
       return
     }
