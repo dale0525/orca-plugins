@@ -35,6 +35,7 @@
   --tf-focus-line: #3b82f6;
   --tf-focus-text: #1d4ed8;
   --tf-line-static: #64748b;
+  --tf-guide-line: color-mix(in srgb, var(--tf-line-static) 36%, transparent);
   --tf-accent-button: #2563eb;
   --tf-ring: var(--orca-ring);
 
@@ -128,6 +129,7 @@ html.dark {
   --tf-accent: #4d8eff;
   --tf-accent-text: #001a42;
   --tf-focus-text: #93c5fd;
+  --tf-guide-line: color-mix(in srgb, var(--tf-line-static) 52%, transparent);
   --tf-accent-button: #70a8ff;
   --tf-working: #fbbf24;
   --tf-working-dot: #fbbf24;
@@ -3195,11 +3197,41 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
 }
 
 .bot-branch {
+  position: relative;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 0;
   border-top: 1px solid var(--tf-border);
   padding-top: 6px;
+}
+
+/* Multilevel delegation (`depth` on the participant): the first level stays flat; from the second it
+   indents and draws a soft guide line, collapsed at CAP_MOBILE so a runaway chain never overflows
+   the 390px board. `min(var(--tf-depth), 3)` mirrors the JS cap; the 44px row hot area is untouched. */
+.tf-m-depth-2 {
+  --tf-depth: 2;
+}
+
+.tf-m-depth-3 {
+  --tf-depth: 3;
+}
+
+.tf-m-depth-2,
+.tf-m-depth-3 {
+  margin-left: calc((min(var(--tf-depth), 3) - 1) * 12px);
+}
+
+.tf-m-depth-2::before,
+.tf-m-depth-3::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 0;
+  left: 0;
+  width: 1.5px;
+  background: var(--tf-guide-line);
+  pointer-events: none;
 }
 
 .bot-row {

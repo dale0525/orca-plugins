@@ -1885,6 +1885,9 @@ export function buildGraph(input: GraphInput): GraphResult {
   // as every other source (chatIndex membership, single-parent, orchestrator-never-a-child, acyclic),
   // and are inserted after bindings but before the live inbox pass so an in-window dispatch still wins.
   for (const edge of input.discoveredEdges ?? []) {
+    // `lastAsked`-sourced edges are speculative: they are applied only after the live inbox pass below,
+    // so a real in-window dispatch (or a binding) always wins and they fill a blank parent only.
+    if (edge.source === 'lastAsked') continue
     addEdge(edge.parent, edge.child)
   }
 
@@ -1908,6 +1911,14 @@ export function buildGraph(input: GraphInput): GraphResult {
     const from = normalizeSessionId(message.from_handle)
     const to = normalizeSessionId(message.to_handle)
     if (from && to) addEdge(from, to)
+  }
+
+  // `lastAsked`-derived edges come last, after every binding / dispatch / inbox edge. `addEdge`'s
+  // single-parent guard means they can only fill a chat that still has no parent; the acyclic and
+  // orchestrator-never-a-child guards keep a speculative From header from ever inverting the chain.
+  for (const edge of input.discoveredEdges ?? []) {
+    if (edge.source !== 'lastAsked') continue
+    addEdge(edge.parent, edge.child)
   }
 
   // Top-level cards are orchestrator sessions. With no orchestrator configured the board still

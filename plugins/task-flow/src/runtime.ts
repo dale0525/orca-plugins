@@ -270,6 +270,10 @@ export const STORED_DECISION_TTL_MS = 30 * 24 * 60 * 60_000
 /** Capacity / expiry bounds for the persisted multilevel downstream delegation edges. */
 export const MAX_STORED_EDGES = 300
 export const STORED_EDGE_TTL_MS = 30 * 24 * 60 * 60_000
+/** Deep inbox window swept once per process start to recover edges that scrolled out before startup. */
+export const DEEP_LIMIT = 500
+/** Consecutive full scans an edge may point at missing chats before the dirty-edge reaper drops it. */
+export const DIRTY_EDGE_MISS_LIMIT = 3
 /** One stable gentle warning shown whenever the running Orca CLI lacks `bot chats close`. */
 export const CLOSE_UNSUPPORTED_WARNING =
   '当前 Orca 版本不支持自动关闭会话（bot chats close），已降级为既有回收流程'
@@ -699,6 +703,140 @@ export function trimDiscoveredEdges(edges: readonly StoredEdge[], nowMs: number)
   return [...byKey.values()]
     .sort((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, MAX_STORED_EDGES)
+}
+
+/** `From:` header of a `lastAsked` snippet, boxed (`──── From:`) or plain. */
+const LAST_ASKED_FROM_LINE = /^(?:─+\s*)?From:/
+/** The message type is the last parenthesised lowercase token of the `From:` line, e.g. `(handoff)`. */
+const LAST_ASKED_TYPE = /\(([a-z_]+)\)[^()]*$/
+/** The sender is the structured `(orca_session_id:<id>)` token, never the human display name. */
+const LAST_ASKED_SENDER = /\(\s*orca_session_id:([A-Za-z0-9._-]+)\s*\)/i
+/** A bare `orca_session_id:<id>` token, used only when the `From:` line omits the parenthesised form. */
+const LAST_ASKED_SENDER_BARE = /orca_session_id:([A-Za-z0-9._-]+)/i
+
+/**
+ * The parent chat id a `lastAsked` snippet names, or null. Only a downward dispatch header qualifies:
+ * the `From:` line's last parenthesised token must be exactly `handoff` or `question` (a `(status)` /
+ * reply header is rejected), and the sender must be a resolvable `orca_session_id:`. Pure; the caller
+ * still runs the resulting edge through every graph-builder `addEdge` guard.
+ */
+export function resolveLastAskedParent(lastAsked: string | null | undefined): string | null {
+  const text = lastAsked ?? ''
+  if (text.length === 0) return null
+  let header: string | null = null
+  for (const line of text.split('\n')) {
+    if (LAST_ASKED_FROM_LINE.test(line)) {
+      header = line
+      break
+    }
+  }
+  if (!header) return null
+  const type = header.match(LAST_ASKED_TYPE)?.[1]?.toLowerCase() ?? null
+  if (type !== 'handoff' && type !== 'question') return null
+  const sender =
+    header.match(LAST_ASKED_SENDER)?.[1] ?? header.match(LAST_ASKED_SENDER_BARE)?.[1] ?? ''
+  return normalizeSessionId(sender)
+}
+
+/**
+ * Records the parent edge each active chat's own `lastAsked` header still names, so a chain whose
+ * dispatch message scrolled out of every inbox window (deep backfill included) is still recovered.
+ * Only a chat with no parent from a binding / inbox / already-known edge, that has not delivered (a
+ * reply/status/handoff back up) and is not closed, contributes — and only a `(handoff)` / `(question)`
+ * `From:` header counts. Edges are upserted with `source: 'lastAsked'`; the graph-builder applies them
+ * AFTER the live inbox pass, so a real in-window dispatch always wins. Pure and exported for testing.
+ */
+export function observeLastAskedEdges(
+  chats: Record<string, RawChat[]>,
+  inbox: readonly RawInboxMessage[],
+  bindings: readonly BindingRow[],
+  edges: readonly StoredEdge[],
+  nowMs: number = Date.now(),
+): { edges: StoredEdge[]; changed: boolean } {
+  const byKey = new Map<string, StoredEdge>()
+  for (const edge of edges) {
+    const key = `${edge.parent}\u0000${edge.child}`
+    const existing = byKey.get(key)
+    if (!existing || edge.updatedAt >= existing.updatedAt) byKey.set(key, edge)
+  }
+  const known = new Set<string>()
+  for (const list of Object.values(chats)) {
+    for (const chat of list) {
+      const id = normalizeSessionId(chat.id)
+      if (id) known.add(id)
+    }
+  }
+  // A chat already parented by the structured binding table or a known downward edge needs no
+  // lastAsked edge; recording one for it would only add a losing edge the graph drops anyway.
+  const parented = new Set<string>()
+  for (const edge of byKey.values()) parented.add(edge.child)
+  for (const row of bindings) {
+    const child = normalizeSessionId(row.targetChatId)
+    if (child) parented.add(child)
+  }
+  // A delivered chat has already reported back up, so its parent link is settled elsewhere.
+  const delivered = new Set<string>()
+  for (const message of inbox) {
+    const type = (message.type ?? '').trim().toLowerCase()
+    const from = normalizeSessionId(message.from_handle)
+    if (!from) continue
+    const to = normalizeSessionId(message.to_handle)
+    if (isReplyMail(message) || (type === 'handoff' && to !== null && to !== from && known.has(to))) {
+      delivered.add(from)
+    }
+  }
+  let changed = false
+  for (const list of Object.values(chats)) {
+    for (const chat of list) {
+      const child = normalizeSessionId(chat.id)
+      if (!child || chat.closed === true) continue
+      if (parented.has(child) || delivered.has(child)) continue
+      const parent = resolveLastAskedParent(chat.lastAsked)
+      if (!parent || parent === child || !known.has(parent)) continue
+      const key = `${parent}\u0000${child}`
+      const existing = byKey.get(key)
+      if (!existing) {
+        byKey.set(key, { parent, child, updatedAt: nowMs, source: 'lastAsked' })
+        changed = true
+      } else if (existing.updatedAt !== nowMs || existing.source !== 'lastAsked') {
+        byKey.set(key, { parent, child, updatedAt: nowMs, source: 'lastAsked' })
+        changed = true
+      }
+      parented.add(child)
+    }
+  }
+  return { edges: [...byKey.values()], changed }
+}
+
+/**
+ * Drops a persisted edge after it has pointed at a chat missing from the current chatIndex for
+ * {@link DIRTY_EDGE_MISS_LIMIT} consecutive full scans (the stored misses map is memory-only). Any
+ * edge whose two endpoints are both present resets its miss streak. Pure; returns a fresh array only
+ * when an edge is actually reaped.
+ */
+export function reclaimDirtyEdges(
+  edges: readonly StoredEdge[],
+  presentChatIds: ReadonlySet<string>,
+  misses: ReadonlyMap<string, number>,
+): { edges: StoredEdge[]; misses: Map<string, number>; changed: boolean } {
+  const nextMisses = new Map<string, number>()
+  const kept: StoredEdge[] = []
+  let changed = false
+  for (const edge of edges) {
+    const key = `${edge.parent}\u0000${edge.child}`
+    if (presentChatIds.has(edge.parent) && presentChatIds.has(edge.child)) {
+      kept.push(edge)
+      continue
+    }
+    const count = (misses.get(key) ?? 0) + 1
+    if (count >= DIRTY_EDGE_MISS_LIMIT) {
+      changed = true
+      continue
+    }
+    nextMisses.set(key, count)
+    kept.push(edge)
+  }
+  return { edges: kept, misses: nextMisses, changed }
 }
 
 /**
@@ -4284,6 +4422,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastRefreshFinishedAt = 0
   /** True once a Full Scan has run, so the very first refresh (which is `fresh=false`) is still full. */
   let hasScannedFull = false
+  /** True once the cold-start deep-window edge backfill has run; not keyed on the storage being empty. */
+  let hasBackfilledEdges = false
+  /** Per-edge consecutive full-scan misses, used by the memory-only dirty-edge reaper. */
+  let dirtyEdgeMisses = new Map<string, number>()
   /** `bot list` is near-static metadata: cache it for a few minutes (see `loadBots`). */
   let botListCache: { at: number; bots: RawBot[]; config: string } | null = null
   /** The todo picker's slim project list and when it was read (five-minute TTL, see `loadProjects`). */
@@ -4620,13 +4762,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       stored = { ...stored, bindings: trimBindings(evidence.bindings) }
       await persist()
     }
-    // Fold the still-visible downward delegation edges into the persisted multilevel store before the
-    // graph sees them, so a chain keeps its L1→L2→… hops after the dispatch scrolls out of the window.
-    const discovered = observeDiscoveredEdges(stored.discoveredEdges ?? [], inbox, now())
-    if (discovered.changed) {
-      stored = { ...stored, discoveredEdges: trimDiscoveredEdges(discovered.edges, now()) }
-      await persist()
-    }
     const bindings = mergeBindings(stored.bindings, legacyBindings)
 
     // A bot that shows up in a binding / inbox / bot home but in no cached `bot list` means the
@@ -4779,6 +4914,48 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!(bot.id in chatsByBot)) chatsByBot[bot.id] = lastChatsByBot[bot.id] ?? []
       if (!(bot.id in itemsByBot)) itemsByBot[bot.id] = lastItemsByBot[bot.id] ?? []
       if (!(bot.id in workByBot)) workByBot[bot.id] = lastWorkByBot[bot.id] ?? []
+    }
+
+    // Persist multilevel delegation edges before the graph snapshot sees them. This single block:
+    //   1. sweeps a DEEP_LIMIT inbox window exactly once per process start — the latch is NOT keyed on
+    //      the storage being empty, so an upgrade / restart still recovers edges rolled out while down;
+    //   2. folds the still-visible downward dispatch edges into the store;
+    //   3. records `lastAsked`-derived parent edges for otherwise-parentless, undelivered active chats;
+    //   4. reaps edges that have pointed at missing chats for three consecutive full scans.
+    // The deep sweep never runs on the 15s poll; only the first full scan of the process pays for it.
+    let edgeStoreChanged = false
+    let workEdges = stored.discoveredEdges ?? []
+    let deepInbox: RawInboxMessage[] = []
+    if (fullScan && !hasBackfilledEdges) {
+      hasBackfilledEdges = true
+      deepInbox = await client.orchestrationInbox(DEEP_LIMIT)
+    }
+    const observed = observeDiscoveredEdges(
+      workEdges,
+      deepInbox.length > 0 ? [...deepInbox, ...inbox] : inbox,
+      now(),
+    )
+    workEdges = observed.edges
+    if (observed.changed) edgeStoreChanged = true
+    const lastAsked = observeLastAskedEdges(chatsByBot, inbox, bindings, workEdges, now())
+    workEdges = lastAsked.edges
+    if (lastAsked.changed) edgeStoreChanged = true
+    if (fullScan) {
+      const presentChatIds = new Set<string>()
+      for (const list of Object.values(chatsByBot)) {
+        for (const chat of list) {
+          const id = normalizeSessionId(chat.id)
+          if (id) presentChatIds.add(id)
+        }
+      }
+      const reclaimed = reclaimDirtyEdges(workEdges, presentChatIds, dirtyEdgeMisses)
+      dirtyEdgeMisses = reclaimed.misses
+      workEdges = reclaimed.edges
+      if (reclaimed.changed) edgeStoreChanged = true
+    }
+    if (edgeStoreChanged) {
+      stored = { ...stored, discoveredEdges: trimDiscoveredEdges(workEdges, now()) }
+      await persist()
     }
 
     // Sessions still on a board card from the previous cycle (only roots that really are cards, not

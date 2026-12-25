@@ -7,6 +7,7 @@ import { mountWorker, mockHost, type MockHost, type TestWorker } from 'orca/test
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { ExecFileFn, ExecFileResult, HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
+  DEEP_LIMIT,
   createWorkerRuntime,
   mergeBindings,
   observeDeliveryEvidence,
@@ -43,6 +44,8 @@ type FakeState = {
   ghCalls: { file: string; args: string[] }[]
   agentCalls: { file: string; args: string[] }[]
   inbox: RawInboxMessage[]
+  /** Every `orchestrationInbox(limit)` the runtime asked for, so a test can prove the deep sweep ran once. */
+  inboxLimits: number[]
   installedAgents: { id: string; name: string }[]
   spawns: FakeProcess[]
   spawnBehavior: 'success' | 'fail' | 'hang'
@@ -89,6 +92,7 @@ function state(): FakeState {
     ghCalls: [],
     agentCalls: [],
     inbox: [],
+    inboxLimits: [],
     installedAgents: [{ id: 'pi', name: 'Pi' }],
     spawns: [],
     spawnBehavior: 'success',
@@ -118,7 +122,8 @@ function fakeCli(target: FakeState): OrcaCli {
     async worktreePs() {
       return []
     },
-    async orchestrationInbox() {
+    async orchestrationInbox(limit?: number) {
+      target.inboxLimits.push(limit ?? 0)
       return clone(target.inbox)
     },
     async orchestrationWorkerList() {
@@ -954,6 +959,65 @@ test('observing a downstream→orchestrator return persists delivery evidence ac
     binding = stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!
     assert.equal(binding.deliveredAt, ts, 'delivery evidence is persisted, not re-derived from the live inbox')
     assert.equal(binding.deliveredMessageId, 'm-handoff')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('cold-start deep-window edge backfill sweeps DEEP_LIMIT once, never on the 15s poll', async () => {
+  const target = state()
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    assert.equal(
+      target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
+      1,
+      'the first full scan sweeps the deep window exactly once',
+    )
+    assert.equal(
+      target.inboxLimits.every((limit) => limit === DEEP_LIMIT || limit === 60),
+      true,
+      'every other inbox probe stays on the normal 60-row window',
+    )
+    // Another refresh (a Fast Poll) must not re-run the deep sweep: the latch is per process start.
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
+      1,
+      'the deep sweep is not repeated after startup',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('cold-start deep-window backfill still runs once when the store already has edges (restart)', async () => {
+  const key = await storageKeyOf()
+  const target = state()
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {},
+        todos: [],
+        bindings: [],
+        decisions: [],
+        issueLinks: [],
+        discoveredEdges: [
+          { parent: 'chat-old', child: 'chat-older', updatedAt: Date.now() - 1000, source: 'inbox' },
+        ],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const { worker } = await mount(target, { host })
+  try {
+    await settle(worker)
+    assert.equal(
+      target.inboxLimits.filter((limit) => limit === DEEP_LIMIT).length,
+      1,
+      'a restart whose store is not empty still backfills once (the latch is not keyed on storage)',
+    )
   } finally {
     await worker.deactivate()
   }

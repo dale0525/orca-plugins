@@ -122,6 +122,8 @@ let snapshot: Snapshot | null = null
 let loading = true
 let syncing = false
 let error: string | null = null
+/** Multilevel delegation: downstream branch rows indent up to this depth; deeper levels clamp here. */
+const CAP_DESKTOP = 3
 
 /**
  * The first-run card's transient state. The select values live in the DOM (so a poll never rewrites
@@ -681,6 +683,10 @@ function branchDetailHtml(card: BoardCard, participant: CardParticipant): string
 /** One compact active downstream branch row; clicking it expands the detail inline. */
 function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
   const expanded = expandedBranches.has(participant.chatId)
+  // Multilevel delegation: old snapshots omit `depth`, so a missing value renders as the first level;
+  // anything past CAP_DESKTOP collapses onto the deepest defined indent instead of drifting further.
+  const depth = Math.min(participant.depth ?? 1, CAP_DESKTOP)
+  const depthClass = depth > 1 ? ` tf-branch--d${depth}` : ''
   const meta = flowStatusMeta(participant.status)
   const workerCount = participant.directActiveWorkerCount ?? branchWorkerRows(card, participant).length
   const workers =
@@ -693,7 +699,7 @@ function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
     participant.status === 'needs_you'
       ? `<span class="tf-branch__signal tf-branch__signal--confirm" title="已回传，等你拍板" aria-label="已回传，等你拍板"></span>`
       : `<span class="tf-flow-status tf-flow-status--${meta.tone}"><span class="tf-flow-status__dot${meta.breathe ? ' tf-breathe' : ''}"></span>${escapeHtml(meta.label)}</span>`
-  return `<div class="tf-branch${participant.isActiveFocus ? ' is-focus' : ''}" data-chat-id="${escapeHtml(participant.chatId)}">
+  return `<div class="tf-branch${depthClass}${participant.isActiveFocus ? ' is-focus' : ''}" data-depth="${depth}" data-chat-id="${escapeHtml(participant.chatId)}">
     <button class="tf-branch__row" type="button" data-action="toggle-branch" data-chat-id="${escapeHtml(participant.chatId)}" aria-expanded="${expanded ? 'true' : 'false'}">
       ${avatarHtml(participant.avatar, 'sm')}
       <span class="tf-branch__text">
