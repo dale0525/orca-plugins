@@ -115,19 +115,29 @@ export type InspectInput = {
    * error and asks the closeout bot to clean a folder that no longer exists.
    */
   excludePaths?: string[]
+  /**
+   * Child worktree paths that another task's live dispatch is currently reusing. They are excluded
+   * from every closeout/deletion candidate: cleaning or deleting a worktree another task runs in
+   * would throw away that task's code (W1 reuse guard).
+   */
+  excludeReusedPaths?: string[]
 }
 
 function worktreeNodesOf(
   tree: SessionRelationTree,
   gitProbes: Record<string, GitProbe>,
   excludePaths: readonly string[] = [],
+  excludeReusedPaths: readonly string[] = [],
 ) {
   const excluded = new Set(excludePaths)
+  const excludedReused = new Set(excludeReusedPaths)
   const byPath = new Map<string, CloseoutInspection['worktrees'][number]>()
   for (const node of tree.nodes) {
     for (const worktree of node.worktrees) {
       if (byPath.has(worktree.path)) continue
       if (excluded.has(worktree.path)) continue
+      // A child worktree another task's live dispatch reuses is never a closeout/deletion candidate.
+      if (excludedReused.has(worktree.path)) continue
       const probe = gitProbes[worktree.path]
       // A path gone from disk is a ghost reclaimed externally: never show it in the modal or ask the
       // closeout bot to clean a folder that no longer exists.
@@ -229,7 +239,7 @@ function downstreamSessionsOf(tree: SessionRelationTree): DownstreamSession[] {
 }
 
 export function inspectCleanup(input: InspectInput): CloseoutInspection {
-  const worktrees = worktreeNodesOf(input.tree, input.gitProbes, input.excludePaths)
+  const worktrees = worktreeNodesOf(input.tree, input.gitProbes, input.excludePaths, input.excludeReusedPaths)
   const workers = input.tree.nodes.flatMap((node) => node.workers)
   const activeWorkers = workers.filter((worker) => worker.active)
   const settledWorkers = workers.filter((worker) => !worker.active)
@@ -260,6 +270,26 @@ export function inspectCleanup(input: InspectInput): CloseoutInspection {
     cleanChildWorktrees,
     reasons,
   }
+}
+
+/**
+ * True when at least one closeable worktree carries real content risk (dirty / unpushed / no
+ * upstream / probe error). This is the residual that must go through a two-stage closeout: a bare
+ * `auto_clean` would archive the card and leave that code uncommitted.
+ */
+export function inspectionHasWorktreeRisk(inspection: CloseoutInspection): boolean {
+  return inspection.worktrees.some((worktree) => !isWorktreeClean(worktree))
+}
+
+/**
+ * True when the card needs the two-stage closeout rather than the plain session cascade: real
+ * worktree risk, a clean child worktree still worth cleaning up, or live workers the closeout must
+ * stop before touching the worktrees. A clean main/无 worktree card returns false → `auto_clean`.
+ */
+export function inspectionNeedsCloseout(inspection: CloseoutInspection): boolean {
+  if ((inspection.cleanChildWorktrees?.length ?? 0) > 0) return true
+  if (inspection.activeWorkers.length > 0) return true
+  return inspectionHasWorktreeRisk(inspection)
 }
 
 export type CleanupPlan = {
@@ -1047,7 +1077,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         input.chatsClosed[chatId] === true ||
         readiness?.closed === true ||
         input.closeResults?.[chatId]?.status === 'closed' ||
-        input.closeResults?.[chatId]?.status === 'already-closed'
+        input.closeResults?.[chatId]?.status === 'already-closed' ||
+        // A chat that no longer exists (`gone`) is treated exactly like an already-closed one: drop
+        // the target immediately, with no failed attempt, no quarantine and no「收尾失败」.
+        input.closeResults?.[chatId]?.status === 'gone'
       if (explicitlyClosed) {
         if (record.state !== 'closed') {
           record.state = 'closed'

@@ -177,7 +177,7 @@ export function classifyCloseRefusalV2(
   }
 
   if (
-    /is a home chat|home chat|home 对话|belongs to a group chat|group chat|群聊|answers a conversation in another app|another app|外部应用|teammate|他人会话|is the chat you are asking from|self chat|no such chat/.test(
+    /is a home chat|home chat|home 对话|belongs to a group chat|group chat|群聊|answers a conversation in another app|another app|外部应用|teammate|他人会话|is the chat you are asking from|self chat/.test(
       text,
     )
   ) {

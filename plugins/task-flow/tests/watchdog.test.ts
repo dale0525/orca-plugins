@@ -4889,6 +4889,20 @@ test('3 consecutive same-reason hard refusals pause the orphan into the legacy l
   assert.equal(isLegacyPausedAlert(switched), false)
 })
 
+test('a hard-refusal streak only silently passes when the safety red lines are all clear', () => {
+  const alert = pausedOrphanAlert()
+  let state = { signature: watchdogSignature(alert), kind: alert.kind } as WatchdogState[string]
+  // While safety is unclear (e.g. an unknown probe) the streak still counts but never pauses.
+  for (let i = 0; i < ORPHAN_HARD_REFUSAL_LIMIT; i += 1) {
+    state = recordHardRefusalForAlert(state, 'hard_platform', NOW + i, { safetyClear: false })
+  }
+  assert.equal(state.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+  assert.equal(isLegacyPausedAlert(state), false, 'an unclear safety probe must never silently pass')
+  // Once safety is provably clear, the same streak silently passes (stops retrying, stays hidden).
+  state = recordHardRefusalForAlert(state, 'hard_platform', NOW + ORPHAN_HARD_REFUSAL_LIMIT, { safetyClear: true })
+  assert.equal(isLegacyPausedAlert(state), true)
+})
+
 test('looking and transient busy refusals never accumulate hard-refusal strikes', () => {
   const alert = pausedOrphanAlert()
   let state = {

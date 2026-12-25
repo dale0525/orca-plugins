@@ -25,8 +25,11 @@ import {
   classifyCloseRefusal,
   closeCandidatesFor,
   CLEANING_HARD_TIMEOUT_MS,
+  closeoutTierForInspection,
   executeCleanup,
   inspectCleanup,
+  inspectionHasWorktreeRisk,
+  inspectionNeedsCloseout,
   type BotTarget,
   type ChatCleanupFacts,
   type CleanupIo,
@@ -56,7 +59,7 @@ import {
   type TaskFlowMcpTools,
   type ToolResult,
 } from './mcp.ts'
-import { buildGraph, dispatchRefsOfLink, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { buildGraph, buildMainWorktreePathMatcher, dispatchRefsOfLink, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, workspacePathOf, type GraphInput, type GraphResult } from './graph-builder.ts'
 import {
   CLEANUP_MARKER,
   CLOSED_ITEM_STATUSES,
@@ -132,6 +135,7 @@ import {
   buildDelegationToOrchestrator,
   collectWatchdogInput,
   isAutoHandledAlert,
+  ORPHAN_HARD_REFUSAL_LIMIT,
   planWatchdogActions,
   pruneWatchdogState,
   recordHardRefusalForAlert,
@@ -5608,7 +5612,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       (chat) => (normalizeSessionId(chat.chatId) ?? chat.chatId) === rootId,
     )
     if (!outcome) return { closed: false, note: null }
-    if (outcome.status === 'closed' || outcome.status === 'already-closed') {
+    if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
       orca.log(`task-flow: 已自动关闭编排会话 ${rootId}`)
       return { closed: true, note: null }
     }
@@ -5689,6 +5693,36 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { live, ghosts: paths.filter((path) => !kept.has(path)) }
   }
 
+  /**
+   * Child worktree paths another task is (or was) actively dispatching in. Such a worktree must never
+   * be a closeout/deletion candidate: cleaning it would throw away another task's code (W1 reuse
+   * guard). A path counts as reused when a live worker outside this tree runs in it, or when another
+   * non-archived card's tree still links that same path.
+   */
+  const reusedWorktreePathsOf = (tree: SessionRelationTree): string[] => {
+    const ownPaths = new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))
+    const ownDispatches = new Set(tree.nodes.flatMap((node) => node.workers.map((worker) => worker.dispatchId)))
+    const reused = new Set<string>()
+    for (const worker of lastWorkers) {
+      if (ownDispatches.has(worker.dispatchId)) continue
+      if (normalizeWorkerState(worker.state) !== 'working') continue
+      const path = workspacePathOf(worker.workspace)
+      if (path && ownPaths.has(path)) reused.add(path)
+    }
+    const ownChatIds = new Set(tree.nodes.map((node) => node.chatId))
+    for (const other of lastTrees.values()) {
+      if (other === tree) continue
+      if (cardState(other.root.chatId).archivedAt !== undefined) continue
+      for (const node of other.nodes) {
+        if (ownChatIds.has(node.chatId)) continue
+        for (const worktree of node.worktrees) {
+          if (ownPaths.has(worktree.path)) reused.add(worktree.path)
+        }
+      }
+    }
+    return [...reused]
+  }
+
   const inspectionFor = async (cardId: string): Promise<CloseoutInspection | null> => {
     const tree = lastTrees.get(cardId)
     if (!tree) return null
@@ -5709,7 +5743,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
     }
     if (missing.length > 0) Object.assign(probes, await probeAll(missing))
-    return inspectCleanup({ cardId, tree, gitProbes: probes, excludePaths: ghosts })
+    return inspectCleanup({
+      cardId,
+      tree,
+      gitProbes: probes,
+      excludePaths: ghosts,
+      excludeReusedPaths: reusedWorktreePathsOf(tree),
+    })
   }
 
   const fetchItemsForChatVia = async (
@@ -5899,7 +5939,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               noteCloseUnsupported()
             } else {
               const closedChatIds = Object.values(attempt.results)
-                .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed')
+                .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
                 .map((outcome) => outcome.chatId)
               for (const chatId of residualCandidates) {
                 if (closedChatIds.includes(chatId)) reclaimedBackfillCooldown.delete(chatId)
@@ -5967,7 +6007,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           if (advanced.issues.length > 0) nextCleanupBase.closeIssues = advanced.issues
           let nextState: StoredCardState = { ...state, cleanup: nextCleanupBase }
           if (advanced.actions.includes('continue_clean')) {
-            const inspection = inspectCleanup({ cardId: card.cardId, tree, gitProbes: probes, excludePaths: ghosts })
+            const inspection = inspectCleanup({
+              cardId: card.cardId,
+              tree,
+              gitProbes: probes,
+              excludePaths: ghosts,
+              excludeReusedPaths: reusedWorktreePathsOf(tree),
+            })
             const closeoutTarget = settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null
             const result = await executeCleanup({
               request: { cardId: card.cardId, mode: 'auto_clean' },
@@ -6154,7 +6200,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
       if (closeResults) {
         const closedChatIds = Object.values(closeResults)
-          .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed')
+          .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
           .map((outcome) => outcome.chatId)
         if (closedChatIds.length > 0 && markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
           bindingsChanged = true
@@ -7522,7 +7568,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!outcome) {
           return { ok: false, refused: true, reason: 'missing_outcome', message: 'Orca 未返回该会话的关闭结果' }
         }
-        if (outcome.status === 'closed' || outcome.status === 'already-closed') {
+        if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
           await releaseBindingsForChat(input.chatId, input.sessionId)
           return { ok: true, status: outcome.status, chatId: input.chatId }
         }
@@ -7664,7 +7710,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           (candidate) => (normalizeSessionId(candidate.chatId) ?? candidate.chatId.toLowerCase()) === wanted,
         )
         if (!outcome) return { delivered: false, message: `自动关闭会话 ${action.chatId} 没有返回结果` }
-        if (outcome.status === 'closed' || outcome.status === 'already-closed') {
+        if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
           if (markBindingsReleased({ chatIds: [action.chatId], mode: 'both' })) await persist()
           return { delivered: true, message: `已自动关闭孤儿下游会话 ${action.chatId}` }
         }
@@ -7974,7 +8020,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
       }
       // v0.10.0 orphan stop-loss: same-reason hard refusals accumulate in the persisted state; at the
-      // threshold the alert pauses and stops auto-retrying.
+      // threshold, and only while the chat's safety red lines are all clear, the alert is silently let
+      // go — it stops auto-retrying and never produces a warning, a persisted legacy record or a red
+      // dot. The only trace is a plugin log line.
       for (const [alertId, signature] of hardRefusals) {
         const prior = alerts.find((alert) => alert.id === alertId)
         const base: WatchdogAlertState =
@@ -7983,7 +8031,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             signature: prior ? watchdogSignature(prior) : alertId,
             attempts: prior?.attempts ?? 0,
           }
-        plan.state[alertId] = recordHardRefusalForAlert(base, signature, now())
+        // An `auto_close_chat` alert only exists once the chat is settled (0 items / 0 workers / 0
+        // needs-you / no unread / no active binding), so its safety red lines are clear by construction.
+        const next = recordHardRefusalForAlert(base, signature, now(), { safetyClear: true })
+        plan.state[alertId] = next
+        if (next.legacyPausedAt !== undefined && base.legacyPausedAt === undefined) {
+          orca.log(
+            `task-flow: 孤儿会话连续 ${ORPHAN_HARD_REFUSAL_LIMIT} 次同因硬拒且安全红线全清，已静默放过，不再告警或重试（${alertId}）`,
+          )
+        }
       }
       // A retained terminal is a real, settled answer from Orca (exit 0): the worker was NOT released.
       // Do not increment `attempts` (so the 2-strike breaker can never be faked), persist the reason and
@@ -9762,15 +9818,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!inspection) {
       throw Object.assign(new Error('缺少该卡片的关联树，无法预检'), { code: 'action_failed' })
     }
-    if (!inspection.isClean) {
-      return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
-    }
-    // 2A: a clean, Git-tracked, non-main child worktree is not a blocker, but offer the optional
-    //「顺带清理」choice instead of silently keeping it. A clean main worktree or non-Git folder never
-    // lands here, so those still reclaim with zero dialogs.
-    if ((inspection.cleanChildWorktrees ?? []).length > 0) {
-      return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
-    }
     const tree = lastTrees.get(card.cardId)
     if (!tree) return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
     // v0.10.0 safety redline: active Worker / running-waiting Agent / pending needs-you / open Item /
@@ -9817,8 +9864,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         },
       }
     }
+    // Two-stage auto trigger (reuses `delegate_closeout_then_clean`): a card with residual work
+    // (dirty / unpushed / unmerged child worktree, unpushed commits, or a clean child worktree still
+    // worth tidying) goes straight into the two-stage closeout with an auto-computed A/B tier — no
+    // more「choose a tier / confirm」dialog. A clean card skips stage 1 and runs `auto_clean` at once.
+    const request: { cardId: string; mode: 'auto_clean' | 'delegate_closeout_then_clean'; closeoutTier?: 'A' | 'B' } =
+      inspectionNeedsCloseout(inspection)
+        ? { cardId: card.cardId, mode: 'delegate_closeout_then_clean', closeoutTier: closeoutTierForInspection(inspection, 'B') }
+        : { cardId: card.cardId, mode: 'auto_clean' }
     const result = await executeCleanup({
-      request: { cardId: card.cardId, mode: 'auto_clean' },
+      request,
       tree,
       inspection,
       closeoutBot: settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null,
@@ -9970,16 +10025,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       throw Object.assign(new Error('找不到这张卡片的关联树'), { code: 'invalid_params' })
     }
     const inspection = (await inspectionFor(input.cardId)) ?? inspectCleanup({ cardId: input.cardId, tree, gitProbes: {} })
+    const requestedMode: 'auto_clean' | 'delegate_closeout_then_clean' | 'keep_changes_close_sessions' =
+      input.mode === 'delegate_closeout_then_clean'
+        ? 'delegate_closeout_then_clean'
+        : input.mode === 'keep_changes_close_sessions'
+          ? 'keep_changes_close_sessions'
+          : 'auto_clean'
+    // C3: the default `auto_clean` never silently archives real worktree risk. With dirty / unpushed /
+    // unmerged residual it is upgraded to the two-stage closeout; an explicit mode is honoured as chosen.
+    const mode =
+      requestedMode === 'auto_clean' && inspectionHasWorktreeRisk(inspection)
+        ? ('delegate_closeout_then_clean' as const)
+        : requestedMode
+    const requestedTier: CloseoutTier =
+      input.closeoutTier === 'A' ? 'A' : 'B'
     const result = await executeCleanup({
       request: {
         cardId: input.cardId,
-        mode:
-          input.mode === 'delegate_closeout_then_clean'
-            ? 'delegate_closeout_then_clean'
-            : input.mode === 'keep_changes_close_sessions'
-              ? 'keep_changes_close_sessions'
-              : 'auto_clean',
-        ...(input.closeoutTier === 'B' ? { closeoutTier: 'B' as const } : input.closeoutTier === 'A' ? { closeoutTier: 'A' as const } : {}),
+        mode,
+        ...(mode === 'delegate_closeout_then_clean'
+          ? { closeoutTier: closeoutTierForInspection(inspection, requestedTier) }
+          : {}),
       },
       tree,
       inspection,

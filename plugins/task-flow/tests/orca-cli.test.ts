@@ -2175,6 +2175,28 @@ test('parseCloseChatOutcome accepts only closed/already-closed/refused and rejec
   assert.equal(parseCloseChatOutcome({ status: 'closed' }), null)
 })
 
+test('parseCloseChatOutcome maps a refused「no such chat」to gone but never a real refusal', () => {
+  // A chat that no longer exists is `gone` (treated as closed), so a cleanup target is dropped at once.
+  assert.deepEqual(parseCloseChatOutcome({ chatId: 'g1', status: 'refused', reason: 'bot has no such chat' }), {
+    chatId: 'g1',
+    title: null,
+    status: 'gone',
+    reason: 'bot has no such chat',
+  })
+  assert.equal(parseCloseChatOutcome({ chatId: 'g2', status: 'refused', reason: 'chat not found' })?.status, 'gone')
+  assert.equal(parseCloseChatOutcome({ chatId: 'g3', status: 'refused', reason: 'this bot has no chat 42' })?.status, 'gone')
+  // A refusal that proves the chat still exists must stay `refused` (never mislabelled gone).
+  for (const reason of [
+    'This is a Home chat.',
+    'It belongs to a group chat.',
+    'It answers a conversation in another app, such as Slack.',
+    'It is the chat you are asking from.',
+    'Someone is looking at it.',
+  ]) {
+    assert.equal(parseCloseChatOutcome({ chatId: 'r', status: 'refused', reason })?.status, 'refused', reason)
+  }
+})
+
 test('isUnsupportedCloseChatsAnswer only matches an answer about missing bot chats close', () => {
   const answer = (code: number, message: string) => ({
     code,

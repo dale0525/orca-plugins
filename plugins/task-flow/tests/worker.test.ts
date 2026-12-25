@@ -5194,21 +5194,55 @@ test('two consecutive Full Scans keep a dropped dispatch\'s settled detail (no c
 
 // --- 1A/2A/A2/A3/A4: worktree boundary guards -------------------------------------------------
 
-test('a clean child worktree offers the 2A choice instead of silently keeping it', async () => {
+test('a clean child worktree auto-triggers the two-stage closeout instead of the 2A dialog', async () => {
   const target = state()
   settleDownstreamWorker(target)
   const { worker } = await mount(target)
   try {
     await settle(worker)
     const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
-    assert.equal(answer.requiresInspection, true, 'a clean child worktree opens the 2A choice dialog')
+    assert.equal(answer.requiresInspection, false, 'no tier/confirm dialog: the drag goes straight to two-stage')
     assert.equal(answer.inspection?.isClean, true)
     assert.deepEqual(
       (answer.inspection?.cleanChildWorktrees ?? []).map((worktree) => worktree.path),
       ['/repo/.worktrees/pm'],
     )
-    assert.deepEqual(target.stops, [])
-    assert.equal(target.handoffs.length, 0, 'nothing is torn down before the person chooses')
+    // A child worktree's presence is a closeout residual: delegate to the closeout bot (tier B here)
+    // instead of asking the person to pick, and never run the bare session cascade.
+    assert.equal(target.handoffs.length, 1, 'one closeout request is sent, no modal')
+    assert.match(target.handoffs[0]?.subject ?? '', /closeout:B/)
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'closing_out')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('dragging a dirty residual card auto-starts the two-stage closeout (no tier dialog)', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  settleDownstreamItem(target)
+  target.probes['/repo/.worktrees/pm'] = {
+    path: '/repo/.worktrees/pm',
+    isRepo: true,
+    branch: 'feat/pm',
+    hasUpstream: true,
+    aheadCount: 1,
+    isDirty: true,
+    changedFiles: [{ code: 'M', path: 'src/a.ts' }],
+  }
+  const { worker } = await mount(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', closeoutBot: 'Closeout' })
+    const answer = await worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(answer.requiresInspection, false, 'no multi-tier dialog and no confirm step')
+    const closeout = target.handoffs.find((handoff) => (handoff.subject ?? '').includes('[task-flow:closeout'))
+    assert.ok(closeout, 'the residual drag sends a closeout request instead of a bare cascade')
+    assert.match(closeout!.subject, /closeout:B/, 'a child worktree auto-computes tier B')
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.cards[0]?.cleanupState, 'closing_out', 'stage 1 (closing_out) starts automatically')
   } finally {
     await worker.deactivate()
   }
@@ -10268,6 +10302,16 @@ test('#40 P0-1 Watchdog 孤儿连续 3 轮同因硬拒后停止自动重试', as
         assert.equal(typeof entry?.legacyPausedAt, 'number')
         assert.equal(entry?.realFailures ?? 0, 0, 'hard refusals never degrade through realFailures')
         assert.doesNotMatch(String(entry?.retainedReason ?? ''), /refused:/)
+        // C2: the silent pass is invisible — no legacy-window record, no warning, only a plugin log line.
+        assert.equal('legacyWindows' in snapshot, false, 'no legacy-window record is ever produced')
+        assert.ok(
+          worker.logs.some((line) => line.includes('静默放过')),
+          'the silent pass writes one plugin log line',
+        )
+        assert.ok(
+          !snapshot.warnings.some((warning) => warning.includes('收尾失败')),
+          'a silently-passed orphan never surfaces a「收尾失败」warning',
+        )
       }
     }
     assert.equal(closeCount(), 3)

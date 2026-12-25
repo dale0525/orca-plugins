@@ -655,6 +655,17 @@ export function describeCloseChatsFailure(
   return 'Orca 拒绝关闭该会话'
 }
 
+/**
+ * True when a `bot chats close` refusal reason means the chat simply does not exist any more
+ * (`has no such chat` / `not found` / `has no chat`). A genuine refusal that proves the chat still
+ * exists (a Home chat, a group chat, someone else's chat) never matches this: those keep `refused`.
+ */
+export function isMissingChatRefusal(reason: string | null | undefined): boolean {
+  const text = String(reason ?? '').trim().toLowerCase()
+  if (text === '') return false
+  return /has no such chat|no such chat|has no chat|chat not found|\bnot found\b/.test(text)
+}
+
 /** Normalises one `chats[]` row from `orca bot chats close --json`. */
 export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
   const record = recordOf(value)
@@ -670,10 +681,14 @@ export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
   // downstream layer (classifyCloseRefusal / closeDownstream / MCP) can surface it.
   const rawReason = stringOf(record.reason)
   const reason = rawReason && !leaksInternalPathOrCommand(rawReason) ? rawReason : undefined
+  // A「refused」whose reason says the chat no longer exists is not a real refusal: the target is
+  // already gone, so the caller must treat it as closed (no retry, no failure, no quarantine).
+  const status: CloseChatOutcome['status'] =
+    rawStatus === 'refused' && isMissingChatRefusal(rawReason) ? 'gone' : rawStatus
   return {
     chatId,
     title: title ?? null,
-    status: rawStatus,
+    status,
     ...(reason ? { reason } : {}),
   }
 }

@@ -452,8 +452,9 @@ export type CleanupCloseIssue = {
   reasonText?: string
 }
 
-/** One chat's answer from `orca bot chats close`. */
-export type CloseChatStatus = 'closed' | 'already-closed' | 'refused'
+/** One chat's answer from `orca bot chats close`. `gone` is a `refused` row whose reason says the chat
+ *  no longer exists: the target is simply already gone, so it counts as closed (never a refusal). */
+export type CloseChatStatus = 'closed' | 'already-closed' | 'refused' | 'gone'
 
 export type CloseChatOutcome = {
   chatId: string

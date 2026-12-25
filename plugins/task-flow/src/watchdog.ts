@@ -39,6 +39,7 @@ import {
   classifyCloseRefusalV2,
 } from './cleanup-policy.ts'
 import {
+  buildMainWorktreePathMatcher,
   dispatchRefsOfLink,
   normalizeSessionId,
   resolveBot,
@@ -296,17 +297,21 @@ function finiteStamp(value: unknown): number | null {
 
 /**
  * Records one hard refusal for an `auto_close_chat` alert. The streak only counts the same refusal
- * signature; a different reason restarts at 1. Only when the same reason reaches
- * {@link ORPHAN_HARD_REFUSAL_LIMIT} does the alert pause into the legacy list (`legacyPausedAt`).
+ * signature; a different reason restarts at 1. When the same reason reaches
+ * {@link ORPHAN_HARD_REFUSAL_LIMIT} AND the chat's safety red lines are all clear, the alert is
+ * **silently let go**: it stops auto-retrying, produces no warning / record / red dot, and only a
+ * plugin log line is written. A refusal while safety is still unclear (`safetyClear === false`,
+ * e.g. an unknown probe) never pauses the alert.
  */
 export function recordHardRefusalForAlert(
   state: WatchdogAlertState,
   signature: string,
   now: number,
+  options: { safetyClear?: boolean } = {},
 ): WatchdogAlertState {
   const sig = String(signature ?? '').trim()
   // `looking` (viewed tab) and transient busy/unread are recoverable backoffs, never hard refusals:
-  // they must not accumulate the stop-loss streak or pause the orphan.
+  // they must not accumulate the stop-loss streak or silent-pass the orphan.
   const category = refusalCategoryFromText(sig)
   if (category === 'looking' || category === 'temporary') return { ...state }
   const same =
@@ -315,15 +320,16 @@ export function recordHardRefusalForAlert(
     (state.hardRefusalCount ?? 0) > 0
   const count = same ? (state.hardRefusalCount ?? 0) + 1 : 1
   const stamp = finiteStamp(now) ?? 0
+  const safetyClear = options.safetyClear !== false
   const next: WatchdogAlertState = {
     ...state,
     hardRefusalCount: count,
     hardRefusalSignature: sig,
   }
   if (same && state.legacyPausedAt !== undefined) {
-    // Keep the original quarantine stamp once paused.
+    // Keep the original silent-pass stamp once paused.
     next.legacyPausedAt = state.legacyPausedAt
-  } else if (count >= ORPHAN_HARD_REFUSAL_LIMIT) {
+  } else if (count >= ORPHAN_HARD_REFUSAL_LIMIT && safetyClear) {
     next.legacyPausedAt = stamp
   } else {
     delete next.legacyPausedAt
@@ -331,7 +337,7 @@ export function recordHardRefusalForAlert(
   return next
 }
 
-/** True when an alert has been paused into the legacy-window list and must stop auto-retrying. */
+/** True when an alert has been silently let go after repeated hard refusals and must stop retrying. */
 export function isLegacyPausedAlert(state: WatchdogAlertState | undefined): boolean {
   return (
     state?.legacyPausedAt !== undefined &&
@@ -2173,6 +2179,8 @@ function gitProbeOf(input: WatchdogScanInput, path: string): GitProbe | undefine
 function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
+  // A main checkout whose host row omitted `isMainWorktree` must still never be reported as an orphan.
+  const isMainWorktreePath = buildMainWorktreePathMatcher(input.worktrees)
   const staleMs = Math.max(WORKTREE_MIN_STALE_HOURS, options.staleHours) * 3_600_000
   const busyPaths = new Set(
     input.workers
@@ -2186,6 +2194,7 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
     const path = (worktree.path ?? '').trim()
     if (path.length === 0) continue
     if (worktree.isMainWorktree === true || worktree.botHome === true) continue
+    if (isMainWorktreePath(path)) continue
     if (busyPaths.has(normalizePathForCompare(path))) continue
     const worktreeAgents = worktree.agents ?? []
     const agentRows = input.agents.filter((agent) => (agent.worktreeId ?? '') === worktree.worktreeId)
