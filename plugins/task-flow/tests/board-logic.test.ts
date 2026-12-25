@@ -10,11 +10,8 @@ import {
   finishButtonState,
   gitWorktrees,
   hasRetryableCleanup,
-  hasUnignoredLegacyWindows,
   isArchivedGentle,
   isCleanupLooking,
-  legacyWindowRow,
-  legacyWindowRows,
   loadMoreLabel,
   mainWorktreeNote,
   paginateDoneCards,
@@ -27,7 +24,7 @@ import {
   watchdogPillModel,
   worktreeRoleLabel,
 } from '../src/ui/board-logic.ts'
-import type { CloseoutInspection, LegacyWindowItem, Snapshot, WatchdogView, WorktreeNode } from '../src/protocol.ts'
+import type { CloseoutInspection, WorktreeNode } from '../src/protocol.ts'
 
 function worktree(path: string, patch: Partial<WorktreeNode> = {}): WorktreeNode {
   return {
@@ -239,15 +236,15 @@ test('archived gentle notice prefers structured notice and never leaks raw paths
   assert.equal(isArchivedGentle({ archived: false, cleanupIsolatedCount: 2 }), false)
   assert.equal(
     archivedGentleNotice({ archived: true, cleanupIsolatedCount: 2 }),
-    '任务已归档；有 2 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+    '任务已归档；有 2 个底层窗口被系统锁死，已自动隔离',
   )
   assert.equal(
     archivedGentleNotice({
       archived: true,
       cleanupIsolatedCount: 1,
-      cleanupArchivedNotice: '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+      cleanupArchivedNotice: '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离',
     }),
-    '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+    '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离',
   )
   assert.equal(
     archivedGentleNotice({
@@ -255,94 +252,7 @@ test('archived gentle notice prefers structured notice and never leaks raw paths
       cleanupIsolatedCount: 0,
       cleanupArchivedNotice: 'Command failed: /Users/alice/x',
     }),
-    '任务已归档；底层遗留窗口已自动隔离至底层遗留清单',
+    '任务已归档',
   )
   assert.equal(archivedGentleNotice({ archived: true, cleanupIsolatedCount: 0 }), '')
-})
-
-test('legacy windows filter ignored items and restore them when ignored ids clear', () => {
-  const windows: LegacyWindowItem[] = [
-    {
-      chatId: 'chat-a',
-      botName: '接口工程师',
-      sessionTitle: '死请求会话',
-      reasonKind: 'platform_locked',
-      reasonText: '该窗口被宿主系统锁死',
-      source: 'cleanup',
-      detectedAt: 1,
-    },
-    {
-      chatId: 'chat-b',
-      botName: 'UX Bot',
-      reasonKind: 'manual',
-      reasonText: '该会话需人工处理',
-      source: 'watchdog',
-      detectedAt: 2,
-      ignored: true,
-    },
-  ]
-  const hidden = legacyWindowRows(windows, ['chat-b'])
-  assert.deepEqual(hidden.active.map((item) => item.chatId), ['chat-a'])
-  assert.deepEqual(hidden.ignored.map((item) => item.chatId), ['chat-b'])
-  const restored = legacyWindowRows(windows, [])
-  assert.equal(restored.active.length, 1, 'the item.ignored flag still hides until restored')
-  const cleared = legacyWindowRows(windows.map((item) => ({ ...item, ignored: false })), [])
-  assert.deepEqual(cleared.active.map((item) => item.chatId), ['chat-a', 'chat-b'])
-  assert.equal(cleared.ignored.length, 0)
-  const row = legacyWindowRow(windows[0]!)
-  assert.equal(row.title, '死请求会话')
-  assert.equal(row.botName, '接口工程师')
-  assert.doesNotMatch(row.reasonText, /chat-a|\/Users\//)
-})
-
-test('legacy windows never count into the top-bar watchdog pill counts but keep a neutral entry', () => {
-  const watchdog: WatchdogView = {
-    enabled: true,
-    lastScanAt: 1000,
-    alerts: [],
-    counts: { total: 1, critical: 0, warning: 1, info: 2 },
-  }
-  const legacyWindows: LegacyWindowItem[] = Array.from({ length: 5 }, (_, index) => ({
-    chatId: `chat-legacy-${index}`,
-    botName: 'Bot',
-    reasonKind: 'platform_locked' as const,
-    reasonText: '该窗口被宿主系统锁死',
-    source: 'watchdog' as const,
-    detectedAt: 1,
-  }))
-  const model = watchdogPillModel({ watchdog, legacyWindows } as Pick<Snapshot, 'watchdog' | 'legacyWindows'>)
-  assert.equal(model.strongTotal, 1, 'only watchdog.counts.total counts')
-  assert.equal(model.critical, 0)
-  assert.equal(model.infoCount, 2)
-  assert.equal(model.legacyCount, 5)
-  assert.equal(model.legacyOnly, false)
-
-  const quiet = watchdogPillModel({
-    watchdog: { ...watchdog, counts: { total: 0, critical: 0, warning: 0, info: 0 } },
-    legacyWindows,
-  })
-  assert.equal(quiet.strongTotal, 0, 'legacy windows never inflate counts.total')
-  assert.equal(quiet.infoCount, 0, 'legacy windows never inflate counts.info')
-  assert.equal(quiet.legacyCount, 5)
-  assert.equal(quiet.legacyOnly, true, 'legacy-only snapshots surface a neutral entry')
-  assert.equal(quiet.visible, true)
-
-  const ignored = watchdogPillModel({
-    watchdog: { ...watchdog, counts: { total: 0, critical: 0, warning: 0, info: 0 } },
-    legacyWindows,
-    legacyIgnoredChatIds: legacyWindows.map((item) => item.chatId),
-  })
-  assert.equal(ignored.legacyCount, 0)
-  assert.equal(ignored.legacyOnly, false)
-  assert.equal(ignored.visible, false)
-
-  assert.equal(hasUnignoredLegacyWindows({ legacyWindows, legacyIgnoredChatIds: [] }), true)
-  assert.equal(
-    hasUnignoredLegacyWindows({
-      legacyWindows,
-      legacyIgnoredChatIds: legacyWindows.map((item) => item.chatId),
-    }),
-    false,
-  )
-  assert.equal(hasUnignoredLegacyWindows({ legacyWindows: [], legacyIgnoredChatIds: [] }), false)
 })

@@ -17,10 +17,6 @@ import {
 } from '../src/cleanup-policy.ts'
 import {
   CLEANUP_PROGRESS_ITEMS_LIMIT,
-  LEGACY_CHAT_ACTIONS,
-  LEGACY_CHAT_HTTP_ROUTES,
-  LEGACY_CHAT_RPC_METHODS,
-  legacyChatHttpPath,
   type CardConvergenceTarget,
   type ChatCloseReadiness,
 } from '../src/protocol.ts'
@@ -410,7 +406,7 @@ test('归档解耦：安全红线已清且仅剩 quarantine → archived + isola
     decision.cleanupArchivedNotice,
     ARCHIVED_NOTICE_TEMPLATE.replace('{count}', '1'),
   )
-  assert.match(decision.cleanupArchivedNotice ?? '', /任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单/)
+  assert.match(decision.cleanupArchivedNotice ?? '', /任务已归档；有 1 个底层窗口被系统锁死，已自动隔离/)
   assert.deepEqual(decision.quarantineChatIds, ['chat-3'])
   assert.equal(decision.isolatedItems.length, 1)
   assert.equal(decision.isolatedItems[0].reasonKind, 'platform_locked')
@@ -585,27 +581,4 @@ test('blocked_safety 的 cleanupProgress 投影为 retryable=true，closed/quara
   assert.equal(blocked?.retryable, true)
   assert.equal(items.find((item) => item.chatId === 'chat-closed')?.retryable, false)
   assert.equal(items.find((item) => item.chatId === 'chat-quarantined')?.retryable, false)
-})
-
-/* ---------------------------------------------------------------- 冻结的双端遗留窗口动作契约 */
-
-test('遗留窗口动作契约冻结：桌面 RPC 方法名与手机 HTTP 端点固定一致', () => {
-  assert.deepEqual([...LEGACY_CHAT_ACTIONS], [
-    'retryLegacyChat',
-    'ignoreLegacyChat',
-    'restoreLegacyChat',
-  ])
-  assert.deepEqual(LEGACY_CHAT_RPC_METHODS, {
-    retry: 'taskflow.retryLegacyChat',
-    ignore: 'taskflow.ignoreLegacyChat',
-    restore: 'taskflow.restoreLegacyChat',
-  })
-  assert.deepEqual(LEGACY_CHAT_HTTP_ROUTES, {
-    retry: 'POST /api/legacy/:chatId/retry',
-    ignore: 'POST /api/legacy/:chatId/ignore',
-    restore: 'POST /api/legacy/:chatId/restore',
-  })
-  assert.equal(legacyChatHttpPath('retry', 'chat-a'), '/api/legacy/chat-a/retry')
-  assert.equal(legacyChatHttpPath('ignore', 'chat-a'), '/api/legacy/chat-a/ignore')
-  assert.equal(legacyChatHttpPath('restore', 'chat-a'), '/api/legacy/chat-a/restore')
 })

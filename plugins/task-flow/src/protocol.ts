@@ -383,7 +383,7 @@ export type BoardCard = {
   cleanupProgress?: CleanupProgress
   /** 安全解耦归档时被隔离（quarantined）的底层窗口数。 */
   cleanupIsolatedCount?: number
-  /** 安全解耦归档后的温和中文提示（如「任务已归档；有 N 个底层窗口被系统锁死，已自动隔离至底层遗留清单」）。 */
+  /** 安全解耦归档后的温和中文提示（如「任务已归档；有 N 个底层窗口被系统锁死，已自动隔离」）。 */
   cleanupArchivedNotice?: string
 }
 
@@ -610,8 +610,6 @@ export type StoredCardState = {
     isolatedAt?: number
     /** True when the card itself is locked by the host / legacy state and only quarantined windows remain. */
     legacyLocked?: boolean
-    /** Chat ids the person chose to ignore in the「底层遗留窗口」list (persisted, never resurrected by polling). */
-    ignoredLegacyChatIds?: string[]
     /** Gentle Chinese notice produced by safety-decoupled archiving. */
     archivedNotice?: string
     /** Count of quarantined windows carried on the card (mirrors BoardCard.cleanupIsolatedCount). */
@@ -1011,10 +1009,6 @@ export type Snapshot = {
   watchdog: WatchdogView
   /** The mobile web board listener state, recomputed addresses included (<1KB). */
   mobileWeb: MobileWebView
-  /** v0.10.0: low-noise「底层遗留窗口」projection; never counted in watchdog red-dot totals. */
-  legacyWindows?: LegacyWindowItem[]
-  /** v0.10.0: chat ids currently ignored in the legacy-window list. */
-  legacyIgnoredChatIds?: string[]
   warnings: string[]
 }
 
@@ -1689,19 +1683,6 @@ declare module 'orca' {
       input: AnswerNeedsYouRequest
       output: AnswerNeedsYouResponse
     }
-    /** v0.10.0 legacy-window actions (frozen names; see LEGACY_CHAT_RPC_METHODS). */
-    'taskflow.retryLegacyChat': {
-      input: LegacyChatActionInput
-      output: LegacyChatActionResult
-    }
-    'taskflow.ignoreLegacyChat': {
-      input: LegacyChatActionInput
-      output: LegacyChatActionResult
-    }
-    'taskflow.restoreLegacyChat': {
-      input: LegacyChatActionInput
-      output: LegacyChatActionResult
-    }
   }
 
   interface PluginPanelEvents {
@@ -1920,7 +1901,7 @@ export type CleanupTargetRecord = {
   attempts?: number
   /** Epoch ms of the next allowed retry (backoff 30s / 90s / 180s). */
   nextRetryAt?: number
-  /** Last refusal classification (CloseRefusalCategory or LegacyChatReasonKind, as persisted). */
+  /** Last refusal classification (CloseRefusalCategory or CloseReasonKind, as persisted). */
   lastReasonKind?: string
   /** Sanitised pure-Chinese reason line; never contains local paths or raw English errors. */
   lastReasonText?: string
@@ -1930,43 +1911,10 @@ export type CleanupTargetRecord = {
   quarantinedAt?: number
 }
 
-/* --- Legacy windows (quarantined bottom-layer windows, top-level list) ------------------ */
+/* --- Quarantined cleanup target reason kind -------------------------------------------- */
 
-export type LegacyChatReasonKind = 'platform_locked' | 'blocked' | 'manual' | 'unknown'
-
-export type LegacyChatSource = 'cleanup' | 'watchdog'
-
-/** Persisted record of one quarantined/legacy window (owned by storage; never a WatchdogAlert). */
-export type LegacyChatRecord = {
-  chatId: string
-  botName: string
-  /** Owning Bot id, when known at construction; absent on legacy records written before v0.10.1. */
-  botId?: string
-  sessionTitle?: string
-  reasonKind: LegacyChatReasonKind
-  reasonText: string
-  rootCardId?: string
-  source: LegacyChatSource
-  attempts: number
-  lastAttemptAt: number
-  quarantinedAt: number
-  ignoredAt?: number
-}
-
-/** Minimal display projection of a legacy window carried in `Snapshot.legacyWindows`. */
-export type LegacyWindowItem = {
-  chatId: string
-  botName: string
-  /** Owning Bot id, so a jump can target the exact Bot instead of falling back to the orchestrator. */
-  botId?: string
-  sessionTitle?: string
-  reasonKind: LegacyChatReasonKind
-  reasonText: string
-  rootCardId?: string
-  source?: LegacyChatSource
-  detectedAt: number
-  ignored?: boolean
-}
+/** Refusal reason kind carried on a quarantined cleanup target (platform lock / open items / manual / unknown). */
+export type CloseReasonKind = 'platform_locked' | 'blocked' | 'manual' | 'unknown'
 
 /* --- Read-only close readiness (fail-safe unknown semantics) ---------------------------- */
 
@@ -2008,44 +1956,3 @@ export type CloseRefusalCategory =
   | 'manual'
   | 'unknown'
 
-/* --- Frozen dual-end legacy-window action contract -------------------------------------- */
-
-/** Request body for every legacy-window action (desktop RPC and mobile HTTP). */
-export type LegacyChatActionInput = { chatId: string }
-
-/** Shared result type for every legacy-window action (desktop RPC and mobile HTTP). */
-export type LegacyChatActionResult = {
-  ok: boolean
-  chatId: string
-  /** True when the window was removed from the legacy list (manual retry closed it). */
-  removed?: boolean
-  message?: string
-  /** Sanitised pure-Chinese reason line when the manual retry was refused. */
-  reasonText?: string
-}
-
-/** The three legacy-window action names (shared by desktop RPC methods and mobile routes). */
-export const LEGACY_CHAT_ACTIONS = ['retryLegacyChat', 'ignoreLegacyChat', 'restoreLegacyChat'] as const
-export type LegacyChatAction = (typeof LEGACY_CHAT_ACTIONS)[number]
-
-/** Frozen desktop plugin RPC method names for the legacy-window actions. */
-export const LEGACY_CHAT_RPC_METHODS = {
-  retry: 'taskflow.retryLegacyChat',
-  ignore: 'taskflow.ignoreLegacyChat',
-  restore: 'taskflow.restoreLegacyChat',
-} as const
-
-/** Frozen mobile HTTP endpoints for the legacy-window actions (all POST, JSON body `{chatId}`). */
-export const LEGACY_CHAT_HTTP_ROUTES = {
-  retry: 'POST /api/legacy/:chatId/retry',
-  ignore: 'POST /api/legacy/:chatId/ignore',
-  restore: 'POST /api/legacy/:chatId/restore',
-} as const
-
-/** Build the mobile HTTP path for one legacy-window action. */
-export function legacyChatHttpPath(
-  action: 'retry' | 'ignore' | 'restore',
-  chatId: string,
-): string {
-  return `/api/legacy/${encodeURIComponent(chatId)}/${action}`
-}

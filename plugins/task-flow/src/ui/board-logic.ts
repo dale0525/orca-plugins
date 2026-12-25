@@ -9,8 +9,6 @@ import {
   type CleanupState,
   type CloseoutInspection,
   type LaneId,
-  type LegacyChatReasonKind,
-  type LegacyWindowItem,
   type Snapshot,
   type WatchdogView,
   type WorktreeNode,
@@ -289,7 +287,7 @@ export function isCleanupLooking(card: Pick<BoardCard, 'cleanupIssues' | 'cleanu
   return (card.cleanupProgress?.items ?? []).some((item) => item.state === 'looking')
 }
 
-const ARCHIVED_NOTICE_TEMPLATE = '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离至底层遗留清单'
+const ARCHIVED_NOTICE_TEMPLATE = '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离'
 
 export type ArchivedNoticeCard = Pick<
   BoardCard,
@@ -311,57 +309,7 @@ export function archivedGentleNotice(card: ArchivedNoticeCard | null | undefined
   if (notice) return notice
   const count = Math.max(0, Math.floor(Number(card?.cleanupIsolatedCount) || 0))
   if (count > 0) return ARCHIVED_NOTICE_TEMPLATE.replace('{count}', String(count))
-  return '任务已归档；底层遗留窗口已自动隔离至底层遗留清单'
-}
-
-const LEGACY_REASON_FALLBACK: Record<LegacyChatReasonKind, string> = {
-  platform_locked: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-  blocked: '仍有未关闭 Item',
-  manual: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
-  unknown: CLEANUP_GENERIC_ERROR,
-}
-
-export type LegacyWindowRow = {
-  chatId: string
-  title: string
-  botName: string
-  reasonText: string
-  source: 'cleanup' | 'watchdog' | ''
-}
-
-/** 一条遗留窗口的安全展示数据：标题/Bot 名/中文原因都脱敏，绝不把 chatId 当文案。 */
-export function legacyWindowRow(item: LegacyWindowItem): LegacyWindowRow {
-  const botName = sanitizeCleanupLabel(item?.botName, item?.chatId) || '未知 Bot'
-  const sessionTitle = sanitizeCleanupLabel(item?.sessionTitle, item?.chatId)
-  const reasonText =
-    sanitizeCleanupReasonText(item?.reasonText, item?.chatId) ||
-    LEGACY_REASON_FALLBACK[item?.reasonKind] ||
-    CLEANUP_GENERIC_ERROR
-  return {
-    chatId: String(item?.chatId ?? ''),
-    title: sessionTitle || botName,
-    botName,
-    reasonText,
-    source: item?.source === 'watchdog' || item?.source === 'cleanup' ? item.source : '',
-  }
-}
-
-/** 过滤遗留窗口：被忽略（item.ignored 或 ignoredChatIds）的隐藏到 ignored，恢复后回到 active。 */
-export function legacyWindowRows(
-  windows: readonly LegacyWindowItem[] | null | undefined,
-  ignoredChatIds?: readonly string[] | null,
-): { active: LegacyWindowItem[]; ignored: LegacyWindowItem[] } {
-  const ignoredSet = new Set(
-    (ignoredChatIds ?? []).map((id) => String(id ?? '').trim()).filter((id) => id.length > 0),
-  )
-  const active: LegacyWindowItem[] = []
-  const ignored: LegacyWindowItem[] = []
-  for (const item of windows ?? []) {
-    if (!item || !item.chatId) continue
-    if (item.ignored === true || ignoredSet.has(item.chatId)) ignored.push(item)
-    else active.push(item)
-  }
-  return { active, ignored }
+  return '任务已归档'
 }
 
 export type WatchdogPillModel = {
@@ -369,35 +317,15 @@ export type WatchdogPillModel = {
   strongTotal: number
   critical: number
   infoCount: number
-  legacyCount: number
-  legacyOnly: boolean
-}
-
-/** 是否存在未忽略的底层遗留窗口（仅决定低噪入口可见性，绝不进入巡检计数/红点）。 */
-export function hasUnignoredLegacyWindows(
-  snapshot:
-    | {
-        legacyWindows?: Snapshot['legacyWindows']
-        legacyIgnoredChatIds?: Snapshot['legacyIgnoredChatIds']
-      }
-    | null
-    | undefined,
-): boolean {
-  const split = legacyWindowRows(snapshot?.legacyWindows, snapshot?.legacyIgnoredChatIds)
-  return split.active.length > 0
 }
 
 /**
- * 顶栏「巡检 N」pill 的计数模型：红点/提示数字严格只读 `snapshot.watchdog`，`legacyWindows`
- *（含 source 为 watchdog 的遗留项）绝不重新计入 counts.total；只在没有任何普通告警时给出
- * 一个不计数的中性「巡检 · 遗留」入口（legacyOnly）。
+ * 顶栏「巡检 N」pill 的计数模型：红点/提示数字严格只读 `snapshot.watchdog`。
  */
 export function watchdogPillModel(
   snapshot:
     | {
         watchdog?: Snapshot['watchdog']
-        legacyWindows?: Snapshot['legacyWindows']
-        legacyIgnoredChatIds?: Snapshot['legacyIgnoredChatIds']
       }
     | null
     | undefined,
@@ -409,16 +337,10 @@ export function watchdogPillModel(
     ? Math.max(0, Math.min(strongTotal, Math.floor(Number(watchdog?.counts?.critical) || 0)))
     : 0
   const infoCount = enabled ? Math.max(0, Math.floor(Number(watchdog?.counts?.info) || 0)) : 0
-  const legacyCount = legacyWindowRows(
-    snapshot?.legacyWindows,
-    snapshot?.legacyIgnoredChatIds,
-  ).active.length
   return {
-    visible: strongTotal > 0 || infoCount > 0 || legacyCount > 0,
+    visible: strongTotal > 0 || infoCount > 0,
     strongTotal,
     critical,
     infoCount,
-    legacyCount,
-    legacyOnly: strongTotal === 0 && infoCount === 0 && legacyCount > 0,
   }
 }

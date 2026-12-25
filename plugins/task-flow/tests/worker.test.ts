@@ -9909,7 +9909,7 @@ test('#40 部分成功保留已关成果，临时拦截按退避有界重试', a
   }
 })
 
-test('#40 安全解耦归档置 archivedAt/isolatedCount/notice 并写入底层遗留清单，且无泄漏', async () => {
+test('#40 安全解耦归档置 archivedAt/isolatedCount/notice，且无泄漏', async () => {
   const target = state()
   keepRootOpen(target)
   settleDownstreamWorker(target)
@@ -9934,25 +9934,17 @@ test('#40 安全解耦归档置 archivedAt/isolatedCount/notice 并写入底层�
       message: card?.cleanupMessage,
       notice: card?.cleanupArchivedNotice,
       reasons: card?.cleanupIssues?.map((issue) => issue.message),
-      legacy: snapshot.legacyWindows,
     })
     assert.doesNotMatch(leakedText, /\/Applications|\/Users|Command failed/)
     assert.doesNotMatch(card?.cleanupMessage ?? '', /chat-pm/)
     assert.doesNotMatch(card?.cleanupArchivedNotice ?? '', /chat-pm/)
-    assert.equal(snapshot.legacyWindows?.length, 1)
-    assert.equal(snapshot.legacyWindows?.[0]?.chatId, 'chat-pm')
-    assert.equal(
-      snapshot.legacyWindows?.[0]?.botId,
-      'bot-pm',
-      '收尾隔离构造期用 botIdForChat(chatId) ?? resolveBot(bots,botName)?.id 填出所属 Bot',
-    )
-    assert.match(snapshot.legacyWindows?.[0]?.reasonText ?? '', /需人工处理/)
+    assert.equal('legacyWindows' in snapshot, false, '遗留窗口字段已移除')
   } finally {
     await worker.deactivate()
   }
 })
 
-test('#40 旧 blocked 卡片首次推进自动收敛归档并隔离平台锁死窗口', async () => {
+test('#40 旧 blocked 卡片首次推进自动收敛归档', async () => {
   const key = await storageKeyOf()
   const started = Date.now() - 60_000
   const host = mockHost({
@@ -10005,89 +9997,7 @@ test('#40 旧 blocked 卡片首次推进自动收敛归档并隔离平台锁死�
     assert.equal(card?.lane, 'done', 'an old blocked card converges to done/archived')
     assert.equal(card?.archived, true)
     assert.equal(card?.cleanupIsolatedCount, 1)
-    assert.equal(snapshot.legacyWindows?.some((item) => item.chatId === 'chat-legacy'), true)
-  } finally {
-    await worker.deactivate()
-  }
-})
-
-test('#40 legacy retry/ignore/restore RPC 持久化并脱敏', async () => {
-  const key = await storageKeyOf()
-  const host = mockHost({
-    storage: {
-      [key]: {
-        cards: {},
-        watchdog: {},
-        todos: [],
-        onboardingOpened: true,
-        legacyChats: {
-          'chat-legacy': {
-            chatId: 'chat-legacy',
-            botName: 'PM',
-            sessionTitle: '锁死窗口',
-            reasonKind: 'platform_locked',
-            reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-            source: 'cleanup',
-            attempts: 3,
-            lastAttemptAt: NOW - 1000,
-            quarantinedAt: NOW - 2000,
-          },
-        },
-      },
-    },
-  })
-  const target = state()
-  keepRootOpen(target)
-  settleDownstreamWorker(target)
-  target.chatsByBot['bot-pm'] = [
-    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false },
-    { id: 'chat-legacy', title: '锁死窗口', lastActivityAt: NOW - 2000, home: false, closed: false },
-  ]
-  target.closeChatOutcomes['chat-legacy'] = { status: 'refused', reason: 'An automation runs in it.' }
-  const { worker } = await mount(target, { host })
-  const snapshotPosts = (): number =>
-    worker.posts.filter((post) => post.event === 'taskflow.snapshot').length
-  try {
-    await settle(worker)
-    const beforeIgnore = snapshotPosts()
-    const ignored = await worker.request('taskflow.ignoreLegacyChat', { chatId: 'chat-legacy' })
-    assert.equal(ignored.ok, true)
-    assert.ok(snapshotPosts() > beforeIgnore, 'ignore pushes a fresh taskflow.snapshot')
-    let snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.ok(snapshot.legacyIgnoredChatIds?.includes('chat-legacy'))
-    assert.equal(snapshot.legacyWindows?.[0]?.ignored, true)
-
-    const beforeRestore = snapshotPosts()
-    const restored = await worker.request('taskflow.restoreLegacyChat', { chatId: 'chat-legacy' })
-    assert.equal(restored.ok, true)
-    assert.ok(snapshotPosts() > beforeRestore, 'restore pushes a fresh taskflow.snapshot')
-    snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.equal(snapshot.legacyIgnoredChatIds?.includes('chat-legacy') ?? false, false)
-    assert.equal(snapshot.legacyWindows?.[0]?.ignored, false)
-
-    target.closeChatOutcomes['chat-legacy'] = { status: 'refused', reason: 'It is a Home Chat.' }
-    const beforeRetry = snapshotPosts()
-    const failed = await worker.request('taskflow.retryLegacyChat', { chatId: 'chat-legacy' })
-    assert.equal(failed.ok, false)
-    assert.match(failed.reasonText ?? '', /需人工处理/)
-    assert.doesNotMatch(failed.reasonText ?? '', /chat-legacy|\/Applications|\/Users|Command failed/)
-    assert.ok(snapshotPosts() > beforeRetry, 'a failed retry pushes the updated reason immediately')
-    snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.match(snapshot.legacyWindows?.[0]?.reasonText ?? '', /需人工处理/)
-    const persisted = Object.values(worker.host.data().storage)[0] as {
-      legacyChats?: Record<string, { attempts?: number; lastAttemptAt?: number }>
-    }
-    assert.equal(persisted.legacyChats?.['chat-legacy']?.attempts, 4)
-    assert.ok((persisted.legacyChats?.['chat-legacy']?.lastAttemptAt ?? 0) > NOW - 1000)
-
-    target.closeChatOutcomes['chat-legacy'] = { status: 'closed' }
-    const beforeClose = snapshotPosts()
-    const closed = await worker.request('taskflow.retryLegacyChat', { chatId: 'chat-legacy' })
-    assert.equal(closed.ok, true)
-    assert.equal(closed.removed, true)
-    assert.ok(snapshotPosts() > beforeClose, 'successful retry pushes the removed legacy window')
-    snapshot = await worker.request('taskflow.getSnapshot', {})
-    assert.equal(snapshot.legacyWindows?.some((item) => item.chatId === 'chat-legacy') ?? false, false)
+    assert.equal('legacyWindows' in snapshot, false)
   } finally {
     await worker.deactivate()
   }
@@ -10253,7 +10163,7 @@ test('#40 closeChatsSupported=false 降级不误记隔离', async () => {
     await runtime()?.refresh()
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
-    assert.equal(snapshot.legacyWindows?.length ?? 0, 0)
+    assert.equal('legacyWindows' in snapshot, false)
     const persisted = Object.values(worker.host.data().storage)[0] as { legacyChats?: Record<string, unknown> }
     assert.deepEqual(persisted.legacyChats ?? {}, {})
   } finally {
@@ -10311,7 +10221,7 @@ test('#40 MCP close_downstream 复用就绪度：needs-you / 入站未读 / wait
   }
 })
 
-test('#40 P0-1 Watchdog 孤儿连续 3 轮同因硬拒后隔离入 legacyWindows 并停止自动重试', async () => {
+test('#40 P0-1 Watchdog 孤儿连续 3 轮同因硬拒后停止自动重试', async () => {
   const target = state()
   settleDownstreamWorker(target)
   target.workers[0]!.startedAt = NOW - 30 * 60 * 60 * 1000
@@ -10350,15 +10260,10 @@ test('#40 P0-1 Watchdog 孤儿连续 3 轮同因硬拒后隔离入 legacyWindows
       if (round > 1) clock.value += 16 * 60_000
       await worker.request('taskflow.runWatchdogNow', {})
       const snapshot = await worker.request('taskflow.getSnapshot', {})
-      const legacy = snapshot.legacyWindows?.find((item) => item.chatId === 'chat-pm')
       assert.equal(snapshot.watchdog.counts.total, 0, `round ${round}: paused/hard-refused orphan never counts`)
       if (round < 3) {
-        assert.equal(legacy, undefined, `round ${round}: not isolated before the 3rd refusal`)
         assert.equal(closeCount(), round, `round ${round}: auto-close attempted once per cycle`)
       } else {
-        assert.ok(legacy, 'round 3: the paused orphan is projected into legacyWindows')
-        assert.equal(legacy?.source, 'watchdog')
-        assert.match(legacy?.reasonText ?? '', /系统锁死/)
         const entry = storedWatchdog(worker)[alertId]
         assert.equal(typeof entry?.legacyPausedAt, 'number')
         assert.equal(entry?.realFailures ?? 0, 0, 'hard refusals never degrade through realFailures')
@@ -10467,7 +10372,6 @@ test('#40 P1-5 sanitizeCardStates 清洗脏 cleanup 字段并零迁移保留老�
         isolatedCount: -3,
         isolatedAt: Number.NaN,
         legacyLocked: 'yes',
-        ignoredLegacyChatIds: ['chat-ignore', 9, ''],
         archivedNotice: '任务已归档 /Users/alice/private/repo',
       },
     },
@@ -10492,7 +10396,6 @@ test('#40 P1-5 sanitizeCardStates 清洗脏 cleanup 字段并零迁移保留老�
   assert.equal(dirty.cleanup?.isolatedCount, undefined)
   assert.equal(dirty.cleanup?.isolatedAt, undefined)
   assert.equal(dirty.cleanup?.legacyLocked, undefined)
-  assert.deepEqual(dirty.cleanup?.ignoredLegacyChatIds, ['chat-ignore'])
   assert.doesNotMatch(dirty.cleanup?.archivedNotice ?? '', /\/Users\/alice/)
   assert.match(dirty.cleanup?.archivedNotice ?? '', /[\u4e00-\u9fff]/)
   assert.deepEqual(sanitized['chat-old'], oldCard, 'old valid data is preserved losslessly')
@@ -10525,18 +10428,6 @@ test('#40 P1-5 loadStored 对脏 cards 调用 sanitizeCardStates 并落盘清洗
             },
           },
         },
-        legacyChats: {
-          'chat-legacy': {
-            chatId: 'chat-legacy',
-            botName: 'PM',
-            reasonKind: 'platform_locked',
-            reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-            source: 'cleanup',
-            attempts: 3,
-            lastAttemptAt: NOW - 1000,
-            quarantinedAt: NOW - 2000,
-          },
-        },
         todos: [{ id: 'todo-dirty', title: '脏数据待办', description: '', createdAt: 1, updatedAt: 1 }],
         watchdog: {},
         onboardingOpened: true,
@@ -10549,8 +10440,7 @@ test('#40 P1-5 loadStored 对脏 cards 调用 sanitizeCardStates 并落盘清洗
   const { worker } = await mount(target, { host })
   try {
     await settle(worker)
-    const ignored = await worker.request('taskflow.ignoreLegacyChat', { chatId: 'chat-legacy' })
-    assert.equal(ignored.ok, true)
+    await worker.request('taskflow.createTodo', { title: '触发一次持久化' })
     const persisted = Object.values(worker.host.data().storage)[0] as {
       cards?: Record<string, { cleanup?: { targets?: Record<string, { attempts?: number; lastReasonText?: string }>; archivedNotice?: string } }>
     }
@@ -10682,49 +10572,6 @@ test('#40 P2-1 retryCloseChats 不支持时快速失败，归一化 targets/旧�
     assert.match(unsupported.message, /不支持自动关闭/)
     assert.equal(target.closeChatsCalls.length, 0)
     assert.equal(worker.host.callsOf('storage.set').length, beforeUnsupported, 'unsupported fails fast with no write')
-  } finally {
-    await worker.deactivate()
-  }
-})
-
-test('#40 P2-3 retryLegacyChat 排除占位 Bot 名 未知 Bot', async () => {
-  const key = await storageKeyOf()
-  const host = mockHost({
-    storage: {
-      [key]: {
-        cards: {},
-        legacyChats: {
-          'chat-unknown-bot': {
-            chatId: 'chat-unknown-bot',
-            botName: '未知 Bot',
-            reasonKind: 'unknown',
-            reasonText: 'Orca 拒绝关闭该会话',
-            source: 'watchdog',
-            attempts: 1,
-            lastAttemptAt: NOW - 1000,
-            quarantinedAt: NOW - 2000,
-          },
-        },
-        todos: [],
-        watchdog: {},
-        onboardingOpened: true,
-      },
-    },
-  })
-  const target = state()
-  keepRootOpen(target)
-  settleDownstreamWorker(target)
-  const { worker } = await mount(target, { host })
-  try {
-    await settle(worker)
-    const result = await worker.request('taskflow.retryLegacyChat', { chatId: 'chat-unknown-bot' })
-    assert.equal(result.ok, false)
-    assert.equal(result.message, '找不到该窗口所属的 Bot')
-    assert.equal(
-      target.closeChatsCalls.some((call) => call.chatIds.includes('chat-unknown-bot')),
-      false,
-      'the placeholder Bot name is never passed to closeChats',
-    )
   } finally {
     await worker.deactivate()
   }

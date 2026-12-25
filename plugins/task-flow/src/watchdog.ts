@@ -34,14 +34,9 @@ import {
   type WatchdogSubKind,
   type WatchdogView,
   type CloseRefusalCategory,
-  type LegacyChatReasonKind,
-  type LegacyChatRecord,
 } from './protocol.ts'
 import {
   classifyCloseRefusalV2,
-  legacyReasonKindForCategory,
-  reasonTextForCategory,
-  sanitizeReasonText,
 } from './cleanup-policy.ts'
 import {
   dispatchRefsOfLink,
@@ -364,62 +359,6 @@ function refusalCategoryFromText(text: string): CloseRefusalCategory {
   if (/\bsafety\b|\bworker\b|working|活跃\s*worker|待拍板/.test(lower)) return 'safety'
   if (/\btemporary\b|\bbusy\b|unread|忙碌|未读/.test(lower)) return 'temporary'
   return classifyCloseRefusalV2(raw)
-}
-
-/**
- * Builds the persisted legacy-window record from a paused `orphan_downstream_chat` alert. Returns
- * null unless the alert is both paused and an auto-close orphan chat, so it can never invent a
- * legacy record for an unrelated finding. All text is sanitised to pure Chinese.
- */
-export function legacyRecordFromPausedAlert(
-  alert: WatchdogAlert,
-  state: WatchdogAlertState,
-  now: number,
-  resolveBotId?: (chatId: string, botName: string) => string | null,
-): LegacyChatRecord | null {
-  if (!isLegacyPausedAlert(state)) return null
-  if (alert.subKind !== 'orphan_downstream_chat') return null
-  const chatId = textOf(alert.targetChatId)
-  if (chatId === '') return null
-  const signature = textOf(state.hardRefusalSignature)
-  let category = refusalCategoryFromText(signature)
-  if (category === 'unknown') category = refusalCategoryFromText(textOf(alert.lastActionMessage))
-  if (category === 'unknown') category = refusalCategoryFromText(textOf(alert.detail))
-  const reasonKind: LegacyChatReasonKind = legacyReasonKindForCategory(category)
-  const reasonText =
-    category === 'unknown'
-      ? sanitizeReasonText(
-          signature || textOf(alert.lastActionMessage) || textOf(alert.detail),
-          chatId,
-        )
-      : reasonTextForCategory(category)
-  const quarantinedAt = finiteStamp(state.legacyPausedAt) ?? finiteStamp(now) ?? 0
-  const lastAttemptAt =
-    finiteStamp(state.lastDispatchedAt) ??
-    finiteStamp(alert.lastActionAt) ??
-    finiteStamp(alert.detectedAt) ??
-    quarantinedAt
-  const attempts = Math.max(
-    finiteStamp(state.hardRefusalCount) ?? 0,
-    finiteStamp(alert.attempts) ?? 0,
-  )
-  const botName =
-    textOf(alert.targetBotName) || textOf(alert.routingBotName) || '未知 Bot'
-  const rootCardId = textOf(alert.rootChatId)
-  const record: LegacyChatRecord = {
-    chatId,
-    botName,
-    reasonKind,
-    reasonText,
-    source: 'watchdog',
-    attempts,
-    lastAttemptAt,
-    quarantinedAt,
-  }
-  if (rootCardId !== '') record.rootCardId = rootCardId
-  const resolvedBotId = resolveBotId?.(chatId, botName) ?? null
-  if (resolvedBotId) record.botId = resolvedBotId
-  return record
 }
 
 export type WatchdogAction =
@@ -2859,8 +2798,8 @@ export function applyWatchdogState(
       next.autoHandled = true
       next.severity = 'info'
       next.status = 'open'
-      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已转入底层遗留窗口并暂停自动重试'
-      next.humanHint = '该会话连续被宿主拒绝关闭，已转入底层遗留窗口并暂停自动重试；可在遗留清单手动重测或忽略。'
+      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已暂停自动重试'
+      next.humanHint = '该会话连续被宿主拒绝关闭，已暂停自动重试。'
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
     }
     return next
@@ -3087,8 +3026,8 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       next.status = 'open'
       next.autoHandled = true
       next.severity = 'info'
-      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已转入底层遗留窗口并暂停自动重试'
-      next.humanHint = '该会话连续被宿主拒绝关闭，已转入底层遗留窗口并暂停自动重试；可在遗留清单手动重测或忽略。'
+      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已暂停自动重试'
+      next.humanHint = '该会话连续被宿主拒绝关闭，已暂停自动重试。'
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
       alerts.push(next)
       continue

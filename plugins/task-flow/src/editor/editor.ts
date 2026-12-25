@@ -308,8 +308,7 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
 /** The「巡检 N」pill is absent until the scan actually finds something. */
 function renderWatchdogPill(): void {
   // Strong findings are strictly `critical + warning`: low-noise hints never turn the pill red/yellow.
-  // `watchdogPillModel` keeps counts strictly on `snapshot.watchdog`; quarantined legacy windows never
-  // re-enter those counts and only surface as a neutral「巡检 · 遗留」entry when nothing else shows.
+  // `watchdogPillModel` keeps counts strictly on `snapshot.watchdog`.
   const model = watchdogPillModel(snapshot)
   const strongTotal = model.strongTotal
   const critical = model.critical
@@ -341,13 +340,6 @@ function renderWatchdogPill(): void {
     watchdogPill.setAttribute('aria-label', title)
     return
   }
-  // No ordinary watchdog finding, but quarantined legacy windows remain reachable via a quiet
-  // neutral entry that never counts into watchdog.counts.total and carries no red/yellow dot.
-  watchdogPill.className = 'tf-watchdog-pill tf-watchdog-pill--info'
-  watchdogPill.innerHTML = `<span>巡检 · 遗留</span>`
-  const title = `健康巡检：${model.legacyCount} 条底层遗留窗口（点击查看）`
-  watchdogPill.title = title
-  watchdogPill.setAttribute('aria-label', title)
 }
 
 /* ------------------------------------------------------------------ derived data */
@@ -412,14 +404,8 @@ function cleanupStrip(card: BoardCard): string {
   const retryButton = `<button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${retryBusy ? ' disabled' : ''} title="一键重试关闭">${retryBusy ? '重试中…' : '一键重试'}</button>`
   const inspectButton = `<button class="tf-card__cleanup-link" type="button" data-action="inspect" data-card-id="${escapeHtml(card.cardId)}">查看</button>`
   if (archivedNotice) {
-    const isolated = Math.max(0, Math.floor(Number(card.cleanupIsolatedCount) || 0))
-    const legacyLink =
-      isolated > 0
-        ? `<button class="tf-card__cleanup-link" type="button" data-action="open-legacy-windows">查看遗留清单</button>`
-        : ''
     return `<div class="tf-card__cleanup tf-card__cleanup--gentle" data-cleanup-kind="archived">
       <span class="tf-card__cleanup-text" title="${escapeHtml(archivedNotice)}"><span class="tf-success">${icon('check-circle', 13)}</span> ${escapeHtml(archivedNotice)}</span>
-      ${legacyLink}
     </div>`
   }
   const summary = cleanupProgressSummary(card.cleanupProgress)
@@ -1778,7 +1764,7 @@ function syncArchivedNoticeToasts(next: Snapshot): void {
   seenArchivedNotices.clear()
   for (const [cardId, notice] of current) seenArchivedNotices.set(cardId, notice)
   if (fresh) {
-    showActionToast(fresh, '查看遗留窗口', () => watchdogDrawer.open(watchdogPill, { expandLegacy: true }), 6000)
+    showToast(fresh, 6000)
   }
 }
 
@@ -2419,10 +2405,6 @@ document.addEventListener('click', (event) => {
     }
     if (action === 'onboarding-save') {
       void saveOnboarding()
-      return
-    }
-    if (action === 'open-legacy-windows') {
-      watchdogDrawer.open(watchdogPill, { expandLegacy: true })
       return
     }
     if (action === 'open-issue-url') {

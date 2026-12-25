@@ -11,7 +11,7 @@ import {
   type CleanupProgressItem,
   type CleanupTargetState,
   type CloseRefusalCategory,
-  type LegacyChatReasonKind,
+  type CloseReasonKind,
 } from './protocol.ts'
 
 /** 可恢复/硬拦截的有界重试上限：最多 3 次（attempts 为已执行次数）。 */
@@ -25,7 +25,7 @@ export const WAIT_ITEMS_GRACE_MS = 60_000
 
 /** 安全解耦归档的温和提示模板（纯中文，`{count}` 为被隔离的底层窗口数）。 */
 export const ARCHIVED_NOTICE_TEMPLATE =
-  '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离至底层遗留清单'
+  '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离'
 
 /** 兜底中文原因行：绝不透出路径、英文裸错或 chatId。 */
 export const FALLBACK_REASON_TEXT = 'Orca 拒绝关闭该会话'
@@ -225,7 +225,7 @@ export function backoffDelayMs(attempts: number): number {
 }
 
 /** 拒绝分类 → 遗留窗口原因种类（平台锁死 / 仍有阻塞 / 需人工 / 未知）。 */
-export function legacyReasonKindForCategory(category: CloseRefusalCategory): LegacyChatReasonKind {
+export function legacyReasonKindForCategory(category: CloseRefusalCategory): CloseReasonKind {
   switch (category) {
     case 'hard_platform':
       return 'platform_locked'
@@ -264,7 +264,7 @@ export type TargetAction =
   | {
       action: 'quarantine'
       category: CloseRefusalCategory
-      reasonKind: LegacyChatReasonKind
+      reasonKind: CloseReasonKind
       reasonText: string
     }
   | { action: 'block_safety'; reasons: string[]; reasonText: string }
@@ -412,7 +412,7 @@ export type IsolatedWindowDecision = {
   chatId: string
   botName?: string
   title?: string
-  reasonKind: LegacyChatReasonKind
+  reasonKind: CloseReasonKind
   reasonText: string
 }
 
@@ -434,7 +434,7 @@ export type CardConvergenceDecision = {
   pendingChatIds: string[]
   /** 本轮应隔离的 chatId 列表（含旧 blocked 卡片重算出的平台锁死窗口）。 */
   quarantineChatIds: string[]
-  /** 逐条隔离窗口决策，供 WP2/WP3 写入遗留清单。 */
+  /** 逐条隔离窗口决策，供 WP2/WP3 写入隔离状态。 */
   isolatedItems: IsolatedWindowDecision[]
   nextState: 'archived' | 'blocked' | 'cleaning'
   /** 旧 `blocked` 卡片本轮完成收敛归档。 */
@@ -442,7 +442,7 @@ export type CardConvergenceDecision = {
   cleanupProgress: CleanupProgress
 }
 
-function normalizeLegacyReasonKind(kind: string | undefined): LegacyChatReasonKind {
+function normalizeLegacyReasonKind(kind: string | undefined): CloseReasonKind {
   if (kind === 'platform_locked' || kind === 'blocked' || kind === 'manual' || kind === 'unknown') {
     return kind
   }
@@ -451,7 +451,7 @@ function normalizeLegacyReasonKind(kind: string | undefined): LegacyChatReasonKi
   return 'unknown'
 }
 
-function categoryForLegacyReasonKind(kind: LegacyChatReasonKind): CloseRefusalCategory {
+function categoryForLegacyReasonKind(kind: CloseReasonKind): CloseRefusalCategory {
   switch (kind) {
     case 'platform_locked':
       return 'hard_platform'

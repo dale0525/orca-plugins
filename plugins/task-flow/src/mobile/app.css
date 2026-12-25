@@ -1051,19 +1051,6 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   white-space: nowrap;
 }
 
-.cleanup-legacy-link {
-  align-self: flex-start;
-  min-height: 40px;
-  padding: 0 10px;
-  border: 1px solid var(--tf-border);
-  border-radius: 6px;
-  background: var(--tf-surface);
-  color: var(--tf-text);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
 /* v0.10.0 structured cleanup strip: progress + per-item Chinese reasons + gentle archived notice.
    Long Bot names / reasons wrap anywhere so a narrow card never overflows horizontally. */
 .cleanup-strip.is-structured,
@@ -2237,7 +2224,7 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   gap: 10px;
 }
 
-/* A scrolling flex column must never compress its own groups: a squashed legacy group clips
+/* A scrolling flex column must never compress its own groups: a squashed group clips
    its expanded cards and hides the restore footer below the reachable scroll area. */
 .drawer-body > * {
   flex: 0 0 auto;
@@ -4087,143 +4074,7 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
 }
 
 
-/* ---------------------------------------------------------------- v0.10.0 legacy windows */
-
-/* Low-noise collapsed-by-default group inside the mobile watchdog drawer. Reuses --tf-* tokens,
-   never inflates the top-bar pill, and keeps every action at a >=44px thumb target. */
-.legacy-group {
-  gap: 0;
-  flex: 0 0 auto;
-  flex-shrink: 0;
-  border: 1px solid var(--tf-border);
-  border-radius: 8px;
-  background: var(--tf-surface);
-  overflow: clip;
-}
-
-.legacy-group > *,
-.legacy-group__body > * {
-  flex-shrink: 0;
-}
-
-.legacy-group__toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-height: 44px;
-  padding: 8px 10px;
-  border: 0;
-  border-bottom: 1px solid var(--tf-border);
-  background: var(--tf-surface);
-  color: var(--tf-text);
-  text-align: left;
-  transition: background-color 0.15s ease;
-}
-
-.legacy-group__toggle:hover {
-  background: var(--tf-hover);
-}
-
-.legacy-group__headtext {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.legacy-group__title {
-  color: var(--tf-text);
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.legacy-group__sub {
-  color: var(--tf-text-muted);
-  font-size: 11px;
-  line-height: 14px;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.legacy-group__caret {
-  display: inline-flex;
-  flex: 0 0 auto;
-  color: var(--tf-text-muted);
-}
-
-.legacy-group__body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  padding: 8px;
-}
-
-.legacy-group__body[hidden] {
-  display: none;
-}
-
-.legacy-card {
-  min-width: 0;
-}
-
-.legacy-card__reason {
-  color: var(--tf-text);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.legacy-card__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.legacy-card__actions .btn,
-.legacy-card__btn {
-  min-height: 44px;
-}
-
-.legacy-group__empty {
-  margin: 0;
-  padding: 4px 2px;
-  color: var(--tf-text-muted);
-  font-size: 11px;
-  line-height: 16px;
-}
-
-.legacy-group__footer {
-  display: flex;
-  justify-content: flex-end;
-  padding: 6px 8px;
-  border-top: 1px solid var(--tf-border);
-  background: var(--tf-lane);
-}
-
-.legacy-group__restore {
-  min-height: 44px;
-  padding: 0 10px;
-  border: 1px solid var(--tf-border);
-  border-radius: 6px;
-  background: var(--tf-surface);
-  color: var(--tf-text);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.legacy-group__restore:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .legacy-group__toggle,
   .cleanup-strip * {
     transition: none;
   }

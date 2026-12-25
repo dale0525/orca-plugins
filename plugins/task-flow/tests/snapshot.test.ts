@@ -761,7 +761,7 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
 
 /* ------------------------------------------------------------ v0.10.0 Issue #40 snapshot */
 
-test('#40 快照含 cleanupProgress/legacyWindows 仍 <200KiB，hardTrim 保留计数与 isolatedCount 并丢明细', () => {
+test('#40 快照含 cleanupProgress 仍 <200KiB，hardTrim 保留计数与 isolatedCount 并丢明细', () => {
   const base = wireSnapshot(bigInput())
   const withNewFields: Snapshot = {
     ...base,
@@ -781,20 +781,8 @@ test('#40 快照含 cleanupProgress/legacyWindows 仍 <200KiB，hardTrim 保留�
         })),
       },
       cleanupIsolatedCount: 5,
-      cleanupArchivedNotice: '任务已归档；有 5 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+      cleanupArchivedNotice: '任务已归档；有 5 个底层窗口被系统锁死，已自动隔离',
     })),
-    legacyWindows: Array.from({ length: 600 }, (_, index) => ({
-      chatId: `legacy-${index}`,
-      botName: `Bot ${index}`,
-      sessionTitle: `底层遗留窗口 ${index}`,
-      reasonKind: 'platform_locked' as const,
-      reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-      rootCardId: 'chat-root-0',
-      source: 'cleanup' as const,
-      detectedAt: NOW,
-      ignored: false,
-    })),
-    legacyIgnoredChatIds: ['legacy-1'],
   }
   const trimmed = trimSnapshotForWire(withNewFields)
   const bytes = Buffer.byteLength(JSON.stringify(trimmed), 'utf8')
@@ -802,7 +790,6 @@ test('#40 快照含 cleanupProgress/legacyWindows 仍 <200KiB，hardTrim 保留�
 
   const hard = hardTrimSnapshot(withNewFields)
   assert.ok(Buffer.byteLength(JSON.stringify(hard), 'utf8') < 200 * 1024)
-  assert.equal('legacyWindows' in hard, false, 'hard trim drops legacyWindows')
   for (const card of hard.cards) {
     assert.equal(card.cleanupProgress?.total, 30)
     assert.equal(card.cleanupProgress?.closed, 20)
@@ -814,23 +801,12 @@ test('#40 快照含 cleanupProgress/legacyWindows 仍 <200KiB，hardTrim 保留�
 
 test('#40 snapshotSignature 对时间戳不抖动且内容变化才变化', () => {
   const base = wireSnapshot(bigInput())
-  const withLegacy: Snapshot = {
+  const dated: Snapshot = {
     ...base,
     generatedAt: NOW,
-    legacyWindows: [
-      {
-        chatId: 'legacy-a',
-        botName: 'PM',
-        reasonKind: 'platform_locked',
-        reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-        detectedAt: NOW,
-        ignored: false,
-      },
-    ],
-    legacyIgnoredChatIds: [],
   }
-  const ticked: Snapshot = { ...withLegacy, generatedAt: NOW + 15_000 }
-  assert.equal(snapshotSignature(withLegacy), snapshotSignature(ticked))
-  const changed: Snapshot = { ...withLegacy, legacyIgnoredChatIds: ['legacy-a'] }
-  assert.notEqual(snapshotSignature(withLegacy), snapshotSignature(changed))
+  const ticked: Snapshot = { ...dated, generatedAt: NOW + 15_000 }
+  assert.equal(snapshotSignature(dated), snapshotSignature(ticked))
+  const changed: Snapshot = { ...dated, cliError: 'cli failed' }
+  assert.notEqual(snapshotSignature(dated), snapshotSignature(changed))
 })
