@@ -777,6 +777,38 @@
     }
   }
 
+  /* ---- #44 multilevel delegation: Root → L1 → L2 → L3 (depth 1/2/3; depth 4 clamps to 3) ------ */
+  if (scenario === 'multilevel-delegation') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-multilevel',
+        orchestratorChatId: 'chat-multilevel',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-3'),
+        title: '多级下游 Bot 委派边缩进校验',
+        lane: 'in_progress',
+        subStatus: '进行中',
+        targetBots: [
+          { botId: 'bot-l1', botName: '一级协调', chatId: 'chat-ml-l1', closed: false },
+          { botId: 'bot-l2', botName: '二级实施', chatId: 'chat-ml-l2', closed: false },
+          { botId: 'bot-l3', botName: '三级验收', chatId: 'chat-ml-l3', closed: false },
+          { botId: 'bot-l4', botName: '四级观察', chatId: 'chat-ml-l4', closed: false },
+        ],
+        projects: ['acme/webapp'],
+        activityText: '四层委派：一级协调派发二级实施，再派三级验收；四级按三级封顶渲染',
+        participants: [
+          participant({ botId: 'bot-l1', botName: '一级协调', chatId: 'chat-ml-l1', avatar: botAvatar('bot-l1', '一', 'tone-1'), status: 'working', isActiveFocus: true, depth: 1, activityText: '拆解任务并派发二级实施', activeWorkerCount: 1, activeWorkers: [workerSummary('ctx-ml-l1', '整理多级委派契约', 'working', 5 * MINUTE, '一级协调', { kind: 'chat', chatId: 'chat-ml-l1', botName: '一级协调' })] }),
+          participant({ botId: 'bot-l2', botName: '二级实施', chatId: 'chat-ml-l2', avatar: botAvatar('bot-l2', '二', 'tone-2'), status: 'working', depth: 2, activityText: '实现缩进与引导线', activeWorkerCount: 1, activeWorkers: [workerSummary('ctx-ml-l2', '手机端分支缩进渲染', 'working', 4 * MINUTE, '二级实施', { kind: 'chat', chatId: 'chat-ml-l2', botName: '二级实施' })] }),
+          participant({ botId: 'bot-l3', botName: '三级验收', chatId: 'chat-ml-l3', avatar: botAvatar('bot-l3', '三', 'tone-5'), status: 'waiting', depth: 3, activityText: '等待回归验收', activeWorkerCount: 0, activeWorkers: [] }),
+          participant({ botId: 'bot-l4', botName: '四级观察', chatId: 'chat-ml-l4', avatar: botAvatar('bot-l4', '四', 'tone-4'), status: 'waiting', depth: 4, activityText: '深度 4 按三级封顶渲染', activeWorkerCount: 0, activeWorkers: [] }),
+        ],
+        activeWorkerCount: 2,
+        waitingSince: NOW - 9 * MINUTE,
+        updatedAt: NOW - 1 * MINUTE,
+      }),
+    )
+  }
+
   // v0.9.0 mobile (#30) blocked-lane variant: an "异常阻塞" card that still carries a needs_you
   // decision item (decideLane priority blocked > needs_confirm). Verifies the sticky 确认提交 bar
   // keys off decision forms rather than the card lane (review P1-A).

@@ -1111,6 +1111,73 @@
       ],
       "releases": [
         {
+          "version": "0.10.3",
+          "commit": "d383a30467e2700cf358f1be46b50b4c339dc8d8",
+          "contentHash": "1e1c316d58f08bbceab812a2c45f6fc0613f45e75b3e221f74cda928aed6b00d",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Task Flow",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "Task Flow：打开全宽 5 列泳道看板"
+            },
+            {
+              "kind": "commands",
+              "name": "Task Flow：立即刷新"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.created"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.removed"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.prompt.before"
+            },
+            {
+              "kind": "customEditors",
+              "name": "Task Flow 看板",
+              "detail": ".taskflow"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Task Flow"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "task-flow",
+              "detail": "http://127.0.0.1:41743/mcp"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "workspace:write",
+            "agent:read",
+            "notifications:show"
+          ],
+          "fileTypes": [
+            "taskflow"
+          ],
+          "editorFileTypes": [
+            "taskflow"
+          ],
+          "license": "MIT"
+        },
+        {
           "version": "0.10.2",
           "commit": "0b6f1496a2e2af77424f48c681e5693b06c19d45",
           "contentHash": "1f2afb2a996b499fe472fbbec2b9eaa566cb6853aee4451099af67ef0c3323d2",

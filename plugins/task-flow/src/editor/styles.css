@@ -2,6 +2,18 @@
    Geometry mirrors docs/design/983867659c254be3a223e940407df70d.html (view B) and
    docs/design/26c32d16afdc4df9abc4b99c1e80320c.html (view C). */
 
+/* Multilevel delegation guide line: a soft, theme-specific rule drawn on the left of deeper branch
+   rows. Contrast is tuned to clear WCAG AA non-text (≥3:1) against its surface while staying a soft
+   mix: light uses a small dark slate base over the white canvas (~3.5:1), dark uses a light slate
+   base over the dark canvas (~3.8:1). Neither is pure black/white; nested levels stay legible. */
+:root {
+  --tf-guide-line: color-mix(in srgb, #334155 62%, transparent);
+}
+
+html.dark {
+  --tf-guide-line: color-mix(in srgb, #94a3b8 65%, transparent);
+}
+
 body {
   height: 100vh;
   overflow: hidden;
@@ -1409,10 +1421,40 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
 }
 
 .tf-branch {
+  position: relative;
+  min-width: 0;
   border: 1px solid var(--tf-border);
   border-radius: var(--tf-r-sm);
   background: var(--tf-canvas);
   overflow: hidden;
+}
+
+/* Multilevel delegation (`depth` on the participant): the first level keeps the flat layout; from the
+   second level each row shifts right and draws a soft guide line, collapsed at CAP_DESKTOP so a
+   runaway chain can never erode the five-lane width. `min(var(--tf-depth), 3)` mirrors the JS cap. */
+.tf-branch--d2 {
+  --tf-depth: 2;
+}
+
+.tf-branch--d3 {
+  --tf-depth: 3;
+}
+
+.tf-branch--d2,
+.tf-branch--d3 {
+  margin-left: calc((min(var(--tf-depth), 3) - 1) * 15px);
+}
+
+.tf-branch--d2::before,
+.tf-branch--d3::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: var(--tf-guide-line);
+  pointer-events: none;
 }
 
 .tf-branch.is-focus {
@@ -1424,6 +1466,7 @@ html:not(.dark) .tf-onboarding__diag-row .tf-secondary-btn {
   align-items: flex-start;
   gap: 6px;
   width: 100%;
+  min-width: 0;
   min-height: 32px;
   padding: 5px 6px;
   border: 0;

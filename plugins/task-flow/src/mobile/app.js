@@ -38,6 +38,8 @@ const FLOW_STATUS_LABEL = {
 const THEME_KEY = 'taskflow.mobile.theme'
 const RECONNECT_DELAYS = [2000, 4000, 8000, 10000]
 const DECISION_WAIT_TIMEOUT_MS = 32000
+/** Multilevel delegation: mobile bot rows indent up to this depth; deeper levels clamp here. */
+const CAP_MOBILE = 3
 
 const ICON_PATHS = {
   kanban:
@@ -1361,7 +1363,11 @@ function botBranchHtml(card, participant) {
   const expanded = state.expandedWorkers.has(key)
   const workers = participantDirectWorkers(card, participant)
   const count = participantDirectWorkerCount(card, participant)
-  return `<div class="bot-branch">
+  // Multilevel delegation: old snapshots omit `depth`, so a missing value renders as the first level;
+  // anything past CAP_MOBILE collapses onto the deepest defined indent instead of drifting further.
+  const depth = Math.min(participant.depth ?? 1, CAP_MOBILE)
+  const depthClass = depth > 1 ? ` tf-m-depth-${depth}` : ''
+  return `<div class="bot-branch${depthClass}" data-depth="${depth}">
     <div class="bot-row" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(participant.chatId || '')}" data-bot-id="${esc(participant.botId || '')}" data-bot-name="${esc(participant.botName || '下游 Bot')}" role="button" tabindex="0">
       <div class="bot-row__main">
         ${avatarHtml(participant.avatar, participant.botName, 'tf-avatar--sm')}

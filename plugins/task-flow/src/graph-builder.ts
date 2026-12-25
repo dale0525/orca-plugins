@@ -37,6 +37,7 @@ import {
   type SessionNode,
   type SessionRelationTree,
   type StoredCardState,
+  type StoredEdge,
   type TargetBot,
   type WorkerNode,
   type WorkerState,
@@ -60,6 +61,8 @@ export type GraphInput = {
   agents: RawAgent[]
   inbox: RawInboxMessage[]
   bindings: BindingRow[]
+  /** Persisted downstream delegation edges observed in earlier inbox windows (multilevel). */
+  discoveredEdges?: StoredEdge[]
   gitProbes: Record<string, GitProbe>
   cardStates: Record<string, StoredCardState>
   focusedWorkspace: FocusedWorkspace | null
@@ -1922,6 +1925,18 @@ export function buildGraph(input: GraphInput): GraphResult {
     if (parent && child) addEdge(parent, child)
   }
 
+  // Persisted multilevel downstream delegation edges, recorded by earlier inbox windows before the
+  // dispatch message could scroll out of the 60-row view. They run through the same `addEdge` guards
+  // as every other source (chatIndex membership, single-parent, orchestrator-never-a-child, acyclic).
+  // Applied OLDEST-FIRST (matching the live inbox pass below): the earliest forward dispatch claims
+  // the parent slot first, so a later reverse edge (e.g. a newer `question`/return) is dropped by
+  // `addEdge`'s single-parent/acyclic guards instead of displacing the real forward edge.
+  for (const edge of [...(input.discoveredEdges ?? [])]
+    .filter((entry) => entry.source !== 'lastAsked')
+    .sort((left, right) => left.updatedAt - right.updatedAt)) {
+    addEdge(edge.parent, edge.child)
+  }
+
   // Mail only fills the gaps the dispatch links and the binding table left. Reply-class mail
   // (`status` / `worker_done` / `reply`) travels bottom-up and would invert the chain, so it is
   // dropped before the oldest-first pass that keeps the tree deterministic. A `handoff` is judged by
@@ -1942,6 +1957,14 @@ export function buildGraph(input: GraphInput): GraphResult {
     const from = normalizeSessionId(message.from_handle)
     const to = normalizeSessionId(message.to_handle)
     if (from && to) addEdge(from, to)
+  }
+
+  // `lastAsked`-derived edges come last, after every binding / dispatch / inbox edge. `addEdge`'s
+  // single-parent guard means they can only fill a chat that still has no parent; the acyclic and
+  // orchestrator-never-a-child guards keep a speculative From header from ever inverting the chain.
+  for (const edge of input.discoveredEdges ?? []) {
+    if (edge.source !== 'lastAsked') continue
+    addEdge(edge.parent, edge.child)
   }
 
   // Top-level cards are orchestrator sessions. With no orchestrator configured the board still
@@ -2664,6 +2687,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         activeWorkers,
         directActiveWorkerCount: directWorkers.length,
         directActiveWorkers: directWorkers,
+        depth: candidate.depth,
       })
     }
 
