@@ -420,8 +420,6 @@
           todo('todo-release', '梳理插件发布脚本与 CHANGELOG', '', 155, '', projects[1]),
         ]
 
-  const legacyWindows = []
-  const legacyIgnoredChatIds = new Set()
   const sessionCards = []
   if (scenario !== 'empty') {
     sessionCards.push(
@@ -820,48 +818,29 @@
     }
   }
 
-  if (scenario === 'cleanup-looking') {
+  // v0.11.0 极简三态 / 归档干净 / 阻塞态场景夹具。
+  if (scenario === 'cleanup-closing-out') {
     sessionCards.push(
       card({
-        cardId: 'chat-looking',
-        orchestratorChatId: 'chat-looking',
+        cardId: 'chat-closing-out',
+        orchestratorChatId: 'chat-closing-out',
         orchestratorBotId: 'bot-orchestrator',
-        avatar: initials('OR', 'tone-3'),
-        title: '收尾时标签页正被查看',
+        avatar: initials('OR', 'tone-2'),
+        title: '收尾阶段一：正在清理文件与分支',
         lane: 'done',
-        subStatus: '清理中',
-        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-looking-down', closed: false }],
+        subStatus: '收尾提交中',
+        targetBots: [{ botId: 'bot-closeout', botName: '收尾专家', chatId: 'chat-closing-out-closeout', closed: false }],
         projects: ['acme/webapp'],
-        branches: ['fix/looking'],
-        activityText: '下游会话标签页正被查看，切离后自动完成回收',
-        participants: [
-          participant({
-            botId: 'bot-pm',
-            botName: 'Coordinator Bot',
-            chatId: 'chat-looking-down',
-            avatar: botAvatar('bot-pm', '项', 'tone-1'),
-            status: 'done',
-            isDelivered: true,
-            activityText: '等待关闭下游会话',
-          }),
-        ],
-        cleanupState: 'cleaning',
-        cleanupMessage: '标签页正被查看，切离后自动完成',
-        cleanupIssues: [
-          {
-            chatId: 'chat-looking-down',
-            kind: 'looking',
-            reason: 'Someone is looking at it.',
-            message: '标签页正被查看，切离后自动完成',
-            retryable: true,
-          },
-        ],
+        branches: ['feat/cleanup-stage-one'],
+        activityText: '已自动委派收尾，正在清理文件与分支',
+        participants: [],
+        cleanupState: 'closing_out',
+        cleanupMessage: '已自动委派收尾，正在清理文件与分支',
         waitingSince: NOW - 2 * MINUTE,
         updatedAt: NOW - 2 * MINUTE,
       }),
     )
   }
-
   if (scenario === 'cleanup-partial') {
     sessionCards.push(
       card({
@@ -869,47 +848,38 @@
         orchestratorChatId: 'chat-partial',
         orchestratorBotId: 'bot-orchestrator',
         avatar: initials('OR', 'tone-2'),
-        title: '收尾逐项进度：已关 3/4',
+        title: '收尾阶段二：正在关闭对话',
         lane: 'done',
         subStatus: '清理中',
         targetBots: [
           { botId: 'bot-pm', botName: '项目经理', chatId: 'chat-partial-pm', closed: true },
-          { botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-partial-fe', closed: true },
-          { botId: 'bot-qa', botName: '测试工程师', chatId: 'chat-partial-qa', closed: true },
-          { botId: 'bot-ux', botName: 'UX Bot', chatId: 'chat-partial-ux', closed: false },
+          { botId: 'bot-fe', botName: '前端工程师', chatId: 'chat-partial-fe', closed: false },
+          { botId: 'bot-qa', botName: '测试工程师', chatId: 'chat-partial-qa', closed: false },
         ],
         projects: ['acme/webapp'],
         branches: ['feat/cleanup-progress'],
-        activityText: '3 个下游会话已关闭，剩余 1 个标签页正被查看',
+        activityText: '1 个下游会话已关闭，剩余 2 个等待关闭',
         participants: [
           participant({
-            botId: 'bot-ux',
-            botName: 'UX Bot',
-            chatId: 'chat-partial-ux',
-            avatar: botAvatar('bot-ux', 'UX', 'tone-2'),
+            botId: 'bot-fe',
+            botName: '前端工程师',
+            chatId: 'chat-partial-fe',
+            avatar: botAvatar('bot-fe', '前', 'tone-0'),
             status: 'done',
             isDelivered: true,
             activityText: '等待关闭下游会话',
           }),
         ],
         cleanupState: 'cleaning',
-        cleanupMessage: '正在关闭下游会话',
+        cleanupMessage: '正在关闭对话',
         cleanupProgress: {
-          total: 4,
-          closed: 3,
-          pending: 1,
+          total: 3,
+          closed: 1,
+          pending: 2,
           items: [
             { chatId: 'chat-partial-pm', botName: '项目经理', title: '梳理收尾链路', state: 'closed' },
-            { chatId: 'chat-partial-fe', botName: '前端工程师', title: '收尾进度条组件', state: 'closed' },
-            { chatId: 'chat-partial-qa', botName: '测试工程师', title: '回归验证关窗路径', state: 'closed' },
-            {
-              chatId: 'chat-partial-ux',
-              botName: 'UX Bot',
-              title: '标签页正被查看',
-              state: 'looking',
-              reasonText: '标签页正被查看，切离后自动完成',
-              retryable: true,
-            },
+            { chatId: 'chat-partial-fe', botName: '前端工程师', title: '收尾进度条组件', state: 'pending' },
+            { chatId: 'chat-partial-qa', botName: '测试工程师', title: '回归验证关窗路径', state: 'pending' },
           ],
         },
         waitingSince: NOW - 2 * MINUTE,
@@ -917,87 +887,50 @@
       }),
     )
   }
-
-  if (scenario === 'legacy-isolated' || scenario === 'legacy-only') {
-    legacyWindows.push(
-      {
-        chatId: 'chat-legacy-dead',
-        botName: '接口工程师',
-        sessionTitle: '收尾死请求会话',
-        reasonKind: 'platform_locked',
-        reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-        source: 'cleanup',
-        detectedAt: NOW - 6 * MINUTE,
-        ignored: false,
-      },
-      {
-        chatId: 'chat-legacy-manual',
-        botName: 'Coordinator Bot',
-        sessionTitle: 'Home 对话残留窗口',
-        reasonKind: 'manual',
-        reasonText: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
-        source: 'watchdog',
-        detectedAt: NOW - 8 * MINUTE,
-      },
-    )
-    if (scenario === 'legacy-isolated') {
-      legacyWindows.push({
-        chatId: 'chat-legacy-ignored',
-        botName: 'UX Bot',
-        sessionTitle: '已忽略的残留窗口',
-        reasonKind: 'blocked',
-        reasonText: '仍有未关闭 Item',
-        source: 'watchdog',
-        detectedAt: NOW - 10 * MINUTE,
-        ignored: true,
-      })
-      legacyIgnoredChatIds.add('chat-legacy-ignored')
-    }
-  }
-
-  if (scenario === 'archived-gentle') {
+  if (scenario === 'cleanup-blocked') {
     sessionCards.push(
       card({
-        cardId: 'chat-archived-gentle',
-        orchestratorChatId: 'chat-archived-gentle',
+        cardId: 'chat-blocked',
+        orchestratorChatId: 'chat-blocked',
         orchestratorBotId: 'bot-orchestrator',
         avatar: initials('OR', 'tone-4'),
-        title: '安全解耦归档示例',
+        title: '收尾安全阻断：中文原因与重试',
+        lane: 'blocked',
+        subStatus: '清理异常',
+        targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-blocked-pm', closed: false }],
+        projects: ['acme/webapp'],
+        branches: ['fix/blocked-cleanup'],
+        activityText: '收尾被安全红线阻断，等待处理后重试',
+        participants: [],
+        cleanupState: 'blocked',
+        cleanupMessage: '仍有 2 项待你拍板的事项',
+        waitingSince: NOW - 3 * MINUTE,
+        updatedAt: NOW - 3 * MINUTE,
+      }),
+    )
+  }
+  if (scenario === 'archived-clean') {
+    sessionCards.push(
+      card({
+        cardId: 'chat-archived-clean',
+        orchestratorChatId: 'chat-archived-clean',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: initials('OR', 'tone-5'),
+        title: '归档干净示例',
         lane: 'done',
         subStatus: '已归档',
-        targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-archived-dead', closed: false }],
-        projects: ['acme/webapp'],
-        branches: ['fix/archived-notice'],
-        activityText: '业务任务已归档，2 个底层窗口被系统锁死并自动隔离',
-        participants: [
-          participant({
-            botId: 'bot-api',
-            botName: '接口工程师',
-            chatId: 'chat-archived-dead',
-            avatar: botAvatar('bot-api', '接', 'tone-5'),
-            status: 'done',
-            isDelivered: true,
-            activityText: '底层窗口被系统锁死',
-          }),
-        ],
-        cleanupState: 'blocked',
-        cleanupMessage: 'Command failed: bot chats close',
-        cleanupIsolatedCount: 2,
-        cleanupArchivedNotice: '任务已归档；有 2 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
+        targetBots: [{ botId: 'bot-api', botName: '接口工程师', chatId: 'chat-archived-clean-api', closed: true }],
+        projects: ['acme/cli-core'],
+        branches: ['feat/archived-clean'],
+        activityText: '任务已交付并干净归档',
+        participants: [],
+        cleanupState: 'reclaimed',
+        cleanupMessage: '已收尾',
         archived: true,
         waitingSince: NOW - 5 * MINUTE,
         updatedAt: NOW - 5 * MINUTE,
       }),
     )
-    legacyWindows.push({
-      chatId: 'chat-archived-dead',
-      botName: '接口工程师',
-      sessionTitle: '宿主死请求会话',
-      reasonKind: 'platform_locked',
-      reasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-      source: 'cleanup',
-      detectedAt: NOW - 5 * MINUTE,
-    })
   }
 
   if (scenario === 'unsafe-issue-link') {
@@ -1250,7 +1183,7 @@
 
   /* ---- watchdog ------------------------------------------------------------ */
   const watchdogAlerts =
-    scenario === 'empty' || scenario === 'legacy-only'
+    scenario === 'empty'
       ? []
       : [
           {
@@ -1275,19 +1208,19 @@
             lastActionMessage: '已升级给编排 Bot 与 owner',
           },
           {
-            id: 'orphan_chat_or_item:orphan_downstream_chat:chat-legacy',
+            id: 'orphan_chat_or_item:orphan_downstream_chat:chat-orphan-ux',
             kind: 'orphan_chat_or_item',
             subKind: 'orphan_downstream_chat',
             severity: 'warning',
             title: '残留下游会话：UX Bot',
-            detail: '下游会话 chat-legacy 的上游任务已关闭，它仍未关闭，需要清理。',
+            detail: '下游会话 chat-orphan-ux 的上游任务已关闭，它仍未关闭，需要清理。',
             humanHint:
               '上游任务已经结束，这个下游会话还在占位；可一键交给编排 Bot 确认没有未交付内容后安全关闭。',
             remediationMode: 'auto_orchestrator_cleanup',
-            targetChatId: 'chat-legacy',
+            targetChatId: 'chat-orphan-ux',
             routingChatId: 'chat-root',
             targetBotName: 'UX Bot',
-            stateSignature: 'chat-legacy:orphan',
+            stateSignature: 'chat-orphan-ux:orphan',
             detectedAt: NOW - 4 * MINUTE,
             attempts: 2,
             maxAttempts: 2,
@@ -1516,8 +1449,6 @@
       settings: { ...settings },
       statusBar: { needsConfirm, blocked },
       watchdog: watchdogView(),
-      legacyWindows: legacyWindows.map((entry) => ({ ...entry })),
-      legacyIgnoredChatIds: Array.from(legacyIgnoredChatIds),
       warnings: [],
       mobileWeb: {
         enabled: true,
@@ -1559,7 +1490,7 @@
           primaryItem: { number: 108, status: 'planned' },
         },
       ],
-      activeWorkers: [worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true, 'chat-pm')],
+      activeWorkers: [],
       settledWorkers: [],
       worktrees: [
         {
@@ -1582,11 +1513,15 @@
         },
       ],
       cleanChildWorktrees: [],
-      reasons: [
-        '仍有 1 个活跃 Worker：codex(ctx-codex-480)',
-        '/workspace/acme-webapp 有未提交改动：M src/pwa/sw.js',
-        '/workspace/acme-webapp 有 1 个未推送提交',
-      ],
+      reasons: ['仍有未提交改动', '仍有未推送提交'],
+    }
+  }
+  function safetyInspection(cardId) {
+    const base = dirtyInspection(cardId)
+    return {
+      ...base,
+      activeWorkers: [worker('codex', 'gpt-5-codex', 'working', 8 * MINUTE, true, 'chat-pm')],
+      reasons: ['仍有 2 项待你拍板的事项', '仍有 1 个活跃 Worker'],
     }
   }
   function cleanInspection(cardId) {
@@ -1604,8 +1539,9 @@
   function inspectionFor(cardId) {
     const entry = findSessionCard(cardId)
     if (!entry) return null
-    if (scenario === 'cleanup-clean') return cleanInspection(cardId)
-    if (scenario === 'cleanup-dirty') return dirtyInspection(cardId)
+    if (scenario === 'cleanup-clean' || scenario === 'archived-clean') return cleanInspection(cardId)
+    if (scenario === 'cleanup-dirty' || scenario === 'cleanup-residual') return dirtyInspection(cardId)
+    if (scenario === 'cleanup-safety') return safetyInspection(cardId)
     if (entry.lane === 'done' || entry.cleanupState === 'reclaimed') return cleanInspection(cardId)
     return dirtyInspection(cardId)
   }
@@ -2000,17 +1936,53 @@
     return json({ ok: true, message: '已创建编排会话', newChatId })
   }
 
+  function inspectionNeedsCloseout(inspection) {
+    if (!inspection) return false
+    if (Array.isArray(inspection.cleanChildWorktrees) && inspection.cleanChildWorktrees.length > 0) return true
+    return (inspection.worktrees || []).some(
+      (entry) =>
+        entry.isDirty === true ||
+        (Array.isArray(entry.changedFiles) && entry.changedFiles.length > 0) ||
+        Number(entry.aheadCount || 0) > 0,
+    )
+  }
   function moveCard(cardId, body) {
     const entry = findSessionCard(cardId)
     if (!entry) return json({ error: 'card_not_found', message: '找不到该卡片' }, 404)
     const toLane = String(body.toLane || '')
     if (toLane === 'done' && entry.lane !== 'done') {
       const inspection = inspectionFor(cardId)
-      if (inspection && !inspection.isClean) {
-        return json({ ok: true, lane: entry.lane, requiresInspection: true, inspection })
+      const safetyReasons = scenario === 'cleanup-safety' ? ['仍有 2 项待你拍板的事项', '仍有 1 个活跃 Worker'] : []
+      if (safetyReasons.length > 0) {
+        return json({
+          ok: true,
+          lane: entry.lane,
+          requiresInspection: true,
+          inspection: {
+            ...(inspection || dirtyInspection(cardId)),
+            isClean: false,
+            reasons: safetyReasons,
+          },
+        })
+      }
+      if (inspectionNeedsCloseout(inspection)) {
+        entry.lane = 'done'
+        entry.subStatus = '收尾提交中'
+        entry.cleanupState = 'closing_out'
+        entry.cleanupMessage = '已自动委派收尾，正在清理文件与分支'
+        delete entry.cleanupIssues
+        delete entry.cleanupProgress
+        entry.updatedAt = Date.now()
+        bump()
+        return json({ ok: true, lane: 'done', requiresInspection: false, message: '已开始收尾' })
       }
       entry.lane = 'done'
-      entry.subStatus = '已完成'
+      entry.subStatus = '已归档'
+      entry.cleanupState = 'reclaimed'
+      entry.cleanupMessage = '已收尾'
+      entry.archived = true
+      delete entry.cleanupIssues
+      delete entry.cleanupProgress
       entry.updatedAt = Date.now()
       bump()
       return json({ ok: true, lane: 'done', requiresInspection: false, message: '已开始收尾' })
@@ -2021,12 +1993,15 @@
     const entry = findSessionCard(cardId)
     if (!entry) return json({ error: 'card_not_found', message: '找不到该卡片' }, 404)
     const mode = body.mode
-    const tier = body.closeoutTier === 'B' ? 'B' : 'A'
-    if (mode === 'delegate_closeout_then_clean') {
+    const inspection = inspectionFor(cardId)
+    const clean = mode === 'auto_clean' && !inspectionNeedsCloseout(inspection)
+    if (mode === 'delegate_closeout_then_clean' || !clean) {
       entry.lane = 'done'
-      entry.subStatus = '收尾中'
+      entry.subStatus = '收尾提交中'
       entry.cleanupState = 'closing_out'
-      entry.cleanupMessage = `已把档位 ${tier} 收尾请求委派给 ${settings.closeoutBot || '收尾专家'}，等待其回报后再次只读探测 Git`
+      entry.cleanupMessage = '已自动委派收尾，正在清理文件与分支'
+      delete entry.cleanupIssues
+      delete entry.cleanupProgress
       entry.updatedAt = Date.now()
       bump()
       return json({
@@ -2038,10 +2013,12 @@
       })
     }
     entry.lane = 'done'
-    entry.subStatus = '已回收'
+    entry.subStatus = '已归档'
     entry.cleanupState = 'reclaimed'
-    entry.cleanupMessage = '关联会话已关闭，改动已保留'
+    entry.cleanupMessage = '已收尾'
+    entry.archived = true
     delete entry.cleanupIssues
+    delete entry.cleanupProgress
     entry.updatedAt = Date.now()
     bump()
     return json({
@@ -2058,17 +2035,17 @@
       return json({ ok: false, message: '当前没有需要重试关闭的会话', cleanupState: entry.cleanupState })
     }
     entry.cleanupState = 'reclaimed'
-    entry.subStatus = '已回收'
-    entry.cleanupMessage = '全部下游会话已回收'
+    entry.subStatus = '已收尾'
+    entry.cleanupMessage = '已收尾'
     delete entry.cleanupIssues
     delete entry.cleanupProgress
     entry.updatedAt = Date.now()
     bump()
     return json({
       ok: true,
-      message: '全部下游会话已回收',
+      message: '已收尾',
       cleanupState: 'reclaimed',
-      cleanupMessage: '全部下游会话已回收',
+      cleanupMessage: '已收尾',
     })
   }
   function archiveCard(cardId, body) {
@@ -2214,47 +2191,6 @@
     })
   }
 
-  function retryLegacyChatMock(chatId) {
-    const index = legacyWindows.findIndex((entry) => entry.chatId === chatId)
-    if (index < 0) {
-      return json({ ok: false, chatId, removed: false, message: '找不到该底层遗留窗口' })
-    }
-    const item = legacyWindows[index]
-    if (item.reasonKind === 'manual') {
-      item.reasonText = '重测关闭仍被拒绝：该会话需人工处理（Home 对话、群聊、外部应用或他人会话）'
-      bump()
-      return json({
-        ok: false,
-        chatId,
-        removed: false,
-        message: '重测关闭仍被拒绝，已保持暂停自动重试',
-        reasonText: item.reasonText,
-      })
-    }
-    legacyWindows.splice(index, 1)
-    legacyIgnoredChatIds.delete(chatId)
-    bump()
-    return json({ ok: true, chatId, removed: true, message: '已关闭该底层遗留窗口并移出清单' })
-  }
-
-  function ignoreLegacyChatMock(chatId) {
-    const item = legacyWindows.find((entry) => entry.chatId === chatId)
-    if (!item) return json({ ok: false, chatId, message: '找不到该底层遗留窗口' })
-    item.ignored = true
-    legacyIgnoredChatIds.add(chatId)
-    bump()
-    return json({ ok: true, chatId, message: '已忽略该底层遗留窗口' })
-  }
-
-  function restoreLegacyChatMock(chatId) {
-    const item = legacyWindows.find((entry) => entry.chatId === chatId)
-    if (!item) return json({ ok: false, chatId, message: '找不到该底层遗留窗口' })
-    item.ignored = false
-    legacyIgnoredChatIds.delete(chatId)
-    bump()
-    return json({ ok: true, chatId, message: '已恢复显示该底层遗留窗口' })
-  }
-
   async function handleApi(url, method, body) {
     const segments = url.pathname.split('/').filter(Boolean).map((part) => decodeURIComponent(part))
     // segments[0] === 'api'
@@ -2324,13 +2260,6 @@
       if (sub === 'delegate' && method === 'POST') return delegateWatchdog(body && body.alertId)
       if (sub === 'ignore' && method === 'POST') return ignoreWatchdog(body || {})
       if (sub === 'restore' && method === 'POST') return restoreWatchdog(body || {})
-    }
-    if (segments[1] === 'legacy' && segments[2] && segments[3] && method === 'POST') {
-      const chatId = segments[2]
-      const action = segments[3]
-      if (action === 'retry') return retryLegacyChatMock(chatId)
-      if (action === 'ignore') return ignoreLegacyChatMock(chatId)
-      if (action === 'restore') return restoreLegacyChatMock(chatId)
     }
     return json({ error: 'not_found', message: '接口不存在' }, 404)
   }

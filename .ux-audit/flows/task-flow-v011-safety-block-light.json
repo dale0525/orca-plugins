@@ -1,0 +1,66 @@
+{
+  "name": "task-flow-v011-safety-block-light",
+  "description": "task-flow v0.11.0 安全阻断仅中文提示、无多档位弹窗（亮色 1280×800）：触发 moveCard 安全红线阻断后仅显示中文 Toast 原因，不出现收尾保护确认弹窗/档位 B/modal-delegate。全程 overflow/console 探针 0。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开安全阻断场景并触发完成收尾",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=cleanup-safety&open=finish&width=1280",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待安全阻断 Toast",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "中文阻断 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#toast"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "Toast 展示待拍板阻断原因",
+      "action": "assert",
+      "expect": {
+        "text": "仍有 2 项待你拍板的事项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "Toast 展示活跃 Worker 阻断原因",
+      "action": "assert",
+      "expect": {
+        "text": "仍有 1 个活跃 Worker"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "无多档位收尾弹窗与档位按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has([data-role=\"modal-delegate\"])):not(:has(.tf-modal-backdrop)):not(:has-text(\"收尾保护确认\")):not(:has-text(\"档位 B\"))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "安全阻断后无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

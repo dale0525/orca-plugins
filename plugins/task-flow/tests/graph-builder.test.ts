@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   buildGraph,
+  buildMainWorktreePathMatcher,
   cleanDisplayTitle,
   decideLane,
   collectSubtreeActiveWorkers,
@@ -4350,7 +4351,7 @@ test('#41 evaluateSubtreeProgress 共享子节点 Set copy-on-write 不污染兄
 
 /* ------------------------------------------------------------ v0.10.0 Issue #40 projection */
 
-test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedNotice，旧 blocked 收敛走 done', () => {
+test('#40 卡片投影 cleanupProgress，旧 blocked 收敛走 done', () => {
   const graph = buildGraph(
     chainInput({
       cardStates: {
@@ -4378,8 +4379,6 @@ test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedN
                 lastReasonText: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
               },
             },
-            isolatedCount: 1,
-            archivedNotice: '任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单',
           },
         },
       },
@@ -4392,8 +4391,6 @@ test('#40 卡片投影 cleanupProgress / cleanupIsolatedCount / cleanupArchivedN
   assert.equal(card.cleanupProgress?.closed, 1)
   assert.equal(card.cleanupProgress?.pending, 0)
   assert.deepEqual(card.cleanupProgress?.items?.map((item) => item.state).sort(), ['closed', 'quarantined'])
-  assert.equal(card.cleanupIsolatedCount, 1)
-  assert.match(card.cleanupArchivedNotice ?? '', /任务已归档/)
 })
 
 test('#40 quarantined 目标不计入阻塞红字，blocked 卡片只投影真正阻塞原因', () => {
@@ -4434,6 +4431,58 @@ test('#40 quarantined 目标不计入阻塞红字，blocked 卡片只投影真�
   assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-pm')?.state, 'blocked')
   assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-pm')?.retryable, true)
   assert.equal(card.cleanupProgress?.items?.find((item) => item.chatId === 'chat-exp')?.retryable, false)
+})
+
+// --- C4: main-worktree double guard (isMainWorktree flag + exact repo-main path) ---
+
+test('buildMainWorktreePathMatcher: a main row missing isMainWorktree is still main, a nested child never is', () => {
+  // The host omitted `isMainWorktree` on the main row; the repo has two Git worktrees, so the strict
+  // parent path is recognised as the main checkout. Matching is exact, never prefix-based.
+  const matcher = buildMainWorktreePathMatcher([
+    { worktreeId: `${REPO_UUID}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', branch: 'main' },
+    {
+      worktreeId: `${REPO_UUID}::/repos/RepoAlpha/.worktrees/feat-a`,
+      path: '/repos/RepoAlpha/.worktrees/feat-a',
+      repo: 'RepoAlpha',
+      branch: 'feat-a',
+    },
+  ])
+  assert.equal(matcher('/repos/RepoAlpha'), true, 'the flagless main checkout is still the main worktree')
+  assert.equal(matcher('/repos/RepoAlpha/.worktrees/feat-a'), false, 'a nested child is never main')
+  assert.equal(matcher('/repos/RepoAlpha2'), false, 'a sibling sharing only the prefix is not main')
+  // A single flagged main row is main; a lone child with no flag and no parent row is not promoted.
+  assert.equal(buildMainWorktreePathMatcher([{ worktreeId: `${REPO_UUID}::/r/Repo`, path: '/r/Repo', repo: 'Repo', isMainWorktree: true }])('/r/Repo'), true)
+  assert.equal(buildMainWorktreePathMatcher([{ worktreeId: `${REPO_UUID}::/r/Repo/.worktrees/x`, path: '/r/Repo/.worktrees/x', repo: 'Repo' }])('/r/Repo/.worktrees/x'), false)
+})
+
+test('buildWorktreeNodes marks a flagless main checkout as main via the exact-path fallback', () => {
+  const graph = buildGraph(
+    soloCard({
+      workers: [
+        {
+          dispatchId: 'ctx_w',
+          state: 'working',
+          liveness: 'live',
+          agent: 'pi',
+          workspace: '/repos/RepoAlpha',
+          startedAt: NOW - 5000,
+          terminal: 'term-w',
+        },
+      ],
+      workerDetails: { ctx_w: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-root' }] } } },
+      worktrees: [
+        { worktreeId: `${REPO_UUID}::/repos/RepoAlpha`, path: '/repos/RepoAlpha', repo: 'RepoAlpha', branch: 'main' },
+        {
+          worktreeId: `${REPO_UUID}::/repos/RepoAlpha/.worktrees/feat-a`,
+          path: '/repos/RepoAlpha/.worktrees/feat-a',
+          repo: 'RepoAlpha',
+          branch: 'feat-a',
+        },
+      ],
+    }),
+  )
+  const node = graph.trees[0]!.nodes.find((candidate) => candidate.chatId === 'chat-root')!
+  assert.equal(node.worktrees.find((worktree) => worktree.path === '/repos/RepoAlpha')?.isMainWorktree, true)
 })
 
 /* ---------------------------------------------- creator 兜底归属（v0.10.4） ---------------------------------------------- */

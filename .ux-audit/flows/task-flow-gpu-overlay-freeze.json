@@ -1,62 +1,292 @@
 {
   "name": "task-flow-gpu-overlay-freeze",
-  "description": "task-flow 遮罩 GPU 优化复验剧本：移除 .tf-modal-backdrop / .tf-drawer-backdrop 的 backdrop-filter blur 并加深遮罩后，暗色 1440×900 与亮色 1280×800 下创建待办弹窗（?open=todo）、收尾确认弹窗（?open=modal）、配置抽屉（?open=drawer）、健康巡检抽屉（?open=watchdog）均正常挂载、可输入/可 Escape 关闭、关闭后看板恢复可见，且各阶段零 console 报错、无横向溢出。看板动画冻结/backdropFilter=none 的确定性断言由审计侧探针另测。",
+  "description": "task-flow 遮罩 GPU 优化复验剧本：移除 .tf-modal-backdrop / .tf-drawer-backdrop 的 backdrop-filter blur 并加深遮罩后，暗色 1440×900 与亮色 1280×800 下创建待办弹窗（?open=todo）、配置抽屉（?open=drawer）、健康巡检抽屉（?open=watchdog）均正常挂载、可输入/可 Escape 关闭、关闭后看板恢复可见，且各阶段零 console 报错、无横向溢出。v0.11.0 已删除收尾确认弹窗，本剧本不再包含该入口。看板动画冻结/backdropFilter=none 的确定性断言由审计侧探针另测。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "dark",
   "networkPolicy": "none",
   "steps": [
-    { "name": "暗色 1440：打开创建待办弹窗", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=todo", "expect": { "visible": "#tf-todo-title-input" }, "screenshot": "viewport" },
-    { "name": "暗色创建待办弹窗挂载完成", "action": "wait", "ms": 500 },
-    { "name": "暗色创建待办弹窗遮罩存在且无溢出/无 console 报错", "action": "assert", "probe": ["overflow", "console"], "expect": { "visible": "[data-role=\"todo-backdrop\"]" } },
-    { "name": "暗色创建待办弹窗可正常输入标题", "action": "fill", "target": "#tf-todo-title-input", "value": "GPU 复验-待办输入" },
-    { "name": "暗色创建待办弹窗输入态截图", "action": "assert", "expect": { "visible": "#tf-todo-title-input" }, "screenshot": "viewport" },
-    { "name": "暗色 Escape 关闭创建待办弹窗", "action": "press", "key": "Escape" },
-    { "name": "暗色等待关闭", "action": "wait", "ms": 300 },
-    { "name": "暗色创建待办关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-    { "name": "暗色 1440：打开收尾确认弹窗", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=modal", "expect": { "visible": "[data-role=\"modal-backdrop\"]" }, "screenshot": "viewport" },
-    { "name": "暗色收尾确认弹窗挂载完成", "action": "wait", "ms": 700 },
-    { "name": "暗色收尾确认弹窗无溢出/无 console 报错", "action": "assert", "probe": ["overflow", "console"] },
-    { "name": "暗色 Escape 关闭收尾确认弹窗", "action": "press", "key": "Escape" },
-    { "name": "暗色等待收尾弹窗关闭", "action": "wait", "ms": 300 },
-    { "name": "暗色收尾弹窗关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-    { "name": "暗色 1440：打开配置抽屉", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=drawer", "expect": { "visible": "[data-role=\"drawer-backdrop\"]" }, "screenshot": "viewport" },
-    { "name": "暗色配置抽屉挂载完成", "action": "wait", "ms": 600 },
-    { "name": "暗色配置抽屉无 console 报错", "action": "assert", "probe": ["console"] },
-    { "name": "暗色 Escape 关闭配置抽屉", "action": "press", "key": "Escape" },
-    { "name": "暗色等待配置抽屉关闭", "action": "wait", "ms": 300 },
-    { "name": "暗色配置抽屉关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-    { "name": "暗色 1440：打开健康巡检抽屉", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=watchdog", "expect": { "visible": "[data-role=\"watchdog-backdrop\"]" }, "screenshot": "viewport" },
-    { "name": "暗色健康巡检抽屉挂载完成", "action": "wait", "ms": 800 },
-    { "name": "暗色健康巡检抽屉无溢出/无 console 报错", "action": "assert", "probe": ["overflow", "console"] },
-    { "name": "暗色 Escape 关闭健康巡检抽屉", "action": "press", "key": "Escape" },
-    { "name": "暗色等待健康巡检抽屉关闭", "action": "wait", "ms": 300 },
-    { "name": "暗色健康巡检抽屉关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-
-    { "name": "亮色 1280：打开创建待办弹窗", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=todo", "expect": { "visible": "#tf-todo-title-input" }, "screenshot": "viewport" },
-    { "name": "亮色创建待办弹窗挂载完成", "action": "wait", "ms": 500 },
-    { "name": "亮色创建待办弹窗遮罩存在且无溢出/无 console 报错", "action": "assert", "probe": ["overflow", "console"], "expect": { "visible": "[data-role=\"todo-backdrop\"]" } },
-    { "name": "亮色创建待办弹窗可正常输入标题", "action": "fill", "target": "#tf-todo-title-input", "value": "GPU 复验-亮色待办输入" },
-    { "name": "亮色 Escape 关闭创建待办弹窗", "action": "press", "key": "Escape" },
-    { "name": "亮色等待关闭", "action": "wait", "ms": 300 },
-    { "name": "亮色创建待办关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-    { "name": "亮色 1280：打开收尾确认弹窗", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=modal", "expect": { "visible": "[data-role=\"modal-backdrop\"]" }, "screenshot": "viewport" },
-    { "name": "亮色收尾确认弹窗挂载完成", "action": "wait", "ms": 700 },
-    { "name": "亮色收尾确认弹窗无溢出/无 console 报错", "action": "assert", "probe": ["overflow", "console"] },
-    { "name": "亮色 Escape 关闭收尾确认弹窗", "action": "press", "key": "Escape" },
-    { "name": "亮色等待收尾弹窗关闭", "action": "wait", "ms": 300 },
-    { "name": "亮色收尾弹窗关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-    { "name": "亮色 1280：打开配置抽屉", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=drawer", "expect": { "visible": "[data-role=\"drawer-backdrop\"]" }, "screenshot": "viewport" },
-    { "name": "亮色配置抽屉挂载完成", "action": "wait", "ms": 600 },
-    { "name": "亮色配置抽屉无 console 报错", "action": "assert", "probe": ["console"] },
-    { "name": "亮色 Escape 关闭配置抽屉", "action": "press", "key": "Escape" },
-    { "name": "亮色等待配置抽屉关闭", "action": "wait", "ms": 300 },
-    { "name": "亮色配置抽屉关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } },
-    { "name": "亮色 1280：打开健康巡检抽屉", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=watchdog", "expect": { "visible": "[data-role=\"watchdog-backdrop\"]" }, "screenshot": "viewport" },
-    { "name": "亮色健康巡检抽屉挂载完成", "action": "wait", "ms": 800 },
-    { "name": "亮色健康巡检抽屉无溢出/无 console 报错", "action": "assert", "probe": ["overflow", "console"] },
-    { "name": "亮色 Escape 关闭健康巡检抽屉", "action": "press", "key": "Escape" },
-    { "name": "亮色等待健康巡检抽屉关闭", "action": "wait", "ms": 300 },
-    { "name": "亮色健康巡检抽屉关闭后看板恢复可见", "action": "assert", "expect": { "visible": ".tf-column" } }
+    {
+      "name": "暗色 1440：打开创建待办弹窗",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=todo",
+      "expect": {
+        "visible": "#tf-todo-title-input"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色创建待办弹窗挂载完成",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "暗色创建待办弹窗遮罩存在且无溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "expect": {
+        "visible": "[data-role=\"todo-backdrop\"]"
+      }
+    },
+    {
+      "name": "暗色创建待办弹窗可正常输入标题",
+      "action": "fill",
+      "target": "#tf-todo-title-input",
+      "value": "GPU 复验-待办输入"
+    },
+    {
+      "name": "暗色创建待办弹窗输入态截图",
+      "action": "assert",
+      "expect": {
+        "visible": "#tf-todo-title-input"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色 Escape 关闭创建待办弹窗",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "暗色等待关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "暗色创建待办关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "暗色等待收尾弹窗关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "暗色收尾弹窗关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "暗色 1440：打开配置抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=drawer",
+      "expect": {
+        "visible": "[data-role=\"drawer-backdrop\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色配置抽屉挂载完成",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "暗色配置抽屉无 console 报错",
+      "action": "assert",
+      "probe": [
+        "console"
+      ]
+    },
+    {
+      "name": "暗色 Escape 关闭配置抽屉",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "暗色等待配置抽屉关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "暗色配置抽屉关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "暗色 1440：打开健康巡检抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&width=1440&open=watchdog",
+      "expect": {
+        "visible": "[data-role=\"watchdog-backdrop\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色健康巡检抽屉挂载完成",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "暗色健康巡检抽屉无溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "暗色 Escape 关闭健康巡检抽屉",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "暗色等待健康巡检抽屉关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "暗色健康巡检抽屉关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "亮色 1280：打开创建待办弹窗",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=todo",
+      "expect": {
+        "visible": "#tf-todo-title-input"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "亮色创建待办弹窗挂载完成",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "亮色创建待办弹窗遮罩存在且无溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "expect": {
+        "visible": "[data-role=\"todo-backdrop\"]"
+      }
+    },
+    {
+      "name": "亮色创建待办弹窗可正常输入标题",
+      "action": "fill",
+      "target": "#tf-todo-title-input",
+      "value": "GPU 复验-亮色待办输入"
+    },
+    {
+      "name": "亮色 Escape 关闭创建待办弹窗",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "亮色等待关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "亮色创建待办关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "亮色等待收尾弹窗关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "亮色收尾弹窗关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "亮色 1280：打开配置抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=drawer",
+      "expect": {
+        "visible": "[data-role=\"drawer-backdrop\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "亮色配置抽屉挂载完成",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "亮色配置抽屉无 console 报错",
+      "action": "assert",
+      "probe": [
+        "console"
+      ]
+    },
+    {
+      "name": "亮色 Escape 关闭配置抽屉",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "亮色等待配置抽屉关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "亮色配置抽屉关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    },
+    {
+      "name": "亮色 1280：打开健康巡检抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&width=1280&open=watchdog",
+      "expect": {
+        "visible": "[data-role=\"watchdog-backdrop\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "亮色健康巡检抽屉挂载完成",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "亮色健康巡检抽屉无溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    },
+    {
+      "name": "亮色 Escape 关闭健康巡检抽屉",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "亮色等待健康巡检抽屉关闭",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "亮色健康巡检抽屉关闭后看板恢复可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column"
+      }
+    }
   ]
 }

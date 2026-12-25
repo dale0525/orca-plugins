@@ -34,16 +34,12 @@ import {
   type WatchdogSubKind,
   type WatchdogView,
   type CloseRefusalCategory,
-  type LegacyChatReasonKind,
-  type LegacyChatRecord,
 } from './protocol.ts'
 import {
   classifyCloseRefusalV2,
-  legacyReasonKindForCategory,
-  reasonTextForCategory,
-  sanitizeReasonText,
 } from './cleanup-policy.ts'
 import {
+  buildMainWorktreePathMatcher,
   dispatchRefsOfLink,
   normalizeSessionId,
   resolveBot,
@@ -103,7 +99,7 @@ const WORKTREE_MIN_STALE_HOURS = 24
 const HOUR_MS = 3_600_000
 /** The full-scan Orphan Reaper's own silent-hours threshold (independent of `staleHours`). */
 export const ORPHAN_CLOSE_STALE_HOURS = 4
-/** Consecutive same-reason hard refusals before an orphan auto-close pauses into the legacy list. */
+/** Consecutive same-reason hard refusals before an orphan auto-close is silently let go (静默放过). */
 export const ORPHAN_HARD_REFUSAL_LIMIT = 3
 /** How many chats the full-scan Orphan Reaper inspects in a single round; the rest continue next round. */
 export const REAPER_MAX_PER_ROUND = 100
@@ -289,7 +285,11 @@ export type WatchdogAlertState = {
   hardRefusalCount?: number
   /** The refusal signature the current `hardRefusalCount` streak belongs to. */
   hardRefusalSignature?: string
-  /** Epoch ms the orphan auto-close paused into the legacy-window list after the refusal limit. */
+  /**
+   * Epoch ms the orphan auto-close was silently let go (静默放过) after the refusal limit. The field
+   * keeps its historical `legacyPausedAt` name (renaming it would churn persisted state) but now means
+   * the silent-pass stamp recorded by {@link recordHardRefusalForAlert}.
+   */
   legacyPausedAt?: number
 }
 
@@ -301,17 +301,21 @@ function finiteStamp(value: unknown): number | null {
 
 /**
  * Records one hard refusal for an `auto_close_chat` alert. The streak only counts the same refusal
- * signature; a different reason restarts at 1. Only when the same reason reaches
- * {@link ORPHAN_HARD_REFUSAL_LIMIT} does the alert pause into the legacy list (`legacyPausedAt`).
+ * signature; a different reason restarts at 1. When the same reason reaches
+ * {@link ORPHAN_HARD_REFUSAL_LIMIT} AND the chat's safety red lines are all clear, the alert is
+ * **silently let go**: it stops auto-retrying, produces no warning / record / red dot, and only a
+ * plugin log line is written. A refusal while safety is still unclear (`safetyClear === false`,
+ * e.g. an unknown probe) never pauses the alert.
  */
 export function recordHardRefusalForAlert(
   state: WatchdogAlertState,
   signature: string,
   now: number,
+  options: { safetyClear?: boolean; probeFailures?: WatchdogProbeFailures } = {},
 ): WatchdogAlertState {
   const sig = String(signature ?? '').trim()
   // `looking` (viewed tab) and transient busy/unread are recoverable backoffs, never hard refusals:
-  // they must not accumulate the stop-loss streak or pause the orphan.
+  // they must not accumulate the stop-loss streak or silent-pass the orphan.
   const category = refusalCategoryFromText(sig)
   if (category === 'looking' || category === 'temporary') return { ...state }
   const same =
@@ -320,15 +324,23 @@ export function recordHardRefusalForAlert(
     (state.hardRefusalCount ?? 0) > 0
   const count = same ? (state.hardRefusalCount ?? 0) + 1 : 1
   const stamp = finiteStamp(now) ?? 0
+  // B1: never silently pass while the safety red lines may still be unclear. An `open_items` / `safety`
+  // refusal category, or a failed inbound-inbox probe, overrides any caller-supplied `safetyClear` so
+  // the alert keeps blocking/retrying instead of vanishing into the silent-pass state.
+  const safetyClear =
+    options.safetyClear !== false &&
+    category !== 'open_items' &&
+    category !== 'safety' &&
+    options.probeFailures?.inbox !== true
   const next: WatchdogAlertState = {
     ...state,
     hardRefusalCount: count,
     hardRefusalSignature: sig,
   }
   if (same && state.legacyPausedAt !== undefined) {
-    // Keep the original quarantine stamp once paused.
+    // Keep the original silent-pass stamp once paused.
     next.legacyPausedAt = state.legacyPausedAt
-  } else if (count >= ORPHAN_HARD_REFUSAL_LIMIT) {
+  } else if (count >= ORPHAN_HARD_REFUSAL_LIMIT && safetyClear) {
     next.legacyPausedAt = stamp
   } else {
     delete next.legacyPausedAt
@@ -336,7 +348,7 @@ export function recordHardRefusalForAlert(
   return next
 }
 
-/** True when an alert has been paused into the legacy-window list and must stop auto-retrying. */
+/** True when an alert has been silently let go after repeated hard refusals and must stop retrying. */
 export function isLegacyPausedAlert(state: WatchdogAlertState | undefined): boolean {
   return (
     state?.legacyPausedAt !== undefined &&
@@ -364,62 +376,6 @@ function refusalCategoryFromText(text: string): CloseRefusalCategory {
   if (/\bsafety\b|\bworker\b|working|活跃\s*worker|待拍板/.test(lower)) return 'safety'
   if (/\btemporary\b|\bbusy\b|unread|忙碌|未读/.test(lower)) return 'temporary'
   return classifyCloseRefusalV2(raw)
-}
-
-/**
- * Builds the persisted legacy-window record from a paused `orphan_downstream_chat` alert. Returns
- * null unless the alert is both paused and an auto-close orphan chat, so it can never invent a
- * legacy record for an unrelated finding. All text is sanitised to pure Chinese.
- */
-export function legacyRecordFromPausedAlert(
-  alert: WatchdogAlert,
-  state: WatchdogAlertState,
-  now: number,
-  resolveBotId?: (chatId: string, botName: string) => string | null,
-): LegacyChatRecord | null {
-  if (!isLegacyPausedAlert(state)) return null
-  if (alert.subKind !== 'orphan_downstream_chat') return null
-  const chatId = textOf(alert.targetChatId)
-  if (chatId === '') return null
-  const signature = textOf(state.hardRefusalSignature)
-  let category = refusalCategoryFromText(signature)
-  if (category === 'unknown') category = refusalCategoryFromText(textOf(alert.lastActionMessage))
-  if (category === 'unknown') category = refusalCategoryFromText(textOf(alert.detail))
-  const reasonKind: LegacyChatReasonKind = legacyReasonKindForCategory(category)
-  const reasonText =
-    category === 'unknown'
-      ? sanitizeReasonText(
-          signature || textOf(alert.lastActionMessage) || textOf(alert.detail),
-          chatId,
-        )
-      : reasonTextForCategory(category)
-  const quarantinedAt = finiteStamp(state.legacyPausedAt) ?? finiteStamp(now) ?? 0
-  const lastAttemptAt =
-    finiteStamp(state.lastDispatchedAt) ??
-    finiteStamp(alert.lastActionAt) ??
-    finiteStamp(alert.detectedAt) ??
-    quarantinedAt
-  const attempts = Math.max(
-    finiteStamp(state.hardRefusalCount) ?? 0,
-    finiteStamp(alert.attempts) ?? 0,
-  )
-  const botName =
-    textOf(alert.targetBotName) || textOf(alert.routingBotName) || '未知 Bot'
-  const rootCardId = textOf(alert.rootChatId)
-  const record: LegacyChatRecord = {
-    chatId,
-    botName,
-    reasonKind,
-    reasonText,
-    source: 'watchdog',
-    attempts,
-    lastAttemptAt,
-    quarantinedAt,
-  }
-  if (rootCardId !== '') record.rootCardId = rootCardId
-  const resolvedBotId = resolveBotId?.(chatId, botName) ?? null
-  if (resolvedBotId) record.botId = resolvedBotId
-  return record
 }
 
 export type WatchdogAction =
@@ -2145,6 +2101,9 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
       session.botId !== null && orchestrator !== null && session.botId === orchestrator.id
     const autoCloseOrphan =
       Boolean(orchestrator) &&
+      // A failed inbound-inbox probe makes an empty unread set untrustworthy: never auto-close on an
+      // unknown unread state (aligned with `orphanReaperAlerts`, which skips wholesale on pf.inbox).
+      input.probeFailures?.inbox !== true &&
       session.depth > 0 &&
       !session.home &&
       !isOrchestratorOwned &&
@@ -2234,6 +2193,8 @@ function gitProbeOf(input: WatchdogScanInput, path: string): GitProbe | undefine
 function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): WatchdogAlert[] {
   const alerts: WatchdogAlert[] = []
   const chats = chatIndex(input)
+  // A main checkout whose host row omitted `isMainWorktree` must still never be reported as an orphan.
+  const isMainWorktreePath = buildMainWorktreePathMatcher(input.worktrees)
   const staleMs = Math.max(WORKTREE_MIN_STALE_HOURS, options.staleHours) * 3_600_000
   const busyPaths = new Set(
     input.workers
@@ -2247,6 +2208,7 @@ function worktreeAlerts(input: WatchdogScanInput, options: WatchdogScanOptions):
     const path = (worktree.path ?? '').trim()
     if (path.length === 0) continue
     if (worktree.isMainWorktree === true || worktree.botHome === true) continue
+    if (isMainWorktreePath(path)) continue
     if (busyPaths.has(normalizePathForCompare(path))) continue
     const worktreeAgents = worktree.agents ?? []
     const agentRows = input.agents.filter((agent) => (agent.worktreeId ?? '') === worktree.worktreeId)
@@ -2853,14 +2815,14 @@ export function applyWatchdogState(
         next.autoHandled = true
       }
     }
-    // A paused legacy alert stays out of every visible surface (no red-dot count / drawer alarm);
-    // the legacy-window list is its only home.
+    // A silently-let-go (静默放过) alert stays out of every visible surface (no red-dot count / drawer alarm);
+    // the silent-pass state is its only home.
     if (isLegacyPausedAlert(entry)) {
       next.autoHandled = true
       next.severity = 'info'
       next.status = 'open'
-      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已转入底层遗留窗口并暂停自动重试'
-      next.humanHint = '该会话连续被宿主拒绝关闭，已转入底层遗留窗口并暂停自动重试；可在遗留清单手动重测或忽略。'
+      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已暂停自动重试'
+      next.humanHint = '该会话连续被宿主拒绝关闭，已暂停自动重试。'
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
     }
     return next
@@ -3081,14 +3043,14 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       continue
     }
 
-    // Paused after repeated same-reason hard refusals: stop generating `auto_close_chat` so the
-    // orphan no longer spins every round; it now lives in the legacy-window list instead.
+    // Silently let go (静默放过) after repeated same-reason hard refusals: stop generating `auto_close_chat`
+    // so the orphan no longer spins every round; it now lives only in the silent-pass state.
     if (isLegacyPausedAlert(entry)) {
       next.status = 'open'
       next.autoHandled = true
       next.severity = 'info'
-      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已转入底层遗留窗口并暂停自动重试'
-      next.humanHint = '该会话连续被宿主拒绝关闭，已转入底层遗留窗口并暂停自动重试；可在遗留清单手动重测或忽略。'
+      next.lastActionMessage = '连续 3 次被宿主硬拒绝关闭，已暂停自动重试'
+      next.humanHint = '该会话连续被宿主拒绝关闭，已暂停自动重试。'
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
       alerts.push(next)
       continue

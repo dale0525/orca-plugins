@@ -1,15 +1,15 @@
 {
   "name": "task-flow-closeout-retry-light",
-  "description": "task-flow 0.6.0 收尾清理被查看态（亮色 1280×800）：清理中卡片展示「标签页正被查看，切离后自动完成」与「一键重试关闭」按钮，点击后推进为「已回收」并给出反馈；无溢出/无 console 报错。运行于 preview（scenario=cleanup-looking）。",
+  "description": "task-flow v0.11.0 阻塞态中文原因与重试（亮色 1280×800）：cleanupState=blocked 卡片仅展示纯中文原因（无本机路径/英文裸错/裸 chatId）与「重试」按钮；点击重试推进为「已收尾」并给出反馈；无横向溢出、无 console 报错。运行于 preview（scenario=cleanup-blocked）。",
   "targetType": "web",
   "viewport": "desktop",
   "colorScheme": "light",
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "打开看板（cleanup-looking 场景）",
+      "name": "打开看板（cleanup-blocked 场景）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?scenario=cleanup-looking&width=1280&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=cleanup-blocked&width=1280",
       "expect": {
         "visible": ".tf-column"
       },
@@ -18,21 +18,40 @@
     {
       "name": "等待首屏渲染",
       "action": "wait",
-      "ms": 500
+      "ms": 500,
+      "screenshot": "none"
     },
     {
-      "name": "清理中卡片展示标签页正被查看提示",
+      "name": "阻塞卡片展示纯中文原因",
       "action": "assert",
       "expect": {
-        "visible": "标签页正被查看，切离后自动完成"
-      }
+        "visible": "清理异常：仍有 2 项待你拍板的事项"
+      },
+      "screenshot": "none"
     },
     {
-      "name": "一键重试关闭按钮可见",
+      "name": "阻塞态收尾条可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-cleanup-kind=\"blocked\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "重试按钮可见",
       "action": "assert",
       "expect": {
         "visible": "[data-action=\"retry-close\"]"
-      }
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "不泄漏路径/英文裸错/裸 chatId",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has-text(\"/workspace\")):not(:has-text(\"Command failed\")):not(:has-text(\"chat-\")):not(:has-text(\"orca_session_id\"))"
+      },
+      "screenshot": "none"
     },
     {
       "name": "初态无横向溢出与 console 报错",
@@ -40,23 +59,26 @@
       "probe": [
         "overflow",
         "console"
-      ]
+      ],
+      "screenshot": "none"
     },
     {
-      "name": "点击一键重试关闭",
+      "name": "点击重试",
       "action": "click",
-      "target": "[data-action=\"retry-close\"]"
+      "target": "[data-action=\"retry-close\"]",
+      "screenshot": "none"
     },
     {
       "name": "等待重试完成",
       "action": "wait",
-      "ms": 600
+      "ms": 700,
+      "screenshot": "none"
     },
     {
-      "name": "卡片推进为已回收",
+      "name": "卡片推进为已收尾",
       "action": "assert",
       "expect": {
-        "visible": "已回收"
+        "visible": "已收尾"
       },
       "screenshot": "viewport"
     },
@@ -65,7 +87,8 @@
       "action": "assert",
       "expect": {
         "visible": "#toast"
-      }
+      },
+      "screenshot": "none"
     },
     {
       "name": "收尾无横向溢出与 console 报错",
@@ -73,7 +96,8 @@
       "probe": [
         "overflow",
         "console"
-      ]
+      ],
+      "screenshot": "none"
     }
   ]
 }

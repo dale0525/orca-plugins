@@ -25,17 +25,16 @@ import {
   classifyCloseRefusal,
   closeCandidatesFor,
   CLEANING_HARD_TIMEOUT_MS,
+  closeoutTierForInspection,
   executeCleanup,
   inspectCleanup,
+  inspectionHasWorktreeRisk,
+  inspectionNeedsCloseout,
   type BotTarget,
   type ChatCleanupFacts,
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
 import {
-  MAX_CLEANUP_ATTEMPTS,
-  classifyCloseRefusalV2,
-  legacyReasonKindForCategory,
-  reasonTextForCategory,
   sanitizeReasonText,
   type CardConvergenceSafety,
 } from './cleanup-policy.ts'
@@ -45,16 +44,6 @@ import {
   openItemSummary,
   unreadCountFromInbox,
 } from './cleanup-scan.ts'
-import {
-  ignoredLegacyChatIds,
-  ignoreLegacyChat as ignoreLegacyChatInStore,
-  removeLegacyChat,
-  restoreLegacyChat as restoreLegacyChatInStore,
-  sanitizeLegacyChatStore,
-  toLegacyWindows,
-  upsertLegacyChat,
-  type LegacyChatStore,
-} from './legacy-chats.ts'
 import {
   buildDecisionHandoffBody,
   buildDecisionHandoffSubject,
@@ -70,7 +59,7 @@ import {
   type TaskFlowMcpTools,
   type ToolResult,
 } from './mcp.ts'
-import { buildGraph, dispatchRefsOfLink, isReplyMail, mailCreatedAt, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, type GraphInput, type GraphResult } from './graph-builder.ts'
+import { buildGraph, buildMainWorktreePathMatcher, dispatchRefsOfLink, isReplyMail, mailCreatedAt, normalizeSessionId, normalizeWorkerState, propagateDispatchOwners, resolveBot, slimTreeForSnapshot, workerTerminalSessionId, workspacePathOf, type GraphInput, type GraphResult } from './graph-builder.ts'
 import {
   CLEANUP_MARKER,
   CLOSED_ITEM_STATUSES,
@@ -147,8 +136,7 @@ import {
   buildDelegationToOrchestrator,
   collectWatchdogInput,
   isAutoHandledAlert,
-  isLegacyPausedAlert,
-  legacyRecordFromPausedAlert,
+  ORPHAN_HARD_REFUSAL_LIMIT,
   planWatchdogActions,
   pruneWatchdogState,
   recordHardRefusalForAlert,
@@ -183,8 +171,6 @@ import type {
   FocusTarget,
   GitProbe,
   LaneId,
-  LegacyChatActionResult,
-  LegacyChatRecord,
   LocalTodo,
   IssueLink,
   MobileDecisionItem,
@@ -326,8 +312,6 @@ type StoredState = {
   issueLinks: IssueLink[]
   /** Persisted multilevel downstream delegation edges observed in earlier inbox windows. */
   discoveredEdges?: StoredEdge[]
-  /** v0.10.0 quarantined bottom-layer windows (top-level list, never counted in watchdog totals). */
-  legacyChats?: LegacyChatStore
   /** Set once the first-install board open has succeeded, so a restart never steals focus again. */
   onboardingOpened?: boolean
 }
@@ -1306,24 +1290,11 @@ function sanitizeCardCleanup(raw: Record<string, unknown>): NonNullable<StoredCa
     cleanup.targets = targets
   } else delete cleanup.targets
 
-  const isolatedAt = cardStampOf(raw.isolatedAt)
-  if (isolatedAt !== null) cleanup.isolatedAt = isolatedAt
-  else delete cleanup.isolatedAt
-
-  if (typeof raw.legacyLocked === 'boolean') cleanup.legacyLocked = raw.legacyLocked
-  else delete cleanup.legacyLocked
-
-  const ignoredLegacyChatIds = cardStringListOf(raw.ignoredLegacyChatIds)
-  if (ignoredLegacyChatIds !== null) cleanup.ignoredLegacyChatIds = ignoredLegacyChatIds
-  else delete cleanup.ignoredLegacyChatIds
-
-  const archivedNotice = typeof raw.archivedNotice === 'string' ? raw.archivedNotice.trim() : ''
-  if (archivedNotice.length > 0) cleanup.archivedNotice = sanitizeReasonText(archivedNotice)
-  else delete cleanup.archivedNotice
-
-  const isolatedCount = cardStampOf(raw.isolatedCount)
-  if (isolatedCount !== null) cleanup.isolatedCount = isolatedCount
-  else delete cleanup.isolatedCount
+  // v0.10.0 deadlock-isolation fields were removed in v0.11.0; drop any legacy persisted values.
+  delete cleanup.isolatedAt
+  delete cleanup.legacyLocked
+  delete cleanup.archivedNotice
+  delete cleanup.isolatedCount
 
   return cleanup as unknown as NonNullable<StoredCardState['cleanup']>
 }
@@ -2144,11 +2115,6 @@ function sameCleanup(
   }
   const leftShape = JSON.stringify({
     targets: left.targets ?? null,
-    isolatedAt: left.isolatedAt ?? null,
-    legacyLocked: left.legacyLocked ?? null,
-    isolatedCount: left.isolatedCount ?? null,
-    archivedNotice: left.archivedNotice ?? null,
-    ignoredLegacyChatIds: left.ignoredLegacyChatIds ?? null,
     pendingChatIds: left.pendingChatIds ?? [],
     closeIssues: left.closeIssues ?? null,
     unboundSent: left.unboundSent ?? null,
@@ -2157,11 +2123,6 @@ function sameCleanup(
   })
   const rightShape = JSON.stringify({
     targets: right.targets ?? null,
-    isolatedAt: right.isolatedAt ?? null,
-    legacyLocked: right.legacyLocked ?? null,
-    isolatedCount: right.isolatedCount ?? null,
-    archivedNotice: right.archivedNotice ?? null,
-    ignoredLegacyChatIds: right.ignoredLegacyChatIds ?? null,
     pendingChatIds: right.pendingChatIds ?? [],
     closeIssues: right.closeIssues ?? null,
     unboundSent: right.unboundSent ?? null,
@@ -2378,9 +2339,8 @@ function stripDoneCardHeavy(card: BoardCard): BoardCard {
  *  first slim only the「已完成」history; then drop the project picker list; only if that still
  *  exceeds the cap trim every lane's workers/embedded nodes. */
 export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
-  const { legacyWindows: _legacyWindows, ...withoutLegacyWindows } = snapshot
   const doneSlim: Snapshot = {
-    ...withoutLegacyWindows,
+    ...snapshot,
     cards: snapshot.cards.map(stripDoneCardHeavy),
   }
   if (Buffer.byteLength(JSON.stringify(doneSlim), 'utf8') <= SNAPSHOT_SAFE_BYTES) return doneSlim
@@ -2458,9 +2418,6 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
               pending: card.cleanupProgress.pending,
             },
           }
-        : {}),
-      ...(card.cleanupIsolatedCount !== undefined
-        ? { cleanupIsolatedCount: card.cleanupIsolatedCount }
         : {}),
       issueLink: undefined,
       todo: undefined,
@@ -5708,8 +5665,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       statusBar: graph.statusBar,
       watchdog: watchdogNowView(),
       mobileWeb: mobileWebView(),
-      legacyWindows: toLegacyWindows(stored.legacyChats ?? {}),
-      legacyIgnoredChatIds: ignoredLegacyChatIds(stored.legacyChats ?? {}),
       warnings: snapshotWarnings(),
     })
   }
@@ -6140,7 +6095,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       (chat) => (normalizeSessionId(chat.chatId) ?? chat.chatId) === rootId,
     )
     if (!outcome) return { closed: false, note: null }
-    if (outcome.status === 'closed' || outcome.status === 'already-closed') {
+    if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
       orca.log(`task-flow: 已自动关闭编排会话 ${rootId}`)
       return { closed: true, note: null }
     }
@@ -6221,6 +6176,36 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { live, ghosts: paths.filter((path) => !kept.has(path)) }
   }
 
+  /**
+   * Child worktree paths another task is (or was) actively dispatching in. Such a worktree must never
+   * be a closeout/deletion candidate: cleaning it would throw away another task's code (W1 reuse
+   * guard). A path counts as reused when a live worker outside this tree runs in it, or when another
+   * non-archived card's tree still links that same path.
+   */
+  const reusedWorktreePathsOf = (tree: SessionRelationTree): string[] => {
+    const ownPaths = new Set(tree.nodes.flatMap((node) => node.worktrees.map((worktree) => worktree.path)))
+    const ownDispatches = new Set(tree.nodes.flatMap((node) => node.workers.map((worker) => worker.dispatchId)))
+    const reused = new Set<string>()
+    for (const worker of lastWorkers) {
+      if (ownDispatches.has(worker.dispatchId)) continue
+      if (normalizeWorkerState(worker.state) !== 'working') continue
+      const path = workspacePathOf(worker.workspace)
+      if (path && ownPaths.has(path)) reused.add(path)
+    }
+    const ownChatIds = new Set(tree.nodes.map((node) => node.chatId))
+    for (const other of lastTrees.values()) {
+      if (other === tree) continue
+      if (cardState(other.root.chatId).archivedAt !== undefined) continue
+      for (const node of other.nodes) {
+        if (ownChatIds.has(node.chatId)) continue
+        for (const worktree of node.worktrees) {
+          if (ownPaths.has(worktree.path)) reused.add(worktree.path)
+        }
+      }
+    }
+    return [...reused]
+  }
+
   const inspectionFor = async (cardId: string): Promise<CloseoutInspection | null> => {
     const tree = lastTrees.get(cardId)
     if (!tree) return null
@@ -6241,7 +6226,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
     }
     if (missing.length > 0) Object.assign(probes, await probeAll(missing))
-    return inspectCleanup({ cardId, tree, gitProbes: probes, excludePaths: ghosts })
+    return inspectCleanup({
+      cardId,
+      tree,
+      gitProbes: probes,
+      excludePaths: ghosts,
+      excludeReusedPaths: reusedWorktreePathsOf(tree),
+    })
   }
 
   const fetchItemsForChatVia = async (
@@ -6272,6 +6263,92 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // counted through `unreadCountFromInbox`, but a failed inbox probe must stay fail-safe unknown.
     if (client.probeFailures?.().inbox === true) return { ok: false, messages: [], unknown: true }
     return { ok: true, messages: lastInbox, unknown: false }
+  }
+
+  /**
+   * B1: recompute a single chat's LATEST close readiness at the moment the orphan stop-loss is about to
+   * silently let an alert go. The 15s snapshot must never fan out per-chat inbox reads, but this rare
+   * threshold check may: it re-reads the target's Items and inbound unread so a chat that quietly gained
+   * an open Item / unread mail / active Worker / running Agent / needs-you is never silently archived.
+   */
+  const latestChatReadiness = async (chatId: string): Promise<ChatCloseReadiness | null> => {
+    const wanted = normalizeSessionId(chatId) ?? chatId.trim().toLowerCase()
+    if (!wanted) return null
+    const client = getCli()
+    const tree =
+      [...lastTrees.values()].find((candidate) =>
+        candidate.nodes.some((node) => (normalizeSessionId(node.chatId) ?? node.chatId) === wanted),
+      ) ??
+      ({ root: null, nodes: [], flowNodes: [], driftAlerts: [], generatedAt: now() } as unknown as SessionRelationTree)
+    const botId = botIdForChat(wanted)
+    const readinessMap = await chatCleanupFactsOf({
+      tree,
+      chatsByBot: lastChatsByBot,
+      itemsByBot: lastItemsByBot,
+      workers: lastWorkers,
+      workerDetails: lastWorkerDetails,
+      agents: lastAgents,
+      unknownItemBots: lastItemsUnknownBots,
+      extraChatIds: [wanted],
+      targetChatIds: [wanted],
+      ...(botId ? { resolveBotId: () => botId } : {}),
+      fetchItemsForChat: (b, c) => fetchItemsForChatVia(client, b, c),
+      fetchUnreadForChat: (c) => fetchUnreadForChatVia(client, c),
+    })
+    return readinessMap[wanted] ?? null
+  }
+
+  /** B1: a chat is safe to silently let go only when every safety red line is provably clear. */
+  const readinessAllowsSilentPass = (readiness: ChatCloseReadiness | null): boolean => {
+    if (!readiness) return false
+    return (
+      readiness.itemsUnknown === false &&
+      readiness.openItemsCount === 0 &&
+      readiness.pendingNeedsYouItemIds.length === 0 &&
+      readiness.activeWorkerCount === 0 &&
+      readiness.runningOrWaitingAgent === false &&
+      readiness.unreadUnknown === false &&
+      readiness.unreadCount === 0
+    )
+  }
+
+  /**
+   * P2-2/B3: the shared pre-close safety red lines (active Worker / running-waiting Agent / pending
+   * needs-you / unknown item probe / unknown unread probe). Both moveCard→done and the mobile
+   * executeCleanup endpoint call this so neither path can bypass the guard.
+   */
+  const cardSafetyReasonsFor = (tree: SessionRelationTree): string[] => {
+    const downstream = tree.nodes.filter((node) => node.depth > 0)
+    const downstreamChatIds = new Set(
+      downstream.map((node) => normalizeSessionId(node.chatId)).filter((id): id is string => Boolean(id)),
+    )
+    const safetyReasons: string[] = []
+    const activeWorkers = downstream
+      .flatMap((node) => node.workers)
+      .filter((worker) => worker.active || normalizeWorkerState(worker.state) === 'working').length
+    if (activeWorkers > 0) safetyReasons.push(`仍有 ${activeWorkers} 个活跃 Worker`)
+    if (
+      lastAgents.some(
+        (agent) =>
+          downstreamChatIds.has(normalizeSessionId(agent.orcaSessionId) ?? '') &&
+          agentIsRunningOrWaiting(agent.state),
+      )
+    ) {
+      safetyReasons.push('仍有运行中或等待回复的 Agent')
+    }
+    const needsYouCount = downstream
+      .flatMap((node) => node.items)
+      .filter((item) => String(item.status ?? '').trim().toLowerCase().replace(/-/g, '_') === 'needs_you').length
+    if (needsYouCount > 0) safetyReasons.push(`仍有 ${needsYouCount} 项待你拍板的事项`)
+    const unknownItems = downstream.some(
+      (node) =>
+        node.itemsKnown === false ||
+        Boolean(node.botId && lastItemsUnknownBots.has(node.botId)),
+    )
+    if (unknownItems) safetyReasons.push('开放 Item 探针失败，无法确认是否已结清')
+    const unreadUnknown = getCli().probeFailures?.().inbox === true
+    if (unreadUnknown) safetyReasons.push('未读邮件探针失败，无法确认是否清净')
+    return safetyReasons
   }
 
   const cardSafetyFrom = (
@@ -6330,7 +6407,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       {
         nextState: StoredCardState
         expectedCleanup: NonNullable<StoredCardState['cleanup']>
-        legacyRecords?: LegacyChatRecord[]
       }
     >()
     for (const card of snapshot.cards) {
@@ -6432,7 +6508,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               noteCloseUnsupported()
             } else {
               const closedChatIds = Object.values(attempt.results)
-                .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed')
+                .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
                 .map((outcome) => outcome.chatId)
               for (const chatId of residualCandidates) {
                 if (closedChatIds.includes(chatId)) reclaimedBackfillCooldown.delete(chatId)
@@ -6500,7 +6576,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           if (advanced.issues.length > 0) nextCleanupBase.closeIssues = advanced.issues
           let nextState: StoredCardState = { ...state, cleanup: nextCleanupBase }
           if (advanced.actions.includes('continue_clean')) {
-            const inspection = inspectCleanup({ cardId: card.cardId, tree, gitProbes: probes, excludePaths: ghosts })
+            const inspection = inspectCleanup({
+              cardId: card.cardId,
+              tree,
+              gitProbes: probes,
+              excludePaths: ghosts,
+              excludeReusedPaths: reusedWorktreePathsOf(tree),
+            })
             const closeoutTarget = settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null
             const result = await executeCleanup({
               request: { cardId: card.cardId, mode: 'auto_clean' },
@@ -6584,7 +6666,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         fetchUnreadForChat: (chatId) => fetchUnreadForChatVia(client, chatId),
       })
       const cardSafety = cardSafetyFrom(tree, dueIds, readiness)
-      const legacyChatFacts: Record<string, ChatCleanupFacts> = {}
+      const chatFactsByChat: Record<string, ChatCleanupFacts> = {}
       const lastActivityByChat = new Map<string, number | null>()
       for (const chats of Object.values(lastChatsByBot)) {
         for (const chat of chats) {
@@ -6595,7 +6677,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const chatId of dueIds) {
         const fact = readiness[chatId]
         if (!fact) continue
-        legacyChatFacts[chatId] = {
+        chatFactsByChat[chatId] = {
           closed: fact.closed,
           openItemsCount: fact.itemsUnknown ? null : fact.openItemsCount,
           activeWorkerCount: fact.activeWorkerCount,
@@ -6615,7 +6697,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         chatsClosed: closedMap,
         readiness,
         cardSafety,
-        chatFacts: legacyChatFacts,
+        chatFacts: chatFactsByChat,
         gitProbes: {},
         worktreePaths: [],
         closeoutReplyObserved: false,
@@ -6675,7 +6757,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         chatsClosed: closedMap,
         readiness,
         cardSafety,
-        chatFacts: legacyChatFacts,
+        chatFacts: chatFactsByChat,
         cleanupSent,
         ...(closeResults ? { closeResults } : {}),
         ...(closeSupported === false ? { closeSupported: false } : {}),
@@ -6687,7 +6769,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
       if (closeResults) {
         const closedChatIds = Object.values(closeResults)
-          .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed')
+          .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
           .map((outcome) => outcome.chatId)
         if (closedChatIds.length > 0 && markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
           bindingsChanged = true
@@ -6716,10 +6798,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         updatedAt: advanced.changed ? now() : cleanup.updatedAt,
         pendingChatIds: advanced.pendingChatIds,
         targets: advanced.targets,
-        ...(advanced.isolatedCount !== undefined ? { isolatedCount: advanced.isolatedCount } : {}),
-        ...(advanced.archivedNotice ? { archivedNotice: advanced.archivedNotice } : {}),
-        ...(advanced.legacyLocked ? { legacyLocked: true } : {}),
-        ...(advanced.isolatedAt !== undefined ? { isolatedAt: advanced.isolatedAt } : {}),
       }
       delete nextCleanupBase.closeIssues
       if (advanced.issues.length > 0) nextCleanupBase.closeIssues = advanced.issues
@@ -6727,28 +6805,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...state,
         cleanup: nextCleanupBase,
         ...(advanced.archivedAt !== undefined ? { archivedAt: advanced.archivedAt } : {}),
-      }
-
-      const legacyRecords: LegacyChatRecord[] = []
-      for (const item of advanced.isolatedItems) {
-        if (stored.legacyChats?.[item.chatId]) continue
-        const targetRecord = advanced.targets[item.chatId]
-        const itemBotName = item.botName || botNameForChat(item.chatId) || '未知 Bot'
-        const itemBotId =
-          botIdForChat(item.chatId) ?? resolveBot(snapshot.bots, itemBotName)?.id ?? null
-        legacyRecords.push({
-          chatId: item.chatId,
-          botName: itemBotName,
-          ...(itemBotId ? { botId: itemBotId } : {}),
-          ...(item.title ? { sessionTitle: item.title } : {}),
-          reasonKind: item.reasonKind,
-          reasonText: sanitizeReasonText(item.reasonText, item.chatId),
-          rootCardId: card.cardId,
-          source: 'cleanup',
-          attempts: Math.max(MAX_CLEANUP_ATTEMPTS, targetRecord?.attempts ?? 0),
-          lastAttemptAt: at,
-          quarantinedAt: targetRecord?.quarantinedAt ?? at,
-        })
       }
 
       if (advanced.changed && (advanced.actions.includes('reclaim') || advanced.actions.includes('blocked'))) {
@@ -6799,7 +6855,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
       }
 
-      if (JSON.stringify(nextState) !== JSON.stringify(state) || legacyRecords.length > 0) {
+      if (JSON.stringify(nextState) !== JSON.stringify(state)) {
         if (superseded()) {
           orca.log(`task-flow: 卡片 ${card.cardId} 的清理状态已被更新的操作接管，跳过本次写入`)
           continue
@@ -6807,12 +6863,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         pendingCards.set(card.cardId, {
           nextState,
           expectedCleanup: state.cleanup!,
-          ...(legacyRecords.length > 0 ? { legacyRecords } : {}),
         })
       }
     }
-    let legacyNext = stored.legacyChats ?? {}
-    let legacyChanged = false
     if (pendingCards.size > 0) {
       let nextCards = stored.cards
       for (const [cardId, pending] of pendingCards) {
@@ -6823,24 +6876,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (nextCards === stored.cards) nextCards = { ...stored.cards }
         nextCards[cardId] = pending.nextState
         changed = true
-        for (const record of pending.legacyRecords ?? []) {
-          legacyNext = upsertLegacyChat(legacyNext, record)
-          legacyChanged = true
-        }
       }
       if (changed) {
         stored = {
           ...stored,
           cards: nextCards,
-          ...(legacyChanged ? { legacyChats: legacyNext } : {}),
         }
       }
     }
-    if (legacyChanged && !changed) {
-      stored = { ...stored, legacyChats: legacyNext }
-    }
-    if (changed || bindingsChanged || legacyChanged) await persist()
-    return changed || bindingsChanged || legacyChanged
+    if (changed || bindingsChanged) await persist()
+    return changed || bindingsChanged
   }
 
   /**
@@ -7042,7 +7087,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const decisions = (raw as { decisions?: unknown }).decisions
       const issueLinks = (raw as { issueLinks?: unknown }).issueLinks
       const discoveredEdges = (raw as { discoveredEdges?: unknown }).discoveredEdges
-      const legacyChats = (raw as { legacyChats?: unknown }).legacyChats
       const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
       stored = {
         cards: sanitizeCardStates(cards),
@@ -7055,7 +7099,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         decisions: trimDecisions(sanitizeDecisions(decisions), now()),
         issueLinks: trimIssueLinks(sanitizeIssueLinks(issueLinks)),
         discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(discoveredEdges), now()),
-        ...(legacyChats !== undefined ? { legacyChats: sanitizeLegacyChatStore(legacyChats) } : {}),
         ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
       }
     }
@@ -8092,7 +8135,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!outcome) {
           return { ok: false, refused: true, reason: 'missing_outcome', message: 'Orca 未返回该会话的关闭结果' }
         }
-        if (outcome.status === 'closed' || outcome.status === 'already-closed') {
+        if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
           await releaseBindingsForChat(input.chatId, input.sessionId)
           return { ok: true, status: outcome.status, chatId: input.chatId }
         }
@@ -8117,8 +8160,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const next: Snapshot = {
       ...base,
       watchdog: watchdogNowView(),
-      legacyWindows: toLegacyWindows(stored.legacyChats ?? {}),
-      legacyIgnoredChatIds: ignoredLegacyChatIds(stored.legacyChats ?? {}),
     }
     // The watchdog push goes through the same content signature as `publish`, so a pure「巡检时间」
     // tick does not repaint the board and the next regular push is not re-sent just because this path
@@ -8236,7 +8277,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           (candidate) => (normalizeSessionId(candidate.chatId) ?? candidate.chatId.toLowerCase()) === wanted,
         )
         if (!outcome) return { delivered: false, message: `自动关闭会话 ${action.chatId} 没有返回结果` }
-        if (outcome.status === 'closed' || outcome.status === 'already-closed') {
+        if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
           if (markBindingsReleased({ chatIds: [action.chatId], mode: 'both' })) await persist()
           return { delivered: true, message: `已自动关闭孤儿下游会话 ${action.chatId}` }
         }
@@ -8546,8 +8587,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
       }
       // v0.10.0 orphan stop-loss: same-reason hard refusals accumulate in the persisted state; at the
-      // threshold the alert pauses into the legacy-window list and stops auto-retrying.
-      const legacyRecords: LegacyChatRecord[] = []
+      // threshold, and only while the chat's safety red lines are all clear, the alert is silently let
+      // go — it stops auto-retrying and never produces a warning, a persisted legacy record or a red
+      // dot. The only trace is a plugin log line.
       for (const [alertId, signature] of hardRefusals) {
         const prior = alerts.find((alert) => alert.id === alertId)
         const base: WatchdogAlertState =
@@ -8556,13 +8598,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             signature: prior ? watchdogSignature(prior) : alertId,
             attempts: prior?.attempts ?? 0,
           }
-        const nextEntry = recordHardRefusalForAlert(base, signature, now())
-        plan.state[alertId] = nextEntry
-        if (isLegacyPausedAlert(nextEntry) && prior) {
-          const record = legacyRecordFromPausedAlert(prior, nextEntry, now(), (chatId, botName) =>
-            botIdForChat(chatId) ?? resolveBot(lastSnapshot?.bots ?? [], botName)?.id ?? null,
+        // B1: never trust the alert's construction to prove safety. At the point the streak would reach
+        // the silent-pass threshold, re-verify the target chat's LATEST readiness; any red line or an
+        // unknown item/unread probe keeps the alert blocking/retrying instead of silently archiving it.
+        const sameStreak = base.hardRefusalSignature === signature && (base.hardRefusalCount ?? 0) > 0
+        const prospectiveCount = sameStreak ? (base.hardRefusalCount ?? 0) + 1 : 1
+        let safetyClear = false
+        if (prospectiveCount >= ORPHAN_HARD_REFUSAL_LIMIT) {
+          const readiness = prior?.targetChatId ? await latestChatReadiness(prior.targetChatId) : null
+          safetyClear = readinessAllowsSilentPass(readiness)
+        }
+        const next = recordHardRefusalForAlert(base, signature, now(), {
+          safetyClear,
+          probeFailures: getCli().probeFailures?.(),
+        })
+        plan.state[alertId] = next
+        if (next.legacyPausedAt !== undefined && base.legacyPausedAt === undefined) {
+          orca.log(
+            `task-flow: 孤儿会话连续 ${ORPHAN_HARD_REFUSAL_LIMIT} 次同因硬拒且安全红线全清，已静默放过，不再告警或重试（${alertId}）`,
           )
-          if (record) legacyRecords.push(record)
         }
       }
       // A retained terminal is a real, settled answer from Orca (exit 0): the worker was NOT released.
@@ -8732,15 +8786,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             return recomputed ? withPlanMessage(recomputed) : alert
           })
         : applied.map(withPlanMessage)
-      // A paused orphan becomes a persisted legacy window (source: watchdog) in the same write.
-      if (legacyRecords.length > 0) {
-        let legacyNext = stored.legacyChats ?? {}
-        for (const record of legacyRecords) legacyNext = upsertLegacyChat(legacyNext, record)
-        stored = { ...stored, legacyChats: legacyNext }
-      }
       // Compare against what storage actually holds (including any in-memory prune from a prior
       // regular poll): a quiet cycle writes nothing, while a real/pruned delta lands exactly once.
-      if (JSON.stringify(stored.watchdog) !== lastPersistedWatchdogJson || legacyRecords.length > 0) {
+      if (JSON.stringify(stored.watchdog) !== lastPersistedWatchdogJson) {
         await persist()
       }
       await publishWatchdog(snapshot)
@@ -8794,108 +8842,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   // --- registrations -----------------------------------------------------------------------
-
-  /** Finds one persisted legacy window by bare or prefixed chat id. */
-  const findLegacyChat = (
-    chatIdRaw: string,
-  ): { chatId: string; record: NonNullable<LegacyChatStore[string]> } | null => {
-    const wanted = normalizeSessionId(chatIdRaw) ?? chatIdRaw.trim().toLowerCase()
-    if (!wanted) return null
-    const store = stored.legacyChats ?? {}
-    for (const [key, record] of Object.entries(store)) {
-      if (!record) continue
-      const id = normalizeSessionId(record.chatId || key) ?? (record.chatId || key)
-      if (id === wanted) return { chatId: record.chatId, record }
-    }
-    return null
-  }
-
-  const retryLegacyChat = async (input: { chatId?: unknown }): Promise<LegacyChatActionResult> => {
-    const requested = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
-    const found = findLegacyChat(requested)
-    if (!found) {
-      return { ok: false, chatId: requested, message: '找不到该底层遗留窗口' }
-    }
-    const { chatId, record } = found
-    const client = getCli()
-    if (client.closeChatsSupported?.() === false) {
-      noteCloseUnsupported()
-      return { ok: false, chatId, message: '当前 Orca 版本不支持自动关闭会话' }
-    }
-    const botName = record.botName.trim()
-    if (botName === '未知 Bot') {
-      return { ok: false, chatId, message: '找不到该窗口所属的 Bot' }
-    }
-    const botId =
-      botIdForChat(chatId) ??
-      resolveBot(lastSnapshot?.bots ?? [], record.botName)?.id ??
-      (botName.length > 0 ? botName : null)
-    if (!botId) {
-      return { ok: false, chatId, message: '找不到该窗口所属的 Bot' }
-    }
-    const result = await client.closeChats(botId, [chatId], { priority: 'background' })
-    if (!result.supported) {
-      noteCloseUnsupported()
-      return { ok: false, chatId, message: '当前 Orca 版本不支持自动关闭会话' }
-    }
-    const wanted = normalizeSessionId(chatId) ?? chatId.toLowerCase()
-    const outcome = result.ok
-      ? result.chats.find(
-          (candidate) =>
-            (normalizeSessionId(candidate.chatId) ?? candidate.chatId.toLowerCase()) === wanted,
-        )
-      : undefined
-    if (result.ok && (outcome?.status === 'closed' || outcome?.status === 'already-closed')) {
-      stored = { ...stored, legacyChats: removeLegacyChat(stored.legacyChats ?? {}, chatId) }
-      await persist()
-      await publishWatchdog(lastSnapshot)
-      return { ok: true, chatId, removed: true, message: '已关闭该底层窗口并移出遗留清单' }
-    }
-    const rawReason = !result.ok
-      ? (result.error ?? '')
-      : outcome?.status === 'refused'
-        ? (outcome.reason ?? '')
-        : ''
-    const category = classifyCloseRefusalV2(rawReason)
-    const reasonText = sanitizeReasonText(reasonTextForCategory(category), chatId)
-    const updated = {
-      ...record,
-      attempts: Math.max(0, Math.floor(record.attempts ?? 0)) + 1,
-      lastAttemptAt: now(),
-      reasonKind: legacyReasonKindForCategory(category),
-      reasonText,
-    }
-    stored = { ...stored, legacyChats: upsertLegacyChat(stored.legacyChats ?? {}, updated) }
-    await persist()
-    await publishWatchdog(lastSnapshot)
-    return { ok: false, chatId, reasonText }
-  }
-
-  const ignoreLegacyChatAction = async (input: { chatId?: unknown }): Promise<LegacyChatActionResult> => {
-    const requested = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
-    const found = findLegacyChat(requested)
-    if (!found) return { ok: false, chatId: requested, message: '找不到该底层遗留窗口' }
-    stored = {
-      ...stored,
-      legacyChats: ignoreLegacyChatInStore(stored.legacyChats ?? {}, found.chatId, now()),
-    }
-    await persist()
-    await publishWatchdog(lastSnapshot)
-    return { ok: true, chatId: found.chatId, message: '已忽略该底层遗留窗口' }
-  }
-
-  const restoreLegacyChatAction = async (input: { chatId?: unknown }): Promise<LegacyChatActionResult> => {
-    const requested = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
-    const found = findLegacyChat(requested)
-    if (!found) return { ok: false, chatId: requested, message: '找不到该底层遗留窗口' }
-    stored = {
-      ...stored,
-      legacyChats: restoreLegacyChatInStore(stored.legacyChats ?? {}, found.chatId),
-    }
-    await persist()
-    await publishWatchdog(lastSnapshot)
-    return { ok: true, chatId: found.chatId, message: '已恢复显示该底层遗留窗口' }
-  }
 
   const requestHandlers = new Map<string, (input: unknown, context: unknown) => unknown>()
   const handle = (name: string, handler: (input: never, context: never) => unknown): void => {
@@ -10194,11 +10140,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     startTodo: ({ id }) => invoke('taskflow.startTodo', { id }),
     moveCard: ({ cardId, toLane }) => invoke('taskflow.moveCard', { cardId, toLane }),
     inspectCleanup: ({ cardId }) => invoke('taskflow.inspectCleanup', { cardId }),
-    executeCleanup: ({ cardId, body }) => invoke('taskflow.executeCleanup', { ...objectRecord(body), cardId }),
+    executeCleanup: ({ cardId, body }) => {
+      // B3/P2-2: the mobile `POST /api/card/:cardId/cleanup` endpoint reuses moveCard's pre-close safety
+      // red lines so a direct phone trigger can never bypass the desktop「拖到已完成」guard. On any hit,
+      // return blocked with plain Chinese reasons and execute nothing (defense in depth).
+      const tree = lastTrees.get(cardId)
+      const safetyReasons = tree ? cardSafetyReasonsFor(tree) : []
+      if (safetyReasons.length > 0) {
+        return {
+          cardId,
+          cleanupState: 'blocked',
+          blocked: true,
+          message: safetyReasons.join('；'),
+          reasons: safetyReasons,
+        }
+      }
+      return invoke('taskflow.executeCleanup', { ...objectRecord(body), cardId })
+    },
     retryCloseChats: ({ cardId }) => invoke('taskflow.retryCloseChats', { cardId }),
-    retryLegacyChat: ({ chatId }) => invoke('taskflow.retryLegacyChat', { chatId }),
-    ignoreLegacyChat: ({ chatId }) => invoke('taskflow.ignoreLegacyChat', { chatId }),
-    restoreLegacyChat: ({ chatId }) => invoke('taskflow.restoreLegacyChat', { chatId }),
     archiveCard: ({ cardId, archived }) => invoke('taskflow.archiveCard', { cardId, archived }),
     getWatchdog: () => watchdogNowView(),
     runWatchdogNow: () => invoke('taskflow.runWatchdogNow', undefined),
@@ -10453,49 +10412,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!inspection) {
       throw Object.assign(new Error('缺少该卡片的关联树，无法预检'), { code: 'action_failed' })
     }
-    if (!inspection.isClean) {
-      return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
-    }
-    // 2A: a clean, Git-tracked, non-main child worktree is not a blocker, but offer the optional
-    //「顺带清理」choice instead of silently keeping it. A clean main worktree or non-Git folder never
-    // lands here, so those still reclaim with zero dialogs.
-    if ((inspection.cleanChildWorktrees ?? []).length > 0) {
-      return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
-    }
     const tree = lastTrees.get(card.cardId)
     if (!tree) return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
     // v0.10.0 safety redline: active Worker / running-waiting Agent / pending needs-you / open Item /
     // unknown item probe must never auto-archive the card; require an explicit inspection instead.
-    const downstream = tree.nodes.filter((node) => node.depth > 0)
-    const downstreamChatIds = new Set(
-      downstream.map((node) => normalizeSessionId(node.chatId)).filter((id): id is string => Boolean(id)),
-    )
-    const safetyReasons: string[] = []
-    const activeWorkers = downstream
-      .flatMap((node) => node.workers)
-      .filter((worker) => worker.active || normalizeWorkerState(worker.state) === 'working').length
-    if (activeWorkers > 0) safetyReasons.push(`仍有 ${activeWorkers} 个活跃 Worker`)
-    if (
-      lastAgents.some(
-        (agent) =>
-          downstreamChatIds.has(normalizeSessionId(agent.orcaSessionId) ?? '') &&
-          agentIsRunningOrWaiting(agent.state),
-      )
-    ) {
-      safetyReasons.push('仍有运行中或等待回复的 Agent')
-    }
-    const needsYouCount = downstream
-      .flatMap((node) => node.items)
-      .filter((item) => String(item.status ?? '').trim().toLowerCase().replace(/-/g, '_') === 'needs_you').length
-    if (needsYouCount > 0) safetyReasons.push(`仍有 ${needsYouCount} 项待你拍板的事项`)
-    const unknownItems = downstream.some(
-      (node) =>
-        node.itemsKnown === false ||
-        Boolean(node.botId && lastItemsUnknownBots.has(node.botId)),
-    )
-    if (unknownItems) safetyReasons.push('开放 Item 探针失败，无法确认是否已结清')
-    const unreadUnknown = getCli().probeFailures?.().inbox === true
-    if (unreadUnknown) safetyReasons.push('未读邮件探针失败，无法确认是否清净')
+    const safetyReasons = cardSafetyReasonsFor(tree)
     if (safetyReasons.length > 0) {
       return {
         ok: true as const,
@@ -10508,8 +10429,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         },
       }
     }
+    // Two-stage auto trigger (reuses `delegate_closeout_then_clean`): a card with residual work
+    // (dirty / unpushed / unmerged child worktree, unpushed commits, or a clean child worktree still
+    // worth tidying) goes straight into the two-stage closeout with an auto-computed A/B tier — no
+    // more「choose a tier / confirm」dialog. A clean card skips stage 1 and runs `auto_clean` at once.
+    const request: { cardId: string; mode: 'auto_clean' | 'delegate_closeout_then_clean'; closeoutTier?: 'A' | 'B' } =
+      inspectionNeedsCloseout(inspection)
+        ? { cardId: card.cardId, mode: 'delegate_closeout_then_clean', closeoutTier: closeoutTierForInspection(inspection, 'B') }
+        : { cardId: card.cardId, mode: 'auto_clean' }
     const result = await executeCleanup({
-      request: { cardId: card.cardId, mode: 'auto_clean' },
+      request,
       tree,
       inspection,
       closeoutBot: settings.closeoutBot ? botTargetOf(settings.closeoutBot, snapshot) : null,
@@ -10599,11 +10528,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     try {
       const nowAt = now()
       const targets: Record<string, CleanupTargetRecord> = { ...normalizedTargets }
-      const removedLegacyIds: string[] = []
       for (const chatId of targetIds) {
         const record = targets[chatId] ?? { chatId, state: 'pending' as const }
         if (record.state === 'closed') continue
-        if (record.state === 'quarantined') removedLegacyIds.push(chatId)
         const nextRecord: CleanupTargetRecord = {
           ...record,
           chatId,
@@ -10630,17 +10557,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         pendingChatIds,
         targets,
       }
-      delete nextCleanup.archivedNotice
-      delete nextCleanup.isolatedAt
-      delete nextCleanup.legacyLocked
-      delete nextCleanup.isolatedCount
       delete nextCleanup.closeIssues
-      let legacy = stored.legacyChats ?? {}
-      for (const chatId of removedLegacyIds) legacy = removeLegacyChat(legacy, chatId)
       stored = {
         ...stored,
         cards: { ...stored.cards, [cardId]: { ...restState, cleanup: nextCleanup } },
-        ...(removedLegacyIds.length > 0 ? { legacyChats: legacy } : {}),
       }
       await persist()
       await refresh(false, { bypassGap: true })
@@ -10658,15 +10578,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }))
 
-  handle('taskflow.retryLegacyChat', (async (input: { chatId: string }) =>
-    retryLegacyChat(input ?? {})))
-
-  handle('taskflow.ignoreLegacyChat', (async (input: { chatId: string }) =>
-    ignoreLegacyChatAction(input ?? {})))
-
-  handle('taskflow.restoreLegacyChat', (async (input: { chatId: string }) =>
-    restoreLegacyChatAction(input ?? {})))
-
   handle('taskflow.executeCleanup', (async (input: { cardId: string; mode: string; closeoutTier?: CloseoutTier }) => {
     const snapshot = await currentSnapshot({ allowStale: false })
     const card = snapshot.cards.find((candidate) => candidate.cardId === input.cardId)
@@ -10675,16 +10586,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       throw Object.assign(new Error('找不到这张卡片的关联树'), { code: 'invalid_params' })
     }
     const inspection = (await inspectionFor(input.cardId)) ?? inspectCleanup({ cardId: input.cardId, tree, gitProbes: {} })
+    const requestedMode: 'auto_clean' | 'delegate_closeout_then_clean' | 'keep_changes_close_sessions' =
+      input.mode === 'delegate_closeout_then_clean'
+        ? 'delegate_closeout_then_clean'
+        : input.mode === 'keep_changes_close_sessions'
+          ? 'keep_changes_close_sessions'
+          : 'auto_clean'
+    // C3: the default `auto_clean` never silently archives real worktree risk. With dirty / unpushed /
+    // unmerged residual it is upgraded to the two-stage closeout; an explicit mode is honoured as chosen.
+    const mode =
+      requestedMode === 'auto_clean' && inspectionHasWorktreeRisk(inspection)
+        ? ('delegate_closeout_then_clean' as const)
+        : requestedMode
+    const requestedTier: CloseoutTier =
+      input.closeoutTier === 'A' ? 'A' : 'B'
     const result = await executeCleanup({
       request: {
         cardId: input.cardId,
-        mode:
-          input.mode === 'delegate_closeout_then_clean'
-            ? 'delegate_closeout_then_clean'
-            : input.mode === 'keep_changes_close_sessions'
-              ? 'keep_changes_close_sessions'
-              : 'auto_clean',
-        ...(input.closeoutTier === 'B' ? { closeoutTier: 'B' as const } : input.closeoutTier === 'A' ? { closeoutTier: 'A' as const } : {}),
+        mode,
+        ...(mode === 'delegate_closeout_then_clean'
+          ? { closeoutTier: closeoutTierForInspection(inspection, requestedTier) }
+          : {}),
       },
       tree,
       inspection,
@@ -10734,7 +10656,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         )
       : undefined
     // Fallback order owner pinned: an explicit botId first, then the live chat read (`botIdForChat`, so
-    // an already-quarantined legacy window still resolves to its real Bot), then the last graph tree, then
+    // an already silently-let-go (静默放过) chat still resolves to its real Bot), then the last graph tree, then
     // the configured orchestrator. Without a bot, `bot chats open` cannot disambiguate a bare chat id.
     // The bot list comes from the last snapshot, never from a fresh refresh: a jump must answer at once
     // instead of waiting on a full graph rebuild.

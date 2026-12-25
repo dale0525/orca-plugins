@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-closeout-watchdog-light",
-  "description": "手机网页版收尾与巡检（亮色 390×844）：完成收尾：干净卡片点击直接走 /api/card/:id/move 流转到已完成且不弹保护框；脏态保护弹窗（受影响会话/Worker、Git 未保存改动、档位 B、未清理原因）→委派收尾并流转收尾提交中；清理中标签页被查看→一键重试关闭→已回收；健康巡检抽屉红线异常查看与一键转交编排 Bot 并跳转新会话。运行于 preview（/mobile/，cleanup-dirty/cleanup-looking/watchdog 场景）。",
+  "description": "手机网页版 v0.11.0 收尾与巡检（亮色 390×844）：干净卡片点击完成收尾直接归档并显示「已收尾」；有残留自动委派进入 closing_out 展示「正在清理文件与分支…」且无多档位弹窗；阻塞态展示纯中文原因与重试并推进为「已收尾」；巡检抽屉仅普通告警、无遗留分组；健康巡检红线异常可一键转交编排 Bot 并跳转新会话。运行于 preview（/mobile/，cleanup-clean/cleanup-dirty/cleanup-blocked/watchdog 场景）。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -13,10 +13,10 @@
       "name": "打开干净卡片场景（进行中泳道）",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&scenario=cleanup-clean&lane=in_progress",
-      "screenshot": "none",
       "expect": {
         "visible": ".lane-tab"
-      }
+      },
+      "screenshot": "viewport"
     },
     {
       "name": "等待干净卡片看板渲染",
@@ -41,7 +41,7 @@
     {
       "name": "等待完成收尾响应",
       "action": "wait",
-      "ms": 800,
+      "ms": 900,
       "screenshot": "none"
     },
     {
@@ -57,6 +57,14 @@
       "action": "assert",
       "expect": {
         "visible": ".lane-tab"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片无多档位弹窗",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has(.modal)):not(:has([data-action=\"cleanup-action\"])):not(:has-text(\"收尾保护确认\")):not(:has-text(\"档位 B\"))"
       },
       "screenshot": "none"
     },
@@ -78,7 +86,15 @@
       "expect": {
         "visible": "article.card--done[data-card-id=\"chat-root\"]"
       },
-      "screenshot": "viewport"
+      "screenshot": "none"
+    },
+    {
+      "name": "干净卡片直接归档并显示已收尾",
+      "action": "assert",
+      "expect": {
+        "text": "已收尾"
+      },
+      "screenshot": "none"
     },
     {
       "name": "干净卡片完成收尾后无横向溢出/无 console 报错",
@@ -90,122 +106,25 @@
       "screenshot": "none"
     },
     {
-      "name": "打开收尾脏态保护弹窗",
+      "name": "打开有残留自动委派场景",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&scenario=cleanup-dirty&open=cleanup",
-      "screenshot": "viewport",
       "expect": {
-        "visible": ".modal"
-      }
+        "visible": ".lane-tab"
+      },
+      "screenshot": "viewport"
     },
     {
-      "name": "等待收尾预检弹窗",
+      "name": "等待自动委派响应",
       "action": "wait",
-      "ms": 1100,
+      "ms": 900,
       "screenshot": "none"
     },
     {
-      "name": "收尾保护确认弹窗标题可见",
+      "name": "有残留不弹多档位弹窗",
       "action": "assert",
       "expect": {
-        "text": "收尾保护确认"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "受影响会话与 Worker 区块可见",
-      "action": "assert",
-      "expect": {
-        "text": "受影响会话与 Worker"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "Git 未保存改动区块可见",
-      "action": "assert",
-      "expect": {
-        "text": "Git 未保存改动（1）"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "档位 B 选项可见",
-      "action": "assert",
-      "expect": {
-        "text": "顺便合并 PR 并清理已合并分支与 Worktree（档位 B）"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "未清理原因区块可见",
-      "action": "assert",
-      "expect": {
-        "text": "未清理原因"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "委派收尾主按钮可见",
-      "action": "assert",
-      "expect": {
-        "visible": "[data-action=\"cleanup-action\"][data-mode=\"delegate\"]"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "保留改动仅关闭会话按钮可见",
-      "action": "assert",
-      "expect": {
-        "visible": "[data-action=\"cleanup-action\"][data-mode=\"keep\"]"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "收尾弹窗无横向溢出/无 console 报错",
-      "action": "assert",
-      "probe": [
-        "overflow",
-        "console"
-      ],
-      "screenshot": "none"
-    },
-    {
-      "name": "勾选档位 B",
-      "action": "click",
-      "target": "[data-role=\"modal-tier-b\"]",
-      "screenshot": "none"
-    },
-    {
-      "name": "等待档位 B 选中",
-      "action": "wait",
-      "ms": 150,
-      "screenshot": "none"
-    },
-    {
-      "name": "委派收尾 Bot 执行档位 B",
-      "action": "click",
-      "target": "[data-action=\"cleanup-action\"][data-mode=\"delegate\"]",
-      "screenshot": "none"
-    },
-    {
-      "name": "等待收尾委派返回",
-      "action": "wait",
-      "ms": 1000,
-      "screenshot": "none"
-    },
-    {
-      "name": "档位 B 委派反馈 Toast 可见",
-      "action": "assert",
-      "expect": {
-        "text": "已把档位 B 收尾请求委派给"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "收尾弹窗已关闭",
-      "action": "assert",
-      "expect": {
-        "visible": ".lane-tabs"
+        "visible": "body:not(:has(.modal)):not(:has([data-action=\"cleanup-action\"])):not(:has-text(\"收尾保护确认\")):not(:has-text(\"档位 B\"))"
       },
       "screenshot": "none"
     },
@@ -222,23 +141,23 @@
       "screenshot": "none"
     },
     {
-      "name": "收尾中卡片可见",
+      "name": "有残留卡片进入已完成泳道",
       "action": "assert",
       "expect": {
-        "text": "实现 OAuth2 登录与会话刷新"
+        "visible": "article.card--done[data-card-id=\"chat-root\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "收尾提交中状态条可见",
+      "name": "阶段一进度文案可见",
       "action": "assert",
       "expect": {
-        "text": "收尾提交中…"
+        "text": "正在清理文件与分支…"
       },
-      "screenshot": "viewport"
+      "screenshot": "none"
     },
     {
-      "name": "收尾委派后无横向溢出/无 console 报错",
+      "name": "自动委派后无横向溢出/无 console 报错",
       "action": "assert",
       "probe": [
         "overflow",
@@ -247,66 +166,74 @@
       "screenshot": "none"
     },
     {
-      "name": "打开清理中标签页被查看场景",
+      "name": "打开阻塞态场景（异常阻塞泳道）",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=cleanup-looking&lane=done&open=cleanup",
-      "screenshot": "viewport",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=cleanup-blocked&lane=blocked",
       "expect": {
-        "visible": ".lane-tabs"
-      }
-    },
-    {
-      "name": "等待已完成泳道渲染",
-      "action": "wait",
-      "ms": 900,
-      "screenshot": "none"
-    },
-    {
-      "name": "被查看卡片标题可见",
-      "action": "assert",
-      "expect": {
-        "text": "收尾时标签页正被查看"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "标签页正被查看提示可见",
-      "action": "assert",
-      "expect": {
-        "text": "标签页正被查看，切离后自动完成"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "一键重试关闭按钮可见",
-      "action": "assert",
-      "expect": {
-        "visible": "[data-action=\"retry-close\"]"
+        "visible": ".lane-tab"
       },
       "screenshot": "viewport"
     },
     {
-      "name": "点击一键重试关闭",
+      "name": "等待阻塞态卡片渲染",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞态展示纯中文原因",
+      "action": "assert",
+      "expect": {
+        "text": "清理异常：仍有 2 项待你拍板的事项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞态重试按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"retry-close\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞态不泄漏路径/英文裸错/裸 chatId",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has-text(\"/workspace\")):not(:has-text(\"Command failed\")):not(:has-text(\"chat-\")):not(:has-text(\"orca_session_id\"))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击重试关闭",
       "action": "click",
       "target": "[data-action=\"retry-close\"]",
       "screenshot": "none"
     },
     {
-      "name": "等待重试关闭完成",
+      "name": "等待重试完成",
       "action": "wait",
-      "ms": 1000,
+      "ms": 900,
       "screenshot": "none"
     },
     {
-      "name": "重试关闭后显示已回收",
+      "name": "重试后显示已收尾",
       "action": "assert",
       "expect": {
-        "text": "全部下游会话已回收"
+        "text": "已收尾"
       },
       "screenshot": "none"
     },
     {
-      "name": "重试关闭后无横向溢出/无 console 报错",
+      "name": "重试反馈 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".toast"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "重试后无横向溢出/无 console 报错",
       "action": "assert",
       "probe": [
         "overflow",
@@ -318,10 +245,10 @@
       "name": "打开健康巡检抽屉（watchdog 场景）",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&scenario=watchdog&open=watchdog",
-      "screenshot": "viewport",
       "expect": {
         "visible": ".drawer"
-      }
+      },
+      "screenshot": "viewport"
     },
     {
       "name": "等待巡检抽屉加载",
@@ -338,7 +265,7 @@
       "screenshot": "none"
     },
     {
-      "name": "红线告警卡可见",
+      "name": "普通告警卡可见",
       "action": "assert",
       "expect": {
         "text": "额度恢复未续跑：ctx-codex-301"
@@ -358,6 +285,22 @@
       "action": "assert",
       "expect": {
         "visible": "[data-action=\"watchdog-delegate\"][data-alert-id=\"quota_resume_overdue:ctx-codex-301\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "巡检抽屉无遗留分组/遗留卡片",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has(.tf-legacy-group)):not(:has(.tf-legacy-card)):not(:has(.legacy-card)):not(:has-text(\"底层遗留窗口\")):not(:has-text(\"遗留分组\")):not(:has-text(\"巡检 · 遗留\"))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "顶栏巡检 pill 非遗留入口",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"open-watchdog\"]:not(:has-text(\"巡检 · 遗留\"))"
       },
       "screenshot": "none"
     },

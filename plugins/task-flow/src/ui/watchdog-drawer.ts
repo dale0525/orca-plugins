@@ -2,20 +2,12 @@
 // the four probe families into the same carbon-grey 1px cards the settings drawer uses, and it is
 // the only place a person sees a red-line alert — the pill itself stays silent when nothing is wrong.
 import {
-  LEGACY_CHAT_RPC_METHODS,
-  type LegacyChatActionResult,
-  type LegacyWindowItem,
   type Snapshot,
   type WatchdogAlert,
   type WatchdogKind,
   type WatchdogSeverity,
   type WatchdogView,
 } from '../protocol.ts'
-import {
-  legacyWindowRow,
-  legacyWindowRows,
-  sanitizeCleanupReasonText,
-} from './board-logic.ts'
 import { escapeHtml, relativeTime } from './format.ts'
 import { icon } from './icons.ts'
 
@@ -25,8 +17,7 @@ export type WatchdogDrawerHost = {
   onLockChange?(): void
   /** Called with the fresh view after every action, so the top bar's pill stays in step. */
   onWatchdog(view: WatchdogView): void
-  /** Reveal the chat or the worktree an alert is about. A legacy window passes its owning `botId` so
-   *  the jump targets the exact Bot instead of falling back to the orchestrator. */
+  /** Reveal the chat or the worktree an alert is about. */
   onJump(target: { chatId?: string; botId?: string; worktreePath?: string }): void
   /**
    * Bottom-floating status line, optionally with one action button (the 5s「撤销」toast). The host
@@ -42,9 +33,8 @@ export type WatchdogDrawerHost = {
 export type WatchdogDrawer = {
   /**
    * `trigger` is the control that opened it, so focus can go back there on close.
-   * `expandLegacy` auto-expands the collapsed legacy-window group when the drawer opens.
    */
-  open(trigger?: HTMLElement, options?: { expandLegacy?: boolean }): void
+  open(trigger?: HTMLElement): void
   close(): void
   isOpen(): boolean
   /** Re-read the latest snapshot; a closed drawer does nothing. */
@@ -75,12 +65,6 @@ export function watchdogDrawerSignature(input: {
   noticeChatId: string | null
   error: string | null
   now?: number
-  legacyWindows?: readonly LegacyWindowItem[] | null
-  legacyIgnoredChatIds?: readonly string[] | null
-  legacyExpanded?: boolean
-  legacyBusyChatIds?: readonly string[] | null
-  legacyReasonOverrides?: Record<string, string> | null
-  legacyHiddenChatIds?: readonly string[] | null
 }): string {
   const alerts = input.watchdog?.alerts ?? []
   const at = input.now ?? Date.now()
@@ -106,58 +90,7 @@ export function watchdogDrawerSignature(input: {
     notice: input.notice,
     noticeChatId: input.noticeChatId,
     error: input.error,
-    legacy: {
-      windows: (input.legacyWindows ?? []).map((item) => [
-        item.chatId,
-        item.botName,
-        item.botId ?? '',
-        item.sessionTitle ?? '',
-        item.reasonKind,
-        item.reasonText,
-        item.source ?? '',
-        item.ignored === true ? 1 : 0,
-        item.rootCardId ?? '',
-      ]),
-      ignoredChatIds: [...(input.legacyIgnoredChatIds ?? [])].sort(),
-      expanded: input.legacyExpanded === true,
-      busyChatIds: [...(input.legacyBusyChatIds ?? [])].sort(),
-      reasonOverrides: Object.entries(input.legacyReasonOverrides ?? {}).sort(([left], [right]) =>
-        left.localeCompare(right),
-      ),
-      hiddenChatIds: [...(input.legacyHiddenChatIds ?? [])].sort(),
-    },
   })
-}
-
-/** One quarantined legacy window card: low-noise info styling, title + bot + Chinese reason. */
-function legacyCardHtml(
-  item: LegacyWindowItem,
-  busyIds: ReadonlySet<string>,
-  reasonOverrides: ReadonlyMap<string, string>,
-): string {
-  const row = legacyWindowRow(item)
-  const override = sanitizeCleanupReasonText(reasonOverrides.get(row.chatId), row.chatId)
-  const reasonText = override || row.reasonText
-  const busy = busyIds.has(row.chatId)
-  const botLine = row.botName && row.botName !== row.title ? `Bot：${row.botName}` : '底层遗留会话'
-  const jumpBotAttr = item.botId ? ` data-bot-id="${escapeHtml(item.botId)}"` : ''
-  return `<article class="tf-wd-card tf-wd-card--info tf-legacy-card" data-chat-id="${escapeHtml(row.chatId)}">
-    <div class="tf-wd-card__head">
-      <span class="tf-dot tf-dot--8 tf-dot--idle"></span>
-      <h3 class="tf-title-sm tf-wd-card__title" title="${escapeHtml(row.title)}">${escapeHtml(row.title)}</h3>
-      <span class="tf-chip tf-chip--md tf-wd-badge--info tf-label-sm">已隔离 · 暂停重试</span>
-    </div>
-    <p class="tf-wd-card__detail tf-legacy-card__meta">${escapeHtml(botLine)}</p>
-    <p class="tf-wd-card__hint">${escapeHtml(reasonText)}</p>
-    <div class="tf-wd-card__foot">
-      <span class="tf-label-sm tf-muted">${item.source === 'watchdog' ? '来源：巡检止损' : '来源：收尾隔离'}</span>
-      <div class="tf-wd-card__actions">
-        <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="legacy-jump" data-chat-id="${escapeHtml(row.chatId)}"${jumpBotAttr}>跳转定位</button>
-        <button class="tf-secondary-btn tf-wd-card__btn" type="button" data-action="legacy-retry" data-chat-id="${escapeHtml(row.chatId)}"${busy ? ' disabled' : ''}>${busy ? '重测中…' : '重测关闭'}</button>
-        <button class="tf-ghost-btn tf-wd-card__btn" type="button" data-action="legacy-ignore" data-chat-id="${escapeHtml(row.chatId)}"${busy ? ' disabled' : ''}>忽略</button>
-      </div>
-    </div>
-  </article>`
 }
 
 /** Card order inside every group and across groups: red line → warning → low-noise hint. */
@@ -277,12 +210,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
   let lastRenderedSignature: string | null = null
   /** Alerts hidden optimistically while their permanent-ignore request is on the wire. */
   const optimisticHidden = new Set<string>()
-  /** Legacy window section: collapsed by default; optimistic ignore/remove survive polling. */
-  let legacyExpanded = false
-  const optimisticIgnoredLegacy = new Set<string>()
-  const optimisticRemovedLegacy = new Set<string>()
-  const legacyBusyIds = new Set<string>()
-  const legacyReasonOverrides = new Map<string, string>()
 
   const currentView = (): WatchdogView | null => view ?? host.snapshot()?.watchdog ?? null
 
@@ -296,12 +223,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
       noticeChatId,
       error,
       now: at,
-      legacyWindows: snap?.legacyWindows ?? null,
-      legacyIgnoredChatIds: [...(snap?.legacyIgnoredChatIds ?? []), ...optimisticIgnoredLegacy],
-      legacyExpanded,
-      legacyBusyChatIds: [...legacyBusyIds],
-      legacyReasonOverrides: Object.fromEntries(legacyReasonOverrides),
-      legacyHiddenChatIds: [...optimisticRemovedLegacy],
     })
   }
 
@@ -326,49 +247,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     const renderedAt = Date.now()
     const watchdog = currentView()
     const snap = host.snapshot()
-    const legacyAll = snap?.legacyWindows ?? []
-    for (const chatId of [...optimisticRemovedLegacy]) {
-      if (!legacyAll.some((item) => item.chatId === chatId)) optimisticRemovedLegacy.delete(chatId)
-    }
-    const legacyVisible = legacyAll.filter((item) => !optimisticRemovedLegacy.has(item.chatId))
-    const legacySplit = legacyWindowRows(legacyVisible, [
-      ...(snap?.legacyIgnoredChatIds ?? []),
-      ...optimisticIgnoredLegacy,
-    ])
-    const legacyActive = legacySplit.active
-    const legacyIgnored = legacySplit.ignored
-    const legacyTotal = legacyActive.length + legacyIgnored.length
-    const legacySection =
-      legacyTotal > 0
-        ? `<section class="tf-field-group tf-wd-group tf-legacy-group" data-role="legacy-group">
-            <button class="tf-legacy-group__toggle" type="button" data-action="toggle-legacy" aria-expanded="${legacyExpanded ? 'true' : 'false'}" aria-controls="tf-legacy-group-body">
-              <span class="tf-legacy-group__headtext">
-                <span class="tf-label-md tf-wd-group__title">底层遗留窗口（已隔离 · 暂停重试）</span>
-                <span class="tf-label-sm tf-muted">不计入巡检告警 · 未忽略 ${legacyActive.length} 条${
-                  legacyIgnored.length > 0 ? ` · 已忽略 ${legacyIgnored.length} 条` : ''
-                }</span>
-              </span>
-              <span class="tf-legacy-group__caret" aria-hidden="true">${icon(legacyExpanded ? 'chevron-down' : 'chevron-right', 14)}</span>
-            </button>
-            <div class="tf-wd-group__body" id="tf-legacy-group-body"${legacyExpanded ? '' : ' hidden'}>
-              <p class="tf-legacy-group__hint">跳转后可在桌面右键该对话选择「删除对话」彻底清理</p>
-              ${
-                legacyActive.length > 0
-                  ? legacyActive
-                      .map((item) => legacyCardHtml(item, legacyBusyIds, legacyReasonOverrides))
-                      .join('')
-                  : `<p class="tf-legacy-group__empty">当前没有未忽略的底层遗留窗口</p>`
-              }
-            </div>
-            ${
-              legacyIgnored.length > 0
-                ? `<footer class="tf-legacy-group__footer">
-                    <button class="tf-wd-restore__action" type="button" data-action="restore-legacy-ignored"${legacyBusyIds.size > 0 ? ' disabled' : ''}>已忽略 ${legacyIgnored.length} 条 · 恢复查看</button>
-                  </footer>`
-                : ''
-            }
-          </section>`
-        : ''
     const alerts = (watchdog?.alerts ?? []).filter((alert) => !optimisticHidden.has(alert.id))
     const critical = alerts.filter((alert) => alert.severity === 'critical').length
     const warning = alerts.filter((alert) => alert.severity === 'warning').length
@@ -438,7 +316,7 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
               <span class="tf-label-sm tf-muted">自治处置成功会静默闭环，不打扰你</span>
             </div>
             ${
-              alerts.length === 0 && legacyTotal === 0
+              alerts.length === 0
                 ? `<div class="tf-wd-empty">
                     <span class="tf-success">${icon('check-circle', 18)}</span>
                     <p class="tf-title-sm tf-wd-empty__title">当前没有需要处理的巡检异常</p>
@@ -446,7 +324,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
                   </div>`
                 : groups
             }
-            ${legacySection}
           </div>
           ${
             permanentlyIgnored > 0
@@ -473,11 +350,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     error = null
     lastRenderedSignature = null
     optimisticHidden.clear()
-    legacyExpanded = false
-    optimisticIgnoredLegacy.clear()
-    optimisticRemovedLegacy.clear()
-    legacyBusyIds.clear()
-    legacyReasonOverrides.clear()
     root.classList.add('tf-hidden')
     root.innerHTML = ''
     host.onLockChange?.()
@@ -674,131 +546,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     }
   }
 
-  /** Manually retry one quarantined legacy window: success removes it, failure updates the reason. */
-  const retryLegacy = async (chatId: string): Promise<void> => {
-    if (!chatId || legacyBusyIds.has(chatId)) return
-    legacyBusyIds.add(chatId)
-    notice = null
-    noticeChatId = null
-    error = null
-    render()
-    try {
-      const answer = (await orca.plugin.request(LEGACY_CHAT_RPC_METHODS.retry, {
-        chatId,
-      })) as LegacyChatActionResult | null
-      if (answer?.ok) {
-        optimisticRemovedLegacy.add(chatId)
-        optimisticIgnoredLegacy.delete(chatId)
-        legacyReasonOverrides.delete(chatId)
-        const message = sanitizeCleanupReasonText(answer.message, chatId) || '已关闭该底层遗留窗口并移出清单'
-        notice = message
-        host.onToast?.(message, undefined, 3000)
-      } else {
-        const reason =
-          sanitizeCleanupReasonText(answer?.reasonText, chatId) ||
-          sanitizeCleanupReasonText(answer?.message, chatId) ||
-          '重测关闭仍被拒绝，已保持暂停自动重试'
-        legacyReasonOverrides.set(chatId, reason)
-        const toast = `重测关闭失败：${reason}`
-        notice = toast
-        host.onToast?.(toast, undefined, 3600)
-      }
-    } catch (failure) {
-      const reason =
-        sanitizeCleanupReasonText(failure instanceof Error ? failure.message : String(failure), chatId) ||
-        '请稍后重试'
-      legacyReasonOverrides.set(chatId, reason)
-      const toast = `重测关闭失败：${reason}`
-      error = toast
-      host.onToast?.(toast, undefined, 3600)
-    } finally {
-      legacyBusyIds.delete(chatId)
-      if (open) render()
-    }
-  }
-
-  /** Ignore one legacy window: hide optimistically, then persist through the frozen RPC. */
-  const ignoreLegacy = async (chatId: string): Promise<void> => {
-    if (!chatId || legacyBusyIds.has(chatId)) return
-    const wasOptimistic = optimisticIgnoredLegacy.has(chatId)
-    optimisticIgnoredLegacy.add(chatId)
-    legacyBusyIds.add(chatId)
-    notice = null
-    noticeChatId = null
-    error = null
-    render()
-    try {
-      const answer = (await orca.plugin.request(LEGACY_CHAT_RPC_METHODS.ignore, {
-        chatId,
-      })) as LegacyChatActionResult | null
-      if (answer?.ok) {
-        const message = sanitizeCleanupReasonText(answer.message, chatId) || '已忽略该底层遗留窗口'
-        notice = message
-        host.onToast?.(message, undefined, 2500)
-      } else {
-        if (!wasOptimistic) optimisticIgnoredLegacy.delete(chatId)
-        error = sanitizeCleanupReasonText(answer?.message, chatId) || '忽略失败，请稍后重试'
-        host.onToast?.(error, undefined, 3000)
-      }
-    } catch (failure) {
-      if (!wasOptimistic) optimisticIgnoredLegacy.delete(chatId)
-      error =
-        sanitizeCleanupReasonText(failure instanceof Error ? failure.message : String(failure), chatId) ||
-        '忽略失败，请稍后重试'
-      host.onToast?.(error, undefined, 3000)
-    } finally {
-      legacyBusyIds.delete(chatId)
-      if (open) render()
-    }
-  }
-
-  /** Restore every ignored legacy window one by one through the frozen `restoreLegacyChat` RPC. */
-  const restoreIgnoredLegacy = async (): Promise<void> => {
-    if (legacyBusyIds.size > 0) return
-    const snap = host.snapshot()
-    const combinedIgnored = [...(snap?.legacyIgnoredChatIds ?? []), ...optimisticIgnoredLegacy]
-    const split = legacyWindowRows(snap?.legacyWindows ?? [], combinedIgnored)
-    const ids = [...new Set([...split.ignored.map((item) => item.chatId), ...optimisticIgnoredLegacy])]
-    if (ids.length === 0) return
-    for (const id of ids) legacyBusyIds.add(id)
-    notice = null
-    noticeChatId = null
-    error = null
-    render()
-    let restored = 0
-    let lastError = ''
-    try {
-      for (const chatId of ids) {
-        const answer = (await orca.plugin.request(LEGACY_CHAT_RPC_METHODS.restore, {
-          chatId,
-        })) as LegacyChatActionResult | null
-        if (answer?.ok) {
-          optimisticIgnoredLegacy.delete(chatId)
-          restored += 1
-        } else {
-          lastError = sanitizeCleanupReasonText(answer?.message, chatId) || '恢复显示失败'
-        }
-      }
-      if (restored > 0) {
-        const message = `已恢复 ${restored} 条底层遗留窗口`
-        notice = message
-        host.onToast?.(message, undefined, 3000)
-      }
-      if (lastError) {
-        error = lastError
-        host.onToast?.(lastError, undefined, 3000)
-      }
-    } catch (failure) {
-      error =
-        sanitizeCleanupReasonText(failure instanceof Error ? failure.message : String(failure)) ||
-        '恢复显示失败，请稍后重试'
-      host.onToast?.(error, undefined, 3000)
-    } finally {
-      for (const id of ids) legacyBusyIds.delete(id)
-      if (open) render()
-    }
-  }
-
   root.addEventListener('click', (event) => {
     const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-role], [data-action]')
     if (!target) return
@@ -814,29 +561,6 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
     const action = target.dataset.action
     if (!action) return
     const alertId = target.dataset.alertId ?? ''
-    const chatId = target.dataset.chatId ?? ''
-    if (action === 'toggle-legacy') {
-      legacyExpanded = !legacyExpanded
-      render()
-      return
-    }
-    if (action === 'legacy-retry') {
-      void retryLegacy(chatId)
-      return
-    }
-    if (action === 'legacy-jump') {
-      const botId = target.dataset.botId ?? ''
-      host.onJump({ chatId, ...(botId ? { botId } : {}) })
-      return
-    }
-    if (action === 'legacy-ignore') {
-      void ignoreLegacy(chatId)
-      return
-    }
-    if (action === 'restore-legacy-ignored') {
-      void restoreIgnoredLegacy()
-      return
-    }
     if (action === 'rescan') {
       void run('rescan', '')
       return
@@ -894,20 +618,14 @@ export function mountWatchdogDrawer(root: HTMLElement, host: WatchdogDrawerHost)
   })
 
   return {
-    open(trigger?: HTMLElement, options?: { expandLegacy?: boolean }) {
-      const expandLegacy = options?.expandLegacy === true
+    open(trigger?: HTMLElement) {
       if (open) {
-        if (expandLegacy && !legacyExpanded) {
-          legacyExpanded = true
-          render()
-        }
         return
       }
       open = true
       notice = null
       noticeChatId = null
       error = null
-      legacyExpanded = expandLegacy
       view = host.snapshot()?.watchdog ?? null
       lastFocused = trigger ?? (document.activeElement as HTMLElement | null)
       host.onLockChange?.()

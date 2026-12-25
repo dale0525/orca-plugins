@@ -229,13 +229,6 @@ const state = {
     notice: null,
     noticeChatId: null,
     busy: false,
-    // v0.10.0 legacy windows: fold/ignore/retry state lives in `state` so a 15s snapshot repaint
-    // never bounces the user's expansion or optimistic hides.
-    legacyExpanded: false,
-    legacyBusyChatIds: new Set(),
-    legacyIgnoredOptimistic: new Set(),
-    legacyRemovedOptimistic: new Set(),
-    legacyReasonOverrides: new Map(),
   },
   modal: null,
   toastTimer: null,
@@ -676,7 +669,7 @@ function needsTimelineModel(exp) {
   })
 }
 
-/* --- v0.10.0 cleanup progress / archived notice / legacy windows (aligned with desktop board-logic) */
+/* --- v0.10.0 cleanup progress / archived notice (aligned with desktop board-logic) */
 
 const CLEANUP_GENERIC_ERROR = '清理异常'
 const LOCAL_PATH_PATTERN =
@@ -701,10 +694,6 @@ function stripSensitiveTokens(text, chatId) {
     .trim()
 }
 
-function sanitizeCleanupLabel(text, chatId) {
-  return stripSensitiveTokens(text, chatId).slice(0, 120)
-}
-
 function sanitizeCleanupReasonText(text, chatId) {
   const cleaned = stripSensitiveTokens(text, chatId)
   if (cleaned === '') return ''
@@ -717,167 +706,15 @@ function safeCleanupMessage(message, chatId) {
   return sanitizeCleanupReasonText(message, chatId) || CLEANUP_GENERIC_ERROR
 }
 
-function cleanupProgressSummary(progress) {
-  if (!progress) return ''
-  const rawTotal = Number(progress.total)
-  const itemsTotal = Array.isArray(progress.items) ? progress.items.length : 0
-  const total = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.floor(rawTotal) : itemsTotal
-  if (total <= 0) return ''
-  const rawClosed = Number(progress.closed)
-  const closed = Number.isFinite(rawClosed) ? Math.max(0, Math.min(total, Math.floor(rawClosed))) : 0
-  return `已关 ${closed}/${total}`
-}
-
-const PROGRESS_STATE_LABEL = {
-  closed: '已关闭',
-  pending: '等待关闭',
-  looking: '正被查看',
-  blocked: '待处理',
-  manual: '需人工处理',
-  quarantined: '已隔离',
-}
-const PROGRESS_STATE_REASON = {
-  closed: '',
-  pending: '等待关闭',
-  looking: '标签页正被查看，切离后自动完成',
-  blocked: CLEANUP_GENERIC_ERROR,
-  manual: '该会话需人工处理',
-  quarantined: '已隔离，暂停自动重试',
-}
-
-function cleanupProgressRows(progress) {
-  const items = Array.isArray(progress && progress.items) ? progress.items : []
-  return items.slice(0, 20).map((item) => {
-    const state = item && Object.prototype.hasOwnProperty.call(PROGRESS_STATE_LABEL, item.state) ? item.state : 'pending'
-    const botName = sanitizeCleanupLabel(item && item.botName, item && item.chatId) || '下游会话'
-    const rawTitle = sanitizeCleanupLabel(item && item.title, item && item.chatId)
-    const title = rawTitle && rawTitle !== botName ? rawTitle : ''
-    const fallbackReason = PROGRESS_STATE_REASON[state] ?? CLEANUP_GENERIC_ERROR
-    const reason = sanitizeCleanupReasonText(item && item.reasonText, item && item.chatId) || fallbackReason
-    return {
-      botName,
-      title,
-      state,
-      stateLabel: PROGRESS_STATE_LABEL[state] ?? '待处理',
-      reasonText: reason,
-      retryable: Boolean(item && item.retryable === true),
-    }
-  })
-}
-
-function hasRetryableCleanup(card) {
-  if (!card) return false
-  const rows = cleanupProgressRows(card.cleanupProgress)
-  if (rows.some((row) => row.retryable || row.state === 'looking')) return true
-  return (Array.isArray(card.cleanupIssues) ? card.cleanupIssues : []).some(
-    (issue) => issue && (issue.retryable === true || issue.kind === 'looking'),
-  )
-}
-
-function isCleanupLooking(card) {
-  if (!card) return false
-  if ((Array.isArray(card.cleanupIssues) ? card.cleanupIssues : []).some((issue) => issue && issue.kind === 'looking')) {
-    return true
-  }
-  return (card.cleanupProgress && Array.isArray(card.cleanupProgress.items) ? card.cleanupProgress.items : []).some(
-    (item) => item && item.state === 'looking',
-  )
-}
-
-const ARCHIVED_NOTICE_TEMPLATE = '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离至底层遗留清单'
-
-function isArchivedGentle(card) {
-  if (!card || !card.archived) return false
-  const count = Math.max(0, Math.floor(Number(card.cleanupIsolatedCount) || 0))
-  if (count > 0) return true
-  return String(card.cleanupArchivedNotice ?? '').trim().length > 0
-}
-
-function archivedGentleNotice(card) {
-  if (!isArchivedGentle(card)) return ''
-  const notice = sanitizeCleanupReasonText(card.cleanupArchivedNotice)
-  if (notice) return notice
-  const count = Math.max(0, Math.floor(Number(card.cleanupIsolatedCount) || 0))
-  if (count > 0) return ARCHIVED_NOTICE_TEMPLATE.replace('{count}', String(count))
-  return '任务已归档；底层遗留窗口已自动隔离至底层遗留清单'
-}
-
-const LEGACY_REASON_FALLBACK = {
-  platform_locked: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
-  blocked: '仍有未关闭 Item',
-  manual: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
-  unknown: CLEANUP_GENERIC_ERROR,
-}
-
-function legacyWindowRow(item) {
-  const botName = sanitizeCleanupLabel(item && item.botName, item && item.chatId) || '未知 Bot'
-  const sessionTitle = sanitizeCleanupLabel(item && item.sessionTitle, item && item.chatId)
-  const reasonText =
-    sanitizeCleanupReasonText(item && item.reasonText, item && item.chatId) ||
-    LEGACY_REASON_FALLBACK[item && item.reasonKind] ||
-    CLEANUP_GENERIC_ERROR
-  return {
-    chatId: String((item && item.chatId) ?? ''),
-    title: sessionTitle || botName,
-    botName,
-    reasonText,
-    source: item && (item.source === 'watchdog' || item.source === 'cleanup') ? item.source : '',
-  }
-}
-
-function legacyWindowRows(windows, ignoredChatIds) {
-  const ignoredSet = new Set(
-    (Array.isArray(ignoredChatIds) ? ignoredChatIds : [])
-      .map((id) => String(id ?? '').trim())
-      .filter((id) => id.length > 0),
-  )
-  const active = []
-  const ignored = []
-  for (const item of Array.isArray(windows) ? windows : []) {
-    if (!item || !item.chatId) continue
-    if (item.ignored === true || ignoredSet.has(item.chatId)) ignored.push(item)
-    else active.push(item)
-  }
-  return { active, ignored }
-}
-
-// Frozen mobile HTTP routes from protocol.ts (POST JSON body `{ chatId }`).
-const LEGACY_CHAT_HTTP_ROUTES = {
-  retry: 'POST /api/legacy/:chatId/retry',
-  ignore: 'POST /api/legacy/:chatId/ignore',
-  restore: 'POST /api/legacy/:chatId/restore',
-}
-
-function legacyChatHttpPath(action, chatId) {
-  if (!Object.prototype.hasOwnProperty.call(LEGACY_CHAT_HTTP_ROUTES, action)) return ''
-  return `/api/legacy/${encodeURIComponent(String(chatId || ''))}/${action}`
-}
-
-/** Whether any unignored legacy window exists (visibility only; never counted as watchdog alerts). */
-function hasUnignoredLegacyWindows(snapshot) {
-  const windows = snapshot && Array.isArray(snapshot.legacyWindows) ? snapshot.legacyWindows : []
-  const ignored = snapshot && Array.isArray(snapshot.legacyIgnoredChatIds) ? snapshot.legacyIgnoredChatIds : []
-  return legacyWindowRows(windows, ignored).active.length > 0
-}
-
 /**
- * Top-bar「巡检 N」pill: red/yellow counts strictly read `snapshot.watchdog.counts`, never
- * `legacyWindows`; legacy windows only surface as a neutral `legacyOnly` entry when no alert shows.
+ * Top-bar「巡检 N」pill: red/yellow counts strictly read `snapshot.watchdog.counts`.
  */
 function watchdogPillModel(snapshot) {
   const watchdog = snapshot && snapshot.watchdog ? snapshot.watchdog : null
   const counts = watchdog && watchdog.counts ? watchdog.counts : null
   const strongTotal = counts ? Math.max(0, Math.floor(Number(counts.total) || 0)) : 0
   const infoCount = counts ? Math.max(0, Math.floor(Number(counts.info) || 0)) : 0
-  const windows = snapshot && Array.isArray(snapshot.legacyWindows) ? snapshot.legacyWindows : []
-  const ignored = snapshot && Array.isArray(snapshot.legacyIgnoredChatIds) ? snapshot.legacyIgnoredChatIds : []
-  const legacyCount = legacyWindowRows(windows, ignored).active.length
-  return {
-    strongTotal,
-    infoCount,
-    legacyCount,
-    legacyOnly: strongTotal === 0 && infoCount === 0 && legacyCount > 0,
-  }
+  return { strongTotal, infoCount }
 }
 
 /* ------------------------------------------------------------------ end pure helpers */
@@ -978,12 +815,8 @@ function isWriteAction(action) {
     action === 'watchdog-ignore' ||
     action === 'watchdog-ignore-permanent' ||
     action === 'watchdog-restore-all' ||
-    action === 'legacy-retry' ||
-    action === 'legacy-ignore' ||
-    action === 'restore-legacy-ignored' ||
     action === 'todo-submit' ||
-    action === 'confirm-ok' ||
-    action === 'cleanup-action'
+    action === 'confirm-ok'
   )
 }
 
@@ -1358,7 +1191,6 @@ function renderHeader() {
   }
   // Strong findings are strictly `critical + warning`: low-noise A-class `info` hints never render a red
   // 「巡检 N」dot on mobile. Only a real strong count drives `dot-danger`; info uses a neutral pill.
-  // Quarantined legacy windows live outside `snapshot.watchdog` and never inflate this count.
   const pill = watchdogPillModel(state.snapshot)
   const wdStrong = pill.strongTotal
   const wdInfo = pill.infoCount
@@ -1376,9 +1208,7 @@ function renderHeader() {
           ? `<button class="wd-pill" type="button" data-action="open-watchdog" aria-label="巡检告警 ${wdStrong}" title="巡检告警"><span class="dot dot--sm dot-danger"></span><span>巡检 ${wdStrong}</span></button>`
           : wdInfo > 0
             ? `<button class="wd-pill wd-pill--info" type="button" data-action="open-watchdog" aria-label="巡检提示 ${wdInfo}" title="巡检提示"><span>巡检 · ${wdInfo} 条提示</span></button>`
-            : pill.legacyOnly
-              ? `<button class="wd-pill wd-pill--info" type="button" data-action="open-watchdog" aria-label="巡检底层遗留窗口" title="巡检：底层遗留窗口"><span>巡检 · 遗留</span></button>`
-              : ''
+            : ''
       }
       <button class="icon-btn" type="button" data-action="theme" aria-label="切换主题（当前${esc(themeName)}）" title="主题：${esc(themeName)}">${icon(themeIcon, 18)}</button>
       <button class="icon-btn" type="button" data-action="refresh" aria-label="刷新看板" title="刷新看板">${icon('refresh', 18, state.refreshing ? 'tf-spin' : '')}</button>
@@ -1436,93 +1266,39 @@ function renderBoardEmpty(lane, hasAnyCard) {
 function cleanupStripHtml(card) {
   const lane = card.lane
   const cleanupState = card.cleanupState || 'idle'
-  const archivedNotice = archivedGentleNotice(card)
   const show =
     lane === 'done' ||
     cleanupState === 'blocked' ||
     cleanupState === 'closing_out' ||
-    cleanupState === 'cleaning' ||
-    Boolean(archivedNotice)
-  if (!show || (cleanupState === 'idle' && !archivedNotice)) return ''
-  if (archivedNotice) {
-    const isolated = Math.max(0, Math.floor(Number(card.cleanupIsolatedCount) || 0))
-    const legacyLink =
-      isolated > 0
-        ? `<button class="cleanup-legacy-link" type="button" data-action="open-legacy-windows">查看遗留清单</button>`
-        : ''
-    return `<div class="cleanup-strip is-done is-gentle" data-cleanup-kind="archived">
-      <span class="cleanup-strip__text">${icon('check-circle', 13)} ${esc(archivedNotice)}</span>
-      ${legacyLink}
-    </div>`
-  }
+    cleanupState === 'cleaning'
+  if (!show || cleanupState === 'idle') return ''
   const retrying = state.retryingCards.has(card.cardId)
   if (cleanupState === 'closing_out') {
-    return `<div class="cleanup-strip is-running"><span class="cleanup-strip__text"><span class="dot dot--sm dot-accent tf-pulse"></span> 收尾提交中…</span></div>`
+    return `<div class="cleanup-strip is-running"><span class="cleanup-strip__text"><span class="dot dot--sm dot-accent tf-pulse"></span> 正在清理文件与分支…</span></div>`
   }
-  const summary = cleanupProgressSummary(card.cleanupProgress)
-  const rows = cleanupProgressRows(card.cleanupProgress)
-  const retryable = hasRetryableCleanup(card)
-  const retryBtn = `<button class="cleanup-retry" type="button" data-action="retry-close" data-card-id="${esc(card.cardId)}" data-write="1"${writeDisabled()}${retrying ? ' disabled' : ''}>${retrying ? '重试中…' : '一键重试'}</button>`
-  const itemsHtml =
-    rows.length > 0
-      ? `<ul class="cleanup-items">${rows
-          .map((row) => {
-            const label = row.title ? `${row.botName} · ${row.title}` : row.botName
-            return `<li class="cleanup-item cleanup-item--${esc(row.state)}">
-              <span class="cleanup-item__head">
-                <span class="cleanup-item__name" title="${esc(label)}">${esc(label)}</span>
-                <span class="cleanup-item__state">${esc(row.stateLabel)}</span>
-              </span>
-              ${row.reasonText ? `<span class="cleanup-item__reason">${esc(row.reasonText)}</span>` : ''}
-            </li>`
-          })
-          .join('')}</ul>`
-      : ''
-  const progressBlock = summary
-    ? `<div class="cleanup-strip__head"><span class="cleanup-progress">${esc(summary)}</span></div>`
-    : ''
   if (cleanupState === 'cleaning') {
-    const looking = isCleanupLooking(card)
-    if (summary || rows.length > 0 || looking || retryable) {
-      const statusText = looking ? '标签页正被查看，切离后自动完成' : '清理中…'
-      return `<div class="cleanup-strip is-running is-structured" data-cleanup-kind="progress">
-        ${progressBlock}
-        <div class="cleanup-strip__row">
-          <span class="cleanup-strip__text" title="${esc(statusText)}"><span class="dot dot--sm dot-accent tf-pulse"></span> ${esc(statusText)}</span>
-          ${retryable ? retryBtn : ''}
-        </div>
-        ${itemsHtml}
-      </div>`
-    }
-    const safe = sanitizeCleanupReasonText(card.cleanupMessage, card.orchestratorChatId) || '清理中…'
-    return `<div class="cleanup-strip is-running"><span class="cleanup-strip__text"><span class="dot dot--sm dot-accent tf-pulse"></span> ${esc(safe)}</span></div>`
+    // P2-1: x/y from the accurate CleanupProgress.total/closed (items are capped at 20 and would
+    // distort the denominator); fall back to the per-item count only when those fields are missing.
+    const progress = card.cleanupProgress
+    const items = Array.isArray(progress && progress.items) ? progress.items : []
+    const total = typeof (progress && progress.total) === 'number' ? progress.total : items.length
+    const closed =
+      typeof (progress && progress.closed) === 'number'
+        ? progress.closed
+        : items.filter((item) => item && item.state === 'closed').length
+    const text = total > 0 ? `正在关闭对话（已关 ${closed}/${total}）…` : '正在关闭对话…'
+    return `<div class="cleanup-strip is-running" data-cleanup-kind="progress"><span class="cleanup-strip__text"><span class="dot dot--sm dot-accent tf-pulse"></span> ${esc(text)}</span></div>`
   }
   if (cleanupState === 'reclaimed') {
-    const safe = sanitizeCleanupReasonText(card.cleanupMessage, card.orchestratorChatId) || '全部下游会话已回收'
-    return `<div class="cleanup-strip is-done"><span class="cleanup-strip__text">${icon('check-circle', 13)} ${esc(safe)}</span></div>`
+    return `<div class="cleanup-strip is-done"><span class="cleanup-strip__text">${icon('check-circle', 13)} 已收尾</span></div>`
   }
   if (cleanupState === 'blocked') {
     // Legacy snapshots may carry a raw cleanupMessage (paths / English Command failed / bare chatId):
     // always sanitize and degrade to generic Chinese「清理异常」.
     const safeReason = safeCleanupMessage(card.cleanupMessage, card.orchestratorChatId)
     const reason = safeReason === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${safeReason}`
-    // Safety-redline blocks keep manual retry always available, even when every item is marked
-    // non-retryable by the backend projection.
-    const actions = retryBtn
-    if (summary || rows.length > 0) {
-      return `<div class="cleanup-strip is-error is-structured" data-cleanup-kind="blocked">
-        ${progressBlock}
-        <div class="cleanup-strip__row">
-          <span class="cleanup-strip__text" title="${esc(reason)}">${esc(reason)}</span>
-          ${actions}
-        </div>
-        ${itemsHtml}
-      </div>`
-    }
-    return `<div class="cleanup-strip is-error" data-cleanup-kind="blocked"><span class="cleanup-strip__text" title="${esc(reason)}">${esc(reason)}</span>${actions}</div>`
-  }
-  if (summary || rows.length > 0) {
-    return `<div class="cleanup-strip is-structured" data-cleanup-kind="progress">${progressBlock}${itemsHtml}</div>`
+    const retryBtn = `<button class="cleanup-retry" type="button" data-action="retry-close" data-card-id="${esc(card.cardId)}" data-write="1"${writeDisabled()}${retrying ? ' disabled' : ''}>${retrying ? '重试中…' : '重试'}</button>`
+    return `<div class="cleanup-strip is-error" data-cleanup-kind="blocked"><span class="cleanup-strip__text" title="${esc(reason)}">${esc(reason)}</span>${retryBtn}</div>`
   }
   return ''
 }
@@ -2847,56 +2623,6 @@ function watchdogCardHtml(alert, delegateTo, busy, now) {
   </article>`
 }
 
-function legacyCardHtml(item, wd) {
-  const row = legacyWindowRow(item)
-  const override = sanitizeCleanupReasonText(wd.legacyReasonOverrides.get(row.chatId), row.chatId)
-  const reasonText = override || row.reasonText
-  const busy = wd.legacyBusyChatIds.has(row.chatId)
-  const disabled = writeDisabled() || (busy ? ' disabled' : '')
-  const botLine = row.botName && row.botName !== row.title ? `Bot：${row.botName}` : '底层遗留会话'
-  return `<article class="wd-card wd-card--info legacy-card" data-chat-id="${esc(row.chatId)}">
-    <div class="wd-card__head">
-      <span class="dot dot--sm dot-idle"></span>
-      <h3 class="wd-card__title" title="${esc(row.title)}">${esc(row.title)}</h3>
-      <span class="wd-badge">已隔离 · 暂停重试</span>
-    </div>
-    <p class="wd-card__detail">${esc(botLine)}</p>
-    <p class="wd-card__hint legacy-card__reason">${esc(reasonText)}</p>
-    <div class="wd-card__foot">
-      <div class="wd-card__meta"><span>${item.source === 'watchdog' ? '来源：巡检止损' : '来源：收尾隔离'}</span></div>
-      <div class="wd-card__actions legacy-card__actions">
-        <button class="btn secondary legacy-card__btn" type="button" data-action="legacy-retry" data-write="1" data-chat-id="${esc(row.chatId)}"${disabled}>${busy ? '重测中…' : '重测关闭'}</button>
-        <button class="btn ghost legacy-card__btn" type="button" data-action="legacy-ignore" data-write="1" data-chat-id="${esc(row.chatId)}"${disabled}>忽略</button>
-      </div>
-    </div>
-  </article>`
-}
-
-function legacyGroupHtml(wd, active, ignored) {
-  const expanded = wd.legacyExpanded === true
-  const busy = wd.legacyBusyChatIds.size > 0
-  const restoreDisabled = writeDisabled() || (busy ? ' disabled' : '')
-  const rowsHtml =
-    active.length > 0
-      ? active.map((item) => legacyCardHtml(item, wd)).join('')
-      : '<p class="legacy-group__empty">当前没有未忽略的底层遗留窗口</p>'
-  return `<section class="wd-group legacy-group" data-role="legacy-group">
-    <button class="legacy-group__toggle" type="button" data-action="toggle-legacy" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="legacy-group-body">
-      <span class="legacy-group__headtext">
-        <span class="legacy-group__title">底层遗留窗口（已隔离 · 暂停重试）</span>
-        <span class="legacy-group__sub">不计入巡检告警 · 未忽略 ${active.length} 条${ignored.length > 0 ? ` · 已忽略 ${ignored.length} 条` : ''}</span>
-      </span>
-      <span class="legacy-group__caret" aria-hidden="true">${icon(expanded ? 'chevron-down' : 'chevron-right', 14)}</span>
-    </button>
-    <div class="legacy-group__body" id="legacy-group-body"${expanded ? '' : ' hidden'}>${rowsHtml}</div>
-    ${
-      ignored.length > 0
-        ? `<footer class="legacy-group__footer"><button class="legacy-group__restore" type="button" data-action="restore-legacy-ignored" data-write="1"${restoreDisabled}>已忽略 ${ignored.length} 条 · 恢复查看</button></footer>`
-        : ''
-    }
-  </section>`
-}
-
 function renderWatchdogDrawer(root) {
   const wd = state.watchdog
   const view = wd.view || (state.snapshot && state.snapshot.watchdog) || null
@@ -2913,27 +2639,6 @@ function renderWatchdogDrawer(root) {
   const delegateTo = orchestratorName()
   const permanentlyIgnored = (view && view.permanentlyIgnoredCount) || 0
   const snapshot = state.snapshot || {}
-  const legacyAll = Array.isArray(snapshot.legacyWindows) ? snapshot.legacyWindows : []
-  for (const chatId of [...wd.legacyRemovedOptimistic]) {
-    if (!legacyAll.some((item) => item && item.chatId === chatId)) wd.legacyRemovedOptimistic.delete(chatId)
-  }
-  const snapshotIgnored = Array.isArray(snapshot.legacyIgnoredChatIds) ? snapshot.legacyIgnoredChatIds : []
-  for (const chatId of [...wd.legacyIgnoredOptimistic]) {
-    if (
-      snapshotIgnored.includes(chatId) ||
-      legacyAll.some((item) => item && item.chatId === chatId && item.ignored === true)
-    ) {
-      wd.legacyIgnoredOptimistic.delete(chatId)
-    }
-  }
-  const legacyVisible = legacyAll.filter(
-    (item) => item && item.chatId && !wd.legacyRemovedOptimistic.has(item.chatId),
-  )
-  const legacySplit = legacyWindowRows(legacyVisible, [...snapshotIgnored, ...wd.legacyIgnoredOptimistic])
-  const legacyActive = legacySplit.active
-  const legacyIgnored = legacySplit.ignored
-  const legacyTotal = legacyActive.length + legacyIgnored.length
-  const legacySection = legacyTotal > 0 ? legacyGroupHtml(wd, legacyActive, legacyIgnored) : ''
   const groups = WATCHDOG_GROUPS.map((group, index) => {
     const rows = alerts
       .filter((alert) => alert.kind === group.kind)
@@ -2973,7 +2678,7 @@ function renderWatchdogDrawer(root) {
         ${
           wd.loading && !view
             ? `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取巡检状态…</div>`
-            : alerts.length === 0 && legacyTotal === 0
+            : alerts.length === 0
               ? `<div class="wd-empty">
                   <span style="color:var(--tf-success)">${icon('check-circle', 22)}</span>
                   <p class="wd-empty__title">当前没有需要处理的巡检异常</p>
@@ -2981,7 +2686,6 @@ function renderWatchdogDrawer(root) {
                 </div>`
               : groups
         }
-        ${legacySection}
       </div>
       ${
         permanentlyIgnored > 0
@@ -3057,183 +2761,7 @@ function renderModal() {
     </div>`
     return
   }
-  if (modal.type === 'cleanup') {
-    root.innerHTML = cleanupModalHtml(modal)
-    return
-  }
   root.innerHTML = ''
-}
-
-function dirtyWorktrees(inspection) {
-  return (inspection.worktrees || []).filter((worktree) => {
-    if (worktree.probeError) return true
-    if (worktree.isRepo === false || worktree.missing) return false
-    return worktree.isDirty || worktree.aheadCount > 0 || !worktree.hasUpstream
-  })
-}
-
-function gitWorktrees(inspection) {
-  return (inspection.worktrees || []).filter((worktree) => {
-    if (worktree.isRepo === false && !worktree.probeError) return false
-    if (worktree.missing) return false
-    return true
-  })
-}
-
-function tierBAllowed(inspection) {
-  return gitWorktrees(inspection).some((worktree) => !worktree.isMainWorktree)
-}
-
-function classifyCloseoutModal(inspection) {
-  if (!inspection.isClean) {
-    if (gitWorktrees(inspection).length === 0 && (inspection.activeWorkers || []).length > 0) return 'stop_workers_only'
-    return 'dirty'
-  }
-  if ((inspection.cleanChildWorktrees || []).length > 0) return 'clean_children'
-  return 'dirty'
-}
-
-function cleanupModalHtml(modal) {
-  const inspection = modal.inspection || {}
-  const card = findCard(modal.cardId)
-  const title = modal.title || (card && card.title) || inspection.cardId || modal.cardId
-  const itemNumber = inspection.downstreamSessions && inspection.downstreamSessions[0] && inspection.downstreamSessions[0].primaryItem ? inspection.downstreamSessions[0].primaryItem.number : null
-  const target = `即将移入「已完成」：${title}${itemNumber !== null && itemNumber !== undefined ? ` · #${itemNumber}` : ''}`
-  const dirty = dirtyWorktrees(inspection)
-  const busy = Boolean(modal.busyAction)
-  const busyAttr = busy ? ' disabled' : ''
-  const spinner = (action) => (modal.busyAction === action ? `<span class="tf-spin">${icon('refresh', 13)}</span>` : '')
-
-  const sessionRows = (inspection.downstreamSessions || [])
-    .filter((session) => !session.closed)
-    .map((session) => {
-      const item = session.primaryItem
-      const itemLabel = item ? `${item.number !== null ? `#${item.number} · ` : ''}${item.status === 'planned' ? '将解除后台保活' : item.status || ''}` : ''
-      return `<div class="modal-row"><div class="modal-row__main">${icon('robot', 15)}<span class="modal-row__name">${esc(session.botName || session.title || '下游会话')}</span>${itemLabel ? `<span class="tf-mono" style="font-size:11px">${esc(itemLabel)}</span>` : ''}</div><span class="modal-row__tag">${item && item.status === 'planned' ? '将解除保活' : '将关闭'}</span></div>`
-    })
-    .join('')
-  const workerRows = (inspection.activeWorkers || [])
-    .map((worker) => {
-      const label = [worker.agent, worker.model].filter(Boolean).join(' · ') || worker.dispatchId || 'worker'
-      return `<div class="modal-row"><div class="modal-row__main"><span class="dot dot--sm dot-working tf-pulse"></span><span class="modal-row__name tf-mono" style="font-size:11px">${esc(label)}</span></div><span class="modal-row__tag is-danger">将停止</span></div>`
-    })
-    .join('')
-  const sessionsSection =
-    sessionRows || workerRows
-      ? `<section class="modal-section">
-          <h3 class="modal-section__title">受影响会话与 Worker</h3>
-          <p class="modal-section__hint">收尾完成后会自动解除该编排会话的全部下游绑定。</p>
-          <div class="modal-group">${sessionRows}${workerRows}</div>
-        </section>`
-      : ''
-
-  const gitSection = dirty.length
-    ? `<section class="modal-section">
-        <h3 class="modal-section__title">Git 未保存改动（${dirty.length}）</h3>
-        <div class="modal-group">${dirty
-          .map((worktree) => {
-            const counts = []
-            if (worktree.aheadCount > 0) counts.push(`${worktree.aheadCount} 个未推送提交`)
-            if ((worktree.changedFiles || []).length > 0) counts.push(`${worktree.changedFiles.length} 个文件`)
-            if (!worktree.hasUpstream) counts.push('无上游分支')
-            if (worktree.probeError) counts.push('Git 探测失败')
-            const files = (worktree.changedFiles || [])
-              .map((file) => `<div class="git-file"><span class="git-file__code">${esc(file.code)}</span><span class="git-file__path">${esc(file.path)}</span></div>`)
-              .join('')
-            return `<div class="modal-row" style="flex-direction:column;align-items:stretch;gap:5px">
-              <div class="modal-row__main" style="justify-content:space-between">${icon('folder', 14)}<span class="modal-row__name tf-mono" style="font-size:11px">${esc(worktree.path)}</span><span class="modal-row__tag">${esc(worktree.branch || '—')}</span></div>
-              ${counts.length ? `<div class="modal-section__hint">${esc(counts.join(' · '))}</div>` : ''}
-              ${files ? `<div style="display:flex;flex-direction:column;gap:2px">${files}</div>` : ''}
-            </div>`
-          })
-          .join('')}</div>
-      </section>`
-    : ''
-
-  const cleanChildren = inspection.cleanChildWorktrees || []
-  const cleanChildrenSection =
-    modal.mode === 'clean_children' && cleanChildren.length > 0
-      ? `<section class="modal-section">
-          <h3 class="modal-section__title">干净的子 worktree（${cleanChildren.length}）</h3>
-          <p class="modal-section__hint">收尾完成后会自动解除该编排会话的全部下游绑定。</p>
-          <div class="modal-group">${cleanChildren
-            .map((worktree) => `<div class="modal-row"><div class="modal-row__main">${icon('folder', 14)}<span class="modal-row__name tf-mono" style="font-size:11px">${esc(worktree.path)}</span></div><span class="modal-row__tag">${esc(worktree.branch || '干净')}</span></div>`)
-            .join('')}</div>
-        </section>`
-      : ''
-
-  const reasons = Array.isArray(inspection.reasons) ? inspection.reasons.filter(Boolean) : []
-  const reasonsSection =
-    reasons.length > 0
-      ? `<section class="modal-section"><h3 class="modal-section__title">未清理原因</h3><ul class="modal-reasons">${reasons.map((reason) => `<li>${esc(reason)}</li>`).join('')}</ul></section>`
-      : ''
-
-  let lede = ''
-  if (modal.mode === 'stop_workers_only') {
-    lede = `检测到 ${(inspection.activeWorkers || []).length} 个活跃 Worker；该任务没有需要 Git 收尾的 worktree，将停止 Worker 并关闭所有关联会话。`
-  } else if (modal.mode === 'clean_children') {
-    lede = '子 worktree 工作区干净且已推送，可直接关闭会话，或顺带委派收尾 Bot 按条件合并 PR 并清理这些子 worktree。'
-  } else {
-    const blockers = []
-    if ((inspection.activeWorkers || []).length > 0) blockers.push(`${inspection.activeWorkers.length} 个活跃 Worker`)
-    if (dirty.length > 0) blockers.push(`${dirty.length} 个脏 / 未推送 / 无上游分支的 Worktree`)
-    lede = blockers.length > 0 ? `检测到 ${blockers.join('、')}，直接移入「已完成」可能导致未保存工作丢失。` : '直接移入「已完成」会级联关闭下游会话，请确认收尾方式。'
-  }
-
-  let tierSection = ''
-  if (modal.mode === 'dirty') {
-    const showTierB = tierBAllowed(inspection)
-    const mainNote = (inspection.worktrees || []).some((worktree) => worktree.isMainWorktree)
-      ? (inspection.worktrees || []).every((worktree) => worktree.isMainWorktree)
-        ? '待收尾的全部是主工作区：只能精准提交推送，不删除任何分支或 worktree。'
-        : '主工作区仅提交推送，不删除；合并与清理只针对非主子 worktree。'
-      : null
-    tierSection = showTierB
-      ? `<section class="modal-section">
-          <label class="modal-tier">
-            <input type="checkbox" data-role="modal-tier-b"${modal.tierB ? ' checked' : ''}${busyAttr}>
-            <span class="modal-tier__text">
-              <span class="modal-tier__title">顺便合并 PR 并清理已合并分支与 Worktree（档位 B）</span>
-              <span class="modal-tier__hint">默认仅执行档位 A 精准提交推送，保留分支与工作区。${mainNote ? ` ${esc(mainNote)}` : ''}</span>
-            </span>
-          </label>
-        </section>`
-      : `<section class="modal-section"><p class="modal-section__hint">本卡片没有可合并清理的子 worktree，档位 B 不适用。${mainNote ? ` ${esc(mainNote)}` : ''}</p></section>`
-  }
-
-  let footHtml = ''
-  if (modal.mode === 'stop_workers_only') {
-    footHtml = `<button class="btn ghost" type="button" data-action="modal-close"${busyAttr}>取消</button>
-      <button class="btn primary" type="button" data-action="cleanup-action" data-mode="stop" data-write="1"${busyAttr || (state.disconnected ? ' disabled' : '')}>${spinner('stop')}${modal.busyAction === 'stop' ? '处理中…' : '停止活跃 Worker 并关闭所有关联会话'}</button>`
-  } else if (modal.mode === 'clean_children') {
-    footHtml = `<button class="btn ghost" type="button" data-action="modal-close"${busyAttr}>取消</button>
-      <button class="btn secondary" type="button" data-action="cleanup-action" data-mode="clean-keep" data-write="1"${busyAttr || (state.disconnected ? ' disabled' : '')}>${spinner('clean-keep')}${modal.busyAction === 'clean-keep' ? '处理中…' : '仅关闭会话，保留 worktree'}</button>
-      <button class="btn primary" type="button" data-action="cleanup-action" data-mode="clean-delegate" data-write="1"${busyAttr || (state.disconnected ? ' disabled' : '')}>${spinner('clean-delegate')}${modal.busyAction === 'clean-delegate' ? '处理中…' : '顺带委派收尾 Bot 清理子 worktree 并关闭会话（档位 B）'}</button>`
-  } else {
-    footHtml = `<button class="btn ghost" type="button" data-action="modal-close"${busyAttr}>取消</button>
-      <button class="btn secondary" type="button" data-action="cleanup-action" data-mode="keep" data-write="1"${busyAttr || (state.disconnected ? ' disabled' : '')}>${spinner('keep')}${modal.busyAction === 'keep' ? '处理中…' : '保留改动，仅关闭会话'}</button>
-      <button class="btn primary" type="button" data-action="cleanup-action" data-mode="delegate" data-write="1"${busyAttr || (state.disconnected ? ' disabled' : '')}>${spinner('delegate')}${modal.busyAction === 'delegate' ? '处理中…' : '委派收尾 Bot 精准提交并关闭会话'}</button>`
-  }
-
-  return `<div class="modal-backdrop" data-role="modal-backdrop">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-      <div class="modal-head">
-        <h2 id="modal-title">${modal.mode === 'clean_children' ? icon('check-circle', 18) : icon('warning', 18)}${esc(modal.mode === 'clean_children' ? '干净子 worktree 收尾选择' : '收尾保护确认')}</h2>
-        <button class="icon-btn" type="button" data-action="modal-close" aria-label="关闭"${busyAttr}>${icon('close', 18)}</button>
-      </div>
-      <div class="modal-body">
-        <div class="modal-target">${esc(target)}</div>
-        <p class="modal-lede">${esc(lede)}</p>
-        ${sessionsSection}
-        ${gitSection}
-        ${cleanChildrenSection}
-        ${tierSection}
-        ${reasonsSection}
-        ${modal.error ? `<div class="form-error" role="alert">${icon('warning', 14)}<span>${esc(modal.error)}</span></div>` : ''}
-      </div>
-      <div class="modal-foot">${footHtml}</div>
-    </div>
-  </div>`
 }
 
 /* ------------------------------------------------------------------ render orchestration */
@@ -4160,21 +3688,16 @@ async function startFinishCard(cardId) {
     })
     noteSuccess()
     state.finishingCards.delete(cardId)
-    if (answer && answer.requiresInspection === true && answer.inspection) {
-      const mode = classifyCloseoutModal(answer.inspection)
-      state.modal = {
-        type: 'cleanup',
-        cardId,
-        inspection: answer.inspection,
-        mode,
-        tierB: false,
-        busyAction: null,
-        error: null,
-        title: card.title,
-      }
+    if (answer && answer.requiresInspection === true) {
+      // requiresInspection now means a safety-redline refusal only: show the plain Chinese reason(s),
+      // never a multi-choice dialog, and never start any cleanup.
+      const rawReasons = answer.inspection && Array.isArray(answer.inspection.reasons) ? answer.inspection.reasons : []
+      const reasons = rawReasons
+        .map((reason) => sanitizeCleanupReasonText(String(reason == null ? '' : reason), card.orchestratorChatId))
+        .filter((reason) => reason.length > 0)
       renderHeader()
       renderView()
-      renderModal()
+      showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试')
       return
     }
     renderHeader()
@@ -4187,48 +3710,6 @@ async function startFinishCard(cardId) {
     renderView()
     if (error.status === 0) noteFailure()
     showToast(`完成收尾失败：${error.message}`)
-  }
-}
-
-async function runCleanupAction(buttonMode) {
-  const modal = state.modal
-  if (!modal || modal.type !== 'cleanup' || modal.busyAction) return
-  if (state.disconnected) {
-    showToast('与电脑 Orca 连接中断，正在重连…')
-    return
-  }
-  let mode
-  let tier = null
-  if (buttonMode === 'delegate') {
-    mode = 'delegate_closeout_then_clean'
-    tier = modal.tierB ? 'B' : 'A'
-  } else if (buttonMode === 'keep' || buttonMode === 'stop' || buttonMode === 'clean-keep') {
-    mode = 'keep_changes_close_sessions'
-  } else if (buttonMode === 'clean-delegate') {
-    mode = 'delegate_closeout_then_clean'
-    tier = 'B'
-  } else {
-    return
-  }
-  modal.busyAction = buttonMode
-  modal.error = null
-  renderModal()
-  try {
-    const answer = await api(`/api/card/${encodeURIComponent(modal.cardId)}/cleanup`, {
-      method: 'POST',
-      body: { cardId: modal.cardId, mode, ...(tier ? { closeoutTier: tier } : {}) },
-      timeout: 60000,
-    })
-    noteSuccess()
-    state.modal = null
-    renderModal()
-    showToast((answer && answer.message) || '已开始收尾')
-    await refreshSnapshot({ silent: true })
-  } catch (error) {
-    modal.busyAction = null
-    modal.error = `清理失败：${error.message}`
-    renderModal()
-    if (error.status === 0) noteFailure()
   }
 }
 
@@ -4421,7 +3902,6 @@ function openWatchdog(options) {
   closeIssues()
   const wd = state.watchdog
   wd.open = true
-  wd.legacyExpanded = Boolean(options && options.expandLegacy === true)
   wd.error = null
   wd.notice = null
   wd.noticeChatId = null
@@ -4526,142 +4006,6 @@ async function runWatchdogAction(action, alertId) {
   }
 }
 
-/* ------------------------------------------------------------------ actions: legacy windows */
-
-async function retryLegacyChat(chatId) {
-  if (!chatId) return
-  const wd = state.watchdog
-  if (wd.legacyBusyChatIds.has(chatId)) return
-  if (state.disconnected) {
-    showToast('与电脑 Orca 连接中断，正在重连…')
-    return
-  }
-  wd.legacyBusyChatIds.add(chatId)
-  renderDrawer()
-  try {
-    const result = await api(legacyChatHttpPath('retry', chatId), {
-      method: 'POST',
-      body: { chatId },
-      timeout: 20000,
-    })
-    noteSuccess()
-    if (result && result.ok) {
-      wd.legacyRemovedOptimistic.add(chatId)
-      wd.legacyIgnoredOptimistic.delete(chatId)
-      wd.legacyReasonOverrides.delete(chatId)
-      showToast(sanitizeCleanupReasonText(result.message, chatId) || '已关闭该底层遗留窗口并移出清单')
-      await refreshSnapshot({ silent: true })
-    } else {
-      const reason =
-        sanitizeCleanupReasonText((result && (result.reasonText || result.message)) || '', chatId) ||
-        '重测关闭仍被拒绝，已保持暂停自动重试'
-      wd.legacyReasonOverrides.set(chatId, reason)
-      showToast(reason)
-    }
-  } catch (error) {
-    if (error.status === 0) noteFailure()
-    showToast(sanitizeCleanupReasonText(error.message, chatId) || '重测关闭失败，已保持暂停自动重试')
-  } finally {
-    wd.legacyBusyChatIds.delete(chatId)
-    if (wd.open) renderDrawer()
-    renderHeader()
-  }
-}
-
-async function ignoreLegacyChat(chatId) {
-  if (!chatId) return
-  const wd = state.watchdog
-  if (wd.legacyBusyChatIds.has(chatId)) return
-  if (state.disconnected) {
-    showToast('与电脑 Orca 连接中断，正在重连…')
-    return
-  }
-  wd.legacyBusyChatIds.add(chatId)
-  wd.legacyIgnoredOptimistic.add(chatId)
-  renderDrawer()
-  try {
-    const result = await api(legacyChatHttpPath('ignore', chatId), {
-      method: 'POST',
-      body: { chatId },
-      timeout: 15000,
-    })
-    noteSuccess()
-    if (result && result.ok === false) {
-      wd.legacyIgnoredOptimistic.delete(chatId)
-      showToast(sanitizeCleanupReasonText(result.message, chatId) || '忽略失败，请稍后重试')
-    } else {
-      showToast(sanitizeCleanupReasonText(result && result.message, chatId) || '已忽略该底层遗留窗口')
-      await refreshSnapshot({ silent: true })
-    }
-  } catch (error) {
-    wd.legacyIgnoredOptimistic.delete(chatId)
-    if (error.status === 0) noteFailure()
-    showToast(sanitizeCleanupReasonText(error.message, chatId) || '忽略失败，请稍后重试')
-  } finally {
-    wd.legacyBusyChatIds.delete(chatId)
-    if (wd.open) renderDrawer()
-    renderHeader()
-  }
-}
-
-async function restoreLegacyIgnored() {
-  const wd = state.watchdog
-  if (state.disconnected) {
-    showToast('与电脑 Orca 连接中断，正在重连…')
-    return
-  }
-  const snapshot = state.snapshot || {}
-  const legacyAll = Array.isArray(snapshot.legacyWindows) ? snapshot.legacyWindows : []
-  const snapshotIgnored = Array.isArray(snapshot.legacyIgnoredChatIds) ? snapshot.legacyIgnoredChatIds : []
-  const visible = legacyAll.filter((item) => item && item.chatId && !wd.legacyRemovedOptimistic.has(item.chatId))
-  const split = legacyWindowRows(visible, [...snapshotIgnored, ...wd.legacyIgnoredOptimistic])
-  const ids = [
-    ...new Set([...split.ignored.map((item) => item.chatId), ...wd.legacyIgnoredOptimistic].filter(Boolean)),
-  ]
-  if (ids.length === 0) return
-  for (const chatId of ids) wd.legacyBusyChatIds.add(chatId)
-  renderDrawer()
-  let restored = 0
-  let lastError = ''
-  try {
-    for (const chatId of ids) {
-      try {
-        const result = await api(legacyChatHttpPath('restore', chatId), {
-          method: 'POST',
-          body: { chatId },
-          timeout: 15000,
-        })
-        if (result && result.ok) {
-          restored += 1
-          wd.legacyIgnoredOptimistic.delete(chatId)
-          if (state.snapshot && Array.isArray(state.snapshot.legacyWindows)) {
-            state.snapshot.legacyWindows = state.snapshot.legacyWindows.map((item) =>
-              item && item.chatId === chatId ? { ...item, ignored: false } : item,
-            )
-          }
-          if (state.snapshot && Array.isArray(state.snapshot.legacyIgnoredChatIds)) {
-            state.snapshot.legacyIgnoredChatIds = state.snapshot.legacyIgnoredChatIds.filter((id) => id !== chatId)
-          }
-        } else {
-          lastError = sanitizeCleanupReasonText(result && result.message, chatId) || '恢复显示失败'
-        }
-      } catch (error) {
-        if (error.status === 0) noteFailure()
-        lastError = sanitizeCleanupReasonText(error.message, chatId) || '恢复显示失败，请稍后重试'
-      }
-    }
-    if (restored > 0) {
-      showToast(`已恢复 ${restored} 条底层遗留窗口`)
-      await refreshSnapshot({ silent: true })
-    }
-    if (lastError) showToast(lastError)
-  } finally {
-    for (const chatId of ids) wd.legacyBusyChatIds.delete(chatId)
-    if (wd.open) renderDrawer()
-    renderHeader()
-  }
-}
-
 /* ------------------------------------------------------------------ event delegation */
 
 function closeModal() {
@@ -4669,7 +4013,6 @@ function closeModal() {
   if (!modal) return
   if (modal.type === 'confirm' && modal.busy) return
   if (modal.type === 'todo' && modal.busy) return
-  if (modal.type === 'cleanup' && modal.busyAction) return
   state.modal = null
   renderModal()
 }
@@ -4682,7 +4025,7 @@ function handleClick(event) {
   const backdrop = target.closest('[data-role="modal-backdrop"], [data-role="issues-backdrop"], [data-role="watchdog-backdrop"]')
   if (backdrop && event.target === backdrop) {
     if (backdrop.dataset.role === 'modal-backdrop') {
-      // The create/edit todo modal never closes on a backdrop click; confirm/cleanup keep the old behavior.
+      // The create/edit todo modal never closes on a backdrop click; other modal types still close.
       if (state.modal && state.modal.type === 'todo') return
       closeModal()
     } else if (backdrop.dataset.role === 'issues-backdrop') closeIssues()
@@ -4899,9 +4242,6 @@ function handleClick(event) {
     case 'open-watchdog':
       openWatchdog()
       return
-    case 'open-legacy-windows':
-      openWatchdog({ expandLegacy: true })
-      return
     case 'watchdog-close':
       closeWatchdog()
       return
@@ -4922,19 +4262,6 @@ function handleClick(event) {
       return
     case 'watchdog-restore-all':
       void runWatchdogAction('restore-all')
-      return
-    case 'toggle-legacy':
-      state.watchdog.legacyExpanded = !state.watchdog.legacyExpanded
-      renderDrawer()
-      return
-    case 'legacy-retry':
-      void retryLegacyChat(actionEl.dataset.chatId)
-      return
-    case 'legacy-ignore':
-      void ignoreLegacyChat(actionEl.dataset.chatId)
-      return
-    case 'restore-legacy-ignored':
-      void restoreLegacyIgnored()
       return
     case 'watchdog-jump-new': {
       const chatId = actionEl.dataset.chatId
@@ -5007,9 +4334,6 @@ function handleClick(event) {
     case 'todo-submit':
       void submitTodo()
       return
-    case 'cleanup-action':
-      void runCleanupAction(actionEl.dataset.mode)
-      return
     case 'toast-action': {
       const callback = state.toastAction
       state.toastAction = null
@@ -5040,10 +4364,6 @@ function handleChange(event) {
   if (target.dataset.role === 'issue-bot' && target instanceof HTMLSelectElement) {
     const key = target.dataset.issueKey || ''
     state.issues.targetBotByIssue = { ...state.issues.targetBotByIssue, [key]: target.value }
-    return
-  }
-  if (target.dataset.role === 'modal-tier-b' && target instanceof HTMLInputElement) {
-    if (state.modal && state.modal.type === 'cleanup') state.modal.tierB = target.checked
     return
   }
   if (target.dataset.modalField && state.modal && state.modal.type === 'todo') {

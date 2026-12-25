@@ -6,7 +6,6 @@ import {
   collectWatchdogInput,
   isHarmlessAbandonedResidual,
   isLegacyPausedAlert,
-  legacyRecordFromPausedAlert,
   ORPHAN_HARD_REFUSAL_LIMIT,
   planWatchdogActions,
   pruneWatchdogState,
@@ -4890,6 +4889,49 @@ test('3 consecutive same-reason hard refusals pause the orphan into the legacy l
   assert.equal(isLegacyPausedAlert(switched), false)
 })
 
+test('a hard-refusal streak only silently passes when the safety red lines are all clear', () => {
+  const alert = pausedOrphanAlert()
+  let state = { signature: watchdogSignature(alert), kind: alert.kind } as WatchdogState[string]
+  // While safety is unclear (e.g. an unknown probe) the streak still counts but never pauses.
+  for (let i = 0; i < ORPHAN_HARD_REFUSAL_LIMIT; i += 1) {
+    state = recordHardRefusalForAlert(state, 'hard_platform', NOW + i, { safetyClear: false })
+  }
+  assert.equal(state.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+  assert.equal(isLegacyPausedAlert(state), false, 'an unclear safety probe must never silently pass')
+  // Once safety is provably clear, the same streak silently passes (stops retrying, stays hidden).
+  state = recordHardRefusalForAlert(state, 'hard_platform', NOW + ORPHAN_HARD_REFUSAL_LIMIT, { safetyClear: true })
+  assert.equal(isLegacyPausedAlert(state), true)
+})
+
+test('B1: an unknown inbox probe or an open-items/safety refusal forces safetyClear=false', () => {
+  const alert = pausedOrphanAlert()
+  const fresh = (): WatchdogState[string] => ({ signature: watchdogSignature(alert), kind: alert.kind }) as WatchdogState[string]
+  // A caller that asserts safetyClear:true must still never silent-pass on a failed inbound probe.
+  let inboxState = fresh()
+  for (let i = 0; i < ORPHAN_HARD_REFUSAL_LIMIT; i += 1) {
+    inboxState = recordHardRefusalForAlert(inboxState, 'hard_platform', NOW + i, {
+      safetyClear: true,
+      probeFailures: { inbox: true },
+    })
+  }
+  assert.equal(inboxState.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+  assert.equal(isLegacyPausedAlert(inboxState), false, 'a failed inbox probe never silently passes')
+  // The `open_items` / `safety` refusal categories are themselves a red line: never silently passed even
+  // when the caller wrongfully claims safetyClear.
+  for (const signature of ['open_items', 'safety: active worker']) {
+    let categoryState = fresh()
+    for (let i = 0; i < ORPHAN_HARD_REFUSAL_LIMIT; i += 1) {
+      categoryState = recordHardRefusalForAlert(categoryState, signature, NOW + i, { safetyClear: true })
+    }
+    assert.equal(categoryState.hardRefusalCount, ORPHAN_HARD_REFUSAL_LIMIT)
+    assert.equal(
+      isLegacyPausedAlert(categoryState),
+      false,
+      `category ${signature} must never silently pass`,
+    )
+  }
+})
+
 test('looking and transient busy refusals never accumulate hard-refusal strikes', () => {
   const alert = pausedOrphanAlert()
   let state = {
@@ -4903,79 +4945,6 @@ test('looking and transient busy refusals never accumulate hard-refusal strikes'
     assert.equal(state.hardRefusalCount, undefined, `${signature} must not count as a hard refusal`)
     assert.equal(isLegacyPausedAlert(state), false)
   }
-})
-
-test('legacyRecordFromPausedAlert maps reason, sanitises text, and fills timestamps', () => {
-  const alert = pausedOrphanAlert()
-  const base: WatchdogState[string] = {
-    signature: watchdogSignature(alert),
-    kind: alert.kind,
-    lastDispatchedAt: NOW - 5 * MINUTE,
-  }
-  let paused = recordHardRefusalForAlert(base, 'refused:hard_platform', NOW - 2 * MINUTE)
-  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW - MINUTE)
-  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW)
-
-  const record = legacyRecordFromPausedAlert(alert, paused, NOW + MINUTE)
-  assert.ok(record)
-  assert.equal(record.chatId, 'chat-orphan')
-  assert.equal(record.botName, 'PM')
-  assert.equal(record.source, 'watchdog')
-  assert.equal(record.reasonKind, 'platform_locked')
-  assert.equal(record.quarantinedAt, NOW)
-  assert.equal(record.lastAttemptAt, NOW - 5 * MINUTE)
-  assert.equal(record.attempts, 3)
-  assert.equal(record.rootCardId, 'chat-root')
-  assert.match(record.reasonText, /[\u4e00-\u9fff]/)
-  assert.doesNotMatch(record.reasonText, /\/Applications|Command failed|chat-orphan|ENOENT/i)
-
-  // Raw English/path-bearing refusal signatures are still mapped to a pure-Chinese reason line.
-  let dirty: WatchdogState[string] = {
-    signature: watchdogSignature(alert),
-    kind: alert.kind,
-    lastDispatchedAt: NOW - MINUTE,
-  }
-  const dirtySig = 'refused:manual /Applications/Orca.app Command failed'
-  dirty = recordHardRefusalForAlert(dirty, dirtySig, NOW - 2)
-  dirty = recordHardRefusalForAlert(dirty, dirtySig, NOW - 1)
-  dirty = recordHardRefusalForAlert(dirty, dirtySig, NOW)
-  const dirtyRecord = legacyRecordFromPausedAlert(alert, dirty, NOW)
-  assert.ok(dirtyRecord)
-  assert.equal(dirtyRecord.reasonKind, 'manual')
-  assert.match(dirtyRecord.reasonText, /[\u4e00-\u9fff]/)
-  assert.doesNotMatch(dirtyRecord.reasonText, /\/Applications|Command failed|ENOENT/i)
-
-  assert.equal(legacyRecordFromPausedAlert(alert, base, NOW), null, 'not paused → no record')
-  assert.equal(
-    legacyRecordFromPausedAlert(pausedOrphanAlert({ subKind: 'ghost_in_progress' }), paused, NOW),
-    null,
-    'only orphan_downstream_chat alerts become legacy records',
-  )
-})
-
-test('legacyRecordFromPausedAlert fills botId from the injected resolver and leaves it absent without one', () => {
-  const alert = pausedOrphanAlert()
-  let paused: WatchdogState[string] = {
-    signature: watchdogSignature(alert),
-    kind: alert.kind,
-    lastDispatchedAt: NOW - MINUTE,
-  }
-  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW - 2)
-  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW - 1)
-  paused = recordHardRefusalForAlert(paused, 'refused:hard_platform', NOW)
-
-  const withBot = legacyRecordFromPausedAlert(alert, paused, NOW, (chatId, botName) => {
-    assert.equal(chatId, 'chat-orphan')
-    assert.equal(botName, 'PM')
-    return 'bot-pm'
-  })
-  assert.equal(withBot?.botId, 'bot-pm', 'the resolved owner is persisted on the legacy record')
-
-  const noBot = legacyRecordFromPausedAlert(alert, paused, NOW, () => null)
-  assert.equal(noBot !== null && 'botId' in noBot, false, 'an unresolved owner stays absent, never an empty string')
-  // Backward compatible: the pre-v0.10.1 three-argument call still yields a record with no botId.
-  const bare = legacyRecordFromPausedAlert(alert, paused, NOW)
-  assert.equal(bare !== null && 'botId' in bare, false)
 })
 
 test('a paused orphan alert emits no auto_close_chat and never counts in watchdog red-dot totals', () => {

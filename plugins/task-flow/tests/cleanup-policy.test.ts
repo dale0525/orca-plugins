@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  ARCHIVED_NOTICE_TEMPLATE,
   CLEANUP_RETRY_BACKOFF_MS,
   MAX_CLEANUP_ATTEMPTS,
   WAIT_ITEMS_GRACE_MS,
@@ -9,7 +8,6 @@ import {
   classifyCloseRefusalV2,
   decideCardConvergence,
   decideTargetAction,
-  formatArchivedNotice,
   legacyReasonKindForCategory,
   reasonTextForCategory,
   sanitizeReasonText,
@@ -17,10 +15,6 @@ import {
 } from '../src/cleanup-policy.ts'
 import {
   CLEANUP_PROGRESS_ITEMS_LIMIT,
-  LEGACY_CHAT_ACTIONS,
-  LEGACY_CHAT_HTTP_ROUTES,
-  LEGACY_CHAT_RPC_METHODS,
-  legacyChatHttpPath,
   type CardConvergenceTarget,
   type ChatCloseReadiness,
 } from '../src/protocol.ts'
@@ -384,7 +378,7 @@ test('sanitizeReasonText 剥离本机路径 / 英文裸错 / chatId 裸串，输
 
 /* ---------------------------------------------------------------- 卡片级收敛与归档解耦 */
 
-test('归档解耦：安全红线已清且仅剩 quarantine → archived + isolatedCount + 温和提示', () => {
+test('归档解耦：安全红线已清且仅剩 quarantine → archived + 隔离项', () => {
   const decision = decideCardConvergence({
     targets: [
       target({ chatId: 'chat-1', state: 'closed' }),
@@ -404,13 +398,6 @@ test('归档解耦：安全红线已清且仅剩 quarantine → archived + isola
   assert.equal(decision.canArchive, true)
   assert.equal(decision.archivedAt, NOW)
   assert.equal(decision.nextState, 'archived')
-  assert.equal(decision.cleanupIsolatedCount, 1)
-  assert.equal(decision.cleanupArchivedNotice, formatArchivedNotice(1))
-  assert.equal(
-    decision.cleanupArchivedNotice,
-    ARCHIVED_NOTICE_TEMPLATE.replace('{count}', '1'),
-  )
-  assert.match(decision.cleanupArchivedNotice ?? '', /任务已归档；有 1 个底层窗口被系统锁死，已自动隔离至底层遗留清单/)
   assert.deepEqual(decision.quarantineChatIds, ['chat-3'])
   assert.equal(decision.isolatedItems.length, 1)
   assert.equal(decision.isolatedItems[0].reasonKind, 'platform_locked')
@@ -422,15 +409,14 @@ test('归档解耦：安全红线已清且仅剩 quarantine → archived + isola
   assert.equal(decision.needsRetry, false)
 })
 
-test('全部 closed 归档时无隔离提示', () => {
+test('全部 closed 归档时无隔离项', () => {
   const decision = decideCardConvergence({
     targets: [target({ chatId: 'chat-1' }), target({ chatId: 'chat-2' })],
     safety: {},
     now: NOW,
   })
   assert.equal(decision.canArchive, true)
-  assert.equal(decision.cleanupIsolatedCount, 0)
-  assert.equal(decision.cleanupArchivedNotice, undefined)
+  assert.equal(decision.isolatedItems.length, 0)
   assert.equal(decision.nextState, 'archived')
 })
 
@@ -451,7 +437,6 @@ test('安全红线汇总命中 → 阻断归档，逐项中文原因，仍需重
   assert.equal(decision.canArchive, false)
   assert.equal(decision.archivedAt, undefined)
   assert.equal(decision.nextState, 'blocked')
-  assert.equal(decision.cleanupArchivedNotice, undefined)
   assert.equal(decision.needsRetry, true)
   const joined = decision.blockedReasons.join('；')
   assert.match(joined, /2 个活跃 Worker/)
@@ -498,8 +483,7 @@ test('旧 blocked 卡片：安全红线已清且仅剩平台锁死窗口 → 自
   assert.equal(decision.blockedSafety, false)
   assert.equal(decision.canArchive, true)
   assert.equal(decision.convergedFromBlocked, true)
-  assert.equal(decision.cleanupIsolatedCount, 1)
-  assert.equal(decision.cleanupArchivedNotice, formatArchivedNotice(1))
+  assert.equal(decision.isolatedItems.length, 1)
   assert.deepEqual(decision.quarantineChatIds, ['chat-old-2'])
   assert.doesNotMatch(decision.isolatedItems[0].reasonText, /Command failed|\/Applications\//)
 })
@@ -530,7 +514,7 @@ test('旧 blocked 卡片若仍有安全红线或开放 Item 目标 → 不归档
   })
   assert.equal(stillOpenItems.blockedSafety, true)
   assert.equal(stillOpenItems.canArchive, false)
-  assert.equal(stillOpenItems.cleanupIsolatedCount, 0)
+  assert.equal(stillOpenItems.isolatedItems.length, 0)
 })
 
 test('仍有非隔离目标在推进 → 不归档但非红线，保持 cleaning 并等待/重试', () => {
@@ -585,27 +569,4 @@ test('blocked_safety 的 cleanupProgress 投影为 retryable=true，closed/quara
   assert.equal(blocked?.retryable, true)
   assert.equal(items.find((item) => item.chatId === 'chat-closed')?.retryable, false)
   assert.equal(items.find((item) => item.chatId === 'chat-quarantined')?.retryable, false)
-})
-
-/* ---------------------------------------------------------------- 冻结的双端遗留窗口动作契约 */
-
-test('遗留窗口动作契约冻结：桌面 RPC 方法名与手机 HTTP 端点固定一致', () => {
-  assert.deepEqual([...LEGACY_CHAT_ACTIONS], [
-    'retryLegacyChat',
-    'ignoreLegacyChat',
-    'restoreLegacyChat',
-  ])
-  assert.deepEqual(LEGACY_CHAT_RPC_METHODS, {
-    retry: 'taskflow.retryLegacyChat',
-    ignore: 'taskflow.ignoreLegacyChat',
-    restore: 'taskflow.restoreLegacyChat',
-  })
-  assert.deepEqual(LEGACY_CHAT_HTTP_ROUTES, {
-    retry: 'POST /api/legacy/:chatId/retry',
-    ignore: 'POST /api/legacy/:chatId/ignore',
-    restore: 'POST /api/legacy/:chatId/restore',
-  })
-  assert.equal(legacyChatHttpPath('retry', 'chat-a'), '/api/legacy/chat-a/retry')
-  assert.equal(legacyChatHttpPath('ignore', 'chat-a'), '/api/legacy/chat-a/ignore')
-  assert.equal(legacyChatHttpPath('restore', 'chat-a'), '/api/legacy/chat-a/restore')
 })

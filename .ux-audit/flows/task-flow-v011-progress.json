@@ -1,0 +1,170 @@
+{
+  "name": "task-flow-v011-progress",
+  "description": "task-flow v0.11.0 双端极简三态进度 + 阻塞态（暗色 1440×900）：closing_out 展示「正在清理文件与分支…」；cleaning 展示「正在关闭对话（已关 1/3）…」；reclaimed 归档卡展示「已收尾」且无任何遗留/自动隔离文案；blocked 展示纯中文原因与重试按钮。全程 overflow/console 探针 0。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开阶段一进度场景（closing_out）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=cleanup-closing-out&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待阶段一渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "阶段一进度文案可见",
+      "action": "assert",
+      "expect": {
+        "visible": "正在清理文件与分支…"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阶段一无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开阶段二进度场景（cleaning）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=cleanup-partial&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待阶段二渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "阶段二进度文案可见",
+      "action": "assert",
+      "expect": {
+        "visible": "正在关闭对话（已关 1/3）…"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阶段二结构化进度条可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-cleanup-kind=\"progress\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阶段二无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开归档干净场景（reclaimed）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=archived-clean&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待归档卡渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "归档卡显示已收尾",
+      "action": "assert",
+      "expect": {
+        "visible": "已收尾"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "归档卡无遗留/自动隔离文案",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has-text(\"底层遗留\")):not(:has-text(\"已自动隔离\")):not(:has-text(\"遗留清单\")):not(:has-text(\"查看遗留清单\")):not(:has(.tf-legacy-group)):not(:has(.tf-legacy-card)):not(:has(.legacy-card))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "归档卡无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开阻塞态场景（blocked）",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=cleanup-blocked&width=1440",
+      "expect": {
+        "visible": ".tf-column"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待阻塞卡渲染",
+      "action": "wait",
+      "ms": 500,
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞卡显示纯中文原因",
+      "action": "assert",
+      "expect": {
+        "visible": "清理异常：仍有 2 项待你拍板的事项"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "阻塞卡显示重试按钮",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"retry-close\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞卡不泄漏路径/英文裸错/裸 chatId",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has-text(\"/workspace\")):not(:has-text(\"Command failed\")):not(:has-text(\"chat-\")):not(:has-text(\"orca_session_id\"))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞卡无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

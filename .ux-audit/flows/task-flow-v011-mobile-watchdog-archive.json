@@ -1,0 +1,109 @@
+{
+  "name": "task-flow-v011-mobile-watchdog-archive",
+  "description": "手机网页版 task-flow v0.11.0 归档卡干净 + 巡检抽屉无遗留分组（暗色 390×844）：归档卡仅呈现「已收尾」、无遗留/自动隔离文案；巡检抽屉仅普通告警，无 tf-legacy-group/遗留卡片，顶栏 pill 无「巡检 · 遗留」。全程 overflow/console 探针 0。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开手机归档干净场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=archived-clean&lane=done",
+      "expect": {
+        "visible": ".lane-tab"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待归档卡渲染",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "归档卡显示已收尾",
+      "action": "assert",
+      "expect": {
+        "text": "已收尾"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "归档卡无遗留/自动隔离文案",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has-text(\"底层遗留\")):not(:has-text(\"已自动隔离\")):not(:has-text(\"遗留清单\")):not(:has-text(\"查看遗留清单\")):not(:has(.tf-legacy-group)):not(:has(.tf-legacy-card)):not(:has(.legacy-card))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "归档卡干净存在",
+      "action": "assert",
+      "expect": {
+        "visible": "article.card--done[data-card-id=\"chat-archived-clean\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "归档卡无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开手机健康巡检抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&scenario=watchdog&open=watchdog",
+      "expect": {
+        "visible": ".drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待巡检抽屉渲染",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "普通巡检告警可见",
+      "action": "assert",
+      "expect": {
+        "text": "额度恢复未续跑：ctx-codex-301"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "巡检抽屉无遗留分组/遗留卡片",
+      "action": "assert",
+      "expect": {
+        "visible": "body:not(:has(.tf-legacy-group)):not(:has(.tf-legacy-card)):not(:has(.legacy-card)):not(:has-text(\"底层遗留窗口\")):not(:has-text(\"遗留分组\")):not(:has-text(\"巡检 · 遗留\"))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "顶栏巡检 pill 非遗留入口",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"open-watchdog\"]:not(:has-text(\"巡检 · 遗留\"))"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "巡检抽屉无横向溢出与 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

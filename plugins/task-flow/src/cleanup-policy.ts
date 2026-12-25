@@ -11,7 +11,7 @@ import {
   type CleanupProgressItem,
   type CleanupTargetState,
   type CloseRefusalCategory,
-  type LegacyChatReasonKind,
+  type CloseReasonKind,
 } from './protocol.ts'
 
 /** 可恢复/硬拦截的有界重试上限：最多 3 次（attempts 为已执行次数）。 */
@@ -22,10 +22,6 @@ export const CLEANUP_RETRY_BACKOFF_MS = [30_000, 90_000, 180_000] as const
 
 /** 发出最小清理指令后，等待残留 Item 归零的宽限期；超时后允许再次发送（仍受 3 次上限约束）。 */
 export const WAIT_ITEMS_GRACE_MS = 60_000
-
-/** 安全解耦归档的温和提示模板（纯中文，`{count}` 为被隔离的底层窗口数）。 */
-export const ARCHIVED_NOTICE_TEMPLATE =
-  '任务已归档；有 {count} 个底层窗口被系统锁死，已自动隔离至底层遗留清单'
 
 /** 兜底中文原因行：绝不透出路径、英文裸错或 chatId。 */
 export const FALLBACK_REASON_TEXT = 'Orca 拒绝关闭该会话'
@@ -44,12 +40,6 @@ export const CLOSE_REFUSAL_REASON_TEXT: Record<CloseRefusalCategory, string> = {
 /** 返回某个拒绝分类的纯中文原因行。 */
 export function reasonTextForCategory(category: CloseRefusalCategory): string {
   return CLOSE_REFUSAL_REASON_TEXT[category] ?? FALLBACK_REASON_TEXT
-}
-
-/** 将隔离窗口数格式化为温和的归档提示（纯中文）。 */
-export function formatArchivedNotice(isolatedCount: number): string {
-  const count = Math.max(0, Math.floor(Number.isFinite(isolatedCount) ? isolatedCount : 0))
-  return ARCHIVED_NOTICE_TEMPLATE.replace('{count}', String(count))
 }
 
 /* --- 脱敏 -------------------------------------------------------------------------------- */
@@ -177,7 +167,7 @@ export function classifyCloseRefusalV2(
   }
 
   if (
-    /is a home chat|home chat|home 对话|belongs to a group chat|group chat|群聊|answers a conversation in another app|another app|外部应用|teammate|他人会话|is the chat you are asking from|self chat|no such chat/.test(
+    /is a home chat|home chat|home 对话|belongs to a group chat|group chat|群聊|answers a conversation in another app|another app|外部应用|teammate|他人会话|is the chat you are asking from|self chat/.test(
       text,
     )
   ) {
@@ -225,7 +215,7 @@ export function backoffDelayMs(attempts: number): number {
 }
 
 /** 拒绝分类 → 遗留窗口原因种类（平台锁死 / 仍有阻塞 / 需人工 / 未知）。 */
-export function legacyReasonKindForCategory(category: CloseRefusalCategory): LegacyChatReasonKind {
+export function legacyReasonKindForCategory(category: CloseRefusalCategory): CloseReasonKind {
   switch (category) {
     case 'hard_platform':
       return 'platform_locked'
@@ -264,7 +254,7 @@ export type TargetAction =
   | {
       action: 'quarantine'
       category: CloseRefusalCategory
-      reasonKind: LegacyChatReasonKind
+      reasonKind: CloseReasonKind
       reasonText: string
     }
   | { action: 'block_safety'; reasons: string[]; reasonText: string }
@@ -412,7 +402,7 @@ export type IsolatedWindowDecision = {
   chatId: string
   botName?: string
   title?: string
-  reasonKind: LegacyChatReasonKind
+  reasonKind: CloseReasonKind
   reasonText: string
 }
 
@@ -421,8 +411,6 @@ export type CardConvergenceDecision = {
   canArchive: boolean
   /** 仅当 `canArchive` 且调用方注入了 `now` 时给出。 */
   archivedAt?: number
-  cleanupIsolatedCount: number
-  cleanupArchivedNotice?: string
   blockedSafety: boolean
   /** 逐项纯中文红线原因（非空即 `blockedSafety`）。 */
   blockedReasons: string[]
@@ -434,7 +422,7 @@ export type CardConvergenceDecision = {
   pendingChatIds: string[]
   /** 本轮应隔离的 chatId 列表（含旧 blocked 卡片重算出的平台锁死窗口）。 */
   quarantineChatIds: string[]
-  /** 逐条隔离窗口决策，供 WP2/WP3 写入遗留清单。 */
+  /** 逐条隔离窗口决策，供 WP2/WP3 写入隔离状态。 */
   isolatedItems: IsolatedWindowDecision[]
   nextState: 'archived' | 'blocked' | 'cleaning'
   /** 旧 `blocked` 卡片本轮完成收敛归档。 */
@@ -442,7 +430,7 @@ export type CardConvergenceDecision = {
   cleanupProgress: CleanupProgress
 }
 
-function normalizeLegacyReasonKind(kind: string | undefined): LegacyChatReasonKind {
+function normalizeLegacyReasonKind(kind: string | undefined): CloseReasonKind {
   if (kind === 'platform_locked' || kind === 'blocked' || kind === 'manual' || kind === 'unknown') {
     return kind
   }
@@ -451,7 +439,7 @@ function normalizeLegacyReasonKind(kind: string | undefined): LegacyChatReasonKi
   return 'unknown'
 }
 
-function categoryForLegacyReasonKind(kind: LegacyChatReasonKind): CloseRefusalCategory {
+function categoryForLegacyReasonKind(kind: CloseReasonKind): CloseRefusalCategory {
   switch (kind) {
     case 'platform_locked':
       return 'hard_platform'
@@ -518,8 +506,7 @@ function progressStateForTarget(
  * - 安全红线汇总（活跃 Worker / running-waiting Agent / 未决 needs-you / 开放 Item / 探针
  *   unknown / 目标级 `blocked_safety`）任一命中 → `blockedSafety`，列出逐项纯中文原因，绝不归档；
  * - 安全红线已清且仍有非 closed/非 quarantined 目标 → 仍需等待/重试，`nextState: 'cleaning'`；
- * - 安全红线已清且剩余目标全部 `closed` 或 `quarantined` → 可归档（置 `archivedAt`），
- *   `cleanupIsolatedCount` 为隔离数，隔离数 >0 时给出 `cleanupArchivedNotice` 温和提示；
+ * - 安全红线已清且剩余目标全部 `closed` 或 `quarantined` → 可归档（置 `archivedAt`）；
  * - 旧 `blocked` 卡片（`previousState: 'blocked'`）：逐目标重算后，`blocked_safety` 中原因属
  *   平台锁死/需人工/未知（或旧卡片未记录原因）且安全红线已清的目标自动转 `quarantined`，
  *   随后按上述规则收敛归档（`convergedFromBlocked: true`）。
@@ -580,9 +567,6 @@ export function decideCardConvergence(input: DecideCardConvergenceInput): CardCo
   })
 
   const canArchive = !blockedSafety && pendingTargets.length === 0
-  const cleanupIsolatedCount = quarantined.length
-  const cleanupArchivedNotice =
-    canArchive && cleanupIsolatedCount > 0 ? formatArchivedNotice(cleanupIsolatedCount) : undefined
 
   const progressItems: CleanupProgressItem[] = normalized.map((entry) => {
     const target = entry.target
@@ -616,8 +600,6 @@ export function decideCardConvergence(input: DecideCardConvergenceInput): CardCo
   return {
     canArchive,
     ...(canArchive && input.now !== undefined ? { archivedAt: input.now } : {}),
-    cleanupIsolatedCount,
-    ...(cleanupArchivedNotice ? { cleanupArchivedNotice } : {}),
     blockedSafety,
     blockedReasons,
     needsWait,

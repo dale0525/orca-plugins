@@ -12,6 +12,8 @@ import {
   closeoutTierForInspection,
   executeCleanup,
   inspectCleanup,
+  inspectionHasWorktreeRisk,
+  inspectionNeedsCloseout,
   planStandardCleanup,
   CLEANING_TIMEOUT_MS,
   CLEANING_HARD_TIMEOUT_MS,
@@ -1524,8 +1526,7 @@ test('advanceCleanup quarantines and safely archives a manual-only window', () =
   assert.equal(result.state, 'reclaimed')
   assert.equal(result.archived, true)
   assert.equal(result.archivedAt, NOW + 1000)
-  assert.equal(result.isolatedCount, 1)
-  assert.match(result.archivedNotice ?? '', /任务已归档/)
+  assert.equal(result.isolatedItems.length, 1)
   assert.equal(result.targets['chat-pm']?.state, 'quarantined')
   assert.equal(result.issues.length, 0, 'a quarantined window never shows as red blocking text')
   assert.doesNotMatch(result.message, /chat-pm/)
@@ -1567,8 +1568,8 @@ test('advanceCleanup bounds hard-platform refusals to 3 retries then isolates an
     })
   }
   assert.equal(last.state, 'reclaimed')
-  assert.equal(last.isolatedCount, 1)
-  assert.match(last.archivedNotice ?? '', /任务已归档/)
+  assert.equal(last.isolatedItems.length, 1)
+  assert.equal(last.targets['chat-pm']?.state, 'quarantined')
 })
 
 test('an older CLI without closeChats degrades to the pre-0.6 Condition B reclaim', () => {
@@ -1635,8 +1636,7 @@ test('#40 旧 blocked 卡片首次推进自动收敛归档并隔离平台锁死�
   })
   assert.equal(result.state, 'reclaimed')
   assert.equal(result.archived, true)
-  assert.equal(result.isolatedCount, 1)
-  assert.match(result.archivedNotice ?? '', /任务已归档/)
+  assert.equal(result.isolatedItems.length, 1)
   assert.equal(result.targets['chat-pm']?.state, 'quarantined')
   assert.equal(result.issues.length, 0)
 })
@@ -1930,4 +1930,75 @@ test('#40 收尾委派发送失败与 closing_out 复检失败文案脱敏（无
   assert.match(dirty.message, /pm（分支 feat\/pm）/)
   assert.match(dirty.message, /src\/a\.ts/)
   assert.doesNotMatch(dirty.message, /\/Users\/alice|\/Applications\/|Command failed/)
+})
+
+// --- C1: a `gone` close result counts as closed (no attempt, no quarantine) ---
+
+test('advanceCleanup treats a gone close result as closed with no failed attempt or quarantine', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: { 'chat-pm': { chatId: 'chat-pm', title: null, status: 'gone', reason: 'bot has no such chat' } },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'reclaimed', 'a vanished chat archives, never blocks')
+  assert.deepEqual(result.actions, ['reclaim'])
+  assert.equal(result.targets['chat-pm']?.state, 'closed')
+  assert.equal(result.targets['chat-pm']?.attempts, undefined, 'gone never books a failed attempt')
+  assert.equal(result.targets['chat-pm']?.quarantinedAt, undefined, 'gone is never quarantined')
+  assert.equal(result.isolatedItems.length, 0, 'gone produces no isolated item')
+})
+
+// --- C4: main-worktree + reuse double guard ---
+
+function worktreeFixture(patch: Partial<NonNullable<ReturnType<typeof inspectCleanup>['worktrees'][number]>>): NonNullable<ReturnType<typeof inspectCleanup>['worktrees'][number]> {
+  return {
+    path: '/repo/.worktrees/child',
+    repo: 'repo',
+    branch: 'feat/child',
+    pr: null,
+    isMainWorktree: false,
+    isDirty: false,
+    changedFiles: [],
+    aheadCount: 0,
+    hasUpstream: true,
+    ...patch,
+  }
+}
+
+test('a clean main worktree is never a cleanup candidate and needs no two-stage closeout', () => {
+  const built = tree({ pm: { worktrees: [worktreeFixture({ path: '/repo/main', isMainWorktree: true })] } })
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: built, gitProbes: { '/repo/main': cleanProbe('/repo/main') } })
+  assert.deepEqual(inspection.cleanChildWorktrees, [])
+  assert.equal(inspectionNeedsCloseout(inspection), false, 'a clean main checkout still runs the plain auto_clean')
+})
+
+test('a residual (dirty / unpushed) child worktree needs the two-stage closeout', () => {
+  const child = worktreeFixture({ path: '/repo/.worktrees/child', isDirty: true, changedFiles: [{ code: 'M', path: 'a.ts' }], hasUpstream: false, aheadCount: 2 })
+  const built = tree({ pm: { worktrees: [child] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: { '/repo/.worktrees/child': { ...cleanProbe('/repo/.worktrees/child', 'feat/child'), isDirty: true, hasUpstream: false, aheadCount: 2, changedFiles: [{ code: 'M', path: 'a.ts' }] } },
+  })
+  assert.equal(inspectionHasWorktreeRisk(inspection), true)
+  assert.equal(inspectionNeedsCloseout(inspection), true)
+})
+
+test('a child worktree another task actively reuses is excluded from every closeout/deletion candidate', () => {
+  const child = worktreeFixture({ path: '/repo/.worktrees/reused', isDirty: true, changedFiles: [{ code: 'M', path: 'a.ts' }] })
+  const built = tree({ pm: { worktrees: [child] } })
+  const inspection = inspectCleanup({
+    cardId: 'chat-root',
+    tree: built,
+    gitProbes: { '/repo/.worktrees/reused': { ...cleanProbe('/repo/.worktrees/reused', 'feat/reused'), isDirty: true } },
+    excludeReusedPaths: ['/repo/.worktrees/reused'],
+  })
+  assert.equal(inspection.worktrees.some((worktree) => worktree.path === '/repo/.worktrees/reused'), false)
+  assert.deepEqual(inspection.cleanChildWorktrees, [])
 })

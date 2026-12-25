@@ -1,6 +1,6 @@
-/* Preview-only helpers: open the settings / watchdog drawer, the create-todo modal (view D) or walk
-   a card from「进行中」into「已完成」so the confirmation modal (view C) can be reviewed at a stable
-   URL. Injected by preview/server.mjs. */
+/* Preview-only helpers: open the settings / watchdog drawer, the create-todo modal (view D) or click
+   a card's「完成收尾」so the v0.11.0 automatic closeout / safety-redline toast can be reviewed at a
+   stable URL. Injected by preview/server.mjs. */
 ;(function () {
   const params = new URLSearchParams(location.search)
   const open = params.get('open')
@@ -183,23 +183,20 @@
       )
       return
     }
-    if (open !== 'modal') return
-    waitFor(
-      function () {
-        return document.querySelector('.tf-column[data-lane="in_progress"] .tf-card')
-      },
-      4000,
-      function (card) {
-        const target = document.querySelector('[data-lane-body="done"]')
-        if (!target) return
-        const fire = function (type, node) {
-          node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true }))
-        }
-        fire('dragstart', card)
-        fire('dragover', target)
-        fire('drop', target)
-        fire('dragend', card)
-      },
-    )
+    if (open === 'finish') {
+      // v0.11.0: click a card's「完成收尾」so a safety-redline refusal surfaces as a plain toast.
+      waitFor(
+        function () {
+          return (
+            document.querySelector('[data-action="finish-card"][data-card-id="chat-root"]') ||
+            document.querySelector('[data-action="finish-card"]')
+          )
+        },
+        4000,
+        function (button) {
+          button.click()
+        },
+      )
+    }
   })
 })()

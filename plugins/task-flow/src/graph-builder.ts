@@ -412,6 +412,49 @@ export function workspacePathOf(value: string | null | undefined): string | null
   return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path) ? path : null
 }
 
+/**
+ * A path comparator for「is this exactly a repo's main checkout?」, shared by the graph, the watchdog
+ * and the closeout inspection. It is built from the live `worktree ps` rows:
+ * - every row whose `isMainWorktree === true` is a main checkout;
+ * - when a host omits `isMainWorktree` on the main row, a repo that has several Git worktrees and a
+ *   single path that strictly parents all the others promotes that parent as the main checkout.
+ * It matches by **exact** normalised path, never by prefix, so a child worktree nested under
+ * `<repo>/.worktrees/…` is never mistaken for the main worktree.
+ */
+export function buildMainWorktreePathMatcher(
+  worktrees: readonly RawWorktree[],
+): (path: string | null | undefined) => boolean {
+  const normalize = (value: string): string => {
+    const tail = value.replace(/\\/g, '/').replace(/\/+$/, '')
+    return /^[a-zA-Z]:\//.test(tail) ? tail.charAt(0).toLowerCase() + tail.slice(1) : tail
+  }
+  const isBotHomeRow = (worktree: RawWorktree): boolean =>
+    worktree.botHome === true || worktree.repo === 'Bots' || !String(worktree.worktreeId ?? '').includes('::')
+  const mainPaths = new Set<string>()
+  const byRepo = new Map<string, { path: string; flagged: boolean }[]>()
+  for (const worktree of worktrees) {
+    const path = (worktree.path ?? '').trim()
+    if (path.length === 0 || isBotHomeRow(worktree)) continue
+    const normalized = normalize(path)
+    const key = (worktree.repo ?? '').trim().toLowerCase()
+    const list = byRepo.get(key) ?? []
+    list.push({ path: normalized, flagged: worktree.isMainWorktree === true })
+    byRepo.set(key, list)
+    if (worktree.isMainWorktree === true) mainPaths.add(normalized)
+  }
+  for (const list of byRepo.values()) {
+    if (list.length < 2 || list.some((entry) => entry.flagged)) continue
+    const root = [...list].map((entry) => entry.path).sort((left, right) => left.length - right.length)[0]!
+    if (list.every((entry) => entry.path === root || entry.path.startsWith(`${root}/`))) {
+      mainPaths.add(root)
+    }
+  }
+  return (path) => {
+    const normalized = normalize(String(path ?? ''))
+    return normalized.length > 0 && mainPaths.has(normalized)
+  }
+}
+
 /** Mail types that travel bottom-up: a reply, a status update or a finished worker's report. */
 const REPLY_MAIL_TYPES = new Set(['reply', 'status', 'worker_done', 'worker-done', 'result', 'merge_ready'])
 
@@ -1625,6 +1668,8 @@ export function buildGraph(input: GraphInput): GraphResult {
   const worktreeByPath = new Map<string, RawWorktree>()
   const worktreeBySession = new Map<string, RawWorktree>()
   const botHomeIdByName = new Map<string, string>()
+  // A main checkout whose host row omitted `isMainWorktree` is still recognised by its exact path.
+  const isMainWorktreePath = buildMainWorktreePathMatcher(input.worktrees ?? [])
   for (const worktree of input.worktrees ?? []) {
     if (worktree.path) worktreeByPath.set(worktree.path, worktree)
     if (worktree.botHome === true && worktree.bot) botHomeIdByName.set(worktree.bot, worktree.worktreeId)
@@ -2310,7 +2355,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         repo,
         branch: probe?.branch ?? worktree?.branch ?? null,
         pr,
-        isMainWorktree: worktree?.isMainWorktree === true,
+        isMainWorktree: worktree?.isMainWorktree === true || isMainWorktreePath(path),
         isDirty: probe?.isDirty ?? false,
         changedFiles: probe?.changedFiles ?? [],
         aheadCount: probe?.aheadCount ?? 0,
@@ -2766,10 +2811,7 @@ export function buildGraph(input: GraphInput): GraphResult {
         (rootChat?.lastSaid ? cleanReplyText(rootChat.lastSaid) : '') ||
         cleanDisplayTitle(node.chatTitle)
     } else if (lane === 'done') {
-      activityText =
-        stored.cleanup?.archivedNotice?.trim() ||
-        subStatus ||
-        cleanDisplayTitle(node.chatTitle)
+      activityText = subStatus || cleanDisplayTitle(node.chatTitle)
     } else {
       const working = participants.filter((entry) => entry.status === 'working')
       const seenWorkerIds = new Set<string>()
@@ -2864,14 +2906,6 @@ export function buildGraph(input: GraphInput): GraphResult {
         : {}),
       ...(cleanupProgressOf(stored.cleanup)
         ? { cleanupProgress: cleanupProgressOf(stored.cleanup) }
-        : {}),
-      ...(() => {
-        const isolated = stored.cleanup?.isolatedCount ??
-          Object.values(stored.cleanup?.targets ?? {}).filter((record) => record.state === 'quarantined').length
-        return isolated > 0 ? { cleanupIsolatedCount: isolated } : {}
-      })(),
-      ...(stored.cleanup?.archivedNotice
-        ? { cleanupArchivedNotice: sanitizeReasonText(stored.cleanup.archivedNotice) }
         : {}),
       driftAlerts,
       archived: stored.archivedAt !== undefined,
