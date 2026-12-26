@@ -125,6 +125,35 @@ export function createLatestGuard(): LatestGuard {
   }
 }
 
+/**
+ * Import-preview generation + input binding. Every input change (`bump`) and every preview start
+ * (`start`) advances the generation; a response may only be committed when its generation is still
+ * the latest AND its captured input still equals the current textarea value. A late older response
+ * is therefore discarded instead of overwriting the preview for newer input.
+ */
+export type PreviewGuardToken = { generation: number; input: string }
+export type PreviewGuard = {
+  bump(): number
+  start(input: string): PreviewGuardToken
+  isCurrent(token: PreviewGuardToken, currentInput: string): boolean
+}
+export function createPreviewGuard(): PreviewGuard {
+  let generation = 0
+  return {
+    bump() {
+      generation += 1
+      return generation
+    },
+    start(input: string) {
+      generation += 1
+      return { generation, input }
+    },
+    isCurrent(token: PreviewGuardToken, currentInput: string) {
+      return token.generation === generation && token.input === currentInput
+    },
+  }
+}
+
 export type ImportParse = { ok: true; document: WorkerRoutesDocument } | { ok: false; error: string }
 
 /**
@@ -296,6 +325,24 @@ export const IMPORT_FAILURE_TEXT: Record<Exclude<ImportBlockReason, null>, strin
   unverified: '本机探测暂不可信，存在未验证的规则，请稍后重试或刷新探测。',
 }
 
+export type WorkerRoutesFailureStage = 'read' | 'save' | 'preview' | 'import-save'
+const FAILURE_SUMMARIES: Record<WorkerRoutesFailureStage, string> = {
+  read: '读取 Worker 路由配置失败，请稍后重试。',
+  save: '保存失败，草稿已保留，请稍后重试。',
+  preview: '预检失败，请稍后重试。',
+  'import-save': '导入保存失败，请稍后重试。',
+}
+
+/**
+ * Every user-visible failure is a fixed, closed Chinese summary. The raw exception is passed in only
+ * so callers funnel it through this gate; its message/stack (which may carry local paths or raw CLI
+ * stderr) is never interpolated into the DOM, preview or cache.
+ */
+export function safeFailureSummary(stage: WorkerRoutesFailureStage, failure?: unknown): string {
+  void failure
+  return FAILURE_SUMMARIES[stage]
+}
+
 /* ---------------------------------------------------------------- DOM mount */
 
 function healthClass(tone: RuleHealthTone): string {
@@ -347,6 +394,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   let importPreview: PreviewWorkerRoutesResult | null = null
   let importBusy = false
   let importFileName = ''
+  const previewGuard = createPreviewGuard()
 
   // Export state.
   let exportText = ''
@@ -650,7 +698,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       rules = toDrafts(storedDocument)
       baselineSignature = signatureOf(rules)
     } catch (failure) {
-      if (!disposed) error = `读取失败：${failure instanceof Error ? failure.message : String(failure)}`
+      if (!disposed) error = safeFailureSummary('read', failure)
     } finally {
       loading = false
       render()
@@ -785,7 +833,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       }
       return result
     } catch (failure) {
-      if (!disposed) error = `保存失败：${failure instanceof Error ? failure.message : String(failure)}`
+      if (!disposed) error = safeFailureSummary('save', failure)
       return null
     } finally {
       if (!disposed) {
@@ -798,11 +846,16 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   /* ------------------------------------------------------------ import */
 
   async function runPreview(): Promise<void> {
+    // Bind this request to the current input and advance the generation; a late response is only
+    // committed if both still match (otherwise it belongs to an older input and is discarded).
+    const input = importText
+    const token = previewGuard.start(input)
     importSyntaxError = null
     importPreview = null
-    const parsed = parseImportJson(importText)
+    const parsed = parseImportJson(input)
     if (!parsed.ok) {
       importSyntaxError = parsed.error
+      importBusy = false
       render()
       return
     }
@@ -813,12 +866,13 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
         document: parsed.document,
         expectedRevision: revision,
       })
-      if (disposed) return
+      if (disposed || !previewGuard.isCurrent(token, importText)) return
       importPreview = preview
     } catch (failure) {
-      if (!disposed) importSyntaxError = `预检失败：${failure instanceof Error ? failure.message : String(failure)}`
+      if (disposed || !previewGuard.isCurrent(token, importText)) return
+      importSyntaxError = safeFailureSummary('preview', failure)
     } finally {
-      if (!disposed) {
+      if (!disposed && previewGuard.isCurrent(token, importText)) {
         importBusy = false
         render()
       }
@@ -854,7 +908,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       error = outcome.message
       if (outcome.kind === 'conflict') conflictNeedsRefresh = true
     } catch (failure) {
-      if (!disposed) error = `导入保存失败：${failure instanceof Error ? failure.message : String(failure)}`
+      if (!disposed) error = safeFailureSummary('import-save', failure)
     } finally {
       if (!disposed) {
         importBusy = false
@@ -951,6 +1005,8 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     if (mode !== 'import') return
     if (target?.dataset?.role !== 'import-text') return
     importText = target.value
+    // Any edit advances the generation so an in-flight preview for older input can never land.
+    previewGuard.bump()
     // Live re-preview is debounced by the person's typing; cheap enough to re-run on input settle.
     schedulePreview()
   }
@@ -1028,12 +1084,16 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       importSyntaxError = null
       importFileName = ''
       importTab = 'paste'
+      importBusy = false
+      previewGuard.bump()
       render()
     } else if (role === 'import-cancel') {
       // Cancel performs no write: drop the preview and return to the list untouched.
       mode = 'list'
       importPreview = null
       importSyntaxError = null
+      importBusy = false
+      previewGuard.bump()
       render()
     } else if (role === 'import-confirm') {
       void confirmImport()

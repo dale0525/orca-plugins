@@ -22,6 +22,7 @@ import {
   canConfirmImport,
   canDeleteProfile,
   createLatestGuard,
+  createPreviewGuard,
   describeSaveResult,
   diffCounts,
   effortDisabledReason,
@@ -31,6 +32,8 @@ import {
   parseImportJson,
   readImportFile,
   ruleHealth,
+  safeFailureSummary,
+  type PreviewGuardToken,
 } from '../src/ui/worker-routes-panel.ts'
 import { copyText } from '../src/ui/drawer.ts'
 import {
@@ -423,4 +426,87 @@ test('runtime sanitizers keep the mobile snapshot to three route fields and drop
   assert.deepEqual(Object.keys(safe.workerRouteHealth ?? {}).sort(), ['ruleCount', 'status', 'warningCount'])
   assert.equal(JSON.stringify(safe).includes('leak/model'), false)
   assert.equal(JSON.stringify(safe).includes('/srv/secret/route'), false)
+})
+
+test('user-visible failure summaries are fixed Chinese and never expose raw exception text, paths or stderr', () => {
+  const source = readFileSync(new URL('../src/ui/worker-routes-panel.ts', import.meta.url), 'utf8')
+  // No catch site interpolates the raw exception into user-visible state.
+  assert.equal(/failure\.message|String\(failure\)|instanceof Error/.test(source), false)
+  for (const stage of ['read', 'save', 'preview', 'import-save']) {
+    assert.ok(source.includes(`safeFailureSummary('${stage}', failure)`), `stage ${stage} routes through safeFailureSummary`)
+  }
+
+  const marker = 'SECRET_ROUTE_MARKER_9f3a'
+  const privatePath = '/srv/secret/route/worker-routes.json'
+  const failure = new Error(`${marker} at ${privatePath} stderr: ENOENT /Applications/Orca/private`)
+  const nonError = `${marker} ${privatePath} Command failed: cli stderr`
+  const stages = ['read', 'save', 'preview', 'import-save'] as const
+  for (const stage of stages) {
+    const fromError = safeFailureSummary(stage, failure)
+    const fromString = safeFailureSummary(stage, nonError)
+    assert.equal(fromError, fromString, 'raw failure shape never changes the summary')
+    assert.ok(
+      /^(读取 Worker 路由配置失败，请稍后重试。|保存失败，草稿已保留，请稍后重试。|预检失败，请稍后重试。|导入保存失败，请稍后重试。)$/.test(fromError),
+      'summary is a fixed whitelisted Chinese string',
+    )
+    for (const forbidden of [marker, '/srv/secret', privatePath, '/Applications', 'stderr', 'ENOENT', 'Command failed', 'Error']) {
+      assert.equal(fromError.includes(forbidden), false, `summary must not leak ${forbidden}`)
+    }
+  }
+  assert.equal(safeFailureSummary('read', failure), '读取 Worker 路由配置失败，请稍后重试。')
+  assert.equal(safeFailureSummary('save', failure), '保存失败，草稿已保留，请稍后重试。')
+  assert.equal(safeFailureSummary('preview', failure), '预检失败，请稍后重试。')
+  assert.equal(safeFailureSummary('import-save', failure), '导入保存失败，请稍后重试。')
+})
+
+test('import preview discards a late older response so the shown preview matches the current input', async () => {
+  const guard = createPreviewGuard()
+  const pending: Array<{ token: PreviewGuardToken; resolve: (value: string) => void }> = []
+  let currentInput = '{"default":{"agent":"alpha"}}'
+  let shown: string | null = null
+
+  const startPreview = (input: string): Promise<string> => {
+    currentInput = input
+    const token = guard.start(input)
+    return new Promise<string>((resolve) => {
+      pending.push({ token, resolve })
+    })
+  }
+  const commit = (token: PreviewGuardToken, value: string): void => {
+    if (guard.isCurrent(token, currentInput)) shown = value
+  }
+
+  const older = startPreview('{"default":{"agent":"alpha"}}')
+  const newerInput = '{"default":{"agent":"beta"}}'
+  // Typing advances the generation immediately, then the newer preview starts.
+  guard.bump()
+  const newer = startPreview(newerInput)
+
+  // Newer request completes first and is accepted (generation + input match).
+  pending[1].resolve('preview:beta')
+  commit(pending[1].token, await newer)
+  assert.equal(shown, 'preview:beta')
+
+  // Older request arrives late: stale generation and different input → discarded.
+  pending[0].resolve('preview:alpha')
+  commit(pending[0].token, await older)
+  assert.equal(shown, 'preview:beta')
+
+  // Even if the textarea is reverted to the older text, the stale generation still rejects it.
+  currentInput = '{"default":{"agent":"alpha"}}'
+  assert.equal(guard.isCurrent(pending[0].token, currentInput), false)
+})
+
+test('import preview wires generation + input binding into the panel', () => {
+  const source = readFileSync(new URL('../src/ui/worker-routes-panel.ts', import.meta.url), 'utf8')
+  const start = source.indexOf('async function runPreview(')
+  const end = source.indexOf('async function confirmImport(')
+  const runPreview = source.slice(start, end)
+  assert.match(runPreview, /const input = importText/)
+  assert.match(runPreview, /previewGuard\.start\(input\)/)
+  assert.match(runPreview, /previewGuard\.isCurrent\(token, importText\)/)
+  // The response is committed only after the guard check.
+  assert.ok(runPreview.indexOf('previewGuard.isCurrent(token, importText)') < runPreview.indexOf('importPreview = preview'))
+  // Input edits and open/cancel advance the generation.
+  assert.ok(source.includes('previewGuard.bump()'))
 })
