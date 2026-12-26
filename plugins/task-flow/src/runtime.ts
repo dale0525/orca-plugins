@@ -16,6 +16,7 @@ import {
   ensureBoardFile,
   PLUGIN_KEY,
   pluginDataDir,
+  userDataDir,
   sameFolderPath,
   type PathEnv,
 } from './board-file.ts'
@@ -77,6 +78,8 @@ import {
   normalizePathForCompare,
   REPORT_KIND_LABEL,
   REPORT_MARKER,
+  WORKER_ROUTES_FILE_NAME,
+  WORKER_ROUTES_REVISION_ABSENT,
   applyReportToBinding,
   snapshotSignature,
   type ReportKind,
@@ -208,6 +211,22 @@ import type {
   WatchdogProbeFailures,
   WatchdogView,
   WorkerTranscriptResponse,
+  WorkerRouteHealth,
+  WorkerRouteListResult,
+  WorkerRouteResolveInput,
+  WorkerRouteResolveResult,
+  WorkerRouteWarning,
+  WorkerRoutesProbeState,
+  RouteAgentView,
+  RouteModelView,
+  GetWorkerRoutesResult,
+  ListRouteAgentsResult,
+  ListRouteModelsInput,
+  ListRouteModelsResult,
+  PreviewWorkerRoutesInput,
+  PreviewWorkerRoutesResult,
+  SaveWorkerRoutesInput,
+  SaveWorkerRoutesResult,
 } from './protocol.ts'
 
 const STATUS_BAR_ID = 'task-flow-status'
@@ -380,6 +399,12 @@ export type RuntimeDeps = {
   workerRead?: (input: { dispatchId: string; limit: number }) => Promise<WorkerReadResult | null>
   /** Injected runner for the default `worker-read` probe (never hits the real CLI in unit tests). */
   workerReadExecFile?: ExecFileFn
+  /**
+   * Injected Worker-route probe+service pair (B + C). Production never sets this and loads
+   * `worker-routes-probe.ts` / `worker-routes-service.ts` on demand; a unit test injects a fake
+   * so D's wiring can be proven before A/B/C land.
+   */
+  workerRoutes?: WorkerRoutesRuntimeLike
 }
 
 /**
@@ -4316,6 +4341,253 @@ export function normalizeProjectId(value: string | null | undefined): string | n
   return trimmed
 }
 
+/* --- Worker 集中路由运行时接线（D, #51） ----------------------------------------------------
+ * A/B/C 尚未落地时一律注入 `deps.workerRoutes` 做定向验证；生产环境按需动态加载真实模块。
+ * 本段只承担 D 的职责：把 C 的服务与 B 的探针收敛成一个网关，供五个桌面 RPC、两只只读 MCP
+ * 回调与手机三字段摘要共用，并保证探针/读取异常不阻塞看板、手机只见三字段。
+ */
+
+/** B 探针实例的最小结构（同 `worker-routes-probe.ts` 的 `createWorkerRoutesProbe(cli)`）。 */
+export type WorkerRoutesProbeLike = {
+  listInstalledAgents(refresh?: boolean): Promise<{
+    agents: RouteAgentView[]
+    probe: WorkerRoutesProbeState
+    defaultAgent?: string
+  }>
+  listAgentModels(input: ListRouteModelsInput): Promise<{
+    models: RouteModelView[]
+    probe: WorkerRoutesProbeState
+  }>
+}
+
+/** C 服务实例的最小结构（同 `worker-routes-service.ts` 的 `createWorkerRoutesService({path,probe})`）。 */
+export type WorkerRoutesServiceLike = {
+  resolveWorkerRoute(input: WorkerRouteResolveInput, ctx?: { worktree?: string }): Promise<WorkerRouteResolveResult>
+  listWorkerRoutes(ctx?: { worktree?: string }): Promise<WorkerRouteListResult>
+  getWorkerRoutes(input?: Record<string, never> | undefined): Promise<GetWorkerRoutesResult>
+  previewWorkerRoutes(input: PreviewWorkerRoutesInput): Promise<PreviewWorkerRoutesResult>
+  saveWorkerRoutes(input: SaveWorkerRoutesInput): Promise<SaveWorkerRoutesResult>
+  health(): Promise<WorkerRouteHealth>
+  /** Optional: drop any cached verification result so the next health read re-verifies fresh. */
+  invalidateHealth?(): void
+}
+
+export type WorkerRoutesRuntimeLike = { probe: WorkerRoutesProbeLike; service: WorkerRoutesServiceLike }
+
+/** D 暴露给 runtime 的唯一网关：五个桌面 RPC + 两只只读 MCP 回调 + 手机摘要都走它。 */
+export type WorkerRoutesGateway = {
+  /** 预热一次；A/B/C 不可用时返回 null（绝不抛）。 */
+  ready(): Promise<WorkerRoutesRuntimeLike | null>
+  health(): Promise<WorkerRouteHealth>
+  resolveWorkerRoute(input: WorkerRouteResolveInput): Promise<WorkerRouteResolveResult>
+  listWorkerRoutes(ctx?: { worktree?: string }): Promise<WorkerRouteListResult>
+  getWorkerRoutes(input?: Record<string, never> | undefined): Promise<GetWorkerRoutesResult>
+  listRouteAgents(input?: { refresh?: boolean }): Promise<ListRouteAgentsResult>
+  listRouteModels(input: ListRouteModelsInput): Promise<ListRouteModelsResult>
+  previewWorkerRoutes(input: PreviewWorkerRoutesInput): Promise<PreviewWorkerRoutesResult>
+  saveWorkerRoutes(input: SaveWorkerRoutesInput): Promise<SaveWorkerRoutesResult>
+  /** 丢弃已缓存的探针/服务实例（切换 orca CLI 路径后必须重建，避免旧探针缓存继续生效）。 */
+  reset(): void
+  /** 手动刷新后调用 C 的可选失效钩子，令下一次健康摘要重新核验而不是永久沿用。 */
+  invalidateHealth(): void
+}
+
+/** 探针/服务不可用时的手机摘要：恒为合法三字段，绝不携带任何原始错误或路径。 */
+const EMPTY_WORKER_ROUTE_HEALTH: WorkerRouteHealth = { ruleCount: 0, status: 'error', warningCount: 0 }
+const WORKER_ROUTE_UNAVAILABLE_WARNING: WorkerRouteWarning = {
+  code: 'no_trusted_agent',
+  message: 'Worker 路由服务暂不可用',
+}
+const EMPTY_PROBE_STATE: WorkerRoutesProbeState = { source: 'none', stale: true, error: 'unknown' }
+
+/** 只放行手机三字段白名单：任何多余字段（模型 / 路径 / profile / 探针原文）在这里被丢弃。 */
+export function sanitizeWorkerRouteHealth(value: unknown): WorkerRouteHealth | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  const ruleCount =
+    typeof record.ruleCount === 'number' && Number.isFinite(record.ruleCount)
+      ? Math.max(0, Math.floor(record.ruleCount))
+      : null
+  const warningCount =
+    typeof record.warningCount === 'number' && Number.isFinite(record.warningCount)
+      ? Math.max(0, Math.floor(record.warningCount))
+      : null
+  const status = record.status
+  if (ruleCount === null || warningCount === null) return null
+  if (status !== 'ok' && status !== 'warning' && status !== 'error') return null
+  return { ruleCount, status, warningCount }
+}
+
+/**
+ * LAN 手机响应白名单：整份快照不得携带原始告警 / CLI 错误 / 本机路径 / 路由原文。
+ * 路由探针的原始失败会经共享 `warnings` 旁路进入快照，所以这里彻底清空 `warnings` 与 `cliError`，
+ * 并抹去 settings 里的本机路径 / 命令（手机只依赖 orchestratorBot）；`workerRouteHealth` 严格三字段。
+ */
+/**
+ * LAN 手机响应：**只做定向脱敏**，保留现有看板诊断 API 与安全状态。
+ * - `warnings` / `cliError` 只剔除会泄露本机路径、原始 CLI 错误文本的项，普通中文诊断原样保留；
+ * - 路由探针本已有封闭错误码，不会落入原始诊断，��因此无需清空全部告警；
+ * - `workerRouteHealth` 严格三字段（防路由泄露），其余既有 `settings` 字段不改。
+ */
+function isSensitiveCliDiagnostic(text: string): boolean {
+  if (leaksInternalPathOrCommand(text)) return true
+  // Raw CLI failure warnings come from `runJson`'s `<english label> 失败：<stderr>`; a Chinese-only
+  // board hint (e.g.「设置里的编排 Bot…不在…」) never matches this, so normal diagnostics survive.
+  if (/[A-Za-z][A-Za-z0-9 ._\/-]*\s*失败：/.test(text)) return true
+  return /\b(stderr|ENOENT|EACCES|EPERM|ETIMEDOUT|Command failed|no such file|not recognized)\b/i.test(text) ||
+    /不是内部或外部命令/.test(text)
+}
+
+export function sanitizeSnapshotForLan(snapshot: Snapshot, health?: WorkerRouteHealth | null): Snapshot {
+  const safeHealth = sanitizeWorkerRouteHealth(health) ?? EMPTY_WORKER_ROUTE_HEALTH
+  // Keep normal board diagnostics; only drop entries carrying a raw CLI error / internal path.
+  const warnings = snapshot.warnings.filter((warning) => !isSensitiveCliDiagnostic(warning))
+  // Redact a raw CLI error detail to a safe status instead of blanking the whole field.
+  const cliError =
+    snapshot.cliError !== null && isSensitiveCliDiagnostic(snapshot.cliError)
+      ? 'orca CLI 暂不可用'
+      : snapshot.cliError
+  return { ...snapshot, warnings, cliError, workerRouteHealth: safeHealth }
+}
+
+/** 有限等待：探针/服务卡住时必回退到已知值，绝不拖慢看板或轮询。 */
+async function withWorkerRoutesTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms)
+  })
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+export function createWorkerRoutesGateway(deps: {
+  load: () => Promise<WorkerRoutesRuntimeLike | null>
+  /** 单次摘要读取的上限；超时后用上一次已知的三字段值。 */
+  healthTimeoutMs?: number
+}): WorkerRoutesGateway {
+  let loaded: Promise<WorkerRoutesRuntimeLike | null> | null = null
+  let lastHealth: WorkerRouteHealth = EMPTY_WORKER_ROUTE_HEALTH
+  const healthTimeoutMs = deps.healthTimeoutMs ?? 250
+
+  const ready = async (): Promise<WorkerRoutesRuntimeLike | null> => {
+    if (!loaded) loaded = deps.load().catch(() => null)
+    return loaded
+  }
+
+  const reset = (): void => {
+    // Drop the memoized probe/service so the next read rebuilds them against the current CLI path;
+    // a stale probe kept the old `getCli()` binding and its per-agent/workspace cache forever.
+    loaded = null
+    lastHealth = EMPTY_WORKER_ROUTE_HEALTH
+  }
+
+  const invalidateHealth = (): void => {
+    // A manual refresh must not keep a forever-fresh-looking summary: hand the invalidation to C.
+    if (!loaded) return
+    void loaded.then((runtime) => runtime?.service.invalidateHealth?.()).catch(() => undefined)
+  }
+
+  const health = async (): Promise<WorkerRouteHealth> => {
+    const runtime = await ready()
+    if (!runtime) return lastHealth
+    const raw = await withWorkerRoutesTimeout(
+      Promise.resolve().then(() => runtime.service.health()),
+      healthTimeoutMs,
+      null,
+    ).catch(() => null)
+    const sanitized = sanitizeWorkerRouteHealth(raw)
+    if (sanitized) lastHealth = sanitized
+    return lastHealth
+  }
+
+  return {
+    ready,
+    health,
+    reset,
+    invalidateHealth,
+    async resolveWorkerRoute(input) {
+      const runtime = await ready()
+      if (!runtime) {
+        return {
+          ok: false,
+          profile: input?.profile ?? '',
+          resolvedFrom: '',
+          cliArgs: [],
+          warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING],
+        }
+      }
+      return runtime.service.resolveWorkerRoute({ profile: input.profile })
+    },
+    async listWorkerRoutes(ctx) {
+      const runtime = await ready()
+      if (!runtime) {
+        return { ok: false, routes: [], revision: WORKER_ROUTES_REVISION_ABSENT, warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING] }
+      }
+      return runtime.service.listWorkerRoutes(ctx)
+    },
+    async getWorkerRoutes(input) {
+      const runtime = await ready()
+      if (!runtime) {
+        return {
+          ok: false,
+          revision: WORKER_ROUTES_REVISION_ABSENT,
+          source: 'virtual-default',
+          warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING],
+        }
+      }
+      return runtime.service.getWorkerRoutes(input)
+    },
+    async listRouteAgents(input) {
+      const runtime = await ready()
+      if (!runtime) return { ok: false, agents: [], probe: EMPTY_PROBE_STATE }
+      const result = await runtime.probe.listInstalledAgents(input?.refresh === true)
+      // A successful manual refresh drops any cached health verification so the summary re-checks. Done
+      // AFTER the probe so an in-flight old result can never overwrite the freshly refreshed summary.
+      if (input?.refresh === true) runtime.service.invalidateHealth?.()
+      return { ok: true, agents: Array.isArray(result.agents) ? result.agents : [], probe: result.probe }
+    },
+    async listRouteModels(input) {
+      const runtime = await ready()
+      if (!runtime) return { ok: false, agent: input.agent, models: [], probe: EMPTY_PROBE_STATE }
+      const result = await runtime.probe.listAgentModels({
+        agent: input.agent,
+        ...(input.worktree ? { worktree: input.worktree } : {}),
+        ...(input.refresh === true ? { refresh: true } : {}),
+      })
+      // A successful manual model refresh must invalidate the recorded health summary too (the model
+      // that was warning may now be available); done AFTER the probe so no stale in-flight result wins.
+      if (input.refresh === true) runtime.service.invalidateHealth?.()
+      return {
+        ok: true,
+        agent: input.agent,
+        models: Array.isArray(result.models) ? result.models : [],
+        probe: result.probe,
+      }
+    },
+    async previewWorkerRoutes(input) {
+      const runtime = await ready()
+      if (!runtime) {
+        return {
+          ok: false,
+          revision: WORKER_ROUTES_REVISION_ABSENT,
+          diff: { added: [], modified: [], removed: [] },
+          checks: [],
+          issues: [],
+        }
+      }
+      return runtime.service.previewWorkerRoutes(input)
+    },
+    async saveWorkerRoutes(input) {
+      const runtime = await ready()
+      if (!runtime) return { ok: false, message: 'Worker 路由服务暂不可用' }
+      return runtime.service.saveWorkerRoutes(input)
+    },
+  }
+}
+
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
   const now = deps.now ?? (() => Date.now())
   const decide = deps.decide ?? decidePromptHook
@@ -4387,6 +4659,50 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           : envelope
       return parseWorkerReadPayload(payload)
     })
+
+  // Worker 集中路由：A/B/C 未落地时走 deps.workerRoutes 注入；生产按需动态加载真实模块。
+  // 加载失败只记固定安全码，绝不把原始异常（可含本机路径）写进日志或告警。
+  const workerRoutesGateway = createWorkerRoutesGateway({
+    load: async () => {
+      if (deps.workerRoutes) return deps.workerRoutes
+      try {
+        const [probeModule, serviceModule] = await Promise.all([
+          import('./worker-routes-probe.ts'),
+          import('./worker-routes-service.ts'),
+        ])
+        const probe = probeModule.createWorkerRoutesProbe(getCli())
+        const service = serviceModule.createWorkerRoutesService({
+          path: join(pluginDataDir(env, deps.platform), WORKER_ROUTES_FILE_NAME),
+          probe,
+          // Trusted host userData root; C passes it to A's read/write options so A can verify every
+          // path segment (plugins-data, plugin dir, file, lock) stays under this anchor.
+          dataDir: userDataDir(env, deps.platform),
+        } as never)
+        return { probe, service }
+      } catch {
+        // Closed, path-free diagnostic: never echo the loader error (it can carry absolute paths).
+        orca.log('task-flow: Worker 路由服务暂不可用（模块未就绪）')
+        return null
+      }
+    },
+  })
+  /** 手机三字段摘要的已知值；只有手机读取路径刷新它，看板热路径不等待探测。 */
+  let lastWorkerRouteHealth: WorkerRouteHealth = EMPTY_WORKER_ROUTE_HEALTH
+  const refreshWorkerRouteHealth = async (): Promise<WorkerRouteHealth> => {
+    lastWorkerRouteHealth = await workerRoutesGateway.health()
+    return lastWorkerRouteHealth
+  }
+  /**
+   * 手机 `/api/snapshot` 专用：叠加即时三字段摘要并抹去一切原始诊断。
+   * 只在手机 HTTP 路径调用；桌面看板读路径仍走 currentSnapshot()（零额外 await）。
+   */
+  const mobileSnapshot = async (
+    input: { selectedChatId?: string; refresh?: boolean } | undefined,
+  ): Promise<Snapshot> => {
+    const snapshot = (await invoke('taskflow.getSnapshot', input as never)) as Snapshot
+    const health = await refreshWorkerRouteHealth()
+    return sanitizeSnapshotForLan(snapshot, health)
+  }
 
   /** GitHub repos discovered from `orca repo list` (cached like the project picker). */
   let githubRepoCache: { at: number; repos: string[] } | null = null
@@ -5670,6 +5986,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       statusBar: graph.statusBar,
       watchdog: watchdogNowView(),
       mobileWeb: mobileWebView(),
+      workerRouteHealth: lastWorkerRouteHealth,
       warnings: snapshotWarnings(),
     })
   }
@@ -7076,6 +7393,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       gitProbeFreshAt.clear()
       gitProbeAt.clear()
       githubRepoCache = null
+      // 探针绑定了旧的 getCli()；切换 CLI 路径后必须重建探针并清掉它的 Agent/模型缓存。
+      workerRoutesGateway.reset()
     }
   }
 
@@ -7155,6 +7474,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       statusBar: { needsConfirm: 0, blocked: 0 },
       watchdog: watchdogNowView(),
       mobileWeb: mobileWebView(),
+      workerRouteHealth: lastWorkerRouteHealth,
       warnings: snapshotWarnings(),
     }
   }
@@ -8160,6 +8480,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           message: classified.reasonText,
         }
       })
+    },
+    async resolveWorkerRoute(input: WorkerRouteResolveInput): Promise<ToolResult> {
+      try {
+        return (await workerRoutesGateway.resolveWorkerRoute({ profile: String(input?.profile ?? '') })) as unknown as ToolResult
+      } catch {
+        // Closed, path-free failure: the MCP layer must never echo a raw exception message.
+        return { ok: false, error: 'Worker 路由查询失败' }
+      }
+    },
+    async listWorkerRoutes(): Promise<ToolResult> {
+      try {
+        return (await workerRoutesGateway.listWorkerRoutes()) as unknown as ToolResult
+      } catch {
+        return { ok: false, error: 'Worker 路由查询失败' }
+      }
     },
   }
 
@@ -10131,7 +10466,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   const mobileWebHandlers = (): MobileWebHandlers => ({
-    getSnapshot: (input) => invoke('taskflow.getSnapshot', input),
+    getSnapshot: (input) => mobileSnapshot(input),
     heartbeat: () => invoke('taskflow.heartbeat', undefined),
     getAvatar: (input) => invoke('taskflow.getAvatar', input),
     getAvatarBytes: (input) => avatarBytesFor(input.botId, input.ifNoneMatch, input.fingerprint),
@@ -10306,6 +10641,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     orca.commands.register('taskFlow.refresh', async () => {
       // A person's manual refresh is one of the few places that re-probes Git.
       const snapshot = await refresh(true)
+      // A manual refresh also invalidates the route-health verification cache (fire-and-forget).
+      void workerRoutesGateway.invalidateHealth()
       return snapshot
         ? `已刷新：待确认 ${snapshot.statusBar.needsConfirm} · 阻塞 ${snapshot.statusBar.blocked}`
         : '刷新失败，请查看 orca plugin logs'
@@ -10320,6 +10657,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       await refresh(false, { bypassGap: true })
     }
     if (input?.refresh) await refresh(true)
+    if (input?.refresh) void workerRoutesGateway.invalidateHealth()
     return currentSnapshot()
   }))
 
@@ -10354,6 +10692,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     getNeedsYouContextService(input)))
   // needs-you 拍板 submit, sharing the mobile CAS/idempotency semantics.
   handle('taskflow.answerNeedsYou', (async (input: AnswerNeedsYouRequest) => answerNeedsYouDesktop(input)))
+
+  // --- Worker 集中路由：五个桌面回环 RPC（仅桌面面板可达；手机 HTTP 无对应写路由） ---
+  handle('taskflow.getWorkerRoutes', (async () => workerRoutesGateway.getWorkerRoutes()))
+  handle('taskflow.listRouteAgents', (async (input: { refresh?: boolean } | undefined) =>
+    workerRoutesGateway.listRouteAgents(input)))
+  handle('taskflow.listRouteModels', (async (input: ListRouteModelsInput) =>
+    workerRoutesGateway.listRouteModels(input)))
+  handle('taskflow.previewWorkerRoutes', (async (input: PreviewWorkerRoutesInput) =>
+    workerRoutesGateway.previewWorkerRoutes(input)))
+  handle('taskflow.saveWorkerRoutes', (async (input: SaveWorkerRoutesInput) =>
+    workerRoutesGateway.saveWorkerRoutes(input)))
 
   handle('taskflow.selectChat', (async (input: { chatId: string | null }) => {
     lastBoardRequestAt = now()

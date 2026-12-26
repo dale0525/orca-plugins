@@ -1014,6 +1014,11 @@ export type Snapshot = {
   watchdog: WatchdogView
   /** The mobile web board listener state, recomputed addresses included (<1KB). */
   mobileWeb: MobileWebView
+  /**
+   * 手机 `/api/snapshot` 追加的 Worker 路由健康摘要：严格三字段白名单（无路径 / profile / 模型 /
+   * 探针原文）。见 {@link WorkerRouteHealth}。冷启动无配置时也恒有值（3 个 0 / `ok`）。
+   */
+  workerRouteHealth?: WorkerRouteHealth
   warnings: string[]
 }
 
@@ -1708,6 +1713,31 @@ declare module 'orca' {
       input: AnswerNeedsYouRequest
       output: AnswerNeedsYouResponse
     }
+    /** Worker 集中路由：读取当前正本与 revision（桌面回环专用）。 */
+    'taskflow.getWorkerRoutes': {
+      input: Record<string, never> | undefined
+      output: GetWorkerRoutesResult
+    }
+    /** Worker 集中路由：查询本机已安装 Agent（含探测来源/新鲜度）。 */
+    'taskflow.listRouteAgents': {
+      input: { refresh?: boolean } | undefined
+      output: ListRouteAgentsResult
+    }
+    /** Worker 集中路由：查询某 Agent 的模型与真实 efforts（按工作区可隔离）。 */
+    'taskflow.listRouteModels': {
+      input: ListRouteModelsInput
+      output: ListRouteModelsResult
+    }
+    /** Worker 集中路由：导入/保存前 dry-run 预检（diff + 逐条本机校验，不写盘）。 */
+    'taskflow.previewWorkerRoutes': {
+      input: PreviewWorkerRoutesInput
+      output: PreviewWorkerRoutesResult
+    }
+    /** Worker 集中路由：带 expectedRevision 的原子保存（冲突返回 409 语义并保留草稿）。 */
+    'taskflow.saveWorkerRoutes': {
+      input: SaveWorkerRoutesInput
+      output: SaveWorkerRoutesResult
+    }
   }
 
   interface PluginPanelEvents {
@@ -1980,4 +2010,496 @@ export type CloseRefusalCategory =
   | 'safety'
   | 'manual'
   | 'unknown'
+
+/* --- T0 Worker 集中路由共享契约（#51，Wave 1 前置票） -------------------------------------
+ * 本段是 Worker 集中式动态模型路由的**唯一**正本契约。后续分片只引用这里的类型与纯函数，不得另起
+ * 一套：
+ * - A `plugins/task-flow/src/worker-routes-file.ts`     文件解析 / 文件锁 / revision / 原子写
+ * - B `plugins/task-flow/src/worker-routes-probe.ts`    `orca agent installed` / `orca agent models` 探针
+ * - C `plugins/task-flow/src/worker-routes-service.ts`  只读解析服务；两只只读工具接线进 `mcp.ts`
+ * - D `runtime.ts`                                       五个桌面 RPC 与 `snapshot` 手机三字段接线
+ * 各模块的函数签名作为内部接缝在 T0 报告中列明，避免把实现提前写进契约模块。
+ */
+
+/** worker-routes.json 的唯一 schema 版本；高于此版本视为未知版本，只读保护、禁止写入。 */
+export const WORKER_ROUTES_SCHEMA_VERSION = 1
+
+/** 本机正本文件名；固定放在 `<userData>/plugins-data/<pluginKey>/` 下，严格与 storage.json 隔离。 */
+export const WORKER_ROUTES_FILE_NAME = 'worker-routes.json'
+/** 同目录独占锁文件名（`worker-routes.json.lock`，以 `wx` 独占创建）。 */
+export const WORKER_ROUTES_LOCK_FILE_NAME = 'worker-routes.json.lock'
+/** 远端同步仓内的固定相对路径（只同步该文档本身，绝不含 storage.json / 看板会话）。 */
+export const WORKER_ROUTES_SYNC_RELATIVE_PATH = 'task-flow/worker-routes.json'
+
+/** 单条语义路由规则：`agent` 必填，`model` / `effort` 可选；`effort` 仅在 `model` 存在时合法。 */
+export type WorkerRouteProfile = {
+  agent: string
+  /** 允许含斜杠的合法模型 ID（如 `provider/group/model`），原样保留。 */
+  model?: string
+  /** 严格依赖 `model`；`model` 留空时规范为省略。 */
+  effort?: string
+}
+
+/** worker-routes.json 的 v1 文档；`profiles` 恰含一条 `default`，其余 profile 按键精确匹配。 */
+export type WorkerRoutesDocument = {
+  schemaVersion: typeof WORKER_ROUTES_SCHEMA_VERSION
+  profiles: Record<string, WorkerRouteProfile>
+}
+
+/**
+ * v1 合成样例（公开仓库唯一允许的示例值，全部为中性的假值，绝非真实私人代理 / 模型 / 业务
+ * Profile）。规范字节即 {@link WORKER_ROUTES_V1_EXAMPLE_JSON}，其 SHA-256 见
+ * {@link WORKER_ROUTES_V1_EXAMPLE_REVISION}，供 task-flow 与 bot-sync 做同一份兼容测试。
+ */
+export const WORKER_ROUTES_V1_EXAMPLE: WorkerRoutesDocument = {
+  schemaVersion: 1,
+  profiles: {
+    default: { agent: 'example' },
+    review: { agent: 'example', model: 'provider/model', effort: 'high' },
+  },
+}
+
+/** 规范 JSON 文本（紧凑、键序稳定）；跨插件兼容测试与锁内比对都以它为准绳字节。 */
+export const WORKER_ROUTES_V1_EXAMPLE_JSON = JSON.stringify(WORKER_ROUTES_V1_EXAMPLE)
+
+/**
+ * `read` 返回的 `revision` 是原文件**精确字节**的小写十六进制 SHA-256（64 位）。文件缺失时用
+ * 独立标记 {@link WORKER_ROUTES_REVISION_ABSENT}，绝不与任何真实摘要混淆。
+ */
+export const WORKER_ROUTES_REVISION_ABSENT = 'absent'
+
+/** {@link WORKER_ROUTES_V1_EXAMPLE_JSON} 的规范 SHA-256（冻结的跨插件兼容向量）。 */
+export const WORKER_ROUTES_V1_EXAMPLE_REVISION =
+  '51ed7fb39958423b7cee8067f582fc031f786d20a58e6ad6bc1a0250196fc25b'
+
+export type WorkerRoutesRevision = string
+
+/** 是否为本机「文件缺失」这一独立 revision 标记（区别于任意真实摘要）。 */
+export function isAbsentWorkerRoutesRevision(revision: string): boolean {
+  return revision === WORKER_ROUTES_REVISION_ABSENT
+}
+
+/** 锁的有限等待与轮询上限：超时即失败，绝不无限自旋。 */
+export const WORKER_ROUTES_LOCK_WAIT_MS = 2000
+export const WORKER_ROUTES_LOCK_RETRY_MS = 25
+
+/**
+ * `worker-routes.json.lock` 的锁记录（以 `wx` 独占创建时写入的 JSON）。`pid` + `host` 定位唯一
+ * 持有者，`token` 防止 pid 复用误判；只有**同机**且记录的 pid 已确认退出时才允许回收陈锁。
+ */
+export type WorkerRoutesLockRecord = {
+  pid: number
+  host: string
+  token: string
+  acquiredAt: number
+  /** 持有方用途，仅用于诊断，不参与安全判定。 */
+  actor?: 'desktop' | 'import' | 'sync' | 'mcp'
+}
+
+/** 校验一个已解析的锁记录结构合法（字段齐全、类型正确）。 */
+export function isWorkerRoutesLockRecord(value: unknown): value is WorkerRoutesLockRecord {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.pid === 'number' &&
+    Number.isInteger(record.pid) &&
+    record.pid > 0 &&
+    typeof record.host === 'string' &&
+    record.host.length > 0 &&
+    typeof record.token === 'string' &&
+    record.token.length > 0 &&
+    typeof record.acquiredAt === 'number' &&
+    Number.isFinite(record.acquiredAt)
+  )
+}
+
+/**
+ * 陈锁能否安全回收：**只有**同机且记录的 pid 已确认退出时为 true。跨机锁、活着的 pid、结构非法
+ * 的记录一律不可回收（宁可有限等待后失败，也不抢别人正在写的锁）。
+ */
+export function canReclaimWorkerRoutesLock(
+  record: WorkerRoutesLockRecord | null | undefined,
+  context: { host: string; isPidAlive: (pid: number) => boolean },
+): boolean {
+  if (!record || !isWorkerRoutesLockRecord(record)) return false
+  if (record.host !== context.host) return false
+  return context.isPidAlive(record.pid) === false
+}
+
+/** 并发 / 容错测试向量：task-flow 与 bot-sync 必须逐条通过同一组场景，保证跨机兼容。 */
+export type WorkerRoutesConcurrencyOutcome =
+  | 'one_writer_wins_other_conflict'
+  | 'stale_lock_not_reclaimed_while_alive'
+  | 'stale_lock_reclaimed_after_holder_dead'
+  | 'same_mtime_replace_visible_next_read'
+  | 'write_failure_cleans_temp_and_lock'
+  | 'corrupt_preserved_fallback_warns'
+  | 'unsupported_version_readonly'
+  | 'old_draft_rejected'
+
+export type WorkerRoutesConcurrencyVector = {
+  id: string
+  outcome: WorkerRoutesConcurrencyOutcome
+  description: string
+}
+
+export const WORKER_ROUTES_CONCURRENCY_VECTORS: readonly WorkerRoutesConcurrencyVector[] = [
+  {
+    id: 'concurrent-save-same-revision',
+    outcome: 'one_writer_wins_other_conflict',
+    description: '两个写方基于同一 expectedRevision 保存，仅先拿锁者成功，后到者 revision_mismatch 并保留草稿。',
+  },
+  {
+    id: 'lock-held-by-live-holder',
+    outcome: 'stale_lock_not_reclaimed_while_alive',
+    description: '同机 pid 仍存活时不得回收其锁，有限等待后失败。',
+  },
+  {
+    id: 'lock-from-dead-holder',
+    outcome: 'stale_lock_reclaimed_after_holder_dead',
+    description: '同机记录的 pid 已确认退出后方可回收陈锁并继续写。',
+  },
+  {
+    id: 'hot-reload-same-mtime',
+    outcome: 'same_mtime_replace_visible_next_read',
+    description: '外部在相同 mtime 下替换内容，下一次查询 / 摘要按内容版本立即感知。',
+  },
+  {
+    id: 'write-failure-cleanup',
+    outcome: 'write_failure_cleans_temp_and_lock',
+    description: '临时文件写入 / rename 失败时清理自有临时文件与锁，不残留脏锁。',
+  },
+  {
+    id: 'corrupt-file',
+    outcome: 'corrupt_preserved_fallback_warns',
+    description: '文件损坏时保留原件，用最近有效内存副本（无则本机默认）并带告警。',
+  },
+  {
+    id: 'unsupported-version',
+    outcome: 'unsupported_version_readonly',
+    description: 'schemaVersion 高于支持版本时保留原件且禁止写入。',
+  },
+  {
+    id: 'old-draft',
+    outcome: 'old_draft_rejected',
+    description: '陈旧的导入 / 保存草稿因 expectedRevision 不符被拒写，不静默覆盖新配置。',
+  },
+] as const
+
+/** 一条模型思考强度：真实 `efforts[].value`。`effortsKnown:false` 时列表为空且不得臆造档位。 */
+export type RouteEffortOption = { value: string; label?: string }
+
+/** 一个模型能力视图（本机探针或缓存）。 */
+export type RouteModelView = {
+  id: string
+  name?: string
+  efforts: RouteEffortOption[]
+  effortsKnown: boolean
+  isDefault?: boolean
+}
+
+/** 一个已安装 Agent 的视图。 */
+export type RouteAgentView = {
+  id: string
+  name?: string
+  installed: boolean
+  isDefault?: boolean
+}
+
+/** 探针来源与新鲜度：失败沿用缓存并标记未验证，绝不据此删规则。 */
+export type WorkerRoutesProbeSource = 'live' | 'cache' | 'none'
+export type WorkerRoutesProbeError = 'timeout' | 'cli_missing' | 'parse_error' | 'unknown'
+export type WorkerRoutesProbeState = {
+  source: WorkerRoutesProbeSource
+  /** 上次实探失败 / 超时、当前为可能过期的缓存时为 true（前端标「未验证」）。 */
+  stale: boolean
+  /** Codex 等工作区敏感 Agent 为 true：缓存按工作区隔离，不因单工作区不可见就删全局规则。 */
+  modelsDifferByWorkspace?: boolean
+  /** 实际探测使用的工作区选择器；工作区未知时省略并标记范围局限。 */
+  worktree?: string
+  probedAt?: number
+  error?: WorkerRoutesProbeError
+}
+
+/** 查询降级告警码：全部渲染为纯中文，不含路径 / 模型原文 / 原始探针错误。 */
+export type WorkerRouteWarningCode =
+  | 'profile_fallback_default'
+  | 'default_fallback_local_agent'
+  | 'agent_uninstalled'
+  | 'model_unavailable'
+  | 'effort_omitted'
+  | 'probe_stale'
+  | 'no_trusted_agent'
+  | 'corrupt_fallback'
+  | 'unsupported_version'
+  | 'invalid_profile'
+export type WorkerRouteWarning = { code: WorkerRouteWarningCode; message: string }
+
+/** 第三级兜底：无有效 default 时用「已确认本机默认 Agent」构造的虚拟结果，绝不落盘。 */
+export const WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT = '__local_default_agent__'
+
+/**
+ * `taskflow_resolve_worker_route(profile)` 的返回：扁平 `cliArgs`（白名单，防 shell 注入），
+ * 只读、不触发任何派发动作。
+ */
+export type WorkerRouteResolveResult = {
+  ok: boolean
+  /** 调用方请求的 profile 名（原样回显）。 */
+  profile: string
+  /** 精确 profile 名、`'default'`、或 {@link WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT}。 */
+  resolvedFrom: string
+  agent?: string
+  model?: string
+  effort?: string
+  /** 固定白名单扁平数组，例如 `['--agent=example','--model=provider/model','--effort=high']`。 */
+  cliArgs: string[]
+  warnings: WorkerRouteWarning[]
+}
+
+/** 一只只读 MCP 工具的输入。 */
+export type WorkerRouteResolveInput = { profile: string }
+
+/** 由已解析路由生成扁平 `cliArgs`：`effort` 仅在 `model` 存在时出现；每项都是不可再拆的单一 token。 */
+export function buildWorkerRouteCliArgs(route: { agent: string; model?: string; effort?: string }): string[] {
+  const args = [`--agent=${route.agent}`]
+  if (route.model) {
+    args.push(`--model=${route.model}`)
+    if (route.effort) args.push(`--effort=${route.effort}`)
+  }
+  return args
+}
+
+/** `taskflow_list_worker_routes` 的单条规则（含本机有效性与逐条问题）。 */
+export type WorkerRouteListItem = {
+  profile: string
+  agent: string
+  model?: string
+  effort?: string
+  /** 该规则在本机能否解析为可用 Agent / 模型（导入预检与 list 共用）。 */
+  valid: boolean
+  /**
+   * 本次核对是否由**新鲜**探测背书：过期缓存或探测失败时为 false（前端标「未验证」）。
+   * 保存必须拒绝任何 `valid:false` 或 `verified:false` 的规则，避免把未核实内容落盘。
+   */
+  verified?: boolean
+  issues?: WorkerRoutesValidationIssue[]
+}
+
+/** `taskflow_list_worker_routes` 的返回：全部规则、有效性及当前 revision。 */
+export type WorkerRouteListResult = {
+  ok: boolean
+  routes: WorkerRouteListItem[]
+  revision: WorkerRoutesRevision
+  warnings: WorkerRouteWarning[]
+}
+
+/** 导入预检与保存共用的逐条校验问题码（服务端唯一真源）。 */
+export type WorkerRoutesIssueCode =
+  | 'duplicate_key'
+  | 'empty_name'
+  | 'unknown_field'
+  | 'wrong_type'
+  | 'control_char'
+  | 'option_disguise'
+  | 'path'
+  | 'credential'
+  | 'effort_without_model'
+  | 'missing_default'
+  | 'multiple_default'
+  | 'unknown_version'
+
+export type WorkerRoutesValidationIssue = {
+  /** 相对定位，如 `profiles.review.effort`；不含本机路径。 */
+  path: string
+  code: WorkerRoutesIssueCode
+  message: string
+}
+
+export type WorkerRoutesValidationResult = {
+  ok: boolean
+  document?: WorkerRoutesDocument
+  issues: WorkerRoutesValidationIssue[]
+}
+
+/**
+ * profile 名上限：与 MCP `profile` 入参完全一致（含文档键），保证「精确命中」比较的就是同一个键。
+ * 超过此上限的键既不可能被查询命中，也会超出 MCP 入参限制，因此两侧统一拒绝。
+ */
+export const WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH = 128
+
+/** profile 名的封闭问题码（查询侧与预检共用，不携带任何值原文）。 */
+export type WorkerRouteProfileNameProblem =
+  | 'empty'
+  | 'edge_whitespace'
+  | 'too_long'
+  | 'control_char'
+  | 'option_disguise'
+  | 'path'
+  | 'credential'
+
+/** 只拦明确凭据前缀：不再用长度 / 熵启发式，避免把合法长模型 ID 误判为凭据。 */
+const WORKER_ROUTE_CREDENTIAL_PREFIXES: readonly RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\bBearer\s+[A-Za-z0-9._-]{16,}\b/i,
+]
+
+/**
+ * profile 名的唯一规则（同步纯函数）：首尾空白一律拒绝（否则永远无法与查询精确命中）、长度上限 128、
+ * 控制字符、选项伪装（`-` 开头或内部空白）、路径与明确凭据特征；合法模型式的字母数字与 `-_.:` 保留。
+ * 返回 `null` 表示合法。
+ */
+export function validateWorkerRouteProfileName(value: unknown): WorkerRouteProfileNameProblem | null {
+  if (typeof value !== 'string' || value.length === 0) return 'empty'
+  if (value !== value.trim()) return 'edge_whitespace'
+  if (value.length > WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH) return 'too_long'
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return 'control_char'
+  if (/\s/.test(value) || value.startsWith('-')) return 'option_disguise'
+  if (
+    value === '.' ||
+    value === '..' ||
+    value === '~' ||
+    value.startsWith('~/') ||
+    value.startsWith('~\\') ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.startsWith('/') ||
+    value.startsWith('\\') ||
+    /[\\/]/.test(value) ||
+    /(^|[\\/])\.\.([\\/]|$)/.test(value)
+  ) {
+    return 'path'
+  }
+  if (WORKER_ROUTE_CREDENTIAL_PREFIXES.some((pattern) => pattern.test(value))) return 'credential'
+  return null
+}
+
+/** 两只只读 MCP 工具名（冻结字面量，供 tools/list 与测试逐字断言）。 */
+export const WORKER_ROUTES_MCP_TOOL_NAMES = [
+  'taskflow_resolve_worker_route',
+  'taskflow_list_worker_routes',
+] as const
+
+/** 五个桌面回环专用 RPC 名（冻结字面量，供 runtime 接线与测试逐字断言）。 */
+export const WORKER_ROUTES_DESKTOP_RPCS = [
+  'taskflow.getWorkerRoutes',
+  'taskflow.listRouteAgents',
+  'taskflow.listRouteModels',
+  'taskflow.previewWorkerRoutes',
+  'taskflow.saveWorkerRoutes',
+] as const
+
+/** 预检差异：按 profile 名给出的新增 / 修改 / 删除。 */
+export type WorkerRoutesDiff = {
+  added: string[]
+  modified: string[]
+  removed: string[]
+}
+
+export type GetWorkerRoutesResult = {
+  ok: boolean
+  document?: WorkerRoutesDocument
+  revision: WorkerRoutesRevision
+  /** `file`: 读自正本；`virtual-default`: 冷启动无文件，按本机默认构造的未落盘视图。 */
+  source: 'file' | 'virtual-default'
+  warnings: WorkerRouteWarning[]
+}
+
+export type ListRouteAgentsResult = {
+  ok: boolean
+  agents: RouteAgentView[]
+  probe: WorkerRoutesProbeState
+}
+
+export type ListRouteModelsInput = { agent: string; worktree?: string; refresh?: boolean }
+
+export type ListRouteModelsResult = {
+  ok: boolean
+  agent: string
+  models: RouteModelView[]
+  probe: WorkerRoutesProbeState
+}
+
+export type PreviewWorkerRoutesInput = { document: unknown; expectedRevision?: WorkerRoutesRevision }
+
+export type PreviewWorkerRoutesResult = {
+  ok: boolean
+  /** 基准 revision；提交时的 `expectedRevision` / `previewRevision` 须与之一致。 */
+  revision: WorkerRoutesRevision
+  /**
+   * 预检绑定摘要（SHA-256）：摘要同时绑定**预检时的基准 revision** 与**完整规范内容**（按 profile 键排序的
+   * 条目数组，含 `__proto__` 之类的自有特殊键）。保存时必须原样回传为 `previewDigest` 并同时回传
+   * `previewRevision`，使得旧草稿不能靠改写版本字段或同步替换版本覆盖外部新版本。
+   */
+  digest?: string
+  diff: WorkerRoutesDiff
+  /** 逐条本机可用性核对（不写盘）。 */
+  checks: WorkerRouteListItem[]
+  issues: WorkerRoutesValidationIssue[]
+  /** 当前正本未通过完整校验（损坏 / 结构非法 / 未知高版本）时为 true：只读保护，禁止覆盖。 */
+  readOnly?: boolean
+  /** 逐条核对与原件降级的告警（封闭中文码，无值原文），前端直接展示。 */
+  warnings?: WorkerRouteWarning[]
+  /** 预检基准已过期（传入的 expectedRevision 与当前 revision 不符）等冲突原因。 */
+  conflict?: WorkerRoutesRevisionConflict
+}
+
+export type SaveWorkerRoutesInput = {
+  document: unknown
+  expectedRevision?: WorkerRoutesRevision
+  /** 预览绑定的 revision；提交须与 `expectedRevision` 一致，且参与摘要绑定（必填）。 */
+  previewRevision?: WorkerRoutesRevision
+  /** 预检返回的绑定摘要；提交须与预检内容及 `previewRevision` 完全一致（必填）。 */
+  previewDigest?: string
+}
+
+export type WorkerRoutesRevisionConflict = 'revision_mismatch' | 'unsupported_version' | 'corrupt_current'
+
+/** 保存被拒的封闭原因码：前端据此保留草稿并提示，不携带任何原始错误或路径。 */
+export type WorkerRoutesSaveRefusalCode =
+  | 'missing_revision'
+  | 'missing_preview'
+  | 'digest_mismatch'
+  | 'preview_stale'
+  | 'invalid_route'
+  | 'unverified_route'
+  | 'write_failed'
+
+export type SaveWorkerRoutesResult = {
+  ok: boolean
+  revision?: WorkerRoutesRevision
+  conflict?: WorkerRoutesRevisionConflict
+  /** 被拒的封闭原因码（与 conflict 互斥：先版本冲突，再内容 / 可用性拒绝）。 */
+  refusal?: WorkerRoutesSaveRefusalCode
+  issues?: WorkerRoutesValidationIssue[]
+  /** 导致拒绝的降级告警（封闭码 + 中文文案，无值原文）。 */
+  warnings?: WorkerRouteWarning[]
+  message?: string
+}
+
+/** 手机 `/api/snapshot` 仅允许的健康状态有限枚举。 */
+export const WORKER_ROUTE_HEALTH_STATUSES = ['ok', 'warning', 'error'] as const
+export type WorkerRouteHealthStatus = (typeof WORKER_ROUTE_HEALTH_STATUSES)[number]
+
+/** 手机唯一允许的三个字段：绝不含路径 / profile / 模型 ID / 原始探针错误。 */
+export type WorkerRouteHealth = {
+  ruleCount: number
+  status: WorkerRouteHealthStatus
+  warningCount: number
+}
+
+/** 由计数构造手机三字段摘要（白名单：只此三键，杜绝泄露）。 */
+export function buildWorkerRouteHealth(input: {
+  ruleCount: number
+  warningCount: number
+  ok: boolean
+}): WorkerRouteHealth {
+  const count = (value: number): number => (Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0)
+  const warningCount = count(input.warningCount)
+  const status: WorkerRouteHealthStatus = !input.ok ? 'error' : warningCount > 0 ? 'warning' : 'ok'
+  return { ruleCount: count(input.ruleCount), status, warningCount }
+}
 

@@ -354,6 +354,13 @@ function buildRoute(
   const queryLimitRaw = searchParams.get('limit')
   const queryLimit = queryLimitRaw === null ? undefined : parseLimit(queryLimitRaw, 50)
 
+  // Worker 路由配置只走桌面回环 RPC：这里绝不暴露任何手机 HTTP 写面。LAN 写请求直接 403
+  // （local_only），本机写请求也仅落到 404（无此端点），避免手机端新增任何配置写入通道。
+  if (pathname === '/api/worker-routes' || pathname.startsWith('/api/worker-routes/')) {
+    if (method !== 'GET' && method !== 'HEAD') assertLoopback()
+    return null
+  }
+
   if (pathname === '/api/health' && get === 'GET') {
     return {
       label: 'GET /api/health',
