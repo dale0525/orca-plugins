@@ -1,0 +1,77 @@
+{
+  "name": "task-flow-issue52-worker-routes-import-light",
+  "description": "#52 Worker 路由/巡检抽屉 R2 回归：#52 R2 桌面明色导入预检：差异行、删除行显示「将移除」、确认缺失阻断、明色探针。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/src/editor/index.html?theme=light&open=worker-routes&width=1440",
+  "steps": [
+    {
+      "name": "打开桌面 Worker 路由明色",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&open=worker-routes&width=1440",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待读取与探测完成",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "打开导入预检",
+      "action": "click",
+      "target": "[data-role=\"open-import\"]"
+    },
+    {
+      "name": "等待导入界面",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "粘贴含新增缺失与删除行的 JSON",
+      "action": "fill",
+      "target": "[data-role=\"import-text\"]",
+      "value": "{\n  \"schemaVersion\": 1,\n  \"profiles\": {\n    \"default\": {\n      \"agent\": \"codex\",\n      \"model\": \"gpt-5-codex\",\n      \"effort\": \"high\"\n    },\n    \"missing_route\": {\n      \"agent\": \"ghost\",\n      \"model\": \"ghost-model\"\n    }\n  }\n}"
+    },
+    {
+      "name": "等待预检完成",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "删除行显示将移除且缺失项标红阻断",
+      "action": "assert",
+      "expect": {
+        "text": "将移除"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "缺失项行内标红阻断说明可见",
+      "action": "assert",
+      "expect": {
+        "text": "本机未找到目标 Agent 或模型，无法导入"
+      }
+    },
+    {
+      "name": "确认导入按钮禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-confirm\"][disabled]"
+      }
+    },
+    {
+      "name": "明色导入预检探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

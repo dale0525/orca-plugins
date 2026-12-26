@@ -1,0 +1,70 @@
+{
+  "name": "task-flow-issue52-worker-routes-desktop-dark",
+  "description": "#52 Worker 路由/巡检抽屉 R2 回归：#52 R2 桌面暗色主配置：双行工具条不折行、default 置顶带锁、留空模型 effort 禁用+解释、暗色探针。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/src/editor/index.html?theme=dark&open=worker-routes&width=1440",
+  "steps": [
+    {
+      "name": "打开桌面 Worker 路由暗色主配置",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&open=worker-routes&width=1440",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待读取与探测完成",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "工具栏与双行按钮均可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"add-rule\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "探测状态可见",
+      "action": "assert",
+      "expect": {
+        "text": "已探测 3 个 Agent"
+      }
+    },
+    {
+      "name": "导入导出按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"open-import\"]"
+      }
+    },
+    {
+      "name": "default 置顶带不可删除保护",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-rule-index=\"0\"] .tf-wr-rule__lock"
+      }
+    },
+    {
+      "name": "留空模型时思考强度禁用并温和解释",
+      "action": "assert",
+      "expect": {
+        "text": "选择具体模型后可设置思考强度"
+      }
+    },
+    {
+      "name": "暗色主配置探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}
