@@ -2076,8 +2076,112 @@
     }
   }
 
+  // Synthetic Worker 路由 state for the #52 settings tab preview (preview-only, never shipped).
+  let workerRoutesRevision = 'preview-rev-1'
+  let workerRoutesDocument = {
+    schemaVersion: 1,
+    profiles: {
+      default: { agent: 'codex', model: 'gpt-5-codex', effort: 'medium' },
+      docs_writer: { agent: 'claude', model: 'claude-sonnet-4' },
+      legacy_qa: { agent: 'opencode' },
+    },
+  }
+  const workerRouteAgents = [
+    { id: 'codex', name: 'Codex' },
+    { id: 'claude', name: 'Claude Code' },
+    { id: 'opencode', name: 'OpenCode' },
+  ]
+  const workerRouteModels = {
+    codex: [
+      { id: 'gpt-5-codex', name: 'GPT-5 Codex', effortsKnown: true, efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+    ],
+    claude: [
+      { id: 'claude-sonnet-4', name: 'Claude Sonnet 4', effortsKnown: true, efforts: [{ value: 'low' }, { value: 'high' }] },
+    ],
+    opencode: [{ id: 'opencode-free', name: 'OpenCode Free', effortsKnown: false, efforts: [] }],
+  }
+  const clonePreviewJson = (value) => JSON.parse(JSON.stringify(value))
+  function workerRouteProbe() {
+    return { source: 'cli', stale: false }
+  }
+  function workerRouteChecks(document) {
+    const profiles = (document && document.profiles) || {}
+    return Object.keys(profiles).map((profile) => {
+      const rule = profiles[profile] || {}
+      const knownAgent = workerRouteAgents.some((agent) => agent.id === rule.agent)
+      const models = workerRouteModels[rule.agent] || []
+      const knownModel = !rule.model || models.some((model) => model.id === rule.model)
+      const valid = knownAgent && knownModel
+      return { profile, agent: rule.agent || '', ...(rule.model ? { model: rule.model } : {}), valid, verified: valid }
+    })
+  }
+  function workerRouteDiff(next, current) {
+    const nextProfiles = (next && next.profiles) || {}
+    const currentProfiles = (current && current.profiles) || {}
+    const added = []
+    const modified = []
+    const removed = []
+    for (const name of Object.keys(nextProfiles)) {
+      if (!Object.prototype.hasOwnProperty.call(currentProfiles, name)) added.push(name)
+      else if (JSON.stringify(nextProfiles[name]) !== JSON.stringify(currentProfiles[name])) modified.push(name)
+    }
+    for (const name of Object.keys(currentProfiles)) {
+      if (!Object.prototype.hasOwnProperty.call(nextProfiles, name)) removed.push(name)
+    }
+    return { added, modified, removed }
+  }
+  function workerRoutesPreview(document) {
+    const profiles = (document && document.profiles) || {}
+    const issues = []
+    if (!profiles.default) issues.push({ path: 'profiles', code: 'missing_default', message: '必须恰有一条 default profile' })
+    const checks = workerRouteChecks(document)
+    if (checks.some((check) => check.valid === false)) {
+      issues.push({ path: '', code: 'wrong_type', message: '存在本机不可用的路由规则' })
+    }
+    return {
+      ok: issues.length === 0,
+      revision: workerRoutesRevision,
+      digest: 'preview-digest',
+      diff: workerRouteDiff(document, workerRoutesDocument),
+      checks,
+      issues,
+      warnings: [],
+    }
+  }
+  function workerRoutesSave(input) {
+    if (!input || input.previewRevision !== workerRoutesRevision) {
+      return { ok: false, conflict: 'revision_mismatch', message: '预览基准已过期' }
+    }
+    if (input.previewDigest !== 'preview-digest') {
+      return { ok: false, refusal: 'digest_mismatch', message: '预检摘要不匹配' }
+    }
+    const preview = workerRoutesPreview(input.document)
+    if (!preview.ok) {
+      const hasMissing = preview.checks.some((check) => check.valid === false)
+      return { ok: false, refusal: hasMissing ? 'invalid_route' : 'missing_preview', message: '存在无效规则' }
+    }
+    workerRoutesDocument = clonePreviewJson(input.document)
+    const next = Number(String(workerRoutesRevision).split('-').pop()) + 1
+    workerRoutesRevision = `preview-rev-${Number.isFinite(next) ? next : 2}`
+    return { ok: true, revision: workerRoutesRevision }
+  }
+
   function respond(name, input) {
     switch (name) {
+      case 'taskflow.getWorkerRoutes':
+        return { ok: true, document: clonePreviewJson(workerRoutesDocument), revision: workerRoutesRevision, source: 'file', warnings: [] }
+      case 'taskflow.listRouteAgents':
+        return { ok: true, agents: clonePreviewJson(workerRouteAgents), probe: workerRouteProbe() }
+      case 'taskflow.listRouteModels': {
+        const agent = input && input.agent
+        return { ok: true, agent, models: clonePreviewJson(workerRouteModels[agent] || []), probe: workerRouteProbe() }
+      }
+      case 'taskflow.listWorkerRoutes':
+        return { ok: true, routes: workerRouteChecks(workerRoutesDocument), revision: workerRoutesRevision, warnings: [] }
+      case 'taskflow.previewWorkerRoutes':
+        return workerRoutesPreview(input && input.document)
+      case 'taskflow.saveWorkerRoutes':
+        return workerRoutesSave(input)
       case 'taskflow.getSnapshot':
         // The live `settings` object is the source of truth: saving a Bot on the first-run card really
         // flips `orchestratorConfigured`, exactly as the runtime's `resolveBot` does.

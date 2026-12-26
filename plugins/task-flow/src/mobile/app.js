@@ -42,6 +42,8 @@ const DECISION_WAIT_TIMEOUT_MS = 32000
 const CAP_MOBILE = 3
 
 const ICON_PATHS = {
+  'monitor-heart': '<path d="M3 12h3l2.2-5.5 3.6 11L15 12h6"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.7" r="0.7" fill="currentColor" stroke="none"/>',
   kanban:
     '<rect x="3" y="4" width="5" height="16" rx="1.2"/><rect x="9.5" y="4" width="5" height="10" rx="1.2"/><rect x="16" y="4" width="5" height="13" rx="1.2"/>',
   search: '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l4.5 4.5"/>',
@@ -717,6 +719,36 @@ function watchdogPillModel(snapshot) {
   return { strongTotal, infoCount }
 }
 
+/**
+ * The always-present inspection entry: one top-bar icon with a count badge, never a fifth action.
+ * Zero alerts still return an entry (badge 0) so the inspection drawer (and its Worker 路由 card) is
+ * permanently reachable; strong counts keep their red tone, low-noise info stays neutral.
+ */
+function watchdogEntryView(snapshot) {
+  const pill = watchdogPillModel(snapshot)
+  const strong = pill.strongTotal
+  const info = pill.infoCount
+  const badge = strong > 0 ? strong : info > 0 ? info : 0
+  const tone = strong > 0 ? 'danger' : info > 0 ? 'info' : 'idle'
+  return { badge, tone, strongTotal: strong, infoCount: info }
+}
+
+/**
+ * The mobile Worker 路由 health summary — a strictly three-field projection of `workerRouteHealth`.
+ * It copies ONLY ruleCount / status / warningCount and returns null for an absent or malformed
+ * payload (old servers), so a Profile name, model id, path or probe error can never reach the DOM,
+ * cache or an error message. Status labels are fixed Chinese, never derived from input strings.
+ */
+function workerRouteHealthView(health) {
+  if (!health || typeof health !== 'object') return null
+  const status = health.status
+  if (status !== 'ok' && status !== 'warning' && status !== 'error') return null
+  const ruleCount = Number.isFinite(health.ruleCount) ? Math.max(0, Math.floor(health.ruleCount)) : 0
+  const warningCount = Number.isFinite(health.warningCount) ? Math.max(0, Math.floor(health.warningCount)) : 0
+  const label = status === 'ok' ? '健康' : status === 'warning' ? '部分异常' : '异常'
+  return { ruleCount, warningCount, status, label }
+}
+
 /* ------------------------------------------------------------------ end pure helpers */
 
 const avatarNegativeCache = new Set()
@@ -1192,8 +1224,7 @@ function renderHeader() {
   // Strong findings are strictly `critical + warning`: low-noise A-class `info` hints never render a red
   // 「巡检 N」dot on mobile. Only a real strong count drives `dot-danger`; info uses a neutral pill.
   const pill = watchdogPillModel(state.snapshot)
-  const wdStrong = pill.strongTotal
-  const wdInfo = pill.infoCount
+  const wdEntry = watchdogEntryView(state.snapshot)
   const themeName = state.theme === 'system' ? '跟随系统' : state.theme === 'light' ? '亮色' : '暗色'
   const themeIcon = state.theme === 'system' ? 'auto' : state.theme === 'light' ? 'sun' : 'moon'
   header.innerHTML = `
@@ -1203,13 +1234,7 @@ function renderHeader() {
     </div>
     <div class="header-actions">
       <button class="icon-btn" type="button" data-action="open-issues" aria-label="GitHub Issues" title="GitHub Issues">${icon('github', 18)}</button>
-      ${
-        wdStrong > 0
-          ? `<button class="wd-pill" type="button" data-action="open-watchdog" aria-label="巡检告警 ${wdStrong}" title="巡检告警"><span class="dot dot--sm dot-danger"></span><span>巡检 ${wdStrong}</span></button>`
-          : wdInfo > 0
-            ? `<button class="wd-pill wd-pill--info" type="button" data-action="open-watchdog" aria-label="巡检提示 ${wdInfo}" title="巡检提示"><span>巡检 · ${wdInfo} 条提示</span></button>`
-            : ''
-      }
+      <button class="icon-btn wd-entry${wdEntry.tone !== 'idle' ? ` wd-entry--${wdEntry.tone}` : ''}" type="button" data-action="open-watchdog" aria-label="系统巡检" title="系统巡检">${icon('monitor-heart', 18)}<span class="wd-entry__badge${wdEntry.badge === 0 ? ' is-zero' : ''}">${wdEntry.badge}</span></button>
       <button class="icon-btn" type="button" data-action="theme" aria-label="切换主题（当前${esc(themeName)}）" title="主题：${esc(themeName)}">${icon(themeIcon, 18)}</button>
       <button class="icon-btn" type="button" data-action="refresh" aria-label="刷新看板" title="刷新看板">${icon('refresh', 18, state.refreshing ? 'tf-spin' : '')}</button>
     </div>
@@ -2623,6 +2648,32 @@ function watchdogCardHtml(alert, delegateTo, busy, now) {
   </article>`
 }
 
+/**
+ * The persistent「Worker 路由」card shown inside the inspection drawer even at zero alerts. It
+ * projects ONLY the three-field workerRouteHealth contract; an absent field (old server) degrades to
+ * a neutral note with no fabricated numbers. Never renders a Profile name or model identifier.
+ */
+function workerRouteHealthCardHtml() {
+  const health = state.snapshot ? state.snapshot.workerRouteHealth : null
+  const view = workerRouteHealthView(health)
+  if (!view) {
+    return `<section class="wr-health-card" data-role="worker-route-health">
+      <div class="wr-health-card__head"><h3>Worker 路由</h3></div>
+      <div class="wr-health-card__body"><p class="wr-health-card__muted">当前服务端版本暂未提供路由健康摘要，请升级 Orca 后查看。</p></div>
+    </section>`
+  }
+  const toneClass = view.status === 'ok' ? 'is-ok' : view.status === 'warning' ? 'is-warning' : 'is-error'
+  return `<section class="wr-health-card" data-role="worker-route-health">
+    <div class="wr-health-card__head"><h3>Worker 路由</h3></div>
+    <div class="wr-health-card__body">
+      <div class="wr-health-row"><span class="wr-health-row__label">规则总数</span><span class="wr-health-row__value">${view.ruleCount} 条</span></div>
+      <div class="wr-health-row"><span class="wr-health-row__label">健康状态</span><span class="wr-health-pill ${toneClass}"><span class="wr-health-pill__dot"></span>${esc(view.label)}</span></div>
+      <div class="wr-health-row"><span class="wr-health-row__label">告警数</span><span class="wr-health-row__value">${view.warningCount} 条</span></div>
+      <div class="wr-health-hint">${icon('info', 15)}<span>请前往电脑端设置修改路由规则</span></div>
+    </div>
+  </section>`
+}
+
 function renderWatchdogDrawer(root) {
   const wd = state.watchdog
   const view = wd.view || (state.snapshot && state.snapshot.watchdog) || null
@@ -2635,7 +2686,6 @@ function renderWatchdogDrawer(root) {
   if (critical > 0) subParts.push(`红线 ${critical}`)
   if (warning > 0) subParts.push(`待处置 ${warning}`)
   if (info > 0) subParts.push(`低噪 ${info}`)
-  if (subParts.length === 1) subParts.push('暂无异常')
   const delegateTo = orchestratorName()
   const permanentlyIgnored = (view && view.permanentlyIgnoredCount) || 0
   const snapshot = state.snapshot || {}
@@ -2679,13 +2729,17 @@ function renderWatchdogDrawer(root) {
           wd.loading && !view
             ? `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取巡检状态…</div>`
             : alerts.length === 0
-              ? `<div class="wd-empty">
-                  <span style="color:var(--tf-success)">${icon('check-circle', 22)}</span>
-                  <p class="wd-empty__title">当前没有需要处理的巡检异常</p>
-                  <p class="modal-section__hint">自动化静默处置成功的项目会立即隐藏，不再打扰你。</p>
+              ? `<div class="wd-ok-banner" role="status" data-role="watchdog-normal">
+                  <span class="wd-ok-banner__icon">${icon('check-circle', 18)}</span>
+                  <div class="wd-ok-banner__text">
+                    <span class="wd-ok-banner__title">任务巡检正常 · 0 条待处理告警</span>
+                    <span class="wd-ok-banner__sub">Worker 路由状态独立统计，不计入顶栏巡检计数</span>
+                  </div>
                 </div>`
-              : groups
+              : ''
         }
+        ${workerRouteHealthCardHtml()}
+        ${!wd.loading && alerts.length > 0 ? groups : ''}
       </div>
       ${
         permanentlyIgnored > 0

@@ -20,6 +20,7 @@ import { avatarHtml } from './avatar.ts'
 import { hydrateBotAvatars } from './bot-avatars.ts'
 import { parseRepoListSetting } from '../github-issues.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
+import { mountWorkerRoutesPanel, type WorkerRoutesPanel } from './worker-routes-panel.ts'
 import { renderQrSvg } from '../mobile-qr.ts'
 // The safe, dependency-free Markdown renderer is frozen and shared by both surfaces; the desktop
 // review drawer imports it read-only instead of growing a second, divergent renderer.
@@ -229,7 +230,7 @@ type FormValues = Pick<
 
 const FOCUSABLE = 'button:not(:disabled), select, input, [tabindex]:not([tabindex="-1"])'
 
-export type SettingsTab = 'board' | 'cli'
+export type SettingsTab = 'board' | 'cli' | 'worker-routes'
 
 export type SettingsDrawer = {
   open(tab?: SettingsTab): void
@@ -248,6 +249,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   let activeTab: SettingsTab = 'board'
   let draft: FormValues | null = null
   let cliPanel: AgentCliPanel | null = null
+  let workerRoutesPanel: WorkerRoutesPanel | null = null
   let discoveredRepos: string[] = []
   let repoDiscoveryError: string | null = null
   let repoDiscoveryState: 'idle' | 'loading' | 'loaded' | 'error' = 'idle'
@@ -539,6 +541,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const current = draft ?? values()
     cliPanel?.dispose()
     cliPanel = null
+    workerRoutesPanel?.dispose()
+    workerRoutesPanel = null
     root.innerHTML = `
       <div class="tf-drawer-backdrop" data-role="drawer-backdrop">
         <section class="tf-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-drawer-title" tabindex="-1">
@@ -550,11 +554,12 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
               </button>
             </div>
             <div class="tf-settings-tabs" role="tablist" aria-label="Task Flow 设置分组">
-              <button class="tf-settings-tab${activeTab === 'board' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'board' ? 'true' : 'false'}" data-role="tab-board">看板设置</button>
-              <button class="tf-settings-tab${activeTab === 'cli' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'cli' ? 'true' : 'false'}" data-role="tab-cli">Agent CLI 工具</button>
+              <button class="tf-settings-tab${activeTab === 'board' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'board' ? 'true' : 'false'}" data-role="tab-board">看板</button>
+              <button class="tf-settings-tab${activeTab === 'cli' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'cli' ? 'true' : 'false'}" data-role="tab-cli">CLI</button>
+              <button class="tf-settings-tab${activeTab === 'worker-routes' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${activeTab === 'worker-routes' ? 'true' : 'false'}" data-role="tab-worker-routes">Worker 路由</button>
             </div>
           </header>
-          <div class="tf-drawer__body tf-scroll">
+          <div class="tf-drawer__body tf-scroll${activeTab === 'worker-routes' ? ' tf-drawer__body--flush' : ''}">
             <div class="tf-settings-pane${activeTab === 'board' ? '' : ' tf-hidden'}" data-role="pane-board">
             ${error ? `<div class="tf-drawer__error" role="alert">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>` : ''}
             <section class="tf-field-group">
@@ -751,6 +756,9 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
             <div class="tf-settings-pane${activeTab === 'cli' ? '' : ' tf-hidden'}" data-role="pane-cli">
               <div class="tf-cli-panel-root" data-role="cli-panel"></div>
             </div>
+            <div class="tf-settings-pane tf-settings-pane--fill${activeTab === 'worker-routes' ? '' : ' tf-hidden'}" data-role="pane-worker-routes">
+              <div class="tf-wr-root" data-role="worker-routes-panel"></div>
+            </div>
           </div>
           ${
             activeTab === 'board'
@@ -775,9 +783,16 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       renderGithubRepoList(current.githubIssueExcludedRepos)
       renderMobileDynamic()
       void loadDiscoveredRepos()
-    } else {
+    } else if (activeTab === 'cli') {
       const panelRoot = root.querySelector<HTMLElement>('[data-role="cli-panel"]')
       if (panelRoot) cliPanel = mountAgentCliPanel(panelRoot)
+    } else {
+      const panelRoot = root.querySelector<HTMLElement>('[data-role="worker-routes-panel"]')
+      if (panelRoot) {
+        workerRoutesPanel = mountWorkerRoutesPanel(panelRoot, {
+          request: (name, input) => orca.plugin.request(name, input),
+        })
+      }
     }
   }
 
@@ -802,6 +817,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     draft = null
     cliPanel?.dispose()
     cliPanel = null
+    workerRoutesPanel?.dispose()
+    workerRoutesPanel = null
     discoveredRepos = []
     repoDiscoveryError = null
     repoDiscoveryState = 'idle'
@@ -973,8 +990,8 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
           }
         }
       }
-    } else if (role === 'tab-board' || role === 'tab-cli') {
-      const next: SettingsTab = role === 'tab-cli' ? 'cli' : 'board'
+    } else if (role === 'tab-board' || role === 'tab-cli' || role === 'tab-worker-routes') {
+      const next: SettingsTab = role === 'tab-worker-routes' ? 'worker-routes' : role === 'tab-cli' ? 'cli' : 'board'
       if (next === activeTab) return
       if (activeTab === 'board') draft = readForm()
       activeTab = next

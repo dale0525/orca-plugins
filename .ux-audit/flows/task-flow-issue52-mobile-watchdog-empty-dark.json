@@ -1,0 +1,112 @@
+{
+  "name": "task-flow-issue52-mobile-watchdog-empty-dark",
+  "description": "#52 Worker 路由/巡检抽屉 R2 回归：#52 R2 手机暗色 0 巡检告警：顶栏 4 图标/0 徽标、抽屉「任务巡检正常 · 0 条待处理告警」+独立统计说明+路由 1 条告警、暗色对比度探针。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/mobile/?scenario=empty&theme=dark",
+  "steps": [
+    {
+      "name": "打开手机暗色 0 巡检告警看板",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?scenario=empty&theme=dark",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待看板加载",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "顶栏 4 图标与 0 徽标可见",
+      "action": "assert",
+      "expect": {
+        "visible": "button[aria-label=\"GitHub Issues\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "系统巡检入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": "button[aria-label=\"系统巡检\"]"
+      }
+    },
+    {
+      "name": "主题切换入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": "button[aria-label^=\"切换主题\"]"
+      }
+    },
+    {
+      "name": "刷新看板入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": "button[aria-label=\"刷新看板\"]"
+      }
+    },
+    {
+      "name": "0 巡检徽标可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".wd-entry__badge.is-zero"
+      }
+    },
+    {
+      "name": "打开巡检抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?scenario=empty&theme=dark&open=watchdog",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待抽屉渲染",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "0 告警绿条与独立统计说明可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"watchdog-normal\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "绿条文案正确",
+      "action": "assert",
+      "expect": {
+        "text": "任务巡检正常 · 0 条待处理告警"
+      }
+    },
+    {
+      "name": "独立统计说明可见",
+      "action": "assert",
+      "expect": {
+        "text": "Worker 路由状态独立统计，不计入顶栏巡检计数"
+      }
+    },
+    {
+      "name": "路由卡片常驻且展示 1 条告警",
+      "action": "assert",
+      "expect": {
+        "text": "部分异常"
+      }
+    },
+    {
+      "name": "暗色手机探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

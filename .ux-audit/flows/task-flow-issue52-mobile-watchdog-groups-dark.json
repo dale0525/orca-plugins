@@ -1,0 +1,58 @@
+{
+  "name": "task-flow-issue52-mobile-watchdog-groups-dark",
+  "description": "#52 Worker 路由/巡检抽屉 R2 回归：#52 R2 手机暗色非零巡检告警分组回归：保留告警卡片分组，路由健康卡片常驻且无退化。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/mobile/?theme=dark&open=watchdog",
+  "steps": [
+    {
+      "name": "打开手机暗色非零巡检告警抽屉",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=dark&open=watchdog",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待抽屉渲染",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "巡检告警分组仍渲染",
+      "action": "assert",
+      "expect": {
+        "text": "Worker 存活未知：ctx-claude-204"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "路由健康卡片仍常驻",
+      "action": "assert",
+      "expect": {
+        "text": "Worker 路由"
+      }
+    },
+    {
+      "name": "默认路由健康正常",
+      "action": "assert",
+      "expect": {
+        "text": "健康"
+      }
+    },
+    {
+      "name": "手机非零告警探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>任务流 - 系统巡检</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary-container": "#7cf994",
+            "on-tertiary-fixed": "#1c1b1a",
+            "inverse-primary": "#c8c6c5",
+            "secondary-fixed": "#7ffc97",
+            "on-secondary": "#ffffff",
+            "surface-variant": "#e3e2e2",
+            "on-primary-fixed-variant": "#474746",
+            "surface-container-low": "#f5f3f3",
+            "on-secondary-fixed": "#002109",
+            "outline": "#747878",
+            "on-tertiary-container": "#868382",
+            "secondary": "#006e2d",
+            "background": "#fbf9f9",
+            "tertiary-container": "#1c1b1a",
+            "surface-container": "#efeded",
+            "surface-container-lowest": "#ffffff",
+            "inverse-on-surface": "#f2f0f0",
+            "tertiary-fixed-dim": "#cac6c4",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-high": "#e9e8e7",
+            "on-tertiary-fixed-variant": "#484645",
+            "on-error-container": "#93000a",
+            "primary-container": "#1c1b1b",
+            "surface": "#fbf9f9",
+            "on-surface": "#1b1c1c",
+            "surface-dim": "#dbdad9",
+            "tertiary": "#000000",
+            "surface-container-highest": "#e3e2e2",
+            "error-container": "#ffdad6",
+            "surface-tint": "#5f5e5e",
+            "tertiary-fixed": "#e6e2df",
+            "on-background": "#1b1c1c",
+            "primary-fixed": "#e5e2e1",
+            "surface-bright": "#fbf9f9",
+            "on-primary-container": "#858383",
+            "on-secondary-container": "#007230",
+            "primary": "#000000",
+            "inverse-surface": "#303031",
+            "on-primary-fixed": "#1c1b1b",
+            "on-primary": "#ffffff",
+            "on-error": "#ffffff",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-tertiary": "#ffffff",
+            "secondary-fixed-dim": "#62df7d",
+            "outline-variant": "#c4c7c7",
+            "on-surface-variant": "#444748",
+            "error": "#ba1a1a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Geist", "Inter", "sans-serif"],
+            "headline-lg": ["Geist", "Inter", "sans-serif"],
+            "body-md": ["Geist", "Inter", "sans-serif"],
+            "mono-md": ["JetBrains Mono", "monospace"],
+            "body-lg": ["Geist", "Inter", "sans-serif"],
+            "headline-md": ["Geist", "Inter", "sans-serif"],
+            "label-md": ["Geist", "Inter", "sans-serif"],
+            "label-sm": ["Geist", "Inter", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "headline-sm": ["Geist", "Inter", "sans-serif"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased overflow-x-hidden flex justify-center min-h-screen">
+<!-- Mobile PWA Viewport Container (390px) -->
+<div class="relative w-[390px] max-w-full min-h-screen bg-surface-container-lowest border-x border-outline-variant flex flex-col overflow-hidden">
+<!-- TopAppBar (52px height, docked top, 1px bottom border) -->
+<header class="sticky top-0 z-20 w-full h-[52px] bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center px-3 shrink-0">
+<!-- Left: Title + Orchestration Pill -->
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-headline-sm text-headline-sm text-on-surface font-bold tracking-tight whitespace-nowrap">任务流</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-container-low border border-outline-variant font-label-sm text-label-sm text-on-surface-variant whitespace-nowrap">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>编排助手</span>
+</span>
+</div>
+<!-- Right: Exactly 4 Icon Buttons -->
+<div class="flex items-center gap-1 shrink-0">
+<!-- 1. GitHub Icon -->
+<button aria-label="GitHub" class="rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors w-9 h-9" type="button">
+<svg aria-hidden="true" class="w-4 h-4 fill-current" viewbox="0 0 16 16">
+<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path>
+</svg>
+</button>
+<!-- 2. Watchdog / Inspection Icon with "0" badge -->
+<button aria-label="系统巡检" class="relative rounded flex items-center justify-center bg-surface-container text-on-surface transition-colors w-9 h-9" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="monitor_heart">monitor_heart</span>
+<span class="absolute top-0.5 right-0.5 min-w-[14px] h-[14px] px-1 rounded-full bg-secondary text-on-secondary font-mono-sm text-[10px] leading-[14px] text-center font-medium">0</span>
+</button>
+<!-- 3. Theme Toggle Icon -->
+<button aria-label="切换主题" class="rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors w-9 h-9" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="dark_mode">dark_mode</span>
+</button>
+<!-- 4. Refresh Icon -->
+<button aria-label="刷新" class="rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors w-9 h-9" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="refresh">refresh</span>
+</button>
+</div>
+</header>
+<!-- Underlying Mobile Board (Dimmed) -->
+<main class="relative flex-1 bg-surface-container-low p-3 space-y-3 overflow-hidden">
+<!-- Board Filter Bar -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<span class="px-2.5 py-1 rounded bg-surface-container-lowest border border-outline-variant font-label-sm text-label-sm text-on-surface">全部任务</span>
+<span class="px-2.5 py-1 rounded bg-surface-container-lowest border border-outline-variant font-label-sm text-label-sm text-on-surface-variant">进行中</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">共 6 项</span>
+</div>
+<!-- Board Column Preview -->
+<div class="space-y-2.5">
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-3 space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">构建流水线状态检查</span>
+<span class="px-2 py-0.5 rounded-full bg-secondary-container/30 font-label-sm text-label-sm text-on-secondary-container">运行中</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">定时巡检任务队列与节点连通性</p>
+<div class="flex items-center justify-between pt-1 border-t border-outline-variant/60">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#TASK-104</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">2 分钟前</span>
+</div>
+</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-3 space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">日志归档与清理</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container font-label-sm text-label-sm text-on-surface-variant">等待中</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">清理超过 7 天的临时工作区缓存</p>
+<div class="flex items-center justify-between pt-1 border-t border-outline-variant/60">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#TASK-105</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">15 分钟前</span>
+</div>
+</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-lg p-3 space-y-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">工作节点心跳同步</span>
+<span class="px-2 py-0.5 rounded-full bg-secondary-container/30 font-label-sm text-label-sm text-on-secondary-container">已完成</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">校验分布式调度节点在线状态</p>
+<div class="flex items-center justify-between pt-1 border-t border-outline-variant/60">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">#TASK-103</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">1 小时前</span>
+</div>
+</div>
+</div>
+<!-- Dimmed Backdrop Overlay -->
+<div class="absolute inset-0 bg-on-surface/40 z-30"></div>
+<!-- Open "系统巡检" Drawer -->
+<aside class="absolute top-0 left-0 bottom-0 z-40 w-[320px] max-w-[85%] bg-surface-container-lowest border-r border-outline-variant flex flex-col">
+<!-- Drawer Header -->
+<div class="h-[48px] px-4 border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-on-surface" data-icon="monitor_heart">monitor_heart</span>
+<h2 class="font-headline-sm text-headline-sm text-on-surface font-semibold">系统巡检</h2>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+<!-- Drawer Content -->
+<div class="flex-1 overflow-y-auto p-4 space-y-4">
+<!-- Section 1: Watchdog Overview Row -->
+<div class="rounded-lg bg-secondary-container/25 border border-secondary/20 px-3 py-2.5 flex items-center gap-2.5"><span class="material-symbols-outlined text-[18px] text-secondary shrink-0" data-icon="check_circle">check_circle</span><div class="flex flex-col gap-0.5"><span class="font-label-md text-label-md text-on-secondary-container">任务巡检正常 · 0 条待处理告警</span><span class="font-body-sm text-body-sm text-[#166534]">Worker 路由状态独立统计，不计入顶栏巡检计数</span></div></div>
+<!-- Section 2: Persistent Section Card titled "Worker 路由" -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-lg overflow-hidden">
+<!-- Card Header -->
+<div class="px-3.5 py-2.5 border-b border-outline-variant flex items-center justify-between bg-surface-container-low/50">
+<h3 class="font-headline-sm text-headline-sm text-on-surface">Worker 路由</h3>
+</div>
+<!-- Card Body: 3 Redacted Summary Metrics -->
+<div class="p-3.5 space-y-3">
+<div class="flex items-center justify-between">
+<span class="font-body-md text-body-md text-on-surface-variant">规则总数:</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium">4 条</span>
+</div>
+<div class="flex items-center justify-between">
+<span class="font-body-md text-body-md text-on-surface-variant">健康状态:</span>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#fcd34d] font-label-sm text-label-sm text-[#92400e]"><span class="w-1.5 h-1.5 rounded-full bg-[#b45309]"></span><span>部分异常</span></span>
+</div>
+<div class="flex items-center justify-between">
+<span class="font-body-md text-body-md text-on-surface-variant">告警数:</span>
+<span class="font-mono-md text-mono-md text-on-surface font-medium">1 条</span>
+</div>
+<!-- Gentle Muted Helper Line -->
+<div class="pt-2.5 border-t border-outline-variant/60 flex items-start gap-1.5 text-on-surface-variant">
+<span class="material-symbols-outlined text-[15px] mt-0.5 shrink-0" data-icon="info">info</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">请前往电脑端设置修改路由规则</p>
+</div>
+</div>
+</section>
+</div>
+</aside>
+</main>
+</div>
+</body></html>

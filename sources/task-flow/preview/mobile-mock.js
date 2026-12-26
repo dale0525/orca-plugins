@@ -1552,6 +1552,9 @@
       settings: { ...settings },
       statusBar: { needsConfirm, blocked },
       watchdog: watchdogView(),
+      workerRouteHealth: scenario === 'empty'
+        ? { ruleCount: 4, status: 'warning', warningCount: 1 }
+        : { ruleCount: 4, status: 'ok', warningCount: 0 },
       warnings: [],
       mobileWeb: {
         enabled: true,

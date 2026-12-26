@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Task Flow · Worker 路由 桌面预览（合成数据）</title>
+    <!-- Real design tokens + tab styles; no Tailwind runtime. -->
+    <link rel="stylesheet" href="../src/ui/base.css" />
+    <link rel="stylesheet" href="../src/ui/drawer.css" />
+    <style>
+      .pv-bar {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--tf-border);
+        background: var(--tf-lane);
+        font-size: 12px;
+        color: var(--tf-text);
+      }
+      .pv-bar strong { font-weight: 600; }
+      .pv-bar button {
+        height: 26px;
+        padding: 0 10px;
+        border: 1px solid var(--tf-border);
+        border-radius: var(--tf-r-sm);
+        background: var(--tf-surface);
+        color: var(--tf-text);
+        cursor: pointer;
+        font-size: 12px;
+      }
+      .pv-bar button[aria-pressed='true'] {
+        background: var(--tf-accent-button);
+        border-color: var(--tf-accent-button);
+        color: var(--tf-accent-text);
+      }
+      .pv-stage {
+        height: calc(100vh - 44px);
+        display: flex;
+        justify-content: flex-end;
+        background: var(--tf-canvas);
+        overflow: hidden;
+      }
+      .pv-stage[hidden] { display: none !important; }
+      .pv-stage .tf-drawer { box-shadow: none; }
+      /* Orca host token fallbacks (base.css relies on these being injected by the host). */
+      :root {
+        --orca-background: #ffffff; --orca-foreground: #1f2328; --orca-card: #ffffff; --orca-card-foreground: #1f2328;
+        --orca-muted: #f4f6f9; --orca-muted-foreground: #57606a; --orca-accent: #eef2f7; --orca-accent-foreground: #1f2328;
+        --orca-border: #d8dee4; --orca-ring: #2563eb; --orca-destructive: #dc2626;
+      }
+      html.dark {
+        --orca-background: #0d1015; --orca-foreground: #e6edf3; --orca-card: #181d27; --orca-card-foreground: #e6edf3;
+        --orca-muted: #13171f; --orca-muted-foreground: #8b949e; --orca-accent: #1f2733; --orca-accent-foreground: #e6edf3;
+        --orca-border: #262c38; --orca-ring: #3b82f6; --orca-destructive: #ef4444;
+      }
+      .pv-hint { color: var(--tf-text-muted); }
+      .pv-chevron { display: inline-block; color: var(--tf-text-muted); }
+    </style>
+  </head>
+  <body>
+    <div class="pv-bar">
+      <strong>Worker 路由 · 桌面预览</strong>
+      <span class="pv-hint">合成数据 · 真实 --tf-* 令牌</span>
+      <span style="flex: 1 1 auto"></span>
+      <button type="button" data-screen="list" aria-pressed="true">主配置页</button>
+      <button type="button" data-screen="import" aria-pressed="false">导入预检</button>
+      <button type="button" id="pv-theme" aria-pressed="false">切换暗色</button>
+    </div>
+
+    <!-- list screen -->
+    <div class="pv-stage" data-stage="list">
+      <section class="tf-drawer" role="dialog" aria-modal="true" aria-label="Task Flow 设置">
+        <header class="tf-drawer__head tf-settings-head">
+          <div class="tf-settings-head__row">
+            <h2 class="tf-headline-sm tf-drawer__title">Task Flow 设置</h2>
+            <button class="tf-icon-btn" type="button" aria-label="关闭">✕</button>
+          </div>
+          <div class="tf-settings-tabs" role="tablist" aria-label="Task Flow 设置分组">
+            <button class="tf-settings-tab" type="button" role="tab" aria-selected="false">看板</button>
+            <button class="tf-settings-tab" type="button" role="tab" aria-selected="false">CLI</button>
+            <button class="tf-settings-tab is-active" type="button" role="tab" aria-selected="true">Worker 路由</button>
+          </div>
+        </header>
+        <div class="tf-drawer__body tf-drawer__body--flush">
+          <div class="tf-settings-pane tf-settings-pane--fill">
+            <div class="tf-wr">
+              <div class="tf-wr__toolbar">
+                <div class="tf-wr__toolbar-row tf-wr__toolbar-row--top">
+                  <div class="tf-wr__toolbar-left">
+                    <span class="tf-wr__probe"><span class="tf-dot tf-dot--success"></span>已探测 3 个 Agent</span>
+                    <button class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28" type="button" aria-label="刷新探测">↻</button>
+                  </div>
+                  <div class="tf-wr__toolbar-right">
+                    <button class="tf-primary-btn tf-wr__btn" type="button">+ 新增规则</button>
+                  </div>
+                </div>
+                <div class="tf-wr__toolbar-row tf-wr__toolbar-row--bottom">
+                  <button class="tf-secondary-btn tf-wr__btn" type="button" data-screen="import">导入 JSON</button>
+                  <button class="tf-secondary-btn tf-wr__btn" type="button">导出 JSON</button>
+                </div>
+              </div>
+              <div class="tf-wr__list tf-scroll">
+                <!-- default -->
+                <article class="tf-wr-rule">
+                  <div class="tf-wr-rule__head">
+                    <div class="tf-wr-rule__name-wrap">
+                      <span class="tf-wr-rule__name tf-mono-md">default</span>
+                      <span class="tf-wr-rule__lock">默认兜底 · 不可删除</span>
+                    </div>
+                    <div class="tf-wr-rule__actions">
+                      <span class="tf-wr-health tf-wr-health--ok">可用</span>
+                    </div>
+                  </div>
+                  <div class="tf-wr-rule__fields">
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Agent</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option selected>codex</option><option>claude</option><option>antigravity</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                    </label>
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option selected>acme-gateway/cluster-east/group/ultra-long-model-name-v2</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                      <div class="tf-wr-rule__model-id tf-mono-sm">acme-gateway/cluster-east/group/ultra-long-model-name-v2</div>
+                    </label>
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">思考强度</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option selected>high</option><option>medium</option><option>low</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                    </label>
+                  </div>
+                </article>
+                <!-- valid custom, blank model disables effort -->
+                <article class="tf-wr-rule">
+                  <div class="tf-wr-rule__head">
+                    <div class="tf-wr-rule__name-wrap">
+                      <input class="tf-wr-rule__name-input tf-mono-md" value="code_review" aria-label="Profile 名称" />
+                    </div>
+                    <div class="tf-wr-rule__actions">
+                      <span class="tf-wr-health tf-wr-health--ok">可用</span>
+                      <button class="tf-icon-btn" type="button" title="删除该 Profile">🗑</button>
+                    </div>
+                  </div>
+                  <div class="tf-wr-rule__fields">
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Agent</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option>codex</option><option selected>claude</option><option>antigravity</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                    </label>
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option selected>跟随 Agent 默认</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                    </label>
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">思考强度</span>
+                      <span class="tf-select-wrap"><select class="tf-select" disabled><option selected>默认</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                      <span class="tf-wr-field__hint">选择具体模型后可设置思考强度</span>
+                    </label>
+                  </div>
+                </article>
+                <!-- confirmed missing -->
+                <article class="tf-wr-rule">
+                  <div class="tf-wr-rule__head">
+                    <div class="tf-wr-rule__name-wrap"><input class="tf-wr-rule__name-input tf-mono-md" value="docs_writer" aria-label="Profile 名称" /></div>
+                    <div class="tf-wr-rule__actions">
+                      <span class="tf-wr-health tf-wr-health--missing">确认缺失</span>
+                      <button class="tf-icon-btn" type="button" title="删除该 Profile">🗑</button>
+                    </div>
+                  </div>
+                  <div class="tf-wr-rule__fields">
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option selected>provider-b/legacy-model-v1</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                      <div class="tf-wr-rule__model-id tf-mono-sm">provider-b/legacy-model-v1</div>
+                    </label>
+                  </div>
+                </article>
+                <!-- workspace difference -->
+                <article class="tf-wr-rule">
+                  <div class="tf-wr-rule__head">
+                    <div class="tf-wr-rule__name-wrap"><input class="tf-wr-rule__name-input tf-mono-md" value="qa_runner" aria-label="Profile 名称" /></div>
+                    <div class="tf-wr-rule__actions">
+                      <span class="tf-wr-health tf-wr-health--workspace">工作区差异</span>
+                      <button class="tf-icon-btn" type="button" title="删除该 Profile">🗑</button>
+                    </div>
+                  </div>
+                  <div class="tf-wr-rule__fields">
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Agent</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option>codex</option><option>claude</option><option selected>antigravity</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                    </label>
+                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
+                      <span class="tf-select-wrap"><select class="tf-select"><option selected>provider-a/fast-model</option></select><span class="tf-select-wrap__chevron">▾</span></span>
+                      <div class="tf-wr-rule__model-id tf-mono-sm">provider-a/fast-model</div>
+                    </label>
+                  </div>
+                </article>
+              </div>
+              <div class="tf-wr__foot">
+                <span class="tf-wr__foot-note">草稿尚未保存</span>
+                <div class="tf-wr__foot-actions">
+                  <button class="tf-ghost-btn" type="button">重置</button>
+                  <button class="tf-primary-btn" type="button">保存配置</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- import screen -->
+    <div class="pv-stage" data-stage="import" hidden>
+      <section class="tf-drawer" role="dialog" aria-modal="true" aria-label="导入路由配置">
+        <header class="tf-drawer__head tf-settings-head">
+          <div class="tf-settings-head__row">
+            <h2 class="tf-headline-sm tf-drawer__title">Task Flow 设置</h2>
+            <button class="tf-icon-btn" type="button" aria-label="关闭">✕</button>
+          </div>
+        </header>
+        <div class="tf-drawer__body tf-drawer__body--flush">
+          <div class="tf-settings-pane tf-settings-pane--fill">
+            <div class="tf-wr" data-mode="import">
+              <div class="tf-wr__subhead">
+                <button class="tf-wr__back" type="button" data-screen="list">← 返回 Worker 路由</button>
+                <h3 class="tf-wr__subtitle">导入路由配置</h3>
+              </div>
+              <div class="tf-wr__scroll tf-scroll">
+                <div class="tf-wr__tabs" role="tablist">
+                  <button class="tf-wr__tab" type="button" role="tab" aria-selected="false">选择 JSON 文件</button>
+                  <button class="tf-wr__tab is-active" type="button" role="tab" aria-selected="true">直接粘贴 JSON</button>
+                </div>
+                <textarea class="tf-wr__json tf-mono-sm" rows="6" spellcheck="false">{
+  "default": { "agent": "alpha", "model": "provider-b/pro-model" },
+  "docs_writer": { "agent": "alpha", "model": "provider-a/fast-model" },
+  "perf_audit": { "agent": "beta", "model": "provider-c/missing-model" }
+}</textarea>
+                <div class="tf-wr__jsonmeta"><span class="tf-wr-health tf-wr-health--ok">JSON 语法有效</span><span class="tf-mono-sm">3 条路由规则</span></div>
+                <div class="tf-wr__diffs">
+                  <span class="tf-wr-diff tf-wr-diff--added">+2 新增</span>
+                  <span class="tf-wr-diff tf-wr-diff--modified">~1 变更</span>
+                  <span class="tf-wr-diff tf-wr-diff--removed">-1 删除</span>
+                  <span class="tf-wr-diff tf-wr-diff--blocked">存在本机确认无效（确认缺失）的规则，导入已阻断。</span>
+                </div>
+                <div class="tf-wr__checks">
+                  <div class="tf-wr-check">
+                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--added">+ 新增</span><span class="tf-wr-check__name tf-mono-md">docs_writer</span><span class="tf-wr-health tf-wr-health--ok">可用</span></div>
+                    <div class="tf-wr-check__model tf-mono-sm">provider-a/fast-model</div>
+                  </div>
+                  <div class="tf-wr-check">
+                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--modified">~ 变更</span><span class="tf-wr-check__name tf-mono-md">default</span><span class="tf-wr-health tf-wr-health--unverified">未知未验证</span></div>
+                    <div class="tf-wr-check__model tf-mono-sm">provider-a/base-model → provider-b/pro-model</div>
+                  </div>
+                  <div class="tf-wr-check is-removed">
+                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--removed">- 删除</span><span class="tf-wr-check__name tf-mono-md">legacy_qa</span><span class="tf-wr-health tf-wr-health--removed">将移除</span></div>
+                    <div class="tf-wr-check__model is-struck">将从配置中移除</div>
+                  </div>
+                  <div class="tf-wr-check">
+                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--added">+ 新增</span><span class="tf-wr-check__name tf-mono-md">perf_audit</span><span class="tf-wr-health tf-wr-health--missing">确认缺失</span></div>
+                    <div class="tf-wr-check__model tf-mono-sm">provider-c/missing-model</div>
+                    <div class="tf-wr-check__block">⚠ 本机未找到目标 Agent 或模型，无法导入</div>
+                  </div>
+                </div>
+              </div>
+              <div class="tf-wr__foot">
+                <div class="tf-wr__banner tf-wr__banner--error" style="flex:1 1 100%">⚠ 存在本机确认无效（确认缺失）的规则，导入已阻断。</div>
+                <div class="tf-wr__foot-actions">
+                  <button class="tf-secondary-btn" type="button" data-screen="list">取消</button>
+                  <button class="tf-primary-btn" type="button" disabled>确认替换并保存</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      const html = document.documentElement
+      if (new URLSearchParams(location.search).get('theme') === 'dark') document.documentElement.classList.add('dark')
+
+      document.getElementById('pv-theme').addEventListener('click', (event) => {
+        const on = html.classList.toggle('dark')
+        event.currentTarget.setAttribute('aria-pressed', String(on))
+        event.currentTarget.textContent = on ? '切换亮色' : '切换暗色'
+      })
+      function show(screen) {
+        document.querySelectorAll('[data-stage]').forEach((stage) => {
+          stage.hidden = stage.dataset.stage !== screen
+        })
+        document.querySelectorAll('.pv-bar [data-screen]').forEach((button) => {
+          button.setAttribute('aria-pressed', String(button.dataset.screen === screen))
+        })
+      }
+      const initialScreen = new URLSearchParams(location.search).get('screen')
+      if (initialScreen) show(initialScreen)
+      document.addEventListener('click', (event) => {
+        const target = event.target.closest('[data-screen]')
+        if (target) show(target.dataset.screen)
+      })
+    </script>
+  </body>
+</html>
