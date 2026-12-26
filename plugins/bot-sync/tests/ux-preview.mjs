@@ -872,6 +872,14 @@ const BASE_SCENARIO = {
   failRefresh: null,
 }
 
+const ROUTE_CONFLICTS = [
+  { profile: 'default', local: { agent: 'example_agent', model: 'provider/model_local' }, remote: { agent: 'example_agent', model: 'provider/model_remote' } },
+  { profile: 'review_agent', local: { agent: 'review_agent', model: 'provider/model_local' }, remote: { agent: 'review_agent', model: 'provider/model_remote' } },
+  { profile: 'docs_writer', local: null, remote: { agent: 'docs_writer' } },
+]
+const ROUTE_IDLE = { enabled: true, confirmed: true, status: 'idle', conflicts: [], local: null, remote: null, lastSyncAt: 1_700_000_200_000 }
+const ROUTE_CONFLICT = { enabled: true, confirmed: true, status: 'conflict', conflicts: ROUTE_CONFLICTS, local: null, remote: null, lastSyncAt: 1_700_000_200_000 }
+
 const SCENARIOS = {
   onboarding: {
     ...BASE_SCENARIO,
@@ -883,6 +891,12 @@ const SCENARIOS = {
     magpie: { found: false, baseUrl: null, source: 'none', warning: '尚未探测到本机 magpie 端口' },
   },
   list: { ...BASE_SCENARIO, lastApplyResult: LAST_APPLY_RESULT },
+  'routes-disabled': { ...BASE_SCENARIO, routes: { enabled: false, confirmed: false, status: 'disabled', conflicts: [], local: null, remote: null, lastSyncAt: null } },
+  'routes-normal': { ...BASE_SCENARIO, routes: ROUTE_IDLE },
+  'routes-conflict': { ...BASE_SCENARIO, routes: ROUTE_CONFLICT },
+  'routes-error': { ...BASE_SCENARIO, routes: { ...ROUTE_IDLE, status: 'error', message: '私仓校验失败，路由同步已暂停' } },
+  'routes-resolve-error': { ...BASE_SCENARIO, routes: ROUTE_CONFLICT, routeFailure: 'resolve' },
+  'routes-disable-error': { ...BASE_SCENARIO, routes: ROUTE_IDLE, routeFailure: 'disable' },
   'diff-soul': { ...BASE_SCENARIO },
   'diff-files': { ...BASE_SCENARIO },
   'diff-meta-avatar': { ...BASE_SCENARIO },
@@ -1058,6 +1072,7 @@ const PREVIEW_DATA = {
   files: FILES,
   overview: OVERVIEW,
   images: IMAGES,
+  routeConflicts: ROUTE_CONFLICTS,
   syncHeaders: {
     ['a'.repeat(64)]: SYNC_HEADERS_REVIEWER,
     ['d'.repeat(64)]: SYNC_HEADERS_SKETCH,
@@ -1118,6 +1133,9 @@ function previewMock() {
     lastApplyResult: scenario.lastApplyResult ? clone(scenario.lastApplyResult) : null,
     conflict: clone(scenario.conflict),
   }
+  const routeState = clone(scenario.routes || { enabled: false, confirmed: false, status: 'disabled', conflicts: [], local: null, remote: null, lastSyncAt: null })
+  const routeConflicts = clone(data.routeConflicts || [])
+  const routeFailure = scenario.routeFailure || null
   const overview = clone(data.overview)
   const files = clone(data.files)
   const syncHeaders = clone(data.syncHeaders)
@@ -1283,6 +1301,42 @@ function previewMock() {
   }
 
   const requests = {
+    async 'routes.getState'() {
+      return clone(routeState)
+    },
+    async 'routes.refresh'() {
+      await delay(120)
+      routeState.status = 'syncing'
+      emit('state', clone(routeState))
+      await delay(240)
+      routeState.status = 'conflict'
+      routeState.conflicts = clone(routeConflicts)
+      routeState.message = ''
+      return clone(routeState)
+    },
+    async 'routes.enable'() {
+      routeState.enabled = true
+      routeState.confirmed = true
+      routeState.status = 'idle'
+      return clone(routeState)
+    },
+    async 'routes.disable'() {
+      await delay(160)
+      if (routeFailure === 'disable') throw Object.assign(new Error('暂停路由同步失败（演示）'), { code: 'route_disable_failed' })
+      routeState.enabled = false
+      routeState.confirmed = false
+      routeState.status = 'disabled'
+      return clone(routeState)
+    },
+    async 'routes.resolve'(input) {
+      await delay(220)
+      if (routeFailure === 'resolve') throw Object.assign(new Error('远端 HEAD 已变化（演示）'), { code: 'route_resolve_failed' })
+      routeState.conflicts = []
+      routeState.status = 'idle'
+      routeState.message = '合成冲突已解决'
+      routeState.lastSyncAt = Date.now()
+      return clone(routeState)
+    },
     async 'sync.getBootstrap'() {
       await delay(60)
       return bootstrapPayload()
@@ -2016,7 +2070,7 @@ async function handle(req, res) {
   const raw = (req.url || '/').replace(/^\/+/, '/')
   const url = new URL(raw, 'http://127.0.0.1')
   const pathname = decodeURIComponent(url.pathname)
-  if (pathname === '/' || pathname === '/index.html') {
+  if (pathname === '/' || pathname === '/index.html' || pathname === '/panel') {
     send(res, 200, CONTENT_TYPES['.html'], await renderIndex(url))
     return
   }

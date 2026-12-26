@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>bot-sync · 解决路由配置冲突</title>
+
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface font-body-md text-body-md antialiased selection:bg-tertiary-fixed-dim selection:text-on-tertiary-fixed">
+<div class="w-full max-w-[390px] mx-auto min-h-screen bg-surface flex flex-col border-x border-outline-variant overflow-x-hidden">
+<!-- 1. Sticky Top Bar -->
+<header class="sticky top-0 z-50 flex items-center justify-between w-full px-4 py-3 bg-surface-container-low border-b border-outline-variant">
+<button aria-label="返回" class="flex items-center gap-1 text-on-surface-variant hover:text-on-surface hover:bg-surface-container px-2 py-1 -ml-2 rounded-lg transition-all duration-150 active:scale-[0.98]" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="arrow_back">arrow_back</span>
+<span class="font-label-lg text-label-lg">返回</span>
+</button>
+<h1 class="font-headline-sm text-headline-sm text-on-surface tracking-tight">解决路由配置冲突</h1>
+<div class="w-12 text-right">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant whitespace-nowrap shrink-0">bot-sync</span>
+</div>
+</header>
+<!-- 2. Compact Top Info Strip -->
+<div class="px-4 py-3 bg-surface-container-lowest border-b border-outline-variant flex flex-col gap-1.5">
+<div class="flex items-center justify-between gap-2">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-label-md text-label-md bg-[#fbbf24]/15 border-[#fbbf24]/30 text-[#fbbf24]" id="conflict-badge">
+<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24]"></span>
+          待解决 2 项冲突
+        </span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">Worker 路由</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+<span class="font-mono-sm text-mono-sm text-on-surface">default</span> 为默认兜底规则，不可删除
+      </p>
+</div>
+<!-- 3. Scrollable Conflict Card List -->
+<main class="flex-1 px-4 py-4 flex flex-col gap-4 pb-24">
+<!-- Card 1: default -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg p-4 flex flex-col gap-3" data-card="default">
+<!-- Header -->
+<div class="flex items-center justify-between gap-2 flex-wrap">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">default</span>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-container-high border border-outline-variant text-on-surface-variant font-label-md text-label-md">
+<span class="material-symbols-outlined text-[13px]" data-icon="lock">lock</span>
+              不可删除
+            </span>
+</div>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full border font-label-md text-label-md bg-[#fbbf24]/15 border-[#fbbf24]/30 text-[#fbbf24]">
+            双方修改
+          </span>
+</div>
+<!-- Stacked Compact Comparison Blocks -->
+<div class="flex flex-col gap-2">
+<!-- 本机版本 -->
+<div class="bg-surface-container border border-outline-variant rounded-lg p-2.5 flex flex-col gap-1">
+<span class="font-label-md text-label-md text-on-surface-variant">本机版本</span>
+<code class="font-mono-sm text-mono-sm text-on-surface break-all leading-relaxed">codex · provider-a/pro-model · high</code>
+</div>
+<!-- 远端版本 -->
+<div class="bg-surface-container border border-outline-variant rounded-lg p-2.5 flex flex-col gap-1">
+<span class="font-label-md text-label-md text-on-surface-variant">远端版本</span>
+<code class="font-mono-sm text-mono-sm text-on-surface break-all leading-relaxed">codex · acme-gateway/cluster-east/ultra-long-model-v2 · medium</code>
+</div>
+</div>
+<!-- 3-state Segmented Control -->
+<div aria-label="default 冲突解决选项" class="grid grid-cols-3 gap-1 p-1 bg-surface-container-lowest border border-outline-variant rounded-lg" role="radiogroup">
+<button class="seg-btn py-1.5 px-2 rounded font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-all duration-150 active:scale-[0.98]" data-choice="local" type="button">
+            保留本机
+          </button>
+<button class="seg-btn py-1.5 px-2 rounded font-label-md text-label-md bg-tertiary-fixed-dim text-on-tertiary-fixed font-semibold transition-all duration-150 active:scale-[0.98]" data-choice="remote" type="button">
+            采用远端
+          </button>
+<button class="seg-btn py-1.5 px-2 rounded font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-all duration-150 active:scale-[0.98]" data-choice="pending" type="button">
+            暂不处理
+          </button>
+</div>
+<!-- Live Preview Strip -->
+<div class="px-2.5 py-2 rounded-lg bg-surface-container-high border border-outline-variant flex items-center gap-2" style="background-color: rgba(112,168,255,0.12); border-color: rgba(112,168,255,0.35); color: #93c5fd;">
+<span class="material-symbols-outlined text-[15px] text-tertiary-fixed-dim shrink-0" data-icon="check_circle">check_circle</span>
+<p class="preview-text font-body-sm text-body-sm text-on-surface break-all" style="color: #93c5fd;">
+            生效预览：将采用远端配置 (<span class="font-mono-sm text-mono-sm">codex / ultra-long-model-v2</span>)
+          </p>
+</div>
+</section>
+<!-- Card 2: code_review -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg p-4 flex flex-col gap-3" data-card="code_review">
+<!-- Header -->
+<div class="flex items-center justify-between gap-2 flex-wrap">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">code_review</span>
+</div>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-error-container border border-outline-variant text-on-error-container font-label-md text-label-md">
+            修改 vs 删除
+          </span>
+</div>
+<!-- Stacked Compact Comparison Blocks -->
+<div class="flex flex-col gap-2">
+<!-- 本机版本 (已修改) -->
+<div class="bg-surface-container border border-outline-variant rounded-lg p-2.5 flex flex-col gap-1">
+<span class="font-label-md text-label-md text-on-surface-variant">本机版本 (已修改)</span>
+<code class="font-mono-sm text-mono-sm text-on-surface break-all leading-relaxed">claude · provider-a/fast-model · low</code>
+</div>
+<!-- 远端版本 (已删除) -->
+<div class="bg-error-container/30 border border-error/30 rounded-lg p-2.5 flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-error shrink-0" data-icon="delete">delete</span>
+<div class="flex flex-col">
+<span class="font-label-md text-label-md text-error">远端版本</span>
+<span class="font-body-sm text-body-sm text-error">远端已删除此规则</span>
+</div>
+</div>
+</div>
+<!-- 3-state Segmented Control -->
+<div aria-label="code_review 冲突解决选项" class="grid grid-cols-3 gap-1 p-1 bg-surface-container-lowest border border-outline-variant rounded-lg" role="radiogroup">
+<button class="seg-btn py-1.5 px-2 rounded font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-all duration-150 active:scale-[0.98]" data-choice="local" type="button">
+            保留本机
+          </button>
+<button class="seg-btn py-1.5 px-2 rounded font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-all duration-150 active:scale-[0.98]" data-choice="remote" type="button">
+            采用远端
+          </button>
+<button class="seg-btn py-1.5 px-2 rounded font-label-md text-label-md bg-surface-container-high text-on-surface font-semibold transition-all duration-150 active:scale-[0.98]" data-choice="pending" type="button">
+            暂不处理
+          </button>
+</div>
+<!-- Live Preview Strip -->
+<div class="px-2.5 py-2 rounded-lg bg-surface-container border border-outline-variant flex items-center gap-2" style="background-color: rgba(251,191,36,0.12); border-color: rgba(251,191,36,0.35); color: #fbbf24;">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant shrink-0" data-icon="pending" style="color: #fbbf24;">pending</span>
+<p class="preview-text font-body-sm text-body-sm text-on-surface-variant" style="color: #fbbf24;">
+            尚未决定：请选择保留本机或采用远端
+          </p>
+</div>
+</section>
+</main>
+<!-- 4. Sticky Bottom Confirmation Bar -->
+<footer class="sticky bottom-0 z-50 w-full px-4 py-3 bg-surface-container-low border-t border-outline-variant flex items-center justify-between gap-3">
+<div class="flex flex-col">
+<span class="font-label-lg text-label-lg text-on-surface" id="resolved-summary">已解决 1 / 2 条</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant" id="resolved-helper">全部解决后可应用</span>
+</div>
+<button class="px-4 py-2 rounded-lg font-label-lg text-label-lg bg-surface-container-high text-on-surface-variant border border-outline-variant cursor-not-allowed transition-all duration-150" disabled="" id="apply-btn" type="button">
+        确认应用并同步
+      </button>
+</footer>
+</div>
+<script>
+    (function () {
+      const state = {
+        default: 'remote',
+        code_review: 'pending'
+      };
+
+      const previews = {
+        default: {
+          local: '生效预览：将保留本机配置 (<span class="font-mono-sm text-mono-sm">codex / pro-model</span>)',
+          remote: '生效预览：将采用远端配置 (<span class="font-mono-sm text-mono-sm">codex / ultra-long-model-v2</span>)',
+          pending: '尚未决定：请选择保留本机或采用远端'
+        },
+        code_review: {
+          local: '生效预览：将保留本机配置 (<span class="font-mono-sm text-mono-sm">claude / fast-model</span>)',
+          remote: '生效预览：将采用远端操作 (<span class="font-mono-sm text-mono-sm">删除此规则</span>)',
+          pending: '尚未决定：请选择保留本机或采用远端'
+        }
+      };
+
+      const summaryEl = document.getElementById('resolved-summary');
+      const helperEl = document.getElementById('resolved-helper');
+      const applyBtn = document.getElementById('apply-btn');
+
+      function updateUI() {
+        const resolvedCount = Object.values(state).filter(v => v !== 'pending').length;
+        const total = Object.keys(state).length;
+        summaryEl.textContent = `已解决 ${resolvedCount} / ${total} 条`;
+
+        if (resolvedCount === total) {
+          helperEl.textContent = '所有冲突已解决，可立即同步';
+          applyBtn.disabled = false;
+          applyBtn.className = 'px-4 py-2 rounded-lg font-label-lg text-label-lg bg-primary-container text-on-primary-fixed font-semibold hover:bg-primary cursor-pointer transition-all duration-150 active:scale-[0.98]';
+        } else {
+          helperEl.textContent = '全部解决后可应用';
+          applyBtn.disabled = true;
+          applyBtn.className = 'px-4 py-2 rounded-lg font-label-lg text-label-lg bg-surface-container-high text-on-surface-variant border border-outline-variant cursor-not-allowed transition-all duration-150';
+        }
+      }
+
+      document.querySelectorAll('[data-card]').forEach(card => {
+        const cardKey = card.getAttribute('data-card');
+        const buttons = card.querySelectorAll('.seg-btn');
+        const previewText = card.querySelector('.preview-text');
+
+        buttons.forEach(btn => {
+          btn.addEventListener('click', () => {
+            const choice = btn.getAttribute('data-choice');
+            state[cardKey] = choice;
+
+            buttons.forEach(b => {
+              const c = b.getAttribute('data-choice');
+              if (c === choice) {
+                if (c === 'pending') {
+                  b.className = 'seg-btn py-1.5 px-2 rounded font-label-md text-label-md bg-surface-container-high text-on-surface font-semibold transition-all duration-150 active:scale-[0.98]';
+                } else {
+                  b.className = 'seg-btn py-1.5 px-2 rounded font-label-md text-label-md bg-tertiary-fixed-dim text-on-tertiary-fixed font-semibold transition-all duration-150 active:scale-[0.98]';
+                }
+              } else {
+                b.className = 'seg-btn py-1.5 px-2 rounded font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-all duration-150 active:scale-[0.98]';
+              }
+            });
+
+            previewText.innerHTML = previews[cardKey][choice];
+            previewText.className = choice === 'pending'
+              ? 'preview-text font-body-sm text-body-sm text-on-surface-variant'
+              : 'preview-text font-body-sm text-body-sm text-on-surface break-all';
+
+            updateUI();
+          });
+        });
+      });
+    })();
+  </script>
+</body></html>

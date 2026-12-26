@@ -6,6 +6,9 @@ import { validateSyncConfig } from './core/identity.ts'
 import { loadQueue, readLastApplyResult } from './core/pending-queue.ts'
 import { createSyncPlanner, type SyncPlanner } from './core/sync-planner.ts'
 import type { ApplyHelperResult, SyncConfig, SyncJobEnvelope } from './shared/types.ts'
+import { WorkerRoutesSync } from './core/worker-routes-sync.ts'
+import type { VerifyPrivate } from './core/worker-routes-sync.ts'
+import './shared/route-protocol.ts'
 
 const STATUS_BAR_ID = 'bot-sync-status'
 const SECRET_KEY = 'github_pat'
@@ -50,15 +53,40 @@ function summarizeJob(job: SyncJobEnvelope): SyncJobEnvelope {
   return summary
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+type WorkerDependencies = { userData?: string; remoteUrl: string; verifyPrivate: VerifyPrivate }
+
+// Tests mount independent modules. The host entry below never reads overrides from settings or env.
+export function createWorker(dependencies?: WorkerDependencies) {
+  let stop: (() => Promise<void>) | undefined
+  return {
+    default(orca: OrcaWorkerApi) { stop = activate(orca, dependencies) },
+    async deactivate() { await stop?.(); stop = undefined },
+  }
+}
+const production = createWorker()
+export default production.default
+export const deactivate = production.deactivate
+
+function targetKey({ owner, repo, branch, folder }: SyncConfig): string {
+  return JSON.stringify([owner, repo, branch, folder])
+}
+
+function activate(orca: OrcaWorkerApi, dependencies?: WorkerDependencies): () => Promise<void> {
   const paths: RuntimePaths = resolveRuntimePaths(
-    process.env.BOT_SYNC_USER_DATA ? { userData: process.env.BOT_SYNC_USER_DATA } : {},
+    { userData: dependencies?.userData ?? (process.env.ORCA_USER_DATA_PATH?.trim() || process.env.BOT_SYNC_USER_DATA) },
   )
   const queuePath = `${paths.pluginDataDir}/pending-ops.json`
   const resultPath = `${paths.pluginDataDir}/last-apply-result.json`
 
   let settings: SyncConfig = { owner: '', repo: '', branch: 'main', folder: '' }
   let lastSyncAt: number | null = null
+  let stopped = false
+  let routeSettingsValid = false
+  let authorizedTarget: string | undefined
+  let targetEpoch = 0
+  let routesSync: WorkerRoutesSync
+  let routesWatch: ReturnType<typeof setInterval> | null = null
+  let routesRevision = ''
   let lastProgressAt = 0
 
   const planner: SyncPlanner = createSyncPlanner({
@@ -110,6 +138,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         branch: typeof all.branch === 'string' && all.branch ? all.branch : 'main',
         folder: typeof all.folder === 'string' ? all.folder : '',
       }
+      // Never let a fallback branch or folder inherit consent for malformed external settings.
+      routeSettingsValid = validateSyncConfig(candidate).ok &&
+        Object.values(candidate).every(value => value.trim() === value) &&
+        (all.branch === undefined || all.branch === candidate.branch) &&
+        (all.folder === undefined || typeof all.folder === 'string') &&
+        !candidate.folder.startsWith('/') && !candidate.folder.endsWith('/')
       // Settings can be edited outside this panel. Never let an invalid value reach Git: fall back
       // field by field instead of throwing during activation.
       const fieldOk = (field: keyof SyncConfig, value: string): boolean => {
@@ -121,9 +155,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!fieldOk('repo', candidate.repo)) candidate.repo = ''
       if (!fieldOk('branch', candidate.branch)) candidate.branch = 'main'
       if (!fieldOk('folder', candidate.folder)) candidate.folder = ''
+      if (authorizedTarget && (!routeSettingsValid || authorizedTarget !== targetKey(candidate))) await revokeRoutes()
       settings = candidate
     } catch {
-      // keep the previous values; the defaults are already safe
+      routeSettingsValid = false
+      if (authorizedTarget) await revokeRoutes()
     }
     try {
       const stored = await orca.storage.get('lastSyncAt')
@@ -150,6 +186,71 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  function ensureRoutesSync(): WorkerRoutesSync {
+    if (!routesSync) {
+      routesSync = new WorkerRoutesSync(paths.userData, paths.repoCacheDir,
+        state => { if (!stopped) orca.panels.post('routes.stateChanged', state) },
+        Date.now, dependencies?.remoteUrl, undefined, dependencies?.verifyPrivate)
+    }
+    return routesSync
+  }
+
+  function abortRoutesImmediately(): void {
+    authorizedTarget = undefined
+    routesSync?.disable()
+    if (routesWatch) clearInterval(routesWatch)
+    routesWatch = null
+  }
+
+  async function revokeRoutes(): Promise<void> {
+    abortRoutesImmediately()
+    await orca.storage.set('workerRoutesSyncEnabled', false)
+  }
+
+  async function startRoutes(target: SyncConfig, epoch: number, restore: boolean): Promise<void> {
+    const key = targetKey(target)
+    const pat = await orca.secrets.get(SECRET_KEY)
+    const current = () => !stopped && epoch === targetEpoch && routeSettingsValid && key === targetKey(settings)
+    // Neither secret retrieval nor persisting consent is atomic with external settings changes.
+    await refreshSettings()
+    if (!restore && current()) {
+      await orca.storage.set('workerRoutesSyncEnabled', key)
+      await refreshSettings()
+    }
+    if (!current()) {
+      await revokeRoutes()
+      throw invalidParams('请重新确认同步目标')
+    }
+    const sync = ensureRoutesSync()
+    authorizedTarget = key
+    sync.enable({ ...target, pat: typeof pat === 'string' ? pat : null }, true)
+    try { routesRevision = sync.localRevision() } catch { routesRevision = '' }
+    if (!routesWatch) {
+      routesWatch = setInterval(() => {
+        try {
+          const revision = sync.localRevision()
+          if (routesRevision && revision !== routesRevision) sync.localChanged()
+          routesRevision = revision
+        } catch { /* the next comparison reports unavailable files */ }
+      }, 500)
+      routesWatch.unref?.()
+    }
+  }
+
+  // Serialize configuration writes and consent, without waiting on network operations.
+  const restoreEpoch = targetEpoch
+  let settingsQueue = refreshSettings().then(async () => {
+    const saved = await orca.storage.get('workerRoutesSyncEnabled')
+    if (routeSettingsValid && saved === targetKey(settings) && !stopped) await startRoutes(settings, restoreEpoch, true)
+    else if (saved) await revokeRoutes()
+  }).catch(() => { routesSync?.disable() })
+
+  function serialize<T>(action: () => Promise<T>): Promise<T> {
+    const result = settingsQueue.then(action)
+    settingsQueue = result.then(() => {}, () => {})
+    return result
+  }
+
   async function secretProtection(): Promise<'os-keyring' | 'unavailable'> {
     try {
       const result = await orca.host.call('secrets.protection', {})
@@ -158,6 +259,33 @@ export default function activate(orca: OrcaWorkerApi): void {
       return 'unavailable'
     }
   }
+
+  orca.panels.handle('routes.getState', async () => {
+    await settingsQueue
+    return ensureRoutesSync().getState()
+  })
+  orca.panels.handle('routes.enable', input => serialize(async () => {
+    const epoch = targetEpoch
+    await refreshSettings()
+    if (!routeSettingsValid || input.confirmed !== true || !input.target || targetKey(input.target) !== targetKey(settings) || !validateSyncConfig(settings).ok) {
+      throw invalidParams('请重新确认路由同步目标')
+    }
+    await startRoutes(settings, epoch, false)
+    return ensureRoutesSync().getState()
+  }))
+  orca.panels.handle('routes.disable', () => serialize(async () => {
+    await revokeRoutes()
+    return ensureRoutesSync().getState()
+  }))
+  orca.panels.handle('routes.refresh', async () => {
+    await settingsQueue
+    return ensureRoutesSync().refresh()
+  })
+  orca.panels.handle('routes.resolve', async input => {
+    const sync = ensureRoutesSync()
+    await sync.resolve(input.choices)
+    return sync.getState()
+  })
 
   orca.panels.handle('sync.getBootstrap', async () => {
     await refreshSettings()
@@ -186,10 +314,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('config.save', async (input) => {
+  orca.panels.handle('config.save', input => serialize(async () => {
     // `clearToken` is a security action: it only drops the stored secret, so a half-filled owner or
     // repo must not block it and no settings are written from an unvalidated form.
     if (input.clearToken) {
+      await revokeRoutes()
       await orca.secrets.delete(SECRET_KEY)
       await refreshSettings()
       const token = await orca.secrets.get(SECRET_KEY)
@@ -215,6 +344,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
       }
     }
+    if (targetKey(candidate) !== targetKey(settings) || input.token?.trim()) await revokeRoutes()
     await orca.settings.set('owner', candidate.owner)
     await orca.settings.set('repo', candidate.repo)
     await orca.settings.set('branch', candidate.branch)
@@ -229,7 +359,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       config: settings,
       tokenConfigured: typeof token === 'string' && token.length > 0,
     }
-  })
+  }))
 
   orca.panels.handle('config.testConnection', async (input) => {
     await refreshSettings()
@@ -479,5 +609,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     ].join('\n')
   })
 
-  void refreshSettings().then(updateStatusBar)
+  const settingsListener = orca.settings.onDidChange(({ key }) => {
+    if (!['owner', 'repo', 'branch', 'folder'].includes(key)) return
+    targetEpoch++
+    // Abort before queued refreshSettings runs. A settings change can happen while credentials,
+    // remote verification, or a route push is awaiting I/O, so waiting for the serialized callback
+    // would leave the old target active during that window.
+    const hadAuthorization = Boolean(authorizedTarget || routesSync?.getState().enabled)
+    abortRoutesImmediately()
+    if (hadAuthorization) {
+      void serialize(async () => {
+        await orca.storage.set('workerRoutesSyncEnabled', false)
+        await refreshSettings()
+      })
+    } else {
+      void serialize(refreshSettings)
+    }
+  })
+  void settingsQueue.then(updateStatusBar)
+  return async () => {
+    stopped = true
+    settingsListener.dispose()
+    if (routesWatch) clearInterval(routesWatch)
+    await routesSync?.dispose()
+  }
 }

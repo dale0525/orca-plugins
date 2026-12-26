@@ -1,7 +1,7 @@
 // The Git side: one persistent clone per repository/branch, serialized so two syncs can never fight
 // over `.git/index.lock`, and a PAT that only ever exists inside a child process environment.
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { sha256Hex, validateSyncConfig } from './identity.ts'
 import { MAX_GITIGNORE_BYTES, readSafeGitignoreFile } from './gitignore.ts'
@@ -18,6 +18,7 @@ export type GitRunner = (
   options: {
     cwd?: string
     env: NodeJS.ProcessEnv
+    signal?: AbortSignal
     onStderr?: (chunk: string) => void
   },
 ) => Promise<GitCommandResult>
@@ -28,6 +29,7 @@ export const defaultGitRunner: GitRunner = (args, options) =>
     const child = spawn('git', args, {
       cwd: options.cwd,
       env: options.env,
+      signal: options.signal,
       shell: false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -172,6 +174,7 @@ export interface GitEngineConfig {
   remoteUrl?: string
   authorName?: string
   authorEmail?: string
+  routeOnly?: boolean
   run?: GitRunner
 }
 
@@ -231,6 +234,11 @@ export interface GitEngine {
     onProgress?: GitProgress,
   ): Promise<{ head: string | null }>
   headSha(): Promise<string | null>
+  /** Read only the route blob from the fetched ref, independently of the cached branch/index. */
+  fetchRoute(relPath: string): Promise<{ head: string; bytes: Buffer | null }>
+  routeContains(head: string, commit: string): Promise<boolean>
+  /** Publish only after the caller has authorized and durably recorded the exact commit. */
+  commitAndPushExactFile(relPath: string, content: string, expectedHead: string, beforePush: (sha: string) => Promise<void>, signal: AbortSignal): Promise<string>
   readFile(relPath: string): string | null
   readFileBuffer(relPath: string): Buffer | null
   writeFile(relPath: string, content: string | Uint8Array): void
@@ -276,10 +284,11 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
 
   const exec = async (
     args: string[],
-    options: { cwd?: string; env?: NodeJS.ProcessEnv; phase?: GitProgressPhase; onProgress?: GitProgress } = {},
+    options: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; phase?: GitProgressPhase; onProgress?: GitProgress } = {},
   ): Promise<GitCommandResult> => {
     const result = await run(args, {
       cwd: options.cwd,
+      signal: options.signal,
       env: options.env ?? buildGitEnv(config.pat),
       onStderr: (chunk) => {
         if (!options.onProgress || !options.phase) return
@@ -298,6 +307,34 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
   }
 
   const gitDir = join(cacheDir, '.git')
+
+  // The persistent route cache is only an object store. Never check out over a crashed
+  // client's files, reuse its index, or publish its HEAD. Each attempt owns its staging area.
+  async function withRouteIndex<T>(head: string, relPath: string, task: (
+    file: string, git: (args: string[]) => Promise<string>,
+  ) => Promise<T>): Promise<T> {
+    if (!config.routeOnly || !/^[a-f0-9]{40,64}$/.test(head) || !/(^|\/)task-flow\/worker-routes\.json$/.test(relPath) ||
+        relPath.split('/').some(part => !part || part === '..' || part === '.' || part.toLowerCase() === '.git')) {
+      throw new Error('invalid route path')
+    }
+    const stage = mkdtempSync(join(gitDir, 'route-stage-'))
+    try {
+      const work = join(stage, 'work')
+      mkdirSync(work, { mode: 0o700 })
+      const env = { ...buildGitEnv(config.pat), GIT_DIR: gitDir, GIT_WORK_TREE: work, GIT_INDEX_FILE: join(stage, 'index') }
+      const git = async (args: string[]) => {
+        const result = await exec(['--literal-pathspecs', ...args], { cwd: work, env })
+        if (result.code) throw new Error('route Git operation failed')
+        return result.stdout
+      }
+      await git(['read-tree', head])
+      const file = resolveContainedPath(work, relPath)
+      if (!file) throw new Error('unsafe route path')
+      return await task(file, git)
+    } finally {
+      rmSync(stage, { recursive: true, force: true })
+    }
+  }
 
   const configureRepo = async (): Promise<void> => {
     for (const [key, value] of [
@@ -348,8 +385,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
     mutex.run(async () => {
       if (existsSync(gitDir)) {
         await configureRepo()
-        ensureGitattributes()
-        ensureGitignore()
+        if (!config.routeOnly) { ensureGitattributes(); ensureGitignore() }
         return { head: await headSha() }
       }
       mkdirSync(dirname(cacheDir), { recursive: true })
@@ -373,8 +409,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         }
       }
       await configureRepo()
-      ensureGitattributes()
-      ensureGitignore()
+      if (!config.routeOnly) { ensureGitattributes(); ensureGitignore() }
       onProgress?.({ phase: 'cloning', message: 'clone complete', percent: 100 })
       return { head: await headSha() }
     })
@@ -474,6 +509,66 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
           message: 'the local cache and the remote branch have diverged',
         }
       })
+    },
+
+    async fetchRoute(relPath) {
+      if (!config.routeOnly) throw new Error('dedicated route cache required')
+      return mutex.run(async () => {
+        if (!existsSync(gitDir)) {
+          mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+          const init = await exec(['init', '-b', config.branch], { cwd: cacheDir })
+          if (init.code) throw new Error('route init failed')
+        }
+        const ref = 'refs/remotes/origin/' + config.branch
+        const fetched = await exec(['fetch', '--no-tags', '--', remoteUrl, 'refs/heads/' + config.branch + ':' + ref], { cwd: cacheDir })
+        if (fetched.code) throw new Error('route fetch failed')
+        const remote = await exec(['rev-parse', '--verify', ref], { cwd: cacheDir })
+        if (remote.code) throw new Error('route branch unavailable')
+        const head = remote.stdout.trim()
+        return withRouteIndex(head, relPath, async (file, git) => {
+          const parts = relPath.split('/')
+          for (let depth = 1; depth <= parts.length; depth++) {
+            const entry = await git(['ls-tree', '-z', head, '--', parts.slice(0, depth).join('/')])
+            if (!entry) return { head, bytes: null }
+            if (depth < parts.length ? !entry.startsWith('040000 tree ') : !/^100(644|755) blob /.test(entry)) {
+              throw new Error('unsafe route tree entry')
+            }
+          }
+          await git(['checkout-index', '--', relPath])
+          return { head, bytes: readFileSync(file) }
+        })
+      })
+    },
+
+    async routeContains(head, commit) {
+      if (!config.routeOnly || ![head, commit].every(sha => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha))) {
+        throw new Error('invalid route revision')
+      }
+      if (head === commit) return true
+      const result = await exec(['merge-base', '--is-ancestor', commit, head], { cwd: cacheDir })
+      if (result.code === 0) return true
+      if (result.code === 1) return false
+      throw new Error('route ancestry unavailable')
+    },
+
+    async commitAndPushExactFile(relPath, content, expectedHead, beforePush, signal) {
+      return mutex.run(() => withRouteIndex(expectedHead, relPath, async (file, git) => {
+        signal.throwIfAborted()
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(file, content, { mode: 0o600 })
+        await git(['add', '--', relPath])
+        const staged = await git(['diff', '--cached', '--name-only', '-z', expectedHead])
+        if (staged !== relPath + '\0') throw new Error('unexpected route staging')
+        const tree = (await git(['write-tree'])).trim()
+        const sha = (await git(['-c', 'user.name=Orca Bot Sync', '-c', 'user.email=bot-sync@example.invalid',
+          'commit-tree', tree, '-p', expectedHead, '-m', 'Sync worker routes'])).trim()
+        if (!/^[a-f0-9]{40,64}$/.test(sha)) throw new Error('invalid route commit')
+        await beforePush(sha)
+        signal.throwIfAborted()
+        const pushed = await exec(['push', '--porcelain', '--', remoteUrl, sha + ':refs/heads/' + config.branch], { cwd: cacheDir, signal })
+        if (pushed.code) throw Object.assign(new Error('route push failed'), { code: 'route_push_failed' })
+        return sha
+      }))
     },
 
     async commitAndPush(message, onProgress) {

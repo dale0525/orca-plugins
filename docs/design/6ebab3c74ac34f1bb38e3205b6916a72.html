@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Bot 同步 - Orca</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+
+
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    @keyframes spin-once {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .animate-spin-once {
+      animation: spin-once 0.5s ease-in-out;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-low text-on-surface antialiased">
+<div class="w-full max-w-[390px] mx-auto min-h-screen bg-surface-container-lowest border-x border-outline-variant/60 overflow-x-hidden flex flex-col">
+<!-- Sticky Top Header -->
+<header class="docked full-width top-0 sticky z-50 bg-surface-container-lowest border-b border-outline-variant px-4 py-3 flex justify-between items-center w-full">
+<div class="min-w-0 flex-1 pr-2">
+<div class="flex items-center gap-1.5">
+<h1 class="font-headline-sm text-headline-sm font-semibold text-on-surface truncate">Bot 同步</h1>
+</div>
+<div class="flex items-center gap-1 mt-0.5 text-on-surface-variant">
+<span class="material-symbols-outlined text-[13px] shrink-0" data-icon="lock">lock</span>
+<span class="font-mono-sm text-mono-sm truncate">acme-org/private-orca-sync</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button aria-label="刷新同步状态" class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" id="refreshBtn" type="button">
+<span class="material-symbols-outlined text-[18px] block" data-icon="refresh">refresh</span>
+</button>
+<button aria-label="插件设置" class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px] block" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- Main Body -->
+<main class="p-3 flex flex-col gap-[10px] flex-1">
+<!-- Top Standalone Elevated Card -->
+<section class="bg-surface-container-lowest border border-outline-variant rounded-lg shadow-sm p-3 flex flex-col gap-2.5">
+<!-- Header Row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<h2 class="font-headline-sm text-headline-sm font-semibold text-on-surface truncate">Worker 路由跨机同步</h2>
+<span class="shrink-0 px-1.5 py-0.5 rounded-full bg-surface-container-low text-on-surface-variant border border-outline-variant font-label-sm text-label-sm">独立同步</span>
+</div>
+<label class="flex items-center gap-1.5 shrink-0 cursor-pointer select-none">
+<span class="font-label-sm text-label-sm text-on-surface-variant">自动同步</span>
+<button aria-checked="true" class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full bg-primary-container transition-colors duration-150 focus:outline-none" id="autoSyncToggle" role="switch" type="button">
+<span class="inline-block h-3 w-3 transform rounded-full bg-on-primary transition-transform duration-150 translate-x-3.5" id="autoSyncThumb"></span>
+</button>
+</label>
+</div>
+<!-- Scope Explanation -->
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+          仅同步 <code class="font-mono-sm text-mono-sm bg-surface-container-low px-1 py-0.5 rounded text-on-surface border border-outline-variant/60">task-flow/worker-routes.json</code> 至已确认的私有同步仓（与普通 Bot 同步隔离）
+        </p>
+<!-- Last Sync Summary -->
+<div class="flex items-center gap-1.5 font-body-sm text-body-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-[14px]" data-icon="schedule">schedule</span>
+<span>最近同步：3 分钟前 · 4 条规则</span>
+</div>
+<!-- Prominent Amber Warning Callout Box -->
+<div class="border rounded-lg p-2.5 flex flex-col gap-2 bg-[#fffbeb] border-[#f59e0b]/40">
+<div class="flex items-start gap-2">
+<span class="material-symbols-outlined text-[18px] shrink-0 mt-0.5 text-[#92400e]" data-icon="warning">warning</span>
+<div class="min-w-0 flex-1">
+<div class="font-label-md text-label-md font-semibold text-[#92400e]">检测到 2 项路由配置冲突</div>
+<div class="font-body-sm text-body-sm mt-0.5 text-[#78350f]">仅路由同步已暂停，不影响其他 Bot 同步</div>
+</div>
+</div>
+<button class="w-full h-9 rounded font-label-md text-label-md active:opacity-80 transition-opacity duration-150 flex items-center justify-center gap-1.5 bg-[#2563eb] hover:bg-[#1d4ed8] text-white" id="resolveConflictBtn" type="button">
+<span>逐条解决冲突</span>
+</button>
+</div>
+</section>
+<!-- Visual Section Separator -->
+<div class="border-t border-outline-variant/70 my-0.5"></div>
+<!-- Bot List Section -->
+<section class="flex flex-col gap-2">
+<div class="flex items-center justify-between px-0.5">
+<h3 class="font-label-sm text-label-sm text-on-surface-variant">Bot 列表（同步正常）</h3>
+</div>
+<div class="flex flex-col gap-2">
+<!-- Row 1 -->
+<div class="bg-surface-container-low border border-outline-variant rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-surface-container transition-colors duration-150">
+<span class="font-mono-md text-mono-md font-medium text-on-surface truncate">dev-helper</span>
+<span class="shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-secondary-container/30 text-secondary font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+              已同步
+            </span>
+</div>
+<!-- Row 2 -->
+<div class="bg-surface-container-low border border-outline-variant rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-surface-container transition-colors duration-150">
+<span class="font-mono-md text-mono-md font-medium text-on-surface truncate">docs-bot</span>
+<span class="shrink-0 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-secondary-container/30 text-secondary font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+              已同步
+            </span>
+</div>
+</div>
+</section>
+</main>
+</div>
+<script>
+    const refreshBtn = document.getElementById('refreshBtn');
+    refreshBtn.addEventListener('click', () => {
+      const icon = refreshBtn.querySelector('.material-symbols-outlined');
+      icon.classList.remove('animate-spin-once');
+      void icon.offsetWidth;
+      icon.classList.add('animate-spin-once');
+    });
+
+    const autoSyncToggle = document.getElementById('autoSyncToggle');
+    const autoSyncThumb = document.getElementById('autoSyncThumb');
+    autoSyncToggle.addEventListener('click', () => {
+      const isChecked = autoSyncToggle.getAttribute('aria-checked') === 'true';
+      autoSyncToggle.setAttribute('aria-checked', String(!isChecked));
+      if (!isChecked) {
+        autoSyncToggle.classList.remove('bg-outline-variant');
+        autoSyncToggle.classList.add('bg-primary-container');
+        autoSyncThumb.classList.remove('translate-x-0.5');
+        autoSyncThumb.classList.add('translate-x-3.5');
+      } else {
+        autoSyncToggle.classList.remove('bg-primary-container');
+        autoSyncToggle.classList.add('bg-outline-variant');
+        autoSyncThumb.classList.remove('translate-x-3.5');
+        autoSyncThumb.classList.add('translate-x-0.5');
+      }
+    });
+  </script>
+</body></html>

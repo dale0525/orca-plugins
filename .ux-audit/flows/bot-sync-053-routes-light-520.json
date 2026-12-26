@@ -1,0 +1,339 @@
+{
+  "name": "bot-sync-053-routes-light-520",
+  "description": "Issue #53 bot-sync Worker 路由跨机同步 BS1 状态卡与 BS2 逐 Profile 冲突页（520px，明色）。基于仓库真实面板预览 ux-preview.mjs 的 routes-* 场景，vars.baseUrl 指向预览根地址（如 http://127.0.0.1:18553/）。",
+  "targetType": "web",
+  "url": "{{baseUrl}}?scenario=routes-disabled&theme=light",
+  "viewport": {
+    "width": 520,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开 routes-disabled 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}?scenario=routes-disabled&theme=light"
+    },
+    {
+      "name": "等待面板渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "BS1 未启用态：独立通道与目标同步仓",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": ".bs-routes-card",
+        "text": "Worker 路由跨机同步"
+      }
+    },
+    {
+      "name": "BS1 未启用态：仅同步 worker-routes.json 与显式启用入口",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": "button[data-action=\"routes-enable\"]",
+        "text": "task-flow/worker-routes.json"
+      }
+    },
+    {
+      "name": "BS1 未启用态：探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "确认目标并启用路由同步",
+      "action": "click",
+      "target": "button[data-action=\"routes-enable\"]"
+    },
+    {
+      "name": "等待启用态渲染",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "BS1 启用后：自动同步状态与手动同步/暂停入口",
+      "action": "assert",
+      "expect": {
+        "visible": "button[data-action=\"routes-refresh\"]",
+        "text": "自动同步已启用"
+      }
+    },
+    {
+      "name": "BS1 启用后：暂停路由同步入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": "button[data-action=\"routes-disable\"]"
+      }
+    },
+    {
+      "name": "打开 routes-normal 场景验证最近同步摘要",
+      "action": "goto",
+      "url": "{{baseUrl}}?scenario=routes-normal&theme=light"
+    },
+    {
+      "name": "等待面板渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "BS1 已启用正常态：最近同步摘要与手动同步操作",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "text": "最近同步：",
+        "visible": "button[data-action=\"routes-refresh\"]"
+      }
+    },
+    {
+      "name": "BS1 已启用正常态：自动同步状态与暂停入口",
+      "action": "assert",
+      "expect": {
+        "text": "自动同步已启用",
+        "visible": "button[data-action=\"routes-disable\"]"
+      }
+    },
+    {
+      "name": "BS1 已启用正常态：探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "打开 routes-conflict 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}?scenario=routes-conflict&theme=light"
+    },
+    {
+      "name": "等待面板渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "BS1 冲突告警态：醒目告警框与冲突数",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": ".bs-routes-warning",
+        "text": "待解决 3 项冲突"
+      }
+    },
+    {
+      "name": "BS1 冲突告警态：暂停说明与逐条解决冲突主按钮",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": "button[data-action=\"routes-conflicts\"]",
+        "text": "仅路由同步已暂停，不影响其他 Bot 同步"
+      }
+    },
+    {
+      "name": "BS1 冲突告警态：探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "进入 BS2 逐 Profile 冲突页",
+      "action": "click",
+      "target": "button[data-action=\"routes-conflicts\"]"
+    },
+    {
+      "name": "等待冲突页渲染",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "BS2 顶栏与紧凑说明：返回/标题/bot-sync 标识",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": ".bs-route-brand",
+        "text": "解决路由配置冲突"
+      }
+    },
+    {
+      "name": "BS2 顶部：待解决冲突数与 default 不可删除提示",
+      "action": "assert",
+      "expect": {
+        "text": "待解决 3 项冲突"
+      }
+    },
+    {
+      "name": "BS2 顶部：default 默认不可删除说明",
+      "action": "assert",
+      "expect": {
+        "text": "default 默认不可删除"
+      }
+    },
+    {
+      "name": "BS2 每卡冲突类型徽标与 default 锁形徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-route-relation",
+        "text": "双方修改"
+      }
+    },
+    {
+      "name": "BS2 修改 vs 删除类型与删除方向文案",
+      "action": "assert",
+      "expect": {
+        "text": "修改 vs 删除"
+      }
+    },
+    {
+      "name": "BS2 删除方向文案：本机已删除此规则",
+      "action": "assert",
+      "expect": {
+        "text": "本机已删除此规则"
+      }
+    },
+    {
+      "name": "BS2 default 锁形不可删除徽标",
+      "action": "assert",
+      "expect": {
+        "visible": ".bs-route-locked"
+      }
+    },
+    {
+      "name": "BS2 未全部解决前确认按钮禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "button[data-action=\"routes-apply\"][disabled]"
+      }
+    },
+    {
+      "name": "BS2 初始态：探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "default 选择保留本机",
+      "action": "click",
+      "target": "button[data-profile=\"default\"][data-choice=\"local\"]"
+    },
+    {
+      "name": "review_agent 选择采用远端",
+      "action": "click",
+      "target": "button[data-profile=\"review_agent\"][data-choice=\"remote\"]"
+    },
+    {
+      "name": "docs_writer 选择采用远端",
+      "action": "click",
+      "target": "button[data-profile=\"docs_writer\"][data-choice=\"remote\"]"
+    },
+    {
+      "name": "等待选择态渲染",
+      "action": "wait",
+      "ms": 250
+    },
+    {
+      "name": "BS2 全部解决后确认按钮可用",
+      "action": "assert",
+      "expect": {
+        "visible": "button[data-action=\"routes-apply\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "回到顶部以完整截取已选态",
+      "action": "scroll",
+      "direction": "up",
+      "amount": 2000
+    },
+    {
+      "name": "等待滚动回顶",
+      "action": "wait",
+      "ms": 200
+    },
+    {
+      "name": "BS2 已选态：实时生效预览呈蓝色语义",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "visible": ".bs-route-preview-selected"
+      }
+    },
+    {
+      "name": "BS2 已选态：探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "滚到底部验证底部 sticky 栏与最后一张卡片",
+      "action": "scroll",
+      "direction": "down",
+      "amount": 2000
+    },
+    {
+      "name": "等待滚动到底",
+      "action": "wait",
+      "ms": 200
+    },
+    {
+      "name": "BS2 底部 sticky 确认栏可见",
+      "action": "assert",
+      "expect": {
+        "visible": "button[data-action=\"routes-apply\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "确认应用并同步",
+      "action": "click",
+      "target": "button[data-action=\"routes-apply\"]"
+    },
+    {
+      "name": "等待回到正常状态",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "确认后回到已启用正常态并给出结果提示",
+      "action": "assert",
+      "screenshot": "full",
+      "expect": {
+        "text": "合成冲突已解决"
+      }
+    },
+    {
+      "name": "回到已启用态：探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    }
+  ]
+}
