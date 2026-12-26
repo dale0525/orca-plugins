@@ -908,6 +908,8 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
 
   async function runPreview(): Promise<void> {
     if (disposed || importSaving) return
+    // A direct preview (e.g. file pick) supersedes any debounced timer still pending.
+    clearScheduledPreview()
     // Bind this request to the current input and advance the generation; a late response is only
     // committed if both still match (otherwise it belongs to an older input and is discarded).
     const input = importText
@@ -1113,10 +1115,21 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   }
 
   let previewTimer: ReturnType<typeof setTimeout> | null = null
+  let previewTimerSeq = 0
+  function clearScheduledPreview(): void {
+    // Bump the timer generation too, so even a callback that somehow fires cannot start a preview.
+    previewTimerSeq += 1
+    if (previewTimer) {
+      clearTimeout(previewTimer)
+      previewTimer = null
+    }
+  }
   function schedulePreview(): void {
-    if (previewTimer) clearTimeout(previewTimer)
+    clearScheduledPreview()
+    const seq = previewTimerSeq
     previewTimer = setTimeout(() => {
       previewTimer = null
+      if (disposed || mode !== 'import' || importSaving || seq !== previewTimerSeq) return
       void runPreview()
     }, 350)
   }
@@ -1180,6 +1193,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       void saveDocument(currentDocument())
     } else if (role === 'open-import') {
       if (importSaving) return
+      clearScheduledPreview()
       mode = 'import'
       importText = ''
       importPreview = null
@@ -1192,6 +1206,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       render()
     } else if (role === 'import-cancel') {
       if (importSaving) return
+      clearScheduledPreview()
       // Cancel performs no write: drop the preview and return to the list untouched.
       mode = 'list'
       importPreview = null
@@ -1266,7 +1281,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   return {
     dispose() {
       disposed = true
-      if (previewTimer) clearTimeout(previewTimer)
+      clearScheduledPreview()
     },
     reload() {
       void reloadCanonical()

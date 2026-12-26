@@ -818,3 +818,34 @@ test('panel preview events discard a late older response after the newer input p
   assert.equal(harness.root.innerHTML.includes('alpha_profile'), false)
   harness.panel.dispose()
 })
+
+test('panel quick cancel + reopen clears the pending import preview timer and shows no stale syntax error', async () => {
+  const previewInputs: Array<{ document: WorkerRoutesDocument }> = []
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': (input) => {
+        previewInputs.push(input as { document: WorkerRoutesDocument })
+        return VALID_PREVIEW
+      },
+    }),
+  )
+  await flush(20)
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, '{"default":{"agent":"alpha_marker"}}')
+  // The 350ms debounce has not fired yet: cancel + reopen immediately.
+  clickRole(harness.root, 'import-cancel')
+  clickRole(harness.root, 'open-import')
+  await flush(420)
+  // The old timer must never invoke the preview RPC nor show the empty-input syntax error.
+  assert.equal(previewInputs.length, 0)
+  assert.ok(harness.root.innerHTML.includes('data-mode="import"'))
+  assert.equal(harness.root.innerHTML.includes('JSON 语法无效'), false)
+  assert.equal(harness.root.innerHTML.includes('JSON 语法或结构无效'), false)
+  // A fresh edit after reopen schedules a preview for the new input only.
+  typeImportText(harness.root, '{"default":{"agent":"beta_marker"}}')
+  await flush(420)
+  assert.equal(previewInputs.length, 1)
+  assert.equal(previewInputs[0].document.profiles.default?.agent, 'beta_marker')
+  assert.ok(harness.root.innerHTML.includes('beta_marker'))
+  harness.panel.dispose()
+})
