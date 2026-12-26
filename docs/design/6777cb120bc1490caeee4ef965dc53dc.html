@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Orca Task Flow — 设置</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container": "#efeded",
+            "primary-fixed": "#e5e2e1",
+            "secondary-container": "#7cf994",
+            "on-secondary": "#ffffff",
+            "secondary-fixed": "#7ffc97",
+            "surface-tint": "#5f5e5e",
+            "error": "#ba1a1a",
+            "on-tertiary": "#ffffff",
+            "on-primary-fixed-variant": "#474746",
+            "on-secondary-container": "#007230",
+            "surface-dim": "#dbdad9",
+            "surface-container-high": "#e9e8e7",
+            "tertiary-fixed-dim": "#cac6c4",
+            "on-error": "#ffffff",
+            "primary": "#000000",
+            "surface-bright": "#fbf9f9",
+            "on-primary-fixed": "#1c1b1b",
+            "inverse-surface": "#303031",
+            "inverse-primary": "#c8c6c5",
+            "tertiary-fixed": "#e6e2df",
+            "inverse-on-surface": "#f2f0f0",
+            "error-container": "#ffdad6",
+            "on-tertiary-container": "#868382",
+            "surface-container-low": "#f5f3f3",
+            "on-secondary-fixed": "#002109",
+            "on-error-container": "#93000a",
+            "background": "#fbf9f9",
+            "secondary": "#006e2d",
+            "on-tertiary-fixed": "#1c1b1a",
+            "outline-variant": "#c4c7c7",
+            "outline": "#747878",
+            "tertiary": "#000000",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-highest": "#e3e2e2",
+            "on-surface": "#1b1c1c",
+            "on-primary-container": "#858383",
+            "primary-container": "#1c1b1b",
+            "on-background": "#1b1c1c",
+            "surface": "#fbf9f9",
+            "primary-fixed-dim": "#c8c6c5",
+            "on-primary": "#ffffff",
+            "tertiary-container": "#1c1b1a",
+            "surface-container-lowest": "#ffffff",
+            "on-surface-variant": "#444748",
+            "surface-variant": "#e3e2e2",
+            "on-tertiary-fixed-variant": "#484645",
+            "secondary-fixed-dim": "#62df7d"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "margin": "1.5rem",
+            "gutter": "1rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Geist"],
+            "headline-sm": ["Geist"],
+            "body-md": ["Geist"],
+            "label-md": ["Geist"],
+            "body-sm": ["Geist"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Geist"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Geist"],
+            "body-lg": ["Geist"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background font-body-md text-body-md antialiased overflow-hidden h-screen flex flex-col">
+<!-- TopNavBar (Shared Component) -->
+<header class="flex justify-between items-center w-full px-6 h-12 bg-surface-container-low border-b border-outline-variant shrink-0 z-10">
+<div class="flex items-center gap-8">
+<span class="text-headline-sm font-headline-sm text-on-surface font-bold tracking-tight">Orca Task Flow</span>
+<nav class="hidden md:flex items-center gap-6">
+<a class="text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">Board</a>
+<a class="text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">Workers</a>
+<a class="text-label-md font-label-md text-on-surface-variant hover:text-on-surface transition-colors duration-150" href="#">Logs</a>
+<a class="text-label-md font-label-md text-primary font-medium border-b-2 border-primary pb-1 transition-colors duration-150" href="#">Settings</a>
+</nav>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-3 py-1.5 rounded bg-primary text-on-primary text-label-md font-label-md hover:bg-primary-container transition-colors duration-150" type="button">
+        New Task
+      </button>
+<button aria-label="notifications" class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">notifications</span>
+</button>
+<button aria-label="settings" class="p-1.5 rounded text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+</header>
+<!-- Muted 5-Column Kanban Board Canvas (Background) -->
+<main class="flex-1 overflow-hidden p-4 bg-surface opacity-70 select-none pointer-events-none">
+<div class="grid grid-cols-5 gap-4 h-full">
+<!-- Column 1: 待办 -->
+<div class="flex flex-col rounded-lg border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<div class="px-3 py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="text-label-md font-label-md text-on-surface">待办</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">3</span>
+</div>
+<div class="p-2.5 flex flex-col gap-2">
+<div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant mb-1">OTF-104</div>
+<div class="text-body-sm font-body-sm text-on-surface">初始化工作区路由校验规则</div>
+</div>
+<div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant mb-1">OTF-108</div>
+<div class="text-body-sm font-body-sm text-on-surface">补充本地 Agent 探测超时重试</div>
+</div>
+</div>
+</div>
+<!-- Column 2: 推进中 -->
+<div class="flex flex-col rounded-lg border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<div class="px-3 py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="text-label-md font-label-md text-on-surface">推进中</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">2</span>
+</div>
+<div class="p-2.5 flex flex-col gap-2">
+<div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant mb-1">OTF-099</div>
+<div class="text-body-sm font-body-sm text-on-surface">异步任务日志流式归档</div>
+</div>
+</div>
+</div>
+<!-- Column 3: 待你确认 -->
+<div class="flex flex-col rounded-lg border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<div class="px-3 py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="text-label-md font-label-md text-on-surface">待你确认</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">1</span>
+</div>
+<div class="p-2.5 flex flex-col gap-2">
+<div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant mb-1">OTF-095</div>
+<div class="text-body-sm font-body-sm text-on-surface">代码审查规则阈值调整</div>
+</div>
+</div>
+</div>
+<!-- Column 4: 异常阻塞 -->
+<div class="flex flex-col rounded-lg border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<div class="px-3 py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="text-label-md font-label-md text-on-surface">异常阻塞</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">1</span>
+</div>
+<div class="p-2.5 flex flex-col gap-2">
+<div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant mb-1">OTF-091</div>
+<div class="text-body-sm font-body-sm text-on-surface">文档生成模型节点离线</div>
+</div>
+</div>
+</div>
+<!-- Column 5: 已完成 -->
+<div class="flex flex-col rounded-lg border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<div class="px-3 py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="text-label-md font-label-md text-on-surface">已完成</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant bg-surface-container px-1.5 py-0.5 rounded">4</span>
+</div>
+<div class="p-2.5 flex flex-col gap-2">
+<div class="p-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest">
+<div class="text-mono-sm font-mono-sm text-on-surface-variant mb-1">OTF-088</div>
+<div class="text-body-sm font-body-sm text-on-surface">工作台状态栏指标接入</div>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- Right-Aligned Full-Height Settings Drawer (440px) -->
+<aside class="fixed right-0 top-0 bottom-0 w-[440px] z-40 bg-surface-container-lowest border-l border-outline-variant flex flex-col">
+<!-- 1. Drawer Header -->
+<div class="bg-surface-container-lowest border-b border-outline-variant px-[14px] pt-3 pb-2.5 shrink-0">
+<div class="flex items-center justify-between mb-2.5">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">设置</h2>
+<button aria-label="关闭" class="p-1 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150 whitespace-nowrap" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 3-segment equal-width tab bar -->
+<div class="grid grid-cols-3 h-[28px] bg-surface-container-low p-0.5 rounded">
+<button class="text-label-sm font-label-sm text-on-surface-variant hover:text-on-surface rounded transition-colors duration-150 whitespace-nowrap" type="button">
+          看板
+        </button>
+<button class="text-label-sm font-label-sm text-on-surface-variant hover:text-on-surface rounded transition-colors duration-150 whitespace-nowrap" type="button">
+          CLI
+        </button>
+<button class="text-label-sm font-label-sm bg-surface-container-lowest text-on-surface font-medium rounded border border-outline-variant/50 whitespace-nowrap" type="button">
+          Worker 路由
+        </button>
+</div>
+</div>
+<!-- 2. Scrollable Body -->
+<div class="flex-1 overflow-y-auto p-[14px] flex flex-col gap-[12px] bg-surface-container-lowest">
+<!-- Compact Toolbar -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-full bg-secondary-container/30 text-secondary text-label-sm font-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+            已探测 3 个 Agent
+          </span>
+<button class="p-1 rounded border border-outline-variant text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors duration-150 whitespace-nowrap" title="刷新探测" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+</button>
+</div>
+<div class="flex items-center gap-1.5">
+<button class="px-2 py-1 rounded border border-outline-variant bg-surface-container-lowest text-on-surface text-label-sm font-label-sm hover:bg-surface-container-low transition-colors duration-150 whitespace-nowrap" type="button">
+            导入 JSON
+          </button>
+<button class="px-2 py-1 rounded border border-outline-variant bg-surface-container-lowest text-on-surface text-label-sm font-label-sm hover:bg-surface-container-low transition-colors duration-150 whitespace-nowrap" type="button">
+            导出 JSON
+          </button>
+<button class="px-2 py-1 rounded bg-[#2563eb] text-[#ffffff] text-label-sm font-label-sm hover:bg-[#1d4ed8] transition-colors duration-150 whitespace-nowrap" type="button">
+            + 新增规则
+          </button>
+</div>
+</div>
+<!-- Rule Card 1 (Pinned at top) -->
+<div class="rounded-lg border border-outline-variant p-3 bg-surface-container-lowest flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">default</span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant text-label-sm font-label-sm">
+<span class="material-symbols-outlined text-[12px]">lock</span>
+              默认兜底 · 不可删除
+            </span>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-secondary-container/30 text-secondary text-label-sm font-label-sm">可用</span>
+</div>
+<div class="flex flex-col gap-2">
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Agent</label>
+<select class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 text-body-sm font-body-sm text-on-surface focus:border-primary focus:ring-0">
+<option selected="">codex</option>
+<option>claude</option>
+<option>antigravity</option>
+</select>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Model</label>
+<div class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 flex items-start justify-between gap-2">
+<span class="font-mono-sm text-mono-sm text-on-surface break-all whitespace-normal leading-relaxed">acme-gateway/cluster-east/group/ultra-long-model-name-v2</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0 mt-0.5">expand_more</span>
+</div>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Thinking Effort</label>
+<select class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 text-body-sm font-body-sm text-on-surface focus:border-primary focus:ring-0">
+<option selected="">high</option>
+<option>medium</option>
+<option>low</option>
+</select>
+</div>
+</div>
+</div>
+<!-- Rule Card 2 -->
+<div class="rounded-lg border border-outline-variant p-3 bg-surface-container-lowest flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">code_review</span>
+<button class="p-0.5 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface whitespace-nowrap" title="重命名" type="button">
+<span class="material-symbols-outlined text-[14px]">edit</span>
+</button>
+<button class="p-0.5 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-error whitespace-nowrap" title="删除" type="button">
+<span class="material-symbols-outlined text-[14px]">delete</span>
+</button>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-secondary-container/30 text-secondary text-label-sm font-label-sm">可用</span>
+</div>
+<div class="flex flex-col gap-2">
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Agent</label>
+<select class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 text-body-sm font-body-sm text-on-surface focus:border-primary focus:ring-0">
+<option>codex</option>
+<option selected="">claude</option>
+<option>antigravity</option>
+</select>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Model</label>
+<div class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 flex items-center justify-between gap-2">
+<span class="text-body-sm font-body-sm text-on-surface-variant">跟随 Agent 默认</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">expand_more</span>
+</div>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Thinking Effort</label>
+<select class="w-full rounded border border-outline-variant bg-surface-container-low px-2.5 py-1.5 text-body-sm font-body-sm text-on-surface-variant/60 cursor-not-allowed" disabled="">
+<option selected="">默认</option>
+</select>
+<p class="mt-1 text-label-sm font-label-sm text-on-surface-variant">选择具体模型后可设置思考强度</p>
+</div>
+</div>
+</div>
+<!-- Rule Card 3 (Red border accent & error) -->
+<div class="rounded-lg border border-error/40 p-3 bg-surface-container-lowest flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">docs_writer</span>
+<button class="p-0.5 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface whitespace-nowrap" title="重命名" type="button">
+<span class="material-symbols-outlined text-[14px]">edit</span>
+</button>
+<button class="p-0.5 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-error whitespace-nowrap" title="删除" type="button">
+<span class="material-symbols-outlined text-[14px]">delete</span>
+</button>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-error-container text-error text-label-sm font-label-sm">确认缺失</span>
+</div>
+<div class="flex flex-col gap-2">
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Agent</label>
+<select class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 text-body-sm font-body-sm text-on-surface focus:border-primary focus:ring-0">
+<option selected="">codex</option>
+<option>claude</option>
+<option>antigravity</option>
+</select>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Model</label>
+<div class="w-full rounded border border-error/40 bg-surface-container-lowest px-2.5 py-1.5 flex items-center justify-between gap-2">
+<span class="font-mono-sm text-mono-sm text-on-surface">provider-b/legacy-model-v1</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">expand_more</span>
+</div>
+<p class="mt-1 text-label-sm font-label-sm text-error">本机未检测到该模型，保存已阻断</p>
+</div>
+</div>
+</div>
+<!-- Rule Card 4 (Amber warning) -->
+<div class="rounded-lg border border-outline-variant p-3 bg-surface-container-lowest flex flex-col gap-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<span class="font-mono-md text-mono-md font-semibold text-on-surface">qa_runner</span>
+<button class="p-0.5 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface whitespace-nowrap" title="重命名" type="button">
+<span class="material-symbols-outlined text-[14px]">edit</span>
+</button>
+<button class="p-0.5 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-error whitespace-nowrap" title="删除" type="button">
+<span class="material-symbols-outlined text-[14px]">delete</span>
+</button>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-[#fef3c7] text-[#92400e] text-label-sm font-label-sm whitespace-nowrap">工作区差异</span>
+</div>
+<div class="flex flex-col gap-2">
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Agent</label>
+<select class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 text-body-sm font-body-sm text-on-surface focus:border-primary focus:ring-0">
+<option>codex</option>
+<option>claude</option>
+<option selected="">antigravity</option>
+</select>
+</div>
+<div>
+<label class="block text-label-sm font-label-sm text-on-surface-variant mb-1">Model</label>
+<div class="w-full rounded border border-outline-variant bg-surface-container-lowest px-2.5 py-1.5 flex items-center justify-between gap-2">
+<span class="font-mono-sm text-mono-sm text-on-surface">provider-a/fast-model</span>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0">expand_more</span>
+</div>
+<p class="mt-1 text-label-sm font-label-sm text-on-tertiary-fixed-variant">与全局默认不同，当前工作区已覆盖</p>
+</div>
+</div>
+</div>
+</div>
+<!-- 3. Fixed Sticky Footer -->
+<div class="bg-surface-container-low border-t border-outline-variant px-[14px] py-2.5 flex items-center justify-between shrink-0">
+<span class="text-body-sm font-body-sm text-on-surface-variant">配置已更新，建议刷新比对</span>
+<div class="flex items-center gap-2">
+<button class="px-2.5 py-1.5 rounded text-label-md font-label-md text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors duration-150 whitespace-nowrap" type="button">
+          重置
+        </button>
+<button class="px-3 py-1.5 rounded bg-[#2563eb] text-[#ffffff] text-label-md font-label-md hover:bg-[#1d4ed8] transition-colors duration-150 whitespace-nowrap" type="button">
+          保存配置
+        </button>
+</div>
+</div>
+</aside>
+</body></html>

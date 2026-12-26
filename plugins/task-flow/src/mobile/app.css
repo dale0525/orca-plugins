@@ -3855,3 +3855,168 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
     transition: none;
   }
 }
+
+/* ---------------------------------------------------------------- Worker 路由 (mobile, #52) */
+
+/* The inspection entry is one permanent top-bar icon (never a fifth action) with a count badge;
+   its hit area is at least 44×44px on the 390px screen for touch. */
+.icon-btn.wd-entry {
+  position: relative;
+  width: 44px;
+  height: 44px;
+}
+
+.wd-entry__badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 9999px;
+  background: var(--tf-danger);
+  color: #ffffff;
+  font-family: var(--tf-font-mono);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.wd-entry__badge.is-zero {
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  border: 1px solid var(--tf-border);
+}
+
+.wd-entry--info .wd-entry__badge {
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-muted);
+  border: 1px solid var(--tf-border);
+}
+
+/* Persistent Worker 路由 summary card inside the inspection drawer. */
+.wr-health-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--tf-border);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-surface);
+  overflow: hidden;
+}
+
+.wr-health-card__head {
+  display: flex;
+  align-items: center;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--tf-border);
+  background: var(--tf-lane);
+}
+
+.wr-health-card__head h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--tf-text);
+}
+
+.wr-health-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.wr-health-card__muted {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--tf-text-muted);
+}
+
+.wr-health-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wr-health-row__label {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--tf-text-muted);
+}
+
+.wr-health-row__value {
+  font-family: var(--tf-font-mono);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--tf-text);
+}
+
+.wr-health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 9999px;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  border: 1px solid var(--tf-border);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-secondary);
+}
+
+.wr-health-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.wr-health-pill.is-ok {
+  border-color: var(--tf-success-line);
+  background: var(--tf-success-soft);
+  color: var(--tf-success);
+}
+
+.wr-health-pill.is-warning {
+  border-color: var(--tf-working-line);
+  background: var(--tf-working-soft);
+  color: var(--tf-working);
+}
+
+.wr-health-pill.is-error {
+  border-color: var(--tf-danger-line);
+  background: var(--tf-danger-soft);
+  color: var(--tf-danger);
+}
+
+.wr-health-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tf-border);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--tf-text-muted);
+}
+
+.wr-health-hint .tf-icon {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+/* At phone widths every top-bar action keeps a ≥44×44px touch target (design fidelity at 390px). */
+@media (max-width: 430px) {
+  .header-actions .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+}
