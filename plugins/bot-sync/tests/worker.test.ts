@@ -15,16 +15,16 @@ const RESPONSE_BUDGET = 512 * 1024
  */
 async function mount(): Promise<{ worker: TestWorker; cleanup: () => void }> {
   const root = mkdtempSync(join(tmpdir(), 'bot-sync-worker-'))
-  const previousUserData = process.env.BOT_SYNC_USER_DATA
+  const previousUserData = process.env.ORCA_USER_DATA_PATH
   const previousHome = process.env.HOME
-  process.env.BOT_SYNC_USER_DATA = join(root, 'user-data')
+  process.env.ORCA_USER_DATA_PATH = join(root, 'user-data')
   process.env.HOME = join(root, 'home')
   const worker = await mountWorker(workerModule, { commands: COMMANDS })
   return {
     worker,
     cleanup: () => {
-      if (previousUserData === undefined) delete process.env.BOT_SYNC_USER_DATA
-      else process.env.BOT_SYNC_USER_DATA = previousUserData
+      if (previousUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
+      else process.env.ORCA_USER_DATA_PATH = previousUserData
       if (previousHome === undefined) delete process.env.HOME
       else process.env.HOME = previousHome
       rmSync(root, { recursive: true, force: true })

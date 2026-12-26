@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Bot 同步 - Orca</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+
+
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface-container-lowest text-on-surface antialiased selection:bg-surface-container-highest">
+<div class="w-full max-w-[390px] min-h-screen mx-auto flex flex-col bg-surface-container-lowest overflow-x-hidden">
+<!-- Sticky Top Header -->
+<header class="docked full-width top-0 sticky z-50 flex justify-between items-center w-full px-4 py-3 bg-surface-container-low border-b border-outline-variant">
+<div class="flex flex-col min-w-0">
+<h1 class="font-headline-sm text-headline-sm font-semibold text-on-surface truncate">Bot 同步</h1>
+<div class="flex items-center gap-1.5 mt-0.5 text-on-surface-variant">
+<span class="material-symbols-outlined text-[13px] shrink-0" data-icon="lock">lock</span>
+<span class="font-mono-sm text-mono-sm truncate">acme-org/private-orca-sync</span>
+</div>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button aria-label="刷新" class="p-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface rounded transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="refresh">refresh</span>
+</button>
+<button aria-label="设置" class="p-1.5 text-on-surface-variant hover:bg-surface-container hover:text-on-surface rounded transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- Main Body -->
+<main class="p-3 flex flex-col gap-[10px]">
+<!-- Top Standalone Elevated Card -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg p-3.5 flex flex-col gap-3">
+<!-- Header Row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<h2 class="font-headline-sm text-headline-sm text-on-surface truncate">Worker 路由跨机同步</h2>
+<span class="shrink-0 bg-surface-container-high text-on-surface-variant border border-outline-variant rounded-full px-2 py-0.5 font-label-md text-label-md">独立同步</span>
+</div>
+<!-- Enabled Toggle Switch -->
+<label class="inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+<span class="font-label-md text-label-md text-on-surface-variant">自动同步</span>
+<input aria-label="自动同步" checked="" class="sr-only peer" type="checkbox"/>
+<div class="relative w-8 h-4 bg-surface-container-highest rounded-full peer peer-checked:bg-primary-container transition-colors duration-150 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-on-primary-fixed after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:after:translate-x-4"></div>
+</label>
+</div>
+<!-- Scope Explanation Line -->
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+          仅同步 <code class="font-mono-sm text-mono-sm bg-surface-container-high text-on-surface px-1.5 py-0.5 rounded border border-outline-variant">task-flow/worker-routes.json</code> 至已确认的私有同步仓（与普通 Bot 同步隔离）
+        </p>
+<!-- Last Sync Summary -->
+<div class="flex items-center gap-1.5 text-on-surface-variant font-body-sm text-body-sm">
+<span class="material-symbols-outlined text-[15px]" data-icon="schedule">schedule</span>
+<span>最近同步：3 分钟前 · 4 条规则</span>
+</div>
+<!-- Prominent Amber Warning Callout Box -->
+<div class="rounded-lg p-3 flex flex-col gap-2.5 border" style="background-color: rgba(251, 191, 36, 0.10); border-color: rgba(251, 191, 36, 0.30);">
+<div class="flex items-start gap-2">
+<span class="material-symbols-outlined text-[18px] shrink-0 mt-0.5" data-icon="warning" style="color: #fbbf24;">warning</span>
+<div class="flex flex-col gap-0.5">
+<span class="font-label-lg text-label-lg font-medium" style="color: #fbbf24;">检测到 2 项路由配置冲突</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant">仅路由同步已暂停，不影响其他 Bot 同步</span>
+</div>
+</div>
+<button class="w-full py-2 px-3 rounded-lg font-label-lg text-label-lg font-medium transition-opacity duration-150 hover:opacity-90 active:opacity-80" style="background-color: #70a8ff; color: #001a42;" type="button">
+            逐条解决冲突
+          </button>
+</div>
+</section>
+<!-- Visual Section Separator -->
+<div class="border-t border-outline-variant my-0.5"></div>
+<!-- Bot List Section -->
+<section class="flex flex-col gap-2">
+<h3 class="font-label-md text-label-md text-on-surface-variant px-0.5">Bot 列表（同步正常）</h3>
+<div class="flex flex-col gap-2">
+<!-- Row 1 -->
+<div class="bg-surface-container-low border border-outline-variant rounded-lg px-3 py-2.5 flex items-center justify-between hover:bg-surface-container transition-colors duration-150">
+<span class="font-mono-md text-mono-md text-on-surface">dev-helper</span>
+<span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-label-md text-label-md" style="background-color: rgba(74, 222, 128, 0.12); color: #4ade80;">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: #4ade80;"></span>
+              已同步
+            </span>
+</div>
+<!-- Row 2 -->
+<div class="bg-surface-container-low border border-outline-variant rounded-lg px-3 py-2.5 flex items-center justify-between hover:bg-surface-container transition-colors duration-150">
+<span class="font-mono-md text-mono-md text-on-surface">docs-bot</span>
+<span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-label-md text-label-md" style="background-color: rgba(74, 222, 128, 0.12); color: #4ade80;">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: #4ade80;"></span>
+              已同步
+            </span>
+</div>
+</div>
+</section>
+</main>
+</div>
+</body></html>

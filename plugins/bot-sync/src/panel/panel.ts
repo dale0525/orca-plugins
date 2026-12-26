@@ -32,7 +32,14 @@ import {
   validateHeaderRows,
 } from './state.ts'
 import { describeError } from './errors.ts'
-import { renderPanel } from './render.ts'
+import { renderPanel, setRoutesViewState } from './render.ts'
+import { renderRouteConflicts } from './routes-view.ts'
+import type { RouteSyncState } from '../core/worker-routes-sync.ts'
+let routeState: RouteSyncState = { enabled: false, confirmed: false, status: 'disabled', conflicts: [], local: null, remote: null, lastSyncAt: null }
+let routeChoices: Record<string, 'local' | 'remote' | 'skip'> = Object.create(null)
+let routeConflictOpen = false
+let routeResolveBusy = false
+let routeResolveError = ''
 
 const SOUL_PAGE_SIZE = 20
 const FILE_SEARCH_DEBOUNCE_MS = 320
@@ -253,7 +260,8 @@ function render(): void {
   const selectionStart = input && input.type !== 'number' ? input.selectionStart : null
   const selectionEnd = input && input.type !== 'number' ? input.selectionEnd : null
   const scrollY = window.scrollY
-  root.innerHTML = renderPanel(state)
+  setRoutesViewState(routeState)
+  root.innerHTML = routeConflictOpen ? renderRouteConflicts(routeState, routeChoices, routeResolveBusy, routeResolveError) : renderPanel(state)
   if (key) {
     const next = findFocusKey(root, key)
     // Buttons can carry a focus key too: toggling a header's visibility must not drop focus.
@@ -1192,6 +1200,35 @@ function onClick(event: MouseEvent): void {
   const action = element.dataset.action ?? ''
   const id = element.dataset.id ?? ''
   switch (action) {
+    case 'routes-refresh':
+      void ask('routes.refresh').then(next => { routeState = next; render() }).catch(error => { routeState.message = describeError(error).message; render() })
+      break
+    case 'routes-enable':
+      void ask('routes.enable', { confirmed: true, target: state.config }).then((next) => { routeState = next; render() }).catch((error) => { routeState.message = describeError(error).message; render() })
+      break
+    case 'routes-disable':
+      void ask('routes.disable').then((next) => { routeState = next; render() }).catch((error) => { routeState.message = describeError(error).message; render() })
+      break
+    case 'routes-conflicts':
+      routeConflictOpen = true; routeChoices = Object.create(null); routeResolveBusy = false; routeResolveError = ''; render()
+      break
+    case 'routes-back':
+      if (!routeResolveBusy) { routeConflictOpen = false; routeResolveError = ''; render() }
+      break
+    case 'route-choice': {
+      const profile = element.dataset.profile ?? ''
+      routeChoices[profile] = (element.dataset.choice ?? 'skip') as 'local' | 'remote' | 'skip'
+      render()
+      break
+    }
+    case 'routes-apply':
+    case 'routes-apply-retry':
+      if (routeResolveBusy || !routeState.conflicts.length || routeState.conflicts.some(({ profile }) => !['local', 'remote'].includes(routeChoices[profile]))) break
+      routeResolveBusy = true
+      routeResolveError = ''
+      render()
+      void ask('routes.resolve', { choices: routeChoices }).then((next) => { routeState = next; routeConflictOpen = false; routeResolveBusy = false; routeResolveError = ''; routeChoices = Object.create(null); render() }).catch((error) => { routeResolveBusy = false; routeResolveError = describeError(error).message; render() })
+      break
     case 'refresh':
       void refresh(true)
       break
@@ -1531,6 +1568,19 @@ function applyTheme(scheme: 'light' | 'dark'): void {
 
 function wireEvents(): void {
   if (!frame) return
+  const refreshRoutes = async (): Promise<void> => {
+    try {
+      routeState = await ask('routes.getState')
+      routeChoices = Object.create(null)
+      routeResolveError = ''
+      render()
+    } catch (error) {
+      routeState.message = describeError(error).message
+      render()
+    }
+  }
+  void refreshRoutes()
+  frame.plugin.on('routes.stateChanged', (payload) => { routeState = payload; if (payload.status !== 'conflict') routeResolveError = ''; render() })
   frame.on('theme', (payload) => applyTheme(payload.colorScheme))
   frame.plugin.on('sync.progress', (payload) => {
     dispatch({

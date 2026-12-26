@@ -1,6 +1,10 @@
 // Pure view functions: state in, HTML out. Every interpolated value goes through `escapeHtml`, so a
 // Bot name or a file path taken from the repository can never inject markup.
 import type { AvatarDescriptor, BotListItem, BotSyncStatus, DuplicateCopySummary, DuplicateFileDiff, FileDiffItem, McpWarning, PendingOp, SoulDiffLine, SoulHunk, SyncDirection } from '../shared/types.ts'
+import { renderRoutesCard } from './routes-view.ts'
+import type { RouteSyncState } from '../core/worker-routes-sync.ts'
+let routesState: RouteSyncState = { enabled: false, confirmed: false, status: 'disabled', conflicts: [], local: null, remote: null, lastSyncAt: null }
+export function setRoutesViewState(state: RouteSyncState): void { routesState = state }
 import type {
   BotFilter,
   CleanupItemState,
@@ -617,6 +621,7 @@ ${renderProgressBar(state)}
 ${renderError(state)}
 ${renderResultBanner(state)}
 ${renderConflictBanner(state)}
+${renderRoutesCard(routesState, state.config)}
 ${renderPendingBar(state)}
 ${renderFilters(state)}
 <section class="bs-bot-list" aria-label="Bot 列表">${cards}</section>

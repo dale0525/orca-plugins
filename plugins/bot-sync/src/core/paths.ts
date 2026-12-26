@@ -140,7 +140,7 @@ export function resolveRuntimePaths(options: RuntimePathOptions = {}): RuntimePa
   const env = options.env ?? (process.env as Record<string, string | undefined>)
   const userData =
     options.userData ??
-    deriveUserData(options.moduleUrl ?? import.meta.url, platform, home, env)
+    (env.ORCA_USER_DATA_PATH?.trim() || deriveUserData(options.moduleUrl ?? import.meta.url, platform, home, env))
   const activeProfileId = readActiveProfileId(userData)
   const profileDir = join(userData, 'profiles', activeProfileId)
   const pluginDataDir = join(userData, 'plugins-data', PLUGIN_KEY)
