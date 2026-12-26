@@ -28,11 +28,14 @@ import {
   effortDisabledReason,
   exportDocumentJson,
   importConfirmBlocker,
+  mountWorkerRoutesPanel,
   orderProfileNames,
   parseImportJson,
   readImportFile,
   ruleHealth,
   safeFailureSummary,
+  safeIssueText,
+  safeWarningText,
   type PreviewGuardToken,
 } from '../src/ui/worker-routes-panel.ts'
 import { copyText } from '../src/ui/drawer.ts'
@@ -229,6 +232,36 @@ test('describeSaveResult maps conflicts to a non-destructive message and never l
   const refused = describeSaveResult({ ok: false, message: '规则在本机确认无效' })
   assert.equal(refused.kind, 'refused')
   assert.doesNotMatch(mismatch.message, /\/Users|\/private|ENOENT|stderr/)
+  // A poisoned RPC message is ignored: only the closed refusal code maps to local text.
+  const poisoned = '/srv/secret/route stderr: ENOENT SECRET_MARKER'
+  const byCode = describeSaveResult({ ok: false, refusal: 'write_failed', message: poisoned })
+  assert.equal(byCode.kind, 'refused')
+  assert.equal(byCode.message, '保存被拒绝：写入失败，草稿已保留。')
+  const unknown = describeSaveResult({ ok: false, refusal: 'not_a_code' as never, message: poisoned })
+  assert.equal(unknown.message, '保存被拒绝，草稿已保留。')
+  for (const outcome of [byCode, unknown]) {
+    assert.equal(outcome.message.includes('SECRET_MARKER'), false)
+    assert.equal(outcome.message.includes('/srv/secret'), false)
+  }
+})
+
+test('warning and issue codes map to local Chinese text; RPC-supplied messages are never used', () => {
+  const poisoned = 'SECRET_MARKER /srv/secret/route stderr: ENOENT'
+  assert.equal(safeWarningText({ code: 'corrupt_fallback', message: poisoned }), '当前配置损坏，已按只读回退展示。')
+  assert.equal(safeWarningText({ code: 'unknown_code', message: poisoned }), '路由配置存在降级告警。')
+  assert.equal(safeWarningText(undefined), '路由配置存在降级告警。')
+  assert.equal(safeIssueText({ code: 'path', message: poisoned }), '字段不能是路径。')
+  assert.equal(safeIssueText({ code: 'unknown_code', message: poisoned }), '配置存在校验问题，请修正后再试。')
+  for (const text of [
+    safeWarningText({ code: 'corrupt_fallback', message: poisoned }),
+    safeWarningText({ code: 'unknown_code', message: poisoned }),
+    safeIssueText({ code: 'path', message: poisoned }),
+    safeIssueText({ code: 'unknown_code', message: poisoned }),
+  ]) {
+    assert.equal(text.includes('SECRET_MARKER'), false)
+    assert.equal(text.includes('/srv/secret'), false)
+    assert.equal(text.includes('stderr'), false)
+  }
 })
 
 test('the latest-response guard rejects an out-of-order agent/model response', () => {
@@ -509,4 +542,279 @@ test('import preview wires generation + input binding into the panel', () => {
   assert.ok(runPreview.indexOf('previewGuard.isCurrent(token, importText)') < runPreview.indexOf('importPreview = preview'))
   // Input edits and open/cancel advance the generation.
   assert.ok(source.includes('previewGuard.bump()'))
+})
+
+/* ---------------------------------------------------------------- panel event seam */
+
+type PanelRoot = {
+  innerHTML: string
+  addEventListener(type: string, listener: (event: unknown) => void): void
+  querySelector(selector: string): null
+  dispatch(type: string, event: unknown): void
+}
+
+function createPanelRoot(): PanelRoot {
+  let html = ''
+  const listeners = new Map<string, Array<(event: unknown) => void>>()
+  return {
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(value: string) {
+      html = value
+    },
+    addEventListener(type, listener) {
+      const list = listeners.get(type) ?? []
+      list.push(listener)
+      listeners.set(type, list)
+    },
+    querySelector() {
+      return null
+    },
+    dispatch(type, event) {
+      for (const listener of listeners.get(type) ?? []) listener(event)
+    },
+  }
+}
+
+function clickRole(root: PanelRoot, role: string): void {
+  const target = {
+    dataset: { role },
+    closest(selector: string) {
+      return selector === '[data-role]' ? target : null
+    },
+  }
+  root.dispatch('click', { target })
+}
+
+function typeImportText(root: PanelRoot, value: string): void {
+  root.dispatch('input', {
+    target: { dataset: { role: 'import-text' }, value, closest: () => null },
+  })
+}
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (reason?: unknown) => void }
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+const flush = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+const SAMPLE_DOCUMENT: WorkerRoutesDocument = { schemaVersion: 1, profiles: { default: { agent: 'alpha' } } }
+const SAMPLE_AGENTS = { ok: true, agents: [{ id: 'alpha', name: 'Alpha' }], probe: { source: 'cli', stale: false } }
+const SAMPLE_MODELS = { ok: true, agent: 'alpha', models: [], probe: { source: 'cli', stale: false } }
+const SAMPLE_LIST = {
+  ok: true,
+  routes: [{ profile: 'default', agent: 'alpha', valid: true, verified: true }],
+  revision: 'rev-1',
+  warnings: [],
+}
+const VALID_PREVIEW = {
+  ok: true,
+  revision: 'rev-1',
+  digest: 'digest-1',
+  diff: { added: [], modified: [], removed: [] },
+  checks: [{ profile: 'default', agent: 'alpha', valid: true, verified: true }],
+  issues: [],
+  warnings: [],
+}
+
+type Handler = (input: unknown) => unknown
+function mountPanel(handlers: Record<string, Handler>) {
+  const root = createPanelRoot()
+  const calls: Array<{ name: string; input: unknown }> = []
+  const saved: string[] = []
+  const request = (name: string, input?: unknown): Promise<unknown> => {
+    calls.push({ name, input })
+    const handler = handlers[name]
+    if (!handler) return Promise.reject(new Error(`unexpected RPC ${name}`))
+    return Promise.resolve(handler(input))
+  }
+  const panel = mountWorkerRoutesPanel(root as unknown as HTMLElement, {
+    request: request as unknown as Parameters<typeof mountWorkerRoutesPanel>[1]['request'],
+    onSaved: (revision) => saved.push(revision),
+  })
+  return { root, calls, panel, saved }
+}
+
+function defaultHandlers(overrides: Record<string, Handler> = {}): Record<string, Handler> {
+  return {
+    'taskflow.getWorkerRoutes': () => ({ ok: true, document: SAMPLE_DOCUMENT, revision: 'rev-1', source: 'file', warnings: [] }),
+    'taskflow.listRouteAgents': () => SAMPLE_AGENTS,
+    'taskflow.listRouteModels': () => SAMPLE_MODELS,
+    'taskflow.listWorkerRoutes': () => SAMPLE_LIST,
+    'taskflow.previewWorkerRoutes': () => VALID_PREVIEW,
+    'taskflow.saveWorkerRoutes': () => ({ ok: true, revision: 'rev-2' }),
+    ...overrides,
+  }
+}
+
+test('panel DOM never renders poisoned RPC messages from success bodies (path/stderr/marker)', async () => {
+  const MARKER = 'SECRET_RPC_MARKER_R2'
+  const ABS = '/srv/secret/route/worker-routes.json'
+  const STDERR = 'stderr: ENOENT /Applications/Orca/private'
+  const poisoned = `${MARKER} ${ABS} ${STDERR}`
+
+  // 1) Read success with a poisoned warning message.
+  const readHarness = mountPanel(
+    defaultHandlers({
+      'taskflow.getWorkerRoutes': () => ({
+        ok: true,
+        document: SAMPLE_DOCUMENT,
+        revision: 'rev-1',
+        source: 'file',
+        warnings: [{ code: 'probe_stale', message: poisoned }],
+      }),
+    }),
+  )
+  await flush(20)
+  const readHtml = readHarness.root.innerHTML
+  assert.ok(readHtml.includes('本机探测结果可能已过期。'))
+  for (const forbidden of [MARKER, ABS, STDERR, 'ENOENT']) assert.equal(readHtml.includes(forbidden), false)
+  readHarness.panel.dispose()
+
+  // 2) Read failure with a poisoned warning message.
+  const failHarness = mountPanel(
+    defaultHandlers({
+      'taskflow.getWorkerRoutes': () => ({
+        ok: false,
+        revision: 'rev-1',
+        source: 'file',
+        warnings: [{ code: 'corrupt_fallback', message: poisoned }],
+      }),
+    }),
+  )
+  await flush(20)
+  assert.ok(failHarness.root.innerHTML.includes('当前配置损坏，已按只读回退展示。'))
+  for (const forbidden of [MARKER, ABS, STDERR]) assert.equal(failHarness.root.innerHTML.includes(forbidden), false)
+  failHarness.panel.dispose()
+
+  // 3) Preview body with a poisoned issue message.
+  const issueHarness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': () => ({
+        ...VALID_PREVIEW,
+        issues: [{ path: 'profiles.x', code: 'path', message: poisoned }],
+      }),
+    }),
+  )
+  await flush(20)
+  clickRole(issueHarness.root, 'open-import')
+  typeImportText(issueHarness.root, '{"default":{"agent":"alpha"}}')
+  await flush(420)
+  const issueHtml = issueHarness.root.innerHTML
+  assert.ok(issueHtml.includes('配置存在校验问题，请修正后再试。'))
+  for (const forbidden of [MARKER, ABS, STDERR]) assert.equal(issueHtml.includes(forbidden), false)
+  issueHarness.panel.dispose()
+
+  // 4) Save refusal with a poisoned message.
+  const saveHarness = mountPanel(
+    defaultHandlers({
+      'taskflow.saveWorkerRoutes': () => ({ ok: false, refusal: 'write_failed', message: poisoned }),
+    }),
+  )
+  await flush(20)
+  clickRole(saveHarness.root, 'open-import')
+  typeImportText(saveHarness.root, '{"default":{"agent":"alpha"}}')
+  await flush(420)
+  clickRole(saveHarness.root, 'import-confirm')
+  await flush(30)
+  const saveHtml = saveHarness.root.innerHTML
+  assert.ok(saveHtml.includes('保存被拒绝：写入失败，草稿已保留。'))
+  for (const forbidden of [MARKER, ABS, STDERR]) assert.equal(saveHtml.includes(forbidden), false)
+  saveHarness.panel.dispose()
+})
+
+test('panel confirmImport rejects busy re-entry, invalidates on input change, and preserves new input', async () => {
+  const saveDeferred = deferred<unknown>()
+  const saveInputs: Array<{ document: WorkerRoutesDocument }> = []
+  let currentRevision = 'rev-1'
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.getWorkerRoutes': () => ({ ok: true, document: SAMPLE_DOCUMENT, revision: currentRevision, source: 'file', warnings: [] }),
+      'taskflow.saveWorkerRoutes': (input) => {
+        saveInputs.push(input as { document: WorkerRoutesDocument })
+        return saveDeferred.promise
+      },
+    }),
+  )
+  await flush(20)
+  const JSON_A = '{"default":{"agent":"alpha_marker_a"}}'
+  const JSON_B = '{"default":{"agent":"beta_marker_b"}}'
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, JSON_A)
+  await flush(420)
+  assert.equal(harness.root.innerHTML.includes('data-role="import-confirm" disabled'), false)
+
+  clickRole(harness.root, 'import-confirm')
+  await flush()
+  assert.equal(saveInputs.length, 1)
+  // Busy re-entry: a second confirm while the save is pending must not issue another RPC.
+  clickRole(harness.root, 'import-confirm')
+  await flush()
+  assert.equal(saveInputs.length, 1)
+  // Save is in flight: busy button and readonly textarea.
+  assert.ok(harness.root.innerHTML.includes('处理中…'))
+  assert.match(harness.root.innerHTML, /data-role="import-text"[^>]*readonly/)
+
+  // Edit the textarea while the save is pending; the save result must be invalidated, not clear it.
+  typeImportText(harness.root, JSON_B)
+  currentRevision = 'rev-2'
+  saveDeferred.resolve({ ok: true, revision: 'rev-2' })
+  await flush(30)
+
+  // The save request was bound to the snapshot confirmed at save start (JSON_A).
+  assert.equal(saveInputs[0].document.profiles.default?.agent, 'alpha_marker_a')
+  const html = harness.root.innerHTML
+  assert.ok(html.includes('beta_marker_b'), 'new input survives the save success')
+  assert.equal(html.includes('alpha_marker_a'), false, 'old input is not shown as the current text')
+  assert.ok(html.includes('保存期间输入已变更'))
+  assert.equal(harness.saved.includes('rev-2'), true)
+  harness.panel.dispose()
+})
+
+test('panel preview events discard a late older response after the newer input preview completes', async () => {
+  const previewDeferreds: Array<Deferred<unknown>> = []
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': () => {
+        const pending = deferred<unknown>()
+        previewDeferreds.push(pending)
+        return pending.promise
+      },
+    }),
+  )
+  await flush(20)
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, '{"default":{"agent":"alpha_input"}}')
+  await flush(380)
+  assert.equal(previewDeferreds.length, 1)
+  typeImportText(harness.root, '{"default":{"agent":"beta_input"}}')
+  await flush(380)
+  assert.equal(previewDeferreds.length, 2)
+  // Newer preview completes first and is committed.
+  previewDeferreds[1].resolve({
+    ...VALID_PREVIEW,
+    diff: { added: ['beta_profile'], modified: [], removed: [] },
+    checks: [{ profile: 'beta_profile', agent: 'alpha', valid: true, verified: true }],
+  })
+  await flush(20)
+  assert.ok(harness.root.innerHTML.includes('beta_profile'))
+  assert.equal(harness.root.innerHTML.includes('alpha_profile'), false)
+  // Older preview arrives late and must be discarded.
+  previewDeferreds[0].resolve({
+    ...VALID_PREVIEW,
+    diff: { added: ['alpha_profile'], modified: [], removed: [] },
+    checks: [{ profile: 'alpha_profile', agent: 'alpha', valid: true, verified: true }],
+  })
+  await flush(20)
+  assert.ok(harness.root.innerHTML.includes('beta_profile'))
+  assert.equal(harness.root.innerHTML.includes('alpha_profile'), false)
+  harness.panel.dispose()
 })

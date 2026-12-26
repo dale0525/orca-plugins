@@ -18,9 +18,12 @@ import type {
   WorkerRouteListItem,
   WorkerRouteProfile,
   WorkerRouteWarning,
+  WorkerRouteWarningCode,
   WorkerRoutesDiff,
   WorkerRoutesDocument,
+  WorkerRoutesIssueCode,
   WorkerRoutesProbeState,
+  WorkerRoutesSaveRefusalCode,
   WorkerRoutesValidationIssue,
 } from '../protocol.ts'
 import { escapeHtml } from './format.ts'
@@ -249,6 +252,60 @@ export function canConfirmImport(preview: PreviewWorkerRoutesResult | null, synt
 export type SaveOutcomeKind = 'saved' | 'conflict' | 'refused'
 export type SaveOutcome = { kind: SaveOutcomeKind; message: string }
 
+const REFUSAL_TEXT: Record<WorkerRoutesSaveRefusalCode, string> = {
+  missing_revision: '保存被拒绝：缺少版本基准，草稿已保留。',
+  missing_preview: '保存被拒绝：缺少预检绑定，请重新预检后再保存。',
+  digest_mismatch: '保存被拒绝：预检内容与提交不一致，请重新预检。',
+  preview_stale: '保存被拒绝：预检已过期，请重新预检。',
+  invalid_route: '保存被拒绝：存在无效规则，草稿已保留。',
+  unverified_route: '保存被拒绝：存在未验证的规则，请刷新探测后重试。',
+  write_failed: '保存被拒绝：写入失败，草稿已保留。',
+}
+
+const WARNING_TEXT: Record<WorkerRouteWarningCode, string> = {
+  profile_fallback_default: '请求的 Profile 不存在，已回退到 default。',
+  default_fallback_local_agent: '未配置 default，已回退到本机默认 Agent。',
+  agent_uninstalled: '目标 Agent 未安装或不可用。',
+  model_unavailable: '目标模型当前不可用。',
+  effort_omitted: '当前模型不支持该思考强度，已省略。',
+  probe_stale: '本机探测结果可能已过期。',
+  no_trusted_agent: '未找到可信的本机 Agent。',
+  corrupt_fallback: '当前配置损坏，已按只读回退展示。',
+  unsupported_version: '当前配置为未知高版本，仅只读保护。',
+  invalid_profile: '存在无效的 Profile。',
+}
+
+const ISSUE_TEXT: Record<WorkerRoutesIssueCode, string> = {
+  duplicate_key: '配置存在重复的键。',
+  empty_name: 'Profile 名称不能为空。',
+  unknown_field: '配置包含未知字段。',
+  wrong_type: '字段类型或格式不正确。',
+  control_char: '字段包含控制字符。',
+  option_disguise: '字段不能以 - 开头或含空白字符。',
+  path: '字段不能是路径。',
+  credential: '字段疑似包含凭据。',
+  effort_without_model: '思考强度仅在指定模型时有效。',
+  missing_default: '必须恰有一条 default 规则。',
+  multiple_default: '必须恰有一条 default 规则。',
+  unknown_version: 'schemaVersion 不受支持。',
+}
+
+function codeText<T extends string>(map: Record<T, string>, code: unknown, fallback: string): string {
+  return typeof code === 'string' && Object.prototype.hasOwnProperty.call(map, code)
+    ? map[code as T]!
+    : fallback
+}
+
+/** Map a warning code to local fixed Chinese text; the RPC-supplied message is never rendered. */
+export function safeWarningText(entry: { code?: unknown } | null | undefined): string {
+  return codeText(WARNING_TEXT, entry?.code, '路由配置存在降级告警。')
+}
+
+/** Map a validation issue code to local fixed Chinese text; the RPC-supplied message is never rendered. */
+export function safeIssueText(issue: { code?: unknown } | null | undefined): string {
+  return codeText(ISSUE_TEXT, issue?.code, '配置存在校验问题，请修正后再试。')
+}
+
 /** Map the frozen save result to a user-facing outcome without leaking raw errors or paths. */
 export function describeSaveResult(result: SaveWorkerRoutesResult): SaveOutcome {
   if (result.ok) return { kind: 'saved', message: 'Worker 路由已保存。' }
@@ -261,7 +318,7 @@ export function describeSaveResult(result: SaveWorkerRoutesResult): SaveOutcome 
   if (result.conflict === 'corrupt_current') {
     return { kind: 'conflict', message: '当前配置未通过校验，已保留原件并禁止写入。' }
   }
-  return { kind: 'refused', message: result.message || '保存被拒绝，草稿已保留。' }
+  return { kind: 'refused', message: codeText(REFUSAL_TEXT, result.refusal, '保存被拒绝，草稿已保留。') }
 }
 
 /** One rule row rendered in the import preview: its diff kind and its local availability. */
@@ -392,7 +449,9 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   let importTab: 'file' | 'paste' = 'paste'
   let importSyntaxError: string | null = null
   let importPreview: PreviewWorkerRoutesResult | null = null
+  let importPreviewToken: PreviewGuardToken | null = null
   let importBusy = false
+  let importSaving = false
   let importFileName = ''
   const previewGuard = createPreviewGuard()
 
@@ -558,7 +617,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   function listHtml(): string {
     const cards = rules.map((rule, index) => ruleCardHtml(rule, index)).join('')
     const warn = warnings.length
-      ? `<div class="tf-wr__warnings" role="status">${warnings.map((entry) => `<div class="tf-wr__warning">${escapeHtml(entry.message)}</div>`).join('')}</div>`
+      ? `<div class="tf-wr__warnings" role="status">${warnings.map((entry) => `<div class="tf-wr__warning">${escapeHtml(safeWarningText(entry))}</div>`).join('')}</div>`
       : ''
     return `<div class="tf-wr" data-mode="list">
       ${toolbarHtml()}
@@ -628,7 +687,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
               <span class="tf-wr__filename">${escapeHtml(importFileName || '未选择文件')}</span>
             </div>`
           : ''}
-        <textarea class="tf-wr__json tf-mono-sm tf-scroll" data-role="import-text" rows="6" spellcheck="false" placeholder='{ "default": { "agent": "example" } }'>${escapeHtml(importText)}</textarea>
+        <textarea class="tf-wr__json tf-mono-sm tf-scroll" data-role="import-text" rows="6" spellcheck="false"${importSaving ? ' readonly' : ''} placeholder='{ "default": { "agent": "example" } }'>${escapeHtml(importText)}</textarea>
         <div class="tf-wr__jsonmeta">${syntax}<span class="tf-mono-sm">${ruleCount} 条路由规则</span></div>
         ${
           importPreview
@@ -643,6 +702,8 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
         <div class="tf-wr__checks" data-role="import-checks">${importRowsHtml()}</div>
       </div>
       <div class="tf-wr__foot">
+        ${error ? `<div class="tf-wr__banner tf-wr__banner--error" role="alert">${icon('warning', 14)}<span>${escapeHtml(error)}</span></div>` : ''}
+        ${notice ? `<div class="tf-wr__foot-note" role="status">${escapeHtml(notice)}</div>` : ''}
         ${footerError}
         <div class="tf-wr__foot-actions">
           <button class="tf-secondary-btn" type="button" data-role="import-cancel">取消</button>
@@ -689,7 +750,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       const got = await request<GetWorkerRoutesResult>('taskflow.getWorkerRoutes')
       if (disposed) return
       if (!got.ok && !got.document) {
-        error = got.warnings?.[0]?.message || '无法读取 Worker 路由配置。'
+        error = got.warnings && got.warnings.length > 0 ? safeWarningText(got.warnings[0]) : '无法读取 Worker 路由配置。'
       }
       storedDocument = got.document ?? null
       revision = got.revision
@@ -804,7 +865,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
           conflictNeedsRefresh = true
           error = '配置已在外部更新，草稿已保留。请刷新比对后再保存。'
         } else {
-          error = preview.issues?.[0]?.message || IMPORT_FAILURE_TEXT[blocker]
+          error = preview.issues && preview.issues.length > 0 ? safeIssueText(preview.issues[0]) : IMPORT_FAILURE_TEXT[blocker]
         }
         return { ok: false, ...(preview.conflict ? { conflict: preview.conflict } : {}) } as SaveWorkerRoutesResult
       }
@@ -846,12 +907,14 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   /* ------------------------------------------------------------ import */
 
   async function runPreview(): Promise<void> {
+    if (disposed || importSaving) return
     // Bind this request to the current input and advance the generation; a late response is only
     // committed if both still match (otherwise it belongs to an older input and is discarded).
     const input = importText
     const token = previewGuard.start(input)
     importSyntaxError = null
     importPreview = null
+    importPreviewToken = null
     const parsed = parseImportJson(input)
     if (!parsed.ok) {
       importSyntaxError = parsed.error
@@ -868,6 +931,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       })
       if (disposed || !previewGuard.isCurrent(token, importText)) return
       importPreview = preview
+      importPreviewToken = token
     } catch (failure) {
       if (disposed || !previewGuard.isCurrent(token, importText)) return
       importSyntaxError = safeFailureSummary('preview', failure)
@@ -880,37 +944,71 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   }
 
   async function confirmImport(): Promise<void> {
-    if (!importPreview || !canConfirmImport(importPreview, importSyntaxError)) return
-    const parsed = parseImportJson(importText)
+    if (disposed || importBusy || importSaving) return
+    if (!importPreview || !importPreviewToken) return
+    if (!canConfirmImport(importPreview, importSyntaxError)) return
+    const inputAtSave = importText
+    // The confirmed preview must still correspond to the exact input and preview generation.
+    if (!previewGuard.isCurrent(importPreviewToken, inputAtSave)) return
+    const parsed = parseImportJson(inputAtSave)
     if (!parsed.ok) return
+    const confirmedPreview = importPreview
+    const previewTokenAtSave = importPreviewToken
+    importSaving = true
     importBusy = true
     render()
     try {
       const result = await request<SaveWorkerRoutesResult>('taskflow.saveWorkerRoutes', {
         document: parsed.document,
-        expectedRevision: importPreview.revision,
-        previewRevision: importPreview.revision,
-        previewDigest: importPreview.digest,
+        expectedRevision: confirmedPreview.revision,
+        previewRevision: confirmedPreview.revision,
+        previewDigest: confirmedPreview.digest,
       })
       if (disposed) return
+      // Bind the result to the input snapshot and preview generation captured before the save. If
+      // the text changed while the save was in flight, the result is stale for the current input.
+      const inputUnchanged = importText === inputAtSave && previewGuard.isCurrent(previewTokenAtSave, importText)
       const outcome = describeSaveResult(result)
       if (outcome.kind === 'saved') {
         if (typeof result.revision === 'string') revision = result.revision
-        mode = 'list'
-        notice = '已导入并保存 Worker 路由。'
-        importText = ''
-        importPreview = null
+        if (inputUnchanged) {
+          mode = 'list'
+          notice = '已导入并保存 Worker 路由。'
+          importText = ''
+          importPreview = null
+          importPreviewToken = null
+          importSyntaxError = null
+        } else {
+          // The persisted document is the snapshot from save start; never wipe newer input.
+          importPreview = null
+          importPreviewToken = null
+          notice = '已保存开始保存时的内容；保存期间输入已变更，当前输入尚未保存，请重新预检。'
+        }
         await loadCanonical()
         void loadProbe(false)
         opts.onSaved?.(revision)
+        if (!inputUnchanged && !disposed) schedulePreview()
         return
       }
       error = outcome.message
       if (outcome.kind === 'conflict') conflictNeedsRefresh = true
+      if (!inputUnchanged) {
+        importPreview = null
+        importPreviewToken = null
+        schedulePreview()
+      }
     } catch (failure) {
-      if (!disposed) error = safeFailureSummary('import-save', failure)
+      if (!disposed) {
+        error = safeFailureSummary('import-save', failure)
+        if (importText !== inputAtSave) {
+          importPreview = null
+          importPreviewToken = null
+          schedulePreview()
+        }
+      }
     } finally {
       if (!disposed) {
+        importSaving = false
         importBusy = false
         render()
       }
@@ -1007,6 +1105,9 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     importText = target.value
     // Any edit advances the generation so an in-flight preview for older input can never land.
     previewGuard.bump()
+    // During an import save, keep collecting the typed text (the save result is invalidated by the
+    // snapshot check) but do not start a competing preview until the save settles.
+    if (importSaving) return
     // Live re-preview is debounced by the person's typing; cheap enough to re-run on input settle.
     schedulePreview()
   }
@@ -1078,9 +1179,11 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     } else if (role === 'save') {
       void saveDocument(currentDocument())
     } else if (role === 'open-import') {
+      if (importSaving) return
       mode = 'import'
       importText = ''
       importPreview = null
+      importPreviewToken = null
       importSyntaxError = null
       importFileName = ''
       importTab = 'paste'
@@ -1088,9 +1191,11 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       previewGuard.bump()
       render()
     } else if (role === 'import-cancel') {
+      if (importSaving) return
       // Cancel performs no write: drop the preview and return to the list untouched.
       mode = 'list'
       importPreview = null
+      importPreviewToken = null
       importSyntaxError = null
       importBusy = false
       previewGuard.bump()
@@ -1124,6 +1229,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   }
 
   function onFileChosen(event: Event): void {
+    if (importSaving) return
     const input = event.target as HTMLInputElement | null
     const file = input?.files?.[0]
     if (!file) return
@@ -1132,6 +1238,8 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       if (disposed) return
       if (text === null) {
         importSyntaxError = '无法读取所选文件，请改用粘贴 JSON。'
+        importPreview = null
+        importPreviewToken = null
         render()
         return
       }
