@@ -15,6 +15,21 @@ import { DEFAULT_MCP_PORT, MAX_BODY_BYTES, startMcpHttpServer } from '../src/mcp
 import { handleRpcMessage, negotiateProtocolVersion, type RpcContext } from '../src/mcp/rpc.ts'
 import { createUxAuditTools, DESKTOP_UNSUPPORTED, INSTRUCTIONS, type SessionState, type UxAuditTools } from '../src/mcp/tools.ts'
 
+/** Parse a structured tool-error result (isError:true) into its frozen JSON contract. */
+function parseError(result: { content: readonly { type: string; text?: string }[] }): {
+  ok: boolean
+  code: string
+  error: string
+  hint?: string
+} {
+  return JSON.parse((result.content[0] as { text: string }).text) as {
+    ok: boolean
+    code: string
+    error: string
+    hint?: string
+  }
+}
+
 const DESCRIPTOR: TargetDescriptor = {
   targetLabel: 'http://127.0.0.1/fixture',
   title: 'Fixture',
@@ -365,7 +380,10 @@ test('ux_open refuses desktop with the orca-computer-use pointer', async () => {
     const { tools } = makeTools(dataDir)
     const result = await tools.callTool('ux_open', { targetType: 'desktop' })
     assert.equal(result.isError, true)
-    assert.equal((result.content[0] as { text: string }).text, DESKTOP_UNSUPPORTED)
+    const desktop = parseError(result)
+    assert.equal(desktop.ok, false)
+    assert.equal(desktop.code, 'UNSUPPORTED_CAPABILITY')
+    assert.equal(desktop.error, DESKTOP_UNSUPPORTED)
     assert.ok(DESKTOP_UNSUPPORTED.includes('orca-computer-use'))
     await tools.dispose()
   } finally {
@@ -381,7 +399,9 @@ test('ux_open explains why iOS is unavailable instead of pretending', async () =
     const tools = createUxAuditTools({ getConfig: () => config, logger: { info() {}, warn() {} } })
     const result = await tools.callTool('ux_open', { targetType: 'ios' })
     assert.equal(result.isError, true)
-    const message = (result.content[0] as { text: string }).text
+    const iosError = parseError(result)
+    assert.equal(iosError.code, 'UNSUPPORTED_CAPABILITY')
+    const message = iosError.error
     assert.ok(message.includes('iOS'), message)
     assert.ok(message.includes('macOS') || message.includes('Xcode'), message)
     await tools.dispose()
@@ -397,15 +417,24 @@ test('argument validation rejects a half-specified clip and an unknown probe', a
     await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture' })
     const clip = await tools.callTool('ux_screenshot', { x: 0, y: 0 })
     assert.equal(clip.isError, true)
-    assert.match((clip.content[0] as { text: string }).text, /all of "x", "y", "width" and "height"/u)
+    const clipError = parseError(clip)
+    assert.equal(clipError.ok, false)
+    assert.equal(clipError.code, 'INVALID_ARGUMENT')
+    assert.match(clipError.error, /all of "x", "y", "width" and "height"/u)
 
     const probe = await tools.callTool('ux_probe', { checks: ['nope'] })
     assert.equal(probe.isError, true)
-    assert.match((probe.content[0] as { text: string }).text, /unknown probe/u)
+    const probeError = parseError(probe)
+    assert.equal(probeError.ok, false)
+    assert.equal(probeError.code, 'INVALID_ARGUMENT')
+    assert.match(probeError.error, /unknown probe/u)
 
     const wrongRun = await tools.callTool('ux_probe', { runId: 'other' })
     assert.equal(wrongRun.isError, true)
-    assert.match((wrongRun.content[0] as { text: string }).text, /run "other" is not open/u)
+    const wrongRunError = parseError(wrongRun)
+    assert.equal(wrongRunError.ok, false)
+    assert.equal(wrongRunError.code, 'NOT_FOUND')
+    assert.match(wrongRunError.error, /run "other" is not open/u)
     await tools.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
@@ -524,7 +553,10 @@ test('ux_open reports the profile and network mode, and refuses a HAR mode witho
       networkMode: 'record',
     })
     assert.equal(noHar.isError, true)
-    assert.match((noHar.content[0] as { text: string }).text, /needs a harPath/u)
+    const noHarError = parseError(noHar)
+    assert.equal(noHarError.ok, false)
+    assert.equal(noHarError.code, 'INVALID_ARGUMENT')
+    assert.match(noHarError.error, /needs a harPath/u)
 
     const cdp = await tools.callTool('ux_open', {
       targetType: 'cdp',
@@ -533,7 +565,10 @@ test('ux_open reports the profile and network mode, and refuses a HAR mode witho
       harPath: '/tmp/x.har',
     })
     assert.equal(cdp.isError, true)
-    assert.match((cdp.content[0] as { text: string }).text, /only supported for targetType "web"/u)
+    const cdpError = parseError(cdp)
+    assert.equal(cdpError.ok, false)
+    assert.equal(cdpError.code, 'UNSUPPORTED_CAPABILITY')
+    assert.match(cdpError.error, /only supported for targetType "web"/u)
     await tools.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
@@ -595,21 +630,33 @@ test('ux_run_flow refuses both or neither of steps and flowPath, and a missing v
       steps: [{ name: '打开', action: 'goto', url: 'http://127.0.0.1/', screenshot: 'none' }],
     })
     assert.equal(both.isError, true)
-    assert.match((both.content[0] as { text: string }).text, /exactly one of "steps"/u)
+    const bothError = parseError(both)
+    assert.equal(bothError.ok, false)
+    assert.equal(bothError.code, 'INVALID_ARGUMENT')
+    assert.match(bothError.error, /exactly one of "steps"/u)
 
     const neither = await tools.callTool('ux_run_flow', {})
     assert.equal(neither.isError, true)
-    assert.match((neither.content[0] as { text: string }).text, /exactly one of "steps"/u)
+    const neitherError = parseError(neither)
+    assert.equal(neitherError.ok, false)
+    assert.equal(neitherError.code, 'INVALID_ARGUMENT')
+    assert.match(neitherError.error, /exactly one of "steps"/u)
 
     const missing = await tools.callTool('ux_run_flow', { flowPath })
     assert.equal(missing.isError, true)
-    assert.match((missing.content[0] as { text: string }).text, /missing flow variable "baseUrl"/u)
+    const missingError = parseError(missing)
+    assert.equal(missingError.ok, false)
+    assert.equal(missingError.code, 'INVALID_ARGUMENT')
+    assert.match(missingError.error, /missing flow variable "baseUrl"/u)
 
     const badAction = await tools.callTool('ux_run_flow', {
       steps: [{ name: '传送', action: 'teleport', screenshot: 'none' }],
     })
     assert.equal(badAction.isError, true)
-    assert.match((badAction.content[0] as { text: string }).text, /action must be one of/u)
+    const badActionError = parseError(badAction)
+    assert.equal(badActionError.ok, false)
+    assert.equal(badActionError.code, 'INVALID_ARGUMENT')
+    assert.match(badActionError.error, /action must be one of/u)
     assert.equal(tools.session.size(), 0, 'a rejected flow never leaves a run behind')
     await tools.dispose()
   } finally {
@@ -691,7 +738,10 @@ test('ux_close needs a runId while several runs are live, and all: true closes t
 
     const ambiguous = await tools.callTool('ux_close', {})
     assert.equal(ambiguous.isError, true)
-    assert.match((ambiguous.content[0] as { text: string }).text, /pass "runId"/u)
+    const ambiguousError = parseError(ambiguous)
+    assert.equal(ambiguousError.ok, false)
+    assert.equal(ambiguousError.code, 'INVALID_ARGUMENT')
+    assert.match(ambiguousError.error, /pass "runId"/u)
 
     const closed = await tools.callTool('ux_close', { all: true })
     const value = JSON.parse((closed.content[0] as { text: string }).text) as {
@@ -809,7 +859,10 @@ test('a non-web flow with a HAR network mode is refused before a browser starts'
     const { tools, recorder } = makeTools(dataDir)
     const result = await tools.callTool('ux_run_flow', { flowPath })
     assert.equal(result.isError, true)
-    assert.match((result.content[0] as { text: string }).text, /only supported for targetType "web"/u)
+    const resultError = parseError(result)
+    assert.equal(resultError.ok, false)
+    assert.equal(resultError.code, 'UNSUPPORTED_CAPABILITY')
+    assert.match(resultError.error, /only supported for targetType "web"/u)
     assert.deepEqual(recorder.opens, [], 'the gate fires before session.open')
     assert.equal(tools.session.size(), 0)
     await tools.dispose()
@@ -872,7 +925,10 @@ test('ux_run_flow refuses profileName/headed when it reuses a run, and ux_open r
     for (const extra of [{ profileName: 'work' }, { headed: true }]) {
       const refused = await tools.callTool('ux_run_flow', { flowPath, runId: openedValue.runId, ...extra })
       assert.equal(refused.isError, true)
-      assert.match((refused.content[0] as { text: string }).text, /only apply when ux_run_flow creates its own run/u)
+      const refusedError = parseError(refused)
+      assert.equal(refusedError.ok, false)
+      assert.equal(refusedError.code, 'INVALID_ARGUMENT')
+      assert.match(refusedError.error, /only apply when ux_run_flow creates its own run/u)
     }
     await tools.dispose()
   } finally {

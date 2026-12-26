@@ -12,6 +12,8 @@
  * @module ux-audit/mcp/rpc
  */
 
+import { formatToolErrorResult } from '../core/errors.ts'
+
 /** A text block in a tool result. */
 export type TextContent = { readonly type: 'text'; readonly text: string }
 
@@ -145,8 +147,7 @@ export async function handleRpcMessage(
       })
       return successResponse(id, result)
     } catch (error) {
-      const messageText = error instanceof Error ? error.message : String(error)
-      return successResponse(id, { content: [{ type: 'text', text: messageText }], isError: true })
+      return successResponse(id, formatToolErrorResult(error))
     }
   }
 

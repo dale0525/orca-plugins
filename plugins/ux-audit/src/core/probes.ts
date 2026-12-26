@@ -19,6 +19,7 @@
  */
 import type { PwPage } from './playwright-loader.ts'
 
+import { DEFAULT_EVAL_TIMEOUT_MS, raceWithAbortAndTimeout, throwIfAborted } from './abort.ts'
 import type { ConsoleEvent, Finding, ProbeName, ProbeOptions, ProbeReport } from './driver.ts'
 
 /** DOM elements scanned per in-page pass; high enough that ordinary pages are fully covered. */
@@ -214,15 +215,22 @@ export async function runDomProbes(
   page: PwPage,
   checks: readonly ProbeName[],
   _options?: ProbeOptions,
+  signal?: AbortSignal,
 ): Promise<ProbeReport> {
   // Layout shifts while a webfont is still loading; wait for it (bounded in-page, 2.5s) so a
   // truncation/overflow read does not measure a fallback-font intermediate layout.
-  await waitForFonts(page)
-  const payload = await page.evaluate(domProbeScript, {
-    maxElements: MAX_SCAN_ELEMENTS,
-    tolerance: PIXEL_TOLERANCE,
-    overlapRatio: OVERLAP_RATIO,
-  })
+  await waitForFonts(page, signal)
+  throwIfAborted(signal, 'probe: dom')
+  const payload = await raceWithAbortAndTimeout(
+    page.evaluate(domProbeScript, {
+      maxElements: MAX_SCAN_ELEMENTS,
+      tolerance: PIXEL_TOLERANCE,
+      overlapRatio: OVERLAP_RATIO,
+    }),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'probe: dom',
+  )
   const findings: Finding[] = []
   const inconclusive: { probe: string; reason: string; count: number }[] = []
 
@@ -341,11 +349,13 @@ export async function runDomProbes(
  *
  * @param page - the live page.
  */
-async function waitForFonts(page: PwPage): Promise<void> {
+async function waitForFonts(page: PwPage, signal?: AbortSignal): Promise<void> {
   try {
-    await page.evaluate(fontsReadyScript, {})
+    await raceWithAbortAndTimeout(page.evaluate(fontsReadyScript, {}), signal, DEFAULT_EVAL_TIMEOUT_MS, 'probe: fonts')
   } catch {
     // Font readiness is best-effort; measuring a fallback layout beats failing the whole probe.
+    // A cancelled/timed-out call still propagates: that is not a font failure.
+    throwIfAborted(signal, 'probe: fonts')
   }
 }
 
@@ -383,12 +393,17 @@ function fontsReadyScript(_options: Record<string, never>): Promise<void> {
  * @param page - the live page.
  * @returns findings plus the observed sequence for the report.
  */
-export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { readonly sequence: string[] }> {
+export async function runFocusProbe(
+  page: PwPage,
+  signal?: AbortSignal,
+  evalTimeoutMs = DEFAULT_EVAL_TIMEOUT_MS,
+): Promise<ProbeReport & { readonly sequence: string[] }> {
   const findings: Finding[] = []
   const sequence: string[] = []
 
-  await page.evaluate(markInitialFocusScript)
-  const modal = await page.evaluate(modalProbeScript)
+  throwIfAborted(signal, 'probe: focus')
+  await raceWithAbortAndTimeout(page.evaluate(markInitialFocusScript), signal, evalTimeoutMs, 'probe: focus')
+  const modal = await raceWithAbortAndTimeout(page.evaluate(modalProbeScript), signal, evalTimeoutMs, 'probe: focus')
   if (modal.present && !modal.focusInside) {
     findings.push({
       probe: 'focus',
@@ -406,8 +421,9 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
   const selectorByIdentity = new Map<string, string>()
   let escaped = false
   for (let step = 0; step < FOCUS_STEPS; step += 1) {
-    await page.keyboard.press('Tab')
-    const state = await page.evaluate(focusStateScript)
+    throwIfAborted(signal, 'probe: focus')
+    await raceWithAbortAndTimeout(page.keyboard.press('Tab'), signal, evalTimeoutMs, 'probe: focus')
+    const state = await raceWithAbortAndTimeout(page.evaluate(focusStateScript), signal, evalTimeoutMs, 'probe: focus')
     const stop = shouldStopFocusWalk(sequence, state.identity)
     sequence.push(state.identity)
     if (state.identity !== '' && !insideModalByIdentity.has(state.identity)) {
@@ -436,7 +452,8 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
   }
 
   if (!escaped) {
-    const trapped = detectTrap(sequence, await page.evaluate(focusableCountScript))
+    const focusableMatches = await raceWithAbortAndTimeout(page.evaluate(focusableCountScript), signal, evalTimeoutMs, 'probe: focus')
+    const trapped = detectTrap(sequence, focusableMatches)
     if (trapped !== undefined) {
       const insideModal = insideModalByIdentity.get(trapped.selector) === true
       if (!isLegalModalFocusCycle(modal.present, insideModal)) {
@@ -453,11 +470,14 @@ export async function runFocusProbe(page: PwPage): Promise<ProbeReport & { reado
 
   // Baseline first: blur whatever the walk left focused and read each control's blurred style.
   // Then restore the original focus, so the baseline blur cannot immediately undo the restore.
-  const blurred = await page.evaluate(blurredStylesScript)
+  const blurred = await raceWithAbortAndTimeout(page.evaluate(blurredStylesScript), signal, evalTimeoutMs, 'probe: focus')
   try {
-    await page.evaluate(restoreFocusScript)
+    throwIfAborted(signal, 'probe: focus')
+    await raceWithAbortAndTimeout(page.evaluate(restoreFocusScript), signal, evalTimeoutMs, 'probe: focus')
   } catch {
-    // Restoring focus is cosmetic; never fail the probe over it.
+    // Restoring focus is cosmetic; never fail the probe over it. A cancelled/timed-out call is not
+    // a cosmetic failure though, so it still propagates.
+    throwIfAborted(signal, 'probe: focus')
   }
   const noIndicator = compareFocusStyles(focusedStyles, blurred)
   for (const item of noIndicator.items) {

@@ -18,6 +18,12 @@
  * @module ux-audit/shots
  */
 import type { PwCdpSession, PwPage } from './playwright-loader.ts'
+import {
+  DEFAULT_CAPTURE_TIMEOUT_MS,
+  DEFAULT_EVAL_TIMEOUT_MS,
+  raceWithAbortAndTimeout,
+  throwIfAborted,
+} from './abort.ts'
 
 /** Host `maxImageDimension`: a longer side is refused at admission. */
 export const HOST_MAX_EDGE = 8192
@@ -112,6 +118,10 @@ export interface CaptureOptions {
   readonly scale?: number
   readonly format?: 'jpeg' | 'png'
   readonly targetLongEdge: number
+  /** Cancellation forwarded from the calling tool, so a stuck capture can be interrupted. */
+  readonly signal?: AbortSignal
+  /** Per-capture budget; defaults to {@link DEFAULT_CAPTURE_TIMEOUT_MS}. */
+  readonly timeoutMs?: number
 }
 
 /** One capture call's result: the shots plus the geometry they were taken at. */
@@ -242,20 +252,52 @@ async function captureBand(
   scale: number,
   format: 'jpeg' | 'png',
   mediaType: 'image/jpeg' | 'image/png',
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS,
 ): Promise<Shot> {
-  const session: PwCdpSession = await page.context().newCDPSession(page)
+  const cdpPromise = page.context().newCDPSession(page)
+  let session: PwCdpSession
   try {
-    const reply = await session.send('Page.captureScreenshot', {
-      format,
-      ...(format === 'jpeg' ? { quality: 85 } : {}),
-      clip: { ...clip, scale },
-      captureBeyondViewport: true,
-    })
+    session = await raceWithAbortAndTimeout(cdpPromise, signal, timeoutMs, 'screenshot cdp session')
+  } catch (error) {
+    // The race lost (timeout/abort) while `newCDPSession` may still resolve later. That late
+    // session was never handed to the `finally` below, so detach it exactly once here — a leaked
+    // CDP session keeps the DevTools protocol attached to the page for the run's whole life.
+    void cdpPromise.then(
+      (lateSession) => raceWithAbortAndTimeout(
+        lateSession.detach(),
+        undefined,
+        DEFAULT_CAPTURE_TIMEOUT_MS,
+        'screenshot cdp detach',
+      ).catch(() => undefined),
+      () => undefined,
+    )
+    throw error
+  }
+  try {
+    const reply = await raceWithAbortAndTimeout(
+      session.send('Page.captureScreenshot', {
+        format,
+        ...(format === 'jpeg' ? { quality: 85 } : {}),
+        clip: { ...clip, scale },
+        captureBeyondViewport: true,
+      }),
+      signal,
+      timeoutMs,
+      'screenshot',
+    )
     const data = Buffer.from(String(reply.data ?? ''), 'base64')
     const size = readEncodedSize(data)
     return { data, mediaType, width: size.width, height: size.height }
   } finally {
-    await session.detach().catch(() => undefined)
+    // Release under its own bounded race: a detach that hangs must not outlive the capture, and its
+    // failure (a session already gone) is swallowed rather than masking the capture's real result.
+    await raceWithAbortAndTimeout(
+      session.detach(),
+      undefined,
+      DEFAULT_CAPTURE_TIMEOUT_MS,
+      'screenshot cdp detach',
+    ).catch(() => undefined)
   }
 }
 
@@ -267,21 +309,28 @@ async function captureBand(
  * @returns the shots in reading order plus the geometry used.
  */
 export async function capture(page: PwPage, options: CaptureOptions): Promise<CaptureResult> {
-  const size = await page.evaluate(() => ({
-    width: Math.max(document.documentElement.scrollWidth, document.documentElement.clientWidth),
-    height: Math.max(document.documentElement.scrollHeight, document.documentElement.clientHeight),
-  }))
+  throwIfAborted(options.signal, 'screenshot')
+  const size = await raceWithAbortAndTimeout(
+    page.evaluate(() => ({
+      width: Math.max(document.documentElement.scrollWidth, document.documentElement.clientWidth),
+      height: Math.max(document.documentElement.scrollHeight, document.documentElement.clientHeight),
+    })),
+    options.signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'screenshot size',
+  )
   const format = options.format ?? 'jpeg'
   const mediaType = format === 'png' ? 'image/png' : 'image/jpeg'
 
   if (options.clip !== undefined) {
+    throwIfAborted(options.signal, 'screenshot')
     const scale = computeScale(
       options.clip.width,
       options.clip.height,
       options.targetLongEdge,
       options.scale,
     )
-    const shot = await captureBand(page, options.clip, scale, format, mediaType)
+    const shot = await captureBand(page, options.clip, scale, format, mediaType, options.signal, options.timeoutMs)
     return { shots: [shot], pageWidth: size.width, pageHeight: size.height, scale, split: false }
   }
 
@@ -290,15 +339,17 @@ export async function capture(page: PwPage, options: CaptureOptions): Promise<Ca
   const scale = computeScale(width, height, options.targetLongEdge, options.scale)
 
   if (options.fullPage !== true) {
-    const shot = await captureBand(page, { x: 0, y: 0, width, height }, scale, format, mediaType)
+    throwIfAborted(options.signal, 'screenshot')
+    const shot = await captureBand(page, { x: 0, y: 0, width, height }, scale, format, mediaType, options.signal, options.timeoutMs)
     return { shots: [shot], pageWidth: size.width, pageHeight: size.height, scale, split: false }
   }
 
   const bands = planFullPageSegments(size.width, size.height, scale)
   const shots: Shot[] = []
   for (const [index, band] of bands.entries()) {
+    throwIfAborted(options.signal, 'screenshot')
     const clip = { x: 0, y: band.top, width: size.width, height: band.height }
-    const shot = await captureBand(page, clip, scale, format, mediaType)
+    const shot = await captureBand(page, clip, scale, format, mediaType, options.signal, options.timeoutMs)
     shots.push({ ...shot, segment: { index: index + 1, total: bands.length, top: band.top } })
   }
   return { shots, pageWidth: size.width, pageHeight: size.height, scale, split: bands.length > 1 }

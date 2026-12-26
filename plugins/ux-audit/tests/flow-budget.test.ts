@@ -192,7 +192,10 @@ test('fromStep past the end is an explicit error', async () => {
       fromStep: 3,
     })
     assert.equal(result.isError, true)
-    assert.match((result.content[0] as { text: string }).text, /"fromStep" 3 is out of range/u)
+    const fromStepError = parse(result as never)
+    assert.equal(fromStepError.ok, false)
+    assert.equal(fromStepError.code, 'INVALID_ARGUMENT')
+    assert.match(String(fromStepError.error), /"fromStep" 3 is out of range/u)
     await tools.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })

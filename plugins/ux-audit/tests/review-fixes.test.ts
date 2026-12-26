@@ -607,7 +607,10 @@ test('settleMs is advertised and validated up to 10000', async () => {
     }
     const over = await tools.callTool('ux_probe', { checks: ['overflow'], settleMs: 10001 })
     assert.equal(over.isError, true)
-    assert.match((over.content[0] as { text: string }).text, /"settleMs" must be an integer between 0 and 10000/u)
+    const overError = parse(over as never)
+    assert.equal(overError.ok, false)
+    assert.equal(overError.code, 'INVALID_ARGUMENT')
+    assert.match(String(overError.error), /"settleMs" must be an integer between 0 and 10000/u)
     await tools.dispose()
   } finally {
     rmSync(dataDir, { recursive: true, force: true })

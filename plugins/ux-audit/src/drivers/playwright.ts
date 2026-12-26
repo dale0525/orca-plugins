@@ -98,7 +98,16 @@ import {
   runSafeAreaProbe,
   runTouchTargetProbe,
 } from '../core/probes.ts'
-import { capture, isViewportCapture, mapShotPoint, nextShotFrame } from '../core/shots.ts'
+import { capture, HOST_MAX_EDGE, mapShotPoint } from '../core/shots.ts'
+import {
+  DEFAULT_CAPTURE_TIMEOUT_MS,
+  DEFAULT_EVAL_TIMEOUT_MS,
+  raceWithAbortAndTimeout,
+  resolveRemainingTimeoutMs,
+  throwIfAborted,
+  withCallBudget,
+} from '../core/abort.ts'
+import { UxAuditError } from '../core/errors.ts'
 import { runStress } from '../core/stress.ts'
 import { checkExpectation as checkDomExpectation, normalizeHotkeyKeys, performAction, resolveTarget } from '../core/flow.ts'
 
@@ -134,6 +143,12 @@ export const STABLE_FRAME_NODE_TIMEOUT_MS = 120
  * and decoding it would allocate a string the size of the upload (or throw on the limit).
  */
 const MAX_REPLAY_BODY_BYTES = 10 * 1024 * 1024
+
+/** Upper wall-clock bound for a CDP attach, so a silent debugger cannot hang `open`. */
+const CDP_CONNECT_TIMEOUT_MS = 10_000
+
+/** Upper wall-clock bound for an `open`-time navigation, so a hung page cannot stall `open`. */
+const NAVIGATION_TIMEOUT_MS = 60_000
 
 /** The base probe set the `web` driver can decide (no safe-area — that is端侧 only). */
 const WEB_PROBES: readonly ProbeName[] = [
@@ -324,9 +339,36 @@ function elementTableScript(options: { limit: number }): RawElement[] {
  * @param page - the live page.
  * @returns the elements, capped at {@link MAX_ELEMENTS_PER_TABLE}.
  */
-export async function readElementTable(page: PwPage): Promise<ElementRef[]> {
-  const raw = await page.evaluate(elementTableScript, { limit: MAX_ELEMENTS_PER_TABLE })
+export async function readElementTable(page: PwPage, signal?: AbortSignal): Promise<ElementRef[]> {
+  const raw = await raceWithAbortAndTimeout(
+    page.evaluate(elementTableScript, { limit: MAX_ELEMENTS_PER_TABLE }),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'readElements',
+  )
   return raw.map((element, index) => ({ index, ...element }))
+}
+
+/**
+ * Run one Playwright operation under the call's cancellation and a per-operation timeout.
+ *
+ * `throwIfAborted` runs first so a cancelled or spent call never starts the side effect at all;
+ * then the operation is raced so a hung page/locator/mouse/keyboard/CDP call cannot outlive the
+ * budget or hold the run's exclusive queue.
+ *
+ * @param signal - the call's signal (undefined only for an uncancellable internal step).
+ * @param stage - the operation name, named in any thrown TIMEOUT/ABORTED.
+ * @param start - begins the operation; invoked only after the abort check passes.
+ * @param capMs - the caller's budget for this one operation.
+ */
+function runPw<T>(
+  signal: AbortSignal | undefined,
+  stage: string,
+  start: () => Promise<T>,
+  capMs = DEFAULT_EVAL_TIMEOUT_MS,
+): Promise<T> {
+  throwIfAborted(signal, stage)
+  return raceWithAbortAndTimeout(start(), signal, capMs, stage)
 }
 
 /**
@@ -354,8 +396,6 @@ export class PlaywrightDriver implements AuditDriver {
   /** Final normalized screenshot size, set by `syncShotFrame`. */
   private shotWidth = 0
   private shotHeight = 0
-  /** Whether the most recent `screenshot` was a plain viewport capture (the only kind that frames coordinates). */
-  private lastCaptureViewportOnly = false
   /** Last target descriptor fields that do not need a live page read. */
   private label = ''
   /** Cached descriptor, refreshed on open and after each state change. */
@@ -442,7 +482,7 @@ export class PlaywrightDriver implements AuditDriver {
     call: DriverCallContext,
     options: OpenOptions,
   ): Promise<TargetDescriptor> {
-    void call
+    throwIfAborted(call.signal, 'open')
     // A flow whose first step is `goto` starts on about:blank, so the replay routes exist before
     // the first navigation; anything else must name the page it wants.
     const blank = options.allowBlankUrl === true && (target.url === undefined || target.url === '')
@@ -453,6 +493,7 @@ export class PlaywrightDriver implements AuditDriver {
       // One driver instance serves one run. A reopen must release the previous context — and the
       // named profile lock it holds — before another browser starts on the same directory.
       if (this.page !== undefined || this.context !== undefined) await this.close('switch')
+      throwIfAborted(call.signal, 'open')
 
       const networkMode: NetworkMode = options.networkMode ?? 'live'
       let harPath: string | undefined
@@ -490,23 +531,29 @@ export class PlaywrightDriver implements AuditDriver {
       // Assigned the moment each exists: anything that throws below (newPage, setViewportSize,
       // attachConsoleListeners, route mounting, goto) must still be able to close the browser.
       this.context = context
-      const page = context.pages()[0] ?? (await context.newPage())
+      throwIfAborted(call.signal, 'open')
+      const page = context.pages()[0] ?? (await runPw(call.signal, 'open', () => context.newPage()))
       this.page = page
-      await page.setViewportSize(size)
+      throwIfAborted(call.signal, 'open')
+      await runPw(call.signal, 'open', () => page.setViewportSize(size))
+      throwIfAborted(call.signal, 'open')
       const consoleEvents: ConsoleEvent[] = []
       const detachConsole = attachConsoleListeners(page, consoleEvents)
       this.consoleEvents = consoleEvents
       this.detachConsole = detachConsole
       this.viewport = size
       this.touch = touch
+      this.shotWidth = size.width
+      this.shotHeight = size.height
       this.colorScheme = options.colorScheme
       this.networkMode = networkMode
       this.label = target.url === undefined || target.url === '' ? 'about:blank' : target.url
       if (networkMode === 'replay' && harPath !== undefined) {
-        await this.mountReplayRoutes(context, page, harPath)
+        await runPw(call.signal, 'open', () => this.mountReplayRoutes(context, page, harPath))
       }
-      if (!blank) await this.gotoOrExplain(target.url ?? '', networkMode, harPath)
-      return await this.refreshDescriptor()
+      throwIfAborted(call.signal, 'open')
+      if (!blank) await this.gotoOrExplain(target.url ?? '', networkMode, harPath, call.signal)
+      return await this.refreshDescriptor(call.signal)
     } catch (error) {
       // A failed launch must not leave a browser, a named profile lock, a temp profile or a raw
       // HAR behind; `close('dispose')` releases all of them and never writes the capture.
@@ -621,9 +668,19 @@ export class PlaywrightDriver implements AuditDriver {
    * @param networkMode - the run's network mode.
    * @param harPath - the HAR the run replays, when it replays one.
    */
-  private async gotoOrExplain(url: string, networkMode: NetworkMode, harPath: string | undefined): Promise<void> {
+  private async gotoOrExplain(
+    url: string,
+    networkMode: NetworkMode,
+    harPath: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
     try {
-      await this.requirePage().goto(url, { waitUntil: 'domcontentloaded' })
+      await raceWithAbortAndTimeout(
+        this.requirePage().goto(url, { waitUntil: 'domcontentloaded' }),
+        signal,
+        NAVIGATION_TIMEOUT_MS,
+        'navigation',
+      )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (networkMode !== 'replay' || !/ERR_FAILED/u.test(message)) throw error
@@ -655,72 +712,116 @@ export class PlaywrightDriver implements AuditDriver {
     // A same-kind reopen reuses this instance: the previous CDP session, its listeners and the
     // forwarded host port have to be released before a second set replaces (and leaks) them.
     await this.close('switch')
-    let cdpUrl = target.cdpUrl
-    if (target.androidWebView !== undefined && target.androidWebView !== '') {
-      this.adbDeviceId = deviceOf(target.deviceId)
-      const socket = await this.resolveWebViewSocket(target.androidWebView, this.adbDeviceId)
-      const port = await this.forwardWebView(socket, this.adbDeviceId)
-      this.adbForwardPort = port
-      this.webviewMode = true
-      cdpUrl = `http://127.0.0.1:${port}`
-    }
-    if (cdpUrl === undefined || cdpUrl === '') {
-      throw new Error('ux_audit: targetType "cdp" requires cdpUrl or androidWebView.')
-    }
-    assertLoopbackCdpUrl(cdpUrl)
-    void call
+    try {
+      throwIfAborted(call.signal, 'open')
+      let cdpUrl = target.cdpUrl
+      if (target.androidWebView !== undefined && target.androidWebView !== '') {
+        this.adbDeviceId = deviceOf(target.deviceId)
+        const socket = await this.resolveWebViewSocket(target.androidWebView, this.adbDeviceId)
+        const port = await this.forwardWebView(socket, this.adbDeviceId)
+        this.adbForwardPort = port
+        this.webviewMode = true
+        cdpUrl = `http://127.0.0.1:${port}`
+      }
+      if (cdpUrl === undefined || cdpUrl === '') {
+        throw new Error('ux_audit: targetType "cdp" requires cdpUrl or androidWebView.')
+      }
+      assertLoopbackCdpUrl(cdpUrl)
+      throwIfAborted(call.signal, 'open')
 
-    const { chromium } = await loadPlaywright()
-    this.browser = await chromium.connectOverCDP(cdpUrl, { timeout: 10_000 })
-    const page = await selectPage(this.browser, target.pageMatch)
-    this.page = page
-    this.viewport = size
-    this.touch = touch
+      const { chromium } = await loadPlaywright()
+      const connectPromise = chromium.connectOverCDP(cdpUrl, { timeout: 10_000 })
+      let connected: PwBrowser
+      try {
+        connected = await raceWithAbortAndTimeout(
+          connectPromise,
+          call.signal,
+          CDP_CONNECT_TIMEOUT_MS,
+          'open cdp',
+        )
+      } catch (error) {
+        // The race lost (timeout/abort) while the connection may still complete later. That late
+        // browser is never handed to `this.browser`, so the cleanup path below cannot see it:
+        // disconnect it exactly once here, leaving the host's pages untouched.
+        void connectPromise.then(
+          (lateBrowser) => lateBrowser.close().catch(() => undefined),
+          () => undefined,
+        )
+        throw error
+      }
+      this.browser = connected
+      throwIfAborted(call.signal, 'open')
+      const page = await runPw(call.signal, 'open', () => selectPage(connected, target.pageMatch))
+      this.page = page
+      throwIfAborted(call.signal, 'open')
+      this.viewport = size
+      this.touch = touch
+      this.shotWidth = size.width
+      this.shotHeight = size.height
 
-    const consoleEvents: ConsoleEvent[] = []
-    this.consoleEvents = consoleEvents
-    this.detachConsole = attachConsoleListeners(page, consoleEvents)
+      const consoleEvents: ConsoleEvent[] = []
+      this.consoleEvents = consoleEvents
+      this.detachConsole = attachConsoleListeners(page, consoleEvents)
 
-    // A persistent CDP session carries the viewport/touch overrides for the whole run:
-    // `detach()` on a transient session would revert touch to `false`.
-    this.emulation = await page.context().newCDPSession(page)
-    await this.applyViewport(size, touch)
-    if (options.colorScheme !== undefined) {
-      await page.emulateMedia({ colorScheme: options.colorScheme })
-      this.colorScheme = options.colorScheme
+      // A persistent CDP session carries the viewport/touch overrides for the whole run:
+      // `detach()` on a transient session would revert touch to `false`.
+      this.emulation = await runPw(call.signal, 'open', () => page.context().newCDPSession(page))
+      await this.applyViewport(size, touch, call.signal)
+      if (options.colorScheme !== undefined) {
+        await runPw(call.signal, 'open', () => page.emulateMedia({ colorScheme: options.colorScheme as ColorScheme }))
+        this.colorScheme = options.colorScheme
+      }
+
+      if (target.url !== undefined && target.url !== '') {
+        throwIfAborted(call.signal, 'open')
+        await raceWithAbortAndTimeout(
+          page.goto(target.url, { waitUntil: 'domcontentloaded' }),
+          call.signal,
+          NAVIGATION_TIMEOUT_MS,
+          'navigation',
+        )
+      }
+      this.label = target.pageMatch ?? cdpUrl
+      return await this.refreshDescriptor(call.signal)
+    } catch (error) {
+      // An abort or timeout before the run is handed to the session must not leak a browser the
+      // plugin connected to. Only clean up whatever this attempt actually created: a failure before
+      // any connection (a bad device id, a bad url) must not close the session twice.
+      if (
+        this.browser !== undefined
+        || this.page !== undefined
+        || this.emulation !== undefined
+        || this.adbForwardPort !== undefined
+      ) {
+        await this.close('dispose').catch((closeError: unknown) => {
+          this.options.logger.warn(`ux-audit: cleaning up a failed cdp open failed: ${String(closeError)}`)
+        })
+      }
+      throw error
     }
-
-    if (target.url !== undefined && target.url !== '') {
-      await page.goto(target.url, { waitUntil: 'domcontentloaded' })
-    }
-    this.label = target.pageMatch ?? cdpUrl
-    return await this.refreshDescriptor()
   }
 
-  async screenshot(options: DriverShotOptions, _call: DriverCallContext): Promise<CaptureResult> {
+  async screenshot(options: DriverShotOptions, call: DriverCallContext): Promise<CaptureResult> {
+    throwIfAborted(call.signal, 'screenshot')
     const page = this.requirePage()
-    // Only a plain viewport capture aligns screenshot pixels with CSS pixels; a clip or full-page
-    // capture is a different geometry and must not move the coordinate frame (see `syncShotFrame`).
-    this.lastCaptureViewportOnly = isViewportCapture(options)
     return capture(page, {
       fullPage: options.fullPage,
       ...(options.clip === undefined ? {} : { clip: options.clip }),
       ...(options.scale === undefined ? {} : { scale: options.scale }),
       ...(options.format === undefined ? {} : { format: options.format }),
       targetLongEdge: options.targetLongEdge,
+      signal: call.signal,
+      timeoutMs: DEFAULT_CAPTURE_TIMEOUT_MS,
     })
   }
 
   syncShotFrame(width: number, height: number): void {
-    // `ux_open`/`ux_act` capture a viewport shot and each `ux_screenshot` follows whatever it asked
-    // for; a clip or full-page shot would otherwise leave pointToViewport dividing by that image's
-    // size, so only a viewport capture is allowed to move the frame.
-    const frame = nextShotFrame(
-      { width: this.shotWidth, height: this.shotHeight },
-      { viewportOnly: this.lastCaptureViewportOnly, shot: { width, height } },
-    )
-    this.shotWidth = frame.width
-    this.shotHeight = frame.height
+    // Explicitly (re)establish the coordinate frame in viewport-pixel space: after a viewport
+    // capture, after an explicit setViewport, or on a screenshot:"none" calibration. Force the
+    // frame to these dims and drop any band/clip residue from an earlier full-page capture, so a
+    // point read off the viewport image maps by the live viewport rather than a stale band scale.
+    this.shotWidth = width
+    this.shotHeight = height
   }
 
   /**
@@ -743,14 +844,30 @@ export class PlaywrightDriver implements AuditDriver {
     )
   }
 
-  async readElements(_call: DriverCallContext): Promise<ElementSnapshot> {
+  async readElements(call: DriverCallContext): Promise<ElementSnapshot> {
+    throwIfAborted(call.signal, 'readElements')
     const page = this.requirePage()
-    const elements = await readElementTable(page)
+    const elements = await readElementTable(page, call.signal)
     return { elements, truncated: elements.length >= MAX_ELEMENTS_PER_TABLE }
   }
 
-  async probe(checks: readonly ProbeName[], _call: DriverCallContext, options?: ProbeOptions): Promise<ProbeReport> {
+  async probe(checks: readonly ProbeName[], call: DriverCallContext, options?: ProbeOptions): Promise<ProbeReport> {
+    throwIfAborted(call.signal, 'probe')
     const page = this.requirePage()
+    // Bound the whole collection with a budget that actually cancels its own child signal: when the
+    // aggregate times out, `probeSignal` is aborted, so `collectProbes`/`runFocusProbe` see
+    // `aborted === true` and stop mid-walk instead of continuing to press Tab after TIMEOUT.
+    const budgetMs = resolveRemainingTimeoutMs(call.signal, DEFAULT_EVAL_TIMEOUT_MS, 'probe')
+    return withCallBudget(call.signal, budgetMs, 'probe', (probeSignal) =>
+      this.collectProbes(page, checks, options, probeSignal))
+  }
+
+  private async collectProbes(
+    page: PwPage,
+    checks: readonly ProbeName[],
+    options?: ProbeOptions,
+    signal?: AbortSignal,
+  ): Promise<ProbeReport> {
     const findings = []
     const inconclusive = []
     let sequence: readonly string[] | undefined
@@ -759,13 +876,27 @@ export class PlaywrightDriver implements AuditDriver {
       (check) => check !== 'focus' && check !== 'console' && check !== 'touch-target' && check !== 'safe-area',
     )
     if (domChecks.length > 0) {
-      const report = await runDomProbes(page, domChecks)
+      // Each probe round-trip is bounded on its own so a single hung `page.evaluate` ends the loop
+      // instead of leaving an orphaned in-page call that keeps the run's protocol busy.
+      throwIfAborted(signal, 'probe')
+      const report = await raceWithAbortAndTimeout(
+        runDomProbes(page, domChecks, options, signal),
+        signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'probe',
+      )
       findings.push(...report.findings)
       inconclusive.push(...report.inconclusive)
     }
     if (checks.includes('touch-target')) {
       if (this.touch) {
-        const report = await runTouchTargetProbe(page, options)
+        throwIfAborted(signal, 'probe')
+        const report = await raceWithAbortAndTimeout(
+          runTouchTargetProbe(page, options),
+          signal,
+          DEFAULT_EVAL_TIMEOUT_MS,
+          'probe',
+        )
         findings.push(...report.findings)
         inconclusive.push(...report.inconclusive)
       } else {
@@ -778,7 +909,13 @@ export class PlaywrightDriver implements AuditDriver {
     }
     if (checks.includes('safe-area')) {
       if (this.kind === 'cdp' && this.webviewMode) {
-        const report = await runSafeAreaProbe(page)
+        throwIfAborted(signal, 'probe')
+        const report = await raceWithAbortAndTimeout(
+          runSafeAreaProbe(page),
+          signal,
+          DEFAULT_EVAL_TIMEOUT_MS,
+          'probe',
+        )
         findings.push(...report.findings)
         inconclusive.push(...report.inconclusive)
       } else {
@@ -786,7 +923,13 @@ export class PlaywrightDriver implements AuditDriver {
       }
     }
     if (checks.includes('focus')) {
-      const report = await runFocusProbe(page)
+      throwIfAborted(signal, 'probe')
+      const report = await raceWithAbortAndTimeout(
+        runFocusProbe(page, signal),
+        signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'probe',
+      )
       findings.push(...report.findings)
       inconclusive.push(...report.inconclusive)
       sequence = report.sequence
@@ -804,17 +947,18 @@ export class PlaywrightDriver implements AuditDriver {
     }
   }
 
-  async act(request: ActionRequest, elements: readonly ElementRef[], _call: DriverCallContext): Promise<ActionResult> {
+  async act(request: ActionRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<ActionResult> {
+    throwIfAborted(call.signal, 'act')
     const page = this.requirePage()
-    if (request.action === 'read') return await this.readAction(page, request, elements)
+    if (request.action === 'read') return await this.readAction(page, request, elements, call.signal)
     if (request.action === 'hotkey') {
       if (request.keys === undefined || request.keys.length === 0) {
         throw new Error('ux_audit: hotkey needs a keys array, e.g. ["Control","a"].')
       }
       const keys = normalizeHotkeyKeys(request.keys)
-      await page.keyboard.press(keys.join('+'))
-      await this.waitStableFrame(page)
-      await this.refreshDescriptor()
+      await runPw(call.signal, 'act', () => page.keyboard.press(keys.join('+')))
+      await this.waitStableFrame(page, call.signal)
+      await this.refreshDescriptor(call.signal)
       return { target: `hotkey:${keys.join('+')}`, changed: true }
     }
     if (request.action === 'swipe') {
@@ -823,23 +967,38 @@ export class PlaywrightDriver implements AuditDriver {
         ? { x: request.x, y: request.y }
         : { x: Math.round(size.width / 2), y: Math.round(size.height / 2) }
       const to = swipeEnd(from, request.direction ?? 'up', request.amount ?? 300)
-      await page.mouse.move(from.x, from.y)
-      await page.mouse.down()
-      await page.mouse.move(to.x, to.y, { steps: 10 })
-      await page.mouse.up()
-      await this.waitStableFrame(page)
-      await this.refreshDescriptor()
+      const bounded = <T>(operation: Promise<T>, stage: string): Promise<T> =>
+        raceWithAbortAndTimeout(operation, call.signal, DEFAULT_EVAL_TIMEOUT_MS, stage)
+      throwIfAborted(call.signal, 'act')
+      await bounded(page.mouse.move(from.x, from.y), 'act')
+      // The press is the last point the gesture can still be dropped cleanly: a spent budget here
+      // must not press, and once the button is down the drag is always released in `finally`.
+      throwIfAborted(call.signal, 'act')
+      try {
+        await bounded(page.mouse.down(), 'act')
+        throwIfAborted(call.signal, 'act')
+        await bounded(page.mouse.move(to.x, to.y, { steps: 10 }), 'act')
+      } finally {
+        // Release the held button, bounded and swallowed: a drag aborted mid-way must never leave the
+        // pointer pressed on the page.
+        await raceWithAbortAndTimeout(page.mouse.up(), undefined, DEFAULT_EVAL_TIMEOUT_MS, 'act')
+          .catch(() => undefined)
+      }
+      await this.waitStableFrame(page, call.signal)
+      await this.refreshDescriptor(call.signal)
       return { target: `swipe:${request.direction ?? 'up'}`, changed: true }
     }
     const action = request.action
     if (action === 'select') {
-      const selected = await performAction(page, 'select', targetOf(request.target), request.value, elements, request.optionIndex)
-      await this.waitStableFrame(page)
-      await this.refreshDescriptor()
+      throwIfAborted(call.signal, 'act')
+      const selected = await performAction(page, 'select', targetOf(request.target), request.value, elements, request.optionIndex, call.signal)
+      await this.waitStableFrame(page, call.signal)
+      await this.refreshDescriptor(call.signal)
       return { target: selected.target, changed: selected.changed }
     }
     if (action === 'scroll') {
-      return await this.scrollAction(page, request, elements)
+      throwIfAborted(call.signal, 'act')
+      return await this.scrollAction(page, request, elements, call.signal)
     }
     if (action !== 'click' && action !== 'fill' && action !== 'press' && action !== 'hover') {
       throw new Error(`ux_audit: action "${action}" is not supported by the web driver.`)
@@ -851,21 +1010,29 @@ export class PlaywrightDriver implements AuditDriver {
       request.target === undefined && request.x !== undefined && request.y !== undefined
       && (action === 'click' || action === 'hover')
     ) {
-      const before = await page.content()
+      const before = await raceWithAbortAndTimeout(
+        page.content(),
+        call.signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'act',
+      )
       const point = this.pointToViewport(request.x, request.y)
-      if (action === 'click') await page.mouse.click(point.x, point.y)
-      else await page.mouse.move(point.x, point.y)
-      await this.waitStableFrame(page)
-      await this.refreshDescriptor()
-      const changed = action === 'click' ? (await page.content()) !== before : false
+      if (action === 'click') await runPw(call.signal, 'act', () => page.mouse.click(point.x, point.y))
+      else await runPw(call.signal, 'act', () => page.mouse.move(point.x, point.y))
+      await this.waitStableFrame(page, call.signal)
+      await this.refreshDescriptor(call.signal)
+      const changed = action === 'click'
+        ? (await raceWithAbortAndTimeout(page.content(), call.signal, DEFAULT_EVAL_TIMEOUT_MS, 'act')) !== before
+        : false
       return { target: `${action}:(${request.x},${request.y})`, changed }
     }
     // `press` accepts `key` (the documented field) and still reads `value`, so a flow written
     // against 0.1.0 keeps working.
     const actionValue = action === 'press' ? (request.key ?? request.value) : request.value
-    const result = await performAction(page, action, targetOf(request.target), actionValue, elements)
-    await this.waitStableFrame(page)
-    await this.refreshDescriptor()
+    throwIfAborted(call.signal, 'act')
+    const result = await performAction(page, action, targetOf(request.target), actionValue, elements, undefined, call.signal)
+    await this.waitStableFrame(page, call.signal)
+    await this.refreshDescriptor(call.signal)
     return { target: result.target, changed: result.changed }
   }
 
@@ -877,15 +1044,25 @@ export class PlaywrightDriver implements AuditDriver {
    * throttled/background tab from stalling the call.
    *
    * @param page - the live page.
+   * @param signal - the call's cancellation, threaded into the bounded eval.
    */
-  private async waitStableFrame(page: PwPage): Promise<void> {
+  private async waitStableFrame(page: PwPage, signal?: AbortSignal): Promise<void> {
     // The page-side wait is a hint; the real bound is the Node timer below. A destroyed or closed
     // page (navigation during the action) must not fail the action itself: the table read after it
-    // is best-effort too, and `act` already did its work.
-    const inPage = page.evaluate(settleFrameScript, STABLE_FRAME_TIMEOUT_MS).then(
-      () => undefined,
-      () => undefined,
-    )
+    // is best-effort too, and `act` already did its work. The `Promise.resolve().then(...)` wrapper
+    // turns a synchronous abort throw from the race into a swallowed rejection too, so the wait
+    // never escapes as an unexpected throw.
+    const inPage = Promise.resolve()
+      .then(() => raceWithAbortAndTimeout(
+        page.evaluate(settleFrameScript, STABLE_FRAME_TIMEOUT_MS),
+        signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'act',
+      ))
+      .then(
+        () => undefined,
+        () => undefined,
+      )
     let timer: ReturnType<typeof setTimeout> | undefined
     const nodeBound = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, STABLE_FRAME_NODE_TIMEOUT_MS)
@@ -912,21 +1089,33 @@ export class PlaywrightDriver implements AuditDriver {
     page: PwPage,
     request: ActionRequest,
     elements: readonly ElementRef[],
+    signal?: AbortSignal,
   ): Promise<ActionResult> {
+    throwIfAborted(signal, 'read')
     const options = { textLimit: MAX_READ_TEXT_CHARS, documentRoot: request.target === undefined }
     let target: string
     let snapshot: ReadSnapshot
     if (request.target === undefined) {
       target = 'document'
-      snapshot = await page.locator(':root').first().evaluate(readStateScript, options)
+      snapshot = await raceWithAbortAndTimeout(
+        page.locator(':root').first().evaluate(readStateScript, options),
+        signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'read',
+      )
     } else {
       const rawTarget = targetOf(request.target)
       if (rawTarget === undefined) throw new Error('ux_audit: read target could not be read.')
-      const resolved = await resolveTarget(page, rawTarget, elements)
+      const resolved = await runPw(signal, 'read', () => resolveTarget(page, rawTarget, elements))
       target = resolved.label
-      snapshot = await resolved.locator.evaluate(readStateScript, options)
+      snapshot = await raceWithAbortAndTimeout(
+        resolved.locator.evaluate(readStateScript, options),
+        signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'read',
+      )
     }
-    await this.refreshDescriptor()
+    await this.refreshDescriptor(signal)
     return { target, changed: false, read: { target, ...snapshot } }
   }
 
@@ -949,7 +1138,9 @@ export class PlaywrightDriver implements AuditDriver {
     page: PwPage,
     request: ActionRequest,
     elements: readonly ElementRef[],
+    signal?: AbortSignal,
   ): Promise<ActionResult> {
+    throwIfAborted(signal, 'scroll')
     const direction = request.direction ?? 'down'
     const delta = scrollDelta(direction, request.amount ?? 400)
     if (request.target === undefined) {
@@ -966,26 +1157,31 @@ export class PlaywrightDriver implements AuditDriver {
         point = { x: Math.round(size.width / 2), y: Math.round(size.height / 2) }
         label = `scroll:${direction}`
       }
-      const changed = await this.wheelAt(page, point, delta)
-      await this.waitStableFrame(page)
-      await this.refreshDescriptor()
+      const changed = await this.wheelAt(page, point, delta, signal)
+      await this.waitStableFrame(page, signal)
+      await this.refreshDescriptor(signal)
       return { target: label, changed }
     }
     const target = targetOf(request.target)
     if (target === undefined) throw new Error('ux_audit: scroll target could not be read.')
-    const { locator, label } = await resolveTarget(page, target, elements)
-    await locator.scrollIntoViewIfNeeded({ timeout: 10_000 })
+    const { locator, label } = await runPw(signal, 'scroll', () => resolveTarget(page, target, elements))
+    await runPw(signal, 'scroll', () => locator.scrollIntoViewIfNeeded({ timeout: 10_000 }))
     if (request.direction === undefined && request.amount === undefined) {
-      await this.refreshDescriptor()
+      await this.refreshDescriptor(signal)
       return { target: label, changed: false }
     }
-    const point = await locator.evaluate(elementWheelPointScript)
+    const point = await raceWithAbortAndTimeout(
+      locator.evaluate(elementWheelPointScript),
+      signal,
+      DEFAULT_EVAL_TIMEOUT_MS,
+      'scroll',
+    )
     if (point === null) {
       throw new Error(`ux_audit: "${label}" has no visible area in the viewport to dispatch a wheel at.`)
     }
-    const changed = await this.wheelAt(page, point, delta)
-    await this.waitStableFrame(page)
-    await this.refreshDescriptor()
+    const changed = await this.wheelAt(page, point, delta, signal)
+    await this.waitStableFrame(page, signal)
+    await this.refreshDescriptor(signal)
     return { target: label, changed }
   }
 
@@ -994,10 +1190,17 @@ export class PlaywrightDriver implements AuditDriver {
     page: PwPage,
     point: { x: number; y: number },
     delta: { x: number; y: number },
+    signal?: AbortSignal,
   ): Promise<boolean> {
-    const before = await page.evaluate(scrollOffsetsAtPointScript, point)
-    await this.dispatchWheel(page, point, delta)
-    const after = await this.settleWheel(page, point, before)
+    throwIfAborted(signal, 'scroll')
+    const before = await raceWithAbortAndTimeout(
+      page.evaluate(scrollOffsetsAtPointScript, point),
+      signal,
+      DEFAULT_EVAL_TIMEOUT_MS,
+      'scroll',
+    )
+    await this.dispatchWheel(page, point, delta, signal)
+    const after = await this.settleWheel(page, point, before, signal)
     return offsetsChanged(before, after)
   }
 
@@ -1011,19 +1214,21 @@ export class PlaywrightDriver implements AuditDriver {
     page: PwPage,
     point: { x: number; y: number },
     delta: { x: number; y: number },
+    signal?: AbortSignal,
   ): Promise<void> {
-    await page.mouse.move(point.x, point.y)
-    if (this.kind === 'cdp' && this.emulation !== undefined) {
-      await this.emulation.send('Input.dispatchMouseEvent', {
+    await runPw(signal, 'scroll', () => page.mouse.move(point.x, point.y))
+    const emulation = this.emulation
+    if (this.kind === 'cdp' && emulation !== undefined) {
+      await runPw(signal, 'scroll', () => emulation.send('Input.dispatchMouseEvent', {
         type: 'mouseWheel',
         x: point.x,
         y: point.y,
         deltaX: delta.x,
         deltaY: delta.y,
-      })
+      }))
       return
     }
-    await page.mouse.wheel(delta.x, delta.y)
+    await runPw(signal, 'scroll', () => page.mouse.wheel(delta.x, delta.y))
   }
 
   /**
@@ -1036,18 +1241,29 @@ export class PlaywrightDriver implements AuditDriver {
     page: PwPage,
     point: { x: number; y: number },
     before: readonly ScrollOffsetEntry[],
+    signal?: AbortSignal,
     timeoutMs = WHEEL_SETTLE_TIMEOUT_MS,
   ): Promise<ScrollOffsetEntry[]> {
     const deadline = Date.now() + timeoutMs
     let current: ScrollOffsetEntry[] = [...before]
     while (Date.now() < deadline) {
-      current = await page.evaluate(scrollOffsetsAtPointScript, point)
+      current = await raceWithAbortAndTimeout(
+        page.evaluate(scrollOffsetsAtPointScript, point),
+        signal,
+        DEFAULT_EVAL_TIMEOUT_MS,
+        'scroll',
+      )
       if (offsetsChanged(before, current)) {
         // One more tick, so the `scroll` handler has run before the next step asserts on it.
-        await page.waitForTimeout(50)
-        return await page.evaluate(scrollOffsetsAtPointScript, point)
+        await runPw(signal, 'scroll', () => page.waitForTimeout(50))
+        return await raceWithAbortAndTimeout(
+          page.evaluate(scrollOffsetsAtPointScript, point),
+          signal,
+          DEFAULT_EVAL_TIMEOUT_MS,
+          'scroll',
+        )
       }
-      await page.waitForTimeout(50)
+      await runPw(signal, 'scroll', () => page.waitForTimeout(50))
     }
     return current
   }
@@ -1055,7 +1271,7 @@ export class PlaywrightDriver implements AuditDriver {
   async stress(
     request: StressRequest,
     elements: readonly ElementRef[],
-    _call: DriverCallContext,
+    call: DriverCallContext,
   ): Promise<StressOutcome> {
     const page = this.requirePage()
     if (request.mode === 'rotate') {
@@ -1065,40 +1281,66 @@ export class PlaywrightDriver implements AuditDriver {
         inconclusive: [{ probe: 'rotate', reason: 'web/cdp 驱动不支持 rotate；请用视口切换替代', count: 1 }],
       }
     }
-    const { observation, findings } = await runStress(
-      page,
-      request.mode,
-      String(request.selector ?? ''),
-      elements,
-      request.times,
-      request.length,
-    )
+    // Bound the whole stress run with a budget that actually cancels its child signal: when the
+    // aggregate is aborted/timed out, `stressSignal` is aborted so `runStress` stops mid-read instead
+    // of firing a click after the caller already gave up.
+    const budgetMs = resolveRemainingTimeoutMs(call.signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress')
+    const { observation, findings } = await withCallBudget(call.signal, budgetMs, 'stress', (stressSignal) =>
+      runStress(
+        page,
+        request.mode,
+        String(request.selector ?? ''),
+        elements,
+        request.times,
+        request.length,
+        { signal: stressSignal },
+      ))
     return { observation: observation as unknown as Record<string, never>, findings, inconclusive: [] }
   }
 
-  async checkExpectation(expect: Expectation, _call: DriverCallContext): Promise<string | undefined> {
-    return checkDomExpectation(this.requirePage(), expect, this.consoleEvents.length)
+  async checkExpectation(expect: Expectation, call: DriverCallContext): Promise<string | undefined> {
+    return runPw(call.signal, 'checkExpectation', () =>
+      checkDomExpectation(this.requirePage(), expect, this.consoleEvents.length))
   }
 
-  async goto(url: string, _call: DriverCallContext): Promise<void> {
-    await this.gotoOrExplain(url, this.networkMode, this.finalHarPath)
-    await this.refreshDescriptor()
+  async goto(url: string, call: DriverCallContext): Promise<void> {
+    throwIfAborted(call.signal, 'goto')
+    await this.gotoOrExplain(url, this.networkMode, this.finalHarPath, call.signal)
+    await this.refreshDescriptor(call.signal)
   }
 
-  async setViewport(size: ViewportRequest, _call: DriverCallContext): Promise<void> {
+  async setViewport(size: ViewportRequest, call: DriverCallContext): Promise<void> {
+    throwIfAborted(call.signal, 'setViewport')
+    if (typeof size !== 'string') {
+      for (const [axis, value] of [['width', size.width], ['height', size.height]] as const) {
+        if (!Number.isInteger(value) || value < 1 || value > HOST_MAX_EDGE) {
+          throw new UxAuditError(
+            'INVALID_ARGUMENT',
+            `ux_audit: viewport ${axis} ${value} is out of range (integer 1..${HOST_MAX_EDGE}).`,
+            { stage: 'setViewport' },
+          )
+        }
+      }
+    }
     const resolved = resolveViewport(size)
     const touch = isTouchViewport(size)
+    if (this.emulation !== undefined) {
+      await this.applyViewport(resolved, touch, call.signal)
+    } else {
+      await runPw(call.signal, 'setViewport', () => this.requirePage().setViewportSize(resolved))
+    }
+    // Commit the new viewport/touch/coordinate frame only after the page change actually succeeded.
+    // A failed or timed-out viewport change must leave the old viewport and screenshot frame intact,
+    // so a later x/y action keeps the previous (correct) mapping instead of a half-applied one.
     this.viewport = resolved
     this.touch = touch
-    if (this.emulation !== undefined) {
-      await this.applyViewport(resolved, touch)
-    } else {
-      await this.requirePage().setViewportSize(resolved)
-    }
+    this.shotWidth = resolved.width
+    this.shotHeight = resolved.height
   }
 
-  async setColorScheme(scheme: ColorScheme, _call: DriverCallContext): Promise<void> {
-    await this.requirePage().emulateMedia({ colorScheme: scheme })
+  async setColorScheme(scheme: ColorScheme, call: DriverCallContext): Promise<void> {
+    throwIfAborted(call.signal, 'setColorScheme')
+    await runPw(call.signal, 'setColorScheme', () => this.requirePage().emulateMedia({ colorScheme: scheme }))
     this.colorScheme = scheme
   }
 
@@ -1119,7 +1361,7 @@ export class PlaywrightDriver implements AuditDriver {
   }
 
   /** Rebuild the descriptor from the live page and cache it. */
-  private async refreshDescriptor(): Promise<TargetDescriptor> {
+  private async refreshDescriptor(signal?: AbortSignal): Promise<TargetDescriptor> {
     const page = this.page
     const viewport = `${this.viewport.width}x${this.viewport.height}`
     if (page === undefined) {
@@ -1134,10 +1376,10 @@ export class PlaywrightDriver implements AuditDriver {
       }
       return this.descriptor
     }
-    const metrics = await this.readMetrics()
+    const metrics = await this.readMetrics(signal)
     this.descriptor = {
       targetLabel: this.label,
-      title: await page.title(),
+      title: await runPw(signal, 'refreshDescriptor', () => page.title()),
       url: page.url(),
       viewport,
       docWidth: metrics.width,
@@ -1148,13 +1390,19 @@ export class PlaywrightDriver implements AuditDriver {
   }
 
   /** Read live document metrics; the sync `describeTarget` cannot await `evaluate`. */
-  async readMetrics(): Promise<{ width: number; height: number; overflowX: number }> {
+  async readMetrics(signal?: AbortSignal): Promise<{ width: number; height: number; overflowX: number }> {
+    throwIfAborted(signal, 'refreshDescriptor')
     const page = this.requirePage()
-    return page.evaluate(() => ({
-      width: Math.max(document.documentElement.scrollWidth, document.documentElement.clientWidth),
-      height: Math.max(document.documentElement.scrollHeight, document.documentElement.clientHeight),
-      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    }))
+    return raceWithAbortAndTimeout(
+      page.evaluate(() => ({
+        width: Math.max(document.documentElement.scrollWidth, document.documentElement.clientWidth),
+        height: Math.max(document.documentElement.scrollHeight, document.documentElement.clientHeight),
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      })),
+      signal,
+      DEFAULT_EVAL_TIMEOUT_MS,
+      'refreshDescriptor',
+    )
   }
 
   /** The live page title, for `ux_open`. */
@@ -1277,21 +1525,21 @@ export class PlaywrightDriver implements AuditDriver {
   }
 
   /** Apply a viewport + touch override on the persistent emulation session. */
-  private async applyViewport(size: { width: number; height: number }, touch: boolean): Promise<void> {
+  private async applyViewport(size: { width: number; height: number }, touch: boolean, signal?: AbortSignal): Promise<void> {
     const session = this.emulation
     if (session === undefined) return
     // deviceScaleFactor: 0 keeps the host DPR; mobile: false avoids the 980px layout.
-    await session.send('Emulation.setDeviceMetricsOverride', {
+    await runPw(signal, 'setViewport', () => session.send('Emulation.setDeviceMetricsOverride', {
       width: size.width,
       height: size.height,
       deviceScaleFactor: 0,
       mobile: false,
-    })
+    }))
     // A desktop viewport must not send `maxTouchPoints: 0`: the protocol rejects a touch point
     // count on a disabled override, which made every desktop CDP viewport change fail.
-    await session.send('Emulation.setTouchEmulationEnabled', touch
+    await runPw(signal, 'setViewport', () => session.send('Emulation.setTouchEmulationEnabled', touch
       ? { enabled: true, maxTouchPoints: 5 }
-      : { enabled: false })
+      : { enabled: false }))
   }
 
   private requirePage(): PwPage {

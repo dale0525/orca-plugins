@@ -1038,7 +1038,10 @@ test('ux_act advertises settleMs within 0..10000 and rejects out-of-range values
     for (const bad of [-1, 10001, 1.5, '5']) {
       const rejected = await toolkit.callTool('ux_act', { action: 'click', target: '0', settleMs: bad })
       assert.equal(rejected.isError, true, `settleMs ${String(bad)} is rejected`)
-      assert.match((rejected.content[0] as { text: string }).text, /"settleMs" must be an integer between 0 and 10000/u)
+      const rejectedError = parse(rejected as never)
+      assert.equal(rejectedError.ok, false)
+      assert.equal(rejectedError.code, 'INVALID_ARGUMENT')
+      assert.match(String(rejectedError.error), /"settleMs" must be an integer between 0 and 10000/u)
     }
     const accepted = await toolkit.callTool('ux_act', { action: 'click', target: '0', settleMs: 0 })
     assert.equal(accepted.isError, undefined)
@@ -1046,10 +1049,12 @@ test('ux_act advertises settleMs within 0..10000 and rejects out-of-range values
     // while still proving the accepted value reaches the settle delay unchanged.
     const realSetTimeout = globalThis.setTimeout
     const requested: number[] = []
-    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number) => {
-      requested.push(Number(ms))
-      callback()
-      return 0
+    globalThis.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      const value = Number(ms)
+      requested.push(value)
+      // Only shorten the 10s settle wait; every other timer (the call budget, the idle timer) must
+      // run at its real duration so it is not torn down before the call can finish.
+      return realSetTimeout(callback, value === 10000 ? 0 : value, ...args)
     }) as unknown as typeof setTimeout
     try {
       const upper = await toolkit.callTool('ux_act', { action: 'read', target: '0', settleMs: 10000 })

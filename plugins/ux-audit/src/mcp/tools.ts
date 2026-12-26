@@ -23,7 +23,7 @@
  * @module ux-audit/mcp/tools
  */
 import { writeFile } from 'node:fs/promises'
-import { basename, extname, join, resolve } from 'node:path'
+import { basename, extname, join, relative, resolve } from 'node:path'
 
 import type { UxAuditConfig } from '../core/config.ts'
 import type {
@@ -44,6 +44,9 @@ import type {
   ViewportRequest,
 } from '../core/driver.ts'
 import { ACTION_NAMES, PROBE_NAMES, STRESS_MODES } from '../core/driver.ts'
+import { withCallBudget, throwIfAborted } from '../core/abort.ts'
+import { formatToolErrorResult, UxAuditError } from '../core/errors.ts'
+import { resolveViewport } from '../core/viewport.ts'
 import type { FlowStep, StepOutcome } from '../core/flow.ts'
 import { validateFlowSteps } from '../core/flow.ts'
 import {
@@ -153,8 +156,11 @@ const TARGET_KINDS = ['web', 'cdp', 'desktop', 'android', 'ios'] as const
 const VIEWPORT_NAMES = ['desktop', 'tablet', 'mobile'] as const
 const DIRECTIONS = ['up', 'down', 'left', 'right'] as const
 const SHOT_FORMATS = ['jpeg', 'png'] as const
+const SHOT_SCREENSHOTS = ['viewport', 'full', 'none'] as const
 const NETWORK_MODES = ['live', 'record', 'replay'] as const
 const COLOR_SCHEMES = ['light', 'dark'] as const
+/** The `ux_act` action surface: the driver actions plus the run-level viewport/colorScheme/goto controls. */
+const ACT_ACTION_NAMES = [...ACTION_NAMES, 'viewport', 'colorScheme', 'goto'] as const
 
 function enumValue<T extends string>(value: unknown, label: string, allowed: readonly T[]): T | undefined {
   if (value === undefined) return undefined
@@ -214,6 +220,17 @@ function positiveIntegerArg(args: Record<string, unknown>, key: string): number 
   return value === undefined ? undefined : positiveIntegerValue(value, `"${key}"`)
 }
 
+/** Read an optional integer argument restricted to `[min, max]`; invalid values are INVALID_ARGUMENT. */
+function integerRangeArg(args: Record<string, unknown>, key: string, min: number, max: number): number | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  const number = finiteNumberValue(value, `"${key}"`)
+  if (!Number.isInteger(number) || number < min || number > max) {
+    throw new UxAuditError('INVALID_ARGUMENT', `ux_audit: "${key}" must be an integer between ${min} and ${max}.`)
+  }
+  return number
+}
+
 function nonNegativeIntegerArg(args: Record<string, unknown>, key: string): number | undefined {
   const value = args[key]
   if (value === undefined) return undefined
@@ -235,9 +252,27 @@ function settleMsArg(args: Record<string, unknown>): number | undefined {
 }
 
 /** Wait before a capture/action so a just-triggered transition can settle; the value is honoured in full (validated to 10s). */
-async function settleDelay(ms: number | undefined): Promise<void> {
+async function settleDelay(ms: number | undefined, signal?: AbortSignal): Promise<void> {
   if (ms === undefined || ms <= 0) return
-  await new Promise((resolve) => setTimeout(resolve, ms))
+  if (signal === undefined) {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+    return
+  }
+  // Interruptible: a cancelled request must not sit out the whole wait (up to 10s) before the call
+  // returns. Reject with the signal's own reason so the structured error keeps ABORTED/TIMEOUT.
+  const abortReason = (): UxAuditError => signal.reason instanceof UxAuditError
+    ? signal.reason
+    : new UxAuditError('ABORTED', 'ux_audit: aborted during settle', { stage: 'settle' })
+  if (signal.aborted) throw abortReason()
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); resolve() }, ms)
+    const onAbort = (): void => { cleanup(); reject(abortReason()) }
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 /** The default per-call wall-clock budget that keeps a run under a 60s client timeout. */
@@ -250,13 +285,94 @@ export const DEFAULT_TIME_BUDGET_MS = 45000
  * that outgrows the client's request timeout still returns its completed work as `partial`
  * instead of losing everything.
  */
-function timeBudgetArg(args: Record<string, unknown>): number {
+function timeBudgetArg(args: Record<string, unknown>, defaultMs: number = DEFAULT_TIME_BUDGET_MS): number {
   const value = args.timeBudgetMs
-  if (value === undefined) return DEFAULT_TIME_BUDGET_MS
+  if (value === undefined) return defaultMs
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 600000) {
     throw new Error('ux_audit: "timeBudgetMs" must be an integer between 0 and 600000.')
   }
   return value
+}
+
+/** Read an optional array of non-empty strings (e.g. `include` / `exclude`). */
+function stringListArg(args: Record<string, unknown>, key: string): string[] | undefined {
+  const value = args[key]
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || item === '')) {
+    throw new UxAuditError('INVALID_ARGUMENT', `ux_audit: "${key}" must be an array of non-empty strings.`)
+  }
+  return value as string[]
+}
+
+/**
+ * Zero-backtracking wildcard match for `*` (any run) and `?` (one character).
+ *
+ * The classic two-pointer algorithm: it advances a star only after a mismatch, so its cost is a
+ * bounded polynomial and a pattern with many stars (e.g. `a*a*a*a*a*a*a*a*b`) can never blow the
+ * event loop up the way a `.*`-per-star regular expression can.
+ */
+function wildcardMatch(pattern: string, text: string): boolean {
+  let p = 0
+  let t = 0
+  let star = -1
+  let mark = 0
+  while (t < text.length) {
+    const pc = pattern[p]
+    if (pc !== undefined && (pc === '?' || pc === text[t])) {
+      p += 1
+      t += 1
+    } else if (pc === '*') {
+      star = p
+      mark = t
+      p += 1
+    } else if (star !== -1) {
+      p = star + 1
+      mark += 1
+      t = mark
+    } else {
+      return false
+    }
+  }
+  while (pattern[p] === '*') p += 1
+  return p === pattern.length
+}
+
+/**
+ * Match one `include`/`exclude` pattern against the candidate strings for one flow file.
+ *
+ * A pattern with `*`/`?` is a glob against the relative path or file name; without wildcards it is
+ * a case-insensitive substring of either. Only the relative path and the base name are matched —
+ * never the absolute path — so a parent directory containing the pattern cannot select a flow.
+ */
+function flowPathMatches(pattern: string, targets: readonly string[]): boolean {
+  const lowered = pattern.toLowerCase()
+  if (lowered.includes('*') || lowered.includes('?')) {
+    return targets.some((target) => wildcardMatch(lowered, target.toLowerCase()))
+  }
+  return targets.some((target) => target.toLowerCase().includes(lowered))
+}
+
+/** The relative path (POSIX-normalised) and base name a pattern is matched against. */
+function flowMatchTargets(filePath: string, baseDir: string | undefined): string[] {
+  const name = basename(filePath)
+  if (baseDir === undefined) return [name]
+  const rel = relative(baseDir, filePath).replace(/\\/gu, '/')
+  return rel === name ? [name] : [rel, name]
+}
+
+/** Keep a flow when any include pattern matches (when given) and no exclude pattern matches. */
+function selectFlows(
+  paths: readonly string[],
+  include: readonly string[] | undefined,
+  exclude: readonly string[] | undefined,
+  baseDir?: string,
+): string[] {
+  return paths.filter((path) => {
+    const targets = flowMatchTargets(path, baseDir)
+    if (exclude !== undefined && exclude.some((pattern) => flowPathMatches(pattern, targets))) return false
+    if (include !== undefined && include.length > 0 && !include.some((pattern) => flowPathMatches(pattern, targets))) return false
+    return true
+  })
 }
 
 function stringArrayValue(value: unknown, label: string): string[] | undefined {
@@ -329,18 +445,21 @@ function openTargetOf(args: Record<string, unknown>): OpenTarget {
  * @param report - the driver's report.
  * @returns findings, inconclusive items and severity counts.
  */
-function summarise(report: ProbeReport): {
+function summarise(report: ProbeReport, maxFindings: number): {
   findings: Finding[]
   inconclusive: InconclusiveItem[]
   truncated: number
   counts: Record<string, number>
 } {
+  const findings = report.findings.slice(0, maxFindings)
+  // Counts stay over the full, untruncated report (the real totals), while `truncated` states how
+  // many findings were cut for the wire so the two numbers never silently disagree.
   const counts: Record<string, number> = { P0: 0, P1: 0 }
   for (const finding of report.findings) counts[finding.severity] = (counts[finding.severity] ?? 0) + 1
   return {
-    findings: report.findings,
+    findings,
     inconclusive: report.inconclusive,
-    truncated: report.truncated,
+    truncated: report.truncated + (report.findings.length - findings.length),
     counts,
   }
 }
@@ -387,10 +506,9 @@ function content(value: unknown, inline: readonly SavedShot[]): CallToolResult {
   return { content: blocks }
 }
 
-/** Build one MCP tool error result. */
+/** Build one MCP tool error result (the frozen structured-error JSON contract). */
 function toolError(error: unknown): CallToolResult {
-  const message = error instanceof Error ? error.message : String(error)
-  return { content: [{ type: 'text', text: message }], isError: true }
+  return formatToolErrorResult(error)
 }
 
 /** The message a replay that missed requests reports. */
@@ -446,6 +564,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
         harPath: { type: 'string', description: 'HAR file for networkMode "record"/"replay"; plain .har only (not .zip).' },
         dumpTimeoutMs: { type: 'integer', minimum: 1, maximum: 60000, description: 'uiautomator dump 超时毫秒（Android），默认 12000。' },
         settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '打开后等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
+        screenshot: { type: 'string', enum: [...SHOT_SCREENSHOTS], description: '首屏截图模式：viewport（默认）、full（整页）或 none（不截屏，返回 shots: []）。' },
+        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。false 时仍落盘并返回元数据。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 30000，0 表示不限制。' },
       },
     },
   },
@@ -468,6 +589,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         scale: { type: 'number', description: 'Explicit scale; 1 keeps original pixels. Defaults to the long-edge setting.' },
         format: { type: 'string', enum: ['jpeg', 'png'], description: 'Encoder; defaults to jpeg.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '截图前等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 20000，0 表示不限制。' },
       },
     },
   },
@@ -493,6 +615,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
         minTouchTargetCssPx: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 CSS 像素尺寸；默认按平台约定。' },
         minTouchTargetDp: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 dp（移动端）；默认按平台约定。' },
         refresh: { type: 'boolean', description: '探测前强制刷新元素树。' },
+        maxFindings: { type: 'integer', minimum: 1, maximum: 10000, description: '返回的 findings 上限；默认取设置 maxFindings（200）。超出部分计入 truncated。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 25000，0 表示不限制。' },
       },
     },
   },
@@ -514,7 +638,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       additionalProperties: false,
       properties: {
         runId: { type: 'string', description: 'Run to act on; defaults to the only active run.' },
-        action: { type: 'string', enum: [...ACTION_NAMES], description: 'The action to perform.' },
+        action: { type: 'string', enum: [...ACT_ACTION_NAMES], description: 'The action to perform: click/fill/select/press/scroll/hover/hotkey/swipe/read, or the run-level viewport/colorScheme/goto (web/cdp only).' },
         target: { type: 'string', description: 'Element index from the last table, or visible text / CSS selector. Not used by press/hotkey/swipe-by-coordinates/page scroll. Omitted by read to read the document root.' },
         value: { type: 'string', description: 'Text for fill, option value or label for select, key name for press (e.g. Tab, Enter).' },
         key: { type: 'string', description: 'Key name for press, e.g. "Enter"; takes precedence over value.' },
@@ -527,6 +651,15 @@ export const MCP_TOOLS: readonly McpTool[] = [
         optionIndex: { type: 'integer', minimum: 0, description: 'select 动作按位置选择选项时的下标（从 0 开始）。' },
         refresh: { type: 'boolean', description: '动作后强制刷新元素树。' },
         settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '动作后等待的毫秒数（0..10000），在重新读取元素表之前生效；默认 0。' },
+        viewport: { type: 'string', enum: ['desktop', 'tablet', 'mobile'], description: 'action "viewport" 的预设视口；与 width/height 互斥。' },
+        width: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 的显式宽度（1..8192），需与 height 同时提供。' },
+        height: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 的显式高度（1..8192），需与 width 同时提供。' },
+        colorScheme: { type: 'string', enum: ['light', 'dark'], description: 'action "colorScheme" 要切换的配色方案（web/cdp）。' },
+        url: { type: 'string', description: 'action "goto" 要导航的目标地址（http/https/file/about:blank）。' },
+        includeElements: { type: 'boolean', description: '是否读取并返回元素表；默认 true。false 时不读取，返回 elements: [] 与 elementsOmitted: true。' },
+        screenshot: { type: 'string', enum: [...SHOT_SCREENSHOTS], description: '动作后截图模式：viewport（默认）、full 或 none（不截屏，返回 shots: []）。' },
+        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 20000，0 表示不限制。' },
       },
       required: ['action'],
     },
@@ -547,6 +680,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
         mode: { type: 'string', enum: [...STRESS_MODES], description: 'Which stress to apply.' },
         times: { type: 'integer', description: 'Clicks for rapid-click; defaults to 10.' },
         length: { type: 'integer', description: 'Characters for long-input; defaults to 2000.' },
+        screenshot: { type: 'string', enum: [...SHOT_SCREENSHOTS], description: '压测后截图模式：viewport（默认）、full 或 none（不截屏，返回 shots: []）。' },
+        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。' },
       },
       required: ['mode'],
     },
@@ -602,7 +737,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
       'Run a regression suite of flow files. Each file gets its own isolated run (its own temporary profile, opened and '
       + 'closed in turn), and one failing file never stops the next. Files marked `skip: true` are reported as skipped. '
       + 'A file that declares networkPolicy "har-replay" replays its HAR offline; any request the HAR does not hold is '
-      + 'reported in replayMisses and fails that file. Returns a per-file summary with no inline images.',
+      + 'reported in replayMisses and fails that file. Returns a per-file summary with no inline images. Prefer an explicit '
+      + 'flowPaths list or an include filter for on-demand regressions; a large flowsDir is guarded by maxFlows (default 10).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -628,6 +764,9 @@ export const MCP_TOOLS: readonly McpTool[] = [
           type: ['integer', 'string'],
           description: '从哪个文件开始（0 起索引或文件名，默认 0）；用于从 partial 的 nextFlowIndex 继续。',
         },
+        include: { type: 'array', items: { type: 'string' }, description: '只保留相对路径/文件名命中任一者（大小写不敏感子串或简易 * / ? glob）。' },
+        exclude: { type: 'array', items: { type: 'string' }, description: '剔除相对路径/文件名命中任一者；优先级高于 include。' },
+        maxFlows: { type: 'integer', minimum: 1, maximum: 200, description: 'flowsDir 发现后最多执行的剧本数，默认 10；超过时直接报错而非误跑。flowPaths 仅当调用方显式传值时才对其校验。' },
       },
     },
   },
@@ -855,7 +994,9 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       captured.shots.map((shot, index) => saveShot(run, shot, `${seq}-${label}-${index + 1}`)),
     )
     const first = saved[0]
-    if (first !== undefined) run.driver.syncShotFrame?.(first.width, first.height)
+    // Only a plain viewport capture establishes the coordinate frame; a full-page band is a
+    // different geometry and must not move it.
+    if (first !== undefined && !fullPage) run.driver.syncShotFrame?.(first.width, first.height)
     return saved
   }
 
@@ -871,220 +1012,377 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   }
 
   /** `ux_open`. */
-  async function openTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
-    const width = positiveIntegerArg(args, 'width')
-    const height = positiveIntegerArg(args, 'height')
-    if ((width === undefined) !== (height === undefined)) {
-      throw new Error('ux_audit: ux_open needs both "width" and "height" together, or neither.')
-    }
-    const preset = enumArg(args, 'viewport', VIEWPORT_NAMES) ?? config().defaultViewport
-    const headed = booleanArg(args, 'headed') ?? config().headed
-    const colorScheme = enumArg(args, 'colorScheme', COLOR_SCHEMES)
-    const profileName = stringArg(args, 'profileName')
-    const networkMode = enumArg(args, 'networkMode', NETWORK_MODES) ?? 'live'
-    const requestedHarPath = stringArg(args, 'harPath')
-    // Normalised here exactly as `resolveNetworkConfig` does for ux_run_flow/ux_run_suite, so the
-    // path reported back to the caller is the absolute one that was actually used.
-    const harPath = requestedHarPath === undefined ? undefined : validateHarPath(requestedHarPath)
-    const dumpTimeoutMs = positiveIntegerArg(args, 'dumpTimeoutMs')
-    const settleMs = settleMsArg(args)
-    const requested: ViewportRequest = width !== undefined && height !== undefined ? { width, height } : preset
-    const target = openTargetOf(args)
-    if (target.targetType === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
-    if (target.targetType !== 'web' && networkMode !== 'live') {
-      throw new Error(
-        `ux_audit: networkMode "${networkMode}" is only supported for targetType "web"; `
-        + `"${target.targetType}" runs cannot record or replay a HAR.`,
-      )
-    }
-    if (networkMode !== 'live' && harPath === undefined) {
-      throw new Error(`ux_audit: networkMode "${networkMode}" needs a harPath.`)
-    }
+  async function openTool(args: Record<string, unknown>, outerCall: DriverCallContext): Promise<CallToolResult> {
+    const budgetMs = timeBudgetArg(args, 30000)
+    return withCallBudget(outerCall.signal, budgetMs, 'ux_open', async (signal) => {
+      const call = callContext(signal)
+      const width = positiveIntegerArg(args, 'width')
+      const height = positiveIntegerArg(args, 'height')
+      if ((width === undefined) !== (height === undefined)) {
+        throw new Error('ux_audit: ux_open needs both "width" and "height" together, or neither.')
+      }
+      const preset = enumArg(args, 'viewport', VIEWPORT_NAMES) ?? config().defaultViewport
+      const headed = booleanArg(args, 'headed') ?? config().headed
+      const colorScheme = enumArg(args, 'colorScheme', COLOR_SCHEMES)
+      const profileName = stringArg(args, 'profileName')
+      const networkMode = enumArg(args, 'networkMode', NETWORK_MODES) ?? 'live'
+      const requestedHarPath = stringArg(args, 'harPath')
+      // Normalised here exactly as `resolveNetworkConfig` does for ux_run_flow/ux_run_suite, so the
+      // path reported back to the caller is the absolute one that was actually used.
+      const harPath = requestedHarPath === undefined ? undefined : validateHarPath(requestedHarPath)
+      const dumpTimeoutMs = positiveIntegerArg(args, 'dumpTimeoutMs')
+      const settleMs = settleMsArg(args)
+      const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'viewport'
+      const inlineImages = booleanArg(args, 'inlineImages') ?? true
+      const requested: ViewportRequest = width !== undefined && height !== undefined ? { width, height } : preset
+      const target = openTargetOf(args)
+      if (target.targetType === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
+      if (target.targetType !== 'web' && networkMode !== 'live') {
+        throw new Error(
+          `ux_audit: networkMode "${networkMode}" is only supported for targetType "web"; `
+          + `"${target.targetType}" runs cannot record or replay a HAR.`,
+        )
+      }
+      if (networkMode !== 'live' && harPath === undefined) {
+        throw new Error(`ux_audit: networkMode "${networkMode}" needs a harPath.`)
+      }
 
-    const run = await session.open(target, {
-      viewport: requested,
-      headed,
-      targetLongEdge: config().targetLongEdge,
-      ...(colorScheme === undefined ? {} : { colorScheme }),
-      ...(profileName === undefined ? {} : { profileName }),
-      networkMode,
-      ...(harPath === undefined ? {} : { harPath }),
-      ...(dumpTimeoutMs === undefined ? {} : { dumpTimeoutMs }),
-    }, call)
-    notifySession()
-    await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
-    // Settle inside the exclusive section so the idle timer is paused during the wait.
-    const saved = await session.exclusive(run.runId, async (active) => {
-      await settleDelay(settleMs)
-      return captureRun(active, 'open', call)
+      const run = await session.open(target, {
+        viewport: requested,
+        headed,
+        targetLongEdge: config().targetLongEdge,
+        ...(colorScheme === undefined ? {} : { colorScheme }),
+        ...(profileName === undefined ? {} : { profileName }),
+        networkMode,
+        ...(harPath === undefined ? {} : { harPath }),
+        ...(dumpTimeoutMs === undefined ? {} : { dumpTimeoutMs }),
+      }, call)
+      notifySession()
+      // The caller may have given up while the run was being created. `session.open` already keeps
+      // such a run out of `slots`, but a cancel that lands right after it returns would still leave
+      // an orphan, so close it here before doing anything else.
+      if (signal.aborted) {
+        await session.close('dispose', run.runId).catch(() => {})
+        notifySession()
+        throwIfAborted(signal, 'ux_open')
+      }
+      try {
+        await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
+        // Settle inside the exclusive section so the idle timer is paused during the wait.
+        const saved = await session.exclusive(run.runId, async (active) => {
+          await settleDelay(settleMs, call.signal)
+          if (screenshot === 'none') {
+            // Calibration #2: skipping the first capture must still seed the coordinate frame, or a
+            // later x/y action would reuse a stale (or missing) frame.
+            if ((active.driver.kind === 'web' || active.driver.kind === 'cdp') && active.driver.syncShotFrame !== undefined) {
+              const resolved = resolveViewport(requested)
+              active.driver.syncShotFrame(resolved.width, resolved.height)
+            }
+            return []
+          }
+          return captureRun(active, 'open', call, screenshot === 'full')
+        })
+        const routed = routeShots(saved)
+        const descriptor = run.target
+        const value = {
+          runId: run.runId,
+          targetType: run.driver.kind,
+          targetLabel: descriptor.targetLabel,
+          capabilities: run.driver.capabilities,
+          title: descriptor.title,
+          url: descriptor.url,
+          viewport: descriptor.viewport,
+          docWidth: descriptor.docWidth,
+          docHeight: descriptor.docHeight,
+          overflowX: descriptor.overflowX,
+          ...(colorScheme === undefined ? {} : { colorScheme }),
+          profileMode: profileName === undefined ? 'ephemeral' : 'named',
+          ...(profileName === undefined ? {} : { profileName }),
+          networkMode,
+          ...(harPath === undefined ? {} : { harPath }),
+          elements: run.elements,
+          elementsTruncated: run.tree.truncated,
+          ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
+          ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
+          ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
+          ...(run.tree.treeError === undefined ? {} : { treeError: run.tree.treeError }),
+          shots: routed.inline.map(shotMeta),
+          shotPaths: saved.map((shot) => shot.path),
+          note: routed.note,
+        }
+        if (signal.aborted) {
+          await session.close('dispose', run.runId).catch(() => {})
+          notifySession()
+          throwIfAborted(signal, 'ux_open')
+        }
+        return content(value, inlineImages ? routed.inline : [])
+      } catch (error) {
+        // The run is registered, but the caller never received its runId because a later init step
+        // (settle, first capture, element read) failed or was cancelled. Close exactly the run this
+        // open created so no orphaned live session (browser, profile lock, HAR) is left behind.
+        await session.close('dispose', run.runId).catch(() => {})
+        notifySession()
+        throw error
+      }
     })
-    const routed = routeShots(saved)
-    const descriptor = run.target
-    const value = {
-      runId: run.runId,
-      targetType: run.driver.kind,
-      targetLabel: descriptor.targetLabel,
-      capabilities: run.driver.capabilities,
-      title: descriptor.title,
-      url: descriptor.url,
-      viewport: descriptor.viewport,
-      docWidth: descriptor.docWidth,
-      docHeight: descriptor.docHeight,
-      overflowX: descriptor.overflowX,
-      ...(colorScheme === undefined ? {} : { colorScheme }),
-      profileMode: profileName === undefined ? 'ephemeral' : 'named',
-      ...(profileName === undefined ? {} : { profileName }),
-      networkMode,
-      ...(harPath === undefined ? {} : { harPath }),
-      elements: run.elements,
-      elementsTruncated: run.tree.truncated,
-      ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
-      ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
-      ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
-      ...(run.tree.treeError === undefined ? {} : { treeError: run.tree.treeError }),
-      shots: routed.inline.map(shotMeta),
-      note: routed.note,
-    }
-    return content(value, routed.inline)
   }
 
   /** `ux_screenshot`. */
-  async function screenshotTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
-    const runId = stringArg(args, 'runId')
-    const x = numberArg(args, 'x')
-    const y = numberArg(args, 'y')
-    const width = positiveIntegerArg(args, 'width')
-    const height = positiveIntegerArg(args, 'height')
-    const scale = numberArg(args, 'scale')
-    const format = enumArg(args, 'format', SHOT_FORMATS)
-    const fullPage = booleanArg(args, 'fullPage') ?? false
-    const settleMs = settleMsArg(args)
-    const clipParts = [x, y, width, height].filter((value) => value !== undefined).length
-    if (clipParts !== 0 && clipParts !== 4) {
-      throw new Error('ux_audit: ux_screenshot needs all of "x", "y", "width" and "height" for a clip, or none.')
-    }
-    const clip = x !== undefined && y !== undefined && width !== undefined && height !== undefined
-      ? { x, y, width, height }
-      : undefined
-
-    const { captured, saved } = await session.exclusive(runId, async (active) => {
-      const options: DriverShotOptions = {
-        fullPage,
-        ...(clip === undefined ? {} : { clip }),
-        ...(scale === undefined ? {} : { scale }),
-        ...(format === undefined ? {} : { format }),
-        targetLongEdge: config().targetLongEdge,
+  async function screenshotTool(args: Record<string, unknown>, outerCall: DriverCallContext): Promise<CallToolResult> {
+    const budgetMs = timeBudgetArg(args, 20000)
+    return withCallBudget(outerCall.signal, budgetMs, 'ux_screenshot', async (signal) => {
+      const call = callContext(signal)
+      const runId = stringArg(args, 'runId')
+      const x = numberArg(args, 'x')
+      const y = numberArg(args, 'y')
+      const width = positiveIntegerArg(args, 'width')
+      const height = positiveIntegerArg(args, 'height')
+      const scale = numberArg(args, 'scale')
+      const format = enumArg(args, 'format', SHOT_FORMATS)
+      const fullPage = booleanArg(args, 'fullPage') ?? false
+      const settleMs = settleMsArg(args)
+      const clipParts = [x, y, width, height].filter((value) => value !== undefined).length
+      if (clipParts !== 0 && clipParts !== 4) {
+        throw new Error('ux_audit: ux_screenshot needs all of "x", "y", "width" and "height" for a clip, or none.')
       }
-      await settleDelay(settleMs)
-      const result = await active.driver.screenshot(options, call)
-      const seq = String((active.shotSeq += 1)).padStart(3, '0')
-      const shots = await Promise.all(
-        result.shots.map((shot, index) => saveShot(active, shot, `${seq}-shot-${index + 1}`)),
-      )
-      const first = shots[0]
-      if (first !== undefined) active.driver.syncShotFrame?.(first.width, first.height)
-      return { captured: result, saved: shots }
-    })
+      const clip = x !== undefined && y !== undefined && width !== undefined && height !== undefined
+        ? { x, y, width, height }
+        : undefined
 
-    const routed = routeShots(saved)
-    const bands = fullPage ? bandsOf(captured) : undefined
-    const value = {
-      pageWidth: captured.pageWidth,
-      pageHeight: captured.pageHeight,
-      scale: Number(captured.scale.toFixed(3)),
-      split: captured.split,
-      ...(clip === undefined ? {} : { clip }),
-      ...(bands === undefined ? {} : { bands }),
-      shots: routed.inline.map(shotMeta),
-      note: routed.note,
-    }
-    return content(value, routed.inline)
+      const { captured, saved } = await session.exclusive(runId, async (active) => {
+        const options: DriverShotOptions = {
+          fullPage,
+          ...(clip === undefined ? {} : { clip }),
+          ...(scale === undefined ? {} : { scale }),
+          ...(format === undefined ? {} : { format }),
+          targetLongEdge: config().targetLongEdge,
+        }
+        await settleDelay(settleMs, call.signal)
+        const result = await active.driver.screenshot(options, call)
+        const seq = String((active.shotSeq += 1)).padStart(3, '0')
+        const shots = await Promise.all(
+          result.shots.map((shot, index) => saveShot(active, shot, `${seq}-shot-${index + 1}`)),
+        )
+        const first = shots[0]
+        // A clip or full-page shot is a different geometry; only a plain viewport capture may move
+        // the coordinate frame (see the driver's syncShotFrame contract).
+        if (first !== undefined && fullPage !== true && clip === undefined) {
+          active.driver.syncShotFrame?.(first.width, first.height)
+        }
+        return { captured: result, saved: shots }
+      })
+
+      const routed = routeShots(saved)
+      const bands = fullPage ? bandsOf(captured) : undefined
+      const value = {
+        pageWidth: captured.pageWidth,
+        pageHeight: captured.pageHeight,
+        scale: Number(captured.scale.toFixed(3)),
+        split: captured.split,
+        ...(clip === undefined ? {} : { clip }),
+        ...(bands === undefined ? {} : { bands }),
+        shots: routed.inline.map(shotMeta),
+        note: routed.note,
+      }
+      return content(value, routed.inline)
+    })
   }
 
   /** `ux_probe`. */
-  async function probeTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
-    const runId = stringArg(args, 'runId')
-    const requested = probeNamesValue(args.checks, '"checks"')
-    const settleMs = settleMsArg(args)
-    const minTouchTargetCssPx = positiveIntegerArg(args, 'minTouchTargetCssPx')
-    const minTouchTargetDp = positiveIntegerArg(args, 'minTouchTargetDp')
-    const refresh = booleanArg(args, 'refresh')
-    const report = await session.exclusive(runId, async (run) => {
-      // Settle inside the exclusive section so the idle timer is paused during the wait.
-      await settleDelay(settleMs)
-      const checks: readonly ProbeName[] = requested === undefined || requested.length === 0
-        ? run.driver.capabilities.probes
-        : requested
-      const probeOptions: ProbeOptions = {
-        ...(minTouchTargetCssPx === undefined ? {} : { minTouchTargetCssPx }),
-        ...(minTouchTargetDp === undefined ? {} : { minTouchTargetDp }),
-        ...(refresh === true ? { refresh: true } : {}),
-      }
-      return run.driver.probe(checks, call, probeOptions)
+  async function probeTool(args: Record<string, unknown>, outerCall: DriverCallContext): Promise<CallToolResult> {
+    const budgetMs = timeBudgetArg(args, 25000)
+    return withCallBudget(outerCall.signal, budgetMs, 'ux_probe', async (signal) => {
+      const call = callContext(signal)
+      const runId = stringArg(args, 'runId')
+      const requested = probeNamesValue(args.checks, '"checks"')
+      const settleMs = settleMsArg(args)
+      const minTouchTargetCssPx = positiveIntegerArg(args, 'minTouchTargetCssPx')
+      const minTouchTargetDp = positiveIntegerArg(args, 'minTouchTargetDp')
+      const refresh = booleanArg(args, 'refresh')
+      const maxFindings = integerRangeArg(args, 'maxFindings', 1, 10000) ?? config().maxFindings
+      const report = await session.exclusive(runId, async (run) => {
+        // Settle inside the exclusive section so the idle timer is paused during the wait.
+        await settleDelay(settleMs, call.signal)
+        const checks: readonly ProbeName[] = requested === undefined || requested.length === 0
+          ? run.driver.capabilities.probes
+          : requested
+        const probeOptions: ProbeOptions = {
+          ...(minTouchTargetCssPx === undefined ? {} : { minTouchTargetCssPx }),
+          ...(minTouchTargetDp === undefined ? {} : { minTouchTargetDp }),
+          ...(refresh === true ? { refresh: true } : {}),
+        }
+        return run.driver.probe(checks, call, probeOptions)
+      })
+      return content(summarise(report, maxFindings), [])
     })
-    return content(summarise(report), [])
   }
 
   /** `ux_act`. */
-  async function actTool(args: Record<string, unknown>, call: DriverCallContext): Promise<CallToolResult> {
-    const runId = stringArg(args, 'runId')
-    const action = enumArg(args, 'action', ACTION_NAMES)
-    if (action === undefined) throw new Error('ux_audit: ux_act needs an action.')
-    const target = stringArg(args, 'target')
-    const valueArg = stringValueArg(args, 'value')
-    const key = stringArg(args, 'key')
-    const x = numberArg(args, 'x')
-    const y = numberArg(args, 'y')
-    const direction = enumArg(args, 'direction', DIRECTIONS)
-    const amount = numberArg(args, 'amount')
-    const durationMs = numberArg(args, 'durationMs')
-    const keys = stringArrayValue(args.keys, '"keys"')
-    const optionIndex = nonNegativeIntegerArg(args, 'optionIndex')
-    const refresh = booleanArg(args, 'refresh')
-    const settleMs = settleMsArg(args)
-    const { result, run, saved } = await session.exclusive(runId, async (active) => {
-      const outcome = await active.driver.act({
-        action: action as ActionName,
-        ...(target === undefined ? {} : { target }),
-        ...(valueArg === undefined ? {} : { value: valueArg }),
-        ...(key === undefined ? {} : { key }),
-        ...(x === undefined ? {} : { x }),
-        ...(y === undefined ? {} : { y }),
-        ...(direction === undefined ? {} : { direction }),
-        ...(amount === undefined ? {} : { amount }),
-        ...(keys === undefined ? {} : { keys }),
-        ...(durationMs === undefined ? {} : { durationMs }),
-        ...(optionIndex === undefined ? {} : { optionIndex }),
-        ...(refresh === true ? { refresh: true } : {}),
-      }, active.elements, call)
-      // Settle after the action and before the element-table sample, so a one-tick DOM/scroll
-      // update is in the returned snapshot instead of one beat behind.
-      await settleDelay(settleMs)
-      const snapshot = await active.driver.readElements(call, { refresh: refresh === true })
-      active.elements = snapshot.elements
-      active.tree = snapshot
-      active.target = active.driver.describeTarget()
-      const shots = await captureRun(active, `act-${action}`, call)
-      return { result: outcome, run: active, saved: shots }
+  async function actTool(args: Record<string, unknown>, outerCall: DriverCallContext): Promise<CallToolResult> {
+    const budgetMs = timeBudgetArg(args, 20000)
+    return withCallBudget(outerCall.signal, budgetMs, 'ux_act', async (signal) => {
+      const call = callContext(signal)
+      const runId = stringArg(args, 'runId')
+      const action = enumArg(args, 'action', ACT_ACTION_NAMES)
+      if (action === undefined) throw new Error('ux_audit: ux_act needs an action.')
+      const target = stringArg(args, 'target')
+      const valueArg = stringValueArg(args, 'value')
+      const key = stringArg(args, 'key')
+      const x = numberArg(args, 'x')
+      const y = numberArg(args, 'y')
+      const direction = enumArg(args, 'direction', DIRECTIONS)
+      const amount = numberArg(args, 'amount')
+      const durationMs = numberArg(args, 'durationMs')
+      const keys = stringArrayValue(args.keys, '"keys"')
+      const optionIndex = nonNegativeIntegerArg(args, 'optionIndex')
+      const refresh = booleanArg(args, 'refresh')
+      const settleMs = settleMsArg(args)
+      const viewportPreset = enumArg(args, 'viewport', VIEWPORT_NAMES)
+      const width = integerRangeArg(args, 'width', 1, 8192)
+      const height = integerRangeArg(args, 'height', 1, 8192)
+      const colorSchemeArg = enumArg(args, 'colorScheme', COLOR_SCHEMES)
+      const urlArg = stringValueArg(args, 'url')
+      const includeElements = booleanArg(args, 'includeElements') ?? true
+      const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'viewport'
+      const inlineImages = booleanArg(args, 'inlineImages') ?? true
+
+      const isViewportAction = action === 'viewport'
+      const isColorSchemeAction = action === 'colorScheme'
+      const isGotoAction = action === 'goto'
+      const isSpecial = isViewportAction || isColorSchemeAction || isGotoAction
+
+      let viewportRequest: ViewportRequest | undefined
+      if (isViewportAction) {
+        const hasPreset = viewportPreset !== undefined
+        const hasWidth = width !== undefined
+        const hasHeight = height !== undefined
+        if (hasWidth !== hasHeight) {
+          throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: action "viewport" needs both "width" and "height", or neither.')
+        }
+        if (hasPreset && (hasWidth || hasHeight)) {
+          throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: action "viewport" accepts a "viewport" preset or explicit "width"/"height", not both.')
+        }
+        if (hasPreset) viewportRequest = viewportPreset
+        else if (hasWidth && hasHeight) viewportRequest = { width: width as number, height: height as number }
+        else throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: action "viewport" needs a "viewport" preset or both "width" and "height".')
+      } else if (viewportPreset !== undefined || width !== undefined || height !== undefined) {
+        throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: "viewport"/"width"/"height" are only valid for action "viewport".')
+      }
+
+      let colorScheme: ColorScheme | undefined
+      if (isColorSchemeAction) {
+        if (colorSchemeArg === undefined) {
+          throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: action "colorScheme" needs a "colorScheme" value (light or dark).')
+        }
+        colorScheme = colorSchemeArg
+      } else if (colorSchemeArg !== undefined) {
+        throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: "colorScheme" is only valid for action "colorScheme".')
+      }
+
+      let gotoUrl: string | undefined
+      if (isGotoAction) {
+        if (urlArg === undefined || urlArg === '') {
+          throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: action "goto" needs a non-empty "url".')
+        }
+        let parsed: URL
+        try {
+          parsed = new URL(urlArg)
+        } catch {
+          throw new UxAuditError('INVALID_ARGUMENT', `ux_audit: action "goto" needs a valid "url"; got "${urlArg}".`)
+        }
+        const isAboutBlank = parsed.protocol === 'about:' && parsed.pathname === 'blank'
+        const allowed = parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'file:' || isAboutBlank
+        if (!allowed) {
+          throw new UxAuditError('INVALID_ARGUMENT', `ux_audit: action "goto" only supports http/https/file/about:blank URLs; got "${parsed.protocol}".`)
+        }
+        gotoUrl = urlArg
+      } else if (urlArg !== undefined) {
+        throw new UxAuditError('INVALID_ARGUMENT', 'ux_audit: "url" is only valid for action "goto".')
+      }
+
+      const { result, run, saved } = await session.exclusive(runId, async (active) => {
+        let outcome: ActionResult | undefined
+        if (isSpecial) {
+          const kind = active.driver.kind
+          if (kind !== 'web' && kind !== 'cdp') {
+            throw new UxAuditError(
+              'UNSUPPORTED_CAPABILITY',
+              `ux_audit: action "${action}" is only supported for targetType "web" or "cdp"; "${kind}" cannot do that.`,
+              { hint: '仅 Web/CDP 目标支持该动作。' },
+            )
+          }
+          if (isGotoAction) {
+            if (active.driver.goto === undefined) {
+              throw new UxAuditError('UNSUPPORTED_CAPABILITY', `ux_audit: target "${kind}" does not support action "goto".`, { hint: '仅 Web/CDP 目标支持该动作。' })
+            }
+            await active.driver.goto(gotoUrl as string, call)
+            outcome = { target: gotoUrl as string, changed: true }
+          } else if (isViewportAction) {
+            if (active.driver.setViewport === undefined) {
+              throw new UxAuditError('UNSUPPORTED_CAPABILITY', `ux_audit: target "${kind}" does not support action "viewport".`, { hint: '仅 Web/CDP 目标支持该动作。' })
+            }
+            await active.driver.setViewport(viewportRequest as ViewportRequest, call)
+            if (screenshot === 'none' && active.driver.syncShotFrame !== undefined) {
+              const resolved = resolveViewport(viewportRequest as ViewportRequest)
+              active.driver.syncShotFrame(resolved.width, resolved.height)
+            }
+            outcome = { target: typeof viewportRequest === 'string' ? viewportRequest : `${width}x${height}`, changed: true }
+          } else {
+            if (active.driver.setColorScheme === undefined) {
+              throw new UxAuditError('UNSUPPORTED_CAPABILITY', `ux_audit: target "${kind}" does not support action "colorScheme".`, { hint: '仅 Web/CDP 目标支持该动作。' })
+            }
+            await active.driver.setColorScheme(colorScheme as ColorScheme, call)
+            outcome = { target: colorScheme as ColorScheme, changed: true }
+          }
+        } else {
+          outcome = await active.driver.act({
+            action: action as ActionName,
+            ...(target === undefined ? {} : { target }),
+            ...(valueArg === undefined ? {} : { value: valueArg }),
+            ...(key === undefined ? {} : { key }),
+            ...(x === undefined ? {} : { x }),
+            ...(y === undefined ? {} : { y }),
+            ...(direction === undefined ? {} : { direction }),
+            ...(amount === undefined ? {} : { amount }),
+            ...(keys === undefined ? {} : { keys }),
+            ...(durationMs === undefined ? {} : { durationMs }),
+            ...(optionIndex === undefined ? {} : { optionIndex }),
+            ...(refresh === true ? { refresh: true } : {}),
+          }, active.elements, call)
+        }
+        // Settle after the action and before the element-table sample, so a one-tick DOM/scroll
+        // update is in the current snapshot instead of one beat behind.
+        await settleDelay(settleMs, call.signal)
+        if (includeElements) {
+          const snapshot = await active.driver.readElements(call, { refresh: refresh === true })
+          active.elements = snapshot.elements
+          active.tree = snapshot
+        }
+        active.target = active.driver.describeTarget()
+        const shots = screenshot === 'none' ? [] : await captureRun(active, `act-${action}`, call, screenshot === 'full')
+        return { result: outcome, run: active, saved: shots }
+      })
+      const routed = routeShots(saved)
+      const value = {
+        runId: run.runId,
+        target: result?.target ?? '',
+        changed: result?.changed ?? true,
+        url: run.target.url,
+        elements: includeElements ? run.elements : [],
+        elementsTruncated: includeElements ? run.tree.truncated : false,
+        ...(includeElements ? {} : { elementsOmitted: true, truncated: false }),
+        ...(result?.observation === undefined ? {} : { observation: result.observation }),
+        ...(result?.read === undefined ? {} : { read: result.read }),
+        ...(includeElements && run.tree.stale !== undefined ? { stale: run.tree.stale } : {}),
+        ...(includeElements && run.tree.dumpMs !== undefined ? { dumpMs: run.tree.dumpMs } : {}),
+        ...(includeElements && run.tree.treeSparse !== undefined ? { treeSparse: run.tree.treeSparse } : {}),
+        ...(includeElements && run.tree.treeError !== undefined ? { treeError: run.tree.treeError } : {}),
+        shots: routed.inline.map(shotMeta),
+        shotPaths: saved.map((shot) => shot.path),
+        note: routed.note,
+      }
+      return content(value, inlineImages ? routed.inline : [])
     })
-    const routed = routeShots(saved)
-    const value = {
-      runId: run.runId,
-      target: result.target,
-      changed: result.changed,
-      url: run.target.url,
-      elements: run.elements,
-      elementsTruncated: run.tree.truncated,
-      ...(result.observation === undefined ? {} : { observation: result.observation }),
-      ...(result.read === undefined ? {} : { read: result.read }),
-      ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
-      ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
-      ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
-      ...(run.tree.treeError === undefined ? {} : { treeError: run.tree.treeError }),
-      shots: routed.inline.map(shotMeta),
-      note: routed.note,
-    }
-    return content(value, routed.inline)
   }
 
   /** `ux_stress`. */
@@ -1095,6 +1393,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const selector = stringArg(args, 'selector')
     const times = positiveIntegerArg(args, 'times')
     const length = positiveIntegerArg(args, 'length')
+    const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'viewport'
+    const inlineImages = booleanArg(args, 'inlineImages') ?? true
     const { outcome, saved } = await session.exclusive(runId, async (active) => {
       const result = await active.driver.stress({
         mode,
@@ -1105,7 +1405,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const snapshot = await active.driver.readElements(call)
       active.elements = snapshot.elements
       active.tree = snapshot
-      const shots = await captureRun(active, `stress-${mode}`, call)
+      const shots = screenshot === 'none' ? [] : await captureRun(active, `stress-${mode}`, call, screenshot === 'full')
       return { outcome: result, saved: shots }
     })
     const routed = routeShots(saved)
@@ -1114,9 +1414,10 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       findings: outcome.findings,
       inconclusive: [...outcome.inconclusive],
       shots: routed.inline.map(shotMeta),
+      shotPaths: saved.map((shot) => shot.path),
       note: routed.note,
     }
-    return content(value, routed.inline)
+    return content(value, inlineImages ? routed.inline : [])
   }
 
   /** Execute one flow step through the driver, collecting findings and inconclusive items. */
@@ -1418,7 +1719,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     }
     const headed = options.headed ?? config().headed
     const viewport: ViewportRequest = plan.doc.viewport ?? config().defaultViewport
-    const run = await session.open(target, {
+    const openOptions = {
       viewport,
       headed,
       targetLongEdge: config().targetLongEdge,
@@ -1427,8 +1728,35 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       networkMode: plan.networkMode,
       ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
       ...(target.url === undefined ? { allowBlankUrl: true } : {}),
-    }, options.call)
+    }
+    // The browser launch is part of the flow's wall-clock budget: without this wrapper a slow
+    // navigation could outlive the client timeout before the first step boundary is ever checked.
+    let run: AuditRun
+    if (options.deadline === undefined) {
+      // No budget was set: open without a wall-clock wrapper.
+      run = await session.open(target, openOptions, options.call)
+    } else {
+      // A budget WAS set. Distinguish "already spent" from "not set": once the deadline has
+      // passed the flow must time out here, never fall through to an unbounded open.
+      const openBudgetMs = options.deadline - Date.now()
+      if (openBudgetMs <= 0) {
+        throw new UxAuditError(
+          'TIMEOUT',
+          'ux_audit: ux_run_flow exhausted its time budget before the run could open',
+          { stage: 'ux_run_flow:open', timeBudgetMs: openBudgetMs, hint: '可稍后重试，或显式提高 timeBudgetMs。' },
+        )
+      }
+      run = await withCallBudget(options.call.signal, openBudgetMs, 'ux_run_flow:open', (signal) =>
+        session.open(target, openOptions, callContext(signal)))
+    }
     notifySession()
+    // A cancel that lands right after the run opened must not leave an orphan browser behind for a
+    // flow the caller already abandoned.
+    if (options.call.signal?.aborted) {
+      await session.close('dispose', run.runId).catch(() => {})
+      notifySession()
+      throwIfAborted(options.call.signal, 'ux_run_flow')
+    }
     await pruneRuns(runsRoot(), config().runRetentionDays, activeRunIds())
     let outcome: FlowOutcome
     try {
@@ -1622,13 +1950,15 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         // Everything below only applies to a run this call would create. Reusing an open run means
         // its profile, its window mode and its network mode were decided at `ux_open`.
         if (explicitMode === 'record' || explicitMode === 'replay') {
-          throw new Error(
+          throw new UxAuditError(
+            'INVALID_ARGUMENT',
             `ux_audit: networkMode "${explicitMode}" only applies when ux_run_flow creates its own run; `
             + `run "${runId}" already has its own network mode. Call ux_open with networkMode instead.`,
           )
         }
         if (profileName !== undefined || headed !== undefined) {
-          throw new Error(
+          throw new UxAuditError(
+            'INVALID_ARGUMENT',
             `ux_audit: profileName and headed only apply when ux_run_flow creates its own run; `
             + `run "${runId}" already has them. Set them on ux_open instead.`,
           )
@@ -1655,7 +1985,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     }
 
     if (explicitMode === 'record' || explicitMode === 'replay' || profileName !== undefined || headed !== undefined) {
-      throw new Error(
+      throw new UxAuditError(
+        'INVALID_ARGUMENT',
         'ux_audit: networkMode, profileName and headed only apply when ux_run_flow opens its own run '
         + '(pass flowPath without runId); set them on ux_open instead.',
       )
@@ -1848,10 +2179,45 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const headed = booleanArg(args, 'headed')
     const stopOnFailure = booleanArg(args, 'stopOnFailure') ?? true
     const timeBudgetMs = timeBudgetArg(args)
-    const paths = flowsDir !== undefined
+    const include = stringListArg(args, 'include')
+    const exclude = stringListArg(args, 'exclude')
+    const maxFlowsExplicit = integerRangeArg(args, 'maxFlows', 1, 200)
+    const flowsBase = flowsDir !== undefined ? resolve(expandHomePath(flowsDir)) : undefined
+    const discovered = flowsDir !== undefined
       ? await discoverFlowFiles(flowsDir)
       : (flowPaths ?? []).map((item) => resolve(expandHomePath(item)))
-    if (paths.length === 0) throw new Error('ux_audit: no flow files found to run.')
+    if (discovered.length === 0) throw new Error('ux_audit: no flow files found to run.')
+    const discoveredCount = discovered.length
+    const selected = selectFlows(discovered, include, exclude, flowsBase)
+    const filteredOutCount = discoveredCount - selected.length
+    if (selected.length === 0) {
+      // An include/exclude that matches nothing is not an error and must not trigger a blind full
+      // run: it returns an empty, passing suite so the caller sees exactly what was filtered.
+      return content({
+        total: 0,
+        status: 'passed',
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        partial: 0,
+        truncatedByTimeBudget: false,
+        durationMs: 0,
+        results: [],
+        discoveredCount,
+        filteredOutCount,
+      }, [])
+    }
+    // A `flowsDir` is a guard rail against running an unintended large directory: `flowPaths` is an
+    // explicit list and is only limited when the caller names maxFlows themselves.
+    const maxFlows = maxFlowsExplicit ?? (flowsDir !== undefined ? 10 : Infinity)
+    if (selected.length > maxFlows) {
+      throw new UxAuditError(
+        'INVALID_ARGUMENT',
+        `ux_audit: flowsDir selected ${selected.length} flow(s) (discovered ${discoveredCount}) which exceeds maxFlows ${maxFlows}.`,
+        { hint: '请用 flowPaths 或 include 按需筛选剧本，或显式调大 maxFlows。' },
+      )
+    }
+    const paths = selected
     const fromFlowIndex = resolveFromFlow(args.fromFlow, paths)
     const started = Date.now()
     const deadline = timeBudgetMs > 0 ? started + timeBudgetMs : undefined
@@ -1913,6 +2279,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       ...(stopped && remainingFlows !== undefined ? { remainingFlows } : {}),
       durationMs: Date.now() - started,
       results,
+      discoveredCount,
+      filteredOutCount,
     }, [])
   }
 

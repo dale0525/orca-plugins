@@ -19,7 +19,11 @@
 import type { PwPage } from './playwright-loader.ts'
 
 import type { ElementRef, Finding } from './driver.ts'
+import { DEFAULT_EVAL_TIMEOUT_MS, raceWithAbortAndTimeout, throwIfAborted } from './abort.ts'
 import { resolveTarget } from './flow.ts'
+
+/** Cancellation threaded into every read and click of a stress run. */
+export type StressOptions = { readonly signal?: AbortSignal }
 
 /** The three stress modes. */
 export type StressMode = 'rapid-click' | 'long-input' | 'empty-submit'
@@ -73,28 +77,53 @@ async function rapidClick(
   elements: readonly ElementRef[],
   times: number,
   requests: TrackedRequest[],
+  signal?: AbortSignal,
 ): Promise<{ observation: StressObservation; findings: Finding[] }> {
-  const { locator } = await resolveTarget(page, selector, elements)
+  throwIfAborted(signal, 'stress')
+  const { locator } = await raceWithAbortAndTimeout(
+    resolveTarget(page, selector, elements),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
   let loadingObserved = false
   let disabledObserved = false
   let clicks = 0
 
   for (let attempt = 0; attempt < times; attempt += 1) {
-    if (attempt > 0) await page.waitForTimeout(RAPID_GAP_MS)
-    const state = await locator.evaluate((element) => {
-      const node = element as unknown as HTMLElement
-      return {
-        disabled: node.hasAttribute('disabled') || node.getAttribute('aria-busy') === 'true',
-        busy: node.getAttribute('aria-busy') === 'true'
-          || document.querySelector('[role="progressbar"],[aria-busy="true"],.loading,.spinner') !== null,
-      }
-    }).catch(() => ({ disabled: false, busy: false }))
+    throwIfAborted(signal, 'stress')
+    if (attempt > 0) await raceWithAbortAndTimeout(page.waitForTimeout(RAPID_GAP_MS), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress')
+    const state = await raceWithAbortAndTimeout(
+      locator.evaluate((element) => {
+        const node = element as unknown as HTMLElement
+        return {
+          disabled: node.hasAttribute('disabled') || node.getAttribute('aria-busy') === 'true',
+          busy: node.getAttribute('aria-busy') === 'true'
+            || document.querySelector('[role="progressbar"],[aria-busy="true"],.loading,.spinner') !== null,
+        }
+      }),
+      signal,
+      DEFAULT_EVAL_TIMEOUT_MS,
+      'stress',
+    ).catch(() => {
+      throwIfAborted(signal, 'stress')
+      return { disabled: false, busy: false }
+    })
     if (state.disabled) disabledObserved = true
     if (state.busy) loadingObserved = true
-    await locator.click({ timeout: 5_000, force: true }).catch(() => undefined)
+    throwIfAborted(signal, 'stress')
+    await raceWithAbortAndTimeout(
+      locator.click({ timeout: 5_000, force: true }),
+      signal,
+      DEFAULT_EVAL_TIMEOUT_MS,
+      'stress',
+    ).catch(() => {
+      throwIfAborted(signal, 'stress')
+    })
     clicks += 1
   }
-  await page.waitForTimeout(500)
+  throwIfAborted(signal, 'stress')
+  await raceWithAbortAndTimeout(page.waitForTimeout(500), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress')
 
   const observation: StressObservation = {
     mode: 'rapid-click',
@@ -140,30 +169,56 @@ async function longInput(
   elements: readonly ElementRef[],
   length: number,
   requests: TrackedRequest[],
+  signal?: AbortSignal,
 ): Promise<{ observation: StressObservation; findings: Finding[] }> {
-  const { locator } = await resolveTarget(page, selector, elements)
+  throwIfAborted(signal, 'stress')
+  const { locator } = await raceWithAbortAndTimeout(
+    resolveTarget(page, selector, elements),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
   const filler = 'A'.repeat(length) + '!@#$%^&*()_+<>"\';'
-  await locator.fill(filler, { timeout: 10_000 })
+  throwIfAborted(signal, 'stress')
+  await raceWithAbortAndTimeout(locator.fill(filler, { timeout: 10_000 }), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress')
 
-  const state = await locator.evaluate((element) => {
-    const input = element as unknown as HTMLInputElement | HTMLTextAreaElement
-    return {
-      actualLength: typeof input.value === 'string' ? input.value.length : 0,
-      hasMaxlength: input.hasAttribute('maxlength'),
-    }
-  })
+  const state = await raceWithAbortAndTimeout(
+    locator.evaluate((element) => {
+      const input = element as unknown as HTMLInputElement | HTMLTextAreaElement
+      return {
+        actualLength: typeof input.value === 'string' ? input.value.length : 0,
+        hasMaxlength: input.hasAttribute('maxlength'),
+      }
+    }),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
 
   const submit = page.getByRole('button', { name: /提交|保存|确定|submit|save/iu })
-  if (await submit.count() > 0) {
-    await submit.first().click({ timeout: 5_000 }).catch(() => undefined)
-    await page.waitForTimeout(500)
+  if (await raceWithAbortAndTimeout(submit.count(), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress') > 0) {
+    throwIfAborted(signal, 'stress')
+    await raceWithAbortAndTimeout(
+      submit.first().click({ timeout: 5_000 }),
+      signal,
+      DEFAULT_EVAL_TIMEOUT_MS,
+      'stress',
+    ).catch(() => {
+      throwIfAborted(signal, 'stress')
+    })
+    await raceWithAbortAndTimeout(page.waitForTimeout(500), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress')
   }
 
-  const feedback = await page.evaluate(() => {
-    const nodes = Array.from(document.querySelectorAll('[role="alert"],[aria-live],.error,.error-message,.field-error'))
-    const text = nodes.map((node) => (node.textContent ?? '').trim()).filter((value) => value !== '')
-    return { errorVisible: text.length > 0, errorText: text.slice(0, 2).join(' | ').slice(0, 200) }
-  })
+  const feedback = await raceWithAbortAndTimeout(
+    page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('[role="alert"],[aria-live],.error,.error-message,.field-error'))
+      const text = nodes.map((node) => (node.textContent ?? '').trim()).filter((value) => value !== '')
+      return { errorVisible: text.length > 0, errorText: text.slice(0, 2).join(' | ').slice(0, 200) }
+    }),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
 
   const truncatedSilently = state.actualLength < filler.length && !state.hasMaxlength
   const observation: StressObservation = {
@@ -206,35 +261,55 @@ async function emptySubmit(
   selector: string,
   elements: readonly ElementRef[],
   requests: TrackedRequest[],
+  signal?: AbortSignal,
 ): Promise<{ observation: StressObservation; findings: Finding[] }> {
-  const cleared = await page.evaluate(() => {
-    let clearedCount = 0
-    for (const element of Array.from(document.querySelectorAll('input,textarea'))) {
-      const input = element as HTMLInputElement | HTMLTextAreaElement
-      if (input.type === 'hidden' || input.disabled) continue
-      if (input.value === '') continue
-      input.value = ''
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      input.dispatchEvent(new Event('change', { bubbles: true }))
-      clearedCount += 1
-    }
-    return clearedCount
-  })
+  throwIfAborted(signal, 'stress')
+  const cleared = await raceWithAbortAndTimeout(
+    page.evaluate(() => {
+      let clearedCount = 0
+      for (const element of Array.from(document.querySelectorAll('input,textarea'))) {
+        const input = element as HTMLInputElement | HTMLTextAreaElement
+        if (input.type === 'hidden' || input.disabled) continue
+        if (input.value === '') continue
+        input.value = ''
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        input.dispatchEvent(new Event('change', { bubbles: true }))
+        clearedCount += 1
+      }
+      return clearedCount
+    }),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
 
-  const { locator } = await resolveTarget(page, selector, elements)
-  await locator.click({ timeout: 5_000 }).catch(() => undefined)
-  await page.waitForTimeout(600)
-
-  const state = await page.evaluate(() => {
-    const invalid = document.querySelector('input:invalid,textarea:invalid,select:invalid') as HTMLInputElement | null
-    const nodes = Array.from(document.querySelectorAll('[role="alert"],[aria-live],.error,.error-message,.field-error'))
-    const text = nodes.map((node) => (node.textContent ?? '').trim()).filter((value) => value !== '')
-    return {
-      nativeValidationMessage: invalid?.validationMessage ?? '',
-      errorVisible: text.length > 0,
-      errorText: text.slice(0, 2).join(' | ').slice(0, 200),
-    }
+  const { locator } = await raceWithAbortAndTimeout(
+    resolveTarget(page, selector, elements),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
+  throwIfAborted(signal, 'stress')
+  await raceWithAbortAndTimeout(locator.click({ timeout: 5_000 }), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress').catch(() => {
+    throwIfAborted(signal, 'stress')
   })
+  await raceWithAbortAndTimeout(page.waitForTimeout(600), signal, DEFAULT_EVAL_TIMEOUT_MS, 'stress')
+
+  const state = await raceWithAbortAndTimeout(
+    page.evaluate(() => {
+      const invalid = document.querySelector('input:invalid,textarea:invalid,select:invalid') as HTMLInputElement | null
+      const nodes = Array.from(document.querySelectorAll('[role="alert"],[aria-live],.error,.error-message,.field-error'))
+      const text = nodes.map((node) => (node.textContent ?? '').trim()).filter((value) => value !== '')
+      return {
+        nativeValidationMessage: invalid?.validationMessage ?? '',
+        errorVisible: text.length > 0,
+        errorText: text.slice(0, 2).join(' | ').slice(0, 200),
+      }
+    }),
+    signal,
+    DEFAULT_EVAL_TIMEOUT_MS,
+    'stress',
+  )
 
   const observation: StressObservation = {
     mode: 'empty-submit',
@@ -285,16 +360,18 @@ export async function runStress(
   elements: readonly ElementRef[],
   times?: number,
   length?: number,
+  options?: StressOptions,
 ): Promise<{ observation: StressObservation; findings: Finding[] }> {
   const requests: TrackedRequest[] = []
   const record = (request: TrackedRequest): void => {
     if (request.resourceType() === 'xhr' || request.resourceType() === 'fetch') requests.push(request)
   }
   page.on('request', record)
+  const signal = options?.signal
   try {
-    if (mode === 'rapid-click') return await rapidClick(page, selector, elements, times ?? RAPID_CLICKS, requests)
-    if (mode === 'long-input') return await longInput(page, selector, elements, length ?? LONG_INPUT_LENGTH, requests)
-    return await emptySubmit(page, selector, elements, requests)
+    if (mode === 'rapid-click') return await rapidClick(page, selector, elements, times ?? RAPID_CLICKS, requests, signal)
+    if (mode === 'long-input') return await longInput(page, selector, elements, length ?? LONG_INPUT_LENGTH, requests, signal)
+    return await emptySubmit(page, selector, elements, requests, signal)
   } finally {
     page.off('request', record)
   }

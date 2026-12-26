@@ -33,6 +33,8 @@ import type {
   StressRequest,
   TargetDescriptor,
 } from '../core/driver.ts'
+import { MAX_ELEMENTS_PER_TABLE } from '../core/driver.ts'
+import { throwIfAborted } from '../core/abort.ts'
 import { processes } from '../core/process.ts'
 
 /** The base iOS probe set (needs idb for most; touch-target via the tree). */
@@ -52,11 +54,13 @@ function readPngSize(data: Buffer): { width: number; height: number } {
 }
 
 /** Whether `idb` is installed. */
-async function hasIdb(): Promise<boolean> {
+async function hasIdb(signal?: AbortSignal): Promise<boolean> {
+  throwIfAborted(signal, 'iOS idb check')
   try {
-    await processes.run('idb', ['--version'], { timeoutMs: 5_000 })
+    await processes.run('idb', ['--version'], { timeoutMs: 5_000, ...(signal === undefined ? {} : { signal }) })
     return true
   } catch {
+    throwIfAborted(signal, 'iOS idb check')
     return false
   }
 }
@@ -104,34 +108,38 @@ export class IosDriver implements AuditDriver {
    *
    * @returns whether an iOS simulator can be driven.
    */
-  static async isAvailable(): Promise<boolean> {
+  static async isAvailable(signal?: AbortSignal): Promise<boolean> {
     if (process.platform !== 'darwin') return false
+    throwIfAborted(signal, 'iOS availability check')
     try {
-      await processes.run('xcrun', ['--find', 'simctl'], { timeoutMs: 5_000 })
+      await processes.run('xcrun', ['--find', 'simctl'], { timeoutMs: 5_000, ...(signal === undefined ? {} : { signal }) })
       return true
     } catch {
+      throwIfAborted(signal, 'iOS availability check')
       return false
     }
   }
 
   async open(target: OpenTarget, _options: OpenOptions, call: DriverCallContext): Promise<TargetDescriptor> {
-    void call
+    throwIfAborted(call.signal, 'open')
     if (process.platform !== 'darwin') {
       throw new Error(`ux_audit: iOS 模拟器审计仅支持 macOS（当前平台：${process.platform}）。`)
     }
-    if (!(await IosDriver.isAvailable())) {
+    if (!(await IosDriver.isAvailable(call.signal))) {
       throw new Error('ux_audit: iOS 审计需要完整 Xcode（xcrun simctl 不可用）。请安装 Xcode 并执行 xcode-select 指向它。')
     }
-    this.udid = await this.resolveDevice()
+    this.udid = await this.resolveDevice(call.signal)
     this.bundleId = target.bundleId ?? ''
-    this.hasIdb = await hasIdb()
-    if (this.bundleId !== '') await this.simctl(['launch', this.udid, this.bundleId]).catch(() => undefined)
+    this.hasIdb = await hasIdb(call.signal)
+    if (this.bundleId !== '') await this.simctl(['launch', this.udid, this.bundleId], call.signal).catch(() => undefined)
+    throwIfAborted(call.signal, 'open')
     return this.describeTarget()
   }
 
-  async screenshot(options: DriverShotOptions, _call: DriverCallContext): Promise<CaptureResult> {
+  async screenshot(options: DriverShotOptions, call: DriverCallContext): Promise<CaptureResult> {
+    throwIfAborted(call.signal, 'screenshot')
     const udid = this.requireUdid()
-    const { stdout } = await processes.run('xcrun', ['simctl', 'io', udid, 'screenshot', '--type=png', '-'])
+    const { stdout } = await processes.run('xcrun', ['simctl', 'io', udid, 'screenshot', '--type=png', '-'], { signal: call.signal })
     const png = stdout
     const size = readPngSize(png)
     this.shotWidth = size.width
@@ -151,25 +159,32 @@ export class IosDriver implements AuditDriver {
     this.shotHeight = height
   }
 
-  async readElements(_call: DriverCallContext): Promise<ElementSnapshot> {
+  async readElements(call: DriverCallContext): Promise<ElementSnapshot> {
+    throwIfAborted(call.signal, 'readElements')
     if (!this.hasIdb) return { elements: [], truncated: false, treeSparse: true }
     const udid = this.requireUdid()
     try {
-      const { stdout } = await processes.run('idb', ['ui', 'describe-all', '--json', '--udid', udid])
+      const { stdout } = await processes.run('idb', ['ui', 'describe-all', '--json', '--udid', udid], { signal: call.signal })
       const parsed = JSON.parse(stdout.toString('utf8')) as {
         type?: string
         label?: string
         frame?: { x: number; y: number; width: number; height: number }
       }[]
-      const elements = parsed.map((entry, index): ElementRef => ({
+      const mapped = parsed.map((entry, index): ElementRef => ({
         index,
         role: entry.type ?? 'element',
         name: (entry.label ?? '').slice(0, 60),
         selector: `ios:${index}`,
         rect: entry.frame ?? { x: 0, y: 0, width: 0, height: 0 },
       }))
-      return { elements, truncated: false, treeSparse: elements.length <= 2 }
+      const total = mapped.length
+      return {
+        elements: mapped.slice(0, MAX_ELEMENTS_PER_TABLE),
+        truncated: total > MAX_ELEMENTS_PER_TABLE,
+        treeSparse: total <= 2,
+      }
     } catch {
+      throwIfAborted(call.signal, 'readElements')
       return { elements: [], truncated: false, treeSparse: true }
     }
   }
@@ -208,7 +223,8 @@ export class IosDriver implements AuditDriver {
     return { findings, inconclusive, truncated: 0 }
   }
 
-  async act(request: ActionRequest, elements: readonly ElementRef[], _call: DriverCallContext): Promise<ActionResult> {
+  async act(request: ActionRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<ActionResult> {
+    throwIfAborted(call.signal, 'act')
     if (request.action === 'read') {
       throw new Error('ux_audit: iOS 驱动不支持结构化只读状态（read）；read 仅 Web/CDP 目标可用。')
     }
@@ -219,9 +235,10 @@ export class IosDriver implements AuditDriver {
     const udid = this.requireUdid()
     if (request.action === 'click' || request.action === 'fill') {
       const point = resolvePoint(request, elements)
-      await processes.run('idb', ['ui', 'tap', '--udid', udid, String(point.x), String(point.y)])
+      await processes.run('idb', ['ui', 'tap', '--udid', udid, String(point.x), String(point.y)], { signal: call.signal })
       if (request.action === 'fill' && request.value !== undefined) {
-        await processes.run('idb', ['ui', 'text', '--udid', udid, request.value])
+        throwIfAborted(call.signal, 'act')
+        await processes.run('idb', ['ui', 'text', '--udid', udid, request.value], { signal: call.signal })
       }
       return { target: request.target ?? 'tap', changed: true }
     }
@@ -240,7 +257,8 @@ export class IosDriver implements AuditDriver {
     }
   }
 
-  async checkExpectation(_expect: Expectation, _call: DriverCallContext): Promise<string | undefined> {
+  async checkExpectation(_expect: Expectation, call: DriverCallContext): Promise<string | undefined> {
+    throwIfAborted(call.signal, 'checkExpectation')
     return undefined
   }
 
@@ -261,8 +279,9 @@ export class IosDriver implements AuditDriver {
   }
 
   /** Select the single booted simulator, refusing ambiguity. */
-  private async resolveDevice(): Promise<string> {
-    const { stdout } = await processes.run('xcrun', ['simctl', 'list', 'devices', 'booted', '--json'])
+  private async resolveDevice(signal?: AbortSignal): Promise<string> {
+    throwIfAborted(signal, 'resolveDevice')
+    const { stdout } = await processes.run('xcrun', ['simctl', 'list', 'devices', 'booted', '--json'], signal === undefined ? {} : { signal })
     const parsed = JSON.parse(stdout.toString('utf8')) as {
       devices: Record<string, { udid: string; name: string; state: string }[]>
     }
@@ -283,8 +302,9 @@ export class IosDriver implements AuditDriver {
     return this.udid
   }
 
-  private async simctl(args: readonly string[]): Promise<{ stdout: string }> {
-    const { stdout } = await processes.run('xcrun', ['simctl', ...args])
+  private async simctl(args: readonly string[], signal?: AbortSignal): Promise<{ stdout: string }> {
+    throwIfAborted(signal, 'simctl')
+    const { stdout } = await processes.run('xcrun', ['simctl', ...args], signal === undefined ? {} : { signal })
     return { stdout: stdout.toString('utf8') }
   }
 }

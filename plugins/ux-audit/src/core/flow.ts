@@ -18,6 +18,7 @@
  */
 import type { PwLocator, PwPage } from './playwright-loader.ts'
 
+import { DEFAULT_EVAL_TIMEOUT_MS, raceWithAbortAndTimeout, throwIfAborted } from './abort.ts'
 import type {
   ActionResult,
   ColorScheme,
@@ -241,6 +242,8 @@ function describeOptions(options: readonly SelectOption[]): string {
  * @param value - input text for `fill`, the option for `select`, key name for `press`.
  * @param elements - the run's last element table.
  * @param optionIndex - for `select`, the 0-based option position; wins over `value` when given.
+ * @param signal - the call's cancellation; a spent budget/abort stops before the next side effect.
+ * @param timeoutMs - per-operation bound, shrunk to the signal's remaining budget; defaults to the eval budget.
  * @returns what was addressed and whether the page changed.
  */
 export async function performAction(
@@ -250,34 +253,50 @@ export async function performAction(
   value: string | undefined,
   elements: readonly ElementRef[],
   optionIndex?: number,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<ActionResult> {
-  const before = await page.content()
+  // Every page call below is bounded by the call's signal so a hung `content`/locator read cannot
+  // wedge the run's exclusive queue, and every real side effect is preceded by an abort check so a
+  // spent budget/abort never presses, clicks or fills "one more time".
+  const effTimeoutMs = timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS
+  const bounded = <T>(operation: Promise<T>, stage: string): Promise<T> =>
+    raceWithAbortAndTimeout(operation, signal, effTimeoutMs, stage)
+
+  const before = await bounded(page.content(), 'act')
   if (action === 'press') {
     if (value === undefined || value === '') {
       throw new Error('ux_audit: press requires a key name, e.g. "Tab", "Enter" or "Escape".')
     }
-    await page.keyboard.press(value)
-    const after = await page.content()
+    throwIfAborted(signal, 'act')
+    await bounded(page.keyboard.press(value), 'act')
+    const after = await bounded(page.content(), 'act')
     return { target: `key:${value}`, changed: before !== after }
   }
 
   if (target === undefined) throw new Error(`ux_audit: ${action} requires a target.`)
-  const { locator, label } = await resolveTarget(page, target, elements)
+  throwIfAborted(signal, 'act')
+  const { locator, label } = await bounded(resolveTarget(page, target, elements), 'act')
 
   if (action === 'click') {
-    await locator.click({ timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.click({ timeout: 10_000 }), 'act')
   } else if (action === 'fill') {
     if (value === undefined) throw new Error('ux_audit: fill requires a value.')
-    await locator.fill(value, { timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.fill(value, { timeout: 10_000 }), 'act')
   } else if (action === 'select') {
-    await selectOption(locator, value, optionIndex)
+    throwIfAborted(signal, 'act')
+    await bounded(selectOption(locator, value, optionIndex, signal, effTimeoutMs), 'act')
   } else if (action === 'hover') {
-    await locator.hover({ timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.hover({ timeout: 10_000 }), 'act')
   } else {
-    await locator.scrollIntoViewIfNeeded({ timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.scrollIntoViewIfNeeded({ timeout: 10_000 }), 'act')
   }
 
-  const after = await page.content()
+  const after = await bounded(page.content(), 'act')
   return { target: label, changed: before !== after }
 }
 
@@ -293,21 +312,33 @@ export async function performAction(
  * @param locator - the resolved `<select>`.
  * @param value - the option value (the empty string selects an empty/placeholder option) or its visible label.
  * @param optionIndex - the 0-based option position; wins over `value` when given.
+ * @param signal - the call's cancellation; a spent budget/abort stops before the write.
+ * @param timeoutMs - per-operation bound, shrunk to the signal's remaining budget; defaults to the eval budget.
  * @throws when the element is not a native select, the index is out of range, or no option matches.
  */
 async function selectOption(
   locator: PwLocator,
   value: string | undefined,
   optionIndex?: number,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<void> {
-  const info = await locator.evaluate((element) => {
+  // The option read and the actual write are bounded and separately abort-checked, so a slow read
+  // that outlives the budget cannot fall through to `selectOption` and change the value after the
+  // caller already gave up.
+  const effTimeoutMs = timeoutMs ?? DEFAULT_EVAL_TIMEOUT_MS
+  const bounded = <T>(operation: Promise<T>, stage: string): Promise<T> =>
+    raceWithAbortAndTimeout(operation, signal, effTimeoutMs, stage)
+
+  throwIfAborted(signal, 'act')
+  const info = await bounded(locator.evaluate((element) => {
     if (!(element instanceof HTMLSelectElement)) return { select: false, options: [] as SelectOption[] }
     const options = Array.from(element.options).map((option) => ({
       value: option.value,
       label: (option.textContent ?? '').trim(),
     }))
     return { select: true, options }
-  })
+  }), 'act')
   if (!info.select) {
     throw new Error('ux_audit: select only supports a native <select> element; use click on a custom dropdown.')
   }
@@ -318,7 +349,8 @@ async function selectOption(
         `ux_audit: optionIndex ${optionIndex} is out of range; the select has ${options.length} option(s): ${describeOptions(options)}.`,
       )
     }
-    await locator.selectOption({ index: optionIndex }, { timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.selectOption({ index: optionIndex }, { timeout: 10_000 }), 'act')
     return
   }
   if (value === undefined) {
@@ -326,11 +358,13 @@ async function selectOption(
   }
   const decision = decideSelect(options, value)
   if (decision.by === 'value') {
-    await locator.selectOption({ value }, { timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.selectOption({ value }, { timeout: 10_000 }), 'act')
     return
   }
   if (decision.by === 'label') {
-    await locator.selectOption({ label: value }, { timeout: 10_000 })
+    throwIfAborted(signal, 'act')
+    await bounded(locator.selectOption({ label: value }, { timeout: 10_000 }), 'act')
     return
   }
   if (decision.by === 'ambiguous-label') {

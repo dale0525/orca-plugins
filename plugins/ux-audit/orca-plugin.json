@@ -5,7 +5,7 @@
   "id": "ux-audit",
   "publisher": "dale0525",
   "name": "UX 审计工具 (UX Audit)",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "license": "MIT",
   "repository": "https://github.com/dale0525/orca-plugins/tree/main/plugins/ux-audit",
   "description": "跨平台（macOS & Windows）UX 审计 MCP 插件：为 Orca Agent 与 Bot 提供 Web、CDP（Electron/WebView）、Android 与 iOS 模拟器的自动截屏、DOM/控件树探针、交互剧本、压测、离线 HAR 回放回归与报告生成能力。",

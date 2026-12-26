@@ -35,6 +35,7 @@ import type {
   TargetDescriptor,
 } from './driver.ts'
 import type { HarSaveResult } from './har.ts'
+import { throwIfAborted } from './abort.ts'
 
 /**
  * Hard ceiling on concurrent runs.
@@ -286,16 +287,36 @@ export class AuditSession {
     try {
       if (this.disposed) throw disposedError()
       const driver = this.makeDriver(target)
+      // One idempotent close regardless of which abort check fires, so a cancelled open never
+      // double-closes (the abort throw below lands in the catch that also cleans up).
+      let driverClosed = false
+      const closeOnce = async (context: string): Promise<void> => {
+        if (driverClosed) return
+        driverClosed = true
+        await this.cleanupDriver(driver, context)
+      }
       let descriptor: TargetDescriptor
       let snapshot: ElementSnapshot
       try {
         descriptor = await driver.open(target, options, call)
+        // A cancel that arrives while the browser is launching must not register the run: the
+        // caller already gave up, so leaving it in `slots` would be an orphan holding a browser.
+        if (call.signal?.aborted) {
+          await closeOnce('closing a cancelled open')
+          throwIfAborted(call.signal, 'open')
+        }
         // A browser that opened but cannot be read is not a usable run: leaving it behind would
         // hold the process, the named profile lock, the temp profile/HAR directory and any
         // `adb forward`/`logcat` stream for the rest of the plugin's life.
         snapshot = await driver.readElements(call)
+        // Same guard after the element read: a cancel that landed during `readElements` must also
+        // close the driver and stay out of `slots`.
+        if (call.signal?.aborted) {
+          await closeOnce('closing a cancelled open')
+          throwIfAborted(call.signal, 'open')
+        }
       } catch (error) {
-        await this.cleanupDriver(driver, 'cleaning up a failed open')
+        await closeOnce('cleaning up a failed open')
         throw error
       }
       if (this.disposed) {

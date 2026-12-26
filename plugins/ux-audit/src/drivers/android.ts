@@ -552,7 +552,7 @@ export class AndroidDriver implements AuditDriver {
 
   async readElements(call: DriverCallContext, options?: ElementReadOptions): Promise<ElementSnapshot> {
     const tree = await this.dumpTree(call, options?.refresh === true)
-    const elements = tree.nodes.map((node, index): ElementRef => ({
+    const mapped = tree.nodes.map((node, index): ElementRef => ({
       index,
       role: node.className,
       name: elementName(node).slice(0, 60),
@@ -562,10 +562,12 @@ export class AndroidDriver implements AuditDriver {
       ...(node.parentIndex === undefined ? {} : { parentIndex: node.parentIndex }),
       interactive: node.clickable && node.enabled,
     }))
+    const total = mapped.length
+    const elements = mapped.slice(0, MAX_ELEMENTS_PER_TABLE)
     const sparse = tree.nodes.length <= 2
     return {
       elements,
-      truncated: elements.length >= MAX_ELEMENTS_PER_TABLE,
+      truncated: total > MAX_ELEMENTS_PER_TABLE,
       stale: tree.stale === true,
       dumpMs: tree.dumpMs,
       ...(sparse && tree.treeError === undefined ? { treeSparse: true } : {}),
@@ -908,8 +910,7 @@ export class AndroidDriver implements AuditDriver {
 
   /** safe-area probe: controls in the nonDecorInsets band for the current rotation. */
   private async probeSafeArea(nodes: readonly UiNode[], call: DriverCallContext): Promise<ProbeReport> {
-    void call
-    const out = await this.adbText(['shell', 'dumpsys', 'window', 'displays'])
+    const out = await this.adbText(['shell', 'dumpsys', 'window', 'displays'], 30_000, call)
     const insets = parseInsets(out, this.screen?.rotation ?? 0)
     if (insets === undefined) {
       return { findings: [], inconclusive: inconclusiveFor(['safe-area'], '当前设备未暴露 nonDecorInsets'), truncated: 0 }
