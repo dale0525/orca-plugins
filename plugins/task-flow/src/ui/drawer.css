@@ -1588,13 +1588,29 @@ html.dark .tf-watchdog-pill--info:hover {
 
 .tf-wr__toolbar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: 8px;
-  flex-wrap: wrap;
   padding: 10px 14px;
   border-bottom: 1px solid var(--tf-border);
   flex: 0 0 auto;
+}
+
+.tf-wr__toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.tf-wr__toolbar-row--top {
+  justify-content: space-between;
+}
+
+.tf-wr__toolbar-row--bottom {
+  justify-content: flex-start;
 }
 
 .tf-wr__toolbar-left,
@@ -1603,6 +1619,12 @@ html.dark .tf-watchdog-pill--info:hover {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.tf-wr__toolbar .tf-wr__btn {
+  white-space: nowrap;
 }
 
 .tf-wr__probe {
@@ -1819,6 +1841,12 @@ html.dark .tf-watchdog-pill--info:hover {
   color: var(--tf-text-secondary);
 }
 
+.tf-wr-health--removed {
+  border-color: var(--tf-border);
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-secondary);
+}
+
 .tf-wr-health--workspace {
   border-color: var(--tf-working-line);
   background: var(--tf-working-soft);
@@ -1829,6 +1857,16 @@ html.dark .tf-watchdog-pill--info:hover {
   border-color: var(--tf-border);
   background: var(--tf-surface-raised);
   color: var(--tf-text-muted);
+}
+
+/* Dark small text: lift the probing badge and removed/blocked diff chip above the 5.5:1 target. */
+html.dark .tf-wr-health--probing {
+  color: var(--tf-text-secondary);
+}
+
+html.dark .tf-wr-diff--removed,
+html.dark .tf-wr-diff--blocked {
+  color: var(--tf-danger-strong);
 }
 
 /* footer */

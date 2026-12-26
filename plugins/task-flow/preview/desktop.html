@@ -86,14 +86,18 @@
           <div class="tf-settings-pane tf-settings-pane--fill">
             <div class="tf-wr">
               <div class="tf-wr__toolbar">
-                <div class="tf-wr__toolbar-left">
-                  <span class="tf-wr__probe"><span class="tf-dot tf-dot--success"></span>已探测 3 个 Agent</span>
-                  <button class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28" type="button" aria-label="刷新探测">↻</button>
+                <div class="tf-wr__toolbar-row tf-wr__toolbar-row--top">
+                  <div class="tf-wr__toolbar-left">
+                    <span class="tf-wr__probe"><span class="tf-dot tf-dot--success"></span>已探测 3 个 Agent</span>
+                    <button class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28" type="button" aria-label="刷新探测">↻</button>
+                  </div>
+                  <div class="tf-wr__toolbar-right">
+                    <button class="tf-primary-btn tf-wr__btn" type="button">+ 新增规则</button>
+                  </div>
                 </div>
-                <div class="tf-wr__toolbar-right">
+                <div class="tf-wr__toolbar-row tf-wr__toolbar-row--bottom">
                   <button class="tf-secondary-btn tf-wr__btn" type="button" data-screen="import">导入 JSON</button>
                   <button class="tf-secondary-btn tf-wr__btn" type="button">导出 JSON</button>
-                  <button class="tf-primary-btn tf-wr__btn" type="button">+ 新增规则</button>
                 </div>
               </div>
               <div class="tf-wr__list tf-scroll">
@@ -237,7 +241,7 @@
                     <div class="tf-wr-check__model tf-mono-sm">provider-a/base-model → provider-b/pro-model</div>
                   </div>
                   <div class="tf-wr-check is-removed">
-                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--removed">- 删除</span><span class="tf-wr-check__name tf-mono-md">legacy_qa</span></div>
+                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--removed">- 删除</span><span class="tf-wr-check__name tf-mono-md">legacy_qa</span><span class="tf-wr-health tf-wr-health--removed">将移除</span></div>
                     <div class="tf-wr-check__model is-struck">将从配置中移除</div>
                   </div>
                   <div class="tf-wr-check">

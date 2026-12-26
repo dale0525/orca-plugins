@@ -2686,7 +2686,6 @@ function renderWatchdogDrawer(root) {
   if (critical > 0) subParts.push(`红线 ${critical}`)
   if (warning > 0) subParts.push(`待处置 ${warning}`)
   if (info > 0) subParts.push(`低噪 ${info}`)
-  if (subParts.length === 1) subParts.push('暂无异常')
   const delegateTo = orchestratorName()
   const permanentlyIgnored = (view && view.permanentlyIgnoredCount) || 0
   const snapshot = state.snapshot || {}
@@ -2726,18 +2725,21 @@ function renderWatchdogDrawer(root) {
           <button class="btn secondary" type="button" data-action="watchdog-rescan" data-write="1"${wd.busy || state.disconnected ? ' disabled' : ''}>${icon('refresh', 14, wd.busy ? 'tf-spin' : '')}<span>${wd.busy ? '巡检中…' : '立即重扫'}</span></button>
           <span class="wd-toolbar__hint">自治处置成功会静默闭环，不打扰你</span>
         </div>
-        ${workerRouteHealthCardHtml()}
         ${
           wd.loading && !view
             ? `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取巡检状态…</div>`
             : alerts.length === 0
-              ? `<div class="wd-empty">
-                  <span style="color:var(--tf-success)">${icon('check-circle', 22)}</span>
-                  <p class="wd-empty__title">当前没有需要处理的巡检异常</p>
-                  <p class="modal-section__hint">自动化静默处置成功的项目会立即隐藏，不再打扰你。</p>
+              ? `<div class="wd-ok-banner" role="status" data-role="watchdog-normal">
+                  <span class="wd-ok-banner__icon">${icon('check-circle', 18)}</span>
+                  <div class="wd-ok-banner__text">
+                    <span class="wd-ok-banner__title">任务巡检正常 · 0 条待处理告警</span>
+                    <span class="wd-ok-banner__sub">Worker 路由状态独立统计，不计入顶栏巡检计数</span>
+                  </div>
                 </div>`
-              : groups
+              : ''
         }
+        ${workerRouteHealthCardHtml()}
+        ${!wd.loading && alerts.length > 0 ? groups : ''}
       </div>
       ${
         permanentlyIgnored > 0

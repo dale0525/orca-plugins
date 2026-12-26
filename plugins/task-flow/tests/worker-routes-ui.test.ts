@@ -218,6 +218,10 @@ test('buildImportRows maps diff kinds, keeps before→after on modified, and sta
   assert.equal(byName.get('default')?.diffKind, 'modified')
   assert.equal(byName.get('default')?.previousModel, 'a/one')
   assert.equal(byName.get('old')?.diffKind, 'removed')
+  // Removed rows are no longer in the next document (no local check), so they show「将移除」
+  // instead of a permanent probing badge.
+  assert.deepEqual(byName.get('old')?.health, { tone: 'removed', label: '将移除' })
+  assert.equal(rows.some((row) => row.diffKind === 'removed' && row.health.tone === 'probing'), false)
 })
 
 /* ---------------------------------------------------------------- save result / guard */
@@ -848,4 +852,96 @@ test('panel quick cancel + reopen clears the pending import preview timer and sh
   assert.equal(previewInputs[0].document.profiles.default?.agent, 'beta_marker')
   assert.ok(harness.root.innerHTML.includes('beta_marker'))
   harness.panel.dispose()
+})
+
+/* ---------------------------------------------------------------- UX R1 fixes */
+
+test('panel renders the structured two-row toolbar with add-rule on top and import/export below', async () => {
+  const harness = mountPanel(defaultHandlers())
+  await flush(20)
+  const html = harness.root.innerHTML
+  const toolbarStart = html.indexOf('<div class="tf-wr__toolbar">')
+  const listStart = html.indexOf('data-role="rule-list"')
+  assert.ok(toolbarStart >= 0 && listStart > toolbarStart)
+  const toolbar = html.slice(toolbarStart, listStart)
+  const top = toolbar.indexOf('tf-wr__toolbar-row--top')
+  const bottom = toolbar.indexOf('tf-wr__toolbar-row--bottom')
+  const refresh = toolbar.indexOf('data-role="refresh-probe"')
+  const add = toolbar.indexOf('data-role="add-rule"')
+  const imp = toolbar.indexOf('data-role="open-import"')
+  const exp = toolbar.indexOf('data-role="open-export"')
+  assert.ok(top >= 0 && bottom > top, 'two structured rows exist')
+  assert.ok(top < refresh && refresh < add && add < bottom, 'row 1: probe + refresh left, add rule right')
+  assert.ok(bottom < imp && imp < exp, 'row 2: compact left-aligned import/export')
+  assert.equal(toolbar.slice(bottom).includes('data-role="add-rule"'), false)
+  harness.panel.dispose()
+
+  const css = readFileSync(new URL('../src/ui/drawer.css', import.meta.url), 'utf8')
+  assert.match(css, /\.tf-wr__toolbar\s*\{[^}]*flex-direction:\s*column/)
+  assert.match(css, /\.tf-wr__toolbar-row\s*\{[^}]*flex-wrap:\s*nowrap/)
+  assert.match(css, /\.tf-wr__toolbar-row--top\s*\{[^}]*justify-content:\s*space-between/)
+  const preview = readFileSync(new URL('../preview/desktop.html', import.meta.url), 'utf8')
+  assert.match(preview, /tf-wr__toolbar-row--top/)
+  assert.match(preview, /tf-wr__toolbar-row--bottom/)
+  assert.ok(preview.indexOf('+ 新增规则') < preview.indexOf('导入 JSON'))
+  assert.match(preview, /将移除/)
+})
+
+test('import preview renders removed rows with a 将移除 badge instead of a permanent probing badge', async () => {
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': () => ({
+        ...VALID_PREVIEW,
+        diff: { added: [], modified: [], removed: ['legacy_qa'] },
+        checks: [],
+      }),
+    }),
+  )
+  await flush(20)
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, '{"default":{"agent":"alpha"}}')
+  await flush(420)
+  const html = harness.root.innerHTML
+  assert.ok(html.includes('将移除'))
+  assert.equal(html.includes('探测中…'), false)
+  harness.panel.dispose()
+})
+
+test('mobile zero-alert inspection shows the normal banner and drops the old ambiguous empty state', () => {
+  const app = readFileSync(new URL('../src/mobile/app.js', import.meta.url), 'utf8')
+  assert.ok(app.includes('任务巡检正常 · 0 条待处理告警'))
+  assert.ok(app.includes('Worker 路由状态独立统计，不计入顶栏巡检计数'))
+  assert.match(app, /wd-ok-banner/)
+  assert.equal(app.includes('暂无异常'), false)
+  assert.equal(app.includes('当前没有需要处理的巡检异常'), false)
+  // Keeps the persistent three-field card, old-server degradation and non-zero alert groups.
+  assert.match(app, /workerRouteHealthCardHtml\(\)/)
+  assert.match(app, /当前服务端版本暂未提供路由健康摘要/)
+  const drawerSource = app.slice(app.indexOf('function renderWatchdogDrawer('))
+  assert.ok(drawerSource.indexOf('wd-ok-banner') < drawerSource.indexOf('workerRouteHealthCardHtml()'))
+  assert.match(app, /!wd\.loading && alerts\.length > 0 \? groups : ''/)
+
+  const preview = readFileSync(new URL('../preview/mobile.html', import.meta.url), 'utf8')
+  assert.ok(preview.includes('任务巡检正常 · 0 条待处理告警'))
+  assert.ok(preview.includes('Worker 路由状态独立统计，不计入顶栏巡检计数'))
+  assert.equal(preview.includes('暂无异常'), false)
+  assert.equal(preview.includes('当前没有需要处理的巡检异常'), false)
+  assert.match(preview, /wd-ok-banner/)
+
+  const css = readFileSync(new URL('../src/mobile/app.css', import.meta.url), 'utf8')
+  assert.match(css, /\.wd-ok-banner\s*\{/)
+})
+
+test('dark small-text overrides lift the diff removed, probing health and zero badge contrast', () => {
+  const drawer = readFileSync(new URL('../src/ui/drawer.css', import.meta.url), 'utf8')
+  assert.match(drawer, /html\.dark \.tf-wr-health--probing\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(
+    drawer,
+    /html\.dark \.tf-wr-diff--removed,\s*html\.dark \.tf-wr-diff--blocked\s*\{[^}]*color:\s*var\(--tf-danger-strong\)/,
+  )
+  const mobile = readFileSync(new URL('../src/mobile/app.css', import.meta.url), 'utf8')
+  assert.match(
+    mobile,
+    /html\.dark \.wd-entry__badge\.is-zero,\s*html\.dark \.wd-entry--info \.wd-entry__badge\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/,
+  )
 })

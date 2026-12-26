@@ -2627,6 +2627,52 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   font-weight: 600;
 }
 
+/* Zero-alert inspection overview row (TF3): states the inspection is normal and that Worker 路由
+   health is counted separately, so a route warning is never mistaken for an inspection alert. */
+.wd-ok-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--tf-success-line);
+  border-radius: var(--tf-r-md);
+  background: var(--tf-success-soft);
+}
+
+.wd-ok-banner__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--tf-success);
+}
+
+.wd-ok-banner__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wd-ok-banner__title {
+  color: var(--tf-success);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.wd-ok-banner__sub {
+  color: var(--tf-success);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+html.dark .wd-ok-banner__title {
+  color: var(--tf-text);
+}
+
+html.dark .wd-ok-banner__sub {
+  color: var(--tf-text-secondary);
+}
+
 .wd-restore {
   flex: 0 0 auto;
   display: flex;
@@ -3895,6 +3941,12 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   background: var(--tf-surface-raised);
   color: var(--tf-text-muted);
   border: 1px solid var(--tf-border);
+}
+
+/* Dark small text: lift the zero/info count badge above the 5.5:1 target. */
+html.dark .wd-entry__badge.is-zero,
+html.dark .wd-entry--info .wd-entry__badge {
+  color: var(--tf-text-secondary);
 }
 
 /* Persistent Worker 路由 summary card inside the inspection drawer. */

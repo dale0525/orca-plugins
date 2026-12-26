@@ -95,7 +95,7 @@ export function applyModelChange(
   return { model, effort }
 }
 
-export type RuleHealthTone = 'probing' | 'ok' | 'unverified' | 'missing' | 'workspace'
+export type RuleHealthTone = 'probing' | 'ok' | 'unverified' | 'missing' | 'workspace' | 'removed'
 export type RuleHealth = { tone: RuleHealthTone; label: string }
 
 /**
@@ -350,7 +350,9 @@ export function buildImportRows(
     rows.push({
       name,
       diffKind,
-      health: ruleHealth(check, { model }),
+      // A removed row is no longer part of the next document, so the server has no local check
+      // for it; showing「将移除」instead of a permanent probing badge keeps the preview honest.
+      health: diffKind === 'removed' ? { tone: 'removed', label: '将移除' } : ruleHealth(check, { model }),
       ...(model ? { model } : {}),
       ...(diffKind === 'modified' && current?.profiles[name]?.model
         ? { previousModel: current.profiles[name]!.model }
@@ -580,14 +582,18 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     const noun = probing ? '正在探测本机 Agent…' : `已探测 ${agents.length} 个 Agent`
     const dotTone = probing ? 'tf-dot--working tf-pulse' : agentProbe && agentProbe.stale ? 'tf-dot--warning' : 'tf-dot--success'
     return `<div class="tf-wr__toolbar">
-      <div class="tf-wr__toolbar-left">
-        <span class="tf-wr__probe"><span class="tf-dot ${dotTone}"></span>${escapeHtml(noun)}</span>
-        <button class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28" type="button" data-role="refresh-probe" title="刷新探测" aria-label="刷新探测"${probing ? ' disabled' : ''}>${icon('refresh', 15, probing ? 'tf-spin' : '')}</button>
+      <div class="tf-wr__toolbar-row tf-wr__toolbar-row--top">
+        <div class="tf-wr__toolbar-left">
+          <span class="tf-wr__probe"><span class="tf-dot ${dotTone}"></span>${escapeHtml(noun)}</span>
+          <button class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28" type="button" data-role="refresh-probe" title="刷新探测" aria-label="刷新探测"${probing ? ' disabled' : ''}>${icon('refresh', 15, probing ? 'tf-spin' : '')}</button>
+        </div>
+        <div class="tf-wr__toolbar-right">
+          <button class="tf-primary-btn tf-wr__btn" type="button" data-role="add-rule">+ 新增规则</button>
+        </div>
       </div>
-      <div class="tf-wr__toolbar-right">
+      <div class="tf-wr__toolbar-row tf-wr__toolbar-row--bottom">
         <button class="tf-secondary-btn tf-wr__btn" type="button" data-role="open-import">导入 JSON</button>
         <button class="tf-secondary-btn tf-wr__btn" type="button" data-role="open-export">导出 JSON</button>
-        <button class="tf-primary-btn tf-wr__btn" type="button" data-role="add-rule"${probing ? '' : ''}>+ 新增规则</button>
       </div>
     </div>`
   }

@@ -70,6 +70,27 @@
       )
       return
     }
+    if (open === 'worker-routes') {
+      waitFor(
+        function () {
+          return document.getElementById('open-settings')
+        },
+        3000,
+        function (button) {
+          button.click()
+          waitFor(
+            function () {
+              return document.querySelector('[data-role="tab-worker-routes"]')
+            },
+            4000,
+            function (tab) {
+              tab.click()
+            },
+          )
+        },
+      )
+      return
+    }
     if (open === 'cli') {
       waitFor(
         function () {
