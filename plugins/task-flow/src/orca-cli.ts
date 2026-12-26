@@ -33,6 +33,7 @@ import type {
   RawWorktree,
   WatchdogProbeFailures,
   WorkerReleaseResult,
+  WorkerRoutesProbeError,
 } from './protocol.ts'
 
 export type ExecFileResult = { stdout: string; stderr: string; code: number; timedOut?: boolean }
@@ -61,6 +62,10 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const GIT_TIMEOUT_MS = 8_000
 /** A dispatch-show probe is supplementary ownership: a hung CLI must not hold a whole refresh. */
 const DISPATCH_SHOW_TIMEOUT_MS = 3_000
+/** Model discovery may open a provider session, so give it room yet still bound a hung probe. */
+const AGENT_MODELS_TIMEOUT_MS = 15_000
+/** `agent installed` is a quick local read; bound it so a hung child never stalls a probe. */
+const AGENT_INSTALLED_TIMEOUT_MS = 10_000
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const MAX_BINDING_FILE_BYTES = 512 * 1024
 
@@ -406,6 +411,47 @@ export type DispatchShowResult = {
   dispatchId: string | null
 }
 
+/** One model's real thinking-effort option, as `orca agent models` reports it (`efforts[].value`). */
+export type AgentModelEffort = { value: string; label?: string | null }
+
+/**
+ * One model a single installed agent can launch with. `effortsKnown` is false whenever the CLI did
+ * not report an effort list: the caller must then leave the strength empty and never invent levels.
+ */
+export type AgentModelRecord = {
+  id: string
+  name?: string | null
+  efforts: AgentModelEffort[]
+  effortsKnown: boolean
+  isDefault?: boolean
+}
+
+/**
+ * The parsed answer of `orca agent models --agent <id> [--worktree <selector>] --json`. A failure is
+ * surfaced as an explicit `error` (never an empty success) so a caller can keep its verified cache,
+ * mark it stale and avoid fabricating a model or an effort level.
+ */
+export type AgentModelsResult =
+  | {
+      ok: true
+      agent: string
+      models: AgentModelRecord[]
+      /** Codex-style agents list different models per workspace; the caller must isolate its cache. */
+      modelsDifferByWorkspace?: boolean
+      origin?: string | null
+      fetchedAt?: number | null
+    }
+  | { ok: false; agent: string; error: WorkerRoutesProbeError }
+
+/**
+ * The closed-code answer of `orca agent installed` for the Worker-route probe. Unlike
+ * `agentInstalled` (which flags failures through the shared warning channel), this must never route
+ * raw stderr / paths / markers into `onWarning`, `onLog` or the returned value.
+ */
+export type AgentInstalledProbeResult =
+  | { ok: true; agents: RawInstalledAgent[] }
+  | { ok: false; error: WorkerRoutesProbeError }
+
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
   /** `orca repo list --json`: Git projects registered in Orca (the fallback for the todo project picker).
@@ -457,6 +503,18 @@ export type OrcaCli = {
   agentSend(chatId: string, text: string): Promise<AgentSendResult>
   /** `orca agent installed --json`: the Agent CLIs Orca recognises on this host (null on failure). */
   agentInstalled?(): Promise<RawInstalledAgent[] | null>
+  /**
+   * `orca agent installed --json` for the Worker-route probe: a closed-code result
+   * (`timeout` / `cli_missing` / `parse_error` / `unknown`) that NEVER sends raw diagnostics to the
+   * shared warning channel, the log, or the return value — only the closed code travels.
+   */
+  agentInstalledProbe?(): Promise<AgentInstalledProbeResult>
+  /**
+   * `orca agent models --agent <id> [--worktree <selector>] --json`: one installed agent's launchable
+   * models, each with its real `efforts`. Timeout / missing CLI / parse errors come back as an
+   * explicit `error`, never an empty success, so a caller keeps its verified cache and marks it stale.
+   */
+  agentModels?(input: { agent: string; worktree?: string }): Promise<AgentModelsResult>
   /** The middle-bar terminal topology, read-only and fail-open: `null` on a failed probe (distinct
    *  from a genuinely empty map), so a caller never mistakes a transient error for "nothing active". */
   terminalListVisualLayouts(): Promise<RawTerminalTopology | null>
@@ -1421,8 +1479,120 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         .map((row) => ({
           id: stringOf((row as Record<string, unknown>).id) ?? '',
           name: stringOf((row as Record<string, unknown>).name) ?? null,
+          // Keep Orca's own「default agent」flag: the worker-route probe needs the confirmed default
+          // id for its third-level fallback, and dropping it here would leave that fallback blind.
+          default: (row as Record<string, unknown>).default === true,
         }))
         .filter((row) => row.id.length > 0)
+    },
+    async agentInstalledProbe() {
+      const result = await run(['agent', 'installed', '--json'], AGENT_INSTALLED_TIMEOUT_MS, 'background', 4 * 1024 * 1024)
+      if (result.timedOut) return { ok: false, error: 'timeout' as const }
+      if (result.code !== 0) {
+        // A closed code only: stderr (which can carry a path / private marker) never reaches
+        // `onWarning`, `onLog` or the caller — this is the whole point of the probe-only seam.
+        const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(result.stderr)
+        const error = missing ? ('cli_missing' as const) : ('unknown' as const)
+        log(`worker-routes installed 探针失败：${error}`)
+        return { ok: false, error }
+      }
+      const value = unwrap(result.stdout)
+      if (value === null) {
+        log('worker-routes installed 探针返回无法解析')
+        return { ok: false, error: 'parse_error' as const }
+      }
+      const rows = rowsOf<RawInstalledAgent>(value, 'agents')
+      if (rows === null) {
+        log('worker-routes installed 探针缺少 agents 数组')
+        return { ok: false, error: 'parse_error' as const }
+      }
+      const agents = rows
+        .map((row) => ({
+          id: stringOf((row as Record<string, unknown>).id) ?? '',
+          name: stringOf((row as Record<string, unknown>).name) ?? null,
+          default: (row as Record<string, unknown>).default === true,
+        }))
+        .filter((row) => row.id.length > 0)
+      return { ok: true, agents }
+    },
+    async agentModels(input) {
+      const agent = typeof input?.agent === 'string' ? input.agent.trim() : ''
+      const worktree = typeof input?.worktree === 'string' ? input.worktree.trim() : ''
+      // Only one non-flag, control-char-free token leaves here: `execFile` already avoids a shell, and
+      // refusing a leading `-` stops a hostile id/selector from being parsed as another option.
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agent)) {
+        return { ok: false, agent, error: 'unknown' as const }
+      }
+      if (worktree.length > 0 && (hasCommandControlChars(worktree) || worktree.startsWith('-'))) {
+        return { ok: false, agent, error: 'unknown' as const }
+      }
+      const args = ['agent', 'models', '--agent', agent]
+      if (worktree.length > 0) args.push('--worktree', worktree)
+      args.push('--json')
+      const result = await run(args, AGENT_MODELS_TIMEOUT_MS, 'interactive', 4 * 1024 * 1024)
+      if (result.timedOut) return { ok: false, agent, error: 'timeout' as const }
+      if (result.code !== 0) {
+        const detail = result.stderr.trim()
+        const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(detail)
+        return { ok: false, agent, error: missing ? ('cli_missing' as const) : ('unknown' as const) }
+      }
+      const value = unwrap(result.stdout)
+      if (value === null) return { ok: false, agent, error: 'parse_error' as const }
+      const record = recordOf(value)
+      const rows = record?.models
+      // A readable body without a `models` array is a shape failure (this also covers an `ok:false`
+      // envelope, which `unwrap` already collapsed to null above).
+      if (!record || !Array.isArray(rows)) return { ok: false, agent, error: 'parse_error' as const }
+      // Mirror the app's own「catalog usable」rule: an unknown origin, a listing still in progress, or
+      // an explicit unavailability means the list is NOT trustworthy (未验证) — never an empty
+      // success. A closed error lets the probe keep its last verified cache and mark it stale.
+      if (
+        record.origin === 'unknown' ||
+        record.listingInProgress === true ||
+        (record.unavailable !== undefined && record.unavailable !== null)
+      ) {
+        return { ok: false, agent, error: 'unknown' as const }
+      }
+      const models = rows
+        .filter((row) => row && typeof row === 'object')
+        .map((row) => {
+          const item = row as Record<string, unknown>
+          const effortsRaw = Array.isArray(item.efforts) ? item.efforts : null
+          const explicitEffortsKnown =
+            typeof item.effortsKnown === 'boolean' ? item.effortsKnown : undefined
+          // An explicit `effortsKnown:false` wins even when the CLI still sent an `efforts` array:
+          // the levels are not trustworthy, so we carry no invented list. When the flag is absent,
+          // only the presence of the `efforts` array marks them known.
+          const effortsKnown =
+            explicitEffortsKnown !== undefined ? explicitEffortsKnown : effortsRaw !== null
+          const parsedEfforts = (effortsRaw ?? [])
+            .filter((entry) => entry && typeof entry === 'object')
+            .map((entry) => {
+              const effort = entry as Record<string, unknown>
+              const effortValue = stringOf(effort.value) ?? ''
+              const label = stringOf(effort.label)
+              return { value: effortValue, ...(label ? { label } : {}) }
+            })
+            .filter((entry) => entry.value.length > 0)
+          return {
+            id: stringOf(item.id) ?? '',
+            name: stringOf(item.label) ?? stringOf(item.name) ?? null,
+            efforts: effortsKnown ? parsedEfforts : [],
+            effortsKnown,
+            ...(item.isDefault === true ? { isDefault: true } : {}),
+          }
+        })
+        .filter((model) => model.id.length > 0)
+      return {
+        ok: true as const,
+        agent,
+        models,
+        ...(record.modelsDifferByWorkspace === true ? { modelsDifferByWorkspace: true } : {}),
+        ...(stringOf(record.origin) ? { origin: stringOf(record.origin) } : {}),
+        ...(typeof record.fetchedAt === 'number' && Number.isFinite(record.fetchedAt)
+          ? { fetchedAt: record.fetchedAt }
+          : {}),
+      }
     },
     async terminalListVisualLayouts() {
       // Fail-open: a host without the topology command (or a transient error) returns `null` — which a

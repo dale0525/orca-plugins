@@ -2,7 +2,15 @@
 // Streamable-HTTP host Orca's MCP bridge expects. Every tool validates its input strictly, never
 // runs an arbitrary shell command, and never leaks credentials or local paths.
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import type { DecisionOption, RawItemQuestion, ReportKind } from './protocol.ts'
+import {
+  WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
+  validateWorkerRouteProfileName,
+  type DecisionOption,
+  type RawItemQuestion,
+  type ReportKind,
+  type WorkerRouteProfileNameProblem,
+  type WorkerRouteResolveInput,
+} from './protocol.ts'
 
 /** The fixed loopback port advertised by `contributes.mcpServers[].url`. */
 export const TASK_FLOW_MCP_PORT = 41743
@@ -19,6 +27,8 @@ export const MCP_TOOL_NAMES = [
   'taskflow_request_decision',
   'taskflow_answer_decision',
   'taskflow_close_downstream',
+  'taskflow_resolve_worker_route',
+  'taskflow_list_worker_routes',
 ] as const
 
 export type DispatchInput = {
@@ -70,6 +80,9 @@ export type TaskFlowMcpTools = {
   requestDecision(input: RequestDecisionInput): Promise<ToolResult>
   answerDecision(input: AnswerDecisionInput): Promise<ToolResult>
   closeDownstream(input: CloseDownstreamInput): Promise<ToolResult>
+  // 两只只读路由工具：查表本身绝不触发派发 / 写盘，未接线时明确报错而不是隐式成功。
+  resolveWorkerRoute?(input: WorkerRouteResolveInput): Promise<ToolResult>
+  listWorkerRoutes?(): Promise<ToolResult>
 }
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string }
@@ -176,6 +189,34 @@ const TOOL_DEFINITIONS = [
         sessionId: { type: 'string', maxLength: 128, description: '可选：编排会话 chatId，用于定位绑定' },
         bot: { type: 'string', maxLength: 128, description: '可选：目标 Bot 名称或 id' },
       },
+    },
+  },
+  {
+    name: 'taskflow_resolve_worker_route',
+    description:
+      '只读查表：按 profile 解析 Worker 派发路由（精确命中 → 有效 default → 已确认本机默认 Agent），返回固定白名单扁平 cliArgs 数组（可直接逐项作为 argv，勿拼 shell 字符串）与 warnings。缺失 profile 会逐级回退并在 warnings 说明；Agent 已卸载或模型失效会回退并告警，仅思考强度失效时省略强度；无可信可用 Agent 时返回 ok:false 且不给参数。本工具不派发任何任务、不写任何文件。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['profile'],
+      properties: {
+        profile: {
+          type: 'string',
+          minLength: 1,
+          maxLength: WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
+          description: '语义 profile 名（如 default / review）；未配置时按回退链解析',
+        },
+      },
+    },
+  },
+  {
+    name: 'taskflow_list_worker_routes',
+    description:
+      '只读查表：列出当前 Worker 集中路由的全部规则（profile / agent / model / effort）、逐条本机有效性、当前 revision 与 warnings。用于确认某个 profile 是否存在、某条规则在本机是否可用；不派发、不写盘、不返回任何路径或原始探针错误。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
     },
   },
 ] as const
@@ -386,6 +427,38 @@ export function validateCloseDownstreamInput(raw: unknown): ValidationResult<Clo
   }
 }
 
+/** profile 名问题码 → 封闭中文错误（不回显入参值，也不放行首尾空白）。 */
+const PROFILE_NAME_ERRORS: Record<WorkerRouteProfileNameProblem, string> = {
+  empty: 'profile 不能为空',
+  edge_whitespace: 'profile 不能有首尾空白',
+  too_long: `profile 超过长度上限 ${WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH}`,
+  control_char: 'profile 含非法控制字符',
+  option_disguise: 'profile 不能以 - 开头或含空白字符',
+  path: 'profile 不能是路径',
+  credential: 'profile 疑似凭据',
+}
+
+export function validateWorkerRouteResolveInput(raw: unknown): ValidationResult<WorkerRouteResolveInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, ['profile'])
+  if (unknown) return { ok: false, error: unknown }
+  const profile = raw.profile
+  if (typeof profile !== 'string') return { ok: false, error: 'profile 必须是字符串' }
+  // 不 trim：首尾空白永远无法与文档键精确命中，必须直接拒绕。
+  const problem = validateWorkerRouteProfileName(profile)
+  if (problem) return { ok: false, error: PROFILE_NAME_ERRORS[problem] }
+  return { ok: true, value: { profile } }
+}
+
+/** 列出路由无需任何入参；显式拒绝未知字段，保持 read-only 工具的入参面最小。 */
+export function validateWorkerRouteListInput(raw: unknown): ValidationResult<Record<string, never>> {
+  if (raw === undefined || raw === null) return { ok: true, value: {} }
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, [])
+  if (unknown) return { ok: false, error: unknown }
+  return { ok: true, value: {} }
+}
+
 /**
  * Reads the structured question card an Item carries (the `question` field of
  * `orca bot item list --json`) into the decision shape the relay stores. Prose-only cards fall
@@ -525,9 +598,34 @@ export function createMcpMessageHandler(input: {
           } else if (name === 'taskflow_answer_decision') {
             const valid = validateAnswerDecisionInput(args)
             result = valid.ok ? await tools.answerDecision(valid.value) : { ok: false, error: valid.error }
-          } else {
+          } else if (name === 'taskflow_close_downstream') {
             const valid = validateCloseDownstreamInput(args)
             result = valid.ok ? await tools.closeDownstream(valid.value) : { ok: false, error: valid.error }
+          } else if (name === 'taskflow_resolve_worker_route') {
+            const valid = validateWorkerRouteResolveInput(args)
+            if (!valid.ok) result = { ok: false, error: valid.error }
+            else if (!tools.resolveWorkerRoute) result = { ok: false, error: 'Worker 路由服务未接线' }
+            else {
+              try {
+                result = await tools.resolveWorkerRoute(valid.value)
+              } catch {
+                // 原始异常可能带路径 / 探针原文：只回封闭文案，原文仅由插件内部日志记录。
+                input.log?.('Worker 路由查询失败')
+                result = { ok: false, error: 'Worker 路由查询失败' }
+              }
+            }
+          } else {
+            const valid = validateWorkerRouteListInput(args)
+            if (!valid.ok) result = { ok: false, error: valid.error }
+            else if (!tools.listWorkerRoutes) result = { ok: false, error: 'Worker 路由服务未接线' }
+            else {
+              try {
+                result = await tools.listWorkerRoutes()
+              } catch {
+                input.log?.('Worker 路由列表失败')
+                result = { ok: false, error: 'Worker 路由列表失败' }
+              }
+            }
           }
         } catch (error) {
           result = { ok: false, error: error instanceof Error ? error.message : String(error) }
