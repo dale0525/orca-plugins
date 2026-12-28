@@ -795,7 +795,6 @@ html.dark .wd-pill--info:hover:not(:disabled) {
 }
 
 .project-chip,
-.issue-chip,
 .bot-chip {
   display: inline-flex;
   align-items: center;
@@ -818,16 +817,6 @@ html.dark .wd-pill--info:hover:not(:disabled) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.issue-chip {
-  color: var(--tf-focus-text);
-  border-color: var(--tf-accent-line);
-  background: var(--tf-accent-soft);
-}
-
-.issue-chip--unsafe {
-  cursor: default;
 }
 
 .card__time {
@@ -2162,24 +2151,6 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   overflow-wrap: anywhere;
 }
 
-/* issues */
-
-.issues-filters {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--tf-border);
-  background: var(--tf-surface);
-}
-
-.issues-filter-row {
-  display: flex;
-  gap: 8px;
-  min-width: 0;
-}
-
 .select-wrap {
   position: relative;
   display: flex;
@@ -2207,222 +2178,6 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   right: 8px;
   pointer-events: none;
   color: var(--tf-text-muted);
-}
-
-.issues-filter-row .select-wrap {
-  flex: 0 0 118px;
-}
-
-.search-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.search-icon {
-  position: absolute;
-  left: 9px;
-  pointer-events: none;
-  color: var(--tf-text-muted);
-}
-
-.search-wrap input {
-  width: 100%;
-  min-width: 0;
-  height: 40px;
-  padding: 0 9px 0 29px;
-  border: 1px solid var(--tf-border);
-  border-radius: 8px;
-  background: var(--tf-canvas);
-  color: var(--tf-text);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.search-wrap input::placeholder {
-  color: var(--tf-text-muted);
-}
-
-.issues-tags {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-bottom: 1px;
-}
-
-.issues-tags::-webkit-scrollbar {
-  display: none;
-}
-
-.issue-tag {
-  flex: 0 0 auto;
-  min-height: 30px;
-  padding: 0 9px;
-  border: 1px solid var(--tf-border);
-  border-radius: 6px;
-  background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
-  font-size: 11px;
-  line-height: 14px;
-  white-space: nowrap;
-}
-
-.issue-tag.is-active {
-  border-color: var(--tf-accent-line);
-  background: var(--tf-accent-soft);
-  color: var(--tf-accent);
-}
-
-.issues-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.issue-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 11px;
-  border: 1px solid var(--tf-border);
-  border-radius: 8px;
-  background: var(--tf-surface);
-}
-
-.issue-top {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-}
-
-.issue-number {
-  font-family: var(--tf-font-mono);
-  font-size: 11px;
-  line-height: 14px;
-  font-weight: 600;
-  color: var(--tf-accent);
-}
-
-.issue-repo {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--tf-font-mono);
-  font-size: 11px;
-  line-height: 14px;
-  color: var(--tf-text-muted);
-}
-
-.external-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  padding: 0 5px;
-  border: 1px solid var(--tf-warning-line);
-  border-radius: 4px;
-  background: var(--tf-warning-soft);
-  color: var(--tf-warning);
-  font-size: 10px;
-  line-height: 14px;
-  font-weight: 500;
-}
-
-.issue-title {
-  margin: 0;
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--tf-text);
-  overflow-wrap: anywhere;
-}
-
-.issue-labels {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.issue-label {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 5px;
-  border: 1px solid var(--tf-border);
-  border-radius: 4px;
-  background: var(--tf-surface-raised);
-  color: var(--tf-text-muted);
-  font-size: 10px;
-  line-height: 14px;
-}
-
-.issue-label--accent {
-  border-color: var(--tf-accent-line);
-  background: var(--tf-accent-soft);
-  color: var(--tf-accent);
-}
-
-.issue-label--danger {
-  border-color: var(--tf-danger-line);
-  background: var(--tf-danger-soft);
-  color: var(--tf-danger);
-}
-
-.issue-meta {
-  font-size: 11px;
-  line-height: 14px;
-  color: var(--tf-text-muted);
-}
-
-.issue-foot {
-  padding-top: 4px;
-  border-top: 1px solid var(--tf-border);
-}
-
-.issue-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.issue-actions .select-wrap {
-  flex: 1 1 auto;
-}
-
-.issue-actions .select-wrap select {
-  height: 40px;
-  font-size: 11px;
-}
-
-.issue-actions .btn.primary {
-  flex: 0 0 auto;
-  min-height: 44px;
-  padding: 0 10px;
-  font-size: 11px;
-}
-
-.issue-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--tf-warning-line);
-  border-radius: 8px;
-  background: var(--tf-warning-soft);
-  color: var(--tf-warning);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.issue-banner.is-info {
-  border-color: var(--tf-accent-line);
-  background: var(--tf-accent-soft);
-  color: var(--tf-accent);
 }
 
 /* watchdog */

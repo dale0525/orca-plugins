@@ -382,17 +382,12 @@ export type BoardCard = {
   embeddedNodes: FlowCardNode[]
   /** Present when this「待分配」card is a local todo rather than an orchestrator session. */
   todo?: LocalTodo
-  /** The minimal GitHub Issue badge a card dispatched from an Issue carries (issueKey + URL only). */
-  issueLink?: IssueLinkBadge
   /**
    * 逐目标收尾进度（v0.10.0）。`items` 为逐会话明细，快照里最多保留 20 条（见
    * {@link CLEANUP_PROGRESS_ITEMS_LIMIT}）；超出时只保留计数，绝不为明细撑破 200KiB。
    */
   cleanupProgress?: CleanupProgress
 }
-
-/** The only GitHub Issue fields that ride inside the 15s snapshot (kept tiny for the 200KiB cap). */
-export type IssueLinkBadge = { issueKey: string; url: string }
 
 export type DownstreamSession = {
   chatId: string
@@ -622,81 +617,6 @@ export type StoredCardState = {
   }
 }
 
-/* --- GitHub Issues (view E) ------------------------------------------------------------- */
-
-export type GhErrorKind =
-  | 'not_installed'
-  | 'not_logged_in'
-  | 'rate_limited'
-  | 'timeout'
-  | 'network'
-  | 'unknown'
-
-export type GhError = {
-  kind: GhErrorKind
-  /** One Chinese sentence a person can act on. */
-  message: string
-  retryable: boolean
-  detail?: string
-}
-
-/** Whether the Issue author is the currently logged-in `gh` user or an external reporter. */
-export type AuthorRelation = 'owner' | 'external' | 'unknown'
-
-export type GhIssueRow = {
-  repo: string
-  number: number
-  title: string
-  author: string
-  labels: string[]
-  updatedAt: string
-  url: string
-  issueKey: string
-  authorRelation: AuthorRelation
-  /** Present while the linked orchestrator chat is still open (dedup: 处理中 · 前往对话). */
-  linked?: { chatId: string; bot: string }
-}
-
-/** One persisted Issue → orchestrator chat link (the dedup + badge source of truth). */
-export type IssueLink = {
-  issueKey: string
-  url: string
-  orchestratorChatId: string
-  bot: string
-  createdAt: number
-}
-
-export type ListIssuesInput = {
-  repo?: string
-  limit?: number
-  refresh?: boolean
-  /** Only discover the enabled repo list (no `gh` call) — used by the settings drawer. */
-  discoveryOnly?: boolean
-}
-
-export type ListIssuesResult = {
-  ok: boolean
-  repos: string[]
-  /** The discovered (pre-filter) GitHub repos, so settings can offer checkboxes. */
-  discovered?: string[]
-  issues: GhIssueRow[]
-  error?: GhError
-  errors?: { repo: string; error: GhError }[]
-  fetchedAt: number
-  fromCache?: boolean
-}
-
-export type DispatchIssueInput = { repo: string; number: number; targetBot?: string }
-
-export type DispatchIssueResult = {
-  ok: boolean
-  message: string
-  issueKey?: string
-  newChatId?: string | null
-  link?: IssueLink
-  alreadyLinked?: boolean
-}
-
 /* --- Agent CLI manager (view F) --------------------------------------------------------- */
 
 export type PackageManagerId = 'npm' | 'pnpm' | 'yarn' | 'brew' | 'mise' | 'winget'
@@ -817,10 +737,6 @@ export type SettingsView = {
   showBoardProjectInSidebar: boolean
   closeOrchestratorOnReclaim: boolean
   orcaCli: string
-  /** Comma/newline separated `owner/repo` entries manually added to the GitHub Issues drawer. */
-  githubIssueExtraRepos: string
-  /** Comma/newline separated `owner/repo` entries excluded from the GitHub Issues drawer. */
-  githubIssueExcludedRepos: string
   watchdogEnabled: boolean
   watchdogIntervalMinutes: number
   watchdogAutoDispatch: boolean
@@ -1683,14 +1599,6 @@ declare module 'orca' {
       input: { id: string }
       output: { ok: boolean; message: string; newChatId?: string | null }
     }
-    'taskflow.listIssues': {
-      input: ListIssuesInput | undefined
-      output: ListIssuesResult
-    }
-    'taskflow.dispatchIssue': {
-      input: DispatchIssueInput
-      output: DispatchIssueResult
-    }
     'taskflow.listAgentClis': {
       input: { refresh?: boolean } | undefined
       output: ListAgentClisResult
@@ -1886,10 +1794,10 @@ export function buildReturnCommandHint(sessionId: string): string {
 }
 
 /**
- * Appended to plugin mail whose orchestrator session is not known at send time (GitHub Issue
- * handoffs, watchdog mail, a todo start that is itself creating the orchestrator chat). It never
- * fabricates a session id and never tells the recipient to `reply` (that fails with
- * `terminal_not_found`); callers that know the orchestrator session append {@link buildReturnCommandHint}.
+ * Appended to plugin mail whose orchestrator session is not known at send time (watchdog mail, a
+ * todo start that is itself creating the orchestrator chat). It never fabricates a session id and
+ * never tells the recipient to `reply` (that fails with `terminal_not_found`); callers that know
+ * the orchestrator session append {@link buildReturnCommandHint}.
  */
 export const NO_REPLY_HINT =
   '（提示：本消息由 task-flow 看板以插件身份代用户发出，发件方无收件箱；请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。）'

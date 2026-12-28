@@ -1,6 +1,6 @@
 {
   "name": "task-flow-issue52-mobile-watchdog-empty-dark",
-  "description": "#52 Worker 路由/巡检抽屉 R2 回归：#52 R2 手机暗色 0 巡检告警：顶栏 4 图标/0 徽标、抽屉「任务巡检正常 · 0 条待处理告警」+独立统计说明+路由 1 条告警、暗色对比度探针。",
+  "description": "#52 Worker 路由/巡检抽屉 R2 回归：#52 R2 手机暗色 0 巡检告警：顶栏标题与 0 徽标、抽屉「任务巡检正常 · 0 条待处理告警」+独立统计说明+路由 1 条告警、暗色对比度探针。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -22,10 +22,10 @@
       "ms": 1000
     },
     {
-      "name": "顶栏 4 图标与 0 徽标可见",
+      "name": "顶栏标题与 0 徽标可见",
       "action": "assert",
       "expect": {
-        "visible": "button[aria-label=\"GitHub Issues\"]"
+        "visible": ".header-title"
       },
       "screenshot": "viewport"
     },

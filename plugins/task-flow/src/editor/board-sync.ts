@@ -44,9 +44,8 @@ export function overlayOpenFor(state: {
   modalOpen: boolean
   drawerOpen: boolean
   watchdogDrawerOpen: boolean
-  issuesDrawerOpen?: boolean
 }): boolean {
-  return state.modalOpen || state.drawerOpen || state.watchdogDrawerOpen || state.issuesDrawerOpen === true
+  return state.modalOpen || state.drawerOpen || state.watchdogDrawerOpen
 }
 
 /**

@@ -206,23 +206,6 @@ test('a large resident snapshot slims well under 200 KiB on the wire', () => {
   assert.ok(firstCard.workers.length <= 2, `expected a trimmed worker list, got ${firstCard.workers.length}`)
 })
 
-test('a big snapshot where every card carries an issueLink badge still stays under 200 KiB', () => {
-  const snapshot = wireSnapshot(bigInput())
-  const withBadges: Snapshot = {
-    ...snapshot,
-    cards: snapshot.cards.map((card, index) => ({
-      ...card,
-      issueLink: {
-        issueKey: `acme/webapp#${100 + index}`,
-        url: `https://github.com/acme/webapp/issues/${100 + index}`,
-      },
-    })),
-  }
-  assert.equal(withBadges.cards.every((card) => card.issueLink !== undefined), true)
-  const bytes = Buffer.byteLength(JSON.stringify(withBadges), 'utf8')
-  assert.ok(bytes < 200 * 1024, `snapshot with issueLink badges (${bytes} bytes) stays under 200 KiB`)
-})
-
 test('large needs-you questions/images are stripped from the wire snapshot and watchdog view', () => {
   const input = bigInput()
   const marker = 'HUGE_QUESTION_PAYLOAD_MARKER'
@@ -620,7 +603,7 @@ test('#28 rework hardTrimSnapshot 最终 byte 守卫：超大根节点也不会�
   assert.equal(JSON.stringify(trimmed).includes('根标题'.repeat(70)), false, '超大根节点正文不再全量携带')
 })
 
-test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar 与 tree.driftAlerts 后仍守住 200KiB', () => {
+test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/avatar 与 tree.driftAlerts 后仍守住 200KiB', () => {
   const heavyCards: BoardCard[] = Array.from({ length: 60 }, (_, index) => ({
     ...boardCard(`heavy-${index}`, 'in_progress', 1),
     title: `重卡 ${index} ` + '标题'.repeat(200),
@@ -638,7 +621,6 @@ test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar �
       message: 'M'.repeat(1000),
       retryable: false,
     })),
-    issueLink: { issueKey: `#${index}`, url: `https://example.com/${'x'.repeat(1000)}` },
   }))
   const base = snapshotOfCards(heavyCards)
   const snapshot: Snapshot = {
@@ -675,7 +657,6 @@ test('#28 rework-2 hardTrimSnapshot 清空 todo/cleanupIssues/issueLink/avatar �
   for (const card of trimmed.cards) {
     assert.equal(card.todo, undefined, '最终兜底清空 todo')
     assert.equal(card.cleanupIssues, undefined, '最终兜底清空 cleanupIssues')
-    assert.equal(card.issueLink, undefined, '最终兜底清空 issueLink')
     assert.deepEqual(card.avatar, { kind: 'initials', value: '', tone: '' }, '最终兜底清空头像引用')
   }
   assert.deepEqual(trimmed.tree?.driftAlerts, [], '最终兜底清空 tree.driftAlerts')
@@ -731,8 +712,6 @@ test('#28 final hardTrimSnapshot 清理 settings/mobileWeb 重字段后仍 <200K
       closeoutBot: 'C'.repeat(120_000),
       bindingFilePath: 'B'.repeat(120_000),
       orcaCli: 'X'.repeat(120_000),
-      githubIssueExtraRepos: 'E'.repeat(120_000),
-      githubIssueExcludedRepos: 'F'.repeat(120_000),
     },
     mobileWeb: {
       ...base.mobileWeb,

@@ -108,9 +108,4 @@ test('app.js is self-contained, guards service worker registration and uses same
   assert.match(js, /与电脑 Orca 连接中断，正在重连…/)
   assert.match(js, /taskflow\.mobile\.theme/)
   assert.doesNotMatch(js, /https?:\/\//i, 'no external URLs in the mobile runtime')
-  // The GitHub Issues glyph reuses the exact icons.ts path.
-  const iconsTs = readFileSync(new URL('../src/ui/icons.ts', import.meta.url), 'utf8')
-  const githubPath = /github:\s*\n?\s*'([^']+)'/.exec(iconsTs)?.[1]
-  assert.ok(githubPath, 'icons.ts github path exists')
-  assert.ok(js.includes(githubPath), 'mobile GitHub icon reuses icons.ts path')
 })

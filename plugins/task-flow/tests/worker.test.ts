@@ -9474,7 +9474,6 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
         todos: [],
         onboardingOpened: true,
         decisions: [],
-        issueLinks: [],
         bindings: [
           {
             sessionId: 'chat-root',
@@ -9579,7 +9578,6 @@ test('taskflow_report rejects forged/unbound chats, redacts leaked paths and def
         todos: [],
         onboardingOpened: true,
         decisions: [],
-        issueLinks: [],
         bindings: [
           {
             sessionId: 'chat-root',
@@ -9660,7 +9658,6 @@ test('taskflow_report redacts leaks from the subject, sourceBot and the persiste
         todos: [],
         onboardingOpened: true,
         decisions: [],
-        issueLinks: [],
         bindings: [
           {
             sessionId: 'chat-root',
@@ -9780,7 +9777,6 @@ test('a failed send writes no binding, records no idempotency, and can be retrie
         todos: [],
         onboardingOpened: true,
         decisions: [],
-        issueLinks: [],
         bindings: [
           {
             sessionId: 'chat-root',

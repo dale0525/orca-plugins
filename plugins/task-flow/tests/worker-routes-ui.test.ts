@@ -435,7 +435,7 @@ test('the inspection entry is always present and preserves the watchdog counts a
   assert.equal(infoOnly.tone, 'info')
 })
 
-test('the mobile source keeps a permanent inspection entry with exactly four header actions', () => {
+test('the mobile source keeps a permanent inspection entry with exactly three header actions', () => {
   const source = readFileSync(new URL('../src/mobile/app.js', import.meta.url), 'utf8')
   const headerStart = source.indexOf('function renderHeader(')
   const headerEnd = source.indexOf('/* ------------------------------------------------------------------ rendering: board */')
@@ -444,9 +444,10 @@ test('the mobile source keeps a permanent inspection entry with exactly four hea
   assert.match(header, /data-action="open-watchdog"/)
   assert.match(header, /watchdogEntryView\(state\.snapshot\)/)
   assert.doesNotMatch(header, /wdStrong > 0/, 'the old conditional pill is gone')
-  for (const action of ['open-issues', 'open-watchdog', 'theme', 'refresh']) {
-    assert.ok(header.includes(`data-action="${action}"`), `header keeps the ${action} action`)
-  }
+  const boardHeader = header.slice(header.lastIndexOf('header.innerHTML = `'))
+  const actions = [...boardHeader.matchAll(/data-action="([^"]+)"/g)].map((match) => match[1])
+  assert.deepEqual(actions, ['open-watchdog', 'theme', 'refresh'], 'the board header has exactly these three actions')
+  assert.equal(boardHeader.includes('data-action="open-issues"'), false, 'the removed issues entry is gone from the header')
   // The Worker 路由 card is injected into the inspection drawer body.
   assert.match(source, /workerRouteHealthCardHtml\(\)/)
 })

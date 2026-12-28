@@ -162,8 +162,6 @@ function apiHandlers(calls: { name: string; input: unknown }[]): MobileWebHandle
     sendChatMessage: record('sendChatMessage', { ok: true, requestId: null, delivery: null }),
     getChatDecision: record('getChatDecision', { chatId: 'chat-1', items: [], storedDecisions: [] }),
     answerChatDecision: record('answerChatDecision', { ok: true, requestId: null, itemNumber: 1, sentAt: 2 }),
-    listIssues: record('listIssues', { ok: true, repos: [], issues: [], fetchedAt: 1 }),
-    dispatchIssue: record('dispatchIssue', { ok: true, message: 'ok' }),
     createTodo: record('createTodo', { ok: true }),
     updateTodo: record('updateTodo', { ok: true }),
     deleteTodo: record('deleteTodo', { ok: true }),
@@ -303,11 +301,6 @@ test('API routes delegate to injected handlers and keep JSON no-store without CO
     assert.deepEqual(calls.at(-1), { name: 'getChatMessages', input: { chatId: 'chat-1', limit: 10 } })
     await request(port, '/api/chat/chat-1/decision')
     assert.deepEqual(calls.at(-1), { name: 'getChatDecision', input: { chatId: 'chat-1' } })
-    await request(port, '/api/issues?repo=acme%2Fwebapp&limit=5&refresh=1')
-    assert.deepEqual(calls.at(-1), {
-      name: 'listIssues',
-      input: { repo: 'acme/webapp', limit: 5, refresh: true },
-    })
     await request(port, '/api/card/card-1/cleanup')
     assert.deepEqual(calls.at(-1), { name: 'inspectCleanup', input: { cardId: 'card-1' } })
     const watchdog = await request(port, '/api/watchdog')
@@ -316,7 +309,6 @@ test('API routes delegate to injected handlers and keep JSON no-store without CO
 
     const jsonHeaders = { 'content-type': 'application/json; charset=utf-8' }
     const writes: [string, string, unknown, string][] = [
-      ['POST', '/api/issues/dispatch', { repo: 'acme/webapp', number: 1 }, 'dispatchIssue'],
       ['POST', '/api/todo', { title: '待办' }, 'createTodo'],
       ['PATCH', '/api/todo/todo-1', { title: '新标题' }, 'updateTodo'],
       ['DELETE', '/api/todo/todo-1', {}, 'deleteTodo'],

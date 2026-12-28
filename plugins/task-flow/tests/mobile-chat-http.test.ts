@@ -400,7 +400,6 @@ async function mountChatRuntime(options: {
             todos: [],
             bindings: [],
             decisions: options.decisions,
-            issueLinks: [],
           },
         },
       })

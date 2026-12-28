@@ -4,7 +4,7 @@
 
 0.5.10 落地**收尾安全护栏与 UX 优化**：主 worktree 禁删硬护栏、幽灵 / 非 Git / 超 24 个 worktree 全量探测放行、0-worktree 与干净子 worktree 收尾选择、「完成收尾」loading 防重与「已完成」动态分页；并完成首轮评审加固——严格区分 `EACCES` 探测失败与已确认非 Git、主 worktree + 非 Git 混合场景仍强制降级档位 A、`> 24` worktree 的收尾复检不截断尾部、每按钮独立 spinner、滚动近底 O(1) 守卫与筛选变更重置分页。
 
-0.7.0 落地 **GitHub Issues 抽屉与一键派单（视图 E）** 和 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、Issues 派单、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
+0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
 ## 0.10.0 · 收尾机制重构：归档与关窗解耦、确定性智能保洁与死锁隔离
 
@@ -46,18 +46,16 @@
 
 - **独立 HTTP 服务与端口**：新增设置 `enableMobileWeb`（默认关闭）与 `mobileWebPort`（默认 `41744`，范围 1024–65535；被占时自动顺延至 `41744–41753`，全被占给中文错误不崩溃）。开启后 worker 监听 `0.0.0.0`，切换开关/端口 50ms 去抖串行即时生效（无需重启 Orca）并发出开启/无地址/关闭三态系统通知；本地 MCP `127.0.0.1:41743` 始终只锁回环。
 - **网络发现与安全边界**：实时枚举 `os.networkInterfaces()`（不缓存），过滤 `127.0.0.0/8`、`169.254.0.0/16` 与虚拟网卡，保留 `100.64.0.0/10` 并标注 Tailscale；Host/Origin 每请求实时校验（兼容局域网 IP、Tailscale IP 与 `*.ts.net` MagicDNS、`http`/`https` 与 80/443），写请求要求 JSON Content-Type、Origin 与 Host 主机一致、拒绝 `Sec-Fetch-Site: cross-site` 与 `no-cors`；`/api/settings`、`/api/agent-clis*`、`/api/open*`、`/api/focus*`、`/api/board/open`、`/api/select-chat` 仅本机访问（非 loopback 403 `local_only`，入口与 handler 双重校验）。
-- **移动端 1A 全功能**：单列 5 泳道（待办/推进中/待你确认/异常阻塞/已完成）与计数徽标；待办 CRUD 与一键开始；GitHub Issues 筛选与一键派单；卡片详情查看 1:N 下游与最近对话（`orca agent read --limit 50` 按需读取、工具调用折叠为胶囊、`[图片]` 占位、已关闭会话只读）；发追问（`orca agent send`，per-chat 在途锁 + `clientRequestId` 去重）；待你确认拍板（完整问题/背景/选项/推荐/多选/补充文字；提交以 `[task-flow:owner-answer]` 确定性协议发给编排会话，2s 轮询确认离开 `needs-you`，超时提示与一键重试，版本冲突 409 刷新；支持纯 `storedDecisions` 与多 needs-you Item）；完成收尾（先 `taskflow.moveCard` 权威预检，干净卡片直接流转、脏态才弹保护框；支持档位与重试关闭）；健康巡检查看与一键转交。
+- **移动端 1A 全功能**：单列 5 泳道（待办/推进中/待你确认/异常阻塞/已完成）与计数徽标；待办 CRUD 与一键开始；卡片详情查看 1:N 下游与最近对话（`orca agent read --limit 50` 按需读取、工具调用折叠为胶囊、`[图片]` 占位、已关闭会话只读）；发追问（`orca agent send`，per-chat 在途锁 + `clientRequestId` 去重）；待你确认拍板（完整问题/背景/选项/推荐/多选/补充文字；提交以 `[task-flow:owner-answer]` 确定性协议发给编排会话，2s 轮询确认离开 `needs-you`，超时提示与一键重试，版本冲突 409 刷新；支持纯 `storedDecisions` 与多 needs-you Item）；完成收尾（先 `taskflow.moveCard` 权威预检，干净卡片直接流转、脏态才弹保护框；支持档位与重试关闭）；健康巡检查看与一键转交。
 - **PWA 与断连**：`manifest.webmanifest` + 静态 PNG 图标 + 轻量 Service Worker（`/api/*` 严格 network-only、静态壳 network-first、版本化 cache）；HTTP 局域网下按规范不注册 SW（无 Secure Context，可添加主屏），HTTPS（如 Tailscale Serve）下支持完整 PWA；5s heartbeat 签名轮询 + `visibilitychange` 回前台立即刷新；断连显示「与电脑 Orca 连接中断，正在重连…」并禁用写按钮，指数退避恢复后自动刷新。
 - **桌面设置分区**：设置抽屉「看板设置」新增「手机网页版看板」分区：开关/端口校验/实际端口与顺延说明/局域网与 Tailscale 地址列表/一键复制（HTTP 下 `execCommand` 降级）/内联纯地址 SVG 二维码/无地址提示；手机端不暴露 Agent CLI 安装、`orcaCli` 路径与监听开关等本机管理入口。
-- **Preview 与验收**：`sources/task-flow/preview/` 新增 `/mobile/` 路由与场景 mock（明暗、空态、断连恢复、已关闭会话、拍板成功/超时/版本冲突/stored-only/多 Item、收尾脏态、Issues 四类异常、Watchdog），配套 14 条明暗 `.ux-audit` 移动剧本；桌面既有 17 条剧本零回归。
+- **Preview 与验收**：`sources/task-flow/preview/` 新增 `/mobile/` 路由与场景 mock（明暗、空态、断连恢复、已关闭会话、拍板成功/超时/版本冲突/stored-only/多 Item、收尾脏态、Watchdog），配套 14 条明暗 `.ux-audit` 移动剧本；桌面既有 17 条剧本零回归。
 
-## 0.7.0 · GitHub Issues 一键派单与 Agent CLI 管理器
+## 0.7.0 · Agent CLI 管理器
 
-- **GitHub Issues 抽屉（视图 E）**：看板顶栏新增 Issues 入口，右侧 440px 抽屉按仓库展示开放 Issue。仓库来源由 `orca repo list --json` 的 `gitRemoteIdentity.canonicalKey` 自动发现（支持设置里的追加/排除仓库列表）；`gh` 全部经 `execFile` 参数数组调用（8–10 秒超时 + 输出上限），列表缓存 60 秒、多仓库并发 ≤2；`gh` 缺失 / 未登录 / 限流 / 网络超时四类失败给出中文说明与重试按钮。抽屉内可按仓库、标签与关键字过滤，卡片显示标签、作者与「外部提出」标记。
-- **一键派单与 `issueLinks` 去重**：Issue 卡片底部左侧为「指定首轮 Bot」选择器、右侧为「交给 <编排 Bot> 处理」主按钮。派单复用既有 `startTodo` 交接链（`chat: new`），派单上下文含仓库、Issue 编号、URL、标题、标签、正文摘要（≤1200 字符）与作者关系（owner / 外部提出），返回 `newChatId` 并弹出底部 Toast「已创建编排会话」+「立即前往对话」。`issueLinks` 按 `issueKey` 去重落盘：会话仍打开时显示「处理中 · 前往对话」并拒绝重复派单，会话关闭后允许重新派单并替换关联；看板主卡只携带极简 `issueLink`（`issueKey` + `url`），快照仍远低于 200KiB。`taskflow.listIssues` 与 `taskflow.dispatchIssue` 只在打开抽屉/点击时按需调用，绝不进入 15 秒轮询。
 - **设置抽屉双 Tab（视图 F）**：配置抽屉分为「看板设置」与「Agent CLI 工具」两个 Tab，切 Tab 保留草稿。Agent CLI 页基于静态官方目录（Orca 托管 Agent + `pi` 等外部 CLI）与本机探测（`orca agent installed --json`、白名单环境变量下的 PATH 与常见安装目录版本探测）展示安装状态、版本、来源徽标（Orca 托管 / 外部工具链）与可用包管理器（npm / pnpm / yarn / brew / mise / winget）。
 - **两步确认与白名单执行**：点击「安装」/「检查更新」先展开只读命令预览（如 `npm install -g opencode-ai@latest`，由服务端按静态模板生成且不可篡改），只有点击「确认执行」后才通过 `execFile` / `planSpawn` 执行；不调用 sudo、不修改 shell rc。执行中通过 `taskflow.agentCliProgress` 流式回传 stdout/stderr 尾部（日志行 `whitespace-nowrap` + 横向滚动），可随时取消（`taskflow.cancelAgentCliAction`）；结束后重新探测并展示结果。失败时保留退出码与日志尾部，提供「复制命令」与「重试」；无可用包管理器时只给出手动命令提示。
-- **预览与 UX 审计剧本**：新增 `?open=issues` 与 `?open=cli` 预览入口，以及 `issues-empty|issues-no-repos|issues-gh-missing|issues-gh-auth|issues-rate-limit|issues-timeout|issues-linked|issues-external|issues-no-orchestrator` 与 `cli-missing|cli-installed|cli-no-manager|cli-confirm|cli-running|cli-failed|cli-cancelled` 场景；新增 `.ux-audit/flows/task-flow-issues-drawer*.json` 与 `task-flow-cli-manager*.json`，明暗双主题覆盖。
+- **预览与 UX 审计剧本**：新增 `?open=cli` 预览入口，以及 `cli-missing|cli-installed|cli-no-manager|cli-confirm|cli-running|cli-failed|cli-cancelled` 场景；新增 `.ux-audit/flows/task-flow-cli-manager*.json`，明暗双主题覆盖。
 
 ## 0.6.0 · 收尾关闭、MCP 决策协作与 Watchdog 纠偏
 
@@ -209,8 +207,6 @@
 | `closeOrchestratorOnReclaim` | 收尾完成并解绑后是否自动关闭非 Home 的编排根会话，默认开启；被拒绝只记温和提示，不阻塞卡片完成 |
 | `enableMobileWeb` | 是否启用手机网页版看板（局域网/Tailscale 免密直连），默认关闭。开启后绑定 `0.0.0.0` 并即时生效，无需重启 Orca；桌面设置抽屉列出可用地址、复制与纯地址二维码 |
 | `mobileWebPort` | 手机网页版看板固定端口，默认 `41744`，范围 1024–65535；被占时自动顺延至 `41744–41753`。本地 MCP `127.0.0.1:41743` 不受影响 |
-| `githubIssueExtraRepos` | 可选，追加到 GitHub Issues 抽屉的仓库列表（逗号/换行分隔 `owner/repo`），默认空 |
-| `githubIssueExcludedRepos` | 可选，从自动发现的仓库中排除的 `owner/repo` 列表，默认空 |
 | `orcaCli` | `orca` 命令路径；**留空自动跨平台探测**（macOS 应用包 / Windows 安装目录 / Linux 常见路径），再退回 PATH |
 | `watchdogEnabled` | 是否启用后台定期健康巡检，默认开启 |
 | `watchdogIntervalMinutes` | 后台巡检与自治判定的间隔，默认 5，范围 1–60 |
@@ -279,7 +275,7 @@ orca plugin check plugins/task-flow
 
 ## 设计稿与本地预览
 
-- Stitch 定稿 HTML 在仓库根 `docs/design/`（视图 B 纯净 5 泳道看板 / 视图 D 创建待办弹窗 / 0.7.0 视图 E GitHub Issues 抽屉与视图 F Agent CLI 管理器，各含暗色与亮色两版），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。视图 A（右侧 1:N DAG 面板）已在 0.5.1 随面板删除，视图 C 多档位收尾保护弹窗已在 v0.11.0 移除。
+- Stitch 定稿 HTML 在仓库根 `docs/design/`（视图 B 纯净 5 泳道看板 / 视图 D 创建待办弹窗 / 视图 F Agent CLI 管理器，各含暗色与亮色两版），`orca-plugins/.stitch.json` 记录 Stitch `projectId`。视图 A（右侧 1:N DAG 面板）已在 0.5.1 随面板删除，视图 C 多档位收尾保护弹窗已在 v0.11.0 移除。
 - 看板是**无构建的原生 CSS**（无 `node_modules/`、安装期不构建）：颜色只来自 Orca 注入的 `--orca-*` 变量，语义状态色在 `src/ui/base.css` 里按明暗双主题各定义一次；几何、字号、圆角与间距逐像素对齐定稿稿。
 - 真实浏览器预览（数据来自 `sources/task-flow/preview/mock.js`，只在本地跑，不进入插件运行时与安装包）：
 
@@ -287,7 +283,7 @@ orca plugin check plugins/task-flow
 node sources/task-flow/preview/server.mjs   # http://127.0.0.1:7788/
 ```
 
-预览参数：`?theme=light`（缺省暗色）、`?scenario=default|empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-residual|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|issues-*|cli-*`（移动端另有 `disconnected|decision-sent|decision-timeout|decision-stale|decision-multi|needs-you-context|chat-closed` 等）、`?open=finish|todo|toast|drawer|watchdog|issues|cli|needs-you|workers|needs-you-context|worker-transcript`（移动端 `?open=todo|issues|watchdog|decision|detail|bot-chat|worker|cleanup`）。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。收尾三态场景：`cleanup-closing-out`（正在清理文件与分支…）、`cleanup-partial`（正在关闭对话（已关 1/3）…）、`archived-clean`（归档干净：已收尾）；`cleanup-blocked` 展示阻塞态中文原因与重试，`cleanup-safety` 配合 `?open=finish` 展示安全阻断仅中文 Toast（无多档位弹窗），`cleanup-dirty` / `cleanup-residual` 展示脏态与残留委派。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=finish` 点击「完成收尾」触发收尾/安全阻断提示，`?open=watchdog` 直接打开健康巡检抽屉（无遗留分组；mock 提供需要人看的合成数据，点「立即处置」后该项即时隐藏、计数减少）。
+预览参数：`?theme=light`（缺省暗色）、`?scenario=default|empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-residual|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|cli-*`（移动端另有 `disconnected|decision-sent|decision-timeout|decision-stale|decision-multi|needs-you-context|chat-closed` 等）、`?open=finish|todo|toast|drawer|watchdog|cli|needs-you|workers|needs-you-context|worker-transcript`（移动端 `?open=todo|watchdog|decision|detail|bot-chat|worker|cleanup`）。`?scenario=no-orchestrator` 展示首次配置引导卡（左侧待办 + 右侧居中卡，2B 空白未预选下拉含真实中文 Bot 列表），`?scenario=cli-error` 展示 CLI 探测失败诊断态（红色诊断条 + `orcaCli` 路径输入 + 重试按钮 + 保留已填值回显）。收尾三态场景：`cleanup-closing-out`（正在清理文件与分支…）、`cleanup-partial`（正在关闭对话（已关 1/3）…）、`archived-clean`（归档干净：已收尾）；`cleanup-blocked` 展示阻塞态中文原因与重试，`cleanup-safety` 配合 `?open=finish` 展示安全阻断仅中文 Toast（无多档位弹窗），`cleanup-dirty` / `cleanup-residual` 展示脏态与残留委派。`?open=todo` 直接打开创建待办弹窗（视图 D），`?open=toast` 点击待办「开始」以稳定复现 5B 悬浮 Toast（亮暗两色均可审），`?open=finish` 点击「完成收尾」触发收尾/安全阻断提示，`?open=watchdog` 直接打开健康巡检抽屉（无遗留分组；mock 提供需要人看的合成数据，点「立即处置」后该项即时隐藏、计数减少）。
 
 ## 已知边界
 

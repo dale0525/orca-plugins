@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1027,6 +1027,323 @@ test('ORCA_CLI_COMMAND is used when no explicit path is set', () => {
   assert.equal(binary, '/session/orca')
 })
 
+test('ORCA_CLI_COMMAND path must be an executable regular file or it warns and falls back', () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-orca-bin-'))
+  try {
+    const executable = join(root, 'orca')
+    writeFileSync(executable, '#!/bin/sh\nexit 0\n')
+    chmodSync(executable, 0o755)
+    const acceptedWarnings: string[] = []
+    assert.equal(
+      resolveOrcaBinary({
+        env: { ORCA_CLI_COMMAND: executable },
+        platform: 'linux',
+        warn: (message) => acceptedWarnings.push(message),
+      }),
+      executable,
+      'a valid executable path is used directly',
+    )
+    assert.equal(acceptedWarnings.length, 0)
+
+    const directory = join(root, 'directory')
+    mkdirSync(directory)
+    const nonExecutable = join(root, 'plain-file')
+    writeFileSync(nonExecutable, '#!/bin/sh\n')
+    chmodSync(nonExecutable, 0o644)
+    const missingWithSecret = join(root, 'missing-secret-token-abc123')
+    const home = join(root, 'home')
+    mkdirSync(home)
+    for (const [label, raw] of [
+      ['nonexistent', missingWithSecret],
+      ['directory', directory],
+      ['non-executable', nonExecutable],
+    ] as const) {
+      const warnings: string[] = []
+      let binary = ''
+      assert.doesNotThrow(() => {
+        binary = resolveOrcaBinary({
+          env: { ORCA_CLI_COMMAND: raw, HOME: home },
+          platform: 'linux',
+          warn: (message) => warnings.push(message),
+        })
+      })
+      assert.notEqual(binary, raw, `${label} path is rejected`)
+      assert.ok(binary === 'orca' || binary.startsWith('/'), `${label} falls back to a known path or PATH`)
+      assert.equal(warnings.length, 1, `${label} emits one safe warning`)
+      assert.match(warnings[0] ?? '', /ORCA_CLI_COMMAND/)
+      assert.equal(warnings[0]?.includes(raw), false, `${label} warning omits the raw env value`)
+      assert.equal(warnings[0]?.includes('missing-secret-token-abc123'), false)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('explicitly blank ORCA_CLI_COMMAND warns once; an unset value stays silent', () => {
+  const home = '/nonexistent-home-for-orca-test'
+  for (const raw of ['', '   ']) {
+    const warnings: string[] = []
+    const binary = resolveOrcaBinary({
+      env: { ORCA_CLI_COMMAND: raw, HOME: home },
+      platform: 'linux',
+      exists: () => false,
+      warn: (message) => warnings.push(message),
+    })
+    assert.equal(binary, 'orca', 'explicit empty/whitespace falls back to PATH')
+    assert.equal(warnings.length, 1, 'explicit empty/whitespace emits exactly one safe warning')
+    assert.match(warnings[0] ?? '', /ORCA_CLI_COMMAND/)
+    if (raw.length > 0) assert.equal(warnings[0]?.includes(raw), false, 'the warning omits the raw env value')
+  }
+
+  const unsetWarnings: string[] = []
+  assert.equal(
+    resolveOrcaBinary({
+      env: { HOME: home },
+      platform: 'linux',
+      exists: () => false,
+      warn: (message) => unsetWarnings.push(message),
+    }),
+    'orca',
+  )
+  assert.equal(unsetWarnings.length, 0, 'an unset ORCA_CLI_COMMAND is silent')
+})
+
+test('a bare ORCA_CLI_COMMAND only wins when PATH really resolves it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-orca-bare-'))
+  try {
+    const home = join(root, 'home')
+    mkdirSync(home)
+    const missingWarnings: string[] = []
+    assert.equal(
+      resolveOrcaBinary({
+        env: { ORCA_CLI_COMMAND: 'missing-orca-59', PATH: '', HOME: home },
+        platform: 'linux',
+        exists: () => false,
+        warn: (message) => missingWarnings.push(message),
+      }),
+      'orca',
+      'a bare command absent from PATH falls back',
+    )
+    assert.equal(missingWarnings.length, 1)
+    assert.match(missingWarnings[0] ?? '', /ORCA_CLI_COMMAND/)
+    assert.equal(missingWarnings[0]?.includes('missing-orca-59'), false)
+
+    const binDir = join(root, 'bin')
+    mkdirSync(binDir)
+    const executable = join(binDir, 'missing-orca-59')
+    writeFileSync(executable, '#!/bin/sh\nexit 0\n')
+    chmodSync(executable, 0o755)
+    const hitWarnings: string[] = []
+    assert.equal(
+      resolveOrcaBinary({
+        env: { ORCA_CLI_COMMAND: 'missing-orca-59', PATH: binDir, HOME: home },
+        platform: 'linux',
+        warn: (message) => hitWarnings.push(message),
+      }),
+      'missing-orca-59',
+      'a bare command found on PATH is used as the bare name',
+    )
+    assert.equal(hitWarnings.length, 0)
+
+    const seamWarnings: string[] = []
+    assert.equal(
+      resolveOrcaBinary({
+        env: { ORCA_CLI_COMMAND: 'missing-orca-59', PATH: '/injected/bin', HOME: home },
+        platform: 'linux',
+        isExecutable: (path) => path === join('/injected/bin', 'missing-orca-59'),
+        warn: (message) => seamWarnings.push(message),
+      }),
+      'missing-orca-59',
+      'an injected isExecutable keeps the PATH probe deterministic',
+    )
+    assert.equal(seamWarnings.length, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a rejected ORCA_CLI_COMMAND path is never reselected from known install paths', () => {
+  const home = '/nonexistent-home-for-orca-test'
+  const rejected = '/usr/local/bin/orca'
+  const warnings: string[] = []
+  const binary = resolveOrcaBinary({
+    env: { ORCA_CLI_COMMAND: rejected, HOME: home },
+    platform: 'linux',
+    exists: () => true,
+    isExecutable: (path) => path !== rejected,
+    warn: (message) => warnings.push(message),
+  })
+  assert.notEqual(binary, rejected, 'the rejected ORCA_CLI_COMMAND path must not be selected again')
+  assert.equal(binary, join(home, '.local', 'bin', 'orca'), 'the next known install path wins')
+  assert.equal(warnings.length, 1)
+})
+
+test('a rejected bare orca is not reselected through knownInstallPaths exists()', () => {
+  const home = '/nonexistent-home-for-orca-test'
+  const warnings: string[] = []
+  assert.equal(
+    resolveOrcaBinary({
+      env: { ORCA_CLI_COMMAND: 'orca', PATH: '/usr/local/bin', HOME: home },
+      platform: 'linux',
+      exists: () => true,
+      isExecutable: () => false,
+      warn: (message) => warnings.push(message),
+    }),
+    'orca',
+    'the rejected PATH candidate must not be resurrected by a bare exists() known path',
+  )
+  assert.equal(warnings.length, 1)
+})
+
+test('a rejected symlink alias is not reselected through knownInstallPaths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-orca-alias-'))
+  try {
+    const home = join(root, 'home')
+    const target = join(home, '.local', 'bin', 'orca')
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+    writeFileSync(target, '#!/bin/sh\nexit 0\n')
+    chmodSync(target, 0o755)
+    const alias = join(root, 'orca-alias')
+    symlinkSync(target, alias)
+    const warnings: string[] = []
+    assert.equal(
+      resolveOrcaBinary({
+        env: { ORCA_CLI_COMMAND: alias, HOME: home },
+        platform: 'linux',
+        isExecutable: (path) => path === target,
+        warn: (message) => warnings.push(message),
+      }),
+      'orca',
+      'the realpath alias of the rejected symlink must not be selected',
+    )
+    assert.equal(warnings.length, 1)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a Windows case variant of the rejected path is skipped', () => {
+  const env = {
+    LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local',
+    USERPROFILE: 'C:\\Users\\u',
+    SYSTEMDRIVE: 'C:',
+  }
+  const exe = join(env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+  const cmd = join(env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.cmd')
+  const upper = exe.toUpperCase()
+  const warnings: string[] = []
+  assert.equal(
+    resolveOrcaBinary({
+      env: { ...env, ORCA_CLI_COMMAND: upper },
+      platform: 'win32',
+      exists: () => true,
+      isExecutable: (path) => path !== upper,
+      warn: (message) => warnings.push(message),
+    }),
+    cmd,
+    'the case-insensitive rejected path is skipped and the next known candidate wins',
+  )
+  assert.equal(warnings.length, 1)
+})
+
+test('planSpawn ignores a directory named orca.exe beside a valid orca.cmd', () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-orca-exe-dir-'))
+  try {
+    const localAppData = join(root, 'local')
+    const bin = join(localAppData, 'Programs', 'Orca', 'resources', 'bin')
+    mkdirSync(bin, { recursive: true })
+    const exeDirectory = join(bin, 'orca.exe')
+    mkdirSync(exeDirectory)
+    const cmdFile = join(bin, 'orca.cmd')
+    writeFileSync(cmdFile, '@echo off\r\n')
+
+    const warnings: string[] = []
+    const binary = resolveOrcaBinary({
+      env: {
+        LOCALAPPDATA: localAppData,
+        USERPROFILE: root,
+        SYSTEMDRIVE: 'C:',
+        ORCA_CLI_COMMAND: exeDirectory.toUpperCase(),
+      },
+      platform: 'win32',
+      warn: (message) => warnings.push(message),
+    })
+    assert.equal(binary, cmdFile, 'the directory named orca.exe is rejected and orca.cmd is selected')
+    assert.equal(warnings.length, 1)
+
+    // Deliberately omit `exists`: planSpawn must use its default regular-file check and reject
+    // the sibling directory, falling back to the cmd.exe wrapper for the real orca.cmd file.
+    const plan = planSpawn(binary, ['--version'], {
+      platform: 'win32',
+      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    })
+    assert.equal(plan.ok, true)
+    if (plan.ok) {
+      assert.notEqual(plan.file, exeDirectory, 'the orca.exe directory must never be executed')
+      assert.equal(plan.file, 'C:\\Windows\\System32\\cmd.exe')
+      assert.equal(plan.windowsVerbatimArguments, true)
+      assert.match(plan.args.join(' '), /orca\.cmd/, 'the command line still targets the real shim')
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Windows PATH returns the matched full .cmd path and planSpawn wraps it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-orca-pathex-'))
+  try {
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    const matched = join(bin, 'demo.CmD')
+    writeFileSync(matched, '@echo off\r\n')
+    chmodSync(matched, 0o755)
+    const warnings: string[] = []
+    const binary = resolveOrcaBinary({
+      env: { ORCA_CLI_COMMAND: 'demo', PATH: bin, PATHEXT: '.EXE;.CmD;.TXT' },
+      platform: 'win32',
+      warn: (message) => warnings.push(message),
+    })
+    assert.equal(binary, matched, 'the actual matched file path is used, not the bare name')
+    assert.equal(warnings.length, 0)
+    const plan = planSpawn(binary, ['--version'], {
+      platform: 'win32',
+      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      exists: () => false,
+    })
+    assert.equal(plan.ok, true)
+    if (plan.ok) {
+      assert.equal(plan.file, 'C:\\Windows\\System32\\cmd.exe', 'a .CmD hit is wrapped through cmd.exe')
+      assert.equal(plan.windowsVerbatimArguments, true)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Windows rejects .txt candidates even when PATHEXT lists them', () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-orca-txt-'))
+  try {
+    const bin = join(root, 'bin')
+    mkdirSync(bin)
+    const textFile = join(bin, 'demo.txt')
+    writeFileSync(textFile, 'not an executable\n')
+    for (const name of ['demo.txt', 'demo']) {
+      const warnings: string[] = []
+      const binary = resolveOrcaBinary({
+        env: { ORCA_CLI_COMMAND: name, PATH: bin, PATHEXT: '.TXT', HOME: join(root, 'home') },
+        platform: 'win32',
+        exists: () => false,
+        warn: (message) => warnings.push(message),
+      })
+      assert.notEqual(binary, textFile, `${name} must not resolve to a .txt file`)
+      assert.equal(binary, 'orca.exe')
+      assert.equal(warnings.length, 1)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('darwin falls back to the app bundle and package-manager locations in order', () => {
   const home = '/Users/someone'
   const firstLocal = join(home, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca')
@@ -1128,7 +1445,7 @@ test('createOrcaCli runs the auto-detected binary and exposes the last bot-list 
   const { execFile, calls } = fakeExec((_file, args) =>
     args[0] === 'bot' ? ok(JSON.stringify({ ok: true, result: { bots: [{ id: 'b1', name: 'B1' }] } })) : fail('x'),
   )
-  const cli = createOrcaCli({ execFile, env: { ORCA_CLI_COMMAND: '/auto/orca' }, platform: 'linux' })
+  const cli = createOrcaCli({ execFile, env: { ORCA_CLI_COMMAND: '/auto/orca' }, platform: 'linux', isExecutable: () => true })
   assert.deepEqual((await cli.botList()).map((bot) => bot.id), ['b1'])
   assert.equal(calls[0]?.file, '/auto/orca', 'the resolved binary is what actually runs')
   assert.equal(cli.binaryPath?.(), '/auto/orca')
