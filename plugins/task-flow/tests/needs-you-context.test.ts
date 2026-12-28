@@ -170,3 +170,464 @@ test('needsYouExplanationEntries 保持向后兼容：无 speakerContext 时旧�
   assert.equal(entries[0]!.speakerKind, 'bot')
   assert.equal('speakerBotId' in entries[0]!, false)
 })
+
+// --- #62 v0.14.0: items[] one-shot full question + source extras + closed, still one agentRead ---
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { mountWorker, mockHost, type TestWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { createWorkerRuntime, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
+import type { RawBot, RawChat, RawItem, RawWorktree, Snapshot, StoredDecision } from '../src/protocol.ts'
+
+const CTX_NOW = Date.now()
+
+type CtxState = {
+  bots: RawBot[]
+  chatsByBot: Record<string, RawChat[]>
+  itemsByBot: Record<string, RawItem[]>
+  worktrees: RawWorktree[]
+  workers: unknown[]
+  workerDetails: Record<string, unknown>
+  bindings: unknown[]
+  handoffs: HandoffInput[]
+  agentReadEntries: unknown[]
+  agentReadOk: boolean
+  agentReadCalls: { chatId: string; limit: number }[]
+}
+
+function ctxState(): CtxState {
+  return {
+    bots: [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-pm', name: 'PM', agent: 'pi' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: CTX_NOW - 1000, home: false, closed: false }],
+      'bot-pm': [{ id: 'chat-pm', title: '执行任务', lastActivityAt: CTX_NOW - 2000, home: false, closed: false }],
+    },
+    itemsByBot: {
+      'bot-orch': [
+        {
+          uid: 'item-root',
+          number: 1,
+          title: '根 Item',
+          status: 'in_progress',
+          chat: { id: 'chat-root' },
+          links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+        },
+      ],
+      'bot-pm': [{ uid: 'item-pm', number: 2, title: '执行 Item', status: 'in_progress', chat: { id: 'chat-pm' } }],
+    },
+    worktrees: [
+      {
+        worktreeId: 'wt-pm',
+        path: '/repo/.worktrees/pm',
+        repo: 'repo',
+        branch: 'feat/pm',
+        agents: [{ orcaSessionId: 'chat-pm' }],
+      },
+      { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
+    ],
+    bindings: [],
+    workers: [
+      {
+        dispatchId: 'ctx_pm',
+        state: 'working',
+        liveness: 'live',
+        agent: 'pi',
+        workspace: 'wt-pm::/repo/.worktrees/pm',
+        startedAt: CTX_NOW - 5000,
+        terminal: 'term-pm',
+      },
+    ],
+    workerDetails: { ctx_pm: { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } } },
+    handoffs: [],
+    agentReadEntries: [],
+    agentReadOk: true,
+    agentReadCalls: [],
+  }
+}
+
+const ctxClone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+
+function ctxFakeCli(target: CtxState): OrcaCli {
+  return {
+    async botList() {
+      return ctxClone(target.bots)
+    },
+    async repoList() {
+      return []
+    },
+    async botChats(botId: string) {
+      return ctxClone(target.chatsByBot[botId] ?? [])
+    },
+    async closeChats() {
+      return { ok: true, supported: true, chats: [] }
+    },
+    closeChatsSupported() {
+      return true
+    },
+    async botItems(botId: string) {
+      return ctxClone(target.itemsByBot[botId] ?? [])
+    },
+    async botWork() {
+      return []
+    },
+    async worktreePs() {
+      return ctxClone(target.worktrees)
+    },
+    async orchestrationInbox() {
+      return []
+    },
+    async orchestrationWorkerList() {
+      return ctxClone(target.workers) as never
+    },
+    async orchestrationWorkerShow(dispatchId: string) {
+      return ctxClone(target.workerDetails[dispatchId] ?? null) as never
+    },
+    async agentList() {
+      return []
+    },
+    async agentRead(chatId: string, limit = 50) {
+      target.agentReadCalls.push({ chatId, limit })
+      return { ok: target.agentReadOk, entries: target.agentReadOk ? ctxClone(target.agentReadEntries) : [], limited: false, state: null, ...(target.agentReadOk ? {} : { error: 'agent read failed' }) }
+    },
+    async agentSend() {
+      return { ok: true, requestId: 'req', delivery: 'admitted_queued' }
+    },
+    async terminalListVisualLayouts() {
+      return { terminals: [], visualLayouts: [] }
+    },
+    async gitProbe(path: string) {
+      return { path, isRepo: true, branch: 'feat/pm', hasUpstream: true, aheadCount: 0, isDirty: false, changedFiles: [] }
+    },
+    async readBindings() {
+      return ctxClone(target.bindings) as never
+    },
+    async stopWorker() {
+      return true
+    },
+    async releaseWorker() {
+      return { ok: true, state: 'released' as const }
+    },
+    async sendHandoff(input: HandoffInput) {
+      target.handoffs.push(ctxClone(input))
+      return { ok: true, message: '' }
+    },
+    async openChat() {
+      return true
+    },
+    async switchTerminal() {
+      return true
+    },
+    async openEditor() {
+      return true
+    },
+    botItemsFailedBots() {
+      return new Set<string>()
+    },
+    probeFailures() {
+      return { workerList: false, inbox: false, worktreePs: false }
+    },
+    lastError() {
+      return null
+    },
+  } as unknown as OrcaCli
+}
+
+const ctxDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function ctxWaitUntil(check: () => boolean | Promise<boolean>, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return
+    await ctxDelay(20)
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+let cachedCtxKey: string | null = null
+
+async function ctxStorageKey(): Promise<string> {
+  if (cachedCtxKey) return cachedCtxKey
+  const target = ctxState()
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-ctx-key-'))
+  const host = mockHost({ settings: { orchestratorBot: 'Orch' } })
+  let runtime: WorkerRuntime | null = null
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
+      runtime = createWorkerRuntime(orca, {
+        cli: ctxFakeCli(target),
+        now: () => Date.now(),
+        profileStateDbPath: null,
+        env: { ORCA_USER_DATA_PATH: root },
+        minRefreshGapMs: 0,
+        pathPresence: () => 'present',
+        mobileInterfaces: {} as never,
+        mobileHostname: 'test-mac',
+        mobileLogger: () => undefined,
+      } satisfies RuntimeDeps)
+    },
+    deactivate: () => {
+      runtime?.dispose()
+      rmSync(root, { recursive: true, force: true })
+    },
+  }
+  const worker = await mountWorker(module, { host })
+  try {
+    await ctxWaitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'ctx key discovery')
+    await worker.request('taskflow.createTodo', { title: 'seed' })
+    const key = Object.keys(worker.host.data().storage)[0]
+    if (!key) throw new Error('runtime persisted no storage key')
+    cachedCtxKey = key
+    return key
+  } finally {
+    await worker.deactivate()
+  }
+}
+
+async function mountContextWorker(decisions: StoredDecision[]): Promise<{
+  worker: TestWorker
+  target: CtxState
+  runtime: () => WorkerRuntime | null
+  root: string
+}> {
+  const target = ctxState()
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-ctx-'))
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch', enableMobileWeb: false },
+    storage: {
+      [await ctxStorageKey()]: { cards: {}, watchdog: {}, todos: [], bindings: [], decisions },
+    },
+  })
+  let runtime: WorkerRuntime | null = null
+  const module = {
+    default: (orca: OrcaWorkerApi) => {
+      runtime = createWorkerRuntime(orca, {
+        cli: ctxFakeCli(target),
+        now: () => Date.now(),
+        profileStateDbPath: null,
+        env: { ORCA_USER_DATA_PATH: root },
+        minRefreshGapMs: 0,
+        pathPresence: () => 'present',
+        mobileInterfaces: {} as never,
+        mobileHostname: 'test-mac',
+        mobileLogger: () => undefined,
+      } satisfies RuntimeDeps)
+    },
+    deactivate: () => {
+      runtime?.dispose()
+      rmSync(root, { recursive: true, force: true })
+    },
+  }
+  const worker = await mountWorker(module, { host })
+  await ctxWaitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'ctx runtime startup')
+  return { worker, target, runtime: () => runtime, root }
+}
+
+test('#62 getNeedsYouContext items[] carries full question + source extras + closed without extra agentRead', async () => {
+  const decision: StoredDecision = {
+    decisionId: 'dec-ctx',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '确认发布',
+    options: [{ label: '是' }, { label: '否' }],
+    context: '只上线后端',
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  const { worker, target } = await mountContextWorker([decision])
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-needs',
+      number: 5,
+      title: '确认发布',
+      status: 'needs_you',
+      version: 2,
+      chat: { id: 'chat-root' },
+      question: {
+        text: '确认发布',
+        gist: '发布',
+        decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+      },
+    })
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '铺垫说明' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentReadCalls.length = 0
+
+    const context = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+    })) as {
+      closed: boolean
+      items: {
+        itemNumber: number
+        status?: string
+        decisionId?: string
+        coreSummary?: string
+        sourceChain?: { role: string; botName?: string; chatId?: string }[]
+        downstreamChatId?: string
+        downstreamBotName?: string
+        question?: { text?: string; gist?: string; imageCount?: number; decisions: { question: string }[] }
+      }[]
+    }
+    assert.equal(context.closed, false)
+    const item = context.items.find((entry) => entry.itemNumber === 5)!
+    assert.equal(item.status, 'needs_you')
+    assert.equal(item.decisionId, 'dec-ctx')
+    assert.equal(item.coreSummary, '只上线后端')
+    assert.equal(item.downstreamChatId, 'chat-pm')
+    assert.equal(item.downstreamBotName, 'PM')
+    assert.deepEqual(item.sourceChain?.map((hop) => hop.role), ['originator', 'relay'])
+    assert.equal(item.sourceChain?.[0]?.chatId, 'chat-pm')
+    assert.equal(item.sourceChain?.[1]?.chatId, 'chat-root')
+    assert.equal(item.question?.text, '确认发布')
+    assert.equal(item.question?.gist, '发布')
+    assert.equal(item.question?.decisions[0]?.question, '继续？')
+    // The whole card is built from the in-memory item snapshot: exactly one agentRead for the explanation.
+    assert.equal(target.agentReadCalls.length, 1)
+
+    // A closed chat is reported as read-only via the same `closed` flag.
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const closedContext = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+    })) as { closed: boolean }
+    assert.equal(closedContext.closed, true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 desktop one-to-one matching keeps independent open decisions and adds no extra agentRead', async () => {
+  const mkDecision = (decisionId: string, context: string): StoredDecision => ({
+    decisionId,
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '确认发布',
+    options: [{ label: '是' }, { label: '否' }],
+    context,
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+  })
+  const { worker, target } = await mountContextWorker([
+    mkDecision('dec-a', 'a'),
+    mkDecision('dec-b', 'b'),
+    mkDecision('dec-c', 'c'),
+  ])
+  try {
+    const needs = (uid: string, number: number, version: number, over: Partial<RawItem> = {}): RawItem => ({
+      uid,
+      number,
+      title: '确认发布',
+      status: 'needs_you',
+      version,
+      chat: { id: 'chat-root' },
+      question: {
+        text: '确认发布',
+        gist: '发布',
+        decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+      },
+      ...over,
+    })
+    target.itemsByBot['bot-orch']!.push(
+      needs('item-5', 5, 2),
+      needs('item-6', 6, 1),
+      needs('item-7', 7, 1, { status: 'done' }),
+      { uid: 'item-8', number: 8, title: '无表单', status: 'needs_you', version: 1, chat: { id: 'chat-root' } },
+    )
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '铺垫' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentReadCalls.length = 0
+
+    const context = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+    })) as {
+      items: { itemNumber: number; decisionId?: string }[]
+      storedDecisions?: { decisionId: string }[]
+    }
+    const byNumber = new Map(context.items.map((item) => [item.itemNumber, item.decisionId]))
+    assert.equal(byNumber.get(5), 'dec-a')
+    assert.equal(byNumber.get(6), 'dec-b')
+    assert.equal(byNumber.get(7), undefined, 'a done item never claims a decision')
+    assert.equal(byNumber.get(8), undefined, 'a formless item never claims a decision')
+    assert.deepEqual(
+      (context.storedDecisions ?? []).map((decision) => decision.decisionId),
+      ['dec-c'],
+      'the unmatched open decision is surfaced standalone, never swallowed',
+    )
+    // The extras are derived from the in-memory snapshot; only the explanation itself reads once.
+    assert.equal(target.agentReadCalls.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R3 dual itemNumber+decisionId is validated against the one-to-one assignment before any agentRead', async () => {
+  const mkDecision = (decisionId: string, context: string, version: number): StoredDecision => ({
+    decisionId,
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '确认发布',
+    options: [{ label: '是' }, { label: '否' }],
+    context,
+    status: 'open',
+    createdAt: 1,
+    updatedAt: version,
+  })
+  const needs = (uid: string, number: number, version: number): RawItem => ({
+    uid,
+    number,
+    title: '确认发布',
+    status: 'needs_you',
+    version,
+    chat: { id: 'chat-root' },
+    question: {
+      text: '确认发布',
+      gist: '发布',
+      decisions: [{ question: '是否灰度？', options: [{ label: '切换' }, { label: '保持' }] }],
+    },
+  })
+  const { worker, target } = await mountContextWorker([mkDecision('dec-a', 'a', 30), mkDecision('dec-b', 'b', 20)])
+  try {
+    // Same-ask siblings: assignment binds item 5 -> A and item 6 -> B.
+    target.itemsByBot['bot-orch']!.push(needs('item-5', 5, 2), needs('item-6', 6, 1))
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '铺垫' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentReadCalls.length = 0
+
+    // 5 + B is a stale/mismatched pair: reject before reading any downstream words, never mix forms.
+    let rejected = false
+    try {
+      await worker.request('taskflow.getNeedsYouContext', {
+        chatId: 'chat-root',
+        itemNumber: 5,
+        decisionId: 'dec-b',
+      })
+    } catch {
+      rejected = true
+    }
+    assert.equal(rejected, true, '5+B must be rejected')
+    assert.equal(target.agentReadCalls.length, 0, 'rejection happens before any agentRead')
+
+    // The legal pair 5 + A still works and reads exactly once.
+    const ok = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+      decisionId: 'dec-a',
+    })) as { itemNumber?: number; decisionId?: string; question: { text: string } }
+    assert.equal(ok.itemNumber, 5)
+    assert.equal(ok.decisionId, 'dec-a')
+    assert.equal(ok.question.text, '确认发布')
+    assert.equal(target.agentReadCalls.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})

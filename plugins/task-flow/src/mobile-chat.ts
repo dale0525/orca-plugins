@@ -25,16 +25,33 @@ export function escapeControlChars(value: string): string {
     })
 }
 
-/** Escape Markdown code fences in free text so prose can never break the JSON block boundary. */
+/**
+ * Escape Markdown code fences so any user run of 3+ backticks can never close a controlled code block.
+ * A run of exactly three keeps the historical form (backtick backtick ZWSP backtick); longer runs are
+ * split by a zero-width space between every backtick so no ```` ``` ```` (or longer) ever survives.
+ */
 export function escapeFences(value: string): string {
-  return String(value).replace(/```/g, '``\u200b`')
+  return String(value).replace(/`{3,}/g, (run) =>
+    run.length === 3 ? '``\u200b`' : run.split('').join('\u200b'),
+  )
 }
 
-function escapeUserText(value: string): string {
+/** Escape free-text body content: keep line breaks, but neutralize control chars and every fence run. */
+function escapeBodyText(value: string): string {
   return escapeFences(escapeControlChars(value))
 }
 
-export type OwnerAnswerBlockMode = 'item' | 'decision'
+/** Escape a single-line/header field: fold literal CR/LF into spaces so no forged header/list line survives. */
+function escapeSingleLine(value: string): string {
+  return escapeFences(escapeControlChars(String(value).replace(/\r\n?|\n/g, ' ')))
+}
+
+/** Indent continuation lines of an inline body so a user line can never start a forged protocol line. */
+function indentContinuation(value: string): string {
+  return value.replace(/\n/g, '\n  ')
+}
+
+export type OwnerAnswerBlockMode = 'item' | 'decision' | 'batch'
 
 /** The deterministic protocol block appended to an owner-answer message. */
 export function buildOwnerAnswerBlock(mode: OwnerAnswerBlockMode = 'item'): string {
@@ -44,7 +61,19 @@ export function buildOwnerAnswerBlock(mode: OwnerAnswerBlockMode = 'item'): stri
       '本消息是 owner 通过 Task Flow 手机网页版看板提交的确定性拍板答复，请按以下协议处理：',
       '1. 核对下方 decisionId 对应的待确认记录仍为 open；若已处理，不要重复覆盖，先向 owner 说明。',
       '2. 调用 MCP 工具 `taskflow_answer_decision`，传入 decisionId 与 answer（owner 的选项与补充文字），把结论路由回原下游会话。',
-      '3. 不要再次重复询问同一问题，也不要新建重复的待确认卡片。',
+      '3. 若看到「选择：自由文字作答（不选预设选项）」，这是 owner 的正式拍板：直接按「答复内容」推进闭环，严禁再反问 owner 补选预设选项。',
+      '4. 最终回复必须回显本条 decisionId 的处理结果，不要再次重复询问同一问题，也不要新建重复的待确认卡片。',
+    ].join('\n')
+  }
+  if (mode === 'batch') {
+    return [
+      OWNER_ANSWER_PROTOCOL_MARKER,
+      '本消息是 owner 通过 Task Flow 手机网页版看板提交的确定性批量拍板答复，请按以下协议逐条处理，确保一条不漏：',
+      '1. 逐条核对下方 [1/N] 到 [N/N] 清单：每个 itemNumber 与 itemVersion 对应的 Item 仍须为 needs-you 且版本未变化，则按 owner 选择推进并改为 in_progress（若选择结束则按结论关闭）；若已变化或已处理，不要覆盖，逐条向 owner 说明冲突。',
+      '2. 清单中每个 decisionId 都逐一调用 MCP 工具 `taskflow_answer_decision`，把结论路由回对应下游会话，不得遗漏任何一条。',
+      '3. 若看到「选择：自由文字作答（不选预设选项）」，这是 owner 的正式拍板：直接按「答复内容」推进闭环，严禁再反问 owner 补选预设选项。',
+      '4. 最终回复必须逐条回显本批次清单的处理结果（已推进／已路由／冲突），确保一条不漏。',
+      '5. 不要再次重复询问同一问题，也不要新建重复的 needs-you Item 或待确认卡片。',
     ].join('\n')
   }
   return [
@@ -52,9 +81,24 @@ export function buildOwnerAnswerBlock(mode: OwnerAnswerBlockMode = 'item'): stri
     '本消息是 owner 通过 Task Flow 手机网页版看板提交的确定性拍板答复，请按以下协议处理：',
     '1. 核对下方 itemNumber 与 itemVersion 对应的 Item 仍是 needs-you 且版本未变化；若已变化，不要覆盖，先向 owner 说明冲突。',
     '2. 按 owner 的选项与补充文字推进任务，并把该 Item 从 needs-you 改为 in_progress（若 owner 选择结束则按结论关闭）。',
-    '3. 如拍板涉及下游分支，按既有编排流程把结论路由给对应下游 Bot。',
-    '4. 不要再次重复询问同一问题，也不要新建重复的 needs-you Item。',
+    '3. 若拍板涉及下游分支，按既有编排流程把结论路由给对应下游 Bot。',
+    '4. 若本条同时包含 decisionId，除推进 Item 外还必须同时调用 MCP 工具 `taskflow_answer_decision`，把结论路由回原下游会话并关闭该待确认记录；不得只推进 Item 而遗漏 decisionId。',
+    '5. 若看到「选择：自由文字作答（不选预设选项）」，这是 owner 的正式拍板：直接按「答复内容」推进闭环，严禁再反问 owner 补选预设选项。',
+    '6. 最终回复必须回显本条拍板的处理结果（Item 是否已推进、decisionId 是否已关闭），不要再次重复询问同一问题，也不要新建重复的 needs-you Item。',
   ].join('\n')
+}
+
+type OwnerAnswerQuestion = { question?: string; options?: { label: string }[]; multi?: boolean }
+type OwnerAnswerAnswer = { questionIndex: number; optionIndexes: number[]; text?: string }
+
+/** One target (Item or stored decision) inside a single or batch owner-answer message. */
+export type OwnerAnswerEntryInput = {
+  itemNumber?: number
+  itemVersion?: number
+  itemTitle?: string
+  decisionId?: string
+  questions?: OwnerAnswerQuestion[]
+  answers: OwnerAnswerAnswer[]
 }
 
 export type OwnerAnswerInput = {
@@ -63,28 +107,82 @@ export type OwnerAnswerInput = {
   itemVersion?: number
   itemTitle?: string
   decisionId?: string
-  questions?: { question?: string; options?: { label: string }[]; multi?: boolean }[]
-  answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  questions?: OwnerAnswerQuestion[]
+  answers?: OwnerAnswerAnswer[]
+  /** Batch mode: when there is more than one entry the message lists every entry in one deterministic body. */
+  entries?: OwnerAnswerEntryInput[]
 }
 
-/** Build the deterministic owner-answer message sent to the orchestrator chat. */
-export function buildOwnerAnswerMessage(input: OwnerAnswerInput): string {
+type AnswerRender = {
+  lines: string[]
+  jsonAnswers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+}
+
+/** Render one target's per-question answer lines. Pure free text (no option picked) is called out explicitly. */
+function renderAnswerLines(questions: OwnerAnswerQuestion[], answers: OwnerAnswerAnswer[]): AnswerRender {
+  const lines: string[] = []
+  const jsonAnswers: AnswerRender['jsonAnswers'] = []
+  answers.forEach((answer, position) => {
+    const questionIndex = Number.isInteger(answer?.questionIndex) ? answer.questionIndex : position
+    const question = questions[questionIndex]
+    const questionText =
+      question?.question && question.question.trim().length > 0
+        ? escapeSingleLine(question.question.trim())
+        : `问题 ${questionIndex + 1}`
+    const indexes = Array.isArray(answer?.optionIndexes)
+      ? answer.optionIndexes.filter((index) => Number.isInteger(index) && index >= 0)
+      : []
+    const labels = indexes.map((optionIndex) => {
+      const label = question?.options?.[optionIndex]?.label
+      return label && label.trim().length > 0
+        ? escapeSingleLine(label.trim())
+        : `选项 #${optionIndex + 1}`
+    })
+    const multi = question?.multi === true
+    const text =
+      typeof answer?.text === 'string' && answer.text.trim().length > 0
+        ? escapeBodyText(answer.text.trim())
+        : undefined
+    const inlineText = text !== undefined ? indentContinuation(text) : undefined
+    lines.push(`- Q${questionIndex + 1}：${questionText}${multi ? '（多选）' : ''}`)
+    if (indexes.length === 0 && inlineText !== undefined) {
+      // Pure free-text answer (no preset option picked): make it an explicit owner decision.
+      lines.push('  选择：自由文字作答（不选预设选项）', `  答复内容：${inlineText}`)
+    } else {
+      lines.push(
+        `  选择：${labels.length > 0 ? labels.join('、') : '（未选择选项）'}`,
+        ...(inlineText !== undefined ? [`  补充说明：${inlineText}`] : []),
+      )
+    }
+    jsonAnswers.push({
+      questionIndex,
+      optionIndexes: indexes,
+      ...(text !== undefined ? { text } : {}),
+    })
+  })
+  if (answers.length === 0) lines.push('- （未提供结构化选项）')
+  return { lines, jsonAnswers }
+}
+
+function escapeChatId(value: string | undefined): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? escapeSingleLine(value.trim()) : undefined
+}
+
+/** Build the deterministic single-target owner-answer message sent to the orchestrator chat. */
+function buildOwnerAnswerSingleMessage(input: OwnerAnswerInput): string {
   const rawItemNumber = Number(input.itemNumber)
   const rawItemVersion = Number(input.itemVersion)
   const itemNumber = Number.isFinite(rawItemNumber) ? Math.trunc(rawItemNumber) : 0
   const itemVersion = Number.isFinite(rawItemVersion) ? Math.trunc(rawItemVersion) : 0
   const decisionId =
     typeof input.decisionId === 'string' && input.decisionId.trim().length > 0
-      ? escapeUserText(input.decisionId.trim())
+      ? escapeSingleLine(input.decisionId.trim())
       : undefined
   const hasItem = itemNumber > 0
   const decisionOnly = !hasItem && decisionId !== undefined
-  const chatId =
-    typeof input.chatId === 'string' && input.chatId.trim().length > 0
-      ? escapeUserText(input.chatId.trim())
-      : undefined
-  const questions = Array.isArray(input.questions) ? input.questions : []
-  const answers = Array.isArray(input.answers) ? input.answers : []
+  const chatId = escapeChatId(input.chatId)
+  const questions: OwnerAnswerQuestion[] = Array.isArray(input.questions) ? input.questions : []
+  const answers: OwnerAnswerAnswer[] = Array.isArray(input.answers) ? input.answers : []
   const lines: string[] = [OWNER_ANSWER_MARKER]
   if (decisionOnly) {
     lines.push(`decisionId: ${decisionId}`)
@@ -95,45 +193,14 @@ export function buildOwnerAnswerMessage(input: OwnerAnswerInput): string {
     if (decisionId !== undefined) lines.push(`decisionId: ${decisionId}`)
   }
   if (input.itemTitle && input.itemTitle.trim().length > 0) {
-    lines.push(`itemTitle: ${escapeUserText(input.itemTitle.trim())}`)
+    lines.push(`itemTitle: ${escapeSingleLine(input.itemTitle.trim())}`)
   }
   if (chatId !== undefined) {
     lines.push(`chatId: ${chatId}`)
   }
   lines.push('', 'owner 拍板结果：')
-  const jsonAnswers: { questionIndex: number; optionIndexes: number[]; text?: string }[] = []
-  answers.forEach((answer, position) => {
-    const questionIndex = Number.isInteger(answer?.questionIndex) ? answer.questionIndex : position
-    const question = questions[questionIndex]
-    const questionText =
-      question?.question && question.question.trim().length > 0
-        ? escapeUserText(question.question.trim())
-        : `问题 ${questionIndex + 1}`
-    const indexes = Array.isArray(answer?.optionIndexes)
-      ? answer.optionIndexes.filter((index) => Number.isInteger(index) && index >= 0)
-      : []
-    const labels = indexes.map((optionIndex) => {
-      const label = question?.options?.[optionIndex]?.label
-      return label && label.trim().length > 0
-        ? escapeUserText(label.trim())
-        : `选项 #${optionIndex + 1}`
-    })
-    const multi = question?.multi === true
-    const text = typeof answer?.text === 'string' && answer.text.trim().length > 0
-      ? escapeUserText(answer.text.trim())
-      : undefined
-    lines.push(
-      `- Q${questionIndex + 1}：${questionText}${multi ? '（多选）' : ''}`,
-      `  选择：${labels.length > 0 ? labels.join('、') : '（未选择选项）'}`,
-      ...(text !== undefined ? [`  补充说明：${text}`] : []),
-    )
-    jsonAnswers.push({
-      questionIndex,
-      optionIndexes: indexes,
-      ...(text !== undefined ? { text } : {}),
-    })
-  })
-  if (answers.length === 0) lines.push('- （未提供结构化选项）')
+  const rendered = renderAnswerLines(questions, answers)
+  lines.push(...rendered.lines)
   const payload = {
     ...(decisionOnly
       ? { decisionId }
@@ -143,7 +210,7 @@ export function buildOwnerAnswerMessage(input: OwnerAnswerInput): string {
           ...(decisionId !== undefined ? { decisionId } : {}),
         }),
     ...(chatId !== undefined ? { chatId } : {}),
-    answers: jsonAnswers,
+    answers: rendered.jsonAnswers,
   }
   lines.push(
     '',
@@ -155,6 +222,75 @@ export function buildOwnerAnswerMessage(input: OwnerAnswerInput): string {
     buildOwnerAnswerBlock(decisionOnly ? 'decision' : 'item'),
   )
   return `${lines.join('\n')}\n`
+}
+
+/** Build the deterministic batch owner-answer message (`entries.length > 1`). */
+function buildOwnerAnswerBatchMessage(chatId: string | undefined, entries: OwnerAnswerEntryInput[]): string {
+  const total = entries.length
+  const lines: string[] = [OWNER_ANSWER_MARKER, `batchCount: ${total}`, 'mode: batch']
+  if (chatId !== undefined) lines.push(`chatId: ${chatId}`)
+  lines.push('', 'owner 拍板结果：')
+  const jsonEntries = entries.map((entry, index) => {
+    const rawItemNumber = Number(entry.itemNumber)
+    const rawItemVersion = Number(entry.itemVersion)
+    const itemNumber = Number.isFinite(rawItemNumber) ? Math.trunc(rawItemNumber) : 0
+    const itemVersion = Number.isFinite(rawItemVersion) ? Math.trunc(rawItemVersion) : 0
+    const decisionId =
+      typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0
+        ? escapeSingleLine(entry.decisionId.trim())
+        : undefined
+    const hasItem = itemNumber > 0
+    const decisionOnly = !hasItem && decisionId !== undefined
+    const questions: OwnerAnswerQuestion[] = Array.isArray(entry.questions) ? entry.questions : []
+    const answers: OwnerAnswerAnswer[] = Array.isArray(entry.answers) ? entry.answers : []
+    lines.push(`[${index + 1}/${total}]`)
+    if (decisionOnly) {
+      lines.push(`decisionId: ${decisionId}`, `decision=${decisionId}`)
+    } else {
+      lines.push(`itemNumber: ${itemNumber}`, `itemVersion: ${itemVersion}`)
+      if (decisionId !== undefined) lines.push(`decisionId: ${decisionId}`)
+    }
+    if (entry.itemTitle && entry.itemTitle.trim().length > 0) {
+      lines.push(`title: ${escapeSingleLine(entry.itemTitle.trim())}`)
+    }
+    const rendered = renderAnswerLines(questions, answers)
+    lines.push(...rendered.lines)
+    return {
+      ...(decisionOnly
+        ? { decisionId }
+        : { itemNumber, itemVersion, ...(decisionId !== undefined ? { decisionId } : {}) }),
+      answers: rendered.jsonAnswers,
+    }
+  })
+  const payload = {
+    ...(chatId !== undefined ? { chatId } : {}),
+    mode: 'batch',
+    batchCount: total,
+    entries: jsonEntries,
+  }
+  lines.push(
+    '',
+    '拍板数据（JSON）：',
+    '```json',
+    JSON.stringify(payload),
+    '```',
+    '',
+    buildOwnerAnswerBlock('batch'),
+  )
+  return `${lines.join('\n')}\n`
+}
+
+/** Build the deterministic owner-answer message sent to the orchestrator chat (single or batch). */
+export function buildOwnerAnswerMessage(input: OwnerAnswerInput): string {
+  const entries = Array.isArray(input.entries) ? input.entries : undefined
+  if (entries && entries.length === 1) {
+    // A one-entry batch keeps the exact legacy single-target format for backward compatibility.
+    return buildOwnerAnswerSingleMessage({ ...entries[0], chatId: input.chatId })
+  }
+  if (entries && entries.length > 1) {
+    return buildOwnerAnswerBatchMessage(escapeChatId(input.chatId), entries)
+  }
+  return buildOwnerAnswerSingleMessage(input)
 }
 
 function normalizeRole(role: unknown): 'assistant' | 'user' | 'system' {
