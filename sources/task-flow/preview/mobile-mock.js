@@ -400,8 +400,6 @@
     showBoardProjectInSidebar: false,
     closeOrchestratorOnReclaim: true,
     orcaCli: '',
-    githubIssueExtraRepos: '',
-    githubIssueExcludedRepos: '',
     watchdogEnabled: true,
     watchdogIntervalMinutes: 5,
     watchdogAutoDispatch: true,
@@ -521,7 +519,6 @@
         targetBots: [{ botId: 'bot-pm', botName: 'Coordinator Bot', chatId: 'chat-mobile-pwa', closed: false }],
         projects: ['acme/webapp'],
         branches: ['feat/mobile-pwa'],
-        issueLink: { issueKey: 'acme/webapp#142', url: 'https://github.com/acme/webapp/issues/142' },
         activityText: '方案已评估完成，等待你拍板接入方式',
         participants: [
           participant({
@@ -1036,45 +1033,6 @@
     )
   }
 
-  if (scenario === 'unsafe-issue-link') {
-    const unsafeCard = sessionCards.find((candidate) => candidate.cardId === 'chat-mobile-pwa')
-    if (unsafeCard) {
-      unsafeCard.issueLink = { issueKey: 'acme/webapp#999', url: 'javascript:alert(1)' }
-    }
-  }
-
-  const linkedIssueScenario = scenario === 'issues' || scenario === 'issues-linked' || scenario === 'issues-external'
-  if (linkedIssueScenario) {
-    sessionCards.unshift(
-      card({
-        cardId: 'chat-issue-136',
-        orchestratorChatId: 'chat-issue-136',
-        orchestratorBotId: 'bot-orchestrator',
-        avatar: initials('OR', 'tone-1'),
-        title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
-        lane: 'in_progress',
-        subStatus: '进行中',
-        activityText: '编排 Bot 已接手 GitHub Issue acme/webapp#136，正在路由给专业 Bot',
-        projects: ['acme/webapp'],
-        branches: ['perf/virtual-scroll'],
-        issueLink: { issueKey: 'acme/webapp#136', url: 'https://github.com/acme/webapp/issues/136' },
-        participants: [
-          participant({
-            botId: 'bot-orchestrator',
-            botName: '编排 Bot',
-            chatId: 'chat-issue-136',
-            avatar: initials('OR', 'tone-1'),
-            status: 'working',
-            isActiveFocus: true,
-            activityText: '正在路由给专业 Bot',
-          }),
-        ],
-        waitingSince: NOW - 3 * MINUTE,
-        updatedAt: NOW - 3 * MINUTE,
-      }),
-    )
-  }
-
   /* ---- chat messages ------------------------------------------------------- */
   const chatMessages = new Map()
   const chatClosed = new Set()
@@ -1089,7 +1047,7 @@
       tools: [
         { name: 'repo.search', state: 'done' },
         { name: 'docs.read', state: 'done' },
-        { name: 'issue.list', state: 'done' },
+        { name: 'test.run', state: 'done' },
       ],
     },
     { kind: 'message', role: 'assistant', text: '已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。' },
@@ -1196,10 +1154,6 @@
   seedChat('chat-looking', [
     { kind: 'message', role: 'user', text: '完成收尾并关闭下游会话。' },
     { kind: 'message', role: 'assistant', text: '下游会话标签页正被查看，切离后会自动完成关闭。' },
-  ])
-  seedChat('chat-issue-136', [
-    { kind: 'message', role: 'user', text: '请接手 GitHub Issue acme/webapp#136 并评估虚拟滚动方案。' },
-    { kind: 'message', role: 'assistant', text: '已接手 Issue，正在路由给专业 Bot 评估长列表渲染性能。' },
   ])
   if (scenario === 'chat-closed') chatClosed.add('chat-root')
 
@@ -1407,99 +1361,6 @@
       counts: { total: critical + warning, critical, warning, info },
       permanentlyIgnoredCount: watchdogAlerts.filter((alert) => permanentlyIgnoredIds.has(alert.id)).length,
     }
-  }
-
-  /* ---- GitHub Issues ------------------------------------------------------- */
-  const issueRepos = scenario === 'empty' ? [] : ['acme/webapp', 'acme/cli-core']
-  function issue(entry) {
-    const repo = entry.repo || 'acme/webapp'
-    const number = entry.number || 100
-    return {
-      repo,
-      number,
-      title: '示例 Issue',
-      author: 'maintainer',
-      labels: [],
-      updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
-      url: `https://github.com/${repo}/issues/${number}`,
-      issueKey: `${repo}#${number}`,
-      authorRelation: 'owner',
-      ...entry,
-    }
-  }
-  const issueState = {
-    issues: [
-      issue({
-        repo: 'acme/webapp',
-        number: 142,
-        title: '支持多仓库 Issue 列表按标签过滤并自动去重关联会话',
-        labels: ['ready-for-agent', 'enhancement'],
-        updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
-      }),
-      issue({
-        repo: 'acme/cli-core',
-        number: 139,
-        title: 'Windows 终端下执行增量构建时路径分隔符解析异常',
-        author: 'contributor',
-        labels: ['bug'],
-        updatedAt: new Date(NOW - 2 * HOUR).toISOString(),
-        authorRelation: 'external',
-      }),
-      issue({
-        repo: 'acme/webapp',
-        number: 136,
-        title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
-        labels: ['spec'],
-        updatedAt: new Date(NOW - 26 * HOUR).toISOString(),
-      }),
-      issue({
-        repo: 'acme/webapp',
-        number: 131,
-        title: '补充 CLI 鉴权失败时的错误码映射文档',
-        labels: ['ready-for-agent'],
-        updatedAt: new Date(NOW - 3 * HOUR).toISOString(),
-      }),
-    ],
-    repos: [...issueRepos],
-    discovered: [...issueRepos],
-    error: null,
-  }
-  if (scenario === 'empty' || scenario === 'issues-empty') issueState.issues = []
-  if (scenario === 'issues-no-repos') {
-    issueState.issues = []
-    issueState.repos = []
-    issueState.discovered = []
-  }
-  const issueErrors = {
-    'issues-gh-missing': {
-      kind: 'not_installed',
-      message:
-        '未安装 GitHub CLI（gh）。请先安装 gh（macOS 可用 brew install gh，Windows 可用 winget install GitHub.cli），完成后重试',
-      retryable: true,
-    },
-    'issues-gh-auth': {
-      kind: 'not_logged_in',
-      message: 'GitHub CLI（gh）未登录，请先执行 gh auth login 后重试',
-      retryable: true,
-    },
-    'issues-rate-limit': {
-      kind: 'rate_limited',
-      message: 'GitHub API 触发限流，请稍后重试',
-      retryable: true,
-    },
-    'issues-timeout': {
-      kind: 'timeout',
-      message: '访问 GitHub 超时，请检查网络后重试',
-      retryable: true,
-    },
-  }
-  if (issueErrors[scenario]) {
-    issueState.issues = []
-    issueState.error = issueErrors[scenario]
-  }
-  if (linkedIssueScenario) {
-    const linked = issueState.issues.find((row) => row.number === 136)
-    if (linked) linked.linked = { chatId: 'chat-issue-136', bot: '编排 Bot' }
   }
 
   /* ---- snapshot ------------------------------------------------------------ */
@@ -1843,114 +1704,6 @@
       return json({ ok: true, requestId: `req-${requestSeq}`, itemNumber: null, decisionId, sentAt: Date.now() })
     }
     return json({ error: 'invalid_answers', message: '请选择拍板项或待确认决策' }, 400)
-  }
-
-  function listIssues(url) {
-    const repo = (url.searchParams.get('repo') || '').trim().toLowerCase()
-    const limitRaw = Number(url.searchParams.get('limit') || 0)
-    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 0
-    if (issueState.repos.length === 0) {
-      return json({
-        ok: true,
-        repos: [],
-        discovered: issueState.discovered,
-        issues: [],
-        fetchedAt: Date.now(),
-      })
-    }
-    if (issueState.error) {
-      return json({
-        ok: false,
-        repos: issueState.repos,
-        discovered: issueState.discovered,
-        issues: [],
-        error: issueState.error,
-        errors: issueState.repos.map((entry) => ({ repo: entry, error: issueState.error })),
-        fetchedAt: Date.now(),
-      })
-    }
-    let rows = issueState.issues.filter((row) => !repo || row.repo.toLowerCase() === repo)
-    rows = rows.map((row) => ({ ...row }))
-    if (limit > 0) rows = rows.slice(0, limit)
-    return json({
-      ok: true,
-      repos: issueState.repos,
-      discovered: issueState.discovered,
-      issues: rows,
-      fetchedAt: Date.now(),
-      fromCache: false,
-    })
-  }
-
-  function dispatchIssue(body) {
-    if (!settings.orchestratorBot) {
-      return json({ ok: false, message: '请先在电脑端设置中配置编排 Bot，再派单 Issue' })
-    }
-    const repo = String(body.repo || '')
-    const number = Number(body.number || 0)
-    const issueKey = `${repo}#${number}`
-    const row = issueState.issues.find((entry) => entry.issueKey.toLowerCase() === issueKey.toLowerCase())
-    if (!row) return json({ ok: false, message: '找不到该 Issue' })
-    if (row.linked) {
-      return json({
-        ok: true,
-        alreadyLinked: true,
-        message: '该 Issue 已有处理中的编排会话',
-        issueKey: row.issueKey,
-        newChatId: row.linked.chatId,
-      })
-    }
-    const newChatId = `chat-issue-${number}`
-    const link = {
-      issueKey: row.issueKey,
-      url: row.url,
-      orchestratorChatId: newChatId,
-      bot: settings.orchestratorBot,
-      createdAt: Date.now(),
-    }
-    row.linked = { chatId: newChatId, bot: settings.orchestratorBot }
-    if (!sessionCards.some((entry) => entry.cardId === newChatId)) {
-      sessionCards.unshift(
-        card({
-          cardId: newChatId,
-          orchestratorChatId: newChatId,
-          orchestratorBotId: 'bot-orchestrator',
-          avatar: initials('OR', 'tone-2'),
-          title: row.title,
-          lane: 'in_progress',
-          subStatus: '进行中',
-          activityText: `编排 Bot 已接手 GitHub Issue ${row.issueKey}，正在路由给专业 Bot`,
-          projects: [row.repo],
-          branches: [],
-          issueLink: { issueKey: row.issueKey, url: row.url },
-          participants: [
-            participant({
-              botId: 'bot-orchestrator',
-              botName: '编排 Bot',
-              chatId: newChatId,
-              avatar: initials('OR', 'tone-2'),
-              status: 'working',
-              isActiveFocus: true,
-              activityText: '正在路由给专业 Bot',
-            }),
-          ],
-          waitingSince: Date.now(),
-          updatedAt: Date.now(),
-        }),
-      )
-      seedChat(newChatId, [
-        { kind: 'message', role: 'user', text: `请接手 GitHub Issue ${row.issueKey} 并开始处理。` },
-        { kind: 'message', role: 'assistant', text: `已接手 ${row.issueKey}，正在路由给专业 Bot。` },
-      ])
-    }
-    bump()
-    return json({
-      ok: true,
-      message: '已创建编排会话',
-      issueKey: row.issueKey,
-      newChatId,
-      link,
-    })
   }
 
   let todoSeq = 0
@@ -2333,10 +2086,6 @@
       if (sub === 'send' && method === 'POST') return sendMessage(chatId, body || {})
       if (sub === 'decision' && method === 'GET') return getDecision(chatId)
       if (sub === 'decision' && method === 'POST') return postDecision(chatId, body || {})
-    }
-    if (segments[1] === 'issues') {
-      if (segments.length === 2 && method === 'GET') return listIssues(url)
-      if (segments[2] === 'dispatch' && method === 'POST') return dispatchIssue(body || {})
     }
     if (segments[1] === 'todo') {
       if (segments.length === 2 && method === 'POST') return createTodo(body || {})

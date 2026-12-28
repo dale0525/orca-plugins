@@ -27,9 +27,7 @@ import {
 } from './board-sync.ts'
 import { avatarHtml } from '../ui/avatar.ts'
 import { hydrateBotAvatars, type AvatarFetch } from '../ui/bot-avatars.ts'
-import { isSafeHttpUrl } from '../github-issues.ts'
 import { mountNeedsYouDrawer, mountSettingsDrawer } from '../ui/drawer.ts'
-import { mountIssuesDrawer } from '../ui/issues-drawer.ts'
 import { mountWatchdogDrawer } from '../ui/watchdog-drawer.ts'
 import {
   activeParticipants,
@@ -92,8 +90,6 @@ const drawerRoot = must('drawer-root')
 const watchdogRoot = must('watchdog-drawer-root')
 const needsYouRoot = must('needs-you-drawer-root')
 const watchdogPill = must<HTMLButtonElement>('watchdog-pill')
-const githubIssuesButton = must<HTMLButtonElement>('github-issues')
-const issuesDrawerRoot = must('issues-drawer-root')
 
 must('brand-icon').innerHTML = icon('kanban', 18)
 must('search-icon').innerHTML = icon('search', 15)
@@ -102,7 +98,6 @@ must('orchestrator-chevron').innerHTML = icon('chevron-down', 14)
 must('collapse-icon').innerHTML = icon('unfold-less', 15)
 refreshButton.innerHTML = icon('refresh', 17)
 settingsButton.innerHTML = icon('settings', 17)
-githubIssuesButton.innerHTML = `${icon('github', 15)}<span>GitHub Issues</span>`
 
 let snapshot: Snapshot | null = null
 let loading = true
@@ -193,7 +188,6 @@ let todoLastFocus: HTMLElement | null = null
 function handleOverlayLockChange(): void {
   refreshBoardLock()
   flushDeferredColumns()
-  githubIssuesButton.classList.toggle('is-active', issuesDrawer.isOpen())
 }
 
 const drawer = mountSettingsDrawer(drawerRoot, {
@@ -233,24 +227,6 @@ const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
       }
     })()
   },
-  onToast: (message, action, ms) => {
-    if (action) showActionToast(message, action.label, action.onClick, ms ?? 5000)
-    else showToast(message, ms ?? 3000)
-  },
-})
-
-const issuesDrawer = mountIssuesDrawer(issuesDrawerRoot, {
-  snapshot: () => snapshot,
-  onLockChange: handleOverlayLockChange,
-  onJump: ({ chatId }) => {
-    if (chatId) {
-      void orca.plugin.request('taskflow.openNode', {
-        chatId,
-        ...(botIdForChat(chatId) ? { botId: botIdForChat(chatId) } : {}),
-      })
-    }
-  },
-  onOpenSettings: () => drawer.open('board'),
   onToast: (message, action, ms) => {
     if (action) showActionToast(message, action.label, action.onClick, ms ?? 5000)
     else showToast(message, ms ?? 3000)
@@ -676,7 +652,6 @@ function orchidCardHtml(card: BoardCard): string {
         </div>
         <div class="tf-orch-card__sub">
           ${projectBadge}
-          ${card.issueLink ? `<button class="tf-orch-issue" type="button" data-action="open-issue-url" data-url="${escapeHtml(card.issueLink.url)}" title="${escapeHtml(`${card.issueLink.issueKey} · ${card.issueLink.url}`)}">${escapeHtml(card.issueLink.issueKey)}</button>` : ''}
           <span class="tf-orch-clock tf-orch-clock--${clock.tone}">${escapeHtml(clock.text)}</span>
           ${participantAvatars(card)}
         </div>
@@ -1058,7 +1033,6 @@ function render(): void {
         modalOpen: Boolean(todoModal),
         drawerOpen: drawer.isOpen() || needsYouDrawer.isOpen(),
         watchdogDrawerOpen: watchdogDrawer.isOpen(),
-        issuesDrawerOpen: issuesDrawer.isOpen(),
       }),
     })
   ) {
@@ -1074,9 +1048,7 @@ function render(): void {
   renderTodoModal()
   drawer.refresh()
   watchdogDrawer.refresh()
-  issuesDrawer.refresh()
   needsYouDrawer.refresh()
-  githubIssuesButton.classList.toggle('is-active', issuesDrawer.isOpen())
 }
 
 /* ------------------------------------------------------------------ toast */
@@ -1118,7 +1090,7 @@ let lastBoardLocked = false
 /** One lock owner for every overlay: the todo modal and both drawers all write through this state. */
 function refreshBoardLock(): void {
   const locked = Boolean(
-    todoModal || drawer.isOpen() || needsYouDrawer.isOpen() || watchdogDrawer.isOpen() || issuesDrawer.isOpen(),
+    todoModal || drawer.isOpen() || needsYouDrawer.isOpen() || watchdogDrawer.isOpen(),
   )
   if (locked === lastBoardLocked) return
   lastBoardLocked = locked
@@ -1141,7 +1113,6 @@ function flushDeferredColumns(): void {
         modalOpen: Boolean(todoModal),
         drawerOpen: drawer.isOpen() || needsYouDrawer.isOpen(),
         watchdogDrawerOpen: watchdogDrawer.isOpen(),
-        issuesDrawerOpen: issuesDrawer.isOpen(),
       }),
     })
   ) {
@@ -2001,12 +1972,6 @@ document.addEventListener('click', (event) => {
       void saveOnboarding()
       return
     }
-    if (action === 'open-issue-url') {
-      const url = actionElement?.dataset.url
-      // Client-side second line of defence: only http/https URLs may ever be opened.
-      if (url && isSafeHttpUrl(url)) window.open(url, '_blank', 'noopener,noreferrer')
-      return
-    }
   }
 
   const card = target?.closest<HTMLElement>('.tf-card')
@@ -2172,25 +2137,13 @@ columns.addEventListener(
 
 refreshButton.addEventListener('click', () => void refreshNow())
 settingsButton.addEventListener('click', () => {
-  issuesDrawer.close()
   drawer.open('board')
 })
 watchdogPill.addEventListener('click', () => {
-  issuesDrawer.close()
   watchdogDrawer.open(watchdogPill)
 })
 orchestratorPill.addEventListener('click', () => {
-  issuesDrawer.close()
   drawer.open('board')
-})
-githubIssuesButton.addEventListener('click', () => {
-  if (issuesDrawer.isOpen()) {
-    issuesDrawer.close()
-    return
-  }
-  drawer.close()
-  watchdogDrawer.close()
-  issuesDrawer.open()
 })
 // The save button follows the orchestrator pick: it stays disabled until one is chosen, without
 // rebuilding the card (which would drop focus out of an in-progress orca path).

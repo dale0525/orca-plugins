@@ -21,8 +21,8 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
   }
 }
 
-test('the manifest is 0.12.0 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.12.0')
+test('the manifest is 0.13.0 and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, '0.13.0')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',
@@ -42,15 +42,6 @@ test('0.8.0 adds zero capabilities: the exact 0.6.0 capability set stays unchang
       'workspace:write',
     ],
   )
-})
-
-test('0.7.0 declares the two GitHub Issues repo settings (strings, empty defaults)', () => {
-  for (const key of ['githubIssueExtraRepos', 'githubIssueExcludedRepos']) {
-    const setting = manifest.contributes.settings.find((entry) => entry.key === key)
-    assert.ok(setting, `${key} is declared`)
-    assert.equal(setting?.type, 'string')
-    assert.equal(setting?.default, '')
-  }
 })
 
 test('the right-hand panel is gone: one full-width board, two commands', () => {

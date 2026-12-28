@@ -68,12 +68,8 @@ const ICON_PATHS = {
   play: '<path d="M7.5 5.2 18.5 12 7.5 18.8z"/>',
   'external-link':
     '<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18.5 14v4.6A1.4 1.4 0 0 1 17.1 20H5.4A1.4 1.4 0 0 1 4 18.6V6.9A1.4 1.4 0 0 1 5.4 5.5H10"/>',
-  github:
-    '<path d="M12 2.2a9.8 9.8 0 0 0-3.1 19.1c.5.1.7-.2.7-.5v-1.8c-2.7.6-3.3-.7-3.5-1.3-.1-.3-.6-1.3-1.1-1.5-.4-.2-.9-.7 0-.7.8 0 1.4.8 1.6 1.1.9 1.6 2.5 1.1 3.1.9.1-.7.4-1.1.7-1.4-2.4-.3-4.9-1.2-4.9-5.3 0-1.2.4-2.1 1.1-2.9-.1-.3-.5-1.4.1-2.9 0 0 .9-.3 3 1.1a8.3 8.3 0 0 1 4.4 0c2.1-1.4 3-1.1 3-1.1.6 1.5.2 2.6.1 2.9.7.8 1.1 1.7 1.1 2.9 0 4.1-2.5 5-4.9 5.3.4.3.7 1 .7 2v2.9c0 .3.2.6.7.5A9.8 9.8 0 0 0 12 2.2z"/>',
   copy:
     '<rect x="8.5" y="8.5" width="11" height="11" rx="1.8"/><path d="M15.5 8.5V6.3a1.8 1.8 0 0 0-1.8-1.8H5.8A1.8 1.8 0 0 0 4 6.3v7.9a1.8 1.8 0 0 0 1.8 1.8h2.7"/>',
-  link:
-    '<path d="M10.5 13.5a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 0 0-5.7-5.7l-1.3 1.3"/><path d="M13.5 10.5a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 0 0 5.7 5.7l1.3-1.3"/>',
   sun:
     '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.3 4.3l1.6 1.6M18.1 18.1l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.3 19.7l1.6-1.6M18.1 5.9l1.6-1.6"/>',
   moon: '<path d="M20.2 14.2A8.4 8.4 0 0 1 9.8 3.8a8.4 8.4 0 1 0 10.4 10.4z"/>',
@@ -111,21 +107,6 @@ function esc(value) {
         return '&#39;'
     }
   })
-}
-
-function safeHttpUrl(value) {
-  const url = String(value ?? '').trim()
-  return /^https?:\/\//i.test(url) ? url : ''
-}
-
-function issueChipHtml(issueLink) {
-  if (!issueLink || typeof issueLink !== 'object') return ''
-  const label = `${icon('link', 12)}<span>${esc(issueLink.issueKey || '')}</span>`
-  const href = safeHttpUrl(issueLink.url)
-  if (href) {
-    return `<a class="issue-chip" href="${esc(href)}" target="_blank" rel="noreferrer">${label}</a>`
-  }
-  return `<span class="issue-chip issue-chip--unsafe">${label}</span>`
 }
 
 function $(selector, root = document) {
@@ -204,24 +185,6 @@ const state = {
   retryingCards: new Set(),
   archivingCards: new Set(),
   detail: null,
-  issues: {
-    open: false,
-    loading: false,
-    loaded: false,
-    repos: [],
-    discovered: [],
-    issues: [],
-    error: null,
-    errors: [],
-    selectedRepo: 'all',
-    query: '',
-    selectedLabel: '',
-    busyIssueKey: null,
-    targetBotByIssue: {},
-    notice: null,
-    fetchedAt: 0,
-    seq: 0,
-  },
   watchdog: {
     open: false,
     loading: false,
@@ -258,19 +221,6 @@ function relativeTime(ts) {
   if (minutes < 60) return `${minutes} 分钟前`
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours} 小时前`
-  return `${Math.floor(hours / 24)} 天前`
-}
-
-function formatIssueTime(updatedAt) {
-  const stamp = Date.parse(updatedAt || '')
-  if (!Number.isFinite(stamp) || stamp <= 0) return '—'
-  const diff = Math.max(0, Date.now() - stamp)
-  const minutes = Math.floor(diff / 60000)
-  if (minutes < 1) return '刚刚'
-  if (minutes < 60) return `${minutes} 分钟前`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours} 小时前`
-  if (hours < 48) return '昨天'
   return `${Math.floor(hours / 24)} 天前`
 }
 
@@ -840,7 +790,6 @@ function isWriteAction(action) {
     action === 'unarchive-card' ||
     action === 'submit-decision' ||
     action === 'retry-decision' ||
-    action === 'dispatch-issue' ||
     action === 'watchdog-rescan' ||
     action === 'watchdog-delegate' ||
     action === 'watchdog-act' ||
@@ -1233,7 +1182,6 @@ function renderHeader() {
       <span class="orchestrator-pill" title="${esc(orchestratorName() || '编排助手')}"><span class="dot dot--sm dot-confirm"></span><span>${esc(orchestratorName() || '编排助手')}</span></span>
     </div>
     <div class="header-actions">
-      <button class="icon-btn" type="button" data-action="open-issues" aria-label="GitHub Issues" title="GitHub Issues">${icon('github', 18)}</button>
       <button class="icon-btn wd-entry${wdEntry.tone !== 'idle' ? ` wd-entry--${wdEntry.tone}` : ''}" type="button" data-action="open-watchdog" aria-label="系统巡检" title="系统巡检">${icon('monitor-heart', 18)}<span class="wd-entry__badge${wdEntry.badge === 0 ? ' is-zero' : ''}">${wdEntry.badge}</span></button>
       <button class="icon-btn" type="button" data-action="theme" aria-label="切换主题（当前${esc(themeName)}）" title="主题：${esc(themeName)}">${icon(themeIcon, 18)}</button>
       <button class="icon-btn" type="button" data-action="refresh" aria-label="刷新看板" title="刷新看板">${icon('refresh', 18, state.refreshing ? 'tf-spin' : '')}</button>
@@ -1453,7 +1401,6 @@ function renderBoardCard(card) {
     <h2 class="card__title">${esc(card.title)} ${card.archived ? '<span class="status-chip">已归档</span>' : ''}</h2>
     <div class="card__meta">
       ${project ? `<span class="project-chip" title="${esc((card.projects || []).join(', '))}">${esc(project)}${esc(projectMore)}</span>` : ''}
-      ${issueChipHtml(card.issueLink)}
       ${time ? `<span class="card__time${lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(time)}</span>` : ''}
     </div>
     ${branchesHtml}
@@ -2097,7 +2044,6 @@ function renderDetailMain({ preserveScroll = true } = {}) {
 
   const metaHtml = `<div class="card__meta">
     ${project ? `<span class="project-chip" title="${esc((card.projects || []).join(', '))}">${esc(project)}</span>` : ''}
-    ${issueChipHtml(card.issueLink)}
     ${card.lane === 'done' && card.archived ? '<span class="status-chip">已归档</span>' : ''}
     <span class="card__time${card.lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(waitLabel(card))}</span>
   </div>`
@@ -2372,217 +2318,11 @@ function renderWorkerView() {
 function renderDrawer() {
   const root = document.getElementById('drawer-root')
   if (!root) return
-  if (state.issues.open) {
-    renderIssuesDrawerShell(root)
-    return
-  }
   if (state.watchdog.open) {
     renderWatchdogDrawer(root)
     return
   }
   root.innerHTML = ''
-}
-
-function collectIssueLabels(rows) {
-  const seen = new Set()
-  const labels = []
-  for (const row of rows || []) {
-    for (const label of row.labels || []) {
-      const value = String(label || '').trim()
-      if (!value || seen.has(value)) continue
-      seen.add(value)
-      labels.push(value)
-      if (labels.length >= 8) return labels
-    }
-  }
-  return labels
-}
-
-function filteredIssues() {
-  const issues = state.issues
-  const needle = issues.query.trim().toLowerCase()
-  const label = issues.selectedLabel.trim()
-  const repo = issues.selectedRepo
-  return (issues.issues || []).filter((row) => {
-    if (repo && repo !== 'all' && String(row.repo || '').toLowerCase() !== repo.toLowerCase()) return false
-    if (label && !(row.labels || []).some((entry) => entry === label)) return false
-    if (needle) {
-      const haystack = `${row.repo}#${row.number} ${row.title} ${row.author} ${(row.labels || []).join(' ')}`.toLowerCase()
-      if (!haystack.includes(needle)) return false
-    }
-    return true
-  })
-}
-
-function issueLabelTone(label) {
-  const value = String(label || '').trim().toLowerCase()
-  if (value === 'bug' || value === 'critical' || value === 'security') return 'danger'
-  if (value === 'ready-for-agent' || value === 'ready' || value.startsWith('priority')) return 'accent'
-  return 'neutral'
-}
-
-function botSelectOptions(selected) {
-  const orchestrator = orchestratorName().toLowerCase()
-  const bots = (state.snapshot && state.snapshot.bots) || []
-  const options = ['<option value="">指定首轮 Bot（自动路由）</option>']
-  for (const bot of bots) {
-    if (!bot || !bot.name) continue
-    if (String(bot.id || '').toLowerCase() === orchestrator || String(bot.name || '').toLowerCase() === orchestrator) continue
-    options.push(`<option value="${esc(bot.name)}"${bot.name === selected ? ' selected' : ''}>${esc(bot.name)}</option>`)
-  }
-  return options.join('')
-}
-
-function renderIssuesDrawerShell(root) {
-  const issues = state.issues
-  const signature = `issues:${issues.loaded ? '1' : '0'}:${issues.repos.join(',')}`
-  if (root.dataset.signature === signature && root.querySelector('.issues-drawer')) {
-    renderIssuesRepoSelect()
-    renderIssuesTags()
-    renderIssuesList()
-    return
-  }
-  root.dataset.signature = signature
-  root.innerHTML = `<div class="drawer-backdrop" data-role="issues-backdrop">
-    <section class="drawer issues-drawer" role="dialog" aria-modal="true" aria-labelledby="issues-title" tabindex="-1">
-      <header class="drawer-head">
-        <div class="drawer-title-row"><h2 id="issues-title">GitHub Issues</h2><span class="count-chip" id="issues-count">0</span></div>
-        <div class="drawer-head-actions">
-          <button class="icon-btn" type="button" data-action="issues-refresh" aria-label="刷新 Issues" title="刷新 Issues">${icon('refresh', 16)}</button>
-          <button class="icon-btn" type="button" data-action="issues-close" aria-label="关闭" title="关闭">${icon('close', 18)}</button>
-        </div>
-      </header>
-      <div class="issues-filters">
-        <div class="issues-filter-row">
-          <div class="select-wrap"><select id="issues-repo" data-role="issues-repo" aria-label="按仓库筛选"></select>${icon('chevron-down', 13, 'select-chevron')}</div>
-          <div class="search-wrap">${icon('search', 14, 'search-icon')}<input id="issues-search" data-role="issues-search" type="search" placeholder="搜索 Issue 标题或编号…" aria-label="搜索 Issue 标题或编号" autocomplete="off" value="${esc(issues.query)}"></div>
-        </div>
-        <div class="issues-tags" id="issues-tags"></div>
-      </div>
-      <div class="drawer-body tf-scroll">
-        <div id="issues-banner"></div>
-        <div id="issues-list" class="issues-list"></div>
-      </div>
-    </section>
-  </div>`
-  renderIssuesRepoSelect()
-  renderIssuesTags()
-  renderIssuesList()
-  const panel = root.querySelector('.issues-drawer')
-  if (panel) panel.focus()
-}
-
-function renderIssuesRepoSelect() {
-  const select = document.getElementById('issues-repo')
-  if (!select) return
-  const issues = state.issues
-  const repos = Array.isArray(issues.repos) ? issues.repos : []
-  select.innerHTML = [
-    `<option value="all"${issues.selectedRepo === 'all' ? ' selected' : ''}>全部仓库</option>`,
-    ...repos.map((repo) => `<option value="${esc(repo)}"${issues.selectedRepo.toLowerCase() === repo.toLowerCase() ? ' selected' : ''}>${esc(repo)}</option>`),
-  ].join('')
-  select.value =
-    issues.selectedRepo === 'all'
-      ? 'all'
-      : (repos.find((repo) => repo.toLowerCase() === issues.selectedRepo.toLowerCase()) || 'all')
-}
-
-function renderIssuesTags() {
-  const bar = document.getElementById('issues-tags')
-  if (!bar) return
-  const labels = collectIssueLabels(state.issues.issues)
-  if (state.issues.selectedLabel && !labels.includes(state.issues.selectedLabel)) state.issues.selectedLabel = ''
-  const pill = (value, text) => {
-    const active = value === state.issues.selectedLabel
-    return `<button class="issue-tag${active ? ' is-active' : ''}" type="button" data-action="issues-tag" data-label="${esc(value)}" aria-pressed="${active ? 'true' : 'false'}">${esc(text)}</button>`
-  }
-  bar.innerHTML = [pill('', '全部'), ...labels.map((label) => pill(label, label))].join('')
-}
-
-function renderIssuesBanner() {
-  const slot = document.getElementById('issues-banner')
-  if (!slot) return
-  const issues = state.issues
-  if (issues.notice) {
-    slot.innerHTML = `<div class="issue-banner is-info" role="status">${icon('warning', 14)}<span>${esc(issues.notice)}</span></div>`
-    return
-  }
-  const orchestrator = orchestratorName()
-  if (orchestrator) {
-    slot.innerHTML = ''
-    return
-  }
-  if (issues.issues.length > 0 || issues.repos.length > 0) {
-    slot.innerHTML = `<div class="issue-banner" role="status">${icon('warning', 14)}<span>尚未配置编排 Bot，派单按钮已禁用；请先在电脑端设置中选择编排 Bot。</span></div>`
-    return
-  }
-  slot.innerHTML = ''
-}
-
-function renderIssuesList() {
-  const list = document.getElementById('issues-list')
-  if (!list) return
-  const issues = state.issues
-  const countEl = document.getElementById('issues-count')
-  const rows = filteredIssues()
-  if (countEl) countEl.textContent = String(rows.length)
-  renderIssuesBanner()
-  if (issues.loading && !issues.loaded) {
-    list.innerHTML = `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在拉取开放 Issue…</div>`
-    return
-  }
-  if (issues.repos.length === 0) {
-    const discovered = issues.discovered.length > 0
-    list.innerHTML = `<div class="state-panel">
-      <span class="state-panel__icon">${icon('github', 20)}</span>
-      <h2 class="state-panel__title">${discovered ? '已排除全部 GitHub 仓库' : '未发现已注册的 GitHub 仓库'}</h2>
-      <p class="state-panel__hint">${discovered ? '请在电脑端设置中勾选至少一个仓库，或手动追加 owner/repo 后重试。' : '请在电脑端 Orca 设置中注册 GitHub 仓库，或手动追加 owner/repo 后重试。'}</p>
-      <button class="btn secondary" type="button" data-action="issues-refresh">${icon('refresh', 14)} 刷新</button>
-    </div>`
-    return
-  }
-  if (rows.length === 0) {
-    if (issues.error) {
-      list.innerHTML = `<div class="state-panel">
-        <span class="state-panel__icon">${icon('warning', 20)}</span>
-        <h2 class="state-panel__title">无法拉取 Issue</h2>
-        <p class="state-panel__hint">${esc(issues.error.message || '拉取 Issue 失败')}</p>
-        <button class="btn primary" type="button" data-action="issues-retry">重试</button>
-      </div>`
-      return
-    }
-    const filtered = issues.query.trim().length > 0 || issues.selectedLabel.length > 0 || issues.selectedRepo !== 'all'
-    list.innerHTML = `<div class="state-panel">
-      <span class="state-panel__icon">${icon('github', 20)}</span>
-      <h2 class="state-panel__title">${filtered ? '没有符合条件的开放 Issue' : '当前没有开放 Issue'}</h2>
-      <p class="state-panel__hint">${filtered ? '试试清空搜索词、切回「全部」仓库或「全部」标签。' : '可点击右上角刷新重新拉取。'}</p>
-      ${filtered ? '' : '<button class="btn secondary" type="button" data-action="issues-refresh">刷新</button>'}
-    </div>`
-    return
-  }
-  const orchestrator = orchestratorName()
-  list.innerHTML = rows
-    .map((row) => {
-      const busy = issues.busyIssueKey === row.issueKey
-      const labelsHtml = (row.labels || [])
-        .map((label) => `<span class="issue-label issue-label--${issueLabelTone(label)}">${esc(label)}</span>`)
-        .join('')
-      const external = row.authorRelation === 'external' ? '<span class="external-badge">外部提出</span>' : ''
-      const footer = row.linked
-        ? `<button class="btn secondary" type="button" data-action="open-issue-chat" data-chat-id="${esc(row.linked.chatId)}" data-issue-key="${esc(row.issueKey)}"><span class="dot dot--sm dot-working"></span><span>处理中 · 前往对话</span></button>`
-        : `<div class="issue-actions">
-            <div class="select-wrap"><select data-role="issue-bot" data-issue-key="${esc(row.issueKey)}" aria-label="指定首轮 Bot">${botSelectOptions(issues.targetBotByIssue[row.issueKey] || '')}</select>${icon('chevron-down', 12, 'select-chevron')}</div>
-            <button class="btn primary" type="button" data-action="dispatch-issue" data-write="1" data-issue-key="${esc(row.issueKey)}"${orchestrator ? '' : ' disabled'}${writeDisabled()}${busy ? ' disabled' : ''}>${busy ? '派单中…' : `交给 ${esc(orchestrator || '编排 Bot')} 处理`}</button>
-          </div>`
-      return `<article class="issue-card" data-issue-key="${esc(row.issueKey)}">
-        <div class="issue-top"><span class="issue-number">#${esc(row.number)}</span><span class="issue-repo">${esc(row.repo)}</span>${external}</div>
-        <h3 class="issue-title">${esc(row.title)}</h3>
-        ${labelsHtml ? `<div class="issue-labels">${labelsHtml}</div>` : ''}
-        <div class="issue-meta">@${esc(row.author || 'unknown')} · ${esc(formatIssueTime(row.updatedAt))}</div>
-        <div class="issue-foot">${footer}</div>
-      </article>`
-    })
-    .join('')
 }
 
 const WATCHDOG_GROUPS = [
@@ -2903,7 +2643,6 @@ function openDetailByChat(chatId) {
 }
 
 async function openIssueChat(chatId) {
-  closeIssues()
   if (openDetailByChat(chatId)) return
   await refreshSnapshot({ silent: true })
   if (openDetailByChat(chatId)) return
@@ -3819,141 +3558,9 @@ async function archiveCard(cardId, archived) {
   }
 }
 
-/* ------------------------------------------------------------------ actions: issues */
-
-function openIssues() {
-  closeWatchdog()
-  const issues = state.issues
-  issues.open = true
-  issues.loading = false
-  issues.loaded = false
-  issues.issues = []
-  issues.error = null
-  issues.errors = []
-  issues.notice = null
-  issues.selectedRepo = 'all'
-  issues.selectedLabel = ''
-  issues.query = ''
-  issues.busyIssueKey = null
-  issues.targetBotByIssue = {}
-  const root = document.getElementById('drawer-root')
-  if (root) root.dataset.signature = ''
-  renderDrawer()
-  void loadIssues(false)
-}
-
-function closeIssues() {
-  if (!state.issues.open) return
-  state.issues.open = false
-  state.issues.seq += 1
-  const root = document.getElementById('drawer-root')
-  if (root) root.dataset.signature = ''
-  renderDrawer()
-}
-
-async function loadIssues(refresh = false) {
-  if (!state.issues.open) return
-  const issues = state.issues
-  const seq = ++issues.seq
-  issues.loading = true
-  issues.notice = null
-  renderIssuesList()
-  try {
-    const params = new URLSearchParams()
-    if (refresh) params.set('refresh', '1')
-    params.set('limit', '50')
-    const data = await api(`/api/issues?${params.toString()}`, { timeout: 15000 })
-    if (seq !== issues.seq || !issues.open) return
-    issues.loading = false
-    issues.loaded = true
-    issues.repos = Array.isArray(data.repos) ? data.repos : []
-    issues.discovered = Array.isArray(data.discovered) ? data.discovered : []
-    issues.issues = Array.isArray(data.issues) ? data.issues : []
-    issues.error = data.error || null
-    issues.errors = Array.isArray(data.errors) ? data.errors : []
-    issues.fetchedAt = data.fetchedAt || Date.now()
-    if (
-      issues.selectedRepo !== 'all' &&
-      !issues.repos.some((repo) => repo.toLowerCase() === issues.selectedRepo.toLowerCase())
-    ) {
-      issues.selectedRepo = 'all'
-    }
-    const root = document.getElementById('drawer-root')
-    if (root) root.dataset.signature = ''
-    renderDrawer()
-  } catch (error) {
-    if (seq !== issues.seq || !issues.open) return
-    issues.loading = false
-    issues.loaded = true
-    issues.error = { kind: 'unknown', message: `拉取 GitHub Issue 失败：${error.message}`, retryable: true }
-    renderIssuesList()
-    if (error.status === 0) noteFailure()
-  }
-}
-
-async function dispatchIssue(issueKey) {
-  if (state.disconnected) {
-    showToast('与电脑 Orca 连接中断，正在重连…')
-    return
-  }
-  const issues = state.issues
-  if (issues.busyIssueKey) return
-  const row = issues.issues.find((entry) => entry.issueKey === issueKey)
-  if (!row) return
-  const orchestrator = orchestratorName()
-  if (!orchestrator) {
-    showToast('请先在电脑端设置中配置编排 Bot')
-    return
-  }
-  const targetBot = issues.targetBotByIssue[issueKey] || ''
-  issues.busyIssueKey = issueKey
-  issues.notice = null
-  renderIssuesList()
-  try {
-    const answer = await api('/api/issues/dispatch', {
-      method: 'POST',
-      body: { repo: row.repo, number: row.number, ...(targetBot ? { targetBot } : {}) },
-      timeout: 45000,
-    })
-    noteSuccess()
-    issues.busyIssueKey = null
-    if (answer && answer.ok) {
-      const chatId = answer.newChatId || ''
-      if (chatId) row.linked = { chatId, bot: orchestrator }
-      renderIssuesList()
-      await refreshSnapshot({ silent: true })
-      const message = answer.alreadyLinked ? '该 Issue 已有处理中的编排会话' : answer.message || '已创建编排会话'
-      if (chatId) {
-        showToast(message, {
-          label: '查看详情',
-          onClick: () => {
-            closeIssues()
-            if (!openDetailByChat(chatId)) showToast('已创建编排会话，请稍后在看板查看')
-          },
-        }, 7000)
-      } else {
-        showToast(message)
-      }
-    } else {
-      const message = (answer && answer.message) || '派单失败'
-      issues.notice = message
-      renderIssuesList()
-      showToast(message)
-    }
-  } catch (error) {
-    issues.busyIssueKey = null
-    if (error.status === 0) noteFailure()
-    const message = `派单失败：${error.message}`
-    issues.notice = message
-    renderIssuesList()
-    showToast(message)
-  }
-}
-
 /* ------------------------------------------------------------------ actions: watchdog */
 
 function openWatchdog(options) {
-  closeIssues()
   const wd = state.watchdog
   wd.open = true
   wd.error = null
@@ -4076,14 +3683,13 @@ function handleClick(event) {
   if (!(target instanceof Element)) return
   if (target.closest('a')) return
 
-  const backdrop = target.closest('[data-role="modal-backdrop"], [data-role="issues-backdrop"], [data-role="watchdog-backdrop"]')
+  const backdrop = target.closest('[data-role="modal-backdrop"], [data-role="watchdog-backdrop"]')
   if (backdrop && event.target === backdrop) {
     if (backdrop.dataset.role === 'modal-backdrop') {
       // The create/edit todo modal never closes on a backdrop click; other modal types still close.
       if (state.modal && state.modal.type === 'todo') return
       closeModal()
-    } else if (backdrop.dataset.role === 'issues-backdrop') closeIssues()
-    else closeWatchdog()
+    } else closeWatchdog()
     return
   }
 
@@ -4269,30 +3875,6 @@ function handleClick(event) {
     case 'unarchive-card':
       void archiveCard(actionEl.dataset.cardId, false)
       return
-    case 'open-issues':
-      openIssues()
-      return
-    case 'issues-close':
-      closeIssues()
-      return
-    case 'issues-refresh':
-    case 'issues-retry':
-      void loadIssues(true)
-      return
-    case 'issues-tag': {
-      state.issues.selectedLabel = actionEl.dataset.label || ''
-      renderIssuesTags()
-      renderIssuesList()
-      return
-    }
-    case 'dispatch-issue':
-      void dispatchIssue(actionEl.dataset.issueKey)
-      return
-    case 'open-issue-chat': {
-      const chatId = actionEl.dataset.chatId
-      if (chatId) void openIssueChat(chatId)
-      return
-    }
     case 'open-watchdog':
       openWatchdog()
       return
@@ -4408,18 +3990,6 @@ function handleClick(event) {
 function handleChange(event) {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
-  if (target.dataset.role === 'issues-repo' && target instanceof HTMLSelectElement) {
-    state.issues.selectedRepo = target.value || 'all'
-    state.issues.selectedLabel = ''
-    renderIssuesTags()
-    renderIssuesList()
-    return
-  }
-  if (target.dataset.role === 'issue-bot' && target instanceof HTMLSelectElement) {
-    const key = target.dataset.issueKey || ''
-    state.issues.targetBotByIssue = { ...state.issues.targetBotByIssue, [key]: target.value }
-    return
-  }
   if (target.dataset.modalField && state.modal && state.modal.type === 'todo') {
     const field = target.dataset.modalField
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
@@ -4431,11 +4001,6 @@ function handleChange(event) {
 function handleInput(event) {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
-  if (target.dataset.role === 'issues-search' && target instanceof HTMLInputElement) {
-    state.issues.query = target.value
-    renderIssuesList()
-    return
-  }
   if (target.dataset.role === 'decision-note' && target instanceof HTMLInputElement) {
     const formKey = typeof target.dataset.formKey === 'string' ? target.dataset.formKey : ''
     if (formKey && state.detail && state.detail.decision) state.detail.decision.noteByItem[formKey] = target.value
@@ -4499,11 +4064,6 @@ function handleKeydown(event) {
     closeModal()
     return
   }
-  if (state.issues.open) {
-    event.preventDefault()
-    closeIssues()
-    return
-  }
   if (state.watchdog.open) {
     event.preventDefault()
     closeWatchdog()
@@ -4539,8 +4099,6 @@ function handleInitialOpen() {
   if (!open) return
   if (open === 'todo') {
     openTodoModal('create')
-  } else if (open === 'issues') {
-    openIssues()
   } else if (open === 'watchdog') {
     openWatchdog()
   } else if (open === 'decision') {

@@ -3,7 +3,7 @@
 // blanks the board. Writes go through `execFile` argument arrays only — never a shell string — and
 // multi-line bodies travel through a temporary file passed with `--body-file`.
 import { execFile as execFileCallback } from 'node:child_process'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -203,7 +203,15 @@ export function planSpawn(file: string, args: string[], context: SpawnContext = 
   if (platform !== 'win32' || !isBatchShim(file)) {
     return { ok: true, file, args }
   }
-  const exists = context.exists ?? ((path: string) => existsSync(path))
+  const exists =
+    context.exists ??
+    ((path: string) => {
+      try {
+        return statSync(path).isFile()
+      } catch {
+        return false
+      }
+    })
   // A native `.exe` beside the shim is always safer and faster: run it directly, no shell at all.
   const exe = file.replace(/\.(cmd|bat)$/i, '.exe')
   if (exists(exe)) return { ok: true, file: exe, args }
@@ -264,8 +272,8 @@ export function createExecFile(
           // own message is the only evidence, and losing it would turn「找不到 orca」into「退出码 1」.
           const detail = (stderr ?? '').trim().length > 0 ? (stderr ?? '') : error ? String((error as Error).message ?? '') : ''
           // A killed child is the only evidence execFile gives for its own timeout; keep the flag so
-          // callers (GitHub Issues) can classify a timeout apart from a generic exit-1 failure. A
-          // maxBuffer overflow also kills the child, but that is not a timeout.
+          // callers can classify a timeout apart from a generic exit-1 failure. A maxBuffer overflow
+          // also kills the child, but that is not a timeout.
           const errorCode = error && (error as { code?: unknown }).code
           const timedOut = Boolean(
             error &&
@@ -287,7 +295,22 @@ export type ResolveOrcaBinaryOptions = {
   platform?: NodeJS.Platform
   /** Injected so a test can prove the platform probe without those files existing. */
   exists?: (path: string) => boolean
+  /** Injected executable check for a path-like `ORCA_CLI_COMMAND` (defaults to a real fs check). */
+  isExecutable?: (path: string) => boolean
+  /** Where a rejected `ORCA_CLI_COMMAND` safely reports its fallback (defaults to console.warn). */
+  warn?: (message: string) => void
   home?: string
+}
+
+/** Whether `path` is an existing regular file we are allowed to execute on this platform. */
+function defaultIsExecutable(path: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!statSync(path).isFile()) return false
+    if (platform !== 'win32') accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -302,13 +325,114 @@ export function resolveOrcaBinary(options: ResolveOrcaBinaryOptions = {}): strin
   const explicit = options.orcaCli?.trim()
   if (explicit) return explicit
   const env = options.env ?? process.env
-  const fromEnv = env.ORCA_CLI_COMMAND?.trim()
-  if (fromEnv) return fromEnv
   const platform = options.platform ?? process.platform
+  const warn = options.warn ?? ((message: string) => console.warn(message))
+  const envValue = env.ORCA_CLI_COMMAND
+  const fromEnvProvided = typeof envValue === 'string'
+  const fromEnv = fromEnvProvided ? envValue.trim() : undefined
+  const isWindows = platform === 'win32'
+  const rejected = new Set<string>()
+  const pathKey = (value: string): string => (isWindows ? value.toLowerCase() : value)
+  const markRejected = (value: string): void => {
+    rejected.add(pathKey(value))
+    try {
+      rejected.add(pathKey(resolve(value)))
+    } catch {
+      // A malformed path is still recorded by its original spelling above.
+    }
+    try {
+      rejected.add(pathKey(realpathSync(value)))
+    } catch {
+      // A nonexistent path has no realpath alias.
+    }
+  }
+  const isRejected = (candidate: string): boolean => {
+    const variants = [candidate]
+    try {
+      variants.push(resolve(candidate))
+    } catch {
+      // Keep the original spelling when it cannot be resolved.
+    }
+    try {
+      variants.push(realpathSync(candidate))
+    } catch {
+      // A nonexistent candidate has no realpath alias.
+    }
+    return variants.some((variant) => rejected.has(pathKey(variant)))
+  }
+  const checkExecutable = (candidate: string): boolean => {
+    try {
+      if (options.isExecutable) return options.isExecutable(candidate)
+      if (options.exists) return options.exists(candidate)
+      return defaultIsExecutable(candidate, platform)
+    } catch {
+      return false
+    }
+  }
+  /** A PATH candidate: Windows always requires a regular file when no executable seam is injected. */
+  const checkBareCandidate = (candidate: string): boolean => {
+    try {
+      if (options.isExecutable) return options.isExecutable(candidate)
+      if (platform === 'win32') return defaultIsExecutable(candidate, platform)
+      if (options.exists) return options.exists(candidate)
+      return defaultIsExecutable(candidate, platform)
+    } catch {
+      return false
+    }
+  }
+  /** Resolve a bare command name through PATH; on Windows return the actual file path hit. */
+  const bareCommandPath = (name: string): string | null => {
+    if (typeof env.PATH !== 'string') return null
+    const dirs = env.PATH.split(isWindows ? ';' : ':')
+      .map((dir) => dir.trim())
+      .filter((dir) => dir.length > 0)
+    const supportedWindowsExt = new Set(['.exe', '.cmd', '.bat', '.com'])
+    let extensions: string[]
+    if (isWindows) {
+      const explicitExtension = /\.[^\\/]+$/.exec(name)?.[0]
+      if (explicitExtension) {
+        if (!supportedWindowsExt.has(explicitExtension.toLowerCase())) return null
+        extensions = ['']
+      } else {
+        extensions = (env.PATHEXT?.trim() || '.EXE;.CMD;.BAT;.COM')
+          .split(';')
+          .map((ext) => ext.trim())
+          .filter((ext) => ext.length > 0)
+          .filter((ext) => supportedWindowsExt.has((ext.startsWith('.') ? ext : `.${ext}`).toLowerCase()))
+          .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`))
+      }
+    } else {
+      extensions = ['']
+    }
+    for (const dir of dirs) {
+      for (const extension of extensions) {
+        const candidate = join(dir, `${name}${extension}`)
+        if (checkBareCandidate(candidate)) return isWindows ? candidate : name
+      }
+    }
+    return null
+  }
+  if (fromEnvProvided && !fromEnv) {
+    // Explicitly blank (not merely unset) is worth one safe warning before the normal fallback.
+    warn('task-flow: ORCA_CLI_COMMAND 为空，已回退到已知安装位置或 PATH')
+  } else if (fromEnv) {
+    if (!/[\\/]/.test(fromEnv)) {
+      const hit = bareCommandPath(fromEnv)
+      if (hit) return hit
+      warn('task-flow: ORCA_CLI_COMMAND 在 PATH 上找不到可执行文件，已回退到已知安装位置或 PATH')
+    } else {
+      if (checkExecutable(fromEnv)) return fromEnv
+      markRejected(fromEnv)
+      warn('task-flow: ORCA_CLI_COMMAND 不是可执行文件，已回退到已知安装位置或 PATH')
+    }
+  }
   const exists = options.exists ?? ((path: string) => existsSync(path))
   const home = options.home?.trim() || env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
   for (const candidate of knownInstallPaths(platform, env, home)) {
-    if (exists(candidate)) return candidate
+    if (isRejected(candidate)) continue
+    // Once ORCA_CLI_COMMAND was explicitly set and rejected, known paths must pass the same
+    // exists-and-executable check: a mere exists() would let the rejected binary win again.
+    if (fromEnvProvided ? checkExecutable(candidate) : exists(candidate)) return candidate
   }
   // Nothing on disk: fall back to PATH. On Windows the bare name is resolved through PATHEXT,
   // where `.EXE` is tried before `.CMD`, but say `orca.exe` outright so the common case never even
@@ -569,6 +693,7 @@ export type OrcaCliOptions = {
   /** Injected so a test can prove the platform probe on any machine. */
   platform?: NodeJS.Platform
   exists?: (path: string) => boolean
+  isExecutable?: (path: string) => boolean
   /**
    * Person-facing warnings (sanitised, safe to surface to the board). Must NEVER carry raw stderr, a
    * binary path or `Command failed`.
@@ -1051,6 +1176,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     env: options.env,
     platform: options.platform,
     exists: options.exists,
+    isExecutable: options.isExecutable,
+    warn: options.onLog ?? ((message) => console.warn(message)),
   })
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const warn = options.onWarning ?? (() => {})

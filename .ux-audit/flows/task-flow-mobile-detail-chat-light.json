@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-detail-chat-light",
-  "description": "手机网页版卡片详情与对话（亮色 390×844）：1:N 下游列表（3 个下游 Bot）、最近对话、工具折叠胶囊展开、发送追问成功与自动刷新助手回复、[图片] 占位符、已关闭会话只读提示与输入框/发送按钮禁用态记录；非法 javascript: issueLink 降级为不可点击 span。运行于 preview（/mobile/）。",
+  "description": "手机网页版卡片详情与对话（亮色 390×844）：1:N 下游列表（3 个下游 Bot）、最近对话、工具折叠胶囊展开、发送追问成功与自动刷新助手回复、[图片] 占位符、已关闭会话只读提示与输入框/发送按钮禁用态记录。运行于 preview（/mobile/）。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -259,60 +259,6 @@
       "expect": {
         "text": "已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。"
       },
-      "screenshot": "none"
-    },
-    {
-      "name": "打开非法协议 issueLink 场景",
-      "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=unsafe-issue-link&lane=needs_confirm&open=detail",
-      "screenshot": "none",
-      "expect": {
-        "visible": ".detail-scroll"
-      }
-    },
-    {
-      "name": "等待非法协议详情加载",
-      "action": "wait",
-      "ms": 500,
-      "screenshot": "none"
-    },
-    {
-      "name": "非法 issueLink 渲染为不可点击 span",
-      "action": "assert",
-      "expect": {
-        "visible": "span.issue-chip--unsafe:not([href])"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "非法 issueLink 仍显示 issueKey 文本",
-      "action": "assert",
-      "expect": {
-        "text": "acme/webapp#999"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "记录非法 issueLink span 属性",
-      "action": "read",
-      "target": "span.issue-chip--unsafe",
-      "screenshot": "none"
-    },
-    {
-      "name": "非法协议详情截图",
-      "action": "assert",
-      "expect": {
-        "visible": ".issue-chip--unsafe"
-      },
-      "screenshot": "viewport"
-    },
-    {
-      "name": "非法协议场景无横向溢出/无 console 报错",
-      "action": "assert",
-      "probe": [
-        "overflow",
-        "console"
-      ],
       "screenshot": "none"
     },
     {

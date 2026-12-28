@@ -939,8 +939,6 @@
     watchdogAutoDelegate: true,
     watchdogStaleHours: 4,
     closeOrchestratorOnReclaim: true,
-    githubIssueExtraRepos: '',
-    githubIssueExcludedRepos: '',
     enableMobileWeb: false,
     mobileWebPort: 41744,
   }
@@ -948,9 +946,6 @@
   if (scenario === 'no-orchestrator') {
     settings.orchestratorBot = ''
     settings.closeoutBot = ''
-  }
-  if (scenario === 'issues-no-orchestrator') {
-    settings.orchestratorBot = ''
   }
 
   /* ---- 0.8.0 mobile web board fixtures ------------------------------------ */
@@ -1014,110 +1009,7 @@
   }
   const mobileWeb = mobileWebFixture()
 
-  /* ---- 0.7.0 view E (GitHub Issues) + view F (Agent CLI manager) preview fixtures ---- */
-  const githubDiscoveredRepos = ['acme/webapp', 'acme/cli-core']
-  const mockIssueLinks = []
-  function issue(entry) {
-    return {
-      repo: 'acme/webapp',
-      number: 100,
-      title: '示例 Issue',
-      author: 'maintainer',
-      labels: [],
-      updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
-      url: `https://github.com/${entry.repo || 'acme/webapp'}/issues/${entry.number || 100}`,
-      issueKey: `${entry.repo || 'acme/webapp'}#${entry.number || 100}`,
-      authorRelation: 'owner',
-      ...entry,
-    }
-  }
-  const defaultIssues = [
-    issue({
-      repo: 'acme/webapp',
-      number: 142,
-      title: '支持多仓库 Issue 列表按标签过滤并自动去重关联会话',
-      author: 'maintainer',
-      labels: ['ready-for-agent', 'enhancement'],
-      updatedAt: new Date(NOW - 18 * MINUTE).toISOString(),
-    }),
-    issue({
-      repo: 'acme/cli-core',
-      number: 139,
-      title: 'Windows 终端下执行增量构建时路径分隔符解析异常',
-      author: 'contributor',
-      labels: ['bug'],
-      updatedAt: new Date(NOW - 2 * HOUR).toISOString(),
-      authorRelation: 'external',
-    }),
-    issue({
-      repo: 'acme/webapp',
-      number: 136,
-      title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
-      author: 'maintainer',
-      labels: ['spec'],
-      updatedAt: new Date(NOW - 26 * HOUR).toISOString(),
-    }),
-    issue({
-      repo: 'acme/webapp',
-      number: 131,
-      title: '补充 CLI 鉴权失败时的错误码映射文档',
-      author: 'maintainer',
-      labels: ['ready-for-agent'],
-      updatedAt: new Date(NOW - 3 * HOUR).toISOString(),
-    }),
-  ]
-  const mockIssueState = {
-    issues: defaultIssues.map((row) => ({ ...row })),
-    error: null,
-    repos: [...githubDiscoveredRepos],
-    discovered: [...githubDiscoveredRepos],
-  }
-  if (scenario === 'issues-empty') {
-    mockIssueState.issues = []
-  }
-  if (scenario === 'issues-no-repos') {
-    mockIssueState.issues = []
-    mockIssueState.repos = []
-    mockIssueState.discovered = []
-  }
-  if (scenario === 'issues-gh-missing') {
-    mockIssueState.issues = []
-    mockIssueState.error = {
-      kind: 'not_installed',
-      message: '未安装 GitHub CLI（gh）。请先安装 gh（macOS 可用 brew install gh，Windows 可用 winget install GitHub.cli），完成后重试',
-      retryable: true,
-    }
-  }
-  if (scenario === 'issues-gh-auth') {
-    mockIssueState.issues = []
-    mockIssueState.error = {
-      kind: 'not_logged_in',
-      message: 'GitHub CLI（gh）未登录，请先执行 gh auth login 后重试',
-      retryable: true,
-    }
-  }
-  if (scenario === 'issues-rate-limit') {
-    mockIssueState.issues = []
-    mockIssueState.error = {
-      kind: 'rate_limited',
-      message: 'GitHub API 触发限流，请稍后重试',
-      retryable: true,
-    }
-  }
-  if (scenario === 'issues-timeout') {
-    mockIssueState.issues = []
-    mockIssueState.error = {
-      kind: 'timeout',
-      message: '访问 GitHub 超时，请检查网络后重试',
-      retryable: true,
-    }
-  }
-  // The linked fixture (#136) mirrors the design's「处理中 · 前往对话」card.
-  if (scenario === 'issues-linked' || scenario === 'issues-external' || scenario === 'issues' || scenario === 'default' || scenario === 'issues-no-orchestrator') {
-    const linked = mockIssueState.issues.find((row) => row.number === 136)
-    if (linked) linked.linked = { chatId: 'chat-issue-136', bot: '编排 Bot' }
-  }
-
+  /* ---- 0.7.0 view F (Agent CLI manager) preview fixtures ---- */
   const cliManagers = [
     { id: 'npm', available: true, version: '11.19.1' },
     { id: 'pnpm', available: true, version: '12.4.1' },
@@ -1558,25 +1450,6 @@
             activityText: '全部 Worker 已完工停泊',
           }),
         ],
-        updatedAt: NOW - 3 * MINUTE,
-      }),
-    )
-  }
-  if (scenario.startsWith('issues')) {
-    sessionCards.unshift(
-      card({
-        cardId: 'chat-issue-136',
-        orchestratorChatId: 'chat-issue-136',
-        orchestratorBotId: 'bot-orchestrator',
-        avatar: A.initials('OR', 'tone-1'),
-        title: '优化长列表看板在 50+ 活跃会话下的虚拟滚动帧率',
-        lane: 'in_progress',
-        subStatus: '进行中',
-        activityText: '编排 Bot 已接手 GitHub Issue acme/webapp#136，正在路由给专业 Bot',
-        projects: ['acme/webapp'],
-        branches: ['perf/virtual-scroll'],
-        issueLink: { issueKey: 'acme/webapp#136', url: 'https://github.com/acme/webapp/issues/136' },
-        waitingSince: NOW - 3 * MINUTE,
         updatedAt: NOW - 3 * MINUTE,
       }),
     )
@@ -2413,91 +2286,6 @@
         snapshot.cards = buildCards()
         snapshot.sessions = buildSessions()
         return { ok: true, message: '已创建编排会话', newChatId: newCard.orchestratorChatId }
-      }
-      case 'taskflow.listIssues': {
-        const repos = mockIssueState.repos
-        const discovered = mockIssueState.discovered
-        if (input && input.discoveryOnly === true) {
-          return { ok: true, repos, discovered, issues: [], fetchedAt: Date.now() }
-        }
-        if (repos.length === 0) {
-          return { ok: true, repos: [], discovered, issues: [], fetchedAt: Date.now() }
-        }
-        if (mockIssueState.error) {
-          return {
-            ok: false,
-            repos,
-            discovered,
-            issues: [],
-            error: mockIssueState.error,
-            errors: repos.map((repo) => ({ repo, error: mockIssueState.error })),
-            fetchedAt: Date.now(),
-          }
-        }
-        const wantedRepo = input && input.repo ? String(input.repo).toLowerCase() : ''
-        const issues = mockIssueState.issues
-          .filter((row) => !wantedRepo || row.repo.toLowerCase() === wantedRepo)
-          .map((row) => ({ ...row }))
-        return { ok: true, repos, discovered, issues, fetchedAt: Date.now(), fromCache: false }
-      }
-      case 'taskflow.dispatchIssue': {
-        if (!settings.orchestratorBot) {
-          return { ok: false, message: '请先在设置中配置编排 Bot，再派单 Issue' }
-        }
-        const repo = String(input?.repo ?? '')
-        const number = Number(input?.number ?? 0)
-        const issueKey = `${repo}#${number}`
-        const row = mockIssueState.issues.find((entry) => entry.issueKey.toLowerCase() === issueKey.toLowerCase())
-        if (!row) return { ok: false, message: '找不到该 Issue' }
-        if (row.linked) {
-          return {
-            ok: true,
-            alreadyLinked: true,
-            message: '该 Issue 已有处理中的编排会话',
-            issueKey: row.issueKey,
-            newChatId: row.linked.chatId,
-          }
-        }
-        const newChatId = `chat-issue-${number}`
-        const link = {
-          issueKey: row.issueKey,
-          url: row.url,
-          orchestratorChatId: newChatId,
-          bot: settings.orchestratorBot,
-          createdAt: Date.now(),
-        }
-        row.linked = { chatId: newChatId, bot: settings.orchestratorBot }
-        mockIssueLinks.push(link)
-        const exists = sessionCards.some((entry) => entry.cardId === newChatId)
-        if (!exists) {
-          sessionCards.unshift(
-            card({
-              cardId: newChatId,
-              orchestratorChatId: newChatId,
-              orchestratorBotId: 'bot-orchestrator',
-              avatar: A.initials('OR', 'tone-2'),
-              title: row.title,
-              lane: 'in_progress',
-              subStatus: '进行中',
-              activityText: `编排 Bot 已接手 GitHub Issue ${row.issueKey}，正在路由给专业 Bot`,
-              projects: [row.repo],
-              branches: [],
-              issueLink: { issueKey: row.issueKey, url: row.url },
-              waitingSince: Date.now(),
-              updatedAt: Date.now(),
-            }),
-          )
-        }
-        snapshot.cards = buildCards()
-        snapshot.sessions = buildSessions()
-        emitPlugin('taskflow.snapshot', { ...snapshot, watchdog: watchdogView() })
-        return {
-          ok: true,
-          message: '已创建编排会话',
-          issueKey: row.issueKey,
-          newChatId,
-          link,
-        }
       }
       case 'taskflow.listAgentClis': {
         const live = mockCliRuns.values().next().value

@@ -3,7 +3,6 @@
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
 import type {
   AnswerNeedsYouResponse,
-  ListIssuesResult,
   MobileWebAddress,
   MobileWebView,
   NeedsYouContextResponse,
@@ -18,7 +17,6 @@ import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
 import { avatarHtml } from './avatar.ts'
 import { hydrateBotAvatars } from './bot-avatars.ts'
-import { parseRepoListSetting } from '../github-issues.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
 import { mountWorkerRoutesPanel, type WorkerRoutesPanel } from './worker-routes-panel.ts'
 import { renderQrSvg } from '../mobile-qr.ts'
@@ -215,8 +213,6 @@ type FormValues = Pick<
   | 'showHomeChat'
   | 'showBoardProjectInSidebar'
   | 'closeOrchestratorOnReclaim'
-  | 'githubIssueExtraRepos'
-  | 'githubIssueExcludedRepos'
   | 'refreshSeconds'
   | 'autoCollapseArchivedHours'
   | 'watchdogEnabled'
@@ -250,9 +246,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   let draft: FormValues | null = null
   let cliPanel: AgentCliPanel | null = null
   let workerRoutesPanel: WorkerRoutesPanel | null = null
-  let discoveredRepos: string[] = []
-  let repoDiscoveryError: string | null = null
-  let repoDiscoveryState: 'idle' | 'loading' | 'loaded' | 'error' = 'idle'
   let portError: string | null = null
   let selectedMobileUrl: string | null = null
   let mobileOverride: MobileWebView | null = null
@@ -309,8 +302,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       showHomeChat: settings?.showHomeChat ?? false,
       showBoardProjectInSidebar: settings?.showBoardProjectInSidebar ?? false,
       closeOrchestratorOnReclaim: settings?.closeOrchestratorOnReclaim ?? true,
-      githubIssueExtraRepos: settings?.githubIssueExtraRepos ?? '',
-      githubIssueExcludedRepos: settings?.githubIssueExcludedRepos ?? '',
       refreshSeconds: settings?.refreshSeconds ?? 15,
       autoCollapseArchivedHours: settings?.autoCollapseArchivedHours ?? 24,
       watchdogEnabled: settings?.watchdogEnabled ?? true,
@@ -321,57 +312,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       enableMobileWeb: settings?.enableMobileWeb ?? false,
       mobileWebPort: settings?.mobileWebPort ?? DEFAULT_MOBILE_WEB_PORT,
     }
-  }
-
-  const renderGithubRepoList = (excludedRaw?: string): void => {
-    const slot = root.querySelector<HTMLElement>('[data-role="github-repos"]')
-    if (!slot) return
-    if (repoDiscoveryState === 'loading' || repoDiscoveryState === 'idle') {
-      slot.innerHTML = `<span class="tf-field__hint">正在发现已注册的 GitHub 仓库…</span>`
-      return
-    }
-    if (repoDiscoveryState === 'error') {
-      slot.innerHTML = `<span class="tf-field__hint tf-danger">${escapeHtml(repoDiscoveryError ?? '发现仓库失败')}</span>`
-      return
-    }
-    if (discoveredRepos.length === 0) {
-      slot.innerHTML = `<span class="tf-field__hint">未发现 GitHub 仓库，可在下方手动追加 owner/repo。</span>`
-      return
-    }
-    const excluded = new Set(parseRepoListSetting(excludedRaw ?? '').map((repo) => repo.toLowerCase()))
-    slot.innerHTML = discoveredRepos
-      .map(
-        (repo) => `<label class="tf-github-repo"><input type="checkbox" data-github-repo="${escapeHtml(repo)}"${excluded.has(repo.toLowerCase()) ? '' : ' checked'} /><span>${escapeHtml(repo)}</span></label>`,
-      )
-      .join('')
-  }
-
-  const loadDiscoveredRepos = async (): Promise<void> => {
-    if (repoDiscoveryState === 'loading') return
-    repoDiscoveryState = 'loading'
-    renderGithubRepoList()
-    if (typeof orca === 'undefined' || typeof orca.plugin?.request !== 'function') {
-      repoDiscoveryState = 'loaded'
-      renderGithubRepoList()
-      return
-    }
-    try {
-      const answer = (await orca.plugin.request('taskflow.listIssues', {
-        discoveryOnly: true,
-      })) as ListIssuesResult
-      discoveredRepos = Array.isArray(answer.discovered)
-        ? answer.discovered
-        : Array.isArray(answer.repos)
-          ? answer.repos
-          : []
-      repoDiscoveryError = null
-      repoDiscoveryState = 'loaded'
-    } catch (failure) {
-      repoDiscoveryError = `发现 GitHub 仓库失败：${failure instanceof Error ? failure.message : String(failure)}`
-      repoDiscoveryState = 'error'
-    }
-    if (!open || activeTab !== 'board') return
-    renderGithubRepoList((draft ?? values()).githubIssueExcludedRepos)
   }
 
   const showPortError = (message: string | null): void => {
@@ -625,18 +565,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
                 </span>
               </label>
             </section>
-            <section class="tf-field-group" data-role="github-settings">
-              <div class="tf-field">
-                <span class="tf-field__label">GitHub Issues 仓库</span>
-                <div class="tf-github-repos" data-role="github-repos"></div>
-                <p class="tf-field__hint">从 orca repo list 自动发现 GitHub 仓库（非 GitHub 仓库自动忽略）；勾选要拉取开放 Issue 的仓库。</p>
-              </div>
-              <div class="tf-field">
-                <label class="tf-field__label" for="tf-github-extra-repos">手动追加 owner/repo（逗号或换行分隔）</label>
-                <input class="tf-input" id="tf-github-extra-repos" type="text" autocomplete="off" spellcheck="false" data-field="githubIssueExtraRepos" placeholder="owner/repo" value="${escapeHtml(current.githubIssueExtraRepos)}" />
-                <p class="tf-field__hint">与自动发现的仓库合并去重，用于 GitHub Issues 抽屉。</p>
-              </div>
-            </section>
             <section class="tf-field-group">
               <label class="tf-field tf-field--inline tf-field--switch">
                 <span class="tf-field__text">
@@ -780,9 +708,7 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     lastMobileStatusHtml = null
     lastMobileAddressesHtml = null
     if (activeTab === 'board') {
-      renderGithubRepoList(current.githubIssueExcludedRepos)
       renderMobileDynamic()
-      void loadDiscoveredRepos()
     } else if (activeTab === 'cli') {
       const panelRoot = root.querySelector<HTMLElement>('[data-role="cli-panel"]')
       if (panelRoot) cliPanel = mountAgentCliPanel(panelRoot)
@@ -819,31 +745,11 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     cliPanel = null
     workerRoutesPanel?.dispose()
     workerRoutesPanel = null
-    discoveredRepos = []
-    repoDiscoveryError = null
-    repoDiscoveryState = 'idle'
     root.classList.add('tf-hidden')
     root.innerHTML = ''
     host.onLockChange?.()
     lastFocused?.focus()
     lastFocused = null
-  }
-
-  const readExcludedRepos = (): string => {
-    const baseline = parseRepoListSetting((draft ?? values()).githubIssueExcludedRepos)
-    const excluded = new Map<string, string>()
-    for (const repo of baseline) excluded.set(repo.toLowerCase(), repo)
-    const boxes = root.querySelectorAll<HTMLInputElement>('[data-github-repo]')
-    if (boxes && typeof boxes.length === 'number') {
-      for (const box of boxes) {
-        const repo = box?.dataset?.githubRepo ?? ''
-        if (!repo) continue
-        const key = repo.toLowerCase()
-        if (box.checked) excluded.delete(key)
-        else excluded.set(key, repo)
-      }
-    }
-    return [...excluded.values()].join(', ')
   }
 
   const readForm = (): FormValues => {
@@ -856,7 +762,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
     const showHome = pick<HTMLInputElement>('showHomeChat')
     const showBoardProject = pick<HTMLInputElement>('showBoardProjectInSidebar')
     const closeOnReclaim = pick<HTMLInputElement>('closeOrchestratorOnReclaim')
-    const githubExtra = pick<HTMLInputElement>('githubIssueExtraRepos')
     const refresh = pick<HTMLInputElement>('refreshSeconds')
     const hours = pick<HTMLInputElement>('autoCollapseArchivedHours')
     const watchdogOn = pick<HTMLInputElement>('watchdogEnabled')
@@ -875,8 +780,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       showHomeChat: showHome?.checked ?? false,
       showBoardProjectInSidebar: showBoardProject?.checked ?? false,
       closeOrchestratorOnReclaim: closeOnReclaim?.checked ?? true,
-      githubIssueExtraRepos: githubExtra?.value.trim() ?? '',
-      githubIssueExcludedRepos: readExcludedRepos(),
       refreshSeconds: Number(refresh?.value ?? 15),
       autoCollapseArchivedHours: Number(hours?.value ?? 24),
       watchdogEnabled: watchdogOn?.checked ?? true,
@@ -1097,9 +1000,6 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
       lastMobileAddressesHtml = null
       activeTab = tab ?? 'board'
       draft = null
-      discoveredRepos = []
-      repoDiscoveryError = null
-      repoDiscoveryState = 'idle'
       lastFocused = document.activeElement as HTMLElement | null
       host.onLockChange?.()
       render()

@@ -58,18 +58,6 @@
       })
       return
     }
-    if (open === 'issues') {
-      waitFor(
-        function () {
-          return document.getElementById('github-issues')
-        },
-        3000,
-        function (button) {
-          button.click()
-        },
-      )
-      return
-    }
     if (open === 'worker-routes') {
       waitFor(
         function () {

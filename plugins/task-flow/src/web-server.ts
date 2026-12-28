@@ -71,8 +71,6 @@ export type MobileWebHandlers = {
   sendChatMessage?(input: { chatId: string; text: unknown; clientRequestId?: unknown }): unknown
   getChatDecision?(input: { chatId: string }): unknown
   answerChatDecision?(input: { chatId: string; body: unknown }): unknown
-  listIssues?(input: { repo?: string; limit?: number; refresh?: boolean }): unknown
-  dispatchIssue?(body: unknown): unknown
   createTodo?(body: unknown): unknown
   updateTodo?(input: { id: string; body: unknown }): unknown
   deleteTodo?(input: { id: string }): unknown
@@ -349,10 +347,8 @@ function buildRoute(
   assertLoopback: () => void,
 ): RouteDescriptor | null {
   const get = method === 'HEAD' ? 'GET' : method
-  const queryRepo = searchParams.get('repo') ?? undefined
   const queryRefresh = searchParams.get('refresh') === '1' || searchParams.get('refresh') === 'true'
   const queryLimitRaw = searchParams.get('limit')
-  const queryLimit = queryLimitRaw === null ? undefined : parseLimit(queryLimitRaw, 50)
 
   // Worker 路由配置只走桌面回环 RPC：这里绝不暴露任何手机 HTTP 写面。LAN 写请求直接 403
   // （local_only），本机写请求也仅落到 404（无此端点），避免手机端新增任何配置写入通道。
@@ -388,25 +384,6 @@ function buildRoute(
       label: 'GET /api/heartbeat',
       write: false,
       run: () => requireHandler(handlers, 'heartbeat')(),
-    }
-  }
-  if (pathname === '/api/issues' && get === 'GET') {
-    return {
-      label: 'GET /api/issues',
-      write: false,
-      run: () =>
-        requireHandler(handlers, 'listIssues')({
-          ...(queryRepo ? { repo: queryRepo } : {}),
-          ...(queryLimit !== undefined ? { limit: queryLimit } : {}),
-          ...(queryRefresh ? { refresh: true } : {}),
-        }),
-    }
-  }
-  if (pathname === '/api/issues/dispatch' && method === 'POST') {
-    return {
-      label: 'POST /api/issues/dispatch',
-      write: true,
-      run: (body) => requireHandler(handlers, 'dispatchIssue')(body),
     }
   }
   if (pathname === '/api/todo' && method === 'POST') {

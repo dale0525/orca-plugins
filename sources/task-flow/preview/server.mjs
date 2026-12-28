@@ -136,17 +136,6 @@ function landingPage() {
     ['视图 B · 开始待办 Toast（亮色）', '/src/editor/index.html?theme=light&open=toast&width=1280'],
     ['视图 D · 创建待办弹窗（暗色）', '/src/editor/index.html?theme=dark&open=todo&width=1440'],
     ['视图 D · 创建待办弹窗（亮色）', '/src/editor/index.html?theme=light&open=todo&width=1280'],
-    ['视图 E · GitHub Issues 抽屉（暗色）', '/src/editor/index.html?theme=dark&open=issues&width=1440'],
-    ['视图 E · GitHub Issues 抽屉（亮色）', '/src/editor/index.html?theme=light&open=issues&width=1280'],
-    ['视图 E · 外部提出 Issue（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-external&open=issues&width=1440'],
-    ['视图 E · 已关联处理中（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-linked&open=issues&width=1440'],
-    ['视图 E · 空态（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-empty&open=issues&width=1440'],
-    ['视图 E · 无仓库空态（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-no-repos&open=issues&width=1440'],
-    ['视图 E · gh 未安装（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-gh-missing&open=issues&width=1440'],
-    ['视图 E · gh 未登录（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-gh-auth&open=issues&width=1440'],
-    ['视图 E · 限流（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-rate-limit&open=issues&width=1440'],
-    ['视图 E · 网络超时（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-timeout&open=issues&width=1440'],
-    ['视图 E · 无编排 Bot（暗色）', '/src/editor/index.html?theme=dark&scenario=issues-no-orchestrator&open=issues&width=1440'],
     ['视图 F · 设置抽屉 Agent CLI 工具（暗色）', '/src/editor/index.html?theme=dark&open=cli&width=1440'],
     ['视图 F · 设置抽屉 Agent CLI 工具（亮色）', '/src/editor/index.html?theme=light&open=cli&width=1280'],
     ['视图 F · CLI 已装（暗色）', '/src/editor/index.html?theme=dark&scenario=cli-installed&open=cli&width=1440'],
@@ -164,14 +153,6 @@ function landingPage() {
     ['手机端 · M2 拍板超时（decision-timeout）', '/mobile/?theme=dark&open=decision&scenario=decision-timeout'],
     ['手机端 · M2 拍板版本冲突（decision-stale）', '/mobile/?theme=dark&open=decision&scenario=decision-stale'],
     ['手机端 · 待办 CRUD / 新建待办弹窗', '/mobile/?theme=dark&lane=unassigned&open=todo'],
-    ['手机端 · GitHub Issues 抽屉（默认）', '/mobile/?theme=dark&open=issues'],
-    ['手机端 · Issues 处理中关联（issues-linked）', '/mobile/?theme=dark&scenario=issues-linked&open=issues'],
-    ['手机端 · Issues 空态（issues-empty）', '/mobile/?theme=dark&scenario=issues-empty&open=issues'],
-    ['手机端 · Issues 无仓库（issues-no-repos）', '/mobile/?theme=dark&scenario=issues-no-repos&open=issues'],
-    ['手机端 · Issues gh 未安装（issues-gh-missing）', '/mobile/?theme=dark&scenario=issues-gh-missing&open=issues'],
-    ['手机端 · Issues gh 未登录（issues-gh-auth）', '/mobile/?theme=dark&scenario=issues-gh-auth&open=issues'],
-    ['手机端 · Issues 限流（issues-rate-limit）', '/mobile/?theme=dark&scenario=issues-rate-limit&open=issues'],
-    ['手机端 · Issues 超时（issues-timeout）', '/mobile/?theme=dark&scenario=issues-timeout&open=issues'],
     ['手机端 · 健康巡检抽屉（默认）', '/mobile/?theme=dark&open=watchdog'],
     ['手机端 · 健康巡检（watchdog 场景）', '/mobile/?theme=dark&scenario=watchdog&open=watchdog'],
     ['手机端 · 有残留自动委派 closing_out（cleanup-dirty）', '/mobile/?theme=dark&scenario=cleanup-dirty&open=cleanup'],
@@ -229,7 +210,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=finish 会点击「完成收尾」以触发收尾/安全阻断提示；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=issues 会打开 GitHub Issues 抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-clean|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|issues-*|cli-* 切换边界态。</p>
+    <p class="hint">?open=finish 会点击「完成收尾」以触发收尾/安全阻断提示；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-clean|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|cli-* 切换边界态。</p>
   </body>
 </html>`
 }
