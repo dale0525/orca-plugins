@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Orca Task Flow v0.14.0 — 待确认</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "background": "#131313",
+            "tertiary-fixed": "#d4e3ff",
+            "surface-bright": "#3a3939",
+            "error": "#ffb4ab",
+            "secondary-fixed": "#e4e2e1",
+            "on-tertiary-fixed": "#001c39",
+            "tertiary-container": "#d4e3ff",
+            "surface": "#131313",
+            "inverse-primary": "#5d5f5f",
+            "surface-container-low": "#1c1b1b",
+            "surface-container-high": "#2a2a2a",
+            "on-error": "#690005",
+            "tertiary-fixed-dim": "#a4c9ff",
+            "surface-container-lowest": "#0e0e0e",
+            "tertiary": "#ffffff",
+            "on-surface": "#e5e2e1",
+            "on-secondary-container": "#b7b5b4",
+            "surface-container": "#201f1f",
+            "on-primary-fixed": "#1a1c1c",
+            "secondary": "#c8c6c5",
+            "on-secondary-fixed-variant": "#474746",
+            "surface-container-highest": "#353534",
+            "error-container": "#93000a",
+            "on-primary": "#2f3131",
+            "inverse-surface": "#e5e2e1",
+            "on-tertiary-container": "#0066b6",
+            "primary-container": "#e2e2e2",
+            "inverse-on-surface": "#313030",
+            "on-background": "#e5e2e1",
+            "outline-variant": "#444748",
+            "secondary-fixed-dim": "#c8c6c5",
+            "on-error-container": "#ffdad6",
+            "surface-dim": "#131313",
+            "surface-variant": "#353534",
+            "on-tertiary": "#00315d",
+            "on-surface-variant": "#c4c7c8",
+            "on-tertiary-fixed-variant": "#004883",
+            "outline": "#8e9192",
+            "on-secondary": "#303030",
+            "on-secondary-fixed": "#1b1c1c",
+            "primary-fixed": "#e2e2e2",
+            "secondary-container": "#474746",
+            "on-primary-container": "#636465",
+            "primary": "#ffffff",
+            "primary-fixed-dim": "#c6c6c6",
+            "surface-tint": "#c6c6c6",
+            "on-primary-fixed-variant": "#454747"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "gutter": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-xl": "2rem",
+            "space-lg": "1.5rem",
+            "margin": "1.5rem",
+            "space-md": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-sm": ["Geist"],
+            "label-lg": ["Geist"],
+            "label-md": ["Geist"],
+            "headline-sm": ["Geist"],
+            "body-lg": ["Geist"],
+            "body-md": ["Geist"],
+            "headline-lg": ["Geist"],
+            "headline-md": ["Geist"]
+          },
+          "fontSize": {
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "-0.01em", "fontWeight": "400" }],
+            "mono-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "headline-sm": ["16px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-lg": ["15px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    :root {
+      --orca-canvas: #0d1015;
+      --orca-chrome: #13171f;
+      --orca-card: #181d27;
+      --orca-border: #262c38;
+      --orca-text-primary: #e6edf3;
+      --orca-text-secondary: #a8b3c2;
+      --orca-text-muted: #8b949e;
+      --orca-accent: #4d8eff;
+      --orca-focus-text: #93c5fd;
+      --orca-cta-bg: #70a8ff;
+      --orca-cta-text: #001a42;
+    }
+
+    body {
+      font-family: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--orca-canvas);
+      color: var(--orca-text-primary);
+      overflow: hidden;
+    }
+
+    .font-mono-num {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .drawer-scroll::-webkit-scrollbar {
+      width: 6px;
+    }
+    .drawer-scroll::-webkit-scrollbar-track {
+      background: #0d1015;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb {
+      background: #262c38;
+      border-radius: 9999px;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb:hover {
+      background: #364052;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden select-none">
+<!-- Background: Orca Task Flow Desktop Workbench (Dimmed Kanban) -->
+<div class="relative h-full w-full flex flex-col bg-[#0d1015]">
+<!-- TopNavBar (Shared Component) -->
+<header class="bg-surface-container-low dark:bg-surface-container border-b border-outline-variant dark:border-outline flex justify-between items-center w-full px-6 h-14 shrink-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2.5">
+<span class="text-headline-md font-headline-md text-on-surface dark:text-inverse-on-surface font-bold tracking-tight">Orca Task Flow</span>
+<span class="font-mono-num text-[11px] px-1.5 py-0.5 rounded bg-[#181d27] border border-[#262c38] text-[#8b949e]">v0.14.0</span>
+</div>
+<!-- Search Bar on left -->
+<div class="hidden lg:flex items-center gap-2 bg-[#0d1015] border border-[#262c38] rounded-md px-2.5 h-8 w-60 text-[#8b949e]">
+<span class="material-symbols-outlined text-[16px]">search</span>
+<span class="text-[12px]">搜索任务、泳道或决策…</span>
+</div>
+<!-- Navigation Links -->
+<nav class="hidden md:flex items-center gap-6 ml-2">
+<a class="text-on-surface-variant dark:text-surface-variant font-label-md text-label-md transition-colors duration-150" href="#">看板</a>
+<a class="text-primary dark:text-inverse-primary border-b-2 border-primary dark:border-inverse-primary pb-1 font-label-md text-label-md transition-colors duration-150" href="#">待确认</a>
+<a class="text-on-surface-variant dark:text-surface-variant font-label-md text-label-md transition-colors duration-150" href="#">日志</a>
+</nav>
+</div>
+<!-- Trailing Actions -->
+<div class="flex items-center gap-3">
+<button class="hidden sm:inline-flex items-center gap-1.5 px-3 h-8 rounded-md bg-[#181d27] border border-[#262c38] text-[12px] font-medium text-[#e6edf3]" type="button">
+          泳道筛选
+        </button>
+<button class="inline-flex items-center gap-1.5 px-3 h-8 rounded-md bg-[#e5e5e5] text-[#171717] text-[12px] font-medium" type="button">
+          新建任务
+        </button>
+<div class="flex items-center gap-1.5 ml-1">
+<button aria-label="notifications" class="w-8 h-8 rounded-md flex items-center justify-center text-[#a8b3c2] hover:bg-surface-container dark:hover:bg-inverse-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">notifications</span>
+</button>
+<button aria-label="settings" class="w-8 h-8 rounded-md flex items-center justify-center text-[#a8b3c2] hover:bg-surface-container dark:hover:bg-inverse-surface transition-colors duration-150" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+<div class="w-7 h-7 rounded-full bg-[#262c38] border border-[#364052] flex items-center justify-center text-[11px] font-medium text-[#e6edf3] ml-1" title="Operator avatar">
+            OP
+          </div>
+</div>
+</div>
+</header>
+<!-- Dimmed Kanban Board Canvas -->
+<main class="flex-1 p-6 grid grid-cols-4 gap-4 overflow-hidden opacity-45 pointer-events-none">
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-[12px] font-semibold text-[#a8b3c2]">进行中</span>
+<span class="font-mono-num text-[11px] text-[#8b949e]">4</span>
+</div>
+<div class="rounded-lg bg-[#181d27] border border-[#262c38] p-3.5 space-y-2">
+<div class="text-[11px] font-mono-num text-[#8b949e]">OTF-142</div>
+<div class="text-[13px] font-medium text-[#e6edf3]">新版工作台报表列顺序导出适配</div>
+<div class="flex items-center gap-2 pt-1">
+<span class="text-[11px] px-2 py-0.5 rounded-full bg-[#1f2733] text-[#a8b3c2]">前端</span>
+</div>
+</div>
+<div class="rounded-lg bg-[#181d27] border border-[#262c38] p-3.5 space-y-2">
+<div class="text-[11px] font-mono-num text-[#8b949e]">OTF-145</div>
+<div class="text-[13px] font-medium text-[#e6edf3]">测试环境缓存策略兼容层收敛</div>
+</div>
+</div>
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-[12px] font-semibold text-[#a8b3c2]">待确认</span>
+<span class="font-mono-num text-[11px] text-[#93c5fd]">3</span>
+</div>
+<div class="rounded-lg bg-[#181d27] border border-[#262c38] p-3.5 space-y-2">
+<div class="text-[11px] font-mono-num text-[#8b949e]">DEC-091</div>
+<div class="text-[13px] font-medium text-[#e6edf3]">默认排序是否对所有既有视图生效</div>
+</div>
+<div class="rounded-lg bg-[#181d27] border border-[#262c38] p-3.5 space-y-2">
+<div class="text-[11px] font-mono-num text-[#8b949e]">DEC-092</div>
+<div class="text-[13px] font-medium text-[#e6edf3]">v0.14.0 发布前旧版缓存键清理口径</div>
+</div>
+</div>
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-[12px] font-semibold text-[#a8b3c2]">已阻塞</span>
+<span class="font-mono-num text-[11px] text-[#8b949e]">1</span>
+</div>
+<div class="rounded-lg bg-[#181d27] border border-[#262c38] p-3.5 space-y-2">
+<div class="text-[11px] font-mono-num text-[#8b949e]">OTF-138</div>
+<div class="text-[13px] font-medium text-[#e6edf3]">本地归档日志磁盘阈值告警</div>
+</div>
+</div>
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-[12px] font-semibold text-[#a8b3c2]">已完成</span>
+<span class="font-mono-num text-[11px] text-[#8b949e]">12</span>
+</div>
+<div class="rounded-lg bg-[#181d27] border border-[#262c38] p-3.5 space-y-2">
+<div class="text-[11px] font-mono-num text-[#8b949e]">OTF-131</div>
+<div class="text-[13px] font-medium text-[#e6edf3]">小秘书转呈卡片状态同步</div>
+</div>
+</div>
+</main>
+<!-- Dimmed Backdrop Scrim -->
+<div class="fixed inset-0 bg-[#0d1015]/75 z-30"></div>
+<!-- 600px Right-Side Slide-Over Drawer -->
+<aside class="fixed top-0 right-0 h-full w-full sm:w-[600px] z-40 flex flex-col bg-[#0d1015] border-l border-[#262c38]">
+<!-- 1. Drawer Header (compact, single row) -->
+<div class="h-14 px-5 bg-[#13171f] border-b border-[#262c38] flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2.5">
+<h2 class="text-[15px] font-semibold text-[#e6edf3] tracking-tight">待确认</h2>
+<span class="font-mono-num text-[12px] font-medium px-2 py-0.5 rounded-full bg-[#181d27] border border-[#262c38] text-[#e6edf3]">3 项</span>
+<span class="font-mono-num text-[12px] text-[#8b949e] ml-1" id="header-progress">已填 2 / 3</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="inline-flex items-center gap-1 px-2.5 h-7 rounded-md border border-[#262c38] bg-transparent hover:bg-[#181d27] text-[12px] font-medium text-[#a8b3c2] hover:text-[#e6edf3] transition-colors" type="button">
+<span>去原对话</span>
+<span class="material-symbols-outlined text-[14px]">north_east</span>
+</button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-md flex items-center justify-center text-[#8b949e] hover:text-[#e6edf3] hover:bg-[#181d27] transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- 2. Scrollable Body with 3 distinct pending decision cards -->
+<div class="flex-1 overflow-y-auto drawer-scroll bg-[#0d1015] p-4 space-y-3 select-text">
+<!-- Card 1: Answered via recommended preset option -->
+<section class="decision-card rounded-[8px] bg-[#181d27] border border-[#262c38] p-4 space-y-3" data-card-id="1">
+<!-- Header row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="text-[12px] text-[#8b949e] truncate">产品经理 发起 · 小秘书转呈</span>
+<button class="text-[12px] text-[#8b949e] hover:text-[#93c5fd] underline underline-offset-2 decoration-[#262c38] hover:decoration-[#93c5fd] transition-colors shrink-0" type="button">
+                查看来源原话
+              </button>
+</div>
+<span class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#4ade80] bg-[rgba(74,222,128,0.12)]" data-status-pill="">
+              已选推荐
+            </span>
+</div>
+<!-- Context summary -->
+<p class="text-[13px] leading-[19px] text-[#a8b3c2]">
+            新版工作台导出的报表列顺序调整，需确认默认排序是否对所有既有视图生效。
+          </p>
+<!-- Question -->
+<h3 class="text-[14px] leading-[20px] font-semibold text-[#e6edf3]">
+            是否将「按更新时间倒序」设为所有视图的默认排序？
+          </h3>
+<!-- 2 single-select option rows -->
+<div class="space-y-2">
+<button class="w-full text-left px-3 py-2.5 rounded-[6px] border border-[#4d8eff] bg-[#1b2537] flex items-center justify-between gap-3 transition-colors" data-option="" data-recommended="true" data-selected="true" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-4 h-4 rounded-full border border-[#4d8eff] bg-[#4d8eff] flex items-center justify-center shrink-0" data-radio="">
+<span class="w-1.5 h-1.5 rounded-full bg-[#0d1015]"></span>
+</span>
+<span class="text-[13px] font-medium text-[#e6edf3]">是，统一改为按更新时间倒序</span>
+</div>
+<span class="shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded bg-[#13171f] border border-[#262c38] text-[#93c5fd]">
+                推荐
+              </span>
+</button>
+<button class="w-full text-left px-3 py-2.5 rounded-[6px] border border-[#262c38] bg-[#13171f] hover:border-[#364052] flex items-center justify-between gap-3 transition-colors" data-option="" data-recommended="false" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-4 h-4 rounded-full border border-[#364052] bg-[#0d1015] flex items-center justify-center shrink-0" data-radio=""></span>
+<span class="text-[13px] text-[#a8b3c2]">仅对新建视图生效，保留旧视图排序</span>
+</div>
+</button>
+<div class="text-[11px] text-[#8b949e] pt-0.5">
+              再次点击已选项可取消选择
+            </div>
+</div>
+<!-- Compact dark textarea -->
+<div>
+<textarea class="w-full rounded-[6px] bg-[#0d1015] border border-[#262c38] focus:border-[#4d8eff] focus:ring-0 text-[13px] leading-[18px] text-[#e6edf3] placeholder-[#8b949e] px-3 py-2 resize-none transition-colors" data-textarea="" placeholder="不选预设选项时，可直接在这里输入自定义决定或补充说明…" rows="2"></textarea>
+</div>
+</section>
+<!-- Card 2: Answered via pure free-text input + inline conflict warning -->
+<section class="decision-card rounded-[8px] bg-[#181d27] border border-[#262c38] p-4 space-y-3" data-card-id="2">
+<!-- Header row (single-party, NO "查看来源原话" link) -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="text-[12px] text-[#8b949e]">小秘书</span>
+</div>
+<span class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#93c5fd] bg-[#1e2f4d] border border-[#3f6fba]" data-status-pill="">
+              自定义回复已就绪
+            </span>
+</div>
+<!-- Context summary -->
+<p class="text-[13px] leading-[19px] text-[#a8b3c2]">
+            自动化巡检发现测试环境缓存策略存在两种兼容写法，需确认本次发布口径。
+          </p>
+<!-- Question -->
+<h3 class="text-[14px] leading-[20px] font-semibold text-[#e6edf3]">
+            本次 v0.14.0 发布前是否需要同步清理旧版缓存键？
+          </h3>
+<!-- 2 option rows, BOTH unselected -->
+<div class="space-y-2">
+<button class="w-full text-left px-3 py-2.5 rounded-[6px] border border-[#262c38] bg-[#13171f] hover:border-[#364052] flex items-center justify-between gap-3 transition-colors" data-option="" data-recommended="true" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-4 h-4 rounded-full border border-[#364052] bg-[#0d1015] flex items-center justify-center shrink-0" data-radio=""></span>
+<span class="text-[13px] text-[#a8b3c2]">发布脚本自动清理旧键</span>
+</div>
+<span class="shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded bg-[#13171f] border border-[#262c38] text-[#93c5fd]">
+                推荐
+              </span>
+</button>
+<button class="w-full text-left px-3 py-2.5 rounded-[6px] border border-[#262c38] bg-[#13171f] hover:border-[#364052] flex items-center justify-between gap-3 transition-colors" data-option="" data-recommended="false" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-4 h-4 rounded-full border border-[#364052] bg-[#0d1015] flex items-center justify-center shrink-0" data-radio=""></span>
+<span class="text-[13px] text-[#a8b3c2]">保留双写过渡一个版本</span>
+</div>
+</button>
+</div>
+<!-- Textarea with active blue ready border (#4d8eff) filled with text -->
+<div>
+<textarea class="w-full rounded-[6px] bg-[#0d1015] border border-[#4d8eff] focus:border-[#4d8eff] focus:ring-0 text-[13px] leading-[18px] text-[#e6edf3] placeholder-[#8b949e] px-3 py-2 resize-none transition-colors" data-textarea="" placeholder="不选预设选项时，可直接在这里输入自定义决定或补充说明…" rows="2">先保留旧键并加一条启动告警日志，下个小版本确认零命中后再删。</textarea>
+</div>
+<!-- Compact inline conflict alert bar -->
+<div class="rounded-[6px] px-3 py-2 bg-[rgba(248,113,113,0.12)] border border-[rgba(248,113,113,0.34)] flex items-center justify-between gap-3">
+<span class="text-[12px] leading-[17px] text-[#fca5a5]">
+              提交冲突：该决策状态已更新，你的自定义草稿已保留，刷新后可直接重试
+            </span>
+<button class="shrink-0 text-[12px] font-medium text-[#f87171] hover:text-[#fca5a5] underline underline-offset-2 transition-colors" type="button">
+              刷新此项
+            </button>
+</div>
+</section>
+<!-- Card 3: Unanswered / Pending -->
+<section class="decision-card rounded-[8px] bg-[#181d27] border border-[#262c38] p-4 space-y-3" data-card-id="3">
+<!-- Header row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="text-[12px] text-[#8b949e] truncate">架构师 发起 · 小秘书转呈</span>
+<button class="text-[12px] text-[#8b949e] hover:text-[#93c5fd] underline underline-offset-2 decoration-[#262c38] hover:decoration-[#93c5fd] transition-colors shrink-0" type="button">
+                查看来源原话
+              </button>
+</div>
+<span class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#a8b3c2] bg-[#1f2733]" data-status-pill="">
+              待作答
+            </span>
+</div>
+<!-- Context summary -->
+<p class="text-[13px] leading-[19px] text-[#a8b3c2]">
+            日志归档任务默认保留周期目前为 30 天，磁盘占用接近阈值。
+          </p>
+<!-- Question -->
+<h3 class="text-[14px] leading-[20px] font-semibold text-[#e6edf3]">
+            是否将本地归档日志保留周期缩短为 14 天？
+          </h3>
+<!-- 2 unselected option rows -->
+<div class="space-y-2">
+<button class="w-full text-left px-3 py-2.5 rounded-[6px] border border-[#262c38] bg-[#13171f] hover:border-[#364052] flex items-center justify-between gap-3 transition-colors" data-option="" data-recommended="true" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-4 h-4 rounded-full border border-[#364052] bg-[#0d1015] flex items-center justify-center shrink-0" data-radio=""></span>
+<span class="text-[13px] text-[#a8b3c2]">缩短为 14 天</span>
+</div>
+<span class="shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded bg-[#13171f] border border-[#262c38] text-[#93c5fd]">
+                推荐
+              </span>
+</button>
+<button class="w-full text-left px-3 py-2.5 rounded-[6px] border border-[#262c38] bg-[#13171f] hover:border-[#364052] flex items-center justify-between gap-3 transition-colors" data-option="" data-recommended="false" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="w-4 h-4 rounded-full border border-[#364052] bg-[#0d1015] flex items-center justify-center shrink-0" data-radio=""></span>
+<span class="text-[13px] text-[#a8b3c2]">维持 30 天并开启压缩</span>
+</div>
+</button>
+</div>
+<!-- Empty textarea -->
+<div>
+<textarea class="w-full rounded-[6px] bg-[#0d1015] border border-[#262c38] focus:border-[#4d8eff] focus:ring-0 text-[13px] leading-[18px] text-[#e6edf3] placeholder-[#8b949e] px-3 py-2 resize-none transition-colors" data-textarea="" placeholder="不选预设选项时，可直接在这里输入自定义决定或补充说明…" rows="2"></textarea>
+</div>
+</section>
+</div>
+<!-- 3. Sticky Bottom Footer -->
+<footer class="px-5 py-3 bg-[#13171f] border-t border-[#262c38] flex items-center justify-between gap-4 shrink-0">
+<span class="text-[12px] text-[#8b949e]">可仅提交已填项，其余保留待确认</span>
+<div class="flex items-center gap-2.5 shrink-0">
+<button class="px-3.5 h-8 rounded-[6px] border border-[#262c38] bg-[#181d27] hover:bg-[#262c38] text-[13px] font-medium text-[#e6edf3] transition-colors" type="button">
+            稍后处理
+          </button>
+<button class="px-4 h-8 rounded-[6px] bg-[#70a8ff] hover:bg-[#85b6ff] text-[13px] font-semibold text-[#001a42] transition-colors" id="submit-cta" type="button">
+            提交已填写的 2 项（共 3 项）
+          </button>
+</div>
+</footer>
+</aside>
+</div>
+<script>
+    (function () {
+      const cards = document.querySelectorAll('.decision-card');
+      const headerProgress = document.getElementById('header-progress');
+      const submitCta = document.getElementById('submit-cta');
+
+      function updateCardState(card) {
+        const options = card.querySelectorAll('[data-option]');
+        const textarea = card.querySelector('[data-textarea]');
+        const pill = card.querySelector('[data-status-pill]');
+
+        let selectedOpt = null;
+        options.forEach(opt => {
+          const isSelected = opt.getAttribute('data-selected') === 'true';
+          const radio = opt.querySelector('[data-radio]');
+          const label = opt.querySelector('div span:last-child');
+          if (isSelected) {
+            selectedOpt = opt;
+            opt.className = 'w-full text-left px-3 py-2.5 rounded-[6px] border border-[#4d8eff] bg-[#1b2537] flex items-center justify-between gap-3 transition-colors';
+            radio.className = 'w-4 h-4 rounded-full border border-[#4d8eff] bg-[#4d8eff] flex items-center justify-center shrink-0';
+            radio.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-[#0d1015]"></span>';
+            label.className = 'text-[13px] font-medium text-[#e6edf3]';
+          } else {
+            opt.className = 'w-full text-left px-3 py-2.5 rounded-[6px] border border-[#262c38] bg-[#13171f] hover:border-[#364052] flex items-center justify-between gap-3 transition-colors';
+            radio.className = 'w-4 h-4 rounded-full border border-[#364052] bg-[#0d1015] flex items-center justify-center shrink-0';
+            radio.innerHTML = '';
+            label.className = 'text-[13px] text-[#a8b3c2]';
+          }
+        });
+
+        const hasText = textarea.value.trim().length > 0;
+        if (hasText && !selectedOpt) {
+          textarea.classList.remove('border-[#262c38]');
+          textarea.classList.add('border-[#4d8eff]');
+        } else {
+          textarea.classList.remove('border-[#4d8eff]');
+          textarea.classList.add('border-[#262c38]');
+        }
+
+        if (selectedOpt) {
+          const isRec = selectedOpt.getAttribute('data-recommended') === 'true';
+          if (isRec) {
+            pill.textContent = '已选推荐';
+            pill.className = 'shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#4ade80] bg-[rgba(74,222,128,0.12)]';
+          } else {
+            pill.textContent = '已选择';
+            pill.className = 'shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#93c5fd] bg-[#1e2f4d] border border-[#3f6fba]';
+          }
+        } else if (hasText) {
+          pill.textContent = '自定义回复已就绪';
+          pill.className = 'shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#93c5fd] bg-[#1e2f4d] border border-[#3f6fba]';
+        } else {
+          pill.textContent = '待作答';
+          pill.className = 'shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium text-[#a8b3c2] bg-[#1f2733]';
+        }
+      }
+
+      function updateCounts() {
+        let answered = 0;
+        cards.forEach(card => {
+          const hasSelected = Array.from(card.querySelectorAll('[data-option]')).some(o => o.getAttribute('data-selected') === 'true');
+          const hasText = card.querySelector('[data-textarea]').value.trim().length > 0;
+          if (hasSelected || hasText) answered++;
+        });
+        headerProgress.textContent = `已填 ${answered} / ${cards.length}`;
+        submitCta.textContent = `提交已填写的 ${answered} 项（共 ${cards.length} 项）`;
+      }
+
+      cards.forEach(card => {
+        const options = card.querySelectorAll('[data-option]');
+        const textarea = card.querySelector('[data-textarea]');
+
+        options.forEach(opt => {
+          opt.addEventListener('click', () => {
+            const wasSelected = opt.getAttribute('data-selected') === 'true';
+            options.forEach(o => o.setAttribute('data-selected', 'false'));
+            if (!wasSelected) {
+              opt.setAttribute('data-selected', 'true');
+            }
+            updateCardState(card);
+            updateCounts();
+          });
+        });
+
+        textarea.addEventListener('input', () => {
+          updateCardState(card);
+          updateCounts();
+        });
+      });
+    })();
+  </script>
+</body></html>
