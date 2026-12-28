@@ -7,6 +7,7 @@ import {
   buildOwnerAnswerBlock,
   buildProtocolBlock,
   decidePromptHook,
+  detectOwnerAnswerPrompt,
   extractOriginSessionIds,
   injectBlock,
   isCleanupDispatch,
@@ -15,6 +16,7 @@ import {
   type PromptHookContext,
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
+import { buildOwnerAnswerMessage } from '../src/mobile-chat.ts'
 import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER, PROTOCOL_MARKER, REPORT_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER, buildReturnCommandHint } from '../src/protocol.ts'
 
 const DISPATCH = [
@@ -439,4 +441,154 @@ test('owner-answer markers do not change cleanup, watchdog or downgrade decision
   assert.equal(decidePromptHook(event(watchdog), context()).action, 'pass')
   const downgrade = `${DOWNGRADE_MARKER} 纠偏`
   assert.equal(decidePromptHook(event(downgrade), context()).action, 'pass')
+})
+
+test('detectOwnerAnswerPrompt distinguishes batch from item/decision and ignores inline quotes', () => {
+  assert.equal(
+    detectOwnerAnswerPrompt(`${OWNER_ANSWER_MARKER}\nbatchCount: 2\nmode: batch\nchatId: chat-root`),
+    'batch',
+  )
+  assert.equal(detectOwnerAnswerPrompt(`${OWNER_ANSWER_MARKER}\nitemNumber: 5\nitemVersion: 1`), 'item')
+  assert.equal(detectOwnerAnswerPrompt(`${OWNER_ANSWER_MARKER}\ndecisionId: dec-1`), 'decision')
+  assert.equal(
+    detectOwnerAnswerPrompt(`正文里引用 ${OWNER_ANSWER_MARKER}\nbatchCount: 2\nmode: batch`),
+    null,
+    'an inline marker quote is never a batch owner-answer',
+  )
+  assert.equal(
+    detectOwnerAnswerPrompt(`${OWNER_ANSWER_MARKER}\nbatchCount: 2\n`),
+    null,
+    'batchCount without mode: batch is not a batch message',
+  )
+})
+
+test('a real batch owner-answer message injects the batch block, once and idempotently', () => {
+  const full = buildOwnerAnswerMessage({
+    chatId: 'chat-root',
+    entries: [
+      {
+        itemNumber: 5,
+        itemVersion: 2,
+        itemTitle: '确认发布',
+        questions: [{ question: '是否灰度？', options: [{ label: '是' }, { label: '否' }] }],
+        answers: [{ questionIndex: 0, optionIndexes: [0] }],
+      },
+      {
+        decisionId: 'dec-9',
+        itemTitle: '通知渠道',
+        questions: [{ question: '通知谁？', options: [{ label: '邮件' }, { label: '短信' }], multi: true }],
+        answers: [{ questionIndex: 0, optionIndexes: [], text: '按上周方案' }],
+      },
+    ],
+  })
+  // Simulate a raw batch message that has NOT yet carried the protocol block (the hook adds it).
+  const prompt = full.split(OWNER_ANSWER_PROTOCOL_MARKER)[0]!.trimEnd()
+  assert.equal(detectOwnerAnswerPrompt(prompt), 'batch')
+  const decision = decidePromptHook(event(prompt, 'driving'), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'owner-answer')
+  assert.ok(decision.prompt.includes(buildOwnerAnswerBlock('batch')))
+  assert.match(decision.prompt, /逐条/)
+  assert.match(decision.prompt, /taskflow_answer_decision/)
+  assert.match(decision.prompt, /自由文字作答（不选预设选项）/)
+  const again = decidePromptHook(event(decision.prompt, 'driving'), context())
+  assert.equal(again.action, 'pass')
+  if (again.action === 'pass') assert.match(again.reason, /owner 拍板协议块/)
+})
+
+test('both single blocks harden free-text answers as an official owner decision', () => {
+  assert.match(buildOwnerAnswerBlock('item'), /自由文字作答（不选预设选项）/)
+  assert.match(buildOwnerAnswerBlock('decision'), /自由文字作答（不选预设选项）/)
+  assert.match(buildOwnerAnswerBlock('batch'), /自由文字作答（不选预设选项）/)
+})
+
+test('detectOwnerAnswerPrompt ignores a multi-line quoted marker that does not start the message', () => {
+  const quoted = `以下是引用内容：\n\n${OWNER_ANSWER_MARKER}\nbatchCount: 2\nmode: batch\n`
+  assert.equal(detectOwnerAnswerPrompt(quoted), null)
+  assert.equal(decidePromptHook(event(quoted, 'driving'), context()).action, 'pass')
+
+  const quotedSingle = `转述：\n${OWNER_ANSWER_MARKER}\nitemNumber: 7\nitemVersion: 2`
+  assert.equal(detectOwnerAnswerPrompt(quotedSingle), null)
+  assert.equal(decidePromptHook(event(quotedSingle, 'driving'), context()).action, 'pass')
+})
+
+test('detectOwnerAnswerPrompt requires a contiguous header block (no blank line before batchCount)', () => {
+  const separated = `${OWNER_ANSWER_MARKER}\n\nbatchCount: 2\nmode: batch\n`
+  assert.equal(detectOwnerAnswerPrompt(separated), null, 'a blank line breaks the header block')
+  assert.equal(decidePromptHook(event(separated, 'driving'), context()).action, 'pass')
+})
+
+test('item, decision and batch blocks spell out anti-omission and free-text-is-final instructions', () => {
+  const item = buildOwnerAnswerBlock('item')
+  assert.match(item, /把该 Item 从 needs-you 改为 in_progress/)
+  assert.match(item, /taskflow_answer_decision/)
+  assert.match(item, /回显/)
+  assert.match(item, /自由文字作答（不选预设选项）/)
+
+  const decision = buildOwnerAnswerBlock('decision')
+  assert.match(decision, /taskflow_answer_decision/)
+  assert.match(decision, /回显/)
+  assert.match(decision, /自由文字作答（不选预设选项）/)
+
+  const batch = buildOwnerAnswerBlock('batch')
+  assert.match(batch, /\[1\/N\] 到 \[N\/N\]/)
+  assert.match(batch, /in_progress/)
+  assert.match(batch, /每个 decisionId/)
+  assert.match(batch, /taskflow_answer_decision/)
+  assert.match(batch, /回显/)
+  assert.match(batch, /自由文字作答（不选预设选项）/)
+})
+
+test('#62 R2 detectOwnerAnswerPrompt rejects stray header lines, bad counts, bad mode and wrong order', () => {
+  const M = OWNER_ANSWER_MARKER
+  // A non-header line inside the would-be header block ends it before batchCount/mode are seen.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\n这是一句说明\nbatchCount: 2\nmode: batch\n`), null)
+  // Strict positive integer >= 2, no junk suffixes.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 0\nmode: batch\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 1\nmode: batch\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2x\nmode: batch\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2 extra\nmode: batch\n`), null)
+  // mode must be exactly `batch`.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2\nmode: batch2\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2\nmode: batch extra\n`), null)
+  // Wrong order (mode before batchCount) is not a protocolar batch header.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nmode: batch\nbatchCount: 2\n`), null)
+  // Duplicate fields are rejected.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2\nbatchCount: 2\nmode: batch\n`), null)
+  // A stray non-header line cannot smuggle a batch classification.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2\nmode: batch\n说明: 额外\n`), 'batch')
+  // The well-formed header still classifies as batch.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2\nmode: batch\nchatId: chat-root\n`), 'batch')
+})
+
+test('#62 R3 detectOwnerAnswerPrompt never downgrades a malformed batch header to a single item/decision', () => {
+  const M = OWNER_ANSWER_MARKER
+  // A batch-intent header that fails strict validation must be null, even with a valid itemNumber line.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 2x\nmode: batch\nitemNumber: 5\nitemVersion: 1\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 1\nmode: batch\nitemNumber: 5\nitemVersion: 1\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nmode: batch2\nitemNumber: 5\nitemVersion: 1\n`), null)
+  // `=` mixed separators for a known key are rejected outright.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nmode=batch\nitemNumber: 5\nitemVersion: 1\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount=2\nmode: batch\nitemNumber: 5\n`), null)
+  // Numeric fields must be pure integers (no trailing junk).
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nitemNumber: 5oops\nitemVersion: 1\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nitemNumber: 5\nitemVersion: 1x\n`), null)
+  // Duplicate header keys are rejected.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nitemNumber: 5\nitemVersion: 1\nchatId: chat-root\nchatId: chat-root\n`), null)
+  assert.equal(detectOwnerAnswerPrompt(`${M}\ndecisionId: dec-1\ndecisionId: dec-2\n`), null)
+  // Malformed batch header but a valid decision line must NOT fall back to 'decision'.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 0\nmode: batch\ndecisionId: dec-1\n`), null)
+})
+
+test('#62 R3 detectOwnerAnswerPrompt still accepts every real mobile-chat shape', () => {
+  const M = OWNER_ANSWER_MARKER
+  // Single item (with title + chatId after the numeric fields).
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nitemNumber: 7\nitemVersion: 3\nitemTitle: 发布策略\nchatId: chat-root\n`), 'item')
+  // Single dual target.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nitemNumber: 7\nitemVersion: 3\ndecisionId: dec-9\n`), 'item')
+  // Single decision, including the `decision=<id>` compatibility line.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\ndecisionId: dec-9\ndecision=dec-9\n`), 'decision')
+  // Batch N>=2.
+  assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 3\nmode: batch\nchatId: chat-root\n`), 'batch')
 })

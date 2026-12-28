@@ -1384,6 +1384,8 @@ export type NeedsYouExplanationEntry = {
 
 export type NeedsYouContextResponse = {
   chatId: string
+  /** Whether the addressed chat is already closed (read-only history). */
+  closed?: boolean
   itemNumber?: number
   itemVersion?: number
   decisionId?: string
@@ -1393,6 +1395,19 @@ export type NeedsYouContextResponse = {
     decisionId?: string
     title: string
     ask: string
+    /** Live item status at fetch time (e.g. `needs_you` / `in_progress`). */
+    status?: string
+    /**
+     * The matching item's full question (`decisions/options/multi/gist/text/imageCount`), built from the
+     * in-memory `lastItemsByBot` snapshot so the card needs ZERO extra `agent read`.
+     */
+    question?: MobileDecisionItemQuestion
+    /** Matched open-decision context, else the item question gist. */
+    coreSummary?: string
+    /** Downstream originator → relay chain this item's decision came from. */
+    sourceChain?: NeedsYouSourceHop[]
+    downstreamChatId?: string
+    downstreamBotName?: string
   }[]
   question: {
     text: string
@@ -1416,6 +1431,13 @@ export type NeedsYouContextResponse = {
   }
   downstreamChatId?: string
   downstreamBotName?: string
+  /**
+   * Open stored decisions that do NOT match any answerable Item in this chat, so the desktop card can
+   * render every independent decision without missing any (mirrors mobile `mobileGetChatDecision`'s
+   * `storedDecisions`). Matching is one-to-one: a decision attached to an Item's `decisionId` is omitted
+   * here so it is never shown twice.
+   */
+  storedDecisions?: MobileStoredDecision[]
 }
 
 /**
@@ -1438,6 +1460,48 @@ export type AnswerNeedsYouResponse = {
   ok: boolean
   /** `item_changed`: the item advanced past `itemVersion`; `decision_closed`: already answered. */
   conflict?: 'item_changed' | 'decision_closed'
+  error?: string
+}
+
+/** One target inside a batch answer: an Item (`itemNumber`+`itemVersion`) or a stored decision (`decisionId`). */
+export type NeedsYouBatchEntry = {
+  itemNumber?: number
+  itemVersion?: number
+  decisionId?: string
+  /** Per-question independent answers; `optionIndexes: []` + non-empty `text` is a valid free-text answer. */
+  answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+}
+
+/**
+ * The batch 拍板 submission contract. Reuses the single-submit CAS/idempotency semantics but validates
+ * every entry atomically: all entries pass → exactly one message/agentSend; any conflict → zero sends.
+ *
+ * Desktop RPC: `taskflow.answerNeedsYouBatch`; mobile HTTP `POST /api/chat/:chatId/decision` with
+ * `{ entries: [...] }`. The old single-object body still routes to `answerNeedsYou`.
+ */
+export type AnswerNeedsYouBatchRequest = {
+  chatId: string
+  entries: NeedsYouBatchEntry[]
+  clientRequestId?: string
+}
+
+/** One per-entry conflict in a rejected batch; `index` is its position in `entries`. */
+export type NeedsYouBatchConflict = {
+  index: number
+  itemNumber?: number
+  decisionId?: string
+  code: 'item_changed' | 'decision_closed' | 'invalid_entry' | 'not_found'
+  message: string
+  currentVersion?: number
+}
+
+export type AnswerNeedsYouBatchResponse = {
+  ok: boolean
+  /** Number of entries that were sent in the single owner-answer message, when `ok`. */
+  sent?: number
+  /** Always `batch_conflict` when `ok` is false because one or more entries failed validation. */
+  conflict?: 'batch_conflict'
+  conflicts?: NeedsYouBatchConflict[]
   error?: string
 }
 
@@ -1621,6 +1685,11 @@ declare module 'orca' {
       input: AnswerNeedsYouRequest
       output: AnswerNeedsYouResponse
     }
+    /** needs-you 批量拍板 submit, atomically validating every entry. See AnswerNeedsYouBatchRequest. */
+    'taskflow.answerNeedsYouBatch': {
+      input: AnswerNeedsYouBatchRequest
+      output: AnswerNeedsYouBatchResponse
+    }
     /** Worker 集中路由：读取当前正本与 revision（桌面回环专用）。 */
     'taskflow.getWorkerRoutes': {
       input: Record<string, never> | undefined
@@ -1690,6 +1759,14 @@ export type MobileDecisionItem = {
   status: string
   version: number
   question: MobileDecisionItemQuestion | null
+  /** Matched open decision id, so the card submits it as-is. */
+  decisionId?: string
+  /** Matched open-decision context, else the item question gist. */
+  coreSummary?: string
+  /** Downstream originator → relay chain this decision came from. */
+  sourceChain?: NeedsYouSourceHop[]
+  downstreamChatId?: string
+  downstreamBotName?: string
 }
 
 export type MobileStoredDecision = {

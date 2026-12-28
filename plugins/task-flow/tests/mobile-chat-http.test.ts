@@ -34,6 +34,7 @@ type ChatState = {
   agentReadOk: boolean
   agentReadError: string
   agentReadCalls: { chatId: string; limit: number }[]
+  botItemsCalls: string[]
   agentSends: { chatId: string; text: string }[]
   sendGate: { promise: Promise<void>; hit: () => void } | null
   sendGateHit: (() => void) | null
@@ -97,6 +98,7 @@ function state(): ChatState {
     agentReadOk: true,
     agentReadError: 'agent read failed',
     agentReadCalls: [],
+    botItemsCalls: [],
     agentSends: [],
     sendGate: null,
     sendGateHit: null,
@@ -113,7 +115,7 @@ function fakeCli(target: ChatState): OrcaCli {
     async repoList() {
       return []
     },
-    async botChats(botId) {
+    async botChats(botId: string) {
       return clone(target.chatsByBot[botId] ?? [])
     },
     async closeChats() {
@@ -122,7 +124,8 @@ function fakeCli(target: ChatState): OrcaCli {
     closeChatsSupported() {
       return true
     },
-    async botItems(botId) {
+    async botItems(botId: string) {
+      target.botItemsCalls.push(botId)
       return clone(target.itemsByBot[botId] ?? [])
     },
     async botWork() {
@@ -143,7 +146,7 @@ function fakeCli(target: ChatState): OrcaCli {
     async agentList() {
       return []
     },
-    async agentRead(chatId, limit = 50) {
+    async agentRead(chatId: string, limit = 50) {
       target.agentReadCalls.push({ chatId, limit })
       return {
         ok: target.agentReadOk,
@@ -153,7 +156,7 @@ function fakeCli(target: ChatState): OrcaCli {
         ...(target.agentReadOk ? {} : { error: target.agentReadError }),
       }
     },
-    async agentSend(chatId, text) {
+    async agentSend(chatId: string, text: string) {
       if (target.sendGate) {
         const gate = target.sendGate
         target.sendGate = null
@@ -166,7 +169,7 @@ function fakeCli(target: ChatState): OrcaCli {
     async terminalListVisualLayouts() {
       return { terminals: [], visualLayouts: [] }
     },
-    async gitProbe(path) {
+    async gitProbe(path: string) {
       return { path, isRepo: true, branch: 'feat/pm', hasUpstream: true, aheadCount: 0, isDirty: false, changedFiles: [] }
     },
     async readBindings() {
@@ -178,7 +181,7 @@ function fakeCli(target: ChatState): OrcaCli {
     async releaseWorker() {
       return { ok: true, state: 'released' as const }
     },
-    async sendHandoff(input) {
+    async sendHandoff(input: HandoffInput) {
       target.handoffs.push(clone(input))
       return { ok: true, message: '' }
     },
@@ -373,6 +376,7 @@ async function mountChatRuntime(options: {
   workerReadExecFile?: RuntimeDeps['workerReadExecFile']
   avatarDataUrl?: RuntimeDeps['avatarDataUrl']
   prepareState?: (target: ChatState) => void
+  now?: () => number
 } = {}): Promise<{
   worker: TestWorker
   runtime: () => WorkerRuntime | null
@@ -409,7 +413,7 @@ async function mountChatRuntime(options: {
     default: (orca: OrcaWorkerApi) => {
       runtime = createWorkerRuntime(orca, {
         cli: fakeCli(target),
-        now: () => Date.now(),
+        now: options.now ?? (() => Date.now()),
         profileStateDbPath: null,
         env: { ORCA_USER_DATA_PATH: root },
         minRefreshGapMs: 0,
@@ -603,7 +607,11 @@ test('POST chat send validates, dedupes clientRequestId and enforces the per-cha
 })
 
 test('decision GET/POST validates versions and options, sends the deterministic owner-answer and polls to leave needs-you', async () => {
-  const { worker, target, port } = await mountChatRuntime()
+  // A real same-chat open decision so the legacy single dual-target submit (Item 5 + dec-5) is a valid
+  // one-to-one match (R2: the legacy path now validates the decisionId instead of trusting it).
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [openDecision({ decisionId: 'dec-5', ask: '确认发布' })],
+  })
   try {
     target.itemsByBot['bot-orch'] = [
       ...target.itemsByBot['bot-orch']!,
@@ -734,6 +742,7 @@ test('decision GET/POST validates versions and options, sends the deterministic 
     assert.ok(sent.text.includes('itemNumber: 5'))
     assert.ok(sent.text.includes('itemVersion: 2'))
     assert.ok(sent.text.includes('decisionId: dec-5'))
+    assert.ok(sent.text.includes('taskflow_answer_decision'))
     assert.ok(sent.text.includes('切换'))
     assert.ok(sent.text.includes('邮件、站内信'))
     assert.ok(sent.text.includes('补充说明：注意\\u0000回滚'))
@@ -1292,7 +1301,9 @@ test('#28 rework needs-you-context 锚点过滤、system 丢弃、嵌套多行 P
     sessionId: 'chat-root',
     targetChatId: 'chat-pm',
     targetBot: 'PM',
-    ask: '选择范围',
+    // Ask matches item 11's title so the dual request (itemNumber: 11 + decisionId) is a real one-to-one
+    // pair; the R3 strict dual check otherwise rejects a mismatched pair before any agentRead.
+    ask: '待拍板一',
     options: [{ label: '全部' }, { label: '部分' }],
     context: '兜底摘要',
     status: 'open',
@@ -3464,6 +3475,704 @@ test('#28 final-3 目标 item/decision 未解析时显式 ID 行被拒绝并明�
       limit: 1,
     })) as { explanation: { entries: { markdown: string }[] } }
     assert.deepEqual(byItem.explanation.entries.map((entry) => entry.markdown), ['LATEST_FALLBACK'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- #62 v0.14.0: batch single-wakeup submit, one-shot context extras and `closed` ---
+
+function openDecision(over: Partial<StoredDecision> & { decisionId: string }): StoredDecision {
+  return {
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '通知渠道',
+    options: [{ label: '邮件' }, { label: '短信' }],
+    multi: true,
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+    ...over,
+  }
+}
+
+function needsYouItem(over: Partial<RawItem> & { uid: string; number: number }): RawItem {
+  return {
+    title: '确认发布',
+    status: 'needs_you',
+    version: 1,
+    chat: { id: 'chat-root' },
+    question: {
+      text: '确认发布',
+      gist: '发布',
+      decisions: [{ question: '是否灰度？', options: [{ label: '切换' }, { label: '保持' }], multi: true }],
+    },
+    ...over,
+  }
+}
+
+test('#62 GET /decision returns closed and attaches matched decision extras without duplication', async () => {
+  const decision = openDecision({ decisionId: 'dec-match', ask: '确认发布', context: '只上线后端' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-match', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const listed = await request(port, '/api/chat/chat-root/decision')
+    assert.equal(listed.status, 200)
+    const body = listed.json() as {
+      closed: boolean
+      items: {
+        number: number
+        decisionId?: string
+        coreSummary?: string
+        status?: string
+        sourceChain?: { role: string; chatId?: string }[]
+        downstreamChatId?: string
+        downstreamBotName?: string
+        question?: { decisions: { question: string }[] }
+      }[]
+      storedDecisions: { decisionId: string }[]
+    }
+    assert.equal(body.closed, false)
+    const item = body.items.find((entry) => entry.number === 5)!
+    assert.equal(item.decisionId, 'dec-match')
+    assert.equal(item.coreSummary, '只上线后端')
+    assert.equal(item.status, 'needs_you')
+    assert.equal(item.downstreamChatId, 'chat-pm')
+    assert.equal(item.downstreamBotName, 'PM')
+    assert.equal(item.question?.decisions[0]?.question, '是否灰度？')
+    assert.deepEqual(body.storedDecisions, [], 'a matched decision rides on the item, not duplicated')
+
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const closed = await request(port, '/api/chat/chat-root/decision')
+    assert.equal((closed.json() as { closed: boolean }).closed, true)
+    const closedContext = await request(port, '/api/chat/chat-root/needs-you-context')
+    assert.equal(closedContext.status, 200)
+    assert.equal((closedContext.json() as { closed: boolean }).closed, true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 batch submit sends ONE batched owner-answer with a single botItems read', async () => {
+  const decision = openDecision({ decisionId: 'dec-b' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-b', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.botItemsCalls.length = 0
+    target.agentSends.length = 0
+
+    const response = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        { decisionId: 'dec-b', answers: [{ questionIndex: 0, optionIndexes: [0, 1] }] },
+      ],
+    })
+    assert.equal(response.status, 200)
+    const body = response.json() as { ok: boolean; sent: number; requestId?: string | null }
+    assert.equal(body.ok, true)
+    assert.equal(body.sent, 2)
+    assert.equal(target.agentSends.length, 1, 'the whole batch is one message')
+    assert.equal(target.botItemsCalls.length, 1, 'only one botItems read for the whole batch')
+    const text = target.agentSends[0]!.text
+    assert.ok(text.startsWith(`${OWNER_ANSWER_MARKER}\nbatchCount: 2\nmode: batch\n`))
+    assert.ok(text.includes('[1/2]') && text.includes('[2/2]'))
+    assert.ok(text.includes('itemNumber: 5'))
+    assert.ok(text.includes('decisionId: dec-b'))
+    assert.ok(text.includes('切换') && text.includes('邮件、短信'))
+    assert.ok(text.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 a single conflicting entry rejects the WHOLE batch with 409 and zero sends', async () => {
+  const open = openDecision({ decisionId: 'dec-open', createdAt: NOW, updatedAt: NOW })
+  const resolved = openDecision({
+    decisionId: 'dec-resolved',
+    status: 'resolved',
+    answer: '已选',
+    createdAt: NOW,
+    updatedAt: NOW,
+    resolvedAt: NOW,
+  })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [open, resolved] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-c', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const stale = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 1, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        { decisionId: 'dec-open', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+      ],
+    })
+    assert.equal(stale.status, 409)
+    const staleBody = stale.json() as { error: string; conflict?: string; conflicts: { index: number; code: string; currentVersion?: number }[] }
+    assert.equal(staleBody.error, 'batch_conflict')
+    assert.equal(staleBody.conflict, 'batch_conflict')
+    assert.equal(staleBody.conflicts.length, 1)
+    assert.equal(staleBody.conflicts[0]?.index, 0)
+    assert.equal(staleBody.conflicts[0]?.code, 'item_changed')
+    assert.equal(staleBody.conflicts[0]?.currentVersion, 2)
+    assert.equal(target.agentSends.length, 0, 'no message leaks when any entry conflicts')
+
+    const closedDecision = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [{ decisionId: 'dec-resolved', answers: [{ questionIndex: 0, optionIndexes: [0] }] }],
+    })
+    assert.equal(closedDecision.status, 409)
+    const closedBody = closedDecision.json() as { conflicts: { code: string }[] }
+    assert.equal(closedBody.conflicts[0]?.code, 'decision_closed')
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 batch is idempotent on clientRequestId with canonical-equivalent payloads', async () => {
+  const decision = openDecision({ decisionId: 'dec-b' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({
+        uid: 'item-i',
+        number: 5,
+        version: 2,
+        question: {
+          text: '哪些？',
+          decisions: [{ question: '哪些？', options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }], multi: true }],
+        },
+      }),
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const first = { clientRequestId: 'cid-batch', entries: [
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0, 2] }] },
+      { decisionId: 'dec-b', answers: [{ questionIndex: 0, optionIndexes: [0, 1] }] },
+    ] }
+    assert.equal((await postJson(port, '/api/chat/chat-root/decision', first)).status, 200)
+    assert.equal(target.agentSends.length, 1)
+
+    // Same semantic payload: entries reordered and option indexes reordered must dedupe (still one send).
+    const canonicalDup = { clientRequestId: 'cid-batch', entries: [
+      { decisionId: 'dec-b', answers: [{ questionIndex: 0, optionIndexes: [1, 0] }] },
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [2, 0] }] },
+    ] }
+    assert.equal((await postJson(port, '/api/chat/chat-root/decision', canonicalDup)).status, 200)
+    assert.equal(target.agentSends.length, 1, 'canonical-equivalent retry is a no-op')
+
+    // Different answers under the same clientRequestId must NOT be swallowed.
+    const different = { clientRequestId: 'cid-batch', entries: [
+      { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [1] }] },
+      { decisionId: 'dec-b', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+    ] }
+    assert.equal((await postJson(port, '/api/chat/chat-root/decision', different)).status, 200)
+    assert.equal(target.agentSends.length, 2)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 batch rejects duplicate targets, repeated questionIndex, empty answers and overlong text with 400', async () => {
+  const decision = openDecision({ decisionId: 'dec-b' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-v', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const invalidPayloads: unknown[] = [
+      { entries: [] },
+      {
+        entries: [
+          { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+          { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        ],
+      },
+      {
+        entries: [
+          { decisionId: 'dec-b', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+          { decisionId: 'dec-b', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        ],
+      },
+      {
+        entries: [
+          {
+            itemNumber: 5,
+            itemVersion: 2,
+            answers: [
+              { questionIndex: 0, optionIndexes: [0] },
+              { questionIndex: 0, optionIndexes: [1] },
+            ],
+          },
+        ],
+      },
+      { entries: [{ itemNumber: 5, itemVersion: 2, answers: [] }] },
+      {
+        entries: [
+          { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [], text: '字'.repeat(2001) }] },
+        ],
+      },
+    ]
+    for (const payload of invalidPayloads) {
+      const response = await postJson(port, '/api/chat/chat-root/decision', payload)
+      assert.equal(response.status, 400, JSON.stringify(payload))
+      assert.equal((response.json() as { error: string }).error, 'invalid_entries')
+    }
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 batch shares the per-chat in-flight lock with send (409 send_in_flight)', async () => {
+  const decision = openDecision({ decisionId: 'dec-b' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-l', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    let resolveGate: () => void = () => undefined
+    let hit: () => void = () => undefined
+    const hitPromise = new Promise<void>((resolveHit) => {
+      hit = resolveHit
+    })
+    const gatePromise = new Promise<void>((resolve) => {
+      resolveGate = resolve
+    })
+    target.sendGate = { promise: gatePromise, hit: () => hit() }
+    const pendingSend = postJson(port, '/api/chat/chat-root/send', { text: '占住锁' })
+    await hitPromise
+    const blocked = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [{ itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] }],
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal((blocked.json() as { error: string }).error, 'send_in_flight')
+    resolveGate()
+    assert.equal((await pendingSend).status, 200)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 legacy single decision payload still works and yields the single-target message', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-single', number: 6, version: 1 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+    const response = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 6,
+      itemVersion: 1,
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(response.status, 200)
+    const body = response.json() as { ok: boolean; requestId: string | null; itemNumber: number }
+    assert.equal(body.ok, true)
+    assert.equal(body.itemNumber, 6)
+    assert.equal(target.agentSends.length, 1)
+    const text = target.agentSends[0]!.text
+    assert.equal(text.includes('batchCount:'), false)
+    assert.ok(text.startsWith(`${OWNER_ANSWER_MARKER}\nitemNumber: 6\nitemVersion: 1\n`))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 dual-target batch entry passes with both targets and MCP closure hint in the message', async () => {
+  const decision = openDecision({ decisionId: 'dec-dual', ask: '确认发布' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-dual', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const response = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 2, decisionId: 'dec-dual', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+      ],
+    })
+    assert.equal(response.status, 200)
+    assert.equal(target.agentSends.length, 1)
+    const text = target.agentSends[0]!.text
+    // One-entry batch keeps the legacy single-target format but carries both targets.
+    assert.equal(text.includes('batchCount:'), false)
+    assert.ok(text.startsWith(`${OWNER_ANSWER_MARKER}\nitemNumber: 5\nitemVersion: 2\ndecisionId: dec-dual\n`))
+    assert.ok(text.includes('taskflow_answer_decision'), 'the message tells the bot to close decisionId')
+    assert.ok(text.includes('把该 Item 从 needs-you 改为 in_progress'))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 a resolved or mismatched decisionId alongside itemNumber is blocked with zero sends', async () => {
+  const match = openDecision({ decisionId: 'dec-match', ask: '确认发布' })
+  const resolved = openDecision({ decisionId: 'dec-resolved', ask: '确认发布', status: 'resolved', answer: '已选', resolvedAt: NOW })
+  const other = openDecision({ decisionId: 'dec-other', ask: '完全不同的提问' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [match, resolved, other] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-x', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const stale = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 2, decisionId: 'dec-resolved', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+      ],
+    })
+    assert.equal(stale.status, 409)
+    const staleBody = stale.json() as { error: string; conflicts: { index: number; code: string; decisionId?: string }[] }
+    assert.equal(staleBody.error, 'batch_conflict')
+    assert.equal(staleBody.conflicts[0]?.code, 'decision_closed')
+    assert.equal(staleBody.conflicts[0]?.decisionId, 'dec-resolved')
+    assert.equal(target.agentSends.length, 0)
+
+    const mismatched = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 2, decisionId: 'dec-other', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+      ],
+    })
+    assert.equal(mismatched.status, 409)
+    const mismatchBody = mismatched.json() as { conflicts: { code: string; decisionId?: string }[] }
+    assert.equal(mismatchBody.conflicts[0]?.code, 'invalid_entry')
+    assert.equal(mismatchBody.conflicts[0]?.decisionId, 'dec-other')
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 a batch collects EVERY conflicting entry in one response with zero sends', async () => {
+  const open = openDecision({ decisionId: 'dec-open', createdAt: NOW, updatedAt: NOW })
+  const resolved = openDecision({ decisionId: 'dec-resolved', status: 'resolved', answer: '已选', createdAt: NOW, updatedAt: NOW, resolvedAt: NOW })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [open, resolved] })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({ uid: 'item-5', number: 5, version: 2 }),
+      needsYouItem({ uid: 'item-7', number: 7, version: 2, title: '目标' }),
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const response = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 1, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        { itemNumber: 7, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        { decisionId: 'dec-resolved', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+      ],
+    })
+    assert.equal(response.status, 409)
+    const body = response.json() as { conflicts: { index: number; code: string }[] }
+    assert.equal(body.conflicts.length, 2, 'every conflict is surfaced, not just the first')
+    assert.deepEqual(body.conflicts.map((conflict) => conflict.index), [0, 2])
+    assert.deepEqual(body.conflicts.map((conflict) => conflict.code), ['item_changed', 'decision_closed'])
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 batch keeps validating standalone decisions after an item cannot be resolved (no early return)', async () => {
+  const open = openDecision({ decisionId: 'dec-open', createdAt: NOW, updatedAt: NOW })
+  const resolved = openDecision({ decisionId: 'dec-resolved', status: 'resolved', answer: '已选', createdAt: NOW, updatedAt: NOW, resolvedAt: NOW })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [open, resolved] })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+
+    const response = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+        { decisionId: 'dec-resolved', answers: [{ questionIndex: 0, optionIndexes: [0] }] },
+      ],
+    })
+    assert.equal(response.status, 409)
+    const body = response.json() as { conflicts: { index: number; code: string }[] }
+    assert.deepEqual(body.conflicts.map((conflict) => conflict.index), [0, 1])
+    assert.deepEqual(body.conflicts.map((conflict) => conflict.code), ['not_found', 'decision_closed'])
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 desktop and mobile share one-to-one matching without swallowing or reusing a decision', async () => {
+  const decA = openDecision({ decisionId: 'dec-a', ask: '确认发布', context: 'a' })
+  const decB = openDecision({ decisionId: 'dec-b', ask: '确认发布', context: 'b' })
+  const decC = openDecision({ decisionId: 'dec-c', ask: '确认发布', context: 'c' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decA, decB, decC] })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({ uid: 'item-5', number: 5, version: 2 }),
+      needsYouItem({ uid: 'item-6', number: 6, version: 1 }),
+      // History (done) and formless needs-you items must never consume a decision.
+      needsYouItem({ uid: 'item-7', number: 7, version: 1, status: 'done' }),
+      { uid: 'item-8', number: 8, title: '无表单', status: 'needs_you', version: 1, chat: { id: 'chat-root' } },
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const mobile = await request(port, '/api/chat/chat-root/decision')
+    assert.equal(mobile.status, 200)
+    const mobileBody = mobile.json() as {
+      items: { number: number; decisionId?: string }[]
+      storedDecisions: { decisionId: string }[]
+    }
+    const mobileById = new Map(mobileBody.items.map((item) => [item.number, item.decisionId]))
+    assert.equal(mobileById.get(5), 'dec-a')
+    assert.equal(mobileById.get(6), 'dec-b')
+    assert.equal(mobileById.get(7), undefined, 'a history item never consumes a decision')
+    assert.equal(mobileById.get(8), undefined, 'a formless item never consumes a decision')
+    assert.deepEqual(mobileBody.storedDecisions.map((decision) => decision.decisionId), ['dec-c'], 'the third decision is not swallowed')
+
+    const desktop = await request(port, '/api/chat/chat-root/needs-you-context')
+    assert.equal(desktop.status, 200)
+    const desktopBody = desktop.json() as {
+      items: { itemNumber: number; decisionId?: string }[]
+      storedDecisions: { decisionId: string }[]
+    }
+    const desktopById = new Map(desktopBody.items.map((item) => [item.itemNumber, item.decisionId]))
+    assert.equal(desktopById.get(5), 'dec-a')
+    assert.equal(desktopById.get(6), 'dec-b')
+    assert.equal(desktopById.get(7), undefined)
+    assert.equal(desktopById.get(8), undefined)
+    assert.deepEqual(desktopBody.storedDecisions.map((decision) => decision.decisionId), ['dec-c'])
+    // No decision id is ever reused across items.
+    const usedIds = [mobileById.get(5), mobileById.get(6)].filter((id): id is string => Boolean(id))
+    assert.equal(new Set(usedIds).size, usedIds.length)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 batch idempotency dedupes within 30s but allows a resend after the TTL expires', async () => {
+  const decision = openDecision({ decisionId: 'dec-ttl', ask: '通知渠道' })
+  let clock = NOW
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision], now: () => clock })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-ttl', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+    const payload = {
+      clientRequestId: 'cid-ttl',
+      entries: [{ itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] }],
+    }
+
+    assert.equal((await postJson(port, '/api/chat/chat-root/decision', payload)).status, 200)
+    assert.equal(target.agentSends.length, 1)
+
+    clock = NOW + 10_000
+    assert.equal((await postJson(port, '/api/chat/chat-root/decision', payload)).status, 200)
+    assert.equal(target.agentSends.length, 1, 'a retry within the 30s window is deduped')
+
+    clock = NOW + 31_000
+    assert.equal((await postJson(port, '/api/chat/chat-root/decision', payload)).status, 200)
+    assert.equal(target.agentSends.length, 2, 'after the TTL the same request may resend')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R1 a failed send is not cached, so a retry is actually re-sent', async () => {
+  const decision = openDecision({ decisionId: 'dec-fail', ask: '通知渠道' })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decision] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-fail', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+    const payload = {
+      clientRequestId: 'cid-fail',
+      entries: [{ itemNumber: 5, itemVersion: 2, answers: [{ questionIndex: 0, optionIndexes: [0] }] }],
+    }
+
+    target.sendResult = { ok: false, error: 'boom' }
+    const failed = await postJson(port, '/api/chat/chat-root/decision', payload)
+    assert.equal(failed.status, 502)
+    assert.equal((failed.json() as { error: string }).error, 'send_failed')
+
+    target.sendResult = { ok: true, requestId: 'req-retry' }
+    const retried = await postJson(port, '/api/chat/chat-root/decision', payload)
+    assert.equal(retried.status, 200)
+    assert.equal(target.agentSends.length, 2, 'the retry is not swallowed by the idempotency cache')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- #62 R2: one-to-one assignment must gate dual-target batch, legacy single, and desktop lookup ---
+
+test('#62 R2 same-ask cross: batch rejects cross-wired / formless dual entries, accepts correct pairs, desktop resolves by assignment', async () => {
+  const decA = openDecision({ decisionId: 'dec-a', ask: '确认发布', context: 'a', updatedAt: 30 })
+  const decB = openDecision({ decisionId: 'dec-b', ask: '确认发布', context: 'b', updatedAt: 20 })
+  const decC = openDecision({ decisionId: 'dec-c', ask: '确认发布', context: 'c', updatedAt: 10 })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decA, decB, decC] })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({ uid: 'item-5', number: 5, version: 2 }),
+      needsYouItem({ uid: 'item-6', number: 6, version: 1 }),
+      // Same-ish title but NO form: must never participate in matching nor absorb a decision.
+      { uid: 'item-7', number: 7, title: '确认发布', status: 'needs_you', version: 1, chat: { id: 'chat-root' } },
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const listed = (await request(port, '/api/chat/chat-root/decision')).json() as {
+      items: { number: number; decisionId?: string }[]
+      storedDecisions: { decisionId: string }[]
+    }
+    const byNumber = new Map(listed.items.map((item) => [item.number, item.decisionId]))
+    assert.equal(byNumber.get(5), 'dec-a')
+    assert.equal(byNumber.get(6), 'dec-b')
+    assert.equal(byNumber.get(7), undefined, 'a formless same-title item never claims a decision')
+    assert.deepEqual(listed.storedDecisions.map((decision) => decision.decisionId), ['dec-c'])
+
+    const itemAnswers = [{ questionIndex: 0, optionIndexes: [0] }]
+    const freeAnswers = [{ questionIndex: 0, optionIndexes: [], text: '自由文字' }]
+    target.agentSends.length = 0
+
+    // Item 6 + A: A is assigned to Item 5, so this is cross-wiring → rejected, no send.
+    const cross = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [{ itemNumber: 6, itemVersion: 1, decisionId: 'dec-a', answers: itemAnswers }],
+    })
+    assert.equal(cross.status, 409)
+    assert.equal((cross.json() as { conflicts: { code: string }[] }).conflicts[0]?.code, 'invalid_entry')
+    assert.equal(target.agentSends.length, 0)
+
+    // Formless Item 7 + independent C: Item 7 is not in the assignment → rejected, no send.
+    const formless = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [{ itemNumber: 7, itemVersion: 1, decisionId: 'dec-c', answers: freeAnswers }],
+    })
+    assert.equal(formless.status, 409)
+    assert.equal((formless.json() as { conflicts: { code: string }[] }).conflicts[0]?.code, 'invalid_entry')
+    assert.equal(target.agentSends.length, 0)
+
+    // The correct pairs (5+A, 6+B) pass in ONE message.
+    const ok = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        { itemNumber: 5, itemVersion: 2, decisionId: 'dec-a', answers: itemAnswers },
+        { itemNumber: 6, itemVersion: 1, decisionId: 'dec-b', answers: itemAnswers },
+      ],
+    })
+    assert.equal(ok.status, 200)
+    assert.equal((ok.json() as { sent: number }).sent, 2)
+    assert.equal(target.agentSends.length, 1)
+    const text = target.agentSends[0]!.text
+    assert.ok(text.includes('itemNumber: 5') && text.includes('itemNumber: 6'))
+    assert.ok(text.includes('decisionId: dec-a') && text.includes('decisionId: dec-b'))
+
+    // Desktop: decisionId=B resolves to Item 6 (never Item 5); independent C uses its own fields.
+    const bDetail = (await request(port, '/api/chat/chat-root/needs-you-context?decisionId=dec-b')).json() as {
+      itemNumber?: number
+      decisionId?: string
+      question: { decisions: { question: string; options: { label: string }[] }[] }
+    }
+    assert.equal(bDetail.itemNumber, 6)
+    assert.equal(bDetail.decisionId, 'dec-b')
+    assert.equal(bDetail.question.decisions[0]?.question, '是否灰度？')
+
+    const cDetail = (await request(port, '/api/chat/chat-root/needs-you-context?decisionId=dec-c')).json() as {
+      itemNumber?: number
+      decisionId?: string
+      question: { decisions: { question: string; options: { label: string }[] }[] }
+    }
+    assert.equal(cDetail.itemNumber, undefined, 'an independent decision resolves to no item')
+    assert.equal(cDetail.decisionId, 'dec-c')
+    assert.deepEqual(
+      cDetail.question.decisions[0]?.options.map((option) => option.label),
+      ['邮件', '短信'],
+      'C uses its own options, never Item 5 form',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#62 R2 legacy single: cross-session decisionId is rejected with zero sends; a valid Item+decision passes', async () => {
+  const decA = openDecision({ decisionId: 'dec-a', ask: '确认发布' })
+  const decCross = openDecision({
+    decisionId: 'dec-cross',
+    ask: '确认发布',
+    sessionId: 'chat-pm',
+    targetChatId: 'chat-pm',
+  })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decA, decCross] })
+  try {
+    target.itemsByBot['bot-orch']!.push(needsYouItem({ uid: 'item-5', number: 5, version: 2 }))
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+    const itemAnswers = [{ questionIndex: 0, optionIndexes: [0] }]
+
+    const cross = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionId: 'dec-cross',
+      answers: itemAnswers,
+    })
+    assert.equal(cross.status, 404)
+    assert.equal((cross.json() as { error: string }).error, 'decision_not_found')
+    assert.equal(target.agentSends.length, 0, 'a cross-session decision never sends')
+
+    const valid = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionId: 'dec-a',
+      answers: itemAnswers,
+    })
+    assert.equal(valid.status, 200)
+    assert.equal(target.agentSends.length, 1)
+    const text = target.agentSends[0]!.text
+    assert.ok(text.includes('itemNumber: 5'))
+    assert.ok(text.includes('decisionId: dec-a'))
+    assert.ok(text.includes('taskflow_answer_decision'), 'the valid dual message tells the bot to close the decision')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// NOTE: a genuinely bot-less *visible* chat cannot be constructed in this harness — any chat reachable
+// through the snapshot tree/session/card indexes is owned by a bot in `chatsByBot`, so `mobileBotIdForChat`
+// always resolves it. The item-unresolvable path (item conflict collected while standalone decision
+// conflicts are still validated) is covered by the '#62 R1 batch keeps validating standalone decisions'
+// test; the early-return branch itself was removed from `submitNeedsYouBatchAnswer`.
+
+test('#62 R3 legacy single rejects a closed decisionId and a cross-wired dual target, both zero sends', async () => {
+  const decA = openDecision({ decisionId: 'dec-a', ask: '确认发布' })
+  const decResolved = openDecision({ decisionId: 'dec-resolved', ask: '确认发布', status: 'resolved', answer: '已选', resolvedAt: NOW })
+  const { worker, target, port } = await mountChatRuntime({ decisions: [decA, decResolved] })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({ uid: 'item-5', number: 5, version: 2 }),
+      needsYouItem({ uid: 'item-6', number: 6, version: 1 }),
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentSends.length = 0
+    const itemAnswers = [{ questionIndex: 0, optionIndexes: [0] }]
+
+    // A closed (resolved) decisionId paired with an Item must be rejected.
+    const closed = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionId: 'dec-resolved',
+      answers: itemAnswers,
+    })
+    assert.equal(closed.status, 409)
+    assert.equal((closed.json() as { error: string }).error, 'decision_closed')
+    assert.equal(target.agentSends.length, 0)
+
+    // Cross-wired dual target (6 + A, but A is bound to Item 5) must be rejected.
+    const cross = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 6,
+      itemVersion: 1,
+      decisionId: 'dec-a',
+      answers: itemAnswers,
+    })
+    assert.equal(cross.status, 409)
+    assert.equal((cross.json() as { error: string }).error, 'decision_mismatch')
+    assert.equal(target.agentSends.length, 0)
   } finally {
     await worker.deactivate()
   }

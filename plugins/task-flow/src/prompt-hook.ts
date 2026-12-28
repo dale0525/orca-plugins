@@ -60,18 +60,89 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+const OWNER_ANSWER_HEADER_LINE = /^([A-Za-z][A-Za-z0-9]*)[ \t]*([:=])(.*)$/
+const OWNER_ANSWER_HEADER_KEYS = new Set([
+  'batchCount',
+  'mode',
+  'chatId',
+  'itemNumber',
+  'itemVersion',
+  'decisionId',
+  'kind',
+  'itemTitle',
+  'title',
+])
+
 /**
- * Whether a prompt is a real deterministic owner-answer message: the marker must start a line and be
- * followed by a structure line (`itemNumber:` or `decisionId:`). An ordinary message that merely
- * quotes the marker inline is never treated as an owner answer.
+ * Whether a prompt is a real deterministic owner-answer message. The marker must be the FIRST line of
+ * the message, and only the contiguous header block that immediately follows it is inspected. Each header
+ * line must be `Key: value` with a KNOWN key, a `:` separator and a valid value (numbers are pure
+ * integers), and no key may repeat. If any `batchCount`/`mode` line appears (a batch-intent, even a
+ * malformed one such as `mode=batch`), the message is either a strict `batch` or `null` — it is NEVER
+ * downgraded to a single `item`/`decision`. `batch` needs one `batchCount` (integer ≥ 2) then one
+ * `mode: batch`, as the first two header lines. The compatibility alias line `decision=<id>` that
+ * `mobile-chat.ts` emits after `decisionId:` is tolerated and ignored.
  */
-export function detectOwnerAnswerPrompt(prompt: string): 'item' | 'decision' | null {
-  const markerLine = new RegExp(`(?:^|\\r?\\n)${escapeRegExp(OWNER_ANSWER_MARKER)}\\r?\\n`)
-  const match = markerLine.exec(prompt)
-  if (!match) return null
-  const tail = prompt.slice(match.index + match[0].length)
-  const hasItem = /(?:^|\r?\n)itemNumber:\s*\d+/.test(tail)
-  const hasDecision = /(?:^|\r?\n)decisionId:\s*\S+/.test(tail)
+export function detectOwnerAnswerPrompt(prompt: string): 'item' | 'decision' | 'batch' | null {
+  const startPattern = new RegExp(`^${escapeRegExp(OWNER_ANSWER_MARKER)}\\r?\\n`)
+  if (!startPattern.test(prompt)) return null
+  const afterMarker = prompt.slice(prompt.indexOf('\n') + 1)
+  type ParsedHeader = { key: string; sep: ':' | '='; value: string }
+  const parsed: ParsedHeader[] = []
+  for (const line of afterMarker.split(/\r?\n/)) {
+    if (line.trim().length === 0) break
+    const match = OWNER_ANSWER_HEADER_LINE.exec(line)
+    if (!match) break
+    const key = match[1]!
+    const sep = match[2] as ':' | '='
+    const value = match[3]!.trim()
+    // `mobile-chat.ts` emits `decision=<id>` right after `decisionId:`; tolerate it without counting it.
+    if (key === 'decision' && sep === '=') continue
+    if (!OWNER_ANSWER_HEADER_KEYS.has(key)) break
+    parsed.push({ key, sep, value })
+  }
+  const seen = new Set<string>()
+  let invalid = false
+  for (const header of parsed) {
+    if (header.sep !== ':') {
+      invalid = true
+      continue
+    }
+    if (seen.has(header.key)) {
+      invalid = true
+      continue
+    }
+    seen.add(header.key)
+    const value = header.value
+    if (header.key === 'batchCount') {
+      if (!/^[1-9][0-9]*$/.test(value)) invalid = true
+    } else if (header.key === 'mode') {
+      if (value !== 'batch') invalid = true
+    } else if (header.key === 'itemNumber' || header.key === 'itemVersion') {
+      if (!/^[0-9]+$/.test(value)) invalid = true
+    } else if (header.key === 'chatId' || header.key === 'decisionId' || header.key === 'kind') {
+      if (value.length === 0) invalid = true
+    }
+  }
+  if (invalid) return null
+  // Any attempt to declare a batch header (a `batchCount` or `mode` line, even a malformed one) must be a
+  // strict, well-ordered batch or nothing — never fall through to a single item/decision.
+  const batchCountHeaders = parsed.filter((header) => header.key === 'batchCount')
+  const modeHeaders = parsed.filter((header) => header.key === 'mode')
+  if (batchCountHeaders.length > 0 || modeHeaders.length > 0) {
+    const validBatch =
+      batchCountHeaders.length === 1 &&
+      modeHeaders.length === 1 &&
+      batchCountHeaders[0]!.sep === ':' &&
+      modeHeaders[0]!.sep === ':' &&
+      Number(batchCountHeaders[0]!.value) >= 2 &&
+      modeHeaders[0]!.value === 'batch' &&
+      parsed[0]?.key === 'batchCount' &&
+      parsed[1]?.key === 'mode'
+    return validBatch ? 'batch' : null
+  }
+  const hasItem = parsed.some((header) => header.key === 'itemNumber')
+  const hasDecision = parsed.some((header) => header.key === 'decisionId')
   if (!hasItem && !hasDecision) return null
   return hasItem ? 'item' : 'decision'
 }

@@ -36,12 +36,15 @@ const CSP =
 export class MobileHttpError extends Error {
   readonly status: number
   readonly code: string
+  /** Extra JSON fields merged into the error body (e.g. a batch `conflicts[]` list). */
+  readonly body?: Record<string, unknown>
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, body?: Record<string, unknown>) {
     super(message)
     this.name = 'MobileHttpError'
     this.status = status
     this.code = code
+    this.body = body
   }
 }
 
@@ -215,8 +218,9 @@ function sendError(
   status: number,
   code: string,
   message: string,
+  body?: Record<string, unknown>,
 ): void {
-  sendJson(request, response, status, { error: code, message })
+  sendJson(request, response, status, body ? { error: code, message, ...body } : { error: code, message })
 }
 
 function readJsonBody(request: IncomingMessage): Promise<unknown> {
@@ -904,7 +908,7 @@ export function createMobileWebHandler(
       const mapped = mapError(error)
       if (mapped.status === 413) response.setHeader('Connection', 'close')
       if (!response.headersSent) {
-        sendError(request, response, mapped.status, mapped.code, mapped.message)
+        sendError(request, response, mapped.status, mapped.code, mapped.message, mapped.body)
       } else if (!response.writableEnded) {
         response.end()
       }
@@ -913,9 +917,19 @@ export function createMobileWebHandler(
   }
 }
 
-function mapError(error: unknown): { status: number; code: string; message: string } {
+function mapError(error: unknown): {
+  status: number
+  code: string
+  message: string
+  body?: Record<string, unknown>
+} {
   if (error instanceof MobileHttpError) {
-    return { status: error.status, code: error.code, message: error.message }
+    return {
+      status: error.status,
+      code: error.code,
+      message: error.message,
+      ...(error.body ? { body: error.body } : {}),
+    }
   }
   if (error && typeof error === 'object') {
     const record = error as { status?: unknown; code?: unknown; message?: unknown }
