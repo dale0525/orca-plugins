@@ -53,6 +53,7 @@ const ICON_PATHS = {
   warning: '<path d="M12 3.2 2.6 20h18.8L12 3.2z"/><path d="M12 9.6v4.6"/><path d="M12 17h.01"/>',
   'arrow-right': '<path d="M4 12h15"/><path d="M13.5 6.5 19.5 12l-6 5.5"/>',
   'arrow-left': '<path d="M19 12H5"/><path d="M11 6 5 12l6 6"/>',
+  'chevron-left': '<path d="M15 6l-6 6 6 6"/>',
   close: '<path d="M6 6l12 12"/><path d="M18 6 6 18"/>',
   folder:
     '<path d="M3 8.2V6.4A1.4 1.4 0 0 1 4.4 5h4.2l1.8 2.2h9.2A1.4 1.4 0 0 1 21 8.6v9A1.4 1.4 0 0 1 19.6 19H4.4A1.4 1.4 0 0 1 3 17.6z"/>',
@@ -118,11 +119,12 @@ function $all(selector, root = document) {
 }
 
 class ApiError extends Error {
-  constructor(message, status = 0, code = 'error') {
+  constructor(message, status = 0, code = 'error', data = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.data = data
   }
 }
 
@@ -149,7 +151,7 @@ async function api(path, options = {}) {
     }
     if (!response.ok) {
       const message = (data && (data.message || data.error)) || `请求失败（${response.status}）`
-      throw new ApiError(message, response.status, (data && data.error) || 'error')
+      throw new ApiError(message, response.status, (data && data.error) || 'error', data)
     }
     return data
   } catch (error) {
@@ -185,6 +187,7 @@ const state = {
   retryingCards: new Set(),
   archivingCards: new Set(),
   detail: null,
+  decisionSessions: new Map(),
   watchdog: {
     open: false,
     loading: false,
@@ -297,6 +300,196 @@ function toneFor(seed) {
 }
 
 /* ------------------------------------------------------------------ pure helpers (unit-test seam) */
+const DECISION_TEXT_MAX_LENGTH = 2000
+const DECISION_SESSION_LIMIT = 24
+
+function normalizeDecisionStatus(status) {
+  return String(status ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/-/g, '_')
+}
+
+function isNeedsYouStatusModel(status) {
+  return normalizeDecisionStatus(status) === 'needs_you'
+}
+
+function decisionTextLimitError(text) {
+  const trimmed = typeof text === 'string' ? text.trim() : ''
+  return trimmed.length > DECISION_TEXT_MAX_LENGTH ? '补充说明过长（最多 2000 字）' : ''
+}
+
+function decisionFormFingerprint(form) {
+  if (!form || typeof form !== 'object') return ''
+  const questions = decisionFormQuestions(form).map((q) => ({
+    question: String((q && q.question) || ''),
+    multi: Boolean(q && q.multi),
+    options: (Array.isArray(q && q.options) ? q.options : []).map((opt) => ({
+      label: String((opt && opt.label) || ''),
+      detail: String((opt && opt.detail) || ''),
+      recommended: Boolean(opt && opt.recommended === true),
+    })),
+  }))
+  return JSON.stringify({
+    kind: form.kind,
+    itemNumber: form.itemNumber,
+    itemVersion: form.itemVersion,
+    decisionId: form.decisionId,
+    title: String((form.question && form.question.text) || ''),
+    gist: String((form.question && form.question.gist) || ''),
+    imageCount: Number((form.question && form.question.imageCount) || 0),
+    questions,
+  })
+}
+
+function sourceBindingKey(form) {
+  if (!form || typeof form !== 'object') return ''
+  return JSON.stringify({
+    decisionId: String(form.decisionId || ''),
+    downstreamChatId: String(form.downstreamChatId || ''),
+    downstreamBotName: String(form.downstreamBotName || ''),
+  })
+}
+
+function reconcileSettledDecisionKeysModel(settledKeys, incomingForms) {
+  const records = settledKeys && typeof settledKeys === 'object' ? settledKeys : {}
+  const list = Array.isArray(incomingForms) ? incomingForms : []
+  const incomingByKey = new Map(list.map((form) => [form && form.key, form]))
+  const dropKeys = new Set()
+  const clearedKeys = []
+  for (const [key, record] of Object.entries(records)) {
+    const incoming = incomingByKey.get(key)
+    if (!incoming) {
+      dropKeys.add(key)
+      continue
+    }
+    if (!record || typeof record !== 'object') {
+      clearedKeys.push(key)
+      continue
+    }
+    const incomingVersion =
+      incoming.kind === 'item' &&
+      incoming.itemNumber !== null &&
+      incoming.itemNumber !== undefined &&
+      Number.isFinite(Number(incoming.itemVersion))
+        ? Number(incoming.itemVersion)
+        : null
+    const recordVersion =
+      record.version !== null &&
+      record.version !== undefined &&
+      Number.isFinite(Number(record.version))
+        ? Number(record.version)
+        : null
+    const recordFingerprint = typeof record.fingerprint === 'string' ? record.fingerprint : ''
+    const sameFingerprint = Boolean(recordFingerprint) && decisionFormFingerprint(incoming) === recordFingerprint
+    const sameVersion = recordVersion === incomingVersion
+    if (sameFingerprint && sameVersion) dropKeys.add(key)
+    else clearedKeys.push(key)
+  }
+  return { dropKeys: Array.from(dropKeys), clearedKeys }
+}
+
+function decisionRawItemKey(item) {
+  if (!item || typeof item !== 'object') return ''
+  const number = Number(item.number)
+  if (!Number.isFinite(number)) return ''
+  return `item:${Math.trunc(number)}`
+}
+
+function decisionRawStoredKey(stored) {
+  if (!stored || typeof stored !== 'object') return ''
+  const id = typeof stored.decisionId === 'string' ? stored.decisionId.trim() : ''
+  return id ? `stored:${id}` : ''
+}
+
+// Per-item merge: updates items/stored decisions found in the incoming response while keeping
+// previously-known items the response omitted (unless explicitly dropped), so refreshing or
+// polling one card can never overwrite another card's in-progress draft snapshot.
+function mergeDecisionDataModel(previousData, incomingData, options) {
+  const previous = previousData && typeof previousData === 'object' ? previousData : {}
+  const incoming = incomingData && typeof incomingData === 'object' ? incomingData : {}
+  const opts = options && typeof options === 'object' ? options : {}
+  const dropKeys = new Set(Array.isArray(opts.dropKeys) ? opts.dropKeys.map(String) : [])
+  const replace = opts.replace === true
+  const incomingItems = Array.isArray(incoming.items) ? incoming.items : []
+  const incomingStored = Array.isArray(incoming.storedDecisions) ? incoming.storedDecisions : []
+  const prevItems = Array.isArray(previous.items) ? previous.items : []
+  const prevStored = Array.isArray(previous.storedDecisions) ? previous.storedDecisions : []
+
+  const items = []
+  const storedDecisions = []
+  const seenItems = new Set()
+  const seenStored = new Set()
+  for (const item of incomingItems) {
+    const key = decisionRawItemKey(item)
+    if (!key) continue
+    if (dropKeys.has(key)) continue
+    if (seenItems.has(key)) continue
+    seenItems.add(key)
+    items.push(item)
+  }
+  for (const stored of incomingStored) {
+    const key = decisionRawStoredKey(stored)
+    if (!key) continue
+    if (dropKeys.has(key)) continue
+    if (seenStored.has(key)) continue
+    seenStored.add(key)
+    storedDecisions.push(stored)
+  }
+  if (!replace) {
+    for (const item of prevItems) {
+      const key = decisionRawItemKey(item)
+      if (!key || seenItems.has(key) || dropKeys.has(key)) continue
+      seenItems.add(key)
+      items.push(item)
+    }
+    for (const stored of prevStored) {
+      const key = decisionRawStoredKey(stored)
+      if (!key || seenStored.has(key) || dropKeys.has(key)) continue
+      seenStored.add(key)
+      storedDecisions.push(stored)
+    }
+  }
+  const closed =
+    typeof incoming.closed === 'boolean'
+      ? incoming.closed
+      : typeof previous.closed === 'boolean'
+        ? previous.closed
+        : undefined
+  return {
+    ...(typeof closed === 'boolean' ? { closed } : {}),
+    items,
+    storedDecisions,
+  }
+}
+
+function decisionConflictIndexModel(planKeys, conflicts) {
+  const keys = Array.isArray(planKeys) ? planKeys.map(String) : []
+  const list = Array.isArray(conflicts) ? conflicts : []
+  const mapped = {}
+  let invalid = false
+  if (list.length === 0) invalid = true
+  for (const conflict of list) {
+    const rawIndex = conflict && typeof conflict === 'object' ? conflict.index : undefined
+    if (
+      typeof rawIndex !== 'number' ||
+      !Number.isInteger(rawIndex) ||
+      rawIndex < 0 ||
+      rawIndex >= keys.length ||
+      !keys[rawIndex]
+    ) {
+      invalid = true
+      continue
+    }
+    mapped[keys[rawIndex]] = {
+      code: String((conflict && conflict.code) || 'item_changed'),
+      message: String((conflict && conflict.message) || '该待确认项已更新，请刷新后重试'),
+      currentVersion: conflict && conflict.currentVersion,
+    }
+  }
+  return { mapped, invalid }
+}
+
 function botAvatarRef(avatar) {
   if (!avatar || typeof avatar !== 'object' || avatar.kind !== 'botAvatar' || !avatar.botId) return null
   return {
@@ -325,7 +518,7 @@ function activeParticipants(participants) {
       !p.isDelivered &&
       (p.status === 'working' ||
         p.status === 'waiting' ||
-        p.status === 'needs_you' ||
+        isNeedsYouStatusModel(p.status) ||
         p.status === 'blocked' ||
         p.status === 'failed'),
   )
@@ -447,6 +640,407 @@ function needsYouContextPath(chatId, opts) {
     params.set('itemNumber', String(options.itemNumber))
   }
   return `/api/chat/${encodeURIComponent(String(chatId || ''))}/needs-you-context?${params.toString()}`
+}
+
+function decisionNormalizeOptions(rawOptions) {
+  const list = Array.isArray(rawOptions) ? rawOptions : []
+  const options = []
+  for (const option of list) {
+    if (!option || typeof option !== 'object') continue
+    const label = typeof option.label === 'string' ? option.label.trim() : ''
+    if (!label) continue
+    const detail = typeof option.detail === 'string' ? option.detail.trim() : ''
+    options.push({
+      label,
+      ...(detail ? { detail } : {}),
+      ...(option.recommended === true ? { recommended: true } : {}),
+    })
+  }
+  return options
+}
+
+function decisionFormsModel(data) {
+  const source = data && typeof data === 'object' ? data : {}
+  const forms = []
+  const usedDecisionIds = new Set()
+  const items = Array.isArray(source.items) ? source.items : []
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    if (!isNeedsYouStatusModel(item.status)) continue
+    const rawNumber = Number(item.number)
+    const rawVersion = Number(item.version)
+    if (!Number.isFinite(rawNumber)) continue
+    const itemNumber = Math.trunc(rawNumber)
+    const itemVersion = Number.isFinite(rawVersion) ? Math.max(0, Math.trunc(rawVersion)) : 0
+    const rawQuestion = item.question && typeof item.question === 'object' ? item.question : null
+    const decisions = []
+    if (rawQuestion && Array.isArray(rawQuestion.decisions)) {
+      for (const entry of rawQuestion.decisions) {
+        if (!entry || typeof entry !== 'object') continue
+        const questionText = typeof entry.question === 'string' ? entry.question.trim() : ''
+        if (!questionText) continue
+        decisions.push({
+          question: questionText,
+          options: decisionNormalizeOptions(entry.options),
+          multi: entry.multi === true,
+        })
+      }
+    }
+    const decisionId =
+      typeof item.decisionId === 'string' && item.decisionId.trim()
+        ? item.decisionId.trim()
+        : rawQuestion && typeof rawQuestion.decisionId === 'string' && rawQuestion.decisionId.trim()
+          ? rawQuestion.decisionId.trim()
+          : null
+    if (decisionId) usedDecisionIds.add(decisionId)
+    const text = String(
+      (rawQuestion && rawQuestion.text) || item.title || (decisions[0] && decisions[0].question) || '待确认',
+    ).trim()
+    const gist = rawQuestion && typeof rawQuestion.gist === 'string' ? rawQuestion.gist.trim() : ''
+    const question = {
+      text,
+      gist,
+      decisions,
+      imageCount: rawQuestion && Number(rawQuestion.imageCount) > 0 ? Math.floor(Number(rawQuestion.imageCount)) : 0,
+    }
+    const sourceChain = Array.isArray(item.sourceChain)
+      ? item.sourceChain.filter((hop) => hop && typeof hop === 'object')
+      : []
+    const downstreamChatId =
+      typeof item.downstreamChatId === 'string' && item.downstreamChatId.trim()
+        ? item.downstreamChatId.trim()
+        : null
+    const downstreamBotName =
+      typeof item.downstreamBotName === 'string' ? item.downstreamBotName.trim() : ''
+    const coreSummary =
+      typeof item.coreSummary === 'string' && item.coreSummary.trim() ? item.coreSummary.trim() : gist
+    forms.push({
+      key: `item:${itemNumber}`,
+      kind: 'item',
+      itemNumber,
+      itemVersion,
+      decisionId,
+      item: { number: itemNumber, title: String(item.title || text), status: 'needs_you', version: itemVersion },
+      question,
+      coreSummary,
+      sourceChain,
+      downstreamChatId,
+      downstreamBotName,
+    })
+  }
+  const storedList = Array.isArray(source.storedDecisions) ? source.storedDecisions : []
+  for (const stored of storedList) {
+    if (!stored || typeof stored !== 'object' || stored.status !== 'open') continue
+    const decisionId = typeof stored.decisionId === 'string' ? stored.decisionId.trim() : ''
+    if (!decisionId || usedDecisionIds.has(decisionId)) continue
+    const ask = String(stored.ask || '待确认').trim() || '待确认'
+    const context = typeof stored.context === 'string' ? stored.context.trim() : ''
+    const downstreamChatId =
+      typeof stored.downstreamChatId === 'string' && stored.downstreamChatId.trim()
+        ? stored.downstreamChatId.trim()
+        : null
+    const downstreamBotName =
+      typeof stored.downstreamBotName === 'string' ? stored.downstreamBotName.trim() : ''
+    forms.push({
+      key: `stored:${decisionId}`,
+      kind: 'stored',
+      itemNumber: null,
+      itemVersion: null,
+      decisionId,
+      item: { number: null, title: ask, status: 'needs_you', version: 0 },
+      question: {
+        text: ask,
+        gist: context,
+        decisions: [
+          {
+            question: ask,
+            options: decisionNormalizeOptions(stored.options),
+            multi: stored.multi === true,
+          },
+        ],
+        imageCount: 0,
+      },
+      coreSummary: context,
+      sourceChain: Array.isArray(stored.sourceChain)
+        ? stored.sourceChain.filter((hop) => hop && typeof hop === 'object')
+        : [],
+      downstreamChatId,
+      downstreamBotName,
+    })
+  }
+  return forms
+}
+
+function decisionFormQuestions(form) {
+  const question = (form && form.question) || {}
+  const decisions = Array.isArray(question.decisions) ? question.decisions : []
+  if (decisions.length > 0) return decisions
+  return [
+    {
+      question: String(question.text || (form && form.item && form.item.title) || '请填写你的决定'),
+      options: [],
+      multi: false,
+    },
+  ]
+}
+
+function decisionSourceLabelModel(form, fallbackName) {
+  const chain = form && Array.isArray(form.sourceChain) ? form.sourceChain : []
+  const originHop = chain.find((hop) => hop && hop.role === 'originator')
+  const relayHop = chain.find((hop) => hop && hop.role === 'relay')
+  const origin =
+    (originHop && typeof originHop.botName === 'string' && originHop.botName.trim()) ||
+    (form && typeof form.downstreamBotName === 'string' && form.downstreamBotName.trim()) ||
+    ''
+  const relay = (relayHop && typeof relayHop.botName === 'string' && relayHop.botName.trim()) || ''
+  if (origin && relay && origin !== relay) return `${origin} 发起 · ${relay} 转呈`
+  if (origin) return `${origin} 发起`
+  return fallbackName || '编排助手'
+}
+
+function decisionSummaryIsLong(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().length > 60
+}
+
+function decisionCardStatusModel(form, selections, textByQuestion) {
+  const questions = decisionFormQuestions(form)
+  let anySelected = false
+  let anyNonRecommended = false
+  let anyText = false
+  for (let qi = 0; qi < questions.length; qi += 1) {
+    const q = questions[qi] || {}
+    const options = Array.isArray(q.options) ? q.options : []
+    const key = `${form.key}:${qi}`
+    const rawSelected = selections && Array.isArray(selections[key]) ? selections[key] : []
+    const selected = rawSelected.filter(
+      (index) => Number.isInteger(index) && index >= 0 && index < options.length,
+    )
+    if (selected.length > 0) {
+      anySelected = true
+      if (selected.some((index) => !(options[index] && options[index].recommended === true))) anyNonRecommended = true
+    }
+    const text = textByQuestion ? textByQuestion[key] : ''
+    if (typeof text === 'string' && text.trim().length > 0) anyText = true
+  }
+  if (anySelected) {
+    return anyNonRecommended
+      ? { key: 'selected', label: '已选选项', filled: true }
+      : { key: 'recommended', label: '已选推荐', filled: true }
+  }
+  if (anyText) return { key: 'freetext', label: '自定义回复已就绪', filled: true }
+  return { key: 'pending', label: '待作答', filled: false }
+}
+
+function decisionSubmitPlanModel(forms, selections, textByQuestion) {
+  const list = Array.isArray(forms) ? forms : []
+  const entries = []
+  const formKeys = []
+  for (const form of list) {
+    const questions = decisionFormQuestions(form)
+    const answers = []
+    for (let qi = 0; qi < questions.length; qi += 1) {
+      const q = questions[qi] || {}
+      const options = Array.isArray(q.options) ? q.options : []
+      const key = `${form.key}:${qi}`
+      const rawSelected = selections && Array.isArray(selections[key]) ? selections[key] : []
+      const unique = [...new Set(rawSelected)]
+        .filter((index) => Number.isInteger(index) && index >= 0 && index < options.length)
+        .sort((a, b) => a - b)
+      const selected = q.multi ? unique : unique.slice(0, 1)
+      const rawText = textByQuestion ? textByQuestion[key] : ''
+      const text = typeof rawText === 'string' ? rawText.trim() : ''
+      if (selected.length === 0 && !text) continue
+      answers.push({
+        questionIndex: qi,
+        optionIndexes: selected,
+        ...(text ? { text } : {}),
+      })
+    }
+    if (answers.length === 0) continue
+    if (form.kind === 'item' && form.itemNumber !== null && form.itemNumber !== undefined) {
+      const number = Number(form.itemNumber)
+      if (!Number.isInteger(number)) continue
+      const rawVersion = Number(form.itemVersion)
+      const version = Number.isFinite(rawVersion) ? Math.max(0, Math.trunc(rawVersion)) : 0
+      entries.push({
+        itemNumber: number,
+        itemVersion: version,
+        ...(form.decisionId ? { decisionId: form.decisionId } : {}),
+        answers,
+      })
+      formKeys.push(form.key)
+    } else if (form.decisionId) {
+      entries.push({
+        decisionId: form.decisionId,
+        answers,
+      })
+      formKeys.push(form.key)
+    }
+  }
+  return { entries, formKeys, filled: entries.length, total: list.length }
+}
+
+function decisionBatchSignature(entries) {
+  return JSON.stringify(Array.isArray(entries) ? entries : [])
+}
+
+function resolveDecisionClientRequestId(previousId, previousSignature, nextSignature, makeId) {
+  if (
+    typeof previousId === 'string' &&
+    previousId.trim().length > 0 &&
+    previousSignature === nextSignature
+  ) {
+    return { clientRequestId: previousId.trim(), signature: nextSignature, reused: true }
+  }
+  const generated = typeof makeId === 'function' ? String(makeId() || '').trim() : ''
+  const clientRequestId = (generated || `mobile-dec-${Date.now()}`).slice(0, 128)
+  return { clientRequestId, signature: nextSignature, reused: false }
+}
+
+function resolveDetailClosedModel(decisionData, needsContextData, messagesData, sourceClosed) {
+  for (const data of [decisionData, needsContextData, messagesData]) {
+    if (data && typeof data.closed === 'boolean') return data.closed
+  }
+  if (typeof sourceClosed === 'boolean') return sourceClosed
+  return false
+}
+
+function decisionDataVersionRegressedModel(previousVersions, data) {
+  const versions = previousVersions && typeof previousVersions === 'object' ? previousVersions : {}
+  const forms = decisionFormsModel(data)
+  for (const form of forms) {
+    if (form.kind !== 'item' || form.itemNumber === null || form.itemNumber === undefined) continue
+    const nextVersion = Number(form.itemVersion)
+    const previousVersion = Number(versions[form.key])
+    if (Number.isFinite(nextVersion) && Number.isFinite(previousVersion) && nextVersion < previousVersion) {
+      return true
+    }
+  }
+  return false
+}
+
+function decisionSessionEvictableModel(session) {
+  if (!session || typeof session !== 'object' || !session.decision) return false
+  const dec = session.decision
+  if (dec.submitting || dec.activeSubmit) return false
+  if (dec.refreshingItemKey || dec.refreshingRequestSeq) return false
+  if (dec.pollTimer || dec.timeoutTimer) return false
+  if (Object.keys(dec.waitingByKey || {}).length > 0) return false
+  if (Object.keys(dec.conflicts || {}).length > 0) return false
+  if (Object.keys(dec.staleForms || {}).length > 0) return false
+  if (dec.draftKeys instanceof Set) {
+    if (dec.draftKeys.size > 0) return false
+  } else if (Object.values(dec.selections || {}).some((value) => Array.isArray(value) && value.length > 0)) {
+    return false
+  }
+  if (Object.values(dec.textByQuestion || {}).some((value) => typeof value === 'string' && value.trim().length > 0)) {
+    return false
+  }
+  const nc = session.needsContext
+  if (nc && nc.sourceLoadingKey) return false
+  return true
+}
+
+function decisionWaitSettledModel(data, target) {
+  if (!data || !target) return false
+  if (target.itemNumber !== null && target.itemNumber !== undefined) {
+    const items = Array.isArray(data.items) ? data.items : []
+    const same = items.find((item) => item && Number(item.number) === Number(target.itemNumber))
+    if (!same) return true
+    return !isNeedsYouStatusModel(same.status)
+  }
+  if (target.decisionId) {
+    const storedDecisions = Array.isArray(data.storedDecisions) ? data.storedDecisions : []
+    const stored = storedDecisions.find((entry) => entry && entry.decisionId === target.decisionId)
+    return !stored || stored.status !== 'open'
+  }
+  return true
+}
+
+function decisionFooterStateModel(forms, selections, textByQuestion, waitingKeys, flags) {
+  const list = Array.isArray(forms) ? forms : []
+  const waiting =
+    waitingKeys instanceof Set ? waitingKeys : new Set(Array.isArray(waitingKeys) ? waitingKeys : [])
+  const staleKeys =
+    flags && flags.staleKeys instanceof Set
+      ? flags.staleKeys
+      : new Set(flags && Array.isArray(flags.staleKeys) ? flags.staleKeys : [])
+  const available = list.filter((form) => !waiting.has(form.key))
+  const waitingVisible = list.length - available.length
+  const plan = decisionSubmitPlanModel(
+    available.filter((form) => !staleKeys.has(form.key)),
+    selections,
+    textByQuestion,
+  )
+  const submitting = Boolean(flags && flags.submitting)
+  const disconnected = Boolean(flags && flags.disconnected)
+  const closed = Boolean(flags && flags.closed)
+  let label = '请至少填写 1 项'
+  let disabled = true
+  if (closed) {
+    label = '该会话已关闭，仅支持查看历史'
+    disabled = true
+  } else if (submitting) {
+    label = '提交中…'
+    disabled = true
+  } else if (available.length === 0 && waitingVisible > 0) {
+    label = '等待确认同步…'
+    disabled = true
+  } else if (plan.filled === 0) {
+    label = '请至少填写 1 项'
+    disabled = true
+  } else if (plan.filled === 1) {
+    label = '确认提交'
+    disabled = disconnected
+  } else if (plan.filled < available.length) {
+    label = `提交已填写的 ${plan.filled} 项（共 ${available.length} 项）`
+    disabled = disconnected
+  } else {
+    label = `提交全部 ${available.length} 项`
+    disabled = disconnected
+  }
+  return { label, disabled, filled: plan.filled, total: available.length, waiting: waitingVisible, plan }
+}
+
+function decisionProgressModel(forms, selections, textByQuestion, waitingKeys, staleKeys) {
+  const list = Array.isArray(forms) ? forms : []
+  const waiting =
+    waitingKeys instanceof Set ? waitingKeys : new Set(Array.isArray(waitingKeys) ? waitingKeys : [])
+  const stale =
+    staleKeys instanceof Set ? staleKeys : new Set(Array.isArray(staleKeys) ? staleKeys : [])
+  const plan = decisionSubmitPlanModel(
+    list.filter((form) => !waiting.has(form.key) && !stale.has(form.key)),
+    selections,
+    textByQuestion,
+  )
+  const filled = new Set(plan.formKeys)
+  for (const form of list) {
+    if (waiting.has(form.key)) filled.add(form.key)
+  }
+  return { filled: filled.size, total: list.length }
+}
+
+function decisionSourceContextQueryModel(form) {
+  const query = { source: 'downstream', limit: 10 }
+  if (form && form.decisionId) query.decisionId = String(form.decisionId)
+  if (form && form.itemNumber !== null && form.itemNumber !== undefined) {
+    query.itemNumber = Number(form.itemNumber)
+  }
+  return query
+}
+
+function decisionSourceErrorModel(error) {
+  const status = Number(error && error.status)
+  if (status === 404 || status === 409) {
+    return {
+      message: '来源原话已失效：该待确认项可能已更新或关闭，请刷新后重试。',
+      refresh: true,
+    }
+  }
+  return {
+    message: `读取来源原话失败：${(error && error.message) || '请稍后重试'}`,
+    refresh: false,
+  }
 }
 
 function needsYouNextLimit(current) {
@@ -1122,6 +1716,7 @@ function renderHeader() {
   const header = document.getElementById('app-header')
   if (!header) return
   header.classList.toggle('app-header--compact', state.view === 'worker')
+  header.classList.remove('app-header--needs')
   if (state.view === 'chat') {
     const chat = state.chat
     const title = chat ? chat.botName || chat.title || '对话' : '对话'
@@ -1152,6 +1747,31 @@ function renderHeader() {
     const card = findCard(state.openCardId)
     if (!card) {
       header.innerHTML = `<button class="detail-back" type="button" data-action="back" aria-label="返回看板">${icon('arrow-left', 18)}<span>返回</span></button><div class="detail-head-main"><h1 class="detail-title">任务详情</h1></div>`
+      return
+    }
+    if (isNeedsReviewState(card)) {
+      const dec = state.detail && state.detail.decision
+      const forms = visibleDecisionForms(card, dec)
+      const waiting = new Set(Object.keys((dec && dec.waitingByKey) || {}))
+      const staleKeys = new Set(Object.keys((dec && dec.staleForms) || {}))
+      const progress = decisionProgressModel(
+        forms,
+        (dec && dec.selections) || {},
+        (dec && dec.textByQuestion) || {},
+        waiting,
+        staleKeys,
+      )
+      const originChatId = (state.detail && state.detail.chatId) || card.orchestratorChatId || ''
+      header.classList.add('app-header--needs')
+      header.innerHTML = `
+        <button class="needs-header__back" type="button" data-action="back" aria-label="返回看板">${icon('chevron-left', 20)}</button>
+        <div class="needs-header__main">
+          <h1 class="needs-header__title">待确认</h1>
+          <span class="needs-header__badge">${forms.length}</span>
+          <span class="needs-header__progress">已填 ${progress.filled}/${progress.total}</span>
+        </div>
+        <button class="needs-header__origin" type="button" data-action="open-origin-chat" data-chat-id="${esc(originChatId)}">去原对话 ↗</button>
+      `
       return
     }
     const isDone = card.lane === 'done'
@@ -1450,7 +2070,107 @@ function renderBoard() {
 
 /* ------------------------------------------------------------------ rendering: detail */
 
+function createDecisionSession(chatId) {
+  return {
+    chatId: String(chatId || ''),
+    decision: {
+      loading: false,
+      loaded: false,
+      error: null,
+      data: null,
+      selections: {},
+      textByQuestion: {},
+      expandedSummaries: new Set(),
+      submitting: false,
+      uploading: false,
+      conflicts: {},
+      staleForms: {},
+      baselines: {},
+      batchError: null,
+      batchErrorRefresh: false,
+      waitingByKey: {},
+      confirmedMessage: null,
+      clientRequestId: null,
+      clientRequestSignature: null,
+      refreshingItemKey: null,
+      requestSeq: 0,
+      activeSubmit: null,
+      pollTimer: null,
+      timeoutTimer: null,
+      pollGeneration: 0,
+      pollBusy: false,
+      decisionFetchSeq: 0,
+      lastAppliedFetchSeq: 0,
+      loadingRequestSeq: 0,
+      appliedVersions: {},
+      itemRefreshSeq: {},
+      refreshingRequestSeq: 0,
+      settledKeys: {},
+      draftKeys: new Set(),
+    },
+    needsContext: {
+      sourceOpenKey: null,
+      sourceData: {},
+      sourceLoadingKey: null,
+      sourceError: null,
+      sourceSeq: 0,
+      sourceSeqByKey: {},
+      sourceBindings: {},
+    },
+  }
+}
+
+function decisionSessionKey(card) {
+  const chatId = card && card.orchestratorChatId ? String(card.orchestratorChatId) : ''
+  return chatId
+}
+
+function pruneDecisionSessions(keepKey) {
+  const limit = DECISION_SESSION_LIMIT
+  const protectedKeys = new Set()
+  if (keepKey) protectedKeys.add(String(keepKey))
+  if (state.detail && state.detail.chatId) protectedKeys.add(String(state.detail.chatId))
+  if (state.view === 'chat' && state.chat && state.chat.chatId) protectedKeys.add(String(state.chat.chatId))
+  if (state.decisionSessions.size <= limit) return
+  for (const [key, session] of state.decisionSessions) {
+    if (state.decisionSessions.size <= limit) break
+    if (protectedKeys.has(key)) continue
+    if (!decisionSessionEvictableModel(session)) continue
+    stopDecisionPollForDecision(session.decision)
+    state.decisionSessions.delete(key)
+  }
+}
+
+function getDecisionSession(card) {
+  const key = decisionSessionKey(card)
+  if (!key) return createDecisionSession('')
+  let session = state.decisionSessions.get(key)
+  if (!session) {
+    session = createDecisionSession(key)
+    state.decisionSessions.set(key, session)
+    pruneDecisionSessions(key)
+  }
+  return session
+}
+
+function clearDecisionTransientLoading(detail) {
+  if (!detail) return
+  const nc = detail.needsContext
+  if (nc) {
+    nc.sourceSeq = (Number(nc.sourceSeq) || 0) + 1
+    nc.sourceLoadingKey = null
+  }
+  const dec = detail.decision
+  if (dec) {
+    if (dec.refreshingItemKey || dec.refreshingRequestSeq) {
+      dec.refreshingItemKey = null
+      dec.refreshingRequestSeq = 0
+    }
+  }
+}
+
 function createDetailState(card) {
+  const session = getDecisionSession(card)
   return {
     cardId: card.cardId,
     chatId: card.orchestratorChatId || '',
@@ -1460,109 +2180,56 @@ function createDetailState(card) {
     messages: { loading: false, loaded: false, error: null, data: null },
     messagesSeq: 0,
     expandedTools: new Set(),
-    decision: {
-      loading: false,
-      loaded: false,
-      error: null,
-      data: null,
-      selections: {},
-      noteByItem: {},
-      submitting: false,
-      sent: false,
-      waiting: false,
-      sentAt: 0,
-      timedOut: false,
-      conflict: null,
-      errorMessage: null,
-      confirmedMessage: null,
-      activeKey: null,
-      activeItemNumber: null,
-      activeItemVersion: null,
-      activeDecisionId: null,
-      lastPayload: null,
-      pollTimer: null,
-    },
-    needsContext: {
-      collapsed: false,
-      timelineOpen: false,
-      source: 'orchestrator',
-      limit: 10,
-      loading: false,
-      loaded: false,
-      error: null,
-      data: null,
-      seq: 0,
-    },
+    decision: session.decision,
+    needsContext: session.needsContext,
+    needsReviewRendered: card.lane === 'needs_confirm',
     autoScrollPending: card.lane !== 'needs_confirm',
   }
 }
 
-function stopDecisionPoll() {
-  if (state.detail && state.detail.decision && state.detail.decision.pollTimer) {
-    clearInterval(state.detail.decision.pollTimer)
-    state.detail.decision.pollTimer = null
+function stopDecisionPollForDecision(dec) {
+  if (!dec) return
+  dec.pollGeneration = (Number(dec.pollGeneration) || 0) + 1
+  if (dec.pollTimer) {
+    clearInterval(dec.pollTimer)
+    dec.pollTimer = null
   }
+  if (dec.timeoutTimer) {
+    clearTimeout(dec.timeoutTimer)
+    dec.timeoutTimer = null
+  }
+}
+
+function stopDecisionPoll() {
+  if (state.detail && state.detail.decision) stopDecisionPollForDecision(state.detail.decision)
 }
 
 function decisionForms(card, dec) {
-  const data = (dec && dec.data) || { items: [], storedDecisions: [] }
-  const forms = []
-  for (const item of data.items || []) {
-    if (item && item.question && Array.isArray(item.question.decisions) && item.question.decisions.length > 0) {
-      const rawNumber = Number(item.number)
-      const rawVersion = Number(item.version)
-      const decisionId =
-        typeof item.decisionId === 'string' && item.decisionId.trim()
-          ? item.decisionId.trim()
-          : typeof item.question.decisionId === 'string' && item.question.decisionId.trim()
-            ? item.question.decisionId.trim()
-            : null
-      forms.push({
-        key: `item:${item.number}`,
-        kind: 'item',
-        itemNumber: Number.isFinite(rawNumber) ? rawNumber : item.number,
-        itemVersion: Number.isFinite(rawVersion) ? rawVersion : item.version,
-        decisionId,
-        item,
-        question: item.question,
-      })
-    }
-  }
-  if (forms.length === 0) {
-    for (const stored of data.storedDecisions || []) {
-      if (!stored || stored.status !== 'open' || !stored.decisionId) continue
-      const decisionId = String(stored.decisionId)
-      forms.push({
-        key: `stored:${decisionId}`,
-        kind: 'stored',
-        itemNumber: null,
-        itemVersion: null,
-        decisionId,
-        item: { number: null, title: stored.ask || '待确认', status: 'needs_you', version: 0 },
-        question: {
-          text: stored.ask || '待确认',
-          gist: stored.context || '',
-          decisions: [
-            {
-              question: stored.ask || '待确认',
-              options: Array.isArray(stored.options) ? stored.options : [],
-              multi: Boolean(stored.multi),
-            },
-          ],
-        },
-      })
-    }
-  }
-  return forms
+  return decisionFormsModel(dec && dec.data)
 }
 
 // Single source of truth for whether a card has a submittable decision form, regardless of lane.
-// `decisionZoneHtml` renders option forms for any lane that has forms, so the sticky submit bar must
-// follow exactly the same condition (a blocked card can still carry a needs_you item).
 function hasDecisionForms(card) {
   const dec = state.detail && state.detail.decision
   if (!card || !dec) return false
   return decisionForms(card, dec).length > 0
+}
+
+function visibleDecisionForms(card, dec) {
+  return decisionForms(card, dec)
+}
+
+function isNeedsReviewState(card) {
+  if (!card) return false
+  const dec = state.detail && state.detail.decision
+  if (!dec) return card.lane === 'needs_confirm'
+  if (dec.loaded && !dec.error) return decisionForms(card, dec).length > 0
+  if (dec.error) return card.lane === 'needs_confirm' || decisionForms(card, dec).length > 0
+  return (
+    card.lane === 'needs_confirm' ||
+    Boolean(card.confirmSummary) ||
+    (card.participants || []).some((participant) => participant && isNeedsYouStatusModel(participant.status))
+  )
 }
 
 function selectionKey(formKey, questionIndex) {
@@ -1580,18 +2247,24 @@ function formDecisionItem(form) {
   return form.itemNumber !== null && form.itemNumber !== undefined ? form.itemNumber : form.decisionId || ''
 }
 
-function syncDecisionSelections(data) {
-  const dec = state.detail.decision
-  const forms = decisionForms(null, { data })
+function syncDecisionSelections(data, options) {
+  const dec = state.detail && state.detail.decision
+  if (!dec) return
+  const skipKeys =
+    options && options.skipKeys instanceof Set
+      ? options.skipKeys
+      : new Set(options && Array.isArray(options.skipKeys) ? options.skipKeys : [])
+  const forms = decisionFormsModel(data)
   for (const form of forms) {
-    const decisions = (form.question && form.question.decisions) || []
-    for (let qi = 0; qi < decisions.length; qi += 1) {
-      const q = decisions[qi]
+    if (skipKeys.has(form.key)) continue
+    const questions = decisionFormQuestions(form)
+    for (let qi = 0; qi < questions.length; qi += 1) {
+      const q = questions[qi] || {}
       const key = selectionKey(form.key, qi)
-      if (dec.selections[key] !== undefined) continue
-      const options = Array.isArray(q.options) ? q.options : []
+      if (Object.prototype.hasOwnProperty.call(dec.selections, key)) continue
+      const optionsList = Array.isArray(q.options) ? q.options : []
       if (!q.multi) {
-        const recommendedIndex = options.findIndex((opt) => opt && opt.recommended)
+        const recommendedIndex = optionsList.findIndex((opt) => opt && opt.recommended === true)
         dec.selections[key] = recommendedIndex >= 0 ? [recommendedIndex] : []
       } else {
         dec.selections[key] = []
@@ -1600,25 +2273,74 @@ function syncDecisionSelections(data) {
   }
 }
 
+function invalidateDecisionRequestId(dec) {
+  if (!dec) return
+  dec.clientRequestId = null
+  dec.clientRequestSignature = null
+}
+
+function decisionDetailClosed(detail) {
+  const d = detail || {}
+  const nc = d.needsContext || {}
+  const sourceData = nc.sourceData && typeof nc.sourceData === 'object' ? nc.sourceData : {}
+  let sourceClosed
+  for (const data of Object.values(sourceData)) {
+    if (data && typeof data.closed === 'boolean') {
+      sourceClosed = data.closed
+      break
+    }
+  }
+  return resolveDetailClosedModel(
+    d.decision && d.decision.data,
+    nc.data,
+    d.messages && d.messages.data,
+    sourceClosed,
+  )
+}
+
+function decisionStatusPillHtml(status) {
+  return `<span class="decision-status-pill is-${esc(status.key)}" data-role="decision-status">${esc(status.label)}</span>`
+}
+
 function renderDecisionForm(form, card, dec) {
-  const item = form.item
   const question = form.question || {}
-  const decisions = Array.isArray(question.decisions) ? question.decisions : []
-  const isActive = dec.activeKey === form.key
-  const anyBusy = dec.submitting || dec.waiting
-  const locked = anyBusy || (dec.activeKey !== null && !isActive && (dec.waiting || dec.submitting))
-  const note = dec.noteByItem[form.key] || ''
+  const questions = decisionFormQuestions(form)
+  const waiting = dec.waitingByKey[form.key] || null
+  const chatClosed = decisionDetailClosed(state.detail)
+  const locked = Boolean(dec.submitting || waiting || chatClosed)
+  const stale = dec.staleForms && dec.staleForms[form.key]
+  const status = decisionCardStatusModel(form, dec.selections, dec.textByQuestion)
+  const sourceLabel = decisionSourceLabelModel(form, orchestratorName())
+  const summary = form.coreSummary || question.gist || ''
+  const summaryLong = decisionSummaryIsLong(summary)
+  const summaryExpanded = Boolean(dec.expandedSummaries && dec.expandedSummaries.has(form.key))
   const itemNumberAttr =
     form.itemNumber !== null && form.itemNumber !== undefined ? ` data-item-number="${esc(form.itemNumber)}"` : ''
   const decisionIdAttr = form.decisionId ? ` data-decision-id="${esc(form.decisionId)}"` : ''
+  const sourceLink =
+    form.downstreamChatId
+      ? `<button class="decision-source__link${state.detail && state.detail.needsContext && state.detail.needsContext.sourceOpenKey === form.key ? ' is-active' : ''}" type="button" data-action="view-source-quote" data-form-key="${esc(form.key)}"${itemNumberAttr}${decisionIdAttr}>查看来源原话</button>`
+      : ''
+  const summaryHtml = summary
+    ? `<div class="decision-summary-wrap">
+        <p class="decision-summary${summaryLong && !summaryExpanded ? ' is-collapsed' : ''}">${esc(summary)}</p>
+        ${
+          summaryLong
+            ? `<button class="decision-summary-toggle" type="button" data-action="toggle-decision-summary" data-form-key="${esc(form.key)}" aria-expanded="${summaryExpanded ? 'true' : 'false'}">${summaryExpanded ? '收起摘要' : '展开摘要'}</button>`
+            : ''
+        }
+      </div>`
+    : ''
 
-  const questionsHtml = decisions
+  const questionsHtml = questions
     .map((q, qi) => {
       const key = selectionKey(form.key, qi)
-      const selected = dec.selections[key] || []
+      const selected = Array.isArray(dec.selections[key]) ? dec.selections[key] : []
       const options = Array.isArray(q.options) ? q.options : []
       const multi = Boolean(q.multi)
-      const showQuestionLabel = decisions.length > 1 || (q.question && q.question !== question.text && q.question !== item.title)
+      const showQuestionLabel =
+        questions.length > 1 ||
+        (q.question && q.question !== question.text && q.question !== form.item.title)
       const optionsHtml = options
         .map((opt, oi) => {
           const isSelected = selected.includes(oi)
@@ -1631,229 +2353,135 @@ function renderDecisionForm(form, card, dec) {
           </button>`
         })
         .join('')
+      const rawText = dec.textByQuestion[key] || ''
+      const freeTextReady = rawText.trim().length > 0 && selected.length === 0 && !locked
+      const cancelHint =
+        !multi && options.length > 0
+          ? `<p class="decision-cancel-hint">再次点击已选项可取消选择</p>`
+          : ''
       return `<div class="decision-question-block" data-q="${qi}">
-        ${showQuestionLabel ? `<p class="decision-question">${esc(q.question || '请选择')}${multi ? '（可多选）' : ''}</p>` : multi ? '<p class="decision-question">可多选</p>' : ''}
-        <div class="decision-options" role="${multi ? 'group' : 'radiogroup'}" aria-label="${esc(q.question || '选项')}">${optionsHtml}</div>
+        ${showQuestionLabel ? `<p class="decision-question">${esc(q.question || '请选择')}${multi ? '（可多选）' : ''}</p>` : ''}
+        ${multi && !showQuestionLabel ? '<p class="decision-question">可多选</p>' : ''}
+        ${
+          optionsHtml
+            ? `<div class="decision-options" role="${multi ? 'group' : 'radiogroup'}" aria-label="${esc(q.question || '选项')}">${optionsHtml}</div>`
+            : ''
+        }
+        ${cancelHint}
+        <textarea class="decision-textarea${freeTextReady ? ' is-ready' : ''}" data-role="decision-text" data-form-key="${esc(form.key)}"${itemNumberAttr}${decisionIdAttr} data-q="${qi}" rows="2" maxlength="${DECISION_TEXT_MAX_LENGTH}" placeholder="不选预设选项时，可直接输入自定义决定…" aria-label="${esc(q.question || '自定义决定')}"${locked ? ' disabled' : ''}>${esc(rawText)}</textarea>
+        <div class="decision-textarea-meta"><span>最多 ${DECISION_TEXT_MAX_LENGTH} 字</span><span data-role="decision-text-count" data-q="${qi}">${rawText.length}/${DECISION_TEXT_MAX_LENGTH}</span></div>
       </div>`
     })
     .join('')
+
+  const staleHtml = stale
+    ? `<div class="decision-stale-notice" role="alert" data-role="decision-stale-notice">
+        <div class="decision-stale-notice__text">${icon('warning', 16)}<span>${esc(stale.message || '题目或选项已更新，已清除失效选项，请重新确认后提交')}</span></div>
+        <button class="decision-stale-reset" type="button" data-action="reset-stale-form" data-form-key="${esc(form.key)}"${writeDisabled()}${chatClosed ? ' disabled' : ''}>重新填写</button>
+      </div>`
+    : ''
+
+  const conflict = dec.conflicts && dec.conflicts[form.key]
+  const conflictHtml = conflict
+    ? `<div class="decision-conflict-bar" role="alert" data-role="decision-conflict" title="${esc(conflict.message || '')}">
+        <div class="decision-conflict-bar__text">${icon('warning', 16)}<span>提交冲突：状态已更新，草稿已保留</span></div>
+        <button class="decision-conflict-refresh" type="button" data-action="refresh-decision-item" data-form-key="${esc(form.key)}"${writeDisabled()}${dec.refreshingItemKey === form.key ? ' disabled' : ''}>${dec.refreshingItemKey === form.key ? '刷新中…' : '刷新此项'}</button>
+      </div>`
+    : ''
 
   let statusHtml = ''
-  if (isActive && dec.waiting) {
-    statusHtml = `<div class="decision-banner is-waiting" role="status"><span class="tf-spin">${icon('refresh', 14)}</span><span>已发送，等待编排 Bot 确认同步</span></div>`
-  } else if (isActive && dec.timedOut) {
+  if (waiting && waiting.timedOut) {
     statusHtml = `<div class="decision-banner is-warning" role="alert">${icon('warning', 14)}<span>编排 Bot 尚未确认同步，可能仍在处理或消息未送达。</span></div>
       <div class="decision-actions">
-        <button class="btn secondary" type="button" data-action="retry-decision" data-write="1" ${formAttrs(form)}${writeDisabled()}${dec.submitting ? ' disabled' : ''}>${dec.submitting ? '重试中…' : '重试'}</button>
-        <button class="btn secondary" type="button" data-action="scroll-chat">查看对话</button>
+        <button class="btn secondary" type="button" data-action="retry-decision" data-write="1"${itemNumberAttr}${decisionIdAttr} data-form-key="${esc(form.key)}"${writeDisabled()}${dec.submitting || chatClosed ? ' disabled' : ''}>${dec.submitting ? '重试中…' : '重试'}</button>
+        <button class="btn secondary" type="button" data-action="open-origin-chat" data-chat-id="${esc((state.detail && state.detail.chatId) || '')}">查看对话</button>
       </div>`
-  } else if (isActive && dec.conflict) {
-    statusHtml = `<div class="decision-banner is-warning" role="alert">${icon('warning', 14)}<span>${esc(dec.conflict)}</span></div>
-      <div class="decision-actions">
-        <button class="btn secondary" type="button" data-action="refresh-decision">刷新决策</button>
-      </div>`
-  } else if (isActive && dec.errorMessage) {
-    statusHtml = `<div class="decision-banner is-error" role="alert">${icon('warning', 14)}<span>${esc(dec.errorMessage)}</span></div>`
+  } else if (waiting) {
+    statusHtml = `<div class="decision-banner is-waiting" role="status"><span class="tf-spin">${icon('refresh', 14)}</span><span>已发送，等待编排 Bot 确认同步</span></div>`
   }
 
-  return `<section class="panel decision-panel decision-form" data-form-key="${esc(form.key)}" data-decision-item="${esc(formDecisionItem(form))}">
-    <div class="decision-head">
-      <span class="decision-label"><span class="dot dot--sm dot-confirm"></span><span>待你确认</span></span>
-      <span class="decision-time">${esc(waitLabel(card))}</span>
+  return `<article class="decision-card decision-form${waiting ? ' is-waiting' : ''}" data-form-key="${esc(form.key)}" data-decision-item="${esc(formDecisionItem(form))}"${itemNumberAttr}${decisionIdAttr}>
+    <div class="decision-card__top">
+      <div class="decision-source">
+        <span class="decision-source__name">${esc(sourceLabel)}</span>
+        ${sourceLink}
+      </div>
+      ${decisionStatusPillHtml(status)}
     </div>
-    <p class="decision-context-anchor">基于以上说明，请拍板：</p>
-    <h2 class="decision-title">${esc(question.text || item.title || '待确认')}</h2>
-    ${question.gist ? `<p class="decision-gist"${currentCoreSummary() ? ' hidden' : ''}>${esc(question.gist)}</p>` : ''}
+    ${summaryHtml}
+    <h2 class="decision-card__title">${esc(question.text || form.item.title || '待确认')}</h2>
     ${question.imageCount > 0 ? `<p class="decision-gist">含 ${question.imageCount} 张图片，请在电脑端查看原图。</p>` : ''}
     ${questionsHtml}
-    <input class="decision-note" type="text" data-role="decision-note" data-form-key="${esc(form.key)}"${itemNumberAttr}${decisionIdAttr} placeholder="补充说明（可选）…" value="${esc(note)}" aria-label="补充说明"${locked ? ' disabled' : ''}>
+    ${staleHtml}
+    ${conflictHtml}
     ${statusHtml}
-  </section>`
+  </article>`
 }
 
-function needsSpeakerAvatarHtml(speaker) {
-  const name = (speaker && (speaker.name || speaker.label)) || '?'
-  const initials = String(name).slice(0, 1) || '?'
-  if (speaker && speaker.botId) {
-    return avatarHtml(
-      { kind: 'botAvatar', botId: speaker.botId, fallbackInitials: initials, fallbackTone: toneFor(name) },
-      name,
-      'tf-avatar--sm',
-    )
-  }
-  return avatarHtml({ kind: 'initials', value: initials, tone: toneFor(name) }, name, 'tf-avatar--sm')
-}
-
-function needsSpeakerMetaHtml(speaker) {
-  const roleTag = speaker && speaker.label ? `<span class="needs-role-tag">${esc(speaker.label)}</span>` : ''
-  return `${needsSpeakerAvatarHtml(speaker)}<span class="needs-speaker-name">${esc((speaker && speaker.name) || '')}</span>${roleTag}`
-}
-
-function needsSourceTabsHtml(sourceBotName, source) {
-  if (!sourceBotName) return ''
-  return `<div class="segmented" role="tablist" aria-label="解释来源切换">
-        <button class="segmented__btn${source === 'orchestrator' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'orchestrator' ? 'true' : 'false'}" data-action="needs-source" data-source="orchestrator">核心说明与脉络</button>
-        <button class="segmented__btn${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream' ? 'true' : 'false'}" data-action="needs-source" data-source="downstream" title="来源 Bot 原话（${esc(sourceBotName)}）">来源 Bot 原话（${esc(sourceBotName)}）</button>
-      </div>`
-}
-
-function needsSourceChainHtml(exp) {
-  const hops = needsSourceHops(exp)
-  if (hops.length === 0) return ''
-  const items = hops
-    .map((hop) => {
-      const model = needsHopModel(hop)
-      return `<span class="needs-chain__hop">${needsSpeakerAvatarHtml(model)}<span class="needs-chain__name">${esc(model.name)}</span><span class="needs-chain__action">${esc(model.action)}</span></span>`
-    })
-    .join('<span class="needs-chain__arrow" aria-hidden="true">→</span>')
-  return `<div class="needs-chain" aria-label="来源脉络">${items}</div>`
-}
-
-function needsCoreCardHtml(core, exp) {
-  const speaker = core.speaker || needsSpeakerModel(null, exp)
-  const time = speaker.timestamp ? `<span class="needs-core__time">${esc(speaker.timestamp)}</span>` : ''
-  const head = core.coreEntry
-    ? `<div class="needs-core__head">
-      <div class="needs-core__speaker">${needsSpeakerMetaHtml(speaker)}${time}</div>
-      <span class="needs-core__badge">最新 · 对应下方选项</span>
+function needsSourcePanelHtml() {
+  const nc = state.detail && state.detail.needsContext
+  if (!nc || !nc.sourceOpenKey) return ''
+  const key = nc.sourceOpenKey
+  const card = findCard(state.openCardId)
+  const dec = state.detail && state.detail.decision
+  const form =
+    (card && visibleDecisionForms(card, dec).find((entry) => entry.key === key)) ||
+    null
+  const fallbackLabel = form ? decisionSourceLabelModel(form, orchestratorName()) : '来源原话'
+  const head = (title, extra = '') => `<div class="needs-source-panel__head">
+      <span class="needs-source-panel__title">${esc(title)}</span>
+      <div class="needs-source-panel__actions">
+        ${extra}
+        <button class="needs-source-panel__close" type="button" data-action="close-source-quote">收起</button>
+      </div>
     </div>`
-    : ''
-  const body = core.bodyMarkdown
-    ? `<div class="md-body needs-core__md">${renderMarkdown(core.bodyMarkdown)}</div>`
-    : ''
-  const summary = core.summaryMarkdown
-    ? `<div class="md-body needs-core__summary">${renderMarkdown(core.summaryMarkdown)}</div>`
-    : ''
-  return `<article class="needs-core" aria-label="最新待拍板重点">${head}<div class="needs-core__body">${body}${summary}</div></article>`
-}
 
-function needsTimelineHtml(exp) {
-  const items = needsTimelineModel(exp)
-  const hasMore = Boolean(exp && exp.hasMore)
-  if (items.length === 0 && !hasMore) return ''
-  const more = hasMore
-    ? `<button class="needs-context__more needs-timeline__more" type="button" data-action="needs-earlier">展开更早对话 ▾</button>`
-    : ''
-  if (items.length === 0) return `<section class="needs-timeline">${more}</section>`
-  const open = Boolean(state.detail && state.detail.needsContext && state.detail.needsContext.timelineOpen)
-  const rows = items
-    .map((item) => {
-      const time = item.timestamp ? `<span class="needs-timeline__time">${esc(item.timestamp)}</span>` : ''
-      const roleTag = item.label ? `<span class="needs-role-tag">${esc(item.label)}</span>` : ''
-      return `<div class="needs-timeline__item is-${item.role}">
-        <div class="needs-timeline__row">
-          <div class="needs-timeline__who">
-            <span class="needs-timeline__index">#${item.index + 1}</span>
-            ${needsSpeakerAvatarHtml(item)}
-            <span class="needs-speaker-name">${esc(item.name)}</span>
-            ${roleTag}
-          </div>
-          ${time}
-        </div>
-        <div class="md-body needs-timeline__md">${renderMarkdown((item.entry && item.entry.markdown) || '')}</div>
-      </div>`
-    })
-    .join('')
-  return `<section class="needs-timeline">
-    <button class="needs-timeline__toggle" type="button" data-action="toggle-needs-timeline" aria-expanded="${open ? 'true' : 'false'}">
-      <span>前序对话脉络（${items.length} 条）▾</span>
-      <span class="needs-timeline__state">${open ? '展开中' : '已折叠'}</span>
-    </button>
-    <div class="needs-timeline__list"${open ? '' : ' hidden'}>${rows}${more}</div>
-  </section>`
-}
-
-function currentCoreSummary() {
-  const nc = state.detail && state.detail.needsContext
-  const exp = nc && nc.data && nc.data.explanation
-  return Boolean(exp && typeof exp.coreSummary === 'string' && exp.coreSummary.trim())
-}
-
-function syncCoreSummaryGist() {
-  const gist = document.querySelector('.decision-form .decision-gist')
-  if (gist) gist.hidden = currentCoreSummary()
-}
-
-function needsContextEntriesHtml(data) {
-  const exp = data && data.explanation
-  if (!exp) return `<div class="empty-inline">暂无选项前说明</div>`
+  if (nc.sourceLoadingKey === key) {
+    return `<section class="panel needs-source-panel" data-role="needs-source-quote">${head(`来源原话 · ${fallbackLabel}`)}<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取来源原话…</div></section>`
+  }
+  if (nc.sourceError && nc.sourceError.key === key) {
+    const error = nc.sourceError
+    const retry = error.refresh
+      ? `<button class="btn secondary" type="button" data-action="refresh-decision" data-form-key="${esc(key)}">刷新待确认</button>`
+      : `<button class="btn secondary" type="button" data-action="view-source-quote" data-form-key="${esc(key)}">重试</button>`
+    return `<section class="panel needs-source-panel" data-role="needs-source-quote">
+      ${head(`来源原话 · ${fallbackLabel}`)}
+      <div class="needs-source-error" role="alert">${icon('warning', 14)}<span>${esc(error.message)}</span></div>
+      <div class="decision-actions">${retry}</div>
+    </section>`
+  }
+  const data = nc.sourceData && nc.sourceData[key]
+  if (!data) return ''
+  const exp = (data && data.explanation) || {}
   const entries = Array.isArray(exp.entries) ? exp.entries : []
-  if (entries.length === 0) {
-    if (exp.fallbackContext) return `<div class="md-body needs-context__md">${renderMarkdown(exp.fallbackContext)}</div>`
-    return `<div class="empty-inline">暂无选项前说明</div>`
+  const botName =
+    (form && form.downstreamBotName) ||
+    (typeof data.downstreamBotName === 'string' && data.downstreamBotName) ||
+    (typeof exp.sourceBotName === 'string' && exp.sourceBotName) ||
+    ''
+  let body = ''
+  if (entries.length > 0) {
+    body = entries
+      .map(
+        (entry) =>
+          `<div class="needs-source-entry"><div class="md-body needs-source-entry__md">${renderMarkdown((entry && entry.markdown) || '')}</div></div>`,
+      )
+      .join('')
+  } else if (exp.fallbackContext) {
+    body = `<div class="md-body needs-source-entry__md">${renderMarkdown(exp.fallbackContext)}</div>`
+  } else {
+    body = '<div class="empty-inline">暂无来源原话</div>'
   }
-  return entries
-    .map((entry) => {
-      const role = entry && entry.role === 'user' ? 'user' : 'assistant'
-      const timestamp = entry && entry.timestamp ? `<span class="needs-context__time">${esc(entry.timestamp)}</span>` : ''
-      return `<div class="needs-context__entry is-${role}">${timestamp}<div class="md-body needs-context__md">${renderMarkdown((entry && entry.markdown) || '')}</div></div>`
-    })
-    .join('')
-}
-
-function needsContextHtml(card) {
-  const nc = state.detail && state.detail.needsContext
-  if (!nc) return ''
-  const relevant =
-    card.lane === 'needs_confirm' ||
-    Boolean(card.confirmSummary) ||
-    (card.participants || []).some((participant) => participant && participant.status === 'needs_you') ||
-    nc.loading ||
-    nc.loaded
-  if (!relevant) return ''
-  const data = nc.data
-  const exp = data && data.explanation
-  const needsYouParticipant = (card.participants || []).find((participant) => participant && participant.status === 'needs_you')
-  const sourceBotName = (exp && exp.sourceBotName) || (data && data.downstreamBotName) || (needsYouParticipant && needsYouParticipant.botName) || ''
-  const source = nc.source === 'downstream' ? 'downstream' : 'orchestrator'
-  const tabs = needsSourceTabsHtml(sourceBotName, source)
-  const legacyPanel = (content) => `<section class="panel needs-context">
-    <button class="panel__head needs-context__head" type="button" data-action="toggle-needs-context" aria-expanded="${nc.collapsed ? 'false' : 'true'}">
-      <span>选项前 Bot 说明</span>
-      <span class="needs-context__toggle">${nc.collapsed ? '展开 ▾' : '收起 ▴'}</span>
-    </button>
-    <div class="needs-context__body"${nc.collapsed ? ' hidden' : ''}>${tabs}${content}</div>
+  return `<section class="panel needs-source-panel" data-role="needs-source-quote">
+    ${head(`来源原话${botName ? ` · ${botName}` : ''}`)}
+    <div class="needs-source-panel__body">${body}</div>
   </section>`
-
-  if (nc.loading && !nc.loaded) {
-    return legacyPanel(`<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取选项前说明…</div>`)
-  }
-  if (nc.error) {
-    return legacyPanel(
-      `<div class="state-inline is-error">${icon('warning', 14)} 读取选项前说明失败：${esc(nc.error)}</div><button class="btn secondary" type="button" data-action="needs-retry">重试</button>`,
-    )
-  }
-  if (!data) {
-    return legacyPanel(`<div class="state-inline">暂无选项前说明</div>`)
-  }
-  if (isNeedsStructured(exp)) {
-    const core = needsCoreModel(exp)
-    const chainHtml = needsSourceChainHtml(exp)
-    if (core.bodyMarkdown || core.summaryMarkdown || chainHtml) {
-      const strip =
-        chainHtml || tabs
-          ? `<section class="needs-source">${chainHtml}${tabs ? `<div class="needs-source__tabs">${tabs}</div>` : ''}</section>`
-          : ''
-      const coreHtml = core.bodyMarkdown || core.summaryMarkdown ? needsCoreCardHtml(core, exp) : ''
-      const timelineHtml = needsTimelineHtml(exp)
-      return `<div class="needs-flow">${strip}${coreHtml}${timelineHtml}</div>`
-    }
-  }
-  const more = exp && exp.hasMore ? `<button class="needs-context__more" type="button" data-action="needs-earlier">展开更早对话 ▾</button>` : ''
-  return legacyPanel(`${needsContextEntriesHtml(data)}${more}`)
 }
 
 function renderNeedsContext() {
   const zone = document.getElementById('needs-context-zone')
   if (!zone) return
-  const card = findCard(state.openCardId)
-  if (!card) {
-    zone.innerHTML = ''
-    return
-  }
-  zone.innerHTML = needsContextHtml(card)
-  hydrateAvatarImages(zone)
-  syncCoreSummaryGist()
+  zone.innerHTML = needsSourcePanelHtml()
 }
 
 function decisionZoneHtml(card) {
@@ -1862,46 +2490,37 @@ function decisionZoneHtml(card) {
   if (dec.loading && !dec.loaded) {
     return `<section class="panel decision-panel"><div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在读取待确认问题…</div></section>`
   }
-  if (dec.error && !dec.loaded) {
+  if (dec.error && !dec.data) {
     return `<section class="panel decision-panel"><div class="state-inline is-error">${icon('warning', 14)} 读取待确认问题失败：${esc(dec.error)}</div><button class="btn secondary" type="button" data-action="refresh-decision">重试</button></section>`
   }
-  const forms = decisionForms(card, dec)
+  const forms = visibleDecisionForms(card, dec)
   const confirmedBanner = dec.confirmedMessage
     ? `<section class="panel decision-panel is-confirmed"><div class="decision-banner is-success" role="status">${icon('check-circle', 16)}<span>${esc(dec.confirmedMessage)}</span></div></section>`
     : ''
-  if (forms.length === 0) {
-    if (confirmedBanner) return confirmedBanner
-    if (card.lane === 'needs_confirm' && dec.loaded) {
-      return `<section class="panel decision-panel"><div class="state-inline">当前没有待拍板的结构化问题，请在下方对话中回复。</div></section>`
-    }
-    return ''
-  }
-  const activeIndex = Math.max(0, forms.findIndex((form) => form.key === dec.activeKey))
-  const activeForm = forms[activeIndex] || forms[0]
-  dec.activeKey = activeForm.key
-  const switcher =
-    forms.length > 1
-      ? `<div class="decision-switcher" role="group" aria-label="待拍板项切换">
-          <button class="decision-switcher__btn" type="button" data-action="decision-prev" aria-label="上一条待拍板">‹</button>
-          <span class="decision-switcher__count">${activeIndex + 1} / ${forms.length}</span>
-          <button class="decision-switcher__btn" type="button" data-action="decision-next" aria-label="下一条待拍板">›</button>
-        </div>`
+  const cachedErrorBanner =
+    dec.error && dec.data
+      ? `<div class="decision-banner is-error" role="alert" data-role="decision-load-error">${icon('warning', 14)}<span>读取待确认问题失败：${esc(dec.error)}</span><button class="decision-conflict-refresh" type="button" data-action="refresh-decision"${writeDisabled()}>重试</button></div>`
       : ''
-  return confirmedBanner + switcher + renderDecisionForm(activeForm, card, dec)
-}
-
-function switchDecisionForm(step) {
-  if (!state.detail || !state.detail.decision) return
-  const card = findCard(state.openCardId)
-  if (!card) return
-  const dec = state.detail.decision
-  const forms = decisionForms(card, dec)
-  if (forms.length < 2) return
-  const current = Math.max(0, forms.findIndex((form) => form.key === dec.activeKey))
-  const next = (current + step + forms.length) % forms.length
-  dec.activeKey = forms[next].key
-  renderDecisionZone()
-  void loadNeedsContext()
+  const closedBanner = decisionDetailClosed(state.detail)
+    ? `<div class="decision-banner is-error" role="status" data-role="decision-closed-banner">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史</span></div>`
+    : ''
+  if (forms.length === 0) return confirmedBanner + cachedErrorBanner + closedBanner
+  const hasConflicts = Object.keys(dec.conflicts || {}).length > 0
+  const batchRefresh =
+    dec.batchErrorRefresh && !decisionDetailClosed(state.detail)
+      ? `<button class="decision-conflict-refresh" type="button" data-action="refresh-decision"${writeDisabled()}${dec.refreshingItemKey ? ' disabled' : ''}>刷新待确认</button>`
+      : ''
+  const batchError =
+    dec.batchError && (dec.batchErrorRefresh || !hasConflicts)
+      ? `<div class="decision-banner is-error" role="alert" data-role="decision-batch-conflict">${icon('warning', 14)}<span>${esc(dec.batchError)}</span>${batchRefresh}</div>`
+      : ''
+  return (
+    confirmedBanner +
+    cachedErrorBanner +
+    closedBanner +
+    batchError +
+    forms.map((form) => renderDecisionForm(form, card, dec)).join('')
+  )
 }
 
 function renderDecisionZone() {
@@ -1910,6 +2529,7 @@ function renderDecisionZone() {
   const card = findCard(state.openCardId)
   if (!card) return
   zone.innerHTML = decisionZoneHtml(card)
+  renderHeader()
   renderFooter()
 }
 
@@ -2007,10 +2627,11 @@ function renderDetailMain({ preserveScroll = true } = {}) {
       ? participants
           .map((p) => {
             const status = String(p.status || 'idle')
+            const needsYou = isNeedsYouStatusModel(status)
             const tone =
               status === 'working'
                 ? 'is-working'
-                : status === 'needs_you'
+                : needsYou
                   ? 'is-confirm'
                   : status === 'blocked' || status === 'failed'
                     ? 'is-blocked'
@@ -2020,7 +2641,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
             const dotClass =
               status === 'working'
                 ? 'dot-working'
-                : status === 'needs_you'
+                : needsYou
                   ? 'dot-confirm'
                   : status === 'blocked' || status === 'failed'
                     ? 'dot-blocked'
@@ -2028,7 +2649,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
                       ? 'dot-success'
                       : 'dot-idle'
             const directCount = participantDirectWorkerCount(card, p)
-            const statusText = `${FLOW_STATUS_LABEL[status] || status}${directCount > 0 ? ` · ${directCount} Worker` : ''}`
+            const statusText = `${FLOW_STATUS_LABEL[status] || (needsYou ? FLOW_STATUS_LABEL.needs_you : status)}${directCount > 0 ? ` · ${directCount} Worker` : ''}`
             return `<div class="downstream-item" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(p.chatId || '')}" data-bot-id="${esc(p.botId || '')}" data-bot-name="${esc(p.botName || '下游 Bot')}" role="button" tabindex="0" title="${esc(p.activityText || '')}">
               <div class="downstream-item__main">
                 <span class="dot dot--sm ${dotClass}"></span>
@@ -2048,7 +2669,16 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     <span class="card__time${card.lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(waitLabel(card))}</span>
   </div>`
 
-  const html = `<div class="detail-scroll tf-scroll${hasDecisionForms(card) ? ' has-decision' : ''}" id="detail-scroll">
+  const needsReview = isNeedsReviewState(card)
+  const hasDecisionUi = needsReview || hasDecisionForms(card)
+  detail.needsReviewRendered = needsReview
+  const chatSectionHtml = needsReview
+    ? ''
+    : `<section class="chat-section" id="chat-section">
+      <div class="chat-head"><h3>最近对话</h3></div>
+      <div id="chat-list" class="chat-list">${chatListHtml()}</div>
+    </section>`
+  const html = `<div class="detail-scroll tf-scroll${hasDecisionUi ? ' has-decision' : ''}" id="detail-scroll">
     <p class="detail-title-text">${esc(card.title)}</p>
     ${metaHtml}
     ${cleanupStripHtml(card)}
@@ -2059,12 +2689,9 @@ function renderDetailMain({ preserveScroll = true } = {}) {
       </button>
       <div class="downstream-list" id="downstream-list"${detail.downstreamOpen ? '' : ' hidden'}>${downstreamRows}</div>
     </section>
-    <div id="needs-context-zone">${needsContextHtml(card)}</div>
+    <div id="needs-context-zone">${needsSourcePanelHtml()}</div>
     <div id="decision-zone">${decisionZoneHtml(card)}</div>
-    <section class="chat-section" id="chat-section">
-      <div class="chat-head"><h3>最近对话</h3></div>
-      <div id="chat-list" class="chat-list">${chatListHtml()}</div>
-    </section>
+    ${chatSectionHtml}
     ${
       card.lane === 'done'
         ? `<div class="detail-actions"><button class="btn secondary" type="button" data-action="${card.archived ? 'unarchive-card' : 'archive-card'}" data-card-id="${esc(card.cardId)}" data-archived="${card.archived ? '1' : '0'}" data-write="1"${writeDisabled()}${state.archivingCards.has(card.cardId) ? ' disabled' : ''}>${state.archivingCards.has(card.cardId) ? '处理中…' : card.archived ? '取消归档' : '归档此任务'}</button><button class="btn secondary" type="button" data-action="back">返回看板</button></div>`
@@ -2091,11 +2718,24 @@ function renderFooter() {
     const detail = state.detail
     const dec = detail && detail.decision
     const decisionScroller = document.getElementById('detail-scroll')
-    if (hasDecisionForms(card)) {
-      const forms = decisionForms(card, dec)
-      const activeForm = forms.find((form) => form.key === dec.activeKey) || forms[0]
-      const disabled = dec.submitting || dec.waiting || dec.conflict || state.disconnected
-      const signature = `decision:${card.cardId}:${activeForm.key}:${dec.submitting ? '1' : '0'}:${dec.waiting ? '1' : '0'}:${dec.conflict ? '1' : '0'}:${state.disconnected ? '1' : '0'}`
+    const forms = visibleDecisionForms(card, dec)
+    if (isNeedsReviewState(card) || forms.length > 0) {
+      const waitingKeys = new Set(Object.keys((dec && dec.waitingByKey) || {}))
+      const staleKeys = new Set(Object.keys((dec && dec.staleForms) || {}))
+      const closed = decisionDetailClosed(detail)
+      const footerState = decisionFooterStateModel(
+        forms,
+        (dec && dec.selections) || {},
+        (dec && dec.textByQuestion) || {},
+        waitingKeys,
+        {
+          submitting: Boolean(dec && dec.submitting),
+          disconnected: state.disconnected,
+          closed,
+          staleKeys,
+        },
+      )
+      const signature = `decision:${card.cardId}:${footerState.label}:${footerState.disabled ? '1' : '0'}:${dec && dec.submitting ? '1' : '0'}:${state.disconnected ? '1' : '0'}:${closed ? '1' : '0'}:${waitingKeys.size}:${staleKeys.size}:${Object.keys((dec && dec.conflicts) || {}).length}`
       if (decisionScroller) decisionScroller.classList.add('has-decision')
       footer.hidden = false
       if (footer.dataset.signature === signature && footer.querySelector('.decision-submit')) {
@@ -2103,7 +2743,8 @@ function renderFooter() {
       }
       footer.dataset.signature = signature
       footer.innerHTML = `<div class="decision-footer">
-        <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1" ${formAttrs(activeForm)}${disabled ? ' disabled' : ''}>${dec.submitting ? '提交中…' : '确认提交'}</button>
+        <p class="decision-footer__hint">可仅提交已填项，其余保留待确认</p>
+        <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1"${footerState.disabled ? ' disabled' : ''}>${esc(footerState.label)}</button>
       </div>`
       return
     }
@@ -2172,7 +2813,13 @@ function updateFooterState() {
   const button = form.querySelector('.followup-send')
   const holder = state.view === 'chat' ? state.chat : state.view === 'detail' ? state.detail : null
   if (!holder) return
-  const closed = Boolean(holder.messages && holder.messages.data && holder.messages.data.closed)
+  const closed =
+    state.view === 'chat'
+      ? Boolean(
+          (state.chat && state.chat.closed) ||
+            (state.chat && state.chat.messages && state.chat.messages.data && state.chat.messages.data.closed),
+        )
+      : decisionDetailClosed(state.detail)
   const disabled = state.disconnected || closed || Boolean(holder.sending)
   const name = state.view === 'chat' ? (state.chat.botName || '下游 Bot') : '编排助手'
   if (input) {
@@ -2604,12 +3251,14 @@ function updateUrl({ push = false } = {}) {
 
 function showBoard({ updateUrl: update = true } = {}) {
   stopDecisionPoll()
+  clearDecisionTransientLoading(state.detail)
   state.view = 'board'
   state.openCardId = null
   state.detailPushed = false
   state.detail = null
   state.chat = null
   state.worker = null
+  pruneDecisionSessions()
   renderApp()
   if (update) updateUrl({ push: false })
 }
@@ -2621,6 +3270,7 @@ function showDetail(cardId, { push = false, initial = false } = {}) {
     return
   }
   stopDecisionPoll()
+  clearDecisionTransientLoading(state.detail)
   state.view = 'detail'
   state.openCardId = cardId
   state.detail = createDetailState(card)
@@ -2649,7 +3299,7 @@ async function openIssueChat(chatId) {
   showToast('处理中的编排会话尚未出现在看板，请稍后刷新查看')
 }
 
-function showBotChat(cardId, chatId, botName, botId, { push = false, from = null } = {}) {
+function showBotChat(cardId, chatId, botName, botId, { push = false, from = null, closed = false } = {}) {
   const card = findCard(cardId)
   if (!card) {
     showToast('找不到该任务')
@@ -2661,6 +3311,7 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
   }
   const fromView = from || (state.view === 'detail' ? 'detail' : 'board')
   stopDecisionPoll()
+  clearDecisionTransientLoading(state.detail)
   state.view = 'chat'
   state.openCardId = cardId
   state.worker = null
@@ -2670,6 +3321,7 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
     botId: botId || null,
     botName: botName || '下游 Bot',
     title: '',
+    closed: Boolean(closed),
     from: fromView,
     followupText: '',
     sending: false,
@@ -2769,56 +3421,159 @@ async function loadDetailData() {
   if (state.view !== 'detail' || !state.detail) return
   const card = findCard(state.detail.cardId)
   if (!card) return
-  await Promise.all([loadMessages({ autoScroll: card.lane !== 'needs_confirm' }), loadDecision()])
-  await loadNeedsContext()
+  const detail = state.detail
+  await loadDecision({ silent: card.lane !== 'needs_confirm' })
+  if (state.view !== 'detail' || state.detail !== detail) return
+  renderHeader()
+  const needsNow = isNeedsReviewState(findCard(detail.cardId))
+  detail.needsReviewRendered = needsNow
+  if (!needsNow) {
+    await loadMessages({ autoScroll: card.lane !== 'needs_confirm' })
+  }
 }
 
-async function loadNeedsContext({ silent = false } = {}) {
-  if (state.view !== 'detail' || !state.detail) return
-  const detail = state.detail
-  const card = findCard(detail.cardId)
-  if (!card) return
-  const nc = detail.needsContext
-  const relevant =
-    card.lane === 'needs_confirm' ||
-    Boolean(card.confirmSummary) ||
-    (card.participants || []).some((participant) => participant && participant.status === 'needs_you') ||
-    nc.loaded
-  if (!relevant || !detail.chatId) {
-    nc.loaded = true
-    renderNeedsContext()
-    return
-  }
+function applyDecisionData(detail, data, options) {
+  if (!detail || !detail.decision) return false
   const dec = detail.decision
-  const forms = dec ? decisionForms(card, dec) : []
-  const activeForm = forms.find((form) => form.key === dec.activeKey) || forms[0] || null
-  const contextQuery = { source: nc.source, limit: nc.limit }
-  if (activeForm) {
-    if (activeForm.decisionId) contextQuery.decisionId = activeForm.decisionId
-    if (activeForm.itemNumber !== null && activeForm.itemNumber !== undefined) contextQuery.itemNumber = activeForm.itemNumber
+  const opts = options && typeof options === 'object' ? options : {}
+  if (decisionDataVersionRegressedModel(dec.appliedVersions, data)) return false
+  const previous = dec.data && typeof dec.data === 'object' ? dec.data : { items: [], storedDecisions: [] }
+  const dropKeys = new Set(Array.isArray(opts.dropKeys) ? opts.dropKeys : [])
+  if (!dec.settledKeys || typeof dec.settledKeys !== 'object') dec.settledKeys = {}
+  const settledReconcile = reconcileSettledDecisionKeysModel(dec.settledKeys, decisionFormsModel(data))
+  for (const key of settledReconcile.clearedKeys) {
+    delete dec.settledKeys[key]
+    dropKeys.delete(key)
   }
-  const seq = ++nc.seq
-  if (!silent) {
-    nc.loading = true
-    nc.error = null
-    renderNeedsContext()
+  for (const key of settledReconcile.dropKeys) dropKeys.add(key)
+  const merged = mergeDecisionDataModel(previous, data, { ...opts, dropKeys: Array.from(dropKeys) })
+  const forms = decisionFormsModel(merged)
+  const formKeySet = new Set(forms.map((form) => form.key))
+  const nc = detail.needsContext
+  let sourceBindingChanged = false
+  if (nc) {
+    if (!nc.sourceBindings || typeof nc.sourceBindings !== 'object') nc.sourceBindings = {}
+    if (!nc.sourceSeqByKey || typeof nc.sourceSeqByKey !== 'object') nc.sourceSeqByKey = {}
+    for (const form of forms) {
+      const bindingKey = sourceBindingKey(form)
+      const previousBinding = nc.sourceBindings[form.key]
+      if (typeof previousBinding === 'string' && previousBinding !== bindingKey) {
+        sourceBindingChanged = true
+        if (nc.sourceData && typeof nc.sourceData === 'object') delete nc.sourceData[form.key]
+        if (nc.sourceError && nc.sourceError.key === form.key) nc.sourceError = null
+        if (nc.sourceLoadingKey === form.key) nc.sourceLoadingKey = null
+        nc.sourceSeqByKey[form.key] = (Number(nc.sourceSeqByKey[form.key]) || 0) + 1
+        if (nc.sourceOpenKey === form.key) nc.sourceOpenKey = null
+      }
+      nc.sourceBindings[form.key] = bindingKey
+    }
   }
-  try {
-    const data = await api(needsYouContextPath(detail.chatId, contextQuery), { timeout: 10000 })
-    if (state.view !== 'detail' || state.detail !== detail || seq !== nc.seq) return
-    nc.data = data
-    nc.loading = false
-    nc.loaded = true
-    nc.error = null
-    renderNeedsContext()
-  } catch (error) {
-    if (state.view !== 'detail' || state.detail !== detail || seq !== nc.seq) return
-    nc.loading = false
-    nc.loaded = true
-    nc.error = error.message
-    renderNeedsContext()
-    if (error.status === 0) noteFailure()
+  const oldBaselines = dec.baselines && typeof dec.baselines === 'object' ? dec.baselines : {}
+  if (!dec.staleForms || typeof dec.staleForms !== 'object') dec.staleForms = {}
+  if (!dec.conflicts || typeof dec.conflicts !== 'object') dec.conflicts = {}
+  if (!dec.waitingByKey || typeof dec.waitingByKey !== 'object') dec.waitingByKey = {}
+  const nextBaselines = {}
+  const changedKeys = new Set()
+  let releasedWaiting = false
+  for (const form of forms) {
+    const fingerprint = decisionFormFingerprint(form)
+    const previousFingerprint = oldBaselines[form.key]
+    if (previousFingerprint && previousFingerprint !== fingerprint) {
+      changedKeys.add(form.key)
+      // A waiting card whose server version/question/options changed must not stay interlocked:
+      // release its old waiting lock (without touching other waiting cards), keep stale notice
+      // and free-text draft so the user can reconfirm/reset and submit against the new version.
+      if (dec.waitingByKey && dec.waitingByKey[form.key]) {
+        delete dec.waitingByKey[form.key]
+        releasedWaiting = true
+      }
+      const questions = decisionFormQuestions(form)
+      const validSelectionKeys = new Set(questions.map((_, qi) => selectionKey(form.key, qi)))
+      for (const key of Object.keys(dec.selections || {})) {
+        if (key.startsWith(`${form.key}:`) && !validSelectionKeys.has(key)) delete dec.selections[key]
+      }
+      // Never let stale option indexes survive a version/question/option change: clear all
+      // selections for this card (empty arrays keep defaults from re-selecting silently), keep
+      // any free-text draft visible, and mark the card as needing explicit reconfirmation.
+      for (let qi = 0; qi < questions.length; qi += 1) {
+        dec.selections[selectionKey(form.key, qi)] = []
+      }
+      dec.staleForms[form.key] = {
+        message: '题目或选项已更新，已清除失效选项，请重新确认后提交',
+        changedAt: Date.now(),
+      }
+    }
+    nextBaselines[form.key] = fingerprint
   }
+  // Prune state belonging to cards that no longer exist in the merged snapshot.
+  for (const key of Object.keys(dec.staleForms)) {
+    if (!formKeySet.has(key)) delete dec.staleForms[key]
+  }
+  for (const key of Object.keys(dec.conflicts)) {
+    if (!formKeySet.has(key)) delete dec.conflicts[key]
+  }
+  let waitingPruned = false
+  for (const key of Object.keys(dec.waitingByKey)) {
+    if (!formKeySet.has(key)) {
+      delete dec.waitingByKey[key]
+      waitingPruned = true
+    }
+  }
+  for (const key of Object.keys(dec.selections || {})) {
+    const sep = key.lastIndexOf(':')
+    if (sep <= 0 || !formKeySet.has(key.slice(0, sep))) delete dec.selections[key]
+  }
+  for (const key of Object.keys(dec.textByQuestion || {})) {
+    const sep = key.lastIndexOf(':')
+    if (sep <= 0 || !formKeySet.has(key.slice(0, sep))) delete dec.textByQuestion[key]
+  }
+  if (dec.draftKeys instanceof Set) {
+    for (const key of Array.from(dec.draftKeys)) {
+      const sep = key.lastIndexOf(':')
+      if (sep <= 0 || !formKeySet.has(key.slice(0, sep))) dec.draftKeys.delete(key)
+    }
+  }
+  if ((releasedWaiting || waitingPruned) && Object.keys(dec.waitingByKey || {}).length === 0) {
+    stopDecisionPollForDecision(dec)
+  }
+  const appliedVersions = { ...(dec.appliedVersions && typeof dec.appliedVersions === 'object' ? dec.appliedVersions : {}) }
+  for (const form of decisionFormsModel(data)) {
+    if (form.kind !== 'item' || form.itemNumber === null || form.itemNumber === undefined) continue
+    const version = Number(form.itemVersion)
+    if (!Number.isFinite(version)) continue
+    const previousVersion = Number(appliedVersions[form.key])
+    appliedVersions[form.key] = Number.isFinite(previousVersion) ? Math.max(previousVersion, version) : version
+  }
+  dec.appliedVersions = appliedVersions
+  dec.baselines = nextBaselines
+  dec.data = merged
+  dec.loading = false
+  dec.loaded = true
+  dec.error = null
+  const skipSync = new Set([...changedKeys, ...Object.keys(dec.staleForms)])
+  syncDecisionSelections(merged, { skipKeys: skipSync })
+  const isCurrent = state.view === 'detail' && state.detail === detail
+  if (!isCurrent) return false
+  const card = findCard(detail.cardId)
+  if (!card) return false
+  if (sourceBindingChanged) renderNeedsContext()
+  if (changedKeys.size > 0) showToast('待确认项内容已更新，请重新确认')
+  const needsNow = isNeedsReviewState(card)
+  if (detail.needsReviewRendered !== needsNow) {
+    detail.needsReviewRendered = needsNow
+    renderDetailMain({ preserveScroll: true })
+    renderHeader()
+    renderFooter()
+  } else {
+    detail.needsReviewRendered = needsNow
+    renderDecisionZone()
+  }
+  return needsNow
+}
+
+async function loadNeedsContext() {
+  /* Legacy full-context fetch is gone; source quotes load on demand per card. */
+  renderNeedsContext()
 }
 
 async function loadChatMessages({ autoScroll = false } = {}) {
@@ -2832,6 +3587,7 @@ async function loadChatMessages({ autoScroll = false } = {}) {
     const data = await api(`/api/chat/${encodeURIComponent(chat.chatId)}/messages?limit=50`, { timeout: 10000 })
     if (state.view !== 'chat' || state.chat !== chat || seq !== chat.messagesSeq) return
     chat.messages = { loading: false, loaded: true, error: null, data }
+    if (data && typeof data.closed === 'boolean') chat.closed = data.closed
     if (data && data.botName && chat.botName === '下游 Bot') chat.botName = data.botName
     if (data && data.chatTitle) chat.title = data.chatTitle
     renderChatMessages()
@@ -2862,7 +3618,7 @@ async function sendChatFollowup() {
     showToast('请输入追问内容')
     return
   }
-  if (chat.messages.data && chat.messages.data.closed) {
+  if (chat.closed || (chat.messages.data && chat.messages.data.closed)) {
     showToast('该会话已关闭，仅支持查看历史')
     return
   }
@@ -2891,7 +3647,9 @@ async function sendChatFollowup() {
     updateFooterState()
     if (error.status === 0) noteFailure()
     if (error.status === 409 && error.code === 'chat_closed') {
+      chat.closed = true
       if (chat.messages.data) chat.messages.data.closed = true
+      renderHeader()
       updateFooterState()
       renderChatMessages()
       showToast('该会话已关闭，仅支持查看历史')
@@ -2974,43 +3732,43 @@ async function loadDecision({ silent = false } = {}) {
   const card = findCard(detail.cardId)
   if (!card) return
   const dec = detail.decision
-  const needed =
-    card.lane === 'needs_confirm' ||
-    Boolean(card.confirmSummary) ||
-    (card.participants || []).some((participant) => participant.status === 'needs_you') ||
-    dec.loaded ||
-    Boolean(dec.confirmedMessage)
-  if (!needed) {
-    dec.loaded = true
-    renderDecisionZone()
-    return
-  }
   if (!detail.chatId) {
     dec.loaded = true
     renderDecisionZone()
     return
   }
+  const requestSeq = ++dec.decisionFetchSeq
   if (!silent) {
     dec.loading = true
+    dec.loadingRequestSeq = requestSeq
     dec.error = null
     renderDecisionZone()
   }
   try {
     const data = await api(`/api/chat/${encodeURIComponent(detail.chatId)}/decision`, { timeout: 10000 })
     if (state.view !== 'detail' || state.detail !== detail) return
-    dec.data = data
-    dec.loading = false
-    dec.loaded = true
-    dec.error = null
-    syncDecisionSelections(data)
-    renderDecisionZone()
+    if (requestSeq < dec.lastAppliedFetchSeq) return
+    dec.lastAppliedFetchSeq = requestSeq
+    if (decisionDataVersionRegressedModel(dec.appliedVersions, data)) return
+    // Full refresh/return restores server truth per card, while applyDecisionData keeps local
+    // drafts and only clears option selections whose card fingerprint actually changed.
+    applyDecisionData(detail, data, { replace: true })
   } catch (error) {
     if (state.view !== 'detail' || state.detail !== detail) return
+    if (requestSeq < dec.lastAppliedFetchSeq) return
     dec.loading = false
     dec.loaded = true
     dec.error = error.message
     renderDecisionZone()
     if (error.status === 0) noteFailure()
+  } finally {
+    if (state.view === 'detail' && state.detail === detail) {
+      if (dec.loadingRequestSeq === requestSeq) {
+        dec.loading = false
+        dec.loadingRequestSeq = 0
+      }
+      if (Object.keys(dec.waitingByKey || {}).length > 0) resumeDecisionWaitIfNeeded(detail)
+    }
   }
 }
 
@@ -3026,7 +3784,7 @@ async function sendFollowup() {
     showToast('请输入追问内容')
     return
   }
-  if (detail.messages.data && detail.messages.data.closed) {
+  if (decisionDetailClosed(detail)) {
     showToast('该会话已关闭，仅支持查看历史')
     return
   }
@@ -3055,6 +3813,8 @@ async function sendFollowup() {
     updateFooterState()
     if (error.status === 0) noteFailure()
     if (error.status === 409 && error.code === 'chat_closed') {
+      if (detail.decision.data) detail.decision.data.closed = true
+      if (detail.needsContext.data) detail.needsContext.data.closed = true
       if (detail.messages.data) detail.messages.data.closed = true
       updateFooterState()
       renderChatSection()
@@ -3068,43 +3828,48 @@ async function sendFollowup() {
 }
 
 function selectOption(formKey, questionIndex, optionIndex, multi) {
-  const dec = state.detail && state.detail.decision
-  if (!dec || dec.submitting || dec.waiting) return
+  const detail = state.detail
+  const dec = detail && detail.decision
+  if (!dec || decisionDetailClosed(detail)) return
+  if (dec.submitting || (dec.waitingByKey && dec.waitingByKey[formKey])) return
   const key = selectionKey(formKey, questionIndex)
   const current = (dec.selections[key] || []).slice()
   let next
   if (multi) {
-    next = current.includes(optionIndex) ? current.filter((index) => index !== optionIndex) : [...current, optionIndex].sort((a, b) => a - b)
+    next = current.includes(optionIndex)
+      ? current.filter((index) => index !== optionIndex)
+      : [...current, optionIndex].sort((a, b) => a - b)
   } else {
-    next = [optionIndex]
+    next = current.length === 1 && current[0] === optionIndex ? [] : [optionIndex]
   }
   dec.selections[key] = next
-  const form = $all('.decision-form').find((element) => element.dataset.formKey === formKey)
-  if (form) {
-    for (const card of $all(`.option-card[data-q="${questionIndex}"]`, form)) {
-      const index = Number(card.dataset.opt)
-      const selected = next.includes(index)
-      card.classList.toggle('is-selected', selected)
-      card.setAttribute('aria-checked', selected ? 'true' : 'false')
-    }
-  }
+  if (!dec.draftKeys || typeof dec.draftKeys.add !== 'function') dec.draftKeys = new Set()
+  if (next.length > 0 || String(dec.textByQuestion[key] || '').trim().length > 0) dec.draftKeys.add(key)
+  else dec.draftKeys.delete(key)
+  if (dec.staleForms && dec.staleForms[formKey]) delete dec.staleForms[formKey]
+  invalidateDecisionRequestId(dec)
+  renderDecisionZone()
 }
 
 function decisionWaitSettled(data, target) {
-  if (target.itemNumber !== null && target.itemNumber !== undefined) {
-    const items = Array.isArray(data.items) ? data.items : []
-    const same = items.find((item) => item && Number(item.number) === Number(target.itemNumber))
-    if (!same) return true
-    if (same.status !== 'needs_you') return true
-    if (target.itemVersion !== null && target.itemVersion !== undefined && Number(same.version) !== Number(target.itemVersion)) return true
-    return false
+  return decisionWaitSettledModel(data, target)
+}
+
+function resumeDecisionWaitIfNeeded(detail) {
+  if (!detail || !detail.decision || !detail.chatId) return
+  if (state.view !== 'detail' || state.detail !== detail) return
+  const dec = detail.decision
+  const waiting = Object.values(dec.waitingByKey || {})
+  if (waiting.length === 0) {
+    stopDecisionPollForDecision(dec)
+    return
   }
-  if (target.decisionId) {
-    const storedDecisions = Array.isArray(data.storedDecisions) ? data.storedDecisions : []
-    const stored = storedDecisions.find((entry) => entry && entry.decisionId === target.decisionId)
-    return !stored || stored.status !== 'open'
+  if (!waiting.some((entry) => !entry.timedOut)) {
+    stopDecisionPollForDecision(dec)
+    return
   }
-  return true
+  if (dec.pollTimer && dec.timeoutTimer) return
+  startDecisionWait(detail.chatId, detail)
 }
 
 async function submitDecision(target = {}) {
@@ -3117,186 +3882,528 @@ async function submitDecision(target = {}) {
   const card = findCard(detail.cardId)
   if (!card) return
   const dec = detail.decision
-  if (dec.submitting || dec.waiting) return
-  const forms = decisionForms(card, dec)
+  if (decisionDetailClosed(detail)) {
+    showToast('该会话已关闭，仅支持查看历史')
+    return
+  }
+  if (dec.submitting) return
+  const forms = visibleDecisionForms(card, dec)
   if (forms.length === 0) {
     showToast('暂无可提交的拍板项')
     return
   }
-  const targetFormKey = target && typeof target.formKey === 'string' ? target.formKey : ''
-  const targetItemNumber =
-    target && target.itemNumber !== null && target.itemNumber !== undefined && Number.isFinite(Number(target.itemNumber))
-      ? Number(target.itemNumber)
-      : null
-  const targetDecisionId = target && typeof target.decisionId === 'string' ? target.decisionId : ''
-  let form = null
-  if (targetFormKey) form = forms.find((entry) => entry.key === targetFormKey) || null
-  if (!form && targetItemNumber !== null) {
-    form = forms.find((entry) => entry.kind === 'item' && Number(entry.itemNumber) === targetItemNumber) || null
+  const waiting = dec.waitingByKey || {}
+  const stale = dec.staleForms || {}
+  const targetKey = target && typeof target.formKey === 'string' && target.formKey ? target.formKey : ''
+  const available = forms.filter((form) => !waiting[form.key] && !stale[form.key])
+  const formsForPlan = targetKey ? available.filter((form) => form.key === targetKey) : available
+  if (targetKey && stale[targetKey]) {
+    showToast('题目或选项已更新，请重新确认后提交')
+    return
   }
-  if (!form && targetDecisionId) {
-    form = forms.find((entry) => entry.decisionId === targetDecisionId) || null
-  }
-  if (!form) form = forms.find((entry) => entry.key === dec.activeKey) || forms[0] || null
-  if (!form) {
+  if (formsForPlan.length === 0) {
     showToast('暂无可提交的拍板项')
     return
   }
-  const decisions = (form.question && form.question.decisions) || []
-  if (decisions.length === 0) {
-    showToast('暂无可选拍板项')
+  for (const form of formsForPlan) {
+    const questions = decisionFormQuestions(form)
+    for (let qi = 0; qi < questions.length; qi += 1) {
+      const errorText = decisionTextLimitError(dec.textByQuestion[selectionKey(form.key, qi)] || '')
+      if (errorText) {
+        showToast(errorText)
+        return
+      }
+    }
+  }
+  const plan = decisionSubmitPlanModel(formsForPlan, dec.selections, dec.textByQuestion)
+  if (plan.entries.length === 0) {
+    showToast('请至少填写 1 项')
     return
   }
-  const answers = []
-  for (let qi = 0; qi < decisions.length; qi += 1) {
-    const q = decisions[qi]
-    const key = selectionKey(form.key, qi)
-    const selected = (dec.selections[key] || []).slice().sort((a, b) => a - b)
-    if (selected.length === 0) {
-      showToast(q.multi ? '请至少选择一项' : '请先选择选项')
-      return
-    }
-    if (!q.multi && selected.length > 1) selected.length = 1
-    const note = (dec.noteByItem[form.key] || '').trim()
-    answers.push({ questionIndex: qi, optionIndexes: selected, ...(note ? { text: note } : {}) })
-  }
-  const payload = { answers }
-  if (form.kind === 'item' && form.itemNumber !== null && form.itemNumber !== undefined) {
-    payload.itemNumber = form.itemNumber
-    payload.itemVersion = form.itemVersion
-    if (form.decisionId) payload.decisionId = form.decisionId
-  } else if (form.decisionId) {
-    payload.decisionId = form.decisionId
-  }
+  const chatId = String(detail.chatId || '')
+  const signature = decisionBatchSignature(plan.entries)
+  const resolved = resolveDecisionClientRequestId(
+    dec.clientRequestId,
+    dec.clientRequestSignature,
+    signature,
+    () => `mobile-dec-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+  )
+  dec.clientRequestId = resolved.clientRequestId
+  dec.clientRequestSignature = resolved.signature
+  dec.requestSeq = (Number(dec.requestSeq) || 0) + 1
+  const requestToken = dec.requestSeq
+  const activeSubmit = { token: requestToken, chatId, clientRequestId: resolved.clientRequestId }
+  dec.activeSubmit = activeSubmit
   dec.submitting = true
-  dec.errorMessage = null
-  dec.conflict = null
-  dec.timedOut = false
-  dec.sent = false
-  dec.waiting = false
-  dec.confirmedMessage = null
-  dec.activeKey = form.key
-  dec.activeItemNumber = form.kind === 'item' ? form.itemNumber : null
-  dec.activeItemVersion = form.kind === 'item' ? form.itemVersion : null
-  dec.activeDecisionId = form.decisionId || null
-  dec.lastPayload = payload
+  dec.batchError = null
+  dec.batchErrorRefresh = false
+  for (const key of plan.formKeys) delete dec.conflicts[key]
   renderDecisionZone()
+  const sessionMatches = () => {
+    if (!chatId) return true
+    const session = state.decisionSessions.get(chatId)
+    return !session || session.decision === dec
+  }
+  const isViewingThisSession = () =>
+    state.view === 'detail' && state.detail && state.detail.chatId === chatId && state.detail.decision === dec
   try {
-    const answer = await api(`/api/chat/${encodeURIComponent(detail.chatId)}/decision`, {
+    const answer = await api(`/api/chat/${encodeURIComponent(chatId)}/decision`, {
       method: 'POST',
-      body: payload,
+      body: { entries: plan.entries, clientRequestId: resolved.clientRequestId },
       timeout: 20000,
     })
-    noteSuccess()
-    dec.submitting = false
-    dec.sent = true
-    dec.waiting = true
-    dec.sentAt = Date.now()
-    const answeredItemNumber =
-      answer && answer.itemNumber !== undefined && answer.itemNumber !== null && Number.isFinite(Number(answer.itemNumber))
-        ? Number(answer.itemNumber)
-        : form.kind === 'item'
-          ? form.itemNumber
-          : null
-    const answeredDecisionId =
-      answer && typeof answer.decisionId === 'string' && answer.decisionId ? answer.decisionId : form.decisionId || null
-    dec.activeItemNumber = answeredItemNumber
-    dec.activeDecisionId = answeredDecisionId
-    renderDecisionZone()
-    startDecisionWait(
-      detail.chatId,
-      {
-        key: form.key,
-        kind: form.kind,
-        itemNumber: answeredItemNumber,
-        itemVersion: form.itemVersion,
-        decisionId: answeredDecisionId,
-      },
-      detail,
-    )
-  } catch (error) {
-    dec.submitting = false
-    if (error.status === 0) noteFailure()
-    if (error.status === 409 && error.code === 'item_changed') {
-      dec.conflict = error.message || '该决策项已被更新或已处理，请刷新后重试'
-    } else if (error.status === 409 && error.code === 'send_in_flight') {
-      dec.errorMessage = '上一次拍板仍在发送中，请稍候再试'
-    } else {
-      dec.errorMessage = `提交失败：${error.message}`
+    if (answer && answer.ok === false) {
+      throw new ApiError(
+        answer.message || answer.error || '拍板提交失败，请稍后重试',
+        409,
+        answer.conflict || answer.error || 'error',
+        answer,
+      )
     }
-    renderDecisionZone()
-    showToast(dec.conflict || dec.errorMessage)
+    noteSuccess()
+    if (dec.requestSeq !== requestToken || !dec.activeSubmit || dec.activeSubmit.token !== requestToken) return
+    if (!sessionMatches()) return
+    dec.submitting = false
+    dec.activeSubmit = null
+    const sentAt = Date.now()
+    const formByKey = new Map(forms.map((form) => [form.key, form]))
+    const entryByKey = new Map(plan.formKeys.map((key, index) => [key, plan.entries[index]]))
+    const currentFormsByKey = new Map(decisionFormsModel(dec.data).map((form) => [form.key, form]))
+    let addedWaiting = false
+    for (const key of plan.formKeys) {
+      const submittedForm = formByKey.get(key)
+      const currentForm = currentFormsByKey.get(key)
+      const plannedEntry = entryByKey.get(key)
+      if (!submittedForm || !currentForm || !plannedEntry) continue
+      if (dec.staleForms && dec.staleForms[key]) continue
+      if (decisionFormFingerprint(submittedForm) !== decisionFormFingerprint(currentForm)) continue
+      if (
+        submittedForm.kind === 'item' &&
+        submittedForm.itemNumber !== null &&
+        submittedForm.itemNumber !== undefined &&
+        Number(submittedForm.itemVersion) !== Number(currentForm.itemVersion)
+      ) {
+        continue
+      }
+      if (
+        plannedEntry.itemVersion !== undefined &&
+        Number(plannedEntry.itemVersion) !== Number(currentForm.itemVersion)
+      ) {
+        continue
+      }
+      if (dec.waitingByKey[key]) continue
+      dec.waitingByKey[key] = {
+        key,
+        kind: currentForm.kind,
+        itemNumber: currentForm.itemNumber !== undefined ? currentForm.itemNumber : null,
+        itemVersion: currentForm.itemVersion !== undefined ? currentForm.itemVersion : null,
+        decisionId: currentForm.decisionId || null,
+        sentAt,
+        timedOut: false,
+      }
+      addedWaiting = true
+    }
+    if (addedWaiting) dec.confirmedMessage = null
+    // A late success may update its own chat session, but it must not render over another view,
+    // relock a card whose version/fingerprint changed on v2, or create a meaningless poll timer.
+    if (isViewingThisSession()) {
+      renderDecisionZone()
+      if (Object.keys(dec.waitingByKey || {}).length > 0) startDecisionWait(chatId, state.detail)
+    }
+  } catch (error) {
+    if (dec.requestSeq !== requestToken || !dec.activeSubmit || dec.activeSubmit.token !== requestToken) return
+    if (!sessionMatches()) return
+    dec.submitting = false
+    dec.activeSubmit = null
+    if (error.status === 0) noteFailure()
+    const body = error.data && typeof error.data === 'object' ? error.data : null
+    if (error.status === 409 && (error.code === 'batch_conflict' || (body && body.conflict === 'batch_conflict'))) {
+      const conflicts = Array.isArray(body && body.conflicts) ? body.conflicts : []
+      const model = decisionConflictIndexModel(plan.formKeys, conflicts)
+      if (model.invalid) {
+        // Invalid/out-of-range/missing conflict indexes fall back to a batch-level red bar
+        // instead of swallowing the conflict or mislabelling unrelated cards.
+        dec.batchError = '部分拍板项状态已变化，请刷新待确认后重试'
+        dec.batchErrorRefresh = true
+      } else {
+        const nextConflicts = { ...(dec.conflicts || {}) }
+        for (const [key, conflict] of Object.entries(model.mapped)) nextConflicts[key] = conflict
+        dec.conflicts = nextConflicts
+        dec.batchError = error.message || '部分拍板项已变化，请刷新后重试'
+        dec.batchErrorRefresh = false
+      }
+    } else if (error.status === 409 && error.code === 'send_in_flight') {
+      dec.batchError = '上一次拍板仍在发送中，请稍候再试'
+      dec.batchErrorRefresh = false
+    } else if (error.status === 409 && error.code === 'chat_closed') {
+      if (dec.data) dec.data.closed = true
+      if (detail.needsContext && detail.needsContext.data) detail.needsContext.data.closed = true
+      if (detail.messages && detail.messages.data) detail.messages.data.closed = true
+      dec.batchError = '该会话已关闭，仅支持查看历史'
+      dec.batchErrorRefresh = false
+    } else {
+      dec.batchError = `提交失败：${error.message}`
+      dec.batchErrorRefresh = false
+    }
+    if (isViewingThisSession()) {
+      renderDecisionZone()
+      showToast(dec.batchError)
+    }
   }
 }
 
-function startDecisionWait(chatId, target, detail) {
+function startDecisionWait(chatId, detail) {
+  if (!detail || !detail.decision) return
   const dec = detail.decision
-  if (dec.pollTimer) clearInterval(dec.pollTimer)
-  const startedAt = Date.now()
-  const tick = async () => {
-    if (state.view !== 'detail' || state.detail !== detail) {
-      stopDecisionPoll()
-      return
-    }
-    if (!dec.waiting) {
-      stopDecisionPoll()
-      return
-    }
-    if (Date.now() - startedAt >= DECISION_WAIT_TIMEOUT_MS) {
-      dec.waiting = false
-      dec.timedOut = true
-      stopDecisionPoll()
-      renderDecisionZone()
-      return
-    }
-    try {
-      const data = await api(`/api/chat/${encodeURIComponent(chatId)}/decision`, { timeout: 6000 })
-      if (state.view !== 'detail' || state.detail !== detail) return
-      if (decisionWaitSettled(data, target)) {
-        dec.waiting = false
-        dec.sent = false
-        dec.timedOut = false
-        dec.confirmedMessage = '编排 Bot 已确认同步，任务已推进'
-        delete dec.noteByItem[target.key]
-        stopDecisionPoll()
-        renderDecisionZone()
-        showToast('编排 Bot 已确认同步')
-        await refreshSnapshot({ silent: true })
-        if (state.view === 'detail' && state.detail === detail) {
-          await loadDecision({ silent: true })
-          renderHeader()
-          renderDetailMain({ preserveScroll: true })
-          renderFooter()
-        }
-      } else {
-        dec.data = data
+  const sessionChatId = String(chatId || detail.chatId || '')
+  stopDecisionPollForDecision(dec)
+  const generation = dec.pollGeneration
+  let tickInFlight = false
+  const isCurrentView = () =>
+    state.view === 'detail' && Boolean(state.detail) && state.detail.decision === dec && state.detail.chatId === sessionChatId
+  const markTimeouts = () => {
+    const entries = Object.values(dec.waitingByKey || {})
+    const now = Date.now()
+    let changed = false
+    for (const entry of entries) {
+      if (!entry.timedOut && typeof entry.sentAt === 'number' && now - entry.sentAt >= DECISION_WAIT_TIMEOUT_MS) {
+        entry.timedOut = true
+        changed = true
       }
+    }
+    return changed
+  }
+  const clearOwnedTimers = () => {
+    if (dec.pollGeneration !== generation) return
+    stopDecisionPollForDecision(dec)
+  }
+  const scheduleTimeout = () => {
+    if (dec.pollGeneration !== generation) return
+    if (dec.timeoutTimer) {
+      clearTimeout(dec.timeoutTimer)
+      dec.timeoutTimer = null
+    }
+    const pending = Object.values(dec.waitingByKey || {}).filter(
+      (entry) => !entry.timedOut && typeof entry.sentAt === 'number',
+    )
+    if (pending.length === 0) return
+    const nextAt = Math.min(...pending.map((entry) => entry.sentAt + DECISION_WAIT_TIMEOUT_MS))
+    const delay = Math.max(0, nextAt - Date.now())
+    dec.timeoutTimer = setTimeout(() => {
+      if (dec.pollGeneration !== generation) return
+      dec.timeoutTimer = null
+      void tick()
+    }, delay)
+  }
+  const tick = async () => {
+    if (dec.pollGeneration !== generation) return
+    const waitingEntries = Object.values(dec.waitingByKey || {})
+    if (waitingEntries.length === 0) {
+      clearOwnedTimers()
+      return
+    }
+    const timedOutChanged = markTimeouts()
+    const activeEntries = Object.values(dec.waitingByKey || {}).filter((entry) => !entry.timedOut)
+    if (activeEntries.length === 0) {
+      clearOwnedTimers()
+      if (timedOutChanged && isCurrentView()) renderDecisionZone()
+      return
+    }
+    if (timedOutChanged && isCurrentView()) renderDecisionZone()
+    scheduleTimeout()
+    if (tickInFlight) return
+    tickInFlight = true
+    try {
+      const requestSeq = ++dec.decisionFetchSeq
+      const data = await api(`/api/chat/${encodeURIComponent(sessionChatId)}/decision`, { timeout: 6000 })
+      if (dec.pollGeneration !== generation) return
+      if (requestSeq < dec.lastAppliedFetchSeq) return
+      dec.lastAppliedFetchSeq = requestSeq
+      if (decisionDataVersionRegressedModel(dec.appliedVersions, data)) return
+      const currentWaiting = Object.values(dec.waitingByKey || {}).filter((entry) => !entry.timedOut)
+      const settledKeys = currentWaiting
+        .filter((entry) => decisionWaitSettled(data, entry))
+        .map((entry) => entry.key)
+      if (settledKeys.length === 0) {
+        // Even when nothing settled, merge poll results to detect version/question/option changes
+        // on other cards without replacing their drafts or rendering unchanged polls.
+        const previous = dec.data && typeof dec.data === 'object' ? dec.data : { items: [], storedDecisions: [] }
+        const previewReconcile = reconcileSettledDecisionKeysModel(dec.settledKeys, decisionFormsModel(data))
+        const preview = mergeDecisionDataModel(previous, data, { dropKeys: previewReconcile.dropKeys })
+        const previewForms = decisionFormsModel(preview)
+        const baseline = dec.baselines && typeof dec.baselines === 'object' ? dec.baselines : {}
+        const cachedFormsByKey = new Map(decisionFormsModel(dec.data).map((form) => [form.key, form]))
+        const changed =
+          previewForms.length !== Object.keys(baseline).length ||
+          previewForms.some((form) => {
+            const cachedForm = cachedFormsByKey.get(form.key)
+            return (
+              baseline[form.key] !== decisionFormFingerprint(form) ||
+              (cachedForm && sourceBindingKey(cachedForm) !== sourceBindingKey(form))
+            )
+          }) ||
+          (typeof data.closed === 'boolean' && Boolean(dec.data && dec.data.closed) !== data.closed)
+        if (!changed) return
+        applyDecisionData(detail, data, {})
+        return
+      }
+      if (!dec.settledKeys || typeof dec.settledKeys !== 'object') dec.settledKeys = {}
+      const previousFormsByKey = new Map(decisionFormsModel(dec.data).map((form) => [form.key, form]))
+      for (const key of settledKeys) {
+        const entry = dec.waitingByKey[key]
+        const priorForm = previousFormsByKey.get(key)
+        const priorVersion =
+          priorForm &&
+          priorForm.kind === 'item' &&
+          priorForm.itemNumber !== null &&
+          priorForm.itemNumber !== undefined &&
+          Number.isFinite(Number(priorForm.itemVersion))
+            ? Number(priorForm.itemVersion)
+            : entry &&
+                entry.itemVersion !== null &&
+                entry.itemVersion !== undefined &&
+                Number.isFinite(Number(entry.itemVersion))
+              ? Number(entry.itemVersion)
+              : null
+        const priorFingerprint = priorForm
+          ? decisionFormFingerprint(priorForm)
+          : (dec.baselines && dec.baselines[key]) || ''
+        dec.settledKeys[key] = {
+          version: priorVersion,
+          fingerprint: priorFingerprint,
+          at: Date.now(),
+        }
+        delete dec.waitingByKey[key]
+        delete dec.conflicts[key]
+        delete dec.staleForms[key]
+        dec.expandedSummaries.delete(key)
+        for (const draftKey of Object.keys(dec.selections || {})) {
+          if (draftKey.startsWith(`${key}:`)) delete dec.selections[draftKey]
+        }
+        for (const draftKey of Object.keys(dec.textByQuestion || {})) {
+          if (draftKey.startsWith(`${key}:`)) delete dec.textByQuestion[draftKey]
+        }
+        for (const draftKey of Array.from(dec.draftKeys || [])) {
+          if (draftKey.startsWith(`${key}:`)) dec.draftKeys.delete(draftKey)
+        }
+      }
+      dec.confirmedMessage = '编排 Bot 已确认同步，任务已推进'
+      dec.batchError = null
+      dec.batchErrorRefresh = false
+      // Commit the settlement first (state + repaint), then refresh the board snapshot
+      // independently. A slow/failed snapshot must never discard or roll back settlement.
+      const needsNow = applyDecisionData(detail, data, { dropKeys: settledKeys })
+      const remaining = Object.values(dec.waitingByKey || {})
+      if (remaining.length === 0 || remaining.every((entry) => entry.timedOut)) clearOwnedTimers()
+      if (isCurrentView()) {
+        renderDecisionZone()
+        if (!needsNow) void loadMessages({ autoScroll: true })
+        showToast('编排 Bot 已确认同步')
+      }
+      void refreshSnapshot({ silent: true }).catch(() => {})
     } catch {
       /* transient poll failure: keep waiting until the timeout */
+    } finally {
+      tickInFlight = false
+      if (
+        isCurrentView() &&
+        Object.keys(dec.waitingByKey || {}).length > 0
+      ) {
+        resumeDecisionWaitIfNeeded(detail)
+      }
     }
   }
+  const timedOutChanged = markTimeouts()
+  const anyActive = Object.values(dec.waitingByKey || {}).some((entry) => !entry.timedOut)
+  if (!anyActive) {
+    clearOwnedTimers()
+    if (timedOutChanged && isCurrentView()) renderDecisionZone()
+    return
+  }
+  if (timedOutChanged && isCurrentView()) renderDecisionZone()
   dec.pollTimer = setInterval(() => {
     void tick()
   }, 2000)
+  scheduleTimeout()
 }
 
 async function refreshDecision() {
   const detail = state.detail
   if (!detail) return
   const dec = detail.decision
-  dec.conflict = null
-  dec.errorMessage = null
-  dec.timedOut = false
-  dec.waiting = false
-  dec.sent = false
-  dec.activeKey = null
-  dec.activeItemNumber = null
-  dec.activeItemVersion = null
-  dec.activeDecisionId = null
-  dec.selections = {}
-  dec.noteByItem = {}
-  stopDecisionPoll()
+  if (!dec) return
+  dec.batchError = null
+  dec.batchErrorRefresh = false
+  // Global snapshot refresh keeps every card's drafts, waiting locks, conflicts and request id.
   await loadDecision()
+}
+
+async function refreshDecisionItem(formKey, options) {
+  if (state.disconnected) {
+    showToast('与电脑 Orca 连接中断，正在重连…')
+    return
+  }
+  const detail = state.detail
+  if (!detail) return
+  const dec = detail.decision
+  const opts = options && typeof options === 'object' ? options : {}
+  if (!dec || dec.submitting || dec.refreshingItemKey) return
+  if (!formKey) return
+  const requestSeq = ++dec.decisionFetchSeq
+  if (!dec.itemRefreshSeq || typeof dec.itemRefreshSeq !== 'object') dec.itemRefreshSeq = {}
+  const itemSeq = (Number(dec.itemRefreshSeq[formKey]) || 0) + 1
+  dec.itemRefreshSeq[formKey] = itemSeq
+  dec.refreshingItemKey = formKey
+  dec.refreshingRequestSeq = requestSeq
+  if (!opts.sourceRefresh) renderDecisionZone()
+  try {
+    const data = await api(`/api/chat/${encodeURIComponent(detail.chatId)}/decision`, { timeout: 10000 })
+    const ownsRefresh = dec.refreshingRequestSeq === requestSeq
+    if (ownsRefresh) {
+      dec.refreshingItemKey = null
+      dec.refreshingRequestSeq = 0
+    }
+    const isCurrentDetail = state.view === 'detail' && Boolean(state.detail) && state.detail.decision === dec
+    if (!isCurrentDetail) return
+    if (requestSeq < dec.lastAppliedFetchSeq || itemSeq !== dec.itemRefreshSeq[formKey]) {
+      renderDecisionZone()
+      return
+    }
+    dec.lastAppliedFetchSeq = requestSeq
+    if (decisionDataVersionRegressedModel(dec.appliedVersions, data)) {
+      renderDecisionZone()
+      return
+    }
+    const clearConflict = opts.clearConflict !== false && !opts.sourceRefresh
+    if (clearConflict) {
+      delete dec.conflicts[formKey]
+      if (Object.keys(dec.conflicts).length === 0 && !dec.batchErrorRefresh) dec.batchError = null
+    }
+    const nc = detail.needsContext || state.detail.needsContext
+    if (nc.sourceError && nc.sourceError.key === formKey) nc.sourceError = null
+    delete nc.sourceData[formKey]
+    if (nc.sourceOpenKey === formKey) nc.sourceOpenKey = null
+    const incomingForms = decisionFormsModel(data)
+    const targetExists = incomingForms.some((form) => form.key === formKey)
+    const needsNow = applyDecisionData(state.detail, data, { dropKeys: targetExists ? [] : [formKey] })
+    renderNeedsContext()
+    showToast('已刷新该项，草稿已保留')
+    if (!needsNow && state.view === 'detail' && state.detail.decision === dec) {
+      void loadMessages({ autoScroll: true })
+    }
+  } catch (error) {
+    const ownsRefresh = dec.refreshingRequestSeq === requestSeq
+    if (ownsRefresh) {
+      dec.refreshingItemKey = null
+      dec.refreshingRequestSeq = 0
+    }
+    const isCurrentDetail = state.view === 'detail' && Boolean(state.detail) && state.detail.decision === dec
+    if (!isCurrentDetail) return
+    if (requestSeq < dec.lastAppliedFetchSeq) {
+      renderDecisionZone()
+      return
+    }
+    if (error.status === 0) noteFailure()
+    renderDecisionZone()
+    if (opts.sourceRefresh) renderNeedsContext()
+    showToast(`刷新失败：${error.message}`)
+  } finally {
+    const isCurrentDetail = state.view === 'detail' && Boolean(state.detail) && state.detail.decision === dec
+    if (isCurrentDetail && Object.keys(dec.waitingByKey || {}).length > 0) {
+      resumeDecisionWaitIfNeeded(state.detail)
+    }
+  }
+}
+
+async function viewSourceQuote(formKey) {
+  if (state.disconnected) {
+    showToast('与电脑 Orca 连接中断，正在重连…')
+    return
+  }
+  const detail = state.detail
+  if (!detail) return
+  const card = findCard(detail.cardId)
+  if (!card) return
+  const dec = detail.decision
+  const form = visibleDecisionForms(card, dec).find((entry) => entry.key === formKey)
+  if (!form) return
+  const nc = detail.needsContext
+  if (nc.sourceOpenKey === formKey && nc.sourceData[formKey] && !nc.sourceError) {
+    nc.sourceOpenKey = null
+    renderNeedsContext()
+    return
+  }
+  if (!form.downstreamChatId) {
+    showToast('该待确认项没有下游来源原话')
+    return
+  }
+  if (nc.sourceOpenKey !== formKey) {
+    nc.sourceOpenKey = formKey
+    nc.sourceError = null
+  }
+  const query = decisionSourceContextQueryModel(form)
+  if (!nc.sourceSeqByKey || typeof nc.sourceSeqByKey !== 'object') nc.sourceSeqByKey = {}
+  const requestBindingKey = sourceBindingKey(form)
+  const sourceSeq = (Number(nc.sourceSeqByKey[formKey]) || 0) + 1
+  nc.sourceSeqByKey[formKey] = sourceSeq
+  const sourceEpoch = Number(nc.sourceSeq) || 0
+  const isStillCurrentSource = () => {
+    if (state.view !== 'detail' || state.detail !== detail) return false
+    if (sourceSeq !== (Number(nc.sourceSeqByKey[formKey]) || 0)) return false
+    if (sourceEpoch !== (Number(nc.sourceSeq) || 0)) return false
+    if (nc.sourceOpenKey !== formKey) return false
+    const latestCard = findCard(detail.cardId)
+    const latestDec = detail.decision
+    const latestForm = latestCard
+      ? visibleDecisionForms(latestCard, latestDec).find((entry) => entry.key === formKey)
+      : null
+    if (!latestForm) return false
+    return sourceBindingKey(latestForm) === requestBindingKey
+  }
+  nc.sourceLoadingKey = formKey
+  nc.sourceError = null
+  renderNeedsContext()
+  try {
+    const data = await api(needsYouContextPath(detail.chatId, query), { timeout: 10000 })
+    if (!isStillCurrentSource()) {
+      if (sourceSeq === (Number(nc.sourceSeqByKey[formKey]) || 0) && nc.sourceLoadingKey === formKey && state.view !== 'detail') {
+        nc.sourceLoadingKey = null
+      }
+      return
+    }
+    nc.sourceLoadingKey = null
+    nc.sourceData[formKey] = data
+    nc.sourceError = null
+    renderNeedsContext()
+    if (data && typeof data.closed === 'boolean') renderDecisionZone()
+  } catch (error) {
+    if (!isStillCurrentSource()) {
+      if (sourceSeq === (Number(nc.sourceSeqByKey[formKey]) || 0) && nc.sourceLoadingKey === formKey && state.view !== 'detail') {
+        nc.sourceLoadingKey = null
+      }
+      return
+    }
+    nc.sourceLoadingKey = null
+    const mapped = decisionSourceErrorModel(error)
+    nc.sourceError = {
+      key: formKey,
+      message: mapped.message,
+      refresh: mapped.refresh,
+      status: error.status || 0,
+      code: error.code || 'error',
+    }
+    renderNeedsContext()
+    if (error.status === 0) noteFailure()
+    showToast(mapped.message)
+  } finally {
+    if (
+      state.view === 'detail' &&
+      state.detail === detail &&
+      Object.keys((detail.decision && detail.decision.waitingByKey) || {}).length > 0
+    ) {
+      resumeDecisionWaitIfNeeded(detail)
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ actions: todos & cards */
@@ -3799,40 +4906,44 @@ function handleClick(event) {
       }
       return
     }
-    case 'toggle-needs-context': {
+    case 'open-origin-chat': {
       if (!state.detail) return
-      state.detail.needsContext.collapsed = !state.detail.needsContext.collapsed
+      const card = findCard(state.detail.cardId)
+      if (!card) return
+      const chatId = actionEl.dataset.chatId || state.detail.chatId || card.orchestratorChatId || ''
+      if (!chatId) {
+        showToast('暂无编排主对话')
+        return
+      }
+      showBotChat(card.cardId, chatId, '编排主对话', card.orchestratorBotId || null, {
+        push: true,
+        from: 'detail',
+        closed: decisionDetailClosed(state.detail),
+      })
+      return
+    }
+    case 'view-source-quote':
+      void viewSourceQuote(actionEl.dataset.formKey || '')
+      return
+    case 'close-source-quote': {
+      if (!state.detail) return
+      const nc = state.detail.needsContext
+      nc.sourceOpenKey = null
+      nc.sourceLoadingKey = null
+      nc.sourceError = null
       renderNeedsContext()
       return
     }
-    case 'toggle-needs-timeline': {
+    case 'toggle-decision-summary': {
       if (!state.detail) return
-      state.detail.needsContext.timelineOpen = !state.detail.needsContext.timelineOpen
-      renderNeedsContext()
+      const dec = state.detail.decision
+      const key = actionEl.dataset.formKey || ''
+      if (!key || !dec) return
+      if (dec.expandedSummaries.has(key)) dec.expandedSummaries.delete(key)
+      else dec.expandedSummaries.add(key)
+      renderDecisionZone()
       return
     }
-    case 'needs-source': {
-      if (!state.detail) return
-      const source = actionEl.dataset.source === 'downstream' ? 'downstream' : 'orchestrator'
-      const nc = state.detail.needsContext
-      if (nc.source === source) return
-      nc.source = source
-      nc.limit = 10
-      nc.loaded = false
-      nc.timelineOpen = false
-      void loadNeedsContext()
-      return
-    }
-    case 'needs-earlier': {
-      if (!state.detail) return
-      const nc = state.detail.needsContext
-      nc.limit = needsYouNextLimit(nc.limit)
-      void loadNeedsContext()
-      return
-    }
-    case 'needs-retry':
-      void loadNeedsContext()
-      return
     case 'toggle-downstream': {
       if (!state.detail) return
       state.detail.downstreamOpen = !state.detail.downstreamOpen
@@ -3916,36 +5027,65 @@ function handleClick(event) {
       return
     }
     case 'submit-decision':
-      void submitDecision({
-        formKey: actionEl.dataset.formKey || null,
-        itemNumber: actionEl.dataset.itemNumber ? Number(actionEl.dataset.itemNumber) : null,
-        decisionId: actionEl.dataset.decisionId || null,
-      })
+      void submitDecision({ formKey: actionEl.dataset.formKey || null })
       return
-    case 'retry-decision':
-      void submitDecision({
-        formKey: actionEl.dataset.formKey || null,
-        itemNumber: actionEl.dataset.itemNumber ? Number(actionEl.dataset.itemNumber) : null,
-        decisionId: actionEl.dataset.decisionId || null,
-      })
+    case 'retry-decision': {
+      const formKey = actionEl.dataset.formKey || ''
+      if (!state.detail || !formKey) return
+      const detail = state.detail
+      const dec = detail.decision
+      if (decisionDetailClosed(detail)) {
+        showToast('该会话已关闭，仅支持查看历史')
+        return
+      }
+      if (dec.staleForms && dec.staleForms[formKey]) {
+        showToast('题目或选项已更新，请重新确认后提交')
+        return
+      }
+      if (dec.waitingByKey && dec.waitingByKey[formKey]) {
+        delete dec.waitingByKey[formKey]
+        if (Object.keys(dec.waitingByKey).length === 0) stopDecisionPollForDecision(dec)
+        renderDecisionZone()
+      }
+      void submitDecision({ formKey })
       return
-    case 'refresh-decision':
-      void refreshDecision()
+    }
+    case 'refresh-decision': {
+      const formKey = actionEl.dataset.formKey || ''
+      if (formKey) void refreshDecisionItem(formKey, { clearConflict: false, sourceRefresh: true })
+      else void refreshDecision()
       return
-    case 'decision-prev':
-      switchDecisionForm(-1)
+    }
+    case 'refresh-decision-item':
+      void refreshDecisionItem(actionEl.dataset.formKey || '')
       return
-    case 'decision-next':
-      switchDecisionForm(1)
+    case 'reset-stale-form': {
+      const formKey = actionEl.dataset.formKey || ''
+      if (!state.detail || !formKey) return
+      if (decisionDetailClosed(state.detail)) {
+        showToast('该会话已关闭，仅支持查看历史')
+        return
+      }
+      const dec = state.detail.decision
+      if (!dec || dec.submitting || (dec.waitingByKey && dec.waitingByKey[formKey])) return
+      delete dec.staleForms[formKey]
+      for (const key of Object.keys(dec.textByQuestion || {})) {
+        if (key.startsWith(`${formKey}:`)) delete dec.textByQuestion[key]
+      }
+      for (const key of Object.keys(dec.selections || {})) {
+        if (key.startsWith(`${formKey}:`)) dec.selections[key] = []
+      }
+      for (const key of Array.from(dec.draftKeys || [])) {
+        if (key.startsWith(`${formKey}:`)) dec.draftKeys.delete(key)
+      }
+      invalidateDecisionRequestId(dec)
+      renderDecisionZone()
+      showToast('已清空旧草稿，请重新填写')
       return
+    }
     case 'refresh-messages':
       void loadMessages({ autoScroll: true })
       return
-    case 'scroll-chat': {
-      const section = document.getElementById('chat-section')
-      if (section && typeof section.scrollIntoView === 'function') section.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      return
-    }
     case 'toggle-tools': {
       const holder = state.view === 'chat' ? state.chat : state.detail
       if (!holder || !holder.expandedTools) return
@@ -4001,9 +5141,51 @@ function handleChange(event) {
 function handleInput(event) {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
-  if (target.dataset.role === 'decision-note' && target instanceof HTMLInputElement) {
+  if (target.dataset.role === 'decision-text' && target instanceof HTMLTextAreaElement) {
+    if (!state.detail || !state.detail.decision) return
     const formKey = typeof target.dataset.formKey === 'string' ? target.dataset.formKey : ''
-    if (formKey && state.detail && state.detail.decision) state.detail.decision.noteByItem[formKey] = target.value
+    const questionIndex = Number(target.dataset.q)
+    if (!formKey || !Number.isInteger(questionIndex) || questionIndex < 0) return
+    const detail = state.detail
+    const dec = detail.decision
+    if (decisionDetailClosed(detail)) return
+    if (dec.submitting || (dec.waitingByKey && dec.waitingByKey[formKey])) return
+    let nextValue = target.value
+    if (nextValue.length > DECISION_TEXT_MAX_LENGTH) {
+      nextValue = nextValue.slice(0, DECISION_TEXT_MAX_LENGTH)
+      target.value = nextValue
+    }
+    const key = selectionKey(formKey, questionIndex)
+    dec.textByQuestion[key] = nextValue
+    if (!dec.draftKeys || typeof dec.draftKeys.add !== 'function') dec.draftKeys = new Set()
+    if (nextValue.trim().length > 0 || (Array.isArray(dec.selections[key]) && dec.selections[key].length > 0)) {
+      dec.draftKeys.add(key)
+    } else {
+      dec.draftKeys.delete(key)
+    }
+    const formEl = target.closest('.decision-form')
+    if (dec.staleForms && dec.staleForms[formKey]) {
+      delete dec.staleForms[formKey]
+      const staleEl = formEl ? formEl.querySelector('[data-role="decision-stale-notice"]') : null
+      if (staleEl) staleEl.remove()
+    }
+    invalidateDecisionRequestId(dec)
+    const card = findCard(state.openCardId)
+    const form = card ? visibleDecisionForms(card, dec).find((entry) => entry.key === formKey) : null
+    if (formEl && form) {
+      const status = decisionCardStatusModel(form, dec.selections, dec.textByQuestion)
+      const pill = formEl.querySelector('[data-role="decision-status"]')
+      if (pill) {
+        pill.className = `decision-status-pill is-${status.key}`
+        pill.textContent = status.label
+      }
+      const countEl = formEl.querySelector(`[data-role="decision-text-count"][data-q="${questionIndex}"]`)
+      if (countEl) countEl.textContent = `${nextValue.length}/${DECISION_TEXT_MAX_LENGTH}`
+    }
+    const hasSelected = Array.isArray(dec.selections[key]) && dec.selections[key].length > 0
+    target.classList.toggle('is-ready', nextValue.trim().length > 0 && !hasSelected)
+    renderHeader()
+    renderFooter()
     return
   }
   if (target.id === 'followup-input' && target instanceof HTMLInputElement) {

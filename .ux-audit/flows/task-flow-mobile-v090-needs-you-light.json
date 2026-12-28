@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-v090-needs-you-light",
-  "description": "v0.9.1 手机 M2-v2（亮色 390×844）needs-you 四层审阅页：?scenario=v090-needs-you&open=decision 按「来源脉络条 → 置顶最新重点卡（发言人 + 最新 · 对应下方选项 + 完整 Markdown 表格/代码块不溢出不撑破）→ 默认收起的前序对话脉络（展开后 #1/#2 序号与发言人头像/名称/角色、展开更早对话）→ 请拍板选项与吸底确认提交」呈现，主对话/来源 Bot 原话分段切换、多条待拍板 1 / 2 分页切换、390px 零横向溢出、无 console。",
+  "description": "v0.14.0 手机待确认审阅页（亮色 390×844）：?scenario=v090-needs-you&open=decision 将 items[] 与未匹配 storedDecisions 合并纵向平铺为三张卡片（item:142 有下游来源、item:143 无下游来源多问题、stored:stored-dec-1 独立待确认）；吸顶栏 待确认 + 数量徽标 + 已填 X/N + 去原对话 ↗；卡片含来源行/查看来源原话（按需加载并双传 itemNumber+decisionId）/三态与自定义胶囊/长摘要折叠/核心问题/44px 选项/每题独立自由输入/取消选择提示；吸底「可仅提交已填项，其余保留待确认」；部分提交保留未填卡，确认同步后自动移出，全部闭环退出待确认态；closed 场景从 decision.closed 读取并传给去原对话聊天页；无旧时间线文案，无横向溢出/无 console 报错。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -10,130 +10,198 @@
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "打开 M2 needs-you 选项前完整 Markdown（v090-needs-you, open=decision）",
+      "name": "打开 v0.14.0 待确认多卡片页（v090-needs-you, open=decision）",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&scenario=v090-needs-you&open=decision",
+      "screenshot": "viewport",
       "expect": {
-        "visible": ".needs-flow"
-      },
-      "screenshot": "viewport"
+        "visible": ".decision-form"
+      }
     },
     {
-      "name": "等待详情与选项前说明渲染",
+      "name": "等待三张待确认卡片加载",
       "action": "wait",
-      "ms": 800,
+      "ms": 900,
       "screenshot": "none"
     },
     {
-      "name": "第一层来源脉络条可见",
+      "name": "吸顶待确认栏可见",
       "action": "assert",
       "expect": {
-        "visible": ".needs-chain"
+        "visible": ".app-header--needs"
       },
       "screenshot": "none"
     },
     {
-      "name": "来源脉络显示发起方与转呈方",
+      "name": "顶部标题为待确认",
       "action": "assert",
       "expect": {
-        "text": "提出方案"
+        "text": "待确认"
       },
       "screenshot": "none"
     },
     {
-      "name": "第二层置顶最新重点卡可见",
+      "name": "顶部数量徽标可见",
       "action": "assert",
       "expect": {
-        "visible": ".needs-core"
+        "visible": ".needs-header__badge"
       },
       "screenshot": "none"
     },
     {
-      "name": "最新重点卡「最新 · 对应下方选项」徽章",
+      "name": "顶部默认已填进度 2/3",
       "action": "assert",
       "expect": {
-        "text": "最新 · 对应下方选项"
+        "text": "已填 2/3"
       },
       "screenshot": "none"
     },
     {
-      "name": "第三层前序对话脉络折叠头可见",
+      "name": "顶部去原对话按钮可见",
       "action": "assert",
       "expect": {
-        "visible": ".needs-timeline__toggle"
+        "visible": ".needs-header__origin"
       },
       "screenshot": "none"
     },
     {
-      "name": "前序对话脉络计数 3 条默认折叠",
+      "name": "顶部去原对话按钮文案",
       "action": "assert",
       "expect": {
-        "text": "前序对话脉络（3 条）"
+        "text": "去原对话 ↗"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 标题「核心改版方案说明」",
+      "name": "item 142 卡片可见",
       "action": "assert",
       "expect": {
-        "text": "核心改版方案说明"
+        "visible": ".decision-form[data-form-key=\"item:142\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 表格表头渲染",
+      "name": "item 143 卡片可见",
       "action": "assert",
       "expect": {
-        "text": "评估维度"
+        "visible": ".decision-form[data-form-key=\"item:143\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 表格单元格渲染",
+      "name": "未匹配 storedDecision 卡片可见",
       "action": "assert",
       "expect": {
-        "text": "双端同构方案"
+        "visible": ".decision-form[data-form-key=\"stored:stored-dec-1\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 代码块渲染",
+      "name": "来源 Bot 行可见",
       "action": "assert",
       "expect": {
-        "text": "const strategy = await confirm"
+        "text": "Coordinator Bot 发起 · 编排助手 转呈"
       },
       "screenshot": "none"
     },
     {
-      "name": "主对话说明来源 Tab 可见",
+      "name": "item 142 查看来源原话入口可见",
       "action": "assert",
       "expect": {
-        "visible": ".segmented__btn[data-action=\"needs-source\"][data-source=\"orchestrator\"]"
-      },
-      "screenshot": "viewport"
-    },
-    {
-      "name": "来源 Bot 原话 Tab 可见",
-      "action": "assert",
-      "expect": {
-        "visible": ".segmented__btn[data-action=\"needs-source\"][data-source=\"downstream\"]"
+        "visible": ".decision-form[data-form-key=\"item:142\"] [data-action=\"view-source-quote\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "切到来源 Bot 原话",
+      "name": "长摘要折叠展开按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"] [data-action=\"toggle-decision-summary\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "推荐选项胶囊可见",
+      "action": "assert",
+      "expect": {
+        "text": "已选推荐"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击展开长摘要",
       "action": "click",
-      "target": ".segmented__btn[data-source=\"downstream\"]",
+      "target": ".decision-form[data-form-key=\"item:142\"] [data-action=\"toggle-decision-summary\"]",
       "screenshot": "none"
     },
     {
-      "name": "等待来源原话渲染",
+      "name": "等待摘要展开",
       "action": "wait",
-      "ms": 500,
-      "screenshot": "viewport"
+      "ms": 200,
+      "screenshot": "none"
     },
     {
-      "name": "来源原话 Markdown 标题渲染",
+      "name": "摘要展开后按钮变为收起摘要",
+      "action": "assert",
+      "expect": {
+        "text": "收起摘要"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "单选取消提示可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"] .decision-cancel-hint"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "单选取消提示文案",
+      "action": "assert",
+      "expect": {
+        "text": "再次点击已选项可取消选择"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底提示可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-footer__hint"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底提示文案",
+      "action": "assert",
+      "expect": {
+        "text": "可仅提交已填项，其余保留待确认"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击查看来源原话",
+      "action": "click",
+      "target": ".decision-form[data-form-key=\"item:142\"] [data-action=\"view-source-quote\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待来源原话加载",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "来源原话按需面板可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"needs-source-quote\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "来源原话展示下游 Bot 内容",
       "action": "assert",
       "expect": {
         "text": "产品经理原始需求摘要"
@@ -141,127 +209,156 @@
       "screenshot": "none"
     },
     {
-      "name": "切回主对话说明",
+      "name": "来源原话不展示旧时间线文案",
+      "action": "assert",
+      "expect": {
+        "text": "来源原话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收起来源原话面板",
       "action": "click",
-      "target": ".segmented__btn[data-source=\"orchestrator\"]",
+      "target": "[data-action=\"close-source-quote\"]",
       "screenshot": "none"
     },
     {
-      "name": "等待主对话渲染",
+      "name": "等待来源原话面板收起",
       "action": "wait",
-      "ms": 500,
+      "ms": 200,
       "screenshot": "none"
     },
     {
-      "name": "主对话 Markdown 恢复",
-      "action": "assert",
-      "expect": {
-        "text": "核心改版方案说明"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "点击展开前序对话脉络",
+      "name": "再次点击 item 142 已选推荐项取消选择",
       "action": "click",
-      "target": ".needs-timeline__toggle",
+      "target": ".decision-form[data-form-key=\"item:142\"] [data-action=\"select-option\"][data-q=\"0\"][data-opt=\"0\"]",
       "screenshot": "none"
     },
     {
-      "name": "等待前序时间线展开",
+      "name": "等待卡片回到待作答",
       "action": "wait",
-      "ms": 400,
+      "ms": 200,
       "screenshot": "none"
     },
     {
-      "name": "前序时间线列表可见",
+      "name": "取消后卡片状态为待作答",
       "action": "assert",
       "expect": {
-        "visible": ".needs-timeline__list"
+        "text": "待作答"
       },
       "screenshot": "none"
     },
     {
-      "name": "展开后显示 #1/#2 序号与真实发言人",
+      "name": "填写 item 142 自定义回复",
+      "action": "fill",
+      "target": ".decision-form[data-form-key=\"item:142\"] [data-role=\"decision-text\"][data-q=\"0\"]",
+      "value": "自定义接入说明XYZ",
+      "screenshot": "none"
+    },
+    {
+      "name": "读取 item 142 自定义回复",
+      "action": "read",
+      "target": ".decision-form[data-form-key=\"item:142\"] [data-role=\"decision-text\"][data-q=\"0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待自定义回复状态更新",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "自定义回复就绪胶囊可见",
       "action": "assert",
       "expect": {
-        "text": "#2"
+        "text": "自定义回复已就绪"
       },
       "screenshot": "none"
     },
     {
-      "name": "展开后显示角色微标",
+      "name": "自由输入蓝色聚焦边框样式类生效",
       "action": "assert",
       "expect": {
-        "text": "Coordinator Bot"
+        "visible": ".decision-form[data-form-key=\"item:142\"] .decision-textarea.is-ready"
       },
       "screenshot": "none"
     },
     {
-      "name": "展开后底部加载更早对话按钮可见",
+      "name": "部分已填时按钮文案显示已填与总数",
       "action": "assert",
       "expect": {
-        "visible": ".needs-context__more"
+        "text": "提交已填写的 2 项（共 3 项）"
       },
       "screenshot": "none"
     },
     {
-      "name": "折叠前序对话脉络",
+      "name": "提交已填写的两项（item 142 + storedDecision）",
       "action": "click",
-      "target": ".needs-timeline__toggle",
+      "target": ".decision-footer .decision-submit",
       "screenshot": "none"
     },
     {
-      "name": "等待折叠",
+      "name": "等待部分提交进入等待态",
       "action": "wait",
-      "ms": 300,
+      "ms": 800,
       "screenshot": "none"
     },
     {
-      "name": "多条待拍板分页计数 1 / 2",
+      "name": "item 142 等待同步横幅可见",
       "action": "assert",
       "expect": {
-        "text": "1 / 2"
+        "visible": ".decision-form[data-form-key=\"item:142\"] .decision-banner.is-waiting"
       },
       "screenshot": "none"
     },
     {
-      "name": "第一条待拍板问题标题",
+      "name": "storedDecision 等待同步横幅可见",
       "action": "assert",
       "expect": {
-        "text": "移动端看板默认采用哪种接入方式？"
-      },
-      "screenshot": "viewport"
-    },
-    {
-      "name": "第一条推荐选项可见",
-      "action": "assert",
-      "expect": {
-        "text": "局域网直连 + 一次性配对码"
+        "visible": ".decision-form[data-form-key=\"stored:stored-dec-1\"] .decision-banner.is-waiting"
       },
       "screenshot": "none"
     },
     {
-      "name": "分页切到下一条待拍板",
-      "action": "click",
-      "target": "[data-action=\"decision-next\"]",
+      "name": "等待同步文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "已发送，等待编排 Bot 确认同步"
+      },
       "screenshot": "none"
     },
     {
-      "name": "等待第二条待拍板加载",
+      "name": "等待已提交项确认同步",
       "action": "wait",
-      "ms": 500,
-      "screenshot": "viewport"
+      "ms": 2600,
+      "screenshot": "none"
     },
     {
-      "name": "分页计数切到 2 / 2",
+      "name": "确认同步成功横幅可见",
       "action": "assert",
       "expect": {
-        "text": "2 / 2"
+        "text": "编排 Bot 已确认同步，任务已推进"
       },
       "screenshot": "none"
     },
     {
-      "name": "第二条待拍板问题标题",
+      "name": "未填写的 item 143 留在页内继续作答",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:143\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "部分确认后顶部进度为已填 0/1",
+      "action": "assert",
+      "expect": {
+        "text": "已填 0/1"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "未填项多问题标题可见",
       "action": "assert",
       "expect": {
         "text": "首期需要同时启用哪些能力？"
@@ -269,15 +366,26 @@
       "screenshot": "none"
     },
     {
-      "name": "吸底确认提交按钮可见",
-      "action": "assert",
-      "expect": {
-        "visible": ".decision-footer .decision-submit"
-      },
-      "screenshot": "viewport"
+      "name": "勾选 item 143 第一题多选推荐项",
+      "action": "click",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-action=\"select-option\"][data-q=\"0\"][data-opt=\"0\"]",
+      "screenshot": "none"
     },
     {
-      "name": "吸底确认提交文案「确认提交」",
+      "name": "独立填写 item 143 第二题自定义回复",
+      "action": "fill",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-role=\"decision-text\"][data-q=\"1\"]",
+      "value": "第二题独立草稿",
+      "screenshot": "none"
+    },
+    {
+      "name": "读取 item 143 第二题草稿",
+      "action": "read",
+      "target": ".decision-form[data-form-key=\"item:143\"] [data-role=\"decision-text\"][data-q=\"1\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "仅剩一项时主按钮文案为确认提交",
       "action": "assert",
       "expect": {
         "text": "确认提交"
@@ -285,7 +393,101 @@
       "screenshot": "none"
     },
     {
-      "name": "Markdown 表格/代码不溢出、无 console 报错",
+      "name": "提交剩余 item 143",
+      "action": "click",
+      "target": ".decision-footer .decision-submit",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待剩余项进入等待态",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "等待全部确认后退出待确认态",
+      "action": "wait",
+      "ms": 2600,
+      "screenshot": "none"
+    },
+    {
+      "name": "全部闭环后恢复正常详情最近对话",
+      "action": "assert",
+      "expect": {
+        "visible": "#chat-section"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "普通详情最近对话标题恢复",
+      "action": "assert",
+      "expect": {
+        "text": "最近对话"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "待确认多卡片流程无横向溢出/无 console 报错",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开独立 closed 场景（决策数据 closed=true）",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=v090-needs-you-closed&open=decision",
+      "screenshot": "viewport",
+      "expect": {
+        "visible": ".decision-form"
+      }
+    },
+    {
+      "name": "等待 closed 待确认页加载",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "closed 场景仍正常渲染待确认卡片",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-form[data-form-key=\"item:142\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击去原对话携带 closed 状态进入主对话",
+      "action": "click",
+      "target": ".needs-header__origin",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待主对话加载",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话页显示已关闭状态且不白屏",
+      "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话顶部显示已关闭徽标",
+      "action": "assert",
+      "expect": {
+        "text": "已关闭"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "closed 场景无横向溢出/无 console 报错",
       "action": "assert",
       "probe": [
         "overflow",

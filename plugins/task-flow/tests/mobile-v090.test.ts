@@ -20,8 +20,82 @@ type PureApi = {
     card: unknown,
     current: unknown,
   ) => { kind: string; chatId?: string; dispatchId?: string; label: string }[]
-  needsYouContextPath: (chatId: string, opts?: { source?: string; limit?: number; decisionId?: string }) => string
+  needsYouContextPath: (
+    chatId: string,
+    opts?: { source?: string; limit?: number; decisionId?: string; itemNumber?: number },
+  ) => string
   needsYouNextLimit: (current: number) => number
+  decisionFormsModel: (data: unknown) => {
+    key: string
+    kind: 'item' | 'stored'
+    itemNumber: number | null
+    itemVersion: number | null
+    decisionId: string | null
+    question: { text: string; gist: string; decisions: { question: string; options: { label: string; detail?: string; recommended?: boolean }[]; multi: boolean }[]; imageCount: number }
+    coreSummary: string
+    sourceChain: { role?: string; botName?: string }[]
+    downstreamChatId: string | null
+    downstreamBotName: string
+  }[]
+  decisionSourceLabelModel: (form: unknown, fallbackName?: string) => string
+  decisionSummaryIsLong: (text: string) => boolean
+  decisionCardStatusModel: (
+    form: unknown,
+    selections: Record<string, number[]>,
+    textByQuestion: Record<string, string>,
+  ) => { key: string; label: string; filled: boolean }
+  decisionSubmitPlanModel: (
+    forms: unknown[],
+    selections: Record<string, number[]>,
+    textByQuestion: Record<string, string>,
+  ) => { entries: unknown[]; formKeys: string[]; filled: number; total: number }
+  decisionBatchSignature: (entries: unknown[]) => string
+  resolveDecisionClientRequestId: (
+    previousId: string | null,
+    previousSignature: string | null,
+    nextSignature: string,
+    makeId?: () => string,
+  ) => { clientRequestId: string; signature: string; reused: boolean }
+  resolveDetailClosedModel: (decisionData: unknown, needsContextData: unknown, messagesData: unknown, sourceClosed?: boolean) => boolean
+  decisionWaitSettledModel: (data: unknown, target: unknown) => boolean
+  decisionFooterStateModel: (
+    forms: unknown[],
+    selections: Record<string, number[]>,
+    textByQuestion: Record<string, string>,
+    waitingKeys: Set<string> | string[],
+    flags: { submitting?: boolean; disconnected?: boolean; closed?: boolean; staleKeys?: Set<string> | string[] },
+  ) => { label: string; disabled: boolean; filled: number; total: number; waiting: number }
+  decisionProgressModel: (
+    forms: unknown[],
+    selections: Record<string, number[]>,
+    textByQuestion: Record<string, string>,
+    waitingKeys: Set<string> | string[],
+    staleKeys?: Set<string> | string[],
+  ) => { filled: number; total: number }
+  decisionSourceContextQueryModel: (form: unknown) => { source: string; limit: number; decisionId?: string; itemNumber?: number }
+  decisionSourceErrorModel: (error: unknown) => { message: string; refresh: boolean }
+  normalizeDecisionStatus: (status: unknown) => string
+  isNeedsYouStatusModel: (status: unknown) => boolean
+  decisionTextLimitError: (text: unknown) => string
+  decisionFormFingerprint: (form: unknown) => string
+  sourceBindingKey: (form: unknown) => string
+  reconcileSettledDecisionKeysModel: (
+    settledKeys: Record<string, unknown>,
+    incomingForms: unknown[],
+  ) => { dropKeys: string[]; clearedKeys: string[] }
+  mergeDecisionDataModel: (
+    previousData: unknown,
+    incomingData: unknown,
+    options?: { dropKeys?: string[]; replace?: boolean },
+  ) => { closed?: boolean; items: unknown[]; storedDecisions: unknown[] }
+  decisionConflictIndexModel: (
+    planKeys: string[],
+    conflicts: unknown,
+  ) => { mapped: Record<string, { code: string; message: string; currentVersion?: unknown }>; invalid: boolean }
+  decisionDataVersionRegressedModel: (previousVersions: Record<string, unknown>, data: unknown) => boolean
+  decisionSessionEvictableModel: (session: unknown) => boolean
+  DECISION_TEXT_MAX_LENGTH: number
+  DECISION_SESSION_LIMIT: number
   workerTranscriptPath: (dispatchId: string, limit?: number) => string
   formatWorkerTime: (value: unknown) => string
   transcriptViewState: (worker: unknown) => string
@@ -59,7 +133,7 @@ function pureApi(): PureApi {
   assert.ok(start >= 0 && end > start, 'the pure-helper block markers exist')
   const block = source.slice(source.indexOf('\n', start) + 1, source.lastIndexOf('\n', end))
   const factory = new Function(
-    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel }`,
+    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel, decisionFormsModel, decisionSourceLabelModel, decisionSummaryIsLong, decisionCardStatusModel, decisionSubmitPlanModel, decisionBatchSignature, resolveDecisionClientRequestId, resolveDetailClosedModel, decisionWaitSettledModel, decisionFooterStateModel, decisionProgressModel, decisionSourceContextQueryModel, decisionSourceErrorModel, normalizeDecisionStatus, isNeedsYouStatusModel, decisionTextLimitError, decisionFormFingerprint, sourceBindingKey, reconcileSettledDecisionKeysModel, mergeDecisionDataModel, decisionConflictIndexModel, decisionDataVersionRegressedModel, decisionSessionEvictableModel, DECISION_TEXT_MAX_LENGTH, DECISION_SESSION_LIMIT }`,
   )
   return factory() as PureApi
 }
@@ -183,10 +257,16 @@ test('mobile app wires real-avatar loading, R2 touch targets and the three new e
   assert.match(js, /data-action="toggle-workers"/)
   assert.match(js, /data-action="open-worker"/)
   assert.match(js, /data-avatar-src=/)
-  assert.match(js, /decision-switcher/)
+  assert.doesNotMatch(js, /decision-switcher/, 'the old ‹ 1 / 2 › decision switcher is removed')
+  assert.doesNotMatch(js, /decision-prev|decision-next|switchDecisionForm/, 'the old switcher actions/functions are gone')
   assert.match(js, /\/api\/worker\/\$\{encodeURIComponent/)
   assert.match(js, /needs-you-context/)
   assert.match(js, /session-switcher/)
+  assert.match(js, /data-action="open-origin-chat"/)
+  assert.match(js, /去原对话 ↗/)
+  assert.match(js, /class="needs-header__badge"/)
+  assert.match(js, /已填 \$\{progress\.filled\}/)
+  assert.match(js, /查看来源原话/)
   assert.match(css, /\.worker-view-btn[\s\S]*?min-height:\s*44px/)
   assert.match(css, /\.bot-row[\s\S]*?min-height:\s*44px/)
   assert.match(css, /\.detail-scroll\.has-decision[\s\S]*?safe-area-inset-bottom/)
@@ -198,22 +278,47 @@ test('needs-you context path carries the active decisionId/itemNumber and each f
     api.needsYouContextPath('chat-root', { source: 'orchestrator', limit: 10, itemNumber: 142 }),
     '/api/chat/chat-root/needs-you-context?source=orchestrator&limit=10&itemNumber=142',
   )
+  const forms = api.decisionFormsModel({
+    items: [
+      {
+        number: 142,
+        title: '接入方式',
+        status: 'needs_you',
+        version: 3,
+        decisionId: 'dec-pwa-auth',
+        downstreamChatId: 'chat-pm',
+        question: { text: '接入方式？', decisions: [{ question: '接入方式？', options: [{ label: 'A' }], multi: false }] },
+      },
+    ],
+  })
+  const query = api.decisionSourceContextQueryModel(forms[0])
+  assert.deepEqual(query, { source: 'downstream', limit: 10, decisionId: 'dec-pwa-auth', itemNumber: 142 })
+  assert.equal(
+    api.needsYouContextPath('chat-root', query),
+    '/api/chat/chat-root/needs-you-context?source=downstream&limit=10&decisionId=dec-pwa-auth&itemNumber=142',
+  )
   const js = read('app.js')
-  assert.match(js, /contextQuery\.decisionId = activeForm\.decisionId/, 'loadNeedsContext binds the active decisionId')
-  assert.match(js, /contextQuery\.itemNumber = activeForm\.itemNumber/, 'loadNeedsContext binds the active itemNumber')
-  assert.match(js, /dec\.activeKey = forms\[next\]\.key\s*\n\s*renderDecisionZone\(\)\s*\n\s*void loadNeedsContext\(\)/, 'switching decisions refetches the explanation')
+  assert.match(js, /const query = decisionSourceContextQueryModel\(form\)/)
+  assert.match(js, /api\(needsYouContextPath\(detail\.chatId, query\)/, 'on-demand source quote passes both ids')
+  assert.match(js, /data-action="view-source-quote"/)
+  assert.match(js, /form\.downstreamChatId\s*\n\s*\?/, 'source quote action only renders with downstreamChatId')
+  assert.doesNotMatch(js, /activeForm\.decisionId|activeForm\.itemNumber/, 'the old single active-form switcher binding is gone')
 })
 
-test('M2 needs-you renders a sticky 44px 确认提交 footer bound to the active decision (no inline card submit)', () => {
+test('M2 needs-you renders a sticky 44px batch footer with centered hint and adaptive labels', () => {
   const js = read('app.js')
   const css = read('app.css')
-  assert.match(js, /class="decision-footer"/, 'the confirm submit wraps in a sticky footer container')
-  assert.match(js, /确认提交/, 'the sticky CTA reads 确认提交')
+  assert.match(js, /class="decision-footer"/, 'the submit footer container exists')
+  assert.match(js, /class="decision-footer__hint">可仅提交已填项，其余保留待确认/, 'centered partial-submit hint is rendered')
+  assert.match(js, /data-action="submit-decision" data-write="1"/, 'the footer submit is one batch action')
   assert.doesNotMatch(js, /确认拍板并发送/, 'the old inline card submit is removed')
-  assert.match(js, /data-action="submit-decision"[\s\S]*?formAttrs\(activeForm\)/, 'the footer submit carries the active decision formAttrs')
-  assert.match(js, /zone\.innerHTML = decisionZoneHtml\(card\)\s*\n\s*renderFooter\(\)/, 'renderDecisionZone refreshes the footer')
-  assert.match(css, /\.decision-footer\s*\{[\s\S]*?display:\s*block/)
+  assert.doesNotMatch(js, /class="decision-note"/, 'the single-note input is removed in favor of per-question textareas')
+  assert.match(js, /decisionFooterStateModel\(/, 'footer labels come from the pure model')
+  assert.match(js, /zone\.innerHTML = decisionZoneHtml\(card\)\s*\n\s*renderHeader\(\)\s*\n\s*renderFooter\(\)/, 'renderDecisionZone refreshes header + footer')
+  assert.match(css, /\.decision-footer\s*\{[\s\S]*?display:\s*flex/)
+  assert.match(css, /\.decision-footer__hint\s*\{[\s\S]*?color:\s*var\(--tf-text-secondary\)/)
   assert.match(css, /\.decision-submit[\s\S]*?min-height:\s*44px/)
+  assert.match(css, /\.detail-footer\s*\{[\s\S]*?env\(safe-area-inset-bottom\)/)
 })
 
 test('M1 toggle-workers preserves the board scroll position and the expand glyph keeps a >=44px tap target', () => {
@@ -230,18 +335,18 @@ test('board pseudo-buttons activate from the keyboard and chat tool rows expand'
   assert.match(js, /case 'toggle-tools':[\s\S]*?state\.view === 'chat' \? state\.chat : state\.detail/)
 })
 
-test('P1-A: the sticky 确认提交 bar follows decision forms on any lane (blocked included), and conflict disables it', () => {
+test('P1-A: the sticky batch bar follows decision forms on any lane (blocked included) and conflicts stay refreshable', () => {
   const js = read('app.js')
   assert.match(js, /function hasDecisionForms\(card\)/, 'a single decision-forms predicate exists')
+  assert.match(js, /function isNeedsReviewState\(card\)/, 'needs review state is derived from open decision forms')
   assert.doesNotMatch(js, /card\.lane === 'needs_confirm' && dec\)/, 'the lane-gated decision footer condition is gone')
-  // has-decision padding follows the same predicate as the footer
-  assert.match(js, /detail-scroll tf-scroll\$\{hasDecisionForms\(card\) \? ' has-decision' : ''\}/)
-  // disabled also covers conflict; signature carries conflict so the early-return can kick in
-  assert.match(js, /const disabled = dec\.submitting \|\| dec\.waiting \|\| dec\.conflict \|\| state\.disconnected/)
-  assert.match(js, /decision:\$\{card\.cardId\}:\$\{activeForm\.key\}[\s\S]*?dec\.conflict \? '1' : '0'/)
+  assert.match(js, /const hasDecisionUi = needsReview \|\| hasDecisionForms\(card\)/)
+  assert.match(js, /detail-scroll tf-scroll\$\{hasDecisionUi \? ' has-decision' : ''\}/)
+  assert.match(js, /const footerState = decisionFooterStateModel\(/)
+  assert.match(js, /data-action="refresh-decision-item"/, 'batch conflicts expose per-card refresh')
+  assert.match(js, /data-action="submit-decision"[\s\S]*?footerState\.disabled/, 'footer is disabled from the pure model only for empty/submitting/disconnected')
   assert.match(js, /footer\.dataset\.signature === signature && footer\.querySelector\('\.decision-submit'\)/)
-  // the decision branch runs before the missing-chatId guard, so a blocked card without chatId keeps its submit bar
-  assert.match(js, /if \(hasDecisionForms\(card\)\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
+  assert.match(js, /if \(isNeedsReviewState\(card\) \|\| forms\.length > 0\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
 })
 
 test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the flagged 10-12px elements', () => {
@@ -302,8 +407,42 @@ test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the
   assert.match(css, /\.status-chip\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
   // v0.10.0 #40 UX-Fix-A: leave the 44px FAB height clear below the last card (92px + 44px).
   assert.match(css, /\.board-list\s*\{[^}]*padding:\s*12px 12px calc\(136px \+ env\(safe-area-inset-bottom\)\)/)
-  // P2: the source-Bot segmented tab exposes the full bot name via title for narrow-screen truncation
-  assert.match(js, /data-source="downstream" title="来源 Bot 原话（\$\{esc\(sourceBotName\)\}）"/)
+  // v0.14.0 decision review layers: light/dark tokens meet AA for status pills, hint and conflict bar.
+  const v014Cases: [string, string, string][] = [
+    ['light decision hint', '#4b5563', '#ffffff'],
+    ['dark decision hint', '#a8b3c2', '#181d27'],
+    ['light recommended pill', '#166534', '#eaf7ee'],
+    ['dark recommended pill', '#4ade80', '#1e2a25'],
+    ['light selected/custom pill', '#1d4ed8', '#eff6ff'],
+    ['dark selected/custom pill', '#93c5fd', '#1c293e'],
+    ['light conflict text', '#b91c1c', '#fef2f2'],
+    ['dark conflict text', '#fca5a5', '#2f2428'],
+  ]
+  for (const [name, fg, bg] of v014Cases) {
+    assert.ok(contrast(fg, bg) >= 4.5, `${name} contrast ${contrast(fg, bg).toFixed(2)} must be >= 4.5`)
+  }
+  assert.match(css, /--tf-danger-strong:\s*#fca5a5/i)
+  assert.match(css, /--tf-decision-conflict-text:\s*var\(--tf-danger-strong\)/)
+  assert.match(css, /\.decision-footer__hint\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+  assert.match(js, /data-action="view-source-quote"/)
+  assert.doesNotMatch(js, /前序对话脉络|展开更早对话|toggle-needs-timeline|needs-earlier/, 'legacy timeline copy/actions are gone')
+  assert.doesNotMatch(css, /\.decision-switcher/, 'old decision switcher CSS is gone')
+  assert.match(css, /\.detail-scroll\.has-decision\s*\{[^}]*padding-bottom:\s*calc\(132px \+ env\(safe-area-inset-bottom\)\)/)
+  // all new decision tap targets stay >= 44x44
+  for (const selector of [
+    '.needs-header__back',
+    '.needs-header__origin',
+    '.decision-source__link',
+    '.decision-summary-toggle',
+    '.decision-conflict-refresh',
+    '.needs-source-panel__close',
+    '.decision-cancel-hint',
+  ]) {
+    if (selector === '.decision-cancel-hint') continue
+    assert.match(css, new RegExp(`${selector.replace('.', '\\.')}\\s*\\{[\\s\\S]*?min-(height|width):\\s*44px`), selector)
+  }
+  assert.match(css, /\.option-card\s*\{[\s\S]*?min-height:\s*44px/)
+  assert.match(css, /\.decision-textarea\s*\{[\s\S]*?min-height:\s*60px/)
 })
 
 
@@ -393,52 +532,400 @@ test('M2-v2 structured explanation model consumes sourceChain/coreSummary/speake
   assert.equal(timeline[2]?.name, '你')
 })
 
-test('M2-v2 HTML/CSS wires source chain, pinned core card, collapsed timeline #index, decision anchor and fallback', () => {
+test('v0.14.0 needs-you page renders multi-card cards, header, on-demand source quote and no legacy timeline', () => {
   const js = read('app.js')
   const css = read('app.css')
-  assert.match(js, /isNeedsStructured\(exp\)/)
-  assert.match(js, /needsSourceHops\(exp\)/)
-  assert.match(js, /class="needs-chain" aria-label="来源脉络"/)
-  assert.match(js, /class="needs-chain__arrow" aria-hidden="true">→</)
-  assert.match(js, /kind: 'botAvatar', botId: speaker\.botId/)
-  assert.match(js, /hydrateAvatarImages\(zone\)/)
-  assert.match(js, /最新 · 对应下方选项/)
-  assert.match(js, /aria-label="最新待拍板重点"/)
-  assert.match(js, /renderMarkdown\(core\.bodyMarkdown\)/)
-  assert.match(js, /needs-core__summary/)
-  assert.match(js, /前序对话脉络（\$\{items\.length\} 条）▾/)
-  assert.match(js, /data-action="toggle-needs-timeline"/)
-  assert.match(js, /data-action="needs-earlier"[\s\S]*?展开更早对话/)
-  assert.match(js, /#\$\{item\.index \+ 1\}/)
-  assert.match(js, /timelineOpen: false/)
-  assert.match(js, /case 'toggle-needs-timeline'/)
-  assert.match(js, /基于以上说明，请拍板：/)
-  assert.match(js, /currentCoreSummary\(\) \? ' hidden' : ''/)
-  assert.match(js, /选项前 Bot 说明/)
-  assert.match(css, /\.needs-core\s*\{[\s\S]*?border-left:\s*3px solid var\(--tf-needs-accent\)/)
-  assert.match(css, /\.needs-core__badge\s*\{[\s\S]*?background:\s*var\(--tf-needs-badge-bg\)/)
-  assert.match(css, /\.needs-core__summary\s*\{[\s\S]*?background:\s*var\(--tf-lane\)/)
-  assert.match(css, /\.needs-timeline__list::before/)
-  assert.match(css, /\.needs-timeline__index\s*\{[^}]*display:\s*inline/)
-  assert.doesNotMatch(css, /\.needs-timeline__index\s*\{[^}]*display:\s*none/)
-  assert.match(css, /--tf-needs-head-bg:\s*#eff6ff/i)
-  assert.match(css, /--tf-needs-head-bg:\s*#1b2537/i)
+  assert.doesNotMatch(js, /decision-switcher|decision-prev|decision-next|switchDecisionForm/)
+  assert.doesNotMatch(js, /前序对话脉络|展开更早对话|toggle-needs-timeline|needs-earlier/)
+  assert.match(js, /const forms = visibleDecisionForms\(card, dec\)/)
+  assert.match(js, /forms\.map\(\(form\) => renderDecisionForm\(form, card, dec\)\)\.join\(''\)/)
+  assert.match(js, /class="decision-card decision-form/)
+  assert.match(js, /data-role="decision-status"/)
+  assert.match(js, /decision-status-pill is-/)
+  assert.match(js, /decision-source__link/)
+  assert.match(js, /查看来源原话/)
+  assert.match(js, /decision-summary\$\{summaryLong && !summaryExpanded \? ' is-collapsed' : ''\}/)
+  assert.match(js, /data-action="toggle-decision-summary"/)
+  assert.match(js, /decision-card__title/)
+  assert.match(js, /class="decision-options"/)
+  assert.match(js, /data-action="select-option"/)
+  assert.match(js, /data-role="decision-text"/)
+  assert.match(js, /再次点击已选项可取消选择/)
+  assert.match(js, /data-action="refresh-decision-item"/)
+  assert.match(js, /提交冲突：状态已更新，草稿已保留/)
+  assert.match(js, /data-action="retry-decision"/)
+  assert.match(js, /data-action="open-origin-chat"[\s\S]*?查看对话/)
+  assert.match(js, /needsYouContextPath\(detail\.chatId, query\)/)
+  assert.match(js, /needsSourcePanelHtml/)
+  assert.match(js, /data-role="needs-source-quote"/)
+  assert.match(css, /\.decision-card\s*\{[\s\S]*?min-width:\s*0/)
+  assert.match(css, /\.decision-summary\.is-collapsed\s*\{[\s\S]*?-webkit-line-clamp:\s*2/)
+  assert.match(css, /\.decision-conflict-bar\s*\{[\s\S]*?background:\s*var\(--tf-decision-conflict-bg\)/)
+  assert.match(css, /\.decision-textarea\.is-ready\s*\{[\s\S]*?border:\s*1\.5px solid var\(--tf-accent-button\)/)
+  assert.match(css, /html\.dark\s*\{[\s\S]*?--tf-danger-strong:\s*#fca5a5/)
+  assert.match(css, /#decision-zone\s*\{[\s\S]*?flex-direction:\s*column/)
 })
 
-test('mobile preview mock ships structured needs-you samples with mixed timestamp entries and no private paths', () => {
+test('v0.14.0 detail main skips #chat-section only in needs-you state; normal detail/chat path stays intact', () => {
+  const js = read('app.js')
+  assert.match(js, /const needsReview = isNeedsReviewState\(card\)/)
+  assert.match(js, /const chatSectionHtml = needsReview\s*\n\s*\? ''\s*\n\s*:\s*`<section class="chat-section" id="chat-section">/)
+  assert.match(js, /renderChatSection/)
+  assert.match(js, /function loadChatMessages/)
+  assert.match(js, /function sendChatFollowup/)
+  assert.match(js, /sessionSwitcherModel/)
+  assert.match(js, /class="chat-list"/)
+  assert.match(js, /function showBotChat\(cardId, chatId, botName, botId, \{ push = false, from = null, closed = false \} = \{\}\)/)
+  assert.match(js, /closed: Boolean\(closed\),/)
+  assert.match(js, /if \(data && typeof data\.closed === 'boolean'\) chat\.closed = data\.closed/)
+  assert.match(js, /function decisionDetailClosed\(detail\)/)
+  assert.match(js, /resolveDetailClosedModel\(/)
+  assert.match(js, /closed: decisionDetailClosed\(state\.detail\),/)
+})
+
+test('v0.14.0 decisionFormsModel merges items + unmatched stored decisions, keeps question optional, drops non-needs-you items', () => {
+  const api = pureApi()
+  const forms = api.decisionFormsModel({
+    items: [
+      {
+        number: 142,
+        title: '接入方式',
+        status: 'needs_you',
+        version: 4,
+        decisionId: 'dec-auth',
+        coreSummary: '来自决策的摘要',
+        downstreamChatId: 'chat-pm',
+        downstreamBotName: 'Coordinator Bot',
+        sourceChain: [
+          { role: 'originator', botName: 'Coordinator Bot' },
+          { role: 'relay', botName: '编排助手' },
+        ],
+        question: {
+          text: '默认采用哪种接入方式？',
+          gist: 'gist',
+          decisions: [
+            {
+              question: '选择接入方式',
+              options: [
+                { label: '配对码', detail: '零配置', recommended: true },
+                { label: 'Token' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+      },
+      {
+        number: 143,
+        title: '仅自由输入',
+        status: 'needs_you',
+        version: 1,
+        question: null,
+      },
+      {
+        number: 144,
+        title: '已处理项',
+        status: 'in_progress',
+        version: 2,
+        question: { text: '旧问题', decisions: [{ question: '旧问题', options: [{ label: 'A' }], multi: false }] },
+      },
+    ],
+    storedDecisions: [
+      {
+        decisionId: 'stored-1',
+        ask: '启用离线壳缓存？',
+        options: [{ label: '启用', recommended: true }, { label: '暂不启用' }],
+        multi: false,
+        context: '独立上下文',
+        status: 'open',
+      },
+      {
+        decisionId: 'dec-auth',
+        ask: '重复匹配不应双渲染',
+        options: [{ label: 'A' }],
+        multi: false,
+        status: 'open',
+      },
+      {
+        decisionId: 'stored-resolved',
+        ask: '已解决',
+        options: [{ label: 'A' }],
+        multi: false,
+        status: 'resolved',
+      },
+    ],
+  })
+  assert.deepEqual(forms.map((form) => form.key), ['item:142', 'item:143', 'stored:stored-1'])
+  assert.equal(forms[0]?.decisionId, 'dec-auth')
+  assert.equal(forms[0]?.itemVersion, 4)
+  assert.equal(forms[0]?.coreSummary, '来自决策的摘要')
+  assert.equal(forms[0]?.downstreamChatId, 'chat-pm')
+  assert.equal(forms[1]?.question.decisions.length, 0, 'question may be null')
+  assert.equal(forms[2]?.kind, 'stored')
+  assert.equal(forms[2]?.decisionId, 'stored-1')
+  assert.equal(forms[2]?.coreSummary, '独立上下文')
+  assert.equal(api.decisionSourceLabelModel(forms[0]), 'Coordinator Bot 发起 · 编排助手 转呈')
+  assert.equal(api.decisionSourceLabelModel(forms[1], '编排 Bot'), '编排 Bot')
+  assert.deepEqual(api.decisionSourceContextQueryModel(forms[0]), {
+    source: 'downstream',
+    limit: 10,
+    decisionId: 'dec-auth',
+    itemNumber: 142,
+  })
+  assert.deepEqual(api.decisionSourceContextQueryModel(forms[2]), {
+    source: 'downstream',
+    limit: 10,
+    decisionId: 'stored-1',
+  })
+})
+
+test('v0.14.0 card state, single-select toggle, free-text-only and per-question independent drafts', () => {
+  const api = pureApi()
+  const form = api.decisionFormsModel({
+    items: [
+      {
+        number: 142,
+        title: '两题',
+        status: 'needs_you',
+        version: 1,
+        question: {
+          text: '主问题',
+          decisions: [
+            { question: '题一', options: [{ label: '推荐', recommended: true }, { label: '其他' }], multi: false },
+            { question: '题二', options: [{ label: '推荐2', recommended: true }, { label: '其他2' }], multi: false },
+          ],
+        },
+      },
+    ],
+  })[0]
+  assert.ok(form)
+  assert.equal(api.decisionCardStatusModel(form, {}, {}).label, '待作答')
+  assert.equal(api.decisionCardStatusModel(form, { 'item:142:0': [0] }, {}).label, '已选推荐')
+  assert.equal(api.decisionCardStatusModel(form, { 'item:142:0': [1] }, {}).label, '已选选项')
+  assert.equal(api.decisionCardStatusModel(form, { 'item:142:0': [] }, { 'item:142:0': '自定义' }).label, '自定义回复已就绪')
+  const pick = (current: number[], option: number): number[] => {
+    if (current.length === 1 && current[0] === option) return []
+    return [option]
+  }
+  assert.deepEqual(pick([0], 0), [], 'clicking the selected single option toggles it off')
+  assert.deepEqual(pick([], 0), [0])
+  assert.deepEqual(pick([0], 1), [1])
+  const plan = api.decisionSubmitPlanModel(
+    [form],
+    { 'item:142:0': [], 'item:142:1': [1] },
+    { 'item:142:0': '题一自由输入', 'item:142:1': '  ' },
+  )
+  assert.deepEqual(plan.entries, [
+    {
+      itemNumber: 142,
+      itemVersion: 1,
+      answers: [
+        { questionIndex: 0, optionIndexes: [], text: '题一自由输入' },
+        { questionIndex: 1, optionIndexes: [1] },
+      ],
+    },
+  ])
+  const multi = api.decisionFormsModel({
+    items: [
+      {
+        number: 143,
+        title: '多选',
+        status: 'needs_you',
+        version: 1,
+        question: {
+          text: '多选',
+          decisions: [{ question: '多选', options: [{ label: 'A' }, { label: 'B' }], multi: true }],
+        },
+      },
+    ],
+  })[0]
+  assert.deepEqual(
+    api.decisionSubmitPlanModel([multi], { 'item:143:0': [1, 0] }, {}).entries,
+    [{ itemNumber: 143, itemVersion: 1, answers: [{ questionIndex: 0, optionIndexes: [0, 1] }] }],
+  )
+  assert.equal(api.decisionSummaryIsLong('短摘要'), false)
+  assert.equal(api.decisionSummaryIsLong('这是一段超过六十个字符的摘要文本，用来验证折叠阈值是否生效。它应该折叠为两行并在用户点击后展开；再补充一些字符确保长度超过六十个字符。'), true)
+})
+
+test('v0.14.0 batch submit uses entries[] with decisionId/itemNumber/itemVersion and free-text answers', () => {
+  const api = pureApi()
+  const forms = api.decisionFormsModel({
+    items: [
+      {
+        number: 142,
+        title: '无线接入',
+        status: 'needs_you',
+        version: 3,
+        decisionId: 'dec-pwa-auth',
+        question: { text: '选项题', decisions: [{ question: '选项题', options: [{ label: 'A' }, { label: 'B' }], multi: false }] },
+      },
+      { number: 143, title: '自由输入', status: 'needs_you', version: 1, question: null },
+    ],
+    storedDecisions: [
+      {
+        decisionId: 'stored-dec-1',
+        ask: '离线壳？',
+        options: [{ label: '启用', recommended: true }, { label: '暂不启用' }],
+        multi: false,
+        status: 'open',
+      },
+    ],
+  })
+  const selections = { 'item:142:0': [0], 'item:143:0': [], 'stored:stored-dec-1:0': [1] }
+  const texts = { 'item:143:0': '只写自由文本' }
+  const plan = api.decisionSubmitPlanModel(forms, selections, texts)
+  assert.equal(plan.filled, 3)
+  assert.equal(plan.total, 3)
+  assert.deepEqual(plan.formKeys, ['item:142', 'item:143', 'stored:stored-dec-1'])
+  assert.deepEqual(plan.entries, [
+    {
+      itemNumber: 142,
+      itemVersion: 3,
+      decisionId: 'dec-pwa-auth',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    },
+    {
+      itemNumber: 143,
+      itemVersion: 1,
+      answers: [{ questionIndex: 0, optionIndexes: [], text: '只写自由文本' }],
+    },
+    {
+      decisionId: 'stored-dec-1',
+      answers: [{ questionIndex: 0, optionIndexes: [1] }],
+    },
+  ])
+  const partial = api.decisionSubmitPlanModel(
+    forms.slice(0, 2),
+    selections,
+    texts,
+  )
+  assert.equal(partial.filled, 2)
+  assert.deepEqual(
+    partial.entries.map((entry) => Object.keys(entry as object).sort()),
+    [
+      ['answers', 'decisionId', 'itemNumber', 'itemVersion'],
+      ['answers', 'itemNumber', 'itemVersion'],
+    ],
+  )
+  const js = read('app.js')
+  assert.match(js, /body: \{ entries: plan\.entries, clientRequestId: resolved\.clientRequestId \}/)
+  assert.match(js, /POST[\s\S]*?api\(`\/api\/chat\/\$\{encodeURIComponent\(detail\.chatId\)\}\/decision`/)
+  assert.match(js, /error\.status === 409 && \(error\.code === 'batch_conflict'/)
+  assert.match(js, /body\.conflicts/)
+  assert.match(js, /decisionConflictIndexModel\(plan\.formKeys, conflicts\)/)
+  assert.match(js, /data-action="refresh-decision-item"/)
+  assert.match(js, /delete dec\.conflicts\[formKey\]/)
+})
+
+test('v0.14.0 footer labels: 0 filled disabled, 1 确认提交, partial/all totals, waiting states', () => {
+  const api = pureApi()
+  const forms = api.decisionFormsModel({
+    items: [
+      { number: 1, title: 'a', status: 'needs_you', version: 1, question: { text: 'a', decisions: [{ question: 'a', options: [{ label: 'A' }], multi: false }] } },
+      { number: 2, title: 'b', status: 'needs_you', version: 1, question: { text: 'b', decisions: [{ question: 'b', options: [{ label: 'B' }], multi: false }] } },
+      { number: 3, title: 'c', status: 'needs_you', version: 1, question: { text: 'c', decisions: [{ question: 'c', options: [{ label: 'C' }], multi: false }] } },
+    ],
+  })
+  const none = api.decisionFooterStateModel(forms, {}, {}, [], {})
+  assert.equal(none.label, '请至少填写 1 项')
+  assert.equal(none.disabled, true)
+  const one = api.decisionFooterStateModel(forms, { 'item:1:0': [0] }, {}, [], {})
+  assert.equal(one.label, '确认提交')
+  assert.equal(one.disabled, false)
+  const partial = api.decisionFooterStateModel(forms, { 'item:1:0': [0], 'item:2:0': [0] }, {}, [], {})
+  assert.equal(partial.label, '提交已填写的 2 项（共 3 项）')
+  const all = api.decisionFooterStateModel(forms, { 'item:1:0': [0], 'item:2:0': [0], 'item:3:0': [0] }, {}, [], {})
+  assert.equal(all.label, '提交全部 3 项')
+  const submitting = api.decisionFooterStateModel(forms, { 'item:1:0': [0] }, {}, [], { submitting: true })
+  assert.equal(submitting.label, '提交中…')
+  assert.equal(submitting.disabled, true)
+  const waitingAll = api.decisionFooterStateModel(forms.slice(0, 1), {}, {}, ['item:1'], {})
+  assert.equal(waitingAll.label, '等待确认同步…')
+  assert.equal(waitingAll.disabled, true)
+  const waitingPartial = api.decisionFooterStateModel(
+    forms,
+    { 'item:1:0': [0] },
+    {},
+    ['item:1'],
+    {},
+  )
+  assert.equal(waitingPartial.label, '请至少填写 1 项')
+  assert.equal(waitingPartial.disabled, true)
+  const progress = api.decisionProgressModel(forms, { 'item:1:0': [0] }, {}, ['item:1', 'item:2'])
+  assert.deepEqual(progress, { filled: 2, total: 3 })
+})
+
+test('v0.14.0 clientRequestId reuse/rotate, closed chain, wait settled and source error mapping', () => {
+  const api = pureApi()
+  const first = api.resolveDecisionClientRequestId(null, null, 'sig-a', () => 'req-1')
+  assert.deepEqual(first, { clientRequestId: 'req-1', signature: 'sig-a', reused: false })
+  const reused = api.resolveDecisionClientRequestId(first.clientRequestId, first.signature, 'sig-a', () => 'should-not-run')
+  assert.equal(reused.clientRequestId, 'req-1')
+  assert.equal(reused.reused, true)
+  const rotated = api.resolveDecisionClientRequestId(first.clientRequestId, first.signature, 'sig-b', () => 'req-2')
+  assert.equal(rotated.clientRequestId, 'req-2')
+  assert.equal(rotated.reused, false)
+
+  assert.equal(api.resolveDetailClosedModel({ closed: true }, { closed: false }, { closed: false }), true)
+  assert.equal(api.resolveDetailClosedModel({ closed: false }, { closed: true }, { closed: true }), false)
+  assert.equal(api.resolveDetailClosedModel(null, { closed: true }, { closed: false }), true)
+  assert.equal(api.resolveDetailClosedModel(null, null, { closed: true }), true)
+  assert.equal(api.resolveDetailClosedModel(null, null, null), false)
+
+  assert.equal(
+    api.decisionWaitSettledModel({ items: [{ number: 142, status: 'needs_you' }] }, { itemNumber: 142, decisionId: 'd' }),
+    false,
+  )
+  assert.equal(
+    api.decisionWaitSettledModel({ items: [{ number: 142, status: 'in_progress' }] }, { itemNumber: 142 }),
+    true,
+  )
+  assert.equal(api.decisionWaitSettledModel({ items: [] }, { itemNumber: 142 }), true)
+  assert.equal(
+    api.decisionWaitSettledModel({ storedDecisions: [{ decisionId: 's1', status: 'open' }] }, { decisionId: 's1' }),
+    false,
+  )
+  assert.equal(
+    api.decisionWaitSettledModel({ storedDecisions: [{ decisionId: 's1', status: 'resolved' }] }, { decisionId: 's1' }),
+    true,
+  )
+  assert.equal(api.decisionWaitSettledModel({ storedDecisions: [] }, { decisionId: 's1' }), true)
+
+  const stale = api.decisionSourceErrorModel({ status: 409, message: 'x' })
+  assert.equal(stale.refresh, true)
+  assert.match(stale.message, /来源原话已失效[\s\S]*刷新/)
+  const notFound = api.decisionSourceErrorModel({ status: 404, message: 'x' })
+  assert.equal(notFound.refresh, true)
+  const net = api.decisionSourceErrorModel({ status: 0, message: 'offline' })
+  assert.equal(net.refresh, false)
+  assert.match(net.message, /读取来源原话失败：offline/)
+})
+
+test('v0.14.0 preview mock ships multi-card mixed scenarios, batch entries, batch_conflict, timeout and stored decisions', () => {
   const mock = readFileSync(new URL('../../../sources/task-flow/preview/mobile-mock.js', import.meta.url), 'utf8')
   assert.match(mock, /sourceChain:/)
   assert.match(mock, /coreSummary:/)
-  assert.match(mock, /speakerKind: 'owner'/)
-  assert.match(mock, /speakerKind: 'bot'/)
-  assert.match(mock, /speakerBotId: 'bot-pm'/)
-  assert.match(mock, /speakerBotId: 'bot-orchestrator'/)
-  assert.match(mock, /isCore: true/)
-  assert.match(mock, /isLatest: true/)
-  assert.match(mock, /这里是\*\*示例\*\*解释正文/, 'legacy default sample remains for fallback preview')
+  assert.match(mock, /decisionId: 'dec-pwa-auth'/)
+  assert.match(mock, /downstreamChatId: 'chat-pm'/)
+  assert.match(mock, /downstreamBotName: 'Coordinator Bot'/)
+  assert.match(mock, /decisionId: 'stored-dec-1'/)
+  assert.match(mock, /v090-needs-you-closed/)
+  assert.match(mock, /decision-batch-conflict/)
+  assert.match(mock, /decision-source-stale/)
+  assert.match(mock, /decision-invalid-conflict/)
+  assert.match(mock, /decision-neighbor-change/)
+  assert.match(mock, /decision-hyphen-status/)
+  assert.match(mock, /decision-r1-stale-conflict/)
+  assert.match(mock, /body\.entries/)
+  assert.match(mock, /conflict: 'batch_conflict'/)
+  assert.match(mock, /code: 'item_changed'/)
+  assert.match(mock, /clientRequestId/)
+  assert.match(mock, /scenario === 'decision-timeout'/)
+  assert.match(mock, /closed: chatClosed\.has\(chatId\)/)
+  assert.match(mock, /sourceChain:/)
   assert.doesNotMatch(mock, /\/Users\/|\/Volumes\/|task-flow v0\.9\.0 私有/)
 })
-
 
 test('#41 v0.9.2 mobile: waiting is static idle, Bot rows read strict-direct workers, owner tag is cross-owner only', () => {
   const js = read('app.js')
@@ -557,4 +1044,1038 @@ test('#41 手机旧快照无 direct 字段时仅按直属 embeddedNodes/归属�
     botName: 'PM',
   })[0]
   assert.equal(blockedWorker?.state, 'blocked', '旧快照 blocked 映射为 blocked 而非 working')
+})
+
+
+
+type R2Element = {
+  dataset: Record<string, string>
+  disabled: boolean
+  closest: (selector: string) => R2Element | null
+}
+type R2Runtime = {
+  api: Record<string, any>
+  document: { getElementById: (id: string) => { innerHTML: string } }
+  fetchHandlers: unknown[]
+  fetchCalls: { url: string; method: string; body: any }[]
+  timers: Map<number, { type: string; fn: (...args: any[]) => any; delay: number; args: any[] }>
+  jsonResponse: (data: unknown, status?: number) => unknown
+  deferred: () => { promise: Promise<unknown>; resolve: (value: unknown) => void; reject: (error: unknown) => void }
+}
+
+const r2Card = {
+  cardId: 'card-r2',
+  orchestratorChatId: 'chat-r2',
+  orchestratorBotId: 'bot-r2',
+  lane: 'needs_confirm',
+  title: '待确认任务',
+  subStatus: '等待确认',
+  participants: [{ chatId: 'chat-r2', botName: '编排 Bot', status: 'needs_you', isDelivered: false }],
+  confirmSummary: '确认',
+  projects: [],
+  branches: [],
+  workers: [],
+  embeddedNodes: [],
+  targetBots: [],
+}
+
+function r2Item(number: number, version: number, options: string[], status = 'needs_you') {
+  return {
+    number,
+    title: `待确认项 ${number}`,
+    status,
+    version,
+    coreSummary: '核心摘要',
+    sourceChain: [],
+    downstreamChatId: 'chat-pm',
+    downstreamBotName: 'Coordinator Bot',
+    question: {
+      text: `问题 ${number}`,
+      gist: '',
+      imageCount: 0,
+      decisions: [
+        {
+          question: `问题 ${number}`,
+          options: options.map((label, index) => ({ label, recommended: index === 0 })),
+          multi: false,
+        },
+      ],
+    },
+  }
+}
+
+function r2DecisionData(items: unknown[], closed = false) {
+  return { chatId: 'chat-r2', closed, items, storedDecisions: [] }
+}
+
+function r2SingleDecision(version: number, options = ['A', 'B'], status = 'needs_you', number = 142) {
+  return r2DecisionData([r2Item(number, version, options, status)])
+}
+
+function appRuntime(): R2Runtime {
+  const source = read('app.js')
+  const boot = source.indexOf('/* ------------------------------------------------------------------ boot */')
+  assert.ok(boot > 0, 'boot marker exists')
+  const body = source.slice(0, boot).replace(/^import .*$/m, '')
+  const elements = new Map<string, any>()
+  class MockClassList {
+    set = new Set<string>()
+    add(...names: string[]) {
+      for (const name of names) this.set.add(name)
+    }
+    remove(...names: string[]) {
+      for (const name of names) this.set.delete(name)
+    }
+    toggle(name: string, force?: boolean) {
+      const next = force === undefined ? !this.set.has(name) : force
+      if (next) this.set.add(name)
+      else this.set.delete(name)
+      return next
+    }
+    contains(name: string) {
+      return this.set.has(name)
+    }
+  }
+  class MockElement {
+    id: string
+    dataset: Record<string, string> = {}
+    classList = new MockClassList()
+    innerHTML = ''
+    hidden = false
+    value = ''
+    textContent = ''
+    scrollTop = 0
+    scrollHeight = 0
+    parentElement: MockElement | null = null
+    children: MockElement[] = []
+    disabled = false
+    constructor(id = '') {
+      this.id = id
+    }
+    setAttribute() {}
+    getAttribute() {
+      return null
+    }
+    querySelector() {
+      return null
+    }
+    querySelectorAll() {
+      return []
+    }
+    closest() {
+      return null
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    click() {}
+    remove() {}
+    appendChild() {}
+    focus() {}
+  }
+  class Element extends MockElement {}
+  class HTMLElement extends Element {}
+  class HTMLInputElement extends HTMLElement {}
+  class HTMLTextAreaElement extends HTMLElement {}
+  class HTMLSelectElement extends HTMLElement {}
+  class HTMLFormElement extends HTMLElement {}
+  class HTMLImageElement extends HTMLElement {}
+  const document = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    body: new MockElement('body'),
+    getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, new MockElement(id))
+      return elements.get(id)
+    },
+    querySelector() {
+      return null
+    },
+    querySelectorAll() {
+      return []
+    },
+    addEventListener() {},
+  }
+  const location = { search: '', href: 'http://localhost/mobile/', pathname: '/mobile/' }
+  const history = { state: null, replaceState() {}, pushState() {} }
+  const localStorage = { getItem() { return null }, setItem() {} }
+  const window = {
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} }
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    isSecureContext: false,
+  }
+  const fetchHandlers: unknown[] = []
+  const fetchCalls: { url: string; method: string; body: any }[] = []
+  const fetchFn = (url: string, init: any = {}) => {
+    fetchCalls.push({
+      url,
+      method: String(init.method || 'GET').toUpperCase(),
+      body: init.body ? JSON.parse(init.body) : null,
+    })
+    if (fetchHandlers.length === 0) return Promise.reject(new Error(`unexpected fetch ${url}`))
+    try {
+      if (typeof fetchHandlers[0] === 'function') {
+        return Promise.resolve((fetchHandlers[0] as (...args: any[]) => unknown)(url, init))
+      }
+      return Promise.resolve(fetchHandlers.shift())
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+  let timerSeq = 1
+  const timers: R2Runtime['timers'] = new Map()
+  const setTimeoutFn = (fn: (...args: any[]) => any, delay = 0, ...args: any[]) => {
+    const id = timerSeq++
+    timers.set(id, { type: 'timeout', fn, delay, args })
+    return id
+  }
+  const clearTimeoutFn = (id: number) => {
+    timers.delete(id)
+  }
+  const setIntervalFn = (fn: (...args: any[]) => any, delay = 0, ...args: any[]) => {
+    const id = timerSeq++
+    timers.set(id, { type: 'interval', fn, delay, args })
+    return id
+  }
+  const clearIntervalFn = (id: number) => {
+    timers.delete(id)
+  }
+  const requestAnimationFrameFn = () => 0
+  const prefix = 'const renderMarkdown = (text) => String(text ?? "");\n'
+  const suffix = `
+function makeActionEl(dataset) {
+  const el = new Element()
+  el.dataset = Object.assign({}, dataset)
+  el.closest = (selector) => (selector === '[data-action]' ? el : null)
+  el.disabled = false
+  return el
+}
+;return {
+  makeActionEl, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
+  startDecisionWait, refreshDecisionItem, refreshDecision, viewSourceQuote, selectOption, submitDecision, handleClick, handleInput,
+  decisionFormsModel, decisionFormFingerprint, decisionSubmitPlanModel, decisionDataVersionRegressedModel,
+  decisionSessionEvictableModel, decisionDetailClosed, stopDecisionPollForDecision, resumeDecisionWaitIfNeeded,
+  renderDecisionZone, decisionZoneHtml, pruneDecisionSessions, clearDecisionTransientLoading,
+}`
+  const factory = new Function(
+    'document', 'window', 'fetch', 'localStorage', 'location', 'history', 'requestAnimationFrame',
+    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+    'Element', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLFormElement',
+    'HTMLImageElement',
+    prefix + body + suffix,
+  )
+  const api = factory(
+    document, window, fetchFn, localStorage, location, history, requestAnimationFrameFn,
+    setTimeoutFn, clearTimeoutFn, setIntervalFn, clearIntervalFn,
+    Element, HTMLElement, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLFormElement,
+    HTMLImageElement,
+  )
+  const jsonResponse = (data: unknown, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      return JSON.stringify(data)
+    },
+  })
+  const deferred = () => {
+    let resolve!: (value: unknown) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<unknown>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+  return { api, document, fetchHandlers, fetchCalls, timers, jsonResponse, deferred }
+}
+
+function r2Setup(runtime: R2Runtime) {
+  const { api } = runtime
+  api.state.snapshot = { cards: [r2Card], todos: [] }
+  api.state.view = 'detail'
+  api.state.openCardId = r2Card.cardId
+  const detail = api.createDetailState(r2Card)
+  api.state.detail = detail
+  return detail
+}
+
+const r2Flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+test('R1 P1-1: needs-you status normalization matches #62 and keeps hyphen/case variants open', () => {
+  const api = pureApi()
+  assert.equal(api.normalizeDecisionStatus(' NEEDS-YOU '), 'needs_you')
+  assert.equal(api.isNeedsYouStatusModel('needs_you'), true)
+  assert.equal(api.isNeedsYouStatusModel('needs-you'), true)
+  assert.equal(api.isNeedsYouStatusModel('Needs-You'), true)
+  assert.equal(api.isNeedsYouStatusModel('in_progress'), false)
+  assert.equal(api.isNeedsYouStatusModel(''), false)
+  const forms = api.decisionFormsModel({
+    items: [
+      {
+        number: 151,
+        title: '连字符状态',
+        status: 'needs-you',
+        version: 2,
+        question: { text: '保留开放卡片？', decisions: [{ question: '选择', options: [{ label: '是' }], multi: false }] },
+      },
+      { number: 152, title: '普通进行中', status: 'in_progress', version: 1, question: { text: '不应出现', decisions: [] } },
+    ],
+  })
+  assert.deepEqual(forms.map((form) => form.key), ['item:151'])
+  assert.equal(
+    api.decisionWaitSettledModel({ items: [{ number: 151, status: 'needs-you' }] }, { itemNumber: 151 }),
+    false,
+    'needs-you must not be misread as settled',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel({ items: [{ number: 151, status: 'in_progress' }] }, { itemNumber: 151 }),
+    true,
+  )
+  assert.deepEqual(
+    api.activeParticipants([{ botName: '下游', status: 'needs-you', isDelivered: false }]).map((p) => p.botName),
+    ['下游'],
+  )
+  const js = read('app.js')
+  assert.match(js, /function isNeedsYouStatusModel\(status\)/)
+  assert.match(js, /if \(!isNeedsYouStatusModel\(item\.status\)\) continue/)
+  assert.match(js, /return !isNeedsYouStatusModel\(same\.status\)/)
+})
+
+test('R1 P1-2: per-item merge preserves other card drafts while changed fingerprints clear stale option indexes', () => {
+  const api = pureApi()
+  const previous = {
+    closed: false,
+    items: [
+      {
+        number: 141,
+        title: 'A',
+        status: 'needs_you',
+        version: 1,
+        question: { text: 'A题', decisions: [{ question: 'A题', options: [{ label: 'A1' }, { label: 'A2' }], multi: false }] },
+      },
+      {
+        number: 142,
+        title: 'B',
+        status: 'needs_you',
+        version: 1,
+        question: { text: 'B题', decisions: [{ question: 'B题', options: [{ label: 'B1' }, { label: 'B2' }], multi: false }] },
+      },
+    ],
+    storedDecisions: [],
+  }
+  const refreshedAOnly = {
+    closed: false,
+    items: [
+      {
+        number: 141,
+        title: 'A',
+        status: 'needs_you',
+        version: 2,
+        question: { text: 'A题新', decisions: [{ question: 'A题新', options: [{ label: 'A2' }, { label: 'A1' }], multi: false }] },
+      },
+    ],
+    storedDecisions: [],
+  }
+  const merged = api.mergeDecisionDataModel(previous, refreshedAOnly)
+  assert.deepEqual(merged.items.map((item: any) => item.number), [141, 142], 'omitted B card must remain')
+  const dropped = api.mergeDecisionDataModel(previous, { closed: true, items: [], storedDecisions: [] }, { dropKeys: ['item:141'] })
+  assert.deepEqual(dropped.items.map((item: any) => item.number), [142])
+  assert.equal(dropped.closed, true)
+  const base = api.decisionFormsModel(previous)
+  const changed = api.decisionFormsModel(refreshedAOnly)
+  const fpA = api.decisionFormFingerprint(base[0])
+  const fpAChanged = api.decisionFormFingerprint(changed[0])
+  assert.notEqual(fpA, fpAChanged, 'version/question/option changes change the fingerprint')
+  const fpB = api.decisionFormFingerprint(base[1])
+  const reorderedB = api.decisionFormsModel({
+    items: [
+      {
+        number: 142,
+        title: 'B',
+        status: 'needs_you',
+        version: 1,
+        question: { text: 'B题', decisions: [{ question: 'B题', options: [{ label: 'B2' }, { label: 'B1' }], multi: false }] },
+      },
+    ],
+  })[0]
+  assert.notEqual(fpB, api.decisionFormFingerprint(reorderedB), 'option reorder changes the fingerprint')
+  const js = read('app.js')
+  assert.match(js, /const merged = mergeDecisionDataModel\(previous, data, \{ \.\.\.opts, dropKeys: Array\.from\(dropKeys\) \}\)/)
+  assert.match(js, /const fingerprint = decisionFormFingerprint\(form\)/)
+  assert.match(js, /dec\.selections\[selectionKey\(form\.key, qi\)\] = \[\]/)
+  assert.match(js, /dec\.staleForms\[form\.key\] = \{/)
+  assert.match(js, /dropKeys: settledKeys/)
+})
+
+test('R1 P1-3/P1-4/P1-5: session ownership, source refresh preservation and per-chat restore wiring', () => {
+  const js = read('app.js')
+  assert.match(js, /decisionSessions: new Map\(\)/)
+  assert.match(js, /function getDecisionSession\(card\)/)
+  assert.match(js, /decision: session\.decision/)
+  assert.match(js, /needsContext: session\.needsContext/)
+  assert.match(js, /function stopDecisionPollForDecision\(dec\)/)
+  assert.match(js, /dec\.pollGeneration = \(Number\(dec\.pollGeneration\) \|\| 0\) \+ 1/)
+  assert.match(js, /dec\.requestSeq = \(Number\(dec\.requestSeq\) \|\| 0\) \+ 1/)
+  assert.match(js, /dec\.activeSubmit = activeSubmit/)
+  assert.match(js, /if \(dec\.requestSeq !== requestToken \|\| !dec\.activeSubmit \|\| dec\.activeSubmit\.token !== requestToken\) return/)
+  assert.match(js, /const isViewingThisSession = \(\) =>/)
+  assert.match(js, /if \(isViewingThisSession\(\)\) \{\s*renderDecisionZone\(\)\s*if \(Object\.keys\(dec\.waitingByKey \|\| \{\}\)\.length > 0\) startDecisionWait\(chatId, state\.detail\)/)
+  assert.match(js, /if \(dec\.pollGeneration !== generation\) return/)
+  assert.match(js, /function resumeDecisionWaitIfNeeded\(detail\)/)
+  assert.match(js, /resumeDecisionWaitIfNeeded\(detail\)/)
+  // Source stale refresh must preserve other cards' waiting locks, conflicts and retry request id.
+  const refreshItem = js.slice(js.indexOf('async function refreshDecisionItem('), js.indexOf('async function viewSourceQuote('))
+  assert.doesNotMatch(refreshItem, /invalidateDecisionRequestId\(dec\)/)
+  assert.doesNotMatch(refreshItem, /dec\.waitingByKey\s*=\s*\{\}/)
+  assert.doesNotMatch(refreshItem, /dec\.conflicts\s*=\s*\{\}/)
+  assert.doesNotMatch(refreshItem, /dec\.clientRequestId\s*=\s*null/)
+  assert.match(refreshItem, /const clearConflict = opts\.clearConflict !== false && !opts\.sourceRefresh/)
+  assert.match(refreshItem, /if \(nc\.sourceError && nc\.sourceError\.key === formKey\) nc\.sourceError = null/)
+  assert.doesNotMatch(refreshItem, /nc\.sourceError = null\s*$/)
+  assert.match(js, /if \(formKey\) void refreshDecisionItem\(formKey, \{ clearConflict: false, sourceRefresh: true \}\)/)
+  const refreshGlobal = js.slice(js.indexOf('async function refreshDecision()'), js.indexOf('async function refreshDecisionItem('))
+  assert.doesNotMatch(refreshGlobal, /dec\.waitingByKey\s*=\s*\{\}/)
+  assert.doesNotMatch(refreshGlobal, /dec\.conflicts\s*=\s*\{\}/)
+  assert.doesNotMatch(refreshGlobal, /invalidateDecisionRequestId\(dec\)/)
+  assert.match(refreshGlobal, /await loadDecision\(\)/)
+})
+
+test('R1 P2: closed read-only, stale exclusion, 2000-char limit and invalid conflict index fallback', () => {
+  const api = pureApi()
+  assert.equal(api.DECISION_TEXT_MAX_LENGTH, 2000)
+  assert.equal(api.decisionTextLimitError('  ' + 'a'.repeat(2000) + '  '), '', 'trimmed 2000 chars accepted like backend')
+  assert.equal(api.decisionTextLimitError('a'.repeat(2001)), '补充说明过长（最多 2000 字）')
+  assert.equal(api.decisionTextLimitError(null), '')
+
+  const forms = api.decisionFormsModel({
+    items: [
+      { number: 161, title: 'A', status: 'needs_you', version: 1, question: { text: 'A', decisions: [{ question: 'A', options: [{ label: 'A' }], multi: false }] } },
+      { number: 162, title: 'B', status: 'needs_you', version: 1, question: { text: 'B', decisions: [{ question: 'B', options: [{ label: 'B' }], multi: false }] } },
+    ],
+  })
+  const closed = api.decisionFooterStateModel(forms, { 'item:161:0': [0] }, {}, [], { closed: true })
+  assert.equal(closed.label, '该会话已关闭，仅支持查看历史')
+  assert.equal(closed.disabled, true)
+  const stale = api.decisionFooterStateModel(
+    forms,
+    { 'item:161:0': [0] },
+    { 'item:162:0': '旧文本仍保留但需重新确认' },
+    [],
+    { staleKeys: ['item:162'] },
+  )
+  assert.equal(stale.filled, 1, 'stale card draft must not count as ready')
+  assert.equal(stale.label, '确认提交')
+  assert.equal(stale.disabled, false)
+  assert.deepEqual(api.decisionProgressModel(forms, { 'item:161:0': [0] }, { 'item:162:0': '旧文本' }, [], ['item:162']), { filled: 1, total: 2 })
+
+  const valid = api.decisionConflictIndexModel(['item:161', 'item:162'], [{ index: 1, code: 'item_changed', message: 'B变' }])
+  assert.equal(valid.invalid, false)
+  assert.deepEqual(Object.keys(valid.mapped), ['item:162'])
+  for (const conflicts of [[], undefined, [{ index: -1 }], [{ index: 2 }], [{ index: 1.5 }], [{ index: '0' }], [{}], [{ index: 0 }, { index: 99 }]]) {
+    const model = api.decisionConflictIndexModel(['item:161', 'item:162'], conflicts)
+    assert.equal(model.invalid, true, `invalid conflict list must fall back: ${JSON.stringify(conflicts)}`)
+  }
+  const js = read('app.js')
+  assert.match(js, /maxlength="\$\{DECISION_TEXT_MAX_LENGTH\}"/)
+  assert.match(js, /maxlength="\$\{DECISION_TEXT_MAX_LENGTH\}"/)
+  assert.match(js, /dec\.batchError = '部分拍板项状态已变化，请刷新待确认后重试'/)
+  assert.match(js, /dec\.batchErrorRefresh = true/)
+  assert.match(js, /decision-banner is-error" role="alert" data-role="decision-batch-conflict"/)
+  assert.match(js, /data-role="decision-closed-banner"/)
+  assert.match(js, /data-role="decision-stale-notice"/)
+  assert.match(js, /data-role="decision-text-count"/)
+  assert.match(js, /if \(decisionDetailClosed\(detail\)\) \{\s*showToast\('该会话已关闭，仅支持查看历史'\)/)
+  // Batched timeouts redraw immediately at the 32s threshold (dedicated timer + partial redraw).
+  assert.match(js, /dec\.timeoutTimer = setTimeout\(\(\) => \{[\s\S]*?void tick\(\)/)
+  assert.match(js, /if \(timedOutChanged && isCurrentView\(\)\) renderDecisionZone\(\)/)
+  assert.match(js, /const nextAt = Math\.min\(\.\.\.pending\.map\(\(entry\) => entry\.sentAt \+ DECISION_WAIT_TIMEOUT_MS\)\)/)
+})
+
+test('R2 P1-1: waiting card whose version/question/options change releases its wait lock, keeps stale+draft, and can reset/resubmit on new version', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  const items = (v142: number, o142: string[], v143: number, o143: string[]) => [
+    r2Item(142, v142, o142),
+    r2Item(143, v143, o143),
+  ]
+  api.applyDecisionData(detail, r2DecisionData(items(1, ['A', 'B'], 1, ['X', 'Y'])), { replace: true })
+  const dec = detail.decision
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 1,
+    sentAt: Date.now() - 40000, timedOut: true,
+  }
+  dec.waitingByKey['item:143'] = {
+    key: 'item:143', kind: 'item', itemNumber: 143, itemVersion: 1,
+    sentAt: Date.now(), timedOut: false,
+  }
+  dec.textByQuestion['item:142:0'] = '自由文本草稿'
+  api.startDecisionWait('chat-r2', detail)
+  assert.ok(dec.pollTimer, 'poll timer active for the remaining fresh wait')
+
+  // Only item:142 changes: release its timed-out waiting lock, leave item:143 waiting.
+  api.applyDecisionData(detail, r2DecisionData(items(2, ['C', 'D'], 1, ['X', 'Y'])), { replace: true })
+  assert.equal(dec.waitingByKey['item:142'], undefined, 'stale waiting lock released')
+  assert.ok(dec.staleForms['item:142'], 'stale notice kept')
+  assert.equal(dec.textByQuestion['item:142:0'], '自由文本草稿', 'free-text draft kept')
+  assert.deepEqual(dec.selections['item:142:0'], [], 'old option indexes cleared')
+  assert.ok(dec.waitingByKey['item:143'], 'other waiting card preserved')
+  assert.ok(dec.pollTimer, 'poll stays alive while another card still waits')
+
+  // Last waiting card also changes: its lock releases and all waiting timers are cleaned.
+  api.applyDecisionData(detail, r2DecisionData(items(2, ['C', 'D'], 2, ['Y', 'X'])), { replace: true })
+  assert.equal(dec.waitingByKey['item:143'], undefined)
+  assert.ok(dec.staleForms['item:143'])
+  assert.equal(dec.pollTimer, null, 'poll timer cleared when no wait remains')
+  assert.equal(dec.timeoutTimer, null, 'timeout timer cleaned when no wait remains')
+
+  // Reset stale clears the old draft, then selecting a new option allows submitting the new version.
+  api.handleClick({ target: api.makeActionEl({ action: 'reset-stale-form', formKey: 'item:142' }) })
+  assert.equal(dec.staleForms['item:142'], undefined)
+  assert.equal(dec.textByQuestion['item:142:0'], undefined)
+  api.selectOption('item:142', 0, 1, false)
+  assert.deepEqual(dec.selections['item:142:0'], [1])
+  assert.equal(dec.staleForms['item:142'], undefined)
+  const plan = api.decisionSubmitPlanModel(api.decisionFormsModel(dec.data), dec.selections, dec.textByQuestion)
+  const entry = plan.entries.find((item: any) => item.itemNumber === 142)
+  assert.equal(entry.itemVersion, 2, 'resubmits against the new item version')
+  assert.deepEqual(entry.answers[0].optionIndexes, [1])
+})
+
+test('R2 P1-2: returning detail GET failure resumes waiting poll+timeout and shows retry above cached cards without losing drafts', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(2), { replace: true })
+  const dec = detail.decision
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 2,
+    sentAt: Date.now() - 1000, timedOut: false,
+  }
+  dec.textByQuestion['item:142:0'] = '保留草稿'
+
+  runtime.fetchHandlers.push(runtime.jsonResponse({ error: 'internal', message: '服务暂不可用' }, 500))
+  await api.loadDecision()
+  assert.equal(dec.error, '服务暂不可用')
+  const html = runtime.document.getElementById('decision-zone').innerHTML
+  assert.match(html, /data-role="decision-load-error"/, 'cached data must not hide load error')
+  assert.match(html, /data-action="refresh-decision"/, 'cached data must not hide retry entry')
+  assert.match(html, /重试/)
+  assert.ok(dec.data && dec.data.items.length > 0, 'cached cards stay visible')
+  assert.equal(dec.textByQuestion['item:142:0'], '保留草稿', 'draft preserved on failure')
+  assert.ok(dec.waitingByKey['item:142'], 'waiting lock preserved on failure')
+  assert.ok(dec.pollTimer, 'poll timer restored after failed GET')
+  assert.ok(dec.timeoutTimer, 'timeout timer restored after failed GET')
+
+  // Same-session success path also resumes waiting polling.
+  api.stopDecisionPollForDecision(dec)
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 2,
+    sentAt: Date.now(), timedOut: false,
+  }
+  runtime.fetchHandlers.push(runtime.jsonResponse(r2SingleDecision(2)))
+  await api.loadDecision()
+  assert.equal(dec.error, null)
+  assert.ok(dec.pollTimer, 'poll timer restored after successful GET')
+  assert.ok(dec.timeoutTimer, 'timeout timer restored after successful GET')
+  api.stopDecisionPollForDecision(dec)
+})
+
+test('R2 P1-3: last waiting settlement applies immediately and survives a slow snapshot and stale next tick', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(2), { replace: true })
+  const dec = detail.decision
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 2,
+    sentAt: Date.now(), timedOut: false,
+  }
+  api.startDecisionWait('chat-r2', detail)
+  assert.ok(dec.pollTimer)
+  const intervalEntry = runtime.timers.get(dec.pollTimer)
+  assert.ok(intervalEntry && intervalEntry.type === 'interval')
+
+  const decisionDeferred = runtime.deferred()
+  const snapshotDeferred = runtime.deferred()
+  runtime.fetchHandlers.push((url: string) => {
+    if (url.includes('/api/snapshot')) return snapshotDeferred.promise
+    if (url.includes('/messages')) return runtime.jsonResponse({ chatId: 'chat-r2', closed: false, entries: [] })
+    if (url.includes('/decision')) return decisionDeferred.promise
+    throw new Error(`unexpected ${url}`)
+  })
+  intervalEntry.fn()
+  await r2Flush()
+  decisionDeferred.resolve(
+    runtime.jsonResponse(
+      r2DecisionData([{ number: 142, title: '待确认项 142', status: 'in_progress', version: 3, question: null }]),
+    ),
+  )
+  await r2Flush()
+  await r2Flush()
+
+  // Settlement is committed and repainted before the slow snapshot returns.
+  assert.equal(dec.waitingByKey['item:142'], undefined)
+  assert.ok(dec.settledKeys['item:142'], 'settled item recorded')
+  assert.equal(dec.confirmedMessage, '编排 Bot 已确认同步，任务已推进')
+  assert.equal(api.decisionFormsModel(dec.data).length, 0, 'settled card removed immediately')
+  assert.equal(dec.pollTimer, null, 'poll timers cleaned after last settlement')
+  assert.equal(dec.timeoutTimer, null)
+  assert.equal(api.state.refreshing, true, 'snapshot refresh is still in flight independently')
+
+  // A racing next tick from the old interval must not discard the applied settlement.
+  intervalEntry.fn()
+  await r2Flush()
+  snapshotDeferred.resolve(runtime.jsonResponse({ cards: [r2Card], todos: [] }))
+  await r2Flush()
+  await r2Flush()
+  assert.equal(api.decisionFormsModel(dec.data).length, 0, 'slow snapshot did not roll back settlement')
+  assert.ok(dec.settledKeys['item:142'])
+})
+
+test('R2 P1-4: late v1 item refresh and source-quote responses cannot roll back v3 or new selections after leave/return', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(1, ['A', 'B']), { replace: true })
+  const dec = detail.decision
+  const oldRefresh = runtime.deferred()
+  runtime.fetchHandlers.push(oldRefresh.promise)
+  const oldRefreshPromise = api.refreshDecisionItem('item:142', {})
+  await r2Flush()
+  assert.equal(dec.refreshingItemKey, 'item:142')
+
+  // Leave to chat and return to the same session; new detail shares the cached decision state.
+  const returnedDetail = api.createDetailState(r2Card)
+  api.state.detail = returnedDetail
+  runtime.fetchHandlers.push(runtime.jsonResponse(r2SingleDecision(3, ['C', 'D'])))
+  await api.loadDecision()
+  assert.equal(returnedDetail.decision, dec, 'same session state restored by chatId')
+  api.selectOption('item:142', 0, 1, false)
+  assert.deepEqual(dec.selections['item:142:0'], [1])
+
+  oldRefresh.resolve(runtime.jsonResponse(r2SingleDecision(1, ['A', 'B'])))
+  await oldRefreshPromise
+  await r2Flush()
+  assert.equal(dec.data.items[0].version, 3, 'late v1 response discarded')
+  assert.deepEqual(dec.selections['item:142:0'], [1], 'new v3 selection survives')
+  assert.equal(Object.keys(dec.staleForms || {}).length, 0)
+  assert.equal(dec.refreshingItemKey, null)
+
+  // Even when a response is current-sequenced, an older itemVersion must be rejected.
+  runtime.fetchHandlers.push(runtime.jsonResponse(r2SingleDecision(1, ['A', 'B'])))
+  await api.refreshDecisionItem('item:142', {})
+  assert.equal(dec.data.items[0].version, 3)
+  assert.deepEqual(dec.selections['item:142:0'], [1])
+  assert.equal(Object.keys(dec.staleForms || {}).length, 0)
+
+  // needs-you-context stale response after view switch must not populate the returned detail or leave loading stuck.
+  const sourceDeferred = runtime.deferred()
+  runtime.fetchHandlers.push(sourceDeferred.promise)
+  const sourcePromise = api.viewSourceQuote('item:142')
+  await r2Flush()
+  assert.equal(returnedDetail.needsContext.sourceLoadingKey, 'item:142')
+  const secondReturn = api.createDetailState(r2Card)
+  api.state.detail = secondReturn
+  api.clearDecisionTransientLoading(returnedDetail)
+  assert.equal(returnedDetail.needsContext.sourceLoadingKey, null, 'cross-view loading flag cleared')
+  sourceDeferred.resolve(runtime.jsonResponse({ closed: true, context: { entries: [{ role: 'user', text: '旧来源' }] } }))
+  await sourcePromise
+  await r2Flush()
+  assert.equal(secondReturn.needsContext.sourceData['item:142'], undefined, 'stale source quote discarded')
+})
+
+test('R2 P2: closed source fallback, transient flags cleanup, bounded session eviction and mock batch merge', async () => {
+  const api = pureApi()
+  assert.equal(api.resolveDetailClosedModel(null, null, null, true), true)
+  assert.equal(api.resolveDetailClosedModel({ closed: false }, null, null, true), false)
+  assert.equal(api.resolveDetailClosedModel(null, null, null), false)
+  assert.equal(api.DECISION_SESSION_LIMIT > 0, true)
+
+  const v3 = api.decisionFormsModel(r2SingleDecision(3))
+  const v1 = api.decisionFormsModel(r2SingleDecision(1))
+  assert.equal(api.decisionDataVersionRegressedModel({ [v3[0].key]: 3 }, { items: [r2Item(142, 1, ['A'])] }), true)
+  assert.equal(api.decisionDataVersionRegressedModel({ [v3[0].key]: 3 }, { items: [r2Item(142, 3, ['A'])] }), false)
+  assert.equal(api.decisionSessionEvictableModel({
+    decision: {
+      selections: { 'item:142:0': [1] }, textByQuestion: {}, waitingByKey: {}, conflicts: {}, staleForms: {},
+      draftKeys: new Set(), submitting: false, activeSubmit: null, refreshingItemKey: null, refreshingRequestSeq: 0,
+      pollTimer: null, timeoutTimer: null,
+    },
+    needsContext: { sourceLoadingKey: null },
+  }), true)
+  assert.equal(api.decisionSessionEvictableModel({
+    decision: {
+      selections: { 'item:142:0': [] }, textByQuestion: {}, waitingByKey: { 'item:142': {} }, conflicts: {}, staleForms: {},
+      draftKeys: new Set(), submitting: false, activeSubmit: null, refreshingItemKey: null, refreshingRequestSeq: 0,
+      pollTimer: null, timeoutTimer: null,
+    },
+    needsContext: { sourceLoadingKey: null },
+  }), false, 'waiting sessions are protected from eviction')
+  assert.equal(api.decisionSessionEvictableModel({
+    decision: {
+      selections: { 'item:142:0': [] }, textByQuestion: {}, waitingByKey: {}, conflicts: {}, staleForms: {},
+      draftKeys: new Set(['item:142:0']), submitting: false, activeSubmit: null, refreshingItemKey: null, refreshingRequestSeq: 0,
+      pollTimer: null, timeoutTimer: null,
+    },
+    needsContext: { sourceLoadingKey: null },
+  }), false, 'draft sessions are protected from eviction')
+  assert.equal(v3.length > 0 && v1.length > 0, true)
+
+  const runtime = appRuntime()
+  const detail = r2Setup(runtime)
+  const dec = detail.decision
+  runtime.api.applyDecisionData(detail, { chatId: 'chat-r2', closed: undefined, items: [], storedDecisions: [] }, { replace: true })
+  detail.needsContext.sourceData['item:142'] = { closed: true }
+  assert.equal(runtime.api.decisionDetailClosed(detail), true, 'source quote closed fallback is wired')
+  detail.needsContext.sourceLoadingKey = 'item:142'
+  dec.refreshingItemKey = 'item:142'
+  runtime.api.clearDecisionTransientLoading(detail)
+  assert.equal(detail.needsContext.sourceLoadingKey, null)
+  assert.equal(dec.refreshingItemKey, null)
+
+  for (let i = 0; i < api.DECISION_SESSION_LIMIT + 10; i += 1) {
+    runtime.api.getDecisionSession({ orchestratorChatId: `chat-extra-${i}` })
+  }
+  assert.ok(
+    runtime.api.state.decisionSessions.size <= api.DECISION_SESSION_LIMIT,
+    'decisionSessions is bounded and evicts idle oldest entries',
+  )
+
+  const mock = readFileSync(new URL('../../../sources/task-flow/preview/mobile-mock.js', import.meta.url), 'utf8')
+  assert.match(mock, /function mergePendingDecisionEntries\(existingEntries, nextEntries\)/)
+  assert.match(mock, /const pendingEntries = existing \? mergePendingDecisionEntries\(existing\.entries, normalized\) : normalized/)
+  assert.match(mock, /entries: pendingEntries/)
+  assert.match(mock, /existing && existing\.timeout/)
+})
+
+test('R3 P1-1: late v1 POST success after v2 stale never relocks waiting or clears v2 selection/draft', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(1, ['A', 'B']), { replace: true })
+  const dec = detail.decision
+  api.selectOption('item:142', 0, 1, false)
+  const postDeferred = runtime.deferred()
+  runtime.fetchHandlers.push(postDeferred.promise)
+  const submitPromise = api.submitDecision({})
+  await r2Flush()
+  assert.equal(dec.submitting, true)
+
+  // Returning detail page gets v2 while the old v1 POST is still in flight.
+  runtime.fetchHandlers.push(runtime.jsonResponse(r2SingleDecision(2, ['C', 'D'])))
+  await api.loadDecision()
+  assert.ok(dec.staleForms['item:142'], 'v2 marks the card stale')
+  assert.equal(dec.waitingByKey['item:142'], undefined)
+
+  // The user has a v2 selection and new draft before the late v1 response settles.
+  dec.selections['item:142:0'] = [1]
+  dec.textByQuestion['item:142:0'] = 'v2 新草稿'
+  postDeferred.resolve(runtime.jsonResponse({ ok: true, sent: 1, sentAt: Date.now(), requestId: 'req-late-v1' }))
+  await submitPromise
+  await r2Flush()
+
+  assert.equal(dec.waitingByKey['item:142'], undefined, 'late v1 POST must not add a waiting lock')
+  assert.ok(dec.staleForms['item:142'], 'v2 stale notice remains intact')
+  assert.deepEqual(dec.selections['item:142:0'], [1], 'v2 selection preserved')
+  assert.equal(dec.textByQuestion['item:142:0'], 'v2 新草稿', 'v2 draft preserved')
+  assert.equal(dec.pollTimer, null, 'no meaningless wait poll started for mismatched entries')
+  assert.equal(dec.timeoutTimer, null)
+})
+
+test('R3 P1-2: return GET superseded by failed item refresh still restores pollTimer and timeoutTimer idempotently', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(2), { replace: true })
+  const dec = detail.decision
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 2,
+    sentAt: Date.now(), timedOut: false,
+  }
+  const returnDeferred = runtime.deferred()
+  let decisionCalls = 0
+  runtime.fetchHandlers.push((url: string) => {
+    if (url.includes('/decision')) {
+      decisionCalls += 1
+      if (decisionCalls === 1) return returnDeferred.promise
+      return runtime.jsonResponse({ error: 'internal', message: '刷新失败' }, 500)
+    }
+    if (url.includes('/messages')) return runtime.jsonResponse({ chatId: 'chat-r2', closed: false, entries: [] })
+    if (url.includes('/api/snapshot')) return runtime.jsonResponse({ cards: [r2Card], todos: [] })
+    throw new Error(`unexpected ${url}`)
+  })
+  const returnPromise = api.loadDecision()
+  await r2Flush()
+  const refreshPromise = api.refreshDecisionItem('item:142', { clearConflict: false, sourceRefresh: true })
+  await refreshPromise
+  assert.ok(dec.pollTimer, 'poll timer restored after failed item refresh superseded return GET')
+  assert.ok(dec.timeoutTimer, 'timeout timer restored after failed item refresh superseded return GET')
+
+  returnDeferred.resolve(runtime.jsonResponse(r2SingleDecision(2)))
+  await returnPromise
+  await r2Flush()
+  assert.ok(dec.pollTimer)
+  assert.ok(dec.timeoutTimer)
+  const intervals = Array.from(runtime.timers.values()).filter((entry) => entry.type === 'interval')
+  const waitTimeouts = Array.from(runtime.timers.values()).filter(
+    (entry) => entry.type === 'timeout' && entry.delay > 30000,
+  )
+  assert.equal(intervals.length, 1, 'no duplicate poll interval')
+  assert.equal(waitTimeouts.length, 1, 'no duplicate timeout timer')
+  api.stopDecisionPollForDecision(dec)
+})
+
+test('R3 P1-3: settledKeys is version+fingerprint bound; v2 lag filtered but v3 reopen renders as open card', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(2, ['A', 'B']), { replace: true })
+  const dec = detail.decision
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 2,
+    sentAt: Date.now(), timedOut: false,
+  }
+  api.startDecisionWait('chat-r2', detail)
+  const intervalEntry = runtime.timers.get(dec.pollTimer)
+  assert.ok(intervalEntry && intervalEntry.type === 'interval')
+  const decisionDeferred = runtime.deferred()
+  runtime.fetchHandlers.push((url: string) => {
+    if (url.includes('/decision')) return decisionDeferred.promise
+    if (url.includes('/messages')) return runtime.jsonResponse({ chatId: 'chat-r2', closed: false, entries: [] })
+    if (url.includes('/api/snapshot')) return runtime.jsonResponse({ cards: [r2Card], todos: [] })
+    throw new Error(`unexpected ${url}`)
+  })
+  intervalEntry.fn()
+  await r2Flush()
+  decisionDeferred.resolve(
+    runtime.jsonResponse(
+      r2DecisionData([{ number: 142, title: '待确认项 142', status: 'in_progress', version: 3, question: null }]),
+    ),
+  )
+  await r2Flush()
+  await r2Flush()
+  const settled = dec.settledKeys['item:142']
+  assert.ok(settled && typeof settled === 'object' && settled.version === 2 && typeof settled.fingerprint === 'string' && settled.fingerprint.length > 0)
+  assert.equal(api.decisionFormsModel(dec.data).length, 0)
+
+  // Lagging v2 snapshot with matching fingerprint/version remains filtered.
+  api.applyDecisionData(detail, r2SingleDecision(2, ['A', 'B']), { replace: true })
+  assert.equal(api.decisionFormsModel(dec.data).length, 0, 'same v2 lag snapshot filtered')
+  assert.ok(dec.settledKeys['item:142'], 'settled record kept for further lag snapshots')
+
+  // Same itemNumber reopened as v3 with new fingerprint must clear record and render normally.
+  api.applyDecisionData(detail, r2DecisionData([r2Item(142, 3, ['新A', '新B'])]), { replace: true })
+  const reopened = api.decisionFormsModel(dec.data)
+  assert.equal(reopened.length, 1, 'v3 reopen renders as open card')
+  assert.equal(reopened[0].key, 'item:142')
+  assert.equal(reopened[0].itemVersion, 3)
+  assert.equal(dec.settledKeys['item:142'], undefined, 'old settled record cleared on reopen')
+  assert.equal(dec.staleForms['item:142'], undefined, 'reopened v3 is not marked stale from old baseline')
+
+  // Pure reconcile also clears on same-version different-fingerprint reopen.
+  const apiPure = pureApi()
+  const priorForms = apiPure.decisionFormsModel(r2SingleDecision(2, ['A', 'B']))
+  const record = { 'item:142': { version: 2, fingerprint: apiPure.decisionFormFingerprint(priorForms[0]) } }
+  const changedForms = apiPure.decisionFormsModel(r2SingleDecision(2, ['B', 'A']))
+  const result = apiPure.reconcileSettledDecisionKeysModel(record, changedForms)
+  assert.deepEqual(result.dropKeys, [])
+  assert.deepEqual(result.clearedKeys, ['item:142'])
+})
+
+test('R3 P1-4: earlier full GET returning after poll cannot delete poll-introduced B card or user selection', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(1, ['A', 'B']), { replace: true })
+  const dec = detail.decision
+  const fullDeferred = runtime.deferred()
+  const pollDeferred = runtime.deferred()
+  let decisionCalls = 0
+  runtime.fetchHandlers.push((url: string) => {
+    if (url.includes('/decision')) {
+      decisionCalls += 1
+      if (decisionCalls === 1) return fullDeferred.promise
+      if (decisionCalls === 2) return pollDeferred.promise
+      return runtime.jsonResponse(r2SingleDecision(1))
+    }
+    if (url.includes('/messages')) return runtime.jsonResponse({ chatId: 'chat-r2', closed: false, entries: [] })
+    if (url.includes('/api/snapshot')) return runtime.jsonResponse({ cards: [r2Card], todos: [] })
+    throw new Error(`unexpected ${url}`)
+  })
+
+  const fullLoadPromise = api.loadDecision()
+  await r2Flush()
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142', kind: 'item', itemNumber: 142, itemVersion: 1,
+    sentAt: Date.now(), timedOut: false,
+  }
+  api.startDecisionWait('chat-r2', detail)
+  const intervalEntry = runtime.timers.get(dec.pollTimer)
+  assert.ok(intervalEntry && intervalEntry.type === 'interval')
+  intervalEntry.fn()
+  await r2Flush()
+
+  pollDeferred.resolve(
+    runtime.jsonResponse(r2DecisionData([r2Item(142, 1, ['A', 'B']), r2Item(143, 1, ['X', 'Y'])])),
+  )
+  await r2Flush()
+  await r2Flush()
+  assert.ok(api.decisionFormsModel(dec.data).some((form: any) => form.key === 'item:143'), 'poll introduced B card')
+  api.selectOption('item:143', 0, 1, false)
+  assert.deepEqual(dec.selections['item:143:0'], [1])
+
+  fullDeferred.resolve(runtime.jsonResponse(r2SingleDecision(1, ['A', 'B'])))
+  await fullLoadPromise
+  await r2Flush()
+  assert.ok(api.decisionFormsModel(dec.data).some((form: any) => form.key === 'item:143'), 'late full GET must not delete B card')
+  assert.deepEqual(dec.selections['item:143:0'], [1], 'user selection on B card preserved')
+  api.stopDecisionPollForDecision(dec)
+})
+
+test('R3 P1-5: same-view source binding change clears cache and rejects late old source response', async () => {
+  const pure = pureApi()
+  const oldItem = {
+    ...r2Item(142, 1, ['A', 'B']),
+    decisionId: 'dec-old',
+    downstreamChatId: 'chat-old',
+    downstreamBotName: 'Bot Old',
+  }
+  const baseKey = pure.sourceBindingKey(oldItem)
+  assert.notEqual(pure.sourceBindingKey({ ...oldItem, decisionId: 'dec-new' }), baseKey)
+  assert.notEqual(pure.sourceBindingKey({ ...oldItem, downstreamChatId: 'chat-new' }), baseKey)
+  assert.notEqual(pure.sourceBindingKey({ ...oldItem, downstreamBotName: 'Bot New' }), baseKey)
+
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2DecisionData([oldItem]), { replace: true })
+  const sourceDeferred = runtime.deferred()
+  runtime.fetchHandlers.push(sourceDeferred.promise)
+  const sourcePromise = api.viewSourceQuote('item:142')
+  await r2Flush()
+  assert.equal(detail.needsContext.sourceLoadingKey, 'item:142')
+  assert.equal(detail.needsContext.sourceOpenKey, 'item:142')
+
+  const newItem = { ...oldItem, downstreamChatId: 'chat-new', downstreamBotName: 'Bot New' }
+  api.applyDecisionData(detail, r2DecisionData([newItem]), { replace: true })
+  assert.equal(detail.needsContext.sourceLoadingKey, null, 'loading cleared on binding change')
+  assert.equal(detail.needsContext.sourceData['item:142'], undefined, 'cached old source cleared')
+  assert.equal(detail.needsContext.sourceOpenKey, null, 'old source panel closed')
+  assert.ok((Number(detail.needsContext.sourceSeqByKey['item:142']) || 0) >= 1, 'per-card sourceSeq incremented')
+
+  sourceDeferred.resolve(
+    runtime.jsonResponse({
+      closed: false,
+      downstreamBotName: 'Bot Old',
+      explanation: { entries: [{ markdown: '旧 Bot 的原话内容' }], sourceBotName: 'Bot Old' },
+    }),
+  )
+  await sourcePromise
+  await r2Flush()
+  assert.equal(detail.needsContext.sourceData['item:142'], undefined, 'late old source response discarded')
+  assert.equal(detail.needsContext.sourceError, null)
+  assert.doesNotMatch(runtime.document.getElementById('needs-context-zone').innerHTML, /旧 Bot 的原话内容|Bot Old/)
+})
+
+test('R4 P1-5: real poll tick detects A source binding change while B waits, clears old cache and discards late old quote', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  const oldA = {
+    ...r2Item(142, 1, ['A', 'B']),
+    decisionId: 'dec-a',
+    downstreamChatId: 'chat-a-old',
+    downstreamBotName: 'Bot A Old',
+  }
+  const waitingB = r2Item(143, 1, ['X', 'Y'])
+  api.applyDecisionData(detail, r2DecisionData([oldA, waitingB]), { replace: true })
+  const dec = detail.decision
+  const nc = detail.needsContext
+
+  // Cache an old quote for A first.
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({
+      closed: false,
+      downstreamBotName: 'Bot A Old',
+      explanation: { entries: [{ markdown: '旧绑定的缓存原话' }], sourceBotName: 'Bot A Old' },
+    }),
+  )
+  await api.viewSourceQuote('item:142')
+  await r2Flush()
+  assert.ok(nc.sourceData['item:142'], 'old source quote cached')
+  await api.viewSourceQuote('item:142') // close panel, keep the old cache
+  assert.equal(nc.sourceOpenKey, null)
+  const seqBeforePoll = Number(nc.sourceSeqByKey['item:142']) || 0
+
+  // Start another old-binding quote request that will return late.
+  const lateOldDeferred = runtime.deferred()
+  runtime.fetchHandlers.push(lateOldDeferred.promise)
+  const lateOldPromise = api.viewSourceQuote('item:142')
+  await r2Flush()
+  assert.equal(nc.sourceLoadingKey, 'item:142')
+
+  // B is waiting, so poll ticks while A only changes downstream binding on the same version.
+  dec.waitingByKey['item:143'] = {
+    key: 'item:143', kind: 'item', itemNumber: 143, itemVersion: 1,
+    sentAt: Date.now(), timedOut: false,
+  }
+  api.startDecisionWait('chat-r2', detail)
+  const intervalEntry = runtime.timers.get(dec.pollTimer)
+  assert.ok(intervalEntry && intervalEntry.type === 'interval')
+  const pollDeferred = runtime.deferred()
+  const newA = { ...oldA, downstreamChatId: 'chat-a-new', downstreamBotName: 'Bot A New' }
+  runtime.fetchHandlers.push((url: string) => {
+    if (url.includes('/decision')) return pollDeferred.promise
+    if (url.includes('/needs-you-context')) {
+      return runtime.jsonResponse({
+        closed: false,
+        downstreamBotName: 'Bot A New',
+        explanation: { entries: [{ markdown: '新绑定的原话内容' }], sourceBotName: 'Bot A New' },
+      })
+    }
+    if (url.includes('/messages')) return runtime.jsonResponse({ chatId: 'chat-r2', closed: false, entries: [] })
+    if (url.includes('/api/snapshot')) return runtime.jsonResponse({ cards: [r2Card], todos: [] })
+    throw new Error(`unexpected ${url}`)
+  })
+  intervalEntry.fn()
+  await r2Flush()
+  pollDeferred.resolve(runtime.jsonResponse(r2DecisionData([newA, waitingB])))
+  await r2Flush()
+  await r2Flush()
+
+  assert.ok(
+    (Number(nc.sourceSeqByKey['item:142']) || 0) > seqBeforePoll,
+    'poll tick increments per-card sourceSeq on binding change',
+  )
+  assert.equal(nc.sourceData['item:142'], undefined, 'poll tick clears old quote cache')
+  assert.equal(nc.sourceLoadingKey, null, 'poll tick clears old loading flag')
+  assert.equal(nc.sourceOpenKey, null, 'poll tick closes stale source panel')
+  const currentA = api.decisionFormsModel(dec.data).find((form: any) => form.key === 'item:142')
+  assert.equal(currentA.downstreamChatId, 'chat-a-new')
+  assert.equal(currentA.downstreamBotName, 'Bot A New')
+  assert.doesNotMatch(runtime.document.getElementById('needs-context-zone').innerHTML, /旧绑定的缓存原话|Bot A Old/)
+
+  // Late old-binding response must be discarded without restoring old cache.
+  lateOldDeferred.resolve(
+    runtime.jsonResponse({
+      closed: false,
+      downstreamBotName: 'Bot A Old',
+      explanation: { entries: [{ markdown: '迟到的旧绑定原话' }], sourceBotName: 'Bot A Old' },
+    }),
+  )
+  await lateOldPromise
+  await r2Flush()
+  assert.equal(nc.sourceData['item:142'], undefined, 'late old quote discarded after poll tick binding change')
+  assert.doesNotMatch(runtime.document.getElementById('needs-context-zone').innerHTML, /迟到的旧绑定原话|Bot A Old/)
+
+  // New binding is effective for subsequent quote queries.
+  await api.viewSourceQuote('item:142')
+  await r2Flush()
+  assert.equal(nc.sourceData['item:142'].explanation.entries[0].markdown, '新绑定的原话内容')
+  assert.match(runtime.document.getElementById('needs-context-zone').innerHTML, /新绑定的原话内容/)
+  assert.match(runtime.document.getElementById('needs-context-zone').innerHTML, /Bot A New/)
+  api.stopDecisionPollForDecision(dec)
 })

@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" name="viewport"/>
+<title>待确认 - Orca Task Flow v0.14.0</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-fixed-variant": "#454747",
+            "inverse-primary": "#5d5f5f",
+            "surface-variant": "#353534",
+            "tertiary-container": "#d4e3ff",
+            "on-surface-variant": "#c4c7c8",
+            "on-secondary-container": "#b7b5b4",
+            "surface-container-highest": "#353534",
+            "surface": "#131313",
+            "error-container": "#93000a",
+            "primary-fixed": "#e2e2e2",
+            "surface-container-high": "#2a2a2a",
+            "tertiary": "#ffffff",
+            "on-secondary-fixed-variant": "#474746",
+            "on-tertiary": "#00315d",
+            "secondary-fixed-dim": "#c8c6c5",
+            "outline-variant": "#444748",
+            "primary-fixed-dim": "#c6c6c6",
+            "on-tertiary-fixed-variant": "#004883",
+            "secondary-fixed": "#e4e2e1",
+            "on-secondary": "#303030",
+            "secondary-container": "#474746",
+            "outline": "#8e9192",
+            "background": "#131313",
+            "on-primary": "#2f3131",
+            "on-error": "#690005",
+            "surface-container": "#201f1f",
+            "on-error-container": "#ffdad6",
+            "on-secondary-fixed": "#1b1c1c",
+            "primary": "#ffffff",
+            "surface-container-low": "#1c1b1b",
+            "on-tertiary-fixed": "#001c39",
+            "surface-container-lowest": "#0e0e0e",
+            "inverse-on-surface": "#313030",
+            "error": "#ffb4ab",
+            "surface-bright": "#3a3939",
+            "on-primary-container": "#636465",
+            "surface-dim": "#131313",
+            "tertiary-fixed": "#d4e3ff",
+            "primary-container": "#e2e2e2",
+            "on-background": "#e5e2e1",
+            "on-primary-fixed": "#1a1c1c",
+            "inverse-surface": "#e5e2e1",
+            "surface-tint": "#c6c6c6",
+            "tertiary-fixed-dim": "#a4c9ff",
+            "on-tertiary-container": "#0066b6",
+            "secondary": "#c8c6c5",
+            "on-surface": "#e5e2e1"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-md": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "margin": "1.5rem",
+            "gutter": "1rem",
+            "space-lg": "1.5rem",
+            "space-xl": "2rem"
+          },
+          "fontFamily": {
+            "body-md": ["Geist", "Inter", "sans-serif"],
+            "label-md": ["Geist", "Inter", "sans-serif"],
+            "body-lg": ["Geist", "Inter", "sans-serif"],
+            "headline-lg": ["Geist", "Inter", "sans-serif"],
+            "body-sm": ["Geist", "Inter", "sans-serif"],
+            "mono-md": ["JetBrains Mono", "monospace"],
+            "headline-md": ["Geist", "Inter", "sans-serif"],
+            "label-lg": ["Geist", "Inter", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "headline-sm": ["Geist", "Inter", "sans-serif"]
+          },
+          "fontSize": {
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["15px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "-0.01em", "fontWeight": "400" }],
+            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "mono-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["16px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    html, body {
+      overflow-x: hidden;
+      -webkit-tap-highlight-color: transparent;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface font-body-md text-body-md antialiased min-h-screen flex justify-center">
+<!-- Mobile 390px Frame -->
+<div class="w-full max-w-[390px] min-h-screen bg-surface-container-lowest flex flex-col relative overflow-x-hidden">
+<!-- 1. Sticky Mobile Header -->
+<header class="sticky top-0 z-50 flex justify-between items-center w-full px-3 py-2.5 bg-surface-container-low dark:bg-surface-container border-b border-outline-variant">
+<div class="flex items-center gap-2 min-w-0">
+<button aria-label="返回" class="w-8 h-8 -ml-1 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[20px]">chevron_left</span>
+</button>
+<h1 class="text-headline-sm font-headline-sm text-on-surface font-bold tracking-tight truncate">待确认</h1>
+<span class="inline-flex items-center justify-center px-1.5 py-0.5 rounded-full bg-surface-container-high text-on-surface font-mono-sm text-mono-sm border border-outline-variant">3</span>
+<span class="text-label-md font-label-md text-on-surface-variant ml-0.5 whitespace-nowrap" id="header-progress">已填 2/3</span>
+</div>
+<button class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface text-label-md font-label-md active:scale-95 transition-all duration-150 shrink-0" type="button">
+<span>去原对话</span>
+<span class="material-symbols-outlined text-[15px]">arrow_outward</span>
+</button>
+</header>
+<!-- 2. Vertical Scrollable List -->
+<main class="flex-1 px-3 py-3 flex flex-col gap-3 pb-28">
+<!-- Card 1: Selected recommended option -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg p-3.5 flex flex-col gap-2.5" data-card="1">
+<!-- Top row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0 flex-wrap">
+<span class="text-label-md font-label-md text-on-surface-variant truncate">产品经理 发起 · 小秘书转呈</span>
+<a class="text-label-md font-label-md text-tertiary-fixed-dim hover:underline shrink-0" href="#source-1">查看来源原话</a>
+</div>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full text-label-md font-label-md bg-tertiary-fixed/15 text-primary-fixed border border-outline-variant shrink-0" data-status-pill="1" style="color: #4ade80; background-color: rgba(74, 222, 128, 0.12); border: 1px solid rgba(74, 222, 128, 0.32);">已选推荐</span>
+</div>
+<!-- Context summary -->
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+          新版工作台导出的报表列顺序调整，需确认默认排序是否对所有既有视图生效。
+        </p>
+<!-- Question -->
+<h2 class="text-body-md font-body-md font-semibold text-on-surface leading-snug">
+          是否将「按更新时间倒序」设为所有视图的默认排序？
+        </h2>
+<!-- 2 touch-friendly single-select option rows -->
+<div aria-label="默认排序选项" class="flex flex-col gap-2 mt-0.5" role="radiogroup">
+<button class="option-row w-full min-h-[42px] px-3 py-2 rounded-lg border border-tertiary-fixed-dim bg-on-tertiary-fixed/60 flex items-center justify-between gap-2 text-left transition-all duration-150 active:scale-[0.99]" data-option="1-1" data-selected="true" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="radio-dot w-4 h-4 rounded-full border border-tertiary-fixed-dim bg-tertiary-fixed-dim flex items-center justify-center shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed"></span>
+</span>
+<span class="text-body-sm font-body-sm text-on-surface font-medium">是，统一改为按更新时间倒序</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high text-tertiary-fixed-dim text-label-md font-label-md shrink-0">推荐</span>
+</button>
+<button class="option-row w-full min-h-[42px] px-3 py-2 rounded-lg border border-outline-variant bg-surface-container flex items-center justify-between gap-2 text-left hover:bg-surface-container-high transition-all duration-150 active:scale-[0.99]" data-option="1-2" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="radio-dot w-4 h-4 rounded-full border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">仅对新建视图生效，保留旧视图排序</span>
+</div>
+</button>
+</div>
+<p class="text-label-md font-label-md text-outline -mt-0.5">再次点击已选项可取消选择</p>
+<!-- Compact dark textarea -->
+<textarea class="w-full rounded-lg bg-surface-container-lowest border border-outline-variant px-3 py-2 text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-tertiary-fixed-dim focus:ring-0 resize-none transition-colors" data-textarea="1" placeholder="不选预设选项时，可直接输入自定义决定…" rows="2"></textarea>
+</section>
+<!-- Card 2: Pure free-text answer + inline conflict warning -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg p-3.5 flex flex-col gap-2.5" data-card="2">
+<!-- Top row (NO "查看来源原话" link) -->
+<div class="flex items-center justify-between gap-2">
+<span class="text-label-md font-label-md text-on-surface-variant">小秘书</span>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full text-label-md font-label-md bg-on-tertiary-fixed border border-on-tertiary-fixed-variant text-tertiary-fixed-dim shrink-0" data-status-pill="2">
+            自定义回复已就绪
+          </span>
+</div>
+<!-- Context summary -->
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+          自动化巡检发现测试环境缓存策略存在两种兼容写法，需确认本次发布口径。
+        </p>
+<!-- Question -->
+<h2 class="text-body-md font-body-md font-semibold text-on-surface leading-snug">
+          本次 v0.14.0 发布前是否需要同步清理旧版缓存键？
+        </h2>
+<!-- 2 unselected option rows -->
+<div aria-label="缓存键清理选项" class="flex flex-col gap-2 mt-0.5" role="radiogroup">
+<button class="option-row w-full min-h-[42px] px-3 py-2 rounded-lg border border-outline-variant bg-surface-container flex items-center justify-between gap-2 text-left hover:bg-surface-container-high transition-all duration-150 active:scale-[0.99]" data-option="2-1" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="radio-dot w-4 h-4 rounded-full border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">发布脚本自动清理旧键</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high text-tertiary-fixed-dim text-label-md font-label-md shrink-0">推荐</span>
+</button>
+<button class="option-row w-full min-h-[42px] px-3 py-2 rounded-lg border border-outline-variant bg-surface-container flex items-center justify-between gap-2 text-left hover:bg-surface-container-high transition-all duration-150 active:scale-[0.99]" data-option="2-2" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="radio-dot w-4 h-4 rounded-full border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">保留双写过渡一个版本</span>
+</div>
+</button>
+</div>
+<!-- Textarea with active blue ready border -->
+<textarea class="w-full rounded-lg bg-surface-container-lowest border border-tertiary-fixed-dim px-3 py-2 text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-tertiary-fixed-dim focus:ring-0 resize-none transition-colors" data-textarea="2" placeholder="不选预设选项时，可直接输入自定义决定…" rows="2">先保留旧键并加一条启动告警日志，下个小版本确认零命中后再删。</textarea>
+<!-- Compact inline conflict alert directly below textarea -->
+<div class="rounded-lg bg-error-container/30 border border-error/40 px-3 py-2 flex items-center justify-between gap-2" id="conflict-alert">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-error shrink-0">error</span>
+<span class="text-label-md font-label-md text-on-error-container truncate">提交冲突：状态已更新，草稿已保留</span>
+</div>
+<button class="px-2 py-1 rounded bg-error-container/60 hover:bg-error-container text-on-error-container text-label-md font-label-md shrink-0 active:scale-95 transition-all" id="refresh-conflict-btn" style="background-color: transparent; color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4);" type="button">
+            刷新此项
+          </button>
+</div>
+</section>
+<!-- Card 3: Unanswered / Pending -->
+<section class="bg-surface-container-low border border-outline-variant rounded-lg p-3.5 flex flex-col gap-2.5" data-card="3">
+<!-- Top row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0 flex-wrap">
+<span class="text-label-md font-label-md text-on-surface-variant truncate">架构师 发起 · 小秘书转呈</span>
+<a class="text-label-md font-label-md text-tertiary-fixed-dim hover:underline shrink-0" href="#source-3">查看来源原话</a>
+</div>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full text-label-md font-label-md bg-surface-container-high text-on-surface-variant border border-outline-variant shrink-0" data-status-pill="3">
+            待作答
+          </span>
+</div>
+<!-- Context summary -->
+<p class="text-body-sm font-body-sm text-on-surface-variant leading-relaxed">
+          日志归档任务默认保留周期目前为 30 天，磁盘占用接近阈值。
+        </p>
+<!-- Question -->
+<h2 class="text-body-md font-body-md font-semibold text-on-surface leading-snug">
+          是否将本地归档日志保留周期缩短为 14 天？
+        </h2>
+<!-- 2 unselected option rows -->
+<div aria-label="日志保留周期选项" class="flex flex-col gap-2 mt-0.5" role="radiogroup">
+<button class="option-row w-full min-h-[42px] px-3 py-2 rounded-lg border border-outline-variant bg-surface-container flex items-center justify-between gap-2 text-left hover:bg-surface-container-high transition-all duration-150 active:scale-[0.99]" data-option="3-1" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="radio-dot w-4 h-4 rounded-full border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">缩短为 14 天</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-high text-tertiary-fixed-dim text-label-md font-label-md shrink-0">推荐</span>
+</button>
+<button class="option-row w-full min-h-[42px] px-3 py-2 rounded-lg border border-outline-variant bg-surface-container flex items-center justify-between gap-2 text-left hover:bg-surface-container-high transition-all duration-150 active:scale-[0.99]" data-option="3-2" data-selected="false" type="button">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="radio-dot w-4 h-4 rounded-full border border-outline bg-surface-container-lowest flex items-center justify-center shrink-0"></span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">维持 30 天并开启压缩</span>
+</div>
+</button>
+</div>
+<!-- Empty textarea -->
+<textarea class="w-full rounded-lg bg-surface-container-lowest border border-outline-variant px-3 py-2 text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-tertiary-fixed-dim focus:ring-0 resize-none transition-colors" data-textarea="3" placeholder="不选预设选项时，可直接输入自定义决定…" rows="2"></textarea>
+</section>
+</main>
+<!-- 3. Sticky Bottom Action Bar -->
+<footer class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[390px] z-50 bg-surface-container-low dark:bg-surface-container border-t border-outline-variant px-3 pt-2 pb-3 flex flex-col gap-1.5">
+<p class="text-center text-label-md font-label-md text-outline">
+        可仅提交已填项，其余保留待确认
+      </p>
+<button class="w-full h-[44px] rounded-lg bg-tertiary-fixed-dim hover:bg-tertiary-container text-on-tertiary-fixed font-label-lg text-label-lg font-semibold flex items-center justify-center active:scale-[0.99] transition-all duration-150" id="submit-btn" type="button">
+        提交已填写的 2 项（共 3 项）
+      </button>
+</footer>
+</div>
+<script>
+    (function () {
+      const optionRows = document.querySelectorAll('.option-row');
+      const textareas = document.querySelectorAll('textarea[data-textarea]');
+      const headerProgress = document.getElementById('header-progress');
+      const submitBtn = document.getElementById('submit-btn');
+      const refreshConflictBtn = document.getElementById('refresh-conflict-btn');
+      const conflictAlert = document.getElementById('conflict-alert');
+
+      function updateCounts() {
+        let filled = 0;
+        for (let i = 1; i <= 3; i++) {
+          const card = document.querySelector(`[data-card="${i}"]`);
+          const hasSelected = card.querySelector('.option-row[data-selected="true"]') !== null;
+          const ta = card.querySelector(`textarea[data-textarea="${i}"]`);
+          const hasText = ta && ta.value.trim().length > 0;
+          if (hasSelected || hasText) filled++;
+        }
+        headerProgress.textContent = `已填 ${filled}/3`;
+        submitBtn.textContent = `提交已填写的 ${filled} 项（共 3 项）`;
+        submitBtn.disabled = filled === 0;
+        submitBtn.classList.toggle('opacity-50', filled === 0);
+      }
+
+      function setOptionState(btn, selected) {
+        btn.setAttribute('data-selected', selected ? 'true' : 'false');
+        const dot = btn.querySelector('.radio-dot');
+        const label = btn.querySelector('span.text-body-sm');
+        if (selected) {
+          btn.classList.remove('border-outline-variant', 'bg-surface-container', 'hover:bg-surface-container-high');
+          btn.classList.add('border-tertiary-fixed-dim', 'bg-on-tertiary-fixed/60');
+          dot.classList.remove('border-outline', 'bg-surface-container-lowest');
+          dot.classList.add('border-tertiary-fixed-dim', 'bg-tertiary-fixed-dim');
+          dot.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-on-tertiary-fixed"></span>';
+          label.classList.remove('text-on-surface-variant');
+          label.classList.add('text-on-surface', 'font-medium');
+        } else {
+          btn.classList.remove('border-tertiary-fixed-dim', 'bg-on-tertiary-fixed/60');
+          btn.classList.add('border-outline-variant', 'bg-surface-container', 'hover:bg-surface-container-high');
+          dot.classList.remove('border-tertiary-fixed-dim', 'bg-tertiary-fixed-dim');
+          dot.classList.add('border-outline', 'bg-surface-container-lowest');
+          dot.innerHTML = '';
+          label.classList.remove('text-on-surface', 'font-medium');
+          label.classList.add('text-on-surface-variant');
+        }
+      }
+
+      optionRows.forEach(btn => {
+        btn.addEventListener('click', () => {
+          const card = btn.closest('[data-card]');
+          const wasSelected = btn.getAttribute('data-selected') === 'true';
+          card.querySelectorAll('.option-row').forEach(o => setOptionState(o, false));
+          if (!wasSelected) {
+            setOptionState(btn, true);
+          }
+          updateCounts();
+        });
+      });
+
+      textareas.forEach(ta => {
+        ta.addEventListener('input', () => {
+          if (ta.value.trim().length > 0) {
+            ta.classList.remove('border-outline-variant');
+            ta.classList.add('border-tertiary-fixed-dim');
+          } else {
+            ta.classList.remove('border-tertiary-fixed-dim');
+            ta.classList.add('border-outline-variant');
+          }
+          updateCounts();
+        });
+      });
+
+      if (refreshConflictBtn && conflictAlert) {
+        refreshConflictBtn.addEventListener('click', () => {
+          conflictAlert.style.display = 'none';
+        });
+      }
+    })();
+  </script>
+</body></html>
