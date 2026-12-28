@@ -148,7 +148,45 @@
   function needsYouContextSample(chatId, url) {
     const source = url.searchParams.get('source') === 'downstream' ? 'downstream' : 'orchestrator'
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 10))
-    const rich = scenario === 'v090-needs-you'
+    const richScenarios = ['v090-needs-you', 'v090-needs-you-closed', 'decision-batch-conflict', 'decision-source-stale', 'decision-r1-stale-conflict']
+    const rich = richScenarios.includes(scenario)
+    const hasItemParam = url.searchParams.has('itemNumber')
+    const queryItemNumber = Number(url.searchParams.get('itemNumber'))
+    const queryDecisionId = (url.searchParams.get('decisionId') || '').trim()
+    if (scenario === 'decision-source-stale' || scenario === 'decision-r1-stale-conflict') {
+      return {
+        __error: true,
+        status: 409,
+        body: { error: 'decision_mismatch', message: '该待确认项已更新，请刷新后重试' },
+      }
+    }
+    if (rich) {
+      if (hasItemParam) {
+        if (!Number.isFinite(queryItemNumber)) {
+          return { __error: true, status: 404, body: { error: 'item_not_found', message: '找不到该拍板项' } }
+        }
+        const items = decisionItems.get(chatId) || []
+        const item = items.find((entry) => entry.number === Math.trunc(queryItemNumber))
+        if (!item) {
+          return { __error: true, status: 404, body: { error: 'item_not_found', message: '找不到该拍板项' } }
+        }
+        if (queryDecisionId && item.decisionId !== queryDecisionId) {
+          return {
+            __error: true,
+            status: 409,
+            body: { error: 'decision_mismatch', message: '该待确认项已更新，请刷新后重试' },
+          }
+        }
+      } else if (queryDecisionId) {
+        const stored = (storedDecisionItems.get(chatId) || []).find((entry) => entry.decisionId === queryDecisionId)
+        if (!stored) {
+          return { __error: true, status: 404, body: { error: 'decision_not_found', message: '找不到该待确认决策' } }
+        }
+      } else {
+        return { __error: true, status: 404, body: { error: 'item_not_found', message: '缺少拍板项参数' } }
+      }
+    }
+    const itemNumber = hasItemParam && Number.isFinite(queryItemNumber) ? Math.trunc(queryItemNumber) : 142
     const richMain = [
       '## 核心改版方案说明',
       '',
@@ -180,8 +218,9 @@
     const richDownstreamCoreSummary = '补充要求：来源 Bot 原话与核心说明要能分段切换，历史可展开。'
     return {
       chatId,
-      decisionId: url.searchParams.get('decisionId') || undefined,
-      itemNumber: 142,
+      closed: chatClosed.has(chatId),
+      decisionId: queryDecisionId || undefined,
+      itemNumber,
       itemVersion: 3,
       question: {
         text: '移动端看板默认采用哪种接入方式？',
@@ -1156,6 +1195,7 @@
     { kind: 'message', role: 'assistant', text: '下游会话标签页正被查看，切离后会自动完成关闭。' },
   ])
   if (scenario === 'chat-closed') chatClosed.add('chat-root')
+  if (scenario === 'v090-needs-you-closed') chatClosed.add('chat-mobile-pwa')
 
   let requestSeq = 0
   const lastSendRequests = new Map()
@@ -1165,6 +1205,9 @@
   const decisionItems = new Map()
   const storedDecisionItems = new Map()
   const decisionPending = new Map()
+  const decisionRequestCache = new Map()
+  let decisionConflictPending = false
+  let decisionConflictRefreshed = false
   let lastDecisionPost = null
   if (scenario !== 'empty') {
     const accessQuestion = {
@@ -1185,11 +1228,28 @@
       ],
       multi: true,
     }
+    const switchQuestion = {
+      question: '首期是否保留手动刷新开关？',
+      options: [
+        { label: '保留手动刷新开关', detail: '便于弱网时强制重新拉取快照' },
+        { label: '仅自动轮询', detail: '界面更简洁，不提供手动刷新' },
+      ],
+      multi: false,
+    }
     const baseItem = {
       number: 142,
       title: '为移动端看板补充 PWA 离线缓存与推送通知开关',
       status: 'needs_you',
       version: 3,
+      decisionId: 'dec-pwa-auth',
+      coreSummary:
+        '移动端看板的接入策略会同时影响建连鉴权、离线缓存与心跳实现；产品经理希望首期优先降低配置成本，并保留后续接入反向代理的空间，因此需要在此确认默认方案。',
+      sourceChain: [
+        { role: 'originator', kind: 'bot', botName: 'Coordinator Bot', botId: 'bot-pm', chatId: 'chat-pm' },
+        { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator', chatId: 'chat-mobile-pwa' },
+      ],
+      downstreamChatId: 'chat-pm',
+      downstreamBotName: 'Coordinator Bot',
       question: {
         text: '移动端看板默认采用哪种接入方式？',
         gist: '需要确认首期 PWA 在内网与公网访问时的默认接入策略，决定前端鉴权与心跳实现。',
@@ -1197,42 +1257,55 @@
         imageCount: 0,
       },
     }
-    if (scenario === 'decision-multi' || scenario === 'v090-needs-you' || scenario === 'v090-blocked-decision') {
-      decisionItems.set('chat-mobile-pwa', [
-        baseItem,
-        {
-          number: 143,
-          title: '首期移动端能力范围确认',
-          status: 'needs_you',
-          version: 1,
-          question: {
-            text: '首期需要同时启用哪些能力？',
-            gist: '确认首期移动端 PWA 能力范围，可多选。',
-            decisions: [capabilitiesQuestion],
-            imageCount: 0,
-          },
-        },
-      ])
+    const item143 = {
+      number: 143,
+      title: '首期移动端能力范围确认',
+      status: 'needs_you',
+      version: 1,
+      decisionId: 'dec-pwa-cap',
+      coreSummary: '确认首期移动端 PWA 的能力边界与手动刷新开关，避免首版范围膨胀。',
+      question: {
+        text: '首期需要同时启用哪些能力？',
+        gist: '确认首期移动端 PWA 能力范围，可多选；第二题确认是否保留手动刷新开关。',
+        decisions: [capabilitiesQuestion, switchQuestion],
+        imageCount: 0,
+      },
+    }
+    const storedDecision = {
+      decisionId: 'stored-dec-1',
+      ask: '是否启用离线壳缓存策略？',
+      options: [
+        { label: '启用（推荐）', detail: '静态壳资源缓存，/api 仍走网络', recommended: true },
+        { label: '暂不启用', detail: '仅在线使用，不缓存静态壳' },
+      ],
+      multi: false,
+      context: '离线壳缓存可提升弱网打开速度，同时不改变 /api 的网络请求行为；需确认首期是否启用，并作为未匹配到拍板项的独立待确认卡片展示。',
+      status: 'open',
+    }
+    const mixedScenarios = [
+      'v090-needs-you',
+      'v090-needs-you-closed',
+      'decision-batch-conflict',
+      'decision-invalid-conflict',
+      'decision-neighbor-change',
+      'decision-source-stale',
+      'decision-r1-stale-conflict',
+    ]
+    if (mixedScenarios.includes(scenario)) {
+      decisionItems.set('chat-mobile-pwa', [baseItem, item143])
+      storedDecisionItems.set('chat-mobile-pwa', [storedDecision])
+    } else if (scenario === 'decision-multi' || scenario === 'v090-blocked-decision') {
+      decisionItems.set('chat-mobile-pwa', [baseItem, item143])
     } else if (scenario === 'decision-stored-only') {
       decisionItems.set('chat-mobile-pwa', [])
-      storedDecisionItems.set('chat-mobile-pwa', [
-        {
-          decisionId: 'stored-dec-1',
-          ask: '是否启用离线壳缓存策略？',
-          options: [
-            { label: '启用（推荐）', detail: '静态壳资源缓存，/api 仍走网络', recommended: true },
-            { label: '暂不启用', detail: '仅在线使用，不缓存静态壳' },
-          ],
-          multi: false,
-          context: '离线壳缓存可提升弱网打开速度，需确认首期是否启用。',
-          status: 'open',
-        },
-      ])
+      storedDecisionItems.set('chat-mobile-pwa', [storedDecision])
       const storedCard = sessionCards.find((candidate) => candidate.orchestratorChatId === 'chat-mobile-pwa')
       if (storedCard) {
         storedCard.confirmSummary = '是否启用离线壳缓存策略？'
         storedCard.activityText = '方案已评估完成，等待你确认离线壳缓存策略'
       }
+    } else if (scenario === 'decision-hyphen-status') {
+      decisionItems.set('chat-mobile-pwa', [{ ...baseItem, status: 'needs-you' }])
     } else {
       decisionItems.set('chat-mobile-pwa', [baseItem])
     }
@@ -1592,118 +1665,331 @@
   }
 
   function getDecision(chatId) {
+    const conflictScenario =
+      scenario === 'decision-stale' ||
+      scenario === 'decision-batch-conflict' ||
+      scenario === 'decision-invalid-conflict' ||
+      scenario === 'decision-neighbor-change' ||
+      (scenario === 'decision-r1-stale-conflict' && decisionConflictPending)
+    if (decisionConflictPending && conflictScenario && !decisionConflictRefreshed) {
+      const pendingInfo = decisionConflictPending
+      decisionConflictPending = false
+      decisionConflictRefreshed = true
+      if (pendingInfo && pendingInfo.itemNumber !== null && pendingInfo.itemNumber !== undefined) {
+        const item = (decisionItems.get(chatId) || []).find((entry) => entry.number === pendingInfo.itemNumber)
+        if (item) item.version += 1
+      }
+      if (scenario === 'decision-neighbor-change') {
+        const neighbor = (decisionItems.get(chatId) || []).find((entry) => entry && entry.number === 143)
+        if (neighbor && neighbor.question && Array.isArray(neighbor.question.decisions)) {
+          neighbor.version = Number(neighbor.version || 0) + 1
+          neighbor.question.decisions = neighbor.question.decisions.map((decision) => ({
+            ...decision,
+            options: Array.isArray(decision.options) ? decision.options.slice().reverse() : [],
+          }))
+        }
+      }
+      bump()
+    }
     const items = decisionItems.get(chatId) || []
     const storedDecisions = storedDecisionItems.get(chatId) || []
     const pending = decisionPending.get(chatId)
     if (pending && !pending.timeout) {
-      pending.remaining -= 1
-      if (pending.remaining <= 0) {
-        if (pending.kind === 'stored') {
-          const stored = storedDecisions.find((entry) => entry.decisionId === pending.decisionId)
-          if (stored) {
-            stored.status = 'resolved'
-            stored.answer = pending.answer || ''
-          }
-        } else {
-          const item = items.find((entry) => entry.number === pending.itemNumber)
+      for (const entry of pending.entries) {
+        if (entry.hasItem) {
+          const item = items.find((candidate) => candidate && candidate.number === entry.itemNumber)
           if (item) {
             item.status = 'in_progress'
             item.question = null
             item.version += 1
           }
-        }
-        const entry = sessionCards.find((candidate) => candidate.orchestratorChatId === chatId)
-        const remainingItems = items.some((candidate) => candidate && candidate.status === 'needs_you')
-        const remainingStored = storedDecisions.some((candidate) => candidate && candidate.status === 'open')
-        if (entry && !remainingItems && !remainingStored) {
-          entry.lane = 'in_progress'
-          entry.subStatus = '进行中'
-          entry.confirmSummary = ''
-          entry.activityText = '已确认接入方式，正在推进实现'
-          entry.waitingSince = Date.now()
-          entry.updatedAt = Date.now()
-          if (entry.participants && entry.participants[0]) {
-            entry.participants[0].status = 'working'
-            entry.participants[0].activityText = '按拍板方案推进移动端看板实现'
+        } else if (entry.decisionId) {
+          const stored = storedDecisions.find((candidate) => candidate && candidate.decisionId === entry.decisionId)
+          if (stored) {
+            stored.status = 'resolved'
+            stored.answer = entry.answer || ''
           }
         }
-        bump()
-        decisionPending.delete(chatId)
       }
+      const sessionCard = sessionCards.find((candidate) => candidate.orchestratorChatId === chatId)
+      const remainingItems = items.some((candidate) => candidate && candidate.status === 'needs_you')
+      const remainingStored = storedDecisions.some((candidate) => candidate && candidate.status === 'open')
+      if (sessionCard && !remainingItems && !remainingStored) {
+        sessionCard.lane = 'in_progress'
+        sessionCard.subStatus = '进行中'
+        sessionCard.confirmSummary = ''
+        sessionCard.activityText = '已确认接入方式，正在推进实现'
+        sessionCard.waitingSince = Date.now()
+        sessionCard.updatedAt = Date.now()
+        if (sessionCard.participants && sessionCard.participants[0]) {
+          sessionCard.participants[0].status = 'working'
+          sessionCard.participants[0].activityText = '按拍板方案推进移动端看板实现'
+        }
+      }
+      bump()
+      decisionPending.delete(chatId)
     }
-    return json({ chatId, items, storedDecisions })
+    return json({ chatId, closed: chatClosed.has(chatId), items, storedDecisions })
+  }
+
+  function batchConflictResponse(conflicts) {
+    return json(
+      {
+        ok: false,
+        error: 'batch_conflict',
+        message: '部分拍板项已变化，请刷新后重试',
+        conflict: 'batch_conflict',
+        conflicts,
+      },
+      409,
+    )
+  }
+
+  function mergePendingDecisionEntries(existingEntries, nextEntries) {
+    const merged = new Map()
+    for (const entry of Array.isArray(existingEntries) ? existingEntries : []) {
+      if (!entry) continue
+      const key = entry.hasItem ? `item:${entry.itemNumber}` : `stored:${entry.decisionId || ''}`
+      merged.set(key, entry)
+    }
+    for (const entry of Array.isArray(nextEntries) ? nextEntries : []) {
+      if (!entry) continue
+      const key = entry.hasItem ? `item:${entry.itemNumber}` : `stored:${entry.decisionId || ''}`
+      merged.set(key, entry)
+    }
+    return Array.from(merged.values())
   }
 
   function postDecision(chatId, body) {
-    lastDecisionPost = JSON.parse(JSON.stringify(body))
+    lastDecisionPost = JSON.parse(JSON.stringify(body || {}))
     if (!chatMessages.has(chatId)) return json({ error: 'chat_not_found', message: '找不到该会话' }, 404)
-    if (!Array.isArray(body.answers) || body.answers.length === 0) {
-      return json({ error: 'invalid_answers', message: '请先选择拍板选项' }, 400)
+    const entries = Array.isArray(body && body.entries) ? body.entries : null
+    if (!entries || entries.length === 0) {
+      return json({ error: 'invalid_entries', message: '请至少填写 1 项待确认内容' }, 400)
     }
-    for (const answer of body.answers) {
-      if (
-        !answer ||
-        typeof answer.questionIndex !== 'number' ||
-        !Array.isArray(answer.optionIndexes) ||
-        answer.optionIndexes.length === 0
-      ) {
-        return json({ error: 'invalid_answers', message: '请先选择拍板选项' }, 400)
+    const normalized = []
+    const seenItems = new Set()
+    const seenDecisions = new Set()
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') {
+        return json({ error: 'invalid_entries', message: '待确认项格式无效' }, 400)
       }
+      const hasItem = entry.itemNumber !== undefined && entry.itemNumber !== null && entry.itemNumber !== ''
+      const itemNumber = hasItem ? Number(entry.itemNumber) : null
+      if (hasItem && (!Number.isInteger(itemNumber) || itemNumber <= 0)) {
+        return json({ error: 'invalid_entries', message: '拍板项编号无效' }, 400)
+      }
+      const decisionId = typeof entry.decisionId === 'string' ? entry.decisionId.trim() : ''
+      if (!hasItem && !decisionId) {
+        return json({ error: 'invalid_entries', message: '缺少拍板项编号或待确认记录编号' }, 400)
+      }
+      if (hasItem) {
+        if (seenItems.has(itemNumber)) return json({ error: 'invalid_entries', message: '拍板项编号重复' }, 400)
+        seenItems.add(itemNumber)
+        if (
+          entry.itemVersion === undefined ||
+          !Number.isInteger(Number(entry.itemVersion)) ||
+          Number(entry.itemVersion) < 0
+        ) {
+          return json({ error: 'invalid_entries', message: '拍板项版本无效' }, 400)
+        }
+      }
+      if (decisionId) {
+        if (seenDecisions.has(decisionId)) {
+          return json({ error: 'invalid_entries', message: '待确认记录编号重复' }, 400)
+        }
+        seenDecisions.add(decisionId)
+      }
+      if (!Array.isArray(entry.answers) || entry.answers.length === 0) {
+        return json({ error: 'invalid_entries', message: '每一项至少填写一个回答' }, 400)
+      }
+      const answers = []
+      for (const answer of entry.answers) {
+        if (
+          !answer ||
+          typeof answer !== 'object' ||
+          !Number.isInteger(answer.questionIndex) ||
+          answer.questionIndex < 0 ||
+          !Array.isArray(answer.optionIndexes)
+        ) {
+          return json({ error: 'invalid_entries', message: '回答格式无效' }, 400)
+        }
+        const seenOptions = new Set()
+        const optionIndexes = []
+        for (const optionIndex of answer.optionIndexes) {
+          if (
+            !Number.isInteger(optionIndex) ||
+            optionIndex < 0 ||
+            seenOptions.has(optionIndex)
+          ) {
+            return json({ error: 'invalid_entries', message: '选项序号无效或重复' }, 400)
+          }
+          seenOptions.add(optionIndex)
+          optionIndexes.push(optionIndex)
+        }
+        const text = typeof answer.text === 'string' ? answer.text.trim() : ''
+        if (typeof answer.text === 'string' && answer.text.length > 2000) {
+          return json({ error: 'invalid_entries', message: '自定义回复过长（最多 2000 字）' }, 400)
+        }
+        if (optionIndexes.length === 0 && !text) {
+          return json({ error: 'invalid_entries', message: '请选择选项或填写自定义回复' }, 400)
+        }
+        answers.push({
+          questionIndex: answer.questionIndex,
+          optionIndexes,
+          ...(text ? { text: answer.text } : {}),
+        })
+      }
+      normalized.push({
+        hasItem,
+        itemNumber: hasItem ? itemNumber : null,
+        itemVersion: hasItem ? Number(entry.itemVersion) : null,
+        decisionId: decisionId || null,
+        answers,
+      })
     }
+    if (chatClosed.has(chatId)) {
+      return json({ error: 'chat_closed', message: '该会话已关闭，仅支持查看历史' }, 409)
+    }
+    const clientRequestId = typeof body.clientRequestId === 'string' ? body.clientRequestId.trim() : ''
+    const cacheKey = clientRequestId ? `${chatId}:${clientRequestId}` : ''
+    if (cacheKey) {
+      const cached = decisionRequestCache.get(cacheKey)
+      if (cached && Date.now() - cached.at < 30000) return json(cached.response)
+    }
+    const conflictScenario =
+      scenario === 'decision-stale' ||
+      scenario === 'decision-batch-conflict' ||
+      scenario === 'decision-invalid-conflict' ||
+      scenario === 'decision-neighbor-change' ||
+      (scenario === 'decision-r1-stale-conflict' && normalized.some((entry) => !entry.hasItem))
+    if (conflictScenario && !decisionConflictRefreshed) {
+      const first = normalized[0]
+      decisionConflictPending = { itemNumber: first.itemNumber, decisionId: first.decisionId }
+      let currentVersion
+      if (first.hasItem) {
+        const item = (decisionItems.get(chatId) || []).find((candidate) => candidate.number === first.itemNumber)
+        if (item) currentVersion = item.version + 1
+      }
+      if (scenario === 'decision-invalid-conflict') {
+        return batchConflictResponse([
+          {
+            index: 99,
+            code: 'item_changed',
+            message: '该待确认项已更新，请刷新后重试',
+          },
+        ])
+      }
+      return batchConflictResponse([
+        {
+          index: 0,
+          ...(first.itemNumber !== null ? { itemNumber: first.itemNumber } : {}),
+          ...(first.decisionId ? { decisionId: first.decisionId } : {}),
+          code: 'item_changed',
+          message: '该待确认项已更新，请刷新后重试',
+          ...(currentVersion !== undefined ? { currentVersion } : {}),
+        },
+      ])
+    }
+    const conflicts = []
+    const items = decisionItems.get(chatId) || []
+    const storedDecisions = storedDecisionItems.get(chatId) || []
+    normalized.forEach((entry, index) => {
+      if (entry.hasItem) {
+        const item = items.find((candidate) => candidate && candidate.number === entry.itemNumber)
+        if (!item) {
+          conflicts.push({
+            index,
+            itemNumber: entry.itemNumber,
+            ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
+            code: 'not_found',
+            message: '找不到该拍板项',
+          })
+          return
+        }
+        if (item.status !== 'needs_you') {
+          conflicts.push({
+            index,
+            itemNumber: entry.itemNumber,
+            ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
+            code: 'decision_closed',
+            message: '该拍板项已处理或关闭',
+          })
+          return
+        }
+        if (Number(item.version) !== Number(entry.itemVersion)) {
+          conflicts.push({
+            index,
+            itemNumber: entry.itemNumber,
+            ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
+            code: 'item_changed',
+            message: '该拍板项已被更新，请刷新后重试',
+            currentVersion: item.version,
+          })
+          return
+        }
+        if (entry.decisionId && item.decisionId && entry.decisionId !== item.decisionId) {
+          conflicts.push({
+            index,
+            itemNumber: entry.itemNumber,
+            decisionId: entry.decisionId,
+            code: 'item_changed',
+            message: '待确认记录与拍板项不匹配，请刷新后重试',
+            currentVersion: item.version,
+          })
+        }
+      } else {
+        const stored = storedDecisions.find((candidate) => candidate && candidate.decisionId === entry.decisionId)
+        if (!stored) {
+          conflicts.push({
+            index,
+            decisionId: entry.decisionId,
+            code: 'not_found',
+            message: '找不到该待确认记录',
+          })
+          return
+        }
+        if (stored.status !== 'open') {
+          conflicts.push({
+            index,
+            decisionId: entry.decisionId,
+            code: 'decision_closed',
+            message: '该待确认记录已处理或关闭',
+          })
+        }
+      }
+    })
+    if (conflicts.length > 0) return batchConflictResponse(conflicts)
     const existing = decisionPending.get(chatId)
     if (existing && Date.now() - existing.at < 200) {
       return json({ error: 'send_in_flight', message: '上一次拍板仍在发送中，请稍候再试' }, 409)
     }
-    const decisionId = typeof body.decisionId === 'string' ? body.decisionId.trim() : ''
-    const hasItemNumber = body.itemNumber !== undefined && body.itemNumber !== null
-    if (hasItemNumber) {
-      const items = decisionItems.get(chatId) || []
-      const item = items.find((entry) => entry.number === Number(body.itemNumber))
-      if (!item) return json({ error: 'item_not_found', message: '找不到该决策项' }, 404)
-      if (item.status !== 'needs_you' || Number(item.version) !== Number(body.itemVersion)) {
-        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
-      }
-      if (scenario === 'decision-stale') {
-        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
-      }
-      requestSeq += 1
-      decisionPending.set(chatId, {
-        kind: 'item',
-        itemNumber: item.number,
-        itemVersion: item.version,
-        remaining: 1,
-        timeout: scenario === 'decision-timeout',
-        at: Date.now(),
-      })
-      return json({
-        ok: true,
-        requestId: `req-${requestSeq}`,
-        itemNumber: item.number,
-        ...(decisionId ? { decisionId } : {}),
-        sentAt: Date.now(),
-      })
+    requestSeq += 1
+    const response = {
+      ok: true,
+      sent: normalized.length,
+      sentAt: Date.now(),
+      requestId: `req-${requestSeq}`,
     }
-    if (decisionId) {
-      const storedDecisions = storedDecisionItems.get(chatId) || []
-      const stored = storedDecisions.find((entry) => entry.decisionId === decisionId)
-      if (!stored) return json({ error: 'decision_not_found', message: '找不到该待确认决策' }, 404)
-      if (stored.status !== 'open') {
-        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
+    const pendingEntries = existing ? mergePendingDecisionEntries(existing.entries, normalized) : normalized
+    decisionPending.set(chatId, {
+      at: Date.now(),
+      timeout: Boolean(
+        (existing && existing.timeout) ||
+          scenario === 'decision-timeout' ||
+          scenario === 'decision-r1-stale-conflict',
+      ),
+      entries: pendingEntries,
+    })
+    if (cacheKey) {
+      decisionRequestCache.set(cacheKey, { at: Date.now(), response: JSON.parse(JSON.stringify(response)) })
+      while (decisionRequestCache.size > 100) {
+        const oldest = decisionRequestCache.keys().next().value
+        if (oldest === undefined) break
+        decisionRequestCache.delete(oldest)
       }
-      if (scenario === 'decision-stale') {
-        return json({ error: 'item_changed', message: '该决策项已被更新或已处理，请刷新后重试' }, 409)
-      }
-      requestSeq += 1
-      decisionPending.set(chatId, {
-        kind: 'stored',
-        decisionId,
-        remaining: 1,
-        timeout: scenario === 'decision-timeout',
-        at: Date.now(),
-      })
-      return json({ ok: true, requestId: `req-${requestSeq}`, itemNumber: null, decisionId, sentAt: Date.now() })
     }
-    return json({ error: 'invalid_answers', message: '请选择拍板项或待确认决策' }, 400)
+    return json(response)
   }
 
   let todoSeq = 0
@@ -2082,7 +2368,11 @@
       const chatId = segments[2]
       const sub = segments[3]
       if (sub === 'messages' && method === 'GET') return getMessages(chatId, url)
-      if (sub === 'needs-you-context' && method === 'GET') return json(needsYouContextSample(chatId, url))
+      if (sub === 'needs-you-context' && method === 'GET') {
+        const sample = needsYouContextSample(chatId, url)
+        if (sample && sample.__error) return json(sample.body, sample.status)
+        return json(sample)
+      }
       if (sub === 'send' && method === 'POST') return sendMessage(chatId, body || {})
       if (sub === 'decision' && method === 'GET') return getDecision(chatId)
       if (sub === 'decision' && method === 'POST') return postDecision(chatId, body || {})

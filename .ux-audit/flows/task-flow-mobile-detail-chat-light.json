@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-detail-chat-light",
-  "description": "手机网页版卡片详情与对话（亮色 390×844）：1:N 下游列表（3 个下游 Bot）、最近对话、工具折叠胶囊展开、发送追问成功与自动刷新助手回复、[图片] 占位符、已关闭会话只读提示与输入框/发送按钮禁用态记录。运行于 preview（/mobile/）。",
+  "description": "手机网页版卡片详情与对话（亮色 390×844）：普通详情保持 #chat-section 最近对话、下游列表、工具折叠、发送追问与自动刷新；needs-you 待确认态隐藏 #chat-section，顶部栏为 待确认 + 数量徽标 + 已填进度 + 去原对话 ↗，点去原对话进入主对话聊天页；已关闭会话只读提示与禁用态不回退。运行于 preview（/mobile/）。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -113,7 +113,7 @@
     {
       "name": "等待工具列表展开",
       "action": "wait",
-      "ms": 250,
+      "ms": 500,
       "screenshot": "none"
     },
     {
@@ -138,7 +138,7 @@
       "expect": {
         "visible": ".tool-list"
       },
-      "screenshot": "viewport"
+      "screenshot": "none"
     },
     {
       "name": "输入追问内容",
@@ -178,7 +178,7 @@
     {
       "name": "等待自动刷新助手回复",
       "action": "wait",
-      "ms": 1500,
+      "ms": 1800,
       "screenshot": "none"
     },
     {
@@ -195,7 +195,7 @@
       "expect": {
         "visible": "#followup-input"
       },
-      "screenshot": "viewport"
+      "screenshot": "none"
     },
     {
       "name": "详情对话无横向溢出/无 console 报错",
@@ -207,46 +207,90 @@
       "screenshot": "none"
     },
     {
-      "name": "打开含图片占位的会话详情",
+      "name": "打开待确认卡片详情（needs-you 态隐藏 #chat-section）",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&lane=needs_confirm&open=detail",
-      "screenshot": "none",
+      "screenshot": "viewport",
       "expect": {
         "visible": ".detail-scroll"
       }
     },
     {
-      "name": "等待详情与对话加载",
+      "name": "等待待确认卡片加载",
       "action": "wait",
-      "ms": 900,
+      "ms": 800,
       "screenshot": "none"
     },
     {
-      "name": "待确认卡片详情标题正确",
+      "name": "待确认态顶部栏切换为待确认样式",
       "action": "assert",
       "expect": {
-        "text": "为移动端看板补充 PWA 离线缓存与推送通知开关"
+        "visible": ".app-header--needs"
       },
       "screenshot": "none"
     },
     {
-      "name": "工具折叠胶囊显示 3 项工具",
+      "name": "待确认顶部标题",
       "action": "assert",
       "expect": {
-        "text": "已调用 3 项工具"
+        "text": "待确认"
       },
       "screenshot": "none"
     },
     {
-      "name": "图片消息渲染为占位符",
+      "name": "待确认卡片标题为移动端 PWA",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-form-key=\"item:142\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "顶部去原对话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".needs-header__origin"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底批量提交按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-footer .decision-submit"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击顶部去原对话进入主对话",
+      "action": "click",
+      "target": ".needs-header__origin",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待主对话加载",
+      "action": "wait",
+      "ms": 800,
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话页正常渲染聊天路径",
+      "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话图片占位仍渲染",
       "action": "assert",
       "expect": {
         "visible": ".img-placeholder"
       },
-      "screenshot": "viewport"
+      "screenshot": "none"
     },
     {
-      "name": "图片占位文本为 [图片]",
+      "name": "主对话图片占位文本",
       "action": "assert",
       "expect": {
         "text": "[图片]"
@@ -254,7 +298,7 @@
       "screenshot": "none"
     },
     {
-      "name": "图片上下文助手回复可见",
+      "name": "主对话助手消息可见",
       "action": "assert",
       "expect": {
         "text": "已完成网关配置与会话接口调研，建议优先采用一次性配对码方案，请在上方确认。"
@@ -265,7 +309,7 @@
       "name": "打开已关闭会话详情",
       "action": "goto",
       "url": "{{baseUrl}}/mobile/?theme=light&scenario=chat-closed&lane=in_progress&open=detail",
-      "screenshot": "none",
+      "screenshot": "viewport",
       "expect": {
         "visible": ".detail-scroll"
       }
