@@ -821,7 +821,13 @@
     )
   }
 
-  const needsYouScenarios = ['needs-you-review', 'needs-you-conflict', 'needs-you-error']
+  const needsYouScenarios = [
+    'needs-you-review',
+    'needs-you-conflict',
+    'needs-you-error',
+    'needs-you-mixed',
+    'needs-you-stale-source',
+  ]
   if (needsYouScenarios.indexOf(scenario) >= 0) {
     sessionCards.unshift(
       card({
@@ -1700,224 +1706,361 @@
     }
   }
 
-  // v0.9.0 Wave 2: a rich, long-Markdown needs-you payload for the wide review drawer. It carries
-  // two pending items, a downstream bot source, a comparison table and a code block so the preview
-  // exercises the real drawer rather than the T0 probe stub.
-  function richNeedsYouContext(input) {
+  // v0.14.0 desktop needs-you drawer preview data: a flat multi-card list (items[] + unmatched
+  // storedDecisions[]) with dynamic batch answers, partial-submit removal and conflict simulation.
+  const needsYouAnsweredKeys = new Set()
+  const needsYouBatchResponses = new Map()
+  const NEEDS_YOU_BATCH_CACHE_TTL_MS = 30_000
+  let needsYouConflictVersion406 = 1
+  let needsYouConflictBumped = false
+
+  function needsYouBatchCacheKey(requestId, chatId, entries) {
+    if (!requestId) return ''
+    const canonicalEntries = entries
+      .map((entry) => {
+        const itemNumber =
+          entry && typeof entry.itemNumber === 'number' && Number.isFinite(entry.itemNumber)
+            ? Math.trunc(entry.itemNumber)
+            : null
+        const decisionId =
+          entry && typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0
+            ? entry.decisionId.trim()
+            : null
+        const answers = (Array.isArray(entry && entry.answers) ? entry.answers : [])
+          .map((answer) => ({
+            questionIndex:
+              answer && typeof answer.questionIndex === 'number' ? answer.questionIndex : Number(answer && answer.questionIndex),
+            optionIndexes: (Array.isArray(answer && answer.optionIndexes) ? answer.optionIndexes : [])
+              .map((index) => Number(index))
+              .sort((left, right) => left - right),
+            text: answer && typeof answer.text === 'string' ? answer.text : null,
+          }))
+          .sort((left, right) => left.questionIndex - right.questionIndex)
+        return {
+          itemNumber,
+          itemVersion: itemNumber != null ? (entry && Number.isFinite(entry.itemVersion) ? entry.itemVersion : null) : null,
+          decisionId,
+          answers,
+        }
+      })
+      .sort((left, right) => {
+        if (left.itemNumber != null && right.itemNumber != null) return left.itemNumber - right.itemNumber
+        if (left.itemNumber != null) return -1
+        if (right.itemNumber != null) return 1
+        return String(left.decisionId || '').localeCompare(String(right.decisionId || ''))
+      })
+    const normalizedChat = String(chatId || '').trim().toLowerCase()
+    return `${normalizedChat}:${requestId}:${JSON.stringify(canonicalEntries)}`
+  }
+
+  function needsYouScenarioDefs() {
+    const isMixed = scenario === 'needs-you-mixed' || scenario === 'needs-you-stale-source'
+    const itemsDefs = isMixed ? needsYouMixedItemDefs() : needsYouReviewItemDefs()
+    if (scenario === 'needs-you-conflict') {
+      const conflictTarget = itemsDefs.find((item) => item.itemNumber === 406)
+      if (conflictTarget) conflictTarget.itemVersion = needsYouConflictVersion406
+    }
+    return {
+      isMixed,
+      itemsDefs,
+      decisionsDefs: isMixed ? [needsYouUnmatchedDecision()] : [],
+    }
+  }
+
+  function needsYouPreviewHttpError(status, code, message) {
+    const error = new Error(message)
+    error.status = status
+    error.code = code
+    return error
+  }
+
+  function needsYouReviewItemDefs() {
+    return [
+      {
+        itemNumber: 405,
+        itemVersion: 3,
+        decisionId: 'dec-405',
+        title: '工作台导出报表默认排序',
+        ask: '是否将「按更新时间倒序」设为所有视图的默认排序？',
+        status: 'needs_you',
+        question: {
+          text: '是否将「按更新时间倒序」设为所有视图的默认排序？',
+          decisions: [
+            {
+              question: '是否将「按更新时间倒序」设为所有视图的默认排序？',
+              options: [
+                { label: '是，统一改为按更新时间倒序', recommended: true },
+                { label: '仅对新建视图生效，保留旧视图排序' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '新版工作台导出的报表列顺序调整，需确认默认排序是否对所有既有视图生效。',
+        sourceChain: [
+          { role: 'originator', kind: 'bot', botName: '产品经理', botId: 'bot-pm', chatId: 'chat-ny-pm' },
+          { role: 'relay', kind: 'bot', botName: '小秘书', botId: 'bot-orchestrator', chatId: 'chat-ny-review' },
+        ],
+        downstreamChatId: 'chat-ny-pm',
+        downstreamBotName: '产品经理',
+      },
+      {
+        itemNumber: 406,
+        itemVersion: 1,
+        decisionId: 'dec-406',
+        title: 'v0.14.0 发布前缓存清理',
+        ask: '本次 v0.14.0 发布前是否需要同步清理旧版缓存键？',
+        status: 'needs_you',
+        question: {
+          text: '本次 v0.14.0 发布前是否需要同步清理旧版缓存键？',
+          decisions: [
+            {
+              question: '本次 v0.14.0 发布前是否需要同步清理旧版缓存键？',
+              options: [
+                { label: '发布脚本自动清理旧键', recommended: true },
+                { label: '保留双写过渡一个版本' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '自动化巡检发现测试环境缓存策略存在两种兼容写法，需确认本次发布口径。',
+      },
+      {
+        itemNumber: 407,
+        itemVersion: 1,
+        decisionId: 'dec-407',
+        title: '本地归档日志保留周期',
+        ask: '是否将本地归档日志保留周期缩短为 14 天？',
+        status: 'needs_you',
+        question: {
+          text: '是否将本地归档日志保留周期缩短为 14 天？',
+          decisions: [
+            {
+              question: '是否将本地归档日志保留周期缩短为 14 天？',
+              options: [
+                { label: '缩短为 14 天', recommended: true },
+                { label: '维持 30 天并开启压缩' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '日志归档任务默认保留周期目前为 30 天，磁盘占用接近阈值。',
+        sourceChain: [
+          { role: 'originator', kind: 'bot', botName: '架构师', botId: 'bot-arch', chatId: 'chat-ny-arch' },
+          { role: 'relay', kind: 'bot', botName: '小秘书', botId: 'bot-orchestrator', chatId: 'chat-ny-review' },
+        ],
+        downstreamChatId: 'chat-ny-arch',
+        downstreamBotName: '架构师',
+      },
+    ]
+  }
+
+  function needsYouMixedItemDefs() {
+    return [
+      {
+        itemNumber: 405,
+        itemVersion: 2,
+        decisionId: 'dec-405',
+        title: '手机端头像与详情改版',
+        ask: '请确定本次改版的交互范围与发布口径？',
+        status: 'needs_you',
+        question: {
+          text: '请确定本次改版的交互范围与发布口径？',
+          decisions: [
+            {
+              question: '桌面端保留哪些交互能力？',
+              options: [
+                { label: '原地展开 Worker 清单', recommended: true },
+                { label: '来源 Bot 原话入口', recommended: true },
+                { label: '仅纯文本摘要' },
+              ],
+              multi: true,
+            },
+            {
+              question: '手机端发布节奏如何安排？',
+              options: [
+                { label: '双端同周发布', recommended: true },
+                { label: '手机端延后一个版本' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '桌面与手机案头需要统一交互清单，并确认发布节奏是否同步。',
+        sourceChain: [
+          { role: 'originator', kind: 'bot', botName: '产品经理', botId: 'bot-pm', chatId: 'chat-ny-pm' },
+          { role: 'relay', kind: 'bot', botName: '小秘书', botId: 'bot-orchestrator', chatId: 'chat-ny-review' },
+        ],
+        downstreamChatId: 'chat-ny-pm',
+        downstreamBotName: '产品经理',
+      },
+      {
+        itemNumber: 406,
+        itemVersion: 1,
+        decisionId: 'dec-406',
+        title: '发布说明补充项',
+        ask: '请直接写下本次 v0.14.0 发布说明需要补充的任意决定？',
+        status: 'needs_you',
+        question: {
+          text: '请直接写下本次 v0.14.0 发布说明需要补充的任意决定？',
+          decisions: [],
+          imageCount: 0,
+        },
+        coreSummary: '这条待确认没有预设选项，可直接填写自由文字作答。',
+      },
+    ]
+  }
+
+  function needsYouUnmatchedDecision() {
+    return {
+      decisionId: 'dec-unmatched',
+      ask: '日志压缩策略是否启用 gzip 归档？',
+      options: [
+        { label: '启用 gzip 归档', detail: '压缩比更高', recommended: true },
+        { label: '保持原始日志' },
+      ],
+      multi: false,
+      context: '磁盘占用接近阈值，需确认独立待确认项的归档压缩策略。',
+      status: 'open',
+    }
+  }
+
+  function needsYouContextForScenario(input) {
     const chatId = (input && input.chatId) || 'chat-ny-review'
-    const isWorktreeGc = chatId === 'chat-worktree-gc'
     const source = input && input.source === 'downstream' ? 'downstream' : 'orchestrator'
-    const items = isWorktreeGc
+    const defs = needsYouScenarioDefs()
+    const items = defs.itemsDefs.filter(
+      (item) =>
+        !needsYouAnsweredKeys.has('item:' + item.itemNumber) &&
+        !(item.decisionId && needsYouAnsweredKeys.has('dec:' + item.decisionId)),
+    )
+    const storedDecisions = defs.decisionsDefs.filter(
+      (decision) => !needsYouAnsweredKeys.has('dec:' + decision.decisionId),
+    )
+    const requestedItem =
+      items.find(
+        (item) =>
+          (input && typeof input.itemNumber === 'number' && item.itemNumber === input.itemNumber) ||
+          (input && input.decisionId && item.decisionId === input.decisionId),
+      ) ||
+      items[0] ||
+      null
+    let selectedItem = requestedItem
+    if (source === 'downstream') {
+      const reqItemNumber =
+        input && typeof input.itemNumber === 'number' && Number.isFinite(input.itemNumber)
+          ? Math.trunc(input.itemNumber)
+          : null
+      const reqDecisionId =
+        input && typeof input.decisionId === 'string' && input.decisionId.trim().length > 0
+          ? input.decisionId.trim()
+          : null
+      if (reqItemNumber == null && reqDecisionId == null) {
+        throw needsYouPreviewHttpError(404, 'item_not_found', '找不到该拍板项')
+      }
+      let matchedItem = null
+      if (reqItemNumber != null) {
+        matchedItem = items.find((item) => item.itemNumber === reqItemNumber) || null
+        if (!matchedItem) {
+          throw needsYouPreviewHttpError(404, 'item_not_found', '找不到该拍板项')
+        }
+        if (reqDecisionId) {
+          const knownDecision =
+            items.some((item) => item.decisionId === reqDecisionId) ||
+            storedDecisions.some((decision) => decision.decisionId === reqDecisionId)
+          if (!knownDecision) {
+            throw needsYouPreviewHttpError(404, 'decision_not_found', '找不到该待确认记录')
+          }
+          if (!matchedItem.decisionId || matchedItem.decisionId !== reqDecisionId) {
+            throw needsYouPreviewHttpError(409, 'decision_mismatch', 'decisionId 与该拍板项不匹配')
+          }
+        }
+      } else if (reqDecisionId) {
+        matchedItem = items.find((item) => item.decisionId === reqDecisionId) || null
+        const matchedStored = storedDecisions.find((decision) => decision.decisionId === reqDecisionId) || null
+        if (!matchedItem && !matchedStored) {
+          throw needsYouPreviewHttpError(404, 'decision_not_found', '找不到该待确认记录')
+        }
+      }
+      selectedItem = matchedItem || null
+      // The stale-source scenario models a decision that was re-bound after the list fetched, so
+      // the exact pair above validates then fails like the runtime's 409 decision_mismatch.
+      if (scenario === 'needs-you-stale-source') {
+        throw needsYouPreviewHttpError(409, 'decision_mismatch', 'decisionId 与该拍板项不匹配')
+      }
+    }
+    const downstreamChatId = selectedItem && selectedItem.downstreamChatId ? selectedItem.downstreamChatId : null
+    const downstreamBotName = selectedItem && selectedItem.downstreamBotName ? selectedItem.downstreamBotName : ''
+    const isDownstream = source === 'downstream'
+    const sourceChatId = isDownstream ? downstreamChatId || 'chat-ny-pm' : chatId
+    const sourceBotName = isDownstream ? downstreamBotName || '产品经理' : '小秘书'
+    const fallbackQuestion = selectedItem
+      ? selectedItem.question
+      : { text: '', gist: '待确认', decisions: [], imageCount: 0 }
+    const explanationMarkdown = isDownstream
       ? [
-          { itemNumber: 410, itemVersion: 2, decisionId: 'dec-gc-410', title: '重构多工作树并发清理策略', ask: '清理方案如何落地？' },
-        ]
+          '## ' + sourceBotName + '的原始说明（来源 Bot 原话）',
+          '',
+          '- 我倾向于按「' + ((selectedItem && selectedItem.coreSummary) || '当前待确认方案') + '」推进，先确认口径再实现。',
+          '- 以上原话来自下游提问 Bot，按需展开只读查看。',
+        ].join('\n')
       : [
-          { itemNumber: 405, itemVersion: 3, decisionId: 'dec-405', title: '手机端头像与详情改版', ask: '请选择手机端卡片与审阅页的落地策略？' },
-          { itemNumber: 406, itemVersion: 1, decisionId: 'dec-406', title: 'Worker 直达按钮热区', ask: '可多选需要保留的交互能力？' },
-        ]
-    const selected = items.find((item) => item.decisionId === (input && input.decisionId)) || items[0]
-    const orchestratorMarkdown = [
-      '## 改版方案对比与核心取舍',
-      '',
-      '- 统一桌面端与移动端头像映射逻辑，复用 `bot-avatars.ts` 中的角色语义色与默认兜底策略。',
-      '- 针对 `needs-you` 状态卡片，保留完整的 Worker 展开清单与 Markdown 表格渲染能力。',
-      '- 安全渲染与对比模板见 [Markdown 安全规范](https://example.com/md-safety) 与 [更早对话样例](https://example.com/transcript)。',
-      '',
-      '| 维度 | 方案 A（推荐） | 方案 B |',
-      '| :--- | :--- | :--- |',
-      '| 双端一致性 | 桌面抽屉与手机审阅页同构 | 仅桌面端升级 |',
-      '| 信息密度 | 完整 Markdown + Worker 清单 | 手机端维持纯文本摘要 |',
-      '| 研发周期 | 1.5 人日 | 0.5 人日 |',
-      '',
-      '```ts',
-      "const drawer = mountNeedsYouDrawer(root, host)",
-      "await request('taskflow.answerNeedsYou', payload)",
-      '```',
-      '',
-      '> 审阅范围与回退保障：本次改动仅作用于前端展示层，已配置独立特性开关，出现渲染异常可秒级回退。',
-      '',
-      '### 关键风险',
-      '',
-      '1. 长标题必须单行省略，不能挤压右侧耗时与「直达 ↗」。',
-      '2. 表格与代码块须横向滚动，不得撑破 600px 抽屉。',
-    ].join('\n')
-    const worktreeMarkdown = [
-      '## 多工作树并发清理方案',
-      '',
-      '- 先按 worktree 锁粒度串行收尾，再并发回收已合并分支。',
-      '- 保留一个可回退开关，异常时退回旧版逐树清理。',
-      '',
-      '| 维度 | 方案 A | 方案 B |',
-      '| :--- | :--- | :--- |',
-      '| 安全性 | 预检通过后并发回收 | 保守串行 |',
-      '| 工期 | 1 人日 | 2 人日 |',
-    ].join('\n')
-    const downstreamMarkdown = [
-      '## 产品经理的原始说明（来源 Bot 原话）',
-      '',
-      '- 我倾向于方案 A：桌面与手机一次同构，避免后续移动端审阅技术方案时丢表格。',
-      '- 若工期吃紧，至少保留「直接引用原话」与「对比表格」两项。',
-      '',
-      '| 优先级 | 能力 | 说明 |',
-      '| :--- | :--- | :--- |',
-      '| P0 | Markdown 表格 | 技术方案审阅必需 |',
-      '| P1 | Worker 展开清单 | 方便核对进度 |',
-      '| P2 | 更早对话 | 按需加载即可 |',
-    ].join('\n')
-    const decisions = isWorktreeGc
-      ? [
-          {
-            question: '选择多工作树清理策略',
-            options: [
-              { label: '方案 A：预检后并发回收', detail: '先锁定工作树，预检通过后再并发清理。', recommended: true },
-              { label: '方案 B：保守串行清理', detail: '逐棵工作树清理，最慢但最稳。' },
-            ],
-            multi: false,
-          },
-        ]
-      : selected.decisionId === 'dec-406'
-      ? [
-          {
-            question: '可多选需要保留的交互能力',
-            options: [
-              { label: '原地展开 Worker 清单', detail: '保留状态点、耗时与直达按钮', recommended: true },
-              { label: '来源 Bot 原话切换', detail: '主对话 / 下游原话分段切换', recommended: true },
-              { label: '纯文本摘要', detail: '不渲染表格与代码块' },
-            ],
-            multi: true,
-          },
-        ]
-      : [
-          {
-            question: '选择落地策略',
-            options: [
-              { label: '方案 A：双端同构高密度升级', detail: '同步升级桌面抽屉与手机审阅页，统一 Markdown 阅读区与 Worker 展开清单。', recommended: true },
-              { label: '方案 B：仅升级桌面端抽屉', detail: '先落地桌面审阅体验，手机端延后至下个迭代。' },
-              { label: '方案 C：精简版仅展示纯文本摘要', detail: '不做 Markdown 表格渲染，保持极简轻量。' },
-            ],
-            multi: false,
-          },
-        ]
-    const orchestratorEntries = [
-      {
-        role: 'user',
-        markdown: '消息列表超过 50 条后翻页卡顿，需要评估按会话聚合折叠，还是先做游标分页。',
-        timestamp: new Date(NOW - 12 * MINUTE).toISOString(),
-        index: 0,
-        speakerKind: 'owner',
-        speakerName: '你',
-        isLatest: false,
-        isCore: false,
-      },
-      {
-        role: 'assistant',
-        markdown: '已排查接口与索引，按会话聚合配合游标分页改动最小且无重复拉取，建议优先方案 A。',
-        timestamp: new Date(NOW - 5 * MINUTE).toISOString(),
-        index: 1,
-        speakerKind: 'bot',
-        speakerName: '产品经理',
-        speakerBotId: 'bot-pm',
-        isLatest: false,
-        isCore: false,
-      },
-      {
-        role: 'assistant',
-        markdown: orchestratorMarkdown,
-        timestamp: new Date(NOW - 1 * MINUTE).toISOString(),
-        index: 2,
-        speakerKind: 'bot',
-        speakerName: '编排助手',
-        speakerBotId: 'bot-orchestrator',
-        isLatest: true,
-        isCore: true,
-      },
-    ]
-    // 无 timestamp 的样本：验证「缺失时间戳时不造假时间」。
-    const worktreeEntries = [
-      {
-        role: 'user',
-        markdown: '多个工作树并发收尾时如何避免互相踩锁？',
-        index: 0,
-        speakerKind: 'owner',
-        speakerName: '你',
-      },
-      {
-        role: 'assistant',
-        markdown: '建议先做工作树预检再并发回收，异常时可退回逐树串行清理。',
-        index: 1,
-        speakerKind: 'bot',
-        speakerName: '项目经理',
-        speakerBotId: 'bot-wt-pm',
-      },
-      {
-        role: 'assistant',
-        markdown: worktreeMarkdown,
-        index: 2,
-        speakerKind: 'bot',
-        speakerName: '编排助手',
-        speakerBotId: 'bot-orchestrator',
-        isLatest: true,
-        isCore: true,
-      },
-    ]
-    const downstreamEntries = [
-      {
-        role: 'assistant',
-        markdown: downstreamMarkdown,
-        index: 0,
-        speakerKind: 'bot',
-        speakerName: isWorktreeGc ? '项目经理' : '产品经理',
-        speakerBotId: isWorktreeGc ? 'bot-wt-pm' : 'bot-pm',
-        isLatest: true,
-        isCore: true,
-        ...(isWorktreeGc ? {} : { timestamp: new Date(NOW - 8 * MINUTE).toISOString() }),
-      },
-    ]
+          '## 本次待确认背景',
+          '',
+          '- 已汇总当前会话里的待确认事项，详情以右侧卡片为准。',
+        ].join('\n')
     return {
       chatId,
-      itemNumber: selected.itemNumber,
-      itemVersion: selected.itemVersion,
-      decisionId: selected.decisionId,
+      closed: false,
+      ...(selectedItem
+        ? {
+            itemNumber: selectedItem.itemNumber,
+            itemVersion: selectedItem.itemVersion,
+            ...(selectedItem.decisionId ? { decisionId: selectedItem.decisionId } : {}),
+          }
+        : {}),
       items,
-      question: {
-        text: selected.ask,
-        gist: '完整 Markdown 解释 + 来源 Bot 原话 + 多条待拍板',
-        decisions,
-        imageCount: 0,
-      },
+      storedDecisions,
+      question: fallbackQuestion,
       explanation: {
-        source,
-        sourceChatId: source === 'downstream' ? (isWorktreeGc ? 'chat-wt-pm' : 'chat-ny-pm') : chatId,
-        sourceBotName: source === 'downstream' ? (isWorktreeGc ? '项目经理' : '产品经理') : undefined,
-        entries: source === 'downstream'
-          ? downstreamEntries
-          : isWorktreeGc
-            ? worktreeEntries
-            : orchestratorEntries,
-        hasMore: true,
-        // 两跳来源脉络：产品经理提出方案 → 编排助手整理待拍板。
-        sourceChain: [
-          { role: 'originator', kind: 'bot', botName: isWorktreeGc ? '项目经理' : '产品经理', botId: isWorktreeGc ? 'bot-wt-pm' : 'bot-pm' },
-          { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator' },
+        source: isDownstream ? 'downstream' : 'orchestrator',
+        sourceChatId,
+        sourceBotName,
+        entries: [
+          {
+            role: 'assistant',
+            markdown: explanationMarkdown,
+            index: 0,
+            speakerKind: 'bot',
+            speakerName: sourceBotName,
+            isLatest: true,
+            isCore: true,
+          },
         ],
-        // 非工作树场景给一段与正文不同的背景摘要；工作树场景的摘要已包含在正文中（去重不叠字）。
-        coreSummary: isWorktreeGc
-          ? '先按 worktree 锁粒度串行收尾，再并发回收已合并分支。'
-          : '方案 A：桌面端与手机端一次同构，统一 Markdown 阅读区、来源对话与 Worker 展开清单，兼顾信息密度与一致性。',
-        fallbackContext: isWorktreeGc
-          ? '采用预检后并发回收；工期不足则改为保守串行。'
-          : '方案 A 双端同构；若工期不足则降级为桌面端先行。',
+        hasMore: false,
       },
-      downstreamChatId: isWorktreeGc ? 'chat-wt-pm' : 'chat-ny-pm',
-      downstreamBotName: isWorktreeGc ? '项目经理' : '产品经理',
+      ...(downstreamChatId ? { downstreamChatId } : {}),
+      ...(downstreamBotName ? { downstreamBotName } : {}),
     }
   }
 
   // v0.9.0 T0: minimal, contract-valid needs-you context sample for the on-demand RPC probe. The
-  // full payload is built by #28; here it just proves the desktop overlay renders a real response.
+  // v0.14.0 desktop scenarios above use the richer flattened data; other scenarios keep this stub.
   function needsYouContextSample(input) {
-    if (scenario === 'needs-you-review' || scenario === 'needs-you-conflict' || scenario === 'needs-you-error') {
-      return richNeedsYouContext(input)
+    if (
+      scenario === 'needs-you-review' ||
+      scenario === 'needs-you-conflict' ||
+      scenario === 'needs-you-error' ||
+      scenario === 'needs-you-mixed' ||
+      scenario === 'needs-you-stale-source'
+    ) {
+      return needsYouContextForScenario(input)
     }
     const chatId = (input && input.chatId) || 'chat-root'
     const source = input && input.source === 'downstream' ? 'downstream' : 'orchestrator'
@@ -2071,6 +2214,186 @@
           return { ok: false, conflict: 'item_changed', error: '这张卡片的状态已更新，请刷新后重试' }
         }
         return { ok: true }
+      case 'taskflow.answerNeedsYouBatch': {
+        const entries = Array.isArray(input && input.entries) ? input.entries : []
+        const requestId =
+          input && typeof input.clientRequestId === 'string' && input.clientRequestId.trim().length > 0
+            ? input.clientRequestId.trim()
+            : ''
+        const chatId = (input && input.chatId) || ''
+        const cacheKey = needsYouBatchCacheKey(requestId, chatId, entries)
+        if (cacheKey) {
+          const now = Date.now()
+          for (const [key, cached] of needsYouBatchResponses) {
+            if (now - cached.at > NEEDS_YOU_BATCH_CACHE_TTL_MS) needsYouBatchResponses.delete(key)
+          }
+          const cached = needsYouBatchResponses.get(cacheKey)
+          if (cached && now - cached.at <= NEEDS_YOU_BATCH_CACHE_TTL_MS) {
+            return clonePreviewJson(cached.result)
+          }
+        }
+        const reply = (result) => {
+          if (cacheKey && result && result.ok) {
+            needsYouBatchResponses.set(cacheKey, { at: Date.now(), result: clonePreviewJson(result) })
+          }
+          return result
+        }
+        const defs = needsYouScenarioDefs()
+        const itemByNumber = new Map(defs.itemsDefs.map((item) => [item.itemNumber, item]))
+        const decisionById = new Map()
+        for (const item of defs.itemsDefs) {
+          if (item.decisionId) decisionById.set(item.decisionId, { kind: 'item', item })
+        }
+        for (const decision of defs.decisionsDefs) {
+          if (decision.decisionId) decisionById.set(decision.decisionId, { kind: 'decision', decision })
+        }
+        if (scenario === 'needs-you-conflict') {
+          const index = entries.findIndex((entry) => entry && entry.itemNumber === 406)
+          if (index >= 0 && !needsYouConflictBumped) {
+            needsYouConflictBumped = true
+            needsYouConflictVersion406 = 2
+            const entry = entries[index]
+            return reply({
+              ok: false,
+              conflict: 'batch_conflict',
+              conflicts: [
+                {
+                  index,
+                  itemNumber: 406,
+                  ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
+                  code: 'item_changed',
+                  message: '该拍板项版本已变化，请刷新后重试',
+                  currentVersion: needsYouConflictVersion406,
+                },
+              ],
+              error: '部分拍板项已变化，请刷新后重试',
+            })
+          }
+        }
+        const conflicts = []
+        const seenItemNumbers = new Set()
+        const seenDecisionIds = new Set()
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]
+          if (!entry || typeof entry !== 'object') {
+            conflicts.push({ index, code: 'invalid_entry', message: '提交内容无效' })
+            continue
+          }
+          const itemNumber =
+            typeof entry.itemNumber === 'number' && Number.isFinite(entry.itemNumber)
+              ? Math.trunc(entry.itemNumber)
+              : null
+          const decisionId =
+            typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0
+              ? entry.decisionId.trim()
+              : null
+          if (itemNumber == null && !decisionId) {
+            conflicts.push({ index, code: 'invalid_entry', message: '缺少拍板项标识' })
+            continue
+          }
+          if (
+            (itemNumber != null && seenItemNumbers.has(itemNumber)) ||
+            (decisionId && seenDecisionIds.has(decisionId))
+          ) {
+            conflicts.push({
+              index,
+              ...(itemNumber != null ? { itemNumber } : {}),
+              ...(decisionId ? { decisionId } : {}),
+              code: 'invalid_entry',
+              message: '重复提交同一待确认项',
+            })
+            continue
+          }
+          if (itemNumber != null) seenItemNumbers.add(itemNumber)
+          if (decisionId) seenDecisionIds.add(decisionId)
+          if (itemNumber != null) {
+            const item = itemByNumber.get(itemNumber)
+            if (!item) {
+              conflicts.push({
+                index,
+                itemNumber,
+                ...(decisionId ? { decisionId } : {}),
+                code: 'not_found',
+                message: '找不到该拍板项',
+              })
+              continue
+            }
+            if (needsYouAnsweredKeys.has('item:' + itemNumber)) {
+              conflicts.push({
+                index,
+                itemNumber,
+                ...(item.decisionId ? { decisionId: item.decisionId } : {}),
+                code: 'decision_closed',
+                message: '该待确认项已关闭或已处理',
+              })
+              continue
+            }
+            if (item.itemVersion !== entry.itemVersion) {
+              conflicts.push({
+                index,
+                itemNumber,
+                ...(item.decisionId ? { decisionId: item.decisionId } : {}),
+                code: 'item_changed',
+                message: '该拍板项版本已变化，请刷新后重试',
+                currentVersion: item.itemVersion,
+              })
+              continue
+            }
+            if (decisionId && item.decisionId !== decisionId) {
+              conflicts.push({
+                index,
+                itemNumber,
+                decisionId,
+                code: 'invalid_entry',
+                message: 'decisionId 与该拍板项不匹配',
+              })
+              continue
+            }
+            continue
+          }
+          const known = decisionById.get(decisionId)
+          if (!known) {
+            conflicts.push({
+              index,
+              decisionId,
+              code: 'not_found',
+              message: '找不到该待确认记录',
+            })
+            continue
+          }
+          if (needsYouAnsweredKeys.has('dec:' + decisionId)) {
+            conflicts.push({
+              index,
+              decisionId,
+              code: 'decision_closed',
+              message: '该待确认记录已处理',
+            })
+            continue
+          }
+          if (known.kind === 'decision' && known.decision.status && known.decision.status !== 'open') {
+            conflicts.push({
+              index,
+              decisionId,
+              code: 'decision_closed',
+              message: '该待确认记录已处理',
+            })
+          }
+        }
+        if (conflicts.length > 0) {
+          return reply({
+            ok: false,
+            conflict: 'batch_conflict',
+            conflicts,
+            error: '部分拍板项已变化，请刷新后重试',
+          })
+        }
+        for (const entry of entries) {
+          if (!entry || typeof entry !== 'object') continue
+          if (entry.itemNumber != null) needsYouAnsweredKeys.add('item:' + entry.itemNumber)
+          if (entry.decisionId) needsYouAnsweredKeys.add('dec:' + entry.decisionId)
+        }
+        return reply({ ok: true, sent: entries.length })
+      }
       case 'taskflow.selectChat':
         return { ok: true, focus: snapshot.focus }
       case 'taskflow.saveSettings': {

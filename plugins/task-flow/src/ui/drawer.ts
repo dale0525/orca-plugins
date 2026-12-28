@@ -2,21 +2,19 @@
 // the prompt-protocol hook, the poll interval and the archive fold window. It reads the current
 // values from the latest snapshot and saves through `taskflow.saveSettings`.
 import type {
-  AnswerNeedsYouResponse,
   MobileWebAddress,
   MobileWebView,
+  NeedsYouBatchConflict,
+  NeedsYouBatchEntry,
   NeedsYouContextResponse,
   NeedsYouExplanationEntry,
   NeedsYouSourceHop,
-  NeedsYouSpeakerKind,
   SettingsView,
   Snapshot,
   WatchdogView,
 } from '../protocol.ts'
 import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
-import { avatarHtml } from './avatar.ts'
-import { hydrateBotAvatars } from './bot-avatars.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
 import { mountWorkerRoutesPanel, type WorkerRoutesPanel } from './worker-routes-panel.ts'
 import { renderQrSvg } from '../mobile-qr.ts'
@@ -1043,358 +1041,887 @@ export function mountSettingsDrawer(root: HTMLElement, host: DrawerHost): Settin
   }
 }
 
-/* ---------------------------------------------------------------- needs-you review drawer (v0.9.0) */
+/* ---------------------------------------------------------------- needs-you review drawer (v0.14.0) */
 
-/** One pending `needs-you` item the wide review drawer can page through. */
-export type NeedsYouItem = NonNullable<NeedsYouContextResponse['items']>[number]
+/** One pending needs-you question (desktop item form or standalone stored decision). */
+export type NeedsYouQuestion = {
+  question: string
+  options: { label: string; detail?: string; recommended?: boolean }[]
+  multi?: boolean
+}
 
-/** One answered sub-question, mirroring `AnswerNeedsYouRequest.answers`. */
-export type NeedsYouSelection = { questionIndex: number; optionIndexes: number[] }
+/** One card in the flattened list (Orca Item or unmatched open stored Decision). */
+export type NeedsYouCard = {
+  key: string
+  kind: 'item' | 'decision'
+  itemNumber?: number
+  itemVersion?: number
+  decisionId?: string
+  title: string
+  ask: string
+  coreQuestion: string
+  summary: string
+  questions: NeedsYouQuestion[]
+  sourceChain?: NeedsYouSourceHop[]
+  downstreamChatId?: string
+  downstreamBotName?: string
+  rootBotName?: string
+  status?: string
+}
+
+/** One per-question draft answer: options are optional, free text is optional (at least one). */
+export type NeedsYouAnswerDraft = {
+  optionIndexes: number[]
+  text: string
+  /** True after a refresh changed the question/options and dropped an old answer: must be re-confirmed. */
+  reconfirm?: boolean
+}
+
+export type NeedsYouCardConflict = { code: string; message: string }
+
+export type NeedsYouSourceWords = {
+  open: boolean
+  loading: boolean
+  loaded: boolean
+  entries: NeedsYouExplanationEntry[]
+  hasMore: boolean
+  sourceBotName?: string
+  error?: string
+  stale?: boolean
+}
+
+export type NeedsYouCardState = {
+  card: NeedsYouCard
+  draft: NeedsYouAnswerDraft[]
+  conflict?: NeedsYouCardConflict
+  refreshing?: boolean
+  sourceWords?: NeedsYouSourceWords
+  summaryExpanded: boolean
+  /** Card-level Chinese notice shown when a refresh requires re-confirming or two drafts merged. */
+  reconfirmNotice?: string
+}
+
+export type NeedsYouCardStatusKind = 'recommended' | 'selected' | 'custom' | 'pending' | 'reconfirm'
+
+export type NeedsYouCardStatusInfo = {
+  kind: NeedsYouCardStatusKind
+  label: '已选推荐' | '已选选项' | '自定义回复已就绪' | '待作答' | '待重新确认'
+  answered: number
+  total: number
+  unanswered: number
+  ready: boolean
+  halfFilledHint: string | null
+}
+
+export type NeedsYouBatchSummary = {
+  total: number
+  filled: number
+  readyStates: NeedsYouCardState[]
+  label: string
+  disabled: boolean
+}
+
+function needsYouNormalize(value: string | undefined): string {
+  return (value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+/** Normalize an explicit Item status the same way mobile-chat's isNeedsYouStatus does. */
+export function normalizeNeedsYouItemStatus(status: unknown): string {
+  return String(status ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/-/g, '_')
+}
 
 /**
- * The pending items a drawer pages through. Older payloads may not carry `items[]`; synthesise a
- * single item from the top-level question so the drawer always has a stable title and switch list.
+ * Only open needs-you Items may enter the review list and batch. A missing status stays compatible
+ * with older fixtures; every explicit non-open status (in_progress/done/cancelled/...) is excluded.
  */
-export function needsYouItems(context: NeedsYouContextResponse | null): NeedsYouItem[] {
+export function isOpenNeedsYouItemStatus(status: unknown): boolean {
+  const normalized = normalizeNeedsYouItemStatus(status)
+  return normalized.length === 0 || normalized === 'needs_you'
+}
+
+/** Conservative no-layout fallback for the 3-line summary clamp; real DOM measures scrollHeight. */
+export function needsYouSummaryLikelyLong(summary: string): boolean {
+  const normalized = summary.replace(/\r\n?/g, '\n').trim()
+  if (!normalized) return false
+  const lines = normalized.split('\n')
+  if (lines.length > 3) return true
+  let columns = 0
+  for (const ch of normalized) {
+    if (ch === '\n') {
+      columns = Math.ceil(columns / 38) * 38
+      continue
+    }
+    columns += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/.test(ch)
+      ? 1
+      : 0.55
+  }
+  return columns > 38 * 3
+}
+
+function needsYouCardQuestionsFromRaw(
+  raw: NeedsYouContextResponse['question']['decisions'] | undefined,
+): NeedsYouQuestion[] {
+  return (raw ?? [])
+    .filter((entry) => entry && typeof entry.question === 'string')
+    .map((entry) => ({
+      question: entry.question.trim(),
+      options: (entry.options ?? []).map((option) => ({
+        label: String(option.label ?? ''),
+        ...(option.detail ? { detail: option.detail } : {}),
+        ...(option.recommended === true ? { recommended: true } : {}),
+      })),
+      multi: entry.multi === true,
+    }))
+}
+
+function pickNeedsYouSummary(
+  candidates: Array<string | undefined>,
+  excluded: Array<string | undefined>,
+): string {
+  const excludedSet = new Set(excluded.map((value) => needsYouNormalize(value)).filter((value) => value.length > 0))
+  for (const candidate of candidates) {
+    const value = (candidate ?? '').trim()
+    if (value.length === 0) continue
+    if (excludedSet.has(needsYouNormalize(value))) continue
+    return value
+  }
+  return ''
+}
+
+function buildNeedsYouItemCard(
+  item: NonNullable<NeedsYouContextResponse['items']>[number],
+  rootBotName: string | undefined,
+): NeedsYouCard | null {
+  const itemNumber =
+    typeof item.itemNumber === 'number' && Number.isFinite(item.itemNumber)
+      ? Math.trunc(item.itemNumber)
+      : undefined
+  const decisionId = typeof item.decisionId === 'string' && item.decisionId.trim().length > 0 ? item.decisionId.trim() : undefined
+  const question = item.question
+  const questions = needsYouCardQuestionsFromRaw(question?.decisions)
+  const questionText = typeof question?.text === 'string' ? question.text.trim() : ''
+  const ask = typeof item.ask === 'string' ? item.ask.trim() : ''
+  const title = typeof item.title === 'string' ? item.title.trim() : ''
+  const oneDecision = questions.length === 1 ? questions[0]?.question : ''
+  const coreQuestion = oneDecision || questionText || ask || questions[0]?.question || title || '待确认'
+  const summary = pickNeedsYouSummary([item.coreSummary, question?.gist], [coreQuestion, ask, title])
+  return {
+    key: itemNumber != null ? `item:${itemNumber}` : decisionId ? `item:${decisionId}` : 'item:synthetic',
+    kind: 'item',
+    ...(itemNumber != null ? { itemNumber } : {}),
+    ...(typeof item.itemVersion === 'number' && Number.isFinite(item.itemVersion)
+      ? { itemVersion: Math.trunc(item.itemVersion) }
+      : {}),
+    ...(decisionId ? { decisionId } : {}),
+    title: title || coreQuestion,
+    ask,
+    coreQuestion,
+    summary,
+    questions,
+    ...(Array.isArray(item.sourceChain) && item.sourceChain.length > 0 ? { sourceChain: item.sourceChain } : {}),
+    ...(item.downstreamChatId ? { downstreamChatId: item.downstreamChatId } : {}),
+    ...(item.downstreamBotName ? { downstreamBotName: item.downstreamBotName } : {}),
+    ...(rootBotName ? { rootBotName } : {}),
+    ...(item.status ? { status: normalizeNeedsYouItemStatus(item.status) } : {}),
+  }
+}
+
+function buildNeedsYouDecisionCard(
+  decision: NonNullable<NeedsYouContextResponse['storedDecisions']>[number],
+  rootBotName: string | undefined,
+): NeedsYouCard | null {
+  const decisionId = typeof decision.decisionId === 'string' ? decision.decisionId.trim() : ''
+  if (decisionId.length === 0) return null
+  const normalizedStatus = normalizeNeedsYouItemStatus(decision.status)
+  if (normalizedStatus.length > 0 && normalizedStatus !== 'open') return null
+  const ask = typeof decision.ask === 'string' ? decision.ask.trim() : ''
+  if (ask.length === 0) return null
+  const summary = pickNeedsYouSummary([decision.context], [ask])
+  const options = (decision.options ?? []).map((option) => ({
+    label: String(option.label ?? ''),
+    ...(option.detail ? { detail: option.detail } : {}),
+    ...(option.recommended === true ? { recommended: true } : {}),
+  }))
+  return {
+    key: `dec:${decisionId}`,
+    kind: 'decision',
+    decisionId,
+    title: ask,
+    ask,
+    coreQuestion: ask,
+    summary,
+    questions: [
+      {
+        question: ask,
+        options,
+        multi: decision.multi === true,
+      },
+    ],
+    ...(rootBotName ? { rootBotName } : {}),
+    status: 'open',
+  }
+}
+
+/**
+ * Flatten the complete v0.14.0 context into one card per answerable Item plus one per unmatched open
+ * stored decision. Matching is one-to-one by contract; the seen-id guards make a duplicated payload
+ * impossible to render twice.
+ */
+export function buildNeedsYouCards(context: NeedsYouContextResponse | null): NeedsYouCard[] {
   if (!context) return []
-  const items = context.items ?? []
-  if (items.length > 0) return items
-  return [
-    {
-      itemNumber: context.itemNumber,
-      itemVersion: context.itemVersion,
-      decisionId: context.decisionId,
-      // The top-bar title must always be the card/task title supplied by the caller; the question
-      // belongs only to the lower decision area, so never promote it to the header here.
-      title: '',
-      ask: context.question.gist ?? '',
-    },
-  ]
+  const rootBotName = context.explanation?.sourceBotName?.trim() || undefined
+  const cards: NeedsYouCard[] = []
+  const seenKeys = new Set<string>()
+  const seenItemNumbers = new Set<number>()
+  const seenDecisionIds = new Set<string>()
+
+  for (const item of context.items ?? []) {
+    if (!isOpenNeedsYouItemStatus(item.status)) continue
+    const card = buildNeedsYouItemCard(item, rootBotName)
+    if (!card) continue
+    if (card.itemNumber != null) {
+      if (seenItemNumbers.has(card.itemNumber)) continue
+      seenItemNumbers.add(card.itemNumber)
+    }
+    if (card.decisionId) {
+      if (seenDecisionIds.has(card.decisionId)) continue
+      seenDecisionIds.add(card.decisionId)
+    }
+    if (seenKeys.has(card.key)) continue
+    seenKeys.add(card.key)
+    cards.push(card)
+  }
+
+  for (const decision of context.storedDecisions ?? []) {
+    const card = buildNeedsYouDecisionCard(decision, rootBotName)
+    if (!card) continue
+    if (card.decisionId && seenDecisionIds.has(card.decisionId)) continue
+    if (card.decisionId) seenDecisionIds.add(card.decisionId)
+    if (seenKeys.has(card.key)) continue
+    seenKeys.add(card.key)
+    cards.push(card)
+  }
+
+  // Legacy/minimal payloads may only carry the top-level question (no items[]/storedDecisions[]);
+  // keep a single synthetic card so older preview fixtures still render. Never resurrect a card
+  // from the top-level fallback when items[] was present but every Item was filtered as non-open.
+  if (cards.length === 0 && context.items === undefined && (context.storedDecisions?.length ?? 0) === 0) {
+    const question = context.question
+    const questions = needsYouCardQuestionsFromRaw(question?.decisions)
+    const questionText = typeof question?.text === 'string' ? question.text.trim() : ''
+    const hasIdentity = context.itemNumber != null || Boolean(context.decisionId)
+    if (questionText.length > 0 || questions.length > 0 || hasIdentity) {
+      const itemNumber =
+        typeof context.itemNumber === 'number' && Number.isFinite(context.itemNumber)
+          ? Math.trunc(context.itemNumber)
+          : undefined
+      const decisionId =
+        typeof context.decisionId === 'string' && context.decisionId.trim().length > 0
+          ? context.decisionId.trim()
+          : undefined
+      const oneDecision = questions.length === 1 ? questions[0]?.question : ''
+      const coreQuestion = oneDecision || questionText || decisionsFallback(questions) || '待确认'
+      cards.push({
+        key: itemNumber != null ? `item:${itemNumber}` : decisionId ? `dec:${decisionId}` : 'item:synthetic',
+        kind: itemNumber != null || !decisionId ? 'item' : 'decision',
+        ...(itemNumber != null ? { itemNumber } : {}),
+        ...(typeof context.itemVersion === 'number' && Number.isFinite(context.itemVersion)
+          ? { itemVersion: Math.trunc(context.itemVersion) }
+          : {}),
+        ...(decisionId ? { decisionId } : {}),
+        title: coreQuestion,
+        ask: questionText || coreQuestion,
+        coreQuestion,
+        summary: pickNeedsYouSummary([question?.gist], [coreQuestion, questionText]),
+        questions,
+        ...(Array.isArray(context.explanation?.sourceChain) && context.explanation.sourceChain.length > 0
+          ? { sourceChain: context.explanation.sourceChain }
+          : {}),
+        ...(context.downstreamChatId ? { downstreamChatId: context.downstreamChatId } : {}),
+        ...(context.downstreamBotName ? { downstreamBotName: context.downstreamBotName } : {}),
+        ...(rootBotName ? { rootBotName } : {}),
+      })
+    }
+  }
+  return cards
+}
+
+function decisionsFallback(questions: readonly NeedsYouQuestion[]): string {
+  return questions[0]?.question ?? ''
+}
+
+/** The answerable slots of one card: always at least one free-text slot, even with no options. */
+export function needsYouCardQuestions(card: NeedsYouCard): NeedsYouQuestion[] {
+  if (card.questions.length > 0) return card.questions
+  return [{ question: card.coreQuestion, options: [], multi: false }]
+}
+
+export function emptyNeedsYouDraft(card: NeedsYouCard): NeedsYouAnswerDraft[] {
+  return needsYouCardQuestions(card).map(() => ({ optionIndexes: [], text: '' }))
+}
+
+function needsYouOptionSemanticKey(option: { label: string; detail?: string }): string {
+  return `${needsYouNormalize(option.label)}\u0000${needsYouNormalize(option.detail)}`
+}
+
+function needsYouDraftEntryAnswered(entry: NeedsYouAnswerDraft | undefined): boolean {
+  return Boolean(entry && (entry.optionIndexes.length > 0 || entry.text.trim().length > 0))
+}
+
+function needsYouDraftEntriesEqual(a: NeedsYouAnswerDraft | undefined, b: NeedsYouAnswerDraft | undefined): boolean {
+  const aIndexes = a?.optionIndexes ?? []
+  const bIndexes = b?.optionIndexes ?? []
+  if (aIndexes.length !== bIndexes.length) return false
+  for (let index = 0; index < aIndexes.length; index += 1) {
+    if (aIndexes[index] !== bIndexes[index]) return false
+  }
+  return (a?.text ?? '') === (b?.text ?? '')
+}
+
+function needsYouDraftNeedsReconfirm(draft: readonly NeedsYouAnswerDraft[]): boolean {
+  return draft.some((entry) => entry?.reconfirm === true)
+}
+
+function needsYouDraftEntrySummary(slot: NeedsYouQuestion, entry: NeedsYouAnswerDraft | undefined): string {
+  if (!entry || (!needsYouDraftEntryAnswered(entry) && entry.reconfirm !== true)) return '空'
+  const parts: string[] = []
+  const labels = entry.optionIndexes
+    .map((index) => slot.options[index]?.label?.trim())
+    .filter((label): label is string => Boolean(label))
+  if (labels.length > 0) parts.push(`选项「${labels.join('、')}」`)
+  const text = typeof entry.text === 'string' ? entry.text : ''
+  if (text.length > 0) parts.push(`文本「${text}」`)
+  if (entry.reconfirm === true) parts.push('待重新确认')
+  return parts.join(' + ') || '空'
+}
+
+export type NeedsYouReconcileResult = {
+  draft: NeedsYouAnswerDraft[]
+  reconfirmNotice?: string
+  changedQuestion: boolean
+  changedOptions: boolean
+  clearedSelection: boolean
 }
 
 /**
- * Keep the pager's item list stable across fetches. A full `items[]` replaces it; a backend that only
- * returns the current item is merged by `decisionId`/`itemNumber` instead of collapsing the pager to
- * one entry. The first payload always seeds the list.
+ * Carry drafts across a refreshed card. Only an unchanged question + option list (or an exact
+ * unique reorder of the same options) may keep/remap a selected index; a rewritten question,
+ * added/removed/rewritten/duplicated option, or changed multi flag clears the selection and marks
+ * the question for explicit re-confirmation while preserving any custom free text. A per-question
+ * `reconfirm` flag survives every later refresh until the user edits that question's text or
+ * selects/unselects one of its options.
  */
-export function mergeNeedsYouItemList(
-  previous: readonly NeedsYouItem[],
-  context: NeedsYouContextResponse | null,
-): NeedsYouItem[] {
-  if (!context) return [...previous]
-  const fresh = context.items ?? []
-  // A multi-item payload is the authoritative pending list: drop items that are no longer pending
-  // (e.g. already answered) instead of keeping stale pager entries around.
-  if (fresh.length > 1) return [...fresh]
-  if (fresh.length === 0) return previous.length > 0 ? [...previous] : needsYouItems(context)
-  // A single echoed item may be just "the current one": merge it by identity. A single item whose
-  // identity is not in the previous list is authoritative too — it is the only remaining pending
-  // decision, so replace the list instead of keeping an already-closed entry clickable.
-  if (previous.length === 0) return [...fresh]
-  const item = fresh[0]!
-  const index = previous.findIndex((entry) => needsYouItemsOverlap(entry, item))
-  if (index < 0) return [...fresh]
-  const merged = [...previous]
-  merged[index] = { ...merged[index], ...item }
-  return merged
-}
-
-/** Two pager items are the same when either identity field they both carry matches. */
-function needsYouItemsOverlap(left: NeedsYouItem, right: NeedsYouItem): boolean {
-  const decisionMatch = Boolean(left.decisionId && right.decisionId && left.decisionId === right.decisionId)
-  const numberMatch =
-    left.itemNumber != null && right.itemNumber != null && left.itemNumber === right.itemNumber
-  return decisionMatch || numberMatch
-}
-
-/** A stable identity string for one pager item (`decisionId|itemNumber`, title only when neither exists). */
-export function needsYouItemIdentity(item: NeedsYouItem | undefined): string {
-  if (!item) return ''
-  if (item.decisionId || item.itemNumber != null) {
-    return `${item.decisionId ?? ''}|${item.itemNumber != null ? String(item.itemNumber) : ''}`
+export function reconcileNeedsYouDraft(
+  previousCard: NeedsYouCard | null | undefined,
+  nextCard: NeedsYouCard,
+  previousDraft: readonly NeedsYouAnswerDraft[] | undefined,
+): NeedsYouReconcileResult {
+  const previousSlots = previousCard ? needsYouCardQuestions(previousCard) : []
+  const nextSlots = needsYouCardQuestions(nextCard)
+  let changedQuestion = false
+  let changedOptions = false
+  let clearedSelection = false
+  const clearedLabels: string[] = []
+  let needsReconfirmAny = false
+  let inheritedReconfirmAny = false
+  const draft = nextSlots.map((nextSlot, questionIndex): NeedsYouAnswerDraft => {
+    const prior = previousDraft?.[questionIndex]
+    const text = typeof prior?.text === 'string' ? prior.text : ''
+    const inheritedReconfirm = prior?.reconfirm === true
+    if (inheritedReconfirm) {
+      needsReconfirmAny = true
+      inheritedReconfirmAny = true
+    }
+    const priorSlot = previousSlots[questionIndex]
+    if (!priorSlot) {
+      return { optionIndexes: [], text, ...(inheritedReconfirm ? { reconfirm: true } : {}) }
+    }
+    const priorIndexes = prior?.optionIndexes ?? []
+    const rawValid: number[] = []
+    const seenRaw = new Set<number>()
+    for (const raw of priorIndexes) {
+      if (!Number.isInteger(raw) || raw < 0 || raw >= priorSlot.options.length || seenRaw.has(raw)) continue
+      seenRaw.add(raw)
+      rawValid.push(raw)
+    }
+    rawValid.sort((left, right) => left - right)
+    const oldQuestionText = needsYouNormalize(priorSlot.question)
+    const newQuestionText = needsYouNormalize(nextSlot.question)
+    const questionTextChanged = oldQuestionText !== newQuestionText
+    const multiChanged = (priorSlot.multi === true) !== (nextSlot.multi === true)
+    const oldKeys = priorSlot.options.map(needsYouOptionSemanticKey)
+    const nextKeys = nextSlot.options.map(needsYouOptionSemanticKey)
+    const sameOrder =
+      oldKeys.length === nextKeys.length && oldKeys.every((key, index) => key === nextKeys[index])
+    const oldUnique = new Set(oldKeys).size === oldKeys.length
+    const nextUnique = new Set(nextKeys).size === nextKeys.length
+    const sameUniqueSet =
+      oldUnique &&
+      nextUnique &&
+      oldKeys.length === nextKeys.length &&
+      oldKeys.every((key) => nextKeys.includes(key))
+    let optionsChanged = false
+    let mappedIndexes: number[] = rawValid
+    if (!sameOrder) {
+      if (!questionTextChanged && !multiChanged && sameUniqueSet) {
+        mappedIndexes = rawValid
+          .map((index) => nextKeys.indexOf(oldKeys[index]!))
+          .filter((index) => index >= 0)
+      } else {
+        optionsChanged = true
+        mappedIndexes = []
+      }
+    }
+    const questionChanged = questionTextChanged || multiChanged
+    const priorAnswered = rawValid.length > 0 || text.trim().length > 0
+    const needsReview = (questionChanged || optionsChanged) && priorAnswered
+    if (questionChanged) changedQuestion = true
+    if (optionsChanged) changedOptions = true
+    let optionIndexes = mappedIndexes
+    if (needsReview) {
+      if (rawValid.length > 0) {
+        clearedSelection = true
+        for (const raw of rawValid) {
+          const label = priorSlot.options[raw]?.label?.trim()
+          if (label && !clearedLabels.includes(label)) clearedLabels.push(label)
+        }
+      }
+      optionIndexes = []
+    }
+    const reconfirm = inheritedReconfirm || needsReview
+    if (reconfirm) needsReconfirmAny = true
+    optionIndexes = [...new Set(optionIndexes)].sort((left, right) => left - right)
+    if (nextSlot.multi !== true) optionIndexes = optionIndexes.slice(0, 1)
+    return {
+      optionIndexes,
+      text,
+      ...(reconfirm ? { reconfirm: true } : {}),
+    }
+  })
+  const parts: string[] = []
+  if (changedQuestion && changedOptions) parts.push('题目与选项已更新')
+  else if (changedQuestion) parts.push('题目已更新')
+  else if (changedOptions) parts.push('选项已更新')
+  let reconfirmNotice: string | undefined
+  if (needsReconfirmAny) {
+    if (parts.length > 0) {
+      const clearedSuffix =
+        clearedLabels.length > 0 ? `（先前所选项：${clearedLabels.join('、')}）` : ''
+      reconfirmNotice = `${parts.join('，')}${clearedSelection ? '，原选择已清空' : ''}，请核对并重新确认作答；如需沿用原自定义回复，请编辑确认或重新选择该题。${clearedSuffix}`
+    } else if (inheritedReconfirmAny) {
+      reconfirmNotice = '该题仍待重新确认：请核对更新后的题目与选项；如需沿用原自定义回复，请编辑确认或重新选择该题。'
+    }
   }
-  return item.title
-}
-
-/** Whether a fetch moved to a different item or replaced the same index with another identity. */
-export function contextItemChanged(
-  previousItem: NeedsYouItem | undefined,
-  previousIndex: number,
-  nextItem: NeedsYouItem | undefined,
-  nextIndex: number,
-): boolean {
-  return previousIndex !== nextIndex || needsYouItemIdentity(previousItem) !== needsYouItemIdentity(nextItem)
-}
-
-/** Re-locate the pager index matching the freshly fetched context; fallback clamps to bounds. */
-export function resolveContextItemIndex(
-  items: readonly NeedsYouItem[],
-  context: NeedsYouContextResponse | null,
-  fallbackIndex: number,
-): number {
-  const index = items.findIndex((entry) => contextMatchesItem(context, entry))
-  if (index >= 0) return index
-  return Math.min(Math.max(0, fallbackIndex), Math.max(0, items.length - 1))
-}
-
-/** Whether a fetched context really belongs to the pager item currently being shown. */
-export function contextMatchesItem(
-  context: NeedsYouContextResponse | null,
-  item: NeedsYouItem | undefined,
-): boolean {
-  if (!context || !item) return false
-  const itemHasIdentity = Boolean(item.decisionId) || item.itemNumber != null
-  if (!itemHasIdentity) return true
-  // Every identity field present on BOTH sides must agree; at least one field must be comparable,
-  // otherwise a payload that omits decisionId/itemNumber could display or submit another item.
-  let compared = 0
-  if (item.decisionId && context.decisionId) {
-    if (item.decisionId !== context.decisionId) return false
-    compared += 1
+  return {
+    draft,
+    ...(reconfirmNotice ? { reconfirmNotice } : {}),
+    changedQuestion,
+    changedOptions,
+    clearedSelection,
   }
-  if (item.itemNumber != null && context.itemNumber != null) {
-    if (item.itemNumber !== context.itemNumber) return false
-    compared += 1
+}
+
+type NeedsYouDraftMergeSide = {
+  result: NeedsYouReconcileResult
+  notice?: string
+}
+
+/**
+ * Merge a refreshed card's re-keyed/overlapping states into one surviving card without dropping
+ * either side's submittable draft or pending re-confirmation. Disjoint answered questions merge
+ * cleanly; conflicting answers keep the surviving card's draft, record the complete other draft
+ * (not a prefix) in the notice, and mark the question for explicit re-confirmation.
+ */
+function mergeNeedsYouDrafts(
+  card: NeedsYouCard,
+  primary: NeedsYouDraftMergeSide,
+  secondaries: readonly NeedsYouDraftMergeSide[],
+): { draft: NeedsYouAnswerDraft[]; reconfirmNotice?: string } {
+  const slots = needsYouCardQuestions(card)
+  const draft: NeedsYouAnswerDraft[] = []
+  const conflictSummaries: string[] = []
+  for (let questionIndex = 0; questionIndex < slots.length; questionIndex += 1) {
+    const primaryEntry = primary.result.draft[questionIndex]
+    let entry: NeedsYouAnswerDraft = {
+      optionIndexes: [...(primaryEntry?.optionIndexes ?? [])],
+      text: typeof primaryEntry?.text === 'string' ? primaryEntry.text : '',
+      ...(primaryEntry?.reconfirm === true ? { reconfirm: true } : {}),
+    }
+    let pending = entry.reconfirm === true
+    for (const side of secondaries) {
+      const secondaryEntry = side.result.draft[questionIndex]
+      const secondaryHasValues = needsYouDraftEntryAnswered(secondaryEntry)
+      const secondaryPending = secondaryEntry?.reconfirm === true
+      const entryHasValues = needsYouDraftEntryAnswered(entry)
+      if (!entryHasValues && !pending && !secondaryHasValues && !secondaryPending) continue
+      if (!entryHasValues && !pending && (secondaryHasValues || secondaryPending)) {
+        entry = {
+          optionIndexes: [...(secondaryEntry?.optionIndexes ?? [])],
+          text: typeof secondaryEntry?.text === 'string' ? secondaryEntry.text : '',
+          ...(secondaryPending ? { reconfirm: true } : {}),
+        }
+        pending = secondaryPending
+        continue
+      }
+      if ((entryHasValues || pending) && !secondaryHasValues && !secondaryPending) {
+        if (pending) entry.reconfirm = true
+        continue
+      }
+      if (needsYouDraftEntriesEqual(entry, secondaryEntry)) {
+        pending = pending || secondaryPending
+        if (pending) entry.reconfirm = true
+        else delete entry.reconfirm
+        continue
+      }
+      if (!entryHasValues && secondaryHasValues) {
+        entry = {
+          optionIndexes: [...(secondaryEntry?.optionIndexes ?? [])],
+          text: typeof secondaryEntry?.text === 'string' ? secondaryEntry.text : '',
+          reconfirm: true,
+        }
+        pending = true
+        conflictSummaries.push(
+          `第 ${questionIndex + 1} 题草稿待核对：当前无有效作答，另有「${needsYouDraftEntrySummary(slots[questionIndex]!, secondaryEntry)}」`,
+        )
+        continue
+      }
+      pending = true
+      entry.reconfirm = true
+      if (!secondaryHasValues) {
+        conflictSummaries.push(
+          `第 ${questionIndex + 1} 题草稿待核对：保留「${needsYouDraftEntrySummary(slots[questionIndex]!, entry)}」，另有「${needsYouDraftEntrySummary(slots[questionIndex]!, secondaryEntry)}」`,
+        )
+      } else {
+        conflictSummaries.push(
+          `第 ${questionIndex + 1} 题草稿不一致：保留「${needsYouDraftEntrySummary(slots[questionIndex]!, entry)}」，另有「${needsYouDraftEntrySummary(slots[questionIndex]!, secondaryEntry)}」`,
+        )
+      }
+    }
+    if (pending) entry.reconfirm = true
+    else delete entry.reconfirm
+    draft.push(entry)
   }
-  return compared > 0
+  const notices: string[] = []
+  for (const side of [primary, ...secondaries]) {
+    if (side.notice && !notices.includes(side.notice)) notices.push(side.notice)
+  }
+  if (conflictSummaries.length > 0) {
+    notices.push(
+      `合并冲突：${conflictSummaries.join('；')}；已保留现有卡片草稿与完整备选内容并标记待确认，请核对后重新确认作答。`,
+    )
+  }
+  if (needsYouDraftNeedsReconfirm(draft) && notices.length === 0) {
+    notices.push('合并后仍有待重新确认的题目，请核对后重新确认作答；如需沿用原自定义回复，请编辑确认或重新选择该题。')
+  }
+  return {
+    draft,
+    ...(notices.length > 0 ? { reconfirmNotice: notices.join(' ') } : {}),
+  }
 }
 
-/** Wrap the `‹ 1 / 2 ›` pager index; an empty list always resolves to 0. */
-export function cycleNeedsYouIndex(index: number, total: number, delta: number): number {
-  if (!Number.isInteger(total) || total <= 0) return 0
-  const current = Number.isInteger(index) ? index : 0
-  return ((current + delta) % total + total) % total
-}
-
-/** Single-choice replaces the selection; multi-choice toggles one option. */
+/** Single-choice supports toggling the selected option OFF again; multi-choice toggles one option. */
 export function toggleNeedsYouOption(current: readonly number[], optionIndex: number, multi: boolean): number[] {
-  if (!multi) return [optionIndex]
+  if (!multi) return current.includes(optionIndex) ? [] : [optionIndex]
   const set = new Set(current)
   if (set.has(optionIndex)) set.delete(optionIndex)
   else set.add(optionIndex)
   return [...set].sort((left, right) => left - right)
 }
 
-/** Every sub-question needs at least one chosen option before「确认提交」turns on. */
+export function needsYouQuestionAnswered(
+  card: NeedsYouCard,
+  draft: readonly NeedsYouAnswerDraft[],
+  questionIndex: number,
+): boolean {
+  const slot = needsYouCardQuestions(card)[questionIndex]
+  if (!slot) return false
+  const entry = draft[questionIndex]
+  if (entry?.reconfirm === true) return false
+  return (entry?.optionIndexes.length ?? 0) > 0 || (entry?.text ?? '').trim().length > 0
+}
+
+export function needsYouFreeTextReady(
+  card: NeedsYouCard,
+  draft: readonly NeedsYouAnswerDraft[],
+  questionIndex: number,
+): boolean {
+  const slot = needsYouCardQuestions(card)[questionIndex]
+  if (!slot) return false
+  const entry = draft[questionIndex]
+  if (entry?.reconfirm === true) return false
+  return (entry?.optionIndexes.length ?? 0) === 0 && (entry?.text ?? '').trim().length > 0
+}
+
+/** Derive the card's top-right capsule plus the multi-question half-filled hint. */
+export function needsYouCardStatusInfo(
+  card: NeedsYouCard,
+  draft: readonly NeedsYouAnswerDraft[],
+): NeedsYouCardStatusInfo {
+  const slots = needsYouCardQuestions(card)
+  const total = slots.length
+  let answered = 0
+  let anySelection = false
+  let allSelectedRecommended = true
+  let hasReconfirm = false
+  for (let questionIndex = 0; questionIndex < total; questionIndex += 1) {
+    const slot = slots[questionIndex]!
+    const entry = draft[questionIndex]
+    const indexes = entry?.optionIndexes ?? []
+    const hasText = (entry?.text ?? '').trim().length > 0
+    if (entry?.reconfirm === true) {
+      hasReconfirm = true
+      continue
+    }
+    if (indexes.length > 0 || hasText) answered += 1
+    if (indexes.length > 0) {
+      anySelection = true
+      if (!indexes.every((index) => slot.options[index]?.recommended === true)) {
+        allSelectedRecommended = false
+      }
+    }
+  }
+  const unanswered = total - answered
+  const ready = total > 0 && unanswered === 0 && !hasReconfirm
+  let kind: NeedsYouCardStatusKind = 'pending'
+  if (hasReconfirm) kind = 'reconfirm'
+  else if (ready) {
+    if (!anySelection) kind = 'custom'
+    else if (allSelectedRecommended) kind = 'recommended'
+    else kind = 'selected'
+  }
+  const label =
+    kind === 'recommended'
+      ? '已选推荐'
+      : kind === 'selected'
+        ? '已选选项'
+        : kind === 'custom'
+          ? '自定义回复已就绪'
+          : kind === 'reconfirm'
+            ? '待重新确认'
+            : '待作答'
+  const halfFilledHint = total > 1 && answered > 0 && unanswered > 0 ? `还有 ${unanswered} 题未填写` : null
+  return { kind, label, answered, total, unanswered, ready, halfFilledHint }
+}
+
+/** Every slot of a card must be answered (an option or non-empty free text) before it is submittable. */
 export function needsYouCanSubmit(
-  decisions: readonly { question: string }[] | undefined,
-  selections: readonly NeedsYouSelection[],
+  card: NeedsYouCard,
+  draft: readonly NeedsYouAnswerDraft[],
   submitting: boolean,
 ): boolean {
   if (submitting) return false
-  const list = decisions ?? []
-  if (list.length === 0) return false
-  return list.every((_, questionIndex) => (selections[questionIndex]?.optionIndexes.length ?? 0) > 0)
+  const slots = needsYouCardQuestions(card)
+  if (slots.length === 0) return false
+  return slots.every((_, questionIndex) => needsYouQuestionAnswered(card, draft, questionIndex))
 }
 
-/** Assemble the RPC answers array. The optional free-text reply rides on the first answer. */
+export type NeedsYouAnswerPayload = { questionIndex: number; optionIndexes: number[]; text?: string }
+
+/** Build per-question answers; `optionIndexes: []` + non-empty `text` is a valid free-text answer. */
 export function buildNeedsYouAnswers(
-  decisions: readonly { question: string }[] | undefined,
-  selections: readonly NeedsYouSelection[],
-  note?: string,
-): NeedsYouSelection[] {
-  const text = (note ?? '').trim()
-  return (decisions ?? [])
-    .map((_, questionIndex) => ({
-      questionIndex,
-      optionIndexes: [...(selections[questionIndex]?.optionIndexes ?? [])],
-      ...(questionIndex === 0 && text.length > 0 ? { text } : {}),
-    }))
-    .filter((answer) => answer.optionIndexes.length > 0)
+  card: NeedsYouCard,
+  draft: readonly NeedsYouAnswerDraft[],
+): NeedsYouAnswerPayload[] {
+  const slots = needsYouCardQuestions(card)
+  const answers: NeedsYouAnswerPayload[] = []
+  for (let questionIndex = 0; questionIndex < slots.length; questionIndex += 1) {
+    const entry = draft[questionIndex]
+    const optionIndexes = [...(entry?.optionIndexes ?? [])]
+    const text = (entry?.text ?? '').trim()
+    if (entry?.reconfirm === true) continue
+    if (optionIndexes.length === 0 && text.length === 0) continue
+    answers.push({ questionIndex, optionIndexes, ...(text.length > 0 ? { text } : {}) })
+  }
+  return answers
 }
 
-/** The exact Chinese notice for a CAS conflict / already-closed decision. */
-export function needsYouConflictText(conflict: 'item_changed' | 'decision_closed' | undefined): string {
-  if (conflict === 'decision_closed') return '这条待拍板已经处理过了，无需重复提交。'
-  if (conflict === 'item_changed') return '这张卡片的状态已更新，请刷新后重新拍板。'
-  return '提交没有成功，请刷新后重试。'
+/** Package every ready card into the atomic batch request entries; item+decision cards keep both ids. */
+export function buildNeedsYouBatchEntries(states: readonly NeedsYouCardState[]): NeedsYouBatchEntry[] {
+  const entries: NeedsYouBatchEntry[] = []
+  const seenKeys = new Set<string>()
+  const seenItemNumbers = new Set<number>()
+  const seenDecisionIds = new Set<string>()
+  for (const state of states) {
+    if (!needsYouCanSubmit(state.card, state.draft, false)) continue
+    const answers = buildNeedsYouAnswers(state.card, state.draft)
+    if (answers.length === 0) continue
+    if (seenKeys.has(state.card.key)) continue
+    if (state.card.itemNumber != null && seenItemNumbers.has(state.card.itemNumber)) continue
+    if (state.card.decisionId && seenDecisionIds.has(state.card.decisionId)) continue
+    seenKeys.add(state.card.key)
+    if (state.card.itemNumber != null) seenItemNumbers.add(state.card.itemNumber)
+    if (state.card.decisionId) seenDecisionIds.add(state.card.decisionId)
+    const entry: NeedsYouBatchEntry = { answers }
+    if (state.card.itemNumber != null) {
+      entry.itemNumber = state.card.itemNumber
+      entry.itemVersion = state.card.itemVersion ?? 0
+    }
+    if (state.card.decisionId) entry.decisionId = state.card.decisionId
+    entries.push(entry)
+  }
+  return entries
 }
 
-/** The primary button label while a submission is in flight (double-clicks are ignored). */
+/**
+ * Build the exact submit plan: every ready target must produce one entry and every identity must
+ * be unique. Returning null refuses the whole batch instead of silently skipping a target while
+ * the UI still deletes its draft or maps conflict indexes onto a different card.
+ */
+export function buildStrictNeedsYouBatch(
+  targets: readonly NeedsYouCardState[],
+): { targets: NeedsYouCardState[]; entries: NeedsYouBatchEntry[] } | null {
+  const entries: NeedsYouBatchEntry[] = []
+  const seenKeys = new Set<string>()
+  const seenItemNumbers = new Set<number>()
+  const seenDecisionIds = new Set<string>()
+  for (const state of targets) {
+    if (!needsYouCanSubmit(state.card, state.draft, false)) return null
+    if (state.card.itemNumber == null && !(state.card.decisionId ?? '').trim()) return null
+    const answers = buildNeedsYouAnswers(state.card, state.draft)
+    if (answers.length === 0) return null
+    if (seenKeys.has(state.card.key)) return null
+    if (state.card.itemNumber != null && seenItemNumbers.has(state.card.itemNumber)) return null
+    if (state.card.decisionId && seenDecisionIds.has(state.card.decisionId)) return null
+    seenKeys.add(state.card.key)
+    if (state.card.itemNumber != null) seenItemNumbers.add(state.card.itemNumber)
+    if (state.card.decisionId) seenDecisionIds.add(state.card.decisionId)
+    const entry: NeedsYouBatchEntry = { answers }
+    if (state.card.itemNumber != null) {
+      entry.itemNumber = state.card.itemNumber
+      entry.itemVersion = state.card.itemVersion ?? 0
+    }
+    if (state.card.decisionId) entry.decisionId = state.card.decisionId
+    entries.push(entry)
+  }
+  return { targets: [...targets], entries }
+}
+
+/** Footer primary button label + disabled state for the current flattened batch. */
+export function needsYouBatchSummary(
+  states: readonly NeedsYouCardState[],
+  submitting: boolean,
+  closed = false,
+  refreshingOverride?: boolean,
+): NeedsYouBatchSummary {
+  const total = states.length
+  const readyStates = states.filter((state) => needsYouCardStatusInfo(state.card, state.draft).ready)
+  const filled = readyStates.length
+  const refreshing =
+    refreshingOverride === true || (refreshingOverride === undefined && states.some((state) => state.refreshing === true))
+  let label: string
+  if (closed) label = '会话已关闭'
+  else if (submitting) label = '提交中…'
+  else if (filled === 0) label = '请至少填写 1 项'
+  else if (total === 1 && filled === 1) label = '确认提交'
+  else if (filled === total) label = `提交全部 ${total} 项`
+  else label = `提交已填写的 ${filled} 项（共 ${total} 项）`
+  const disabled = closed || submitting || refreshing || filled === 0
+  return { total, filled, readyStates, label, disabled }
+}
+
 export function needsYouSubmitLabel(submitting: boolean): string {
   return submitting ? '提交中…' : '确认提交'
 }
 
-/** Whether the drawer shows the「主对话说明 / 来源 Bot 原话」segmented switch. */
-export function needsYouHasDownstreamSource(context: NeedsYouContextResponse | null): boolean {
-  if (!context) return false
-  return Boolean(context.downstreamChatId || context.downstreamBotName || context.explanation.sourceBotName)
+export function needsYouConflictText(code: string | undefined, message?: string): string {
+  if (code === 'item_changed') {
+    return '提交冲突：该决策状态已更新，你的自定义草稿已保留，刷新后可直接重试'
+  }
+  if (code === 'decision_closed') {
+    return '提交冲突：该待确认项已关闭或已处理，你的草稿已保留，刷新后将移除此项'
+  }
+  if (code === 'not_found') {
+    return '提交冲突：未找到该待确认项，可能已关闭或已被处理，你的草稿已保留，刷新后将移除此项'
+  }
+  if (code === 'invalid_entry') {
+    const detail = (message ?? '').trim()
+    return `提交冲突：${detail || '提交内容未通过校验'}，你的草稿已保留，请调整后重试`
+  }
+  const detail = (message ?? '').trim()
+  return detail
+    ? `提交冲突：${detail}，你的草稿已保留，刷新后可直接重试`
+    : '提交没有成功，你的草稿已保留，请刷新后重试。'
 }
 
-/** The second tab's label, naming the downstream bot that asked when known. */
-export function needsYouDownstreamLabel(context: NeedsYouContextResponse | null): string {
-  const name = context?.downstreamBotName || context?.explanation.sourceBotName || ''
-  return name ? `来源 Bot 原话（${name}）` : '来源 Bot 原话'
-}
+export type NeedsYouErrorInfo = { status?: number; code?: string; message: string }
 
-/* --- v0.9.1 §5 four-layer needs-you reading --- */
-
-/** Map a speaker kind to the small role chip label; `unknown`/absent renders no chip. */
-export function needsYouSpeakerLabel(kind: NeedsYouSpeakerKind | undefined): string {
-  switch (kind) {
-    case 'owner':
-      return '你'
-    case 'bot':
-      return 'Bot'
-    case 'plugin':
-      return '插件'
-    case 'worker':
-      return 'Worker'
-    case 'run':
-      return '运行'
-    default:
-      return ''
+export function needsYouErrorInfo(failure: unknown): NeedsYouErrorInfo {
+  const record = failure && typeof failure === 'object' ? (failure as Record<string, unknown>) : {}
+  const body =
+    record.body && typeof record.body === 'object' ? (record.body as Record<string, unknown>) : {}
+  const status =
+    typeof record.status === 'number'
+      ? record.status
+      : typeof body.status === 'number'
+        ? body.status
+        : undefined
+  const code =
+    typeof record.code === 'string'
+      ? record.code
+      : typeof body.code === 'string'
+        ? body.code
+        : undefined
+  const message =
+    typeof record.message === 'string' && record.message.trim().length > 0
+      ? record.message
+      : String(failure ?? '未知错误')
+  return {
+    ...(status != null ? { status } : {}),
+    ...(code ? { code } : {}),
+    message,
   }
 }
 
-/** Collapse whitespace and strip Markdown noise, so a repeated summary and body compare equal. */
-export function needsYouNormalizeText(value: string | undefined): string {
-  return (value ?? '').replace(/[#>*_`~-]+/g, ' ').replace(/\s+/g, ' ').trim()
-}
-
-/** The main-card「置顶」entry: the flagged core, else the latest, else the final one. */
-export function needsYouCoreEntry(
-  entries: readonly NeedsYouExplanationEntry[],
-): NeedsYouExplanationEntry | undefined {
-  if (entries.length === 0) return undefined
-  return entries.find((entry) => entry.isCore === true) ?? entries.find((entry) => entry.isLatest === true) ?? entries[entries.length - 1]
-}
-
-/** Whether a payload carries any v0.9.1 structured field; otherwise the drawer keeps the v0.9.0 flat read. */
-export function needsYouHasStructuredExplanation(context: NeedsYouContextResponse | null): boolean {
-  if (!context) return false
-  const explanation = context.explanation
-  if (explanation.coreSummary) return true
-  if ((explanation.sourceChain?.length ?? 0) > 0) return true
-  return (explanation.entries ?? []).some(
-    (entry) =>
-      entry.index != null ||
-      Boolean(entry.speakerKind) ||
-      Boolean(entry.speakerName) ||
-      Boolean(entry.speakerBotId) ||
-      entry.isCore != null ||
-      entry.isLatest != null,
+export function isStaleNeedsYouContextError(failure: unknown): boolean {
+  const info = needsYouErrorInfo(failure)
+  if (info.status === 404 || info.status === 409) return true
+  if (
+    info.code &&
+    [
+      'item_not_found',
+      'decision_not_found',
+      'decision_closed',
+      'decision_mismatch',
+      'chat_not_found',
+      'chat_closed',
+    ].includes(info.code)
+  ) {
+    return true
+  }
+  return /找不到该拍板项|找不到该待确认记录|该待确认记录已处理|decisionId 与该拍板项不匹配|找不到该会话|该会话已关闭|item_not_found|decision_not_found|decision_closed|decision_mismatch|\b404\b|\b409\b/.test(
+    info.message,
   )
 }
 
-function needsYouInitial(name: string): string {
-  return (name || '').trim().slice(0, 1) || '?'
+/** Whether a card has a downstream asking bot (single-party items hide the source-words entry). */
+export function needsYouHasDownstreamSource(
+  source: Pick<NeedsYouCard, 'downstreamChatId'> | NeedsYouContextResponse | null | undefined,
+): boolean {
+  if (!source) return false
+  return Boolean((source as { downstreamChatId?: string }).downstreamChatId)
 }
 
-/** A speaker's real face: the bot's resolved avatar when a botId is known, else an initials chip. */
-export function needsYouSpeakerAvatar(
-  speaker: { speakerKind?: NeedsYouSpeakerKind; speakerName?: string; speakerBotId?: string } | undefined,
-): string {
-  const name = speaker?.speakerName || (speaker?.speakerKind === 'owner' ? '你' : '')
-  const initials = needsYouInitial(name)
-  if (speaker?.speakerBotId) {
-    return avatarHtml(
-      { kind: 'botAvatar', botId: speaker.speakerBotId, fingerprint: '', fallbackInitials: initials, fallbackTone: name || speaker.speakerBotId },
-      'sm',
-    )
+export function needsYouCardHasDownstreamSource(card: NeedsYouCard | null | undefined): boolean {
+  return Boolean(card?.downstreamChatId)
+}
+
+export function needsYouSourceLabel(card: NeedsYouCard): string {
+  const hops = card.sourceChain ?? []
+  const origin = hops.find((hop) => hop.role === 'originator') ?? hops[0]
+  const relay = hops.find((hop) => hop.role === 'relay') ?? (hops.length > 1 ? hops[1] : undefined)
+  if (origin) {
+    const originName =
+      origin.botName?.trim() ||
+      (origin.kind === 'owner' ? '你' : card.downstreamBotName?.trim() || card.rootBotName?.trim() || '编排助手')
+    const relayName = relay?.botName?.trim() || ''
+    if (relay && relayName && relayName !== originName) return `${originName} 发起 · ${relayName}转呈`
+    return origin.role === 'originator' ? `${originName} 发起` : originName
   }
-  return avatarHtml({ kind: 'initials', value: initials, tone: name }, 'sm')
-}
-
-function needsYouRoleChip(kind: NeedsYouSpeakerKind | undefined): string {
-  const label = needsYouSpeakerLabel(kind)
-  return label ? `<span class="tf-ny-role">${escapeHtml(label)}</span>` : ''
-}
-
-/** Layer 1 · the source chain bar (`发起方 → 转呈方`); hidden for a single hop or none. */
-export function needsYouSourceChainHtml(hops: readonly NeedsYouSourceHop[] | undefined): string {
-  if (!hops || hops.length < 2) return ''
-  const parts = hops.map((hop) => {
-    const name = hop.botName || (hop.kind === 'owner' ? '你' : '')
-    const avatar = hop.botId
-      ? avatarHtml(
-          { kind: 'botAvatar', botId: hop.botId, fingerprint: '', fallbackInitials: needsYouInitial(name), fallbackTone: name || hop.botId },
-          'sm',
-        )
-      : avatarHtml({ kind: 'initials', value: needsYouInitial(name), tone: name }, 'sm')
-    const verb = hop.role === 'originator' ? '提出方案' : '整理待拍板'
-    return `<span class="tf-ny-chain__hop"><span class="tf-ny-chain__avatar">${avatar}</span><span class="tf-ny-chain__name">${escapeHtml(name)}</span><span class="tf-ny-chain__verb">${escapeHtml(verb)}</span></span>`
-  })
-  return `<div class="tf-ny-chain" aria-label="来源脉络">${parts.join('<span class="tf-ny-chain__arrow" aria-hidden="true">→</span>')}</div>`
-}
-
-/**
- * Layer 2 · the pinned「最新待拍板重点」card. The body and the `coreSummary` are de-duplicated by a
- * whitespace-stripped comparison, so the same text is never printed twice; when they differ, the
- * summary shows as a weaker background note above the body. A missing timestamp renders no time.
- */
-export function needsYouCoreCardHtml(
-  core: NeedsYouExplanationEntry | undefined,
-  coreSummary: string | undefined,
-): string {
-  if (!core && !coreSummary) return ''
-  const name = core?.speakerName || (core?.speakerKind === 'owner' ? '你' : '编排助手')
-  let bodyMarkdown = core?.markdown ?? ''
-  let summaryBlock = ''
-  if (coreSummary && coreSummary.trim() !== '') {
-    const bodyNorm = needsYouNormalizeText(bodyMarkdown)
-    const summaryNorm = needsYouNormalizeText(coreSummary)
-    if (bodyNorm === '') bodyMarkdown = coreSummary
-    else if (bodyNorm === summaryNorm) {
-      // Identical text: keep the body only.
-    } else if (summaryNorm.includes(bodyNorm)) {
-      // The summary is the more complete one: promote it to the body and drop the shorter copy.
-      bodyMarkdown = coreSummary
-    } else if (bodyNorm.includes(summaryNorm)) {
-      // The body already contains the summary: skip the weaker duplicate block.
-    } else {
-      summaryBlock = `<div class="tf-ny-core__summary tf-ny-md">${renderMarkdown(coreSummary)}</div>`
-    }
-  }
-  const head = core
-    ? `<div class="tf-ny-core__head">
-        <div class="tf-ny-core__who">
-          <span class="tf-ny-core__avatar">${needsYouSpeakerAvatar(core)}</span>
-          <span class="tf-ny-core__name">${escapeHtml(name)}</span>
-          ${needsYouRoleChip(core.speakerKind)}
-        </div>
-        <div class="tf-ny-core__meta">
-          <span class="tf-ny-core__badge">最新 · 对应下方选项</span>
-          ${core.timestamp ? `<span class="tf-ny-core__time">${escapeHtml(core.timestamp)}</span>` : ''}
-        </div>
-      </div>`
-    : ''
-  return `<article class="tf-ny-core">${head}<div class="tf-ny-core__body tf-ny-md">${renderMarkdown(bodyMarkdown)}</div>${summaryBlock}</article>`
-}
-
-/** Layer 3 · the default-collapsed「前序对话脉络（N 条）」timeline of earlier entries. */
-export function needsYouPriorHtml(
-  priorEntries: readonly NeedsYouExplanationEntry[],
-  hasMore: boolean,
-): string {
-  const more = hasMore
-    ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
-    : ''
-  if (priorEntries.length === 0) return more
-  const cards = priorEntries
-    .map((entry, index) => {
-      const number = (entry.index ?? index) + 1
-      const name =
-        entry.speakerName ||
-        (entry.speakerKind === 'owner' ? '你' : entry.role === 'user' ? '你' : '')
-      return `<div class="tf-ny-tl">
-        <div class="tf-ny-tl__head">
-          <div class="tf-ny-tl__who">
-            <span class="tf-ny-tl__num">#${number}</span>
-            <span class="tf-ny-tl__avatar">${needsYouSpeakerAvatar(entry)}</span>
-            <span class="tf-ny-tl__name">${escapeHtml(name)}</span>
-            ${needsYouRoleChip(entry.speakerKind)}
-          </div>
-          ${entry.timestamp ? `<span class="tf-ny-tl__time">${escapeHtml(entry.timestamp)}</span>` : ''}
-        </div>
-        <div class="tf-ny-tl__body tf-ny-md">${renderMarkdown(entry.markdown)}</div>
-      </div>`
-    })
-    .join('')
-  return `<details class="tf-ny-prior">
-    <summary class="tf-ny-prior__summary">前序对话脉络（${priorEntries.length} 条）<span class="tf-ny-prior__caret" aria-hidden="true">▾</span></summary>
-    <div class="tf-ny-timeline">${cards}${more}</div>
-  </details>`
+  if (card.downstreamBotName?.trim()) return `${card.downstreamBotName.trim()} 发起`
+  return card.rootBotName?.trim() || '编排助手'
 }
 
 export type NeedsYouDrawerHost = {
@@ -1423,386 +1950,1325 @@ export type NeedsYouDrawer = {
 }
 
 const NEEDS_YOU_INITIAL_LIMIT = 8
-const NEEDS_YOU_EXPAND_STEP = 8
+
+function createClientRequestId(): string {
+  const random =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  return `needs-you-${random}`
+}
+
+function needsYouCallerLabel(code?: string, message?: string): string {
+  if (code === 'item_changed') return '该决策状态已更新'
+  if (code === 'decision_closed') return '该待确认项已关闭或已处理'
+  if (code === 'not_found') return '未找到该待确认项'
+  if (code === 'invalid_entry') return (message ?? '').trim() || '提交内容未通过校验'
+  return (message ?? '').trim() || '提交状态已变化'
+}
 
 /**
- * The wide (600px) right slide-out that reads a `needs-you` explanation and takes the decision on the
- * same screen. It owns one on-demand `getNeedsYouContext` fetch per item/source/limit and submits via
- * the CAS/idempotent `answerNeedsYou` RPC; a `409`-style conflict is shown with a refresh affordance
- * instead of silently closing.
+ * The 600px right slide-out: renders every open pending card in one scrollable list and submits the
+ * ready subset atomically via `taskflow.answerNeedsYouBatch`. Per-card drafts, conflicts and source
+ * words live in one key-indexed Map (`item:<n>` / `dec:<id>`).
  */
 export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost): NeedsYouDrawer {
   let open = false
   let chatId = ''
-  let fallbackTitle = ''
   let fallbackSummary = ''
-  let context: NeedsYouContextResponse | null = null
-  let itemList: NeedsYouItem[] = []
-  let itemIndex = 0
-  let source: 'orchestrator' | 'downstream' | null = null
-  let limit = NEEDS_YOU_INITIAL_LIMIT
-  let selections: NeedsYouSelection[] = []
-  let note = ''
+  let lastFocused: HTMLElement | null = null
   let loading = false
-  let submitting = false
   let fetchError: string | null = null
   let submitError: string | null = null
-  let conflict: 'item_changed' | 'decision_closed' | null = null
-  let lastFocused: HTMLElement | null = null
-  let fetchToken = 0
-  let clientRequestId = ''
+  let notice: string | null = null
+  let closed = false
+  let submitting = false
+  let batchRequestId = ''
   let pendingFocus = false
+  let fetchToken = 0
+  let sessionToken = 0
+  let cardStates = new Map<string, NeedsYouCardState>()
+  let cardOrder: string[] = []
+  let sourceRequestSeq = 0
+  const sourceRequests = new Map<string, number>()
+  let activeRefreshCount = 0
+  let refreshRequestSeq = 0
+  const refreshRequests = new Map<NeedsYouCardState, number>()
 
-  const currentItem = (): NeedsYouItem | undefined => itemList[itemIndex]
-
-  /** Every item switch starts from a clean request identity and initial read window. */
-  function resetForItem(): void {
-    selections = []
-    note = ''
-    conflict = null
-    submitError = null
-    clientRequestId = ''
-    source = null
-    limit = NEEDS_YOU_INITIAL_LIMIT
-  }
-
-  async function fetchContext(options: {
-    sourceOverride?: 'orchestrator' | 'downstream'
-    restoreSourceOnFailure?: 'orchestrator' | 'downstream' | null
-  } = {}): Promise<void> {
-    const token = ++fetchToken
-    const requestSource = options.sourceOverride ?? source
-    const sourceBefore = source
-    loading = true
-    fetchError = null
-    render()
-    const item = currentItem()
-    const request: {
-      chatId: string
-      decisionId?: string
-      itemNumber?: number
-      source?: 'orchestrator' | 'downstream'
-      limit?: number
-    } = { chatId, limit }
-    if (item?.decisionId) request.decisionId = item.decisionId
-    if (item?.itemNumber != null) request.itemNumber = item.itemNumber
-    if (requestSource) request.source = requestSource
-    try {
-      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
-      if (token !== fetchToken) return
-      context = answer
-      // Capture the old item identity before the list is replaced/merged: an authoritative single-item
-      // response may replace the SAME index with a different item, which must still reset all
-      // item-scoped state (answers, note, conflict, idempotency key).
-      const previousItem = itemList[itemIndex]
-      const previousIndex = itemIndex
-      // Keep the first item list so a backend that only echoes the current item cannot shrink the pager.
-      itemList = mergeNeedsYouItemList(itemList, answer)
-      if (!source || options.sourceOverride) source = answer.explanation.source
-      loading = false
-      fetchError = null
-      // An authoritative list may be reordered (a previously-first item was answered). Re-locate the
-      // index by the fetched context identity instead of trusting the old numeric index.
-      const nextIndex = resolveContextItemIndex(itemList, answer, itemIndex)
-      const nextItem = itemList[nextIndex]
-      if (contextItemChanged(previousItem, previousIndex, nextItem, nextIndex)) {
-        selections = []
-        note = ''
-        conflict = null
-        submitError = null
-        clientRequestId = ''
-      }
-      itemIndex = nextIndex
-      // Match the design's default: preselect each question's recommended option the first time a
-      // payload arrives, so the person can confirm (or change) rather than start from nothing.
-      if (selections.length === 0) {
-        selections = (answer.question.decisions ?? []).map((decision, questionIndex) => {
-          const recommendedIndex = decision.options.findIndex((option) => option.recommended === true)
-          return { questionIndex, optionIndexes: recommendedIndex >= 0 ? [recommendedIndex] : [] }
-        })
-      }
-      render()
-    } catch (failure) {
-      if (token !== fetchToken) return
-      loading = false
-      fetchError = `拉取解释失败：${failure instanceof Error ? failure.message : String(failure)}`
-      // A source switch that fails must not leave the new tab highlighted over the old explanation.
-      if (options.sourceOverride) source = options.restoreSourceOnFailure ?? sourceBefore
-      // A failed refresh keeps the last good explanation on screen; only an initial failure falls
-      // back to the card summary (handled in render).
-      render()
+  const orderedStates = (): NeedsYouCardState[] => {
+    const states: NeedsYouCardState[] = []
+    const seen = new Set<string>()
+    for (const key of cardOrder) {
+      if (seen.has(key)) continue
+      seen.add(key)
+      const state = cardStates.get(key)
+      if (state) states.push(state)
     }
+    return states
   }
 
-  function selectItem(nextIndex: number): void {
-    itemIndex = cycleNeedsYouIndex(nextIndex, itemList.length, 0)
-    resetForItem()
-    // Never let the previous item's options/explanation drive this item while its own fetch is in
-    // flight or fails: clearing the context disables submit and shows the loading/fallback state.
-    context = null
-    fetchError = null
-    void fetchContext()
+  function anyRefreshActive(): boolean {
+    return activeRefreshCount > 0 || orderedStates().some((state) => state.refreshing === true)
   }
 
-  function setSource(next: 'orchestrator' | 'downstream'): void {
-    if (source === next) return
-    submitError = null
-    conflict = null
-    // Commit the new source only after a successful fetch; on failure stay on the old source.
-    void fetchContext({ sourceOverride: next, restoreSourceOnFailure: source })
+  function finishRefresh(baseState: NeedsYouCardState, token: number, session: number): void {
+    if (session !== sessionToken) return
+    activeRefreshCount = Math.max(0, activeRefreshCount - 1)
+    if (refreshRequests.get(baseState) === token) refreshRequests.delete(baseState)
+    if (!refreshRequests.has(baseState)) baseState.refreshing = false
   }
 
-  function isSelected(questionIndex: number, optionIndex: number): boolean {
-    return selections[questionIndex]?.optionIndexes.includes(optionIndex) === true
+  function invalidateRefresh(stateToInvalidate: NeedsYouCardState): void {
+    if (refreshRequests.has(stateToInvalidate)) refreshRequests.delete(stateToInvalidate)
   }
 
-  function onOptionToggle(questionIndex: number, optionIndex: number, multi: boolean): void {
-    const current = selections[questionIndex]?.optionIndexes ?? []
-    const next: NeedsYouSelection[] = selections.map((entry) => ({ ...entry, optionIndexes: [...entry.optionIndexes] }))
-    while (next.length <= questionIndex) next.push({ questionIndex: next.length, optionIndexes: [] })
-    next[questionIndex] = { questionIndex, optionIndexes: toggleNeedsYouOption(current, optionIndex, multi) }
-    selections = next
-    render()
+  function invalidateEarlierSiblingRefresh(state: NeedsYouCardState, currentToken: number): void {
+    const inFlightToken = refreshRequests.get(state)
+    if (inFlightToken !== undefined && inFlightToken < currentToken) invalidateRefresh(state)
   }
 
-  async function submit(): Promise<void> {
-    if (submitting) return
-    const item = currentItem()
-    // Identity guard: never pair an old item's answers with the current pager item's CAS fields.
-    if (!context || !contextMatchesItem(context, item)) {
-      submitError = '当前条目已变化，请刷新后重试'
-      render()
+  function syncSubmitGateDom(): void {
+    if (!open) return
+    const summary = needsYouBatchSummary(orderedStates(), submitting, closed, anyRefreshActive())
+    if (hasLiveDom()) {
+      const submitButton = domNode<HTMLButtonElement>('[data-ny="submit"]')
+      if (submitButton) {
+        submitButton.disabled = summary.disabled
+        submitButton.textContent = summary.label
+      }
       return
     }
-    const decisions = context.question.decisions
-    if (!needsYouCanSubmit(decisions, selections, submitting)) return
-    submitting = true
-    conflict = null
-    submitError = null
-    if (!clientRequestId) {
-      const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : String(Date.now())
-      clientRequestId = `needs-you-${random}`
-    }
-    render()
+    const currentHtml = (root as unknown as { innerHTML?: unknown }).innerHTML
+    if (typeof currentHtml !== 'string' || !currentHtml.includes('tf-ny-submit')) return
+    const buttonHtml = `<button class="tf-ny-submit" type="button" data-ny="submit"${summary.disabled ? ' disabled' : ''}${submitting ? ' aria-busy="true"' : ''}>${summary.label}</button>`
+    const nextHtml = currentHtml.replace(
+      /<button class="tf-ny-submit"[^>]*>[\s\S]*?<\/button>/,
+      buttonHtml,
+    )
+    if (nextHtml !== currentHtml) (root as unknown as { innerHTML: string }).innerHTML = nextHtml
+  }
+
+  function settleInvalidRefresh(baseState: NeedsYouCardState, token: number, session: number): void {
+    if (session !== sessionToken) return
+    finishRefresh(baseState, token, session)
+    syncSubmitGateDom()
+  }
+
+  function escapeSelectorValue(value: string): string {
+    return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  }
+
+  function domNode<T extends HTMLElement>(selector: string, scope?: ParentNode | null): T | null {
+    const target = scope ?? (root as unknown as ParentNode)
+    const query = (target as unknown as { querySelector?: (selector: string) => T | null }).querySelector
+    if (typeof query !== 'function') return null
     try {
-      const payload = {
-        chatId,
-        ...(item?.itemNumber != null ? { itemNumber: item.itemNumber } : {}),
-        ...(item?.itemVersion != null ? { itemVersion: item.itemVersion } : {}),
-        ...(item?.decisionId ? { decisionId: item.decisionId } : {}),
-        clientRequestId,
-        answers: buildNeedsYouAnswers(decisions, selections, note),
-      }
-      const answer: AnswerNeedsYouResponse = await orca.plugin.request('taskflow.answerNeedsYou', payload)
-      submitting = false
-      if (answer.ok) {
-        clientRequestId = ''
-        const successMessage = '已提交拍板'
-        close()
-        host.onToast?.(successMessage)
-        host.onSubmitted?.()
-        return
-      }
-      if (answer.conflict) conflict = answer.conflict
-      else submitError = answer.error ?? '提交失败，请重试'
-      render()
-    } catch (failure) {
-      submitting = false
-      submitError = `提交失败：${failure instanceof Error ? failure.message : String(failure)}`
-      render()
+      return query.call(target, selector)
+    } catch {
+      return null
     }
+  }
+
+  function domNodes<T extends HTMLElement>(selector: string, scope?: ParentNode | null): T[] {
+    const target = scope ?? (root as unknown as ParentNode)
+    const query = (target as unknown as { querySelectorAll?: (selector: string) => ArrayLike<T> }).querySelectorAll
+    if (typeof query !== 'function') return []
+    try {
+      return Array.from(query.call(target, selector))
+    } catch {
+      return []
+    }
+  }
+
+  const hasLiveDom = (): boolean => {
+    const query = (root as unknown as { querySelectorAll?: unknown }).querySelectorAll
+    return typeof query === 'function'
+  }
+
+  function findCardNode(key: string): HTMLElement | null {
+    for (const node of domNodes<HTMLElement>('[data-card-key]')) {
+      if ((node as unknown as { dataset?: Record<string, string | undefined> }).dataset?.cardKey === key) {
+        return node
+      }
+    }
+    return null
+  }
+
+  function captureFocusSelector(): string | null {
+    if (typeof document === 'undefined') return null
+    const active = document.activeElement as (HTMLElement & { closest?: (selector: string) => HTMLElement | null }) | null
+    if (!active || typeof active.closest !== 'function') return null
+    if (typeof root.contains === 'function' && !root.contains(active)) return null
+    const dataset = (active as unknown as { dataset?: Record<string, string | undefined> }).dataset ?? {}
+    const card = active.closest('[data-card-key]')
+    const cardKey = (card as unknown as { dataset?: Record<string, string | undefined> } | null)?.dataset?.cardKey
+    if (dataset.nyOption != null && cardKey) {
+      return `[data-card-key="${escapeSelectorValue(cardKey)}"] [data-ny-option="${escapeSelectorValue(dataset.nyOption)}"]`
+    }
+    if (dataset.nyAnswer != null && cardKey) {
+      return `[data-card-key="${escapeSelectorValue(cardKey)}"] [data-ny-answer="${escapeSelectorValue(dataset.nyAnswer)}"]`
+    }
+    if (dataset.nySource != null) return `[data-ny-source="${escapeSelectorValue(dataset.nySource)}"]`
+    if (dataset.nySummary != null) return `[data-ny-summary="${escapeSelectorValue(dataset.nySummary)}"]`
+    if (dataset.nyRefreshCard != null) {
+      return `[data-ny-refresh-card="${escapeSelectorValue(dataset.nyRefreshCard)}"]`
+    }
+    if (dataset.ny != null) return `[data-ny="${escapeSelectorValue(dataset.ny)}"]`
+    return null
+  }
+
+  function renderSourceWords(card: NeedsYouCard, state: NeedsYouCardState): string {
+    const source = state.sourceWords
+    if (!source?.open) return ''
+    const label = source.sourceBotName || card.downstreamBotName || '来源 Bot'
+    const status = source.loading
+      ? `<div class="tf-ny-source-words__status"><span class="tf-dot tf-dot--accent tf-pulse"></span>正在读取来源原话…</div>`
+      : source.error
+        ? `<div class="tf-ny-source-words__error" role="alert">
+            <span>${escapeHtml(source.error)}</span>
+            <button class="tf-ny-source-words__refresh" type="button" data-ny-refresh-card="${escapeHtml(card.key)}"${state.refreshing ? ' disabled' : ''}>${source.stale ? '刷新此项' : '重试'}</button>
+          </div>`
+        : ''
+    const entries = source.loaded
+      ? source.entries
+          .map((entry) => {
+            const name =
+              entry.speakerName ||
+              (entry.speakerKind === 'owner' ? '你' : entry.role === 'user' ? '你' : label)
+            const time = entry.timestamp ? `<span class="tf-ny-source-words__time">${escapeHtml(entry.timestamp)}</span>` : ''
+            return `<div class="tf-ny-source-words__entry">
+              <div class="tf-ny-source-words__meta"><span class="tf-ny-source-words__speaker">${escapeHtml(name)}</span>${time}</div>
+              <div class="tf-ny-md">${renderMarkdown(entry.markdown)}</div>
+            </div>`
+          })
+          .join('')
+      : ''
+    const empty =
+      source.loaded && !source.loading && !source.error && source.entries.length === 0
+        ? `<div class="tf-ny-source-words__status">暂无来源原话</div>`
+        : ''
+    const heading =
+      source.loading || !source.loaded
+        ? ''
+        : `<div class="tf-ny-source-words__title">${escapeHtml(source.sourceBotName || card.downstreamBotName ? `来源 Bot 原话（${source.sourceBotName || card.downstreamBotName}）` : '来源 Bot 原话')}</div>`
+    return `<div class="tf-ny-source-words" data-ny-source-panel="${escapeHtml(card.key)}">${heading}${status}${entries}${empty}</div>`
+  }
+
+  function needsYouSummaryText(card: NeedsYouCard): string {
+    return card.summary || (card.key === cardOrder[0] && fallbackSummary.trim().length > 0 ? fallbackSummary.trim() : '')
+  }
+
+  function renderCard(card: NeedsYouCard, state: NeedsYouCardState): string {
+    const status = needsYouCardStatusInfo(card, state.draft)
+    const slots = needsYouCardQuestions(card)
+    const hasDownstream = needsYouCardHasDownstreamSource(card)
+    const sourceOpen = state.sourceWords?.open === true
+    const sourceLink = hasDownstream
+      ? `<button class="tf-ny-source-link" type="button" data-ny-source="${escapeHtml(card.key)}" aria-expanded="${sourceOpen}">${sourceOpen ? '收起来源原话' : '查看来源原话'}</button>`
+      : ''
+    const summary = needsYouSummaryText(card)
+    const summaryOverflowHint = needsYouSummaryLikelyLong(summary)
+    const summaryHtml = summary
+      ? `<div class="tf-ny-summary${summaryOverflowHint && !state.summaryExpanded ? ' is-clamped' : ''}">
+          <div class="tf-ny-summary__body">${renderMarkdown(summary)}</div>
+          ${
+            summaryOverflowHint
+              ? `<button class="tf-ny-summary__toggle" type="button" data-ny-summary="${escapeHtml(card.key)}" aria-expanded="${state.summaryExpanded}">${state.summaryExpanded ? '收起 ▴' : '展开全文 ▾'}</button>`
+              : ''
+          }
+        </div>`
+      : ''
+    const questionBlocks = slots
+      .map((slot, questionIndex) => {
+        const draft = state.draft[questionIndex] ?? { optionIndexes: [], text: '' }
+        const isMulti = slot.multi === true
+        const selectedAny = draft.optionIndexes.length > 0
+        const textReady = needsYouFreeTextReady(card, state.draft, questionIndex)
+        const optionsHtml = slot.options.length
+          ? `<div class="tf-ny-options" role="group" aria-label="${escapeHtml(slot.question)}">
+              ${slot.options
+                .map((option, optionIndex) => {
+                  const selected = draft.optionIndexes.includes(optionIndex)
+                  const optionKey = `${card.key}|${questionIndex}:${optionIndex}`
+                  return `<button class="tf-ny-option${selected ? ' is-selected' : ''}" type="button" role="${isMulti ? 'checkbox' : 'radio'}" aria-checked="${selected}" data-ny-option="${escapeHtml(optionKey)}"${closed || submitting ? ' disabled' : ''}>
+                    <span class="tf-ny-option__main">
+                      <span class="${isMulti ? 'tf-ny-option__checkbox' : 'tf-ny-option__radio'}" aria-hidden="true"></span>
+                      <span class="tf-ny-option__text">
+                        <span class="tf-ny-option__label">${escapeHtml(option.label)}</span>
+                        ${option.detail ? `<span class="tf-ny-option__detail">${escapeHtml(option.detail)}</span>` : ''}
+                      </span>
+                    </span>
+                    ${option.recommended ? '<span class="tf-ny-option__badge">推荐</span>' : ''}
+                  </button>`
+                })
+                .join('')}
+            </div>
+            ${
+              !isMulti && slot.options.length > 0
+                ? `<div class="tf-ny-cancel-hint${selectedAny ? '' : ' tf-hidden'}" data-ny-cancel-hint="${questionIndex}">再次点击已选项可取消选择</div>`
+                : ''
+            }`
+          : ''
+        const textarea = `<textarea class="tf-ny-answer${textReady ? ' is-ready' : ''}" data-ny-answer="${questionIndex}" rows="2" maxlength="2000" aria-label="${escapeHtml(slot.question)} 自定义回复" placeholder="不选预设选项时，可直接在这里输入自定义决定或补充说明…"${closed || submitting ? ' disabled' : ''}>${escapeHtml(draft.text)}</textarea>`
+        const subLabel =
+          slots.length > 1
+            ? `<p class="tf-ny-decision__question">${escapeHtml(slot.question)}${isMulti ? '<span class="tf-ny-decision__hint">可多选</span>' : ''}</p>`
+            : ''
+        return `<div class="tf-ny-question-block" data-question-index="${questionIndex}">
+          ${subLabel}
+          ${optionsHtml}
+          ${textarea}
+        </div>`
+      })
+      .join('')
+    const singleMultiHint =
+      slots.length === 1 && slots[0]?.multi === true
+        ? '<span class="tf-ny-decision__hint" data-ny-multi-hint="single">可多选</span>'
+        : ''
+    const coreHeading = `<div class="tf-ny-question-head">
+        <h3 class="tf-ny-question">${escapeHtml(card.coreQuestion)}${singleMultiHint}</h3>
+        <div class="tf-ny-half-hint${status.halfFilledHint ? '' : ' tf-hidden'}" data-ny-half="${escapeHtml(card.key)}" role="status">${escapeHtml(status.halfFilledHint ?? '')}</div>
+      </div>`
+    const hasReconfirm = needsYouDraftNeedsReconfirm(state.draft)
+    const reconfirmText =
+      state.reconfirmNotice || (hasReconfirm ? '题目或选项已更新，请核对后重新确认作答；如需沿用原自定义回复，请编辑确认或重新选择该题。' : '')
+    const reconfirmHtml = `<div class="tf-ny-reconfirm-hint${reconfirmText ? '' : ' tf-hidden'}" data-ny-reconfirm="${escapeHtml(card.key)}" role="status">${escapeHtml(reconfirmText)}</div>`
+    const conflictHtml = state.conflict
+      ? `<div class="tf-ny-card-conflict tf-ny-conflict" role="alert">
+          <span class="tf-ny-card-conflict__text">${escapeHtml(needsYouConflictText(state.conflict.code, state.conflict.message))}</span>
+          <button class="tf-ny-card-conflict__refresh" type="button" data-ny-refresh-card="${escapeHtml(card.key)}"${state.refreshing ? ' disabled' : ''}>${state.refreshing ? '刷新中…' : '刷新此项'}</button>
+        </div>`
+      : ''
+    return `<section class="tf-ny-card" data-card-key="${escapeHtml(card.key)}" data-has-source="${hasDownstream}" role="listitem">
+      <div class="tf-ny-card__top">
+        <div class="tf-ny-card__source">
+          <span class="tf-ny-source-label">${escapeHtml(needsYouSourceLabel(card))}</span>
+          ${sourceLink}
+        </div>
+        <span class="tf-ny-pill tf-ny-pill--${status.kind}">${status.label}</span>
+      </div>
+      ${renderSourceWords(card, state)}
+      ${summaryHtml}
+      <div class="tf-ny-card__qa">
+        ${coreHeading}
+        ${reconfirmHtml}
+        ${questionBlocks}
+      </div>
+      ${conflictHtml}
+    </section>`
+  }
+
+  function syncSummaryOverflowDom(): void {
+    if (!hasLiveDom()) return
+    for (const state of orderedStates()) {
+      const cardNode = findCardNode(state.card.key)
+      if (!cardNode) continue
+      const wrap = cardNode.querySelector<HTMLElement>('.tf-ny-summary')
+      const body = cardNode.querySelector<HTMLElement>('.tf-ny-summary__body')
+      if (!wrap || !body) continue
+      let button = cardNode.querySelector<HTMLElement>('[data-ny-summary]')
+      const summary = needsYouSummaryText(state.card)
+      let overflowing = needsYouSummaryLikelyLong(summary)
+      if (
+        typeof getComputedStyle === 'function' &&
+        typeof body.scrollHeight === 'number' &&
+        typeof body.clientHeight === 'number' &&
+        body.scrollHeight > 0
+      ) {
+        const computed = getComputedStyle(body)
+        const lineHeight = Number.parseFloat(computed?.lineHeight ?? '') || 18
+        overflowing = body.scrollHeight > lineHeight * 3 + 1
+      }
+      if (overflowing && !button && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const created = document.createElement('button')
+        created.className = 'tf-ny-summary__toggle'
+        created.setAttribute('type', 'button')
+        created.setAttribute('data-ny-summary', state.card.key)
+        wrap.appendChild(created)
+        button = created
+      }
+      if (!button) {
+        wrap.classList.toggle('is-clamped', false)
+        continue
+      }
+      wrap.classList.toggle('is-clamped', overflowing && !state.summaryExpanded)
+      button.classList.toggle('tf-hidden', !overflowing)
+      button.textContent = state.summaryExpanded ? '收起 ▴' : '展开全文 ▾'
+      button.setAttribute('aria-expanded', state.summaryExpanded ? 'true' : 'false')
+    }
+  }
+
+  function alertsHtml(): string {
+    const items: string[] = []
+    if (submitError) {
+      items.push(`<div class="tf-ny-alert tf-ny-alert--error tf-ny-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(submitError)}</span></div>`)
+    }
+    if (notice) {
+      items.push(`<div class="tf-ny-alert tf-ny-alert--info" role="status"><span>${escapeHtml(notice)}</span></div>`)
+    }
+    return items.join('')
   }
 
   function render(): void {
     if (!open) return
-    const items = itemList.length > 0 ? itemList : needsYouItems(context)
-    const item = items[itemIndex]
-    // Card/task title first; a question is never allowed to become the drawer header.
-    const title = fallbackTitle || item?.title || '待你确认'
-    const active = document.activeElement as HTMLElement | null
-    const focusedOption = active?.dataset?.nyOption ?? null
-    const focusedAction = active?.dataset?.ny ?? null
-    const noteFocused = active?.dataset?.nyNote !== undefined
-    const hasDownstream = needsYouHasDownstreamSource(context)
-    const consistent = contextMatchesItem(context, item)
-    const decisions = consistent && context ? context.question.decisions : []
-    const pager =
-      items.length > 1
-        ? `<div class="tf-ny-pager" role="group" aria-label="多条待拍板切换">
-            <button class="tf-ny-pager__btn" type="button" data-ny="prev" aria-label="上一条">‹</button>
-            <span class="tf-ny-pager__count">${itemIndex + 1} / ${items.length}</span>
-            <button class="tf-ny-pager__btn" type="button" data-ny="next" aria-label="下一条">›</button>
-          </div>`
-        : ''
-    const sourceTabs = hasDownstream
-      ? `<div class="tf-ny-source" role="tablist" aria-label="解释来源">
-          <button class="tf-ny-source__tab${source !== 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source !== 'downstream'}" data-ny="source" data-source="orchestrator">主对话说明</button>
-          <button class="tf-ny-source__tab${source === 'downstream' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${source === 'downstream'}" data-ny="source" data-source="downstream">${escapeHtml(needsYouDownstreamLabel(context))}</button>
-        </div>`
-      : ''
-    let reading = ''
-    if (loading) {
-      reading = `<div class="tf-ny-loading"><span class="tf-dot tf-dot--accent tf-pulse"></span>正在加载选项前解释…</div>`
-    } else if (fetchError && !context) {
-      reading = `<div class="tf-ny-fallback" role="alert">
-          <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>${escapeHtml(fetchError)}</span></div>
-          <p class="tf-ny-fallback__summary">${escapeHtml(fallbackSummary || '暂时无法读取完整解释，先展示决策摘要。')}</p>
-          <button class="tf-ny-retry" type="button" data-ny="retry">${icon('refresh', 13)}重试拉取</button>
-        </div>`
-    } else if (context && consistent) {
-      const entries = context.explanation.entries ?? []
-      const structured = needsYouHasStructuredExplanation(context)
-      let body: string
-      let expand = ''
-      if (structured) {
-        // v0.9.1 §5 four layers: source chain → pinned core card → collapsed prior timeline. The
-        // lower decision area is drawn separately below; its「展开更早对话」lives inside the timeline.
-        const core = needsYouCoreEntry(entries)
-        const coreIndex = core ? entries.indexOf(core) : -1
-        const priorEntries = core ? entries.filter((_, index) => index !== coreIndex) : entries.slice()
-        const chain = needsYouSourceChainHtml(context.explanation.sourceChain)
-        const coreCard = needsYouCoreCardHtml(core, context.explanation.coreSummary)
-        const prior = needsYouPriorHtml(priorEntries, context.explanation.hasMore)
-        body = `${chain}${coreCard}${prior}`
-        if (body.trim() === '') {
-          body = context.explanation.fallbackContext
-            ? `<div class="tf-ny-md">${renderMarkdown(context.explanation.fallbackContext)}</div>`
-            : '<div class="tf-ny-empty">暂无解释内容</div>'
-        }
-      } else {
-        // v0.9.0 flat fallback: no structured fields, concatenate the entries exactly as before.
-        body =
-          entries.length > 0
-            ? `<div class="tf-ny-md">${entries.map((entry) => renderMarkdown(entry.markdown)).join('')}</div>`
-            : context.explanation.fallbackContext
-              ? `<div class="tf-ny-md">${renderMarkdown(context.explanation.fallbackContext)}</div>`
-              : '<div class="tf-ny-empty">暂无解释内容</div>'
-        expand = context.explanation.hasMore
-          ? `<div class="tf-ny-more"><button class="tf-ny-more__btn" type="button" data-ny="more">展开更早对话 ▾</button></div>`
-          : ''
-      }
-      const fallback = fetchError && context.explanation.fallbackContext
-        ? `<p class="tf-ny-fallback__summary">${escapeHtml(context.explanation.fallbackContext)}</p>`
-        : ''
-      // A non-blocking error bar keeps the already-loaded explanation visible and offers a retry.
-      const readError = fetchError
-        ? `<div class="tf-ny-read-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(fetchError)}</span><button class="tf-ny-retry" type="button" data-ny="retry">重试</button></div>`
-        : ''
-      reading = `${sourceTabs}${readError}${body}${fallback}${expand}`
-    } else if (context) {
-      // A context that belongs to another item must never be shown as this item's explanation.
-      reading = `<div class="tf-ny-fallback" role="alert">
-          <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>当前条目已变化，请刷新后重试</span></div>
-          <button class="tf-ny-retry" type="button" data-ny="retry">刷新重试</button>
-        </div>`
-    }
-    const conflictBanner = conflict
-      ? `<div class="tf-ny-conflict" role="alert">${icon('warning', 14)}<span>${escapeHtml(needsYouConflictText(conflict))}</span><button class="tf-ny-retry" type="button" data-ny="retry">刷新重试</button></div>`
-      : ''
-    const errorBanner = submitError
-      ? `<div class="tf-ny-error" role="alert">${icon('warning', 14)}<span>${escapeHtml(submitError)}</span><button class="tf-ny-retry" type="button" data-ny="retry-submit">重试提交</button></div>`
-      : ''
-    const decisionsHtml = decisions.length > 0
-      ? decisions
-          .map((decision, questionIndex) => {
-            const options = decision.options
-              .map((option, optionIndex) => {
-                const selected = isSelected(questionIndex, optionIndex)
-                const inputType = decision.multi ? 'checkbox' : 'radio'
-                const recommended = option.recommended
-                  ? '<span class="tf-ny-option__badge">推荐</span>'
-                  : ''
-                return `<label class="tf-ny-option${selected ? ' is-selected' : ''}">
-                  <input class="tf-ny-option__input" type="${inputType}" name="tf-ny-q-${questionIndex}" data-ny-option="${questionIndex}:${optionIndex}" ${selected ? 'checked' : ''} />
-                  <span class="tf-ny-option__body">
-                    <span class="tf-ny-option__label">${escapeHtml(option.label)}${recommended}</span>
-                    ${option.detail ? `<span class="tf-ny-option__detail">${escapeHtml(option.detail)}</span>` : ''}
-                  </span>
-                </label>`
-              })
-              .join('')
-            return `<div class="tf-ny-decision">
-              <p class="tf-ny-decision__question">${escapeHtml(decision.question)}${decision.multi ? '<span class="tf-ny-decision__hint">可多选</span>' : ''}</p>
-              <div class="tf-ny-options" role="group" aria-label="${escapeHtml(decision.question)}">${options}</div>
-            </div>`
-          })
-          .join('')
-      : '<div class="tf-ny-empty">没有需要拍板的选项</div>'
-    const canSubmit = needsYouCanSubmit(decisions, selections, submitting)
-    const decisionArea =
-      loading
-        ? `<div class="tf-ny-decide tf-ny-decide--empty"><p class="tf-ny-empty">正在加载拍板选项…</p></div>`
-        : context && decisions.length > 0
-        ? `<div class="tf-ny-decide">
-            ${conflictBanner}
-            ${errorBanner}
-            <div class="tf-ny-decide__scroll">
-              <p class="tf-ny-decide__anchor">基于以上说明，请拍板：</p>
-              <h3 class="tf-ny-question__title">${escapeHtml(context.question.text)}</h3>
-              ${context.question.gist && !context.explanation.coreSummary ? `<p class="tf-ny-question__gist">${escapeHtml(context.question.gist)}</p>` : ''}
-              ${decisionsHtml}
-              <label class="tf-ny-note">
-                <span class="tf-ny-note__label">补充说明 / 自定义回复（可选）</span>
-                <textarea class="tf-ny-note__input" data-ny-note rows="2" placeholder="补充说明或自定义回复（可选）…">${escapeHtml(note)}</textarea>
-              </label>
-            </div>
-            <div class="tf-ny-foot">
-              <span class="tf-ny-foot__hint">提交后将唤醒相关 Bot 继续推进</span>
-              <button class="tf-ny-submit" type="button" data-ny="submit"${canSubmit ? '' : ' disabled'}>${escapeHtml(needsYouSubmitLabel(submitting))}</button>
-            </div>
-          </div>`
-        : `<div class="tf-ny-decide tf-ny-decide--empty">
-            ${conflictBanner}
-            ${errorBanner}
-            <p class="tf-ny-empty">暂时没有可提交的拍板选项。</p>
-          </div>`
+    const states = orderedStates()
+    const summary = needsYouBatchSummary(states, submitting, closed, anyRefreshActive())
+    const focusSelector = captureFocusSelector()
+    const previousList = domNode<HTMLElement>('.tf-ny-list')
+    const scrollTop = previousList?.scrollTop ?? 0
     const focusWasPending = pendingFocus
     pendingFocus = false
-    root.innerHTML = `<div class="tf-ny-backdrop" data-ny="backdrop"></div>
-      <aside class="tf-ny-drawer" role="dialog" aria-modal="true" aria-labelledby="tf-ny-title" tabindex="-1">
+    let listContent = ''
+    const closedBanner = closed
+      ? `<div class="tf-ny-closed-banner" role="status">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史，无法继续提交待确认项。</span></div>`
+      : ''
+    if (loading && states.length === 0) {
+      listContent = `<div class="tf-ny-loading" role="status"><span class="tf-dot tf-dot--accent tf-pulse"></span>正在加载待确认项…</div>`
+    } else if (fetchError && states.length === 0) {
+      listContent = `<div class="tf-ny-fallback" role="alert">
+        <div class="tf-ny-fallback__head">${icon('warning', 14)}<span>${escapeHtml(fetchError)}</span></div>
+        <p class="tf-ny-fallback__summary">${escapeHtml(fallbackSummary || '暂时无法读取待确认项，先展示摘要，稍后重试。')}</p>
+        <button class="tf-ny-retry" type="button" data-ny="retry">${icon('refresh', 13)}重试拉取</button>
+      </div>`
+    } else if (states.length === 0) {
+      listContent = `<div class="tf-ny-empty">${closed ? '会话已关闭，没有待确认项。' : '没有待确认项'}</div>`
+    } else {
+      listContent = states.map((state) => renderCard(state.card, state)).join('')
+    }
+    const alerts = alertsHtml()
+    const html = `<div class="tf-ny-backdrop" data-ny="backdrop"></div>
+      <aside class="tf-ny-drawer${closed ? ' is-closed' : ''}${submitting ? ' is-submitting' : ''}" role="dialog" aria-modal="true" aria-labelledby="tf-ny-title" tabindex="-1">
         <header class="tf-ny-head">
           <div class="tf-ny-head__main">
-            <h2 class="tf-ny-title tf-truncate" id="tf-ny-title" title="${escapeHtml(title)}">${escapeHtml(title)}</h2>
-            ${pager}
+            <h2 class="tf-ny-title" id="tf-ny-title">待确认</h2>
+            <span class="tf-ny-count">${summary.total} 项</span>
+            <span class="tf-ny-progress">已填 <span class="tf-ny-progress__num" data-ny-progress>${summary.filled} / ${summary.total}</span></span>
           </div>
           <div class="tf-ny-head__actions">
-            <button class="tf-ny-jump" type="button" data-ny="jump">去原对话 ↗</button>
-            <button class="tf-ny-close" type="button" data-ny="close" aria-label="关闭抽屉" title="关闭">${icon('close', 18)}</button>
+            <button class="tf-ny-jump" type="button" data-ny="jump" title="去原对话">去原对话 <span class="tf-ny-jump__icon" aria-hidden="true">↗</span></button>
+            <button class="tf-ny-close" type="button" data-ny="close" aria-label="关闭抽屉" title="关闭">×</button>
           </div>
         </header>
-        <div class="tf-ny-read">${reading}</div>
-        ${decisionArea}
+        <div class="tf-ny-list" role="list">
+          ${closedBanner}
+          ${listContent}
+        </div>
+        <div class="tf-ny-bottom">
+          <div class="tf-ny-alerts${alerts ? '' : ' tf-hidden'}">${alerts}</div>
+          <footer class="tf-ny-foot">
+            <span class="tf-ny-foot__hint">可仅提交已填项，其余保留待确认</span>
+            <div class="tf-ny-foot__actions">
+              <button class="tf-ny-later" type="button" data-ny="later">稍后处理</button>
+              <button class="tf-ny-submit" type="button" data-ny="submit"${summary.disabled ? ' disabled' : ''}${submitting ? ' aria-busy="true"' : ''}>${summary.label}</button>
+            </div>
+          </footer>
+        </div>
       </aside>`
-    // Upgrade any bot-avatar placeholders to real faces on demand (real DOM only; a unit-test fake
-    // root has no querySelectorAll, and a hydrate failure must never break the drawer).
-    if (
-      typeof orca !== 'undefined' &&
-      orca.plugin?.request &&
-      typeof (root as unknown as { querySelectorAll?: unknown }).querySelectorAll === 'function'
-    ) {
-      try {
-        hydrateBotAvatars(root, (botId) =>
-          orca.plugin.request('taskflow.getAvatar', { botId }) as Promise<{
-            dataUrl: string | null
-            fingerprint: string | null
-          }>,
-        )
-      } catch {
-        // Progressive enhancement only.
+    root.innerHTML = html
+    syncSummaryOverflowDom()
+    if (scrollTop > 0) {
+      const nextList = domNode<HTMLElement>('.tf-ny-list')
+      if (nextList) nextList.scrollTop = scrollTop
+    }
+    if (focusSelector) {
+      const target = domNode<HTMLElement>(focusSelector)
+      if (target && typeof target.focus === 'function') target.focus()
+    }
+    const activeNow = typeof document !== 'undefined' ? (document.activeElement as Node | null) : null
+    if (focusWasPending || (typeof root.contains === 'function' && !root.contains(activeNow))) {
+      const drawer = domNode<HTMLElement>('.tf-ny-drawer')
+      if (drawer && typeof drawer.focus === 'function') drawer.focus()
+    }
+  }
+
+  function syncDerivedDom(): void {
+    if (!hasLiveDom()) {
+      render()
+      return
+    }
+    const states = orderedStates()
+    const summary = needsYouBatchSummary(states, submitting, closed, anyRefreshActive())
+    const progress = domNode<HTMLElement>('[data-ny-progress]')
+    if (progress) progress.textContent = `${summary.filled} / ${summary.total}`
+    const submitButton = domNode<HTMLButtonElement>('[data-ny="submit"]')
+    if (submitButton) {
+      submitButton.disabled = summary.disabled
+      submitButton.textContent = summary.label
+    }
+    const alerts = domNode<HTMLElement>('.tf-ny-alerts')
+    if (alerts) {
+      const html = alertsHtml()
+      alerts.innerHTML = html
+      alerts.classList.toggle('tf-hidden', html.length === 0)
+    }
+    for (const state of states) {
+      const cardNode = findCardNode(state.card.key)
+      if (!cardNode) continue
+      const status = needsYouCardStatusInfo(state.card, state.draft)
+      const pill = cardNode.querySelector<HTMLElement>('.tf-ny-pill')
+      if (pill) {
+        pill.className = `tf-ny-pill tf-ny-pill--${status.kind}`
+        pill.textContent = status.label
+      }
+      const halfHint = cardNode.querySelector<HTMLElement>('[data-ny-half]')
+      if (halfHint) {
+        halfHint.textContent = status.halfFilledHint ?? ''
+        halfHint.classList.toggle('tf-hidden', !status.halfFilledHint)
+      }
+      const reconfirmHint = cardNode.querySelector<HTMLElement>('[data-ny-reconfirm]')
+      if (reconfirmHint) {
+        const hasReconfirm = needsYouDraftNeedsReconfirm(state.draft)
+        const reconfirmText =
+          state.reconfirmNotice ||
+          (hasReconfirm ? '题目或选项已更新，请核对后重新确认作答；如需沿用原自定义回复，请编辑确认或重新选择该题。' : '')
+        reconfirmHint.textContent = reconfirmText
+        reconfirmHint.classList.toggle('tf-hidden', reconfirmText.length === 0)
+      }
+      const slots = needsYouCardQuestions(state.card)
+      for (const optionButton of Array.from(cardNode.querySelectorAll<HTMLElement>('[data-ny-option]'))) {
+        const optionKey = optionButton.dataset.nyOption ?? ''
+        const separator = optionKey.lastIndexOf('|')
+        const suffix = separator >= 0 ? optionKey.slice(separator + 1) : optionKey
+        const [qRaw, oRaw] = suffix.split(':')
+        const questionIndex = Number(qRaw)
+        const optionIndex = Number(oRaw)
+        const slot = slots[questionIndex]
+        if (!slot || !Number.isInteger(optionIndex)) continue
+        const selected = state.draft[questionIndex]?.optionIndexes.includes(optionIndex) === true
+        optionButton.classList.toggle('is-selected', selected)
+        optionButton.setAttribute('aria-checked', selected ? 'true' : 'false')
+      }
+      for (const hint of Array.from(cardNode.querySelectorAll<HTMLElement>('[data-ny-cancel-hint]'))) {
+        const questionIndex = Number(hint.dataset.nyCancelHint)
+        const slot = slots[questionIndex]
+        const selectedAny = (state.draft[questionIndex]?.optionIndexes.length ?? 0) > 0
+        hint.classList.toggle('tf-hidden', !slot || slot.multi === true || !selectedAny)
+      }
+      for (const textarea of Array.from(cardNode.querySelectorAll<HTMLElement>('[data-ny-answer]'))) {
+        const questionIndex = Number(textarea.dataset.nyAnswer)
+        const ready = needsYouFreeTextReady(state.card, state.draft, questionIndex)
+        textarea.classList.toggle('is-ready', ready)
       }
     }
-    // Restore focus AFTER the innerHTML swap: the loading re-render used to drop it to BODY. A
-    // focused option wins, then a focused action button, then the note box, then the drawer shell
-    // itself so Tab can never escape into the aria-hidden board.
-    if (focusedOption) {
-      root.querySelector<HTMLElement>(`[data-ny-option="${focusedOption}"]`)?.focus()
-    } else if (noteFocused) {
-      root.querySelector<HTMLElement>('[data-ny-note]')?.focus()
-    } else if (focusedAction) {
-      root.querySelector<HTMLElement>(`[data-ny="${focusedAction}"]`)?.focus()
+  }
+
+  function resetState(): void {
+    chatId = ''
+    fallbackSummary = ''
+    loading = false
+    fetchError = null
+    submitError = null
+    notice = null
+    closed = false
+    submitting = false
+    batchRequestId = ''
+    pendingFocus = false
+    cardStates = new Map()
+    cardOrder = []
+    sourceRequests.clear()
+    activeRefreshCount = 0
+    refreshRequests.clear()
+  }
+
+  async function fetchContext(): Promise<void> {
+    const token = ++fetchToken
+    const session = sessionToken
+    const requestChatId = chatId
+    loading = true
+    fetchError = null
+    render()
+    try {
+      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', {
+        chatId: requestChatId,
+        limit: NEEDS_YOU_INITIAL_LIMIT,
+      })
+      if (!open || token !== fetchToken || session !== sessionToken || requestChatId !== chatId) return
+      loading = false
+      fetchError = null
+      closed = Boolean(answer.closed)
+      const cards = buildNeedsYouCards(answer)
+      cardStates = new Map()
+      cardOrder = []
+      sourceRequests.clear()
+      for (const card of cards) {
+        const state: NeedsYouCardState = {
+          card,
+          draft: emptyNeedsYouDraft(card),
+          summaryExpanded: false,
+        }
+        cardStates.set(card.key, state)
+        cardOrder.push(card.key)
+      }
+      render()
+    } catch (failure) {
+      if (!open || token !== fetchToken || session !== sessionToken || requestChatId !== chatId) return
+      loading = false
+      fetchError = `加载待确认项失败：${needsYouErrorInfo(failure).message}`
+      render()
     }
-    if (!root.contains(document.activeElement as Node | null) || focusWasPending) {
-      root.querySelector<HTMLElement>('.tf-ny-drawer')?.focus()
+  }
+
+  function applyDraftChange(): void {
+    batchRequestId = ''
+    submitError = null
+    notice = null
+    syncDerivedDom()
+  }
+
+  function toggleOption(cardKey: string, questionIndex: number, optionIndex: number): void {
+    if (submitting || closed) return
+    const state = cardStates.get(cardKey)
+    if (!state) return
+    const slot = needsYouCardQuestions(state.card)[questionIndex]
+    if (!slot || optionIndex < 0 || optionIndex >= slot.options.length) return
+    const current = state.draft[questionIndex]?.optionIndexes ?? []
+    const next = toggleNeedsYouOption(current, optionIndex, slot.multi === true)
+    while (state.draft.length <= questionIndex) state.draft.push({ optionIndexes: [], text: '' })
+    state.draft[questionIndex] = { optionIndexes: next, text: state.draft[questionIndex]?.text ?? '' }
+    if (!needsYouDraftNeedsReconfirm(state.draft)) state.reconfirmNotice = undefined
+    applyDraftChange()
+  }
+
+  function setFreeText(cardKey: string, questionIndex: number, value: string): void {
+    if (submitting || closed) return
+    const state = cardStates.get(cardKey)
+    if (!state) return
+    const slots = needsYouCardQuestions(state.card)
+    if (!slots[questionIndex]) return
+    while (state.draft.length <= questionIndex) state.draft.push({ optionIndexes: [], text: '' })
+    state.draft[questionIndex] = {
+      optionIndexes: [...(state.draft[questionIndex]?.optionIndexes ?? [])],
+      text: value,
+    }
+    if (!needsYouDraftNeedsReconfirm(state.draft)) state.reconfirmNotice = undefined
+    applyDraftChange()
+  }
+
+  function toggleSummary(cardKey: string): void {
+    const state = cardStates.get(cardKey)
+    if (!state) return
+    state.summaryExpanded = !state.summaryExpanded
+    if (!hasLiveDom()) {
+      render()
+      return
+    }
+    const cardNode = findCardNode(cardKey)
+    if (!cardNode) {
+      render()
+      return
+    }
+    const wrap = cardNode.querySelector<HTMLElement>('.tf-ny-summary')
+    wrap?.classList.toggle('is-clamped', !state.summaryExpanded)
+    const button = cardNode.querySelector<HTMLElement>('[data-ny-summary]')
+    if (button) {
+      button.textContent = state.summaryExpanded ? '收起 ▴' : '展开全文 ▾'
+      button.setAttribute('aria-expanded', state.summaryExpanded ? 'true' : 'false')
+    }
+  }
+
+  async function loadSourceWords(cardKey: string): Promise<void> {
+    const state = cardStates.get(cardKey)
+    if (!state || !needsYouCardHasDownstreamSource(state.card)) return
+    const source: NeedsYouSourceWords =
+      state.sourceWords ?? {
+        open: true,
+        loading: false,
+        loaded: false,
+        entries: [],
+        hasMore: false,
+      }
+    source.open = true
+    source.loading = true
+    source.error = undefined
+    source.stale = false
+    state.sourceWords = source
+    const requestId = ++sourceRequestSeq
+    sourceRequests.set(cardKey, requestId)
+    const session = sessionToken
+    const requestChatId = chatId
+    const cardSnapshot = state.card
+    const request: {
+      chatId: string
+      decisionId?: string
+      itemNumber?: number
+      source: 'downstream'
+      limit: number
+    } = { chatId: requestChatId, source: 'downstream', limit: NEEDS_YOU_INITIAL_LIMIT }
+    if (cardSnapshot.itemNumber != null) request.itemNumber = cardSnapshot.itemNumber
+    if (cardSnapshot.decisionId) request.decisionId = cardSnapshot.decisionId
+    render()
+    try {
+      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
+      if (
+        !open ||
+        session !== sessionToken ||
+        requestChatId !== chatId ||
+        cardStates.get(cardKey) !== state ||
+        sourceRequests.get(cardKey) !== requestId ||
+        state.sourceWords !== source
+      ) {
+        return
+      }
+      source.loading = false
+      const expectedChatId = cardSnapshot.downstreamChatId?.trim() ?? ''
+      const actualChatId =
+        typeof answer.explanation?.sourceChatId === 'string' ? answer.explanation.sourceChatId.trim() : ''
+      const matchesDownstreamSource =
+        expectedChatId.length > 0 &&
+        answer.explanation?.source === 'downstream' &&
+        actualChatId.length > 0 &&
+        actualChatId.toLowerCase() === expectedChatId.toLowerCase()
+      if (!matchesDownstreamSource) {
+        source.loaded = false
+        source.entries = []
+        source.hasMore = false
+        source.error = '来源原话暂不可用：来源会话已更新，请刷新此项后重试。'
+        source.stale = true
+        render()
+        return
+      }
+      source.loaded = true
+      source.entries = answer.explanation?.entries ?? []
+      source.hasMore = Boolean(answer.explanation?.hasMore)
+      source.sourceBotName =
+        answer.explanation?.sourceBotName || cardSnapshot.downstreamBotName || undefined
+      source.error = undefined
+      source.stale = false
+      render()
+    } catch (failure) {
+      if (
+        !open ||
+        session !== sessionToken ||
+        requestChatId !== chatId ||
+        cardStates.get(cardKey) !== state ||
+        sourceRequests.get(cardKey) !== requestId ||
+        state.sourceWords !== source
+      ) {
+        return
+      }
+      const info = needsYouErrorInfo(failure)
+      source.loading = false
+      source.loaded = false
+      source.stale = isStaleNeedsYouContextError(failure)
+      source.error = source.stale
+        ? '来源原话暂不可用：该待确认项可能已更新或已关闭，请刷新此项后重试。'
+        : `拉取来源原话失败：${info.message || '请稍后重试'}`
+      render()
+    }
+  }
+
+  function toggleSourceWords(cardKey: string): void {
+    const state = cardStates.get(cardKey)
+    if (!state || !needsYouCardHasDownstreamSource(state.card)) return
+    if (state.sourceWords?.open) {
+      state.sourceWords.open = false
+      render()
+      return
+    }
+    if (state.sourceWords?.loaded && !state.sourceWords.error) {
+      state.sourceWords.open = true
+      render()
+      return
+    }
+    void loadSourceWords(cardKey)
+  }
+
+  function freshCardForExistingState(
+    card: NeedsYouCard,
+    freshCards: readonly NeedsYouCard[],
+  ): NeedsYouCard | undefined {
+    if (card.itemNumber != null) {
+      const byNumber = freshCards.find((candidate) => candidate.itemNumber === card.itemNumber)
+      if (byNumber) return byNumber
+    }
+    const byKey = freshCards.find((candidate) => candidate.key === card.key)
+    if (byKey) return byKey
+    if (card.kind === 'decision' && card.decisionId) {
+      return freshCards.find(
+        (candidate) => candidate.kind === 'decision' && candidate.decisionId === card.decisionId,
+      )
+    }
+    return undefined
+  }
+
+  function isSameFreshEntity(candidateFresh: NeedsYouCard, fresh: NeedsYouCard): boolean {
+    if (candidateFresh.key === fresh.key) return true
+    if (fresh.itemNumber != null) return candidateFresh.itemNumber === fresh.itemNumber
+    if (fresh.decisionId) {
+      return candidateFresh.kind === 'decision' && candidateFresh.decisionId === fresh.decisionId
+    }
+    return false
+  }
+
+  function refreshMergeStates(
+    current: NeedsYouCardState,
+    fresh: NeedsYouCard,
+    freshCards: readonly NeedsYouCard[],
+  ): NeedsYouCardState[] {
+    const keys = new Set<string>([current.card.key, fresh.key])
+    const itemNumbers = new Set<number>()
+    const decisionIds = new Set<string>()
+    for (const card of [current.card, fresh]) {
+      if (card.itemNumber != null) itemNumbers.add(card.itemNumber)
+      if (card.decisionId) decisionIds.add(card.decisionId)
+    }
+    for (const itemNumber of itemNumbers) keys.add(`item:${itemNumber}`)
+    for (const decisionId of decisionIds) keys.add(`dec:${decisionId}`)
+    const candidates = orderedStates().filter(
+      (state) =>
+        state === current ||
+        keys.has(state.card.key) ||
+        (state.card.itemNumber != null && itemNumbers.has(state.card.itemNumber)) ||
+        Boolean(state.card.decisionId && decisionIds.has(state.card.decisionId)),
+    )
+    const mergeStates: NeedsYouCardState[] = []
+    for (const candidate of candidates) {
+      if (candidate === current) {
+        mergeStates.push(candidate)
+        continue
+      }
+      const candidateFresh = freshCardForExistingState(candidate.card, freshCards)
+      if (candidateFresh) {
+        // A card that still exists as its own open entity must never be deleted just because an
+        // older snapshot shared a decisionId with the freshly loaded card. Only aliases representing
+        // the exact same fresh entity collapse into it.
+        if (isSameFreshEntity(candidateFresh, fresh)) mergeStates.push(candidate)
+        continue
+      }
+      const sharesFreshIdentity =
+        candidate.card.key === fresh.key ||
+        (fresh.itemNumber != null && candidate.card.itemNumber === fresh.itemNumber) ||
+        Boolean(fresh.decisionId && candidate.card.decisionId === fresh.decisionId)
+      if (sharesFreshIdentity) mergeStates.push(candidate)
+    }
+    if (!mergeStates.includes(current)) mergeStates.unshift(current)
+    return mergeStates
+  }
+
+  function bindingChangeNotice(oldDecisionId: string | undefined, newDecisionId: string | undefined): string {
+    const oldId = (oldDecisionId ?? '').trim()
+    const newId = (newDecisionId ?? '').trim()
+    if (oldId && newId) {
+      return `绑定决定已切换：由「${oldId}」变为「${newId}」，请核对当前内容后重新确认作答。`
+    }
+    if (newId) {
+      return `绑定决定已切换：该卡片现绑定「${newId}」，请核对当前内容后重新确认作答。`
+    }
+    if (oldId) {
+      return `绑定决定已移除：该卡片不再绑定原决定「${oldId}」，请核对当前内容后重新确认作答。`
+    }
+    return '绑定决定已变更，请核对当前内容后重新确认作答。'
+  }
+
+  function applyBindingChangeToDraft(
+    draft: NeedsYouAnswerDraft[],
+    oldDecisionId: string | undefined,
+    newDecisionId: string | undefined,
+    existingNotice: string | undefined,
+  ): { draft: NeedsYouAnswerDraft[]; reconfirmNotice?: string } {
+    const hasFilledOrPending = draft.some(
+      (entry) =>
+        entry &&
+        (entry.reconfirm === true ||
+          entry.optionIndexes.length > 0 ||
+          entry.text.trim().length > 0),
+    )
+    if (!hasFilledOrPending) {
+      return {
+        draft,
+        ...(existingNotice && needsYouDraftNeedsReconfirm(draft) ? { reconfirmNotice: existingNotice } : {}),
+      }
+    }
+    const marked = draft.map((entry) => {
+      if (!entry) return entry
+      const hasValues = entry.optionIndexes.length > 0 || entry.text.trim().length > 0
+      if (!hasValues && entry.reconfirm !== true) return entry
+      return {
+        ...entry,
+        optionIndexes: [...entry.optionIndexes],
+        reconfirm: true,
+      }
+    })
+    const bindingNotice = bindingChangeNotice(oldDecisionId, newDecisionId)
+    const notices: string[] = []
+    if (existingNotice) notices.push(existingNotice)
+    if (bindingNotice && !notices.includes(bindingNotice)) notices.push(bindingNotice)
+    return {
+      draft: marked,
+      ...(notices.length > 0 ? { reconfirmNotice: notices.join(' ') } : {}),
+    }
+  }
+
+  function findStateMapKey(target: NeedsYouCardState): string | undefined {
+    for (const [key, value] of cardStates) {
+      if (value === target) return key
+    }
+    return undefined
+  }
+
+  function rekeyState(state: NeedsYouCardState, oldKey: string, newKey: string): void {
+    if (oldKey === newKey) return
+    cardStates.delete(oldKey)
+    cardStates.set(newKey, state)
+    const orderIndex = cardOrder.indexOf(oldKey)
+    if (orderIndex >= 0) cardOrder[orderIndex] = newKey
+    else if (!cardOrder.includes(newKey)) cardOrder.push(newKey)
+  }
+
+  function noticeForReconciledState(
+    state: NeedsYouCardState,
+    result: NeedsYouReconcileResult,
+  ): string | undefined {
+    const inherited = needsYouDraftNeedsReconfirm(result.draft) ? state.reconfirmNotice : undefined
+    const hasNewChanges = result.changedQuestion || result.changedOptions
+    if (hasNewChanges && result.reconfirmNotice) {
+      return inherited && inherited !== result.reconfirmNotice
+        ? `${inherited} ${result.reconfirmNotice}`
+        : result.reconfirmNotice
+    }
+    return inherited || result.reconfirmNotice
+  }
+
+  function syncIndependentlyPresentSibling(
+    sibling: NeedsYouCardState,
+    freshSnapshot: NeedsYouCard,
+    oldDecisionId: string | undefined,
+  ): void {
+    const reconciled = reconcileNeedsYouDraft(sibling.card, freshSnapshot, sibling.draft)
+    const applied = applyBindingChangeToDraft(
+      reconciled.draft,
+      oldDecisionId,
+      freshSnapshot.decisionId,
+      noticeForReconciledState(sibling, reconciled),
+    )
+    const oldKey = findStateMapKey(sibling) ?? sibling.card.key
+    sibling.card = freshSnapshot
+    sibling.draft = applied.draft
+    sibling.reconfirmNotice = applied.reconfirmNotice
+    rekeyState(sibling, oldKey, freshSnapshot.key)
+  }
+
+  function draftEntryNeedsAttention(entry: NeedsYouAnswerDraft | undefined): boolean {
+    return Boolean(
+      entry &&
+        (entry.reconfirm === true ||
+          entry.optionIndexes.length > 0 ||
+          entry.text.trim().length > 0),
+    )
+  }
+
+  function applyCrossItemNumberMergeGuard(
+    mergeStates: readonly NeedsYouCardState[],
+    sides: Map<NeedsYouCardState, NeedsYouDraftMergeSide>,
+    fresh: NeedsYouCard,
+    merged: { draft: NeedsYouAnswerDraft[]; reconfirmNotice?: string },
+  ): { draft: NeedsYouAnswerDraft[]; reconfirmNotice?: string } {
+    const draft = merged.draft.map((entry) => ({
+      ...entry,
+      optionIndexes: [...entry.optionIndexes],
+    }))
+    const notices: string[] = []
+    if (merged.reconfirmNotice) notices.push(merged.reconfirmNotice)
+    for (const source of mergeStates) {
+      if (source.card.itemNumber == null || source.card.itemNumber === fresh.itemNumber) continue
+      const sourceDraft = sides.get(source)?.result.draft ?? source.draft
+      if (!sourceDraft.some((entry) => draftEntryNeedsAttention(entry))) continue
+      sourceDraft.forEach((entry, questionIndex) => {
+        if (!draftEntryNeedsAttention(entry)) return
+        const targetEntry = draft[questionIndex]
+        if (targetEntry) targetEntry.reconfirm = true
+      })
+      const sourceNotice = `合并自原第 ${source.card.itemNumber} 项，请核对`
+      if (!notices.some((notice) => notice.includes(sourceNotice))) notices.push(sourceNotice)
+    }
+    return {
+      draft,
+      ...(notices.length > 0 ? { reconfirmNotice: notices.join(' ') } : {}),
+    }
+  }
+
+  function mergeDuplicateDecisionIntoOwner(
+    duplicate: NeedsYouCardState,
+    owner: NeedsYouCardState,
+  ): void {
+    const ownerSide = mergeSideFor(owner, owner.card)
+    const duplicateSide = mergeSideFor(duplicate, owner.card)
+    const merged = mergeNeedsYouDrafts(owner.card, ownerSide, [duplicateSide])
+    owner.draft = merged.draft
+    owner.reconfirmNotice = merged.reconfirmNotice
+    if (!owner.conflict && duplicate.conflict) owner.conflict = duplicate.conflict
+    if (!owner.sourceWords && duplicate.sourceWords) owner.sourceWords = duplicate.sourceWords
+  }
+
+  function removeStateFromMaps(state: NeedsYouCardState): void {
+    for (const [key, value] of [...cardStates.entries()]) {
+      if (value === state) cardStates.delete(key)
+    }
+  }
+
+  function mergeSideFor(
+    state: NeedsYouCardState,
+    fresh: NeedsYouCard,
+  ): NeedsYouDraftMergeSide {
+    const result = reconcileNeedsYouDraft(state.card, fresh, state.draft)
+    const inherited = needsYouDraftNeedsReconfirm(result.draft) ? state.reconfirmNotice : undefined
+    const hasNewChanges = result.changedQuestion || result.changedOptions
+    let notice: string | undefined
+    if (hasNewChanges && result.reconfirmNotice) {
+      notice =
+        inherited && inherited !== result.reconfirmNotice
+          ? `${inherited} ${result.reconfirmNotice}`
+          : result.reconfirmNotice
+    } else {
+      notice = inherited || result.reconfirmNotice
+    }
+    return { result, ...(notice ? { notice } : {}) }
+  }
+
+  async function refreshCard(cardKey: string): Promise<void> {
+    const state = cardStates.get(cardKey)
+    if (!state || state.refreshing || submitting) return
+    const session = sessionToken
+    const requestChatId = chatId
+    const token = ++refreshRequestSeq
+    refreshRequests.set(state, token)
+    activeRefreshCount += 1
+    state.refreshing = true
+    batchRequestId = ''
+    sourceRequests.set(cardKey, ++sourceRequestSeq)
+    render()
+    try {
+      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', {
+        chatId: requestChatId,
+        limit: NEEDS_YOU_INITIAL_LIMIT,
+      })
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      if (refreshRequests.get(state) !== token) {
+        settleInvalidRefresh(state, token, session)
+        return
+      }
+      const current = cardStates.get(cardKey)
+      if (!current || current !== state) {
+        finishRefresh(state, token, session)
+        render()
+        return
+      }
+      if (answer.closed) closed = true
+      const freshCards = buildNeedsYouCards(answer)
+      let fresh = freshCards.find((card) => card.key === cardKey)
+      if (!fresh && current.card.decisionId) {
+        fresh = freshCards.find((card) => card.decisionId === current.card.decisionId)
+      }
+      if (!fresh && current.card.itemNumber != null) {
+        fresh = freshCards.find((card) => card.itemNumber === current.card.itemNumber)
+      }
+      if (!fresh) {
+        cardStates.delete(cardKey)
+        cardOrder = cardOrder.filter((key) => key !== cardKey)
+        finishRefresh(current, token, session)
+        notice = closed
+          ? '该会话已关闭，仅支持查看历史。'
+          : '该待确认项已关闭或已被处理，已从列表移除。'
+        submitError = null
+        batchRequestId = ''
+        render()
+        host.onSubmitted?.()
+        if (!closed) host.onToast?.('该待确认项已关闭或已被处理，已从列表移除')
+        return
+      }
+      const mergeStates = refreshMergeStates(current, fresh, freshCards)
+      const activeState = mergeStates.find((candidate) => candidate.card.key === fresh.key) ?? current
+      const mergeStateSet = new Set(mergeStates)
+      const bindingChanges = new Map<NeedsYouCardState, NeedsYouCard>()
+      for (const state of orderedStates()) {
+        if (mergeStateSet.has(state) && state !== activeState) continue
+        const stateFresh = state === activeState ? fresh : freshCardForExistingState(state.card, freshCards)
+        if (!stateFresh) continue
+        const oldId = (state.card.decisionId ?? '').trim()
+        const newId = (stateFresh.decisionId ?? '').trim()
+        if (oldId !== newId) bindingChanges.set(state, stateFresh)
+      }
+      const changedItemNumbers = new Set<number>()
+      for (const [state, stateFresh] of bindingChanges) {
+        if (state.card.itemNumber != null && stateFresh.itemNumber === state.card.itemNumber) {
+          changedItemNumbers.add(state.card.itemNumber)
+        }
+      }
+      const crossOpenItemMigration = changedItemNumbers.size >= 2
+      const sides = new Map<NeedsYouCardState, NeedsYouDraftMergeSide>()
+      for (const candidate of mergeStates) sides.set(candidate, mergeSideFor(candidate, fresh))
+      const primarySide = sides.get(activeState)!
+      const secondarySides = mergeStates
+        .filter((candidate) => candidate !== activeState)
+        .map((candidate) => sides.get(candidate)!)
+      const merged = mergeNeedsYouDrafts(fresh, primarySide, secondarySides)
+      const crossGuarded = applyCrossItemNumberMergeGuard(mergeStates, sides, fresh, merged)
+      const activeOldDecisionId = activeState.card.decisionId
+      let activeDraft = crossGuarded.draft
+      let activeNotice = crossGuarded.reconfirmNotice
+      if (crossOpenItemMigration && bindingChanges.has(activeState)) {
+        const applied = applyBindingChangeToDraft(
+          activeDraft,
+          activeOldDecisionId,
+          fresh.decisionId,
+          activeNotice,
+        )
+        activeDraft = applied.draft
+        activeNotice = applied.reconfirmNotice
+      }
+      const sourceDonor = mergeStates.find((candidate) => candidate !== activeState && candidate.sourceWords)
+      const openedDonor = mergeStates.find(
+        (candidate) => candidate !== activeState && candidate.sourceWords?.open === true,
+      )
+      // Invalidate every other in-flight refresh, and any refresh already running on the surviving
+      // target card, before overwriting its state. Their late responses only clear their own lock.
+      for (const candidate of mergeStates) {
+        if (candidate !== current) invalidateRefresh(candidate)
+      }
+      for (const candidate of mergeStates) {
+        if (candidate === activeState) continue
+        for (const [key, value] of [...cardStates.entries()]) {
+          if (value === candidate) cardStates.delete(key)
+        }
+      }
+      const oldActiveKey = activeState.card.key
+      const freshKey = fresh.key
+      if (oldActiveKey !== freshKey) {
+        cardStates.delete(oldActiveKey)
+        cardStates.set(freshKey, activeState)
+        const orderIndex = cardOrder.indexOf(oldActiveKey)
+        if (orderIndex >= 0) cardOrder[orderIndex] = freshKey
+        else if (!cardOrder.includes(freshKey)) cardOrder.push(freshKey)
+      } else if (!cardStates.has(freshKey)) {
+        cardStates.set(freshKey, activeState)
+        if (!cardOrder.includes(freshKey)) cardOrder.push(freshKey)
+      }
+      activeState.card = fresh
+      activeState.draft = activeDraft
+      activeState.reconfirmNotice = activeNotice
+      activeState.conflict = undefined
+      for (const [state, freshSnapshot] of bindingChanges) {
+        if (state === activeState || mergeStateSet.has(state)) continue
+        if (![...cardStates.values()].includes(state)) continue
+        const oldDecisionId = state.card.decisionId
+        syncIndependentlyPresentSibling(state, freshSnapshot, oldDecisionId)
+        invalidateEarlierSiblingRefresh(state, token)
+      }
+      const freshOwnerByDecisionId = new Map<string, NeedsYouCardState>()
+      for (const freshCard of freshCards) {
+        const decisionId = (freshCard.decisionId ?? '').trim()
+        if (!decisionId) continue
+        const owner = orderedStates().find(
+          (state) =>
+            state.card.key === freshCard.key ||
+            (freshCard.itemNumber != null && state.card.itemNumber === freshCard.itemNumber) ||
+            (freshCard.kind === 'decision' &&
+              state.card.kind === 'decision' &&
+              (state.card.decisionId ?? '').trim() === decisionId),
+        )
+        if (owner) freshOwnerByDecisionId.set(decisionId, owner)
+      }
+      for (const state of orderedStates()) {
+        const decisionId = (state.card.decisionId ?? '').trim()
+        if (!decisionId) continue
+        const owner = freshOwnerByDecisionId.get(decisionId)
+        if (!owner || owner === state) continue
+        if (state.card.itemNumber == null) {
+          // A pure decision card must never lose its only identity; fold it into the new owner
+          // through the normal merge path so drafts, reconfirm flags, and conflict text survive.
+          invalidateRefresh(state)
+          mergeDuplicateDecisionIntoOwner(state, owner)
+          invalidateEarlierSiblingRefresh(owner, token)
+          removeStateFromMaps(state)
+          continue
+        }
+        invalidateEarlierSiblingRefresh(state, token)
+        const oldDecisionId = state.card.decisionId
+        const { decisionId: _removedDecisionId, ...cardWithoutDecision } = state.card
+        state.card = cardWithoutDecision as NeedsYouCard
+        const applied = applyBindingChangeToDraft(
+          state.draft,
+          oldDecisionId,
+          undefined,
+          state.reconfirmNotice,
+        )
+        state.draft = applied.draft
+        state.reconfirmNotice = applied.reconfirmNotice
+      }
+      if (!activeState.sourceWords?.open) {
+        const donor = openedDonor ?? sourceDonor
+        if (donor?.sourceWords) activeState.sourceWords = donor.sourceWords
+      }
+      cardOrder = cardOrder.filter((key, index, arr) => cardStates.has(key) && arr.indexOf(key) === index)
+      activeState.summaryExpanded = false
+      batchRequestId = ''
+      notice = null
+      submitError = null
+      const sourceWasOpen = activeState.sourceWords?.open === true
+      if (!needsYouCardHasDownstreamSource(fresh)) activeState.sourceWords = undefined
+      else if (activeState.sourceWords) {
+        activeState.sourceWords = {
+          open: sourceWasOpen,
+          loading: false,
+          loaded: false,
+          entries: [],
+          hasMore: false,
+          sourceBotName: fresh.downstreamBotName || activeState.sourceWords.sourceBotName,
+        }
+      }
+      finishRefresh(current, token, session)
+      render()
+      if (sourceWasOpen && needsYouCardHasDownstreamSource(fresh)) void loadSourceWords(activeState.card.key)
+    } catch (failure) {
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      if (refreshRequests.get(state) !== token) {
+        settleInvalidRefresh(state, token, session)
+        return
+      }
+      const current = cardStates.get(cardKey)
+      if (!current || current !== state) {
+        finishRefresh(state, token, session)
+        render()
+        return
+      }
+      finishRefresh(current, token, session)
+      const info = needsYouErrorInfo(failure)
+      notice = isStaleNeedsYouContextError(failure)
+        ? `刷新失败：${info.message || '该待确认项可能已变化'}，请稍后重试。`
+        : `刷新失败：${info.message || '请稍后重试'}`
+      render()
+    }
+  }
+
+  function applyBatchConflicts(targets: NeedsYouCardState[], conflicts: NeedsYouBatchConflict[]): boolean {
+    if (conflicts.length === 0) return false
+    for (const target of targets) target.conflict = undefined
+    const used = new Set<number>()
+    let applied = false
+    for (const conflict of conflicts) {
+      let target: NeedsYouCardState | undefined
+      if (
+        typeof conflict.index === 'number' &&
+        conflict.index >= 0 &&
+        conflict.index < targets.length &&
+        !used.has(conflict.index)
+      ) {
+        target = targets[conflict.index]
+      }
+      if (!target && conflict.decisionId) {
+        target = targets.find((state) => state.card.decisionId === conflict.decisionId)
+      }
+      if (!target && conflict.itemNumber != null) {
+        target = targets.find((state) => state.card.itemNumber === conflict.itemNumber)
+      }
+      if (!target) continue
+      const index = targets.indexOf(target)
+      if (index >= 0) used.add(index)
+      target.conflict = {
+        code: conflict.code,
+        message: conflict.message || needsYouCallerLabel(conflict.code),
+      }
+      applied = true
+    }
+    return applied
+  }
+
+  async function submit(): Promise<void> {
+    if (submitting) return
+    if (anyRefreshActive()) return
+    if (closed) {
+      submitError = '该会话已关闭，仅支持查看历史，无法继续提交。'
+      render()
+      return
+    }
+    const states = orderedStates()
+    const summary = needsYouBatchSummary(states, submitting, closed, anyRefreshActive())
+    if (summary.disabled || summary.readyStates.length === 0) return
+    const plan = buildStrictNeedsYouBatch(summary.readyStates)
+    if (!plan) {
+      submitError = '待确认项状态不一致，请刷新列表后重试。'
+      batchRequestId = ''
+      render()
+      return
+    }
+    const targets = plan.targets
+    const entries = plan.entries
+    if (entries.length !== targets.length || entries.length === 0) return
+    const requestId = batchRequestId || createClientRequestId()
+    batchRequestId = requestId
+    submitting = true
+    submitError = null
+    notice = null
+    for (const target of targets) target.conflict = undefined
+    render()
+    const session = sessionToken
+    const requestChatId = chatId
+    try {
+      const answer = await orca.plugin.request('taskflow.answerNeedsYouBatch', {
+        chatId: requestChatId,
+        entries,
+        clientRequestId: requestId,
+      })
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      submitting = false
+      if (answer.ok) {
+        for (const target of targets) {
+          cardStates.delete(target.card.key)
+          cardOrder = cardOrder.filter((key) => key !== target.card.key)
+        }
+        batchRequestId = ''
+        submitError = null
+        notice = null
+        host.onSubmitted?.()
+        if (cardStates.size === 0) {
+          close()
+          host.onToast?.('已提交全部待确认项')
+          return
+        }
+        render()
+        return
+      }
+      if (answer.conflict === 'batch_conflict' && Array.isArray(answer.conflicts)) {
+        const applied = applyBatchConflicts(targets, answer.conflicts)
+        if (!applied) submitError = answer.error || '提交冲突，请刷新后重试。'
+      } else if (answer.conflict && answer.conflict !== 'batch_conflict') {
+        for (const target of targets) {
+          target.conflict = { code: answer.conflict, message: answer.error ?? '' }
+        }
+      } else {
+        const message = answer.error || '提交失败，请稍后重试'
+        if (/已关闭|chat_closed/i.test(message)) {
+          closed = true
+          submitError = '该会话已关闭，仅支持查看历史，你的草稿已保留。'
+        } else {
+          submitError = `提交失败：${message}。你的草稿已保留，请稍后重试。`
+        }
+      }
+      render()
+    } catch (failure) {
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      submitting = false
+      const record = failure && typeof failure === 'object' ? (failure as Record<string, unknown>) : {}
+      const body =
+        record.body && typeof record.body === 'object' ? (record.body as Record<string, unknown>) : {}
+      const conflicts = Array.isArray(record.conflicts)
+        ? (record.conflicts as NeedsYouBatchConflict[])
+        : Array.isArray(body.conflicts)
+          ? (body.conflicts as NeedsYouBatchConflict[])
+          : null
+      if ((record.conflict === 'batch_conflict' || body.conflict === 'batch_conflict') && conflicts) {
+        const applied = applyBatchConflicts(targets, conflicts)
+        if (!applied) submitError = '提交冲突，请刷新后重试。你的草稿已保留。'
+      } else {
+        const info = needsYouErrorInfo(failure)
+        if (/已关闭|chat_closed/i.test(info.message) || info.code === 'chat_closed') {
+          closed = true
+          submitError = '该会话已关闭，仅支持查看历史，你的草稿已保留。'
+        } else {
+          submitError = `提交失败：${info.message || '请稍后重试'}。你的草稿已保留，请重试。`
+        }
+      }
+      render()
     }
   }
 
@@ -1810,78 +3276,74 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     if (!open) return
     const closingChatId = chatId
     open = false
+    sessionToken += 1
     fetchToken += 1
-    context = null
-    itemList = []
-    selections = []
-    note = ''
-    loading = false
-    submitting = false
-    fetchError = null
-    submitError = null
-    conflict = null
-    source = null
-    itemIndex = 0
-    limit = NEEDS_YOU_INITIAL_LIMIT
-    clientRequestId = ''
-    pendingFocus = false
+    resetState()
+    if (lastFocused?.isConnected === false) lastFocused = null
     root.classList.add('tf-hidden')
     root.innerHTML = ''
-    // Refresh the board lock / flush a deferred repaint before focusing the card again: the card may
-    // have been replaced by that repaint, so re-find it by chat id instead of using a detached node.
     host.onLockChange?.()
     const restored = host.onClosed ? host.onClosed(closingChatId) : false
-    // A deferred board repaint may have detached lastFocused; never focus a dead node.
     if (!restored && lastFocused && lastFocused.isConnected !== false) lastFocused.focus()
     lastFocused = null
   }
 
   root.addEventListener('click', (event) => {
-    const target = event.target as HTMLElement | null
-    const actionElement = target?.closest<HTMLElement>('[data-ny]')
-    const action = actionElement?.dataset.ny
-    if (!action) return
-    if (action === 'backdrop') {
-      if (target?.closest('[data-ny="backdrop"]') === target) close()
+    const target = event.target as (HTMLElement & { closest?: (selector: string) => HTMLElement | null }) | null
+    if (!target) return
+    const optionButton = (target.closest?.('[data-ny-option]') ?? null) as HTMLElement | null
+    if (optionButton) {
+      if ((optionButton as HTMLButtonElement).disabled) return
+      const cardNode = optionButton.closest('[data-card-key]') as HTMLElement | null
+      const cardKey = cardNode?.dataset?.cardKey ?? ''
+      const optionKey = optionButton.dataset?.nyOption ?? ''
+      const separator = optionKey.lastIndexOf('|')
+      const suffix = separator >= 0 ? optionKey.slice(separator + 1) : optionKey
+      const [qRaw, oRaw] = suffix.split(':')
+      const questionIndex = Number(qRaw)
+      const optionIndex = Number(oRaw)
+      if (cardKey && Number.isInteger(questionIndex) && Number.isInteger(optionIndex)) {
+        toggleOption(cardKey, questionIndex, optionIndex)
+      }
       return
     }
-    if (action === 'close') {
+    const sourceButton = (target.closest?.('[data-ny-source]') ?? null) as HTMLElement | null
+    if (sourceButton) {
+      toggleSourceWords(sourceButton.dataset?.nySource ?? '')
+      return
+    }
+    const summaryButton = (target.closest?.('[data-ny-summary]') ?? null) as HTMLElement | null
+    if (summaryButton) {
+      toggleSummary(summaryButton.dataset?.nySummary ?? '')
+      return
+    }
+    const refreshButton = (target.closest?.('[data-ny-refresh-card]') ?? null) as HTMLElement | null
+    if (refreshButton) {
+      if ((refreshButton as HTMLButtonElement).disabled) return
+      void refreshCard(refreshButton.dataset?.nyRefreshCard ?? '')
+      return
+    }
+    const actionElement = (target.closest?.('[data-ny]') ?? null) as HTMLElement | null
+    const action = actionElement?.dataset?.ny
+    if (!action) return
+    if (action === 'backdrop') {
+      if (target.closest('[data-ny="backdrop"]') === target) close()
+      return
+    }
+    if (action === 'close' || action === 'later') {
       close()
       return
     }
     if (action === 'jump') {
-      const botId = host.botIdForChat?.(chatId)
+      const targetChatId = chatId
+      const botId = host.botIdForChat?.(targetChatId)
       close()
-      host.onJump?.(chatId, botId)
-      return
-    }
-    if (action === 'prev') {
-      selectItem(cycleNeedsYouIndex(itemIndex, itemList.length, -1))
-      return
-    }
-    if (action === 'next') {
-      selectItem(cycleNeedsYouIndex(itemIndex, itemList.length, 1))
-      return
-    }
-    if (action === 'source') {
-      setSource(actionElement?.dataset.source === 'downstream' ? 'downstream' : 'orchestrator')
-      return
-    }
-    if (action === 'more') {
-      limit += NEEDS_YOU_EXPAND_STEP
-      void fetchContext()
+      host.onJump?.(targetChatId, botId)
       return
     }
     if (action === 'retry') {
-      conflict = null
       fetchError = null
-      submitError = null
       void fetchContext()
-      return
-    }
-    if (action === 'retry-submit') {
-      submitError = null
-      void submit()
       return
     }
     if (action === 'submit') {
@@ -1889,42 +3351,32 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     }
   })
 
-  root.addEventListener('change', (event) => {
-    const target = event.target as HTMLElement | null
-    const key = target?.dataset?.nyOption
-    if (!key) return
-    const [questionIndex, optionIndex] = key.split(':').map((part) => Number(part))
-    const decision = context?.question.decisions[questionIndex]
-    if (!decision || !Number.isInteger(optionIndex)) return
-    onOptionToggle(questionIndex, optionIndex, decision.multi === true)
-  })
-
   root.addEventListener('input', (event) => {
-    const target = event.target as HTMLElement | null
-    if (target?.dataset?.nyNote !== undefined) note = (target as HTMLTextAreaElement).value
+    const target = event.target as (HTMLElement & { value?: string }) | null
+    if (!target) return
+    const dataset = (target as unknown as { dataset?: Record<string, string | undefined> }).dataset ?? {}
+    if (dataset.nyAnswer === undefined) return
+    const cardNode = (target as unknown as { closest?: (selector: string) => HTMLElement | null }).closest?.(
+      '[data-card-key]',
+    )
+    const cardKey =
+      (cardNode as unknown as { dataset?: Record<string, string | undefined> } | null)?.dataset?.cardKey ?? ''
+    const questionIndex = Number(dataset.nyAnswer)
+    if (cardKey && Number.isInteger(questionIndex)) {
+      setFreeText(cardKey, questionIndex, target.value ?? '')
+    }
   })
 
   return {
     open(card) {
-      chatId = card.chatId
-      fallbackTitle = card.title ?? ''
-      fallbackSummary = card.summary ?? ''
-      itemIndex = 0
-      itemList = []
-      source = null
-      limit = NEEDS_YOU_INITIAL_LIMIT
-      context = null
-      selections = []
-      note = ''
-      loading = false
-      submitting = false
-      fetchError = null
-      submitError = null
-      conflict = null
-      clientRequestId = ''
       open = true
+      sessionToken += 1
+      fetchToken += 1
+      resetState()
+      chatId = card.chatId
+      fallbackSummary = card.summary ?? ''
       pendingFocus = true
-      lastFocused = document.activeElement as HTMLElement | null
+      lastFocused = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
       root.classList.remove('tf-hidden')
       host.onLockChange?.()
       render()

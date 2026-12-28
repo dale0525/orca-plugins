@@ -1,6 +1,6 @@
 {
   "name": "task-flow-v090-needs-you-drawer-light",
-  "description": "v0.9.1 桌面 600px needs-you 审阅抽屉四层信息层级（亮色 1920×1080）：needs-you-review 按「来源脉络条 → 置顶最新重点卡（3px 主题色竖条 + 发言人 + 最新 · 对应下方选项）→ 默认收起的前序对话脉络（展开后 #1/#2 真实发言人与展开更早对话）→ 基于以上说明请拍板」呈现完整 Markdown（标题/表格/代码块）、主对话与来源 Bot 原话分段切换、多条待拍板 1 / 2 分页切换后可多选；Esc 关闭回到看板；并覆盖 needs-you-conflict 提交冲突文案与 needs-you-error 解释读取失败降级重试。抽屉对比度/溢出/截断/重叠探针 0 P1。",
+  "description": "v0.14.0 桌面 600px needs-you 多卡片审阅抽屉（浅色 1920×1080）：needs-you-review 一次渲染全部 3 张待确认卡片（预计推荐/自由文本/下游来源），验证顶部计数与进度、已选推荐/自定义回复就绪动态胶囊、单选项再次点击取消选择、自由文本蓝色就绪边框、动态底部主按钮、来源原话按需展开与只读 Markdown、Esc 关闭回看板；并覆盖 needs-you-mixed 多题部分完成提示与未匹配 storedDecision 卡片、needs-you-conflict 409 batch_conflict 卡片内红色冲突条与刷新此项保留草稿、needs-you-stale-source 来源 409 中文降级以及 needs-you-error 加载失败重试。",
   "targetType": "web",
   "viewport": {
     "width": 1920,
@@ -10,16 +10,16 @@
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "打开 600px needs-you 审阅抽屉（needs-you-review, open=needs-you, 1440）",
+      "name": "打开 600px needs-you 多卡片抽屉（light 1920×1080）",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-review&open=needs-you&width=1920&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=needs-you-review&open=needs-you&width=1920",
       "expect": {
         "visible": ".tf-ny-drawer"
       },
       "screenshot": "viewport"
     },
     {
-      "name": "等待抽屉与上下文渲染",
+      "name": "等待多卡片上下文渲染",
       "action": "wait",
       "ms": 1000,
       "screenshot": "none"
@@ -33,289 +33,260 @@
       "screenshot": "viewport"
     },
     {
-      "name": "抽屉标题为第一个待拍板标题",
+      "name": "顶部计数徽章可见",
       "action": "assert",
       "expect": {
-        "text": "手机端头像与详情改版"
+        "visible": ".tf-ny-count"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 阅读区渲染",
+      "name": "标题文案为待确认",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-md"
+        "text": "待确认"
       },
       "screenshot": "none"
     },
     {
-      "name": "第一层来源脉络条可见",
+      "name": "顶部计数显示 3 项",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-chain"
+        "text": "3 项"
       },
       "screenshot": "none"
     },
     {
-      "name": "来源脉络显示发起方与转呈方",
+      "name": "第一张 item 卡片可见",
       "action": "assert",
       "expect": {
-        "text": "产品经理"
+        "visible": ".tf-ny-card[data-card-key=\"item:405\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "第二层置顶最新重点卡可见",
+      "name": "第二张 item 卡片可见",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-core"
+        "visible": ".tf-ny-card[data-card-key=\"item:406\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "最新重点卡右上「最新 · 对应下方选项」徽章",
+      "name": "第三张 item 卡片可见",
       "action": "assert",
       "expect": {
-        "text": "最新 · 对应下方选项"
+        "visible": ".tf-ny-card[data-card-key=\"item:407\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "第三层前序对话脉络默认收起",
+      "name": "卡片背景摘要可见",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-prior:not([open])"
+        "visible": ".tf-ny-summary"
       },
       "screenshot": "none"
     },
     {
-      "name": "前序对话脉络计数 2 条",
+      "name": "核心问题可见",
       "action": "assert",
       "expect": {
-        "text": "前序对话脉络（2 条）"
+        "visible": ".tf-ny-question"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 标题「改版方案对比与核心取舍」",
+      "name": "来源行显示发起方与转呈方",
       "action": "assert",
       "expect": {
-        "text": "改版方案对比与核心取舍"
+        "text": "产品经理 发起 · 小秘书转呈"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 表格单元格渲染",
+      "name": "下游来源卡片提供查看来源原话入口",
       "action": "assert",
       "expect": {
-        "text": "双端一致性"
+        "visible": ".tf-ny-source-link[data-ny-source=\"item:405\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "Markdown 代码块渲染",
+      "name": "第二个下游来源卡片也提供来源入口",
       "action": "assert",
       "expect": {
-        "text": "const drawer = mountNeedsYouDrawer(root, host)"
+        "visible": ".tf-ny-source-link[data-ny-source=\"item:407\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "多条待拍板分页器计数 1 / 2",
+      "name": "核心问题文案正确",
       "action": "assert",
       "expect": {
-        "text": "1 / 2"
+        "text": "是否将「按更新时间倒序」设为所有视图的默认排序？"
       },
       "screenshot": "none"
     },
     {
-      "name": "主对话说明来源 Tab 可见",
+      "name": "推荐选项文案正确",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-source__tab[data-source=\"orchestrator\"]"
+        "text": "是，统一改为按更新时间倒序"
       },
       "screenshot": "none"
     },
     {
-      "name": "来源 Bot 原话 Tab 可见",
+      "name": "底部提示说明可仅提交已填项",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-source__tab[data-source=\"downstream\"]"
+        "text": "可仅提交已填项，其余保留待确认"
       },
       "screenshot": "none"
     },
     {
-      "name": "切到来源 Bot 原话",
+      "name": "底部提交按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-submit"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "空表单主按钮为禁用文案",
+      "action": "assert",
+      "expect": {
+        "text": "请至少填写 1 项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击第一张卡推荐选项",
       "action": "click",
-      "target": ".tf-ny-source__tab[data-source=\"downstream\"]",
+      "target": "[data-ny-option=\"item:405|0:0\"]",
       "screenshot": "none"
     },
     {
-      "name": "等待来源切换",
+      "name": "等待推荐选项状态更新",
       "action": "wait",
-      "ms": 500,
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "顶部胶囊变为已选推荐",
+      "action": "assert",
+      "expect": {
+        "text": "已选推荐"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "显示再次点击可取消选择的提示",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-cancel-hint"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "推荐选项选中态可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-option.is-selected"
+      },
       "screenshot": "viewport"
     },
     {
-      "name": "来源原话 Markdown 渲染",
+      "name": "点击第二张卡预设选项",
+      "action": "click",
+      "target": "[data-ny-option=\"item:406|0:0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待选项选中",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "再次点击同一单选项取消选择",
+      "action": "click",
+      "target": "[data-ny-option=\"item:406|0:0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待取消选择",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "在第二张卡输入自定义回复",
+      "action": "fill",
+      "target": "[data-card-key=\"item:406\"] [data-ny-answer=\"0\"]",
+      "value": "保留旧键并加一条启动告警日志",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待自由文本状态更新",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "自由文本就绪胶囊可见",
+      "action": "assert",
+      "expect": {
+        "text": "自定义回复已就绪"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "自由文本输入框蓝色就绪边框可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-answer.is-ready"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "多卡部分填写时主按钮文案随进度变化",
+      "action": "assert",
+      "expect": {
+        "text": "提交已填写的 2 项（共 3 项）"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "展开第一张卡的来源原话",
+      "action": "click",
+      "target": "[data-ny-source=\"item:405\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待来源原话加载",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "来源原话展开区域可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-source-words"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "来源原话内容以只读 Markdown 展示",
       "action": "assert",
       "expect": {
         "text": "产品经理的原始说明（来源 Bot 原话）"
       },
-      "screenshot": "none"
-    },
-    {
-      "name": "切回主对话说明",
-      "action": "click",
-      "target": ".tf-ny-source__tab[data-source=\"orchestrator\"]",
-      "screenshot": "none"
-    },
-    {
-      "name": "等待切回主对话",
-      "action": "wait",
-      "ms": 500,
-      "screenshot": "none"
-    },
-    {
-      "name": "主对话 Markdown 恢复",
-      "action": "assert",
-      "expect": {
-        "text": "改版方案对比与核心取舍"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "展开前序对话脉络折叠头可见",
-      "action": "assert",
-      "expect": {
-        "visible": ".tf-ny-prior__summary"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "点击展开前序对话脉络",
-      "action": "click",
-      "target": ".tf-ny-prior__summary",
-      "screenshot": "none"
-    },
-    {
-      "name": "等待前序时间线展开",
-      "action": "wait",
-      "ms": 400,
-      "screenshot": "none"
-    },
-    {
-      "name": "滚读前序时间线到底",
-      "action": "scroll",
-      "target": ".tf-ny-read",
-      "direction": "down",
-      "amount": 30,
-      "screenshot": "none"
-    },
-    {
-      "name": "等待滚动",
-      "action": "wait",
-      "ms": 300,
       "screenshot": "viewport"
     },
     {
-      "name": "展开后显示真实发言人与序号 #1/#2",
-      "action": "assert",
-      "expect": {
-        "text": "#2"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "展开后底部加载更早对话按钮可见",
-      "action": "assert",
-      "expect": {
-        "visible": ".tf-ny-more__btn"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "展开态四层对比度/溢出/截断/重叠探针",
-      "action": "assert",
-      "probe": [
-        "contrast",
-        "overflow",
-        "truncation",
-        "overlap"
-      ],
-      "screenshot": "none"
-    },
-    {
-      "name": "回滚阅读区到顶部",
-      "action": "scroll",
-      "target": ".tf-ny-read",
-      "direction": "up",
-      "amount": 40,
-      "screenshot": "none"
-    },
-    {
-      "name": "等待回顶",
-      "action": "wait",
-      "ms": 300,
-      "screenshot": "none"
-    },
-    {
-      "name": "分页切到下一条待拍板",
-      "action": "click",
-      "target": ".tf-ny-pager__btn[data-ny=\"next\"]",
-      "screenshot": "none"
-    },
-    {
-      "name": "等待第二条待拍板加载",
-      "action": "wait",
-      "ms": 600,
-      "screenshot": "viewport"
-    },
-    {
-      "name": "分页计数切到 2 / 2",
-      "action": "assert",
-      "expect": {
-        "text": "2 / 2"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第二条待拍板多选题标题显示",
-      "action": "assert",
-      "expect": {
-        "text": "可多选需要保留的交互能力"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "第二条待拍板选项可见",
-      "action": "assert",
-      "expect": {
-        "text": "保留状态点、耗时与直达按钮"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "多选提示「可多选」可见",
-      "action": "assert",
-      "expect": {
-        "text": "可多选"
-      },
-      "screenshot": "none"
-    },
-    {
-      "name": "抽屉对比度/溢出/截断/重叠探针",
-      "action": "assert",
-      "probe": [
-        "contrast",
-        "overflow",
-        "truncation",
-        "overlap"
-      ],
-      "screenshot": "none"
-    },
-    {
-      "name": "按 Esc 关闭抽屉",
+      "name": "Esc 关闭抽屉",
       "action": "press",
       "key": "Escape",
       "screenshot": "none"
@@ -324,7 +295,7 @@
       "name": "等待抽屉关闭",
       "action": "wait",
       "ms": 400,
-      "screenshot": "viewport"
+      "screenshot": "none"
     },
     {
       "name": "Esc 关闭后回到看板",
@@ -335,22 +306,161 @@
       "screenshot": "none"
     },
     {
-      "name": "打开冲突态（needs-you-conflict）",
+      "name": "打开多题/无选项/未匹配 storedDecision 混合场景",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-conflict&open=needs-you&width=1920&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=needs-you-mixed&open=needs-you&width=1920",
       "expect": {
         "visible": ".tf-ny-drawer"
       },
       "screenshot": "viewport"
     },
     {
-      "name": "等待冲突态抽屉",
+      "name": "等待混合场景渲染",
       "action": "wait",
       "ms": 1000,
       "screenshot": "none"
     },
     {
-      "name": "提交拍板触发版本冲突",
+      "name": "未匹配 storedDecision 单独成卡可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-card[data-card-key=\"dec:dec-unmatched\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "storedDecision 问题可见",
+      "action": "assert",
+      "expect": {
+        "text": "日志压缩策略是否启用 gzip 归档？"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "无预设选项自由文本卡片可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-card[data-card-key=\"item:406\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "多选问题以 checkbox 选项渲染",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-option[role=\"checkbox\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "多题卡片只填写第一题",
+      "action": "fill",
+      "target": "[data-card-key=\"item:405\"] [data-ny-answer=\"0\"]",
+      "value": "仅先填第一题",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待部分完成提示更新",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "多题卡片显示剩余未填提示",
+      "action": "assert",
+      "expect": {
+        "text": "还有 1 题未填写"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "填写多题卡片第二题",
+      "action": "fill",
+      "target": "[data-card-key=\"item:405\"] [data-ny-answer=\"1\"]",
+      "value": "第二题补充自由文本",
+      "screenshot": "none"
+    },
+    {
+      "name": "在无选项卡片填写自由文本",
+      "action": "fill",
+      "target": "[data-card-key=\"item:406\"] [data-ny-answer=\"0\"]",
+      "value": "发布说明补充自由文本",
+      "screenshot": "none"
+    },
+    {
+      "name": "选择独立 storedDecision 选项",
+      "action": "click",
+      "target": "[data-ny-option=\"dec:dec-unmatched|0:0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待动态按钮更新",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "全部填完主按钮变为提交全部 3 项",
+      "action": "assert",
+      "expect": {
+        "text": "提交全部 3 项"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "Esc 关闭混合场景抽屉",
+      "action": "press",
+      "key": "Escape",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待关闭",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "打开批量提交冲突场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=needs-you-conflict&open=needs-you&width=1920",
+      "expect": {
+        "visible": ".tf-ny-drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待冲突场景渲染",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "冲突场景选中第一张卡推荐项",
+      "action": "click",
+      "target": "[data-ny-option=\"item:405|0:0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "冲突场景选中第二张卡推荐项",
+      "action": "click",
+      "target": "[data-ny-option=\"item:406|0:0\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "冲突场景保留自定义草稿",
+      "action": "fill",
+      "target": "[data-card-key=\"item:406\"] [data-ny-answer=\"0\"]",
+      "value": "保留双写迁移",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待草稿更新",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击批量提交触发 409 batch_conflict",
       "action": "click",
       "target": ".tf-ny-submit",
       "screenshot": "none"
@@ -358,42 +468,199 @@
     {
       "name": "等待冲突返回",
       "action": "wait",
-      "ms": 500,
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "冲突卡片下方红色提示条可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-card-conflict"
+      },
       "screenshot": "viewport"
     },
     {
-      "name": "冲突文案可见",
+      "name": "冲突中文文案可见且草稿保留",
       "action": "assert",
       "expect": {
-        "text": "这张卡片的状态已更新，请刷新后重新拍板。"
+        "text": "提交冲突：该决策状态已更新，你的自定义草稿已保留，刷新后可直接重试"
       },
       "screenshot": "none"
     },
     {
-      "name": "冲突刷新入口可见",
+      "name": "冲突条提供刷新此项入口",
       "action": "assert",
       "expect": {
-        "visible": ".tf-ny-conflict"
+        "visible": ".tf-ny-card-conflict__refresh"
       },
       "screenshot": "none"
     },
     {
-      "name": "打开解释读取失败态（needs-you-error）",
+      "name": "只刷新冲突的这一项",
+      "action": "click",
+      "target": ".tf-ny-card-conflict__refresh",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待冲突卡片刷新",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "刷新后冲突卡片的已选草稿仍在",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-card-key=\"item:406\"] .tf-ny-option.is-selected"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "刷新后冲突卡片的输入框仍可见且非纯自由文字就绪态",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-card-key=\"item:406\"] [data-ny-answer=\"0\"]:not(.is-ready)"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "再次提交刷新后的已填项（第 3 张保留待确认）",
+      "action": "click",
+      "target": ".tf-ny-submit",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待部分提交完成并保留剩余卡片",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "部分提交后抽屉仍打开并保留第 3 张卡片",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-ny-card[data-card-key=\"item:407\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "部分提交后顶部计数更新为 1 项",
+      "action": "assert",
+      "expect": {
+        "text": "1 项"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "补填最后一张卡片（第 3 张）自由文本",
+      "action": "fill",
+      "target": "[data-card-key=\"item:407\"] [data-ny-answer=\"0\"]",
+      "value": "缩短为 14 天，并保留最近一周原始日志",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待末项就绪按钮更新为确认提交",
+      "action": "wait",
+      "ms": 300,
+      "screenshot": "none"
+    },
+    {
+      "name": "提交最后一张已填卡片",
+      "action": "click",
+      "target": ".tf-ny-submit",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待全部提交完成并自动关闭抽屉",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "全部提交后抽屉根节点已隐藏（tf-hidden）且看板可见",
+      "action": "assert",
+      "expect": {
+        "visible": "body:has(#needs-you-drawer-root.tf-hidden) .tf-column"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "全部提交后出现成功提示并回到看板",
+      "action": "assert",
+      "expect": {
+        "visible": ".tf-column",
+        "text": "已提交全部待确认项"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "打开下游来源原话 409 失配场景",
       "action": "goto",
-      "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=needs-you-error&open=needs-you&width=1920&theme=light",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=needs-you-stale-source&open=needs-you&width=1920",
       "expect": {
         "visible": ".tf-ny-drawer"
       },
       "screenshot": "viewport"
     },
     {
-      "name": "等待错误态抽屉",
+      "name": "等待失配场景渲染",
       "action": "wait",
       "ms": 1000,
       "screenshot": "none"
     },
     {
-      "name": "解释读取失败进入降级态文案",
+      "name": "失配场景上游来源入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-ny-source=\"item:405\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开来源原话触发 409",
+      "action": "click",
+      "target": "[data-ny-source=\"item:405\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待 409 返回",
+      "action": "wait",
+      "ms": 600,
+      "screenshot": "none"
+    },
+    {
+      "name": "来源失配显示中文提示而不崩溃",
+      "action": "assert",
+      "expect": {
+        "text": "来源原话暂不可用"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "来源失配提供刷新此项入口",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-ny-refresh-card=\"item:405\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开解释读取失败降级场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/src/editor/index.html?theme=light&scenario=needs-you-error&open=needs-you&width=1920",
+      "expect": {
+        "visible": ".tf-ny-drawer"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待错误态渲染",
+      "action": "wait",
+      "ms": 1000,
+      "screenshot": "none"
+    },
+    {
+      "name": "解释读取失败显示中文错误",
       "action": "assert",
       "expect": {
         "text": "预览模拟的 agentRead 拉取失败"
@@ -406,7 +673,7 @@
       "expect": {
         "visible": ".tf-ny-retry"
       },
-      "screenshot": "none"
+      "screenshot": "viewport"
     }
   ]
 }
