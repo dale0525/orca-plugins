@@ -111,6 +111,7 @@ import {
   containsSensitiveText,
   createExecFile,
   createOrcaCli,
+  hasAmbiguousUnquotedPathBoundary,
   leaksInternalPathOrCommand,
   pathPresenceOf,
   redactSensitiveText,
@@ -314,6 +315,8 @@ export const DIRTY_EDGE_MISS_LIMIT = 3
 const DEFAULT_STORAGE_WAIT_TIMEOUT_MS = 3_000
 /** Read endpoints wait at most this long for startup loading before reporting retryable unavailability. */
 const READ_STORAGE_WAIT_TIMEOUT_MS = 1_000
+/** Total budget for cold-start mobile ownership probes across all bots (client times out at 20s). */
+const DEFAULT_MOBILE_READ_ONLY_DEADLINE_MS = 8_000
 /** Thrown by an in-flight scan whose storage epoch was superseded; callers discard it silently. */
 class StorageEpochChangedError extends Error {}
 /** Legacy residual-key cleanup backoff after a failed v2-startup probe/delete. */
@@ -382,6 +385,8 @@ export type RuntimeDeps = {
   storageWaitTimeoutMs?: number
   /** Overridable legacy residual cleanup backoff (production 5s → 30s → 60s). */
   legacyCleanupBackoffMs?: readonly number[]
+  /** Overridable total deadline for cold-start mobile chat ownership probes. */
+  mobileReadOnlyDeadlineMs?: number
   /** Overridable so a unit test never waits the production 5s minimum refresh gap. */
   minRefreshGapMs?: number
   /** Injected so a test can count how many times a graph is built in one refresh. */
@@ -4770,6 +4775,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const minRefreshGapMs = deps.minRefreshGapMs ?? MIN_REFRESH_GAP_MS
   const storageWaitTimeoutMs = deps.storageWaitTimeoutMs ?? DEFAULT_STORAGE_WAIT_TIMEOUT_MS
   const legacyCleanupBackoffMs = deps.legacyCleanupBackoffMs ?? DEFAULT_LEGACY_CLEANUP_BACKOFF_MS
+  const mobileReadOnlyDeadlineMs =
+    deps.mobileReadOnlyDeadlineMs ?? DEFAULT_MOBILE_READ_ONLY_DEADLINE_MS
   const pathPresence = deps.pathPresence ?? pathPresenceOf
   const disposables: { dispose(): void }[] = []
   const workerDetailCache = new Map<string, RawWorkerShow>()
@@ -8719,6 +8726,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       )
       .digest('hex')
 
+  /** Fingerprint for a stored row: reuse its explicit value, else derive from original stored fields. */
+  const storedDecisionFingerprint = (decision: StoredDecision): string =>
+    decision.requestFingerprint ??
+    decisionRequestFingerprint({
+      ask: decision.ask,
+      options: decision.options,
+      recommended: decision.recommended,
+      multi: decision.multi,
+      context: decision.context,
+    })
+
   const mcpTools: TaskFlowMcpTools = {
     async dispatch(input: DispatchInput): Promise<ToolResult> {
       return runMcpWrite(async () => {
@@ -8963,7 +8981,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             decision.status === 'open' &&
             (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) === normalizedSession &&
             (normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()) === normalizedChat &&
-            decision.requestFingerprint === requestFingerprint,
+            storedDecisionFingerprint(decision) === requestFingerprint,
         )
         if (existing) {
           return {
@@ -9033,6 +9051,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             alreadyResolved: true,
             answer: decision.answer ?? input.answer,
             routedToChatId: decision.routedToChatId ?? null,
+          }
+        }
+        if (hasAmbiguousUnquotedPathBoundary(input.answer)) {
+          return {
+            ok: false,
+            error: '答案中的路径与后续文字紧邻，无法安全脱敏；请用引号包裹路径，或在路径后加空格/改用非敏感别名分隔后重试',
           }
         }
         const client = getCli()
@@ -9567,8 +9591,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { delivered: false, message: '编排会话未关闭或未定位，未通知编排 Bot' }
         }
         const parsed = parseQuestionForDecision(action.question, action.itemTitle)
-        const optionKey = (options: readonly DecisionOption[]): string =>
-          options.map((option) => `${option.label}\u0000${option.detail ?? ''}`).join('\u0001')
+        const relayFingerprint = decisionRequestFingerprint(parsed)
         const normalizedSession = normalizeSessionId(sessionId) ?? sessionId.toLowerCase()
         const normalizedChat = normalizeSessionId(chatId) ?? chatId.toLowerCase()
         let decision = stored.decisions.find(
@@ -9576,8 +9599,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             candidate.status === 'open' &&
             (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) === normalizedSession &&
             (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) === normalizedChat &&
-            candidate.ask === parsed.ask &&
-            optionKey(candidate.options) === optionKey(parsed.options),
+            storedDecisionFingerprint(candidate) === relayFingerprint,
         )
         if (!decision) {
           const stamp = now()
@@ -9592,6 +9614,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ...(parsed.multi ? { multi: true } : {}),
             ...(parsed.context ? { context: parsed.context } : {}),
             status: 'open',
+            requestFingerprint: relayFingerprint,
             createdAt: stamp,
             updatedAt: stamp,
           }
@@ -10270,6 +10293,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const resolveMobileChatReadOnly = async (
     chatId: string,
+    deadline: number,
   ): Promise<{ info: MobileChatInfo; isOrchestrator: boolean }> => {
     const raw = (chatId ?? '').trim()
     const wanted = normalizeSessionId(raw) ?? raw.toLowerCase()
@@ -10277,13 +10301,52 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const client = getCli()
     const unavailable = (): MobileHttpError =>
       new MobileHttpError(503, 'storage_unavailable', '本地存储尚未就绪，请稍后重试')
+    const disposedError = (): MobileHttpError =>
+      new MobileHttpError(503, 'disposed', '插件已停止，操作已取消')
+    const assertActive = (): void => {
+      if (disposed) throw disposedError()
+      if (now() >= deadline) throw unavailable()
+    }
+    const withinDeadline = async <T>(promise: Promise<T>): Promise<T> => {
+      assertActive()
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(unavailable()), Math.max(1, deadline - now()))
+        ;(timer as { unref?: () => void }).unref?.()
+      })
+      try {
+        const value = await Promise.race([promise, timeout])
+        assertActive()
+        return value
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
     let bots: RawBot[]
     try {
-      bots = await client.botList()
-    } catch {
+      if (typeof client.botListChecked === 'function') {
+        const checked = await withinDeadline(client.botListChecked())
+        if (!checked || checked.ok !== true || !Array.isArray(checked.bots)) throw unavailable()
+        bots = checked.bots
+      } else {
+        bots = await withinDeadline(client.botList())
+      }
+    } catch (error) {
+      if (error instanceof MobileHttpError) throw error
       throw unavailable()
     }
+    assertActive()
     if (!Array.isArray(bots)) throw unavailable()
+    const validBots = bots.every((bot) => {
+      if (!bot || typeof bot !== 'object' || Array.isArray(bot)) return false
+      const candidate = bot as unknown as { id?: unknown; name?: unknown }
+      return (
+        typeof candidate.id === 'string' &&
+        candidate.id.trim().length > 0 &&
+        typeof candidate.name === 'string'
+      )
+    })
+    if (!validBots) throw unavailable()
     if (
       bots.length === 0 &&
       typeof client.lastError === 'function' &&
@@ -10293,25 +10356,40 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     let orchestratorName = settings.orchestratorBot.trim()
     if (orchestratorName.length === 0) {
-      const rawSettings = await orca.settings.get().catch(() => ({}) as Record<string, unknown>)
+      let rawSettings: Record<string, unknown> = {}
+      try {
+        const fetched = orca.settings.get()
+        rawSettings = await withinDeadline(
+          Promise.resolve(fetched).catch(() => ({}) as Record<string, unknown>),
+        )
+      } catch (error) {
+        if (error instanceof MobileHttpError) throw error
+        throw unavailable()
+      }
       const configured =
         rawSettings && typeof rawSettings === 'object'
           ? (rawSettings as { orchestratorBot?: unknown }).orchestratorBot
           : undefined
       if (typeof configured === 'string') orchestratorName = configured.trim()
     }
+    assertActive()
     const orchestrator = orchestratorName ? resolveBot(bots, orchestratorName) : null
     let sawQueryFailure = false
     for (const bot of bots.slice(0, MAX_BOTS)) {
-      if (!bot || typeof bot.id !== 'string' || bot.id.trim().length === 0) {
+      assertActive()
+      let result: { ok: true; chats: RawChat[] } | { ok: false }
+      try {
+        result = await withinDeadline(queryBotChats(client, bot.id))
+      } catch (error) {
+        if (error instanceof MobileHttpError) throw error
         sawQueryFailure = true
         continue
       }
-      const result = await queryBotChats(client, bot.id)
       if (!result.ok) {
         sawQueryFailure = true
         continue
       }
+      assertActive()
       const hit = result.chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)
       if (!hit) continue
       const botName = typeof bot.name === 'string' && bot.name.trim().length > 0 ? bot.name.trim() : bot.id
@@ -10332,7 +10410,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         isOrchestrator,
       }
     }
-    if (sawQueryFailure) throw unavailable()
+    assertActive()
+    if (sawQueryFailure || bots.length > MAX_BOTS) throw unavailable()
     throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
   }
 
@@ -10386,15 +10465,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ) {
       throw new MobileHttpError(400, 'reserved_marker', '消息不能包含 Task Flow 保留的拍板标记')
     }
+    const sendDeadline = now() + mobileReadOnlyDeadlineMs
+    const assertSendActive = (): void => {
+      if (disposed) throw new MobileHttpError(503, 'disposed', '插件已停止，操作已取消')
+      if (now() >= sendDeadline) {
+        throw new MobileHttpError(503, 'storage_unavailable', '本地存储尚未就绪，请稍后重试')
+      }
+    }
     let info: MobileChatInfo
     let unreadyOrchestrator = false
     if (!storageReady || !loadPromiseResolved) {
-      const resolved = await resolveMobileChatReadOnly(input.chatId)
+      const resolved = await resolveMobileChatReadOnly(input.chatId, sendDeadline)
       info = resolved.info
       unreadyOrchestrator = resolved.isOrchestrator
+      assertSendActive()
     } else {
       const required = await requireMobileChat(input.chatId)
       info = required.info
+      assertSendActive()
     }
     if (info.closed) {
       throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
@@ -10449,6 +10537,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             )
           }
         }
+        assertSendActive()
         const pending: OwnerMessagePendingItem[] = stored.decisions
           .filter(
             (decision) =>
@@ -10501,6 +10590,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         outboundText = appendOwnerMessageCheckBlock(input.text, pending)
       }
+      assertSendActive()
       const sent = await client.agentSend(info.chatId, outboundText)
       if (!sent.ok) {
         throw new MobileHttpError(502, 'send_failed', `发送消息失败：${sent.error ?? '未知错误'}`)

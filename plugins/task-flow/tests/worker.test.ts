@@ -8996,6 +8996,245 @@ test('R2 G: malformed chats rows fail closed and dismiss never falls back to a n
   }
 })
 
+test('R4 A legacy v0.14 and fingerprintless v2 open decisions dedupe by derived fingerprint', async () => {
+  const at = Date.now() - 60_000
+  const oldRow = {
+    decisionId: 'dec-older-open',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '确认发版吗？',
+    options: [{ label: '确认' }, { label: '暂缓' }],
+    recommended: '确认',
+    context: '发版背景',
+    status: 'open',
+    createdAt: at,
+    updatedAt: at,
+  }
+  const input = {
+    sessionId: 'chat-root',
+    chatId: 'chat-pm',
+    ask: '确认发版吗？',
+    options: [{ label: '确认' }, { label: '暂缓' }],
+    recommended: '确认',
+    context: '发版背景',
+    sourceBot: 'PM',
+  }
+  for (const mode of ['legacy', 'v2'] as const) {
+    const target = state()
+    keepRootOpen(target)
+    settleDownstreamWorker(target)
+    target.handoffReceipt = { message: '', messageId: `msg-r4-a-${mode}` }
+    const storage =
+      mode === 'legacy'
+        ? {
+            [LEGACY_STORAGE_KEY]: {
+              onboardingOpened: true,
+              cards: {},
+              watchdog: {},
+              todos: [],
+              bindings: [],
+              decisions: [oldRow],
+              discoveredEdges: [],
+            },
+          }
+        : {
+            [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+            [STORAGE_SHARD_KEYS.cards]: { cards: {}, todos: [] },
+            [STORAGE_SHARD_KEYS.bindings]: [],
+            [STORAGE_SHARD_KEYS.edges]: [],
+            [STORAGE_SHARD_KEYS.watchdog]: {},
+            [STORAGE_SHARD_KEYS.decisions]: [oldRow],
+          }
+    const host = mockHost({
+      settings: { orchestratorBot: 'Orch' },
+      storage: storage as never,
+    })
+    const { worker, runtime } = await mount(target, { mcpPort: 0, host })
+    try {
+      await settle(worker)
+      await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+      const url = await waitForMcpUrl(runtime)
+      const handoffsBefore = target.handoffs.length
+      const retried = await mcpCall(url, 'taskflow_request_decision', input)
+      assert.equal(retried.result.ok, true, `${mode} retry succeeds`)
+      assert.equal(retried.result.decisionId, 'dec-older-open', `${mode} reuses old decision id`)
+      assert.equal(retried.result.idempotent, true, `${mode} reports idempotent`)
+      assert.equal(target.handoffs.length, handoffsBefore, `${mode} sends no extra notification`)
+      const persisted = persistedState(worker) as {
+        decisions?: { decisionId: string; status: string; ask: string }[]
+      }
+      const open = (persisted.decisions ?? []).filter((decision) => decision.status === 'open')
+      assert.equal(open.length, 1, `${mode} leaves exactly one open decision`)
+      assert.equal(open[0]?.decisionId, 'dec-older-open')
+      assert.equal(open[0]?.ask, '确认发版吗？')
+      if (mode === 'legacy') {
+        assert.equal(LEGACY_STORAGE_KEY in worker.host.data().storage, false, 'legacy key still deleted')
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('R4 B answerDecision rejects unquoted path/instruction join and preserves quoted suffix', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-r4-b' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '是否同意清理临时文件？',
+      options: [{ label: '同意' }, { label: '拒绝' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    const decisionId = requested.result.decisionId as string
+    const handoffsBefore = target.handoffs.length
+    const rejected = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId,
+      answer: '同意清理，但文件 /tmp/a.db不要删除。',
+    })
+    assert.equal(rejected.result.ok, false)
+    assert.match(String(rejected.result.error), /引号/)
+    assert.match(String(rejected.result.error), /空格|非敏感别名/)
+    assert.equal(target.handoffs.length, handoffsBefore, 'ambiguous answer sends nothing')
+    const stillOpen = (
+      persistedState(worker) as {
+        decisions?: { decisionId: string; status: string; answer?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.equal(stillOpen?.status, 'open')
+    assert.equal(stillOpen?.answer, undefined)
+
+    const accepted = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId,
+      answer: '同意清理，但文件 "/tmp/a.db" 不要删除。',
+    })
+    assert.equal(accepted.result.ok, true)
+    assert.equal(accepted.result.status, 'resolved')
+    assert.equal(target.handoffs.length, handoffsBefore + 1)
+    const body = target.handoffs.at(-1)?.body ?? ''
+    assert.equal(body.includes('/tmp/a.db'), false)
+    assert.ok(body.includes('不要删除。'), 'quoted path preserves the trailing prohibition')
+    const saved = (
+      persistedState(worker) as {
+        decisions?: { decisionId: string; status: string; answer?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.equal(saved?.status, 'resolved')
+    assert.ok(saved?.answer?.includes('不要删除。'))
+    assert.equal(saved?.answer?.includes('/tmp/a.db'), false)
+
+    const requestedChinese = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '是否清理配置？',
+      options: [{ label: '同意' }, { label: '拒绝' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requestedChinese.result.ok, true)
+    const chineseDecisionId = requestedChinese.result.decisionId as string
+    const chineseAnswer = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId: chineseDecisionId,
+      answer: '同意清理，文件=/tmp/配置.json。',
+    })
+    assert.equal(chineseAnswer.result.ok, true)
+    const chineseBody = target.handoffs.at(-1)?.body ?? ''
+    assert.equal(chineseBody.includes('配置.json'), false)
+    assert.equal(chineseBody.includes('/tmp/配置.json'), false)
+    assert.ok(chineseBody.includes('文件=[路径已脱敏]'))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R4 C curly-quoted and spaced quoted paths never leak to notifications or re-mounted audit', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-r4-c' }
+  const first = await mount(target, { mcpPort: 0 })
+  let decisionId = ''
+  let persistedStorage: Record<string, unknown> = {}
+  try {
+    await settle(first.worker)
+    await first.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(first.runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '是否清理？访问“/tmp/配置.json”',
+      options: [{ label: '好' }],
+      context: '文件="/tmp/项目 甲/配置.json"',
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    decisionId = requested.result.decisionId as string
+    const requestHandoff = target.handoffs.at(-1)!
+    for (const text of [requestHandoff.subject, requestHandoff.body]) {
+      assert.equal(text.includes('配置.json'), false)
+      assert.equal(text.includes('甲/配置.json'), false)
+      assert.match(text, /路径已脱敏/)
+    }
+    const dismissed = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId,
+      reason: '访问“/tmp/配置.json” 文件="/tmp/项目 甲/配置.json" 请确认',
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissed.result.ok, true)
+    const dismissHandoff = target.handoffs.at(-1)!
+    for (const text of [dismissHandoff.subject, dismissHandoff.body]) {
+      assert.equal(text.includes('配置.json'), false)
+      assert.equal(text.includes('甲/配置.json'), false)
+      assert.match(text, /路径已脱敏/)
+    }
+    const saved = (
+      persistedState(first.worker) as {
+        decisions?: { decisionId: string; ask?: string; context?: string; dismissReason?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.equal(saved?.ask?.includes('配置.json'), false)
+    assert.equal(saved?.context?.includes('甲/配置.json'), false)
+    assert.equal(saved?.dismissReason, '原因含敏感信息，已脱敏')
+    persistedStorage = JSON.parse(
+      JSON.stringify(first.worker.host.data().storage),
+    ) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const target2 = state()
+  keepRootOpen(target2)
+  settleDownstreamWorker(target2)
+  target2.handoffReceipt = { message: '', messageId: 'msg-r4-c-remount' }
+  const host2 = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: persistedStorage as never,
+  })
+  const second = await mount(target2, { mcpPort: 0, host: host2 })
+  try {
+    await settle(second.worker)
+    await second.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const remounted = (
+      persistedState(second.worker) as {
+        decisions?: { decisionId: string; dismissReason?: string; ask?: string; context?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.equal(remounted?.dismissReason, '原因含敏感信息，已脱敏')
+    assert.equal(remounted?.ask?.includes('配置.json'), false)
+    assert.equal(remounted?.context?.includes('甲/配置.json'), false)
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
 test('R3 P1-1 distinct sensitive requests stay distinct, true duplicates dedupe and colliding option labels are rejected', async () => {
   const target = state()
   keepRootOpen(target)
@@ -9333,13 +9572,36 @@ test('watchdog relay_needs_you notifies the orchestrator and corrects the downst
     assert.equal(notify.chat, 'chat-root')
     assert.match(notify.body, /要不要合并/)
     const persisted = persistedState(worker) as {
-      decisions?: { status: string; sessionId: string; targetChatId: string; targetBot: string }[]
+      decisions?: {
+        decisionId: string
+        status: string
+        sessionId: string
+        targetChatId: string
+        targetBot: string
+        requestFingerprint?: string
+      }[]
     }
     assert.equal(persisted.decisions?.length, 1)
     assert.equal(persisted.decisions?.[0]?.status, 'open')
     assert.equal(persisted.decisions?.[0]?.sessionId, 'chat-root')
     assert.equal(persisted.decisions?.[0]?.targetChatId, 'chat-pm')
     assert.equal(persisted.decisions?.[0]?.targetBot, 'PM')
+    assert.match(persisted.decisions?.[0]?.requestFingerprint ?? '', /^[0-9a-f]{64}$/)
+    const decisionId = persisted.decisions?.[0]?.decisionId
+    const orchestratorNotices = target.handoffs.filter((handoff) => handoff.bot === 'Orch').length
+    const again = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(again.ok, true)
+    const persistedAgain = persistedState(worker) as {
+      decisions?: { decisionId: string; status: string; requestFingerprint?: string }[]
+    }
+    assert.equal(persistedAgain.decisions?.length, 1, 'relay retry remains idempotent')
+    assert.equal(persistedAgain.decisions?.[0]?.decisionId, decisionId)
+    assert.equal(persistedAgain.decisions?.[0]?.requestFingerprint, persisted.decisions?.[0]?.requestFingerprint)
+    assert.equal(
+      target.handoffs.filter((handoff) => handoff.bot === 'Orch').length,
+      orchestratorNotices,
+      'relay retry sends no extra orchestrator notice',
+    )
   } finally {
     await worker.deactivate()
   }

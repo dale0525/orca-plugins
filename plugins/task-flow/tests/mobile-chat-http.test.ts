@@ -41,6 +41,8 @@ type ChatState = {
   sendGateHit: (() => void) | null
   sendResult: { ok: boolean; requestId?: string | null; delivery?: string | null; error?: string }
   botChatsFail?: boolean
+  botChatsHook?: (botId: string) => Promise<RawChat[]>
+  botListOverride?: unknown
 }
 
 const NOW = Date.now()
@@ -113,6 +115,9 @@ function fakeCli(target: ChatState): OrcaCli {
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
   return {
     async botList() {
+      if (target.botListOverride !== undefined) {
+        return clone(target.botListOverride) as unknown as RawBot[]
+      }
       return clone(target.bots)
     },
     async repoList() {
@@ -120,6 +125,7 @@ function fakeCli(target: ChatState): OrcaCli {
     },
     async botChats(botId: string) {
       if (target.botChatsFail) throw new Error('synthetic chats query failure')
+      if (target.botChatsHook) return clone(await target.botChatsHook(botId))
       return clone(target.chatsByBot[botId] ?? [])
     },
     async closeChats() {
@@ -350,6 +356,7 @@ async function mountChatRuntime(options: {
   now?: () => number
   storageReadFailure?: () => boolean
   storageWaitTimeoutMs?: number
+  mobileReadOnlyDeadlineMs?: number
 } = {}): Promise<{
   worker: TestWorker
   runtime: () => WorkerRuntime | null
@@ -424,6 +431,9 @@ async function mountChatRuntime(options: {
         mobileLogger: () => undefined,
         ...(options.storageWaitTimeoutMs !== undefined
           ? { storageWaitTimeoutMs: options.storageWaitTimeoutMs }
+          : {}),
+        ...(options.mobileReadOnlyDeadlineMs !== undefined
+          ? { mobileReadOnlyDeadlineMs: options.mobileReadOnlyDeadlineMs }
           : {}),
         ...(options.workerRead ? { workerRead: options.workerRead } : {}),
         ...(options.workerReadExecFile ? { workerReadExecFile: options.workerReadExecFile } : {}),
@@ -4366,6 +4376,112 @@ test('R3 P1-3 cold-start /send resolves ownership read-only and returns 503 for 
     const recovered = await postJson(port, '/api/chat/chat-root/send', { text: '恢复后发送' })
     assert.equal(recovered.status, 200)
     assert.equal(target.agentSends.at(-1)?.chatId, 'chat-root')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R4 D dispose during a hung cold-start ownership query never sends after release', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => true,
+    storageWaitTimeoutMs: 60,
+    mobileReadOnlyDeadlineMs: 5000,
+  })
+  let hit!: () => void
+  const hitPromise = new Promise<void>((resolve) => {
+    hit = resolve
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  target.botChatsHook = async (botId) => {
+    if (botId === 'bot-pm') {
+      hit()
+      await gate
+    }
+    return target.chatsByBot[botId] ?? []
+  }
+  let pending: Promise<HttpResponse> | null = null
+  try {
+    pending = postJson(port, '/api/chat/chat-pm/send', { text: '退出后不能发送' })
+    await hitPromise
+    await worker.deactivate()
+    release()
+    let response: HttpResponse | null = null
+    try {
+      response = await pending
+    } catch {
+      response = null
+    }
+    if (response) {
+      assert.equal(response.status, 503)
+      const body = response.json() as { error: string }
+      assert.ok(['disposed', 'storage_unavailable'].includes(body.error))
+    }
+    assert.equal(target.agentSends.length, 0, 'disposed runtime never calls agentSend after release')
+  } finally {
+    release()
+    if (pending) await pending.catch(() => undefined)
+    await worker.deactivate().catch(() => undefined)
+  }
+})
+
+test('R4 D total cold-start lookup deadline rejects with 503 and never sends after delayed probes finish', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => true,
+    storageWaitTimeoutMs: 60,
+    mobileReadOnlyDeadlineMs: 60,
+  })
+  try {
+    target.botChatsHook = async (botId) => {
+      await delay(45)
+      return target.chatsByBot[botId] ?? []
+    }
+    const startedAt = Date.now()
+    const response = await postJson(port, '/api/chat/chat-pm/send', { text: '超时后不能发送' })
+    const elapsed = Date.now() - startedAt
+    assert.equal(response.status, 503)
+    assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
+    assert.ok(elapsed < 1000, `deadline rejects promptly (took ${elapsed}ms)`)
+    await delay(120)
+    assert.equal(target.agentSends.length, 0, 'expired lookup never calls agentSend after queries finish')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R4 E malformed bot lists and >16 bot catalogues fail retryable 503 during cold start', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => true,
+    storageWaitTimeoutMs: 60,
+    mobileReadOnlyDeadlineMs: 500,
+  })
+  try {
+    for (const malformed of [{}, { bots: [null] }, { bots: [{ id: 'orch' }] }]) {
+      target.botListOverride = malformed
+      const response = await postJson(port, '/api/chat/chat-pm/send', { text: '畸形清单' })
+      assert.equal(response.status, 503, `malformed ${JSON.stringify(malformed)} is retryable 503`)
+      assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
+    }
+    assert.equal(target.agentSends.length, 0)
+
+    const manyBots: RawBot[] = Array.from({ length: 17 }, (_, index) => ({
+      id: `bot-${index + 1}`,
+      name: `Bot ${index + 1}`,
+    }))
+    const chatsByBot: Record<string, RawChat[]> = {}
+    for (const bot of manyBots) chatsByBot[bot.id] = []
+    chatsByBot['bot-17'] = [
+      { id: 'chat-17', title: '第 17 个 Bot 的会话', lastActivityAt: NOW, home: false, closed: false },
+    ]
+    target.bots = manyBots
+    target.chatsByBot = chatsByBot
+    target.botListOverride = undefined
+    const response = await postJson(port, '/api/chat/chat-17/send', { text: '目标在第 17 个 Bot' })
+    assert.equal(response.status, 503, 'uncovered candidate beyond probe cap returns retryable 503')
+    assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
+    assert.equal(target.agentSends.length, 0)
   } finally {
     await worker.deactivate()
   }

@@ -16,6 +16,7 @@ import {
   describeCloseChatsFailure,
   escapeCmdArgument,
   escapeCmdCommand,
+  hasAmbiguousUnquotedPathBoundary,
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
@@ -2839,6 +2840,69 @@ test('R3 P1-2/P2-6 Chinese-adjacent credentials, quoted auth, full Unicode paths
     assert.equal(redactSensitiveText(redacted), redacted, `redaction idempotent for ${sample}`)
     assert.equal(redactSensitiveText(redactSensitiveText(redacted)), redacted)
     assert.equal(redacted.includes(']]'), false, `no accumulated brackets for ${sample}`)
+  }
+})
+
+test('R4 B/C paired quotes and curly quotes redact whole paths idempotently and ambiguous boundaries are detected', () => {
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 /tmp/a.db不要删除。'), true)
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 "/tmp/a.db" 不要删除。'), false)
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 /tmp/a.db 不要删除。'), false)
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，文件=/tmp/配置.json。'), false)
+  const cases: [string, string][] = [
+    ['访问“/tmp/配置.json”', '访问“[路径已脱敏]”'],
+    ['访问‘/tmp/配置.json’', '访问‘[路径已脱敏]’'],
+    ['文件="/tmp/项目 甲/配置.json"', '文件="[路径已脱敏]"'],
+    ["文件='/tmp/项目 甲/配置.json'", "文件='[路径已脱敏]'"],
+    ['同意清理，但文件 "/tmp/a.db" 不要删除。', '同意清理，但文件 "[路径已脱敏]" 不要删除。'],
+    ['文件=/tmp/配置.json', '文件=[路径已脱敏]'],
+  ]
+  for (const [input, expected] of cases) {
+    assert.equal(containsSensitiveText(input), true, `sensitive: ${input}`)
+    const once = redactSensitiveText(input)
+    assert.equal(once, expected)
+    assert.equal(once.includes('配置.json'), false)
+    assert.equal(once.includes('甲/配置.json'), false)
+    assert.equal(once.includes('/tmp/a.db'), false)
+    const twice = redactSensitiveText(once)
+    const thrice = redactSensitiveText(twice)
+    assert.equal(twice, once, `idempotent second pass: ${input}`)
+    assert.equal(thrice, once, `idempotent third pass: ${input}`)
+    assert.equal(containsSensitiveText(once), false, `redacted text not sensitive: ${once}`)
+  }
+  assert.equal(redactSensitiveText(redactSensitiveText(redactSensitiveText('访问“/tmp/配置.json”'))), '访问“[路径已脱敏]”')
+})
+
+test('R4 E botListChecked validates strict bots array rows', async () => {
+  const valid = createOrcaCli({
+    execFile: fakeExec(() =>
+      ok(JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-orch', name: 'Orch' }] } })),
+    ).execFile,
+    orcaCli: '/opt/orca',
+  })
+  const validResult = await valid.botListChecked?.()
+  assert.equal(validResult?.ok, true)
+  assert.deepEqual(validResult?.ok ? validResult.bots.map((bot) => bot.id) : [], ['bot-orch'])
+  const empty = createOrcaCli({
+    execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { bots: [] } }))).execFile,
+    orcaCli: '/opt/orca',
+  })
+  assert.equal((await empty.botListChecked?.())?.ok, true)
+  for (const malformed of (
+    [
+      {},
+      { bots: null },
+      { bots: [null] },
+      { bots: [{ id: 'orch' }] },
+      { bots: [{ id: '   ', name: 'Orch' }] },
+      { bots: [{ id: 'orch', name: 123 }] },
+    ] as unknown[]
+  )) {
+    const cli = createOrcaCli({
+      execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: malformed }))).execFile,
+      orcaCli: '/opt/orca',
+    })
+    const result = await cli.botListChecked?.()
+    assert.equal(result?.ok, false, `malformed bot list ${JSON.stringify(malformed)} must fail closed`)
   }
 })
 

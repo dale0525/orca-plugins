@@ -578,6 +578,12 @@ export type AgentInstalledProbeResult =
 
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
+  /**
+   * Strict `orca bot list --json` probe for cold-start chat ownership: requires a bots array whose
+   * every row is an object with a non-empty string id and a string name. Malformed envelopes fail
+   * closed instead of turning into a successful empty list.
+   */
+  botListChecked?(): Promise<{ ok: true; bots: RawBot[] } | { ok: false; error: string }>
   /** `orca repo list --json`: Git projects registered in Orca (the fallback for the todo project picker).
    *  Returns `null` on a failed / unparsable probe (distinct from a real empty list), so a caller can
    *  keep its last good project cache instead of locking an empty list. */
@@ -864,6 +870,15 @@ const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/i
 const BEARER_TOKEN_GLOBAL = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/gi
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/i
 const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gi
+/** Paired quotes around a path (ASCII or Chinese curly quotes), handled before unquoted paths. */
+const QUOTED_PATH_PATTERN =
+  /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/i
+const QUOTED_PATH_GLOBAL =
+  /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/gi
+/** An unquoted path ending in a common extension immediately followed by Chinese instruction text. */
+const AMBIGUOUS_UNQUOTED_PATH_PATTERN =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=\s]))((?:\/|~\/|[A-Za-z]:[\\/])(?:[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+\/)*[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]*\.[A-Za-z0-9]{1,10})[\u4e00-\u9fff]/
+
 /**
  * Absolute paths at an explicit boundary or after a Chinese path label. Segments accept full
  * Unicode names and stop at whitespace, quotes and Chinese/English punctuation. A bare slash between
@@ -902,6 +917,22 @@ export function redactSensitiveText(text: string): string {
   out = out.replace(SENSITIVE_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
   out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
   out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(
+    QUOTED_PATH_GLOBAL,
+    (
+      _match: string,
+      doubleQuoted: string | undefined,
+      singleQuoted: string | undefined,
+      curlyDouble: string | undefined,
+      curlySingle: string | undefined,
+    ) => {
+      if (doubleQuoted !== undefined) return '"[路径已脱敏]"'
+      if (singleQuoted !== undefined) return "'[路径已脱敏]'"
+      if (curlyDouble !== undefined) return '“[路径已脱敏]”'
+      void curlySingle
+      return '‘[路径已脱敏]’'
+    },
+  )
   out = out.replace(SENSITIVE_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
   return out
 }
@@ -910,10 +941,23 @@ export function redactSensitiveText(text: string): string {
 export function leaksInternalPathOrCommand(text: string): boolean {
   if (/Command failed|command failed/i.test(text)) return true
   if (/\/Applications\b/i.test(text)) return true
+  if (QUOTED_PATH_PATTERN.test(text)) return true
   if (SENSITIVE_PATH_PATTERN.test(text)) return true
   if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
   if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   return false
+}
+
+/**
+ * True when a free-text answer has an unquoted path ending in a common extension immediately joined
+ * to Chinese instruction text (e.g. `/tmp/a.db不要删除`). Redaction cannot safely tell where the path
+ * ends without dropping words, so callers must reject and ask for quotes or a boundary separator.
+ */
+export function hasAmbiguousUnquotedPathBoundary(text: string): boolean {
+  const source = String(text ?? '')
+  if (!source) return false
+  const unquoted = source.replace(QUOTED_PATH_GLOBAL, ' ')
+  return AMBIGUOUS_UNQUOTED_PATH_PATTERN.test(unquoted)
 }
 
 /**
@@ -1393,6 +1437,35 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         botList: lastError !== null,
         botItemsBots: [...botItemsFailed],
       }
+    },
+    async botListChecked() {
+      const result = await run(['bot', 'list', '--json'])
+      if (result.code !== 0) {
+        lastError = describeCliFailure(binary, result)
+        warn(`orca bot list 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
+        return { ok: false as const, error: 'bot_list_failed' }
+      }
+      const value = unwrap(result.stdout)
+      const record = recordOf(value)
+      const rows = record ? record.bots : undefined
+      const validRows =
+        Array.isArray(rows) &&
+        rows.every((row) => {
+          const candidate = recordOf(row)
+          return (
+            candidate !== null &&
+            typeof candidate.id === 'string' &&
+            candidate.id.trim().length > 0 &&
+            typeof candidate.name === 'string'
+          )
+        })
+      if (!validRows) {
+        lastError = 'orca bot list 返回了无法识别的 Bot 清单格式'
+        warn('orca bot list 没有返回有效的 bots 数组')
+        return { ok: false as const, error: 'bot_list_malformed' }
+      }
+      lastError = null
+      return { ok: true as const, bots: rows as RawBot[] }
     },
     async botList() {
       const result = await run(['bot', 'list', '--json'])
