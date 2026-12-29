@@ -184,6 +184,10 @@ export type WatchdogScanInput = {
   workByBot?: Record<string, RawWork[]>
   /** `worktree ps` failed this round: worktree evidence is unknown, never「no active agent」. */
   worktreePsFailed?: boolean
+  /** `worktree ps` returned a page-truncated result: active-agent evidence is incomplete. */
+  worktreePsTruncated?: boolean
+  /** The supplemental `agent list --state working` probe failed/errored this round. */
+  supplementProbeFailed?: boolean
   /**
    * Bots whose `bot item list` failed this round: their Items are unknown, never「zero open Items」.
    * The Reaper skips every session of such a bot.
@@ -239,6 +243,8 @@ export type WatchdogCollectSource = {
   itemsByBot?: Record<string, RawItem[]>
   workByBot?: Record<string, RawWork[]>
   worktreePsFailed?: boolean
+  worktreePsTruncated?: boolean
+  supplementProbeFailed?: boolean
   /** Which read-only probes failed this round, so the Reaper can fail-safe to「skip」. */
   probeFailures?: WatchdogProbeFailures
   /** The `worker-show` detail budget was truncated this round (see `WatchdogScanInput`). */
@@ -283,6 +289,8 @@ export type WatchdogAlertState = {
    * degrades to a low-noise `info` drawer hint instead of retrying silently forever.
    */
   realFailures?: number
+  /** Structured permanent target-unreachable failures, counted separately from the 2-strike breaker. */
+  unreachableFailures?: number
   /** Consecutive same-reason hard refusals of `auto_close_chat` (looking / temporary busy never count). */
   hardRefusalCount?: number
   /** The refusal signature the current `hardRefusalCount` streak belongs to. */
@@ -1119,6 +1127,8 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     ...(source.itemsByBot ? { itemsByBot: source.itemsByBot } : {}),
     ...(source.workByBot ? { workByBot: source.workByBot } : {}),
     ...(source.worktreePsFailed === true ? { worktreePsFailed: true } : {}),
+    ...(source.worktreePsTruncated === true ? { worktreePsTruncated: true } : {}),
+    ...(source.supplementProbeFailed === true ? { supplementProbeFailed: true } : {}),
     ...(source.unknownItemBots && source.unknownItemBots.size > 0
       ? { unknownItemBots: [...source.unknownItemBots] }
       : {}),
@@ -1128,9 +1138,15 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
   }
 }
 
-/** Whether `worktree ps` left the active-agent evidence incomplete this round. */
+/** Whether active-agent evidence is incomplete this round (worktree, worker-list or supplement). */
 function worktreeProbeIncomplete(input: WatchdogScanInput): boolean {
-  return input.probeFailures?.worktreePs === true || input.worktreePsFailed === true
+  return (
+    input.probeFailures?.worktreePs === true ||
+    input.probeFailures?.workerList === true ||
+    input.worktreePsFailed === true ||
+    input.worktreePsTruncated === true ||
+    input.supplementProbeFailed === true
+  )
 }
 
 /* ------------------------------------------------------------------ probe 1: quota resume */
@@ -2458,7 +2474,9 @@ function orphanReaperAlerts(input: WatchdogScanInput, options: WatchdogScanOptio
   if (pf && (pf.botList === true || pf.workerList === true || pf.inbox === true || pf.worktreePs === true)) {
     return alerts
   }
-  if (input.worktreePsFailed === true) return alerts
+  if (input.worktreePsFailed === true || input.worktreePsTruncated === true || input.supplementProbeFailed === true) {
+    return alerts
+  }
   const unknownItemBots = new Set(input.unknownItemBots ?? [])
   const staleMs = Math.max(1, options.orphanCloseStaleHours ?? ORPHAN_CLOSE_STALE_HOURS) * HOUR_MS
   const treeChatIds = new Set(input.sessions.map((row) => row.chatId))
@@ -2883,8 +2901,13 @@ export function applyWatchdogState(
       !entry.retainedReason.startsWith('refused:') &&
       entry.retainedSignature === stateSignature
     ) {
-      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      if (entry.retainedReason === 'target_unreachable') {
+        next.lastActionMessage = '自动处置目标不可达，已停止自动重试'
+        next.humanHint = '目标会话已关闭或不存在，已停止自动重复投递；待状态变化后自动恢复，也可手动重试。'
+      } else {
+        next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+        next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      }
     }
     // A-class: keep the finding out of every visible surface while it is being handled silently. A
     // genuine failure streak (or the `looking` info hint above) degrades it to a low-noise `info`

@@ -283,10 +283,12 @@ export function createExecFile(
           const errorCode = error && (error as { code?: unknown }).code
           const timedOut = Boolean(
             error &&
-              (error as { killed?: boolean }).killed &&
-              errorCode !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+              (((error as { killed?: boolean }).killed &&
+                errorCode !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') ||
+                errorCode === 'ETIMEDOUT'),
           )
-          resolve({ stdout: stdout ?? '', stderr: detail, code, ...(timedOut ? { timedOut: true } : {}) })
+          const timeoutDetail = timedOut && detail.trim().length === 0 ? 'orca 命令超时（timed out）' : detail
+          resolve({ stdout: stdout ?? '', stderr: timeoutDetail, code, ...(timedOut ? { timedOut: true } : {}) })
         },
       )
     })
@@ -1595,7 +1597,15 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       try {
         return await execFile(binary, args, { timeoutMs: timeout, maxBuffer })
       } catch (error) {
-        return { stdout: '', stderr: error instanceof Error ? error.message : String(error), code: 1 }
+        const failure = error as { killed?: boolean; code?: unknown; stderr?: string; message?: string }
+        const errorCode = failure?.code
+        const timedOut = Boolean(
+          (failure?.killed === true && errorCode !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') || errorCode === 'ETIMEDOUT',
+        )
+        const rawStderr = typeof failure?.stderr === 'string' ? failure.stderr : ''
+        const message = typeof failure?.message === 'string' ? failure.message : String(error)
+        const detail = timedOut && rawStderr.trim().length === 0 ? 'orca 命令超时（timed out）' : rawStderr || message
+        return { stdout: '', stderr: detail, code: 1, ...(timedOut ? { timedOut: true } : {}) }
       }
     })
 
@@ -1607,7 +1617,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   ): Promise<JsonRunResult> => {
     const result = await run(args, timeoutMs, priority)
     if (result.code !== 0) {
-      warn(`${label} 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
+      warn(`${label} 失败：${result.timedOut ? '命令超时（timed out）' : result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
       return { ok: false }
     }
     const value = unwrap(result.stdout)
@@ -2083,7 +2093,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         args.push('--state', state)
       }
       args.push('--json')
-      return listOf<RawAgent>(await runJson(args, 'orca agent list'), 'agents')
+      const listed = await runJsonChecked(args, 'orca agent list')
+      if (!listed.ok || !Array.isArray((listed.value as { agents?: unknown })?.agents)) {
+        throw new Error('orca agent list 失败')
+      }
+      return listOf<RawAgent>(listed.value, 'agents')
     },
     async agentRead(chatId, limit = 50) {
       const rawId = (chatId ?? '').trim()
@@ -2512,6 +2526,16 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         ]
         const result = await run(args, timeoutMs, 'interactive')
         if (result.code !== 0) {
+          if (result.timedOut) {
+            const message = 'orca orchestration send 超时（timed out），结果未知'
+            warn(`orchestration send 失败：${message}`)
+            return {
+              ok: false,
+              message,
+              errorCode: 'timeout',
+              errorObject: { code: 'timeout', message },
+            }
+          }
           const failure = structuredFailureOf(result)
           warn(`orchestration send 失败：${sanitizeCliFailureText(failure.error)}`)
           return {
@@ -2522,11 +2546,24 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           }
         }
         const value = unwrap(result.stdout)
-        return {
+        const successRecord =
+          value && typeof value === 'object' && !Array.isArray(value)
+            ? (value as Record<string, unknown>)
+            : null
+        const payloadRequestId =
+          typeof successRecord?.requestId === 'string' ? successRecord.requestId.trim() : ''
+        const payloadHostRequestId =
+          typeof successRecord?.hostRequestId === 'string' ? successRecord.hostRequestId.trim() : ''
+        const requestId = payloadRequestId || (input.requestId ?? '').trim()
+        const hostRequestId = payloadHostRequestId || payloadRequestId
+        const success = {
           ok: true,
           message: chatIdOf(value),
           ...(messageIdOf(value) ? { messageId: messageIdOf(value) } : {}),
+          ...(requestId ? { requestId } : {}),
+          ...(hostRequestId ? { hostRequestId } : {}),
         }
+        return success as HandoffResult & { requestId?: string; hostRequestId?: string }
       } catch (error) {
         const message = sanitizeCliFailureText(error instanceof Error ? error.message : String(error))
         warn(`orchestration send 失败：${message}`)
