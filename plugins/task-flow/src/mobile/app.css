@@ -675,7 +675,7 @@ html.dark .wd-pill--info:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 40px;
+  height: 44px;
   padding: 0 8px;
   overflow-x: auto;
   overflow-y: hidden;
@@ -692,7 +692,9 @@ html.dark .wd-pill--info:hover:not(:disabled) {
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
-  height: 40px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 8px;
   border: 0;
   border-bottom: 2px solid transparent;
@@ -2544,6 +2546,11 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   gap: 8px;
 }
 
+.detail-actions .btn {
+  min-height: 44px;
+  min-width: 44px;
+}
+
 /* footer */
 
 .detail-footer {
@@ -2555,8 +2562,52 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
 
 .followup-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.followup-now {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 0 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 2px;
+  color: var(--tf-text);
+  font-size: 12px;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.followup-now input {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--tf-accent-button);
+}
+
+.followup-now__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.followup-now__hint {
+  color: var(--tf-text-secondary);
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.decision-now {
+  flex: 0 0 auto;
+  padding: 0 2px;
 }
 
 .followup-input {
@@ -3079,6 +3130,14 @@ html.dark .wd-ok-banner__sub {
   font-weight: 600;
 }
 
+.modal-head .icon-btn {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .modal-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -3537,7 +3596,8 @@ html.dark .wd-ok-banner__sub {
   gap: 5px;
   flex: 0 0 auto;
   max-width: 200px;
-  height: 28px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 10px;
   border: 1px solid var(--tf-border);
   border-radius: 999px;
@@ -3610,7 +3670,8 @@ html.dark .wd-ok-banner__sub {
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;
-  min-height: 32px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 8px;
   border: 1px solid var(--tf-border);
   border-radius: 6px;
@@ -4240,9 +4301,16 @@ html.dark .wd-ok-banner__sub {
   border: 1px solid var(--tf-border);
 }
 
+/* Dark small text: darken the active danger count badge so white 10px text keeps >=4.5:1. */
+html.dark .wd-entry__badge {
+  background: #b91c1c;
+  color: #ffffff;
+}
+
 /* Dark small text: lift the zero/info count badge above the 5.5:1 target. */
 html.dark .wd-entry__badge.is-zero,
 html.dark .wd-entry--info .wd-entry__badge {
+  background: var(--tf-surface-raised);
   color: var(--tf-text-secondary);
 }
 
@@ -4368,4 +4436,70 @@ html.dark .wd-entry--info .wd-entry__badge {
     width: 44px;
     height: 44px;
   }
+}
+
+
+/* v0.16.0 dual-end interaction enhancements */
+.chat-approval-deny,
+.worker-deny {
+  min-height: 44px;
+  padding: 0 14px;
+  margin-top: 8px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.chat-approval-guidance,
+.worker-guidance {
+  display: inline-block;
+  margin-top: 6px;
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+
+.worker-approval {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 12px 0;
+  min-width: 0;
+}
+
+.worker-approval .worker-deny {
+  margin-top: 0;
+}
+
+.board-soft-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  margin: 8px 12px 0;
+  padding: 9px 10px;
+  border: 1px solid var(--tf-border);
+  border-radius: 8px;
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-secondary);
+  font-size: 12px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+}
+
+.board-soft-notice .tf-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.board-soft-notice span {
+  min-width: 0;
+}
+
+.modal-foot .btn {
+  min-height: 44px;
 }

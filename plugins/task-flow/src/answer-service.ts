@@ -85,6 +85,8 @@ export type SharedAnswerInput = {
   itemVersion: number
   decisionId?: string
   clientRequestId?: string
+  /** Optional immediate interrupt (`--now`); false unless explicitly true. */
+  now: boolean
   answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
 }
 
@@ -129,6 +131,11 @@ export const parseSharedAnswerInput = (
     const trimmed = record.clientRequestId.trim()
     if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '请求标识无效' }
     clientRequestId = trimmed
+  }
+  let now = false
+  if (record.now !== undefined) {
+    if (typeof record.now !== 'boolean') return { ok: false, error: '立即插队参数无效' }
+    now = record.now === true
   }
   let itemVersion = 0
   if (itemNumber !== null) {
@@ -186,6 +193,7 @@ export const parseSharedAnswerInput = (
       itemVersion,
       ...(decisionId ? { decisionId } : {}),
       ...(clientRequestId ? { clientRequestId } : {}),
+      now,
       answers,
     },
   }
@@ -222,6 +230,7 @@ export type ParsedBatchInput = {
   chatId: string
   entries: ParsedBatchEntry[]
   clientRequestId?: string
+  now: boolean
 }
 
 
@@ -238,6 +247,11 @@ export const parseBatchInput = (
     const trimmed = record.clientRequestId.trim()
     if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '请求标识无效' }
     clientRequestId = trimmed
+  }
+  let now = false
+  if (record.now !== undefined) {
+    if (typeof record.now !== 'boolean') return { ok: false, error: '立即插队参数无效' }
+    now = record.now === true
   }
   if (!Array.isArray(record.entries) || record.entries.length === 0) {
     return { ok: false, error: '请提供拍板条目' }
@@ -272,7 +286,7 @@ export const parseBatchInput = (
       answers: entry.answers,
     })
   }
-  return { ok: true, value: { chatId, entries, ...(clientRequestId ? { clientRequestId } : {}) } }
+  return { ok: true, value: { chatId, entries, now, ...(clientRequestId ? { clientRequestId } : {}) } }
 }
 
 
@@ -470,7 +484,7 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
             questions: decisions,
             answers: input.answers,
           })
-          const sent = await client.agentSend(info.chatId, message)
+          const sent = await client.agentSend(info.chatId, message, input.now ? { now: true } : undefined)
           if (!sent.ok) {
             return {
               ok: false,
@@ -521,7 +535,7 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
           questions: [storedQuestion],
           answers: input.answers,
         })
-        const sent = await client.agentSend(info.chatId, message)
+        const sent = await client.agentSend(info.chatId, message, input.now ? { now: true } : undefined)
         if (!sent.ok) {
           return {
             ok: false,
@@ -742,7 +756,7 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
             answers: entry.answers,
           })),
         })
-        const sent = await client.agentSend(info.chatId, message)
+        const sent = await client.agentSend(info.chatId, message, input.now ? { now: true } : undefined)
         if (!sent.ok) {
           return {
             ok: false,

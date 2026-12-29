@@ -17,6 +17,187 @@ import {
 } from './protocol.ts'
 
 /** Escape C0/C1 control characters and line separators so user prose cannot forge protocol lines. */
+const APPROVAL_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,200}$/
+const DENY_REASON_MAX_CHARS = 1000
+
+/** Validate an opaque approval id without ever persisting it. */
+export function normalizeApprovalId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || !APPROVAL_ID_PATTERN.test(trimmed)) return null
+  return trimmed
+}
+
+export type ApprovalRecordInspection = {
+  approvalId: string | null
+  state: 'open' | 'closed' | 'unknown'
+  dispatchId: string | null
+}
+
+const APPROVAL_RECORD_KINDS = new Set(['approval', 'permission_request'])
+const APPROVAL_QUESTION_KINDS = new Set(['question', 'userinput', 'user_input'])
+const APPROVAL_DENIED_KINDS = new Set(['denied', 'deny', 'denial', 'rejected', 'reject'])
+const APPROVAL_OPEN_STATES = new Set(['open', 'pending', 'waiting'])
+const APPROVAL_CLOSED_STATES = new Set([
+  'answered',
+  'expired',
+  'closed',
+  'resolved',
+  'denied',
+  'deny',
+  'denial',
+  'rejected',
+  'reject',
+  'cancelled',
+  'canceled',
+  'failed',
+  'error',
+  'done',
+  'completed',
+  'settled',
+  'stopped',
+  'dismissed',
+])
+
+function approvalDispatchIdOfRecord(record: Record<string, unknown>): string | null {
+  const worker =
+    record.worker && typeof record.worker === 'object' && !Array.isArray(record.worker)
+      ? (record.worker as Record<string, unknown>)
+      : null
+  const dispatch =
+    record.dispatch && typeof record.dispatch === 'object' && !Array.isArray(record.dispatch)
+      ? (record.dispatch as Record<string, unknown>)
+      : null
+  for (const candidate of [record.dispatchId, record.dispatch_id, worker?.dispatchId, worker?.dispatch_id, dispatch?.id]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return null
+}
+
+/**
+ * Single strict classifier for structured approval records used by mobile extraction and desktop
+ * runtime verification. Closure/denial/non-pending signals always win (including `open` + pending:false);
+ * questions and stateless bare approvalIds never count as pending; generic `.id` is never read.
+ */
+export function inspectApprovalRecord(value: unknown): ApprovalRecordInspection {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { approvalId: null, state: 'unknown', dispatchId: null }
+  }
+  const record = value as Record<string, unknown>
+  const kind = String(record.kind ?? record.type ?? '').trim().toLowerCase()
+  if (APPROVAL_QUESTION_KINDS.has(kind)) {
+    return { approvalId: null, state: 'unknown', dispatchId: null }
+  }
+  const approvalId = normalizeApprovalId(record.approvalId ?? record.approval_id)
+  const dispatchId = approvalDispatchIdOfRecord(record)
+  if (APPROVAL_DENIED_KINDS.has(kind)) {
+    return { approvalId, state: 'closed', dispatchId }
+  }
+  if (kind.length > 0 && !APPROVAL_RECORD_KINDS.has(kind)) {
+    return { approvalId: null, state: 'unknown', dispatchId: null }
+  }
+  const states = [record.state, record.status]
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+    .map((entry) => entry.trim().toLowerCase())
+  const negative =
+    record.pending === false ||
+    record.resolved === true ||
+    record.closed === true ||
+    record.denied === true ||
+    record.rejected === true ||
+    (record.outcome !== undefined && record.outcome !== null)
+  const hasClosedState = states.some((state) => APPROVAL_CLOSED_STATES.has(state))
+  const hasPositiveState = states.some((state) => APPROVAL_OPEN_STATES.has(state))
+  const hasUnknownState = states.some(
+    (state) => !APPROVAL_OPEN_STATES.has(state) && !APPROVAL_CLOSED_STATES.has(state),
+  )
+  if (negative || hasClosedState) return { approvalId, state: 'closed', dispatchId }
+  if (hasUnknownState) return { approvalId, state: 'unknown', dispatchId }
+  if (hasPositiveState || record.pending === true) return { approvalId, state: 'open', dispatchId }
+  return { approvalId, state: 'unknown', dispatchId }
+}
+
+export function pendingApprovalIdOfRecord(record: Record<string, unknown>): string | null {
+  const inspected = inspectApprovalRecord(record)
+  return inspected.state === 'open' ? inspected.approvalId : null
+}
+
+/**
+ * Extract an approval id ONLY from an explicit, currently pending structured approval record.
+ * Free text, arbitrary JSON prose/body fields, historical resolved entries, questions, denied records
+ * and stateless bare approvalIds are never accepted. Known structured wrapper objects may carry the
+ * pending approval one level down; generic `.id` is never used as an approval id.
+ */
+export function extractApprovalId(value: unknown, depth = 0, seen?: Set<object>): string | null {
+  if (depth > 8 || value === undefined || value === null) return null
+  if (typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const visited = seen ?? new Set<object>()
+  if (visited.has(record)) return null
+  visited.add(record)
+  const direct = pendingApprovalIdOfRecord(record)
+  if (direct) return direct
+  for (const key of ['approval', 'pendingApproval', 'approvalRequest', 'permissionRequest']) {
+    const nested = record[key]
+    if (Array.isArray(nested)) {
+      for (const item of nested.slice(0, 20)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const found = pendingApprovalIdOfRecord(item as Record<string, unknown>)
+        if (found) return found
+      }
+      continue
+    }
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) continue
+    const structured = pendingApprovalIdOfRecord(nested as Record<string, unknown>)
+    if (structured) return structured
+  }
+  for (const key of ['observation', 'worker', 'payload', 'result', 'data']) {
+    const child = record[key]
+    if (!child || typeof child !== 'object') continue
+    const found = extractApprovalId(child, depth + 1, visited)
+    if (found) return found
+  }
+  return null
+}
+
+export type ApprovalDenyInput = {
+  approvalId: string
+  reason: string
+  dispatchId?: string
+}
+
+/** Shared strict validation for desktop RPC and mobile HTTP deny requests. */
+export function parseApprovalDenyInput(
+  input: unknown,
+): { ok: true; value: ApprovalDenyInput } | { ok: false; error: string } {
+  const record =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {}
+  const approvalId = normalizeApprovalId(record.approvalId ?? record.approval_id)
+  if (!approvalId) return { ok: false, error: '权限请求标识无效' }
+  let dispatchId: string | undefined
+  if (record.dispatchId !== undefined && record.dispatchId !== null && record.dispatchId !== '') {
+    if (typeof record.dispatchId !== 'string') return { ok: false, error: 'Worker 标识无效' }
+    const trimmed = record.dispatchId.trim()
+    if (!/^[A-Za-z0-9._-]{2,160}$/.test(trimmed)) return { ok: false, error: 'Worker 标识无效' }
+    dispatchId = trimmed
+  }
+  if (typeof record.reason !== 'string') return { ok: false, error: '请填写拒绝原因' }
+  const reason = record.reason.trim()
+  if (reason.length === 0) return { ok: false, error: '请填写拒绝原因' }
+  if ([...reason].length > DENY_REASON_MAX_CHARS) {
+    return { ok: false, error: `拒绝原因过长（最多 ${DENY_REASON_MAX_CHARS} 字）` }
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(reason)) {
+    return { ok: false, error: '拒绝原因包含无效字符' }
+  }
+  return {
+    ok: true,
+    value: { approvalId, reason, ...(dispatchId ? { dispatchId } : {}) },
+  }
+}
+
 export function escapeControlChars(value: string): string {
   return String(value)
     .replace(/\r\n?/g, '\n')
@@ -401,10 +582,15 @@ export function normalizeAgentReadEntries(raw: unknown): MobileChatEntry[] {
         const state = (record.resolution as { state?: unknown }).state
         if (typeof state === 'string') pending = state === 'pending'
       }
+      const approvalId =
+        kind === 'approval' && pending !== false
+          ? pendingApprovalIdOfRecord({ ...record, ...(pending !== undefined ? { pending } : {}) })
+          : null
       entries.push({
         kind,
         text,
         ...(pending !== undefined ? { pending } : {}),
+        ...(approvalId ? { approvalId } : {}),
       })
       continue
     }

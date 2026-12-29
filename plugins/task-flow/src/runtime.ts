@@ -88,6 +88,8 @@ import {
   applyReportToBinding,
   snapshotSignature,
   type ReportKind,
+  type WorkerApprovalResponse,
+  type DenyWorkerApprovalResponse,
 } from './protocol.ts'
 import {
   DEFAULT_MOBILE_WEB_PORT,
@@ -98,9 +100,12 @@ import {
   appendOwnerMessageCheckBlock,
   buildOwnerAnswerMessage,
   isNeedsYouStatus,
+  inspectApprovalRecord,
   normalizeAgentReadEntries,
+  normalizeApprovalId,
   normalizeDecisionItem,
   normalizeStoredDecision,
+  parseApprovalDenyInput,
   type OwnerMessagePendingItem,
 } from './mobile-chat.ts'
 import {
@@ -563,6 +568,15 @@ function cardsShardBytesWithPending(state: StoredState, rows: readonly PendingMu
   return Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: payload }), 'utf8')
 }
 
+/**
+ * Structured approval evidence captured from the raw `worker-read` payload before display
+ * normalization drops ownership / closure fields. Internal only: never serialized to the wire.
+ */
+export type WorkerReadApprovalEvidence = {
+  root: Record<string, unknown> | null
+  entries: Record<string, unknown>[]
+}
+
 /** One bounded `orca orchestration worker-read` answer, parsed but not yet normalized for the wire. */
 export type WorkerReadResult = {
   ok: boolean
@@ -573,6 +587,8 @@ export type WorkerReadResult = {
   cursor?: string | null
   nextCursor?: string | null
   state?: string | null
+  approvalEvidence?: WorkerReadApprovalEvidence
+  approvalEvidenceIncomplete?: boolean
 }
 
 export type RuntimeDeps = {
@@ -3550,6 +3566,7 @@ type ParsedTranscriptEntry = {
   text?: string
   label?: string
   timestamp?: string
+  approvalId?: string
   isError?: boolean
 }
 
@@ -4658,6 +4675,23 @@ function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscript
   const record = raw as Record<string, unknown>
   const kindRaw = String(record.kind ?? record.type ?? '').trim().toLowerCase()
   const timestamp = transcriptTimestampOf(record.timestamp)
+  const legacyInspection = kindRaw === 'approval' ? inspectApprovalRecord(record) : null
+  const legacyApprovalId = legacyInspection?.state === 'open' ? legacyInspection.approvalId : null
+  if (kindRaw === 'approval' || kindRaw === 'question') {
+    const rawPrompt = record.text ?? record.title ?? record.content ?? record.message ?? ''
+    const sanitizedPrompt = sanitizeTranscriptText(rawPrompt)
+    const text = sanitizedPrompt.text || (kindRaw === 'approval' ? '需要审批' : '需要确认')
+    return {
+      entry: {
+        kind: 'message',
+        role: 'assistant',
+        text,
+        ...(timestamp ? { timestamp } : {}),
+        ...(legacyApprovalId ? { approvalId: legacyApprovalId } : {}),
+      },
+      truncated: sanitizedPrompt.truncated,
+    }
+  }
   const isToolResult = kindRaw === 'tool-result' || kindRaw === 'tool_result'
   const isTool =
     isToolResult || kindRaw === 'tool' || kindRaw === 'tool-call' || kindRaw === 'tool_call'
@@ -4700,6 +4734,80 @@ function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscript
     },
     truncated: sanitized.truncated,
   }
+}
+
+const WORKER_READ_APPROVAL_SCALAR_KEYS = [
+  'kind',
+  'type',
+  'state',
+  'status',
+  'pending',
+  'resolved',
+  'closed',
+  'denied',
+  'rejected',
+  'outcome',
+  'approvalId',
+  'approval_id',
+  'dispatchId',
+  'dispatch_id',
+]
+
+function isPlainEvidenceRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Keep only structured approval/ownership fields so display normalization cannot erase evidence. */
+function projectApprovalEvidenceRecord(
+  value: unknown,
+  depth = 0,
+  state: { depthExceeded: boolean } = { depthExceeded: false },
+): Record<string, unknown> | null {
+  if (!isPlainEvidenceRecord(value)) return null
+  if (depth > 3) {
+    state.depthExceeded = true
+    return null
+  }
+  const source = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const key of WORKER_READ_APPROVAL_SCALAR_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(source, key)) out[key] = source[key]
+  }
+  if (isPlainEvidenceRecord(source.worker)) {
+    const worker: Record<string, unknown> = {}
+    for (const key of ['dispatchId', 'dispatch_id']) {
+      if (Object.prototype.hasOwnProperty.call(source.worker, key)) worker[key] = source.worker[key]
+    }
+    if (Object.keys(worker).length > 0) out.worker = worker
+  }
+  if (typeof source.dispatch === 'string') {
+    out.dispatch = source.dispatch
+  } else if (isPlainEvidenceRecord(source.dispatch)) {
+    const dispatch: Record<string, unknown> = {}
+    if (Object.prototype.hasOwnProperty.call(source.dispatch, 'id')) dispatch.id = source.dispatch.id
+    if (Object.keys(dispatch).length > 0) out.dispatch = dispatch
+  }
+  for (const key of ['approval', 'pendingApproval', 'approvalRequest', 'permissionRequest']) {
+    const container = source[key]
+    if (Array.isArray(container)) {
+      const projected = container
+        .map((item) => projectApprovalEvidenceRecord(item, depth + 1, state))
+        .filter((item): item is Record<string, unknown> => Boolean(item))
+      if (projected.length > 0) out[key] = projected
+    } else if (isPlainEvidenceRecord(container)) {
+      const projected = projectApprovalEvidenceRecord(container, depth + 1, state)
+      if (projected) out[key] = projected
+    }
+  }
+  for (const key of ['pendingApprovals', 'approvals']) {
+    const container = source[key]
+    if (!Array.isArray(container)) continue
+    const projected = container
+      .map((item) => projectApprovalEvidenceRecord(item, depth + 1, state))
+      .filter((item): item is Record<string, unknown> => Boolean(item))
+    if (projected.length > 0) out[key] = projected
+  }
+  return Object.keys(out).length > 0 ? out : null
 }
 
 /**
@@ -4751,6 +4859,65 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
       : Array.isArray(root.lines)
         ? root.lines
         : []
+  // Capture ownership and open/closed evidence from the raw payload BEFORE transcript/legacy
+  // normalization collapses entries to display-only messages/tools.
+  const evidenceOwnerValues = (source: Record<string, unknown>): string[] => {
+    const values: string[] = []
+    const push = (value: unknown): void => {
+      if (typeof value === 'string' && value.trim().length > 0) values.push(value.trim())
+    }
+    push(source.dispatchId)
+    push(source.dispatch_id)
+    if (isPlainEvidenceRecord(source.worker)) {
+      push(source.worker.dispatchId)
+      push(source.worker.dispatch_id)
+    }
+    if (typeof source.dispatch === 'string') push(source.dispatch)
+    else if (isPlainEvidenceRecord(source.dispatch)) push(source.dispatch.id)
+    return values
+  }
+  const applyEvidenceOwner = (projected: Record<string, unknown>, ownerValues: string[]): void => {
+    const unique = [...new Set(ownerValues)]
+    if (unique.length === 0) return
+    delete projected.dispatchId
+    delete projected.dispatch_id
+    delete projected.worker
+    delete projected.dispatch
+    // Keep two distinct owners when parent/child conflict; runtime ownership checks then fail closed.
+    projected.dispatchId = unique[0]
+    if (unique.length > 1) projected.dispatch_id = unique[1]
+  }
+  const evidenceProjectionState = { depthExceeded: false }
+  const transcriptEvidence: Record<string, unknown>[] = []
+  const pushTranscriptEvidence = (raw: unknown, inheritedOwnerValues: string[]): void => {
+    if (!isPlainEvidenceRecord(raw)) return
+    const projected = projectApprovalEvidenceRecord(raw, 0, evidenceProjectionState)
+    if (!projected) return
+    applyEvidenceOwner(projected, [...inheritedOwnerValues, ...evidenceOwnerValues(raw)])
+    transcriptEvidence.push(projected)
+  }
+  const transcriptOwnerValues = transcript ? evidenceOwnerValues(transcript) : []
+  for (const rawMessage of transcriptMessages ?? []) {
+    if (!isPlainEvidenceRecord(rawMessage)) continue
+    pushTranscriptEvidence(rawMessage, transcriptOwnerValues)
+    const messageOwnerValues = [...transcriptOwnerValues, ...evidenceOwnerValues(rawMessage)]
+    if (Array.isArray(rawMessage.blocks)) {
+      for (const rawBlock of rawMessage.blocks) pushTranscriptEvidence(rawBlock, messageOwnerValues)
+    }
+  }
+  const transcriptRecord = transcript
+    ? projectApprovalEvidenceRecord(transcript, 0, evidenceProjectionState)
+    : null
+  const approvalEvidence: WorkerReadApprovalEvidence = {
+    root: projectApprovalEvidenceRecord(root, 0, evidenceProjectionState),
+    entries: [
+      ...legacyEntries
+        .map((entry) => projectApprovalEvidenceRecord(entry, 0, evidenceProjectionState))
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry)),
+      ...(transcriptRecord ? [transcriptRecord] : []),
+      ...transcriptEvidence,
+    ],
+  }
 
   type ParsedEntries = { entries: ParsedTranscriptEntry[]; truncated: boolean }
   const parseTranscriptMessages = (): ParsedEntries => {
@@ -4906,6 +5073,8 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
     root.contentComplete === false ||
     root.truncated === true ||
     nextCursor !== null
+  const approvalEvidenceIncomplete =
+    evidenceProjectionState.depthExceeded || truncated === true || nextCursor !== null
 
   return {
     ok: true,
@@ -4915,6 +5084,8 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
     nextCursor,
     ...(typeof root.title === 'string' ? { title: root.title } : {}),
     state,
+    approvalEvidence,
+    approvalEvidenceIncomplete,
   }
 }
 
@@ -11376,6 +11547,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     'taskflow.heartbeat',
     'taskflow.getAvatar',
     'taskflow.getNeedsYouContext',
+    'taskflow.getWorkerApproval',
     'taskflow.getWorkerRoutes',
     'taskflow.listRouteAgents',
     'taskflow.listRouteModels',
@@ -11699,10 +11871,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     chatId: string
     text: unknown
     clientRequestId?: unknown
+    now?: unknown
   }): Promise<unknown> => {
     if (typeof input.text !== 'string' || input.text.trim().length === 0) {
       throw new MobileHttpError(400, 'invalid_text', '消息内容不能为空')
     }
+    if (input.now !== undefined && typeof input.now !== 'boolean') {
+      throw new MobileHttpError(400, 'invalid_now', '立即插队参数无效')
+    }
+    const immediateNow = input.now === true
     if (input.text.length > 8000) {
       throw new MobileHttpError(400, 'invalid_text', '消息内容过长（最多 8000 字）')
     }
@@ -11840,7 +12017,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         outboundText = appendOwnerMessageCheckBlock(input.text, pending)
       }
       assertSendActive()
-      const sent = await client.agentSend(info.chatId, outboundText)
+      const sent = await client.agentSend(info.chatId, outboundText, immediateNow ? { now: true } : undefined)
       if (!sent.ok) {
         throw new MobileHttpError(502, 'send_failed', `发送消息失败：${sent.error ?? '未知错误'}`)
       }
@@ -12577,6 +12754,623 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return false
   }
 
+  // Approval ids live only in this process memory (never Snapshot / storage). The maps only help a
+  // deny action verify which Worker owns a currently pending approval and never persist anything.
+  const APPROVAL_CACHE_TTL_MS = 5_000
+  const APPROVAL_INDEX_LIMIT = 120
+  const APPROVAL_CACHE_LIMIT = 120
+  const DENIED_APPROVAL_LIMIT = 200
+  const approvalDispatchIndex = new Map<string, { dispatchId: string; at: number }>()
+  const workerApprovalCache = new Map<string, { approvalId: string | null; at: number }>()
+  const deniedApprovalIds = new Map<string, number>()
+  const denyApprovalInFlight = new Set<string>()
+  const isDeniedApproval = (approvalId: string): boolean => deniedApprovalIds.has(approvalId)
+  const markDeniedApproval = (approvalId: string): void => {
+    deniedApprovalIds.delete(approvalId)
+    deniedApprovalIds.set(approvalId, now())
+    while (deniedApprovalIds.size > DENIED_APPROVAL_LIMIT) {
+      const oldest = deniedApprovalIds.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      deniedApprovalIds.delete(oldest)
+    }
+  }
+  const pruneApprovalCaches = (): void => {
+    const current = now()
+    for (const [approvalId, entry] of approvalDispatchIndex) {
+      if (current - entry.at > APPROVAL_CACHE_TTL_MS) approvalDispatchIndex.delete(approvalId)
+    }
+    for (const [dispatchId, entry] of workerApprovalCache) {
+      if (current - entry.at > APPROVAL_CACHE_TTL_MS) workerApprovalCache.delete(dispatchId)
+    }
+  }
+  const lookupApprovalDispatchIndex = (approvalId: string): string | null => {
+    const entry = approvalDispatchIndex.get(approvalId)
+    if (!entry) return null
+    if (now() - entry.at > APPROVAL_CACHE_TTL_MS) {
+      approvalDispatchIndex.delete(approvalId)
+      return null
+    }
+    return entry.dispatchId
+  }
+  const rememberApprovalMapping = (dispatchId: string, approvalId: string | null, _source?: string): string | null => {
+    pruneApprovalCaches()
+    const previous = workerApprovalCache.get(dispatchId)?.approvalId ?? null
+    const effectiveApprovalId = approvalId && !isDeniedApproval(approvalId) ? approvalId : null
+    if (previous && previous !== effectiveApprovalId) approvalDispatchIndex.delete(previous)
+    workerApprovalCache.delete(dispatchId)
+    workerApprovalCache.set(dispatchId, { approvalId: effectiveApprovalId, at: now() })
+    while (workerApprovalCache.size > APPROVAL_CACHE_LIMIT) {
+      const oldest = workerApprovalCache.keys().next().value as string | undefined
+      if (oldest === undefined) break
+      workerApprovalCache.delete(oldest)
+    }
+    if (effectiveApprovalId) {
+      // Two-way invalidation: a new pending id retires every reverse-index row for the old id on this
+      // dispatch (including rows left behind after a cache eviction).
+      for (const [candidate, entry] of [...approvalDispatchIndex]) {
+        if (entry.dispatchId === dispatchId && candidate !== effectiveApprovalId) {
+          approvalDispatchIndex.delete(candidate)
+        }
+      }
+      approvalDispatchIndex.delete(effectiveApprovalId)
+      approvalDispatchIndex.set(effectiveApprovalId, { dispatchId, at: now() })
+      while (approvalDispatchIndex.size > APPROVAL_INDEX_LIMIT) {
+        const oldest = approvalDispatchIndex.keys().next().value as string | undefined
+        if (oldest === undefined) break
+        approvalDispatchIndex.delete(oldest)
+      }
+    } else {
+      for (const [candidate, entry] of [...approvalDispatchIndex]) {
+        if (entry.dispatchId === dispatchId) approvalDispatchIndex.delete(candidate)
+      }
+    }
+    return effectiveApprovalId
+  }
+  const forgetApproval = (dispatchId: string, approvalId: string): void => {
+    markDeniedApproval(approvalId)
+    approvalDispatchIndex.delete(approvalId)
+    // Invalidate both the dispatch cache and any reverse index entry; the tombstone above prevents
+    // a stale open inbox/transcript record from resurrecting the just-denied approval.
+    workerApprovalCache.delete(dispatchId)
+  }
+  type StructuredApproval = {
+    approvalId: string
+    state: 'open' | 'closed'
+    dispatchId: string | null
+  }
+  type ApprovalCollection = { entries: StructuredApproval[]; invalid: boolean; incomplete?: boolean }
+  const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+    Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  const approvalOwnerValuesOfRecord = (record: Record<string, unknown>): string[] => {
+    const values: string[] = []
+    const push = (value: unknown): void => {
+      if (typeof value === 'string' && value.trim().length > 0) values.push(value.trim())
+    }
+    push(record.dispatchId)
+    push(record.dispatch_id)
+    const worker = isPlainRecord(record.worker) ? record.worker : null
+    push(worker?.dispatchId)
+    push(worker?.dispatch_id)
+    const dispatch = isPlainRecord(record.dispatch) ? record.dispatch : null
+    push(dispatch?.id)
+    push(record.dispatch)
+    return values
+  }
+  const recordOwnershipOf = (
+    record: Record<string, unknown>,
+    dispatchId: string,
+  ): 'match' | 'mismatch' | 'missing' => {
+    const values = approvalOwnerValuesOfRecord(record)
+    if (values.length === 0) return 'missing'
+    return values.some((value) => value !== dispatchId) ? 'mismatch' : 'match'
+  }
+  const MAX_APPROVAL_CONTAINER_DEPTH = 3
+  const approvalContainerRecords = (
+    record: Record<string, unknown>,
+    tracker: { depthExceeded: boolean } = { depthExceeded: false },
+    depth = 0,
+  ): Record<string, unknown>[] => {
+    if (depth > MAX_APPROVAL_CONTAINER_DEPTH) {
+      tracker.depthExceeded = true
+      return []
+    }
+    const out: Record<string, unknown>[] = []
+    const push = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (!isPlainRecord(item)) continue
+          out.push(item)
+          out.push(...approvalContainerRecords(item, tracker, depth + 1))
+        }
+      } else if (isPlainRecord(value)) {
+        out.push(value)
+        out.push(...approvalContainerRecords(value, tracker, depth + 1))
+      }
+    }
+    for (const key of ['approval', 'pendingApproval', 'approvalRequest', 'permissionRequest']) {
+      push(record[key])
+    }
+    for (const key of ['pendingApprovals', 'approvals']) {
+      if (Array.isArray(record[key])) push(record[key])
+    }
+    return out
+  }
+  const approvalRecordHasEvidence = (
+    record: Record<string, unknown>,
+    tracker?: { depthExceeded: boolean },
+  ): boolean => {
+    const inspected = inspectApprovalRecord(record)
+    if (inspected.approvalId || inspected.state === 'open') return true
+    return approvalContainerRecords(record, tracker).some((container) => {
+      const nested = inspectApprovalRecord(container)
+      return Boolean(nested.approvalId) || nested.state === 'open'
+    })
+  }
+  const collectApprovalRecords = (
+    sources: { record: Record<string, unknown>; inheritedOwner: boolean }[],
+    dispatchId: string,
+  ): ApprovalCollection => {
+    const entries: StructuredApproval[] = []
+    let invalid = false
+    const tracker = { depthExceeded: false }
+    const pushRecord = (record: Record<string, unknown>, inheritedOwner: boolean): void => {
+      const inspected = inspectApprovalRecord(record)
+      const owner = recordOwnershipOf(record, dispatchId)
+      if (owner === 'mismatch') {
+        if (approvalRecordHasEvidence(record, tracker)) invalid = true
+        return
+      }
+      if (inspected.state === 'unknown' || !inspected.approvalId) return
+      if (inspected.state === 'closed') {
+        entries.push({
+          approvalId: inspected.approvalId,
+          state: 'closed',
+          dispatchId: owner === 'match' ? dispatchId : null,
+        })
+        return
+      }
+      const owned = owner === 'match' || inheritedOwner
+      if (!owned) return
+      entries.push({ approvalId: inspected.approvalId, state: inspected.state, dispatchId })
+    }
+    for (const source of sources) {
+      const sourceOwner = recordOwnershipOf(source.record, dispatchId)
+      if (sourceOwner === 'mismatch') {
+        if (approvalRecordHasEvidence(source.record, tracker)) invalid = true
+        continue
+      }
+      pushRecord(source.record, source.inheritedOwner)
+      const sourceOwned = source.inheritedOwner || sourceOwner === 'match'
+      for (const container of approvalContainerRecords(source.record, tracker)) {
+        pushRecord(container, sourceOwned)
+      }
+    }
+    return { entries, invalid: invalid || tracker.depthExceeded }
+  }
+  const mergeApprovalCollections = (collections: ApprovalCollection[]): ApprovalCollection => ({
+    entries: collections.flatMap((collection) => collection.entries),
+    invalid: collections.some((collection) => collection.invalid),
+  })
+  const parseStructuredPayload = (value: unknown): Record<string, unknown> | null => {
+    if (isPlainRecord(value)) return value
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    if (!trimmed.startsWith('{') || trimmed.length > 120_000) return null
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      return isPlainRecord(parsed) ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  const escalationApprovalInfo = (message: RawInboxMessage): StructuredApproval | null => {
+    if (!message || message.type !== 'escalation') return null
+    const payload = parseStructuredPayload(message.payload)
+    if (!payload) return null
+    const nestedApproval = isPlainRecord(payload.approval) ? payload.approval : null
+    const record = nestedApproval ?? (Object.prototype.hasOwnProperty.call(payload, 'approvalId') ? payload : null)
+    if (!record) return null
+    const inspected = inspectApprovalRecord(record)
+    if (inspected.state === 'unknown' || !inspected.approvalId) return null
+    const owners = [...new Set([
+      ...approvalOwnerValuesOfRecord(record),
+      ...(nestedApproval ? approvalOwnerValuesOfRecord(payload) : []),
+    ])]
+    if (owners.length > 1) return null
+    return { approvalId: inspected.approvalId, state: inspected.state, dispatchId: owners[0] ?? null }
+  }
+  const escalationEntriesOf = (inbox: RawInboxMessage[]): StructuredApproval[] =>
+    inbox
+      .map((message) => escalationApprovalInfo(message))
+      .filter((entry): entry is StructuredApproval => Boolean(entry))
+  const pickOpenApprovalId = (entries: StructuredApproval[], dispatchId?: string): string | null => {
+    const scoped = dispatchId ? entries.filter((entry) => entry.dispatchId === dispatchId) : entries
+    // Closed evidence vetoes the same approvalId even when the close record did not repeat dispatchId.
+    const closedIds = new Set(entries.filter((entry) => entry.state === 'closed').map((entry) => entry.approvalId))
+    for (let index = scoped.length - 1; index >= 0; index -= 1) {
+      const entry = scoped[index]
+      if (!entry || entry.state !== 'open') continue
+      if (closedIds.has(entry.approvalId) || isDeniedApproval(entry.approvalId)) continue
+      if (dispatchId && entry.dispatchId !== dispatchId) continue
+      return entry.approvalId
+    }
+    return null
+  }
+  const workerShowApprovalEntries = (detail: RawWorkerShow | null | undefined, dispatchId: string): ApprovalCollection => {
+    if (!isPlainRecord(detail)) return { entries: [], invalid: true }
+    const record = detail as unknown as Record<string, unknown>
+    const detailOwner = recordOwnershipOf(record, dispatchId)
+    if (detailOwner === 'mismatch') return { entries: [], invalid: true }
+    const observation = isPlainRecord(record.observation) ? record.observation : null
+    if (isPlainRecord(observation) && recordOwnershipOf(observation, dispatchId) === 'mismatch') {
+      return { entries: [], invalid: true }
+    }
+    if (observation && (observation.exactWorker === false || observation.addressable === false)) {
+      return { entries: [], invalid: true }
+    }
+    const worker = isPlainRecord(record.worker) ? record.worker : null
+    if (worker && recordOwnershipOf(worker, dispatchId) === 'mismatch') return { entries: [], invalid: true }
+    const agentWait = observation && isPlainRecord(observation.agentWait) ? observation.agentWait : null
+    const outerOwned =
+      detailOwner === 'match' ||
+      (observation ? recordOwnershipOf(observation, dispatchId) === 'match' : false) ||
+      (worker ? recordOwnershipOf(worker, dispatchId) === 'match' : false)
+    const sources: { record: Record<string, unknown>; inheritedOwner: boolean }[] = [
+      { record, inheritedOwner: outerOwned },
+    ]
+    if (observation) sources.push({ record: observation, inheritedOwner: outerOwned })
+    if (worker) sources.push({ record: worker, inheritedOwner: outerOwned })
+    if (agentWait) {
+      if (recordOwnershipOf(agentWait, dispatchId) === 'mismatch') return { entries: [], invalid: true }
+      const agentWaitOwned = outerOwned || recordOwnershipOf(agentWait, dispatchId) === 'match'
+      sources.push({ record: agentWait, inheritedOwner: agentWaitOwned })
+      const nestedWait = isPlainRecord(agentWait.agentWait) ? agentWait.agentWait : null
+      if (nestedWait) {
+        if (recordOwnershipOf(nestedWait, dispatchId) === 'mismatch') return { entries: [], invalid: true }
+        sources.push({ record: nestedWait, inheritedOwner: agentWaitOwned })
+      }
+    }
+    return collectApprovalRecords(sources, dispatchId)
+  }
+  const workerReadEvidenceIncomplete = (read: WorkerReadResult): boolean =>
+    read.approvalEvidenceIncomplete === true ||
+    read.truncated === true ||
+    (typeof read.nextCursor === 'string' && read.nextCursor.trim().length > 0)
+  const workerReadApprovalEntries = (
+    read: WorkerReadResult | null | undefined,
+    dispatchId: string,
+  ): ApprovalCollection => {
+    if (!isPlainRecord(read)) return { entries: [], invalid: false, incomplete: false }
+    const normalized = read as unknown as Record<string, unknown>
+    const evidence = (read as WorkerReadResult).approvalEvidence
+    const incomplete = workerReadEvidenceIncomplete(read as WorkerReadResult)
+    const tracker = { depthExceeded: false }
+    const root = evidence ? evidence.root ?? {} : normalized
+    const rootOwner = recordOwnershipOf(root, dispatchId)
+    if (rootOwner === 'mismatch') return { entries: [], invalid: true, incomplete }
+    const entries: StructuredApproval[] = []
+    let invalid = false
+    const pushDirect = (record: Record<string, unknown>, inheritedOwner: boolean): void => {
+      const inspected = inspectApprovalRecord(record)
+      const owner = recordOwnershipOf(record, dispatchId)
+      if (owner === 'mismatch') {
+        if (approvalRecordHasEvidence(record, tracker)) invalid = true
+        return
+      }
+      if (inspected.state === 'unknown' || !inspected.approvalId) return
+      if (inspected.state === 'closed') {
+        entries.push({
+          approvalId: inspected.approvalId,
+          state: 'closed',
+          dispatchId: owner === 'match' ? dispatchId : null,
+        })
+        return
+      }
+      if (owner !== 'match' && !inheritedOwner) return
+      entries.push({ approvalId: inspected.approvalId, state: inspected.state, dispatchId })
+    }
+    pushDirect(root, rootOwner === 'match')
+    for (const container of approvalContainerRecords(root, tracker)) pushDirect(container, true)
+    const rawEntries: unknown[] = evidence
+      ? evidence.entries
+      : Array.isArray(read.entries)
+        ? read.entries
+        : []
+    for (let index = rawEntries.length - 1; index >= 0; index -= 1) {
+      const entry = rawEntries[index]
+      if (!isPlainRecord(entry)) continue
+      const item = entry as Record<string, unknown>
+      const owner = recordOwnershipOf(item, dispatchId)
+      if (owner === 'mismatch') {
+        if (approvalRecordHasEvidence(item, tracker)) invalid = true
+        continue
+      }
+      const inheritedOwner = owner === 'match' || rootOwner !== 'mismatch'
+      pushDirect(item, inheritedOwner)
+      for (const container of approvalContainerRecords(item, tracker)) pushDirect(container, inheritedOwner)
+      if (!evidence && parsedTranscriptEntries.has(entry)) {
+        const parsed = normalizeApprovalId(item.approvalId)
+        if (parsed && owner !== 'mismatch' && inheritedOwner) {
+          entries.push({ approvalId: parsed, state: 'open', dispatchId })
+        }
+      }
+    }
+    return { entries, invalid, incomplete: incomplete || tracker.depthExceeded }
+  }
+  const workerShowLiveState = (detail: RawWorkerShow | null | undefined): 'waiting' | 'blocked' | 'working' | 'settled' | null => {
+    if (!isPlainRecord(detail)) return null
+    const record = detail as unknown as Record<string, unknown>
+    const dispatch = isPlainRecord(record.dispatch) ? record.dispatch : null
+    const worker = isPlainRecord(record.worker) ? record.worker : null
+    const rawStates = [dispatch?.status, worker?.state]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map((value) => value.trim().toLowerCase())
+    if (rawStates.length === 0) return null
+    const settled = new Set(['succeeded', 'failed', 'stopped', 'abandoned', 'completed', 'done', 'cancelled', 'canceled', 'error'])
+    if (rawStates.some((state) => settled.has(state))) return 'settled'
+    if (rawStates.some((state) => state === 'waiting')) return 'waiting'
+    if (rawStates.some((state) => state === 'blocked' || state === 'permission')) return 'blocked'
+    return 'working'
+  }
+  const workerReadLiveState = (read: WorkerReadResult | null | undefined): 'waiting' | 'blocked' | 'working' | 'settled' | null => {
+    const raw = read && typeof read.state === 'string' ? read.state.trim().toLowerCase() : ''
+    if (!raw) return null
+    if (raw === 'waiting') return 'waiting'
+    if (raw === 'blocked' || raw === 'permission') return 'blocked'
+    if (raw === 'working' || raw === 'running' || raw === 'ready' || raw === 'active' || raw === 'in_progress') return 'working'
+    if (raw === 'succeeded' || raw === 'failed' || raw === 'stopped' || raw === 'abandoned' || raw === 'done' || raw === 'completed') return 'settled'
+    return 'working'
+  }
+  const readFreshApprovalSources = async (
+    dispatchId?: string,
+  ): Promise<{
+    detail: RawWorkerShow | null
+    detailOk: boolean
+    inbox: RawInboxMessage[]
+    inboxOk: boolean
+  }> => {
+    const client = getCli()
+    let detail: RawWorkerShow | null = null
+    let detailOk = false
+    if (dispatchId && typeof client.orchestrationWorkerShow === 'function') {
+      try {
+        const freshDetail = await client.orchestrationWorkerShow(dispatchId)
+        if (isPlainRecord(freshDetail)) {
+          detail = freshDetail as unknown as RawWorkerShow
+          detailOk = true
+        }
+      } catch {
+        detail = null
+        detailOk = false
+      }
+    }
+    let inbox: RawInboxMessage[] = []
+    let inboxOk = true
+    if (typeof client.orchestrationInbox === 'function') {
+      try {
+        const freshInbox = await client.orchestrationInbox(60)
+        if (Array.isArray(freshInbox)) inbox = freshInbox as RawInboxMessage[]
+        else inboxOk = false
+        // A CLI parse failure returns an empty array while flipping probeFailures().inbox.
+        if (client.probeFailures?.().inbox === true) inboxOk = false
+      } catch {
+        inbox = []
+        inboxOk = false
+      }
+    }
+    return { detail, detailOk, inbox, inboxOk }
+  }
+  const lookupWorkerApproval = async (dispatchId: string, force = false): Promise<string | null> => {
+    pruneApprovalCaches()
+    const id = dispatchId.trim()
+    const cached = workerApprovalCache.get(id)
+    if (!force && cached && now() - cached.at <= APPROVAL_CACHE_TTL_MS) return cached.approvalId
+    const fresh = await readFreshApprovalSources(id)
+    const collected: StructuredApproval[] = []
+    if (fresh.detail) {
+      const fromDetail = workerShowApprovalEntries(fresh.detail, id)
+      if (fromDetail.invalid) return rememberApprovalMapping(id, null)
+      collected.push(...fromDetail.entries)
+    }
+    if (fresh.inboxOk) {
+      collected.push(...escalationEntriesOf(fresh.inbox).filter((entry) => entry.dispatchId === id))
+    }
+    let fromInboxOrDetail = pickOpenApprovalId(collected, id)
+    if (fromInboxOrDetail) return rememberApprovalMapping(id, fromInboxOrDetail)
+    let read: WorkerReadResult | null = null
+    try {
+      read = await workerReadFn({ dispatchId: id, limit: 20 })
+    } catch {
+      read = null
+    }
+    if (read && read.ok) {
+      const fromRead = workerReadApprovalEntries(read, id)
+      if (fromRead.invalid || fromRead.incomplete) return rememberApprovalMapping(id, null)
+      collected.push(...fromRead.entries)
+      fromInboxOrDetail = pickOpenApprovalId(collected, id)
+      if (fromInboxOrDetail) return rememberApprovalMapping(id, fromInboxOrDetail)
+    }
+    return rememberApprovalMapping(id, null)
+  }
+  const resolveDispatchForApproval = async (approvalId: string): Promise<string | null> => {
+    if (isDeniedApproval(approvalId)) return null
+    const indexed = lookupApprovalDispatchIndex(approvalId)
+    if (indexed) return indexed
+    const fresh = await readFreshApprovalSources()
+    if (fresh.inboxOk) {
+      const entries = escalationEntriesOf(fresh.inbox)
+      if (entries.some((entry) => entry.approvalId === approvalId && entry.state === 'closed')) return null
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index]
+        if (!entry || entry.approvalId !== approvalId || entry.state !== 'open') continue
+        if (entry.dispatchId) return entry.dispatchId
+      }
+    }
+    const candidates = [
+      ...lastWorkers.map((worker) => worker.dispatchId),
+      ...Object.keys(lastWorkerDetails),
+    ]
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .filter((id, index, all) => all.indexOf(id) === index)
+      .slice(0, 12)
+    for (const dispatchId of candidates) {
+      const found = await lookupWorkerApproval(dispatchId, true)
+      if (found === approvalId) return dispatchId
+    }
+    return null
+  }
+  const verifyPendingApproval = async (
+    dispatchId: string,
+    approvalId: string,
+  ): Promise<'ok' | 'rejected' | 'incomplete'> => {
+    if (isDeniedApproval(approvalId)) return 'rejected'
+    // A failed inbox probe can return [] while hiding a closed/foreign approval; fail closed before
+    // reading any further source so the deny CLI is never invoked on unprovable state.
+    if (getCli().probeFailures?.().inbox === true) return 'rejected'
+    // Deny is a mutation: read fresh local sources only. Never reuse or write shared lastInbox /
+    // lastWorkerDetails, and reject whenever live state, ownership or pending proof is missing.
+    const fresh = await readFreshApprovalSources(dispatchId)
+    if (!fresh.detailOk || !fresh.detail) return 'rejected'
+    if (!fresh.inboxOk) return 'rejected'
+    const showState = workerShowLiveState(fresh.detail)
+    if (showState === 'settled' || showState === 'working') return 'rejected'
+    const detailCollection = workerShowApprovalEntries(fresh.detail, dispatchId)
+    if (detailCollection.invalid) return 'rejected'
+    let read: WorkerReadResult | null = null
+    try {
+      read = await workerReadFn({ dispatchId, limit: 20 })
+    } catch {
+      read = null
+    }
+    if (!read || read.ok !== true) return 'rejected'
+    if (workerReadEvidenceIncomplete(read)) return 'incomplete'
+    const readState = workerReadLiveState(read)
+    if (readState === 'settled' || readState === 'working') return 'rejected'
+    if (!showState && !readState) return 'rejected'
+    const readCollection = workerReadApprovalEntries(read, dispatchId)
+    if (readCollection.invalid) return 'rejected'
+    if (readCollection.incomplete) return 'incomplete'
+    const inboxCollection: ApprovalCollection = {
+      entries: escalationEntriesOf(fresh.inbox)
+        .filter((entry) => entry.dispatchId === dispatchId && entry.state === 'open')
+        .map((entry) => ({ ...entry, state: 'open' as const })),
+      invalid: false,
+    }
+    const inboxClosedForId = escalationEntriesOf(fresh.inbox).some(
+      (entry) => entry.approvalId === approvalId && entry.state === 'closed',
+    )
+    if (inboxClosedForId) return 'rejected'
+    const allEntries = [
+      ...detailCollection.entries,
+      ...readCollection.entries,
+      ...inboxCollection.entries,
+    ]
+    if (allEntries.some((entry) => entry.approvalId === approvalId && entry.state === 'closed')) return 'rejected'
+    const openIds = new Set(allEntries.filter((entry) => entry.state === 'open').map((entry) => entry.approvalId))
+    if (!openIds.has(approvalId)) return 'rejected'
+    if ([...openIds].some((id) => id !== approvalId)) return 'rejected'
+    return 'ok'
+  }
+  const getWorkerApprovalService = async (dispatchIdRaw: unknown): Promise<WorkerApprovalResponse & { status?: number }> => {
+    const dispatchId = typeof dispatchIdRaw === 'string' ? dispatchIdRaw.trim() : ''
+    if (!/^[A-Za-z0-9._-]{2,160}$/.test(dispatchId)) {
+      return { ok: false, status: 400, error: 'invalid_dispatch', message: 'Worker 标识无效' }
+    }
+    const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+    if (!isKnownBoardWorker(snapshot, dispatchId)) {
+      return { ok: false, status: 404, error: 'worker_not_found', message: '找不到该 Worker 或当前看板无权查看' }
+    }
+    const approvalId = await lookupWorkerApproval(dispatchId)
+    return { ok: true, dispatchId, approvalId: approvalId ?? null }
+  }
+  const denyWorkerApprovalService = async (rawInput: unknown): Promise<DenyWorkerApprovalResponse & { status?: number }> => {
+    const parsed = parseApprovalDenyInput(rawInput)
+    if (!parsed.ok) {
+      return { ok: false, status: 400, error: 'invalid_approval_deny', message: parsed.error }
+    }
+    const input = parsed.value
+    if (isDeniedApproval(input.approvalId)) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'approval_not_open',
+        message: '该权限请求已失效或不属于该 Worker，请刷新后重试',
+      }
+    }
+    let dispatchId = input.dispatchId ?? null
+    if (!dispatchId) {
+      dispatchId = await resolveDispatchForApproval(input.approvalId)
+      if (!dispatchId) {
+        return { ok: false, status: 404, error: 'approval_not_found', message: '找不到该权限请求，请刷新后重试' }
+      }
+    }
+    const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
+    if (!isKnownBoardWorker(snapshot, dispatchId)) {
+      return { ok: false, status: 404, error: 'worker_not_found', message: '找不到该 Worker 或当前看板无权查看' }
+    }
+    const flightKey = `${dispatchId}:${input.approvalId}`
+    if (denyApprovalInFlight.has(flightKey)) {
+      return { ok: false, status: 409, error: 'deny_in_flight', message: '该权限请求正在处理中，请稍候' }
+    }
+    // Hold the in-flight lock across async verification AND the CLI call so two concurrent requests
+    // can never both verify then invoke the deny CLI sequentially.
+    denyApprovalInFlight.add(flightKey)
+    try {
+      if (isDeniedApproval(input.approvalId)) {
+        return {
+          ok: false,
+          status: 409,
+          error: 'approval_not_open',
+          message: '该权限请求已失效或不属于该 Worker，请刷新后重试',
+        }
+      }
+      const verified = await verifyPendingApproval(dispatchId, input.approvalId)
+      if (verified !== 'ok') {
+        return {
+          ok: false,
+          status: 409,
+          error: 'approval_not_open',
+          message:
+            verified === 'incomplete'
+              ? '审批证据不完整或已截断，请前往 Orca 窗口处理'
+              : '该权限请求已失效或不属于该 Worker，请刷新后重试',
+        }
+      }
+      const client = getCli()
+      if (typeof client.orchestrationDeny !== 'function') {
+        return { ok: false, status: 502, error: 'deny_unavailable', message: '当前 Orca 版本不支持拒绝权限请求' }
+      }
+      try {
+        const result = await client.orchestrationDeny({
+          dispatchId,
+          promptId: input.approvalId,
+          reason: input.reason,
+        })
+        if (!result.ok) {
+          const safeError = sanitizeTranscriptText(result.error ?? '未知错误').text.trim() || '未知错误'
+          return {
+            ok: false,
+            status: 502,
+            error: 'deny_failed',
+            message: `拒绝权限请求失败：${safeError}`,
+          }
+        }
+        forgetApproval(dispatchId, input.approvalId)
+        return {
+          ok: true,
+          dispatchId,
+          approvalId: input.approvalId,
+          message: '已拒绝本次权限请求并带原因续跑，Worker 未停止',
+        }
+      } catch (error) {
+        const safeError = sanitizeTranscriptText(error instanceof Error ? error.message : String(error)).text.trim() || '未知错误'
+        return { ok: false, status: 502, error: 'deny_failed', message: `拒绝权限请求失败：${safeError}` }
+      }
+    } finally {
+      denyApprovalInFlight.delete(flightKey)
+    }
+  }
+
   /** The read-only mobile worker transcript service, backed by `orca orchestration worker-read`. */
   const workerTranscriptFor = async (
     dispatchId: string,
@@ -12661,6 +13455,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           break
         }
         totalChars += length
+        if (entry.approvalId) rememberApprovalMapping(id, entry.approvalId, 'worker-read')
         entries.push(entry)
       }
       const limitedEntries = entries.slice(0, safeLimit)
@@ -12772,6 +13567,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     getAvatar: (input) => invoke('taskflow.getAvatar', input),
     getAvatarBytes: (input) => avatarBytesFor(input.botId, input.ifNoneMatch, input.fingerprint),
     getWorkerTranscript: (input) => workerTranscriptFor(input.dispatchId, input.limit),
+    getWorkerApproval: async (input) => {
+      const result = await getWorkerApprovalService(input.dispatchId)
+      if (!result.ok) {
+        throw new MobileHttpError(
+          result.status ?? 404,
+          result.error ?? 'worker_not_found',
+          result.message ?? '找不到该 Worker 或当前看板无权查看',
+        )
+      }
+      return result
+    },
+    denyWorkerApproval: async (input) => {
+      const body =
+        input.body && typeof input.body === 'object' && !Array.isArray(input.body)
+          ? (input.body as Record<string, unknown>)
+          : {}
+      const result = await denyWorkerApprovalService({
+        ...body,
+        ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
+      })
+      if (!result.ok) {
+        throw new MobileHttpError(
+          result.status ?? 502,
+          result.error ?? 'deny_failed',
+          result.message ?? '拒绝权限请求失败',
+        )
+      }
+      return result
+    },
     getNeedsYouContext: (input) => getNeedsYouContextService(input),
     getChatMessages: (input) => mobileGetChatMessages(input),
     sendChatMessage: (input) => mobileSendChatMessage(input),
@@ -12993,6 +13817,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   handle('taskflow.answerNeedsYou', (async (input: AnswerNeedsYouRequest) => answerNeedsYouDesktop(input)))
   handle('taskflow.answerNeedsYouBatch', (async (input: AnswerNeedsYouBatchRequest) =>
     answerNeedsYouBatchDesktop(input)))
+  // 权限请求：按需读取 approvalId（只存内存 / 不落盘、不进 Snapshot）与显式拒绝。
+  handle('taskflow.getWorkerApproval', (async (input: { dispatchId?: unknown } | undefined) =>
+    getWorkerApprovalService(input?.dispatchId)))
+  handle('taskflow.denyWorkerApproval', (async (input: unknown) => denyWorkerApprovalService(input)))
 
   // --- Worker 集中路由：五个桌面回环 RPC（仅桌面面板可达；手机 HTTP 无对应写路由） ---
   handle('taskflow.getWorkerRoutes', (async () => workerRoutesGateway.getWorkerRoutes()))

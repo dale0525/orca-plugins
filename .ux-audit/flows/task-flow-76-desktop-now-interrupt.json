@@ -1,0 +1,24 @@
+{
+  "name": "task-flow-76-desktop-now-interrupt",
+  "description": "v0.16.0 T4 #76 桌面 1440px 暗色「立即插队」拍板开关验收：打开 needs_confirm 待确认卡抽屉，「立即插队」默认关闭且带简短说明（不等待当前回合结束，立刻插入发送）；勾选后选择预设选项并确认提交，期望发送透传 now 并复位开关、抽屉推进。当前在预览 scenario=now-interrupt（通用 needs-you 上下文桩）提交会报「待确认项状态不一致，请刷新列表后重试。」，本剧本复现该 P1。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开桌面暗色 now-interrupt（1440px）", "action": "goto", "url": "{{baseUrl}}/src/editor/index.html?theme=dark&scenario=now-interrupt&width=1440", "expect": { "visible": ".tf-column" } },
+    { "name": "等待看板渲染", "action": "wait", "ms": 400 },
+    { "name": "打开 needs_confirm 待确认卡抽屉", "action": "click", "target": "重构多工作树并发清理策略" },
+    { "name": "等待抽屉展开", "action": "wait", "ms": 500, "screenshot": "viewport" },
+    { "name": "抽屉可见且含立即插队开关及简短说明", "action": "assert", "expect": { "visible": ".tf-ny-drawer" } },
+    { "name": "立即插队说明文案可见", "action": "assert", "expect": { "text": "不等待当前回合结束，立刻插入发送" } },
+    { "name": "勾选立即插队", "action": "click", "target": "[data-ny-now=\"1\"]" },
+    { "name": "等待勾选生效", "action": "wait", "ms": 200 },
+    { "name": "选择预设选项", "action": "click", "target": "仅 T0 契约" },
+    { "name": "等待选择生效", "action": "wait", "ms": 200 },
+    { "name": "确认提交", "action": "click", "target": "[data-ny=\"submit\"]" },
+    { "name": "等待回执", "action": "wait", "ms": 900, "screenshot": "viewport" },
+    { "name": "发送成功并同步推进（勾选 now 透传、开关复位）", "action": "assert", "expect": { "text": "已确认同步" } },
+    { "name": "提交过程无 console 报错", "action": "assert", "probe": ["console"] }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "task-flow-76-mobile-choices-dark-contrast",
+  "description": "v0.16.0 T4 #76 手机 390px 暗色可读性门禁：顶部巡检入口计数徽标（span.wd-entry__badge，10px 计数文本）对比度 2.77:1 < 4.5:1，探针报 P1 对比度不足，本剧本固化复现。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开手机暗色 choices-conflict", "action": "goto", "url": "{{baseUrl}}/mobile/?theme=dark&scenario=choices-conflict", "expect": { "visible": "#board-scroll" }, "screenshot": "viewport" },
+    { "name": "等待看板渲染", "action": "wait", "ms": 500 },
+    { "name": "暗色巡检入口计数徽标对比度须 >= 4.5:1（当前 2.77）", "action": "assert", "probe": ["contrast"] }
+  ]
+}

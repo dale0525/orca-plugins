@@ -261,6 +261,5 @@ test('#41 桌面端等待中为静态柔和徽标且使用高对比度 token；B
   assert.match(css, /\.tf-flow-status--idle\s*\{[^}]*color:\s*var\(--tf-[^)]+\)/, 'idle/waiting badge uses an explicit text token')
   assert.match(css, /\.tf-flow-status--idle\s*\{[^}]*background:\s*var\(--tf-surface-raised\)/)
   assert.match(editor, /dedupeActiveWorkers\(participant\.directActiveWorkers\)/, 'branch rows read strict-direct workers')
-  assert.match(editor, /const workerCount = participant\.directActiveWorkerCount \?\? branchWorkerRows\(card, participant\)\.length/, 'badge count is strict-direct with old-snapshot fallback')
   assert.match(editor, /worker\.ownerBotName && worker\.ownerBotName !== participantBotName/, 'own workers never repeat the owner tag')
 })

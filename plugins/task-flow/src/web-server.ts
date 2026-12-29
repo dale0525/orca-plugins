@@ -63,6 +63,8 @@ export type MobileWebHandlers = {
   getAvatar?(input: { botId: string }): unknown
   getAvatarBytes?(input: { botId: string; ifNoneMatch: string | null; fingerprint?: string | null }): MobileRawResponse
   getWorkerTranscript?(input: { dispatchId: string; limit: number }): unknown
+  getWorkerApproval?(input: { dispatchId: string }): unknown
+  denyWorkerApproval?(input: { dispatchId?: string; body: unknown }): unknown
   getNeedsYouContext?(input: {
     chatId: string
     source?: 'orchestrator' | 'downstream'
@@ -71,7 +73,7 @@ export type MobileWebHandlers = {
     itemNumber?: number
   }): unknown
   getChatMessages?(input: { chatId: string; limit: number }): unknown
-  sendChatMessage?(input: { chatId: string; text: unknown; clientRequestId?: unknown }): unknown
+  sendChatMessage?(input: { chatId: string; text: unknown; clientRequestId?: unknown; now?: unknown }): unknown
   getChatDecision?(input: { chatId: string }): unknown
   answerChatDecision?(input: { chatId: string; body: unknown }): unknown
   createTodo?(body: unknown): unknown
@@ -490,6 +492,46 @@ function buildRoute(
     }
   }
 
+  // `/api/worker/:dispatchId/approval` — on-demand read-only permission-request lookup (in memory).
+  if (
+    segments.length === 4 &&
+    segments[0] === 'api' &&
+    segments[1] === 'worker' &&
+    segments[3] === 'approval' &&
+    get === 'GET'
+  ) {
+    return {
+      label: 'GET /api/worker/:dispatchId/approval',
+      write: false,
+      run: () => requireHandler(handlers, 'getWorkerApproval')({ dispatchId: segments[2]! }),
+    }
+  }
+  // `/api/worker/:dispatchId/deny` — reject one explicit permission request with a reason.
+  if (
+    segments.length === 4 &&
+    segments[0] === 'api' &&
+    segments[1] === 'worker' &&
+    segments[3] === 'deny' &&
+    method === 'POST'
+  ) {
+    return {
+      label: 'POST /api/worker/:dispatchId/deny',
+      write: true,
+      run: (body) =>
+        requireHandler(handlers, 'denyWorkerApproval')({
+          dispatchId: segments[2]!,
+          body,
+        }),
+    }
+  }
+  if (segments.length === 3 && segments[0] === 'api' && segments[1] === 'approval' && segments[2] === 'deny' && method === 'POST') {
+    return {
+      label: 'POST /api/approval/deny',
+      write: true,
+      run: (body) => requireHandler(handlers, 'denyWorkerApproval')({ body }),
+    }
+  }
+
   // `/api/chat/:chatId/{messages,send,decision}`
   if (segments.length === 4 && segments[0] === 'api' && segments[1] === 'chat') {
     const chatId = segments[2]!
@@ -511,6 +553,7 @@ function buildRoute(
             chatId,
             text: record.text,
             ...(record.clientRequestId !== undefined ? { clientRequestId: record.clientRequestId } : {}),
+            ...(Object.prototype.hasOwnProperty.call(record, 'now') ? { now: record.now } : {}),
           })
         },
       }

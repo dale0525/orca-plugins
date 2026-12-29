@@ -526,46 +526,78 @@ function activeParticipants(participants) {
 
 function participantDirectWorkers(card, participant) {
   if (!participant) return []
-  if (Array.isArray(participant.directActiveWorkers)) return participant.directActiveWorkers
-  if (typeof participant.directActiveWorkerCount === 'number') {
-    if (participant.directActiveWorkerCount <= 0) return []
+  const hasDirectArray = Array.isArray(participant.directActiveWorkers)
+  const hasDirectCount = typeof participant.directActiveWorkerCount === 'number'
+  const merged = []
+  const byId = new Map()
+  const add = (worker, preferEmbedded) => {
+    if (!worker) return
+    const dispatchId = String(worker.dispatchId || '').trim().replace(/^worker:/, '')
+    if (!dispatchId) return
+    const rawState = String(worker.state || '').trim().toLowerCase()
+    const state = rawState === 'blocked' ? 'blocked' : rawState === 'waiting' ? 'waiting' : 'working'
+    const existing = byId.get(dispatchId)
+    if (!existing) {
+      const entry = {
+        ...worker,
+        dispatchId,
+        title: worker.title || dispatchId,
+        state,
+        elapsedMs: Number.isFinite(worker.elapsedMs) ? worker.elapsedMs : 0,
+      }
+      byId.set(dispatchId, entry)
+      merged.push(entry)
+      return
+    }
+    const existingWaiting = existing.state === 'waiting' || existing.state === 'blocked'
+    const nextWaiting = state === 'waiting' || state === 'blocked'
+    if ((preferEmbedded && !existingWaiting && nextWaiting) || (state === 'blocked' && existing.state !== 'blocked')) {
+      existing.state = state
+      if (!existing.title || existing.title === dispatchId) existing.title = worker.title || dispatchId
+    }
+  }
+  if (hasDirectArray) {
+    for (const worker of participant.directActiveWorkers) add(worker, false)
   }
   const embedded = card && Array.isArray(card.embeddedNodes) ? card.embeddedNodes : []
-  const fromEmbedded = embedded
-    .filter(
-      (entry) =>
-        entry &&
-        entry.kind === 'worker' &&
-        entry.parentNodeId === `session:${participant.chatId}` &&
-        (entry.status === 'working' || entry.status === 'waiting' || entry.status === 'blocked'),
-    )
-    .map((entry) => {
-      const dispatchId = String(entry.nodeId || '').replace(/^worker:/, '')
-      return {
+  for (const entry of embedded) {
+    if (
+      !entry ||
+      entry.kind !== 'worker' ||
+      entry.parentNodeId !== `session:${participant.chatId}` ||
+      (entry.status !== 'working' && entry.status !== 'waiting' && entry.status !== 'blocked')
+    ) {
+      continue
+    }
+    // An explicitly empty direct projection does not resurrect stale embedded working nodes, but
+    // embedded waiting/blocked workers are always merged so permission entry points never vanish.
+    const explicitEmptyDirect =
+      (hasDirectArray && participant.directActiveWorkers.length === 0) ||
+      (hasDirectCount && participant.directActiveWorkerCount <= 0)
+    if (explicitEmptyDirect && entry.status === 'working') continue
+    const dispatchId = String(entry.nodeId || '').replace(/^worker:/, '')
+    add(
+      {
         dispatchId,
         title: entry.title || entry.botName || dispatchId,
-        state:
-          entry.status === 'blocked'
-            ? 'blocked'
-            : entry.status === 'waiting'
-              ? 'waiting'
-              : 'working',
+        state: entry.status,
         elapsedMs: entry.startedAt && entry.startedAt > 0 ? Math.max(0, Date.now() - entry.startedAt) : 0,
         agent: entry.agent || entry.botName || '',
         focusTarget: entry.focusTarget || { kind: 'worker' },
-      }
-    })
-  if (fromEmbedded.length > 0) return fromEmbedded
-  const active = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
-  if (active.length === 0) return []
-  return active.filter((worker) => worker && worker.ownerBotName && worker.ownerBotName === participant.botName)
+      },
+      true,
+    )
+  }
+  if (merged.length > 0) return merged
+  if (!hasDirectArray && !hasDirectCount) {
+    const active = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
+    return active.filter((worker) => worker && worker.ownerBotName && worker.ownerBotName === participant.botName)
+  }
+  return []
 }
 
 function participantDirectWorkerCount(card, participant) {
   if (!participant) return 0
-  if (typeof participant.directActiveWorkerCount === 'number' && Number.isFinite(participant.directActiveWorkerCount)) {
-    return participant.directActiveWorkerCount
-  }
   return participantDirectWorkers(card, participant).length
 }
 
@@ -1300,6 +1332,68 @@ function isNeedsReviewState(card, decision) {
   if (dec.loaded && !dec.error) return decisionFormsModel(dec.data).length > 0
   if (dec.error) return card.lane === 'needs_confirm' || decisionFormsModel(dec.data).length > 0
   return card.lane === 'needs_confirm'
+}
+
+function workerApprovalIdModel(worker) {
+  if (!worker) return null
+  const data = worker.data
+  const state = data && data.status && data.status.state
+  if (state !== 'waiting' && state !== 'blocked') return null
+  const approval = worker.approval
+  if (!approval || approval.loaded !== true || approval.loading === true) return null
+  const approvalId = typeof approval.approvalId === 'string' ? approval.approvalId.trim() : ''
+  return approvalId || null
+}
+
+function workerApprovalNeedsFetchModel(worker, force) {
+  if (!worker) return false
+  const data = worker.data
+  const state = data && data.status && data.status.state
+  if (state !== 'waiting' && state !== 'blocked') return false
+  const approval = worker.approval
+  if (force) return true
+  if (approval && approval.loading === true) return false
+  if (!approval || approval.loaded !== true) return true
+  return approval.state !== state
+}
+
+function choicesConflictNoticeModel(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.bots)) return ''
+  const bots = snapshot.bots.filter((bot) => bot && typeof bot === 'object')
+  const hasChoices = bots.some((bot) => bot.choices && typeof bot.choices === 'object')
+  if (!hasChoices) return ''
+  const selector = String((snapshot.settings && snapshot.settings.orchestratorBot) || '').trim()
+  // ID-before-name match, matching graph-builder's resolveBot precedence (exact id, exact name,
+  // case-insensitive name); IDs never match case-insensitively.
+  const lowered = selector.toLowerCase()
+  const orchestrator =
+    bots.find((bot) => String(bot.id || '') === selector) ||
+    bots.find((bot) => String(bot.name || '') === selector) ||
+    bots.find((bot) => String(bot.name || '').toLowerCase() === lowered) ||
+    null
+  const orchestratorSelf = Boolean(
+    orchestrator && orchestrator.choices && orchestrator.choices.codeWork === 'self',
+  )
+  const chatQuestionBots = bots.filter(
+    (bot) =>
+      bot !== orchestrator &&
+      bot.choices &&
+      typeof bot.choices === 'object' &&
+      bot.choices.questions === 'chat',
+  )
+  if (!orchestratorSelf && chatQuestionBots.length === 0) return ''
+  const names = chatQuestionBots
+    .map((bot) => String(bot.name || bot.id || '').trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join('、')
+  const warning =
+    orchestratorSelf && chatQuestionBots.length > 0
+      ? `编排 Bot 倾向于自己写代码，而下游 Bot${names ? `（${names}）` : ''}会把问题发在对话里`
+      : orchestratorSelf
+        ? '编排 Bot 倾向于自己写代码'
+        : `下游 Bot${names ? `（${names}）` : ''}会把问题发在对话里`
+  return `当前配置下${warning}，待确认内容可能不会汇总到这里的看板；可到电脑端设置里按需调整。`
 }
 
 /* ------------------------------------------------------------------ end pure helpers */
@@ -2082,10 +2176,12 @@ function renderBoard() {
   }).join('')
   const laneCards = cards.filter((card) => card.lane === state.lane)
   const listHtml = laneCards.length > 0 ? laneCards.map(renderBoardCard).join('') : renderBoardEmpty(state.lane, cards.length > 0)
+  const choicesNotice = choicesConflictNoticeModel(state.snapshot)
   root.innerHTML = `
     <nav class="lane-tabs-wrap" aria-label="泳道切换">
       <div class="lane-tabs" role="tablist">${tabs}</div>
     </nav>
+    ${choicesNotice ? `<div class="board-soft-notice" role="status">${icon('info', 14)}<span>${esc(choicesNotice)}</span></div>` : ''}
     <div class="board-scroll tf-scroll" id="board-scroll">
       <div class="board-list">${listHtml}</div>
     </div>
@@ -2136,6 +2232,7 @@ function createDecisionSession(chatId) {
       refreshingRequestSeq: 0,
       settledKeys: {},
       draftKeys: new Set(),
+      now: false,
     },
     needsContext: {
       sourceOpenKey: null,
@@ -2205,6 +2302,7 @@ function createDetailState(card) {
     chatId: card.orchestratorChatId || '',
     downstreamOpen: true,
     followupText: '',
+    followupNow: false,
     sending: false,
     messages: { loading: false, loaded: false, error: null, data: null },
     messagesSeq: 0,
@@ -2595,7 +2693,15 @@ function messageEntriesHtml(messages, options = {}) {
         </div></div>`
       }
       if (entry.kind === 'approval' || entry.kind === 'question') {
-        return `<div class="chat-row is-assistant"><div class="chat-bubble is-notice">${icon('warning', 14)}<span>${esc(entry.text || '')}${entry.pending ? '（待处理）' : ''}</span></div></div>`
+        const approvalId =
+          entry.kind === 'approval' && typeof entry.approvalId === 'string' ? entry.approvalId.trim() : ''
+        const denyAction =
+          entry.kind === 'approval' && entry.pending !== false && approvalId
+            ? `<button class="btn danger chat-approval-deny" type="button" data-action="deny-approval" data-approval-id="${esc(approvalId)}" data-write="1">拒绝并说明原因</button>`
+            : entry.kind === 'approval' && entry.pending !== false
+              ? `<span class="chat-approval-guidance">前往 Orca 窗口处理</span>`
+              : ''
+        return `<div class="chat-row is-assistant"><div class="chat-bubble is-notice">${icon('warning', 14)}<span>${esc(entry.text || '')}${entry.pending ? '（待处理）' : ''}</span>${denyAction}</div></div>`
       }
       return ''
     })
@@ -2760,8 +2866,10 @@ function renderFooter() {
       footer.dataset.signature = signature
       footer.innerHTML = `<div class="decision-footer">
         <p class="decision-footer__hint">可仅提交已填项，其余保留待确认</p>
+        <label class="followup-now decision-now"><input type="checkbox" id="decision-now" data-role="decision-now"${dec && dec.now ? ' checked' : ''}><span class="followup-now__text">立即插队<span class="followup-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
         <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1"${footerState.disabled ? ' disabled' : ''}>${esc(footerState.label)}</button>
       </div>`
+      updateFooterState()
       return
     }
     if (decisionScroller) decisionScroller.classList.remove('has-decision')
@@ -2782,6 +2890,7 @@ function renderFooter() {
     footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
       <input class="followup-input" id="followup-input" type="text" placeholder="给编排助手发追问或指令…" value="${esc(state.detail.followupText || '')}" aria-label="给编排助手发追问或指令">
       <button class="followup-send" type="submit" data-write="1">发送</button>
+      <label class="followup-now"><input type="checkbox" id="followup-now" data-role="followup-now"${state.detail.followupNow ? ' checked' : ''}><span class="followup-now__text">立即插队<span class="followup-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
     </form>`
     updateFooterState()
     return
@@ -2798,6 +2907,7 @@ function renderFooter() {
     footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
       <input class="followup-input" id="followup-input" type="text" placeholder="给 ${esc(chat.botName || '下游 Bot')} 发追问…" value="${esc(chat.followupText || '')}" aria-label="给 ${esc(chat.botName || '下游 Bot')} 发追问">
       <button class="followup-send" type="submit" data-write="1">发送</button>
+      <label class="followup-now"><input type="checkbox" id="followup-now" data-role="followup-now"${chat.followupNow ? ' checked' : ''}><span class="followup-now__text">立即插队<span class="followup-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
     </form>`
     updateFooterState()
     return
@@ -2822,7 +2932,20 @@ function renderFooter() {
   footer.dataset.signature = ''
 }
 
+function syncNowCheckboxes() {
+  const followNow = document.getElementById('followup-now')
+  if (followNow instanceof HTMLInputElement) {
+    const holder = state.view === 'chat' ? state.chat : state.view === 'detail' ? state.detail : null
+    if (holder) followNow.checked = Boolean(holder.followupNow)
+  }
+  const decisionNow = document.getElementById('decision-now')
+  if (decisionNow instanceof HTMLInputElement && state.detail && state.detail.decision) {
+    decisionNow.checked = Boolean(state.detail.decision.now)
+  }
+}
+
 function updateFooterState() {
+  syncNowCheckboxes()
   const form = document.getElementById('followup-form')
   if (!form) return
   const input = document.getElementById('followup-input')
@@ -2968,9 +3091,20 @@ function renderWorkerView() {
           : ''
     bodyHtml = `<div class="worker-timeline">${workerEntriesHtml(worker)}</div>${more}`
   }
+  const approvalId = workerApprovalIdModel(worker)
+  const workerState = worker.data && worker.data.status && worker.data.status.state
+  const approvalLoading = Boolean(worker.approval && worker.approval.loading)
+  const approvalAction = approvalId
+    ? `<button class="btn danger worker-deny" type="button" data-action="worker-deny" data-approval-id="${esc(approvalId)}" data-dispatch-id="${esc(worker.dispatchId)}" data-worker-title="${esc(worker.title || worker.data.title || '')}" data-write="1">拒绝并说明原因</button>`
+    : approvalLoading
+      ? `<span class="worker-guidance">正在检查权限请求…</span>`
+      : workerState === 'waiting' || workerState === 'blocked'
+        ? `<span class="worker-guidance">前往 Orca 窗口处理</span>`
+        : ''
   root.innerHTML = `<div class="worker-page tf-scroll" id="worker-scroll">
     ${switcher}
     <div class="worker-banner">${icon('lock', 14)}<span>Worker 实时进展（只读）</span><span class="worker-banner__meta">${esc(workerStatusText(worker) || '等待同步')}</span></div>
+    ${approvalAction ? `<div class="worker-approval">${approvalAction}</div>` : ''}
     ${bodyHtml}
   </div>`
   hydrateAvatarImages(root)
@@ -3164,6 +3298,9 @@ function renderModal() {
     return
   }
   if (modal.type === 'confirm') {
+    const isDeny = modal.variant === 'deny'
+    const confirmDisabled =
+      modal.busy || state.disconnected || (isDeny && String(modal.reason || '').trim().length === 0)
     root.innerHTML = `<div class="modal-backdrop" data-role="modal-backdrop">
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div class="modal-head">
@@ -3171,12 +3308,17 @@ function renderModal() {
           <button class="icon-btn" type="button" data-action="modal-close" aria-label="关闭"${modal.busy ? ' disabled' : ''}>${icon('close', 18)}</button>
         </div>
         <div class="modal-body">
-          <p class="modal-lede">${esc(modal.message || '')}</p>
+          <p class="modal-lede">${esc(isDeny ? '仅本次拒绝并带原因续跑，不会停止 Worker' : modal.message || '')}</p>
+          ${
+            isDeny
+              ? `<label class="field"><span class="field-label">拒绝原因（必填）</span><textarea class="field-input field-textarea" id="deny-reason-input" data-modal-field="reason" rows="3" placeholder="说明为什么只拒绝本次权限请求…"${modal.busy ? ' disabled' : ''}>${esc(modal.reason || '')}</textarea></label>`
+              : ''
+          }
           ${modal.error ? `<div class="form-error" role="alert">${icon('warning', 14)}<span>${esc(modal.error)}</span></div>` : ''}
         </div>
         <div class="modal-foot">
           <button class="btn secondary" type="button" data-action="modal-close"${modal.busy ? ' disabled' : ''}>取消</button>
-          <button class="btn ${modal.danger ? 'danger' : 'primary'}" type="button" data-action="confirm-ok" data-write="1"${modal.busy || state.disconnected ? ' disabled' : ''}>${modal.busy ? '处理中…' : esc(modal.confirmLabel || '确认')}</button>
+          <button class="btn ${modal.danger ? 'danger' : 'primary'}" type="button" data-action="confirm-ok" data-write="1"${confirmDisabled ? ' disabled' : ''}>${modal.busy ? '处理中…' : esc(modal.confirmLabel || '确认')}</button>
         </div>
       </div>
     </div>`
@@ -3291,6 +3433,8 @@ function showDetail(cardId, { push = false, initial = false } = {}) {
   state.view = 'detail'
   state.openCardId = cardId
   state.detail = createDetailState(card)
+  state.detail.followupNow = false
+  if (state.detail.decision) state.detail.decision.now = false
   state.chat = null
   state.worker = null
   state.detailPushed = !initial
@@ -3341,6 +3485,7 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
     closed: Boolean(closed),
     from: fromView,
     followupText: '',
+    followupNow: false,
     sending: false,
     messages: { loading: false, loaded: false, error: null, data: null },
     messagesSeq: 0,
@@ -3379,11 +3524,12 @@ function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', t
     error: null,
     data: null,
     seq: 0,
+    approval: { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: 0 },
   }
   renderApp()
   if (push) updateUrl({ push: true })
   else updateUrl({ push: false })
-  void loadWorkerTranscript()
+  void loadWorkerTranscript({ forceApproval: true })
 }
 
 function goBack() {
@@ -3645,12 +3791,13 @@ async function sendChatFollowup() {
   try {
     await api(`/api/chat/${encodeURIComponent(chat.chatId)}/send`, {
       method: 'POST',
-      body: { text, clientRequestId },
+      body: { text, clientRequestId, ...(chat.followupNow ? { now: true } : {}) },
       timeout: 20000,
     })
     noteSuccess()
     chat.sending = false
     chat.followupText = ''
+    chat.followupNow = false
     const input = document.getElementById('followup-input')
     if (input) input.value = ''
     updateFooterState()
@@ -3678,7 +3825,40 @@ async function sendChatFollowup() {
   }
 }
 
-async function loadWorkerTranscript({ more = false } = {}) {
+async function loadWorkerApproval(worker) {
+  if (!worker) return
+  const seq = ++worker.approval.seq
+  worker.approval.approvalId = null
+  worker.approval.loading = true
+  worker.approval.error = null
+  renderWorkerView()
+  try {
+    const data = await api(`/api/worker/${encodeURIComponent(worker.dispatchId)}/approval`, { timeout: 10000 })
+    if (state.view !== 'worker' || state.worker !== worker || seq !== worker.approval.seq) return
+    const stateNow = worker.data && worker.data.status && worker.data.status.state
+    if (stateNow !== 'waiting' && stateNow !== 'blocked') {
+      worker.approval = { approvalId: null, loading: false, loaded: true, error: null, state: stateNow || null, seq }
+      renderWorkerView()
+      return
+    }
+    const approvalId =
+      data && data.ok && typeof data.approvalId === 'string' && data.approvalId.trim()
+        ? data.approvalId.trim()
+        : null
+    worker.approval = { approvalId, loading: false, loaded: true, error: null, state: stateNow, seq }
+    renderWorkerView()
+  } catch (error) {
+    if (state.view !== 'worker' || state.worker !== worker || seq !== worker.approval.seq) return
+    worker.approval.approvalId = null
+    worker.approval.loading = false
+    worker.approval.loaded = true
+    worker.approval.error = error.message
+    renderWorkerView()
+    if (error.status === 0) noteFailure()
+  }
+}
+
+async function loadWorkerTranscript({ more = false, forceApproval = false } = {}) {
   if (state.view !== 'worker' || !state.worker) return
   const worker = state.worker
   if (more) worker.limit = Math.min(100, Number(worker.limit || 20) + 20)
@@ -3699,6 +3879,13 @@ async function loadWorkerTranscript({ more = false } = {}) {
     if (data && data.title && (!worker.title || worker.title === 'Worker 进展')) worker.title = data.title
     if (data && data.ownerBotName && !worker.ownerBotName) worker.ownerBotName = data.ownerBotName
     if (data && data.ownerChatId && !worker.ownerChatId) worker.ownerChatId = data.ownerChatId
+    const stateNow = data && data.status && data.status.state
+    if (stateNow !== 'waiting' && stateNow !== 'blocked') {
+      worker.approval.seq += 1
+      worker.approval = { approvalId: null, loading: false, loaded: true, error: null, state: stateNow || null, seq: worker.approval.seq }
+    } else if (workerApprovalNeedsFetchModel(worker, forceApproval)) {
+      void loadWorkerApproval(worker)
+    }
     renderWorkerView()
     renderHeader()
     renderFooter()
@@ -3811,12 +3998,13 @@ async function sendFollowup() {
   try {
     await api(`/api/chat/${encodeURIComponent(detail.chatId)}/send`, {
       method: 'POST',
-      body: { text, clientRequestId },
+      body: { text, clientRequestId, ...(detail.followupNow ? { now: true } : {}) },
       timeout: 20000,
     })
     noteSuccess()
     detail.sending = false
     detail.followupText = ''
+    detail.followupNow = false
     const input = document.getElementById('followup-input')
     if (input) input.value = ''
     updateFooterState()
@@ -3966,7 +4154,7 @@ async function submitDecision(target = {}) {
   try {
     const answer = await api(`/api/chat/${encodeURIComponent(chatId)}/decision`, {
       method: 'POST',
-      body: { entries: plan.entries, clientRequestId: resolved.clientRequestId },
+      body: { entries: plan.entries, clientRequestId: resolved.clientRequestId, ...(dec.now ? { now: true } : {}) },
       timeout: 20000,
     })
     if (answer && answer.ok === false) {
@@ -3982,6 +4170,8 @@ async function submitDecision(target = {}) {
     if (!sessionMatches()) return
     dec.submitting = false
     dec.activeSubmit = null
+    dec.now = false
+    updateFooterState()
     const sentAt = Date.now()
     const formByKey = new Map(forms.map((form) => [form.key, form]))
     const entryByKey = new Map(plan.formKeys.map((key, index) => [key, plan.entries[index]]))
@@ -4425,6 +4615,56 @@ async function viewSourceQuote(formKey) {
 
 /* ------------------------------------------------------------------ actions: todos & cards */
 
+function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
+  if (!approvalId) return
+  state.modal = {
+    type: 'confirm',
+    variant: 'deny',
+    approvalId,
+    dispatchId,
+    reason: '',
+    title: title ? `拒绝权限请求 · ${title}` : '拒绝权限请求',
+    message: '仅本次拒绝并带原因续跑，不会停止 Worker',
+    confirmLabel: '确认拒绝',
+    danger: true,
+    busy: false,
+    error: null,
+    onConfirm: async () => {
+      const reason = String((state.modal && state.modal.reason) || '').trim()
+      if (!reason) throw new Error('请填写拒绝原因')
+      const endpoint = dispatchId
+        ? `/api/worker/${encodeURIComponent(dispatchId)}/deny`
+        : '/api/approval/deny'
+      const answer = await api(endpoint, {
+        method: 'POST',
+        body: { approvalId, ...(dispatchId ? { dispatchId } : {}), reason },
+        timeout: 20000,
+      })
+      if (answer && answer.ok === false) {
+        throw new Error(answer.message || answer.error || '拒绝权限请求失败')
+      }
+      if (state.view === 'worker' && state.worker && state.worker.dispatchId === dispatchId) {
+        const worker = state.worker
+        worker.approval.seq += 1
+        worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
+        renderWorkerView()
+        void loadWorkerTranscript({ forceApproval: true })
+      } else if (state.view === 'detail') {
+        void loadMessages({ autoScroll: false })
+        void loadDecision({ silent: true })
+      } else if (state.view === 'chat') {
+        void loadChatMessages({ autoScroll: false })
+      }
+      return { message: (answer && answer.message) || '已拒绝本次权限请求并带原因续跑，Worker 未停止' }
+    },
+  }
+  renderModal()
+  setTimeout(() => {
+    const input = document.getElementById('deny-reason-input')
+    if (input && typeof input.focus === 'function') input.focus()
+  }, 20)
+}
+
 function askDeleteTodo(card) {
   const todo = card.todo
   if (!todo) return
@@ -4561,6 +4801,11 @@ async function runConfirm() {
   if (!modal || modal.type !== 'confirm' || modal.busy) return
   if (state.disconnected) {
     showToast('与电脑 Orca 连接中断，正在重连…')
+    return
+  }
+  if (modal.variant === 'deny' && String(modal.reason || '').trim().length === 0) {
+    modal.error = '请填写拒绝原因'
+    renderModal()
     return
   }
   modal.busy = true
@@ -4908,10 +5153,10 @@ function handleClick(event) {
       goBack()
       return
     case 'worker-refresh':
-      void loadWorkerTranscript()
+      void loadWorkerTranscript({ forceApproval: true })
       return
     case 'worker-retry':
-      void loadWorkerTranscript()
+      void loadWorkerTranscript({ forceApproval: true })
       return
     case 'worker-more':
       void loadWorkerTranscript({ more: true })
@@ -5124,6 +5369,20 @@ function handleClick(event) {
     case 'confirm-ok':
       void runConfirm()
       return
+    case 'deny-approval':
+      openApprovalDenyModal({
+        approvalId: actionEl.dataset.approvalId || '',
+        dispatchId: actionEl.dataset.dispatchId || '',
+        title: actionEl.dataset.workerTitle || '',
+      })
+      return
+    case 'worker-deny':
+      openApprovalDenyModal({
+        approvalId: actionEl.dataset.approvalId || '',
+        dispatchId: actionEl.dataset.dispatchId || '',
+        title: actionEl.dataset.workerTitle || '',
+      })
+      return
     case 'todo-submit':
       void submitTodo()
       return
@@ -5147,10 +5406,28 @@ function handleClick(event) {
 function handleChange(event) {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
+  if (target instanceof HTMLInputElement && target.id === 'followup-now') {
+    const holder = state.view === 'chat' ? state.chat : state.view === 'detail' ? state.detail : null
+    if (holder) holder.followupNow = target.checked === true
+    return
+  }
+  if (target instanceof HTMLInputElement && target.id === 'decision-now') {
+    if (state.detail && state.detail.decision) state.detail.decision.now = target.checked === true
+    return
+  }
   if (target.dataset.modalField && state.modal && state.modal.type === 'todo') {
     const field = target.dataset.modalField
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
       state.modal[field] = target.value
+    }
+    return
+  }
+  if (target.dataset.modalField === 'reason' && state.modal && state.modal.type === 'confirm') {
+    const value = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target.value : ''
+    state.modal.reason = value
+    const button = document.querySelector('[data-action="confirm-ok"]')
+    if (button instanceof HTMLButtonElement) {
+      button.disabled = value.trim().length === 0 || Boolean(state.modal.busy) || state.disconnected
     }
   }
 }
@@ -5214,6 +5491,15 @@ function handleInput(event) {
     const field = target.dataset.modalField
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
       state.modal[field] = target.value
+    }
+    return
+  }
+  if (target.dataset.modalField === 'reason' && state.modal && state.modal.type === 'confirm') {
+    const value = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target.value : ''
+    state.modal.reason = value
+    const button = document.querySelector('[data-action="confirm-ok"]')
+    if (button instanceof HTMLButtonElement) {
+      button.disabled = value.trim().length === 0 || Boolean(state.modal.busy) || state.disconnected
     }
   }
 }

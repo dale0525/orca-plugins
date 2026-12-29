@@ -164,6 +164,745 @@ const expandedBranches = new Set<string>()
  */
 let localSelectedChatId: string | null = null
 
+/* ---------------------------------------------------------------- v0.16.0 dual-end enhancements */
+
+const VIEW_STATE_MAX_CHARS = 16384
+type RestoredViewState = {
+  query: string
+  repoFilterValue: string
+  collapseOld: boolean
+  scrollTop: Record<string, number>
+  selectedChatId: string | null
+}
+type ViewStateDocument = {
+  getViewState?: () => unknown
+  setViewState?: (state: unknown) => void
+}
+let restoredSelectedChatId: string | null = null
+let viewStateScrollTops: Record<string, number> = {}
+let lastSavedViewStateJson: string | null = null
+let viewStateRestorePending = false
+let viewStateRestoreBlocked = false
+let viewStateUserChangedSinceRestore = false
+let viewStateRestoreGeneration = 0
+let viewStateDirtyDuringRestore = false
+let viewStateTouched = {
+  query: false,
+  repoFilterValue: false,
+  collapseOld: false,
+  scrollTop: false,
+  selectedChatId: false,
+}
+let doneScrollRestorePending = false
+let doneScrollRestorePages = 0
+
+function viewStateDocument(): ViewStateDocument | null {
+  try {
+    if (!orca.document || typeof orca.document !== 'object') return null
+    return orca.document as unknown as ViewStateDocument
+  } catch {
+    return null
+  }
+}
+
+function currentSelectedChatId(): string | null {
+  return localSelectedChatId ?? restoredSelectedChatId ?? snapshot?.focus?.chatId ?? null
+}
+
+function sanitizeViewStateScroll(raw: unknown): Record<string, number> {
+  const result: Record<string, number> = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result
+  const record = raw as Record<string, unknown>
+  for (const lane of LANES) {
+    const value = Number(record[lane])
+    if (Number.isFinite(value) && value >= 0) result[lane] = Math.min(1_000_000, Math.round(value))
+  }
+  return result
+}
+
+function parseViewStateValue(raw: unknown): Partial<RestoredViewState> | null {
+  let value = raw
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      return null
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const result: Partial<RestoredViewState> = {}
+  if (typeof record.query === 'string') result.query = record.query.slice(0, 2000)
+  if (typeof record.repoFilterValue === 'string') result.repoFilterValue = record.repoFilterValue.slice(0, 200)
+  if (typeof record.collapseOld === 'boolean') result.collapseOld = record.collapseOld
+  if (record.scrollTop && typeof record.scrollTop === 'object' && !Array.isArray(record.scrollTop)) {
+    result.scrollTop = sanitizeViewStateScroll(record.scrollTop)
+  }
+  if (typeof record.selectedChatId === 'string') {
+    result.selectedChatId = record.selectedChatId.trim().slice(0, 256) || null
+  } else if (record.selectedChatId === null) {
+    result.selectedChatId = null
+  }
+  return result
+}
+
+function captureColumnScrollTops(): void {
+  const bodies = columns.querySelectorAll<HTMLElement>('[data-lane-body]')
+  bodies.forEach((body) => {
+    const lane = body.dataset.laneBody as LaneId | undefined
+    if (!lane || !LANES.includes(lane)) return
+    const top = Number(body.scrollTop)
+    if (Number.isFinite(top) && top >= 0) viewStateScrollTops[lane] = Math.min(1_000_000, Math.round(top))
+  })
+}
+
+function applyRestoredScrollTops(): void {
+  for (const lane of LANES) {
+    const top = viewStateScrollTops[lane]
+    if (!Number.isFinite(top)) continue
+    const body = columns.querySelector<HTMLElement>(`[data-lane-body="${lane}"]`)
+    if (!body) continue
+    if (body.scrollTop !== top) body.scrollTop = top
+    if (lane !== 'done' || top <= 0) continue
+    // Multi-page restore: the saved offset may exceed the first page's rendered height. Keep loading
+    // the next page until the saved offset fits (or the done list is exhausted), then reapply it.
+    const maxScroll = Math.max(0, Number(body.scrollHeight) - Number(body.clientHeight))
+    if (top <= maxScroll + 1) continue
+    if (!snapshot || doneScrollRestorePages >= 50) continue
+    const filteredDone = (snapshot.cards ?? []).filter((card) => card.lane === 'done').filter(matches)
+    const page = paginateDoneCards(filteredDone, doneVisibleLimit)
+    if (!page.hasMore) continue
+    if (doneScrollRestorePending) continue
+    doneScrollRestorePending = true
+    doneScrollRestorePages += 1
+    Promise.resolve().then(() => {
+      doneScrollRestorePending = false
+      if (columnsMode !== 'board' || draggingCardId !== null) return
+      const nextFiltered = (snapshot?.cards ?? []).filter((card) => card.lane === 'done').filter(matches)
+      const nextPage = paginateDoneCards(nextFiltered, doneVisibleLimit)
+      if (!nextPage.hasMore) return
+      doneVisibleLimit += DONE_PAGE_SIZE
+      renderBoardColumns()
+    })
+  }
+}
+
+function applyRestoredViewState(partial: Partial<RestoredViewState> | null): boolean {
+  if (!partial) return false
+  let applied = false
+  if (typeof partial.query === 'string' && !viewStateTouched.query) {
+    query = partial.query
+    searchInput.value = query
+    applied = true
+  }
+  if (typeof partial.repoFilterValue === 'string' && !viewStateTouched.repoFilterValue) {
+    repoFilterValue = partial.repoFilterValue || 'all'
+    repoFilter.value = repoFilterValue
+    applied = true
+  }
+  if (typeof partial.collapseOld === 'boolean' && !viewStateTouched.collapseOld) {
+    collapseOld = partial.collapseOld
+    collapseToggle.checked = collapseOld
+    applied = true
+  }
+  if (partial.scrollTop && !viewStateTouched.scrollTop) {
+    viewStateScrollTops = { ...partial.scrollTop }
+    applied = true
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(partial, 'selectedChatId') &&
+    !viewStateTouched.selectedChatId
+  ) {
+    restoredSelectedChatId = partial.selectedChatId ?? null
+    applied = true
+  }
+  return applied
+}
+
+function finishViewStateRestore(generation: number, applied: boolean, failed: boolean): void {
+  if (generation !== viewStateRestoreGeneration) return
+  viewStateRestorePending = false
+  if (failed) viewStateRestoreBlocked = true
+  const touchedAny = Object.values(viewStateTouched).some(Boolean)
+  const dirty = viewStateDirtyDuringRestore || touchedAny
+  viewStateTouched = {
+    query: false,
+    repoFilterValue: false,
+    collapseOld: false,
+    scrollTop: false,
+    selectedChatId: false,
+  }
+  viewStateDirtyDuringRestore = false
+  if (applied || dirty) {
+    // Repaint after an async restore so the restored controls, selected card and per-column scroll
+    // land in the live DOM even though load() already rendered the default view.
+    render()
+  }
+  if (dirty && !failed) saveViewState(true)
+  else if (dirty && failed) {
+    viewStateUserChangedSinceRestore = true
+    saveViewState(true)
+  }
+}
+
+function readViewStateOnLoad(): void {
+  const generation = ++viewStateRestoreGeneration
+  viewStateRestorePending = true
+  let rawValue: unknown
+  let isAsync = false
+  try {
+    const doc = viewStateDocument()
+    const host = orca.document
+    if (!doc || !host || typeof host !== 'object' || !('getViewState' in host)) {
+      finishViewStateRestore(generation, false, true)
+      return
+    }
+    const getter = (doc as { getViewState?: unknown }).getViewState
+    if (typeof getter !== 'function') {
+      finishViewStateRestore(generation, false, true)
+      return
+    }
+    rawValue = (getter as () => unknown).call(doc)
+    if (rawValue && (typeof rawValue === 'object' || typeof rawValue === 'function')) {
+      const then = (rawValue as { then?: unknown }).then
+      isAsync = typeof then === 'function'
+    }
+  } catch {
+    // A broken host getter must never block the board or spam the console.
+    finishViewStateRestore(generation, false, true)
+    return
+  }
+  if (!isAsync) {
+    const applied = applyRestoredViewState(parseViewStateValue(rawValue))
+    finishViewStateRestore(generation, applied, false)
+    return
+  }
+  let pending: Promise<unknown>
+  try {
+    pending = Promise.resolve(rawValue)
+  } catch {
+    finishViewStateRestore(generation, false, true)
+    return
+  }
+  void pending.then(
+    (value) => {
+      if (generation !== viewStateRestoreGeneration) return
+      const applied = applyRestoredViewState(parseViewStateValue(value))
+      finishViewStateRestore(generation, applied, false)
+    },
+    () => finishViewStateRestore(generation, false, true),
+  )
+}
+
+function serializeViewStatePayload(): string {
+  const scrollTop: Record<string, number> = {}
+  for (const lane of LANES) {
+    const value = viewStateScrollTops[lane]
+    if (Number.isFinite(value) && value >= 0) scrollTop[lane] = Math.min(1_000_000, Math.round(value))
+  }
+  const payload: RestoredViewState & { version: number } = {
+    version: 1,
+    query: String(query ?? '').slice(0, 2000),
+    repoFilterValue: String(repoFilterValue ?? 'all').slice(0, 200),
+    collapseOld: Boolean(collapseOld),
+    scrollTop,
+    selectedChatId: currentSelectedChatId(),
+  }
+  let json = JSON.stringify(payload)
+  if (json.length <= VIEW_STATE_MAX_CHARS) return json
+  // Priority truncation: drop scroll offsets first, then shorten text filters, then selected chat.
+  const scrollKeys = Object.keys(payload.scrollTop).reverse()
+  for (const key of scrollKeys) {
+    delete payload.scrollTop[key]
+    json = JSON.stringify(payload)
+    if (json.length <= VIEW_STATE_MAX_CHARS) return json
+  }
+  for (const field of ['query', 'repoFilterValue'] as const) {
+    let value = payload[field]
+    while (json.length > VIEW_STATE_MAX_CHARS && value.length > 0) {
+      const overflow = json.length - VIEW_STATE_MAX_CHARS
+      value = value.slice(0, Math.max(0, value.length - Math.max(1, overflow)))
+      payload[field] = value
+      json = JSON.stringify(payload)
+    }
+    if (json.length <= VIEW_STATE_MAX_CHARS) return json
+  }
+  if (payload.selectedChatId !== null) {
+    payload.selectedChatId = null
+    json = JSON.stringify(payload)
+  }
+  if (json.length > VIEW_STATE_MAX_CHARS) {
+    payload.query = ''
+    payload.repoFilterValue = 'all'
+    payload.scrollTop = {}
+    json = JSON.stringify(payload)
+  }
+  return json
+}
+
+function saveViewState(userInitiated = false): void {
+  if (userInitiated) {
+    viewStateUserChangedSinceRestore = true
+    if (viewStateRestorePending) {
+      viewStateDirtyDuringRestore = true
+      return
+    }
+  } else if (viewStateRestorePending) {
+    return
+  }
+  if (viewStateRestoreBlocked && !viewStateUserChangedSinceRestore) return
+  let doc: ViewStateDocument | null = null
+  let setter: ((state: unknown) => unknown) | null = null
+  try {
+    doc = viewStateDocument()
+    if (!doc || typeof doc.setViewState !== 'function') return
+    setter = doc.setViewState as (state: unknown) => unknown
+  } catch {
+    return
+  }
+  let json = ''
+  try {
+    json = serializeViewStatePayload()
+    if (json === lastSavedViewStateJson || json.length > VIEW_STATE_MAX_CHARS) return
+  } catch {
+    return
+  }
+  const previous = lastSavedViewStateJson
+  try {
+    const value = JSON.parse(json) as unknown
+    lastSavedViewStateJson = json
+    let result: unknown
+    try {
+      result = setter.call(doc, value)
+    } catch {
+      if (lastSavedViewStateJson === json) lastSavedViewStateJson = previous
+      return
+    }
+    if (result && (typeof result === 'object' || typeof result === 'function')) {
+      try {
+        const then = (result as { then?: unknown }).then
+        if (typeof then === 'function') {
+          void Promise.resolve(result).then(
+            () => undefined,
+            () => {
+              if (lastSavedViewStateJson === json) lastSavedViewStateJson = previous
+            },
+          )
+        }
+      } catch {
+        if (lastSavedViewStateJson === json) lastSavedViewStateJson = previous
+      }
+    }
+  } catch {
+    if (lastSavedViewStateJson === json) lastSavedViewStateJson = previous
+  }
+}
+
+function t4Escape(value: string): string {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function ensureT4Styles(): void {
+  if (document.getElementById('tf-t4-style')) return
+  const style = document.createElement('style')
+  style.id = 'tf-t4-style'
+  style.textContent = `
+    .tf-deny-btn { display:inline-flex; align-items:center; min-height:28px; padding:0 9px; border:1px solid var(--tf-danger-line); border-radius:var(--tf-r-xs); background:var(--tf-surface); color:var(--tf-danger); font-size:11px; line-height:14px; font-weight:600; cursor:pointer; }
+    .tf-deny-btn:hover:not(:disabled) { background:var(--tf-danger-soft); }
+    .tf-deny-btn:disabled { opacity:.6; cursor:default; }
+    .tf-worker-approval, .tf-worker-guidance { display:inline-block; margin-top:4px; color:var(--tf-text-secondary); font-size:11px; line-height:15px; overflow-wrap:anywhere; }
+    .tf-board-note__choice { flex:1 1 240px; min-width:0; padding:4px 8px; border:1px solid var(--tf-border); border-radius:var(--tf-r-xs); background:var(--tf-surface); color:var(--tf-text-secondary); font-size:12px; line-height:16px; overflow-wrap:anywhere; }
+    .tf-deny-backdrop { position:fixed; inset:0; z-index:120; display:flex; align-items:center; justify-content:center; padding:16px; background:rgba(0,0,0,.52); }
+    .tf-deny-dialog { width:min(440px,100%); max-height:90vh; overflow:auto; display:flex; flex-direction:column; gap:10px; padding:16px; border:1px solid var(--tf-border); border-radius:var(--tf-r-md); background:var(--tf-surface); color:var(--tf-text); box-shadow:0 12px 32px rgba(0,0,0,.32); }
+    .tf-deny-dialog h2 { margin:0; font-size:15px; line-height:20px; }
+    .tf-deny-note { margin:0; color:var(--tf-text); font-size:12px; line-height:18px; }
+    .tf-deny-meta { margin:0; color:var(--tf-text-secondary); font-size:12px; line-height:16px; overflow-wrap:anywhere; }
+    .tf-deny-field { display:flex; flex-direction:column; gap:5px; color:var(--tf-text); font-size:12px; line-height:16px; }
+    .tf-deny-reason { min-height:84px; padding:8px 10px; border:1px solid var(--tf-border); border-radius:var(--tf-r-sm); background:var(--tf-canvas); color:var(--tf-text); font:inherit; resize:vertical; }
+    .tf-deny-reason::placeholder { color:var(--tf-text-muted); }
+    .tf-deny-error { margin:0; padding:7px 9px; border:1px solid var(--tf-danger-line); border-radius:var(--tf-r-sm); background:var(--tf-danger-soft); color:var(--tf-danger); font-size:12px; line-height:16px; }
+    .tf-deny-actions { display:flex; justify-content:flex-end; gap:8px; }
+    .tf-deny-actions button { min-height:30px; padding:0 12px; border:1px solid var(--tf-border); border-radius:var(--tf-r-sm); background:var(--tf-surface); color:var(--tf-text); font-size:12px; font-weight:600; cursor:pointer; }
+    .tf-deny-actions .tf-deny-confirm { border-color:var(--tf-danger-line); background:var(--tf-danger-soft); color:var(--tf-danger); }
+    .tf-deny-actions button:disabled { opacity:.6; cursor:default; }
+    .tf-ny-approvals { display:flex; flex-direction:column; gap:6px; margin:8px 12px 0; padding:8px 10px; border:1px solid var(--tf-border); border-radius:var(--tf-r-sm); background:var(--tf-surface); color:var(--tf-text-secondary); font-size:12px; line-height:16px; }
+    .tf-ny-approval-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; }
+    .tf-ny-approval-row span { min-width:0; overflow-wrap:anywhere; }
+    .tf-ny-now { display:flex; align-items:center; gap:6px; min-height:44px; color:var(--tf-text); font-size:12px; line-height:16px; cursor:pointer; }
+    .tf-ny-now input { width:16px; height:16px; margin:0; accent-color:var(--tf-accent); }
+    .tf-ny-now__hint { margin-left:6px; color:var(--tf-text-secondary); font-weight:400; }
+  `
+  document.head.appendChild(style)
+}
+
+/* ---------------------------------------------------------------- choices conflict notice */
+
+function resolveOrchestratorBotForChoices(
+  bots: Snapshot['bots'],
+  selector: string,
+): Snapshot['bots'][number] | undefined {
+  const needle = selector.trim()
+  if (needle.length === 0) return undefined
+  // Same ID-before-name precedence as graph-builder's resolveBot (exact id, then exact name,
+  // then case-insensitive name); IDs never match case-insensitively.
+  const lowered = needle.toLowerCase()
+  return (
+    bots.find((bot) => String(bot.id ?? '') === needle) ??
+    bots.find((bot) => String(bot.name ?? '') === needle) ??
+    bots.find((bot) => String(bot.name ?? '').toLowerCase() === lowered)
+  )
+}
+
+function choicesConflictNotice(snap: Snapshot | null): string {
+  if (!snap || !Array.isArray(snap.bots)) return ''
+  const bots = snap.bots.filter((bot): bot is Snapshot['bots'][number] => Boolean(bot && typeof bot === 'object'))
+  const orchestrator = resolveOrchestratorBotForChoices(
+    bots,
+    String(snap.settings?.orchestratorBot ?? ''),
+  )
+  const orchestratorSelf =
+    Boolean(orchestrator?.choices && typeof orchestrator.choices === 'object') &&
+    orchestrator?.choices?.codeWork === 'self'
+  const chatQuestionBots = bots.filter(
+    (bot) =>
+      bot !== orchestrator &&
+      bot.choices &&
+      typeof bot.choices === 'object' &&
+      bot.choices.questions === 'chat',
+  )
+  if (!orchestratorSelf && chatQuestionBots.length === 0) return ''
+  const names = chatQuestionBots
+    .map((bot) => String(bot.name ?? bot.id ?? '').trim())
+    .filter((name) => name.length > 0)
+    .slice(0, 2)
+    .join('、')
+  const warning =
+    orchestratorSelf && chatQuestionBots.length > 0
+      ? `编排 Bot 倾向于自己写代码，而下游 Bot${names ? `（${names}）` : ''}会把问题发在对话里`
+      : orchestratorSelf
+        ? '编排 Bot 倾向于自己写代码'
+        : `下游 Bot${names ? `（${names}）` : ''}会把问题发在对话里`
+  return `当前配置下${warning}，待确认内容可能不会汇总到这里的看板；可到设置里按需调整。`
+}
+
+/* ---------------------------------------------------------------- on-demand approval deny */
+
+type DenyModalState = {
+  dispatchId: string
+  approvalId: string
+  title: string
+  reason: string
+  busy: boolean
+  error: string | null
+  trigger: HTMLElement | null
+  onDenied?: () => void
+}
+let denyModal: DenyModalState | null = null
+const denyModalRoot = document.createElement('div')
+denyModalRoot.id = 'deny-modal-root'
+document.body.appendChild(denyModalRoot)
+const WORKER_APPROVAL_CACHE_LIMIT = 200
+const WORKER_APPROVAL_TTL_MS = 10_000
+let workerApprovalRequestToken = 0
+const workerApprovals = new Map<
+  string,
+  { approvalId: string | null; loading: boolean; at: number; state: string; token: number; error?: string }
+>()
+const workerApprovalInFlight = new Map<string, { token: number; state: string }>()
+
+function trimWorkerApprovals(): void {
+  if (workerApprovals.size <= WORKER_APPROVAL_CACHE_LIMIT) return
+  for (const [dispatchId, entry] of [...workerApprovals]) {
+    if (workerApprovals.size <= WORKER_APPROVAL_CACHE_LIMIT) break
+    if (entry.loading) continue
+    workerApprovals.delete(dispatchId)
+  }
+}
+
+function currentWorkerState(dispatchId: string): string | null {
+  for (const card of snapshot?.cards ?? []) {
+    for (const participant of card.participants ?? []) {
+      for (const worker of [...(participant.directActiveWorkers ?? []), ...(participant.activeWorkers ?? [])]) {
+        if (stripWorkerPrefix(String(worker?.dispatchId ?? '')) !== dispatchId) continue
+        return String(worker?.state ?? '').trim().toLowerCase()
+      }
+    }
+    for (const entry of card.embeddedNodes ?? []) {
+      if (entry.kind !== 'worker' || stripWorkerPrefix(String(entry.nodeId ?? '')) !== dispatchId) continue
+      return String(entry.status ?? '').trim().toLowerCase()
+    }
+  }
+  return null
+}
+
+function pruneWorkerApprovalCache(snap: Snapshot): void {
+  for (const [dispatchId, entry] of [...workerApprovals]) {
+    const live = currentWorkerStateForSnapshot(snap, dispatchId)
+    if (live !== null && live !== entry.state) workerApprovals.delete(dispatchId)
+  }
+  for (const [dispatchId, entry] of [...workerApprovalInFlight]) {
+    const live = currentWorkerStateForSnapshot(snap, dispatchId)
+    if (live !== null && live !== entry.state) workerApprovalInFlight.delete(dispatchId)
+  }
+}
+
+function currentWorkerStateForSnapshot(snap: Snapshot, dispatchId: string): string | null {
+  for (const card of snap.cards ?? []) {
+    for (const participant of card.participants ?? []) {
+      for (const worker of [...(participant.directActiveWorkers ?? []), ...(participant.activeWorkers ?? [])]) {
+        if (stripWorkerPrefix(String(worker?.dispatchId ?? '')) !== dispatchId) continue
+        return String(worker?.state ?? '').trim().toLowerCase()
+      }
+    }
+    for (const entry of card.embeddedNodes ?? []) {
+      if (entry.kind !== 'worker' || stripWorkerPrefix(String(entry.nodeId ?? '')) !== dispatchId) continue
+      return String(entry.status ?? '').trim().toLowerCase()
+    }
+  }
+  return null
+}
+
+function denyModalKeyAction(key: string, busy: boolean): 'close' | 'trap' | 'block-escape' | 'consume' {
+  if (key === 'Escape') return busy ? 'block-escape' : 'close'
+  if (key === 'Tab') return 'trap'
+  return 'consume'
+}
+
+function renderDenyModal(): void {
+  if (!denyModal) {
+    denyModalRoot.innerHTML = ''
+    return
+  }
+  const modal = denyModal
+  const disabled = modal.busy || modal.reason.trim().length === 0
+  denyModalRoot.innerHTML = `<div class="tf-deny-backdrop" data-role="deny-backdrop">
+    <div class="tf-deny-dialog" role="dialog" aria-modal="true" aria-labelledby="tf-deny-title" tabindex="-1">
+      <h2 id="tf-deny-title">拒绝权限请求</h2>
+      <p class="tf-deny-note">仅本次拒绝并带原因续跑，不会停止 Worker</p>
+      ${modal.title ? `<p class="tf-deny-meta">Worker：${t4Escape(modal.title)}</p>` : ''}
+      <label class="tf-deny-field">
+        <span>拒绝原因（必填）</span>
+        <textarea class="tf-deny-reason" data-role="deny-reason" rows="3" placeholder="说明为什么只拒绝本次权限请求…"${modal.busy ? ' disabled' : ''}>${t4Escape(modal.reason)}</textarea>
+      </label>
+      ${modal.error ? `<p class="tf-deny-error" role="alert">${t4Escape(modal.error)}</p>` : ''}
+      <div class="tf-deny-actions">
+        <button type="button" data-role="deny-cancel"${modal.busy ? ' disabled' : ''}>取消</button>
+        <button type="button" class="tf-deny-confirm" data-role="deny-confirm"${disabled ? ' disabled' : ''}>${modal.busy ? '处理中…' : '确认拒绝'}</button>
+      </div>
+    </div>
+  </div>`
+}
+
+function focusDenyReturnTarget(trigger: HTMLElement | null, dispatchId: string): void {
+  if (trigger && trigger.isConnected !== false && typeof trigger.focus === 'function') {
+    trigger.focus()
+    return
+  }
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return
+  const escaped = dispatchId.replace(/["\\]/g, '\\$&')
+  const candidates = dispatchId
+    ? [
+        `.tf-branch__worker[data-dispatch-id="${escaped}"]`,
+        `.tf-ny-approval-row[data-dispatch-id="${escaped}"]`,
+        `[data-dispatch-id="${escaped}"]`,
+      ]
+    : []
+  for (const selector of candidates) {
+    const target = document.querySelector<HTMLElement>(selector)
+    if (target && typeof target.focus === 'function') {
+      target.focus()
+      return
+    }
+  }
+  const fallback = document.querySelector<HTMLElement>('#needs-you-drawer-root') ?? document.querySelector<HTMLElement>('#board')
+  if (fallback) {
+    if (typeof fallback.setAttribute === 'function' && (!fallback.getAttribute || !fallback.getAttribute('tabindex'))) {
+      fallback.setAttribute('tabindex', '-1')
+    }
+    if (typeof fallback.focus === 'function') fallback.focus()
+  }
+}
+
+function closeDenyModal(restoreFocus = true): void {
+  const modal = denyModal
+  denyModal = null
+  renderDenyModal()
+  if (restoreFocus && modal) focusDenyReturnTarget(modal.trigger, modal.dispatchId)
+}
+
+function openDenyModal(input: {
+  dispatchId: string
+  approvalId: string
+  title?: string
+  onDenied?: () => void
+  trigger?: HTMLElement | null
+}): void {
+  if (!input.dispatchId || !input.approvalId) return
+  const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+  denyModal = {
+    dispatchId: input.dispatchId,
+    approvalId: input.approvalId,
+    title: input.title ?? '',
+    reason: '',
+    busy: false,
+    error: null,
+    trigger: input.trigger ?? active ?? null,
+    ...(input.onDenied ? { onDenied: input.onDenied } : {}),
+  }
+  renderDenyModal()
+  const inputEl = denyModalRoot.querySelector<HTMLTextAreaElement>('[data-role="deny-reason"]')
+  if (inputEl && typeof inputEl.focus === 'function') inputEl.focus()
+}
+
+async function submitDenyModal(): Promise<void> {
+  const modal = denyModal
+  if (!modal || modal.busy) return
+  const reason = modal.reason.trim()
+  if (reason.length === 0) {
+    modal.error = '请填写拒绝原因'
+    renderDenyModal()
+    return
+  }
+  modal.busy = true
+  modal.error = null
+  renderDenyModal()
+  try {
+    const answer = (await orca.plugin.request('taskflow.denyWorkerApproval', {
+      dispatchId: modal.dispatchId,
+      approvalId: modal.approvalId,
+      reason,
+    })) as { ok?: boolean; message?: string; error?: string } | null
+    if (denyModal !== modal) return
+    if (!answer || answer.ok !== true) {
+      modal.busy = false
+      modal.error = answer?.message || answer?.error || '拒绝权限请求失败，请稍后重试'
+      renderDenyModal()
+      return
+    }
+    workerApprovals.delete(modal.dispatchId)
+    workerApprovalInFlight.delete(modal.dispatchId)
+    try {
+      modal.onDenied?.()
+    } catch {
+      // A stale drawer callback must never turn a successful deny into an error.
+    }
+    closeDenyModal(true)
+    showToast(answer.message || '已拒绝本次权限请求并带原因续跑，Worker 未停止')
+    void load(true)
+  } catch (failure) {
+    if (denyModal !== modal) return
+    modal.busy = false
+    modal.error = `拒绝权限请求失败：${failure instanceof Error ? failure.message : String(failure)}`
+    renderDenyModal()
+  }
+}
+
+denyModalRoot.addEventListener('input', (event) => {
+  const target = event.target as HTMLElement | null
+  if (target?.dataset.role !== 'deny-reason' || !denyModal) return
+  denyModal.reason = (target as HTMLTextAreaElement).value
+  denyModal.error = null
+  const confirm = denyModalRoot.querySelector<HTMLButtonElement>('[data-role="deny-confirm"]')
+  if (confirm) confirm.disabled = denyModal.busy || denyModal.reason.trim().length === 0
+})
+
+denyModalRoot.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement | null
+  const role = target?.dataset.role
+  if (role === 'deny-backdrop') {
+    if (denyModal && !denyModal.busy) closeDenyModal()
+    return
+  }
+  if (role === 'deny-cancel') {
+    if (denyModal && !denyModal.busy) closeDenyModal()
+    return
+  }
+  if (role === 'deny-confirm') {
+    void submitDenyModal()
+  }
+})
+
+function workerApprovalCacheEntry(worker: BranchWorkerRow) {
+  const inFlight = workerApprovalInFlight.get(worker.dispatchId)
+  if (inFlight) {
+    if (inFlight.state !== worker.state) {
+      workerApprovalInFlight.delete(worker.dispatchId)
+      return null
+    }
+    return {
+      approvalId: null,
+      loading: true,
+      at: Date.now(),
+      state: inFlight.state,
+      token: inFlight.token,
+    }
+  }
+  const existing = workerApprovals.get(worker.dispatchId)
+  if (!existing) return null
+  if (existing.state !== worker.state) {
+    workerApprovals.delete(worker.dispatchId)
+    return null
+  }
+  if (!existing.loading && Date.now() - existing.at >= WORKER_APPROVAL_TTL_MS) {
+    workerApprovals.delete(worker.dispatchId)
+    return null
+  }
+  return existing
+}
+
+function requestWorkerApprovals(card: BoardCard, participant: CardParticipant): void {
+  for (const worker of branchWorkerRows(card, participant)) {
+    const existing = workerApprovals.get(worker.dispatchId)
+    if (existing && existing.state !== worker.state) workerApprovals.delete(worker.dispatchId)
+    if (worker.state !== 'waiting' && worker.state !== 'blocked') continue
+    const inFlight = workerApprovalInFlight.get(worker.dispatchId)
+    if (inFlight) {
+      if (inFlight.state === worker.state) continue
+      workerApprovalInFlight.delete(worker.dispatchId)
+    }
+    if (workerApprovalCacheEntry(worker)) continue
+    const token = ++workerApprovalRequestToken
+    workerApprovalInFlight.set(worker.dispatchId, { token, state: worker.state })
+    const apply = (entry: { approvalId: string | null; error?: string }): void => {
+      const current = workerApprovalInFlight.get(worker.dispatchId)
+      if (!current || current.token !== token) return
+      workerApprovalInFlight.delete(worker.dispatchId)
+      const liveState = currentWorkerState(worker.dispatchId)
+      if (liveState !== null && liveState !== current.state) return
+      workerApprovals.delete(worker.dispatchId)
+      workerApprovals.set(worker.dispatchId, {
+        ...entry,
+        loading: false,
+        at: Date.now(),
+        state: current.state,
+        token,
+      })
+      trimWorkerApprovals()
+    }
+    void orca.plugin
+      .request('taskflow.getWorkerApproval', { dispatchId: worker.dispatchId })
+      .then((answer) => {
+        const approvalId =
+          answer && answer.ok && typeof answer.approvalId === 'string' ? answer.approvalId.trim() : ''
+        apply({
+          approvalId: approvalId || null,
+          ...(answer && answer.ok === false ? { error: answer.message || answer.error || '读取失败' } : {}),
+        })
+      })
+      .catch(() => {
+        apply({ approvalId: null, error: '读取失败' })
+      })
+      .finally(() => {
+        if (columnsMode === 'board') renderBoardColumns()
+      })
+  }
+}
+
 type TodoModalState = {
   mode: 'create' | 'edit'
   id?: string
@@ -238,6 +977,8 @@ const watchdogDrawer = mountWatchdogDrawer(watchdogRoot, {
 // read the full pre-decision explanation and submit the decision without leaving the board.
 const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
   botIdForChat,
+  snapshot: () => snapshot,
+  onDenyApproval: (input) => openDenyModal(input),
   onJump: (chatId, botId) => {
     void openChat(chatId, botId ?? null)
   },
@@ -497,40 +1238,77 @@ type BranchWorkerRow = {
  * backend ships (never another downstream Bot's workers); older snapshots that only carry
  * `embeddedNodes` fall back to those direct worker nodes, so a stale payload still lists something clickable.
  */
+function stripWorkerPrefix(nodeId: string): string {
+  return nodeId.trim().replace(/^worker:/, '')
+}
+
 function branchWorkerRows(card: BoardCard, participant: CardParticipant): BranchWorkerRow[] {
-  if (Array.isArray(participant.directActiveWorkers)) {
-    return dedupeActiveWorkers(participant.directActiveWorkers).map((worker) => ({
+  const rows: BranchWorkerRow[] = []
+  const indexById = new Map<string, number>()
+  const add = (row: BranchWorkerRow): void => {
+    const dispatchId = stripWorkerPrefix(row.dispatchId)
+    if (!dispatchId) return
+    const existingIndex = indexById.get(dispatchId)
+    if (existingIndex === undefined) {
+      indexById.set(dispatchId, rows.length)
+      rows.push({ ...row, dispatchId, focusNodeId: row.focusNodeId || `worker:${dispatchId}` })
+      return
+    }
+    const existing = rows[existingIndex]
+    if (
+      existing &&
+      row.state !== 'working' &&
+      (existing.state === 'working' || (row.state === 'blocked' && existing.state !== 'blocked'))
+    ) {
+      rows[existingIndex] = {
+        ...existing,
+        state: row.state,
+        focusNodeId: existing.focusNodeId || row.focusNodeId,
+        focusTarget: existing.focusTarget || row.focusTarget,
+      }
+    }
+  }
+  const direct = Array.isArray(participant.directActiveWorkers)
+    ? dedupeActiveWorkers(participant.directActiveWorkers)
+    : []
+  for (const worker of direct) {
+    const rawState = String(worker.state ?? '').trim().toLowerCase()
+    const state = rawState === 'blocked' ? 'blocked' : rawState === 'waiting' ? 'waiting' : 'working'
+    add({
       dispatchId: worker.dispatchId,
-      focusNodeId: `worker:${worker.dispatchId}`,
+      focusNodeId: `worker:${stripWorkerPrefix(worker.dispatchId)}`,
       title: worker.title,
-      state: worker.state === 'waiting' ? 'waiting' : 'working',
+      state,
       elapsedMs: worker.elapsedMs,
       ownerBotName: worker.ownerBotName,
       focusTarget: worker.focusTarget,
-    }))
+    })
   }
-  return card.embeddedNodes
-    .filter(
-      (entry) =>
-        entry.kind === 'worker' &&
-        entry.parentNodeId === `session:${participant.chatId}` &&
-        (entry.status === 'working' || entry.status === 'waiting' || entry.status === 'blocked'),
-    )
-    .map((entry) => ({
-      dispatchId: entry.nodeId,
+  for (const entry of card.embeddedNodes) {
+    if (
+      entry.kind !== 'worker' ||
+      entry.parentNodeId !== `session:${participant.chatId}` ||
+      (entry.status !== 'working' && entry.status !== 'waiting' && entry.status !== 'blocked')
+    ) {
+      continue
+    }
+    add({
+      dispatchId: stripWorkerPrefix(entry.nodeId),
       focusNodeId: entry.nodeId,
       title: entry.title,
-      state: entry.status === 'blocked' ? ('blocked' as const) : entry.status === 'waiting' ? ('waiting' as const) : ('working' as const),
+      state: entry.status === 'blocked' ? 'blocked' : entry.status === 'waiting' ? 'waiting' : 'working',
       elapsedMs: entry.startedAt && entry.startedAt > 0 ? Date.now() - entry.startedAt : 0,
       focusTarget: {
-        kind: entry.focusTarget.kind === 'chat' ? ('chat' as const) : ('worker' as const),
+        kind: entry.focusTarget.kind === 'chat' ? 'chat' : 'worker',
         chatId: entry.focusTarget.chatId,
         terminalId: entry.focusTarget.terminalId,
         botId: entry.focusTarget.botId,
         botName: entry.focusTarget.botName,
         workspaceId: entry.focusTarget.workspaceId,
       },
-    }))
+    })
+  }
+  return rows
 }
 
 function workerRowHtml(worker: BranchWorkerRow, participantBotName: string): string {
@@ -540,18 +1318,33 @@ function workerRowHtml(worker: BranchWorkerRow, participantBotName: string): str
     worker.ownerBotName && worker.ownerBotName !== participantBotName
       ? `<span class="tf-branch__worker-owner" title="由 ${escapeHtml(worker.ownerBotName)} 派发">${escapeHtml(worker.ownerBotName)}</span>`
       : ''
-  return `<div class="tf-branch__worker" data-dispatch-id="${escapeHtml(worker.dispatchId)}">
+  return `<div class="tf-branch__worker" data-dispatch-id="${escapeHtml(worker.dispatchId)}" tabindex="-1">
     <span class="tf-branch__worker-dot ${dotTone}${breathe}" aria-hidden="true"></span>
     <span class="tf-branch__worker-title tf-truncate" title="${escapeHtml(worker.title)}">${escapeHtml(worker.title)}</span>
     <span class="tf-branch__worker-time">${escapeHtml(formatDuration(worker.elapsedMs))}</span>
     ${owner}
     <button class="tf-branch__worker-jump" type="button" data-action="open-worker" data-focus-kind="${escapeHtml(worker.focusTarget.kind ?? 'worker')}" data-chat-id="${escapeHtml(worker.focusTarget.chatId ?? '')}" data-bot-id="${escapeHtml(worker.focusTarget.botId ?? '')}" data-bot-name="${escapeHtml(worker.focusTarget.botName ?? '')}" data-workspace-id="${escapeHtml(worker.focusTarget.workspaceId ?? '')}" data-terminal-id="${escapeHtml(worker.focusTarget.terminalId ?? '')}" data-node-id="${escapeHtml(worker.focusNodeId)}" data-dispatch-id="${escapeHtml(worker.dispatchId)}">直达 ↗</button>
+    ${workerApprovalActionHtml(worker)}
   </div>`
+}
+
+function workerApprovalActionHtml(worker: BranchWorkerRow): string {
+  const stuck = worker.state === 'waiting' || worker.state === 'blocked'
+  if (!stuck) return ''
+  const cached = workerApprovalCacheEntry(worker)
+  if (cached?.loading) {
+    return `<span class="tf-worker-approval">正在检查权限请求…</span>`
+  }
+  if (cached?.approvalId) {
+    return `<button class="tf-deny-btn" type="button" data-action="deny-approval" data-dispatch-id="${escapeHtml(worker.dispatchId)}" data-approval-id="${escapeHtml(cached.approvalId)}" data-worker-title="${escapeHtml(worker.title ?? '')}">拒绝并说明原因</button>`
+  }
+  return `<span class="tf-worker-guidance">前往 Orca 窗口处理</span>`
 }
 
 /** The expanded detail of one active branch: full activity, worktree, deduped workers and「查看现场」. */
 function branchDetailHtml(card: BoardCard, participant: CardParticipant): string {
   if (!expandedBranches.has(participant.chatId)) return ''
+  // Rendering is display-only: approval fetches happen when a row is expanded or a new snapshot arrives.
   const node = participantNode(card, participant.chatId)
   const project = node ? [node.projectName, node.branch].filter((part): part is string => Boolean(part)).join(' · ') : ''
   const workers = branchWorkerRows(card, participant)
@@ -573,7 +1366,7 @@ function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
   const depth = Math.min(participant.depth ?? 1, CAP_DESKTOP)
   const depthClass = depth > 1 ? ` tf-branch--d${depth}` : ''
   const meta = flowStatusMeta(participant.status)
-  const workerCount = participant.directActiveWorkerCount ?? branchWorkerRows(card, participant).length
+  const workerCount = branchWorkerRows(card, participant).length
   const workers =
     workerCount > 0
       ? `<span class="tf-branch__workers" title="${workerCount} 个活跃 Worker">${workerCount} 个 Worker</span>`
@@ -602,7 +1395,7 @@ function branchRowHtml(card: BoardCard, participant: CardParticipant): string {
 }
 
 function orchidCardHtml(card: BoardCard): string {
-  const selected = (localSelectedChatId ?? snapshot?.focus.chatId) === card.orchestratorChatId
+  const selected = (localSelectedChatId ?? restoredSelectedChatId ?? snapshot?.focus.chatId) === card.orchestratorChatId
   const clock = phaseClock(card)
   const moving = finishButtonState(movingCardIds, card.cardId)
   const project = card.projects[0]
@@ -835,6 +1628,7 @@ function renderBoardColumns(): void {
     if (shell.count.textContent !== countText) shell.count.textContent = countText
   }
   hydrateBotAvatars(columns, fetchAvatar)
+  applyRestoredScrollTops()
 }
 
 /** The board shows the first-run card instead of four empty bot lanes until an orchestrator is set. */
@@ -966,8 +1760,10 @@ function renderFilters(): void {
       .concat(repos.map((repo) => `<option value="${escapeHtml(repo)}">${escapeHtml(repo)}</option>`))
       .join('')
   }
-  const previous = repoFilterValue
-  repoFilterValue = repos.includes(previous) ? previous : 'all'
+  if (snapshot) {
+    const previous = repoFilterValue
+    repoFilterValue = repos.includes(previous) ? previous : 'all'
+  }
   if (repoFilter.value !== repoFilterValue) repoFilter.value = repoFilterValue
 }
 
@@ -1005,9 +1801,13 @@ function renderNote(): void {
     anyFilterActive(),
     matches,
   )
-  noteBar.classList.toggle('tf-hidden', view.hidden)
+  const choiceNotice = choicesConflictNotice(snapshot)
+  noteBar.classList.toggle('tf-hidden', view.hidden && choiceNotice.length === 0)
   noteBar.classList.toggle('tf-board-note--warning', view.warningTone)
-  noteBar.innerHTML = view.html
+  const choiceHtml = choiceNotice
+    ? `<span class="tf-board-note__choice" role="status">${t4Escape(choiceNotice)}</span>`
+    : ''
+  noteBar.innerHTML = `${view.html}${choiceHtml}`
 }
 
 function renderRefresh(): void {
@@ -1342,6 +2142,12 @@ function syncArchivedNoticeToasts(next: Snapshot): void {
 
 function adoptSnapshot(next: Snapshot): void {
   snapshot = next
+  pruneWorkerApprovalCache(next)
+  for (const card of next.cards ?? []) {
+    for (const participant of card.participants ?? []) {
+      if (expandedBranches.has(participant.chatId)) requestWorkerApprovals(card, participant)
+    }
+  }
   if (localSelectedChatId && next.focus.chatId !== null) localSelectedChatId = null
   syncArchivedNoticeToasts(next)
   // Once an orchestrator is configured the first-run card is gone: its transient feedback is stale.
@@ -1352,6 +2158,7 @@ function adoptSnapshot(next: Snapshot): void {
     onboardingSignature = null
     onboardingPick = null
   }
+  saveViewState()
 }
 
 async function load(force = false): Promise<void> {
@@ -1552,6 +2359,9 @@ function selectChatLocally(chatId: string): void {
   const selected = localSelectionFor(snapshot, chatId)
   if (!selected) return
   localSelectedChatId = selected
+  restoredSelectedChatId = null
+  viewStateTouched.selectedChatId = true
+  saveViewState(true)
   // Go through the keyed patch (which rewrites the cached HTML and replaces only the changed cards)
   // instead of toggling classes by hand: a raw toggle leaves the cache out of sync, and a later
   // render that reproduces the pre-click HTML can leave a ghost highlight on the old card.
@@ -1866,7 +2676,27 @@ function trapFocus(container: HTMLElement, event: KeyboardEvent): void {
   if (target) {
     event.preventDefault()
     target.focus()
+    return
   }
+  if (event.key !== 'Tab') return
+  const className = typeof (container as HTMLElement).className === 'string' ? (container as HTMLElement).className : ''
+  const isDenyDialog =
+    typeof (container as HTMLElement).matches === 'function'
+      ? (container as HTMLElement).matches('.tf-deny-dialog')
+      : container.classList?.contains('tf-deny-dialog') === true ||
+        className.split(/\s+/).includes('tf-deny-dialog')
+  if (!isDenyDialog) return
+  // Only a deny dialog with genuinely zero enabled focusable controls (busy state) swallows Tab;
+  // a normal middle-of-list Tab returns null above and must fall through to the browser default.
+  const enabledFocusable = [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    (element) =>
+      element.offsetParent !== null &&
+      !(element as HTMLButtonElement).disabled &&
+      element.getAttribute('aria-disabled') !== 'true',
+  )
+  if (enabledFocusable.length > 0) return
+  event.preventDefault()
+  if (typeof (container as HTMLElement).focus === 'function') (container as HTMLElement).focus()
 }
 
 document.addEventListener('click', (event) => {
@@ -1882,7 +2712,10 @@ document.addEventListener('click', (event) => {
       searchInput.value = ''
       repoFilterValue = 'all'
       repoFilter.value = 'all'
+      viewStateTouched.query = true
+      viewStateTouched.repoFilterValue = true
       doneVisibleLimit = DONE_PAGE_SIZE
+      saveViewState(true)
       render()
       return
     }
@@ -1921,8 +2754,27 @@ document.addEventListener('click', (event) => {
       const chatId = actionElement?.dataset.chatId
       if (!chatId) return
       if (expandedBranches.has(chatId)) expandedBranches.delete(chatId)
-      else expandedBranches.add(chatId)
+      else {
+        expandedBranches.add(chatId)
+        for (const candidateCard of snapshot?.cards ?? []) {
+          const participant = candidateCard.participants.find((entry) => entry.chatId === chatId)
+          if (participant) {
+            requestWorkerApprovals(candidateCard, participant)
+            break
+          }
+        }
+      }
       renderColumns()
+      return
+    }
+    if (action === 'deny-approval') {
+      event.stopPropagation()
+      openDenyModal({
+        dispatchId: actionElement?.dataset.dispatchId ?? '',
+        approvalId: actionElement?.dataset.approvalId ?? '',
+        title: actionElement?.dataset.workerTitle ?? '',
+        trigger: actionElement ?? null,
+      })
       return
     }
     if (action === 'open-worker') {
@@ -1980,6 +2832,24 @@ document.addEventListener('click', (event) => {
 })
 
 document.addEventListener('keydown', (event) => {
+  if (denyModal) {
+    const action = denyModalKeyAction(event.key, denyModal.busy)
+    if (action === 'close') {
+      event.preventDefault()
+      closeDenyModal()
+      return
+    }
+    if (action === 'block-escape') {
+      event.preventDefault()
+      return
+    }
+    if (action === 'trap') {
+      const dialog = denyModalRoot.querySelector<HTMLElement>('.tf-deny-dialog')
+      trapFocus(dialog ?? denyModalRoot, event)
+      return
+    }
+    return
+  }
   if (todoModal) {
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -2088,10 +2958,12 @@ toastElement.addEventListener('click', (event) => {
 })
 
 searchInput.addEventListener('input', () => {
-  // Debounce the rebuild so a fast typist does not trigger a full column re-render on every keystroke.
+  // View state must be saved immediately (no debounce); only the repaint is debounced.
+  query = searchInput.value
+  viewStateTouched.query = true
+  saveViewState(true)
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
-    query = searchInput.value
     doneVisibleLimit = DONE_PAGE_SIZE
     renderColumns()
     renderNote()
@@ -2100,6 +2972,8 @@ searchInput.addEventListener('input', () => {
 
 repoFilter.addEventListener('change', () => {
   repoFilterValue = repoFilter.value
+  viewStateTouched.repoFilterValue = true
+  saveViewState(true)
   doneVisibleLimit = DONE_PAGE_SIZE
   renderColumns()
   renderNote()
@@ -2107,6 +2981,8 @@ repoFilter.addEventListener('change', () => {
 
 collapseToggle.addEventListener('change', () => {
   collapseOld = collapseToggle.checked
+  viewStateTouched.collapseOld = true
+  saveViewState(true)
   doneVisibleLimit = DONE_PAGE_SIZE
   renderColumns()
   renderNote()
@@ -2119,6 +2995,11 @@ columns.addEventListener(
   'scroll',
   (event) => {
     const body = event.target as HTMLElement | null
+    if (body?.dataset?.laneBody) {
+      viewStateTouched.scrollTop = true
+      captureColumnScrollTops()
+      saveViewState(true)
+    }
     if (body?.dataset?.laneBody !== 'done') return
     if (!snapshot) return
     // O(1) guard first: only filter/sort the done lane when the column is actually near its end.
@@ -2189,7 +3070,22 @@ document.addEventListener('visibilitychange', () => {
 })
 
 // Keep the anchor document's session alive so Orca keeps sending theme and document updates; the
-// board itself never edits the file.
-void orca.document?.session<string>({}).catch(() => null)
+// board itself never edits the file. A missing/throwing host document getter or session method must
+// never block render/load.
+try {
+  const doc = orca.document as unknown as {
+    session?: (input: Record<string, never>) => unknown
+  } | null | undefined
+  if (doc && typeof doc.session === 'function') {
+    const pending = doc.session.call(doc, {})
+    if (pending && typeof (pending as Promise<unknown>).then === 'function') {
+      void Promise.resolve(pending).catch(() => null)
+    }
+  }
+} catch {
+  // Optional host session probe; the board still works without it.
+}
 
+ensureT4Styles()
+readViewStateOnLoad()
 void load()

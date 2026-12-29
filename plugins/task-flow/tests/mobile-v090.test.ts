@@ -810,7 +810,7 @@ test('v0.14.0 batch submit uses entries[] with decisionId/itemNumber/itemVersion
     ],
   )
   const js = read('app.js')
-  assert.match(js, /body: \{ entries: plan\.entries, clientRequestId: resolved\.clientRequestId \}/)
+  assert.match(js, /body: \{ entries: plan\.entries, clientRequestId: resolved\.clientRequestId/)
   assert.match(js, /POST[\s\S]*?api\(`\/api\/chat\/\$\{encodeURIComponent\(detail\.chatId\)\}\/decision`/)
   assert.match(js, /error\.status === 409 && \(error\.code === 'batch_conflict'/)
   assert.match(js, /body\.conflicts/)
