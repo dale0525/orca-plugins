@@ -12063,13 +12063,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (itemChat !== wanted) return false
         return isNeedsYouStatus(item.status) || Boolean(item.question)
       })
-      // One-to-one assignment: only answerable items may carry a decisionId, each id used at most once.
+      // Deterministic unique assignment: only answerable items bind decisions, each id at most once.
       const assignment = assignDecisionsToItems(wantedItems, scopedOpenDecisions)
       items = wantedItems
-        .map((item) => ({
-          ...normalizeDecisionItem(item),
-          ...needsYouItemExtras(item, assignment.byItemNumber.get(Math.trunc(item.number ?? 0)), wanted),
-        }))
+        .map((item) => {
+          const normalized = normalizeDecisionItem(item)
+          const number = Math.trunc(item.number ?? 0)
+          const slots = assignment.slotsByItemNumber.get(number) ?? []
+          const question = enrichQuestionWithSlots(normalized.question, slots)
+          return {
+            ...normalized,
+            question,
+            ...needsYouItemExtras(item, slots, wanted),
+          }
+        })
         .sort((left, right) => left.number - right.number)
       // Unmatched open decisions stay as standalone cards; matched ones ride on their Item so no
       // decision is lost and none is shown twice.
@@ -12127,6 +12134,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       requestId: outcome.requestId ?? null,
       itemNumber: outcome.itemNumber ?? null,
       ...(outcome.decisionId ? { decisionId: outcome.decisionId } : {}),
+      ...(outcome.decisionIds ? { decisionIds: outcome.decisionIds } : {}),
+      ...(outcome.skippedClosedDecisionIds
+        ? { skippedClosedDecisionIds: outcome.skippedClosedDecisionIds }
+        : {}),
       sentAt: outcome.sentAt ?? now(),
     }
   }
@@ -12173,8 +12184,66 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return hops
   }
 
+  type NeedsYouSlot = { questionIndex: number; decision: StoredDecision }
+
+  const safeDecisionContext = (decision: StoredDecision | undefined): string | undefined => {
+    const raw = typeof decision?.context === 'string' ? decision.context.trim() : ''
+    if (raw.length === 0) return undefined
+    const safe = truncateByCodePoints(redactSensitiveText(raw), DECISION_TEXT_MAX_LENGTH).trim()
+    return safe.length > 0 ? safe : undefined
+  }
+
+  const distinctDecisionTargetChats = (decisions: readonly StoredDecision[]): string[] => {
+    const targets = new Set<string>()
+    for (const decision of decisions) {
+      const normalized = normalizeSessionId(decision.targetChatId)
+      if (normalized) targets.add(normalized)
+    }
+    return [...targets]
+  }
+
+  const isCrossSourceDecisions = (decisions: readonly StoredDecision[]): boolean =>
+    decisions.length >= 2 && distinctDecisionTargetChats(decisions).length > 1
+
+  const distinctItemGist = (item: RawItem): string | undefined => {
+    const normalized = normalizeDecisionItem(item)
+    const gist = normalized.question?.gist?.trim()
+    if (!gist) return undefined
+    const normalize = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
+    const target = normalize(gist)
+    if (target.length === 0) return undefined
+    const texts = [
+      normalized.title,
+      normalized.question?.text ?? '',
+      ...(normalized.question?.decisions ?? []).map((entry) => entry.question),
+    ]
+      .map(normalize)
+      .filter((value) => value.length > 0)
+    return texts.includes(target) ? undefined : gist
+  }
+
+  const enrichQuestionWithSlots = (
+    question: ReturnType<typeof normalizeDecisionItem>['question'] | null | undefined,
+    slots: readonly NeedsYouSlot[],
+  ): ReturnType<typeof normalizeDecisionItem>['question'] => {
+    if (!question) return question ?? null
+    const decisions = question.decisions.map((decision, index) => {
+      const slot = slots.find((candidate) => candidate.questionIndex === index)
+      if (!slot) return decision
+      const context = safeDecisionContext(slot.decision)
+      const attachContext = slots.length >= 2 || question.decisions.length > 1
+      return {
+        ...decision,
+        decisionId: slot.decision.decisionId,
+        ...(attachContext ? { context } : {}),
+      }
+    })
+    return { ...question, decisions }
+  }
+
   type NeedsYouItemExtras = {
     decisionId?: string
+    decisionIds?: string[]
     coreSummary?: string
     sourceChain?: NeedsYouSourceHop[]
     downstreamChatId?: string
@@ -12182,34 +12251,45 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   /**
-   * Describe one needs-you Item's already-assigned open-decision: id, summary, downstream chat/bot and
-   * source chain. The assignment itself is done one-to-one by {@link assignDecisionsToItems}.
+   * Describe one needs-you Item's already-assigned open decisions: ids, summary, downstream chat/bot
+   * and source chain. A merged multi-decision item leaves `decisionId` undefined (fail-closed), never
+   * borrows one sub-question's context as `coreSummary`, and omits card-level single-source fields when
+   * the matched decisions come from different target chats.
    */
   const needsYouItemExtras = (
     item: RawItem,
-    matched: StoredDecision | undefined,
+    slots: readonly NeedsYouSlot[],
     wanted: string,
   ): NeedsYouItemExtras => {
     const normalized = normalizeDecisionItem(item)
+    const matchedAll = slots.map((slot) => slot.decision)
+    const crossSource = isCrossSourceDecisions(matchedAll)
     const binding = lastBindings.find((row) => (normalizeSessionId(row.targetChatId) ?? '') === wanted)
     const rootChatId = binding ? (normalizeSessionId(binding.sessionId) ?? wanted) : wanted
     const itemChatId = item.chat?.id ? normalizeSessionId(item.chat.id) : null
-    const downstreamChatId = binding
-      ? wanted
-      : itemChatId && itemChatId !== wanted
-        ? itemChatId
-        : matched
-          ? normalizeSessionId(matched.targetChatId)
-          : null
+    const sourceDecision = crossSource ? undefined : matchedAll[0]
+    const downstreamChatId = crossSource
+      ? null
+      : binding
+        ? wanted
+        : itemChatId && itemChatId !== wanted
+          ? itemChatId
+          : sourceDecision
+            ? normalizeSessionId(sourceDecision.targetChatId)
+            : null
     const gist =
       normalized.question?.gist && normalized.question.gist.trim().length > 0
         ? normalized.question.gist.trim()
         : undefined
-    const coreSummary = matched?.context?.trim() || gist
-    const sourceChain = buildNeedsYouSourceChain(downstreamChatId, rootChatId, matched?.targetBot)
-    const downstreamBotName = botNameForId(botIdForChat(downstreamChatId ?? ''))
+    const coreSummary =
+      matchedAll.length >= 2 ? distinctItemGist(item) : safeDecisionContext(matchedAll[0]) || gist
+    const sourceChain = crossSource
+      ? undefined
+      : buildNeedsYouSourceChain(downstreamChatId, rootChatId, sourceDecision?.targetBot)
+    const downstreamBotName = crossSource ? undefined : botNameForId(botIdForChat(downstreamChatId ?? ''))
     return {
-      ...(matched ? { decisionId: matched.decisionId } : {}),
+      ...(matchedAll.length === 1 ? { decisionId: matchedAll[0]!.decisionId } : {}),
+      ...(matchedAll.length > 0 ? { decisionIds: matchedAll.map((decision) => decision.decisionId) } : {}),
       ...(coreSummary ? { coreSummary } : {}),
       ...(sourceChain ? { sourceChain } : {}),
       ...(downstreamChatId ? { downstreamChatId } : {}),
@@ -12302,22 +12382,32 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       targetItem = confirmItems.find((item) => Math.trunc(item.number ?? 0) === itemNumberParam)
       if (!targetItem) throw new MobileHttpError(404, 'item_not_found', '找不到该拍板项')
     } else if (decisionIdParam) {
-      // Reuse the same one-to-one assignment: a decisionId request resolves to the ONE Item that was
-      // bound to it (so B hits Item 6, never Item 5). An independent/unmatched decision (e.g. C) resolves
-      // to no Item and falls back to its own StoredDecision fields below.
-      targetItem = confirmItems.find(
-        (item) => decisionAssignment.byItemNumber.get(Math.trunc(item.number ?? 0))?.decisionId === decisionIdParam,
+      // Reuse the same unique assignment: a decisionId request resolves to the ONE Item that was
+      // bound to it, including any decision in a merged multi-decision item.
+      targetItem = confirmItems.find((item) =>
+        (decisionAssignment.byItemNumberAll.get(Math.trunc(item.number ?? 0)) ?? []).some(
+          (decision) => decision.decisionId === decisionIdParam,
+        ),
       )
     } else {
       targetItem = confirmItems[0]
     }
-    // An item-only request may use an open decision only when that decision is the one assigned to the
-    // item by the shared one-to-one matcher. Never borrow `openDecisions[0]` from the same chat.
+    const targetItemSlots = targetItem
+      ? decisionAssignment.slotsByItemNumber.get(Math.trunc(targetItem.number ?? 0)) ?? []
+      : []
+    const targetItemDecisions = targetItemSlots.map((slot) => slot.decision)
+    const multiTargetWithoutExplicit = !decisionIdParam && targetItemDecisions.length >= 2
+    const topLevelCrossSource =
+      multiTargetWithoutExplicit && isCrossSourceDecisions(targetItemDecisions)
+    // An item-only request may use an open decision only when that decision is the sole decision bound
+    // to the item. A merged multi-decision item leaves `targetDecision` undefined (fail-closed) so one
+    // sub-question's context/id is never mis-attached to the whole card.
     if (!decisionIdParam && targetItem) {
-      targetDecision = decisionAssignment.byItemNumber.get(Math.trunc(targetItem.number ?? 0))
+      const matchedForItem = decisionAssignment.byItemNumberAll.get(Math.trunc(targetItem.number ?? 0)) ?? []
+      targetDecision = matchedForItem.length === 1 ? matchedForItem[0] : undefined
     }
     // Dual-parameter request (itemNumber + decisionId): both real clients pass both. Validate the strict
-    // one-to-one binding BEFORE any downstream agentRead, so a stale/mismatched pair (5+B, formless 7+C,
+    // binding BEFORE any downstream agentRead, so a stale/mismatched pair (5+B, formless 7+C,
     // cross-session or closed decision) can never return Item 5's form mixed with B's id/downstream info.
     if (itemNumberParam !== undefined && decisionIdParam) {
       if (!targetDecision) {
@@ -12326,8 +12416,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (targetDecision.status !== 'open') {
         throw new MobileHttpError(409, 'decision_closed', '该待确认记录已处理')
       }
-      const assigned = decisionAssignment.byItemNumber.get(itemNumberParam)
-      if (!assigned || assigned.decisionId !== decisionIdParam) {
+      const matched = decisionAssignment.byItemNumberAll.get(itemNumberParam) ?? []
+      if (!matched.some((decision) => decision.decisionId === decisionIdParam)) {
         throw new MobileHttpError(409, 'decision_mismatch', 'decisionId 与该拍板项不匹配')
       }
     }
@@ -12351,19 +12441,24 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       : null
     // A matched item's live question is the card being reviewed; a decisionId without a matching
     // item must fall back to the decision itself, never to some unrelated first item.
-    const question = normalizedTarget?.question ?? decisionQuestion
+    const question = normalizedTarget?.question
+      ? enrichQuestionWithSlots(normalizedTarget.question, targetItemSlots)
+      : decisionQuestion
     const questionText = question?.text ?? normalizedTarget?.title ?? targetItem?.title ?? targetDecision?.ask ?? ''
     const responseItems = confirmItems.map((item) => {
       const normalized = normalizeDecisionItem(item)
-      const extras = needsYouItemExtras(item, decisionAssignment.byItemNumber.get(normalized.number), wanted)
+      const slots = decisionAssignment.slotsByItemNumber.get(normalized.number) ?? []
+      const extras = needsYouItemExtras(item, slots, wanted)
+      const enrichedQuestion = enrichQuestionWithSlots(normalized.question, slots)
       return {
         itemNumber: normalized.number,
         itemVersion: normalized.version,
         ...(extras.decisionId ? { decisionId: extras.decisionId } : {}),
+        ...(extras.decisionIds ? { decisionIds: extras.decisionIds } : {}),
         title: normalized.title,
         ask: normalized.question?.text ?? normalized.title,
         ...(normalized.status ? { status: normalized.status } : {}),
-        ...(normalized.question ? { question: normalized.question } : {}),
+        ...(normalized.question ? { question: enrichedQuestion } : {}),
         ...(extras.coreSummary ? { coreSummary: extras.coreSummary } : {}),
         ...(extras.sourceChain ? { sourceChain: extras.sourceChain } : {}),
         ...(extras.downstreamChatId ? { downstreamChatId: extras.downstreamChatId } : {}),
@@ -12375,14 +12470,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     )
     const rootChatId = binding ? (normalizeSessionId(binding.sessionId) ?? visibleChatId) : visibleChatId
     const itemChatId = targetItem?.chat?.id ? normalizeSessionId(targetItem.chat.id) : null
+    const topLevelSourceDecision =
+      targetDecision ?? (topLevelCrossSource ? undefined : targetItemDecisions[0])
     const downstreamChatId =
-      binding
-        ? wanted
-        : itemChatId && itemChatId !== wanted
-          ? itemChatId
-          : targetDecision
-            ? normalizeSessionId(targetDecision.targetChatId)
-            : null
+      topLevelCrossSource
+        ? null
+        : binding
+          ? wanted
+          : itemChatId && itemChatId !== wanted
+            ? itemChatId
+            : topLevelSourceDecision
+              ? normalizeSessionId(topLevelSourceDecision.targetChatId)
+              : null
     const source = rawSource === 'downstream' ? 'downstream' : 'orchestrator'
     const sourceChatId = (source === 'downstream' ? downstreamChatId : rootChatId) ?? rootChatId
     if (!findMobileChat(visibleSnapshot, sourceChatId)) {
@@ -12512,30 +12611,37 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       fallbackParts.push('更早的对话已达读取上限，无法继续展开')
     }
     const fallbackContext = fallbackParts.length > 0 ? fallbackParts.join('；') : undefined
-    // Core summary: prefer the stored decision's context, then a question gist that differs from the
-    // question text once whitespace is normalised. Never repeat the same text in the decision area.
+    // Core summary: prefer the stored decision's context when a single decision is targeted, then a
+    // question gist that differs from the question text once whitespace is normalised. A merged
+    // multi-decision item never borrows one sub-question's context.
     const normalizeSummary = (value: string): string => value.replace(/\s+/g, ' ').trim()
     let coreSummary: string | undefined
-    if (targetDecision?.context?.trim()) {
+    if (!multiTargetWithoutExplicit && targetDecision?.context?.trim()) {
       coreSummary = targetDecision.context.trim()
     } else {
       const gist =
         question && 'gist' in question && typeof question.gist === 'string' ? question.gist.trim() : ''
-      if (gist.length > 0 && normalizeSummary(gist) !== normalizeSummary(questionText)) {
+      if (multiTargetWithoutExplicit) {
+        if (targetItem && gist.length > 0 && distinctItemGist(targetItem)) coreSummary = gist
+      } else if (gist.length > 0 && normalizeSummary(gist) !== normalizeSummary(questionText)) {
         coreSummary = gist
       }
     }
     // Source chain: the downstream originator and the root relay bot, deduped to one hop when they
-    // are the same chat. Omitted when there is no resolvable originator (single-party direct raise).
+    // are the same chat. Omitted when there is no resolvable originator (single-party direct raise)
+    // or when a merged item's decisions come from multiple different target chats.
     const buildSourceChain = (): NeedsYouSourceHop[] | undefined => {
-      const rawOriginChatId = downstreamChatId ?? targetDecision?.targetChatId ?? null
+      if (topLevelCrossSource) return undefined
+      const rawOriginChatId =
+        downstreamChatId ?? targetDecision?.targetChatId ?? targetItemDecisions[0]?.targetChatId ?? null
       const originChatId = rawOriginChatId
         ? (normalizeSessionId(rawOriginChatId) ?? rawOriginChatId)
         : null
       if (!originChatId) return undefined
       const rootId = normalizeSessionId(rootChatId) ?? rootChatId
       const originBotId = botIdForChat(originChatId) ?? undefined
-      const originName = botNameForId(originBotId) ?? targetDecision?.targetBot ?? undefined
+      const originName =
+        botNameForId(originBotId) ?? targetDecision?.targetBot ?? targetItemDecisions[0]?.targetBot ?? undefined
       const hops: NeedsYouSourceHop[] = [
         {
           role: 'originator',

@@ -837,6 +837,8 @@
     'needs-you-error',
     'needs-you-mixed',
     'needs-you-stale-source',
+    'needs-you-multi-full',
+    'needs-you-multi-mixed',
   ]
   if (needsYouScenarios.indexOf(scenario) >= 0) {
     sessionCards.unshift(
@@ -1872,6 +1874,45 @@
   let needsYouConflictVersion406 = 1
   let needsYouConflictBumped = false
 
+  function needsYouItemDecisionIds(item) {
+    const ids = []
+    const push = (value) => {
+      if (typeof value !== 'string') return
+      const trimmed = value.trim()
+      if (trimmed.length === 0 || ids.indexOf(trimmed) >= 0) return
+      ids.push(trimmed)
+    }
+    const explicit = item && Array.isArray(item.decisionIds) ? item.decisionIds : []
+    if (explicit.length > 0) {
+      for (const id of explicit) push(id)
+    } else {
+      push(item && item.decisionId)
+    }
+    const decisions =
+      item && item.question && Array.isArray(item.question.decisions) ? item.question.decisions : []
+    for (const decision of decisions) {
+      if (decision && typeof decision === 'object') push(decision.decisionId)
+    }
+    return ids
+  }
+
+  function needsYouEntryDecisionIds(entry) {
+    const ids = []
+    const push = (value) => {
+      if (typeof value !== 'string') return
+      const trimmed = value.trim()
+      if (trimmed.length === 0 || ids.indexOf(trimmed) >= 0) return
+      ids.push(trimmed)
+    }
+    const explicit = entry && Array.isArray(entry.decisionIds) ? entry.decisionIds : []
+    if (explicit.length > 0) {
+      for (const id of explicit) push(id)
+    } else {
+      push(entry && entry.decisionId)
+    }
+    return ids
+  }
+
   function needsYouBatchCacheKey(requestId, chatId, entries) {
     if (!requestId) return ''
     const canonicalEntries = entries
@@ -1884,6 +1925,10 @@
           entry && typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0
             ? entry.decisionId.trim()
             : null
+        const decisionIds = (Array.isArray(entry && entry.decisionIds) ? entry.decisionIds : [])
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => id.length > 0)
+          .sort()
         const answers = (Array.isArray(entry && entry.answers) ? entry.answers : [])
           .map((answer) => ({
             questionIndex:
@@ -1892,12 +1937,17 @@
               .map((index) => Number(index))
               .sort((left, right) => left - right),
             text: answer && typeof answer.text === 'string' ? answer.text : null,
+            decisionId:
+              answer && typeof answer.decisionId === 'string' && answer.decisionId.trim().length > 0
+                ? answer.decisionId.trim()
+                : null,
           }))
           .sort((left, right) => left.questionIndex - right.questionIndex)
         return {
           itemNumber,
           itemVersion: itemNumber != null ? (entry && Number.isFinite(entry.itemVersion) ? entry.itemVersion : null) : null,
           decisionId,
+          decisionIds,
           answers,
         }
       })
@@ -1905,7 +1955,9 @@
         if (left.itemNumber != null && right.itemNumber != null) return left.itemNumber - right.itemNumber
         if (left.itemNumber != null) return -1
         if (right.itemNumber != null) return 1
-        return String(left.decisionId || '').localeCompare(String(right.decisionId || ''))
+        return String(left.decisionId || left.decisionIds.join(',')).localeCompare(
+          String(right.decisionId || right.decisionIds.join(',')),
+        )
       })
     const normalizedChat = String(chatId || '').trim().toLowerCase()
     return `${normalizedChat}:${requestId}:${JSON.stringify(canonicalEntries)}`
@@ -1913,12 +1965,18 @@
 
   function needsYouScenarioDefs() {
     const isNowInterrupt = scenario === 'now-interrupt'
-    const isMixed = scenario === 'needs-you-mixed' || scenario === 'needs-you-stale-source'
+    const isMultiFull = scenario === 'needs-you-multi-full'
+    const isMultiMixed = scenario === 'needs-you-multi-mixed'
+    const isMixed = scenario === 'needs-you-mixed' || scenario === 'needs-you-stale-source' || isMultiMixed
     const itemsDefs = isNowInterrupt
       ? needsYouNowInterruptItemDefs()
-      : isMixed
-        ? needsYouMixedItemDefs()
-        : needsYouReviewItemDefs()
+      : isMultiFull
+        ? needsYouMultiFullItemDefs()
+        : isMultiMixed
+          ? needsYouMultiMixedItemDefs()
+          : isMixed
+            ? needsYouMixedItemDefs()
+            : needsYouReviewItemDefs()
     if (scenario === 'needs-you-conflict') {
       const conflictTarget = itemsDefs.find((item) => item.itemNumber === 406)
       if (conflictTarget) conflictTarget.itemVersion = needsYouConflictVersion406
@@ -1926,7 +1984,11 @@
     return {
       isMixed,
       itemsDefs,
-      decisionsDefs: isMixed ? [needsYouUnmatchedDecision()] : [],
+      decisionsDefs: isMultiMixed
+        ? [needsYouMultiMixedStandaloneDecision()]
+        : isMixed
+          ? [needsYouUnmatchedDecision()]
+          : [],
     }
   }
 
@@ -2114,6 +2176,110 @@
     ]
   }
 
+  function needsYouMultiFullItemDefs() {
+    return [
+      {
+        itemNumber: 1002,
+        itemVersion: 3,
+        decisionIds: ['D1', 'D2', 'D3'],
+        title: '三题合并决策（fc038095 #1002 同形）',
+        ask: '以下 3 项决定已合并到同一拍板项，请逐题确认。',
+        status: 'needs_you',
+        question: {
+          text: '以下 3 项决定已合并到同一拍板项，请逐题确认。',
+          decisions: [
+            {
+              question: '导出报表是否统一按更新时间倒序？',
+              options: [
+                { label: '统一按更新时间倒序', recommended: true },
+                { label: '仅对新建视图生效' },
+              ],
+              multi: false,
+              decisionId: 'D1',
+              context: '报表导出当前保留每个视图各自的排序，产品建议统一按更新时间倒序，保证分享后的排序一致。',
+            },
+            {
+              question: '发布前是否自动清理旧版缓存键？',
+              options: [
+                { label: '发布脚本自动清理旧键', recommended: true },
+                { label: '保留双写过渡一个版本' },
+              ],
+              multi: false,
+              decisionId: 'D2',
+              context: '测试环境同时存在新旧两套缓存键，需要确认本次发布是否由脚本自动清理旧键。',
+            },
+            {
+              question: '桌面端待确认卡片保留哪些审阅能力？',
+              options: [
+                { label: '逐题背景说明', recommended: true },
+                { label: '来源 Bot 原话入口', recommended: true },
+                { label: '仅显示题目摘要' },
+              ],
+              multi: true,
+              decisionId: 'D3',
+              context: '待确认抽屉需要在紧凑布局里同时呈现逐题背景与可读答案区，避免信息互相覆盖。',
+            },
+          ],
+          imageCount: 0,
+        },
+      },
+    ]
+  }
+
+  function needsYouMultiMixedItemDefs() {
+    return [
+      {
+        itemNumber: 1003,
+        itemVersion: 2,
+        decisionIds: ['D1', 'D2'],
+        title: '两项合并 + 一项独立混合态',
+        ask: '请分别确认合并的两项决定与独立事项 D3。',
+        status: 'needs_you',
+        question: {
+          text: '请分别确认合并的两项决定与独立事项 D3。',
+          decisions: [
+            {
+              question: '桌面端默认主题跟随系统还是固定暗色？',
+              options: [
+                { label: '跟随系统', recommended: true },
+                { label: '固定暗色' },
+              ],
+              multi: false,
+              decisionId: 'D1',
+              context: '桌面端与手机端已有明暗双主题，统一跟随系统可避免两端观感不一致。',
+            },
+            {
+              question: '手机端是否同步展示逐题背景？',
+              options: [
+                { label: '同步展示逐题背景', recommended: true },
+                { label: '仅展示整卡摘要' },
+              ],
+              multi: false,
+              decisionId: 'D2',
+              context: '多题合并后整卡摘要容易挂到某一题，手机端也要逐题展示自身背景说明。',
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '两项决定合并展示，另有一项独立待确认记录 D3 一并处理。',
+      },
+    ]
+  }
+
+  function needsYouMultiMixedStandaloneDecision() {
+    return {
+      decisionId: 'D3',
+      ask: '归档日志是否启用 gzip 压缩？',
+      options: [
+        { label: '启用 gzip 压缩', detail: '压缩比更高', recommended: true },
+        { label: '保持原始日志' },
+      ],
+      multi: false,
+      context: '独立待确认记录 D3：磁盘占用接近阈值，需要确认归档压缩策略。',
+      status: 'open',
+    }
+  }
+
   function needsYouUnmatchedDecision() {
     return {
       decisionId: 'dec-unmatched',
@@ -2135,7 +2301,7 @@
     const items = defs.itemsDefs.filter(
       (item) =>
         !needsYouAnsweredKeys.has('item:' + item.itemNumber) &&
-        !(item.decisionId && needsYouAnsweredKeys.has('dec:' + item.decisionId)),
+        !needsYouItemDecisionIds(item).some((id) => needsYouAnsweredKeys.has('dec:' + id)),
     )
     const storedDecisions = defs.decisionsDefs.filter(
       (decision) => !needsYouAnsweredKeys.has('dec:' + decision.decisionId),
@@ -2144,7 +2310,7 @@
       items.find(
         (item) =>
           (input && typeof input.itemNumber === 'number' && item.itemNumber === input.itemNumber) ||
-          (input && input.decisionId && item.decisionId === input.decisionId),
+          (input && input.decisionId && needsYouItemDecisionIds(item).indexOf(input.decisionId) >= 0),
       ) ||
       items[0] ||
       null
@@ -2169,17 +2335,17 @@
         }
         if (reqDecisionId) {
           const knownDecision =
-            items.some((item) => item.decisionId === reqDecisionId) ||
+            items.some((item) => needsYouItemDecisionIds(item).indexOf(reqDecisionId) >= 0) ||
             storedDecisions.some((decision) => decision.decisionId === reqDecisionId)
           if (!knownDecision) {
             throw needsYouPreviewHttpError(404, 'decision_not_found', '找不到该待确认记录')
           }
-          if (!matchedItem.decisionId || matchedItem.decisionId !== reqDecisionId) {
+          if (needsYouItemDecisionIds(matchedItem).indexOf(reqDecisionId) < 0) {
             throw needsYouPreviewHttpError(409, 'decision_mismatch', 'decisionId 与该拍板项不匹配')
           }
         }
       } else if (reqDecisionId) {
-        matchedItem = items.find((item) => item.decisionId === reqDecisionId) || null
+        matchedItem = items.find((item) => needsYouItemDecisionIds(item).indexOf(reqDecisionId) >= 0) || null
         const matchedStored = storedDecisions.find((decision) => decision.decisionId === reqDecisionId) || null
         if (!matchedItem && !matchedStored) {
           throw needsYouPreviewHttpError(404, 'decision_not_found', '找不到该待确认记录')
@@ -2256,6 +2422,8 @@
       scenario === 'needs-you-error' ||
       scenario === 'needs-you-mixed' ||
       scenario === 'needs-you-stale-source' ||
+      scenario === 'needs-you-multi-full' ||
+      scenario === 'needs-you-multi-mixed' ||
       scenario === 'now-interrupt'
     ) {
       return needsYouContextForScenario(input)
@@ -2473,7 +2641,9 @@
         const itemByNumber = new Map(defs.itemsDefs.map((item) => [item.itemNumber, item]))
         const decisionById = new Map()
         for (const item of defs.itemsDefs) {
-          if (item.decisionId) decisionById.set(item.decisionId, { kind: 'item', item })
+          for (const decisionId of needsYouItemDecisionIds(item)) {
+            decisionById.set(decisionId, { kind: 'item', item })
+          }
         }
         for (const decision of defs.decisionsDefs) {
           if (decision.decisionId) decisionById.set(decision.decisionId, { kind: 'decision', decision })
@@ -2518,13 +2688,22 @@
             typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0
               ? entry.decisionId.trim()
               : null
-          if (itemNumber == null && !decisionId) {
+          const entryDecisionIds = Array.isArray(entry.decisionIds)
+            ? entry.decisionIds
+                .map((id) => (typeof id === 'string' ? id.trim() : ''))
+                .filter((id, idIndex, arr) => id.length > 0 && arr.indexOf(id) === idIndex)
+            : []
+          const identityDecisionIds = []
+          for (const id of [decisionId, ...entryDecisionIds]) {
+            if (id && identityDecisionIds.indexOf(id) < 0) identityDecisionIds.push(id)
+          }
+          if (itemNumber == null && identityDecisionIds.length === 0) {
             conflicts.push({ index, code: 'invalid_entry', message: '缺少拍板项标识' })
             continue
           }
           if (
             (itemNumber != null && seenItemNumbers.has(itemNumber)) ||
-            (decisionId && seenDecisionIds.has(decisionId))
+            identityDecisionIds.some((id) => seenDecisionIds.has(id))
           ) {
             conflicts.push({
               index,
@@ -2536,7 +2715,7 @@
             continue
           }
           if (itemNumber != null) seenItemNumbers.add(itemNumber)
-          if (decisionId) seenDecisionIds.add(decisionId)
+          for (const id of identityDecisionIds) seenDecisionIds.add(id)
           if (itemNumber != null) {
             const item = itemByNumber.get(itemNumber)
             if (!item) {
@@ -2570,7 +2749,8 @@
               })
               continue
             }
-            if (decisionId && item.decisionId !== decisionId) {
+            const itemDecisionIds = needsYouItemDecisionIds(item)
+            if (decisionId && (itemDecisionIds.length !== 1 || itemDecisionIds[0] !== decisionId)) {
               conflicts.push({
                 index,
                 itemNumber,
@@ -2580,22 +2760,51 @@
               })
               continue
             }
+            if (
+              entryDecisionIds.length > 0 &&
+              (entryDecisionIds.length !== itemDecisionIds.length ||
+                entryDecisionIds.some((id) => itemDecisionIds.indexOf(id) < 0))
+            ) {
+              conflicts.push({
+                index,
+                itemNumber,
+                decisionId: entryDecisionIds[0],
+                code: 'invalid_entry',
+                message: 'decisionIds 与该拍板项不匹配',
+              })
+              continue
+            }
+            if (itemDecisionIds.length >= 2 && !decisionId && entryDecisionIds.length === 0) {
+              conflicts.push({
+                index,
+                itemNumber,
+                code: 'invalid_entry',
+                message: '多决策拍板项必须提交 decisionIds',
+              })
+              continue
+            }
             continue
           }
-          const known = decisionById.get(decisionId)
+          const standaloneDecisionId =
+            decisionId || (entryDecisionIds.length === 1 ? entryDecisionIds[0] : null)
+          if (!standaloneDecisionId || entryDecisionIds.length > 1) {
+            conflicts.push({ index, code: 'invalid_entry', message: '独立待确认项需要单个 decisionId' })
+            continue
+          }
+          const known = decisionById.get(standaloneDecisionId)
           if (!known) {
             conflicts.push({
               index,
-              decisionId,
+              decisionId: standaloneDecisionId,
               code: 'not_found',
               message: '找不到该待确认记录',
             })
             continue
           }
-          if (needsYouAnsweredKeys.has('dec:' + decisionId)) {
+          if (needsYouAnsweredKeys.has('dec:' + standaloneDecisionId)) {
             conflicts.push({
               index,
-              decisionId,
+              decisionId: standaloneDecisionId,
               code: 'decision_closed',
               message: '该待确认记录已处理',
             })
@@ -2604,7 +2813,7 @@
           if (known.kind === 'decision' && known.decision.status && known.decision.status !== 'open') {
             conflicts.push({
               index,
-              decisionId,
+              decisionId: standaloneDecisionId,
               code: 'decision_closed',
               message: '该待确认记录已处理',
             })
@@ -2620,8 +2829,19 @@
         }
         for (const entry of entries) {
           if (!entry || typeof entry !== 'object') continue
-          if (entry.itemNumber != null) needsYouAnsweredKeys.add('item:' + entry.itemNumber)
-          if (entry.decisionId) needsYouAnsweredKeys.add('dec:' + entry.decisionId)
+          if (entry.itemNumber != null) {
+            const itemNumber = Number.isFinite(entry.itemNumber) ? Math.trunc(entry.itemNumber) : entry.itemNumber
+            needsYouAnsweredKeys.add('item:' + itemNumber)
+            const item = itemByNumber.get(itemNumber)
+            if (item) {
+              for (const decisionId of needsYouItemDecisionIds(item)) {
+                needsYouAnsweredKeys.add('dec:' + decisionId)
+              }
+            }
+          }
+          for (const decisionId of needsYouEntryDecisionIds(entry)) {
+            needsYouAnsweredKeys.add('dec:' + decisionId)
+          }
         }
         return reply({ ok: true, sent: entries.length })
       }

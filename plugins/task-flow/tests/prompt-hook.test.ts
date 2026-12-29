@@ -592,3 +592,145 @@ test('#62 R3 detectOwnerAnswerPrompt still accepts every real mobile-chat shape'
   // Batch N>=2.
   assert.equal(detectOwnerAnswerPrompt(`${M}\nbatchCount: 3\nmode: batch\nchatId: chat-root\n`), 'batch')
 })
+
+test('#83 owner-answer recognises strict decisionIds headers and rejects malformed forms without downgrade', () => {
+  const M = OWNER_ANSWER_MARKER
+  assert.equal(detectOwnerAnswerPrompt(`${M}\ndecisionIds: dec-1,dec-2\n`), 'decision')
+  assert.equal(
+    detectOwnerAnswerPrompt(`${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds: dec-1,dec-2\n`),
+    'item',
+  )
+  const malformed = [
+    `${M}\ndecisionIds=dec-1,dec-2\n`,
+    `${M}\ndecisionIds\n`,
+    `${M}\ndecisionIds： dec-1,dec-2\n`,
+    `${M}\ndecisionIds : dec-1,dec-2\n`,
+    `${M}\n decisionIds: dec-1,dec-2\n`,
+    `${M}\ndecisionIdsX: dec-1,dec-2\n`,
+    `${M}\ndecisionIds: dec-1,dec-2 #junk\n`,
+    `${M}\ndecisionIds: dec-1,,dec-2\n`,
+    `${M}\ndecisionIds: dec-1,dec-1\n`,
+    `${M}\ndecisionIds: dec-1, dec-2\n`,
+    `${M}\ndecisionIds: \n`,
+    `${M}\ndecisionIds: dec-1,\n`,
+    `${M}\ndecisionIds: ,dec-1\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds: dec-1,dec-1\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds=dec-1,dec-2\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds： dec-1,dec-2\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds; A,B\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\ndecisionIds、A,B\n`,
+    `${M}\nbatchCount: 2\nmode: batch\ndecisionIds: dec-1,,dec-2\n`,
+  ]
+  for (const prompt of malformed) {
+    assert.equal(detectOwnerAnswerPrompt(prompt), null, prompt)
+    assert.equal(decidePromptHook(event(prompt, 'driving'), context()).action, 'pass', prompt)
+  }
+})
+
+test('#83 multi-decision single and mixed-batch owner messages inject the corresponding block', () => {
+  const single = buildOwnerAnswerMessage({
+    chatId: 'chat-root',
+    itemNumber: 7,
+    itemVersion: 3,
+    decisionIds: ['dec-1', 'dec-2'],
+    questions: [{ question: 'Q', options: [{ label: 'A' }] }],
+    answers: [{ questionIndex: 0, optionIndexes: [0], decisionId: 'dec-1' }],
+  })
+  const singlePrompt = single.split(OWNER_ANSWER_PROTOCOL_MARKER)[0]!.trimEnd()
+  assert.equal(detectOwnerAnswerPrompt(singlePrompt), 'item')
+  const singleDecision = decidePromptHook(event(singlePrompt, 'driving'), context())
+  assert.equal(singleDecision.action, 'inject')
+  if (singleDecision.action === 'inject') {
+    assert.equal(singleDecision.kind, 'owner-answer')
+    assert.ok(singleDecision.prompt.includes(buildOwnerAnswerBlock('item', { multiDecision: true })))
+    assert.equal(singleDecision.prompt.includes(buildOwnerAnswerBlock('item')), false)
+    const again = decidePromptHook(event(singleDecision.prompt, 'driving'), context())
+    assert.equal(again.action, 'pass')
+  }
+
+  const batch = buildOwnerAnswerMessage({
+    chatId: 'chat-root',
+    entries: [
+      {
+        itemNumber: 5,
+        itemVersion: 1,
+        questions: [{ question: '单题', options: [{ label: 'A' }] }],
+        answers: [{ questionIndex: 0, optionIndexes: [0] }],
+      },
+      {
+        itemNumber: 7,
+        itemVersion: 3,
+        decisionIds: ['dec-1', 'dec-2'],
+        skippedClosedDecisionIds: ['dec-old'],
+        questions: [
+          { question: 'Q1', options: [{ label: 'A' }] },
+          { question: 'Q2', options: [{ label: 'B' }] },
+        ],
+        answers: [
+          { questionIndex: 0, optionIndexes: [0], decisionId: 'dec-1' },
+          { questionIndex: 1, optionIndexes: [0], decisionId: 'dec-2' },
+        ],
+      },
+    ],
+  })
+  const batchPrompt = batch.split(OWNER_ANSWER_PROTOCOL_MARKER)[0]!.trimEnd()
+  assert.equal(detectOwnerAnswerPrompt(batchPrompt), 'batch')
+  const batchDecision = decidePromptHook(event(batchPrompt, 'driving'), context())
+  assert.equal(batchDecision.action, 'inject')
+  if (batchDecision.action === 'inject') {
+    assert.equal(batchDecision.kind, 'owner-answer')
+    assert.ok(batchDecision.prompt.includes(buildOwnerAnswerBlock('batch', { multiDecision: true })))
+    assert.equal(batchDecision.prompt.includes(buildOwnerAnswerBlock('batch')), false)
+  }
+})
+
+test('R1 P2-4: single-decision owner message injects origin block without multi-decision extension', () => {
+  const single = buildOwnerAnswerMessage({
+    chatId: 'chat-root',
+    itemNumber: 5,
+    itemVersion: 2,
+    decisionId: 'dec-single',
+    questions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+    answers: [{ questionIndex: 0, optionIndexes: [0] }],
+  })
+  const prompt = single.split(OWNER_ANSWER_PROTOCOL_MARKER)[0]!.trimEnd()
+  assert.equal(detectOwnerAnswerPrompt(prompt), 'item')
+  const decision = decidePromptHook(event(prompt, 'driving'), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action === 'inject') {
+    assert.ok(decision.prompt.includes(buildOwnerAnswerBlock('item')))
+    assert.equal(decision.prompt.includes(buildOwnerAnswerBlock('item', { multiDecision: true })), false)
+  }
+})
+
+test('R2 P2-1: legitimate itemTitle/title values mentioning decisionIds still detect as item/batch', () => {
+  const M = OWNER_ANSWER_MARKER
+  const itemPrompts = [
+    `${M}\nitemNumber: 5\nitemVersion: 2\nitemTitle: 检查 decisionIds 字段\n`,
+    `${M}\nitemNumber: 5\nitemVersion: 2\nitemTitle: decisionIds: dec-1,dec-2\n`,
+  ]
+  for (const prompt of itemPrompts) {
+    assert.equal(detectOwnerAnswerPrompt(prompt), 'item', prompt)
+    const decision = decidePromptHook(event(prompt, 'driving'), context())
+    assert.equal(decision.action, 'inject', prompt)
+    if (decision.action === 'inject') {
+      assert.equal(decision.kind, 'owner-answer', prompt)
+      assert.ok(decision.prompt.includes(buildOwnerAnswerBlock('item')), prompt)
+      assert.equal(decision.prompt.includes(buildOwnerAnswerBlock('item', { multiDecision: true })), false, prompt)
+    }
+  }
+  const batchPrompts = [
+    `${M}\nbatchCount: 2\nmode: batch\nchatId: chat-root\ntitle: 检查 decisionIds 字段\n`,
+    `${M}\nbatchCount: 2\nmode: batch\ntitle: decisionIds: dec-1,dec-2\n`,
+  ]
+  for (const prompt of batchPrompts) {
+    assert.equal(detectOwnerAnswerPrompt(prompt), 'batch', prompt)
+    const decision = decidePromptHook(event(prompt, 'driving'), context())
+    assert.equal(decision.action, 'inject', prompt)
+    if (decision.action === 'inject') {
+      assert.equal(decision.kind, 'owner-answer', prompt)
+      assert.ok(decision.prompt.includes(buildOwnerAnswerBlock('batch')), prompt)
+    }
+  }
+})

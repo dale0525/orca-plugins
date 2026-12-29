@@ -2597,6 +2597,33 @@ html.dark .tf-ny-summary__toggle {
   font-weight: 400;
 }
 
+.tf-ny-question-context {
+  padding: 6px 9px;
+  border-left: 2px solid color-mix(in srgb, var(--tf-accent) 45%, var(--tf-border));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tf-surface) 72%, var(--tf-lane) 28%);
+  color: var(--tf-text-secondary);
+  font-size: 12px;
+  line-height: 17px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.tf-ny-question-context .md-body {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  overflow-wrap: anywhere;
+}
+
+.tf-ny-question-context .md-p {
+  margin: 0 0 4px;
+}
+
+.tf-ny-question-context .md-p:last-child {
+  margin-bottom: 0;
+}
+
 .tf-ny-options {
   display: flex;
   flex-direction: column;

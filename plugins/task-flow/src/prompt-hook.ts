@@ -68,6 +68,7 @@ const OWNER_ANSWER_HEADER_KEYS = new Set([
   'itemNumber',
   'itemVersion',
   'decisionId',
+  'decisionIds',
   'kind',
   'itemTitle',
   'title',
@@ -91,14 +92,28 @@ export function detectOwnerAnswerPrompt(prompt: string): 'item' | 'decision' | '
   const parsed: ParsedHeader[] = []
   for (const line of afterMarker.split(/\r?\n/)) {
     if (line.trim().length === 0) break
+    const malformedDecisionIdsHeader =
+      /^[ \t]*decisionIds[A-Za-z0-9_-]*(?:[ \t]|$|[=：:])/.test(line) ||
+      /^decisionIds(?![A-Za-z0-9])/.test(line)
+    // A malformed `decisionIds` header line (missing colon, full-width colon, `=`, stray leading
+    // spaces, unknown prefixed key, …) invalidates the whole message: never break out and silently
+    // downgrade an item answer to `'item'`. Only key-position text is inspected, so legitimate
+    // `itemTitle`/`title` values that merely mention `decisionIds` are never rejected.
+    if (malformedDecisionIdsHeader && !line.startsWith('decisionIds:')) return null
     const match = OWNER_ANSWER_HEADER_LINE.exec(line)
-    if (!match) break
+    if (!match) {
+      if (malformedDecisionIdsHeader) return null
+      break
+    }
     const key = match[1]!
     const sep = match[2] as ':' | '='
     const value = match[3]!.trim()
     // `mobile-chat.ts` emits `decision=<id>` right after `decisionId:`; tolerate it without counting it.
     if (key === 'decision' && sep === '=') continue
-    if (!OWNER_ANSWER_HEADER_KEYS.has(key)) break
+    if (!OWNER_ANSWER_HEADER_KEYS.has(key)) {
+      if (malformedDecisionIdsHeader) return null
+      break
+    }
     parsed.push({ key, sep, value })
   }
   const seen = new Set<string>()
@@ -122,6 +137,17 @@ export function detectOwnerAnswerPrompt(prompt: string): 'item' | 'decision' | '
       if (!/^[0-9]+$/.test(value)) invalid = true
     } else if (header.key === 'chatId' || header.key === 'decisionId' || header.key === 'kind') {
       if (value.length === 0) invalid = true
+    } else if (header.key === 'decisionIds') {
+      const ids = value.split(',')
+      const seenIds = new Set<string>()
+      if (ids.length === 0) invalid = true
+      for (const id of ids) {
+        if (id.length === 0 || /\s/.test(id) || seenIds.has(id)) {
+          invalid = true
+          break
+        }
+        seenIds.add(id)
+      }
     }
   }
   if (invalid) return null
@@ -142,7 +168,7 @@ export function detectOwnerAnswerPrompt(prompt: string): 'item' | 'decision' | '
     return validBatch ? 'batch' : null
   }
   const hasItem = parsed.some((header) => header.key === 'itemNumber')
-  const hasDecision = parsed.some((header) => header.key === 'decisionId')
+  const hasDecision = parsed.some((header) => header.key === 'decisionId' || header.key === 'decisionIds')
   if (!hasItem && !hasDecision) return null
   return hasItem ? 'item' : 'decision'
 }
@@ -317,6 +343,18 @@ export function appendOrchestratorStateHint(prompt: string): string {
   return injectBlock(prompt, buildOrchestratorStateHint())
 }
 
+function ownerAnswerPromptHasMultiDecision(prompt: string): boolean {
+  for (const line of prompt.split(/\r?\n/)) {
+    if (line.startsWith('decisionIds:')) {
+      const value = line.slice('decisionIds:'.length).trim()
+      const ids = value.split(',').map((id) => id.trim()).filter((id) => id.length > 0)
+      if (ids.length >= 2) return true
+    }
+    if (/"skippedClosedDecisionIds"\s*:\s*\[/.test(line)) return true
+  }
+  return false
+}
+
 export function decidePromptHook(
   event: PromptHookEvent,
   context: PromptHookContext,
@@ -336,7 +374,12 @@ export function decidePromptHook(
     return {
       action: 'inject',
       kind: 'owner-answer',
-      prompt: injectBlock(event.prompt, buildOwnerAnswerBlock(ownerAnswerKind)),
+      prompt: injectBlock(
+        event.prompt,
+        buildOwnerAnswerBlock(ownerAnswerKind, {
+          multiDecision: ownerAnswerPromptHasMultiDecision(event.prompt),
+        }),
+      ),
       reason: 'owner 拍板答复',
     }
   }
