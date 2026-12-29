@@ -136,7 +136,11 @@ test('request_decision validation enforces ask <= 140, option limits, unique lab
   assert.equal(validateRequestDecisionInput({ ...base, recommended: '不存在' }).ok, false)
   assert.equal(validateRequestDecisionInput({ ...base, recommended: '合并' }).ok, true)
   assert.equal(validateRequestDecisionInput({ ...base, multi: 'yes' }).ok, false)
-  assert.equal(validateRequestDecisionInput({ ...base, context: 'x'.repeat(1001) }).ok, false)
+  assert.equal(validateRequestDecisionInput({ ...base, context: 'x'.repeat(2001) }).ok, false)
+  const fullContext = '背'.repeat(2000)
+  const contextResult = validateRequestDecisionInput({ ...base, context: ` ${fullContext} ` })
+  assert.equal(contextResult.ok, true)
+  assert.equal(contextResult.ok && contextResult.value.context, fullContext)
   assert.equal(validateRequestDecisionInput({ ...base, unknown: 1 }).ok, false)
   assert.equal(
     validateRequestDecisionInput({ ...base, context: '第一行\n第二行\t补充' }).ok,
@@ -153,6 +157,11 @@ test('answer_decision and close_downstream validation reject bad shapes', () => 
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1' }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '合并', extra: 1 }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '第一行\n第二行\t补充' }).ok, true)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'x'.repeat(2001) }).ok, false)
+  const fullAnswer = '答'.repeat(2000)
+  const answerResult = validateAnswerDecisionInput({ decisionId: 'dec-1', answer: ` ${fullAnswer} ` })
+  assert.equal(answerResult.ok, true)
+  assert.equal(answerResult.ok && answerResult.value.answer, fullAnswer)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'bad\0answer' }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'bad\u0007answer' }).ok, false)
   assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm' }).ok, true)
@@ -322,6 +331,81 @@ test('JSON-RPC handler answers initialize/tools/list and rejects invalid tool in
     messageId: 'msg-1',
   })
   assert.equal(tools.calls.length, 1)
+})
+
+test('decision context/answer cap is 2000 chars end-to-end through the MCP handler', async () => {
+  const tools = fakeTools()
+  const handle = createMcpMessageHandler({ tools })
+  const list = (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as {
+    result: { tools: { name: string; inputSchema: { properties: Record<string, { maxLength?: number }> } }[] }
+  }
+  const requestTool = list.result.tools.find((tool) => tool.name === 'taskflow_request_decision')
+  const answerTool = list.result.tools.find((tool) => tool.name === 'taskflow_answer_decision')
+  assert.equal(requestTool?.inputSchema.properties.context?.maxLength, 2000)
+  assert.equal(answerTool?.inputSchema.properties.answer?.maxLength, 2000)
+
+  const context = '背'.repeat(2000)
+  const requestOk = (await handle({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_request_decision',
+      arguments: {
+        sessionId: 'chat-root',
+        chatId: 'chat-pm',
+        ask: '要不要合并',
+        options: [{ label: '合并' }],
+        context: ` ${context} `,
+      },
+    },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(requestOk.result.isError, undefined)
+  assert.equal((tools.calls[0] as { input: { context?: string } }).input.context, context)
+
+  const requestTooLong = (await handle({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_request_decision',
+      arguments: {
+        sessionId: 'chat-root',
+        chatId: 'chat-pm',
+        ask: '要不要合并',
+        options: [{ label: '合并' }],
+        context: 'x'.repeat(2001),
+      },
+    },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(requestTooLong.result.isError, true)
+  assert.equal(JSON.parse(requestTooLong.result.content[0]!.text).ok, false)
+
+  const answer = '答'.repeat(2000)
+  const answerOk = (await handle({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_answer_decision',
+      arguments: { decisionId: 'dec-1', answer: ` ${answer} ` },
+    },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(answerOk.result.isError, undefined)
+  assert.equal((tools.calls[1] as { input: { answer?: string } }).input.answer, answer)
+
+  const answerTooLong = (await handle({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_answer_decision',
+      arguments: { decisionId: 'dec-1', answer: 'x'.repeat(2001) },
+    },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(answerTooLong.result.isError, true)
+  assert.equal(JSON.parse(answerTooLong.result.content[0]!.text).ok, false)
+  assert.equal(tools.calls.length, 2, 'oversized input never reaches the tool handler')
 })
 
 test('a tool that throws is reported as an isError result, not a crash', async () => {

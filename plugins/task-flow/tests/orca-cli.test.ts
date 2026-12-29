@@ -20,6 +20,7 @@ import {
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
+  parseCliErrorEnvelope,
   isUnsupportedCloseChatsAnswer,
   parseCloseChatOutcome,
   parsePorcelain,
@@ -229,12 +230,15 @@ test('the chat a handoff landed in is read from every spelling the CLI has used'
   assert.equal(chatIdOf(null), '')
 })
 
-test('agentSend writes the message to a 0600 temporary file and removes it', async () => {
+test('agentSend probes --help once, writes the message to a 0600 temporary file and removes it', async () => {
   const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
   let seenPath = ''
   let seenText = ''
   let seenMode = 0
   const { execFile, calls } = fakeExec((_file, args) => {
+    if (args.includes('--help')) {
+      return ok('Usage: orca agent send <id> <text>\nOptions:\n  --text-file <path>\n  --now\n  --json')
+    }
     const index = args.indexOf('--text-file')
     seenPath = args[index + 1] ?? ''
     seenMode = statSync(seenPath).mode & 0o777
@@ -248,7 +252,8 @@ test('agentSend writes the message to a 0600 temporary file and removes it', asy
     assert.equal(seenText, '第一行\n--json')
     assert.equal(seenMode, 0o600, 'the temporary message file is owner-only')
     assert.equal(existsSync(seenPath), false, 'the temporary message file is removed')
-    assert.deepEqual(calls[0]?.args, [
+    assert.deepEqual(calls[0]?.args, ['agent', 'send', '--help'])
+    assert.deepEqual(calls[1]?.args, [
       'agent',
       'send',
       'orca_session_id:chat-1234',
@@ -256,14 +261,52 @@ test('agentSend writes the message to a 0600 temporary file and removes it', asy
       seenPath,
       '--json',
     ])
+    const second = await cli.agentSend('orca_session_id:chat-1234', '现在发', { now: true })
+    assert.equal(second.ok, true)
+    assert.equal(calls.length, 3, 'the --help probe is cached')
+    assert.equal(calls[2]?.args.includes('--now'), true)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('agentSend falls back to one --text=<value> argument when --text-file is unknown', async () => {
+test('agentSend caches an unsupported --text-file probe and uses one --text=<value> argument', async () => {
   const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
   const { execFile, calls } = fakeExec((_file, args) => {
+    if (args.includes('--help')) return ok('Usage: orca agent send <id> <text>\nOptions:\n  --now\n  --json')
+    return ok(JSON.stringify({ ok: true, result: { requestId: 'req-2', delivery: 'admitted_queued' } }))
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    const text = '--json\nhello'
+    const result = await cli.agentSend('chat-1234', text)
+    assert.deepEqual(result, { ok: true, requestId: 'req-2', delivery: 'admitted_queued' })
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[0]?.args, ['agent', 'send', '--help'])
+    assert.deepEqual(calls[1]?.args, [
+      'agent',
+      'send',
+      'orca_session_id:chat-1234',
+      `--text=${text}`,
+      '--json',
+    ])
+    assert.equal(calls[1]?.args.includes('--text'), false, 'the value is not a separate argv item')
+    const again = await cli.agentSend('chat-1234', 'again')
+    assert.equal(again.ok, true)
+    assert.equal(calls.length, 3, 'the unsupported verdict is cached')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('agentSend probe failure falls back to try-then-fallback and caches the probe', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
+  let helpCalls = 0
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args.includes('--help')) {
+      helpCalls += 1
+      return fail('help failed')
+    }
     if (args.includes('--text-file')) {
       return {
         stdout: JSON.stringify({
@@ -274,22 +317,18 @@ test('agentSend falls back to one --text=<value> argument when --text-file is un
         code: 1,
       }
     }
-    return ok(JSON.stringify({ ok: true, result: { requestId: 'req-2', delivery: 'admitted_queued' } }))
+    return ok(JSON.stringify({ ok: true, result: { requestId: 'req-3', delivery: 'admitted_queued' } }))
   })
   const cli = createOrcaCli({ execFile, tmpDir: root })
   try {
-    const text = '--json\nhello'
-    const result = await cli.agentSend('chat-1234', text)
-    assert.deepEqual(result, { ok: true, requestId: 'req-2', delivery: 'admitted_queued' })
-    assert.equal(calls.length, 2)
-    assert.deepEqual(calls[1]?.args, [
-      'agent',
-      'send',
-      'orca_session_id:chat-1234',
-      `--text=${text}`,
-      '--json',
-    ])
-    assert.equal(calls[1]?.args.includes('--text'), false, 'the value is not a separate argv item')
+    assert.equal((await cli.agentSend('chat-1234', 'hello')).ok, true)
+    assert.equal((await cli.agentSend('chat-1234', 'again')).ok, true)
+    assert.equal(helpCalls, 1, 'the probe result is cached even when --help failed')
+    assert.equal(calls.length, 4)
+    assert.deepEqual(calls[0]?.args, ['agent', 'send', '--help'])
+    assert.equal(calls[1]?.args.includes('--text-file'), true)
+    assert.equal(calls[2]?.args.includes('--text=hello'), true)
+    assert.equal(calls[3]?.args.includes('--text=again'), true, 'fallback verdict is cached')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -351,6 +390,191 @@ test('worker stop, release and chat open are plain argument arrays with their ex
   assert.deepEqual(calls[0]?.args, ['orchestration', 'worker-stop', '--dispatch', 'ctx_1', '--json'])
   assert.deepEqual(calls[1]?.args, ['orchestration', 'worker-release', '--dispatch', 'ctx_2', '--json'])
   assert.deepEqual(calls[2]?.args, ['bot', 'chats', 'open', 'c1', '--focus', '--json', '--bot', 'b1'])
+})
+
+test('parseCliErrorEnvelope reads structured error code/message/data and tolerates non-JSON', () => {
+  assert.deepEqual(
+    parseCliErrorEnvelope(
+      JSON.stringify({
+        ok: false,
+        error: { code: 'dispatch_not_found', message: 'dispatch not found', data: { dispatchId: 'ctx_x' } },
+      }),
+    ),
+    { code: 'dispatch_not_found', message: 'dispatch not found', data: { dispatchId: 'ctx_x' } },
+  )
+  assert.deepEqual(parseCliErrorEnvelope('{"ok":false,"error":"plain failure"}'), { message: 'plain failure' })
+  assert.equal(parseCliErrorEnvelope('not json'), null)
+  assert.equal(parseCliErrorEnvelope('{"ok":true}'), null)
+})
+
+test('agentWait, orchestrationDeny and orchestrationRequestShow parse structured envelopes', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args[0] === 'agent' && args[1] === 'wait') {
+      if (args[2] === 'req-done') {
+        return ok(JSON.stringify({ ok: true, result: { requestId: 'req-done', status: 'done', outcome: 'succeeded' } }))
+      }
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          result: { requestId: 'req-unproven', status: 'unproven', reason: 'receipt_unavailable' },
+        }),
+        stderr: '',
+        code: 1,
+      }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'deny') {
+      return {
+        stdout: JSON.stringify({
+          ok: false,
+          error: { code: 'dispatch_inactive', message: 'dispatch is no longer active' },
+        }),
+        stderr: '',
+        code: 1,
+      }
+    }
+    if (args[0] === 'orchestration' && args[1] === 'request-show') {
+      if (args.includes('req-absent')) {
+        return ok(
+          JSON.stringify({
+            ok: true,
+            result: { requestId: 'req-absent', state: 'absent', interpretation: 'never seen' },
+          }),
+        )
+      }
+      return fail('server unreachable')
+    }
+    return fail('unexpected')
+  })
+  const cli = createOrcaCli({ execFile })
+
+  assert.deepEqual(await cli.agentWait('req-done', { timeout: 30 }), {
+    ok: true,
+    requestId: 'req-done',
+    status: 'done',
+    outcome: 'succeeded',
+    reason: null,
+  })
+  assert.deepEqual(calls[0]?.args, ['agent', 'wait', 'req-done', '--timeout', '30', '--json'])
+
+  const unproven = await cli.agentWait('req-unproven')
+  assert.equal(unproven.ok, false)
+  assert.equal(unproven.status, 'unproven')
+  assert.equal(unproven.reason, 'receipt_unavailable')
+  assert.equal(unproven.requestId, 'req-unproven')
+
+  const denied = await cli.orchestrationDeny({ dispatchId: 'ctx_1', promptId: 'apr_1', reason: '不需要' })
+  assert.equal(denied.ok, false)
+  assert.equal(denied.errorCode, 'dispatch_inactive')
+  assert.match(denied.error ?? '', /dispatch_inactive/)
+  assert.deepEqual(calls[2]?.args, [
+    'orchestration',
+    'deny',
+    '--dispatch',
+    'ctx_1',
+    '--prompt',
+    'apr_1',
+    '--reason',
+    '不需要',
+    '--json',
+  ])
+  const missingDeny = await cli.orchestrationDeny({ dispatchId: 'ctx_1', promptId: '', reason: 'x' })
+  assert.equal(missingDeny.ok, false)
+  assert.equal(calls.length, 3, 'missing deny fields never spawn the CLI')
+
+  assert.deepEqual(await cli.orchestrationRequestShow('req-absent'), {
+    ok: true,
+    requestId: 'req-absent',
+    state: 'absent',
+    interpretation: 'never seen',
+  })
+  const unreachable = await cli.orchestrationRequestShow('req-other')
+  assert.equal(unreachable.ok, false)
+  assert.equal(unreachable.error, 'server unreachable')
+})
+
+test('worktreePs keeps truncated and supports agentWait, and agentList supports state', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args[0] === 'worktree') {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: { worktrees: [{ worktreeId: 'wt-1' }, { worktreeId: 'wt-2' }], truncated: true },
+        }),
+      )
+    }
+    return ok(JSON.stringify({ ok: true, result: { agents: [{ orcaSessionId: 's1' }] } }))
+  })
+  const cli = createOrcaCli({ execFile })
+  const rows = await cli.worktreePs(1, { agentWait: true })
+  assert.equal(rows.truncated, true)
+  assert.deepEqual(rows.map((row) => row.worktreeId), ['wt-1', 'wt-2'])
+  assert.deepEqual(calls[0]?.args, ['worktree', 'ps', '--limit', '1', '--agent-wait', '--json'])
+  const agents = await cli.agentList({ state: 'working' })
+  assert.equal(agents.length, 1)
+  assert.deepEqual(calls[1]?.args, ['agent', 'list', '--state', 'working', '--json'])
+})
+
+test('sendHandoff and worker mutations pass requestId/payload and reject structured conflicts', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args[0] === 'orchestration' && args[1] === 'send') {
+      return ok(JSON.stringify({ ok: true, result: { chatId: 'chat-pm', messageId: 'msg-1' } }))
+    }
+    if (args.includes('worker-stop') || args.includes('worker-release') || args.includes('worker-abandon')) {
+      return ok(JSON.stringify({ ok: true, result: { state: 'released' } }))
+    }
+    return fail('unexpected')
+  })
+  const cli = createOrcaCli({ execFile })
+
+  const sent = await cli.sendHandoff({
+    bot: 'PM',
+    chat: 'chat-pm',
+    subject: 's',
+    body: 'b',
+    type: 'worker_done',
+    taskId: 'task_1',
+    dispatchId: 'ctx_1',
+    outcome: 'succeeded',
+    requestId: 'req-1',
+  })
+  assert.equal(sent.ok, true)
+  const sendArgs = calls[0]?.args ?? []
+  assert.equal(sendArgs.includes('--retry-request'), true)
+  assert.equal(sendArgs[sendArgs.indexOf('--retry-request') + 1], 'req-1')
+  assert.equal(sendArgs[sendArgs.indexOf('--task-id') + 1], 'task_1')
+  assert.equal(sendArgs[sendArgs.indexOf('--dispatch-id') + 1], 'ctx_1')
+  assert.equal(sendArgs[sendArgs.indexOf('--outcome') + 1], 'succeeded')
+
+  const payloadSent = await cli.sendHandoff({
+    bot: 'PM',
+    chat: 'chat-pm',
+    subject: 's',
+    body: 'b',
+    payload: '{"kind":"status"}',
+  })
+  assert.equal(payloadSent.ok, true)
+  const payloadArgs = calls[1]?.args ?? []
+  assert.equal(payloadArgs[payloadArgs.indexOf('--payload') + 1], '{"kind":"status"}')
+  assert.equal(payloadArgs.includes('--task-id'), false)
+
+  const before = calls.length
+  for (const conflict of [{ taskId: 'task_1' }, { dispatchId: 'ctx_1' }, { outcome: 'failed' as const }]) {
+    await assert.rejects(
+      () => cli.sendHandoff({ bot: 'PM', subject: 's', body: 'b', payload: '{}', ...conflict }),
+      /--payload 不能与/,
+    )
+  }
+  assert.equal(calls.length, before, 'conflicting payload never spawns the CLI')
+
+  assert.equal(await cli.stopWorker('ctx_1', { requestId: 'req-s', payload: '{"a":1}' }), true)
+  assert.equal(await cli.abandonWorker('ctx_2', { payload: '{"a":2}' }), true)
+  const released = await cli.releaseWorker('ctx_3', { requestId: 'req-r' })
+  assert.equal(released.ok, true)
+  const stopArgs = calls[before]?.args ?? []
+  assert.equal(stopArgs[stopArgs.indexOf('--retry-request') + 1], 'req-s')
+  assert.equal(stopArgs[stopArgs.indexOf('--payload') + 1], '{"a":1}')
+  assert.equal(calls[before + 1]?.args.includes('--payload'), true)
+  assert.equal(calls[before + 2]?.args[calls[before + 2]!.args.indexOf('--retry-request') + 1], 'req-r')
 })
 
 test('a dirty worktree reports every changed file, the branch and the unpushed count', async () => {

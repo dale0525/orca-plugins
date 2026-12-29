@@ -3,6 +3,7 @@
 // runs an arbitrary shell command, and never leaks credentials or local paths.
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import {
+  DECISION_TEXT_MAX_LENGTH,
   WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
   validateWorkerRouteProfileName,
   type DecisionOption,
@@ -172,7 +173,7 @@ const TOOL_DEFINITIONS = [
         },
         recommended: { type: 'string', maxLength: 80, description: '可选：推荐选项的 label' },
         multi: { type: 'boolean', description: '可选：是否允许多选' },
-        context: { type: 'string', maxLength: 1000, description: '可选：补充背景' },
+        context: { type: 'string', maxLength: DECISION_TEXT_MAX_LENGTH, description: '可选：补充背景' },
         sourceBot: { type: 'string', maxLength: 128, description: '可选：来源 Bot 名称' },
       },
     },
@@ -187,7 +188,7 @@ const TOOL_DEFINITIONS = [
       required: ['decisionId', 'answer'],
       properties: {
         decisionId: { type: 'string', minLength: 1, maxLength: 128 },
-        answer: { type: 'string', minLength: 1, maxLength: 1000 },
+        answer: { type: 'string', minLength: 1, maxLength: DECISION_TEXT_MAX_LENGTH },
       },
     },
   },
@@ -392,7 +393,7 @@ export function validateRequestDecisionInput(raw: unknown): ValidationResult<Req
   if (!chatId.ok) return chatId
   const ask = textField(raw, 'ask', { required: true, max: 140 })
   if (!ask.ok) return ask
-  const context = textField(raw, 'context', { max: 1000, multiline: true })
+  const context = textField(raw, 'context', { max: DECISION_TEXT_MAX_LENGTH, multiline: true })
   if (!context.ok) return context
   const sourceBot = textField(raw, 'sourceBot', { max: 128 })
   if (!sourceBot.ok) return sourceBot
@@ -443,7 +444,7 @@ export function validateAnswerDecisionInput(raw: unknown): ValidationResult<Answ
   if (unknown) return { ok: false, error: unknown }
   const decisionId = textField(raw, 'decisionId', { required: true, max: 128 })
   if (!decisionId.ok) return decisionId
-  const answer = textField(raw, 'answer', { required: true, max: 1000, multiline: true })
+  const answer = textField(raw, 'answer', { required: true, max: DECISION_TEXT_MAX_LENGTH, multiline: true })
   if (!answer.ok) return answer
   return {
     ok: true,
@@ -560,7 +561,7 @@ export function parseQuestionForDecision(
     options.push({ label, ...(detail ? { detail } : {}) })
     if (reply?.recommended === true && recommended === undefined) recommended = label
   }
-  const context = (question?.text ?? '').trim().slice(0, 1000)
+  const context = (question?.text ?? '').trim().slice(0, DECISION_TEXT_MAX_LENGTH)
   return {
     ask: ask.length > 0 ? ask : '需要你确认',
     options,

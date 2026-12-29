@@ -68,6 +68,7 @@ import {
   CLEANUP_MARKER,
   CLOSED_ITEM_STATUSES,
   DECISION_MARKER,
+  DECISION_TEXT_MAX_LENGTH,
   DOWNGRADE_MARKER,
   NO_REPLY_HINT,
   OWNER_ANSWER_MARKER,
@@ -126,6 +127,13 @@ import {
   type SpawnProcessFn,
 } from './agent-clis.ts'
 import { readBotAvatar, avatarFingerprint, initialsAvatar, readProfileStateAvatars, type AvatarCache } from './avatars.ts'
+import { assignDecisionsToItems, createAnswerService } from './answer-service.ts'
+import {
+  EMPTY_WORKER_ROUTE_HEALTH,
+  createWorkerRoutesGateway,
+  sanitizeWorkerRouteHealth,
+  type WorkerRoutesRuntimeLike,
+} from './worker-routes-gateway.ts'
 import { decidePromptHook, detectOwnerAnswerPrompt, extractOriginSessionIds, FROM_HEADER, shouldAppendOrchestratorHint, appendOrchestratorStateHint } from './prompt-hook.ts'
 import {
   applyWatchdogState,
@@ -439,6 +447,14 @@ export type RuntimeDeps = {
  * share one definition (and a unit test can import it from either seam).
  */
 export { pathPresenceOf } from './orca-cli.ts'
+export {
+  createWorkerRoutesGateway,
+  sanitizeWorkerRouteHealth,
+  type WorkerRoutesGateway,
+  type WorkerRoutesProbeLike,
+  type WorkerRoutesRuntimeLike,
+  type WorkerRoutesServiceLike,
+} from './worker-routes-gateway.ts'
 
 export type WorkerRuntime = {
   /** `fresh` bypasses the in-memory Git and Bot-face caches, even if a poll is already running. */
@@ -624,6 +640,13 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
     const deliveredMessageId =
       typeof record.deliveredMessageId === 'string' ? record.deliveredMessageId.trim().slice(0, 128) : ''
     const deliveredKind = typeof record.deliveredKind === 'string' ? record.deliveredKind.trim().slice(0, 32) : ''
+    const rawLastRequestId = typeof record.lastRequestId === 'string' ? record.lastRequestId.trim() : ''
+    const lastRequestId =
+      rawLastRequestId.length > 0 &&
+      rawLastRequestId.length <= 128 &&
+      !/[\u0000-\u001f\u007f]/.test(rawLastRequestId)
+        ? rawLastRequestId
+        : ''
     out.push({
       sessionId,
       targetChatId,
@@ -632,6 +655,7 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       ...(roleTopic ? { roleTopic } : {}),
       ...(currentAction ? { currentAction } : {}),
       ...(dispatchKey ? { dispatchKey } : {}),
+      ...(lastRequestId ? { lastRequestId } : {}),
       ...(deliveredAt !== undefined ? { deliveredAt } : {}),
       ...(deliveredMessageId ? { deliveredMessageId } : {}),
       ...(deliveredKind ? { deliveredKind } : {}),
@@ -690,8 +714,10 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
       }
     }
     const recommended = typeof record.recommended === 'string' ? record.recommended.trim().slice(0, 80) : ''
-    const context = typeof record.context === 'string' ? record.context.trim().slice(0, 1000) : ''
-    const answer = typeof record.answer === 'string' ? record.answer.trim().slice(0, 1000) : ''
+    const context =
+      typeof record.context === 'string' ? record.context.trim().slice(0, DECISION_TEXT_MAX_LENGTH) : ''
+    const answer =
+      typeof record.answer === 'string' ? record.answer.trim().slice(0, DECISION_TEXT_MAX_LENGTH) : ''
     const routedToChatId = typeof record.routedToChatId === 'string' ? record.routedToChatId.trim().slice(0, 128) : ''
     const requestFingerprint =
       typeof record.requestFingerprint === 'string' && /^[0-9a-f]{64}$/i.test(record.requestFingerprint)
@@ -4511,83 +4537,6 @@ export function normalizeProjectId(value: string | null | undefined): string | n
   return trimmed
 }
 
-/* --- Worker 集中路由运行时接线（D, #51） ----------------------------------------------------
- * A/B/C 尚未落地时一律注入 `deps.workerRoutes` 做定向验证；生产环境按需动态加载真实模块。
- * 本段只承担 D 的职责：把 C 的服务与 B 的探针收敛成一个网关，供五个桌面 RPC、两只只读 MCP
- * 回调与手机三字段摘要共用，并保证探针/读取异常不阻塞看板、手机只见三字段。
- */
-
-/** B 探针实例的最小结构（同 `worker-routes-probe.ts` 的 `createWorkerRoutesProbe(cli)`）。 */
-export type WorkerRoutesProbeLike = {
-  listInstalledAgents(refresh?: boolean): Promise<{
-    agents: RouteAgentView[]
-    probe: WorkerRoutesProbeState
-    defaultAgent?: string
-  }>
-  listAgentModels(input: ListRouteModelsInput): Promise<{
-    models: RouteModelView[]
-    probe: WorkerRoutesProbeState
-  }>
-}
-
-/** C 服务实例的最小结构（同 `worker-routes-service.ts` 的 `createWorkerRoutesService({path,probe})`）。 */
-export type WorkerRoutesServiceLike = {
-  resolveWorkerRoute(input: WorkerRouteResolveInput, ctx?: { worktree?: string }): Promise<WorkerRouteResolveResult>
-  listWorkerRoutes(ctx?: { worktree?: string }): Promise<WorkerRouteListResult>
-  getWorkerRoutes(input?: Record<string, never> | undefined): Promise<GetWorkerRoutesResult>
-  previewWorkerRoutes(input: PreviewWorkerRoutesInput): Promise<PreviewWorkerRoutesResult>
-  saveWorkerRoutes(input: SaveWorkerRoutesInput): Promise<SaveWorkerRoutesResult>
-  health(): Promise<WorkerRouteHealth>
-  /** Optional: drop any cached verification result so the next health read re-verifies fresh. */
-  invalidateHealth?(): void
-}
-
-export type WorkerRoutesRuntimeLike = { probe: WorkerRoutesProbeLike; service: WorkerRoutesServiceLike }
-
-/** D 暴露给 runtime 的唯一网关：五个桌面 RPC + 两只只读 MCP 回调 + 手机摘要都走它。 */
-export type WorkerRoutesGateway = {
-  /** 预热一次；A/B/C 不可用时返回 null（绝不抛）。 */
-  ready(): Promise<WorkerRoutesRuntimeLike | null>
-  health(): Promise<WorkerRouteHealth>
-  resolveWorkerRoute(input: WorkerRouteResolveInput): Promise<WorkerRouteResolveResult>
-  listWorkerRoutes(ctx?: { worktree?: string }): Promise<WorkerRouteListResult>
-  getWorkerRoutes(input?: Record<string, never> | undefined): Promise<GetWorkerRoutesResult>
-  listRouteAgents(input?: { refresh?: boolean }): Promise<ListRouteAgentsResult>
-  listRouteModels(input: ListRouteModelsInput): Promise<ListRouteModelsResult>
-  previewWorkerRoutes(input: PreviewWorkerRoutesInput): Promise<PreviewWorkerRoutesResult>
-  saveWorkerRoutes(input: SaveWorkerRoutesInput): Promise<SaveWorkerRoutesResult>
-  /** 丢弃已缓存的探针/服务实例（切换 orca CLI 路径后必须重建，避免旧探针缓存继续生效）。 */
-  reset(): void
-  /** 手动刷新后调用 C 的可选失效钩子，令下一次健康摘要重新核验而不是永久沿用。 */
-  invalidateHealth(): void
-}
-
-/** 探针/服务不可用时的手机摘要：恒为合法三字段，绝不携带任何原始错误或路径。 */
-const EMPTY_WORKER_ROUTE_HEALTH: WorkerRouteHealth = { ruleCount: 0, status: 'error', warningCount: 0 }
-const WORKER_ROUTE_UNAVAILABLE_WARNING: WorkerRouteWarning = {
-  code: 'no_trusted_agent',
-  message: 'Worker 路由服务暂不可用',
-}
-const EMPTY_PROBE_STATE: WorkerRoutesProbeState = { source: 'none', stale: true, error: 'unknown' }
-
-/** 只放行手机三字段白名单：任何多余字段（模型 / 路径 / profile / 探针原文）在这里被丢弃。 */
-export function sanitizeWorkerRouteHealth(value: unknown): WorkerRouteHealth | null {
-  if (!value || typeof value !== 'object') return null
-  const record = value as Record<string, unknown>
-  const ruleCount =
-    typeof record.ruleCount === 'number' && Number.isFinite(record.ruleCount)
-      ? Math.max(0, Math.floor(record.ruleCount))
-      : null
-  const warningCount =
-    typeof record.warningCount === 'number' && Number.isFinite(record.warningCount)
-      ? Math.max(0, Math.floor(record.warningCount))
-      : null
-  const status = record.status
-  if (ruleCount === null || warningCount === null) return null
-  if (status !== 'ok' && status !== 'warning' && status !== 'error') return null
-  return { ruleCount, status, warningCount }
-}
-
 /**
  * LAN 手机响应白名单：整份快照不得携带原始告警 / CLI 错误 / 本机路径 / 路由原文。
  * 路由探针的原始失败会经共享 `warnings` 旁路进入快照，所以这里彻底清空 `warnings` 与 `cliError`，
@@ -4626,144 +4575,6 @@ export function sanitizeSnapshotForLan(snapshot: Snapshot, health?: WorkerRouteH
       ? 'orca CLI 暂不可用'
       : snapshot.cliError
   return { ...snapshot, warnings, cliError, workerRouteHealth: safeHealth }
-}
-
-/** 有限等待：探针/服务卡住时必回退到已知值，绝不拖慢看板或轮询。 */
-async function withWorkerRoutesTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<T>((resolve) => {
-    timer = setTimeout(() => resolve(fallback), ms)
-  })
-  try {
-    return await Promise.race([promise, timeout])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-export function createWorkerRoutesGateway(deps: {
-  load: () => Promise<WorkerRoutesRuntimeLike | null>
-  /** 单次摘要读取的上限；超时后用上一次已知的三字段值。 */
-  healthTimeoutMs?: number
-}): WorkerRoutesGateway {
-  let loaded: Promise<WorkerRoutesRuntimeLike | null> | null = null
-  let lastHealth: WorkerRouteHealth = EMPTY_WORKER_ROUTE_HEALTH
-  const healthTimeoutMs = deps.healthTimeoutMs ?? 250
-
-  const ready = async (): Promise<WorkerRoutesRuntimeLike | null> => {
-    if (!loaded) loaded = deps.load().catch(() => null)
-    return loaded
-  }
-
-  const reset = (): void => {
-    // Drop the memoized probe/service so the next read rebuilds them against the current CLI path;
-    // a stale probe kept the old `getCli()` binding and its per-agent/workspace cache forever.
-    loaded = null
-    lastHealth = EMPTY_WORKER_ROUTE_HEALTH
-  }
-
-  const invalidateHealth = (): void => {
-    // A manual refresh must not keep a forever-fresh-looking summary: hand the invalidation to C.
-    if (!loaded) return
-    void loaded.then((runtime) => runtime?.service.invalidateHealth?.()).catch(() => undefined)
-  }
-
-  const health = async (): Promise<WorkerRouteHealth> => {
-    const runtime = await ready()
-    if (!runtime) return lastHealth
-    const raw = await withWorkerRoutesTimeout(
-      Promise.resolve().then(() => runtime.service.health()),
-      healthTimeoutMs,
-      null,
-    ).catch(() => null)
-    const sanitized = sanitizeWorkerRouteHealth(raw)
-    if (sanitized) lastHealth = sanitized
-    return lastHealth
-  }
-
-  return {
-    ready,
-    health,
-    reset,
-    invalidateHealth,
-    async resolveWorkerRoute(input) {
-      const runtime = await ready()
-      if (!runtime) {
-        return {
-          ok: false,
-          profile: input?.profile ?? '',
-          resolvedFrom: '',
-          cliArgs: [],
-          warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING],
-        }
-      }
-      return runtime.service.resolveWorkerRoute({ profile: input.profile })
-    },
-    async listWorkerRoutes(ctx) {
-      const runtime = await ready()
-      if (!runtime) {
-        return { ok: false, routes: [], revision: WORKER_ROUTES_REVISION_ABSENT, warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING] }
-      }
-      return runtime.service.listWorkerRoutes(ctx)
-    },
-    async getWorkerRoutes(input) {
-      const runtime = await ready()
-      if (!runtime) {
-        return {
-          ok: false,
-          revision: WORKER_ROUTES_REVISION_ABSENT,
-          source: 'virtual-default',
-          warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING],
-        }
-      }
-      return runtime.service.getWorkerRoutes(input)
-    },
-    async listRouteAgents(input) {
-      const runtime = await ready()
-      if (!runtime) return { ok: false, agents: [], probe: EMPTY_PROBE_STATE }
-      const result = await runtime.probe.listInstalledAgents(input?.refresh === true)
-      // A successful manual refresh drops any cached health verification so the summary re-checks. Done
-      // AFTER the probe so an in-flight old result can never overwrite the freshly refreshed summary.
-      if (input?.refresh === true) runtime.service.invalidateHealth?.()
-      return { ok: true, agents: Array.isArray(result.agents) ? result.agents : [], probe: result.probe }
-    },
-    async listRouteModels(input) {
-      const runtime = await ready()
-      if (!runtime) return { ok: false, agent: input.agent, models: [], probe: EMPTY_PROBE_STATE }
-      const result = await runtime.probe.listAgentModels({
-        agent: input.agent,
-        ...(input.worktree ? { worktree: input.worktree } : {}),
-        ...(input.refresh === true ? { refresh: true } : {}),
-      })
-      // A successful manual model refresh must invalidate the recorded health summary too (the model
-      // that was warning may now be available); done AFTER the probe so no stale in-flight result wins.
-      if (input.refresh === true) runtime.service.invalidateHealth?.()
-      return {
-        ok: true,
-        agent: input.agent,
-        models: Array.isArray(result.models) ? result.models : [],
-        probe: result.probe,
-      }
-    },
-    async previewWorkerRoutes(input) {
-      const runtime = await ready()
-      if (!runtime) {
-        return {
-          ok: false,
-          revision: WORKER_ROUTES_REVISION_ABSENT,
-          diff: { added: [], modified: [], removed: [] },
-          checks: [],
-          issues: [],
-        }
-      }
-      return runtime.service.previewWorkerRoutes(input)
-    },
-    async saveWorkerRoutes(input) {
-      const runtime = await ready()
-      if (!runtime) return { ok: false, message: 'Worker 路由服务暂不可用' }
-      return runtime.service.saveWorkerRoutes(input)
-    },
-  }
 }
 
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
@@ -10652,660 +10463,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { chatId: info.chatId, closed: info.closed, items, storedDecisions }
   }
 
-  type SharedAnswerInput = {
-    chatId: string
-    itemNumber: number | null
-    itemVersion: number
-    decisionId?: string
-    clientRequestId?: string
-    answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
-  }
-
-  type SharedAnswerOutcome = {
-    ok: boolean
-    conflict?: 'item_changed' | 'decision_closed'
-    code?: string
-    status?: number
-    error?: string
-    requestId?: string | null
-    itemNumber?: number | null
-    decisionId?: string
-    sentAt?: number
-  }
-
-  /** Strict shared request parser used by both the desktop RPC and the mobile HTTP route. */
-  const parseSharedAnswerInput = (
-    chatIdRaw: unknown,
-    record: Record<string, unknown>,
-  ): { ok: true; value: SharedAnswerInput } | { ok: false; error: string } => {
-    const chatId = typeof chatIdRaw === 'string' ? chatIdRaw.trim() : ''
-    if (chatId.length === 0) return { ok: false, error: '缺少会话 id' }
-    const rawItemNumber = record.itemNumber
-    let itemNumber: number | null = null
-    if (rawItemNumber !== undefined && rawItemNumber !== null && rawItemNumber !== '') {
-      if (typeof rawItemNumber !== 'number' || !Number.isInteger(rawItemNumber) || rawItemNumber < 0) {
-        return { ok: false, error: '拍板项编号无效' }
-      }
-      if (rawItemNumber > 0) itemNumber = rawItemNumber
-    }
-    let decisionId: string | undefined
-    if (record.decisionId !== undefined && record.decisionId !== null && record.decisionId !== '') {
-      if (typeof record.decisionId !== 'string') return { ok: false, error: '待确认记录编号无效' }
-      const trimmed = record.decisionId.trim()
-      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '待确认记录编号无效' }
-      decisionId = trimmed
-    }
-    let clientRequestId: string | undefined
-    if (record.clientRequestId !== undefined && record.clientRequestId !== null && record.clientRequestId !== '') {
-      if (typeof record.clientRequestId !== 'string') return { ok: false, error: '请求标识无效' }
-      const trimmed = record.clientRequestId.trim()
-      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '请求标识无效' }
-      clientRequestId = trimmed
-    }
-    let itemVersion = 0
-    if (itemNumber !== null) {
-      if (
-        typeof record.itemVersion !== 'number' ||
-        !Number.isInteger(record.itemVersion) ||
-        record.itemVersion < 0
-      ) {
-        return { ok: false, error: '拍板项版本无效' }
-      }
-      itemVersion = record.itemVersion
-    } else if (!decisionId) {
-      return { ok: false, error: '缺少 decisionId' }
-    }
-    if (!Array.isArray(record.answers) || record.answers.length === 0) {
-      return { ok: false, error: '请选择拍板选项' }
-    }
-    const answers: SharedAnswerInput['answers'] = []
-    for (const rawEntry of record.answers) {
-      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        return { ok: false, error: '拍板选项参数无效' }
-      }
-      const entry = rawEntry as Record<string, unknown>
-      if (typeof entry.questionIndex !== 'number' || !Number.isInteger(entry.questionIndex) || entry.questionIndex < 0) {
-        return { ok: false, error: '问题编号无效' }
-      }
-      if (entry.optionIndexes !== undefined && !Array.isArray(entry.optionIndexes)) {
-        return { ok: false, error: '选项编号无效' }
-      }
-      const optionIndexes: number[] = []
-      for (const rawIndex of Array.isArray(entry.optionIndexes) ? entry.optionIndexes : []) {
-        if (typeof rawIndex !== 'number' || !Number.isInteger(rawIndex) || rawIndex < 0) {
-          return { ok: false, error: '选项编号无效' }
-        }
-        if (optionIndexes.includes(rawIndex)) return { ok: false, error: '选项编号重复' }
-        optionIndexes.push(rawIndex)
-      }
-      let text: string | undefined
-      if (entry.text !== undefined && entry.text !== null) {
-        if (typeof entry.text !== 'string') return { ok: false, error: '补充说明必须是文本' }
-        const trimmed = entry.text.trim()
-        if (trimmed.length > 2000) return { ok: false, error: '补充说明过长（最多 2000 字）' }
-        if (trimmed.length > 0) text = trimmed
-      }
-      if (optionIndexes.length === 0 && text === undefined) {
-        return { ok: false, error: '每个问题至少选择一个选项或填写补充说明' }
-      }
-      answers.push({ questionIndex: entry.questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
-    }
-    return {
-      ok: true,
-      value: {
-        chatId,
-        itemNumber,
-        itemVersion,
-        ...(decisionId ? { decisionId } : {}),
-        ...(clientRequestId ? { clientRequestId } : {}),
-        answers,
-      },
-    }
-  }
-
-  const validateSharedAnswers = (decisions: MobileDecisionQuestion[], answers: SharedAnswerInput['answers']): string | null => {
-    for (const answer of answers) {
-      if (decisions.length === 0) {
-        if (answer.questionIndex !== 0) return '问题编号超出范围'
-        if (answer.optionIndexes.length > 0) return '该问题没有可选项'
-        continue
-      }
-      const question = decisions[answer.questionIndex]
-      if (!question) return '问题编号超出范围'
-      if (answer.optionIndexes.length > 0) {
-        if (!question.multi && answer.optionIndexes.length > 1) return '该问题为单选，不能选择多个选项'
-        for (const optionIndex of answer.optionIndexes) {
-          if (!question.options[optionIndex]) return '选项编号超出范围'
-        }
-      }
-    }
-    return null
-  }
-
-  /** Idempotency ledger / in-flight join table / per-chat lock shared by both ends. */
-  const answerNeedsYouCache = new Map<string, { at: number; outcome: SharedAnswerOutcome }>()
-  const answerNeedsYouInFlight = new Map<string, Promise<SharedAnswerOutcome>>()
-
-  const submitNeedsYouAnswer = async (input: SharedAnswerInput): Promise<SharedAnswerOutcome> => {
-    const wantedChat = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
-    const idempotencyKey = input.clientRequestId
-      ? `${wantedChat}:${input.clientRequestId}:${input.itemNumber ?? ''}:${input.itemVersion}:${
-          input.decisionId ?? ''
-        }:${JSON.stringify(input.answers)}`
-      : ''
-    const at = now()
-    if (idempotencyKey) {
-      for (const [key, entry] of answerNeedsYouCache) {
-        if (at - entry.at > MOBILE_SEND_DEDUPE_MS) answerNeedsYouCache.delete(key)
-      }
-      const cached = answerNeedsYouCache.get(idempotencyKey)
-      if (cached && at - cached.at <= MOBILE_SEND_DEDUPE_MS) return cached.outcome
-      const pending = answerNeedsYouInFlight.get(idempotencyKey)
-      if (pending) return pending
-    }
-    const run = async (): Promise<SharedAnswerOutcome> => {
-      const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
-      const info = findMobileChat(snapshot, input.chatId)
-      if (!info) {
-        const notFoundCode = input.itemNumber !== null ? 'item_not_found' : 'chat_not_found'
-        return { ok: false, status: 404, code: notFoundCode, error: '找不到该会话' }
-      }
-      if (info.closed) {
-        return { ok: false, status: 409, code: 'chat_closed', error: '该会话已关闭，仅支持查看历史' }
-      }
-      const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
-      if (mobileSendLocks.has(normalizedChat)) {
-        return { ok: false, status: 409, code: 'send_in_flight', error: '该会话正在发送消息，请稍候' }
-      }
-      mobileSendLocks.add(normalizedChat)
-      try {
-        const client = getCli()
-        if (typeof client.agentSend !== 'function') {
-          return { ok: false, status: 502, code: 'send_unavailable', error: '当前 Orca 版本不支持发送会话消息' }
-        }
-        if (input.itemNumber !== null) {
-          if (typeof client.botItems !== 'function') {
-            return { ok: false, status: 502, code: 'items_unavailable', error: '当前 Orca 版本不支持读取拍板项' }
-          }
-          const botId = mobileBotIdForChat(info)
-          if (!botId) return { ok: false, status: 404, code: 'item_not_found', error: '找不到该拍板项' }
-          const rawItems = await client.botItems(botId, { all: true })
-          if (client.botItemsFailedBots?.().has(botId)) {
-            return { ok: false, status: 502, code: 'items_failed', error: '读取待拍板项失败，请稍后重试' }
-          }
-          const item = rawItems.find(
-            (candidate) =>
-              (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat &&
-              Math.trunc(candidate.number ?? 0) === input.itemNumber,
-          )
-          if (!item) return { ok: false, status: 404, code: 'item_not_found', error: '找不到该拍板项' }
-          if (!isNeedsYouStatus(item.status)) {
-            return {
-              ok: false,
-              status: 409,
-              code: 'decision_closed',
-              conflict: 'decision_closed',
-              error: '该拍板项已关闭或已被拍板',
-            }
-          }
-          const normalizedItem = normalizeDecisionItem(item)
-          if (normalizedItem.version !== input.itemVersion) {
-            return {
-              ok: false,
-              status: 409,
-              code: 'item_changed',
-              conflict: 'item_changed',
-              error: '该拍板项版本已变化，请刷新后重试',
-            }
-          }
-          const decisions = normalizedItem.question?.decisions ?? []
-          const invalid = validateSharedAnswers(decisions, input.answers)
-          if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
-          if (input.decisionId) {
-            // Same-chat ownership + open-state + one-to-one assignment, identical to the batch path, so
-            // a legacy single submit carrying `Item + cross-session decisionId` is rejected with no send
-            // instead of reaching the message (and its forced taskflow_answer_decision instruction).
-            const dualDecisionId = input.decisionId
-            const foundDual = stored.decisions.find(
-              (candidate) =>
-                candidate.decisionId === dualDecisionId &&
-                ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
-                  (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
-            )
-            if (!foundDual) {
-              return { ok: false, status: 404, code: 'decision_not_found', error: '找不到该待确认记录' }
-            }
-            if (foundDual.status !== 'open') {
-              return {
-                ok: false,
-                status: 409,
-                code: 'decision_closed',
-                conflict: 'decision_closed',
-                error: '该待确认记录已处理',
-              }
-            }
-            const scopedOpenForDual = stored.decisions.filter((candidate) => {
-              if (candidate.status !== 'open') return false
-              const sessionId = normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()
-              const targetId = normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()
-              return sessionId === normalizedChat || targetId === normalizedChat
-            })
-            const chatItemsForDual = rawItems.filter(
-              (candidate) => (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat,
-            )
-            const assignmentForDual = assignDecisionsToItems(chatItemsForDual, scopedOpenForDual)
-            const assigned = assignmentForDual.byItemNumber.get(input.itemNumber)
-            if (!assigned || assigned.decisionId !== dualDecisionId) {
-              return {
-                ok: false,
-                status: 409,
-                code: 'decision_mismatch',
-                error: 'decisionId 与该拍板项不匹配',
-              }
-            }
-          }
-          const message = buildOwnerAnswerMessage({
-            chatId: info.chatId,
-            itemNumber: input.itemNumber,
-            itemVersion: input.itemVersion,
-            itemTitle: normalizedItem.title,
-            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
-            questions: decisions,
-            answers: input.answers,
-          })
-          const sent = await client.agentSend(info.chatId, message)
-          if (!sent.ok) {
-            return {
-              ok: false,
-              status: 502,
-              code: 'send_failed',
-              error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
-            }
-          }
-          return {
-            ok: true,
-            requestId: sent.requestId ?? null,
-            itemNumber: input.itemNumber,
-            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
-            sentAt: now(),
-          }
-        }
-        const decisionId = input.decisionId as string
-        const found = stored.decisions.find(
-          (candidate) =>
-            candidate.decisionId === decisionId &&
-            ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
-              (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
-        )
-        if (!found) return { ok: false, status: 404, code: 'decision_not_found', error: '找不到该待确认记录' }
-        if (found.status !== 'open') {
-          return {
-            ok: false,
-            status: 409,
-            code: 'decision_closed',
-            conflict: 'decision_closed',
-            error: '该待确认记录已处理',
-          }
-        }
-        const storedQuestion: MobileDecisionQuestion = {
-          question: found.ask,
-          options: found.options.map((option) => ({
-            label: option.label,
-            ...(option.detail ? { detail: option.detail } : {}),
-          })),
-          ...(found.multi === true ? { multi: true } : {}),
-        }
-        const invalid = validateSharedAnswers([storedQuestion], input.answers)
-        if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
-        const message = buildOwnerAnswerMessage({
-          chatId: info.chatId,
-          decisionId,
-          questions: [storedQuestion],
-          answers: input.answers,
-        })
-        const sent = await client.agentSend(info.chatId, message)
-        if (!sent.ok) {
-          return {
-            ok: false,
-            status: 502,
-            code: 'send_failed',
-            error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
-          }
-        }
-        return { ok: true, requestId: sent.requestId ?? null, itemNumber: null, decisionId, sentAt: now() }
-      } finally {
-        mobileSendLocks.delete(normalizedChat)
-      }
-    }
-    if (!idempotencyKey) return run()
-    const promise = run()
-    answerNeedsYouInFlight.set(idempotencyKey, promise)
-    try {
-      const outcome = await promise
-      if (outcome.ok) answerNeedsYouCache.set(idempotencyKey, { at: now(), outcome })
-      return outcome
-    } finally {
-      answerNeedsYouInFlight.delete(idempotencyKey)
-    }
-  }
-
-  type ParsedBatchEntry = {
-    itemNumber: number | null
-    itemVersion: number
-    decisionId?: string
-    answers: SharedAnswerInput['answers']
-  }
-
-  type ParsedBatchInput = {
-    chatId: string
-    entries: ParsedBatchEntry[]
-    clientRequestId?: string
-  }
-
-  /** Strict batch request parser: every entry reuses the single-submit answer validation. */
-  const parseBatchInput = (
-    chatIdRaw: unknown,
-    record: Record<string, unknown>,
-  ): { ok: true; value: ParsedBatchInput } | { ok: false; error: string } => {
-    const chatId = typeof chatIdRaw === 'string' ? chatIdRaw.trim() : ''
-    if (chatId.length === 0) return { ok: false, error: '缺少会话 id' }
-    let clientRequestId: string | undefined
-    if (record.clientRequestId !== undefined && record.clientRequestId !== null && record.clientRequestId !== '') {
-      if (typeof record.clientRequestId !== 'string') return { ok: false, error: '请求标识无效' }
-      const trimmed = record.clientRequestId.trim()
-      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '请求标识无效' }
-      clientRequestId = trimmed
-    }
-    if (!Array.isArray(record.entries) || record.entries.length === 0) {
-      return { ok: false, error: '请提供拍板条目' }
-    }
-    const entries: ParsedBatchEntry[] = []
-    const seenItemNumbers = new Set<number>()
-    const seenDecisionIds = new Set<string>()
-    for (const rawEntry of record.entries) {
-      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        return { ok: false, error: '拍板条目参数无效' }
-      }
-      const parsedEntry = parseSharedAnswerInput(chatId, rawEntry as Record<string, unknown>)
-      if (!parsedEntry.ok) return { ok: false, error: parsedEntry.error }
-      const entry = parsedEntry.value
-      const questionIndexes = new Set<number>()
-      for (const answer of entry.answers) {
-        if (questionIndexes.has(answer.questionIndex)) return { ok: false, error: '同一条目问题编号重复' }
-        questionIndexes.add(answer.questionIndex)
-      }
-      if (entry.itemNumber !== null) {
-        if (seenItemNumbers.has(entry.itemNumber)) return { ok: false, error: '同批拍板项编号重复' }
-        seenItemNumbers.add(entry.itemNumber)
-      }
-      if (entry.decisionId) {
-        if (seenDecisionIds.has(entry.decisionId)) return { ok: false, error: '同批待确认记录编号重复' }
-        seenDecisionIds.add(entry.decisionId)
-      }
-      entries.push({
-        itemNumber: entry.itemNumber,
-        itemVersion: entry.itemVersion,
-        ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
-        answers: entry.answers,
-      })
-    }
-    return { ok: true, value: { chatId, entries, ...(clientRequestId ? { clientRequestId } : {}) } }
-  }
-
-  /** Canonical idempotency key: field/entry order and option order never change its meaning. */
-  const batchIdempotencyKey = (input: ParsedBatchInput): string => {
-    if (!input.clientRequestId) return ''
-    const wanted = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
-    const canonical = input.entries
-      .map((entry) => ({
-        itemNumber: entry.itemNumber,
-        itemVersion: entry.itemNumber !== null ? entry.itemVersion : null,
-        decisionId: entry.decisionId ?? null,
-        answers: [...entry.answers]
-          .map((answer) => ({
-            questionIndex: answer.questionIndex,
-            optionIndexes: [...answer.optionIndexes].sort((a, b) => a - b),
-            text: answer.text ?? null,
-          }))
-          .sort((a, b) => a.questionIndex - b.questionIndex),
-      }))
-      .sort((a, b) => {
-        if (a.itemNumber !== null && b.itemNumber !== null) return a.itemNumber - b.itemNumber
-        if (a.itemNumber !== null) return -1
-        if (b.itemNumber !== null) return 1
-        return String(a.decisionId ?? '').localeCompare(String(b.decisionId ?? ''))
-      })
-    return `${wanted}:${input.clientRequestId}:${JSON.stringify(canonical)}`
-  }
-
-  type SharedBatchOutcome =
-    | { ok: true; sent: number; sentAt: number; requestId?: string | null }
-    | {
-        ok: false
-        status: number
-        code: string
-        conflict?: 'batch_conflict'
-        conflicts?: NeedsYouBatchConflict[]
-        error?: string
-      }
-
-  const answerNeedsYouBatchCache = new Map<string, { at: number; outcome: SharedBatchOutcome }>()
-  const answerNeedsYouBatchInFlight = new Map<string, Promise<SharedBatchOutcome>>()
-
-  /**
-   * The shared batch submit service. Reads `botItems` at most once and `stored.decisions` once, validates
-   * every entry against the same CAS guards as the single submit, and either sends ONE message for the
-   * whole batch or returns 409 with a precise per-entry `conflicts[]` and zero sends.
-   */
-  const submitNeedsYouBatchAnswer = async (input: ParsedBatchInput): Promise<SharedBatchOutcome> => {
-    const idempotencyKey = batchIdempotencyKey(input)
-    const at = now()
-    if (idempotencyKey) {
-      for (const [key, entry] of answerNeedsYouBatchCache) {
-        if (at - entry.at > MOBILE_SEND_DEDUPE_MS) answerNeedsYouBatchCache.delete(key)
-      }
-      const cached = answerNeedsYouBatchCache.get(idempotencyKey)
-      if (cached && at - cached.at <= MOBILE_SEND_DEDUPE_MS) return cached.outcome
-      const pending = answerNeedsYouBatchInFlight.get(idempotencyKey)
-      if (pending) return pending
-    }
-    const run = async (): Promise<SharedBatchOutcome> => {
-      const snapshot = lastSnapshot ?? (await currentSnapshot({ allowStale: false }))
-      const info = findMobileChat(snapshot, input.chatId)
-      if (!info) return { ok: false, status: 404, code: 'chat_not_found', error: '找不到该会话' }
-      if (info.closed) {
-        return { ok: false, status: 409, code: 'chat_closed', error: '该会话已关闭，仅支持查看历史' }
-      }
-      const normalizedChat = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
-      if (mobileSendLocks.has(normalizedChat)) {
-        return { ok: false, status: 409, code: 'send_in_flight', error: '该会话正在发送消息，请稍候' }
-      }
-      mobileSendLocks.add(normalizedChat)
-      try {
-        const client = getCli()
-        if (typeof client.agentSend !== 'function') {
-          return { ok: false, status: 502, code: 'send_unavailable', error: '当前 Orca 版本不支持发送会话消息' }
-        }
-        const botId = mobileBotIdForChat(info)
-        const needsItems = input.entries.some((entry) => entry.itemNumber !== null)
-        // A missing botId never short-circuits the batch: item entries become not_found conflicts while
-        // decision-only entries are still validated, so the caller gets a complete conflicts[] list.
-        let rawItems: RawItem[] = []
-        if (needsItems && botId) {
-          if (typeof client.botItems !== 'function') {
-            return { ok: false, status: 502, code: 'items_unavailable', error: '当前 Orca 版本不支持读取拍板项' }
-          }
-          rawItems = await client.botItems(botId, { all: true })
-          if (client.botItemsFailedBots?.().has(botId)) {
-            return { ok: false, status: 502, code: 'items_failed', error: '读取待拍板项失败，请稍后重试' }
-          }
-        }
-        // ONE read of the persisted decisions; everything below resolves against these two snapshots.
-        const decisionsSnapshot = stored.decisions
-        // Reuse the SAME one-to-one assignment the decision list uses, so a dual-target entry can never
-        // cross-wire two same-ask siblings and a formless Item can never absorb an open decision.
-        const batchScopedOpen = decisionsSnapshot.filter((decision) => {
-          if (decision.status !== 'open') return false
-          const sessionId = normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()
-          const targetId = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
-          return sessionId === normalizedChat || targetId === normalizedChat
-        })
-        const batchChatItems = rawItems.filter(
-          (candidate) => (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat,
-        )
-        const batchAssignment = assignDecisionsToItems(batchChatItems, batchScopedOpen)
-        const conflicts: NeedsYouBatchConflict[] = []
-        const prepared: { entry: ParsedBatchEntry; itemTitle?: string; questions: MobileDecisionQuestion[] }[] = []
-        const storedQuestionFor = (decision: StoredDecision): MobileDecisionQuestion => ({
-          question: decision.ask,
-          options: decision.options.map((option) => ({
-            label: option.label,
-            ...(option.detail ? { detail: option.detail } : {}),
-          })),
-          ...(decision.multi === true ? { multi: true } : {}),
-        })
-        input.entries.forEach((entry, index) => {
-          const itemNumber = entry.itemNumber
-          const decisionId = entry.decisionId
-          let item: RawItem | undefined
-          let normalizedItem: ReturnType<typeof normalizeDecisionItem> | undefined
-          if (itemNumber !== null) {
-            if (!botId) {
-              conflicts.push({ index, itemNumber, code: 'not_found', message: '找不到该拍板项' })
-              return
-            }
-            item = rawItems.find(
-              (candidate) =>
-                (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat &&
-                Math.trunc(candidate.number ?? 0) === itemNumber,
-            )
-            if (!item) {
-              conflicts.push({ index, itemNumber, code: 'not_found', message: '找不到该拍板项' })
-              return
-            }
-            normalizedItem = normalizeDecisionItem(item)
-            if (!isNeedsYouStatus(item.status)) {
-              conflicts.push({ index, itemNumber, code: 'decision_closed', message: '该拍板项已关闭或已被拍板' })
-              return
-            }
-            if (normalizedItem.version !== entry.itemVersion) {
-              conflicts.push({
-                index,
-                itemNumber,
-                code: 'item_changed',
-                message: '该拍板项版本已变化，请刷新后重试',
-                currentVersion: normalizedItem.version,
-              })
-              return
-            }
-            const invalid = validateSharedAnswers(normalizedItem.question?.decisions ?? [], entry.answers)
-            if (invalid) {
-              conflicts.push({ index, itemNumber, code: 'invalid_entry', message: invalid })
-              return
-            }
-          }
-          let foundDecision: StoredDecision | undefined
-          if (decisionId) {
-            foundDecision = decisionsSnapshot.find(
-              (candidate) =>
-                candidate.decisionId === decisionId &&
-                ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
-                  (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
-            )
-            if (!foundDecision) {
-              conflicts.push({
-                index,
-                ...(itemNumber !== null ? { itemNumber } : {}),
-                decisionId,
-                code: 'not_found',
-                message: '找不到该待确认记录',
-              })
-              return
-            }
-            if (foundDecision.status !== 'open') {
-              conflicts.push({
-                index,
-                ...(itemNumber !== null ? { itemNumber } : {}),
-                decisionId,
-                code: 'decision_closed',
-                message: '该待确认记录已处理',
-              })
-              return
-            }
-            if (itemNumber !== null) {
-              // Reuse the one-to-one assignment: the Item must be bound to exactly this decisionId.
-              const assigned = batchAssignment.byItemNumber.get(itemNumber)
-              if (!assigned || assigned.decisionId !== decisionId) {
-                conflicts.push({
-                  index,
-                  itemNumber,
-                  decisionId,
-                  code: 'invalid_entry',
-                  message: 'decisionId 与该拍板项不匹配',
-                })
-                return
-              }
-            } else {
-              const invalid = validateSharedAnswers([storedQuestionFor(foundDecision)], entry.answers)
-              if (invalid) {
-                conflicts.push({ index, decisionId, code: 'invalid_entry', message: invalid })
-                return
-              }
-            }
-          }
-          const questions = normalizedItem
-            ? (normalizedItem.question?.decisions ?? [])
-            : foundDecision
-              ? [storedQuestionFor(foundDecision)]
-              : []
-          const itemTitle = normalizedItem ? normalizedItem.title : foundDecision?.ask
-          prepared.push({ entry, itemTitle, questions })
-        })
-        if (conflicts.length > 0) {
-          return {
-            ok: false,
-            status: 409,
-            code: 'batch_conflict',
-            conflict: 'batch_conflict',
-            conflicts,
-            error: '部分拍板项已变化，请刷新后重试',
-          }
-        }
-        const message = buildOwnerAnswerMessage({
-          chatId: info.chatId,
-          entries: prepared.map(({ entry, itemTitle, questions }) => ({
-            ...(entry.itemNumber !== null ? { itemNumber: entry.itemNumber, itemVersion: entry.itemVersion } : {}),
-            ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
-            ...(itemTitle ? { itemTitle } : {}),
-            questions,
-            answers: entry.answers,
-          })),
-        })
-        const sent = await client.agentSend(info.chatId, message)
-        if (!sent.ok) {
-          return {
-            ok: false,
-            status: 502,
-            code: 'send_failed',
-            error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
-          }
-        }
-        return { ok: true, sent: input.entries.length, sentAt: now(), requestId: sent.requestId ?? null }
-      } finally {
-        mobileSendLocks.delete(normalizedChat)
-      }
-    }
-    if (!idempotencyKey) return run()
-    const promise = run()
-    answerNeedsYouBatchInFlight.set(idempotencyKey, promise)
-    try {
-      const outcome = await promise
-      if (outcome.ok) answerNeedsYouBatchCache.set(idempotencyKey, { at: now(), outcome })
-      return outcome
-    } finally {
-      answerNeedsYouBatchInFlight.delete(idempotencyKey)
-    }
-  }
+  const answerService = createAnswerService({
+    now: () => now(),
+    getCli: () => getCli(),
+    getDecisions: () => stored.decisions,
+    resolveSnapshot: async () => lastSnapshot ?? (await currentSnapshot({ allowStale: false })),
+    findMobileChat: (snapshot, chatId) => findMobileChat(snapshot, chatId),
+    botIdForChat: (info) => mobileBotIdForChat(info),
+    sendLocks: mobileSendLocks,
+    dedupeMs: MOBILE_SEND_DEDUPE_MS,
+  })
+  const parseSharedAnswerInput = answerService.parseSharedAnswerInput
+  const parseBatchInput = answerService.parseBatchInput
+  const submitNeedsYouAnswer = answerService.submitNeedsYouAnswer
+  const submitNeedsYouBatchAnswer = answerService.submitNeedsYouBatchAnswer
 
   const mobileAnswerChatDecision = async (input: {
     chatId: string
@@ -11352,21 +10523,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   // --- v0.14.0 needs-you item extras: ONE matching helper shared by the on-demand context card and
   // the mobile decision list, so an Item carries its matched open-decision id / summary / source chain
   // with zero extra `agent read`.
-  const normalizeNeedsYouAsk = (value: string): string => value.replace(/\s+/g, ' ').trim().toLowerCase()
-  const needsYouItemAsksOf = (item: RawItem): string[] => {
-    const normalized = normalizeDecisionItem(item)
-    return [
-      normalized.title,
-      normalized.question?.text ?? '',
-      ...(normalized.question?.decisions ?? []).map((decision) => decision.question),
-    ]
-      .map((value) => normalizeNeedsYouAsk(value))
-      .filter((value) => value.length > 0)
-  }
-  const needsYouDecisionMatchesItem = (decision: StoredDecision, item: RawItem): boolean => {
-    const ask = normalizeNeedsYouAsk(decision.ask)
-    return ask.length > 0 && needsYouItemAsksOf(item).some((value) => value === ask)
-  }
   const buildNeedsYouSourceChain = (
     downstreamChatId: string | null,
     rootChatId: string,
@@ -11407,47 +10563,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     sourceChain?: NeedsYouSourceHop[]
     downstreamChatId?: string
     downstreamBotName?: string
-  }
-
-  /** An Item is answerable only when it is an open needs-you card with a real structured form. */
-  const isAnswerableNeedsYouItem = (item: RawItem): boolean => {
-    if (!isNeedsYouStatus(item.status)) return false
-    const normalized = normalizeDecisionItem(item)
-    return Boolean(normalized.question && normalized.question.decisions.length > 0)
-  }
-
-  type DecisionAssignment = {
-    byItemNumber: Map<number, StoredDecision>
-    unmatched: StoredDecision[]
-  }
-
-  /**
-   * The single pure one-to-one matcher shared by desktop and mobile: only answerable needs-you Items
-   * participate, each decisionId is used at most once, each Item gets at most one decision, and every
-   * unmatched open decision is returned untouched so no card is swallowed and no id is reused.
-   */
-  const assignDecisionsToItems = (
-    items: readonly RawItem[],
-    openDecisions: readonly StoredDecision[],
-  ): DecisionAssignment => {
-    const used = new Set<string>()
-    const byItemNumber = new Map<number, StoredDecision>()
-    const answerable = items
-      .filter(isAnswerableNeedsYouItem)
-      .slice()
-      .sort((left, right) => Math.trunc(left.number ?? 0) - Math.trunc(right.number ?? 0))
-    for (const item of answerable) {
-      const number = Math.trunc(item.number ?? 0)
-      if (number <= 0 || byItemNumber.has(number)) continue
-      const match = openDecisions.find(
-        (decision) => !used.has(decision.decisionId) && needsYouDecisionMatchesItem(decision, item),
-      )
-      if (!match) continue
-      used.add(match.decisionId)
-      byItemNumber.set(number, match)
-    }
-    const unmatched = openDecisions.filter((decision) => !used.has(decision.decisionId))
-    return { byItemNumber, unmatched }
   }
 
   /**

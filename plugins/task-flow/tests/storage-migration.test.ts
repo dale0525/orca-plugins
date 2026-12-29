@@ -14,6 +14,8 @@ import {
   MAX_STORED_DECISIONS_BYTES,
   STORAGE_SHARD_KEYS,
   createWorkerRuntime,
+  sanitizeBindings,
+  sanitizeDecisions,
   sanitizeSnapshotForLan,
   trimDecisions,
   type RuntimeDeps,
@@ -1730,4 +1732,63 @@ test('R3 P2-5 legacy residual cleanup and ordinary shard errors stay independent
 
   await runScenario(false)
   await runScenario(true)
+})
+
+
+test('sanitizeBindings preserves a valid lastRequestId and drops invalid ones', () => {
+  const out = sanitizeBindings([
+    {
+      sessionId: 's1',
+      targetChatId: 'c1',
+      targetBot: 'B',
+      updatedAt: 1,
+      lastRequestId: '  req-1  ',
+    },
+    {
+      sessionId: 's2',
+      targetChatId: 'c2',
+      targetBot: 'B',
+      updatedAt: 2,
+      lastRequestId: 'x'.repeat(129),
+    },
+    {
+      sessionId: 's3',
+      targetChatId: 'c3',
+      targetBot: 'B',
+      updatedAt: 3,
+      lastRequestId: 'bad\u0000id',
+    },
+    {
+      sessionId: 's4',
+      targetChatId: 'c4',
+      targetBot: 'B',
+      updatedAt: 4,
+      lastRequestId: 'r'.repeat(128),
+    },
+  ])
+  assert.equal(out[0]?.lastRequestId, 'req-1')
+  assert.equal('lastRequestId' in (out[1] as object), false)
+  assert.equal('lastRequestId' in (out[2] as object), false)
+  assert.equal(out[3]?.lastRequestId, 'r'.repeat(128))
+})
+
+test('sanitizeDecisions caps context and answer at 2000 chars while keeping legacy 1000-char samples intact', () => {
+  const base = {
+    sessionId: 's',
+    targetChatId: 'c',
+    targetBot: 'T',
+    ask: 'Q',
+    options: [{ label: 'A' }],
+    status: 'resolved',
+    createdAt: 1,
+    updatedAt: 1,
+  }
+  const out = sanitizeDecisions([
+    { ...base, decisionId: 'd-2000', context: 'c'.repeat(2000), answer: 'a'.repeat(2000) },
+    { ...base, decisionId: 'd-2001', context: 'c'.repeat(2001), answer: 'a'.repeat(2001) },
+  ])
+  assert.equal(out[0]?.context?.length, 2000)
+  assert.equal(out[0]?.answer?.length, 2000)
+  assert.equal(out[1]?.context?.length, 2000)
+  assert.equal(out[1]?.answer?.length, 2000)
 })
