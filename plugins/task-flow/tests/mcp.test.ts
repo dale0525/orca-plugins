@@ -12,7 +12,9 @@ import {
   startTaskFlowMcpHttpServer,
   validateAnswerDecisionInput,
   validateCloseDownstreamInput,
+  validateDismissDecisionInput,
   validateDispatchInput,
+  validateListDecisionsInput,
   validateReportInput,
   validateRequestDecisionInput,
   type TaskFlowMcpTools,
@@ -463,4 +465,110 @@ test('the loopback HTTP host enforces JSON content type, body cap and request ti
   } finally {
     await server.close()
   }
+})
+
+
+test('v0.15.0 decision tools: strict schemas and unwired validation for list/dismiss', async () => {
+  assert.ok(MCP_TOOL_NAMES.includes('taskflow_list_decisions'))
+  assert.ok(MCP_TOOL_NAMES.includes('taskflow_dismiss_decision'))
+  assert.deepEqual(validateListDecisionsInput({ sessionId: 'chat-root' }), {
+    ok: true,
+    value: { sessionId: 'chat-root' },
+  })
+  assert.equal(validateListDecisionsInput({ sessionId: 'chat-root', extra: 1 }).ok, false)
+  assert.equal(validateListDecisionsInput({}).ok, false)
+  assert.equal(validateListDecisionsInput({ sessionId: '' }).ok, false)
+
+  assert.deepEqual(
+    validateDismissDecisionInput({ decisionId: 'dec-1', reason: '已被新消息替代' }),
+    { ok: true, value: { decisionId: 'dec-1', reason: '已被新消息替代' } },
+  )
+  assert.deepEqual(
+    validateDismissDecisionInput({
+      decisionId: 'dec-1',
+      reason: '原因',
+      sessionId: 'chat-root',
+      notifyDownstream: false,
+    }),
+    {
+      ok: true,
+      value: { decisionId: 'dec-1', reason: '原因', sessionId: 'chat-root', notifyDownstream: false },
+    },
+  )
+  assert.equal(validateDismissDecisionInput({ decisionId: 'dec-1' }).ok, false)
+  assert.equal(validateDismissDecisionInput({ decisionId: 'dec-1', reason: 'x'.repeat(501) }).ok, false)
+  assert.equal(
+    validateDismissDecisionInput({ decisionId: 'dec-1', reason: '原因', notifyDownstream: 'yes' }).ok,
+    false,
+  )
+  assert.equal(
+    validateDismissDecisionInput({ decisionId: 'dec-1', reason: '原因', extra: true }).ok,
+    false,
+  )
+
+  const handle = createMcpMessageHandler({ tools: fakeTools() })
+  const listed = (await handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'taskflow_list_decisions', arguments: { sessionId: 'chat-root' } },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(listed.result.isError, true)
+  assert.match(listed.result.content[0]!.text, /决策查询服务未接线/)
+
+  const dismissed = (await handle({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'taskflow_dismiss_decision', arguments: { decisionId: 'dec-1', reason: '替代' } },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(dismissed.result.isError, true)
+  assert.match(dismissed.result.content[0]!.text, /决策作废服务未接线/)
+})
+
+test('v0.15.0 decision tools route valid calls to wired handlers without sending upstream on invalid input', async () => {
+  const calls: unknown[] = []
+  const tools = fakeTools({
+    async listDecisions(input) {
+      calls.push({ tool: 'list', input })
+      return { ok: true, decisions: [] }
+    },
+    async dismissDecision(input) {
+      calls.push({ tool: 'dismiss', input })
+      return { ok: true, decisionId: input.decisionId, status: 'dismissed' }
+    },
+  })
+  const handle = createMcpMessageHandler({ tools })
+  const listed = (await handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'taskflow_list_decisions', arguments: { sessionId: 'chat-root' } },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(listed.result.isError, undefined)
+  assert.deepEqual(JSON.parse(listed.result.content[0]!.text), { ok: true, decisions: [] })
+
+  const invalid = (await handle({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'taskflow_dismiss_decision', arguments: { decisionId: 'dec-1' } },
+  })) as { result: { isError?: boolean; content: { text: string }[] } }
+  assert.equal(invalid.result.isError, true)
+  assert.equal(calls.length, 1, 'invalid input never reaches dismissDecision')
+
+  const dismissed = (await handle({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: {
+      name: 'taskflow_dismiss_decision',
+      arguments: { decisionId: 'dec-1', reason: '已被替代', notifyDownstream: false },
+    },
+  })) as { result: { content: { text: string }[]; isError?: boolean } }
+  assert.equal(dismissed.result.isError, undefined)
+  assert.deepEqual(calls.at(-1), {
+    tool: 'dismiss',
+    input: { decisionId: 'dec-1', reason: '已被替代', notifyDownstream: false },
+  })
 })

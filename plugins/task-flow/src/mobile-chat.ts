@@ -505,7 +505,42 @@ export function normalizeStoredDecision(decision: StoredDecision): MobileStoredD
     options,
     multi: decision.multi === true,
     ...(context.length > 0 ? { context } : {}),
-    status: decision.status === 'resolved' ? 'resolved' : 'open',
+    status: decision.status === 'resolved' ? 'resolved' : decision.status === 'dismissed' ? 'dismissed' : 'open',
     ...(answer.length > 0 ? { answer } : {}),
   }
+}
+
+
+/** One unresolved item listed in the owner-message checklist appended by the mobile `/send` path. */
+export type OwnerMessagePendingItem =
+  | { kind: 'decision'; decisionId: string; ask: string }
+  | { kind: 'item'; itemNumber: number; title: string; version?: number }
+
+/** Marker of the deterministic checklist appended to an owner message sent to an orchestrator chat. */
+export const OWNER_MESSAGE_CHECK_MARKER = '[task-flow:owner-message-check]'
+
+/** Build the concise deterministic checklist for pending decisions / needs-you Items. */
+export function buildOwnerMessageCheckBlock(items: readonly OwnerMessagePendingItem[]): string {
+  const lines = [
+    OWNER_MESSAGE_CHECK_MARKER,
+    '本会话仍有以下未决事项，请对照本次 owner 消息逐项核对：',
+    ...items.map((item) => {
+      if (item.kind === 'decision') {
+        return `- decisionId: ${escapeSingleLine(item.decisionId)}｜待确认：${escapeSingleLine(item.ask.slice(0, 140))}`
+      }
+      const version = item.version !== undefined ? `（v${item.version}）` : ''
+      return `- Item #${item.itemNumber}${version}｜待确认：${escapeSingleLine(item.title.slice(0, 140))}`
+    }),
+    '仅关闭/推进/作废已被本消息回答或替代的项，多条并存时严禁误关未提及项。',
+  ]
+  return lines.join('\n')
+}
+
+/** Append the checklist block only when there is at least one pending item; otherwise zero-touch. */
+export function appendOwnerMessageCheckBlock(
+  text: string,
+  items: readonly OwnerMessagePendingItem[],
+): string {
+  if (items.length === 0) return text
+  return `${text}\n\n${buildOwnerMessageCheckBlock(items)}`
 }

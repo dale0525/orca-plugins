@@ -374,6 +374,34 @@ a {
   font-weight: 500;
 }
 
+.persist-warning {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 430px;
+  margin: 0 auto;
+  padding: 7px 12px;
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+  border-bottom: 1px solid var(--tf-warning-line);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.persist-warning > span {
+  min-width: 0;
+}
+
+.persist-warning > svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
 .app-header {
   flex: 0 0 auto;
   display: flex;

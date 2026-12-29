@@ -1293,6 +1293,15 @@ function workerRouteHealthView(health) {
   return { ruleCount, warningCount, status, label }
 }
 
+function isNeedsReviewState(card, decision) {
+  if (!card) return false
+  const dec = decision
+  if (!dec) return card.lane === 'needs_confirm'
+  if (dec.loaded && !dec.error) return decisionFormsModel(dec.data).length > 0
+  if (dec.error) return card.lane === 'needs_confirm' || decisionFormsModel(dec.data).length > 0
+  return card.lane === 'needs_confirm'
+}
+
 /* ------------------------------------------------------------------ end pure helpers */
 
 const avatarNegativeCache = new Set()
@@ -1712,6 +1721,23 @@ function renderDisconnectBar() {
   bar.innerHTML = `${icon('warning', 14)}<span>与电脑 Orca 连接中断，正在重连…</span>`
 }
 
+function renderPersistWarning() {
+  const bar = document.getElementById('persist-warning')
+  if (!bar) return
+  const warnings = state.snapshot && Array.isArray(state.snapshot.warnings)
+    ? state.snapshot.warnings.filter((warning) => typeof warning === 'string' && warning.trim().length > 0)
+    : []
+  if (warnings.length === 0) {
+    bar.hidden = true
+    bar.innerHTML = ''
+    return
+  }
+  bar.hidden = false
+  const text = warnings.join('；')
+  bar.innerHTML = `${icon('warning', 14)}<span>${esc(text)}</span>`
+  bar.title = text
+}
+
 function renderHeader() {
   const header = document.getElementById('app-header')
   if (!header) return
@@ -1749,7 +1775,7 @@ function renderHeader() {
       header.innerHTML = `<button class="detail-back" type="button" data-action="back" aria-label="返回看板">${icon('arrow-left', 18)}<span>返回</span></button><div class="detail-head-main"><h1 class="detail-title">任务详情</h1></div>`
       return
     }
-    if (isNeedsReviewState(card)) {
+    if (isNeedsReviewState(card, state.detail && state.detail.decision)) {
       const dec = state.detail && state.detail.decision
       const forms = visibleDecisionForms(card, dec)
       const waiting = new Set(Object.keys((dec && dec.waitingByKey) || {}))
@@ -2219,19 +2245,6 @@ function visibleDecisionForms(card, dec) {
   return decisionForms(card, dec)
 }
 
-function isNeedsReviewState(card) {
-  if (!card) return false
-  const dec = state.detail && state.detail.decision
-  if (!dec) return card.lane === 'needs_confirm'
-  if (dec.loaded && !dec.error) return decisionForms(card, dec).length > 0
-  if (dec.error) return card.lane === 'needs_confirm' || decisionForms(card, dec).length > 0
-  return (
-    card.lane === 'needs_confirm' ||
-    Boolean(card.confirmSummary) ||
-    (card.participants || []).some((participant) => participant && isNeedsYouStatusModel(participant.status))
-  )
-}
-
 function selectionKey(formKey, questionIndex) {
   return `${formKey}:${questionIndex}`
 }
@@ -2669,7 +2682,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     <span class="card__time${card.lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(waitLabel(card))}</span>
   </div>`
 
-  const needsReview = isNeedsReviewState(card)
+  const needsReview = isNeedsReviewState(card, state.detail && state.detail.decision)
   const hasDecisionUi = needsReview || hasDecisionForms(card)
   detail.needsReviewRendered = needsReview
   const chatSectionHtml = needsReview
@@ -2719,7 +2732,7 @@ function renderFooter() {
     const dec = detail && detail.decision
     const decisionScroller = document.getElementById('detail-scroll')
     const forms = visibleDecisionForms(card, dec)
-    if (isNeedsReviewState(card) || forms.length > 0) {
+    if (isNeedsReviewState(card, state.detail && state.detail.decision) || forms.length > 0) {
       const waitingKeys = new Set(Object.keys((dec && dec.waitingByKey) || {}))
       const staleKeys = new Set(Object.keys((dec && dec.staleForms) || {}))
       const closed = decisionDetailClosed(detail)
@@ -3217,6 +3230,7 @@ function renderView() {
 
 function renderApp() {
   renderDisconnectBar()
+  renderPersistWarning()
   renderHeader()
   renderView()
   renderFooter()
@@ -3425,7 +3439,7 @@ async function loadDetailData() {
   await loadDecision({ silent: card.lane !== 'needs_confirm' })
   if (state.view !== 'detail' || state.detail !== detail) return
   renderHeader()
-  const needsNow = isNeedsReviewState(findCard(detail.cardId))
+  const needsNow = isNeedsReviewState(findCard(detail.cardId), state.detail && state.detail.decision)
   detail.needsReviewRendered = needsNow
   if (!needsNow) {
     await loadMessages({ autoScroll: card.lane !== 'needs_confirm' })
@@ -3558,7 +3572,7 @@ function applyDecisionData(detail, data, options) {
   if (!card) return false
   if (sourceBindingChanged) renderNeedsContext()
   if (changedKeys.size > 0) showToast('待确认项内容已更新，请重新确认')
-  const needsNow = isNeedsReviewState(card)
+  const needsNow = isNeedsReviewState(card, state.detail && state.detail.decision)
   if (detail.needsReviewRendered !== needsNow) {
     detail.needsReviewRendered = needsNow
     renderDetailMain({ preserveScroll: true })

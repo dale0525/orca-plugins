@@ -28,6 +28,8 @@ import {
   sanitizeCardStates,
   trimBindings,
   trimDecisions,
+  LEGACY_STORAGE_KEY,
+  STORAGE_SHARD_KEYS,
   MAX_STORED_BINDINGS,
   MAX_STORED_DECISIONS,
   STORED_DECISION_TTL_MS,
@@ -64,6 +66,25 @@ const NOW = Date.now()
 // Every mount writes its board anchor under one throw-away folder, never the real Orca data dir.
 const TEST_DATA_ROOT = mkdtempSync(join(tmpdir(), 'task-flow-test-data-'))
 after(() => rmSync(TEST_DATA_ROOT, { recursive: true, force: true }))
+
+function persistedState(worker: Pick<TestWorker, 'host'>): Record<string, unknown> {
+  const raw = worker.host.data().storage as Record<string, unknown>
+  const cardsRaw = raw[STORAGE_SHARD_KEYS.cards]
+  const envelope =
+    cardsRaw && typeof cardsRaw === 'object' && !Array.isArray(cardsRaw) && 'cards' in (cardsRaw as object)
+      ? (cardsRaw as Record<string, unknown>)
+      : null
+  const meta = (raw[STORAGE_SHARD_KEYS.meta] ?? {}) as Record<string, unknown>
+  return {
+    cards: envelope ? envelope.cards ?? {} : cardsRaw ?? {},
+    todos: envelope ? envelope.todos ?? [] : [],
+    watchdog: raw[STORAGE_SHARD_KEYS.watchdog] ?? {},
+    bindings: raw[STORAGE_SHARD_KEYS.bindings] ?? [],
+    decisions: raw[STORAGE_SHARD_KEYS.decisions] ?? [],
+    discoveredEdges: raw[STORAGE_SHARD_KEYS.edges] ?? [],
+    onboardingOpened: meta.onboardingOpened,
+  }
+}
 
 type FakeState = {
   bots: RawBot[]
@@ -1655,7 +1676,7 @@ test('a reclaimable worker is left to Orca autoReleaseAt and never force-release
       'the silent hand-off to Orca autoReleaseAt is logged',
     )
     // The attempt is still persisted, so a still-broken finding can escalate after its cooldown.
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
     }
     const history = Object.values(persisted.watchdog ?? {})[0]
@@ -1689,7 +1710,7 @@ test('a residual downstream chat is nudged straight to its own bot with the watc
     // A nudge to the downstream bot means it is silently self-healing: hide it from the drawer.
     assert.equal(result.watchdog.alerts.length, 0, 'the nudged chat is hidden while it self-heals')
     assert.deepEqual(result.watchdog.counts, { total: 0, critical: 0, warning: 0, info: 0 })
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number }>
     }
     assert.equal(Object.values(persisted.watchdog ?? {})[0]?.attempts, 1, 'the silent nudge is recorded')
@@ -1763,7 +1784,7 @@ test('a manual retry bypasses the cooldown and the third attempt trips the break
     await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(target.handoffs.length, 1)
     // The first silent nudge is hidden from the drawer, so read its id from the persisted history.
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, unknown>
     }
     const alertId = Object.keys(persisted.watchdog ?? {})[0] ?? ''
@@ -1946,7 +1967,7 @@ test('a person ignoring an alert mid-cycle keeps the ignore after the cycle pers
       'the returned cycle view already reflects the concurrent ignore',
     )
 
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number; ignoredUntil?: number }>
     }
     const entry = persisted.watchdog?.[alertId]
@@ -2086,7 +2107,7 @@ test('an in-flight todo start is memory-only: the persisted todo never carries s
     const snapshot = await worker.request('taskflow.getSnapshot', { refresh: true })
     assert.equal(snapshot.cards.find((card) => card.todo?.id === id)?.todo?.starting, true, 'the running state is visible')
 
-    const persisted = Object.values(worker.host.data().storage)[0] as { todos?: { id: string; starting?: boolean }[] }
+    const persisted = persistedState(worker) as { todos?: { id: string; starting?: boolean }[] }
     const stored = persisted.todos?.find((todo) => todo.id === id)
     assert.ok(stored, 'the todo is still persisted while starting')
     assert.equal(stored?.starting, undefined, 'starting is never written to storage')
@@ -2682,7 +2703,7 @@ test('a mail the CLI refused never counts as an automatic attempt', async () => 
     assert.equal(alert?.status, 'open', 'a refused mail never looks auto-dispatched')
     assert.match(alert?.lastActionMessage ?? '', /未送达/)
     assert.match(alert?.lastActionMessage ?? '', /no_active_sender_terminal/)
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number; escalatedAt?: number }>
     }
     const entry = persisted.watchdog?.[alert?.id ?? '']
@@ -2695,7 +2716,7 @@ test('a mail the CLI refused never counts as an automatic attempt', async () => 
     assert.equal(target.handoffs.length, 2, 'both cycles reached the fake CLI')
     // Once the nudge really leaves it is auto-handled: hidden, but the attempt is on record.
     assert.equal(delivered.watchdog.alerts.length, 0, 'the delivered nudge is hidden from the drawer')
-    const afterPersisted = Object.values(worker.host.data().storage)[0] as {
+    const afterPersisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number }>
     }
     assert.equal(Object.values(afterPersisted.watchdog ?? {})[0]?.attempts, 1)
@@ -2716,7 +2737,7 @@ test('a refused escalation never trips the breaker', async () => {
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     await worker.request('taskflow.runWatchdogNow', {})
     // The first silent nudge is hidden from the drawer, so read its id from the persisted history.
-    const persisted0 = Object.values(worker.host.data().storage)[0] as {
+    const persisted0 = persistedState(worker) as {
       watchdog?: Record<string, unknown>
     }
     const alertId = Object.keys(persisted0.watchdog ?? {})[0] ?? ''
@@ -2744,7 +2765,7 @@ test('a refused escalation never trips the breaker', async () => {
       0,
       'the notification paired with a refused escalation is skipped',
     )
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { escalatedAt?: number; attempts?: number }>
     }
     assert.equal(
@@ -2786,7 +2807,7 @@ test('a failed escalation in a background cycle opens no breaker and no notifica
     const nudged = await worker.request('taskflow.runWatchdogNow', {})
     // Both silent nudges stay hidden; read the id from the persisted history.
     assert.equal(nudged.watchdog.alerts.length, 0, 'the silently nudged alert stays hidden')
-    const persistedBefore = Object.values(worker.host.data().storage)[0] as {
+    const persistedBefore = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number }>
     }
     const alertId = Object.keys(persistedBefore.watchdog ?? {})[0] ?? ''
@@ -2805,7 +2826,7 @@ test('a failed escalation in a background cycle opens no breaker and no notifica
       'the failed escalation is surfaced in the logs',
     )
     assert.equal(worker.host.callsOf('notifications.show').length, 0, 'no paired notification is shown')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number; escalatedAt?: number }>
     }
     assert.equal(persisted.watchdog?.[alertId]?.escalatedAt, undefined, 'no escalation stamp was written')
@@ -3433,7 +3454,7 @@ test('an unbind in flight never overwrites a card a person dragged back out', as
     target.handoffGate = null
     target.handoffGateWhen = null
 
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { unboundSent?: boolean } }>
     }
     assert.equal(persisted.cards?.['chat-root']?.cleanup, undefined, 'the stale pass never writes unboundSent back')
@@ -3447,14 +3468,9 @@ test('an unbind in flight never overwrites a card a person dragged back out', as
 
 // --- 0.5.2 first-install experience -------------------------------------------------------------
 
-/** The key the runtime persists under; it is intentionally not exported, so a live mount reveals it. */
+/** Seeded legacy single-key storage for migration-sensitive tests. */
 async function storageKeyOf(): Promise<string> {
-  const { worker } = await mount(state())
-  await settle(worker)
-  const key = Object.keys(worker.host.data().storage)[0]
-  await worker.deactivate()
-  if (!key) throw new Error('the runtime persisted nothing on its first run')
-  return key
+  return LEGACY_STORAGE_KEY
 }
 
 /** A host whose persisted state already records a completed onboarding, so startup opens nothing. */
@@ -3528,7 +3544,7 @@ test('first install opens the board exactly once; a restart never steals focus a
       await settle(first.worker)
       assert.equal(target.editors.length, 1, 'the board is auto-opened once on first install')
       persisted = { ...(first.worker.host.data().storage as Record<string, unknown>) }
-      const saved = Object.values(persisted)[0] as { onboardingOpened?: boolean }
+      const saved = persisted[STORAGE_SHARD_KEYS.meta] as { onboardingOpened?: boolean }
       assert.equal(saved.onboardingOpened, true, 'the flag is persisted only after a real open')
     } finally {
       await first.worker.deactivate()
@@ -3588,8 +3604,8 @@ test('a board workspace that exists but will not open does not persist onboardin
     const { worker } = await mount(target, { env: { ORCA_USER_DATA_PATH: root }, host })
     try {
       await settle(worker)
-      const persisted = worker.host.data().storage as Record<string, { onboardingOpened?: boolean }>
-      assert.notEqual(persisted[key]?.onboardingOpened, true, 'a failed open must never mark onboarding done')
+      const persisted = persistedState(worker)
+      assert.notEqual(persisted.onboardingOpened, true, 'a failed open must never mark onboarding done')
       assert.equal(target.editors.length, 1, 'the CLI fallback was tried and failed')
     } finally {
       await worker.deactivate()
@@ -3668,7 +3684,7 @@ function unverifiableWorker(): RawWorker {
 
 /** The persisted watchdog history, read straight out of the runtime's own storage. */
 function storedWatchdog(worker: TestWorker): Record<string, Record<string, unknown>> {
-  const persisted = Object.values(worker.host.data().storage)[0] as {
+  const persisted = persistedState(worker) as {
     watchdog?: Record<string, Record<string, unknown>>
   }
   return persisted.watchdog ?? {}
@@ -3896,7 +3912,7 @@ test('a delegated closeout resolves its new chat from the inbox and advances on 
     })
     assert.equal(result.cleanupState, 'closing_out')
     assert.equal(result.closeoutChatId, 'chat-closeout-new', 'the inbox fallback resolves the chat id')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { closeoutChatId?: string } }>
     }
     assert.equal(
@@ -4150,7 +4166,7 @@ test('a reused executor chat needs a new reply before the closeout counts as rep
       closeoutTier: 'A',
     })
     assert.equal(result.closeoutChatId, 'chat-pm', 'the reused executor chat is the closeout target')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { closeoutBaselineLastSaid?: string } }>
     }
     assert.equal(
@@ -4702,7 +4718,7 @@ test('a stale_binding on a closed chat is discovered by the full scan and releas
       false,
       'the A-class stale binding never shows in the drawer',
     )
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       bindings?: { targetChatId: string; status: string }[]
     }
     assert.equal(
@@ -6059,7 +6075,7 @@ test('a permanently unreachable target is cooled down, never re-mailed every cyc
     const first = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(first.ok, true)
     assert.equal(target.handoffs.length, 1)
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
     }
     const alertId = Object.keys(persisted.watchdog ?? {})[0] ?? ''
@@ -6104,7 +6120,7 @@ test('a transient CLI failure never wipes the persisted watchdog history', async
     target.botListError = 'command not found: orca'
     target.itemsFailBots = ['bot-pm']
     await worker.request('taskflow.getSnapshot', { refresh: true })
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { ignoredUntil?: number }>
     }
     assert.ok(
@@ -6212,7 +6228,7 @@ test('a permanently refused nudge is counted, cooled down, then trips the breake
     await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(target.handoffs.length, 1)
     const persisted = () => {
-      const storage = Object.values(worker.host.data().storage)[0] as {
+      const storage = persistedState(worker) as {
         watchdog?: Record<string, { attempts?: number; lastDispatchedAt?: number }>
       }
       return { storage, alertId: Object.keys(storage.watchdog ?? {})[0] ?? '' }
@@ -6271,7 +6287,7 @@ test('a refused escalation never locks the finding: the stamp survives only a re
     const refused = await worker.request('taskflow.runWatchdogNow', {})
     assert.equal(target.handoffs.length, 1)
     const persisted = () => {
-      const storage = Object.values(worker.host.data().storage)[0] as {
+      const storage = persistedState(worker) as {
         watchdog?: Record<string, { escalatedAt?: number; lastDispatchedAt?: number }>
       }
       return { storage, alertId: Object.keys(storage.watchdog ?? {})[0] ?? '' }
@@ -6326,7 +6342,7 @@ test('only a bot item list failure also protects the persisted suppression windo
     // `botList` stays healthy: only `bot item list` fails for the Bot that owns the alert.
     target.itemsFailBots = ['bot-pm']
     await worker.request('taskflow.getSnapshot', { refresh: true })
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { ignoredUntil?: number }>
     }
     assert.ok(
@@ -6661,7 +6677,7 @@ test('a dead closeout chat whose handoff fails never blocks the cascade', async 
       true,
       'the normal downstream cascade still runs',
     )
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       legacyChats?: Record<string, unknown>
     }
     assert.deepEqual(persisted.legacyChats ?? {}, {}, 'a missing extra chat is never isolated as a legacy lock')
@@ -6717,7 +6733,7 @@ test('a retried delegation that fails keeps the old closeout chat id', async () 
       closeoutTier: 'A',
     })
     assert.equal(retried.cleanupState, 'blocked')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { closeoutChatId?: string } }>
     }
     assert.equal(
@@ -7145,7 +7161,7 @@ test('the scheduled watchdog cycle reuses static caches but full-scans closed ch
 
     t.mock.timers.tick(60_000)
     const persistedHasStaleBinding = (): boolean => {
-      const persisted = Object.values(worker.host.data().storage)[0] as
+      const persisted = persistedState(worker) as
         | { watchdog?: Record<string, unknown> }
         | undefined
       return Object.keys(persisted?.watchdog ?? {}).some((id) => id.includes('stale_binding'))
@@ -7464,7 +7480,7 @@ test('a watchdog cycle persists a prior poll watchdog prune once and skips the n
     assert.equal(first.ok, true)
     const afterFirst = worker.host.callsOf('storage.set').length
     assert.equal(afterFirst - before, 1, 'the pruned watchdog history is persisted exactly once')
-    const persisted = Object.values(worker.host.data().storage)[0] as { watchdog?: Record<string, unknown> }
+    const persisted = persistedState(worker) as { watchdog?: Record<string, unknown> }
     assert.deepEqual(Object.keys(persisted.watchdog ?? {}), [], 'the stale alert history is gone from storage')
 
     const second = await worker.request('taskflow.runWatchdogNow', { refresh: false })
@@ -8219,7 +8235,7 @@ test('0.6 cleanup calls closeChats on Condition-B chats and closes the non-Home 
       target.closeChatsCalls.some((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm')),
       'downstream closeChats is attempted for a Condition-B chat',
     )
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       bindings?: { targetChatId: string; status: string }[]
     }
     assert.equal(
@@ -8483,7 +8499,7 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
       /orca orchestration send --to orca_session_id:chat-root --type handoff/,
       'the dispatched body tells the downstream bot exactly how to return to the origin chat',
     )
-    let persisted = Object.values(worker.host.data().storage)[0] as {
+    let persisted = persistedState(worker) as {
       bindings?: { sessionId: string; targetChatId: string; targetBot: string; status: string; roleTopic?: string; currentAction?: string }[]
       decisions?: { decisionId: string; status: string; answer?: string; routedToChatId?: string }[]
     }
@@ -8534,7 +8550,7 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     assert.equal(requestAgain.result.decisionId, decisionId)
     assert.equal(requestAgain.result.idempotent, true)
     assert.equal(target.handoffs.length, handoffsAfterRequest, 'idempotent request does not re-send')
-    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    persisted = persistedState(worker) as typeof persisted
     assert.equal(persisted.decisions?.length, 1)
     assert.equal(persisted.decisions?.[0]?.status, 'open')
 
@@ -8553,7 +8569,7 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     const answerAgain = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '先观察' })
     assert.equal(answerAgain.result.alreadyResolved, true)
     assert.equal(target.handoffs.length, handoffsAfterAnswer, 'resolved decisions are idempotent')
-    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    persisted = persistedState(worker) as typeof persisted
     assert.equal(persisted.decisions?.[0]?.status, 'resolved')
     assert.equal(persisted.decisions?.[0]?.answer, '先观察')
 
@@ -8561,7 +8577,7 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     const closed = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
     assert.equal(closed.result.ok, true)
     assert.equal(closed.result.status, 'closed')
-    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    persisted = persistedState(worker) as typeof persisted
     assert.equal(persisted.bindings?.[0]?.status, 'released')
     assert.ok(
       target.closeChatsCalls.some((call) => call.botId === 'bot-pm' && call.chatIds.includes('chat-pm')),
@@ -8571,6 +8587,183 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     const blocked = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
     assert.equal(blocked.result.ok, false)
     assert.match(String(blocked.result.error), /未关闭 Item/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.15.0 loopback MCP list_decisions and dismiss_decision enforce ownership, notify-first and persistence', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-mcp' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+
+    const first = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '选方案 A 还是 B？',
+      options: [{ label: 'A', detail: '直接执行' }, { label: 'B' }],
+      recommended: 'A',
+      multi: true,
+      context: '背'.repeat(600),
+      sourceBot: 'PM',
+    })
+    assert.equal(first.result.ok, true)
+    const firstId = first.result.decisionId as string
+    const second = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '后续要保留吗？',
+      options: [{ label: '保留' }],
+      context: '短背景',
+      sourceBot: 'PM',
+    })
+    assert.equal(second.result.ok, true)
+    const secondId = second.result.decisionId as string
+
+    const listed = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-root' })
+    assert.equal(listed.result.ok, true)
+    const decisions = listed.result.decisions as {
+      decisionId: string
+      ask: string
+      options: { label: string; detail?: string }[]
+      recommended?: string
+      multi?: boolean
+      context?: string
+      sourceBot: string
+      sourceChatId: string
+      createdAt: number
+    }[]
+    assert.deepEqual(
+      decisions.map((decision) => decision.decisionId).sort(),
+      [firstId, secondId].sort(),
+    )
+    const listedFirst = decisions.find((decision) => decision.decisionId === firstId)!
+    assert.equal(listedFirst.recommended, 'A')
+    assert.equal(listedFirst.multi, true)
+    assert.equal(listedFirst.sourceBot, 'PM')
+    assert.equal(listedFirst.sourceChatId, 'chat-pm')
+    assert.equal(typeof listedFirst.createdAt, 'number')
+    assert.equal(listedFirst.context?.length, 400, 'list context is capped at 400 chars')
+    assert.deepEqual(listedFirst.options[0], { label: 'A', detail: '直接执行' })
+
+    const badList = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-missing' })
+    assert.equal(badList.result.ok, false)
+    assert.match(String(badList.result.error), /有效的编排会话/)
+
+    const otherOwnership = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: firstId,
+      reason: '越权作废',
+      sessionId: 'chat-pm',
+    })
+    assert.equal(otherOwnership.result.ok, false)
+    assert.match(String(otherOwnership.result.error), /归属不一致/)
+    let persisted = persistedState(worker) as {
+      decisions?: {
+        decisionId: string
+        status: string
+        dismissReason?: string
+        dismissedAt?: number
+        dismissNotified?: boolean
+      }[]
+    }
+    assert.equal(persisted.decisions?.find((decision) => decision.decisionId === firstId)?.status, 'open')
+
+    target.handoffError = '下游不可达'
+    const failedNotify = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: firstId,
+      reason: '已被 owner 新消息替代',
+      sessionId: 'chat-root',
+    })
+    assert.equal(failedNotify.result.ok, false)
+    assert.match(String(failedNotify.result.error), /通知下游失败/)
+    persisted = persistedState(worker) as typeof persisted
+    assert.equal(
+      persisted.decisions?.find((decision) => decision.decisionId === firstId)?.status,
+      'open',
+      'a failed downstream notification keeps the decision open',
+    )
+
+    target.handoffError = null
+    const handoffsBeforeDismiss = target.handoffs.length
+    const dismissed = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: firstId,
+      reason: '已被 owner 新消息替代',
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissed.result.ok, true)
+    assert.equal(dismissed.result.status, 'dismissed')
+    assert.equal(dismissed.result.notified, true)
+    assert.equal(target.handoffs.length, handoffsBeforeDismiss + 1)
+    const dismissHandoff = target.handoffs.at(-1)!
+    assert.equal(dismissHandoff.bot, 'PM')
+    assert.equal(dismissHandoff.chat, 'chat-pm')
+    assert.match(dismissHandoff.body, /\[task-flow:decision\] 决策已作废\/由 owner 新消息替代/)
+    assert.match(dismissHandoff.subject, /决策已作废/)
+    persisted = persistedState(worker) as typeof persisted
+    const persistedFirst = persisted.decisions?.find((decision) => decision.decisionId === firstId)
+    assert.equal(persistedFirst?.status, 'dismissed')
+    assert.equal(persistedFirst?.dismissReason, '已被 owner 新消息替代')
+    assert.equal(typeof persistedFirst?.dismissedAt, 'number')
+    assert.equal(persistedFirst?.dismissNotified, true)
+
+    const dismissedAgain = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: firstId,
+      reason: '重复作废',
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissedAgain.result.ok, true)
+    assert.equal(dismissedAgain.result.alreadyDismissed, true)
+    assert.equal(dismissedAgain.result.idempotent, true)
+    assert.equal(target.handoffs.length, handoffsBeforeDismiss + 1, 'idempotent dismiss never re-sends')
+
+    const answerDismissed = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId: firstId,
+      answer: 'A',
+    })
+    assert.equal(answerDismissed.result.ok, false)
+    assert.match(String(answerDismissed.result.error), /已作废/)
+
+    const answered = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId: secondId,
+      answer: '保留',
+    })
+    assert.equal(answered.result.ok, true)
+    const dismissResolved = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: secondId,
+      reason: '试图作废已解决',
+    })
+    assert.equal(dismissResolved.result.ok, false)
+    assert.match(String(dismissResolved.result.error), /resolved/)
+
+    const third = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '静默作废？',
+      options: [{ label: '是' }],
+      sourceBot: 'PM',
+    })
+    const thirdId = third.result.decisionId as string
+    const handoffsBeforeSilent = target.handoffs.length
+    const silent = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: thirdId,
+      reason: '无需通知下游',
+      notifyDownstream: false,
+    })
+    assert.equal(silent.result.ok, true)
+    assert.equal(silent.result.notified, false)
+    assert.equal(target.handoffs.length, handoffsBeforeSilent, 'notifyDownstream=false sends nothing')
+    persisted = persistedState(worker) as typeof persisted
+    assert.equal(persisted.decisions?.find((decision) => decision.decisionId === thirdId)?.dismissNotified, false)
+
+    const listAfter = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-root' })
+    const remaining = listAfter.result.decisions as { decisionId: string }[]
+    assert.equal(remaining.length, 0, 'dismissed/resolved decisions are excluded from the open list')
   } finally {
     await worker.deactivate()
   }
@@ -8653,7 +8846,7 @@ test('watchdog relay_needs_you notifies the orchestrator and corrects the downst
     assert.ok(notify, 'the orchestrator Bot is notified of the needs-you decision')
     assert.equal(notify.chat, 'chat-root')
     assert.match(notify.body, /要不要合并/)
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       decisions?: { status: string; sessionId: string; targetChatId: string; targetBot: string }[]
     }
     assert.equal(persisted.decisions?.length, 1)
@@ -8712,7 +8905,7 @@ test('watchdog auto_close_chat shows a gentle looking hint and closes on a later
     )
     const statusUpdates = worker.host.callsOf('statusBar.update') as { text: string; tone: string }[]
     assert.equal(statusUpdates.at(-1)?.tone, 'neutral', 'a looking hint never raises a top-bar warning')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       watchdog?: Record<string, { attempts?: number; softHint?: string; retainedReason?: string }>
     }
     const entry = Object.values(persisted.watchdog ?? {})[0]
@@ -8851,7 +9044,7 @@ test('MCP target/session validation, concurrency idempotency and protected close
     const closed = await mcpCall(url, 'taskflow_close_downstream', { chatId: 'chat-pm', sessionId: 'chat-root' })
     assert.equal(closed.result.ok, true)
     assert.equal(closed.result.status, 'closed')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       bindings?: { targetChatId: string; status: string }[]
     }
     assert.equal(persisted.bindings?.[0]?.status, 'released')
@@ -8895,7 +9088,7 @@ test('retryCloseChats refuses an unknown owner Bot explicitly instead of reclaim
     assert.equal(retried.cleanupState, 'blocked')
     assert.match(retried.message, /探针失败|无法确定该会话所属的 Bot/)
     assert.equal(target.closeChatsCalls.length, 0)
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { state?: string; closeIssues?: { message?: string }[] } }>
     }
     const cleanup = persisted.cards?.['chat-root']?.cleanup
@@ -8984,7 +9177,11 @@ test('structured bindings and decisions are capped and expired resolved decision
     { ...baseDecision, decisionId: 'recent-resolved', status: 'resolved' as const, resolvedAt: now - 1000, updatedAt: now - 1000 },
   ]
   const trimmedDecisions = trimDecisions(decisions, now)
-  assert.equal(trimmedDecisions.length, MAX_STORED_DECISIONS)
+  assert.equal(
+    trimmedDecisions.filter((decision) => decision.status === 'open').length,
+    MAX_STORED_DECISIONS + 5,
+    'every open decision survives even beyond the old 200 cap',
+  )
   assert.equal(trimmedDecisions.some((decision) => decision.decisionId === 'expired-resolved'), false)
   assert.equal(trimmedDecisions.some((decision) => decision.decisionId === 'recent-resolved'), true)
   assert.equal(trimmedDecisions[0]?.decisionId, 'recent-resolved')
@@ -9356,7 +9553,7 @@ test('P1-R3: a reclaimed card backfills its residual with background priority an
     const attempt = target.closeChatsCalls.find((call) => call.chatIds.includes('chat-pm'))
     assert.ok(attempt, 'the reclaimed card backfills its residual')
     assert.equal(attempt?.priority, 'background', 'backfill never steals the interactive slot')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { pendingChatIds?: string[] } }>
     }
     assert.deepEqual(
@@ -9448,7 +9645,7 @@ test('P1-R3: reclaimed backfill honors unread/active-binding guards and backs of
     clock.value += 11 * 60_000
     await worker.request('taskflow.getSnapshot', { refresh: true })
     assert.equal(refusedCalls().length, 2, 'after the cooldown it can be retried once')
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { pendingChatIds?: string[] } }>
     }
     assert.deepEqual(
@@ -9493,7 +9690,7 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const url = await waitForMcpUrl(runtime)
     const bindingOf = (): StoredBinding =>
-      (Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }).bindings!.find(
+      (persistedState(worker) as { bindings?: StoredBinding[] }).bindings!.find(
         (b) => b.targetChatId === 'chat-pm',
       )!
 
@@ -9597,7 +9794,7 @@ test('taskflow_report rejects forged/unbound chats, redacts leaked paths and def
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const url = await waitForMcpUrl(runtime)
     const bindingOf = (): StoredBinding =>
-      (Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }).bindings!.find(
+      (persistedState(worker) as { bindings?: StoredBinding[] }).bindings!.find(
         (b) => b.targetChatId === 'chat-pm',
       )!
     const sentBefore = target.handoffs.length
@@ -9677,7 +9874,7 @@ test('taskflow_report redacts leaks from the subject, sourceBot and the persiste
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const url = await waitForMcpUrl(runtime)
     const bindingOf = (): StoredBinding =>
-      (Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }).bindings!.find(
+      (persistedState(worker) as { bindings?: StoredBinding[] }).bindings!.find(
         (b) => b.targetChatId === 'chat-pm',
       )!
 
@@ -9715,7 +9912,7 @@ test('a re-dispatch makes an identical body report a fresh send, not an idempote
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const url = await waitForMcpUrl(runtime)
     const bindingOf = (): StoredBinding =>
-      (Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }).bindings!.find(
+      (persistedState(worker) as { bindings?: StoredBinding[] }).bindings!.find(
         (b) => b.targetChatId === 'chat-pm',
       )!
 
@@ -9796,7 +9993,7 @@ test('a failed send writes no binding, records no idempotency, and can be retrie
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const url = await waitForMcpUrl(runtime)
     const bindingOf = (): StoredBinding =>
-      (Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }).bindings!.find(
+      (persistedState(worker) as { bindings?: StoredBinding[] }).bindings!.find(
         (b) => b.targetChatId === 'chat-pm',
       )!
 
@@ -9990,7 +10187,7 @@ test('#40 部分成功保留已关成果，临时拦截按退避有界重试', a
     await runtime()?.refresh()
     const firstCalls = target.closeChatsCalls.filter((call) => call.chatIds.includes('chat-extra'))
     assert.equal(firstCalls.length, 1)
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { targets?: Record<string, { state?: string; attempts?: number; nextRetryAt?: number }> } }>
     }
     const targets = persisted.cards?.['chat-root']?.cleanup?.targets ?? {}
@@ -10161,7 +10358,7 @@ test('#40 unread 只认 to_handle：本会话发出的未读不拦截，入站�
   try {
     await settle(worker)
     await runtime()?.refresh()
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { targets?: Record<string, { state?: string }> } }>
     }
     const targets = persisted.cards?.['chat-root']?.cleanup?.targets ?? {}
@@ -10213,14 +10410,14 @@ test('#40 无状态转换的重复刷新不写盘、不抖动 updatedAt', async 
     await settle(worker)
     await runtime()?.refresh()
     const before = worker.host.callsOf('storage.set').length
-    const persistedBefore = Object.values(worker.host.data().storage)[0] as {
+    const persistedBefore = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { updatedAt?: number } }>
     }
     const updatedBefore = persistedBefore.cards?.['chat-root']?.cleanup?.updatedAt
     clock.value += 1000
     await runtime()?.refresh()
     const after = worker.host.callsOf('storage.set').length
-    const persistedAfter = Object.values(worker.host.data().storage)[0] as {
+    const persistedAfter = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { updatedAt?: number } }>
     }
     assert.equal(after, before, 'a quiet retry wait writes no storage')
@@ -10267,7 +10464,7 @@ test('#40 closeChatsSupported=false 降级不误记隔离', async () => {
     const snapshot = await worker.request('taskflow.getSnapshot', {})
     assert.equal(snapshot.cards[0]?.cleanupState, 'reclaimed')
     assert.equal('legacyWindows' in snapshot, false)
-    const persisted = Object.values(worker.host.data().storage)[0] as { legacyChats?: Record<string, unknown> }
+    const persisted = persistedState(worker) as { legacyChats?: Record<string, unknown> }
     assert.deepEqual(persisted.legacyChats ?? {}, {})
   } finally {
     await worker.deactivate()
@@ -10665,7 +10862,7 @@ test('#40 P1-5 loadStored 对脏 cards 调用 sanitizeCardStates 并落盘清洗
   try {
     await settle(worker)
     await worker.request('taskflow.createTodo', { title: '触发一次持久化' })
-    const persisted = Object.values(worker.host.data().storage)[0] as {
+    const persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { targets?: Record<string, { attempts?: number; lastReasonText?: string }>; archivedNotice?: string } }>
     }
     const cleanup = persisted.cards?.['todo-dirty']?.cleanup
@@ -10768,7 +10965,7 @@ test('#40 P2-1 retryCloseChats 不支持时快速失败，归一化 targets/旧�
       setsBefore + 1,
       'card state and legacyChats update land in one persist',
     )
-    let persisted = Object.values(worker.host.data().storage)[0] as {
+    let persisted = persistedState(worker) as {
       cards?: Record<string, { cleanup?: { pendingChatIds?: string[]; targets?: Record<string, { state?: string; attempts?: number; chatId?: string }> } }>
       legacyChats?: Record<string, unknown>
     }
@@ -10784,7 +10981,7 @@ test('#40 P2-1 retryCloseChats 不支持时快速失败，归一化 targets/旧�
     const legacyRetry = await worker.request('taskflow.retryCloseChats', { cardId: 'todo-legacy' })
     assert.equal(legacyRetry.ok, true)
     assert.equal(worker.host.callsOf('storage.set').length, setsBefore + 2)
-    persisted = Object.values(worker.host.data().storage)[0] as typeof persisted
+    persisted = persistedState(worker) as typeof persisted
     cleanup = persisted.cards?.['todo-legacy']?.cleanup
     assert.equal(cleanup?.targets?.['chat-old']?.state, 'pending')
     assert.deepEqual(cleanup?.pendingChatIds, ['chat-old'])

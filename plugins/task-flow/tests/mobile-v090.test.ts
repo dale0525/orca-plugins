@@ -94,6 +94,7 @@ type PureApi = {
   ) => { mapped: Record<string, { code: string; message: string; currentVersion?: unknown }>; invalid: boolean }
   decisionDataVersionRegressedModel: (previousVersions: Record<string, unknown>, data: unknown) => boolean
   decisionSessionEvictableModel: (session: unknown) => boolean
+  isNeedsReviewState: (card: unknown, decision?: unknown) => boolean
   DECISION_TEXT_MAX_LENGTH: number
   DECISION_SESSION_LIMIT: number
   workerTranscriptPath: (dispatchId: string, limit?: number) => string
@@ -133,7 +134,7 @@ function pureApi(): PureApi {
   assert.ok(start >= 0 && end > start, 'the pure-helper block markers exist')
   const block = source.slice(source.indexOf('\n', start) + 1, source.lastIndexOf('\n', end))
   const factory = new Function(
-    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel, decisionFormsModel, decisionSourceLabelModel, decisionSummaryIsLong, decisionCardStatusModel, decisionSubmitPlanModel, decisionBatchSignature, resolveDecisionClientRequestId, resolveDetailClosedModel, decisionWaitSettledModel, decisionFooterStateModel, decisionProgressModel, decisionSourceContextQueryModel, decisionSourceErrorModel, normalizeDecisionStatus, isNeedsYouStatusModel, decisionTextLimitError, decisionFormFingerprint, sourceBindingKey, reconcileSettledDecisionKeysModel, mergeDecisionDataModel, decisionConflictIndexModel, decisionDataVersionRegressedModel, decisionSessionEvictableModel, DECISION_TEXT_MAX_LENGTH, DECISION_SESSION_LIMIT }`,
+    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel, decisionFormsModel, decisionSourceLabelModel, decisionSummaryIsLong, decisionCardStatusModel, decisionSubmitPlanModel, decisionBatchSignature, resolveDecisionClientRequestId, resolveDetailClosedModel, decisionWaitSettledModel, decisionFooterStateModel, decisionProgressModel, decisionSourceContextQueryModel, decisionSourceErrorModel, normalizeDecisionStatus, isNeedsYouStatusModel, decisionTextLimitError, decisionFormFingerprint, sourceBindingKey, reconcileSettledDecisionKeysModel, mergeDecisionDataModel, decisionConflictIndexModel, decisionDataVersionRegressedModel, decisionSessionEvictableModel, isNeedsReviewState, DECISION_TEXT_MAX_LENGTH, DECISION_SESSION_LIMIT }`,
   )
   return factory() as PureApi
 }
@@ -338,7 +339,7 @@ test('board pseudo-buttons activate from the keyboard and chat tool rows expand'
 test('P1-A: the sticky batch bar follows decision forms on any lane (blocked included) and conflicts stay refreshable', () => {
   const js = read('app.js')
   assert.match(js, /function hasDecisionForms\(card\)/, 'a single decision-forms predicate exists')
-  assert.match(js, /function isNeedsReviewState\(card\)/, 'needs review state is derived from open decision forms')
+  assert.match(js, /function isNeedsReviewState\(card,\s*decision\)/, 'needs review state is derived from open decision forms')
   assert.doesNotMatch(js, /card\.lane === 'needs_confirm' && dec\)/, 'the lane-gated decision footer condition is gone')
   assert.match(js, /const hasDecisionUi = needsReview \|\| hasDecisionForms\(card\)/)
   assert.match(js, /detail-scroll tf-scroll\$\{hasDecisionUi \? ' has-decision' : ''\}/)
@@ -346,7 +347,7 @@ test('P1-A: the sticky batch bar follows decision forms on any lane (blocked inc
   assert.match(js, /data-action="refresh-decision-item"/, 'batch conflicts expose per-card refresh')
   assert.match(js, /data-action="submit-decision"[\s\S]*?footerState\.disabled/, 'footer is disabled from the pure model only for empty/submitting/disconnected')
   assert.match(js, /footer\.dataset\.signature === signature && footer\.querySelector\('\.decision-submit'\)/)
-  assert.match(js, /if \(isNeedsReviewState\(card\) \|\| forms\.length > 0\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
+  assert.match(js, /if \(isNeedsReviewState\(card, state\.detail && state\.detail\.decision\) \|\| forms\.length > 0\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
 })
 
 test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the flagged 10-12px elements', () => {
@@ -568,7 +569,7 @@ test('v0.14.0 needs-you page renders multi-card cards, header, on-demand source 
 
 test('v0.14.0 detail main skips #chat-section only in needs-you state; normal detail/chat path stays intact', () => {
   const js = read('app.js')
-  assert.match(js, /const needsReview = isNeedsReviewState\(card\)/)
+  assert.match(js, /const needsReview = isNeedsReviewState\(card, state\.detail && state\.detail\.decision\)/)
   assert.match(js, /const chatSectionHtml = needsReview\s*\n\s*\? ''\s*\n\s*:\s*`<section class="chat-section" id="chat-section">/)
   assert.match(js, /renderChatSection/)
   assert.match(js, /function loadChatMessages/)
@@ -900,6 +901,26 @@ test('v0.14.0 clientRequestId reuse/rotate, closed chain, wait settled and sourc
   const net = api.decisionSourceErrorModel({ status: 0, message: 'offline' })
   assert.equal(net.refresh, false)
   assert.match(net.message, /读取来源原话失败：offline/)
+})
+
+test('#70 isNeedsReviewState loading fallback never treats in_progress + confirmSummary as needs review', () => {
+  const api = pureApi()
+  const loading = { loaded: false, error: null, data: { items: [], storedDecisions: [] } }
+  assert.equal(
+    api.isNeedsReviewState(
+      { lane: 'in_progress', confirmSummary: '待确认：旧摘要', participants: [{ status: 'needs_you' }] },
+      loading,
+    ),
+    false,
+  )
+  assert.equal(api.isNeedsReviewState({ lane: 'needs_confirm' }, loading), true)
+  assert.equal(
+    api.isNeedsReviewState(
+      { lane: 'in_progress', confirmSummary: '待确认' },
+      { loaded: true, error: null, data: { items: [], storedDecisions: [] } },
+    ),
+    false,
+  )
 })
 
 test('v0.14.0 preview mock ships multi-card mixed scenarios, batch entries, batch_conflict, timeout and stored decisions', () => {

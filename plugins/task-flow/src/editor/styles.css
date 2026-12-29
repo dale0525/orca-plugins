@@ -295,6 +295,12 @@ body {
   line-height: 16px;
 }
 
+.tf-board-note--warning {
+  border-bottom-color: var(--tf-warning-line);
+  background: var(--tf-warning-soft);
+  color: var(--tf-warning);
+}
+
 .tf-board-note__action {
   flex: 0 0 auto;
   height: 24px;

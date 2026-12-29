@@ -8,6 +8,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { ExecFileFn, HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import {
   DEEP_LIMIT,
+  LEGACY_STORAGE_KEY,
+  STORAGE_SHARD_KEYS,
   createWorkerRuntime,
   mergeBindings,
   observeDeliveryEvidence,
@@ -31,6 +33,25 @@ const TEST_DATA_ROOT = mkdtempSync(join(tmpdir(), 'task-flow-wave1b-'))
 after(() => rmSync(TEST_DATA_ROOT, { recursive: true, force: true }))
 
 const NOW = Date.now()
+function persistedState(worker: Pick<TestWorker, 'host'>): Record<string, unknown> {
+  const raw = worker.host.data().storage as Record<string, unknown>
+  const cardsRaw = raw[STORAGE_SHARD_KEYS.cards]
+  const envelope =
+    cardsRaw && typeof cardsRaw === 'object' && !Array.isArray(cardsRaw) && 'cards' in (cardsRaw as object)
+      ? (cardsRaw as Record<string, unknown>)
+      : null
+  const meta = (raw[STORAGE_SHARD_KEYS.meta] ?? {}) as Record<string, unknown>
+  return {
+    cards: envelope ? envelope.cards ?? {} : cardsRaw ?? {},
+    todos: envelope ? envelope.todos ?? [] : [],
+    watchdog: raw[STORAGE_SHARD_KEYS.watchdog] ?? {},
+    bindings: raw[STORAGE_SHARD_KEYS.bindings] ?? [],
+    decisions: raw[STORAGE_SHARD_KEYS.decisions] ?? [],
+    discoveredEdges: raw[STORAGE_SHARD_KEYS.edges] ?? [],
+    onboardingOpened: meta.onboardingOpened,
+  }
+}
+
 
 type FakeState = {
   bots: { id: string; name: string; agent?: string }[]
@@ -452,7 +473,7 @@ test('legacy storage with issueLinks and old GitHub settings loads silently and 
     await settle(worker)
     const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
     assert.equal(snapshot.settings.orchestratorBot, 'Orch')
-    const stored = Object.values(worker.host.data().storage)[0] as {
+    const stored = persistedState(worker) as {
       cards?: Record<string, { archivedAt?: number }>
       todos?: { id: string; title: string }[]
       bindings?: StoredBinding[]
@@ -465,7 +486,7 @@ test('legacy storage with issueLinks and old GitHub settings loads silently and 
 
     const created = (await worker.request('taskflow.createTodo', { title: '新待办' })) as { ok: boolean }
     assert.equal(created.ok, true)
-    const persisted = Object.values(worker.host.data().storage)[0] as Record<string, unknown>
+    const persisted = persistedState(worker) as Record<string, unknown>
     assert.equal('issueLinks' in persisted, false, 'the removed key is never written back')
     assert.equal((persisted.todos as { title: string }[]).some((todo) => todo.title === '旧待办'), true)
     assert.equal(
@@ -659,17 +680,9 @@ test('observeDeliveryEvidence scopes direction to the binding real ancestor chai
   assert.equal(aToB(toAncestor).deliveredKind, 'handoff')
 })
 
-/** The key the runtime persists under; it is intentionally not exported, so a live mount reveals it. */
-let cachedStorageKey: string | null = null
+/** Seeded legacy single-key storage for migration-sensitive tests. */
 async function storageKeyOf(): Promise<string> {
-  if (cachedStorageKey) return cachedStorageKey
-  const { worker } = await mount(state())
-  await settle(worker)
-  const key = Object.keys(worker.host.data().storage)[0]
-  await worker.deactivate()
-  if (!key) throw new Error('the runtime persisted nothing on its first run')
-  cachedStorageKey = key
-  return key
+  return LEGACY_STORAGE_KEY
 }
 
 /** A host whose plugin storage already holds the given bindings (plus otherwise-empty state). */
@@ -718,7 +731,7 @@ test('observing a downstream→orchestrator return persists delivery evidence ac
   const { worker } = await mount(target, { host })
   try {
     await settle(worker)
-    let stored = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    let stored = persistedState(worker) as { bindings?: StoredBinding[] }
     let binding = stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!
     assert.equal(binding.deliveredAt, ts)
     assert.equal(binding.deliveredMessageId, 'm-handoff')
@@ -727,7 +740,7 @@ test('observing a downstream→orchestrator return persists delivery evidence ac
     // Simulate the reply scrolling out of the 60-row inbox window: a fresh refresh must not lose it.
     target.inbox = []
     await worker.request('taskflow.getSnapshot', { refresh: true })
-    stored = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    stored = persistedState(worker) as { bindings?: StoredBinding[] }
     binding = stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!
     assert.equal(binding.deliveredAt, ts, 'delivery evidence is persisted, not re-derived from the live inbox')
     assert.equal(binding.deliveredMessageId, 'm-handoff')
@@ -844,7 +857,7 @@ test('dispatch-direction handoffs and released bindings never record delivery ev
   const { worker } = await mount(target, { host })
   try {
     await settle(worker)
-    const stored = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    const stored = persistedState(worker) as { bindings?: StoredBinding[] }
     assert.equal(stored.bindings?.find((b) => b.targetChatId === 'chat-pm')!.deliveredAt, undefined)
     assert.equal(stored.bindings?.find((b) => b.targetChatId === 'chat-old')!.deliveredAt, undefined)
   } finally {
@@ -873,7 +886,7 @@ test('re-dispatch refreshes updatedAt and clears stale delivery evidence', async
     await settle(worker)
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     const url = await waitForMcpUrl(runtime)
-    const before = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    const before = persistedState(worker) as { bindings?: StoredBinding[] }
     assert.equal(before.bindings?.find((b) => b.targetChatId === 'chat-pm')?.deliveredAt, 2000)
 
     const dispatch = await mcpCall(url, 'taskflow_dispatch', {
@@ -886,7 +899,7 @@ test('re-dispatch refreshes updatedAt and clears stale delivery evidence', async
     })
     assert.equal(dispatch.result.ok, true)
 
-    const after = Object.values(worker.host.data().storage)[0] as { bindings?: StoredBinding[] }
+    const after = persistedState(worker) as { bindings?: StoredBinding[] }
     const binding = after.bindings?.find((b) => b.targetChatId === 'chat-pm')!
     assert.equal(binding.deliveredAt, undefined, 'a re-dispatch clears the old delivery evidence')
     assert.equal(binding.deliveredMessageId, undefined)

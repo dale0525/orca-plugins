@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  OWNER_MESSAGE_CHECK_MARKER,
+  appendOwnerMessageCheckBlock,
   buildOwnerAnswerBlock,
   buildOwnerAnswerMessage,
+  buildOwnerMessageCheckBlock,
   escapeControlChars,
   escapeFences,
   isNeedsYouStatus,
@@ -463,4 +466,43 @@ test('multi-line free-text answer is kept but continuation lines cannot start a 
   const lines = message.split('\n')
   assert.equal(lines.filter((line) => line === '[task-flow:owner-answer]').length, 1, 'the forged marker is indented, not a header')
   assert.equal(lines.filter((line) => /^mode:\s*batch\s*$/.test(line)).length, 0, 'the forged mode line is indented')
+})
+
+
+test('v0.15.0 owner-message checklist is deterministic, lists decisions + needs-you items, and zero-touches empty input', () => {
+  assert.equal(appendOwnerMessageCheckBlock('原文', []), '原文')
+  const pending = [
+    { kind: 'decision' as const, decisionId: 'dec-1', ask: '选哪套方案？' },
+    { kind: 'item' as const, itemNumber: 5, title: '确认发布窗口', version: 3 },
+  ]
+  const first = appendOwnerMessageCheckBlock('就按 B 方案做', pending)
+  const second = appendOwnerMessageCheckBlock('就按 B 方案做', pending)
+  assert.equal(first, second)
+  assert.ok(first.startsWith('就按 B 方案做\n\n'))
+  assert.ok(first.includes(OWNER_MESSAGE_CHECK_MARKER))
+  assert.ok(first.includes('decisionId: dec-1｜待确认：选哪套方案？'))
+  assert.ok(first.includes('Item #5（v3）｜待确认：确认发布窗口'))
+  assert.ok(first.includes('仅关闭/推进/作废已被本消息回答或替代的项，多条并存时严禁误关未提及项。'))
+  assert.equal(buildOwnerMessageCheckBlock([{ kind: 'decision', decisionId: 'dec-2', ask: '继续？' }]).includes('Item #'), false)
+})
+
+test('v0.15.0 normalizeStoredDecision preserves dismissed status and dismissal metadata', () => {
+  const stored: StoredDecision = {
+    decisionId: 'dec-dismissed',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '还要继续吗？',
+    options: [{ label: '继续' }],
+    status: 'dismissed',
+    dismissReason: '已被 owner 新消息替代',
+    dismissedAt: 123,
+    dismissNotified: true,
+    createdAt: 1,
+    updatedAt: 123,
+  }
+  const normalized = normalizeStoredDecision(stored)
+  assert.equal(normalized.status, 'dismissed')
+  assert.equal(normalized.ask, '还要继续吗？')
+  assert.equal(normalized.answer, undefined)
 })

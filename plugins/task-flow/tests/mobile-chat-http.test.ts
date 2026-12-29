@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { createWorkerRuntime, parseImageAvatarDataUrl, parseWorkerReadPayload, sanitizeTranscriptText, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import { LEGACY_STORAGE_KEY, createWorkerRuntime, parseImageAvatarDataUrl, parseWorkerReadPayload, sanitizeTranscriptText, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import type {
   RawBot,
@@ -35,6 +35,7 @@ type ChatState = {
   agentReadError: string
   agentReadCalls: { chatId: string; limit: number }[]
   botItemsCalls: string[]
+  itemsFail: boolean
   agentSends: { chatId: string; text: string }[]
   sendGate: { promise: Promise<void>; hit: () => void } | null
   sendGateHit: (() => void) | null
@@ -99,6 +100,7 @@ function state(): ChatState {
     agentReadError: 'agent read failed',
     agentReadCalls: [],
     botItemsCalls: [],
+    itemsFail: false,
     agentSends: [],
     sendGate: null,
     sendGateHit: null,
@@ -126,6 +128,7 @@ function fakeCli(target: ChatState): OrcaCli {
     },
     async botItems(botId: string) {
       target.botItemsCalls.push(botId)
+      if (target.itemsFail) return []
       return clone(target.itemsByBot[botId] ?? [])
     },
     async botWork() {
@@ -195,7 +198,7 @@ function fakeCli(target: ChatState): OrcaCli {
       return true
     },
     botItemsFailedBots() {
-      return new Set()
+      return new Set(target.itemsFail ? target.bots.map((bot) => bot.id) : [])
     },
     probeFailures() {
       return { workerList: false, inbox: false, worktreePs: false }
@@ -320,41 +323,7 @@ async function occupyConsecutivePorts(
 let cachedStorageKey: string | null = null
 
 async function discoverStorageKey(): Promise<string> {
-  if (cachedStorageKey) return cachedStorageKey
-  const target = state()
-  const root = mkdtempSync(join(tmpdir(), 'task-flow-mobile-chat-key-'))
-  const host = mockHost({ settings: { orchestratorBot: 'Orch' } })
-  let runtime: WorkerRuntime | null = null
-  const module = {
-    default: (orca: OrcaWorkerApi) => {
-      runtime = createWorkerRuntime(orca, {
-        cli: fakeCli(target),
-        now: () => Date.now(),
-        profileStateDbPath: null,
-        env: { ORCA_USER_DATA_PATH: root },
-        minRefreshGapMs: 0,
-        pathPresence: () => 'present',
-        mobileInterfaces: {} as never,
-        mobileHostname: 'test-mac',
-        mobileLogger: () => undefined,
-      } satisfies RuntimeDeps)
-    },
-    deactivate: () => {
-      runtime?.dispose()
-      rmSync(root, { recursive: true, force: true })
-    },
-  }
-  const worker = await mountWorker(module, { host })
-  try {
-    await waitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'key discovery startup')
-    await worker.request('taskflow.createTodo', { title: 'seed' })
-    const key = Object.keys(worker.host.data().storage)[0]
-    if (!key) throw new Error('runtime persisted no storage key')
-    cachedStorageKey = key
-    return key
-  } finally {
-    await worker.deactivate()
-  }
+  return LEGACY_STORAGE_KEY
 }
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -603,6 +572,142 @@ test('POST chat send validates, dedupes clientRequestId and enforces the per-cha
     assert.equal(target.agentSends.at(-1)?.text, '第一条')
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('v0.15.0 POST chat send appends a deterministic pending checklist on orchestrator chats and zero-touches elsewhere', async () => {
+  const base = {
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    options: [{ label: 'A' }, { label: 'B' }],
+    createdAt: 10,
+    updatedAt: 10,
+  }
+  const decisions: StoredDecision[] = [
+    { ...base, decisionId: 'dec-open-root', sessionId: 'chat-root', ask: '选方案 A 还是 B？', status: 'open' },
+    { ...base, decisionId: 'dec-open-other', sessionId: 'chat-pm', ask: '另一会话的事', status: 'open' },
+    {
+      ...base,
+      decisionId: 'dec-resolved',
+      sessionId: 'chat-root',
+      ask: '已解决',
+      status: 'resolved',
+      answer: 'A',
+      resolvedAt: 11,
+    },
+    {
+      ...base,
+      decisionId: 'dec-dismissed',
+      sessionId: 'chat-root',
+      ask: '已作废',
+      status: 'dismissed',
+      dismissReason: '替代',
+      dismissedAt: 12,
+    },
+  ]
+  const { worker, target, port } = await mountChatRuntime({
+    decisions,
+    prepareState(state) {
+      state.itemsByBot['bot-orch']!.push(
+        {
+          uid: 'item-needs',
+          number: 7,
+          title: '确认发布窗口',
+          status: 'needs_you',
+          version: 4,
+          chat: { id: 'chat-root' },
+        },
+        {
+          uid: 'item-done',
+          number: 8,
+          title: '已完成事项',
+          status: 'done',
+          version: 1,
+          chat: { id: 'chat-root' },
+        },
+      )
+    },
+  })
+  try {
+    const sent = await postJson(port, '/api/chat/chat-root/send', { text: '就按 A 方案做' })
+    assert.equal(sent.status, 200)
+    const outbound = target.agentSends.at(-1)?.text ?? ''
+    assert.ok(outbound.startsWith('就按 A 方案做\n\n'))
+    assert.ok(outbound.includes('[task-flow:owner-message-check]'))
+    assert.ok(outbound.includes('decisionId: dec-open-root'))
+    assert.ok(outbound.includes('待确认：选方案 A 还是 B？'))
+    assert.ok(outbound.includes('Item #7（v4）｜待确认：确认发布窗口'))
+    assert.ok(outbound.includes('仅关闭/推进/作废已被本消息回答或替代的项，多条并存时严禁误关未提及项。'))
+    assert.equal(outbound.includes('dec-open-other'), false, 'other session decisions never leak in')
+    assert.equal(outbound.includes('dec-resolved'), false, 'resolved decisions are not pending')
+    assert.equal(outbound.includes('dec-dismissed'), false, 'dismissed decisions are not pending')
+    assert.equal(outbound.includes('Item #8'), false, 'finished items are not pending')
+
+    const direct = await postJson(port, '/api/chat/chat-pm/send', { text: '普通下游消息' })
+    assert.equal(direct.status, 200)
+    assert.equal(target.agentSends.at(-1)?.text, '普通下游消息', 'non-orchestrator chat is untouched')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.15.0 POST chat send fails open when the needs_you Item query fails', async () => {
+  const decisions: StoredDecision[] = [
+    {
+      decisionId: 'dec-open-root',
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'PM',
+      ask: '选方案？',
+      options: [{ label: 'A' }],
+      status: 'open',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ]
+  const first = await mountChatRuntime({
+    decisions,
+    prepareState(state) {
+      state.itemsByBot['bot-orch']!.push({
+        uid: 'item-needs',
+        number: 9,
+        title: '查询失败的 Item',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+      })
+    },
+  })
+  try {
+    first.target.itemsFail = true
+    const sent = await postJson(first.port, '/api/chat/chat-root/send', { text: '按 A' })
+    assert.equal(sent.status, 200)
+    const outbound = first.target.agentSends.at(-1)?.text ?? ''
+    assert.ok(outbound.includes('decisionId: dec-open-root'))
+    assert.equal(outbound.includes('Item #9'), false)
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const second = await mountChatRuntime({
+    prepareState(state) {
+      state.itemsByBot['bot-orch']!.push({
+        uid: 'item-needs',
+        number: 9,
+        title: '查询失败的 Item',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+      })
+    },
+  })
+  try {
+    second.target.itemsFail = true
+    const sent = await postJson(second.port, '/api/chat/chat-root/send', { text: '纯文本' })
+    assert.equal(sent.status, 200)
+    assert.equal(second.target.agentSends.at(-1)?.text, '纯文本')
+  } finally {
+    await second.worker.deactivate()
   }
 })
 

@@ -995,12 +995,20 @@ function renderError(): void {
 
 /** One banner for a filter that matches nothing, instead of five identical buttons in five lanes. */
 function renderNote(): void {
+  noteBar.classList.remove('tf-board-note--warning')
   const cards = snapshot?.cards ?? []
   const empty = anyFilterActive() && cards.length > 0 && cards.filter(matches).length === 0
   if (empty) {
     noteBar.classList.remove('tf-hidden')
     noteBar.innerHTML = `<span class="tf-truncate">当前筛选无命中</span>
       <button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`
+    return
+  }
+  const persistWarning = (snapshot?.warnings ?? []).find((warning) => warning.includes('本地存储'))
+  if (persistWarning) {
+    noteBar.classList.remove('tf-hidden')
+    noteBar.classList.add('tf-board-note--warning')
+    noteBar.innerHTML = `<span class="tf-truncate" title="${escapeHtml(persistWarning)}">${escapeHtml(persistWarning)}</span>`
     return
   }
   const degradation = (snapshot?.warnings ?? []).find((warning) => warning.includes('不支持自动关闭会话'))
