@@ -136,6 +136,9 @@ async function mountRuntime(options: {
   storage?: Record<string, unknown>
   hooks?: StorageHooks
   now?: () => number
+  cli?: OrcaCli
+  deps?: Partial<RuntimeDeps>
+  settings?: Record<string, unknown>
 } = {}): Promise<{
   worker: TestWorker
   runtime: () => WorkerRuntime | null
@@ -144,7 +147,7 @@ async function mountRuntime(options: {
 }> {
   const hooks = options.hooks ?? {}
   const host = mockHost({
-    settings: { orchestratorBot: 'Orch' },
+    settings: { orchestratorBot: 'Orch', ...(options.settings ?? {}) },
     ...(options.storage ? { storage: options.storage as never } : {}),
   })
   let runtime: WorkerRuntime | null = null
@@ -192,7 +195,7 @@ async function mountRuntime(options: {
         },
       })
       runtime = createWorkerRuntime(proxy as OrcaWorkerApi, {
-        cli: emptyCli(),
+        cli: options.cli ?? emptyCli(),
         now: options.now ?? (() => Date.now()),
         profileStateDbPath: null,
         env: { ORCA_USER_DATA_PATH: ROOT },
@@ -201,6 +204,7 @@ async function mountRuntime(options: {
         mobileInterfaces: {} as never,
         mobileHostname: 'test-mac',
         mobileLogger: () => undefined,
+        ...(options.deps ?? {}),
       } satisfies RuntimeDeps)
     },
     deactivate: async () => {
@@ -209,6 +213,38 @@ async function mountRuntime(options: {
   }
   const worker = await mountWorker(module, { host })
   return { worker, runtime: () => runtime, host, hooks }
+}
+
+async function waitForRuntimeMcpUrl(runtime: () => WorkerRuntime | null): Promise<string> {
+  let url: string | null = null
+  await waitUntil(() => {
+    url = runtime()?.mcpUrl ?? null
+    return url !== null
+  }, 'runtime MCP url')
+  return url!
+}
+
+async function mcpCall(url: string, name: string, args: unknown): Promise<{
+  isError?: boolean
+  result: { ok: boolean; [key: string]: unknown }
+}> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  })
+  const payload = (await response.json()) as {
+    result: { isError?: boolean; content: { text: string }[] }
+  }
+  return {
+    ...(payload.result.isError ? { isError: true } : {}),
+    result: JSON.parse(payload.result.content[0]!.text) as { ok: boolean; [key: string]: unknown },
+  }
 }
 
 function legacyPayload(): Record<string, unknown> {
@@ -1188,5 +1224,327 @@ test('v0.15.0 real worker deactivate still returns via the ~2s timeout fallback 
     releaseWrite()
     await pendingTodo?.catch(() => undefined)
     await worker.deactivate().catch(() => undefined)
+  }
+})
+
+
+test('R2 A: failed storage serves only the read-only warning snapshot, starts no scan, then full-scans loaded state without losing historical edges', async () => {
+  let failDecisions = true
+  let deepStarted = false
+  let deepCalls = 0
+  let releaseDeep: () => void = () => undefined
+  let notifyDeep: () => void = () => undefined
+  const deepGate = new Promise<void>((resolve) => {
+    releaseDeep = resolve
+  })
+  const deepStartedPromise = new Promise<void>((resolve) => {
+    notifyDeep = resolve
+  })
+  const chats = ['root', 'pm', 'oldroot', 'oldchild'].map((id) => ({
+    id,
+    title: id,
+    closed: false,
+    home: false,
+  }))
+  const cli = {
+    ...emptyCli(),
+    async botList() {
+      return [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }]
+    },
+    async botChats() {
+      return chats
+    },
+    async orchestrationInbox(limit: number) {
+      if (limit >= 500) {
+        deepCalls += 1
+        if (!deepStarted) {
+          deepStarted = true
+          notifyDeep()
+        }
+        await deepGate
+        return [
+          {
+            id: 'mail-root-pm',
+            from_handle: 'orca_session_id:root',
+            to_handle: 'orca_session_id:pm',
+            type: 'handoff',
+            subject: '派发',
+            created_at: new Date(Date.now() - 1000).toISOString(),
+            read: 1,
+          },
+        ]
+      }
+      return []
+    },
+  } as unknown as OrcaCli
+  const storage = v2Storage('card-v2')
+  const oldEdge = {
+    parent: 'oldroot',
+    child: 'oldchild',
+    updatedAt: Date.now() - 60_000,
+    source: 'inbox',
+  }
+  storage[STORAGE_SHARD_KEYS.edges] = [oldEdge]
+  const events: string[] = []
+  const { worker, host } = await mountRuntime({
+    storage,
+    cli,
+    hooks: {
+      events,
+      beforeGet: (key) => {
+        if (failDecisions && key === STORAGE_SHARD_KEYS.decisions) {
+          throw new Error('/Users/alice/private token=READ_SECRET')
+        }
+      },
+    },
+  })
+  try {
+    await waitUntil(async () => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', {})) as { warnings: string[] }
+      return snapshot.warnings.some((warning) => warning.includes('本地存储'))
+    }, 'failed storage warning snapshot')
+    await delay(250)
+    assert.equal(deepCalls, 0, 'no deep scan runs while storage is not ready')
+    assert.deepEqual(events, [], 'failed startup never writes or deletes')
+    const unavailable = (await worker.request('taskflow.getSnapshot', { refresh: true })) as {
+      cards: unknown[]
+      warnings: string[]
+    }
+    assert.deepEqual(unavailable.cards, [], 'only a read-only empty snapshot is served')
+    assert.equal(deepCalls, 0, 'explicit refresh during failure still starts no scan')
+    assert.ok(unavailable.warnings.some((warning) => warning.includes('本地存储')))
+
+    failDecisions = false
+    await Promise.race([
+      deepStartedPromise,
+      delay(3000).then(() => {
+        throw new Error('recovery did not trigger a full deep scan')
+      }),
+    ])
+    assert.equal(deepCalls, 1)
+    releaseDeep()
+    await waitUntil(() => {
+      const rows = (((host.data().storage as Record<string, unknown>)[STORAGE_SHARD_KEYS.edges] ?? []) as {
+        parent: string
+        child: string
+      }[])
+      return (
+        rows.some((edge) => edge.parent === 'oldroot' && edge.child === 'oldchild') &&
+        rows.some((edge) => edge.parent === 'root' && edge.child === 'pm')
+      )
+    }, 'recovered edges retain old edge plus new root->pm')
+    const finalRows = (host.data().storage as Record<string, unknown>)[
+      STORAGE_SHARD_KEYS.edges
+    ] as { parent: string; child: string }[]
+    assert.equal(
+      finalRows.some((edge) => edge.parent === 'oldroot' && edge.child === 'oldchild'),
+      true,
+      'oldroot→oldchild survives the first scan after recovery',
+    )
+  } finally {
+    releaseDeep()
+    await worker.deactivate()
+  }
+})
+
+test('R2 E: list_decisions reports retryable storage_unavailable during unread storage, then returns loaded decisions', async () => {
+  let failDecisions = true
+  const cli = {
+    ...emptyCli(),
+    async botList() {
+      return [{ id: 'bot-orch', name: 'Orch', agent: 'pi' }]
+    },
+    async botChats() {
+      return [{ id: 'chat-root', title: '根任务', closed: false, home: false }]
+    },
+  } as unknown as OrcaCli
+  const { worker, runtime } = await mountRuntime({
+    storage: v2Storage('card-v2'),
+    cli,
+    deps: { mcpPort: 0 },
+    hooks: {
+      beforeGet: (key) => {
+        if (failDecisions && key === STORAGE_SHARD_KEYS.decisions) throw new Error('ETIMEDOUT')
+      },
+    },
+  })
+  try {
+    const url = await waitForRuntimeMcpUrl(runtime)
+    const unavailable = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-root' })
+    assert.equal(unavailable.result.ok, false)
+    assert.equal(unavailable.result.error, 'storage_unavailable')
+    assert.equal(unavailable.result.retryable, true)
+    assert.equal('decisions' in unavailable.result, false, 'never returns ok:true with an invented empty list')
+    failDecisions = false
+    await waitUntil(async () => {
+      const listed = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-root' })
+      return (
+        listed.result.ok === true &&
+        Array.isArray(listed.result.decisions) &&
+        listed.result.decisions.some((row) => (row as { decisionId?: string }).decisionId === 'dec-v2-open')
+      )
+    }, 'decisions available after read recovery')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 F: dispose wakes a write waiting for storage and prevents late write/startup side effects', async () => {
+  let notifyHit: () => void = () => undefined
+  let releaseMeta: () => void = () => undefined
+  const hit = new Promise<void>((resolve) => {
+    notifyHit = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    releaseMeta = resolve
+  })
+  const events: string[] = []
+  const { worker, runtime, host } = await mountRuntime({
+    storage: v2Storage('card-v2'),
+    deps: { mcpPort: 0, storageWaitTimeoutMs: 5000 },
+    hooks: {
+      events,
+      beforeGet: async (key) => {
+        if (key === STORAGE_SHARD_KEYS.meta) {
+          notifyHit()
+          await gate
+        }
+      },
+    },
+  })
+  let pending: Promise<unknown> | null = null
+  try {
+    await hit
+    pending = worker
+      .request('taskflow.createTodo', { title: '退出后绝不写入' })
+      .catch((error) => ({ thrown: error }))
+    const started = Date.now()
+    await runtime()!.dispose()
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 500, `dispose returns without waiting for the delayed read (${elapsed}ms)`)
+    releaseMeta()
+    const result = (await pending) as { ok?: boolean; thrown?: unknown }
+    assert.ok(result.thrown !== undefined || result.ok === false, 'the waiting write is rejected/cancelled')
+    await delay(100)
+    assert.equal(events.some((event) => event.startsWith('set:')), false, 'no late write after dispose')
+    assert.equal(JSON.stringify(host.data().storage).includes('退出后绝不写入'), false)
+    assert.equal(runtime()!.mcpUrl, null, 'startup coroutine stops before starting MCP after dispose')
+  } finally {
+    releaseMeta()
+    await pending?.catch(() => undefined)
+    await worker.deactivate()
+  }
+})
+
+test('R2 F: dispose immediately wakes a write blocked by persistent read failure instead of hanging', async () => {
+  const events: string[] = []
+  const { worker, runtime } = await mountRuntime({
+    storage: v2Storage('card-v2'),
+    deps: { storageWaitTimeoutMs: 5000 },
+    hooks: {
+      events,
+      beforeGet: (key) => {
+        if (key === STORAGE_SHARD_KEYS.meta) throw new Error('ETIMEDOUT persistent')
+      },
+    },
+  })
+  let pending: Promise<unknown> | null = null
+  try {
+    await waitUntil(async () => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', {})) as { warnings: string[] }
+      return snapshot.warnings.some((warning) => warning.includes('本地存储'))
+    }, 'persistent failure warning')
+    pending = worker
+      .request('taskflow.createTodo', { title: '失败期间等待' })
+      .catch((error) => ({ thrown: error }))
+    await delay(40)
+    const started = Date.now()
+    await runtime()!.dispose()
+    const result = (await pending) as { ok?: boolean; thrown?: unknown }
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 800, `waiting write woke on dispose (${elapsed}ms)`)
+    assert.ok(result.thrown !== undefined || result.ok === false)
+    assert.equal(events.some((event) => event.startsWith('set:')), false)
+  } finally {
+    await pending?.catch(() => undefined)
+    await worker.deactivate()
+  }
+})
+
+test('R2 H: v2 startup is ready during legacy residual failure, retries on backoff without shard reloads, then clears the warning', async () => {
+  let failLegacy = true
+  const storage = v2Storage('card-v2')
+  storage[STORAGE_SHARD_KEYS.meta] = {
+    schemaVersion: 2,
+    onboardingOpened: true,
+    migratedFromLegacyAt: Date.now() - 5000,
+  }
+  storage[LEGACY_STORAGE_KEY] = {
+    cards: { 'card-stale': { cleanup: { state: 'idle', updatedAt: Date.now() - 60_000 } } },
+    todos: [{ id: 'stale-todo', title: '旧值' }],
+    bindings: [],
+    decisions: [],
+    discoveredEdges: [],
+  }
+  const getLog: string[] = []
+  const events: string[] = []
+  const { worker, host } = await mountRuntime({
+    storage,
+    deps: { legacyCleanupBackoffMs: [30, 60] },
+    hooks: {
+      getLog,
+      events,
+      beforeGet: (key) => {
+        if (failLegacy && key === LEGACY_STORAGE_KEY) {
+          throw new Error('/Users/alice/secret token=LEGACY_SECRET')
+        }
+      },
+    },
+  })
+  try {
+    await waitUntil(async () => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', {})) as {
+        todos: { id: string }[]
+        warnings: string[]
+      }
+      return (
+        snapshot.todos.some((todo) => todo.id === 'v2-todo') &&
+        snapshot.warnings.some((warning) => warning.includes('legacy'))
+      )
+    }, 'v2 ready while legacy probe fails')
+    const warningSnapshot = (await worker.request('taskflow.getSnapshot', {})) as {
+      warnings: string[]
+    }
+    const warning = warningSnapshot.warnings.find((entry) => entry.includes('legacy')) ?? ''
+    assert.match(warning, /本地存储/)
+    assert.equal(warning.includes('LEGACY_SECRET'), false)
+    assert.equal(warning.includes('/Users/alice'), false)
+    const created = (await worker.request('taskflow.createTodo', { title: '立即可写' })) as {
+      ok: boolean
+    }
+    assert.equal(created.ok, true, 'v2 remains readable and writable while legacy cleanup fails')
+    const metaReadsBefore = getLog.filter((key) => key === STORAGE_SHARD_KEYS.meta).length
+    assert.equal(metaReadsBefore, 1)
+    await delay(160)
+    assert.equal(
+      getLog.filter((key) => key === STORAGE_SHARD_KEYS.meta).length,
+      1,
+      'backoff task never re-runs the 100ms full v2 load cycle',
+    )
+    assert.ok(
+      getLog.filter((key) => key === LEGACY_STORAGE_KEY).length >= 2,
+      'legacy residual cleanup retried',
+    )
+    failLegacy = false
+    await waitUntil(async () => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', { refresh: true })) as {
+        warnings: string[]
+      }
+      const legacyGone = !(LEGACY_STORAGE_KEY in (host.data().storage as Record<string, unknown>))
+      return legacyGone && snapshot.warnings.every((entry) => !entry.includes('本地存储'))
+    }, 'legacy cleanup succeeds and warning clears')
+    assert.equal(getLog.filter((key) => key === STORAGE_SHARD_KEYS.meta).length, 1)
+  } finally {
+    await worker.deactivate()
   }
 })

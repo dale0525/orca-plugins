@@ -2753,6 +2753,44 @@ test('#70 sensitive helper redacts = fields, Chinese punctuation, paths and plai
   assert.equal(redacted.includes('Token：X'), false)
   assert.match(redacted, /说明：token=\[已脱敏\]，密码：\[已脱敏\]，路径：\[已脱敏\]/)
   assert.equal(redactSensitiveText('决策已作废/由 owner 新消息替代'), '决策已作废/由 owner 新消息替代')
+
+  // R2 C: quoted/JSON fields, complete auth headers and global JWT replacement never leave a value.
+  const quoted = ['syn', 'thetic', 'SecretValue123'].join('')
+  const jwtA = ['eyJ', 'syntheticHeaderA'].join('') + '.' + ['syntheticPayloadA', '123'].join('') + '.' + ['syntheticSigA', '123'].join('')
+  const jwtB = ['eyJ', 'syntheticHeaderB'].join('') + '.' + ['syntheticPayloadB', '123'].join('') + '.' + ['syntheticSigB', '123'].join('')
+  const quotedText = `token="${quoted}" and token='${quoted}'`
+  const quotedOut = redactSensitiveText(quotedText)
+  assert.equal(quotedOut.includes(quoted), false)
+  assert.equal(containsSensitiveText(quotedText), true)
+  const jsonText = JSON.stringify({ token: quoted, api_key: quoted, password: quoted, secret: quoted })
+  const jsonOut = redactSensitiveText(jsonText)
+  assert.equal(jsonOut.includes(quoted), false)
+  assert.equal(containsSensitiveText(jsonText), true)
+  assert.match(jsonOut, /"token":"\[已脱敏\]"/)
+  const authText = `Authorization: Bearer ${quoted}`
+  const authOut = redactSensitiveText(authText)
+  assert.equal(authOut.includes(quoted), false)
+  assert.equal(authOut.toLowerCase().includes('bearer'), false)
+  assert.equal(containsSensitiveText(authText), true)
+  const proxyAuth = `proxy-authorization: basic ${quoted}`
+  assert.equal(redactSensitiveText(proxyAuth).includes(quoted), false)
+  const jwtOut = redactSensitiveText(`first ${jwtA} second ${jwtB}`)
+  assert.equal(jwtOut.includes(jwtA), false)
+  assert.equal(jwtOut.includes(jwtB), false)
+  assert.equal(containsSensitiveText(`first ${jwtA} second ${jwtB}`), true)
+  assert.equal((jwtOut.match(/\[凭据已脱敏\]/g) ?? []).length, 2)
+
+  // R2 D: Chinese slash enumerations are prose, while explicit paths after Chinese punctuation stay redacted.
+  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
+  assert.equal(containsSensitiveText(prose), false)
+  assert.equal(redactSensitiveText(prose), prose)
+  const pathSentence = '路径：/tmp/example.db 文件=/Users/foo/bar.json 及 按开发/测试/上线顺序执行。'
+  const pathOut = redactSensitiveText(pathSentence)
+  assert.equal(pathOut.includes('/tmp/example.db'), false)
+  assert.equal(pathOut.includes('/Users/foo/bar.json'), false)
+  assert.match(pathOut, /路径：\[已脱敏\]/)
+  assert.match(pathOut, /文件=\[路径已脱敏\]/)
+  assert.match(pathOut, /按开发\/测试\/上线顺序执行。/)
 })
 
 test('#70 botChatsChecked distinguishes a failed query from a genuinely empty chat list', async () => {
@@ -2768,4 +2806,13 @@ test('#70 botChatsChecked distinguishes a failed query from a genuinely empty ch
   const emptyResult = await empty.botChatsChecked?.('b1')
   assert.equal(emptyResult?.ok, true)
   assert.deepEqual(emptyResult?.ok ? emptyResult.chats : null, [])
+  for (const malformed of [[null], [{}], [{ id: '   ' }], [{ id: 123 }]]) {
+    const cli = createOrcaCli({
+      execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { chats: malformed } }))).execFile,
+      orcaCli: '/opt/orca',
+    })
+    const checked = await cli.botChatsChecked?.('b1')
+    assert.equal(checked?.ok, false, `malformed chats ${JSON.stringify(malformed)} must be query_failed`)
+    assert.deepEqual(await cli.botChats('b1'), [])
+  }
 })

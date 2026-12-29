@@ -845,19 +845,38 @@ export function isUnsupportedCloseChatsAnswer(input: {
 }
 
 const SENSITIVE_KEY_NAMES =
-  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
-const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：]|[\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)[^\\s,;，；、)）\\]}"']+`
+  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+/** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
+const AUTHORIZATION_HEADER_PATTERN =
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?:(?:Bearer|Basic|Token)\s+)?[^\s,;，；)）\]}"']+/i
+const AUTHORIZATION_HEADER_GLOBAL =
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?:(?:Bearer|Basic|Token)\s+)?[^\s,;，；)）\]}"']+/gi
+const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
+const SENSITIVE_JSON_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'i')
+const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'gi')
+const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
 const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
 const CREDENTIAL_TOKEN_PATTERN = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
 const CREDENTIAL_TOKEN_GLOBAL = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/i
 const BEARER_TOKEN_GLOBAL = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/gi
-const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/i
+const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gi
+/**
+ * Absolute POSIX paths (at least two ASCII-ish segments), `~/…` and Windows drive paths, only at
+ * an explicit boundary or after a Chinese path label. A bare slash between Chinese words such as
+ * `开发/测试/上线` is prose, never a path.
+ */
+const SENSITIVE_PATH_SOURCE = `(^|[\\s"'\`(\\[=,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\\s*[:：=]\\s*))((?:\\/[A-Za-z0-9._~@%+\\-]+){2,}|~\\/[A-Za-z0-9._~@%+\\-]+(?:\\/[A-Za-z0-9._~@%+\\-]+)*|[A-Za-z]:[\\\\/][A-Za-z0-9._~@%+\\-]+(?:[\\\\/][A-Za-z0-9._~@%+\\-]+)*)`
+const SENSITIVE_PATH_PATTERN = new RegExp(SENSITIVE_PATH_SOURCE, 'i')
+const SENSITIVE_PATH_GLOBAL = new RegExp(SENSITIVE_PATH_SOURCE, 'gi')
 
 /** True when a string carries a credential field, token, or local path — never shown raw to a person. */
 export function containsSensitiveText(text: string): boolean {
   if (leaksInternalPathOrCommand(text)) return true
+  if (AUTHORIZATION_HEADER_PATTERN.test(text)) return true
+  if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
   if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   if (CREDENTIAL_TOKEN_PATTERN.test(text)) return true
   if (BEARER_TOKEN_PATTERN.test(text)) return true
@@ -872,15 +891,16 @@ export function containsSensitiveText(text: string): boolean {
 export function redactSensitiveText(text: string): string {
   let out = String(text ?? '')
   if (!out) return out
-  out = out.replace(SENSITIVE_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
+  out = out.replace(AUTHORIZATION_HEADER_GLOBAL, (_match, header: string) => `${header}: [已脱敏]`)
   out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
+  out = out.replace(SENSITIVE_JSON_KEY_VALUE_GLOBAL, (_match, prefix: string, value: string) => {
+    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : ''
+    return `${prefix}${quote}[已脱敏]${quote}`
+  })
+  out = out.replace(SENSITIVE_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
   out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
-  out = out.replace(JWT_PATTERN, '[凭据已脱敏]')
-  // Absolute POSIX paths (with a leading boundary, excluding `://` URLs) and Windows drive paths.
-  out = out.replace(
-    /(^|[\s"'`(\[=:：,，;；、|（{]|[\u4e00-\u9fff])(?<!:)(\/[^\s"'`)\]，。；、]*\/[^\s"'`)\]，。；、]*|[A-Za-z]:\\[^\s"'`)\]，。；、]+)/g,
-    (_match, prefix: string) => `${prefix}[路径已脱敏]`,
-  )
+  out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(SENSITIVE_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
   return out
 }
 
@@ -888,9 +908,8 @@ export function redactSensitiveText(text: string): string {
 export function leaksInternalPathOrCommand(text: string): boolean {
   if (/Command failed|command failed/i.test(text)) return true
   if (/\/Applications\b/i.test(text)) return true
-  // Any absolute POSIX path (with a separator boundary, excluding URL `://`) or Windows drive path.
-  if (/(?:^|[\s"'`(\[=:：,，;；、|（{]|[\u4e00-\u9fff])(?<!:)\/[^\s"'`)\]，。；、]*\/[^\s"'`)\]，。；、]*/.test(text)) return true
-  if (/[A-Za-z]:\\/.test(text)) return true
+  if (SENSITIVE_PATH_PATTERN.test(text)) return true
+  if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
   if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   return false
 }
@@ -1328,6 +1347,32 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     return { ok: false, items, unknown: true }
   }
 
+  const fetchBotChatsChecked = async (
+    botId: string,
+    options?: { all?: boolean },
+  ): Promise<{ ok: true; chats: RawChat[] } | { ok: false; error: string }> => {
+    const all = options?.all ?? true
+    const result = await runJsonChecked(
+      ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
+      'orca bot chats',
+    )
+    if (!result.ok) return { ok: false, error: 'query_failed' }
+    const record = recordOf(result.value)
+    const rows = record?.chats
+    if (!record || !Array.isArray(rows)) {
+      warn('orca bot chats 没有返回可解析的 chats 数组')
+      return { ok: false, error: 'query_failed' }
+    }
+    for (const row of rows) {
+      const candidate = recordOf(row)
+      if (!candidate || typeof candidate.id !== 'string' || candidate.id.trim().length === 0) {
+        warn('orca bot chats 返回了缺少 id 的会话行')
+        return { ok: false, error: 'query_failed' }
+      }
+    }
+    return { ok: true, chats: rows as RawChat[] }
+  }
+
   return {
     binaryPath() {
       return binary
@@ -1371,29 +1416,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return rows.filter((row) => row && typeof row === 'object') as RawRepo[]
     },
     async botChatsChecked(botId, options) {
-      const all = options?.all ?? true
-      const result = await runJsonChecked(
-        ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
-        'orca bot chats',
-      )
-      if (!result.ok) return { ok: false, error: 'query_failed' }
-      const record = recordOf(result.value)
-      const rows = record?.chats
-      if (!record || !Array.isArray(rows)) {
-        warn('orca bot chats 没有返回可解析的 chats 数组')
-        return { ok: false, error: 'query_failed' }
-      }
-      return { ok: true, chats: listOf<RawChat>(result.value, 'chats') }
+      return fetchBotChatsChecked(botId, options)
     },
     async botChats(botId, options) {
-      const result = await (async () => {
-        const all = options?.all ?? true
-        return runJsonChecked(
-          ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
-          'orca bot chats',
-        )
-      })()
-      return result.ok ? listOf<RawChat>(result.value, 'chats') : []
+      const result = await fetchBotChatsChecked(botId, options)
+      return result.ok ? result.chats : []
     },
     closeChatsSupported() {
       return closeChatsSupported

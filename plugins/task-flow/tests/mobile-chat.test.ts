@@ -523,6 +523,33 @@ test('v0.15.0 normalizeStoredDecision preserves dismissed status and dismissal m
     dismissReason: 'token=SYNTHETIC_PLAIN_TOKEN',
   })
   assert.equal(plainToken.dismissReason, '原因含敏感信息，已脱敏')
+  const quoted = 'synSecret123'
+  const jwtA = ['eyJ', 'headerAAA'].join('') + '.payloadAAA123.signatureAAA123'
+  const jwtB = ['eyJ', 'headerBBB'].join('') + '.payloadBBB123.signatureBBB123'
+  for (const reason of [
+    `token="${quoted}"`,
+    JSON.stringify({ token: quoted }),
+    `Authorization: Bearer ${quoted}`,
+    `first ${jwtA} second ${jwtB}`,
+  ]) {
+    assert.equal(
+      normalizeStoredDecision({ ...stored, dismissReason: reason }).dismissReason,
+      '原因含敏感信息，已脱敏',
+    )
+  }
+  const redactedFields = normalizeStoredDecision({
+    ...stored,
+    ask: `按开发/测试/上线顺序执行，不得跳过测试。 token="${quoted}"`,
+    options: [{ label: `选项 token="${quoted}"`, detail: `路径：/Users/alice/private` }],
+    context: `Authorization: Bearer ${quoted}`,
+    answer: `文件=/Users/foo/bar.json`,
+  })
+  assert.match(redactedFields.ask, /按开发\/测试\/上线顺序执行，不得跳过测试。/)
+  assert.equal(redactedFields.ask.includes(quoted), false)
+  assert.equal(redactedFields.options[0]?.label.includes(quoted), false)
+  assert.equal(redactedFields.options[0]?.detail?.includes('/Users/alice/private'), false)
+  assert.equal(redactedFields.context?.includes(quoted), false)
+  assert.equal(redactedFields.answer?.includes('/Users/foo/bar.json'), false)
 
   const open = normalizeStoredDecision({ ...stored, status: 'open' })
   assert.equal(open.status, 'open')

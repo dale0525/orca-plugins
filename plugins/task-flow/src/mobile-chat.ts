@@ -1,6 +1,6 @@
 // Pure chat/decision normalization for the mobile web board: `orca agent read` entries become the
 // compact MobileChatEntry list, and owner answers become one deterministic protocol message.
-import { containsSensitiveText } from './orca-cli.ts'
+import { containsSensitiveText, redactSensitiveText } from './orca-cli.ts'
 import {
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
@@ -493,13 +493,19 @@ export function normalizeDecisionItem(raw: RawItem): MobileDecisionItem {
 /** Normalize one stored decision for the mobile decision panel (only open rows are sent). */
 export function normalizeStoredDecision(decision: StoredDecision): MobileStoredDecision {
   const recommended = typeof decision.recommended === 'string' ? decision.recommended.trim() : ''
-  const options: MobileDecisionOption[] = (decision.options ?? []).map((option) => ({
-    label: option.label,
-    ...(option.detail && option.detail.trim().length > 0 ? { detail: option.detail.trim() } : {}),
-    ...(recommended.length > 0 && option.label === recommended ? { recommended: true } : {}),
-  }))
-  const context = typeof decision.context === 'string' ? decision.context.trim() : ''
-  const answer = typeof decision.answer === 'string' ? decision.answer.trim() : ''
+  const options: MobileDecisionOption[] = (decision.options ?? []).map((option) => {
+    const detail = option.detail?.trim() ?? ''
+    return {
+      label: redactSensitiveText(option.label),
+      ...(detail.length > 0 ? { detail: redactSensitiveText(detail) } : {}),
+      ...(recommended.length > 0 && option.label === recommended ? { recommended: true } : {}),
+    }
+  })
+  const context =
+    typeof decision.context === 'string' ? redactSensitiveText(decision.context.trim()) : ''
+  const answer =
+    typeof decision.answer === 'string' ? redactSensitiveText(decision.answer.trim()) : ''
+  const ask = redactSensitiveText(decision.ask)
   const status =
     decision.status === 'resolved' ? 'resolved' : decision.status === 'dismissed' ? 'dismissed' : 'open'
   const rawReason =
@@ -519,7 +525,7 @@ export function normalizeStoredDecision(decision: StoredDecision): MobileStoredD
       : undefined
   return {
     decisionId: decision.decisionId,
-    ask: decision.ask,
+    ask,
     options,
     multi: decision.multi === true,
     ...(context.length > 0 ? { context } : {}),

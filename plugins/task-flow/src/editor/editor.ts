@@ -53,6 +53,7 @@ import {
   finishButtonState,
   loadMoreLabel,
   paginateDoneCards,
+  renderBoardNote,
   safeCleanupMessage,
   sanitizeCleanupReasonText,
   shouldLoadMoreOnScroll,
@@ -998,36 +999,15 @@ function renderError(): void {
  * persistence warning, and the auto-close degradation hint never mask one another.
  */
 function renderNote(): void {
-  const cards = snapshot?.cards ?? []
-  const empty = anyFilterActive() && cards.length > 0 && cards.filter(matches).length === 0
-  const warnings = snapshot?.warnings ?? []
-  const persistWarning = warnings.find((warning) => warning.includes('本地存储'))
-  const degradation = warnings.find((warning) => warning.includes('不支持自动关闭会话'))
-  const parts: string[] = []
-  if (persistWarning) {
-    parts.push(
-      `<span class="tf-board-note__item tf-board-note__item--warning" title="${esc(persistWarning)}">${esc(persistWarning)}</span>`,
-    )
-  }
-  if (degradation) {
-    parts.push(
-      `<span class="tf-board-note__item" title="${esc(degradation)}">${esc(degradation)}</span>`,
-    )
-  }
-  if (empty) {
-    parts.push(
-      `<span class="tf-board-note__item">当前筛选无命中</span><button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`,
-    )
-  }
-  if (parts.length === 0) {
-    noteBar.classList.add('tf-hidden')
-    noteBar.classList.remove('tf-board-note--warning')
-    noteBar.innerHTML = ''
-    return
-  }
-  noteBar.classList.remove('tf-hidden')
-  noteBar.classList.toggle('tf-board-note--warning', Boolean(persistWarning))
-  noteBar.innerHTML = parts.join('')
+  const view = renderBoardNote(
+    snapshot?.cards ?? [],
+    snapshot?.warnings ?? [],
+    anyFilterActive(),
+    matches as (card: never) => boolean,
+  )
+  noteBar.classList.toggle('tf-hidden', view.hidden)
+  noteBar.classList.toggle('tf-board-note--warning', view.warningTone)
+  noteBar.innerHTML = view.html
 }
 
 function renderRefresh(): void {

@@ -148,6 +148,7 @@ type FakeState = {
   botListError: string | null
   /** When true, `bot chats` throws: callers must treat it as a query failure, never as an empty list. */
   botChatsFail: boolean
+  botChatsMalformed: boolean
   /** Bot ids whose `bot item list` should fail (as a broken CLI would): their chats' items become「未知」. */
   itemsFailBots: string[]
   /** Chat ids whose paged per-chat `bot item` probe should report unknown (a transient probe hiccup). */
@@ -252,6 +253,7 @@ function state(): FakeState {
     repos: [],
     repoListError: null,
     botChatsFail: false,
+    botChatsMalformed: false,
     probes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
     probeError: null,
     stops: [],
@@ -312,6 +314,7 @@ function fakeCli(target: FakeState): OrcaCli {
     async botChats(botId, options) {
       target.chatsFetch[botId] = (target.chatsFetch[botId] ?? 0) + 1
       if (target.botChatsFail) throw new Error('bot chats query failed')
+      if (target.botChatsMalformed) return [null] as never
       const chats = target.chatsByBot[botId] ?? []
       // Real `orca bot chats` hides closed chats unless `--all`: mirror it so a test catches a Fast
       // Poll that would otherwise silently drop a finished card's closed chat.
@@ -8855,6 +8858,139 @@ test('v0.15.0 decision notifications and audit dismissReason redact sensitive fi
       }
     ).decisions?.find((decision) => decision.decisionId === decisionId)
     assert.equal(persistedDecision?.dismissReason, '原因含敏感信息，已脱敏')
+
+    const secondRequest = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '第二个敏感作废用例',
+      options: [{ label: '好' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(secondRequest.result.ok, true)
+    const secondId = secondRequest.result.decisionId as string
+    const quoted = 'synSecret123'
+    const jwtA = ['eyJ', 'headerAAA'].join('') + '.payloadAAA123.signatureAAA123'
+    const jwtB = ['eyJ', 'headerBBB'].join('') + '.payloadBBB123.signatureBBB123'
+    const sensitiveReason = `token="${quoted}" ${JSON.stringify({ token: quoted })} Authorization: Bearer ${quoted} ${jwtA} ${jwtB}`
+    const secondDismiss = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: secondId,
+      reason: sensitiveReason,
+      sessionId: 'chat-root',
+    })
+    assert.equal(secondDismiss.result.ok, true)
+    const secondHandoff = target.handoffs.at(-1)!
+    for (const text of [secondHandoff.subject, secondHandoff.body]) {
+      assert.equal(text.includes(quoted), false)
+      assert.equal(text.includes(jwtA), false)
+      assert.equal(text.includes(jwtB), false)
+      assert.equal(text.includes('Authorization: Bearer'), false)
+    }
+    const secondPersisted = (
+      persistedState(worker) as {
+        decisions?: { decisionId: string; dismissReason?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === secondId)
+    assert.equal(secondPersisted?.dismissReason, '原因含敏感信息，已脱敏')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 C/D: downstream bodies and saved answer redact auth/JSON/JWT secrets while keeping Chinese slash prose intact', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-r2-cd' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const quoted = 'synSecret123'
+    const jwtA = ['eyJ', 'headerAAA'].join('') + '.' + 'payloadAAA123' + '.' + 'signatureAAA123'
+    const jwtB = ['eyJ', 'headerBBB'].join('') + '.' + 'payloadBBB123' + '.' + 'signatureBBB123'
+    const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: `${prose} token="${quoted}" ${jwtA} ${jwtB}`,
+      options: [{ label: 'A' }],
+      context: `Authorization: Bearer ${quoted} and {"token":"${quoted}"}`,
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    const decisionId = requested.result.decisionId as string
+    const requestHandoff = target.handoffs.at(-1)!
+    for (const text of [requestHandoff.subject, requestHandoff.body]) {
+      assert.equal(text.includes(quoted), false)
+      assert.equal(text.includes(jwtA), false)
+      assert.equal(text.includes(jwtB), false)
+      assert.equal(text.includes('Authorization: Bearer'), false)
+      assert.match(text, /按开发\/测试\/上线顺序执行，不得跳过测试。/)
+    }
+
+    const answerText = `${prose} Authorization: Bearer ${quoted} 路径：/tmp/example.db 文件=/Users/foo/bar.json`
+    const answered = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId,
+      answer: answerText,
+    })
+    assert.equal(answered.result.ok, true)
+    const answerHandoff = target.handoffs.at(-1)!
+    assert.equal(answerHandoff.body.includes(quoted), false)
+    assert.equal(answerHandoff.body.includes('/tmp/example.db'), false)
+    assert.equal(answerHandoff.body.includes('/Users/foo/bar.json'), false)
+    assert.match(answerHandoff.body, /按开发\/测试\/上线顺序执行，不得跳过测试。/)
+    const persisted = persistedState(worker) as {
+      decisions?: { decisionId: string; answer?: string }
+    }
+    const saved = persisted.decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.ok(saved?.answer)
+    assert.equal(saved.answer.includes(quoted), false)
+    assert.equal(saved.answer.includes('/tmp/example.db'), false)
+    assert.equal(saved.answer.includes('/Users/foo/bar.json'), false)
+    assert.match(saved.answer, /按开发\/测试\/上线顺序执行，不得跳过测试。/)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 G: malformed chats rows fail closed and dismiss never falls back to a new chat', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-r2-g' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '畸形会话列表不能当成空列表',
+      options: [{ label: '好' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    const decisionId = requested.result.decisionId as string
+    const handoffsBefore = target.handoffs.length
+    target.botChatsMalformed = true
+    const dismissed = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId,
+      reason: '应查询失败',
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissed.result.ok, false)
+    assert.match(String(dismissed.result.error), /查询下游会话失败/)
+    assert.equal(target.handoffs.length, handoffsBefore, 'no chat:new fallback is sent')
+    const persisted = persistedState(worker) as {
+      decisions?: { decisionId: string; status: string }[]
+    }
+    assert.equal(
+      persisted.decisions?.find((decision) => decision.decisionId === decisionId)?.status,
+      'open',
+      'decision remains open after malformed query failure',
+    )
   } finally {
     await worker.deactivate()
   }
