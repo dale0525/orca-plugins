@@ -6,7 +6,13 @@ import { after, test } from 'node:test'
 import { mockHost, mountWorker, type MockHost, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createOrcaCli, type OrcaCli } from '../src/orca-cli.ts'
-import { createWorkerRuntime, STORAGE_SHARD_KEYS, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import {
+  createWorkerRuntime,
+  MAX_CARDS_SHARD_BYTES,
+  STORAGE_SHARD_KEYS,
+  type RuntimeDeps,
+  type WorkerRuntime,
+} from '../src/runtime.ts'
 import {
   classifyCloseRefusalV2,
   CLOSE_REFUSAL_REASON_TEXT,
@@ -1553,8 +1559,17 @@ test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourc
   const handoffs: Array<{ bot?: string; chat?: string; subject?: string; body?: string; payload?: string; requestId?: string }> = []
   let orchFail = true
   let permanentError = false
+  let hugeRelay = false
   let pmName = 'PM'
   const now = Date.now()
+  const legalReplies = Array.from({ length: 8 }, (_, index) => ({
+    label: `${String.fromCharCode(65 + index)}${'标'.repeat(79)}`,
+    detail: '详'.repeat(200),
+  }))
+  const hugeReplies = Array.from({ length: 80 }, (_, index) => ({
+    label: `${index}-${'标'.repeat(70)}`,
+    detail: '详'.repeat(200),
+  }))
   const makeCli = () =>
     ({
       ...r2ReportCli(async (input) => {
@@ -1586,8 +1601,13 @@ test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourc
               chat: { id: 'chat-pm' },
               question: {
                 eventId: 'evt-1',
-                text: '要不要合并',
-                decisions: [{ question: '要不要合并', replies: [{ label: '合并', recommended: true }, { label: '先观察' }] }],
+                text: '中'.repeat(2000),
+                decisions: [
+                  {
+                    question: hugeRelay ? '超限决策' : '要不要合并',
+                    replies: hugeRelay ? hugeReplies : legalReplies,
+                  },
+                ],
               },
             },
           ]
@@ -1637,6 +1657,10 @@ test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourc
     assert.ok(firstOrch, 'first relay attempt reached the orchestrator and timed out')
     firstDecisionId = (JSON.parse(String(firstOrch.payload)) as { decisionId: string }).decisionId
     assert.match(firstDecisionId, /^dec-/)
+    assert.ok(
+      Buffer.byteLength(String(firstOrch.body)) > 20 * 1024,
+      'legal large relay decision exceeds the old 20 KiB notification cap',
+    )
     persisted = r2Persisted(first.host)
     const firstWatchdog = persisted[STORAGE_SHARD_KEYS.watchdog] as Record<
       string,
@@ -1700,6 +1724,22 @@ test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourc
   } finally {
     await third.worker.deactivate()
   }
+
+  // Relay true oversize notification must fail closed: no host send and no partial pending placeholder.
+  permanentError = false
+  hugeRelay = true
+  const handoffsBeforeHuge = handoffs.length
+  const fourth = await r2MountRuntime({ storage: r2SeedStorage(), cli: makeCli() })
+  try {
+    await r2Settle(fourth.worker)
+    await fourth.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await fourth.worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(handoffs.length, handoffsBeforeHuge, 'oversized relay decision never reaches the host')
+    const fourthCards = r2Persisted(fourth.host)[STORAGE_SHARD_KEYS.cards] as { pendingRequests?: unknown[] }
+    assert.equal(fourthCards.pendingRequests, undefined, 'oversized relay leaves no partial pending placeholder')
+  } finally {
+    await fourth.worker.deactivate()
+  }
 })
 
 test('v0.16 R3 P2-3: runtime guards on real adapter supplement failure and renders unreachable copy separately', async () => {
@@ -1761,19 +1801,21 @@ test('v0.16 R3 P2-3: runtime guards on real adapter supplement failure and rende
     await mounted.worker.deactivate()
   }
 
-  // Real adapter supplement failure: worktree ps is truncated (real non-enumerable flag) and the
-  // adapter's agent list throws on killed:true; no probe flag is hand-set.
+  // Real adapter supplement failure: worktree ps is NOT truncated; a floating active chat triggers the
+  // real agent-list supplement, which fails through the adapter (no probe flag is hand-set).
   let adapterFail = false
+  let agentListCalls = 0
   const adapter = createOrcaCli({
     execFile: async (_file, args) => {
       if (args[0] === 'worktree' && args[1] === 'ps') {
         return {
-          stdout: JSON.stringify({ ok: true, worktrees: [], truncated: adapterFail }),
+          stdout: JSON.stringify({ ok: true, worktrees: [], truncated: false }),
           stderr: '',
           code: 0,
         }
       }
       if (args[0] === 'agent' && args[1] === 'list') {
+        agentListCalls += 1
         if (adapterFail) throw Object.assign(new Error(''), { killed: true, code: null, stderr: '' })
         return { stdout: JSON.stringify({ ok: true, agents: [] }), stderr: '', code: 0 }
       }
@@ -1806,10 +1848,19 @@ test('v0.16 R3 P2-3: runtime guards on real adapter supplement failure and rende
     adapterFail = false
     await adapterMounted.worker.request('taskflow.runWatchdogNow', {})
     assert.ok(adapterCloseCalls > 0, 'complete real adapter probes still reach closeChats')
+    assert.equal(adapter.probeFailures().worktreePs, false, 'worktree ps is complete, not truncated')
+    assert.ok(agentListCalls > 0, 'the floating active chat actually triggers agent list supplement')
     const baselineAdapterCalls = adapterCloseCalls
+    const baselineAgentListCalls = agentListCalls
     adapterFail = true
     await adapterMounted.worker.request('taskflow.runWatchdogNow', {})
-    assert.equal(adapterCloseCalls, baselineAdapterCalls, 'real adapter supplement failure yields zero closeChats')
+    assert.ok(agentListCalls > baselineAgentListCalls, 'failing run actually called the agent list adapter')
+    assert.equal(adapter.probeFailures().worktreePs, false, 'failure is the supplement path, not a truncated probe')
+    assert.equal(
+      adapterCloseCalls,
+      baselineAdapterCalls,
+      'real adapter supplement failure yields zero closeChats delta',
+    )
   } finally {
     await adapterMounted.worker.deactivate()
   }
@@ -1859,6 +1910,275 @@ test('v0.16 R3 P2-3: runtime guards on real adapter supplement failure and rende
   assert.doesNotMatch(String(rendered.humanHint), /终端受平台保护/)
   assert.equal(state[alert.id].realFailures, 0)
   assert.equal(state[alert.id].unreachableFailures, 3)
+})
+
+test('v0.16 R4 P1-1: large legal decision notification persists and sends identical redacted bytes across restart', async () => {
+  const handoffs: Array<{
+    requestId?: string
+    subject?: string
+    body?: string
+    payload?: string
+    bot?: string
+    chat?: string
+  }> = []
+  let fail = true
+  const cli = r2ReportCli(async (input) => {
+    handoffs.push(input)
+    if (fail) return { ok: false, message: 'command timed out after 30000ms' }
+    return { ok: true, message: 'chat-root', messageId: 'msg-big', requestId: 'host-big' }
+  })
+  const options = Array.from({ length: 8 }, (_, index) => ({
+    label: `${String.fromCharCode(65 + index)}${'标'.repeat(79)}`,
+    detail: '详'.repeat(200),
+  }))
+  const base = {
+    sessionId: 'chat-root',
+    chatId: 'chat-pm',
+    ask: '决'.repeat(140),
+    options,
+    context: '中'.repeat(2000),
+  }
+  const first = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+  let persisted: Record<string, unknown> = {}
+  let firstDecisionId = ''
+  try {
+    await r2Settle(first.worker)
+    const url = await r2McpUrl(first.runtime)
+    const requested = await r2McpCall(url, 'taskflow_request_decision', {
+      ...base,
+      sourceBot: 'PM /opt/secret/run.sh',
+    })
+    assert.equal(requested.result.ok, false)
+    assert.equal(handoffs.length, 1)
+    assert.ok(
+      Buffer.byteLength(String(handoffs[0]!.body)) > 20 * 1024,
+      'the legal 2000-Chinese-char + 8-option decision exceeds the old 20 KiB cap',
+    )
+    firstDecisionId = (JSON.parse(String(handoffs[0]!.payload)) as { decisionId: string }).decisionId
+    persisted = r2Persisted(first.host)
+    const cards = persisted[STORAGE_SHARD_KEYS.cards] as {
+      pendingRequests?: Array<{
+        requestId: string
+        notification?: { subject: string; body: string; payload: string }
+      }>
+    }
+    assert.equal(cards.pendingRequests?.length, 1)
+    const notification = cards.pendingRequests![0]!.notification
+    assert.ok(notification)
+    assert.equal(notification.subject, handoffs[0]!.subject)
+    assert.equal(notification.body, handoffs[0]!.body)
+    assert.equal(notification.payload, handoffs[0]!.payload)
+    const notificationBytes = Buffer.byteLength(JSON.stringify(notification), 'utf8')
+    assert.ok(notificationBytes > 20 * 1024 && notificationBytes <= 64 * 1024)
+    assert.doesNotMatch(JSON.stringify(notification), /\/opt\/secret\/run\.sh/, 'persisted params are redacted')
+    assert.ok(
+      Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: cards }), 'utf8') <= MAX_CARDS_SHARD_BYTES,
+      'single legal notification fits the complete cards shard budget',
+    )
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  fail = false
+  const second = await r2MountRuntime({ storage: persisted, cli })
+  try {
+    await r2Settle(second.worker)
+    const url = await r2McpUrl(second.runtime)
+    const ok = await r2McpCall(url, 'taskflow_request_decision', {
+      ...base,
+      sourceBot: 'PM-变更后的展示名',
+    })
+    assert.equal(ok.result.ok, true)
+    assert.equal(ok.result.decisionId, firstDecisionId)
+    assert.equal(handoffs.length, 2)
+    assert.equal(handoffs[1]!.requestId, handoffs[0]!.requestId)
+    assert.equal(handoffs[1]!.subject, handoffs[0]!.subject)
+    assert.equal(handoffs[1]!.body, handoffs[0]!.body)
+    assert.equal(handoffs[1]!.payload, handoffs[0]!.payload)
+    assert.equal(
+      Buffer.byteLength(String(handoffs[1]!.body)),
+      Buffer.byteLength(String(handoffs[0]!.body)),
+      'send bytes stay identical after restart',
+    )
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
+test('v0.16 R4 P1-1/P2-1: requestDecision aggregate cards budget fails closed while preserving earlier pending rows', async () => {
+  let handoffs = 0
+  const cli = r2ReportCli(async () => {
+    handoffs += 1
+    return { ok: false, message: 'command timed out after 30000ms' }
+  })
+  const mounted = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+  try {
+    await r2Settle(mounted.worker)
+    const url = await r2McpUrl(mounted.runtime)
+    let rejected: { result: { ok?: boolean; error?: string } } | undefined
+    let acceptedCount = 0
+    let firstPendingSnapshot = ''
+    let firstPendingId = ''
+    for (let index = 0; index < 40; index += 1) {
+      const response = await r2McpCall(url, 'taskflow_request_decision', {
+        sessionId: 'chat-root',
+        chatId: 'chat-pm',
+        ask: `预算问题 ${index}`,
+        options: [{ label: '好' }],
+        context: '中'.repeat(2000),
+        sourceBot: 'PM',
+      })
+      if (String(response.result.error ?? '').includes('预算')) {
+        rejected = response
+        break
+      }
+      assert.equal(response.result.ok, false)
+      acceptedCount += 1
+      if (acceptedCount === 1) {
+        const initialCards = r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.cards] as {
+          pendingRequests?: Array<{ requestId: string }>
+        }
+        const initialRow = initialCards.pendingRequests?.[0]
+        firstPendingSnapshot = JSON.stringify(initialRow)
+        firstPendingId = initialRow?.requestId ?? ''
+      }
+    }
+    assert.ok(rejected, 'a new pending row past the cards shard budget is rejected explicitly')
+    assert.match(String(rejected!.result.error), /256 KiB 预算/)
+    assert.equal(handoffs, acceptedCount, 'the rejected request never reaches the host')
+    const cards = r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.cards] as {
+      pendingRequests?: Array<{ requestId: string; notification?: { body?: string } }>
+    }
+    assert.equal(cards.pendingRequests?.length, acceptedCount, 'no existing pending row is evicted')
+    assert.ok((cards.pendingRequests?.length ?? 0) > 0)
+    assert.ok((cards.pendingRequests?.length ?? 0) < 64, 'the budget, not the 64-entry cap, rejected the row')
+    assert.equal(
+      JSON.stringify(cards.pendingRequests?.find((row) => row.requestId === firstPendingId)),
+      firstPendingSnapshot,
+      'the first pending row stays intact',
+    )
+    assert.ok(
+      Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: cards }), 'utf8') <= MAX_CARDS_SHARD_BYTES,
+      'persisted cards shard stays within the complete 256 KiB UTF-8 budget',
+    )
+  } finally {
+    await mounted.worker.deactivate()
+  }
+})
+
+test('v0.16 R4 P1-2: request_mismatch in normal and replay branches keeps pending and stops auto replay', async () => {
+  // Normal branch: the first send itself returns request_mismatch; pending must survive and keep its id.
+  {
+    const ids: string[] = []
+    let showCalls = 0
+    let mode: 'mismatch' | 'ok' = 'mismatch'
+    const cli = r2ReportCli(
+      async (input) => {
+        ids.push(String(input.requestId ?? ''))
+        if (mode === 'mismatch') return { ok: false, message: 'request mismatch', errorCode: 'request_mismatch' }
+        return { ok: true, message: 'chat-root', messageId: 'msg-ok', requestId: 'host-ok' }
+      },
+      {
+        async orchestrationRequestShow(requestId: string) {
+          showCalls += 1
+          return { ok: true, requestId, state: 'absent' }
+        },
+      },
+    )
+    const mounted = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+    try {
+      await r2Settle(mounted.worker)
+      const url = await r2McpUrl(mounted.runtime)
+      const request = () =>
+        r2McpCall(url, 'taskflow_request_decision', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          ask: '正常分支 mismatch',
+          options: [{ label: '好' }],
+          sourceBot: 'PM',
+        })
+      assert.equal((await request()).result.ok, false)
+      assert.equal(ids.length, 1)
+      const firstId = ids[0]!
+      assert.equal(showCalls, 0, 'request_mismatch never triggers request-show replay')
+      const pendingAfterFirst = (
+        r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.cards] as {
+          pendingRequests?: Array<{ requestId: string }>
+        }
+      ).pendingRequests
+      assert.equal(pendingAfterFirst?.length, 1)
+      assert.equal(pendingAfterFirst?.[0]?.requestId, firstId)
+      assert.equal((await request()).result.ok, false)
+      assert.equal(ids[1], firstId, 'the second call reuses the same UUID after mismatch')
+      assert.equal(showCalls, 0)
+      mode = 'ok'
+      assert.equal((await request()).result.ok, true)
+      assert.equal(ids[2], firstId, 'the third call still reuses the original UUID, never a fresh one')
+      assert.equal(showCalls, 0)
+      const pendingAfterOk = (
+        r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.cards] as {
+          pendingRequests?: unknown[]
+        }
+      ).pendingRequests
+      assert.equal(pendingAfterOk, undefined)
+    } finally {
+      await mounted.worker.deactivate()
+    }
+  }
+
+  // Replay branch: timeout -> request-show completed -> replay returns request_mismatch; no third auto send.
+  {
+    const ids: string[] = []
+    let sendCalls = 0
+    let showCalls = 0
+    const cli = r2ReportCli(
+      async (input) => {
+        sendCalls += 1
+        ids.push(String(input.requestId ?? ''))
+        if (sendCalls === 1) return { ok: false, message: 'command timed out after 30000ms' }
+        if (sendCalls === 2) return { ok: false, message: 'request mismatch', errorCode: 'request_mismatch' }
+        return { ok: true, message: 'chat-root', messageId: 'msg-replay-ok', requestId: 'host-replay-ok' }
+      },
+      {
+        async orchestrationRequestShow(requestId: string) {
+          showCalls += 1
+          return { ok: true, requestId, state: 'completed' }
+        },
+      },
+    )
+    const mounted = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+    try {
+      await r2Settle(mounted.worker)
+      const url = await r2McpUrl(mounted.runtime)
+      const request = () =>
+        r2McpCall(url, 'taskflow_request_decision', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          ask: '重放分支 mismatch',
+          options: [{ label: '好' }],
+          sourceBot: 'PM',
+        })
+      assert.equal((await request()).result.ok, false)
+      assert.equal(sendCalls, 2, 'one initial send plus one replay attempt')
+      assert.equal(showCalls, 1)
+      const firstId = ids[0]!
+      assert.equal(ids[1], firstId)
+      const pendingAfterMismatch = (
+        r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.cards] as {
+          pendingRequests?: Array<{ requestId: string }>
+        }
+      ).pendingRequests
+      assert.equal(pendingAfterMismatch?.length, 1, 'replay mismatch must not delete the pending row')
+      assert.equal(pendingAfterMismatch?.[0]?.requestId, firstId)
+
+      assert.equal((await request()).result.ok, true)
+      assert.equal(sendCalls, 3, 'mismatch stops automatic replay; only a later manual retry sends')
+      assert.equal(showCalls, 1, 'the later retry reuses the pending id without another automatic replay')
+      assert.equal(ids[2], firstId, 'the retry keeps the original UUID instead of minting a new one')
+    } finally {
+      await mounted.worker.deactivate()
+    }
+  }
 })
 
 test('v0.16 R2 P2-5: pending queue cap never silently evicts and refuses new entries until terminal pruning', async () => {

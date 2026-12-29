@@ -339,6 +339,8 @@ export const MAX_CLOSED_STORED_DECISIONS = 60
 /** Hard UTF-8 byte budget for the decisions shard; closed rows are trimmed until it is met. */
 export const MAX_STORED_DECISIONS_BYTES = 180 * 1024
 export const STORED_DECISION_TTL_MS = 30 * 24 * 60 * 60_000
+/** Hard UTF-8 budget for the complete wrapped cards shard (cards + todos + pending requests). */
+export const MAX_CARDS_SHARD_BYTES = 256 * 1024
 /** Capacity / expiry bounds for the persisted multilevel downstream delegation edges. */
 export const MAX_STORED_EDGES = 300
 export const STORED_EDGE_TTL_MS = 30 * 24 * 60 * 60_000
@@ -401,12 +403,12 @@ type PendingMutationRequest = {
 }
 
 const MAX_PENDING_MUTATION_REQUESTS = 64
-const MAX_PENDING_NOTIFICATION_BYTES = 20 * 1024
+const MAX_PENDING_NOTIFICATION_BYTES = 64 * 1024
 const PENDING_NOTIFICATION_LIMITS = {
   bot: 256,
   chat: 256,
   subject: 512,
-  body: 16_384,
+  body: 32_000,
   type: 32,
   payload: 4096,
 } as const
@@ -486,6 +488,13 @@ class PendingMutationCapacityError extends Error {
   }
 }
 
+class PendingMutationBudgetError extends Error {
+  constructor() {
+    super('pending_budget')
+    this.name = 'PendingMutationBudgetError'
+  }
+}
+
 function sanitizePendingMutationRequests(raw: unknown): PendingMutationRequest[] {
   if (!Array.isArray(raw)) return []
   const out: PendingMutationRequest[] = []
@@ -545,6 +554,13 @@ type StoredState = {
   pendingRequests?: PendingMutationRequest[]
   /** Set once the first-install board open has succeeded, so a restart never steals focus again. */
   onboardingOpened?: boolean
+}
+
+/** UTF-8 size of the complete wrapped cards shard, including every pending request row. */
+function cardsShardBytesWithPending(state: StoredState, rows: readonly PendingMutationRequest[]): number {
+  const payload: Record<string, unknown> = { cards: state.cards, todos: state.todos }
+  if (rows.length > 0) payload.pendingRequests = trimPendingMutationRequests(rows)
+  return Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: payload }), 'utf8')
 }
 
 /** One bounded `orca orchestration worker-read` answer, parsed but not yet normalized for the wire. */
@@ -5541,15 +5557,23 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       previous.requestId === requestId &&
       previous.decisionId === normalizedDecision &&
       JSON.stringify(previous.notification ?? null) === JSON.stringify(normalizedNotification ?? null)
-    pendingMutationRequests.delete(key)
-    pendingMutationRequests.set(key, {
+    const nextRow: PendingMutationRequest = {
       operation,
       fingerprint,
       requestId,
       ...(normalizedDecision ? { decisionId: normalizedDecision } : {}),
       ...(normalizedNotification ? { notification: normalizedNotification } : {}),
       updatedAt: unchanged ? previous.updatedAt : now(),
-    })
+    }
+    const candidateMap = new Map(pendingMutationRequests)
+    candidateMap.delete(key)
+    candidateMap.set(key, nextRow)
+    if (cardsShardBytesWithPending(stored, [...candidateMap.values()]) > MAX_CARDS_SHARD_BYTES) {
+      // Fail closed before mutating memory/storage: never evict an unresolved row or leave a placeholder.
+      throw new PendingMutationBudgetError()
+    }
+    pendingMutationRequests.delete(key)
+    pendingMutationRequests.set(key, nextRow)
     const rollback = (): void => {
       if (previous) pendingMutationRequests.set(key, previous)
       else pendingMutationRequests.delete(key)
@@ -5616,16 +5640,30 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const decisionId = pending?.decisionId ?? options?.decisionId
     let notification = pending?.notification
     if (!notification && options?.persistNotification) {
-      const candidate = sanitizePendingNotification({
-        bot: input.bot,
-        chat: input.chat ?? '',
-        subject: input.subject,
-        body: input.body,
-        type: input.type ?? 'handoff',
-        payload: input.payload ?? '',
-      })
-      notification = candidate ? sanitizePendingNotification(redactPendingNotification(candidate)) : undefined
+      const candidate = sanitizePendingNotification(
+        redactPendingNotification({
+          bot: input.bot,
+          chat: input.chat ?? '',
+          subject: input.subject,
+          body: input.body,
+          type: input.type ?? 'handoff',
+          payload: input.payload ?? '',
+        }),
+      )
+      if (!candidate) {
+        const message = '决策通知参数超限（超过单条持久化上限），已拒绝发送'
+        orca.log(`task-flow: ${message}`)
+        return { ok: false, message, errorCode: 'pending_notification_too_large' }
+      }
+      notification = candidate
     }
+    if (options?.persistNotification && !notification) {
+      const message = '决策通知缺少可安全持久化的发送参数，已拒绝发送'
+      orca.log(`task-flow: ${message}`)
+      return { ok: false, message, errorCode: 'pending_notification_invalid' }
+    }
+    // The persisted notification is the single source of truth for both storage and the host call:
+    // never fall back to the raw unredacted input after a redaction/size failure.
     const effectiveInput: HandoffInput = notification
       ? {
           ...input,
@@ -5658,6 +5696,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         orca.log(`task-flow: ${message}`)
         return { ok: false, message, errorCode: 'pending_limit' }
       }
+      if (error instanceof PendingMutationBudgetError) {
+        const message = '待确认投递请求超限（超出 cards 分片 256 KiB 预算），已拒绝新增并取消发送'
+        orca.log(`task-flow: ${message}`)
+        return { ok: false, message, errorCode: 'pending_budget' }
+      }
       throw error
     }
     const attempt = (id: string) => client.sendHandoff({ ...effectiveInput, requestId: id })
@@ -5682,15 +5725,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     const result = await attempt(requestId)
     if (result.ok) return await finalizeSuccess(result, requestId)
-    if (!isUnknownMutationFailure(result)) {
-      await clearPendingMutationRequestByKey(key)
-      return result
-    }
     if (mutationFailureCode(result) === 'request_mismatch') {
       // A payload mismatch is not proof the original request never landed: never delete the pending
       // row (that would mint a fresh UUID and double-send); keep the original params for a safe retry.
       await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId, notification)
       return { ...result, requestId, pendingKey: key }
+    }
+    if (!isUnknownMutationFailure(result)) {
+      await clearPendingMutationRequestByKey(key)
+      return result
     }
     const reported = mutationRequestIdFromError(result.errorObject)
     if (reported && reported !== requestId) {
@@ -5701,6 +5744,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (state === 'completed' || state === 'pending') {
       const replay = await attempt(requestId)
       if (replay.ok) return await finalizeSuccess(replay, requestId)
+      if (mutationFailureCode(replay) === 'request_mismatch') {
+        // Keep the original pending row and stop replaying automatically on a host payload mismatch.
+        await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId, notification)
+        return { ...replay, requestId, pendingKey: key }
+      }
       if (!isUnknownMutationFailure(replay)) {
         await clearPendingMutationRequestByKey(key)
         return { ...replay, requestId, pendingKey: key }
@@ -5737,6 +5785,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     } catch (error) {
       if (error instanceof PendingMutationCapacityError) {
         return failedPending('待确认投递请求已达上限（64），已拒绝新增并取消发送')
+      }
+      if (error instanceof PendingMutationBudgetError) {
+        return failedPending('待确认投递请求超限（超出 cards 分片 256 KiB 预算），已拒绝新增并取消发送')
       }
       throw error
     }
