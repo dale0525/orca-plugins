@@ -1438,6 +1438,113 @@ test('#85 FIX2 P2-4 合法引用定义的两个标签都命中协议关键字时
 })
 
 
+test('#85 FIX3 P1-1 Payload 内含 Markdown 链接仍算内部信封，合法引用 [Agent mail][Reply] 仍是 owner', () => {
+  const payloadLink = '[Payload: {"text":"查看 [文档](https://example.org)"}]\n内部正文'
+  const brief = extractOrchestratorBrief(
+    [
+      briefMsg('user', '问题'),
+      briefMsg('assistant', '汇报'),
+      briefMsg('user', payloadLink),
+      briefMsg('assistant', '补充'),
+    ],
+    speakerContext,
+  )
+  assert.equal(brief.waitingForReply, false)
+  assert.equal(brief.latestUserMarkdown, undefined)
+  assert.deepEqual(
+    brief.latestBurst.map((entry) => entry.markdown),
+    ['汇报', '补充'],
+  )
+
+  const noSupplement = extractOrchestratorBrief(
+    [briefMsg('user', '问题'), briefMsg('assistant', '汇报'), briefMsg('user', payloadLink)],
+    speakerContext,
+  )
+  assert.equal(noSupplement.waitingForReply, false, '内部 Payload 不能被当成最新用户消息')
+  assert.equal(noSupplement.latestUserMarkdown, undefined)
+  assert.deepEqual(noSupplement.latestBurst.map((entry) => entry.markdown), ['汇报'])
+
+  const refText = '[Agent mail][Reply]\n\n[Reply]: https://example.org'
+  const refBrief = extractOrchestratorBrief(
+    [briefMsg('assistant', '旧回复'), briefMsg('user', refText)],
+    speakerContext,
+  )
+  assert.equal(refBrief.waitingForReply, true, '合法 Markdown 引用仍是真实 owner 边界')
+  assert.equal(refBrief.latestUserMarkdown, refText)
+  assert.deepEqual(refBrief.latestBurst.map((entry) => entry.markdown), ['旧回复'])
+})
+
+test('#85 FIX3 P2-1 owner-message-check 同名链接与行内提及完整保留，真实清单尾部仍剥离', () => {
+  const linkOnly = '[task-flow:owner-message-check](https://example.org) 是什么？'
+  assert.equal(cleanExplanationMarkdown(linkOnly), linkOnly)
+  const prose = '正文\n\n[task-flow:owner-message-check](https://example.org) 链接说明\n后续段落'
+  assert.equal(cleanExplanationMarkdown(prose), prose)
+  const inlineMention = '请参考 [task-flow:owner-message-check] 的说明\n后续段落'
+  assert.equal(cleanExplanationMarkdown(inlineMention), inlineMention)
+
+  const appended = appendOwnerMessageCheckBlock('请确认进展', [
+    { kind: 'decision', decisionId: 'dec-r3', ask: '是否继续' },
+    { kind: 'item', itemNumber: 5, title: '发布确认', version: 2 },
+  ])
+  assert.equal(cleanExplanationMarkdown(appended), '请确认进展')
+})
+
+test('#85 FIX3 P2-2 cleanExplanationMarkdown 超长左方括号串保持线性耗时', () => {
+  const input = '['.repeat(80000)
+  const started = Date.now()
+  const cleaned = cleanExplanationMarkdown(input)
+  const elapsed = Date.now() - started
+  assert.equal(cleaned, input)
+  assert.ok(elapsed < 150, `expected <150ms, got ${elapsed}ms`)
+})
+
+test('#85 FIX3 P2-3 独立决策与批量拍板清洗后无 decision=/title: 头部残留且答案正文完整', () => {
+  const single = buildOwnerAnswerMessage({
+    chatId: 'chat-root',
+    decisionId: 'dec-a',
+    questions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+    answers: [{ questionIndex: 0, optionIndexes: [0], text: '同意继续' }],
+  })
+  const singleMarkdown = cleanExplanationMarkdown(single)
+  assert.ok(singleMarkdown.length > 0)
+  assert.ok(!/^decision=/m.test(singleMarkdown), 'single decision= header must be stripped')
+  assert.doesNotMatch(singleMarkdown, /^(?:decisionId|chatId|itemTitle|title)\s*:/m)
+  assert.match(singleMarkdown, /同意继续/)
+
+  const batch = buildOwnerAnswerMessage({
+    chatId: 'chat-root',
+    entries: [
+      {
+        itemNumber: 5,
+        itemVersion: 2,
+        itemTitle: '条目一',
+        questions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+        answers: [{ questionIndex: 0, optionIndexes: [0], text: '第一项同意' }],
+      },
+      {
+        decisionId: 'dec-b',
+        itemTitle: '条目二',
+        questions: [{ question: '发布？', options: [{ label: '是' }, { label: '否' }] }],
+        answers: [
+          {
+            questionIndex: 0,
+            optionIndexes: [],
+            text: '第二项自由文本\ntitle: 保留在正文 decision=保留',
+          },
+        ],
+      },
+    ],
+  })
+  const batchMarkdown = cleanExplanationMarkdown(batch)
+  assert.ok(!/^decision=/m.test(batchMarkdown), 'batch decision= header must be stripped')
+  assert.ok(!/^title\s*:/m.test(batchMarkdown), 'batch title header must be stripped')
+  assert.ok(!/^itemTitle\s*:/m.test(batchMarkdown))
+  assert.match(batchMarkdown, /第一项同意/)
+  assert.match(batchMarkdown, /第二项自由文本/)
+  assert.match(batchMarkdown, /title: 保留在正文 decision=保留/)
+})
+
+
 // --- #85 T1: service integration --------------------------------------------------------
 type BriefResult = {
   chatId: string

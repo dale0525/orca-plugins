@@ -3240,15 +3240,20 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   return bounded
 }
 
-const PROTOCOL_BLOCK_OPENER = /^(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i
+const PROTOCOL_BLOCK_OPENER_AT = /(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/iy
+const REFERENCE_LINK_AT = /\[([^\[\]]+)\]\s*\[([^\[\]]+)\]/y
 const MAIL_HEADER_LINE = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
 const INTERNAL_PROTOCOL_MARKER =
   /^(?:Agent\s*mail|Payload|Reply|task-flow:(?!owner-(?:answer|message-check))[A-Za-z0-9_.:-]+)(?=$|[\s:：\]])/i
-const REFERENCE_DEFINITION_LABEL = /^\s{0,3}\[([^\]]+)\]:\s*\S+/
+const OWNER_MESSAGE_CHECK_MARKER = '[task-flow:owner-message-check]'
+const OWNER_MESSAGE_CHECK_TOKEN_AT = /task-flow:owner-message-check(?=$|[\s:：\]])/iy
+const OWNER_ANSWER_HEADER_KEY =
+  /^(?:itemNumber|itemVersion|batchCount|mode|decisionId|decisionIds|decision|itemTitle|title|chatId)\s*[:=]/
 
 function protocolBlockOpenerAt(text: string, bracketIndex: number): RegExpExecArray | null {
   if (text[bracketIndex] !== '[') return null
-  return PROTOCOL_BLOCK_OPENER.exec(text.slice(bracketIndex + 1))
+  PROTOCOL_BLOCK_OPENER_AT.lastIndex = bracketIndex + 1
+  return PROTOCOL_BLOCK_OPENER_AT.exec(text)
 }
 
 /** Normalize a Markdown reference-definition label for case/whitespace-insensitive matching. */
@@ -3256,54 +3261,187 @@ function normalizeReferenceLabel(label: string): string {
   return label.trim().replace(/\s+/g, ' ').toLowerCase()
 }
 
+/**
+ * Collect Markdown reference definitions `[label]: target` in one O(n) pass. Only up to three
+ * leading spaces/tabs are allowed before `[`, matching Markdown's definition syntax.
+ */
 function collectReferenceDefinitions(text: string): Set<string> {
   const labels = new Set<string>()
-  for (const line of text.split('\n')) {
-    const match = REFERENCE_DEFINITION_LABEL.exec(line)
-    if (!match) continue
-    const label = normalizeReferenceLabel(match[1]!)
-    if (label.length > 0) labels.add(label)
+  let lineStart = 0
+  while (lineStart < text.length) {
+    let lineEnd = text.indexOf('\n', lineStart)
+    if (lineEnd === -1) lineEnd = text.length
+    let cursor = lineStart
+    while (cursor < lineEnd && (text[cursor] === ' ' || text[cursor] === '\t') && cursor - lineStart < 4) {
+      cursor += 1
+    }
+    if (cursor - lineStart <= 3 && cursor < lineEnd && text[cursor] === '[') {
+      const close = text.indexOf(']:', cursor + 1)
+      if (close !== -1 && close < lineEnd) {
+        let targetStart = close + 2
+        while (targetStart < lineEnd && (text[targetStart] === ' ' || text[targetStart] === '\t')) {
+          targetStart += 1
+        }
+        if (targetStart < lineEnd) {
+          const label = normalizeReferenceLabel(text.slice(cursor + 1, close))
+          if (label.length > 0) labels.add(label)
+        }
+      }
+    }
+    lineStart = lineEnd + 1
   }
   return labels
 }
 
-/**
- * True only for explicit line-start internal envelopes such as `[Agent mail]`, `[Payload: …]`,
- * `[task-flow:cleanup]`/report/decision/downgrade/watchdog/… . Owner-authored deterministic blocks
- * (`owner-answer`, `owner-message-check`) and generic `[tool …]` pills are never internal mail.
- * Markdown links/references `[label](url)` / `[label][ref]` and reference definitions never match.
- */
-function lineIsInternalProtocolEnvelope(line: string): boolean {
-  const closed = /^\s*\[([^\]\n]*)\]/.exec(line)
-  if (closed) {
-    const inner = closed[1]!.trim()
-    if (!INTERNAL_PROTOCOL_MARKER.test(inner)) return false
-    const after = line.slice(closed[0].length)
-    if (after.startsWith('(') || after.startsWith(':')) return false
-    if (after.startsWith('[')) {
-      return /^\[(?:Payload|Agent\s*mail|Reply|task-flow)(?=$|[\s:：\]])/i.test(after)
-    }
-    return true
-  }
-  return /^\s*\[(?:Payload|Agent\s*mail|Reply|task-flow:(?!owner-(?:answer|message-check))[A-Za-z0-9_.:-]*)(?=$|[\s:：])/i.test(
-    line,
-  )
+type ProtocolBracketMatch = {
+  end: number
+  /** true = protocol/system block to strip; false = real Markdown reference syntax to preserve. */
+  protocol: boolean
+  keyword?: string
 }
 
 /**
- * True when raw text starts (ignoring leading blank lines) with an explicit mail header, or carries
- * an explicit line-start internal protocol envelope. Ordinary user prose, Markdown links and the
- * plugin's owner-answer/owner-message-check blocks are never internal envelopes.
+ * Single parser shared by cleaning and internal-envelope detection. It recognizes:
+ * - a real Markdown reference link `[label][ref]` when `ref` is defined (returns protocol=false),
+ * - a Markdown reference-definition line `[label]: target` (protocol=false),
+ * - a protocol bracket block (`Payload` uses quote/escape-aware outer bracket matching) unless it
+ *   is an inline Markdown link `[label](url)` or a non-protocol adjacent bracket.
+ * Returns null when `start` is not the beginning of one of these constructs.
+ */
+function matchProtocolBracketBlockAt(
+  text: string,
+  start: number,
+  referenceLabels: Set<string>,
+  lineStart: number,
+): ProtocolBracketMatch | null {
+  if (text[start] !== '[') return null
+  const nextChar = text[start + 1]
+  if (nextChar !== undefined && nextChar !== '[' && nextChar !== ']') {
+    REFERENCE_LINK_AT.lastIndex = start
+    const referenceLink = REFERENCE_LINK_AT.exec(text)
+    if (referenceLink && referenceLabels.has(normalizeReferenceLabel(referenceLink[2]!))) {
+      return { end: start + referenceLink[0].length, protocol: false }
+    }
+  }
+  const prefixLength = start - lineStart
+  if (prefixLength >= 0 && prefixLength <= 3 && nextChar !== undefined && nextChar !== ']') {
+    let allIndent = true
+    for (let i = lineStart; i < start; i += 1) {
+      if (text[i] !== ' ' && text[i] !== '\t') {
+        allIndent = false
+        break
+      }
+    }
+    if (allIndent) {
+      const close = text.indexOf(']:', start + 1)
+      if (close !== -1) {
+        let lineEnd = text.indexOf('\n', start)
+        if (lineEnd === -1) lineEnd = text.length
+        if (close < lineEnd) {
+          let targetStart = close + 2
+          while (targetStart < lineEnd && (text[targetStart] === ' ' || text[targetStart] === '\t')) {
+            targetStart += 1
+          }
+          if (targetStart < lineEnd) {
+            const label = normalizeReferenceLabel(text.slice(start + 1, close))
+            if (label.length > 0 && referenceLabels.has(label)) {
+              return { end: lineEnd, protocol: false }
+            }
+          }
+        }
+      }
+    }
+  }
+  // Every protocol opener starts with P/A/R/T (Payload, Agent mail, Reply, tool, task-flow).
+  if (!nextChar || !'pPaArRtT'.includes(nextChar)) return null
+  const opener = protocolBlockOpenerAt(text, start)
+  if (!opener) return null
+  const keyword = opener[1]!.toLowerCase()
+  if (keyword === 'task-flow') {
+    // An inline mention of the owner-message-check marker is user prose, not a protocol block.
+    OWNER_MESSAGE_CHECK_TOKEN_AT.lastIndex = start + 1
+    if (OWNER_MESSAGE_CHECK_TOKEN_AT.exec(text)) return null
+  }
+  const quoteAware = keyword === 'payload'
+  const scan = (quotes: boolean): { cursor: number; closed: boolean } => {
+    let depth = 1
+    let cursor = start + 1
+    let quote: string | null = null
+    let escaped = false
+    while (cursor < text.length) {
+      const char = text[cursor]!
+      if (quotes) {
+        if (escaped) {
+          escaped = false
+          cursor += 1
+          continue
+        }
+        if (quote !== null) {
+          if (char === '\\') escaped = true
+          else if (char === quote) quote = null
+          cursor += 1
+          continue
+        }
+        if (char === '"') {
+          quote = char
+          cursor += 1
+          continue
+        }
+      }
+      if (char === '[') depth += 1
+      else if (char === ']') {
+        depth -= 1
+        if (depth === 0) return { cursor: cursor + 1, closed: true }
+      }
+      cursor += 1
+    }
+    return { cursor, closed: false }
+  }
+  let result = scan(quoteAware)
+  // A JSON payload whose quote never closes must not swallow everything to EOF: retry with
+  // plain bracket depth and cut only the bracketed block.
+  if (quoteAware && !result.closed) result = scan(false)
+  if (!result.closed) return null
+  const afterBlock = text[result.cursor]
+  const adjacentProtocolBlock =
+    afterBlock === '[' && protocolBlockOpenerAt(text, result.cursor) !== null
+  if (afterBlock === '(' || (afterBlock === '[' && !adjacentProtocolBlock)) {
+    // Inline Markdown link [tool docs](…) or undefined reference [tool docs][ref], not an envelope.
+    return null
+  }
+  if (keyword === 'tool' && !adjacentProtocolBlock) {
+    // A [tool …] pill is stripped only when it occupies a whole line by itself.
+    let lineEnd = text.indexOf('\n', result.cursor)
+    if (lineEnd === -1) lineEnd = text.length
+    const before = text.slice(lineStart, start)
+    const after = text.slice(result.cursor, lineEnd)
+    if (before.trim().length > 0 || after.trim().length > 0) return null
+  }
+  return { end: result.cursor, protocol: true, keyword }
+}
+
+/**
+ * True when raw text starts (ignoring leading blank lines) with an explicit mail header, or its
+ * first non-empty line starts with an internal protocol envelope recognised by the shared outer
+ * bracket + reference-definition parser. Owner-authored blocks and valid Markdown references are
+ * never internal envelopes.
  */
 function hasInternalEnvelope(raw: string): boolean {
-  const lines = String(raw ?? '').replace(/\r\n?/g, '\n').split('\n')
-  let first = 0
-  while (first < lines.length && lines[first]!.trim() === '') first += 1
-  if (first < lines.length) {
-    const head = lines[first]!
-    if (FROM_HEADER.test(head) || MAIL_HEADER_LINE.test(head)) return true
-  }
-  return lines.some((line) => lineIsInternalProtocolEnvelope(line))
+  const text = String(raw ?? '').replace(/\r\n?/g, '\n')
+  const firstNonWhitespace = /\S/.exec(text)
+  if (!firstNonWhitespace) return false
+  const contentStart = firstNonWhitespace.index
+  const lineStart = text.lastIndexOf('\n', contentStart - 1) + 1
+  let lineEnd = text.indexOf('\n', contentStart)
+  if (lineEnd === -1) lineEnd = text.length
+  const head = text.slice(lineStart, lineEnd).trimStart()
+  if (FROM_HEADER.test(head) || MAIL_HEADER_LINE.test(head)) return true
+  if (text[contentStart] !== '[') return false
+  const referenceLabels = collectReferenceDefinitions(text)
+  const matched = matchProtocolBracketBlockAt(text, contentStart, referenceLabels, lineStart)
+  if (!matched || !matched.protocol) return false
+  const inner = text.slice(contentStart + 1, matched.end - 1).trim()
+  return INTERNAL_PROTOCOL_MARKER.test(inner)
 }
 
 /**
@@ -3320,105 +3458,30 @@ function stripProtocolBracketBlocks(text: string): string {
   const referenceLabels = collectReferenceDefinitions(text)
   let out = ''
   let index = 0
+  let lineStart = 0
   while (index < text.length) {
     if (text[index] === '[') {
-      const slice = text.slice(index)
-      const referenceLink = /^\[([^\[\]]+)\]\s*\[([^\[\]]+)\]/.exec(slice)
-      if (referenceLink && referenceLabels.has(normalizeReferenceLabel(referenceLink[2]!))) {
-        out += referenceLink[0]
-        index += referenceLink[0].length
-        continue
-      }
-      const lineStart = text.lastIndexOf('\n', index - 1) + 1
-      const linePrefix = text.slice(lineStart, index)
-      if (/^\s{0,3}$/.test(linePrefix)) {
-        const definition = /^\[([^\]]+)\]:\s*\S+/.exec(slice)
-        if (definition && referenceLabels.has(normalizeReferenceLabel(definition[1]!))) {
-          out += '['
-          index += 1
-          continue
+      const matched = matchProtocolBracketBlockAt(text, index, referenceLabels, lineStart)
+      if (matched) {
+        const chunk = text.slice(index, matched.end)
+        if (matched.protocol) {
+          if (chunk.includes('\n')) out += '\n'
+        } else {
+          out += chunk
         }
-      }
-      const opener = protocolBlockOpenerAt(text, index)
-      if (opener) {
-        const keyword = opener[1]!.toLowerCase()
-        const quoteAware = keyword === 'payload'
-        const scan = (quotes: boolean): { cursor: number; closed: boolean } => {
-          let depth = 1
-          let cursor = index + 1
-          let quote: string | null = null
-          let escaped = false
-          while (cursor < text.length) {
-            const char = text[cursor]!
-            if (quotes) {
-              if (escaped) {
-                escaped = false
-                cursor += 1
-                continue
-              }
-              if (quote !== null) {
-                if (char === '\\') escaped = true
-                else if (char === quote) quote = null
-                cursor += 1
-                continue
-              }
-              if (char === '"') {
-                quote = char
-                cursor += 1
-                continue
-              }
-            }
-            if (char === '[') depth += 1
-            else if (char === ']') {
-              depth -= 1
-              if (depth === 0) return { cursor: cursor + 1, closed: true }
-            }
-            cursor += 1
-          }
-          return { cursor, closed: false }
-        }
-        let result = scan(quoteAware)
-        // A JSON payload whose quote never closes must not swallow everything to EOF: retry with
-        // plain bracket depth and cut only the bracketed block.
-        if (quoteAware && !result.closed) result = scan(false)
-        if (!result.closed) {
-          out += '['
-          index += 1
-          continue
-        }
-        const nextChar = text[result.cursor]
-        const adjacentProtocolBlock =
-          nextChar === '[' && protocolBlockOpenerAt(text, result.cursor) !== null
-        if (nextChar === '(' || (nextChar === '[' && !adjacentProtocolBlock)) {
-          // Inline Markdown link [tool docs](…) or reference link [tool docs][ref], not an envelope.
-          out += '['
-          index += 1
-          continue
-        }
-        if (keyword === 'tool' && !adjacentProtocolBlock) {
-          // A [tool …] pill is stripped only when it occupies a whole line by itself.
-          const lineStart = text.lastIndexOf('\n', index - 1) + 1
-          const lineEnd = text.indexOf('\n', result.cursor)
-          const before = text.slice(lineStart, index)
-          const after = text.slice(result.cursor, lineEnd === -1 ? text.length : lineEnd)
-          if (before.trim().length > 0 || after.trim().length > 0) {
-            out += '['
-            index += 1
-            continue
-          }
-        }
-        const removed = text.slice(index, result.cursor)
-        if (removed.includes('\n')) out += '\n'
-        index = result.cursor
+        const lastNewline = chunk.lastIndexOf('\n')
+        if (lastNewline >= 0) lineStart = index + lastNewline + 1
+        index = matched.end
         continue
       }
     }
-    out += text[index]
+    const char = text[index]!
+    out += char
     index += 1
+    if (char === '\n') lineStart = index
   }
   return out
 }
-
 /**
  * Strip deterministic protocol/system envelopes from one assistant explanation, leaving clean
  * Markdown: the `──── From: … ────` mail header block (including its `Subject:`/field lines) and
@@ -3426,8 +3489,29 @@ function stripProtocolBracketBlocks(text: string): string {
  * nested JSON/multiline ones. Normal prose lines beginning with `Subject:`/`From:` are preserved.
  * Pure: same input, same output.
  */
+function looksLikeOwnerMessageChecklist(lines: string[]): boolean {
+  const nonEmpty = lines.map((line) => line.trim()).filter((line) => line.length > 0)
+  if (nonEmpty.length === 0) return true
+  if (!nonEmpty[0]!.startsWith('本会话仍有以下未决事项')) return false
+  if (!nonEmpty[nonEmpty.length - 1]!.startsWith('仅关闭/推进/作废')) return false
+  return nonEmpty.slice(1, -1).every((line) => line.startsWith('- '))
+}
+
+/**
+ * Strip only the real trailing checklist appended by `appendOwnerMessageCheckBlock`: the marker
+ * must occupy its own line (trimmed exactly equal), follow a blank line, and precede the exact
+ * deterministic checklist structure. Markdown links / inline mentions of the same text stay intact.
+ */
 function stripOwnerMessageCheckBlock(text: string): string {
-  return text.replace(/(?:^|\n\n)[ \t]*\[task-flow:owner-message-check\][\s\S]*$/, '')
+  if (!text.includes(OWNER_MESSAGE_CHECK_MARKER)) return text
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i]!.trim() !== OWNER_MESSAGE_CHECK_MARKER) continue
+    if (i > 0 && lines[i - 1]!.trim().length > 0) continue
+    if (!looksLikeOwnerMessageChecklist(lines.slice(i + 1))) continue
+    return lines.slice(0, i).join('\n').replace(/\n+$/g, '')
+  }
+  return text
 }
 
 function stripOwnerAnswerEnvelope(text: string): string {
@@ -3439,7 +3523,9 @@ function stripOwnerAnswerEnvelope(text: string): string {
     .split('\n')
     .filter((line) => {
       if (/^\[task-flow:owner-answer\]\s*$/.test(line)) return false
-      if (/^(?:itemNumber|itemVersion|batchCount|mode|decisionId|decisionIds|itemTitle|chatId)\s*:/.test(line)) return false
+      // Only top-level (column-0) header fields are protocol metadata; answer continuation lines
+      // are indented by renderAnswerLines and preserved verbatim.
+      if (OWNER_ANSWER_HEADER_KEY.test(line)) return false
       if (/^\[\d+\/\d+\]\s*$/.test(line)) return false
       if (/^owner 拍板结果[:：]\s*$/.test(line)) return false
       return true
