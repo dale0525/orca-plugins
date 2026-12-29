@@ -3,7 +3,7 @@
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { IncomingMessage } from 'node:http'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
   hostname as osHostname,
@@ -119,6 +119,7 @@ import {
   redactSensitiveText,
   type ActiveTerminalIdentity,
   type DispatchShowResult,
+  type CliErrorEnvelope,
   type ExecFileFn,
   type HandoffResult,
   type OrcaCli,
@@ -200,6 +201,7 @@ import type {
   RawWorkerShow,
   RawWork,
   RawWorktree,
+  RawWorktreePsResult,
   SessionRelationTree,
   SettingsView,
   Snapshot,
@@ -254,6 +256,25 @@ const LOAD_RETRY_MS = 100
 const PERSIST_WARNING_PREFIX = '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）'
 /** Beyond this a snapshot post is trimmed before it risks the 256 KiB host cap. */
 const SNAPSHOT_SAFE_BYTES = 200 * 1024
+/** Hard cap for the read-only per-bot `choices` passthrough in a snapshot. */
+const BOT_CHOICES_MAX_BYTES = 1100
+
+function sanitizeBotChoicesForWire(
+  choices: RawBot['choices'] | null | undefined,
+): RawBot['choices'] | undefined {
+  if (!choices || typeof choices !== 'object' || Array.isArray(choices)) return undefined
+  const record = choices as Record<string, unknown>
+  const codeWork = record.codeWork === 'self' || record.codeWork === 'workers' ? record.codeWork : undefined
+  const questions =
+    record.questions === 'chat' || record.questions === 'needs-you' ? record.questions : undefined
+  if (codeWork === undefined && questions === undefined) return undefined
+  const copy: RawBot['choices'] = {
+    ...(codeWork !== undefined ? { codeWork } : {}),
+    ...(questions !== undefined ? { questions } : {}),
+  }
+  if (Buffer.byteLength(JSON.stringify(copy), 'utf8') > BOT_CHOICES_MAX_BYTES) return undefined
+  return copy
+}
 const BOARD_ACTIVE_MS = 90_000
 const IDLE_REFRESH_MS = 60_000
 const EVENT_DEBOUNCE_MS = 1500
@@ -577,11 +598,21 @@ export function closeoutReplySeen(
 ): boolean {
   if (!chat) return false
   if (chat.closed === true) return true
+  const lastTurn = chat.lastTurn
+  if (lastTurn?.state === 'open') return false
+  if (
+    lastTurn?.state === 'settled' &&
+    (lastTurn.outcome === 'failure' || lastTurn.outcome === 'cancellation')
+  ) {
+    return false
+  }
   const said = typeof chat.lastSaid === 'string' ? chat.lastSaid.trim() : ''
   if (said.length === 0) return false
   if ((chat.lastActivityAt ?? 0) <= cleanup.startedAt) return false
   const baseline = cleanup.closeoutBaselineLastSaid
   if (baseline !== undefined && said === baseline.trim()) return false
+  // settled（success 或无 outcome）是强结束信号，不再因滞后的 agent working 状态否认回执。
+  if (lastTurn?.state === 'settled') return true
   const chatId = normalizeSessionId(chat.id)
   return !agents.some(
     (agent) =>
@@ -2103,6 +2134,35 @@ export function deriveAgentsFromWorktrees(worktrees: readonly RawWorktree[]): Ra
   return order.map((key) => byKey.get(key) as RawAgent)
 }
 
+/** Merge supplemental `agent list` rows into worktree-derived agents, deduped by session/pane key. */
+export function mergeAgentRows(
+  base: readonly RawAgent[],
+  extra: readonly RawAgent[],
+): RawAgent[] {
+  const byKey = new Map<string, RawAgent>()
+  const order: string[] = []
+  const isWorking = (agent: RawAgent): boolean => (agent.state ?? '').trim().toLowerCase() === 'working'
+  const add = (agent: RawAgent): void => {
+    const key = (agent.orcaSessionId ?? '').trim() || (agent.paneKey ?? '').trim()
+    const state = (agent.state ?? '').trim()
+    if (!key || state.length === 0) return
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, agent)
+      order.push(key)
+      return
+    }
+    const candidateWins =
+      isWorking(agent) !== isWorking(existing)
+        ? isWorking(agent)
+        : (agent.updatedAt ?? 0) >= (existing.updatedAt ?? 0)
+    if (candidateWins) byKey.set(key, agent)
+  }
+  for (const agent of base) add(agent)
+  for (const agent of extra) add(agent)
+  return order.map((key) => byKey.get(key) as RawAgent)
+}
+
 /** A chat's identity for merging a Fast Poll's active rows with the closed history of a Full Scan. */
 function chatIdentity(chat: RawChat): string {
   return normalizeSessionId(chat.id) ?? chat.id
@@ -2140,11 +2200,51 @@ export function mergeItemsWithClosedHistory(fresh: readonly RawItem[], cached: r
  * deliberately narrow — a bare「has ended」also shows up in transient stream / process errors — so only
  * an exact session-not-live shape counts. Anything else keeps the old「roll back and retry」behaviour.
  */
-export function isPermanentDeliveryFailure(message: string | null | undefined): boolean {
-  const text = (message ?? '').trim()
+const PERMANENT_DELIVERY_ERROR_CODES = new Set([
+  'session_caller_not_live',
+  'bot_chat_not_found',
+  'session_caller_unknown',
+  'session_caller_provider_id',
+  'session_caller_host_boundary',
+  'session_caller_terminal_agent',
+])
+
+export function isPermanentDeliveryFailure(
+  message:
+    | string
+    | null
+    | undefined
+    | {
+        message?: string | null
+        code?: string | null
+        errorCode?: string | null
+        errorObject?: { code?: string | null; message?: string | null } | null
+      },
+  errorCode?: string | null,
+  errorObject?: { code?: string | null; message?: string | null } | null,
+): boolean {
+  const structured =
+    message !== null && typeof message === 'object' ? message : undefined
+  const codeCandidates = [
+    errorCode,
+    errorObject?.code,
+    structured?.errorCode,
+    structured?.code,
+    structured?.errorObject?.code,
+  ]
+    .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+    .filter((value) => value.length > 0)
+  if (codeCandidates.some((code) => PERMANENT_DELIVERY_ERROR_CODES.has(code))) return true
+  const rawMessage =
+    typeof message === 'string'
+      ? message
+      : (structured?.message ?? structured?.errorObject?.message ?? '')
+  const text = String(rawMessage ?? '').trim()
   if (text.length === 0) return false
   const lower = text.toLowerCase()
-  if (lower.includes('session_caller_not_live')) return true
+  for (const code of PERMANENT_DELIVERY_ERROR_CODES) {
+    if (lower.includes(code)) return true
+  }
   if (lower.includes('chat was closed')) return true
   if (lower.includes('chat has been closed')) return true
   return /agent session\b[^\n]*\bhas ended/i.test(text)
@@ -2362,19 +2462,52 @@ function quotaPriorityDispatchIds(inbox: RawInboxMessage[], workers: RawWorker[]
     list.push(worker.dispatchId)
     byRun.set(runId, list)
   }
+  const structuredPayloadOf = (value: unknown): Record<string, unknown> | null => {
+    const direct =
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null
+    if (direct) {
+      if ('senderPayload' in direct) {
+        const nested = direct.senderPayload
+        if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+          return nested as Record<string, unknown>
+        }
+        if (typeof nested === 'string' && nested.trim().startsWith('{')) {
+          try {
+            const parsed = JSON.parse(nested) as unknown
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              return parsed as Record<string, unknown>
+            }
+          } catch {
+            // fall through: unusable senderPayload never falls back to top-level botRequest
+          }
+        }
+        return null
+      }
+      return direct
+    }
+    if (typeof value === 'string' && value.trim().startsWith('{')) {
+      try {
+        return structuredPayloadOf(JSON.parse(value) as unknown)
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
   for (const message of inbox) {
     const payload = message.payload
-    const payloadText =
-      typeof payload === 'string' ? payload : payload ? JSON.stringify(payload) : ''
+    const structured = structuredPayloadOf(payload)
+    const payloadText = structured ? JSON.stringify(structured) : ''
     const text = `${message.subject ?? ''}\n${message.body ?? ''}\n${payloadText}`
     if (!/usage\s*limit|usagelimit|usage_limit|\bresetsAt\b|\bcontinuesAt\b|resets_at|continues_at/i.test(text)) {
       continue
     }
     for (const match of text.matchAll(/ctx_[A-Za-z0-9_-]+/g)) ids.add(match[0])
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-      const record = payload as Record<string, unknown>
+    if (structured) {
       for (const key of ['dispatchId', 'dispatch_id']) {
-        const value = record[key]
+        const value = structured[key]
         if (typeof value === 'string' && value.trim().length > 0) ids.add(value.trim())
       }
     }
@@ -4919,6 +5052,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const reportSent = new Map<string, string>()
   const MAX_REPORT_LEDGER = 200
+  /** Binding key -> request id whose report send outcome is still unknown (retry checks request-show). */
+  const pendingReportRequestByBinding = new Map<string, string>()
   /**
    * Per-(session, chat) re-dispatch generation, folded into the report dedup key. A `taskflow_dispatch`
    * that creates/replaces a binding bumps it, so an identical body sent in a NEW round is a fresh report
@@ -5043,6 +5178,164 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     subject: redactSensitiveText(input.subject),
     body: redactSensitiveText(input.body),
   })
+
+  const PERMANENT_DELIVERY_CODES_FOR_RUNTIME = new Set([
+    'session_caller_not_live',
+    'bot_chat_not_found',
+    'session_caller_unknown',
+    'session_caller_provider_id',
+    'session_caller_host_boundary',
+    'session_caller_terminal_agent',
+  ])
+  const mutationRequestIdFromError = (errorObject: CliErrorEnvelope | undefined): string => {
+    const data = errorObject?.data
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return ''
+    const record = data as Record<string, unknown>
+    const direct = record.orchestrationRequestId
+    if (typeof direct === 'string' && direct.trim().length > 0 && direct.trim().length <= 128) {
+      return direct.trim()
+    }
+    const recovery = record.recovery
+    if (recovery && typeof recovery === 'object' && !Array.isArray(recovery)) {
+      const nested = (recovery as Record<string, unknown>).orchestrationRequestId
+      if (typeof nested === 'string' && nested.trim().length > 0 && nested.trim().length <= 128) {
+        return nested.trim()
+      }
+    }
+    return ''
+  }
+  const isUnknownMutationFailure = (result: HandoffResult): boolean => {
+    const code = (result.errorCode ?? result.errorObject?.code ?? '').trim().toLowerCase()
+    if (
+      [
+        'runtime_unavailable',
+        'remote_runtime_unavailable',
+        'runtime_timeout',
+        'invalid_runtime_response',
+        'delivery_in_progress',
+        'operation_unknown',
+      ].includes(code)
+    ) {
+      return true
+    }
+    const data = result.errorObject?.data
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const record = data as Record<string, unknown>
+      const recovery = record.recovery
+      if (recovery && typeof recovery === 'object' && !Array.isArray(recovery)) {
+        const disposition = String((recovery as Record<string, unknown>).disposition ?? '').toLowerCase()
+        if (disposition === 'outcome_unknown' || disposition === 'in_progress') return true
+      }
+    }
+    return false
+  }
+  const requestShowStateOf = async (requestId: string): Promise<string | null> => {
+    const client = getCli()
+    if (typeof client.orchestrationRequestShow !== 'function') return null
+    try {
+      const shown = await client.orchestrationRequestShow(requestId)
+      if (!shown.ok) return null
+      return (shown.state ?? '').trim().toLowerCase()
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Sends one handoff with a stable request id and handles unknown-outcome failures by checking
+   * `request-show` first. A completed/pending host receipt is only replayed with `--retry-request`
+   * (never a second fresh message); an absent receipt is retried once under a new id.
+   */
+  const sendHandoffReliable = async (
+    input: HandoffInput,
+    options?: { requestId?: string; onRequestId?: (requestId: string) => void },
+  ): Promise<HandoffResult & { requestId?: string }> => {
+    const client = getCli()
+    const supplied = (options?.requestId ?? input.requestId ?? '').trim()
+    let requestId = supplied.length > 0 && supplied.length <= 128 ? supplied : randomUUID()
+    const attempt = (id: string) =>
+      client.sendHandoff({ ...input, requestId: id })
+    let result = await attempt(requestId)
+    if (result.ok) {
+      options?.onRequestId?.(requestId)
+      return { ...result, requestId }
+    }
+    if (!isUnknownMutationFailure(result)) return result
+    const reported = mutationRequestIdFromError(result.errorObject)
+    if (reported) requestId = reported
+    const state = await requestShowStateOf(requestId)
+    if (state === 'completed' || state === 'pending') {
+      // The host already holds a receipt: only replay the same operation identity, never send a
+      // second fresh message. `absent` is explicitly not proof that a fresh retry is safe.
+      const replay = await attempt(requestId)
+      if (replay.ok) {
+        options?.onRequestId?.(requestId)
+        return { ...replay, requestId }
+      }
+      return { ...replay, requestId }
+    }
+    return { ...result, requestId }
+  }
+
+  const workerMutationWithRequestId = async <T extends { ok?: boolean }>(
+    operation: 'worker-stop' | 'worker-release' | 'worker-abandon',
+    dispatchId: string,
+    call: (requestId: string) => Promise<T>,
+    isSuccess: (result: T) => boolean,
+  ): Promise<T> => {
+    const requestId = randomUUID()
+    const first = await call(requestId)
+    if (isSuccess(first)) return first
+    const state = await requestShowStateOf(requestId)
+    if (state === 'completed' || state === 'pending') {
+      return await call(requestId)
+    }
+    return first
+  }
+
+  const AGENT_WAIT_FOLLOWUP_TIMEOUT_SECONDS = 1
+  const MAX_AGENT_WAIT_FOLLOWUPS = 200
+  const agentWaitFollowUps = new Map<string, Record<string, unknown>>()
+  const agentWaitFollowUpInFlight = new Set<string>()
+  const scheduleAgentWaitFollowUp = (requestId: string): void => {
+    const id = (requestId ?? '').trim()
+    if (id.length === 0 || agentWaitFollowUpInFlight.has(id) || agentWaitFollowUps.has(id)) return
+    const client = getCli()
+    if (typeof client.agentWait !== 'function') return
+    agentWaitFollowUpInFlight.add(id)
+    void (async () => {
+      try {
+        const result = await client.agentWait(id, { timeout: AGENT_WAIT_FOLLOWUP_TIMEOUT_SECONDS })
+        const entry = {
+          requestId: id,
+          status: result.status ?? null,
+          outcome: result.outcome ?? null,
+          stage: result.stage ?? null,
+          blockedOn: result.blockedOn ?? null,
+          reason: result.reason ?? null,
+          ok: result.ok,
+          updatedAt: now(),
+        }
+        agentWaitFollowUps.set(id, entry)
+        while (agentWaitFollowUps.size > MAX_AGENT_WAIT_FOLLOWUPS) {
+          const oldest = agentWaitFollowUps.keys().next().value as string | undefined
+          if (oldest === undefined) break
+          agentWaitFollowUps.delete(oldest)
+        }
+        orca.log(
+          `task-flow: agent wait ${id} status=${entry.status ?? 'unknown'}${
+            entry.outcome ? ` outcome=${entry.outcome}` : ''
+          }${entry.stage ? ` stage=${entry.stage}` : ''}${
+            entry.blockedOn ? ` blockedOn=${entry.blockedOn}` : ''
+          }${entry.reason ? ` reason=${entry.reason}` : ''}`,
+        )
+      } catch {
+        // Background follow-up is strictly best-effort and must never surface as a poll failure.
+      } finally {
+        agentWaitFollowUpInFlight.delete(id)
+      }
+    })()
+  }
 
   const noteWarning = (message: string): void => {
     if (!warnings.includes(message)) warnings.push(message)
@@ -5464,8 +5757,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ])
     guard()
     // `worktree ps` already carries every agent `agent list` would return (same sessions, same
-    // fields): derive `agents` from it instead of spending ~600ms on a duplicate CLI call.
-    const agents = deriveAgentsFromWorktrees(worktrees)
+    // fields): derive `agents` from it instead of spending ~600ms on a duplicate CLI call. When the
+    // list was truncated or an active chat/worker is not attached to any listed worktree, supplement
+    // the active set from `agent list --state working` so a large workspace count never hides work.
+    const worktreePsTruncated = (worktrees as RawWorktreePsResult).truncated === true
+    let agents = deriveAgentsFromWorktrees(worktrees)
     lastWorktreePaths = new Set(
       worktrees
         .map((worktree) => normalizePathForCompare(worktree.path ?? ''))
@@ -5667,6 +5963,55 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ? freshItems
         : mergeItemsWithClosedHistory(freshItems, lastItemsByBot[bot.id] ?? [])
     })
+    // Supplement the active set only when `worktree ps` was incomplete (truncated) or when a live
+    // worker / non-orchestrator open chat is not attached to any listed worktree row. `agent list
+    // --state working` is short and never blocks the 15s poll when no supplement is needed.
+    const worktreeAgentKeys = new Set<string>()
+    for (const worktree of worktrees) {
+      for (const agent of worktree.agents ?? []) {
+        const sessionId = normalizeSessionId(agent.orcaSessionId)
+        const paneKey = normalizeSessionId(agent.paneKey)
+        if (sessionId) worktreeAgentKeys.add(sessionId)
+        if (paneKey) worktreeAgentKeys.add(paneKey)
+      }
+    }
+    const worktreePathKeys = new Set(
+      worktrees
+        .map((worktree) => normalizePathForCompare(worktree.path ?? ''))
+        .filter((path) => path.length > 0),
+    )
+    const workspaceKeyOf = (workspace: string | null | undefined): string => {
+      const text = workspace ?? ''
+      const after = text.includes('::') ? text.slice(text.indexOf('::') + 2) : text
+      return normalizePathForCompare(after)
+    }
+    const hasUnattachedLiveWorker = workers.some((worker) => {
+      if (isFinishedParkedWorker(worker)) return false
+      if (normalizeWorkerState(worker.state) !== 'working') return false
+      if ((worker.liveness ?? 'live') !== 'live') return false
+      const key = workspaceKeyOf(worker.workspace)
+      return key.length > 0 && !worktreePathKeys.has(key)
+    })
+    const orchestratorChatIds = new Set(
+      (orchestrator ? (chatsByBot[orchestrator.id] ?? []) : [])
+        .map((chat) => normalizeSessionId(chat.id))
+        .filter((id): id is string => Boolean(id)),
+    )
+    const hasUnattachedActiveChat = orchestrator !== null && Object.entries(chatsByBot).some(([botId, chats]) => {
+      if (botId === orchestrator.id) return false
+      return chats.some((chat) => {
+        if (chat.closed === true) return false
+        const id = normalizeSessionId(chat.id)
+        if (!id || orchestratorChatIds.has(id)) return false
+        return !worktreeAgentKeys.has(id)
+      })
+    })
+    if (worktreePsTruncated || hasUnattachedLiveWorker || hasUnattachedActiveChat) {
+      const supplemental = await client.agentList({ state: 'working' }).catch(() => [] as RawAgent[])
+      guard()
+      agents = mergeAgentRows(agents, supplemental)
+    }
+
     // A failed `bot item list` returns an empty list just like a real empty Bot: remember which Bots
     // failed so a chat's「0 open Item」is only trusted when its Bot's items were really read. Fetching
     // refreshed every cleanup-related Bot above, so this set is accurate for the chats whose facts matter.
@@ -5910,6 +6255,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       itemsByBot,
       workByBot,
       worktrees,
+      ...(worktreePsTruncated ? { worktreePsTruncated: true } : {}),
       workers,
       workerDetails,
       creatorChatByDispatch,
@@ -5985,7 +6331,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!fresh && cached && cached.config === config && now() - cached.at < BOT_LIST_TTL_MS) {
       return cached.bots
     }
-    const bots = await client.botList()
+    const bots = (await client.botList()).map((bot) => {
+      const choices = sanitizeBotChoicesForWire(bot.choices)
+      if (choices === undefined) {
+        if (!('choices' in bot)) return bot
+        const { choices: _drop, ...rest } = bot
+        return rest
+      }
+      return { ...bot, choices }
+    })
     const error = client.lastError?.() ?? null
     lastCliError = error
     // A failed `bot list` (broken CLI, unparsable JSON) must not be cached: doing so would pin an
@@ -6200,9 +6554,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // windows. Always prune through the per-kind guard instead of an all-or-nothing skip.
     const client = getCli()
     const reported = client.probeFailures()
+    const worktreePsTruncatedForWatchdog =
+      (input.worktrees as RawWorktreePsResult | undefined)?.truncated === true
     const probeFailures: WatchdogProbeFailures = {
       ...reported,
       botList: reported.botList === true || lastCliError !== null,
+      worktreePs: reported.worktreePs === true || worktreePsTruncatedForWatchdog,
       botItemsBots: [...new Set([...(reported.botItemsBots ?? []), ...unknownItemBots])],
     }
     const found = scanWatchdog(
@@ -6256,7 +6613,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       tree,
       cards: graph.cards,
       sessions: graph.sessions,
-      bots: input.bots.map((bot) => ({ id: bot.id, name: bot.name, agent: bot.agent ?? null })),
+      bots: input.bots.map((bot) => {
+        const choices = sanitizeBotChoicesForWire(bot.choices)
+        return {
+          id: bot.id,
+          name: bot.name,
+          agent: bot.agent ?? null,
+          ...(choices !== undefined ? { choices } : {}),
+        }
+      }),
       todos: stored.todos.map((todo) => (startingTodos.has(todo.id) ? { ...todo, starting: true } : todo)),
       projects: lastProjects,
       orchestratorConfigured: graph.orchestratorConfigured,
@@ -6390,10 +6755,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const cleanupIo = (): CleanupIo => {
     const client = getCli()
     return {
-      stopWorker: (dispatchId) => client.stopWorker(dispatchId),
-      abandonWorker: (dispatchId) => client.abandonWorker(dispatchId),
+      stopWorker: (dispatchId) =>
+        workerMutationWithRequestId(
+          'worker-stop',
+          dispatchId,
+          (requestId) => client.stopWorker(dispatchId, { requestId }),
+          (ok) => ok,
+        ),
+      abandonWorker: (dispatchId) =>
+        workerMutationWithRequestId(
+          'worker-abandon',
+          dispatchId,
+          (requestId) => client.abandonWorker(dispatchId, { requestId }),
+          (ok) => ok,
+        ),
       releaseWorker: async (dispatchId) => {
-        const result = await client.releaseWorker(dispatchId)
+        const result = await workerMutationWithRequestId(
+          'worker-release',
+          dispatchId,
+          (requestId) => client.releaseWorker(dispatchId, { requestId }),
+          (value) => value.ok,
+        )
         if (!result.ok) {
           const reason = result.reason ?? result.error ?? null
           orca.log(
@@ -6402,7 +6784,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         return result.ok
       },
-      sendHandoff: (input) => client.sendHandoff(input),
+      sendHandoff: (input) => sendHandoffReliable(input),
       resolveNewChatId: (sent) => resolveNewChatId(client, sent),
       now,
     }
@@ -6484,12 +6866,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // A Home chat, or a card whose tree we cannot inspect (undefined), is conservatively left with the
     // delete-bindings-only instruction so a Home chat's Items are never touched.
     const settleOpenItems = lastTrees.get(card.cardId)?.root.home === false
-    const sent = await getCli().sendHandoff({
+    const sent = await sendHandoffReliable({
       bot,
       chat: sessionId,
       subject: `${UNBIND_MARKER} 清理全部绑定`,
       body: buildUnbindBody(sessionId, settleOpenItems),
       type: 'handoff',
+      payload: JSON.stringify({ kind: 'unbind', sessionId, settleOpenItems }),
     })
     return sent.ok
   }
@@ -7086,10 +7469,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             inbox: lastInbox,
           })
           const lastActivityByChat = new Map<string, number | null>()
+          const lastTurnByChat = new Map<string, RawChat['lastTurn']>()
           for (const chats of Object.values(lastChatsByBot)) {
             for (const chat of chats) {
               const id = normalizeSessionId(chat.id)
-              if (id) lastActivityByChat.set(id, chat.lastActivityAt ?? null)
+              if (id) {
+                lastActivityByChat.set(id, chat.lastActivityAt ?? null)
+                if (chat.lastTurn) lastTurnByChat.set(id, chat.lastTurn)
+              }
             }
           }
           const residualFacts: Record<string, ChatCleanupFacts> = {}
@@ -7100,6 +7487,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               activeWorkerCount: readiness.activeWorkerCount,
               hasWorkingAgent: readiness.runningOrWaitingAgent,
               lastActivityAt: lastActivityByChat.get(chatId) ?? null,
+              ...(lastTurnByChat.has(chatId) ? { lastTurn: lastTurnByChat.get(chatId) } : {}),
             }
           }
           const residualCandidates = closeCandidatesFor({
@@ -7281,10 +7669,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const cardSafety = cardSafetyFrom(tree, dueIds, readiness)
       const chatFactsByChat: Record<string, ChatCleanupFacts> = {}
       const lastActivityByChat = new Map<string, number | null>()
+      const lastTurnByChat = new Map<string, RawChat['lastTurn']>()
       for (const chats of Object.values(lastChatsByBot)) {
         for (const chat of chats) {
           const id = normalizeSessionId(chat.id)
-          if (id) lastActivityByChat.set(id, chat.lastActivityAt ?? null)
+          if (id) {
+            lastActivityByChat.set(id, chat.lastActivityAt ?? null)
+            if (chat.lastTurn) lastTurnByChat.set(id, chat.lastTurn)
+          }
         }
       }
       for (const chatId of dueIds) {
@@ -7296,6 +7688,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           activeWorkerCount: fact.activeWorkerCount,
           hasWorkingAgent: fact.runningOrWaitingAgent,
           lastActivityAt: lastActivityByChat.get(chatId) ?? null,
+          ...(lastTurnByChat.has(chatId) ? { lastTurn: lastTurnByChat.get(chatId) } : {}),
         }
       }
 
@@ -7337,10 +7730,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const record = existingTargets[directive.chatId]
         const sessionTitle = node?.chatTitle ?? record?.title ?? ''
         const botName = node?.botName ?? record?.botName ?? ''
-        const sent = await client.sendHandoff({
+        const sent = await sendHandoffReliable({
           bot: botName || botNameForChat(directive.chatId) || directive.chatId,
           chat: directive.chatId,
           subject: `${CLEANUP_MARKER} 关闭残留 Item`,
+          payload: JSON.stringify({ kind: 'cleanup_items', chatId: directive.chatId, itemIds: directive.itemIds }),
           body: buildMinimalCleanupBody(
             {
               chatId: directive.chatId,
@@ -8671,12 +9065,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
           if (live && live.closed !== true) resolvedChat = live.id
         }
-        const sent = await client.sendHandoff({
+        const sent = await sendHandoffReliable({
           bot: targetBot,
           chat: resolvedChat,
           subject: input.subject ?? `[task-flow:dispatch] ${input.roleTopic}`,
           body: `${input.body}\n\n${buildReturnCommandHint(input.sessionId)}`,
           type: 'handoff',
+          payload: JSON.stringify({
+            kind: 'dispatch',
+            sessionId: input.sessionId,
+            targetBot,
+            roleTopic: input.roleTopic,
+            ...(input.chatId?.trim() ? { chatId: input.chatId.trim() } : {}),
+          }),
         })
         if (!sent.ok) return { ok: false, error: sent.message }
         let chatId = resolvedChat === 'new' ? await resolveNewChatId(client, sent) : resolvedChat
@@ -8703,6 +9104,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           roleTopic: input.roleTopic,
           ...(input.currentAction ? { currentAction: input.currentAction } : {}),
           dispatchKey,
+          ...(sent.requestId ? { lastRequestId: sent.requestId } : {}),
           updatedAt: now(),
         }
         const key = (value: StoredBinding): string =>
@@ -8768,14 +9170,56 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           '',
           '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿对 plugin:task-flow 回复；勿重复派单。）',
         ].join('\n')
-        const sent = await client.sendHandoff({
-          bot: targetBotName,
-          chat: binding.sessionId,
-          subject,
-          body,
-          type: 'handoff',
-        })
-        if (!sent.ok) return { ok: false, error: `代发回传失败：${sent.message}` }
+        const bindingKey = (value: StoredBinding): string =>
+          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const reportBindingKey = bindingKey(binding)
+        const pendingReportRequest = pendingReportRequestByBinding.get(reportBindingKey)
+        let replayReportRequestId: string | undefined
+        if (pendingReportRequest && pendingReportRequest === binding.lastRequestId) {
+          const pendingState = await requestShowStateOf(pendingReportRequest)
+          if (pendingState === 'completed' || pendingState === 'pending') {
+            replayReportRequestId = pendingReportRequest
+          } else if (pendingState === 'absent' || pendingState === null) {
+            // No host receipt: allow an explicit later retry to start one fresh request.
+            pendingReportRequestByBinding.delete(reportBindingKey)
+          }
+        }
+        const sent = await sendHandoffReliable(
+          {
+            bot: targetBotName,
+            chat: binding.sessionId,
+            subject,
+            body,
+            type: 'handoff',
+            payload: JSON.stringify({
+              kind: 'report',
+              reportKind: kind,
+              sourceBot,
+              sessionId: input.sessionId,
+              chatId: input.chatId,
+            }),
+          },
+          replayReportRequestId ? { requestId: replayReportRequestId } : undefined,
+        )
+        if (!sent.ok) {
+          if (sent.requestId && isUnknownMutationFailure(sent)) {
+            pendingReportRequestByBinding.set(reportBindingKey, sent.requestId)
+            const pendingBinding: StoredBinding = {
+              ...binding,
+              lastRequestId: sent.requestId,
+              updatedAt: now(),
+            }
+            const pendingBindings = trimBindings(
+              stored.bindings.map((candidate) =>
+                bindingKey(candidate) === reportBindingKey ? pendingBinding : candidate,
+              ),
+            )
+            stored = { ...stored, bindings: pendingBindings }
+            await persist(['bindings'])
+          }
+          return { ok: false, error: `代发回传失败：${sent.message}` }
+        }
+        pendingReportRequestByBinding.delete(reportBindingKey)
         const messageId = sent.messageId ?? null
         const firstLine =
           input.body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
@@ -8783,17 +9227,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.subject?.trim() || firstLine || statusLabel,
           statusLabel,
         ).slice(0, 300)
-        const nextBinding = applyReportToBinding(binding, {
-          kind,
-          summary,
-          ...(messageId ? { messageId } : {}),
-          nowMs: now(),
-        })
-        const bindingKey = (value: StoredBinding): string =>
-          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const nextBinding = {
+          ...applyReportToBinding(binding, {
+            kind,
+            summary,
+            ...(messageId ? { messageId } : {}),
+            nowMs: now(),
+          }),
+          ...(sent.requestId && !binding.lastRequestId ? { lastRequestId: sent.requestId } : {}),
+        }
         const nextBindings = trimBindings(
           stored.bindings.map((candidate) =>
-            bindingKey(candidate) === bindingKey(nextBinding) ? nextBinding : candidate,
+            bindingKey(candidate) === reportBindingKey ? nextBinding : candidate,
           ),
         )
         stored = { ...stored, bindings: nextBindings }
@@ -8875,12 +9320,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           createdAt: stamp,
           updatedAt: stamp,
         }
-        const sent = await getCli().sendHandoff(redactHandoffNotification({
+        const sent = await sendHandoffReliable(redactHandoffNotification({
           bot: orchestrator.botName,
           chat: decision.sessionId,
           subject: buildDecisionHandoffSubject(decision),
           body: buildDecisionHandoffBody(decision),
           type: 'handoff',
+          payload: JSON.stringify({
+            kind: 'decision_request',
+            decisionId: decision.decisionId,
+            sessionId: decision.sessionId,
+            chatId: decision.targetChatId,
+            sourceBot: decision.targetBot,
+          }),
         }))
         if (!sent.ok) {
           const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
@@ -8954,12 +9406,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           '',
           buildReturnCommandHint(decision.sessionId),
         ].join('\n')
-        const sent = await client.sendHandoff(redactHandoffNotification({
+        const sent = await sendHandoffReliable(redactHandoffNotification({
           bot: botName,
           chat: targetChat,
           subject: `${DECISION_MARKER} 拍板结果：${safeAsk.slice(0, 60)}`,
           body,
           type: 'handoff',
+          payload: JSON.stringify({
+            kind: 'decision_answer',
+            decisionId: decision.decisionId,
+            sessionId: decision.sessionId,
+            targetChatId: decision.targetChatId,
+          }),
         }))
         if (!sent.ok) {
           const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
@@ -9092,12 +9550,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建通知会话。`]
               : []),
           ].join('\n')
-          const sent = await client.sendHandoff(redactHandoffNotification({
+          const sent = await sendHandoffReliable(redactHandoffNotification({
             bot: botName,
             chat: targetChat,
             subject: `${DECISION_MARKER} 决策已作废：${redactSensitiveText(decision.ask).slice(0, 60)}`,
             body,
             type: 'handoff',
+            payload: JSON.stringify({
+              kind: 'decision_dismiss',
+              decisionId: decision.decisionId,
+              sessionId: decision.sessionId,
+              targetChatId: decision.targetChatId,
+            }),
           }))
           if (!sent.ok) {
             const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
@@ -9331,11 +9795,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     deferredReason?: string
     /** Hard refusal of an auto_close_chat (looking / temporary busy never set this). */
     hardRefusalSignature?: string
+    /** Structured delivery failure code/object, when the CLI reported one. */
+    errorCode?: string
+    errorObject?: CliErrorEnvelope
   }> => {
     const client = getCli()
     switch (action.kind) {
       case 'release_worker': {
-        const result = await client.releaseWorker(action.dispatchId)
+        const result = await workerMutationWithRequestId(
+          'worker-release',
+          action.dispatchId,
+          (requestId) => client.releaseWorker(action.dispatchId, { requestId }),
+          (value) => value.ok,
+        )
         if (
           result.state === 'released' ||
           result.state === 'already_released' ||
@@ -9365,14 +9837,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       case 'auto_delegate': {
         // A1: a standard orchestration task, so the orchestrator opens a real「推进中」card.
-        const sent = await client.sendHandoff({
+        const sent = await sendHandoffReliable({
           bot: action.bot,
           chat: 'new',
           subject: action.subject,
           body: action.body,
           type: action.type,
+          payload: JSON.stringify({ kind: 'watchdog', alertId: action.alertId, action: action.kind }),
         })
-        if (!sent.ok) return { delivered: false, message: sent.message }
+        if (!sent.ok) {
+          return {
+            delivered: false,
+            message: sent.message,
+            ...(sent.errorCode !== undefined ? { errorCode: sent.errorCode } : {}),
+            ...(sent.errorObject !== undefined ? { errorObject: sent.errorObject } : {}),
+          }
+        }
         const newChatId = await resolveNewChatId(client, sent)
         return {
           delivered: true,
@@ -9381,12 +9861,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
       }
       case 'send_handoff': {
-        const sent = await client.sendHandoff({
+        const sent = await sendHandoffReliable({
           bot: action.bot,
           ...(action.chat ? { chat: action.chat } : {}),
           subject: action.subject,
           body: action.body,
           type: action.type,
+          payload: JSON.stringify({ kind: 'watchdog', alertId: action.alertId, action: action.kind }),
         })
         const orchestrator = orchestratorTarget()
         const isOrchestrator =
@@ -9395,7 +9876,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             action.bot.toLowerCase() === orchestrator.botName.toLowerCase())
         return sent.ok
           ? { delivered: true, message: `已通知${isOrchestrator ? '编排 Bot' : '下游 Bot'} ${action.bot}` }
-          : { delivered: false, message: sent.message }
+          : {
+              delivered: false,
+              message: sent.message,
+              ...(sent.errorCode !== undefined ? { errorCode: sent.errorCode } : {}),
+              ...(sent.errorObject !== undefined ? { errorObject: sent.errorObject } : {}),
+            }
       }
       case 'notify': {
         // Fail open: a missing notification permission must never break a scan.
@@ -9484,12 +9970,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             createdAt: stamp,
             updatedAt: stamp,
           }
-          const sent = await client.sendHandoff(redactHandoffNotification({
+          const sent = await sendHandoffReliable(redactHandoffNotification({
             bot: orchestrator.botName,
             chat: sessionId,
             subject: buildDecisionHandoffSubject(decision),
             body: buildDecisionHandoffBody(decision),
             type: 'handoff',
+            payload: JSON.stringify({
+              kind: 'decision_request',
+              decisionId: decision.decisionId,
+              sessionId: decision.sessionId,
+              chatId: decision.targetChatId,
+              sourceBot: decision.targetBot,
+            }),
           }))
           if (!sent.ok) return { delivered: false, message: `通知编排 Bot 失败：${sent.message}` }
           stored = { ...stored, decisions: trimDecisions([...stored.decisions, decision], now()) }
@@ -9507,12 +10000,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           '',
           NO_REPLY_HINT,
         ].join('\n')
-        const sentDown = await client.sendHandoff({
+        const sentDown = await sendHandoffReliable({
           bot: actionBot,
           chat: chatId,
           subject: `${DOWNGRADE_MARKER} 请改用 taskflow_request_decision`,
           body: downgradeBody,
           type: 'handoff',
+          payload: JSON.stringify({ kind: 'watchdog', alertId: action.alertId, action: action.kind }),
         })
         if (!sentDown.ok) return { delivered: false, message: `发送降级纠偏失败：${sentDown.message}` }
         return { delivered: true, message: `已通知编排 Bot 并向下游 ${actionBot} 发送降级纠偏` }
@@ -9553,12 +10047,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       case 'relay_reply': {
         // A quiet `status` note to the orchestrator: it relays the reply to the owner, but no orchestration
         // task / card is opened for it, so this stays zero-disturbance.
-        const sent = await client.sendHandoff({
+        const sent = await sendHandoffReliable({
           bot: action.bot,
           ...(action.chat ? { chat: action.chat } : {}),
           subject: action.subject,
           body: action.body,
           type: 'status',
+          payload: JSON.stringify({ kind: 'watchdog', alertId: action.alertId, action: action.kind }),
         })
         return sent.ok
           ? { delivered: true, message: `已静默转达下游回信给编排 Bot ${action.bot}` }
@@ -9656,7 +10151,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         isChatClosed: (chatId) => chatIsClosed(chatId),
       })
 
-      const failures = new Map<string, { message: string; kind: WatchdogAction['kind'] }>()
+      const failures = new Map<
+        string,
+        { message: string; kind: WatchdogAction['kind']; errorCode?: string; errorObject?: CliErrorEnvelope }
+      >()
       /** Hard-refusal signatures recorded for auto_close_chat (same reason streak → legacy pause). */
       const hardRefusals = new Map<string, string>()
       /** A-class targets whose silent action genuinely landed this cycle: clears their failure streak. */
@@ -9722,7 +10220,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             // towards the 3-strike legacy stop-loss and must never trip the realFailures downgrade.
             hardRefusals.set(action.alertId, result.hardRefusalSignature)
           } else if (!result.delivered) {
-            failures.set(action.alertId, { message: result.message ?? '未知原因', kind: action.kind })
+            failures.set(action.alertId, {
+              message: result.message ?? '未知原因',
+              kind: action.kind,
+              ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}),
+              ...(result.errorObject !== undefined ? { errorObject: result.errorObject } : {}),
+            })
           }
           // Keep the chat the delegation opened, so the drawer can offer「立即前往对话」after a restart.
           if (action.kind === 'auto_delegate' && result.newChatId) {
@@ -9830,7 +10333,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const error = failure.message
         const previous = state[alertId]
         const planned = plan.state[alertId]
-        const permanent = isPermanentDeliveryFailure(error)
+        const prior = alerts.find((alert) => alert.id === alertId)
+        const permanent = isPermanentDeliveryFailure(error, failure.errorCode, failure.errorObject)
+        const structuredPermanentCode = [
+          failure.errorCode,
+          failure.errorObject?.code,
+        ]
+          .map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+          .find((code) => PERMANENT_DELIVERY_CODES_FOR_RUNTIME.has(code))
+        const permanentStructured = structuredPermanentCode !== undefined
         // A permanent failure means the target chat is gone: re-mailing it next cycle would only repeat
         // the same error every five minutes. Keep the attempt/cooldown that stops the storm, but roll
         // back the terminal state the plan wrote for a mail that never landed.
@@ -9847,29 +10358,38 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           if (nextAttempts === undefined) delete planned.attempts
           else planned.attempts = nextAttempts
           planned.lastDispatchedAt = now()
+          // Structured permanent codes stop retrying immediately until the alert state changes; the
+          // legacy English fallback keeps the old cooldown/breaker semantics.
+          if (permanentStructured) {
+            planned.retainedReason = 'target_unreachable'
+            planned.retainedSignature = prior ? watchdogStateSignature(prior) : planned.signature
+          }
         } else if (previous) {
           plan.state[alertId] = previous
         } else {
           delete plan.state[alertId]
         }
-        const prior = alerts.find((alert) => alert.id === alertId)
         const index = plan.alerts.findIndex((alert) => alert.id === alertId)
         if (prior && index >= 0) {
           const failed: WatchdogAlert = {
             ...prior,
             attempts: permanent ? (previous?.attempts ?? 0) + (intendedEscalation ? 0 : 1) : prior.attempts,
-            lastActionMessage: permanent
-              ? `自动处置目标不可达，已按退避重试（${WATCHDOG_COOLDOWN_MS / 60_000} 分钟后）：${error}`
-              : `自动处置未送达，下次巡检将重试：${error}`,
+            lastActionMessage: permanentStructured
+              ? `自动处置目标不可达，已停止自动重试：${error}`
+              : permanent
+                ? `自动处置目标不可达，已按退避重试（${WATCHDOG_COOLDOWN_MS / 60_000} 分钟后）：${error}`
+                : `自动处置未送达，下次巡检将重试：${error}`,
           }
           if (permanent) failed.lastActionAt = now()
           else if (previous?.lastDispatchedAt !== undefined) failed.lastActionAt = previous.lastDispatchedAt
           else delete failed.lastActionAt
           plan.alerts[index] = failed
         }
-        const warning = permanent
-          ? `健康巡检自动处置目标不可达，已按退避重试：${error}`
-          : `健康巡检自动处置未送达：${error}`
+        const warning = permanentStructured
+          ? `健康巡检自动处置目标不可达，已停止自动重试：${error}`
+          : permanent
+            ? `健康巡检自动处置目标不可达，已按退避重试：${error}`
+            : `健康巡检自动处置未送达：${error}`
         // A-class findings never surface a warning to the board: orca.log only.
         if (!prior || !isAutoHandledAlert(prior)) noteWarning(warning)
         orca.log(`task-flow: ${warning}（告警 ${alertId}）`)
@@ -10463,6 +10983,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!sent.ok) {
         throw new MobileHttpError(502, 'send_failed', `发送消息失败：${sent.error ?? '未知错误'}`)
       }
+      if (sent.requestId) scheduleAgentWaitFollowUp(sent.requestId)
       const result = { requestId: sent.requestId ?? null, delivery: sent.delivery ?? null }
       if (cacheKey) {
         mobileSendCache.set(cacheKey, { at: now(), result })
@@ -10528,6 +11049,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     botIdForChat: (info) => mobileBotIdForChat(info),
     sendLocks: mobileSendLocks,
     dedupeMs: MOBILE_SEND_DEDUPE_MS,
+    scheduleAgentWait: scheduleAgentWaitFollowUp,
   })
   const parseSharedAnswerInput = answerService.parseSharedAnswerInput
   const parseBatchInput = answerService.parseBatchInput
@@ -12152,12 +12674,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // the fixed order the body helper documents, and the no-inbox hint always closes the message.
       const body = formatStartTodoBody(todo)
       // A brand-new chat via `--chat new`: never `orca bot new-chat`, which would reset the Home Chat.
-      const sent = await getCli().sendHandoff({
+      const sent = await sendHandoffReliable({
         bot,
         chat: 'new',
         subject: todo.title,
         body,
         type: 'handoff',
+        payload: JSON.stringify({ kind: 'todo_start', todoId: todo.id }),
       })
       if (!sent.ok) {
         startingTodos.delete(todo.id)
@@ -12266,12 +12789,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           `请静默删除 memory/session-bindings.md 中 session_id = ${chatId} 的全部绑定行。`,
           '这是 task-flow 系统自治通道，无需打扰 owner。',
         ].join('\n')
-    const sent = await getCli().sendHandoff({
+    const sent = await sendHandoffReliable({
       bot,
       chat: chatId,
       subject: `${UNBIND_MARKER} ${target ? '清理失效绑定' : '清理全部绑定'}`,
       body,
       type: 'handoff',
+      payload: JSON.stringify({ kind: 'unbind', sessionId: chatId, target: target?.targetChatId ?? null }),
     })
     return {
       ok: sent.ok,
@@ -12463,12 +12987,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     try {
       let sent: HandoffResult
       try {
-        sent = await getCli().sendHandoff({
+        sent = await sendHandoffReliable({
           bot: orchestrator.botName,
           chat: 'new',
           subject: delegation.subject,
           body: delegation.body,
           type: 'handoff',
+          payload: JSON.stringify({ kind: 'delegation', alertId: delegation.alertId }),
         })
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)

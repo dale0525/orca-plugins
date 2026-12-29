@@ -570,6 +570,10 @@ export type AgentWaitResult = {
   status: string | null
   outcome: string | null
   reason: string | null
+  /** Progress stage when `status` is `timed_out` (newer Orca CLIs). */
+  stage?: string | null
+  /** What the turn is waiting for when `status` is `timed_out` (newer Orca CLIs). */
+  blockedOn?: string | null
   error?: string
   errorCode?: string
   errorObject?: CliErrorEnvelope
@@ -2215,6 +2219,8 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           status: stringOf(payload.status),
           outcome: stringOf(payload.outcome),
           reason: stringOf(payload.reason),
+          ...(stringOf(payload.stage) !== null ? { stage: stringOf(payload.stage) } : {}),
+          ...(stringOf(payload.blockedOn) !== null ? { blockedOn: stringOf(payload.blockedOn) } : {}),
         }
         if (result.code === 0) return { ok: true, ...parsed }
         return {

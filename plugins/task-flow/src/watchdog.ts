@@ -373,9 +373,13 @@ function refusalCategoryFromText(text: string): CloseRefusalCategory {
   }
   if (/open_items|open item|has open items|\bblocked\b|未关闭\s*item/.test(lower)) return 'open_items'
   if (/\blooking\b|正被查看/.test(lower)) return 'looking'
+  // Canonical Orca refusal texts first, so a temporary 「cannot tell yet whether it is working」 is
+  // never misread as a safety hard refusal by the loose `working` legacy matcher below.
+  const canonical = classifyCloseRefusalV2(raw)
+  if (canonical !== 'unknown') return canonical
   if (/\bsafety\b|\bworker\b|working|活跃\s*worker|待拍板/.test(lower)) return 'safety'
   if (/\btemporary\b|\bbusy\b|unread|忙碌|未读/.test(lower)) return 'temporary'
-  return classifyCloseRefusalV2(raw)
+  return 'unknown'
 }
 
 export type WatchdogAction =
@@ -496,20 +500,39 @@ function payloadOfBody(body: string | null | undefined): Record<string, unknown>
   }
 }
 
+/** Unwraps a structured mail envelope: `senderPayload` wins over the host's top-level `botRequest`. */
+function senderPayloadOf(value: unknown): Record<string, unknown> | null {
+  const direct = recordOf(value)
+  if (direct) {
+    if ('senderPayload' in direct) {
+      const nested = direct.senderPayload
+      const nestedObject = recordOf(nested)
+      if (nestedObject) return nestedObject
+      const nestedText = textOf(nested)
+      if (nestedText.length > 0) {
+        const parsedNested = payloadOfBody(nestedText)
+        if (parsedNested) return parsedNested
+      }
+      // An explicit senderPayload that is unusable must never fall through to top-level botRequest.
+      return null
+    }
+    return direct
+  }
+  const raw = textOf(value)
+  if (raw.length === 0) return null
+  const parsed = payloadOfBody(raw)
+  return parsed ? senderPayloadOf(parsed) : null
+}
+
 /**
  * The structured payload of one inbox message: its own `payload` field first (object or JSON string),
- * then the legacy JSON `body` the worker escalations used to carry. Prose stays prose for the time
- * parser.
+ * preferring the host-wrapped `parsed.senderPayload` over the top-level `botRequest`, then the legacy
+ * JSON `body` the worker escalations used to carry. Prose stays prose for the time parser.
  */
 function payloadOf(message: RawInboxMessage | string | null | undefined): Record<string, unknown> | null {
   if (typeof message === 'string' || message === null || message === undefined) return payloadOfBody(message)
-  const direct = recordOf(message.payload)
-  if (direct) return direct
-  const raw = textOf(message.payload)
-  if (raw.length > 0) {
-    const parsed = payloadOfBody(raw)
-    if (parsed) return parsed
-  }
+  const fromPayload = senderPayloadOf(message.payload)
+  if (fromPayload) return fromPayload
   return payloadOfBody(message.body)
 }
 
@@ -887,6 +910,8 @@ function deriveDispatchOwners(
     }
     const successor = textOf(record.handedOnTo)
     if (successor) addPredecessor(successor, dispatchId)
+    const followedBy = textOf(record.followedBy)
+    if (followedBy) addPredecessor(followedBy, dispatchId)
   }
   const candidates = new Set<string>(Object.keys(owners))
   for (const worker of source.workers ?? []) {
@@ -1301,6 +1326,17 @@ function isRetryOrFollowUpOf(input: WatchdogScanInput, dispatchId: string, targe
     if (!record) continue
     if (textOf(record.retryOfDispatchId) === target) return true
     if (textOf(record.followUpOf) === target) return true
+    // Forward chain edge from the target itself: `target -> dispatchId`.
+    if (dispatchId !== target && textOf(record.followedBy) === target) return true
+  }
+  // `followedBy` lives on the predecessor's dispatch record; check the target's detail too so a
+  // multi-hop continuation is still recognised as an explicit resume chain.
+  const targetDetail = input.workerDetails[target]
+  const targetWorker = input.workers.find((row) => row.dispatchId === target)
+  for (const source of [targetDetail?.dispatch, recordOf(targetWorker), recordOf(targetDetail)]) {
+    const record = recordOf(source)
+    if (!record) continue
+    if (textOf(record.followedBy) === dispatchId) return true
   }
   return false
 }
@@ -1312,7 +1348,9 @@ function hasExplicitResumeChain(input: WatchdogScanInput, facts: QuotaFacts): bo
   const oldWorker = facts.worker
   const oldDetail = oldWorker ? input.workerDetails[oldWorker.dispatchId] : input.workerDetails[target]
   if (oldDetail && textOf(oldDetail.handedOnTo)) return true
+  if (oldDetail && textOf(oldDetail.dispatch?.followedBy)) return true
   if (oldWorker && textOf(recordOf(oldWorker)?.handedOnTo)) return true
+  if (oldWorker && textOf(recordOf(oldWorker)?.followedBy)) return true
   if (oldWorker && handedOnWorker(oldWorker, oldDetail)) return true
   const dispatchIds = new Set<string>([
     ...input.workers.map((row) => row.dispatchId),
@@ -3076,13 +3114,20 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     // for the same unchanged state. Only a state change or a manual retry clears this guard. `looking`
     // is deliberately excluded: it backs off only for one cooldown and retries when the user leaves.
     if (
-      (alert.remediationMode === 'auto_release_worker' || alert.remediationMode === 'auto_close_chat') &&
+      (alert.remediationMode === 'auto_release_worker' ||
+        alert.remediationMode === 'auto_close_chat' ||
+        entry.retainedReason === 'target_unreachable') &&
       entry.retainedReason !== undefined &&
       entry.retainedSignature === stateSignature
     ) {
+      const unreachable = entry.retainedReason === 'target_unreachable'
       next.status = 'open'
-      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      next.lastActionMessage = unreachable
+        ? '自动处置目标不可达，已停止自动重试'
+        : `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+      next.humanHint = unreachable
+        ? '目标会话已关闭或不存在，已停止自动重复投递；待状态变化后自动恢复，也可手动重试。'
+        : `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
       alerts.push(next)
       continue

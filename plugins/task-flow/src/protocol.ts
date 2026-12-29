@@ -951,7 +951,7 @@ export type Snapshot = {
   cards: BoardCard[]
   /** Every orchestrator chat's title, for the panel's session switcher. */
   sessions: { chatId: string; botId: string | null; botName: string | null; title: string; lane: LaneId; closed: boolean }[]
-  bots: { id: string; name: string; agent: string | null }[]
+  bots: { id: string; name: string; agent: string | null; choices?: RawBot['choices'] }[]
   /** The local「待分配」todos, so the board can render them without a full re-read. */
   todos: LocalTodo[]
   /** Selectable projects for the todo modal's「绑定项目」picker (hidden/board folders already filtered). */
